@@ -144,14 +144,7 @@ fn metadata_url(value: &str) -> Option<String> {
 }
 
 fn metadata_internal_id(url: &str) -> String {
-    let digest = blake3::hash(url.as_bytes());
-    let mut id = String::with_capacity(64);
-    id.push_str("c_");
-    for byte in &digest.as_bytes()[..31] {
-        use std::fmt::Write as _;
-        let _ = write!(id, "{byte:02x}");
-    }
-    id
+    format!("c_{}", &blake3::hash(url.as_bytes()).to_hex()[..62])
 }
 
 fn random_client_id() -> String {

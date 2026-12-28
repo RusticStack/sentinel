@@ -95,10 +95,8 @@ pub fn deploy(dir: &Path, archive: &[u8], address: Option<&str>) -> Deployment {
             controller: controller.handle(),
             secret_key: None,
             sessions: local_auth::Policy::default(),
-            github_webhook_secret: None,
             intake: None,
             public_url: None,
-            github_sign_in: None,
             trusted_proxies: sentinel_api::TrustedProxy::loopback(),
         },
         sentinel_api::Options {
@@ -139,7 +137,10 @@ impl Deployment {
 
     /// The command the page shows for `secret`.
     pub fn command(&self, secret: &str) -> String {
-        self.setup.script().unwrap().command(secret, Some("box"))
+        self.setup
+            .script()
+            .unwrap()
+            .command(secret, Some("box"), None)
     }
 
     /// Whether `secret` can still be redeemed.

@@ -23,6 +23,7 @@ use sentinel_core::{
     AttemptId, Event, Fence, JobId, PoolId, RepoId, RunId, RunnerLeaseId, TenantId, UnixMillis,
     WorkerId, vital,
 };
+use sentinel_github::apps::Apps;
 use sentinel_protocol::limits::{MAX_ARTIFACT_BYTES, MAX_ARTIFACT_ENTRIES};
 use sentinel_protocol::logs::Frame;
 use sentinel_protocol::negotiate::{Hello, MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES, Profile};
@@ -74,7 +75,15 @@ const ORPHAN_SCAN_BUDGET: u32 = 4096;
 const LOG_STAMP_ROUNDS: u32 = 16;
 const LOG_EXPIRE_ROUNDS: u32 = 16;
 const STORAGE_ROUNDS: u32 = 16;
-const MAINTENANCE_TICK: Duration = Duration::from_millis(250);
+const MAINTENANCE_RETRY_MS: i64 = 250;
+/// The longest rest between two storage passes: they go by the wall clock, which can be set.
+const MAINTENANCE_REST: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct Upkeep {
+    policy: Option<StoragePolicy>,
+    stopped: bool,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct StoragePolicy {
@@ -621,20 +630,18 @@ impl<T> SpecDesk<T> {
 
 struct Inner {
     me: std::sync::OnceLock<std::sync::Weak<Inner>>,
-    source_app: Mutex<Option<Arc<sentinel_github::app::App>>>,
+    source_apps: std::sync::OnceLock<Apps>,
     specs: SpecDesk<SpecRequest>,
     source_key: Mutex<Option<Arc<sentinel_auth::sealed::Key>>>,
     store: Arc<Store>,
     logs: Arc<LogStore>,
     objects: Arc<Objects>,
     publications: Publications,
-    storage: Mutex<Option<StoragePolicy>>,
     remote_budget: AtomicU64,
-    last_storage: AtomicI64,
     /// The last UTC day whose per-tenant class snapshot is complete, and where an unfinished day's batches stop.
     snapshot_done: AtomicI64,
     snapshot_resume: Mutex<Option<(i64, [u8; 16])>>,
-    maintenance: (Mutex<bool>, Condvar),
+    maintenance: (Mutex<Upkeep>, Condvar),
     remote_cache: Mutex<Option<std::path::PathBuf>>,
     tls: tls::Server,
     fleet: Mutex<HashMap<WorkerId, Arc<Peer>>>,
@@ -843,7 +850,8 @@ impl Peer {
     /// Whether the next placement round may rank this session. Everything placement reads about a
     /// machine — which identities share it, how busy it measured, what cache it holds — is stated in
     /// its profile, so a session that has not sent one yet would be ranked as an idle machine of its own, and a
-    /// second identity on that machine would take work in the same round.
+    /// second identity on that machine would take work in the same round. A worker sends its profile once it has
+    /// read its welcome, so this is also what the other pushes wait for: none may overtake the welcome.
     fn ranked(&self) -> bool {
         self.profiled.load(Ordering::Acquire)
     }
@@ -1024,9 +1032,12 @@ impl Inner {
         });
         self.register(worker, Arc::clone(&peer));
         let revoked = || self.store.read(|c| workers::revoked(c, worker));
-        // A revocation committed after the welcome may have been swept before this session was in the fleet, and no
-        // later pass would look for it.
-        if revoked().is_ok_and(|revoked| !revoked) {
+        // A revocation committed after the admission may have been swept before this session was in the fleet, and no
+        // later pass would look for it. The same goes for a shutdown, which closes the sessions it finds there.
+        if revoked().is_ok_and(|revoked| !revoked)
+            && !self.stop.load(Ordering::Acquire)
+            && session.welcome().is_ok()
+        {
             self.wake();
             let _ = session.serve(&**self);
         }
@@ -1193,6 +1204,7 @@ impl Inner {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
+            .filter(|(_, p)| p.ranked())
             .map(|(w, p)| (*w, Arc::clone(p)))
             .collect();
         if peers.is_empty() {
@@ -1225,6 +1237,7 @@ impl Inner {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
+            .filter(|(_, p)| p.ranked())
             .map(|(w, p)| (*w, Arc::clone(p)))
             .collect();
         if peers.is_empty() {
@@ -1580,11 +1593,8 @@ impl Inner {
         }
     }
 
-    fn source_app(&self) -> Option<Arc<sentinel_github::app::App>> {
-        self.source_app
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+    fn source_apps(&self) -> Apps {
+        self.source_apps.get().cloned().unwrap_or_default()
     }
 
     /// Runs one maintenance pass; `false` when a backup holds the maintenance lock and nothing ran.
@@ -1797,27 +1807,33 @@ impl Inner {
     }
 
     fn maintenance_loop(&self) {
-        let (flag, cv) = &self.maintenance;
-        loop {
-            {
-                let stopped = flag.lock().unwrap_or_else(|p| p.into_inner());
-                let _ = cv
-                    .wait_timeout_while(stopped, MAINTENANCE_TICK, |stopped| !*stopped)
-                    .unwrap_or_else(|p| p.into_inner());
-            }
-            if self.stop.load(Ordering::Acquire) {
-                return;
-            }
-            let Some(policy) = *self.storage.lock().unwrap_or_else(|p| p.into_inner()) else {
-                continue;
+        let (upkeep, changed) = &self.maintenance;
+        let mut last = 0;
+        let mut now = upkeep.lock().unwrap_or_else(|p| p.into_inner());
+        while !now.stopped && !self.stop.load(Ordering::Acquire) {
+            let rest = if let Some(policy) = now.policy {
+                let interval = policy.interval_ms.max(MAINTENANCE_RETRY_MS);
+                let at = UnixMillis::now().0;
+                let left = last + interval - at;
+                if left <= 0 {
+                    drop(now);
+                    // A pass a backup kept out did not happen: it is tried again soon instead of a whole interval later.
+                    last = if self.storage_pass(UnixMillis(at)) {
+                        at
+                    } else {
+                        at - interval + MAINTENANCE_RETRY_MS
+                    };
+                    now = upkeep.lock().unwrap_or_else(|p| p.into_inner());
+                    continue;
+                }
+                Duration::from_millis(left.unsigned_abs()).min(MAINTENANCE_REST)
+            } else {
+                MAINTENANCE_REST
             };
-            let now = UnixMillis::now();
-            if now.0 - self.last_storage.load(Ordering::Relaxed) >= policy.interval_ms
-                // A pass a backup kept out did not happen: the next tick tries again instead of waiting a whole interval.
-                && self.storage_pass(now)
-            {
-                self.last_storage.store(now.0, Ordering::Relaxed);
-            }
+            now = changed
+                .wait_timeout(now, rest)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
         }
     }
 
@@ -2349,17 +2365,13 @@ impl Inner {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let app = self
-            .source_app
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+        let apps = self.source_apps();
         let settings = self.store.settings();
         for try_no in 0..SPEC_TRIES {
             match resolve_spec(
                 &self.store,
                 key.clone(),
-                app.as_ref(),
+                &apps,
                 &settings.source_destinations,
                 worker,
                 attempt,
@@ -3485,7 +3497,7 @@ fn approved(destinations: &[String], binding: &sentinel_intake::source::Binding)
 fn resolve_spec(
     store: &Store,
     key: Option<Arc<sentinel_auth::sealed::Key>>,
-    app: Option<&Arc<sentinel_github::app::App>>,
+    apps: &Apps,
     destinations: &[String],
     worker: WorkerId,
     attempt: AttemptId,
@@ -3620,12 +3632,17 @@ fn resolve_spec(
         ))
     })?;
     if let Some(binding) = binding {
-        let access =
-            sentinel_intake::source::issue(store, key.as_deref(), app, &binding, UnixMillis::now())
-                .map_err(|e| match e {
-                    sentinel_intake::source::Error::Unavailable(_) => SpecFault::Transient,
-                    sentinel_intake::source::Error::Refused(_) => SpecFault::Refused,
-                })?;
+        let access = sentinel_intake::source::issue(
+            store,
+            key.as_deref(),
+            apps,
+            &binding,
+            UnixMillis::now(),
+        )
+        .map_err(|e| match e {
+            sentinel_intake::source::Error::Unavailable(_) => SpecFault::Transient,
+            sentinel_intake::source::Error::Refused(_) => SpecFault::Refused,
+        })?;
         let (tenant, repo) = (binding.tenant, binding.repo);
         store.read(move |conn| {
             if sources::attempt_repo(conn, worker, attempt, UnixMillis::steady())? != (tenant, repo)
@@ -3643,7 +3660,7 @@ fn resolve_spec(
             let access = sentinel_intake::source::issue(
                 store,
                 key.as_deref(),
-                app,
+                apps,
                 &checkout.binding,
                 UnixMillis::now(),
             )
@@ -3806,12 +3823,9 @@ pub struct Controller {
 }
 
 impl Controller {
-    pub fn set_source_app(&self, app: Arc<sentinel_github::app::App>) {
-        *self
-            .inner
-            .source_app
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(app);
+    /// The GitHub Apps that open sources. The set is shared: an App put into it later counts at once.
+    pub fn set_source_apps(&self, apps: Apps) {
+        let _ = self.inner.source_apps.set(apps);
     }
     pub fn set_source_key(&self, key: Arc<sentinel_auth::sealed::Key>) {
         *self
@@ -3831,7 +3845,9 @@ impl Controller {
     }
 
     pub fn set_storage_policy(&self, policy: StoragePolicy) {
-        *self.inner.storage.lock().unwrap_or_else(|p| p.into_inner()) = Some(policy);
+        let (upkeep, changed) = &self.inner.maintenance;
+        upkeep.lock().unwrap_or_else(|p| p.into_inner()).policy = Some(policy);
+        changed.notify_all();
     }
 
     pub fn set_remote_cache_budget(&self, bytes: u64) {
@@ -3958,19 +3974,17 @@ impl Controller {
         }
         let inner = Arc::new(Inner {
             me: std::sync::OnceLock::new(),
-            source_app: Mutex::new(None),
+            source_apps: std::sync::OnceLock::new(),
             specs: SpecDesk::new(),
             source_key: Mutex::new(None),
             store,
             logs,
             objects,
             publications: Publications::default(),
-            storage: Mutex::new(None),
             remote_budget: AtomicU64::new(sentinel_cache::remote::STORE_BUDGET_BYTES),
-            last_storage: AtomicI64::new(0),
             snapshot_done: AtomicI64::new(-1),
             snapshot_resume: Mutex::new(None),
-            maintenance: (Mutex::new(false), Condvar::new()),
+            maintenance: Default::default(),
             remote_cache: Mutex::new(None),
             tls,
             fleet: Mutex::new(HashMap::new()),
@@ -4080,9 +4094,9 @@ impl Controller {
             let _ = handle.join();
         }
         {
-            let (flag, cv) = &self.inner.maintenance;
-            *flag.lock().unwrap_or_else(|p| p.into_inner()) = true;
-            cv.notify_all();
+            let (upkeep, changed) = &self.inner.maintenance;
+            upkeep.lock().unwrap_or_else(|p| p.into_inner()).stopped = true;
+            changed.notify_all();
         }
         let peers: Vec<Arc<Peer>> = self
             .inner
@@ -4275,11 +4289,6 @@ impl Handle {
         self.0.wake();
     }
 
-    /// Puts a GitHub App in force for source resolution without a restart.
-    pub fn set_source_app(&self, app: Arc<sentinel_github::app::App>) {
-        *self.0.source_app.lock().unwrap_or_else(|p| p.into_inner()) = Some(app);
-    }
-
     /// An upload of `extra` bytes was refused for the tenant. When its own hard threshold is what the upload
     /// would pass, the tenant's caches give way first, so a retry once its workers reported the removal is
     /// admitted; a refusal from the deployment quota alone takes nothing from it.
@@ -4400,7 +4409,7 @@ mod tests {
 
     /// The sweep that saw the revocation ran before the session was in the fleet, and it looks for it no more.
     #[test]
-    fn a_worker_revoked_between_its_welcome_and_its_registration_keeps_no_session() {
+    fn a_worker_revoked_between_its_admission_and_its_registration_keeps_no_session() {
         use sentinel_protocol::negotiate::{Arch, Capabilities, SUPPORTED_MAX, SUPPORTED_MIN};
         use sentinel_store::{
             Durability,
@@ -4439,23 +4448,31 @@ mod tests {
         )
         .unwrap();
 
-        // Registration needs the fleet, so the session stops between its welcome and there.
+        // Registration needs the fleet, so the session stops between its admission and there.
         let fleet = controller.inner.fleet.lock().unwrap();
-        let link = session::connect(
-            &controller.local_addr().into(),
-            &Default::default(),
-            &crate::tls::client(identity, controller.fingerprint()).unwrap(),
-            worker,
-            Hello {
-                protocol_min: SUPPORTED_MIN,
-                protocol_max: SUPPORTED_MAX,
-                capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
-                arch: Arch::X86_64,
-                software: "test".into(),
-            },
-            Capacity::default(),
-        )
-        .unwrap();
+        let endpoint = controller.local_addr().into();
+        let client = crate::tls::client(identity, controller.fingerprint()).unwrap();
+        let link = thread::spawn(move || {
+            session::connect(
+                &endpoint,
+                &Default::default(),
+                &client,
+                worker,
+                Hello {
+                    protocol_min: SUPPORTED_MIN,
+                    protocol_max: SUPPORTED_MAX,
+                    capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
+                    arch: Arch::X86_64,
+                    software: "test".into(),
+                },
+                Capacity::default(),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while controller.stats().admitted.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the worker was never admitted");
+            thread::sleep(Duration::from_millis(1));
+        }
         store
             .writer()
             .write(move |tx| workers::revoke(tx, Authority::HostLocal, worker, UnixMillis::now()))
@@ -4469,7 +4486,7 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(ended(), "the revoked worker still holds its session");
-        drop(link);
+        assert!(link.join().unwrap().is_err());
     }
 
     #[test]

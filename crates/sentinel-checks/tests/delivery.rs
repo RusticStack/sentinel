@@ -503,9 +503,11 @@ fn fixture(public_url: Option<&str>) -> Fixture {
                 now,
             )?;
             auth::create_repo(tx, alice, tenant, repo, "app", now)?;
+            sentinel_store::github_app::stand_in(tx)?;
             let installation = sources_forge::refresh(
                 tx,
                 Snapshot {
+                    app: sentinel_store::github_app::stand_in_id(),
                     external_id: INSTALLATION,
                     account_id: ACCOUNT,
                     login: "account",
@@ -645,7 +647,10 @@ fn start_lane(f: &Fixture, publisher: GithubChecks) -> Lane {
 fn publisher(f: &Fixture) -> GithubChecks {
     GithubChecks::new(
         Arc::clone(&f.store),
-        Arc::clone(&f.app),
+        sentinel_github::apps::Apps::only(
+            sentinel_store::github_app::stand_in_id(),
+            Arc::clone(&f.app),
+        ),
         f.public_url.clone(),
     )
 }

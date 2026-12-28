@@ -1,15 +1,14 @@
 use std::{
     collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use sentinel_core::{CheckId, UnixMillis};
-use sentinel_store::{Error as StoreError, Store, checks};
+use sentinel_store::{
+    Connection, Error as StoreError, Store, checks,
+    lane::{self, Stop, backoff},
+};
 
 const QUARANTINE_AFTER: u32 = 3;
 const QUARANTINE_MS: i64 = checks::MAX_DEFER_MS;
@@ -31,13 +30,13 @@ pub enum Publish {
     /// Permanent for this generation: recorded with a reason and not retried.
     Refused { reason: String },
     /// The publication's scope is rate-limited until `until_ms`; other scopes continue.
-    Throttled { until_ms: i64, scope: u64 },
+    Throttled { until_ms: i64, scope: u128 },
 }
 
 pub trait Publisher: Send {
     fn publish(&mut self, publication: &checks::Publication) -> Publish;
 
-    fn scope(&self, _publication: &checks::Publication) -> u64 {
+    fn scope(&self, _publication: &checks::Publication) -> u128 {
         0
     }
 }
@@ -91,10 +90,7 @@ impl Default for Config {
 }
 
 pub struct Lane {
-    store: Arc<Store>,
-    stop: Arc<AtomicBool>,
-    settled: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
-    thread: Option<thread::JoinHandle<()>>,
+    _lane: lane::Lane,
 }
 
 impl Lane {
@@ -104,37 +100,10 @@ impl Lane {
         config: Config,
         notice: impl Fn(&Batch) + Send + Sync + 'static,
     ) -> Lane {
-        let stop = Arc::new(AtomicBool::new(false));
-        let settled = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-        let notice: Arc<dyn Fn(&Batch) + Send + Sync> = Arc::new(notice);
-        let thread = {
-            let (stop, settled) = (Arc::clone(&stop), Arc::clone(&settled));
-            let notice = Arc::clone(&notice);
-            let store = Arc::clone(&store);
-            sentinel_core::vital::spawn("sentinel-checks", move || {
-                run(&store, publisher, &config, &stop, &settled, &*notice)
-            })
-            .expect("spawn checks lane")
-        };
-        Lane {
-            store,
-            stop,
-            settled,
-            thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for Lane {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        let (lock, cv) = &*self.settled;
-        *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
-        cv.notify_all();
-        self.store.changes().nudge();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        let lane = lane::Lane::start("sentinel-checks", store, move |store, stop| {
+            run(store, publisher, &config, stop, &notice)
+        });
+        Lane { _lane: lane }
     }
 }
 
@@ -235,18 +204,17 @@ fn run(
     store: &Store,
     mut publisher: Box<dyn Publisher>,
     config: &Config,
-    stop: &AtomicBool,
-    settled: &(std::sync::Mutex<bool>, std::sync::Condvar),
+    stop: &Stop,
     notice: &(dyn Fn(&Batch) + Send + Sync),
 ) {
     rearm(store);
     let mut next_rearm = Instant::now() + config.rearm_interval;
     let mut failures: u32 = 0;
-    let mut parked: HashMap<u64, i64> = HashMap::new();
+    let mut parked: HashMap<u128, i64> = HashMap::new();
     let mut poison = Poison::default();
     loop {
         let seen = store.changes().generation();
-        if stop.load(Ordering::Acquire) {
+        if stop.requested() {
             break;
         }
         let polled = Instant::now();
@@ -263,7 +231,7 @@ fn run(
             Ok(due) => due,
             Err(_) => {
                 store_failed(&mut failures, notice);
-                wait(settled, backoff(config, failures));
+                stop.wait(backoff(config.min_backoff, config.max_backoff, failures));
                 continue;
             }
         };
@@ -292,7 +260,7 @@ fn run(
                 .is_err()
             {
                 store_failed(&mut failures, notice);
-                wait(settled, backoff(config, failures));
+                stop.wait(backoff(config.min_backoff, config.max_backoff, failures));
                 continue;
             }
             corrupt_parked = count;
@@ -306,15 +274,16 @@ fn run(
                 });
             }
             // Rows held back in memory are still due in the store, so they must not shorten the sleep.
-            let deadline = if hidden {
-                (polled + config.idle).min(next_rearm)
-            } else {
-                wake_at(store, config, polled, next_rearm, seen)
+            let next_due = |c: &Connection| {
+                if hidden {
+                    Ok(None)
+                } else {
+                    checks::next_due_ms(c)
+                }
             };
-            store.changes().wait_past(seen, deadline);
-            if let Some(rest) = COMMIT_GAP.min(config.idle).checked_sub(polled.elapsed()) {
-                wait(settled, rest);
-            }
+            let ceiling = (polled + config.idle).min(next_rearm);
+            let gap = COMMIT_GAP.min(config.idle);
+            stop.idle(store, seen, polled, ceiling, gap, next_due);
             continue;
         }
         let pass_start = UnixMillis::now();
@@ -327,7 +296,7 @@ fn run(
         let mut write_failed = false;
         let mut skipped: Vec<(CheckId, i64, i64)> = Vec::new();
         for mut publication in due {
-            if stop.load(Ordering::Acquire) {
+            if stop.requested() {
                 break;
             }
             let (id, seq, name, created_status) = (
@@ -495,7 +464,7 @@ fn run(
         }
         if write_failed {
             store_failed(&mut failures, notice);
-            wait(settled, backoff(config, failures));
+            stop.wait(backoff(config.min_backoff, config.max_backoff, failures));
             continue;
         }
         store_recovered(&mut failures, notice);
@@ -506,52 +475,12 @@ fn run(
     }
 }
 
-fn wake_at(
-    store: &Store,
-    config: &Config,
-    from: Instant,
-    next_rearm: Instant,
-    seen: u64,
-) -> Instant {
-    let ceiling = (from + config.idle).min(next_rearm);
-    // A commit since `seen` ends the wait at once, so the earliest-row read would be wasted.
-    if store.changes().generation() != seen {
-        return ceiling;
-    }
-    match store.read(checks::next_due_ms) {
-        Ok(Some(due_ms)) => {
-            let wait_ms = due_ms.saturating_sub(UnixMillis::now().0).max(0) as u64;
-            (from + Duration::from_millis(wait_ms)).min(ceiling)
-        }
-        _ => ceiling,
-    }
-}
-
-fn backoff(config: &Config, failures: u32) -> Duration {
-    config
-        .min_backoff
-        .saturating_mul(1u32 << failures.min(5))
-        .min(config.max_backoff)
-}
-
 fn brief(detail: &str) -> String {
     detail
         .chars()
         .filter(|c| !c.is_control())
         .take(120)
         .collect()
-}
-
-fn wait(settled: &(std::sync::Mutex<bool>, std::sync::Condvar), timeout: Duration) {
-    let (lock, cv) = settled;
-    let settled = lock.lock().unwrap_or_else(|p| p.into_inner());
-    if *settled {
-        return;
-    }
-    let (mut settled, _) = cv
-        .wait_timeout(settled, timeout)
-        .unwrap_or_else(|p| p.into_inner());
-    *settled = false;
 }
 
 #[cfg(test)]

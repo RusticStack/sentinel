@@ -67,6 +67,7 @@ fn fixture() -> Fixture {
 
 fn snapshot(expected: u64, write: WritePermissions) -> sources_forge::Snapshot<'static> {
     sources_forge::Snapshot {
+        app: sentinel_store::github_app::stand_in_id(),
         external_id: EXTERNAL,
         account_id: ACCOUNT,
         login: "account",
@@ -82,6 +83,7 @@ fn snapshot(expected: u64, write: WritePermissions) -> sources_forge::Snapshot<'
 /// Binds the repository through an installation that grants these.
 fn bind(f: &mut Fixture, write: WritePermissions) {
     let tx = f.conn.transaction().unwrap();
+    sentinel_store::github_app::stand_in(&tx).unwrap();
     let id = sources_forge::refresh(&tx, snapshot(0, write), NOW).unwrap();
     sentinel_store::registration::bind_installation_trusted(&tx, id, f.tenant, NOW).unwrap();
     let binding = Binding {

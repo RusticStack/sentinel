@@ -14,9 +14,9 @@ use std::{
 
 use sentinel_auth::sealed::Key;
 use sentinel_core::{RepoId, TenantId, UnixMillis};
-use sentinel_github::app::Current;
+use sentinel_github::apps::Apps;
 use sentinel_protocol::source::{Access, ref_matches};
-use sentinel_store::{Error as StoreError, Store, poll};
+use sentinel_store::{Changes, Error as StoreError, Store, poll};
 
 use crate::{
     pool::{Busy, Next, Pace, Pool, Share, Work},
@@ -122,7 +122,7 @@ pub struct Poll {
 struct Inner {
     store: Arc<Store>,
     key: Option<Arc<Key>>,
-    app: Current,
+    apps: Apps,
     lister: Arc<dyn Lister>,
     work_root: PathBuf,
     config: Config,
@@ -134,7 +134,7 @@ impl Poll {
     pub fn start(
         store: Arc<Store>,
         key: Option<Arc<Key>>,
-        app: impl Into<Current>,
+        apps: Apps,
         lister: Arc<dyn Lister>,
         work_root: PathBuf,
         config: Config,
@@ -154,7 +154,7 @@ impl Poll {
         let inner = Inner {
             store,
             key,
-            app: app.into(),
+            apps,
             lister,
             work_root,
             config,
@@ -173,20 +173,26 @@ impl Work for Inner {
         (config.tenant, config.repo)
     }
 
+    fn changes(&self) -> &Changes {
+        self.store.changes()
+    }
+
     fn next(&self, mut busy: Busy) -> Result<Next<poll::Config>, StoreError> {
         let free = busy.free();
-        let items = if free == 0 {
-            Vec::new()
-        } else {
-            self.store.read(|conn| {
-                poll::due_where(conn, UnixMillis::now(), free, |tenant, repo| {
-                    busy.admit(tenant, repo)
-                })
-            })?
-        };
+        let (items, due) = self.store.read(|conn| {
+            let now = UnixMillis::now();
+            let due = poll::next_due(conn)?;
+            let items = if free == 0 || due.is_none_or(|due| due > now) {
+                Vec::new()
+            } else {
+                poll::due_where(conn, now, free, |tenant, repo| busy.admit(tenant, repo))?
+            };
+            Ok((items, due))
+        })?;
         Ok(Next {
             items,
             again: false,
+            due,
         })
     }
 
@@ -234,16 +240,11 @@ impl Inner {
         }
 
         let now = UnixMillis::now();
-        let access = match source::issue(
-            &self.store,
-            self.key.as_deref(),
-            self.app.get(),
-            &binding,
-            now,
-        ) {
-            Ok(access) => access,
-            Err(error) => return self.fail(config, &error.to_string()).map(Some),
-        };
+        let access =
+            match source::issue(&self.store, self.key.as_deref(), &self.apps, &binding, now) {
+                Ok(access) => access,
+                Err(error) => return self.fail(config, &error.to_string()).map(Some),
+            };
 
         let dir = self.work_root.join(repo.to_string());
         let tips = self.lister.refs(&ListRequest {

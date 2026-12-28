@@ -624,10 +624,7 @@ fn a_damaged_workflow_is_read_or_refused_and_never_changed_beyond_its_labels() {
     let mut changed = 0;
     for (name, text) in fixtures() {
         for _ in 0..400 {
-            let mut at = next(text.len());
-            while !text.is_char_boundary(at) {
-                at -= 1;
-            }
+            let at = text.floor_char_boundary(next(text.len()));
             let text = format!(
                 "{}{}{}",
                 &text[..at],

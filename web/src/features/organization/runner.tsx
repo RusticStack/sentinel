@@ -2,18 +2,13 @@
 import { lazy, Suspense, useState } from "react";
 import type { RunnerSwitched } from "@/api/administration";
 import type { Fault } from "@/api/loaded";
-import { Button } from "@/ui/button";
-import { Callout } from "@/ui/callout";
-import { useChange, why } from "@/ui/use-change";
+import { BusyButton } from "@/components/form/busy-button";
+import { FormProblem } from "@/components/form/form-problem";
+import { useChange, why } from "@/components/form/use-change";
+import { Button } from "@/components/ui/button";
+import { permissions } from "./runner-words";
 
-const Confirm = lazy(() => import("@/ui/confirm"));
-
-const PERMISSIONS: Record<string, string> = {
-  actions: "Actions (read)",
-  administration: "Administration (read and write)",
-  organization_self_hosted_runners: "Self-hosted runners of the organization (read and write)",
-};
-const permissions = (missing: string[]) => missing.map((name) => PERMISSIONS[name] ?? name).join(", ");
+const Confirm = lazy(() => import("@/components/form/confirm"));
 
 function refusal(fault: Fault): string {
   const { reason, missing } = fault.details ?? {};
@@ -23,7 +18,8 @@ function refusal(fault: Fault): string {
   return why(fault);
 }
 
-export function RunnerSwitch({ slug, enabled, missing }: { slug: string; enabled: boolean; missing: string[] }) {
+/** Whether it is on, what that means, and the one press that changes it. */
+export function RunnerSwitch({ slug, enabled, admin }: { slug: string; enabled: boolean; admin: boolean }) {
   const { busy, send } = useChange();
   const [error, setError] = useState<string | null>(null);
   const [left, setLeft] = useState<string[]>([]);
@@ -32,27 +28,40 @@ export function RunnerSwitch({ slug, enabled, missing }: { slug: string; enabled
 
   async function start() {
     setError(null);
-    const result = await send<RunnerSwitched>("start", path, { body: { enabled: true } }, "Jobs with the labels below come to your workers from now on.");
+    const result = await send<RunnerSwitched>("start", path, { body: { enabled: true } }, "Jobs with one of the labels come to your workers from now on.");
     if (result.ok) setLeft(result.value.refused);
     else setError(refusal(result.error));
   }
 
   return (
-    <div className="space-y-3">
-      {missing.length && !error ? <Callout tone="warn" title="The GitHub App lacks permissions.">{`${permissions(missing)}. Grant them on GitHub ${enabled ? "or jobs will not come here" : "before you turn this on"}.`}</Callout> : null}
-      {enabled ? (
-        <Button look="danger" onClick={() => setStopping(true)}>
-          Turn off
-        </Button>
-      ) : (
-        <Button look="primary" busy={busy === "start"} onClick={start}>
-          {busy === "start" ? "Turning on…" : "Turn on"}
-        </Button>
-      )}
-      <p role="alert" className="text-fail empty:hidden">
-        {error}
-      </p>
-      {left.length ? <p role="status">Not served, because GitHub does not call them private: {left.join(", ")}.</p> : null}
+    <div className="flex flex-col gap-2 px-(--gutter) py-4">
+      <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
+        <div className="min-w-0">
+          <p className="flex items-center gap-2.5 text-lg">
+            <span aria-hidden className={`size-2.5 rounded-full ${enabled ? "bg-pass" : "border border-input"}`} />
+            {enabled ? "On" : "Off"}
+          </p>
+          <p className="mt-0.5 max-w-[72ch] text-muted-foreground">
+            {enabled ? "Jobs that name one of the labels run on your workers." : "Every job runs where its workflow says now."}
+            {admin ? "" : ` An administrator of ${slug} can change this.`}
+          </p>
+        </div>
+        {!admin ? null : enabled ? (
+          <Button variant="danger-quiet" aria-haspopup="dialog" onClick={() => setStopping(true)}>
+            Turn off
+          </Button>
+        ) : (
+          <BusyButton variant="primary" busy={busy === "start"} onClick={start}>
+            {busy === "start" ? "Turning on…" : "Turn on"}
+          </BusyButton>
+        )}
+      </div>
+      <FormProblem>{error}</FormProblem>
+      {left.length ? (
+        <p role="status" className="max-w-[72ch] text-warn">
+          Not served, because GitHub does not call them private: <span className="text-foreground">{left.map((remote) => remote.replace(/^https:\/\/github\.com\//, "")).join(", ")}</span>.
+        </p>
+      ) : null}
       <Suspense fallback={null}>
         {stopping ? (
           <Confirm

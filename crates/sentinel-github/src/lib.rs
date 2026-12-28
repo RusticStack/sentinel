@@ -2,6 +2,7 @@
 //! Only the immutable numeric account id is durable; logins, names and emails are renameable and reused.
 
 pub mod app;
+pub mod apps;
 pub mod checks;
 #[cfg(feature = "fake")]
 pub mod fake;

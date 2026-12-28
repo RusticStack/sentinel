@@ -85,10 +85,8 @@ fn deployment() -> Deployment {
         objects,
         controller: controller.handle(),
         sessions: local_auth::Policy::default(),
-        github_webhook_secret: None,
         intake: None,
         public_url: None,
-        github_sign_in: None,
         secret_key: Some(Arc::clone(&key)),
         trusted_proxies: sentinel_api::TrustedProxy::loopback(),
     })

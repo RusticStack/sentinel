@@ -11,6 +11,7 @@ use std::{
 
 use sentinel_core::{AttemptId, WorkerId};
 use sentinel_pipeline::run::StepCommand;
+use sentinel_protocol::agent::{HOST_NAME, HOSTS};
 
 use crate::{Error, Result, process};
 
@@ -523,6 +524,26 @@ pub(crate) fn kill_before_keepalive(exec: &mut Command) {
 /// Where a job sees its scratch directory; a [`Mount`] at this path replaces the default tmpfs.
 pub const TMP_MOUNT: &str = "/tmp";
 
+/// The `/etc/hosts` of every container of the worker at `root`, instead of the copy of the machine's that Podman makes.
+pub(crate) fn hosts_mount(root: &Path) -> Result<Mount> {
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let path = root.join("hosts");
+    let _writing = WRITING.lock().unwrap_or_else(|p| p.into_inner());
+    if !std::fs::read(&path).is_ok_and(|held| held == HOSTS.as_bytes()) {
+        // Renamed into place: a running container may have the old file mounted.
+        let new = root.join("hosts.new");
+        std::fs::write(&new, HOSTS)?;
+        // Whatever user an image has must read it.
+        std::fs::set_permissions(&new, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
+        std::fs::rename(&new, &path)?;
+    }
+    Ok(Mount {
+        host: path,
+        container: "/etc/hosts".into(),
+        read_only: true,
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct Mount {
     pub host: std::path::PathBuf,
@@ -783,6 +804,7 @@ impl Container {
             .arg("--pids-limit")
             .arg(limits.pids.to_string())
             .args(["--network", network.argument()])
+            .args(["--hostname", HOST_NAME, "--no-hosts"])
             .args([
                 "--read-only",
                 "--cap-drop",

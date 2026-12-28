@@ -62,7 +62,7 @@ test.describe("signed out", () => {
     const password = page.getByLabel("Password", { exact: true });
     await password.fill("twelve unrelated otters");
     await expect(password).toHaveAttribute("type", "password");
-    await page.getByRole("button", { name: "Show the password" }).click();
+    await page.getByRole("button", { name: "Show what is typed" }).click();
     await expect(password).toHaveAttribute("type", "text");
     await expect(password).toHaveValue("twelve unrelated otters");
     await expect(page.getByText(/^Good|^Strong/)).toBeVisible();

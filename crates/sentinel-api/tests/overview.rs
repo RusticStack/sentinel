@@ -2,6 +2,8 @@
 
 #[path = "support/web_fixture.rs"]
 mod fixture;
+#[path = "support/web_answers.rs"]
+mod web_answers;
 
 use std::{
     collections::HashMap,
@@ -123,7 +125,7 @@ impl World {
         let resolver = Resolver::new(
             Arc::clone(&f.store),
             Some(Arc::clone(&key)),
-            None,
+            sentinel_github::apps::Apps::default(),
             Arc::clone(&forge) as Arc<dyn Fetch>,
             Arc::new(sentinel_intake::GitLister),
             f.dir.path().join("files"),
@@ -139,10 +141,8 @@ impl World {
                 controller: f.controller.handle(),
                 secret_key: Some(key),
                 sessions: sentinel_store::local_auth::Policy::default(),
-                github_webhook_secret: None,
                 intake: None,
                 public_url: None,
-                github_sign_in: None,
                 trusted_proxies: sentinel_api::TrustedProxy::loopback(),
             },
             sentinel_api::Options {

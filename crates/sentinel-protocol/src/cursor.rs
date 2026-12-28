@@ -1,7 +1,9 @@
 //! Cursors bind the tenant, so a cursor issued to one tenant is rejected for another.
 use std::fmt;
 
-use sentinel_core::TenantId;
+use sentinel_core::{TenantId, hex};
+
+use crate::binary::take;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(transparent)]
@@ -72,52 +74,33 @@ impl Cursor {
             return Err(CursorError::Malformed);
         }
         let mut raw = [0u8; RAW_LEN];
-        for (i, chunk) in b[2..].as_chunks::<2>().0.iter().enumerate() {
-            raw[i] = (hex_val(chunk[0])? << 4) | hex_val(chunk[1])?;
+        hex::decode(&b[2..], &mut raw).ok_or(CursorError::Malformed)?;
+        let mut rest = &raw[..];
+        fn next<const N: usize>(rest: &mut &[u8]) -> Result<[u8; N], CursorError> {
+            take(rest).ok_or(CursorError::Malformed)
         }
-        if raw[0] != VERSION {
+        if next(&mut rest)? != [VERSION] {
             return Err(CursorError::UnsupportedVersion);
         }
-        let mut tenant = [0u8; 16];
-        tenant.copy_from_slice(&raw[1..17]);
-        let tenant = TenantId::from_bytes(tenant).map_err(|_| CursorError::Malformed)?;
+        let tenant = TenantId::from_bytes(next(&mut rest)?).map_err(|_| CursorError::Malformed)?;
         if tenant != caller {
             return Err(CursorError::WrongTenant);
         }
-        let kind = StreamKind::from_u8(raw[17]).ok_or(CursorError::Malformed)?;
-        let mut stream = [0u8; 16];
-        stream.copy_from_slice(&raw[18..34]);
-        let mut seq = [0u8; 8];
-        seq.copy_from_slice(&raw[34..42]);
+        let [kind] = next(&mut rest)?;
+        let kind = StreamKind::from_u8(kind).ok_or(CursorError::Malformed)?;
         Ok(Self {
             tenant,
             kind,
-            stream,
-            seq: Seq(u64::from_be_bytes(seq)),
+            stream: next(&mut rest)?,
+            seq: Seq(u64::from_be_bytes(next(&mut rest)?)),
         })
-    }
-}
-
-const fn hex_val(c: u8) -> Result<u8, CursorError> {
-    match c {
-        b'0'..=b'9' => Ok(c - b'0'),
-        b'a'..=b'f' => Ok(c - b'a' + 10),
-        _ => Err(CursorError::Malformed),
     }
 }
 
 impl fmt::Display for Cursor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let raw = self.to_bytes();
-        let mut text = [0u8; CURSOR_TEXT_LEN];
-        text[0] = b'c';
-        text[1] = b'1';
-        for (i, byte) in raw.iter().enumerate() {
-            text[2 + i * 2] = HEX[(byte >> 4) as usize];
-            text[3 + i * 2] = HEX[(byte & 0xF) as usize];
-        }
-        f.write_str(std::str::from_utf8(&text).map_err(|_| fmt::Error)?)
+        f.write_str("c1")?;
+        f.write_str(&hex::encode(&self.to_bytes()))
     }
 }
 

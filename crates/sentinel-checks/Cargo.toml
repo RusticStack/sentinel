@@ -17,6 +17,8 @@ sentinel-store = { path = "../sentinel-store" }
 [dev-dependencies]
 sentinel-pipeline = { path = "../sentinel-pipeline" }
 sentinel-protocol = { path = "../sentinel-protocol" }
+sentinel-github = { path = "../sentinel-github", features = ["fake"] }
+sentinel-store = { path = "../sentinel-store", features = ["test-support"] }
 rusqlite.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

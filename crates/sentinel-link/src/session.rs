@@ -2287,10 +2287,14 @@ pub fn accept(
     server: &tls::Server,
     admission: &dyn Admission,
 ) -> Result<Accepted> {
-    accept_within(socket, server, admission, HANDSHAKE_DEADLINE)
+    let accepted = accept_within(socket, server, admission, HANDSHAKE_DEADLINE)?;
+    if let Accepted::Control(session) = &accepted {
+        session.welcome()?;
+    }
+    Ok(accepted)
 }
 
-/// Takes one connection to its hello, all of it within `deadline`.
+/// Takes one connection to its hello, all of it within `deadline`. A control session still has to be welcomed.
 pub fn accept_within(
     socket: TcpStream,
     server: &tls::Server,
@@ -2319,21 +2323,14 @@ pub fn accept_within(
         } => {
             let worker = WorkerId::from_bytes(worker).map_err(|_| Error::Protocol("worker id"))?;
             match admission.admit(&fingerprint, worker, &hello, capacity) {
-                Ok(admitted) => {
-                    tx.send(&ServerMessage::Welcome {
-                        worker: *admitted.worker.as_bytes(),
-                        negotiated: admitted.negotiated,
-                        heartbeat_interval_ms: HEARTBEAT_INTERVAL.as_millis() as u32,
-                    })?;
-                    Ok(Accepted::Control(WorkerSession {
-                        rx,
-                        tx,
-                        admitted,
-                        fingerprint,
-                        capacity,
-                        profiled: false,
-                    }))
-                }
+                Ok(admitted) => Ok(Accepted::Control(WorkerSession {
+                    rx,
+                    tx,
+                    admitted,
+                    fingerprint,
+                    capacity,
+                    profiled: false,
+                })),
                 Err(rejection) => {
                     let _ = tx.send(&ServerMessage::Reject(rejection));
                     Err(Error::Rejected(rejection))
@@ -2386,6 +2383,16 @@ impl WorkerSession {
 
     pub fn capacity(&self) -> Capacity {
         self.capacity
+    }
+
+    /// Tells the worker that it is in. It opens its bulk connection on this, so whoever serves that must know the
+    /// session by now, and nothing else may be sent before it.
+    pub fn welcome(&self) -> Result<()> {
+        self.tx.send(&ServerMessage::Welcome {
+            worker: *self.admitted.worker.as_bytes(),
+            negotiated: self.admitted.negotiated,
+            heartbeat_interval_ms: HEARTBEAT_INTERVAL.as_millis() as u32,
+        })
     }
 
     pub fn serve(&mut self, handler: &dyn SessionHandler) -> Result<()> {
@@ -4352,7 +4359,8 @@ fn handle_bulk_message(
     Ok(())
 }
 
-const BULK_POLL: Duration = Duration::from_millis(500);
+/// How long a bulk link rests before it asks `until` unprompted. [`BulkDialer::close`] ends the rest.
+const BULK_REST: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct BulkDialer {
@@ -4378,6 +4386,17 @@ impl BulkDialer {
             worker: self.worker,
             remote: Arc::clone(&self.remote),
         })
+    }
+}
+
+impl BulkDialer {
+    /// Closes the link that is open now. One whose `until` was true before this call does not outlive it: a link
+    /// that is attached only later asks before it reads.
+    pub fn close(&self) {
+        let slot = self.remote.bulk.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(bulk) = &slot.sender {
+            bulk.close();
+        }
     }
 }
 
@@ -4407,7 +4426,7 @@ impl BulkLink {
             if until() {
                 break Ok(());
             }
-            match self.rx.recv_timeout::<ServerMessage>(BULK_POLL) {
+            match self.rx.recv_timeout::<ServerMessage>(BULK_REST) {
                 Ok(None) => continue,
                 Ok(Some(message)) => {
                     if let Err(error) =

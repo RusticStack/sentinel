@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     admin::socket::{Listener, Live},
-    github_files, master_key,
+    master_key,
 };
 
 /// How long the parts have to stop, how long of that a worker's session has to end, and how long the database has
@@ -26,7 +26,6 @@ const STORE_LIMIT: Duration = Duration::from_secs(10);
 /// A configuration whose every file was read and accepted. Nothing was changed for it.
 pub struct Checked {
     config: ServerConfig,
-    github: github_files::Files,
     mail: Option<Arc<sentinel_mail::Resend>>,
 }
 
@@ -41,7 +40,6 @@ pub fn check(config: ServerConfig) -> Result<Checked, Error> {
     }
     let data_dir = &config.common.data_dir;
     master_key::load(data_dir).map_err(Error::config)?;
-    let github = github_files::load(data_dir).map_err(Error::config)?;
     let mail = config
         .mail
         .as_ref()
@@ -51,11 +49,7 @@ pub fn check(config: ServerConfig) -> Result<Checked, Error> {
                 .map_err(|reason| Error::config(format!("[mail] {reason}")))
         })
         .transpose()?;
-    Ok(Checked {
-        config,
-        github,
-        mail,
-    })
+    Ok(Checked { config, mail })
 }
 
 impl Checked {
@@ -193,18 +187,14 @@ fn open_data(
 }
 
 fn start(checked: Checked, link: TcpListener, api: TcpListener) -> Result<Running, Error> {
-    let Checked {
-        config,
-        github,
-        mail,
-    } = checked;
+    let Checked { config, mail } = checked;
     let data_dir = &config.common.data_dir;
     let store = Arc::new(open_store(data_dir)?);
     let key = Arc::new(master_key::open(data_dir, &store).map_err(Error::config)?);
     let identity = identity(data_dir, "controller")?;
     let fingerprint = identity.fingerprint();
     let (logs, objects) = open_data(data_dir, &store)?;
-    let github = github_files::in_force(github, &store, &key).map_err(Error::runtime)?;
+    let apps = lanes::apps(&store, &key).map_err(Error::runtime)?;
     raise_descriptor_soft_limit();
     let controller = sentinel_link::controller::Controller::start_on(
         Arc::clone(&store),
@@ -225,15 +215,7 @@ fn start(checked: Checked, link: TcpListener, api: TcpListener) -> Result<Runnin
         space::total_bytes(data_dir).unwrap_or(0),
     ));
     controller.set_remote_cache(remote_cache);
-    if github.stored_ignored {
-        tracing::warn!(
-            event = "github_app_stored_ignored",
-            "a GitHub App made with one-click setup is stored, but the GitHub files in the data directory take precedence"
-        );
-    }
-    if let Some(app) = github.current.get() {
-        controller.set_source_app(Arc::clone(app));
-    }
+    controller.set_source_apps(apps.clone());
     controller.set_source_key(Arc::clone(&key));
     controller.serve_runners(sentinel_link::runner::Pace::default());
     let reconciled = controller.reconciled();
@@ -251,7 +233,7 @@ fn start(checked: Checked, link: TcpListener, api: TcpListener) -> Result<Runnin
         sentinel_intake::Resolver::new(
             Arc::clone(&store),
             Some(Arc::clone(&key)),
-            github.current.clone(),
+            apps.clone(),
             Arc::new(sentinel_intake::resolve::GitFetch),
             Arc::new(sentinel_intake::GitLister),
             data_dir.join("intake-work"),
@@ -261,32 +243,21 @@ fn start(checked: Checked, link: TcpListener, api: TcpListener) -> Result<Runnin
     );
     let intake = lanes::intake(&store, &resolver, controller.handle());
     let waker = intake.waker();
-    let poll = lanes::poll(
-        &store,
-        &key,
-        github.current.clone(),
-        data_dir.join("poll-work"),
-    )
-    .map_err(|error| Error::runtime(format!("cannot prepare poll-work: {error}")))?;
+    let poll = lanes::poll(&store, &key, apps.clone(), data_dir.join("poll-work"))
+        .map_err(|error| Error::runtime(format!("cannot prepare poll-work: {error}")))?;
     let schedules = lanes::schedules(&store, Arc::clone(&resolver));
     let slot = GithubSlot::default();
-    let app = github.current.get().map(Arc::clone);
+    let all = apps.all();
     tracing::info!(
         event = "github_configured",
-        app = app.is_some(),
-        webhooks = github.webhook_secret.is_some(),
-        sign_in = github.sign_in.is_some(),
+        apps = all.len(),
+        unusable = all.iter().filter(|app| app.app.is_none()).count(),
     );
-    if let Some(app) = app {
-        let lanes = lanes::Github::start(&store, app, config.public_url.clone());
+    if !all.is_empty() {
+        let lanes = lanes::Github::start(&store, &apps, config.public_url.clone());
         *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(lanes);
     }
-    let on_activate = lanes::on_activate(
-        &store,
-        &slot,
-        controller.handle(),
-        config.public_url.clone(),
-    );
+    let on_activate = lanes::on_activate(&store, &slot, &apps, config.public_url.clone());
     let mut parts = Vec::with_capacity(10);
     if let Some(backup) = &config.backup {
         let scheduler = sentinel_store::backup::Scheduler::new(
@@ -341,10 +312,8 @@ fn start(checked: Checked, link: TcpListener, api: TcpListener) -> Result<Runnin
             controller: controller.handle(),
             secret_key: Some(Arc::clone(&key)),
             sessions: sentinel_store::local_auth::Policy::default(),
-            github_webhook_secret: github.webhook_secret,
             intake: Some(waker),
             public_url: config.public_url.clone(),
-            github_sign_in: github.sign_in,
             trusted_proxies: config.trusted_proxies.clone(),
         },
         sentinel_api::Options {
@@ -352,9 +321,8 @@ fn start(checked: Checked, link: TcpListener, api: TcpListener) -> Result<Runnin
             mail,
             // GitHub's real origins. Only a test supplies others.
             github_app: sentinel_api::GithubAppSetup {
-                current: github.current.clone(),
-                source: github.source,
-                on_activate: Some(on_activate),
+                apps: apps.clone(),
+                on_activate: Some(Arc::clone(&on_activate)),
                 ..sentinel_api::GithubAppSetup::default()
             },
             notices_every: None,
@@ -370,6 +338,8 @@ fn start(checked: Checked, link: TcpListener, api: TcpListener) -> Result<Runnin
         data_dir: data_dir.clone(),
         store: Arc::clone(&store),
         objects,
+        apps,
+        on_activate,
     })
     .map_err(|error| Error::runtime(format!("cannot listen for admin commands: {error}")))?;
     parts.extend([

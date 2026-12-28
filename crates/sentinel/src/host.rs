@@ -305,9 +305,7 @@ impl State {
 /// Replaces a file as a whole: readers see the old content or the new one.
 pub fn replace(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
-    let mut staged = path.as_os_str().to_owned();
-    staged.push(".new");
-    let staged = PathBuf::from(staged);
+    let staged = staged(path);
     let _ = fs::remove_file(&staged);
     fs::OpenOptions::new()
         .write(true)
@@ -320,8 +318,21 @@ pub fn replace(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
             file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))?;
             file.sync_all()
         })
-        .and_then(|()| fs::rename(&staged, path))
+        .and_then(|()| rename(&staged, path))
         .map_err(at("write", path))
+}
+
+/// Where a file is written before it takes its place. One that stayed there was cut off.
+pub fn staged(path: &Path) -> PathBuf {
+    let mut staged = path.as_os_str().to_owned();
+    staged.push(".new");
+    PathBuf::from(staged)
+}
+
+/// Renames within a directory, and returns once a power cut cannot undo it: what is done next may rely on it.
+pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)?;
+    fs::File::open(to.parent().unwrap_or(Path::new("/")))?.sync_all()
 }
 
 /// What a command did: whether it succeeded, and what it printed.

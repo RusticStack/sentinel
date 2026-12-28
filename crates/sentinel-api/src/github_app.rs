@@ -1,29 +1,32 @@
-//! One-click GitHub App setup: GitHub's manifest flow, the App put in force without a restart,
-//! and installations bound to tenants ([GitHub App](../../../docs/github-app.md)).
+//! The GitHub Apps of the deployment: registered with GitHub's manifest flow and put in force without a restart, and
+//! their installations bound to tenants ([GitHub App](../../../docs/github-app.md)).
 //!
-//! The browser returns from GitHub to sentinel-web pages, which call these routes same-origin
-//! with the session cookie and the CSRF header. Only the controller talks to GitHub; no response,
-//! error or audit row ever carries the App's private key, client secret or webhook secret.
+//! GitHub shows an App's name and owner to everybody who meets it, so an organization registers one of its own. A platform
+//! administrator may register one that all organizations without their own share; its name and owner are then no secret.
+//! What an organization is told here never depends on another organization's App.
+//!
+//! The browser returns from GitHub to sentinel-web pages, which call these routes same-origin with the session cookie
+//! and the CSRF header. Only the controller talks to GitHub; no response, error or audit row ever carries an App's
+//! private key, client secret or webhook secret.
 
-use std::{
-    fmt,
-    sync::{Arc, OnceLock},
-};
+use std::{fmt, sync::Arc};
 
-use sentinel_auth::secret::Secret;
+use sentinel_auth::{sealed::Key, secret::Secret};
 use sentinel_core::{
-    RunnerPermissions, SessionId, TenantId, UnixMillis, UserId, WritePermissions, auth::Scopes,
+    GithubAppId, RunnerPermissions, SessionId, TenantId, UnixMillis, UserId, WritePermissions,
+    auth::Scopes,
 };
 use sentinel_github::{
-    app::{Answer, App, Current, Described, OrgRole},
+    app::{Answer, App, OrgRole},
+    apps::{Apps, Registered, SignIn},
     http::Client,
     manifest::{self, Owner, Unreachable},
     oauth::Endpoints,
 };
 use sentinel_protocol::error::{ApiError, ErrorCode};
 use sentinel_store::{
-    Error as StoreError, auth as authz,
-    github_app::{self as stored, Purpose, Refusal},
+    Error as StoreError, Store, auth as authz,
+    github_app::{self as stored, Facts, Purpose, Refusal, Spent},
     runner as stored_runner,
     switch::Switch,
 };
@@ -31,7 +34,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Outbound, OutboundSlot, State,
+    State,
     auth::{Identity, Via},
     http::Request,
     routes::{Route, body_limit, err, identify, ok, parse, store_error},
@@ -40,47 +43,22 @@ use crate::{
 const MAX_BODY_BYTES: usize = 4 << 10;
 /// One answer for every refused state, so a caller never learns which case applied.
 const STATE_REFUSED: &str = "this GitHub setup link is not valid any more (used, expired or started elsewhere); start again";
+const NO_APP: &str = "no GitHub App serves this organization yet";
+const NOT_CONNECTABLE: &str =
+    "this GitHub account cannot be connected here; ask the administrator of this Sentinel";
 
-/// Where the App in force came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AppSource {
-    /// `github-app.json`, `github-webhook.json` or `github-sign-in.json` in the data directory.
-    Files,
-    /// The manifest flow, stored sealed in the database.
-    Manifest,
-}
-
-impl AppSource {
-    const fn as_str(self) -> &'static str {
-        match self {
-            AppSource::Files => "files",
-            AppSource::Manifest => "manifest",
-        }
-    }
-}
-
-/// What a completed conversion hands the controller's other components.
-pub struct Activation {
-    pub app: Arc<App>,
-    pub app_id: u64,
-    pub slug: String,
-}
-
-pub type OnActivate = Arc<dyn Fn(&Activation) + Send + Sync>;
+/// Told that an App was put in force, so what acts for Apps can start.
+pub type OnActivate = Arc<dyn Fn(&Facts) + Send + Sync>;
 
 /// The API's part of the GitHub App configuration.
 #[derive(Clone)]
 pub struct GithubAppSetup {
-    /// GitHub's web origin (`https://github.com`) and REST API base (`https://api.github.com`).
+    /// GitHub's web origin (`https://github.com`) and REST API base (`https://api.github.com`), for the first App. Later
+    /// ones are registered where it lives.
     pub web_url: String,
     pub api_url: String,
-    /// Where sign-in through the App's OAuth client goes.
-    pub sign_in_endpoints: Endpoints,
-    /// The App in force, shared with the controller's other components.
-    pub current: Current,
-    /// Where the App in force at start came from; `Files` also when only some files exist.
-    pub source: Option<AppSource>,
-    /// Called once, after the API's own holders are set, when a conversion puts an App in force.
+    /// The Apps in force, shared with the controller's other components.
+    pub apps: Apps,
     pub on_activate: Option<OnActivate>,
 }
 
@@ -89,9 +67,7 @@ impl Default for GithubAppSetup {
         GithubAppSetup {
             web_url: "https://github.com".into(),
             api_url: "https://api.github.com".into(),
-            sign_in_endpoints: Endpoints::github(),
-            current: Current::default(),
-            source: None,
+            apps: Apps::default(),
             on_activate: None,
         }
     }
@@ -102,125 +78,118 @@ impl fmt::Debug for GithubAppSetup {
         f.debug_struct("GithubAppSetup")
             .field("web_url", &self.web_url)
             .field("api_url", &self.api_url)
-            .field("configured", &self.current.get().is_some())
-            .field("source", &self.source)
+            .field("apps", &self.apps)
             .finish_non_exhaustive()
     }
+}
+
+/// Opens a stored App and puts it in force. What does not open is logged and leaves that App without it: the others, and
+/// what the App can still do, go on.
+pub fn put_in_force(store: &Store, key: &Key, apps: &Apps, facts: Facts) -> Result<(), StoreError> {
+    let opened = store.read(|c| stored::load(c, key, facts))?;
+    let facts = &opened.facts;
+    let app = opened.pem.as_deref().and_then(|pem| {
+        App::new(facts.app_id, pem)
+            .and_then(|app| app.with_endpoint(&facts.api_url))
+            .ok()
+    });
+    if app.is_none() || opened.unopened > 0 {
+        tracing::error!(
+            event = "github_app_credentials_unreadable",
+            app = %facts.id,
+            github_app = facts.app_id,
+            key = app.is_some(),
+            "master.key does not open every credential of a GitHub App; give it new ones with sentinel admin github add"
+        );
+    }
+    let sign_in = facts.client_id.as_ref().zip(opened.client_secret.as_ref());
+    apps.put(Registered {
+        id: facts.id,
+        tenant: facts.tenant,
+        app: app.map(Arc::new),
+        webhook_secret: opened
+            .webhook_secret
+            .as_ref()
+            .map(|secret| secret.as_bytes().into()),
+        sign_in: sign_in.and_then(|(client_id, client_secret)| {
+            Some(SignIn {
+                client_id: client_id.clone(),
+                client_secret: client_secret.clone(),
+                endpoints: Endpoints::of(&facts.web_url, &facts.api_url).ok()?,
+            })
+        }),
+    });
+    Ok(())
 }
 
 pub(crate) struct Runtime {
     setup: GithubAppSetup,
     public_url: Option<String>,
     reachable: Result<(), Unreachable>,
-    source: OnceLock<AppSource>,
-    described: OnceLock<Described>,
     http: Client,
-    calls: Outbound,
 }
 
 impl Runtime {
     pub(crate) fn new(setup: GithubAppSetup, public_url: Option<&str>) -> Runtime {
-        let source = setup.source.map(OnceLock::from).unwrap_or_default();
         Runtime {
             reachable: manifest::reachability(public_url),
             public_url: public_url.map(str::to_owned),
             setup,
-            source,
-            described: OnceLock::new(),
             http: Client::new(),
-            calls: Outbound::default(),
         }
     }
 
-    /// The App in force, for a route whose write acts as it, or `None` when none is configured.
-    pub(crate) fn app(&self) -> Option<&Arc<App>> {
-        self.setup.current.get()
+    pub(crate) fn apps(&self) -> &Apps {
+        &self.setup.apps
     }
 
-    /// One outbound call to GitHub, so a route's own calls share the App's bound.
-    pub(crate) fn take_call(&self) -> Option<OutboundSlot<'_>> {
-        self.calls.take()
+    /// The App an installation is of, to act as it.
+    pub(crate) fn app(&self, id: GithubAppId) -> Result<Arc<App>, ApiError> {
+        self.setup.apps.app(id).ok_or_else(|| {
+            err(
+                ErrorCode::Conflict,
+                "the GitHub App this repository came through cannot be used now; ask the administrator of this Sentinel",
+            )
+            .with_detail("reason", "not_configured")
+        })
     }
 
-    fn webhook_url(&self) -> Option<String> {
+    fn webhook_url(&self, app: GithubAppId) -> Option<String> {
         self.public_url
             .as_deref()
-            .map(|url| format!("{url}{}", manifest::WEBHOOK_PATH))
+            .map(|url| format!("{url}{}", manifest::webhook_path(app)))
     }
 
-    /// Why a new App cannot be created now, if it cannot.
-    fn create_refusal(&self, state: &State) -> Result<Option<&'static str>, ApiError> {
-        if self.source.get() == Some(&AppSource::Files) {
-            return Ok(Some("files"));
-        }
-        if self.setup.current.get().is_some()
-            || state
-                .store
-                .read(stored::facts)
-                .map_err(store_error)?
-                .is_some()
-        {
-            return Ok(Some("configured"));
-        }
-        Ok(match self.public_url.as_deref() {
+    /// Why no App can be registered now, if so. `registered` says that the asking side has one.
+    fn create_refusal(&self, state: &State, registered: bool) -> Option<&'static str> {
+        match self.public_url.as_deref() {
+            _ if registered => Some("configured"),
             None => Some("no_public_url"),
             Some(url) if !manifest::is_origin(url) => Some("public_url_has_path"),
             Some(_) if state.secret_key.is_none() => Some("no_master_key"),
             Some(_) => None,
+        }
+    }
+
+    fn app_json(&self, facts: &Facts) -> Value {
+        json!({
+            "id": facts.id.to_string(),
+            "github_id": facts.app_id,
+            "slug": facts.slug,
+            "name": facts.name,
+            "html_url": facts.html_url,
+            "owner": facts.owner,
+            "shared": facts.tenant.is_none(),
+            // Its key opens. Without it nothing can be built, reported or connected through the App.
+            "usable": self.setup.apps.app(facts.id).is_some(),
         })
     }
 
-    /// The App's public facts: from the store for a manifest App, from GitHub (once, then
-    /// cached) for a file-configured one when `fetch` allows an outbound call.
-    fn described(&self, state: &State, fetch: bool) -> Result<Option<Described>, ApiError> {
-        if let Some(found) = self.described.get() {
-            return Ok(Some(found.clone()));
-        }
-        if let Some(facts) = state.store.read(stored::facts).map_err(store_error)? {
-            let found = Described {
-                id: facts.app_id,
-                slug: facts.slug,
-                name: facts.name,
-                html_url: facts.html_url,
-                owner: facts.owner,
-            };
-            let _ = self.described.set(found.clone());
-            return Ok(Some(found));
-        }
-        let Some(app) = self.setup.current.get() else {
-            return Ok(None);
-        };
-        if !fetch {
-            return Ok(None);
-        }
-        let _slot = self.calls.take().ok_or_else(busy)?;
-        let found = app.describe(UnixMillis::now().0).map_err(|_| {
-            err(
-                ErrorCode::UpstreamFailed,
-                "GitHub did not describe the configured App; retry shortly",
-            )
-        })?;
-        let _ = self.described.set(found.clone());
-        Ok(Some(found))
+    /// GitHub's web and API origins for the next App.
+    fn server(&self, state: &State) -> Result<(String, String), ApiError> {
+        let known = state.store.read(stored::server).map_err(store_error)?;
+        Ok(known.unwrap_or_else(|| (self.setup.web_url.clone(), self.setup.api_url.clone())))
     }
-}
-
-pub(crate) fn busy() -> ApiError {
-    err(
-        ErrorCode::RateLimited,
-        "another GitHub request is in flight; retry shortly",
-    )
-    .with_detail("retry_after_ms", 2000)
-}
-
-fn app_json(app: &Described) -> Value {
-    json!({
-        "id": app.id,
-        "slug": app.slug,
-        "name": app.name,
-        "html_url": app.html_url,
-        "owner": app.owner,
-    })
 }
 
 pub(crate) fn route(
@@ -230,10 +199,21 @@ pub(crate) fn route(
     parts: &[&str],
 ) -> Option<Route> {
     Some(match (method, parts) {
-        ("GET", ["api", "v1", "github", "app"]) => view(state, request),
-        ("POST", ["api", "v1", "github", "app", "manifest"]) => create_manifest(state, request),
+        ("GET", ["api", "v1", "github", "apps"]) => all(state, request),
+        ("GET", ["api", "v1", "github", "app"]) => view_shared(state, request),
+        ("DELETE", ["api", "v1", "github", "app"]) => remove(state, request, None),
+        ("POST", ["api", "v1", "github", "app", "manifest"]) => {
+            create_manifest(state, request, None)
+        }
         ("POST", ["api", "v1", "github", "app", "conversion"]) => convert(state, request),
         ("POST", ["api", "v1", "github", "app", "installation"]) => install(state, request),
+        ("GET", ["api", "v1", "tenants", slug, "github", "app"]) => view(state, request, slug),
+        ("DELETE", ["api", "v1", "tenants", slug, "github", "app"]) => {
+            remove(state, request, Some(slug))
+        }
+        ("POST", ["api", "v1", "tenants", slug, "github", "app", "manifest"]) => {
+            create_manifest(state, request, Some(slug))
+        }
         ("POST", ["api", "v1", "tenants", slug, "github", "installation-url"]) => {
             installation_url(state, request, slug)
         }
@@ -295,21 +275,16 @@ fn set_runner_mode(state: &State, request: &mut Request, slug: &str) -> Route {
         .map_err(store_error)?;
     let mut refused = Vec::new();
     if enabled && judged.is_none() {
-        let runtime = &state.github_app;
-        let app = runtime.setup.current.get().ok_or_else(|| {
-            err(ErrorCode::Conflict, "no GitHub App is configured")
-                .with_detail("reason", "not_configured")
-        })?;
-        let _slot = runtime.calls.take().ok_or_else(busy)?;
+        let _slot = crate::repositories::lookup(state, tenant)?;
+        let _away = request.away();
         let seen =
-            sentinel_intake::runner::visibility(&state.store, app, tenant).map_err(
-                |e| match e {
+            sentinel_intake::runner::visibility(&state.store, state.github_app.apps(), tenant)
+                .map_err(|e| match e {
                     sentinel_intake::runner::Error::Store(e) => store_error(e),
                     sentinel_intake::runner::Error::Github(_) => {
                         upstream("GitHub did not say which repositories are private; try again")
                     }
-                },
-            )?;
+                })?;
         if seen.private.is_empty() {
             return Err(err(
                 ErrorCode::Conflict,
@@ -352,46 +327,161 @@ fn is_platform(state: &State, who: &Identity) -> Result<bool, ApiError> {
     }
 }
 
-/// Everyone signed in sees whether an App is configured and its public facts; only a platform
-/// administrator also sees the public URL, the webhook URL and whether a new App may be made.
-fn view(state: &State, request: &mut Request) -> Route {
+/// Every App of the deployment and whose it is, for the platform administrator alone.
+fn all(state: &State, request: &mut Request) -> Route {
     let who = identify(state, request, false)?;
+    require_platform(state, &who)?;
     let runtime = &state.github_app;
-    let platform = is_platform(state, &who)?;
-    let configured = runtime.setup.current.get().is_some();
-    let described = runtime.described(state, false)?;
-    let source = runtime.source.get().copied().or(if described.is_some() {
-        Some(AppSource::Manifest)
-    } else {
-        None
-    });
-    let app = match (&described, runtime.setup.current.get()) {
-        (Some(found), _) => app_json(found),
-        (None, Some(app)) => json!({
-            "id": app.id(), "slug": null, "name": null, "html_url": null, "owner": null,
-        }),
-        (None, None) => Value::Null,
-    };
-    let install_url = described
-        .as_ref()
-        .map(|found| manifest::install_url(&runtime.setup.web_url, &found.slug, None));
-    let refusal = if platform {
-        runtime.create_refusal(state)?
+    let found = state
+        .store
+        .read(|c| {
+            stored::all(c)?
+                .into_iter()
+                .map(|facts| {
+                    let slug = match facts.tenant {
+                        Some(tenant) => sentinel_store::registration::tenant_slug(c, tenant)?,
+                        None => None,
+                    };
+                    Ok((facts, slug))
+                })
+                .collect::<Result<Vec<_>, StoreError>>()
+        })
+        .map_err(store_error)?;
+    ok(json!({
+        "apps": found.iter().map(|(facts, slug)| {
+            let mut app = runtime.app_json(facts);
+            app["organization"] = json!(slug);
+            app
+        }).collect::<Vec<_>>(),
+    }))
+}
+
+/// `GET /github/app`: the App that organizations without one of their own share, if there is one.
+fn view_shared(state: &State, request: &mut Request) -> Route {
+    let who = identify(state, request, false)?;
+    require_platform(state, &who)?;
+    let shared = state
+        .store
+        .read(|c| stored::owned(c, None))
+        .map_err(store_error)?;
+    app_view(state, shared.as_ref(), None, true)
+}
+
+/// `GET /tenants/{slug}/github/app`: the App the organization speaks through. Members see what GitHub shows of it; its
+/// administrators also where its webhooks go and whether they may register one of their own.
+fn view(state: &State, request: &mut Request, slug: &str) -> Route {
+    let who = identify(state, request, false)?;
+    crate::auth::require_scope(&who, Scopes::RUNS_READ)?;
+    let (app, own, admin) = state
+        .store
+        .read(|c| {
+            let tenant = authz::member_tenant_by_slug(c, who.principal, slug)?;
+            let admin = match authz::require_tenant_admin(c, who.principal, tenant) {
+                Ok(()) => true,
+                Err(StoreError::Forbidden) => false,
+                Err(other) => return Err(other),
+            };
+            let app = stored::for_tenant(c, tenant)?;
+            let own = app.as_ref().is_some_and(|app| app.tenant.is_some());
+            Ok((app, own, admin))
+        })
+        .map_err(store_error)?;
+    app_view(state, app.as_ref(), Some(own), admin)
+}
+
+/// `own` is whether the asking organization has the App for itself, and nothing on the platform's own page.
+fn app_view(state: &State, app: Option<&Facts>, own: Option<bool>, admin: bool) -> Route {
+    let runtime = &state.github_app;
+    let refusal = if admin {
+        runtime.create_refusal(state, own.unwrap_or(app.is_some()))
     } else {
         Some("forbidden")
     };
+    // Where a shared App's webhooks go is the platform administrator's business.
+    let hook = app.filter(|_| admin && own != Some(false));
     ok(json!({
-        "configured": configured,
-        "source": source.map(AppSource::as_str),
-        "app": app,
-        "public_url": if platform { json!(runtime.public_url) } else { Value::Null },
-        "webhook_url": if platform { json!(runtime.webhook_url()) } else { Value::Null },
+        "app": app.map(|facts| runtime.app_json(facts)),
+        "public_url": admin.then_some(&runtime.public_url),
+        "webhook_url": hook.and_then(|facts| runtime.webhook_url(facts.id)),
         "webhook_reachable": runtime.reachable.is_ok(),
         "reason": runtime.reachable.err().map(Unreachable::as_str),
         "can_create": refusal.is_none(),
-        "create_refusal": if platform { json!(refusal) } else { Value::Null },
-        "install_url": install_url,
+        "create_refusal": refusal,
+        "install_url": app.map(|facts| manifest::install_url(&facts.web_url, &facts.slug, None)),
     }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ReasonBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+fn reason_body(request: &mut Request) -> Result<ReasonBody, ApiError> {
+    let bytes = body_limit(request, MAX_BODY_BYTES)?;
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        Ok(ReasonBody::default())
+    } else {
+        parse(&bytes)
+    }
+}
+
+fn reasoned(error: StoreError) -> ApiError {
+    match error {
+        StoreError::InvalidInput("reason") => err(
+            ErrorCode::InvalidRequest,
+            "a platform administrator acting in a tenant they do not administer gives a reason",
+        ),
+        other => store_error(other),
+    }
+}
+
+/// Forgets the organization's own App, or the shared one. The App stays on GitHub until its owner deletes it there.
+fn remove(state: &State, request: &mut Request, slug: Option<&str>) -> Route {
+    let who = identify(state, request, true)?;
+    crate::auth::require_scope(
+        &who,
+        if slug.is_some() {
+            Scopes::TENANT_ADMIN
+        } else {
+            Scopes::PLATFORM_ADMIN
+        },
+    )?;
+    let body = reason_body(request)?;
+    let (authority, principal, slug, now) = (
+        who.authority(),
+        who.principal,
+        slug.map(str::to_owned),
+        UnixMillis::now(),
+    );
+    let removed = state
+        .store
+        .writer()
+        .write(move |tx| {
+            let tenant = match &slug {
+                Some(slug) => {
+                    let tenant = authz::member_tenant_by_slug(tx, principal, slug)?;
+                    authority.require_tenant_access_change(
+                        tx,
+                        tenant,
+                        true,
+                        body.reason.as_deref(),
+                    )?;
+                    Some(tenant)
+                }
+                None => {
+                    authority.require_privileged(tx)?;
+                    None
+                }
+            };
+            let app = stored::owned(tx, tenant)?.ok_or(StoreError::NotFound)?;
+            stored::remove(tx, app.id, Some(principal.user), now)?;
+            Ok(app)
+        })
+        .map_err(reasoned)?;
+    state.github_app.setup.apps.remove(removed.id);
+    ok(json!({ "removed": true, "html_url": removed.html_url }))
 }
 
 /// A browser session's identity and the session it is: the states are bound to both.
@@ -414,19 +504,13 @@ fn require_platform(state: &State, who: &Identity) -> Result<(), ApiError> {
     if is_platform(state, who)? {
         Ok(())
     } else {
-        Err(err(
-            ErrorCode::Forbidden,
-            "only a platform administrator configures the GitHub App",
-        ))
+        Err(err(ErrorCode::Forbidden, "not permitted"))
     }
 }
 
 fn refused_to_create(reason: &'static str) -> ApiError {
     let message = match reason {
-        "files" => {
-            "this deployment's GitHub App is configured by files in the data directory; remove them to use one-click setup"
-        }
-        "configured" => "a GitHub App is already configured",
+        "configured" => "a GitHub App is already registered here; remove it first",
         "no_public_url" => "set the controller's public_url first: GitHub returns to it",
         "public_url_has_path" => {
             "one-click setup needs the web interface at the root of public_url, without a path"
@@ -449,8 +533,12 @@ enum OwnerBody {
 #[serde(deny_unknown_fields)]
 struct ManifestBody {
     owner: OwnerBody,
+    /// Whether accounts other than the App's owner may install it. An organization's own App is private unless it says
+    /// so; a shared one that nobody else can install would serve nobody.
     #[serde(default)]
-    public: bool,
+    public: Option<bool>,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 fn state_text(secret: &Secret) -> String {
@@ -464,12 +552,11 @@ fn random_suffix() -> String {
     state_text(&secret)[..6].to_owned()
 }
 
-fn create_manifest(state: &State, request: &mut Request) -> Route {
+/// The manifest of an organization's own App (`slug`), or of the shared one, for the browser to post to GitHub.
+fn create_manifest(state: &State, request: &mut Request, slug: Option<&str>) -> Route {
     let (who, session) = session_identity(state, request)?;
-    require_platform(state, &who)?;
-    let runtime = &state.github_app;
-    if let Some(reason) = runtime.create_refusal(state)? {
-        return Err(refused_to_create(reason));
+    if slug.is_none() {
+        require_platform(state, &who)?;
     }
     let body: ManifestBody = parse(&body_limit(request, MAX_BODY_BYTES)?)?;
     let owner = match &body.owner {
@@ -482,28 +569,81 @@ fn create_manifest(state: &State, request: &mut Request) -> Route {
             "owner.login must be a GitHub organization login",
         ));
     }
-    let public_url = runtime.public_url.as_deref().unwrap_or_default();
-    let (authority, user, now) = (who.authority(), who.user, UnixMillis::now());
-    let (secret, expires, instance) = state
+    let runtime = &state.github_app;
+    let public = body.public.unwrap_or(slug.is_none());
+    let (authority, principal, now) = (who.authority(), who.principal, UnixMillis::now());
+    let (of, reason) = (slug.map(str::to_owned), body.reason);
+    let own_account = owner == Owner::User && !public;
+    let app = GithubAppId::new();
+    // Judged before the state is minted and again when the App is stored.
+    let registered = state
+        .store
+        .read(|c| {
+            let tenant = match slug {
+                Some(slug) => {
+                    let tenant = authz::member_tenant_by_slug(c, principal, slug)?;
+                    authz::require_tenant_admin(c, principal, tenant)?;
+                    Some(tenant)
+                }
+                None => None,
+            };
+            Ok(stored::owned(c, tenant)?.is_some())
+        })
+        .map_err(store_error)?;
+    if let Some(reason) = runtime.create_refusal(state, registered) {
+        return Err(refused_to_create(reason));
+    }
+    let (secret, expires, name) = state
         .store
         .writer()
         .write(move |tx| {
-            authority.require_privileged(tx)?;
-            let (secret, expires) = stored::mint(tx, Purpose::Manifest, user, session, None, now)?;
-            let instance = sentinel_store::setup::instance(tx)?.map(|(name, _)| name);
-            Ok((secret, expires, instance))
+            let (tenant, name) = match of {
+                Some(slug) => {
+                    let tenant = authz::member_tenant_by_slug(tx, principal, &slug)?;
+                    authority.require_tenant_access_change(tx, tenant, true, reason.as_deref())?;
+                    if own_account && !stored::tenant_is_personal(tx, tenant)? {
+                        return Err(StoreError::InvalidInput("owner"));
+                    }
+                    (Some(tenant), Some(slug))
+                }
+                None => {
+                    authority.require_privileged(tx)?;
+                    (
+                        None,
+                        sentinel_store::setup::instance(tx)?.map(|(name, _)| name),
+                    )
+                }
+            };
+            let (secret, expires) = stored::mint(
+                tx,
+                Purpose::Manifest,
+                app,
+                principal.user,
+                session,
+                tenant,
+                now,
+            )?;
+            Ok((secret, expires, name))
         })
-        .map_err(store_error)?;
+        .map_err(|error| match error {
+            StoreError::InvalidInput("owner") => err(
+                ErrorCode::InvalidRequest,
+                "a private App of a personal GitHub account cannot serve an organization; name the GitHub organization as owner",
+            ),
+            other => reasoned(other),
+        })?;
+    let (web_url, _) = runtime.server(state)?;
     let state_value = state_text(&secret);
-    let name = manifest::name_for(instance.as_deref(), &random_suffix());
+    let name = manifest::name_for(name.as_deref(), &random_suffix());
     let text = manifest::manifest(&manifest::Request {
+        app,
         name: &name,
-        public_url,
+        public_url: runtime.public_url.as_deref().unwrap_or_default(),
         hook_active: runtime.reachable.is_ok(),
-        public: body.public,
+        public,
     });
     ok(json!({
-        "action_url": manifest::action_url(&runtime.setup.web_url, &owner, &state_value),
+        "action_url": manifest::action_url(&web_url, &owner, &state_value),
         "manifest": text,
         "state": state_value,
         "expires_ms": expires.0,
@@ -517,7 +657,7 @@ fn spend(
     text: &str,
     user: UserId,
     session: SessionId,
-) -> Result<Option<TenantId>, ApiError> {
+) -> Result<Spent, ApiError> {
     let presented = Secret::parse(text.trim());
     let now = UnixMillis::now();
     let outcome = state
@@ -534,9 +674,7 @@ fn spend(
             Ok(outcome)
         })
         .map_err(store_error)?;
-    outcome
-        .map(|spent| spent.tenant)
-        .map_err(|_| err(ErrorCode::NotFound, STATE_REFUSED))
+    outcome.map_err(|_| err(ErrorCode::NotFound, STATE_REFUSED))
 }
 
 #[derive(Deserialize)]
@@ -544,191 +682,148 @@ fn spend(
 struct ConversionBody {
     code: String,
     state: String,
-    /// Optional: mint the installation link for this tenant in the same answer.
-    #[serde(default)]
-    tenant: Option<String>,
-    #[serde(default)]
-    reason: Option<String>,
 }
 
 fn upstream(message: &'static str) -> ApiError {
     err(ErrorCode::UpstreamFailed, message)
 }
 
+/// Completes a registration: whose App it is stands in the state. The answer installs it, for an organization's own App
+/// with a state that binds the installation.
 fn convert(state: &State, request: &mut Request) -> Route {
     let (who, session) = session_identity(state, request)?;
-    require_platform(state, &who)?;
     let body: ConversionBody = parse(&body_limit(request, MAX_BODY_BYTES)?)?;
     if !manifest::valid_code(&body.code) {
         return Err(err(ErrorCode::InvalidRequest, "malformed code"));
     }
     let runtime = &state.github_app;
-    if let Some(reason) = runtime.create_refusal(state)? {
-        return Err(refused_to_create(reason));
-    }
     let key = state
         .secret_key
         .clone()
         .ok_or_else(|| refused_to_create("no_master_key"))?;
-    // Taken before the state is spent, so a busy answer never burns it.
-    let _slot = runtime.calls.take().ok_or_else(busy)?;
-    spend(state, Purpose::Manifest, &body.state, who.user, session)?;
-    let converted = manifest::convert(&runtime.http, &runtime.setup.api_url, &body.code)
-        .map_err(|_| {
-            upstream(
-                "GitHub did not complete the App registration; if GitHub created the App, delete it in its settings and start again",
-            )
-        })?;
-    let app = App::new(converted.id, &converted.pem)
-        .and_then(|app| app.with_endpoint(&runtime.setup.api_url))
-        .map_err(|_| {
-            upstream(
-                "GitHub returned a private key Sentinel cannot use; delete the new App on GitHub and start again",
-            )
-        })?;
+    let (web_url, api_url) = runtime.server(state)?;
+    let Spent { app: id, tenant } =
+        spend(state, Purpose::Manifest, &body.state, who.user, session)?;
+    match tenant {
+        None => require_platform(state, &who)?,
+        Some(tenant) => state
+            .store
+            .read(|c| authz::require_tenant_admin(c, who.principal, tenant))
+            .map_err(store_error)?,
+    }
+    let converted = {
+        let _slot = crate::repositories::lookup(state, tenant)?;
+        let _away = request.away();
+        manifest::convert(&runtime.http, &api_url, &body.code)
+    }
+    .map_err(|_| {
+        upstream(
+            "GitHub did not complete the App registration; if GitHub created the App, delete it in its settings and start again",
+        )
+    })?;
+    App::new(converted.id, &converted.pem).map_err(|_| {
+        upstream(
+            "GitHub returned a private key Sentinel cannot use; delete the new App on GitHub and start again",
+        )
+    })?;
     let (user, now) = (who.user, UnixMillis::now());
     let sealed = stored::seal(
         &key,
+        id,
         converted.id,
         &converted.pem,
-        &converted.client_secret,
+        Some(&converted.client_secret),
         converted.webhook_secret.as_deref(),
     );
     let public = stored::Public {
+        web_url,
+        api_url,
         app_id: converted.id,
         slug: converted.slug.clone(),
         name: converted.name.clone(),
         owner: converted.owner.clone(),
         owner_id: converted.owner_id,
         html_url: converted.html_url.clone(),
-        client_id: converted.client_id.clone(),
+        client_id: Some(converted.client_id.clone()),
     };
-    let stored_app = state
+    let facts = state
         .store
         .writer()
-        .write(move |tx| stored::store(tx, &public, &sealed, user, now));
-    stored_app.map_err(|error| match error {
-        StoreError::Conflict => err(
-            ErrorCode::Conflict,
-            "a GitHub App was configured meanwhile; delete the App just created on GitHub",
-        )
-        .with_detail("reason", "configured"),
-        other => store_error(other),
-    })?;
-    let described = Described {
-        id: converted.id,
-        slug: converted.slug.clone(),
-        name: converted.name.clone(),
-        html_url: converted.html_url.clone(),
-        owner: converted.owner.clone(),
-    };
-    activate(state, &converted, Arc::new(app), &described);
-    let install = match body.tenant.as_deref() {
-        Some(slug) => mint_install(state, &who, session, slug, body.reason.as_deref())?.0,
-        None => manifest::install_url(&runtime.setup.web_url, &described.slug, None),
-    };
-    ok(json!({ "app": app_json(&described), "install_url": install }))
-}
-
-/// Puts a converted App in force in this process: the shared holder (installation tokens,
-/// checks, intake, membership), the webhook secret and sign-in through the App's OAuth client.
-fn activate(state: &State, converted: &manifest::Converted, app: Arc<App>, described: &Described) {
-    let runtime = &state.github_app;
-    runtime.setup.current.set(Arc::clone(&app));
-    if let Some(secret) = &converted.webhook_secret {
-        let _ = state
-            .github_webhook_secret
-            .set(Arc::from(secret.as_bytes()));
-    }
-    if state.github.get().is_none()
-        && let Ok(github) = crate::github::Github::new(
-            crate::GithubSignIn {
-                client_id: converted.client_id.clone(),
-                client_secret: converted.client_secret.clone(),
-                endpoints: runtime.setup.sign_in_endpoints.clone(),
-            },
-            &state.oauth.issuer,
-        )
-    {
-        let _ = state.github.set(github);
-    }
-    let _ = runtime.described.set(described.clone());
-    let _ = runtime.source.set(AppSource::Manifest);
+        .write(move |tx| {
+            stored::store(tx, id, tenant, &public, &sealed, Some(user), now)?;
+            stored::facts(tx, id)?.ok_or(StoreError::NotFound)
+        })
+        .map_err(|error| match error {
+            StoreError::Conflict => err(
+                ErrorCode::Conflict,
+                "a GitHub App was registered here meanwhile; delete the App just created on GitHub",
+            )
+            .with_detail("reason", "configured"),
+            other => store_error(other),
+        })?;
+    put_in_force(&state.store, &key, &runtime.setup.apps, facts.clone()).map_err(store_error)?;
     if let Some(on_activate) = &runtime.setup.on_activate {
-        on_activate(&Activation {
-            app,
-            app_id: described.id,
-            slug: described.slug.clone(),
-        });
+        on_activate(&facts);
     }
+    let install = match tenant {
+        Some(tenant) => mint_install(state, &who, session, tenant, None)?.0,
+        None => manifest::install_url(&facts.web_url, &facts.slug, None),
+    };
+    ok(json!({ "app": runtime.app_json(&facts), "install_url": install }))
 }
 
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct InstallationUrlBody {
-    #[serde(default)]
-    reason: Option<String>,
-}
-
-/// Mints an installation state for `slug`: that tenant's administrator, or a platform
+/// Mints an installation state for `tenant`, of the App it speaks through: that tenant's administrator, or a platform
 /// administrator acting under the platform-override rule (fresh step-up and a reason).
 fn mint_install(
     state: &State,
     who: &Identity,
     session: SessionId,
-    slug: &str,
-    reason: Option<&str>,
+    tenant: TenantId,
+    reason: Option<String>,
 ) -> Result<(String, UnixMillis), ApiError> {
-    let runtime = &state.github_app;
-    // Before GitHub is asked for the caller; judged again where the state is written.
-    state
-        .store
-        .read(|c| {
-            let tenant = authz::member_tenant_by_slug(c, who.principal, slug)?;
-            authz::require_tenant_admin(c, who.principal, tenant)
-        })
-        .map_err(store_error)?;
-    if runtime.setup.current.get().is_none() {
-        return Err(err(ErrorCode::Conflict, "no GitHub App is configured")
-            .with_detail("reason", "not_configured"));
-    }
-    let described = runtime
-        .described(state, true)?
-        .ok_or_else(|| upstream("the configured App's slug is unknown"))?;
-    let (authority, principal, user, now) =
-        (who.authority(), who.principal, who.user, UnixMillis::now());
-    let (slug, reason) = (slug.to_owned(), reason.map(str::to_owned));
-    let (secret, expires) = state
+    let (authority, user, now) = (who.authority(), who.user, UnixMillis::now());
+    let (secret, expires, app) = state
         .store
         .writer()
         .write(move |tx| {
-            let tenant = authz::member_tenant_by_slug(tx, principal, &slug)?;
             authority.require_tenant_access_change(tx, tenant, false, reason.as_deref())?;
-            stored::mint(tx, Purpose::Install, user, session, Some(tenant), now)
+            let app = stored::for_tenant(tx, tenant)?.ok_or(StoreError::Conflict)?;
+            let (secret, expires) = stored::mint(
+                tx,
+                Purpose::Install,
+                app.id,
+                user,
+                session,
+                Some(tenant),
+                now,
+            )?;
+            Ok((secret, expires, app))
         })
         .map_err(|error| match error {
-            StoreError::InvalidInput("reason") => err(
-                ErrorCode::InvalidRequest,
-                "a platform administrator acting in a tenant they do not administer gives a reason",
-            ),
-            other => store_error(other),
+            StoreError::Conflict => {
+                err(ErrorCode::Conflict, NO_APP).with_detail("reason", "not_configured")
+            }
+            other => reasoned(other),
         })?;
     let text = state_text(&secret);
     Ok((
-        manifest::install_url(&runtime.setup.web_url, &described.slug, Some(&text)),
+        manifest::install_url(&app.web_url, &app.slug, Some(&text)),
         expires,
     ))
 }
 
 fn installation_url(state: &State, request: &mut Request, slug: &str) -> Route {
     let (who, session) = session_identity(state, request)?;
-    let bytes = body_limit(request, MAX_BODY_BYTES)?;
-    let body: InstallationUrlBody = if bytes.iter().all(u8::is_ascii_whitespace) {
-        InstallationUrlBody::default()
-    } else {
-        parse(&bytes)?
-    };
-    let (url, expires) = mint_install(state, &who, session, slug, body.reason.as_deref())?;
+    let body = reason_body(request)?;
+    let tenant = state
+        .store
+        .read(|c| {
+            let tenant = authz::member_tenant_by_slug(c, who.principal, slug)?;
+            authz::require_tenant_admin(c, who.principal, tenant)?;
+            Ok(tenant)
+        })
+        .map_err(store_error)?;
+    let (url, expires) = mint_install(state, &who, session, tenant, body.reason)?;
     ok(json!({ "install_url": url, "expires_ms": expires.0 }))
 }
 
@@ -744,9 +839,10 @@ fn forbidden(message: &'static str, reason: &'static str) -> ApiError {
     err(ErrorCode::Forbidden, message).with_detail("reason", reason)
 }
 
-/// GitHub's redirect names an installation, but anyone can type that URL: the installation is
-/// believed only after the App itself reads it, and bound only for a person GitHub shows to be
-/// that account, or an owner of that organization (a platform administrator excepted).
+/// GitHub's redirect names an installation, but anyone can type that URL: the installation is believed only after the App
+/// itself reads it, and bound only for a person GitHub shows to be that account, or an owner of that organization (a
+/// platform administrator excepted). The account that owns an organization's own App needs no such proof: who registered
+/// the App there controls the account.
 fn install(state: &State, request: &mut Request) -> Route {
     let (who, session) = session_identity(state, request)?;
     let body: InstallationBody = parse(&body_limit(request, MAX_BODY_BYTES)?)?;
@@ -759,88 +855,95 @@ fn install(state: &State, request: &mut Request) -> Route {
     if body.installation_id == 0 || body.installation_id > i64::MAX as u64 {
         return Err(err(ErrorCode::InvalidRequest, "malformed installation_id"));
     }
-    let runtime = &state.github_app;
-    let app = runtime.setup.current.get().cloned().ok_or_else(|| {
-        err(ErrorCode::Conflict, "no GitHub App is configured")
-            .with_detail("reason", "not_configured")
-    })?;
-    let _slot = runtime.calls.take().ok_or_else(busy)?;
-    let tenant = spend(state, Purpose::Install, &body.state, who.user, session)?
+    let spent = spend(state, Purpose::Install, &body.state, who.user, session)?;
+    let tenant = spent
+        .tenant
         .ok_or_else(|| err(ErrorCode::NotFound, STATE_REFUSED))?;
-    let now = UnixMillis::now();
-    let installed = match app.installation_status(body.installation_id, now.0) {
-        Ok(Some(installed)) => installed,
-        Ok(None) => {
-            return Err(forbidden(
-                "that installation does not belong to this GitHub App",
-                "foreign_installation",
-            ));
-        }
-        Err(_) => {
-            return Err(upstream(
-                "GitHub did not confirm the installation; start again",
-            ));
-        }
-    };
-    if !is_platform(state, &who)? {
-        prove_account(state, &app, &installed, who.user, now)?;
-    }
-    let (principal, observed) = (
-        who.principal,
-        (
-            installed.id,
-            installed.account_id,
-            installed.login.clone(),
-            installed.personal,
-            installed.suspended,
-            installed.permissions_valid,
-            RunnerPermissions::grants(installed.actions_read, installed.registers_runners),
-            WritePermissions::grants(
-                installed.contents_write,
-                installed.pull_requests_write,
-                installed.workflows_write,
-            ),
-        ),
-    );
-    let slug = state
+    let facts = state
         .store
-        .writer()
-        .write(move |tx| {
-            stored::bind(
-                tx,
-                principal,
-                tenant,
-                &stored::Observed {
-                    external_id: observed.0,
-                    account_id: observed.1,
-                    login: &observed.2,
-                    personal: observed.3,
-                    suspended: observed.4,
-                    permissions_valid: observed.5,
-                    runner: observed.6,
-                    write: observed.7,
-                },
-                now,
-            )?;
-            Ok(tx.query_row(
-                "SELECT slug FROM tenants WHERE id = ?1",
-                [tenant.as_bytes()],
-                |r| r.get::<_, String>(0),
-            )?)
-        })
-        .map_err(|error| match error {
-            StoreError::Conflict => err(
-                ErrorCode::Conflict,
-                "that installation is bound to another organization; the operator releases it with sentinel admin source unbind-installation",
-            )
-            .with_detail("reason", "bound_elsewhere"),
-            StoreError::Forbidden => forbidden(
-                "this installation cannot be bound to that tenant: an organization's installation belongs to an organization tenant administered by you",
-                "tenant_mismatch",
-            ),
-            other => store_error(other),
-        })?;
-    ok(json!({ "tenant": slug, "account": installed.login }))
+        .read(|c| stored::facts(c, spent.app))
+        .map_err(store_error)?;
+    let not_configured =
+        || err(ErrorCode::Conflict, NO_APP).with_detail("reason", "not_configured");
+    let facts = facts.ok_or_else(not_configured)?;
+    let app = state
+        .github_app
+        .apps()
+        .app(facts.id)
+        .ok_or_else(not_configured)?;
+    let now = UnixMillis::now();
+    let platform = is_platform(state, &who)?;
+    let installed = {
+        let _slot = crate::repositories::lookup(state, tenant)?;
+        let _away = request.away();
+        let installed = match app.installation_status(body.installation_id, now.0) {
+            Ok(Some(installed)) => installed,
+            Ok(None) => {
+                return Err(forbidden(
+                    "that installation does not belong to this GitHub App",
+                    "foreign_installation",
+                ));
+            }
+            Err(_) => {
+                return Err(upstream(
+                    "GitHub did not confirm the installation; start again",
+                ));
+            }
+        };
+        let owns_the_app = facts.tenant == Some(tenant) && installed.account_id == facts.owner_id;
+        if !platform && !owns_the_app {
+            prove_account(state, &app, tenant, &installed, who.user, now)?;
+        }
+        installed
+    };
+    let (principal, login) = (who.principal, installed.login.clone());
+    let bound = state.store.writer().write(move |tx| {
+        stored::bind(
+            tx,
+            principal,
+            facts.id,
+            tenant,
+            &stored::Observed {
+                external_id: installed.id,
+                account_id: installed.account_id,
+                login: &installed.login,
+                personal: installed.personal,
+                suspended: installed.suspended,
+                permissions_valid: installed.permissions_valid,
+                runner: RunnerPermissions::grants(
+                    installed.actions_read,
+                    installed.registers_runners,
+                ),
+                write: WritePermissions::grants(
+                    installed.contents_write,
+                    installed.pull_requests_write,
+                    installed.workflows_write,
+                ),
+            },
+            now,
+        )?;
+        sentinel_store::registration::tenant_slug(tx, tenant)
+    });
+    let slug = bound.map_err(|error| match error {
+        StoreError::Conflict => {
+            // Said to the platform administrator, not to the person: it names what others have here.
+            let (user, why) = (
+                who.user,
+                format!("installation {} is bound elsewhere", body.installation_id),
+            );
+            let _ = state
+                .store
+                .writer()
+                .write(move |tx| stored::audit_not_connected(tx, &why, user, now));
+            err(ErrorCode::Conflict, NOT_CONNECTABLE).with_detail("reason", "not_connectable")
+        }
+        StoreError::Forbidden => forbidden(
+            "this installation cannot be bound to that tenant: an organization's installation belongs to an organization tenant administered by you",
+            "tenant_mismatch",
+        ),
+        other => store_error(other),
+    })?;
+    ok(json!({ "tenant": slug, "account": login }))
 }
 
 /// The person binding must be the installation's account, or an owner of its organization,
@@ -848,13 +951,14 @@ fn install(state: &State, request: &mut Request) -> Route {
 fn prove_account(
     state: &State,
     app: &App,
+    tenant: TenantId,
     installed: &sentinel_github::app::Installation,
     user: UserId,
     now: UnixMillis,
 ) -> Result<(), ApiError> {
     let linked = state
         .store
-        .read(|c| stored::linked_github_id(c, user))
+        .read(|c| stored::linked_github_id(c, user, Some(tenant)))
         .map_err(store_error)?
         .ok_or_else(|| {
             forbidden(

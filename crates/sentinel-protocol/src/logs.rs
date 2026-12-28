@@ -2,7 +2,10 @@
 //! Frame: kind u8 | seq u64 | step u32 | stream u8 | len u32 | bytes.
 //! End: kind u8 | last_seq u64 | gaps u32 | (from u64, to u64)*.
 
-use crate::limits::MAX_LOG_FRAME_BYTES;
+use crate::{
+    binary::{self, take},
+    limits::MAX_LOG_FRAME_BYTES,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -82,69 +85,51 @@ impl Record {
                 out.push(KIND_END);
                 out.extend_from_slice(&last_seq.to_le_bytes());
                 out.extend_from_slice(&(gaps.len() as u32).to_le_bytes());
-                for (from, to) in gaps {
-                    out.extend_from_slice(&from.to_le_bytes());
-                    out.extend_from_slice(&to.to_le_bytes());
-                }
+                binary::put_ranges(out, gaps);
             }
         }
         Ok(())
     }
 
+    /// The first record in `bytes`, and its length.
     pub fn decode(bytes: &[u8]) -> Result<(Record, usize), RecordError> {
-        let kind = *bytes.first().ok_or(RecordError::Incomplete)?;
-        match kind {
+        use RecordError::{Incomplete, Invalid};
+
+        let mut rest = bytes;
+        let [kind] = take(&mut rest).ok_or(Incomplete)?;
+        let record = match kind {
             KIND_FRAME => {
-                if bytes.len() < FRAME_HEADER_BYTES {
-                    return Err(RecordError::Incomplete);
-                }
-                let seq = u64::from_le_bytes(bytes[1..9].try_into().expect("8"));
-                let step = u32::from_le_bytes(bytes[9..13].try_into().expect("4"));
-                let stream = Stream::from_code(bytes[13]).ok_or(RecordError::Invalid)?;
-                let len = u32::from_le_bytes(bytes[14..18].try_into().expect("4")) as usize;
+                let seq = u64::from_le_bytes(take(&mut rest).ok_or(Incomplete)?);
+                let step = u32::from_le_bytes(take(&mut rest).ok_or(Incomplete)?);
+                let [stream] = take(&mut rest).ok_or(Incomplete)?;
+                let len = u32::from_le_bytes(take(&mut rest).ok_or(Incomplete)?) as usize;
+                let stream = Stream::from_code(stream).ok_or(Invalid)?;
                 if len > MAX_LOG_FRAME_BYTES {
-                    return Err(RecordError::Invalid);
+                    return Err(Invalid);
                 }
-                let end = FRAME_HEADER_BYTES + len;
-                if bytes.len() < end {
-                    return Err(RecordError::Incomplete);
-                }
-                Ok((
-                    Record::Frame(Frame {
-                        seq,
-                        step,
-                        stream,
-                        bytes: bytes[FRAME_HEADER_BYTES..end].to_vec(),
-                    }),
-                    end,
-                ))
+                let payload = rest.split_off(..len).ok_or(Incomplete)?;
+                Record::Frame(Frame {
+                    seq,
+                    step,
+                    stream,
+                    bytes: payload.to_vec(),
+                })
             }
             KIND_END => {
-                if bytes.len() < 13 {
-                    return Err(RecordError::Incomplete);
-                }
-                let last_seq = u64::from_le_bytes(bytes[1..9].try_into().expect("8"));
-                let count = u32::from_le_bytes(bytes[9..13].try_into().expect("4")) as usize;
+                let last_seq = u64::from_le_bytes(take(&mut rest).ok_or(Incomplete)?);
+                let count = u32::from_le_bytes(take(&mut rest).ok_or(Incomplete)?) as usize;
                 if count > MAX_GAPS {
-                    return Err(RecordError::Invalid);
+                    return Err(Invalid);
                 }
-                let end = 13 + count * 16;
-                if bytes.len() < end {
-                    return Err(RecordError::Incomplete);
+                let gaps = rest.split_off(..count * 16).ok_or(Incomplete)?;
+                Record::End {
+                    last_seq,
+                    gaps: binary::ranges(gaps).collect(),
                 }
-                let gaps = (0..count)
-                    .map(|i| {
-                        let at = 13 + i * 16;
-                        (
-                            u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8")),
-                            u64::from_le_bytes(bytes[at + 8..at + 16].try_into().expect("8")),
-                        )
-                    })
-                    .collect();
-                Ok((Record::End { last_seq, gaps }, end))
             }
-            _ => Err(RecordError::Invalid),
-        }
+            _ => return Err(Invalid),
+        };
+        Ok((record, bytes.len() - rest.len()))
     }
 }
 

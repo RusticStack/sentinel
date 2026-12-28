@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sentinel_core::UnixMillis;
+use sentinel_core::{GithubAppId, UnixMillis};
 use sentinel_store::{Durability, Store, github_app, local_auth};
 use serde_json::{Value, json};
 
@@ -205,23 +205,34 @@ fn a_stored_app_is_in_force_at_start_and_no_log_line_carries_its_secrets() {
     let key_path = data.join("master.key");
     sentinel_auth::sealed::Key::create(&key_path).unwrap();
     let key = sentinel_auth::sealed::Key::load(&key_path).unwrap();
+    let id = GithubAppId::new();
+    let hook = format!("/api/v1/hooks/github/{id}");
     {
         let store = Store::open(data.join("metadata.sqlite"), Durability::Full).unwrap();
         let now = UnixMillis::now();
         let root = local_auth::bootstrap(&store, "root", "Root", PASSWORD.as_bytes(), now).unwrap();
-        let sealed = github_app::seal(&key, 4242, test_key(), CLIENT_SECRET, Some(WEBHOOK_SECRET));
+        let sealed = github_app::seal(
+            &key,
+            id,
+            4242,
+            test_key(),
+            Some(CLIENT_SECRET),
+            Some(WEBHOOK_SECRET),
+        );
         let public = github_app::Public {
+            web_url: "https://github.com".into(),
+            api_url: "https://api.github.com".into(),
             app_id: 4242,
             slug: "acme-ci".into(),
             name: "Acme CI".into(),
             owner: "acme-gh".into(),
             owner_id: 9000,
             html_url: "https://github.com/apps/acme-ci".into(),
-            client_id: "Iv23.acmeclient".into(),
+            client_id: Some("Iv23.acmeclient".into()),
         };
         store
             .writer()
-            .write(move |tx| github_app::store(tx, &public, &sealed, root, now))
+            .write(move |tx| github_app::store(tx, id, None, &public, &sealed, Some(root), now))
             .unwrap();
     }
 
@@ -238,9 +249,8 @@ fn a_stored_app_is_in_force_at_start_and_no_log_line_carries_its_secrets() {
     let listening = server.event("api_listening");
     let base = format!("http://{}", listening["fields"]["addr"].as_str().unwrap());
     let configured = server.event("github_configured");
-    for part in ["app", "webhooks", "sign_in"] {
-        assert_eq!(configured["fields"][part], true, "{part}: {configured}");
-    }
+    assert_eq!(configured["fields"]["apps"], 1, "{configured}");
+    assert_eq!(configured["fields"]["unusable"], 0, "{configured}");
 
     let mut answers = Vec::new();
     let ping = "{\"zen\":\"Keep it logically awesome.\"}";
@@ -251,7 +261,7 @@ fn a_stored_app_is_in_force_at_start_and_no_log_line_carries_its_secrets() {
         let sig = signature(secret, ping);
         let (status, headers, body) = request(
             "POST",
-            &format!("{base}/api/v1/hooks/github"),
+            &format!("{base}{hook}"),
             ping,
             &[
                 ("x-github-event", "ping"),
@@ -281,8 +291,7 @@ fn a_stored_app_is_in_force_at_start_and_no_log_line_carries_its_secrets() {
         &[("cookie", &cookie)],
     );
     assert_eq!(status, 200, "{view}");
-    assert_eq!(view["configured"], true);
-    assert_eq!(view["source"], "manifest");
+    assert_eq!(view["app"]["usable"], true);
     assert_eq!(view["app"]["slug"], "acme-ci");
     assert_eq!(view["create_refusal"], "configured");
     answers.push(format!("{headers:?} {view}"));

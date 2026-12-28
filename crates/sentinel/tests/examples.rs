@@ -127,6 +127,18 @@ fn assert_flags_exist(origin: &str, words: &[String]) {
     }
 }
 
+/// The process that holds Podman's namespaces outlives the service. A directory systemd deletes with the service would
+/// be gone for every later job with a network.
+#[test]
+fn the_worker_unit_mounts_nothing_that_ends_with_the_service() {
+    let unit = fs::read_to_string(example("sentinel-worker.service")).unwrap();
+    assert!(!unit.lines().any(|line| line.starts_with("PrivateTmp=")));
+    assert!(
+        unit.lines()
+            .any(|line| line.starts_with("TemporaryFileSystem=/tmp:"))
+    );
+}
+
 #[test]
 fn unit_and_container_command_lines_use_flags_that_exist() {
     let mut seen = 0;
@@ -985,7 +997,7 @@ fn a_loosened_containerfile_web_is_refused() {
         "frozen-lockfile",
     );
     refused(
-        &change("ARG PNPM=12.15.0", "ARG PNPM=11.0.0"),
+        &change("ARG PNPM=12.30.1", "ARG PNPM=11.0.0"),
         &ignore,
         "packageManager",
     );

@@ -120,6 +120,8 @@ pub struct Live {
     pub data_dir: PathBuf,
     pub store: Arc<Store>,
     pub objects: Arc<Objects>,
+    pub apps: sentinel_github::apps::Apps,
+    pub on_activate: sentinel_api::OnActivate,
 }
 
 /// The controller's end.
@@ -201,8 +203,7 @@ fn serve(listener: &UnixListener, live: &Live, stop: &AtomicBool) {
         let _ = std::thread::Builder::new()
             .name("sentinel-admin-command".into())
             .spawn(move || {
-                let _slot = slot;
-                answer(stream, live);
+                answer(stream, live, slot);
             });
     }
 }
@@ -241,7 +242,13 @@ fn end(stream: &mut UnixStream, outcome: Result<(), &str>) -> io::Result<()> {
     send(stream, text.as_bytes())
 }
 
-fn answer(mut stream: UnixStream, live: Live) {
+/// Gives the caller's place back before the caller learns that it is done, so that its next command finds one free: a
+/// parameter is dropped before the ones in front of it.
+fn answer(
+    mut stream: UnixStream,
+    live: Live,
+    place: DropGuard<Arc<AtomicUsize>, impl FnOnce(Arc<AtomicUsize>)>,
+) {
     let asked = (|| -> io::Result<_> {
         stream.set_read_timeout(Some(PATIENCE))?;
         let args = receive(&mut stream)?;
@@ -255,6 +262,7 @@ fn answer(mut stream: UnixStream, live: Live) {
         data_dir: live.data_dir,
         store: live.store,
         objects: live.objects,
+        apps: Some((live.apps, live.on_activate)),
         input,
         key_backup: None.into(),
         say: Box::new(move |to, text| {
@@ -272,6 +280,7 @@ fn answer(mut stream: UnixStream, live: Live) {
     };
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(&args, &host)))
         .unwrap_or_else(|_| Err(fail("the controller failed on this command; see its log")));
+    drop(place);
     let _ = end(
         &mut stream,
         outcome

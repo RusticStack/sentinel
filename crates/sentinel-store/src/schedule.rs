@@ -193,11 +193,10 @@ pub fn configure(
     let next = cron
         .next_after(now.0)
         .ok_or(Error::InvalidInput("schedule cron"))?;
-    tx.execute(
-        "INSERT INTO schedules(repo_id, tenant_id, cron, ref_name, overlap, enabled, next_at_ms, updated_ms)
+    tx.prepare_cached("INSERT INTO schedules(repo_id, tenant_id, cron, ref_name, overlap, enabled, next_at_ms, updated_ms)
          VALUES(?1, ?2, ?3, ?4, ?5, 1, ?6, ?7)
          ON CONFLICT(repo_id) DO UPDATE SET cron = ?3, ref_name = ?4, overlap = ?5, enabled = 1,
-             next_at_ms = ?6, updated_ms = ?7",
+             next_at_ms = ?6, updated_ms = ?7")?.execute(
         params![
             repo.as_bytes(),
             tenant.as_bytes(),
@@ -221,10 +220,9 @@ pub fn disable(
     now: UnixMillis,
 ) -> Result<()> {
     let tenant = tenant_admin_of(tx, authority, repo)?;
-    let changed = tx.execute(
-        "UPDATE schedules SET enabled = 0, updated_ms = ?2 WHERE repo_id = ?1",
-        params![repo.as_bytes(), now.0],
-    )?;
+    let changed = tx
+        .prepare_cached("UPDATE schedules SET enabled = 0, updated_ms = ?2 WHERE repo_id = ?1")?
+        .execute(params![repo.as_bytes(), now.0])?;
     if changed != 1 {
         return Err(Error::NotFound);
     }
@@ -327,14 +325,16 @@ pub fn all(conn: &Connection) -> Result<Vec<Schedule>> {
     Ok(out)
 }
 
-/// Whether a pass has anything to claim, so that an idle one takes no writer.
-pub fn any_due(conn: &Connection, now: UnixMillis) -> Result<bool> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM schedules WHERE enabled = 1 AND next_at_ms <= ?1)
-                 OR EXISTS(SELECT 1 FROM schedule_occurrences WHERE state = 1 AND claimed_ms <= ?2)",
-        )?
-        .query_row(params![now.0, now.0 - CLAIM_TTL_MS], |r| r.get(0))?)
+const NEXT_DUE_SQL: &str = "SELECT MIN(at) FROM (
+    SELECT MIN(next_at_ms) AS at FROM schedules WHERE enabled = 1
+    UNION ALL SELECT MIN(claimed_ms) + ?1 FROM schedule_occurrences WHERE state = 1)";
+
+/// When a pass next has something to claim, so that an idle one takes no writer.
+pub fn next_due(conn: &Connection) -> Result<Option<UnixMillis>> {
+    let at: Option<i64> = conn
+        .prepare_cached(NEXT_DUE_SQL)?
+        .query_row([CLAIM_TTL_MS], |r| r.get(0))?;
+    Ok(at.map(UnixMillis))
 }
 
 /// One pass: claim every occurrence that is due, and re-claim the ones a dead controller left
@@ -484,10 +484,8 @@ fn advance(tx: &Transaction<'_>, schedule: Schedule, now: UnixMillis) -> Result<
     let Some(latest) = cron.prev_at_or_before(now.0) else {
         // An expression with no occurrence at all cannot be stored (`configure` refuses it), so the
         // row was written by something else: stop firing it rather than spin on it every pass.
-        tx.execute(
-            "UPDATE schedules SET enabled = 0, updated_ms = ?2 WHERE repo_id = ?1",
-            params![schedule.repo.as_bytes(), now.0],
-        )?;
+        tx.prepare_cached("UPDATE schedules SET enabled = 0, updated_ms = ?2 WHERE repo_id = ?1")?
+            .execute(params![schedule.repo.as_bytes(), now.0])?;
         return Ok(None);
     };
     if latest < schedule.next_at_ms {
@@ -727,12 +725,40 @@ pub(crate) const PURGE_SETTLED_SQL: &str = "WITH due AS MATERIALIZED (
     DELETE FROM schedule_occurrences WHERE (schedule_id, at_ms) IN (SELECT * FROM due)";
 
 pub fn purge_settled(tx: &Transaction<'_>, before: UnixMillis, limit: u32) -> Result<usize> {
-    Ok(tx.execute(PURGE_SETTLED_SQL, params![before.0, i64::from(limit)])?)
+    Ok(tx
+        .prepare_cached(PURGE_SETTLED_SQL)?
+        .execute(params![before.0, i64::from(limit)])?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_next_due_row_of_each_lane_is_found_in_an_index() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrate(&mut conn).unwrap();
+        for (sql, params, indexes) in [
+            (
+                NEXT_DUE_SQL,
+                &[CLAIM_TTL_MS][..],
+                &["schedules_due", "schedule_occurrences_by_claim"][..],
+            ),
+            (crate::poll::NEXT_DUE_SQL, &[], &["poll_due"]),
+            (crate::intake::NEXT_DUE_SQL, &[], &["deliveries_open"]),
+        ] {
+            let plan: Vec<String> = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(rusqlite::params_from_iter(params), |r| r.get(3))
+                .unwrap()
+                .map(|step| step.unwrap())
+                .collect();
+            for index in indexes {
+                assert!(plan.iter().any(|p| p.contains(index)), "{index}: {plan:?}");
+            }
+        }
+    }
 
     #[test]
     fn overlap_names_round_trip() {

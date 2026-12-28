@@ -41,7 +41,7 @@ These options work with every command that talks to a controller:
 | `--token-file PATH` | `SENTINEL_TOKEN` | A fixed credential instead of a profile. It needs a server and is never refreshed |
 | `--output text\|json\|ndjson` | | [Output](#output); `--json` is short for the second |
 
-A fixed credential wins over a profile, and an option over its variable. A credential never goes to a server it was not issued by: a `--server` that does not match the profile ends the command before it sends anything. Plain `http://` is accepted for loopback only.
+A fixed credential wins over a profile, and an option over its variable. A credential never goes to a server it was not issued by: a `--server` that does not match the profile ends the command before it sends anything. Plain `http://` is accepted for loopback only. For `https://` the authorities in the file `SSL_CERT_FILE` names count, otherwise those the machine trusts, or Mozilla's list on Windows.
 
 `auth logout` revokes the grant on the controller and deletes it here. If the controller cannot be reached, only the local copy goes and the status is 1: the grant then works until it expires or somebody revokes it.
 

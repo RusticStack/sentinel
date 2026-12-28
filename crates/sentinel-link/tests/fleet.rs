@@ -400,6 +400,13 @@ impl WorkerProcess {
         }
     }
 
+    /// What the worker gives up with, unasked.
+    fn ended(mut self) -> Result<(), Error> {
+        let thread = self.thread.take().unwrap();
+        eventually("the worker giving up", || thread.is_finished());
+        thread.join().unwrap()
+    }
+
     fn stop(mut self) -> Result<(), Error> {
         let asked = Instant::now();
         self.handle.stop();
@@ -1033,16 +1040,9 @@ fn revoking_a_connected_worker_ends_its_session_and_fences_its_work() {
         Some(sentinel_core::FailureClass::Reconciled)
     );
     assert!(d.held(worker).is_empty());
-    // The worker redials after its shortest back-off and is told why it is refused, not just that it is.
-    eventually("the redial refused as revoked", || {
-        d.controller()
-            .stats()
-            .revoked_refused
-            .load(Ordering::SeqCst)
-            >= 1
-    });
-    let process = processes.pop().unwrap();
-    let outcome = process.stop();
+    // The worker redials after its shortest back-off and is told why it is refused, not just that it is. The
+    // controller's count does not show that: it has the worker's bulk connection as well.
+    let outcome = processes.pop().unwrap().ended();
     assert!(
         matches!(outcome, Err(Error::Rejected(session::Rejection::Revoked))),
         "{outcome:?}"
@@ -1079,11 +1079,14 @@ fn a_revocation_the_heartbeat_meets_first_is_counted() {
         recorder,
     );
     let stats = d.controller().stats();
-    eventually("the redial refused as revoked", || {
-        stats.revoked_refused.load(Ordering::SeqCst) == 1
+    let outcome = process.ended();
+    assert!(
+        matches!(outcome, Err(Error::Rejected(session::Rejection::Revoked))),
+        "{outcome:?}"
+    );
+    eventually("the session counted", || {
+        stats.revoked_sessions.load(Ordering::SeqCst) == 1
     });
-    assert_eq!(stats.revoked_sessions.load(Ordering::SeqCst), 1);
-    let _ = process.stop();
 }
 
 fn noise_of(n: usize) -> String {

@@ -4,7 +4,7 @@
 use std::fs;
 
 use super::Site;
-use crate::host::{Host, Layout, Result, State, at, directory, must, replace};
+use crate::host::{Host, Layout, Result, State, at, directory, must, replace, staged};
 
 const CADDYFILE: &str = include_str!("../../../../examples/Caddyfile");
 const NGINX: &str = include_str!("../../../../examples/sentinel.nginx.conf");
@@ -92,6 +92,9 @@ pub fn take_down(layout: &Layout, host: &mut dyn Host, state: &State) {
             let _ = replace(&main, rest.as_bytes(), 0o644);
         }
     }
-    let _ = fs::remove_file(dir.join("sentinel.caddyfile"));
+    let site = dir.join("sentinel.caddyfile");
+    for path in [staged(&main), staged(&site), site] {
+        let _ = fs::remove_file(path);
+    }
     host.run(&["systemctl", "reload-or-restart", "caddy"]);
 }

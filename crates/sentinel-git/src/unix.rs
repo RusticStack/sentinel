@@ -102,17 +102,20 @@ impl ExitWatch {
     }
 }
 
+/// Waits for the child until `until`, and with `cancelable` only as long as a cancel may go unnoticed.
 pub fn wait_step(
     child: &mut Child,
     watch: &ExitWatch,
     until: Instant,
+    cancelable: bool,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
     if let Some(status) = child.try_wait()? {
         return Ok(Some(status));
     }
     let now = Instant::now();
     if now < until {
-        watch.park((until - now).min(CHECK));
+        let left = until - now;
+        watch.park(if cancelable { left.min(CHECK) } else { left });
     }
     child.try_wait()
 }
@@ -303,7 +306,17 @@ pub(crate) fn run_capped(
         .stderr(Stdio::piped())
         .process_group(0);
     die_with_parent(&mut command);
-    let mut child = command.spawn()?;
+    let mut child = command.spawn().map_err(|error| {
+        // A working directory that is gone fails with the same number.
+        let program = error.kind() == std::io::ErrorKind::NotFound
+            && command.get_current_dir().is_none_or(Path::is_dir);
+        if program {
+            let name = command.get_program().display();
+            Error::Preparation(format!("this machine has no `{name}` program"))
+        } else {
+            Error::Io(error)
+        }
+    })?;
     let overflow = max_payload.map(|limit| {
         Arc::new(Overflow {
             limit,
@@ -320,7 +333,7 @@ pub(crate) fn run_capped(
     let stderr = drain(child.stderr.take().expect("piped"), Capture::Tail);
     let watch = ExitWatch::of(&child);
     let status = loop {
-        match wait_step(&mut child, &watch, deadline) {
+        match wait_step(&mut child, &watch, deadline, true) {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(error) => {
@@ -1502,6 +1515,20 @@ mod tests {
 
     fn soon() -> std::time::Instant {
         std::time::Instant::now() + std::time::Duration::from_secs(30)
+    }
+
+    #[test]
+    fn a_machine_without_git_is_told_so() {
+        let refused = |command| {
+            super::run(command, soon(), "probe")
+                .unwrap_err()
+                .to_string()
+        };
+        let absent = refused(std::process::Command::new("no-such-git"));
+        assert_eq!(absent, "git: this machine has no `no-such-git` program");
+        let mut elsewhere = sh("true");
+        elsewhere.current_dir("/nonexistent");
+        assert!(refused(elsewhere).starts_with("io: "));
     }
 
     #[test]

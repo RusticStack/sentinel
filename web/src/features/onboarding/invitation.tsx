@@ -3,12 +3,14 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { SignIn } from "@/app/(auth)/login/sign-in";
 import { explain, post } from "@/api/browser";
 import type { InvitationOutcome } from "@/api/types";
+import { BusyButton } from "@/components/form/busy-button";
+import { FormProblem } from "@/components/form/form-problem";
+import { useForm } from "@/components/form/use-form";
+import { Lead, Phase, Reading } from "@/components/page/phase";
+import { Button, buttonVariants } from "@/components/ui/button";
+import { Link } from "@/components/ui/link";
 import { tooMany } from "@/lib/format";
 import { stashInvitation, takeFragmentToken, unstashInvitation } from "@/lib/one-time";
-import { Button, buttonLook } from "@/ui/button";
-import { FormProblem, useForm } from "@/ui/form";
-import { Link } from "@/ui/link";
-import { PhaseTitle } from "@/ui/phase-title";
 import { CheckEmail } from "./check-email";
 import { type SignedUp, SignUp } from "./sign-up";
 
@@ -41,25 +43,18 @@ export function Invitation({ me, github }: { me: string | null; github: boolean 
   };
 
   return (
-    <>
-      <PhaseTitle>{titleOf(state)}</PhaseTitle>
-      <div className="mt-3 space-y-4">{body()}</div>
-    </>
+    <Phase title={titleOf(state)}>{body()}</Phase>
   );
 
   function body(): ReactNode {
     switch (state.phase) {
       case "reading":
-        return (
-          <p role="status" className="text-quiet">
-            Reading the invitation…
-          </p>
-        );
+        return <Reading>Reading the invitation…</Reading>;
       case "missing":
         return (
           <p>
             Part of the link is missing. Open it again from your invitation, or copy all of it into the address bar. It ends with{" "}
-            <code className="font-mono text-small">#token=</code> and a long code.
+            <code className="font-mono text-xs">#token=</code> and a long code.
           </p>
         );
       case "ready":
@@ -75,7 +70,7 @@ export function Invitation({ me, github }: { me: string | null; github: boolean 
           <>
             <p>It may have expired, been used or been withdrawn. Or it was sent to another address than the one your account has confirmed.</p>
             <p>If you have another account, sign in with that one and open the link again. Otherwise ask whoever invited you for a new invitation.</p>
-            <GoOn>Go to runs</GoOn>
+            <GoOn>Go to the overview</GoOn>
           </>
         );
       case "done":
@@ -83,7 +78,7 @@ export function Invitation({ me, github }: { me: string | null; github: boolean 
         return (
           <>
             <p>{state.outcome.status === "already_member" ? "Your account belongs to this organization. The invitation was not used up." : "You now see the runs of its repositories."}</p>
-            <GoOn>Go to runs</GoOn>
+            <GoOn>Go to the overview</GoOn>
           </>
         );
     }
@@ -91,7 +86,7 @@ export function Invitation({ me, github }: { me: string | null; github: boolean 
 }
 
 const GoOn = ({ children }: { children: string }) => (
-  <Link href="/" className={buttonLook("primary", "w-full")}>
+  <Link href="/" className={buttonVariants({ variant: "primary", size: "lg", className: "w-full" })}>
     {children}
   </Link>
 );
@@ -112,16 +107,16 @@ function Accept({ me, token, onLeave, onDone }: { me: string; token: string; onL
   }
 
   return (
-    <form {...form} className="space-y-4">
-      <p>
-        You can join an organization on this deployment as <strong className="break-words">{me}</strong>. An invitation sent to an email address is only
+    <form {...form} className="flex flex-col gap-4">
+      <Lead>
+        You can join an organization on this deployment as <strong className="font-medium text-foreground wrap-anywhere">{me}</strong>. An invitation sent to an email address is only
         for the account that holds this address.
-      </p>
+      </Lead>
       <FormProblem>{problems.form}</FormProblem>
-      <Button type="submit" look="primary" busy={busy} className="w-full">
+      <BusyButton type="submit" variant="primary" size="lg" busy={busy} className="mt-1 w-full">
         {busy ? "Accepting…" : "Accept the invitation"}
-      </Button>
-      <Button className="w-full" onClick={switchAccount}>
+      </BusyButton>
+      <Button size="lg" className="-mt-1.5 w-full" onClick={switchAccount}>
         Use another account
       </Button>
     </form>
@@ -132,11 +127,11 @@ function Arrive({ github, token, onLeave, onSignedUp }: { github: boolean; token
   const [known, setKnown] = useState(false);
   return (
     <>
-      <p>{known ? "Sign in to accept the invitation." : "Create an account with the address the invitation was sent to."}</p>
+      <Lead>{known ? "Sign in to accept the invitation." : "Create an account with the address the invitation was sent to."}</Lead>
       {known ? <SignIn next={HERE} github={github} onLeave={onLeave} /> : <SignUp invitation={token} onDone={onSignedUp} />}
-      <button type="button" className="min-h-6 text-small underline" onClick={() => setKnown(!known)}>
+      <Button size="lg" className="-mt-1.5 w-full" onClick={() => setKnown(!known)}>
         {known ? "I have no account yet" : "I already have an account"}
-      </button>
+      </Button>
     </>
   );
 }

@@ -14,9 +14,8 @@ The four gates and their latest results are in [performance](docs/performance.md
 ## Under way
 
 - [ ] The web interface on its new design.
-- [ ] Every stored and sent format at version 1, with one database baseline.
-- [ ] Administration through the running controller, supervised parts, and one command that installs the server.
-- [ ] Repositories added from the interface, a first pipeline suggested, image tags resolved to digests.
+- [ ] Organizations on one deployment cannot notice each other: a GitHub App for each, shares of a worker, and a test that compares what one sees with and without the other.
+- [ ] A worker is added with one command, and it is asked whether its jobs may use the network.
 - [ ] Jobs lost to an infrastructure fault run again by themselves.
 
 ## To prove outside the tests
@@ -24,11 +23,11 @@ The four gates and their latest results are in [performance](docs/performance.md
 - [ ] Runner mode with a real private GitHub repository ([what it has to show](docs/runner-mode.md)).
 - [ ] The worker installer on real machines: install, reboot, upgrade, uninstall, on x86_64 and arm64.
 - [ ] MicroVM start times and capacity, and the pilot lanes in microVMs beside containers.
-- [ ] A backup and restore of 100 GiB, and what an idle controller and worker use.
+- [ ] A backup and restore of 100 GiB.
 
 ## Before the release
 
-- [ ] Documentation: one page per kind of reader.
+- [ ] A file system of a fixed size for the data of jobs, set up by the installer, so that they cannot fill the machine.
 - [ ] Split the largest modules of the worker link and the store.
 - [ ] Release qualification on a disposable machine ([how](docs/releasing.md#qualify-a-release)).
 - [ ] Polling a generic Git repository: find out why a run once kept retrying `source_unreachable` for a commit that could be fetched by hand (`scripts/git-fixtures/controller-run.sh` sets the scene).

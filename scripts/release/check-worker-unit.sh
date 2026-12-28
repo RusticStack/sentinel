@@ -72,7 +72,7 @@ echo "ok  systemd-analyze security: overall exposure $exposure (limit $max_expos
 # 3. The unit in the user instance. `%S` is the user's state directory root.
 mkdir -p "$userdir" "$state"
 chmod 0700 "$state"
-# PrivateTmp hides /var/tmp, where the binary may have been built.
+# TemporaryFileSystem hides /var/tmp, where the binary may have been built.
 install -m 0755 "$bin" "$state/sentinel"
 data=%S/$name/data
 cat >"$state/worker.toml" <<EOF
@@ -99,12 +99,12 @@ EOF
 # an unprivileged user namespace of its own, and the setuid newuidmap/newgidmap
 # helpers refuse to write id maps from there, so rootless Podman cannot start in
 # it ("cannot clone: Operation not permitted"). The executor step therefore drops
-# ProtectSystem, ProtectHome, PrivateTmp and PrivateMounts; a system unit has no
+# ProtectSystem, ProtectHome, TemporaryFileSystem and PrivateMounts; a system unit has no
 # such namespace (docs/deployment.md).
 make_copy() {
   local drop=() rw='\nReadWritePaths=%t'
   if [ "${3:-}" != mounts ]; then
-    drop=(-e '/^ProtectSystem=/d' -e '/^ProtectHome=/d' -e '/^PrivateTmp=/d' -e '/^PrivateMounts=/d')
+    drop=(-e '/^ProtectSystem=/d' -e '/^ProtectHome=/d' -e '/^TemporaryFileSystem=/d' -e '/^PrivateMounts=/d')
     rw=
   fi
   sed "${drop[@]}" \

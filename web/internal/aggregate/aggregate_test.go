@@ -1,6 +1,7 @@
 package aggregate
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -54,6 +55,9 @@ func serve(t *testing.T, c *controller, clientHeader string) *httptest.Server {
 	server := New(upstream.URL, clientHeader)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /run/{id}", server.Run)
+	mux.HandleFunc("GET /shell", server.Shell)
+	mux.HandleFunc("GET /work", server.Work)
+	mux.HandleFunc("GET /workers", server.Workers)
 	front := httptest.NewServer(mux)
 	t.Cleanup(front.Close)
 	return front
@@ -110,16 +114,19 @@ func equal(t *testing.T, what string, got, want any) {
 func aRun() *controller {
 	run := "/api/v1/runs/" + runName
 	return &controller{broken: map[string]int{}, answers: map[string]string{
-		run: `{"jobs":[
+		run: `{"repository":{"tenant":"acme","name":"app"},"ref":"refs/heads/main","pr":7,"jobs":[
 			{"id":"job_1","name":"lint","state":"passed","terminal":true,"attempt":"att_1"},
-			{"id":"job_2","name":"test","state":"failed","terminal":true,"attempt":"att_2"},
+			{"id":"job_2","name":"test","state":"failed","terminal":true,"attempt":"att_2","failure":{"test":"a::b"}},
 			{"id":"job_3","name":"build","state":"running","terminal":false,"attempt":"att_3"},
 			{"id":"job_4","name":"ship","state":"skipped","terminal":true,"attempt":null}]}`,
-		run + "/pipeline":                `{"jobs":[{"name":"lint"}]}`,
-		run + "/artifacts":               `{"artifacts":[{"id":"a"}]}`,
-		"/api/v1/attempts/att_1/summary": `{"present":true,"caches":[]}`,
-		"/api/v1/attempts/att_2/summary": `{"present":true,"caches":[]}`,
-		"/api/v1/attempts/att_2/failure": `{"schema":"sentinel.failure/1"}`,
+		run + "/pipeline":                       `{"jobs":[{"name":"lint"}]}`,
+		run + "/artifacts":                      `{"artifacts":[{"id":"a"}]}`,
+		"/api/v1/attempts/att_1/summary":        `{"present":true,"caches":[]}`,
+		"/api/v1/attempts/att_2/summary":        `{"present":true,"caches":[]}`,
+		"/api/v1/attempts/att_2/steps":          `{"present":true,"steps":[{"id":"unit"}]}`,
+		"/api/v1/tenants/acme/repos/app/runs":   `{"runs":[{"id":"run_a"}]}`,
+		"/api/v1/tenants/acme/repos/app/flakes": `{"tests":[]}`,
+		"/api/v1/runs":                          `{"runs":[{"id":"run_b"}]}`,
 	}}
 }
 
@@ -130,23 +137,43 @@ func TestRunBringsEveryPart(t *testing.T) {
 	equal(t, "cache", header.Get("Cache-Control"), "private, no-store")
 	equal(t, "pipeline", dig(t, body, "pipeline", "value", "jobs", 0, "name"), "lint")
 	equal(t, "artifact", dig(t, body, "artifacts", "value", "artifacts", 0, "id"), "a")
-	equal(t, "failures", len(dig(t, body, "failures").([]any)), 1)
-	equal(t, "failure", dig(t, body, "failures", 0, "failure", "value", "schema"), "sentinel.failure/1")
-	equal(t, "failed job", dig(t, body, "failures", 0, "name"), "test")
+	equal(t, "steps", len(dig(t, body, "steps").([]any)), 1)
+	equal(t, "step", dig(t, body, "steps", 0, "part", "value", "steps", 0, "id"), "unit")
+	equal(t, "failed job", dig(t, body, "steps", 0, "name"), "test")
+	equal(t, "recent", dig(t, body, "recent", "value", "runs", 0, "id"), "run_a")
+	equal(t, "passed", dig(t, body, "passed", "value", "runs", 0, "id"), "run_b")
+	equal(t, "flaky", dig(t, body, "flaky", "ok"), true)
 	equal(t, "caches", len(dig(t, body, "caches").([]any)), 2)
+}
+
+func TestTheRunsBesideItAreOfItsPullRequestBranchOrRepository(t *testing.T) {
+	for ref, want := range map[string]string{`"ref":"refs/heads/a&b","pr":7`: "pr=7", `"ref":"refs/heads/a&b","pr":null`: "ref=refs%2Fheads%2Fa%26b", `"ref":null,"pr":null`: ""} {
+		c := aRun()
+		path := "/api/v1/runs/" + runName
+		c.answers[path] = strings.Replace(c.answers[path], `"ref":"refs/heads/main","pr":7`, ref, 1)
+		ask(t, serve(t, c, "").URL+"/run/"+runName, nil)
+		for _, r := range c.requests {
+			if r.URL.Path == "/api/v1/tenants/acme/repos/app/runs" && !strings.HasSuffix(r.URL.RawQuery, want) {
+				t.Errorf("%s asked for %s", ref, r.URL.RawQuery)
+			}
+			if r.URL.Path == "/api/v1/runs" && (want == "" || r.URL.Query().Get("branch") != "a&b" || r.URL.Query().Get("repository") != "acme/app") {
+				t.Errorf("%s asked for %s", ref, r.URL.RawQuery)
+			}
+		}
+	}
 }
 
 func TestAPartThatFailsSaysSoAndLeavesTheOthers(t *testing.T) {
 	c := aRun()
 	c.broken["/api/v1/runs/"+runName+"/artifacts"] = 500
-	c.broken["/api/v1/attempts/att_2/failure"] = 503
+	c.broken["/api/v1/attempts/att_2/steps"] = 503
 	front := serve(t, c, "")
 	status, body, _ := ask(t, front.URL+"/run/"+runName, nil)
 	equal(t, "status", status, 200)
 	equal(t, "artifacts", dig(t, body, "artifacts", "ok"), false)
 	equal(t, "artifacts status", dig(t, body, "artifacts", "error", "status"), 500)
 	equal(t, "message", dig(t, body, "artifacts", "error", "message"), "the store is unavailable")
-	equal(t, "failure", dig(t, body, "failures", 0, "failure", "error", "status"), 503)
+	equal(t, "steps", dig(t, body, "steps", 0, "part", "error", "status"), 503)
 	equal(t, "pipeline", dig(t, body, "pipeline", "ok"), true)
 }
 
@@ -215,11 +242,40 @@ func TestARunOfManyJobsIsBounded(t *testing.T) {
 	}
 	c.answers["/api/v1/runs/"+runName] = `{"jobs":[` + strings.Join(jobs, ",") + `]}`
 	_, body, _ := ask(t, serve(t, c, "").URL+"/run/"+runName, nil)
-	equal(t, "failures", len(body["failures"].([]any)), maxFailures)
-	equal(t, "omitted", body["omitted"], 60-maxFailures)
+	equal(t, "steps", len(body["steps"].([]any)), maxSteps)
+	equal(t, "flaky", body["flaky"], nil)
+	equal(t, "passed", body["passed"], nil)
 	equal(t, "caches", len(body["caches"].([]any)), maxCaches)
-	equal(t, "reads", len(c.requests), 3+maxFailures+maxCaches)
+	equal(t, "reads", len(c.requests), 4+maxSteps+maxCaches)
 	if top := c.top.Load(); top > readsAtOnce {
 		t.Errorf("%d reads at once, at most %d are allowed", top, readsAtOnce)
 	}
+}
+
+func TestOneSessionLeavesASlotToTheOthers(t *testing.T) {
+	slots := newShares(readsAtOnce)
+	stalled, stop := context.WithCancel(t.Context())
+	var asked sync.WaitGroup
+	held := make(chan struct{}, 3*readsAtOnce)
+	for range 3 * readsAtOnce {
+		asked.Go(func() {
+			if _, err := slots.take(stalled, "a"); err == nil {
+				held <- struct{}{}
+			}
+		})
+	}
+	for range readsAtOnce - 1 {
+		<-held
+	}
+	short, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	giveBack, err := slots.take(short, "b")
+	if err != nil {
+		t.Fatal("another session waits for the one that took every slot")
+	}
+	giveBack()
+	stop()
+	asked.Wait()
+	equal(t, "more slots of one session", len(held), 0)
+	equal(t, "sessions kept", len(slots.sessions), 1)
 }

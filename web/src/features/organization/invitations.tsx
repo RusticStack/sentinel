@@ -1,132 +1,92 @@
 "use client";
 import { lazy, Suspense, useState } from "react";
 import type { Invitation } from "@/api/administration";
-import { emailProblem } from "@/lib/fields";
-import { utc } from "@/lib/format";
-import { Button } from "@/ui/button";
-import { Field } from "@/ui/field";
-import { type Problems, useForm } from "@/ui/form";
-import { Choices, Form } from "@/ui/form-parts";
-import { ShowOnce } from "@/ui/show-once";
-import { StateMark } from "@/ui/state";
-import { Actions, Cell, Name, Row, Table } from "@/ui/table";
-import { toast } from "@/ui/toast";
-import { why } from "@/ui/use-change";
-import { useAccessChange } from "./reason";
-import { ROLES, roleName } from "./words";
+import { why } from "@/components/form/use-change";
+import { type Column, DataTable } from "@/components/table/data-table";
+import { Ago } from "@/components/time/elapsed";
+import { Button } from "@/components/ui/button";
+import { MailIcon } from "@/components/ui/icons";
+import { count, utc } from "@/lib/format";
+import { ReasonQuestion, useAccessChange } from "./reason";
+import { invitationsPath, roleName } from "./words";
 
-const Confirm = lazy(() => import("@/ui/confirm"));
-const DAY_SECS = 86_400;
-const pathOf = (slug: string) => `/api/v1/tenants/${encodeURIComponent(slug)}/invitations`;
+const Confirm = lazy(() => import("@/components/form/confirm"));
 
-export function Invite({ slug }: { slug: string }) {
-  const { busy, send } = useAccessChange();
-  const { form, problems } = useForm(submit);
-  const [link, setLink] = useState<{ email: string; url: string } | null>(null);
+const DAY_MS = 86_400_000;
+const ENDED: Record<Exclude<Invitation["state"], "pending">, string> = { redeemed: "Accepted", revoked: "Withdrawn", expired: "Expired" };
+const invited = ({ email }: Invitation) => email ?? "Anybody with the link";
 
-  async function submit(values: Record<string, string>, target: HTMLFormElement): Promise<Problems | void> {
-    const email = (values.email ?? "").trim();
-    const wrong = emailProblem(email);
-    if (wrong) return { email: wrong };
-    const result = await send<{ delivery: "email" | "link"; token?: string }>("invite", pathOf(slug), {
-      body: { email, role: values.role, expires_in_secs: Number(values.days) * DAY_SECS },
-    });
-    if (!result.ok) return { form: why(result.error) };
-    const { delivery, token } = result.value;
-    if (delivery === "link" && token) setLink({ email, url: `${location.origin}/invitations/accept#token=${token}` });
-    else toast("done", `The invitation is on its way to ${email}.`);
-    target.reset();
-  }
+const left = (ms: number) => (ms >= DAY_MS ? count(Math.floor(ms / DAY_MS), "day") : count(Math.max(1, Math.floor(ms / 3_600_000)), "hour"));
 
-  return (
-    <>
-      <Form {...form} label="Invite somebody" error={problems.form}>
-        <div className="grid max-w-xl gap-4 sm:grid-cols-[minmax(0,1fr)_10rem]">
-          <Field label="Email address" error={problems.email}>
-            {(wiring) => <input {...wiring} name="email" type="email" autoComplete="off" autoCapitalize="none" spellCheck={false} className="field" />}
-          </Field>
-          <Field label="Works for">
-            {(wiring) => (
-              <select {...wiring} name="days" defaultValue="7" className="field">
-                <option value="1">1 day</option>
-                <option value="7">7 days</option>
-                <option value="30">30 days</option>
-              </select>
-            )}
-          </Field>
-        </div>
-        <Choices legend="Role" name="role" options={ROLES} chosen="reader" />
-        <Button type="submit" look="primary" busy={busy === "invite"}>
-          {busy === "invite" ? "Inviting…" : "Invite"}
-        </Button>
-      </Form>
-      {link ? (
-        <ShowOnce
-          title={`Send this link to ${link.email}`}
-          lead="This controller does not send email, so you have to. The link is shown only now, and works only for the account that confirms this address."
-          secrets={[link.url]}
-          file="sentinel-invitation.txt"
-          onDone={() => setLink(null)}
-        />
-      ) : null}
-    </>
-  );
-}
-
-const LOOK: Record<Invitation["state"], { mark: string; text: string }> = {
-  pending: { mark: "queued", text: "Not used yet" },
-  redeemed: { mark: "passed", text: "Accepted" },
-  revoked: { mark: "canceled", text: "Withdrawn" },
-  expired: { mark: "skipped", text: "Expired" },
-};
-
-export function InvitationTable({ slug, invitations }: { slug: string; invitations: Invitation[] }) {
+export function InvitationTable({ slug, invitations, now }: { slug: string; invitations: Invitation[]; now: number }) {
   const { send } = useAccessChange();
   const [ending, setEnding] = useState<Invitation | null>(null);
+  const columns: Column<Invitation>[] = [
+    {
+      head: "Address",
+      width: "md:w-[42%]",
+      cell: (invitation) => (
+        <span title={invited(invitation)} className={`block truncate ${invitation.state === "pending" ? "" : "font-normal text-muted-foreground"}`}>
+          {invited(invitation)}
+        </span>
+      ),
+    },
+    { head: "Role", width: "md:w-36", cell: ({ role }) => roleName(role) },
+    {
+      head: "State",
+      cell: ({ state, expires_ms }) =>
+        state === "pending" ? (
+          <span title={utc(expires_ms)}>{left(expires_ms - now)} left</span>
+        ) : state === "expired" ? (
+          <>
+            Expired <Ago ms={expires_ms} />
+          </>
+        ) : (
+          ENDED[state]
+        ),
+    },
+    {
+      head: "Actions",
+      silent: true,
+      width: "w-32",
+      align: "end",
+      phone: "side",
+      cell: (invitation) =>
+        invitation.state === "pending" ? (
+          <Button size="sm" variant="ghost" className="-my-1 -mr-2.5" onClick={() => setEnding(invitation)}>
+            Withdraw<span className="sr-only"> the invitation of {invited(invitation)}</span>
+          </Button>
+        ) : null,
+    },
+  ];
+  const pending = invitations.filter(({ state }) => state === "pending");
+  const past = invitations.filter(({ state }) => state !== "pending");
   return (
     <>
-      <Table caption={`Invitations to ${slug}`} columns={["Invited", "Role", "State", "Expires", { label: "Actions", silent: true }]}>
-        {invitations.map((invitation) => {
-          const who = invitation.email ?? "Anybody with the link";
-          const { mark, text } = LOOK[invitation.state];
-          return (
-            <Row key={invitation.id}>
-              <Name>
-                <span className="break-all">{who}</span>
-              </Name>
-              <Cell label="Role">{roleName(invitation.role)}</Cell>
-              <Cell label="State">
-                <span className="inline-flex items-center gap-1.5">
-                  <StateMark state={mark} />
-                  {text}
-                </span>
-              </Cell>
-              <Cell label="Expires">
-                <time dateTime={new Date(invitation.expires_ms).toISOString()}>{utc(invitation.expires_ms)}</time>
-              </Cell>
-              <Actions>
-                {invitation.state === "pending" ? (
-                  <Button onClick={() => setEnding(invitation)}>
-                    Withdraw<span className="sr-only"> the invitation of {who}</span>
-                  </Button>
-                ) : null}
-              </Actions>
-            </Row>
-          );
-        })}
-      </Table>
+      <DataTable
+        label={`Invitations to ${slug}`}
+        columns={columns}
+        rowKey={({ id }) => id}
+        mark={() => <MailIcon className="text-faint" />}
+        groups={[
+          { key: "pending", head: "Not used yet", count: pending.length, rows: pending },
+          { key: "past", head: "Ended", count: past.length, rows: past },
+        ].filter(({ rows }) => rows.length)}
+      />
       <Suspense fallback={null}>
         {ending ? (
           <Confirm
             title={`Withdraw the invitation of ${ending.email ?? "anybody with the link"}?`}
             action="Withdraw"
             onConfirm={async () => {
-              const result = await send("withdraw", `${pathOf(slug)}/${ending.id}`, { method: "DELETE" }, "The invitation no longer works.");
+              const result = await send("withdraw", `${invitationsPath(slug)}/${ending.id}`, { method: "DELETE" }, "The invitation is withdrawn. Its link no longer works.");
               return result.ok ? null : why(result.error);
             }}
             onClose={() => setEnding(null)}
+            question={<ReasonQuestion />}
+            leaves
           >
-            <p>The link stops working at once. You can invite the same person again.</p>
+            <p>Its link stops working at once. You can invite the same person again.</p>
           </Confirm>
         ) : null}
       </Suspense>

@@ -62,13 +62,14 @@ Maintainers run tests on Linux verification hosts, not on their own machines:
 scripts/verify/on-host.sh NAME 'cargo nextest run --locked --all-features -p sentinel-store --test dispatch'
 ```
 
-The script ships the working tree, uncommitted changes included, and runs the command as an unprivileged account at idle priority. `NAME` keeps its own incremental build. `-H` picks the host, `-x` waits for it alone, for measurements. The addresses are in `.env`, which Git ignores; [`.env.example`](../.env.example) lists the names. The hosts also run production services, so nothing on them is touched any other way.
+The script ships the working tree, uncommitted changes included, and runs the command as an unprivileged account at idle priority. `NAME` keeps its own incremental build and takes what another name has compiled from a cache on the host ([mbx](https://mr-boxington.jdx.dev)), which has a fixed size. `-p` builds without the cache, for the suite before a merge; `-d NAME` removes what a name left behind. `-H` picks the host, `-x` waits for it alone, for measurements. The addresses are in `.env`, which Git ignores; [`.env.example`](../.env.example) lists the names. The hosts also run production services, so nothing on them is touched any other way.
 
 | `-H` | Host |
 |---|---|
 | `kvm` (default) | x86_64 with KVM: everything, microVMs included |
 | `reference` | x86_64 without KVM |
 | `arm64` | arm64 without KVM |
+| `local` | A machine of your own, over SSH or a WSL 2 distribution with systemd on Windows |
 
 [`bench/hosts/align-toolchain.sh`](../bench/hosts/align-toolchain.sh) prepares a host.
 
@@ -84,6 +85,7 @@ They are `#[ignore]`d with the reason, so a normal run reports them as skipped. 
 | `-p sentinel-worker --test crash_consistency` | `strace` and `SENTINEL_CRASH_TESTS=1`: a crash at every point of a log's life |
 | the same, `power_cut_on_dm_flakey` | root, `dm-flakey` and `SENTINEL_POWER_LOSS_TESTS=1`: real power cuts, on a machine of your own |
 | `-p sentinel-api --test history` | a host to itself (`-x`): a latency budget |
+| `scripts/verify/install-proof.py` | `/dev/kvm` and rootless Podman: the installers on [fresh virtual machines](releasing.md#on-fresh-machines) |
 | `scripts/git-fixtures/run.sh exercise` | rootless Podman: hooks of real [Git forges](../scripts/git-fixtures/README.md) |
 | browser tests | below |
 
@@ -99,7 +101,24 @@ scripts/verify/on-host.sh NAME '
   cargo test --locked --all-features -p sentinel-api --test web_browser -- --ignored the_web_interface'
 ```
 
+The fake controller only confirms what its authors believe. Before a release, and after a change of the API or of the pages that follow a run, drive a whole deployment as well: a new controller is set up in the browser, a worker with rootless Podman joins, and jobs that pass, fail, are canceled and find no worker come from pushes to a Git server over SSH. It needs the built interface, rootless Podman, `git`, `curl` and `sshd`, and removes everything it made. `KEEP=1` leaves it running at the end, to look around.
+
+```sh
+scripts/verify/on-host.sh NAME '
+  pnpm -C web install --frozen-lockfile && pnpm -C web build
+  cargo build --locked --all-features -p sentinel
+  node web/test/deployment.ts target/debug/sentinel'
+```
+
 There is no Chromium for Linux on arm64 that they could use.
+
+`web/test/fixtures/answers.json` has an example of what the controller answers to each read of the interface. A Rust test keeps it current, and the unit tests hold the types in `web/src/api` and the fake controller to it. After a change to an answer, on a Linux machine:
+
+```sh
+SENTINEL_WRITE_ANSWERS=1 cargo nextest run --locked --all-features -p sentinel-api --test overview web_interface_is
+```
+
+Only examples whose fields changed are written anew. A new read needs a line in `crates/sentinel-api/tests/support/web_answers.rs`.
 
 ## What CI proves
 

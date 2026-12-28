@@ -167,7 +167,7 @@ fn remaining(expires_ms: u64, now: u64) -> String {
 
 fn check_agent() -> ureq::Agent {
     ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
+        crate::client::agent_config()
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_global(Some(CHECK_TIMEOUT))

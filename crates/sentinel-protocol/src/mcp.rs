@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use serde_json::{Map, Value, json};
 
@@ -865,13 +865,15 @@ pub fn read_resource(uri: &str) -> Option<Value> {
 }
 
 pub fn tools_list_json() -> &'static str {
-    static TEXT: OnceLock<String> = OnceLock::new();
-    TEXT.get_or_init(|| json!({ "tools": tool_definitions() }).to_string())
+    static TEXT: LazyLock<String> =
+        LazyLock::new(|| json!({ "tools": tool_definitions() }).to_string());
+    &TEXT
 }
 
 pub fn resources_list_json() -> &'static str {
-    static TEXT: OnceLock<String> = OnceLock::new();
-    TEXT.get_or_init(|| json!({ "resources": resource_definitions() }).to_string())
+    static TEXT: LazyLock<String> =
+        LazyLock::new(|| json!({ "resources": resource_definitions() }).to_string());
+    &TEXT
 }
 
 pub fn read_resource_json(uri: &str) -> Option<&'static str> {
