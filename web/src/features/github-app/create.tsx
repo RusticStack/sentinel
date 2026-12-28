@@ -2,22 +2,25 @@
 import { useEffect, useRef, useState } from "react";
 import { explain, post } from "@/api/browser";
 import type { GithubApp, GithubManifest } from "@/api/types";
+import { BusyButton } from "@/components/form/busy-button";
+import { Choices } from "@/components/form/choices";
+import { Field } from "@/components/form/field";
+import { FormProblem } from "@/components/form/form-problem";
+import { withStepUp } from "@/components/form/step-up";
+import { useForm } from "@/components/form/use-form";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
 import { tooMany } from "@/lib/format";
 import { CREATE_REFUSAL, isGithubLogin } from "@/lib/github-app";
-import { Button } from "@/ui/button";
-import { Checkbox, Choices } from "@/ui/choices";
-import { Field } from "@/ui/field";
-import { FormProblem, useForm } from "@/ui/form";
-import { withStepUp } from "@/ui/step-up";
 
 export function CreateApp() {
-  const [owner, setOwner] = useState<"organization" | "user">("organization");
+  const [owner, setOwner] = useState("organization");
   const [manifest, setManifest] = useState<GithubManifest | null>(null);
   const handover = useRef<HTMLFormElement>(null);
   const { form, busy, problems } = useForm(async ({ login = "", shared }) => {
     if (owner === "organization" && !isGithubLogin(login.trim())) return { login: "Enter the organization's name as it is in its GitHub address, such as my-org." };
     const result = await withStepUp(() =>
-      post<GithubManifest>("/api/v1/github/app/manifest", { owner: owner === "user" ? { kind: owner } : { kind: owner, login: login.trim() }, public: Boolean(shared) }),
+      post<GithubManifest>("/api/v1/github/app/manifest", { owner: owner === "user" ? { kind: "user" } : { kind: "organization", login: login.trim() }, public: Boolean(shared) }),
     );
     if (result.ok) return setManifest(result.value);
     const { error } = result;
@@ -30,31 +33,33 @@ export function CreateApp() {
   }, [manifest]);
   return (
     <>
-      <form {...form} className="space-y-5">
+      <form {...form} className="flex flex-col gap-5">
         <Choices
           name="owner"
           legend="Who owns the App on GitHub?"
-          value={owner}
-          onChange={setOwner}
+          chosen={owner}
+          onChoose={setOwner}
           options={[
-            { value: "organization", label: "A GitHub organization", description: "You need to be one of its owners." },
-            { value: "user", label: "Your own GitHub account", description: "The one you are signed in to on github.com." },
+            { value: "organization", label: "A GitHub organization", hint: "You need to be one of its owners." },
+            { value: "user", label: "Your own GitHub account", hint: "The one you are signed in to on github.com." },
           ]}
         />
         {owner === "organization" ? (
           <Field label="Organization on GitHub" error={problems.login}>
-            {(wiring) => <input {...wiring} name="login" autoComplete="off" autoCapitalize="none" spellCheck={false} className="field max-w-xs" />}
+            {(wiring) => <Input large {...wiring} name="login" autoComplete="off" autoCapitalize="none" spellCheck={false} className="max-w-80" />}
           </Field>
         ) : null}
-        <Checkbox
-          name="shared"
-          label="Others may install it"
-          description="Needed when more than one GitHub organization or account uses this deployment. Without it, only the owner can install the App."
-        />
+        <label className="flex cursor-pointer items-start gap-2.5">
+          <Checkbox name="shared" className="mt-0.5" />
+          <span className="min-w-0">
+            <span className="block font-medium">Others may install it</span>
+            <span className="block text-xs text-muted-foreground">Needed when more than one GitHub organization or account uses this deployment. Without it, only the owner can install the App.</span>
+          </span>
+        </label>
         <FormProblem>{problems.form}</FormProblem>
-        <Button type="submit" look="primary" busy={busy || manifest !== null}>
+        <BusyButton type="submit" variant="primary" size="lg" busy={busy || manifest !== null} className="self-start">
           {busy || manifest ? "Going to GitHub…" : "Create on GitHub"}
-        </Button>
+        </BusyButton>
       </form>
       {manifest ? (
         <form ref={handover} method="post" action={manifest.action_url} hidden>

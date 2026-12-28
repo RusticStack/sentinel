@@ -170,10 +170,8 @@ fn deployment() -> Api {
             sentinel_auth::sealed::Key::load(&key_path).unwrap(),
         )),
         sessions: local_auth::Policy::default(),
-        github_webhook_secret: None,
         intake: None,
         public_url: None,
-        github_sign_in: None,
         trusted_proxies: sentinel_api::TrustedProxy::loopback(),
     })
     .unwrap();

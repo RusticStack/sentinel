@@ -1,0 +1,54 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { Work } from "../../src/api/aggregate.ts";
+import { firstOf, isSlower, type Need, needsOf, sentenceOf } from "../../src/features/overview/needs.ts";
+
+let clock = 0;
+const run = (id: string, state: string, branch: string, extra = {}) => ({
+  id, state, pr: null, pipeline: "ci", sha: "0".repeat(40), trigger: "push", ref_name: `refs/heads/${branch}`, head_ref: branch, created_ms: ++clock, repository: { tenant: "acme", name: "app" }, ...extra,
+});
+const page = (...runs: object[]) => ({ ok: true, value: { runs, next: null } });
+const work = (parts: object) => parts as unknown as Work;
+const repository = (id: string, extra: object) => ({ id, repository: { tenant: "acme", name: "app" }, branch: "main", state: "passed", usual_ms: null, change_ms: null, ...extra });
+const kinds = (needs: Need[]) => needs.map(({ kind }) => kind);
+
+test("of my branches only the newest run counts, and none while another goes on", () => {
+  assert.deepEqual(kinds(needsOf(work({ mine: page(run("a", "failed", "x"), run("b", "passed", "x")) }))), []);
+  assert.deepEqual(kinds(needsOf(work({ mine: page(run("a", "passed", "x"), run("b", "failed", "x")) }))), ["failed"]);
+  assert.deepEqual(kinds(needsOf(work({ mine: page(run("a", "failed", "x")), active: page(run("b", "running", "x")) }))), []);
+});
+
+test("a main branch that is red is listed once, also when its run is not in hand", () => {
+  const red = run("a", "failed", "main");
+  const repositories = { ok: true, value: { repositories: [repository("r", { state: "failed" })], total: 1 } };
+  const both = needsOf(work({ mine: page(red), failed: [page(red)], repositories }));
+  assert.deepEqual(both.map(({ key }) => key), ["a"]);
+  assert.deepEqual(needsOf(work({ repositories })).map((need) => need.kind === "failed" && need.run), [null]);
+});
+
+test("jobs that waiting will not start are one entry for their run", () => {
+  const job = (name: string, code: string) => ({ job: name, name, run: "r", repo: "x", age_ms: 5, reason: { code } });
+  const needs = needsOf(work({ queue: [{ organization: "acme", ok: true, value: { jobs: [job("a", "label_missing"), job("b", "arch_mismatch"), job("c", "capacity")], total: 3 } }] }));
+  assert.deepEqual(needs.map((need) => need.kind === "stuck" && need.jobs.length), [2]);
+  assert.equal(sentenceOf(needs, null, false), "Two jobs have nowhere to run");
+});
+
+test("the sentence never says that all is well when something was not read", () => {
+  assert.equal(sentenceOf([], { count: 0, more: false }, false), "Nothing needs you");
+  assert.equal(sentenceOf([], { count: 2, more: false }, false), "Nothing needs you, two runs are in progress");
+  assert.equal(sentenceOf([], null, true), "Not everything could be read");
+});
+
+test("a few red branches do not hide the other kinds", () => {
+  const need = (kind: string, key: string) => ({ kind, key }) as unknown as Need;
+  const needs = [...["a", "b", "c", "d", "e", "f"].map((key) => need("failed", key)), need("stuck", "s"), need("storage", "t")];
+  assert.deepEqual(firstOf(needs, 5).map(({ key }) => key), ["a", "b", "c", "s", "t"]);
+});
+
+test("slower is said only of a difference that is one", () => {
+  const of = (usual_ms: number | null, change_ms: number | null) => isSlower(repository("r", { usual_ms, change_ms }) as unknown as Parameters<typeof isSlower>[0]);
+  assert.equal(of(200_000, 80_000), true);
+  assert.equal(of(200_000, 500), false);
+  assert.equal(of(100_000, -80_000), false);
+  assert.equal(of(200_000, null), false);
+});

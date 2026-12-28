@@ -60,9 +60,11 @@ fn fixture() -> Fixture {
     )
     .unwrap();
     auth::create_repo(&tx, alice, tenant, repo, "app", NOW).unwrap();
+    sentinel_store::github_app::stand_in(&tx).unwrap();
     let installation = sources_forge::refresh(
         &tx,
         Snapshot {
+            app: sentinel_store::github_app::stand_in_id(),
             external_id: INSTALLATION,
             account_id: ACCOUNT,
             login: "account",
@@ -189,7 +191,14 @@ fn states(f: &Fixture, run: RunId, jobs: &[JobId]) -> Vec<JobState> {
 
 fn accept(f: &mut Fixture, delivery: &str, digest: u8, event: &Event) -> (String, bool) {
     let tx = f.conn.transaction().unwrap();
-    let out = github_events::accept(&tx, delivery, &[digest; 32], event, NOW);
+    let out = github_events::accept(
+        &tx,
+        sentinel_store::github_app::stand_in_id(),
+        delivery,
+        &[digest; 32],
+        event,
+        NOW,
+    );
     match out {
         Ok(done) => {
             tx.commit().unwrap();
@@ -254,7 +263,14 @@ fn a_receipt_replays_identically_and_a_changed_body_conflicts() {
     assert_eq!(replay, (outcome, true));
     let tx = f.conn.transaction().unwrap();
     assert!(matches!(
-        github_events::accept(&tx, "d-1", &[9; 32], &event, NOW),
+        github_events::accept(
+            &tx,
+            sentinel_store::github_app::stand_in_id(),
+            "d-1",
+            &[9; 32],
+            &event,
+            NOW
+        ),
         Err(Error::Conflict)
     ));
     tx.rollback().unwrap();

@@ -23,7 +23,10 @@ use sentinel_core::{
     GrantId, RepoId, TenantId, UnixMillis, UserId,
     auth::{Audience, Namespace, Permissions as P, Principal, Role, Scopes},
 };
-use sentinel_github::fake::{Account, FakeGithub};
+use sentinel_github::{
+    apps::{Apps, Registered, SignIn},
+    fake::{Account, FakeGithub},
+};
 use sentinel_link::{controller::Controller, identity::Identity};
 use sentinel_protocol::oauth::CLI_CLIENT_ID;
 use sentinel_store::{
@@ -121,24 +124,45 @@ fn deployment_with(github_sign_in: bool) -> Deployment {
     .unwrap();
     controller.set_source_key(Arc::clone(&secret_key));
     let github = github_sign_in.then(|| FakeGithub::start(GITHUB_SECRET));
-    let server = sentinel_api::Server::start(sentinel_api::Config {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        store: Arc::clone(&store),
-        logs: Arc::clone(&logs),
-        objects,
-        controller: controller.handle(),
-        sessions: local_auth::Policy::default(),
-        github_webhook_secret: None,
-        intake: None,
-        public_url: None,
-        github_sign_in: github.as_ref().map(|github| sentinel_api::GithubSignIn {
-            client_id: "Iv1.e2e0123456789".into(),
-            client_secret: GITHUB_SECRET.into(),
-            endpoints: github.endpoints(),
-        }),
-        secret_key: Some(secret_key),
-        trusted_proxies: sentinel_api::TrustedProxy::loopback(),
-    })
+    let apps = Apps::default();
+    if let Some(github) = &github {
+        store
+            .writer()
+            .write(|tx| sentinel_store::github_app::stand_in(tx).map(drop))
+            .unwrap();
+        apps.put(Registered {
+            id: sentinel_store::github_app::stand_in_id(),
+            tenant: None,
+            app: None,
+            webhook_secret: None,
+            sign_in: Some(SignIn {
+                client_id: "Iv1.e2e0123456789".into(),
+                client_secret: GITHUB_SECRET.into(),
+                endpoints: github.endpoints(),
+            }),
+        });
+    }
+    let server = sentinel_api::Server::start_with(
+        sentinel_api::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            store: Arc::clone(&store),
+            logs: Arc::clone(&logs),
+            objects,
+            controller: controller.handle(),
+            sessions: local_auth::Policy::default(),
+            intake: None,
+            public_url: None,
+            secret_key: Some(secret_key),
+            trusted_proxies: sentinel_api::TrustedProxy::loopback(),
+        },
+        sentinel_api::Options {
+            github_app: sentinel_api::GithubAppSetup {
+                apps,
+                ..sentinel_api::GithubAppSetup::default()
+            },
+            ..sentinel_api::Options::default()
+        },
+    )
     .unwrap();
     let base = format!("http://{}", server.local_addr());
     assert_eq!(server.issuer(), base);
@@ -1038,6 +1062,7 @@ fn a_github_only_account_signs_the_cli_in_through_github() {
     let octo = match registration::register(
         &d.store,
         Applicant::External {
+            tenant: None,
             display_name: "Octo",
             provider: "github",
             subject: "4242",

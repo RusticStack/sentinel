@@ -26,7 +26,7 @@ use crate::{
     http::Request,
     interfaces,
     oauth::{self, Budget},
-    worker_setup::{self, Archive, Problem, Script, WorkerSetup, is_worker_name},
+    worker_setup::{self, Archive, JobNetwork, Problem, Script, WorkerSetup, is_worker_name},
 };
 
 /// Worker archives streamed at once, apart from the tenants' own transfers.
@@ -121,6 +121,9 @@ struct IssueBody {
     /// What the controller lists the worker as; the machine's host name when absent.
     #[serde(default)]
     name: Option<String>,
+    /// Only goes into the command: the controller cannot give a worker's jobs the network.
+    #[serde(default)]
+    job_network: Option<JobNetwork>,
     #[serde(default)]
     lifetime_ms: Option<i64>,
     #[serde(default)]
@@ -217,7 +220,7 @@ fn issue(state: &State, request: &mut Request) -> Route {
             "expires_ms": enrollment.expires.0,
             "host": policy_json(&enrollment.policy),
             // Shown once, like the secret it holds.
-            "command": script.command(&secret, body.name.as_deref()),
+            "command": script.command(&secret, body.name.as_deref(), body.job_network),
             "secret": secret,
             "script": { "url": script.url(), "sha256": script.sha256() },
         }),

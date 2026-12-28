@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use sentinel_core::{RepoId, UnixMillis};
+use sentinel_core::{GithubAppId, InstallationId, RepoId, UnixMillis};
 use sentinel_github::{
     app::App,
+    apps::Apps,
     checks::{self as api, Check, Lookup, Refusal},
     http::Client,
 };
@@ -18,7 +19,11 @@ const MAX_PAUSE_MS: i64 = 60 * 60 * 1000;
 /// The first pause after a rate limit that names no time; it doubles while the limit lasts, as GitHub asks.
 const UNTIMED_PAUSE_MS: i64 = 60 * 1000;
 
+/// How long the checks of an App wait whose key does not open: until somebody gives it another.
+const KEYLESS_PAUSE_MS: i64 = 5 * 60 * 1000;
+
 struct CachedToken {
+    installation: InstallationId,
     secret: String,
     expires_ms: i64,
 }
@@ -61,21 +66,21 @@ impl Drop for Secret {
 
 pub struct GithubChecks {
     store: Arc<Store>,
-    app: Arc<App>,
+    apps: Apps,
     client: Client,
     details: Details,
     tokens: HashMap<RepoId, CachedToken>,
     // GitHub rate-limits per installation, which is the lane's throttle scope.
-    installations: HashMap<RepoId, u64>,
+    installations: HashMap<RepoId, InstallationId>,
     /// Rate limits in a row that named no time, per installation.
-    untimed: HashMap<u64, u32>,
+    untimed: HashMap<InstallationId, u32>,
 }
 
 impl GithubChecks {
-    pub fn new(store: Arc<Store>, app: Arc<App>, public_url: Option<String>) -> GithubChecks {
+    pub fn new(store: Arc<Store>, apps: Apps, public_url: Option<String>) -> GithubChecks {
         GithubChecks {
             store,
-            app,
+            apps,
             client: Client::new(),
             details: Details::new(public_url),
             tokens: HashMap::new(),
@@ -84,7 +89,7 @@ impl GithubChecks {
         }
     }
 
-    fn throttled(&mut self, installation: u64, retry_after_ms: Option<i64>) -> Publish {
+    fn throttled(&mut self, installation: InstallationId, retry_after_ms: Option<i64>) -> Publish {
         let pause = retry_after_ms.unwrap_or_else(|| {
             if self.untimed.len() >= MAX_CACHED_TOKENS && !self.untimed.contains_key(&installation)
             {
@@ -97,11 +102,11 @@ impl GithubChecks {
         });
         Publish::Throttled {
             until_ms: UnixMillis::now().0 + pause.clamp(1_000, MAX_PAUSE_MS),
-            scope: installation,
+            scope: scope_of(installation),
         }
     }
 
-    fn remember_installation(&mut self, repo: RepoId, installation: u64) {
+    fn remember_installation(&mut self, repo: RepoId, installation: InstallationId) {
         if self.installations.len() >= MAX_CACHED_TOKENS && !self.installations.contains_key(&repo)
         {
             self.installations.clear();
@@ -111,21 +116,26 @@ impl GithubChecks {
 
     fn token(
         &mut self,
+        app: &App,
         repo: RepoId,
-        installation: u64,
-        account: u64,
-        forge_repo: u64,
-        remote: &str,
+        source: &Source,
         now: UnixMillis,
     ) -> Result<Secret, Publish> {
+        let installation = source.id;
         if let Some(cached) = self.tokens.get(&repo)
+            && cached.installation == installation
             && cached.expires_ms > now.0 + TOKEN_MARGIN_MS
         {
             return Ok(Secret(cached.secret.clone()));
         }
-        let mut token = self
-            .app
-            .checks_token(installation, account, forge_repo, remote, now.0)
+        let mut token = app
+            .checks_token(
+                source.installation,
+                source.account,
+                source.forge_repo,
+                &source.remote,
+                now.0,
+            )
             .map_err(|error| match error {
                 sentinel_github::Error::Config(_) => Publish::Refused {
                     reason: "app_config".into(),
@@ -152,6 +162,7 @@ impl GithubChecks {
         self.tokens.insert(
             repo,
             CachedToken {
+                installation,
                 expires_ms: token.expires_ms,
                 secret: token.secret.clone(),
             },
@@ -189,6 +200,8 @@ impl GithubChecks {
 }
 
 struct Source {
+    app: GithubAppId,
+    id: InstallationId,
     remote: String,
     installation: u64,
     account: u64,
@@ -227,6 +240,8 @@ fn load_source(store: &Store, publication: &checks::Publication) -> Result<Sourc
         });
     }
     Ok(Source {
+        app: grant.app,
+        id: grant.id,
         remote,
         installation: grant.installation,
         account: grant.account,
@@ -234,14 +249,17 @@ fn load_source(store: &Store, publication: &checks::Publication) -> Result<Sourc
     })
 }
 
-const UNKNOWN_SCOPE: u64 = u64::MAX;
+const UNKNOWN_SCOPE: u128 = u128::MAX;
+
+fn scope_of(installation: InstallationId) -> u128 {
+    u128::from_be_bytes(*installation.as_bytes())
+}
 
 impl crate::lane::Publisher for GithubChecks {
-    fn scope(&self, publication: &checks::Publication) -> u64 {
+    fn scope(&self, publication: &checks::Publication) -> u128 {
         self.installations
             .get(&publication.repo)
-            .copied()
-            .unwrap_or(UNKNOWN_SCOPE)
+            .map_or(UNKNOWN_SCOPE, |installation| scope_of(*installation))
     }
 
     fn publish(&mut self, publication: &checks::Publication) -> Publish {
@@ -250,20 +268,19 @@ impl crate::lane::Publisher for GithubChecks {
             Ok(source) => source,
             Err(outcome) => return outcome,
         };
-        self.remember_installation(publication.repo, source.installation);
+        self.remember_installation(publication.repo, source.id);
+        let Some(app) = self.apps.app(source.app) else {
+            return Publish::Throttled {
+                until_ms: now.0 + KEYLESS_PAUSE_MS,
+                scope: scope_of(source.id),
+            };
+        };
         let Some((owner, name)) = api::repository_path(&source.remote) else {
             return Publish::Refused {
                 reason: "repository path".into(),
             };
         };
-        let token = match self.token(
-            publication.repo,
-            source.installation,
-            source.account,
-            source.forge_repo,
-            &source.remote,
-            now,
-        ) {
+        let token = match self.token(&app, publication.repo, &source, now) {
             Ok(token) => token,
             Err(outcome) => return outcome,
         };
@@ -277,7 +294,7 @@ impl crate::lane::Publisher for GithubChecks {
             Some(id) => Some(id),
             None if publication.create_seq.is_some() => match api::find(
                 &self.client,
-                self.app.endpoint(),
+                app.endpoint(),
                 &token,
                 &Lookup {
                     owner: &owner,
@@ -289,7 +306,7 @@ impl crate::lane::Publisher for GithubChecks {
             ) {
                 Ok(found) => found.map(|found| found.check_run_id),
                 Err(refusal) => {
-                    return self.refusal(publication.repo, source.installation, refusal, true);
+                    return self.refusal(publication.repo, source.id, refusal, true);
                 }
             },
             None => None,
@@ -320,20 +337,20 @@ impl crate::lane::Publisher for GithubChecks {
             }
             check.external_id = checks::create_identity(&publication.external_id, seq);
         }
-        let endpoint = self.app.endpoint();
+        let endpoint = app.endpoint();
         let outcome = match existing {
             Some(id) => api::update(&self.client, endpoint, &token, &owner, &name, id, &check),
             None => api::create(&self.client, endpoint, &token, &owner, &name, &check),
         };
         match outcome {
             Ok(published) => {
-                self.untimed.remove(&source.installation);
+                self.untimed.remove(&source.id);
                 Publish::Published {
                     check_run_id: published.check_run_id,
                     check_suite_id: published.check_suite_id,
                 }
             }
-            Err(refusal) => self.refusal(publication.repo, source.installation, refusal, false),
+            Err(refusal) => self.refusal(publication.repo, source.id, refusal, false),
         }
     }
 }
@@ -342,7 +359,7 @@ impl GithubChecks {
     fn refusal(
         &mut self,
         repo: RepoId,
-        installation: u64,
+        installation: InstallationId,
         refusal: Refusal,
         during_find: bool,
     ) -> Publish {

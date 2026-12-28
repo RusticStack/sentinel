@@ -1,58 +1,59 @@
 "use client";
-// Because of its SVG: see `ui/state.tsx`.
+import { useState } from "react";
 import type { Storage } from "@/api/administration";
 import { bytes } from "@/lib/format";
-import { Cell, Name, Row, Table } from "@/ui/table";
 
-const TALL = 96;
-const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+const HEIGHT = 64;
+const DATE = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
+const day = (ms: number) => DATE.format(ms);
 
-/** One bar per day, oldest first. The table under it holds the same numbers for everybody who cannot use the bars. */
+/** What was stored on each of the last days, oldest first. The list under it has the same numbers for everybody who cannot use the bars. */
 export function Trend({ days }: { days: Storage["trend"] }) {
-  if (days.length < 2) return <p className="text-quiet">{days.length ? "One day is recorded so far. Changes show from the second." : "Nothing is recorded yet. The controller notes the size once a day."}</p>;
+  const [over, setOver] = useState<number | null>(null);
+  if (days.length < 2) return <p className="px-(--gutter) pb-4 text-muted-foreground">{days.length ? "One day is recorded so far. Changes show from the second." : "Nothing is recorded yet. The size is noted once a day."}</p>;
   const oldest = [...days].reverse();
   const most = Math.max(...oldest.map(({ stored_bytes }) => stored_bytes), 1);
   const [first, last] = [oldest[0]!, oldest.at(-1)!];
-  const each = 100 / oldest.length;
+  const grown = last.stored_bytes - first.stored_bytes;
+  const at = over === null ? null : oldest[over];
   return (
-    <div className="max-w-2xl">
-      <p>
-        From {bytes(first.stored_bytes)} to {bytes(last.stored_bytes)} in {oldest.length} days, and never more than {bytes(most)}.
-      </p>
-      <svg className="mt-3 block w-full border-b border-edge" height={TALL} aria-hidden="true">
-        {oldest.map(({ day: number, taken_ms, stored_bytes }, i) => {
-          const height = Math.max(1, (TALL * stored_bytes) / most);
-          return (
-            <g key={number} className="text-idle hover:text-ink">
-              <title>{`${day(taken_ms)}: ${bytes(stored_bytes)}`}</title>
-              {/* The whole column answers to the pointer, not only the bar in it. */}
-              <rect x={`${i * each}%`} width={`${each}%`} height={TALL} className="fill-transparent" />
-              <rect x={`${(i + 0.1) * each}%`} width={`${each * 0.8}%`} y={TALL - height} height={height} rx="1.5" fill="currentColor" />
-            </g>
-          );
-        })}
+    <div className="px-(--gutter) pb-4">
+      <p>{Math.abs(grown) < most / 100 ? `About the same as on ${day(first.taken_ms)}.` : `${bytes(Math.abs(grown))} ${grown > 0 ? "more" : "less"} than on ${day(first.taken_ms)}.`}</p>
+      <svg
+        aria-hidden="true"
+        viewBox={`0 0 ${oldest.length * 10} ${HEIGHT}`}
+        preserveAspectRatio="none"
+        shapeRendering="crispEdges"
+        className="mt-3 h-16 w-full"
+        onPointerMove={(event) => {
+          const box = event.currentTarget.getBoundingClientRect();
+          setOver(Math.min(oldest.length - 1, Math.max(0, Math.floor(((event.clientX - box.left) / box.width) * oldest.length))));
+        }}
+        onPointerLeave={() => setOver(null)}
+      >
+        {over === null ? null : <rect x={over * 10} width="10" height={HEIGHT} className="fill-accent" />}
+        <path d={oldest.map(({ stored_bytes }, i) => `M${i * 10 + 1} ${HEIGHT}h8v${(-Math.max(1, (HEIGHT * stored_bytes) / most)).toFixed(1)}h-8z`).join("")} className="fill-trace" />
       </svg>
-      <p className="mt-1 flex justify-between text-small text-quiet" aria-hidden="true">
-        <span>{day(first.taken_ms)}</span>
-        <span>{day(last.taken_ms)}</span>
+      <p aria-hidden="true" className="mt-1 flex h-4 justify-between text-2xs text-faint">
+        {at ? (
+          <>
+            <span>{day(at.taken_ms)}</span>
+            <span className="text-muted-foreground">{bytes(at.stored_bytes)}</span>
+          </>
+        ) : (
+          <>
+            <span>{day(first.taken_ms)}</span>
+            <span>{day(last.taken_ms)}</span>
+          </>
+        )}
       </p>
-      <details className="mt-2">
-        <summary className="min-h-6 text-small underline">Show the numbers</summary>
-        <div className="mt-2 max-h-72 overflow-auto" tabIndex={0} role="region" aria-label="Stored by day">
-          <Table caption="Stored by day, newest first" columns={["Day", { label: "Stored", number: true }]} tight>
-            {days.map(({ day: number, taken_ms, stored_bytes }) => (
-              <Row key={number}>
-                <Name>
-                  <span className="font-normal">{day(taken_ms)}</span>
-                </Name>
-                <Cell label="Stored" number>
-                  {bytes(stored_bytes)}
-                </Cell>
-              </Row>
-            ))}
-          </Table>
-        </div>
-      </details>
+      <ul className="sr-only" aria-label="Stored by day, newest first">
+        {days.map(({ day: number, taken_ms, stored_bytes }) => (
+          <li key={number}>
+            {day(taken_ms)}: {bytes(stored_bytes)}
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

@@ -7,7 +7,9 @@
 //! its worker says nothing of the sandbox is left; its capacity is held until then.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use sentinel_core::{RepoId, RunnerClass, RunnerLeaseId, TenantId, UnixMillis, WorkerId};
+use sentinel_core::{
+    GithubAppId, InstallationId, RepoId, RunnerClass, RunnerLeaseId, TenantId, UnixMillis, WorkerId,
+};
 
 use crate::{Error, Result, dispatch};
 
@@ -597,6 +599,9 @@ pub fn unsettled(
 /// What GitHub calls about one repository need: the remote its binding names, and the installation to act through.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Binding {
+    pub app: GithubAppId,
+    /// Our id of the installation, unique where GitHub's is so only within its App.
+    pub id: InstallationId,
     pub remote: String,
     pub installation: u64,
     pub account: u64,
@@ -620,7 +625,7 @@ pub fn tenant_bindings(conn: &Connection, tenant: TenantId) -> Result<Vec<Bindin
 fn bindings(conn: &Connection, tenant: TenantId, repo: Option<RepoId>) -> Result<Vec<Binding>> {
     let mut stmt = conn.prepare_cached(
         "SELECT b.binding, i.external_id, i.account_id, b.forge_repo_id, i.account_login,
-                i.account_personal
+                i.account_personal, i.app_id, i.id
          FROM source_bindings b
          JOIN tenants t ON t.id = b.tenant_id AND t.active = 1
          JOIN installations i ON i.id = b.installation_id AND i.tenant_id = b.tenant_id
@@ -637,6 +642,10 @@ fn bindings(conn: &Connection, tenant: TenantId, repo: Option<RepoId>) -> Result
             serde_json::from_slice(&row.get::<_, Vec<u8>>(0)?)
                 .map_err(|_| Error::Corrupt("source binding"))?;
         out.push(Binding {
+            app: GithubAppId::from_bytes(row.get(6)?)
+                .map_err(|_| Error::Corrupt("github_apps.id"))?,
+            id: InstallationId::from_bytes(row.get(7)?)
+                .map_err(|_| Error::Corrupt("installation id"))?,
             remote: binding.remote,
             installation: row
                 .get::<_, String>(1)?

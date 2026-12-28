@@ -228,7 +228,7 @@ fn an_observed_push_becomes_a_delivery_and_dispatches_a_run() {
     let poller = sentinel_intake::Poll::start(
         Arc::clone(&f.store),
         Some(Arc::clone(&f.key)),
-        None,
+        sentinel_github::apps::Apps::default(),
         Arc::clone(&lister) as Arc<dyn Lister>,
         work,
         lane_config(),
@@ -252,7 +252,7 @@ fn an_observed_push_becomes_a_delivery_and_dispatches_a_run() {
     let resolver = Resolver::new(
         Arc::clone(&f.store),
         Some(Arc::clone(&f.key)),
-        None,
+        sentinel_github::apps::Apps::default(),
         Arc::new(FakeFetch),
         Arc::new(FakeLister {
             answer: std::sync::Mutex::new(Ok(Vec::new())),
@@ -289,7 +289,7 @@ fn remote_failures_back_the_schedule_off_and_revocation_retires_it() {
     let poller = sentinel_intake::Poll::start(
         Arc::clone(&f.store),
         Some(Arc::clone(&f.key)),
-        None,
+        sentinel_github::apps::Apps::default(),
         Arc::clone(&lister) as Arc<dyn Lister>,
         f.dir.path().join("poll-work"),
         lane_config(),
@@ -331,7 +331,7 @@ fn a_binding_that_vanished_mid_schedule_drops_the_configuration() {
     let poller = sentinel_intake::Poll::start(
         Arc::clone(&f.store),
         Some(Arc::clone(&f.key)),
-        None,
+        sentinel_github::apps::Apps::default(),
         Arc::clone(&lister) as Arc<dyn Lister>,
         f.dir.path().join("poll-work"),
         lane_config(),

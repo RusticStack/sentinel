@@ -26,8 +26,10 @@ export function proxy(request: NextRequest) {
   const policy = [
     "default-src 'none'",
     `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'${DEV ? " 'unsafe-eval'" : ""}`,
-    // The interface writes no style attributes, so markup that got into a page could not restyle it either.
     `style-src 'self' ${DEV ? "'unsafe-inline'" : `'nonce-${nonce}'`}`,
+    // Bars stand where a style attribute puts them. In markup that got into a page it could move things, but nothing
+    // here lets it run a script or load from another address.
+    "style-src-attr 'unsafe-inline'",
     "img-src 'self' data:",
     "font-src 'self'",
     "connect-src 'self'",
@@ -40,6 +42,7 @@ export function proxy(request: NextRequest) {
   const headers = new Headers(request.headers);
   // Next reads the nonce back out of the policy and puts it on its own scripts.
   headers.set("content-security-policy", policy);
+  headers.set("x-nonce", nonce);
   // What GitHub returned belongs to the session that set out, so nobody is sent to sign in and back with it.
   headers.set("x-sentinel-path", fromGithub ? "/setup/github" : pathname + search);
   // Not from the cookie: Next shows a page the cookies as this function leaves them, and it is deleted below.

@@ -1,153 +1,196 @@
 "use client";
-import { useRouter } from "next/navigation";
 import { lazy, Suspense, useState } from "react";
+import type { Member, MemberAccess } from "@/api/administration";
 import type { Grant } from "@/api/types";
-import { shortId, utc } from "@/lib/format";
-import { serviceAccountHref } from "@/lib/places";
-import { Button } from "@/ui/button";
-import { Field } from "@/ui/field";
-import { type Problems, useForm } from "@/ui/form";
-import { Checks, Choices, Form } from "@/ui/form-parts";
-import { ShowOnce } from "@/ui/show-once";
-import { Actions, Cell, Name, Row, Table } from "@/ui/table";
-import { Ago } from "@/ui/time";
-import { useChange, why } from "@/ui/use-change";
-import { useAccessChange } from "./reason";
-import { ROLES } from "./words";
+import { useChange, why } from "@/components/form/use-change";
+import { type Column, DataTable } from "@/components/table/data-table";
+import { Ago } from "@/components/time/elapsed";
+import { Button } from "@/components/ui/button";
+import { FolderGit2Icon, KeyRoundIcon, SquareTerminalIcon } from "@/components/ui/icons";
+import { Link } from "@/components/ui/link";
+import { DAY, days } from "@/lib/amounts";
+import { useOverTime } from "@/lib/clock";
+import { count, shortId, utc } from "@/lib/format";
+import { repositoryHref, serviceAccountHref } from "@/lib/places";
+import type { ServiceQuestion } from "./service-dialogs";
+import { SOON, scopeWords } from "./service-words";
+import { accessWords, memberName, roleName } from "./words";
 
-const Confirm = lazy(() => import("@/ui/confirm"));
+const load = () => import("./service-dialogs");
+const Dialogs = lazy(load);
+const Confirm = lazy(() => import("@/components/form/confirm"));
 
-export function CreateServiceAccount({ slug }: { slug: string }) {
-  const router = useRouter();
-  const { busy, send } = useAccessChange();
-  const { form, problems } = useForm(submit);
-
-  async function submit(values: Record<string, string>): Promise<Problems | void> {
-    const name = (values.name ?? "").trim();
-    if (!name) return { name: "Enter a name." };
-    const result = await send<{ user: string }>("create", `/api/v1/tenants/${encodeURIComponent(slug)}/service-accounts`, { body: { name, role: values.role } }, `${name} is created.`);
-    if (!result.ok) return { form: why(result.error) };
-    router.push(serviceAccountHref(slug, result.value.user));
-  }
-
-  return (
-    <Form {...form} label="Create a service account" error={problems.form}>
-      <Field label="Name" hint="What it is for, such as release-bot." error={problems.name} className="max-w-sm">
-        {(wiring) => <input {...wiring} name="name" autoComplete="off" maxLength={128} className="field" />}
-      </Field>
-      <Choices legend="Role" name="role" options={ROLES.filter(({ value }) => value !== "admin")} chosen="operator" />
-      <Button type="submit" busy={busy === "create"}>
-        {busy === "create" ? "Creating…" : "Create service account"}
-      </Button>
-    </Form>
-  );
-}
-
-const SCOPES = [
-  { value: "runs:read", label: "See runs" },
-  { value: "runs:write", label: "Start and cancel runs" },
-  { value: "logs:read", label: "Read logs" },
-  { value: "artifacts:read", label: "Download artifacts" },
-  { value: "artifacts:write", label: "Store artifacts" },
-  { value: "cache:read", label: "See cache use" },
-  { value: "secrets:metadata", label: "See the names of secrets" },
-  { value: "secrets:write", label: "Set secrets" },
-];
-const DAY = 86_400_000;
-
-export function IssueToken({ slug, user, account, repositories }: { slug: string; user: string; account: string; repositories: string[] }) {
-  const { busy, send } = useAccessChange();
-  const { form, problems } = useForm(submit);
-  const [token, setToken] = useState<{ secret: string; until: number } | null>(null);
-
-  async function submit(values: Record<string, string>, target: HTMLFormElement): Promise<Problems | void> {
-    const { repo } = values;
-    const name = (values.name ?? "").trim();
-    const scope = new FormData(target).getAll("scope").join(" ");
-    if (!name || !scope) return { name: name ? null : "Enter a name, so that you know later which one to revoke.", scope: scope ? null : "Choose what the token may do." };
-    const result = await send<{ refresh_token: string; expires_ms: number }>("issue", `/api/v1/tenants/${encodeURIComponent(slug)}/service-accounts/${user}/grants`, {
-      body: { name, scope, expires_in_ms: Number(values.days) * DAY, ...(repo ? { repo } : null) },
-    });
-    if (!result.ok) return { form: why(result.error) };
-    setToken({ secret: result.value.refresh_token, until: result.value.expires_ms });
-    target.reset();
-  }
-
+/** A button that leads to one of the questions about service accounts. */
+export function AskService({ label, primary, size, ...question }: ServiceQuestion & { label: string; primary?: boolean; size?: "sm" }) {
+  const [open, setOpen] = useState(false);
   return (
     <>
-      <Form {...form} label="Issue a token" error={problems.form}>
-        <div className="grid max-w-2xl gap-4 sm:grid-cols-3">
-          <Field label="Name" hint="Where it is used." error={problems.name}>
-            {(wiring) => <input {...wiring} name="name" autoComplete="off" maxLength={128} className="field" />}
-          </Field>
-          <Field label="For">
-            {(wiring) => (
-              <select {...wiring} name="repo" defaultValue="" className="field">
-                <option value="">Every repository it is given</option>
-                {repositories.map((name) => (
-                  <option key={name}>{name}</option>
-                ))}
-              </select>
-            )}
-          </Field>
-          <Field label="Ends after">
-            {(wiring) => (
-              <select {...wiring} name="days" defaultValue="30" className="field">
-                <option value="1">1 day</option>
-                <option value="7">7 days</option>
-                <option value="30">30 days</option>
-                <option value="90">90 days</option>
-              </select>
-            )}
-          </Field>
-        </div>
-        <Checks id="scopes" legend="It may" name="scope" options={SCOPES} checked={["runs:read", "runs:write", "logs:read"]} error={problems.scope} />
-        <Button type="submit" look="primary" busy={busy === "issue"}>
-          {busy === "issue" ? "Issuing…" : "Issue token"}
-        </Button>
-      </Form>
-      {token ? (
-        <ShowOnce
-          title={`Token for ${account}`}
-          lead={`It is shown only now, and works until ${utc(token.until)}. Put the file on the machine and run there: sentinel auth login --grant-file sentinel.token. That uses it up, so the file can go afterwards.`}
-          secrets={[token.secret]}
-          file="sentinel.token"
-          onDone={() => setToken(null)}
-        />
-      ) : null}
+      <Button variant={primary ? "primary" : "secondary"} size={size} aria-haspopup="dialog" onPointerEnter={load} onFocus={load} onClick={() => setOpen(true)}>
+        {label}
+      </Button>
+      <Suspense fallback={null}>{open ? <Dialogs {...question} onClose={() => setOpen(false)} /> : null}</Suspense>
     </>
   );
 }
 
-export function Tokens({ account, grants, repositories }: { account: string; grants: Grant[]; /** Names by ID. */ repositories: Record<string, string> }) {
+const HOUR = 3_600_000;
+
+/** "in 12 days". `at`: when the server read the page. */
+function Until({ ms, at }: { ms: number; at: number }) {
+  const hours = useOverTime((now) => Math.max(0, Math.ceil((ms - now) / HOUR)), true, at);
+  return (
+    <time dateTime={new Date(ms).toISOString()} title={utc(ms)} className={hours * HOUR <= SOON ? "text-warn" : ""}>
+      {hours ? `in ${hours < 48 ? `${hours} h` : days(Math.floor(hours / 24) * DAY)}` : "now"}
+    </time>
+  );
+}
+
+const works = (grant: Grant, at: number) => !grant.revoked && grant.expires_ms > at;
+const latest = (grants: Grant[]) => Math.max(0, ...grants.map(({ last_used_ms }) => last_used_ms ?? 0));
+
+interface Account {
+  member: Member;
+  /** Missing where they were not read. */
+  grants?: Grant[];
+}
+
+export function ServiceAccountTable({ slug, accounts, at }: { slug: string; accounts: Account[]; at: number }) {
+  const columns: Column<Account>[] = [
+    {
+      head: "Name",
+      width: "md:w-[34%]",
+      cell: ({ member }) => (
+        <span className="flex min-w-0 items-center gap-2">
+          <Link href={serviceAccountHref(slug, member.user)} title={memberName(member)} className="-my-1 truncate py-1 decoration-line-strong hover:underline">
+            {memberName(member)}
+          </Link>
+          {member.active ? null : <span className="shrink-0 font-normal text-warn">suspended</span>}
+        </span>
+      ),
+    },
+    { head: "Role", width: "md:w-28", phone: "side", cell: ({ member }) => <span className="text-muted-foreground">{roleName(member.role)}</span> },
+    {
+      head: "Tokens",
+      cell: ({ grants }) => {
+        if (!grants) return null;
+        const live = grants.filter((grant) => works(grant, at));
+        return live.length ? count(live.length, "token") : <span className="text-warn">{grants.length ? "None that works" : "None yet"}</span>;
+      },
+    },
+    {
+      head: "Last used",
+      width: "md:w-36",
+      cell: ({ grants }) =>
+        !grants?.length ? null : latest(grants) ? (
+          <>
+            <span className="md:hidden">used </span>
+            <Ago ms={latest(grants)} />
+          </>
+        ) : (
+          <span className="text-faint">Never<span className="md:hidden"> used</span></span>
+        ),
+    },
+    {
+      head: "Next one ends",
+      width: "md:w-36",
+      priority: 2,
+      cell: ({ grants }) => {
+        const live = grants?.filter((grant) => works(grant, at)) ?? [];
+        return live.length ? (
+          <>
+            <span className="md:hidden">ends </span>
+            <Until ms={Math.min(...live.map(({ expires_ms }) => expires_ms))} at={at} />
+          </>
+        ) : null;
+      },
+    },
+  ];
+  return <DataTable label={`Service accounts of ${slug}`} columns={columns} groups={[{ key: "all", rows: accounts }]} rowKey={({ member }) => member.user} mark={() => <SquareTerminalIcon className="text-faint" />} />;
+}
+
+export function Tokens({ account, grants, repositories, at }: { account: string; grants: Grant[]; /** Names by ID. */ repositories: Record<string, string>; at: number }) {
   const { send } = useChange();
   const [revoking, setRevoking] = useState<Grant | null>(null);
   const nameOf = (grant: Grant) => grant.name ?? shortId(grant.id);
+  const columns: Column<Grant>[] = [
+    {
+      head: "Name",
+      width: "md:w-[24%]",
+      cell: (grant) => (
+        <span title={nameOf(grant)} className={`truncate ${works(grant, at) ? "" : "font-normal text-muted-foreground"}`}>
+          {nameOf(grant)}
+        </span>
+      ),
+    },
+    {
+      head: "May",
+      flows: true,
+      cell: ({ scope, repo }) => (
+        <>
+          {scopeWords(scope)}
+          <span className="md:hidden">, </span>
+          <span className="md:block md:text-xs md:text-faint md:first-letter:uppercase">{repo ? `only in ${repositories[repo] ?? shortId(repo)}` : "in every repository it is given"}</span>
+        </>
+      ),
+    },
+    {
+      head: "Last used",
+      width: "md:w-28",
+      flows: true,
+      cell: ({ last_used_ms }) =>
+        last_used_ms ? (
+          <>
+            <span className="md:hidden">used </span>
+            <Ago ms={last_used_ms} />
+          </>
+        ) : (
+          <span className="text-faint">Never<span className="md:hidden"> used</span></span>
+        ),
+    },
+    {
+      head: "Ends",
+      width: "md:w-24",
+      flows: true,
+      cell: (grant) =>
+        works(grant, at) ? (
+          <>
+            <span className="md:hidden">ends </span>
+            <Until ms={grant.expires_ms} at={at} />
+          </>
+        ) : grant.revoked ? (
+          "Revoked"
+        ) : (
+          "Ran out"
+        ),
+    },
+    {
+      head: "Actions",
+      silent: true,
+      width: "w-24",
+      align: "end",
+      phone: "side",
+      cell: (grant) =>
+        works(grant, at) ? (
+          <Button variant="ghost" size="sm" className="-my-1 -mr-2.5 align-middle" onClick={() => setRevoking(grant)}>
+            Revoke<span className="sr-only"> {nameOf(grant)}</span>
+          </Button>
+        ) : null,
+    },
+  ];
+  const live = grants.filter((grant) => works(grant, at));
+  const over = grants.filter((grant) => !works(grant, at));
   return (
     <>
-      <Table caption={`Tokens of ${account}`} columns={["Name", "May", "For", "Last used", "Ends", { label: "Actions", silent: true }]}>
-        {grants.map((grant) => (
-          <Row key={grant.id}>
-            <Name>
-              {nameOf(grant)}
-              {grant.revoked ? <span className="font-normal text-quiet"> (revoked)</span> : null}
-            </Name>
-            <Cell label="May">{grant.scope.split(" ").map((scope) => SCOPES.find(({ value }) => value === scope)?.label ?? scope).join(", ")}</Cell>
-            <Cell label="For">{grant.repo ? (repositories[grant.repo] ?? shortId(grant.repo)) : "Every repository it is given"}</Cell>
-            <Cell label="Last used">{grant.last_used_ms ? <Ago ms={grant.last_used_ms} /> : "Never"}</Cell>
-            <Cell label="Ends">
-              <time dateTime={new Date(grant.expires_ms).toISOString()}>{utc(grant.expires_ms)}</time>
-            </Cell>
-            <Actions>
-              {grant.revoked ? null : (
-                <Button onClick={() => setRevoking(grant)}>
-                  Revoke<span className="sr-only"> {nameOf(grant)}</span>
-                </Button>
-              )}
-            </Actions>
-          </Row>
-        ))}
-      </Table>
+      <DataTable
+        label={`Tokens of ${account}`}
+        columns={columns}
+        groups={[
+          { key: "live", rows: live },
+          { key: "over", head: "No longer work", count: over.length, rows: over },
+        ].filter(({ rows }) => rows.length)}
+        rowKey={({ id }) => id}
+        mark={() => <KeyRoundIcon className="text-faint" />}
+      />
       <Suspense fallback={null}>
         {revoking ? (
           <Confirm
@@ -159,10 +202,26 @@ export function Tokens({ account, grants, repositories }: { account: string; gra
             }}
             onClose={() => setRevoking(null)}
           >
-            <p>Whatever uses it loses access at once. This cannot be undone: the machine needs a new token.</p>
+            <p>Whatever uses it loses access at once{revoking.last_used_ms ? <>; it was last used <Ago ms={revoking.last_used_ms} /></> : null}. The machine then needs a new token.</p>
           </Confirm>
         ) : null}
       </Suspense>
     </>
   );
+}
+
+export function ServiceRepositoryTable({ slug, account, repos }: { slug: string; account: string; repos: MemberAccess["repositories"] }) {
+  const columns: Column<MemberAccess["repositories"][number]>[] = [
+    {
+      head: "Repository",
+      width: "md:w-[50%]",
+      cell: ({ name }) => (
+        <Link href={repositoryHref(slug, name)} title={name} className="-my-1 truncate py-1 decoration-line-strong hover:underline">
+          {name}
+        </Link>
+      ),
+    },
+    { head: "May", cell: ({ access }) => accessWords(access) },
+  ];
+  return <DataTable label={`Repositories of ${account}`} columns={columns} groups={[{ key: "all", rows: repos }]} rowKey={({ name }) => name} mark={() => <FolderGit2Icon className="text-faint" />} />;
 }

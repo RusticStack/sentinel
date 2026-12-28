@@ -65,7 +65,7 @@ fn image() -> &'static str {
             "sentinel-install-test",
             &format!(
                 "FROM {BASE}\n\
-                 RUN apt-get update && apt-get install -y --no-install-recommends curl uidmap dbus-user-session\n\
+                 RUN apt-get update && apt-get install -y --no-install-recommends curl uidmap dbus-user-session git openssh-client iproute2 nftables passt\n\
                  COPY --chmod=0755 systemctl loginctl podman journalctl /usr/local/bin/\n\
                  RUN mkdir -p /run/systemd/system /etc/systemd/system /stub\n"
             ),
@@ -177,6 +177,29 @@ fn the_pasted_command_makes_a_worker_and_uninstall_leaves_nothing() {
     );
     assert!(d.unspent(&second));
 
+    // Unless it says something else about the network of jobs, which the owner may change at any time.
+    let hint = "To allow it: sudo sentinel-worker job-network egress --with-packages";
+    assert!(done.text.contains(hint), "{}", done.text);
+    assert!(config.contains("job_network = \"none\""), "{config}");
+    let network = |to: &str| {
+        machine.ok(&format!(
+            "grep -qx 'job_network = \"{to}\"' /etc/sentinel-worker/worker.toml"
+        ));
+        machine.ok("runuser -u sentinel-worker -- sentinel-worker --check --config /etc/sentinel-worker/worker.toml");
+    };
+    let command = d.command(&second);
+    let changed = machine.sh(&command.replace("install ", "install --job-network egress "));
+    assert_eq!(changed.code, Some(0), "{}", changed.text);
+    assert!(
+        changed.text.contains("from \"none\" to \"egress\""),
+        "{}",
+        changed.text
+    );
+    assert!(d.unspent(&second));
+    network("egress");
+    machine.ok("sentinel-worker job-network none");
+    network("none");
+
     let gone = machine.sh("sentinel-worker uninstall");
     assert_eq!(gone.code, Some(0), "{}", gone.text);
     assert!(
@@ -211,7 +234,7 @@ fn a_machine_or_path_that_cannot_work_is_refused_untouched() {
             "old Podman",
             "cp /usr/local/bin/podman /stub/x; printf '#!/bin/sh\\necho podman version 3.4.4\\n' >/usr/local/bin/podman",
             "cp /stub/x /usr/local/bin/podman",
-            "Podman 4 or newer",
+            "Podman 4.9 or newer",
         ),
         (
             "a foreign account",
@@ -231,7 +254,7 @@ fn a_machine_or_path_that_cannot_work_is_refused_untouched() {
     for (what, make, unmake, reason) in cases {
         machine.ok(make);
         let before = machine.state();
-        let refused = machine.sh(&d.command(&secret));
+        let refused = machine.sh(&d.command(&secret).replace(" --with-packages", ""));
         assert_eq!(refused.code, Some(2), "{what}: {}", refused.text);
         assert!(refused.text.contains(reason), "{what}: {}", refused.text);
         assert_eq!(machine.state(), before, "{what}");

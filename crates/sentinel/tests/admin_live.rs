@@ -296,6 +296,16 @@ fn the_socket_is_the_owners_and_nonsense_on_it_does_no_harm() {
         0,
         "a frame nobody may send"
     );
+    drop(endless);
+    // One that has its answer has given its place back: three are held here, and the fourth is free every time.
+    let held: Vec<UnixStream> = (0..3)
+        .map(|_| UnixStream::connect(&socket).unwrap())
+        .collect();
+    for _ in 0..2000 {
+        assert!(!refused(&[b"not json", b""]).contains("busy"));
+    }
+    drop(held);
+    std::thread::sleep(Duration::from_millis(300));
     // Callers that say nothing hold the four places for ten seconds at most, and the next one is told.
     let idle: Vec<UnixStream> = (0..4)
         .map(|_| UnixStream::connect(&socket).unwrap())

@@ -478,7 +478,7 @@ pub(crate) fn route(
                 !state.stop.load(Ordering::Acquire) && sentinel_core::vital::ended().is_none();
             Ok(Reply::Json(
                 if whole { 200 } else { 503 },
-                json!({ "ok": whole, "github_sign_in": state.github.get().is_some() }),
+                json!({ "ok": whole, "github_sign_in": state.github.shared_start().is_some() }),
                 Vec::new(),
             ))
         }
@@ -486,7 +486,7 @@ pub(crate) fn route(
         ("POST", ["mcp"]) => crate::mcp::post(state, request),
         ("GET", ["mcp"]) => crate::mcp::get(state, request),
         ("DELETE", ["mcp"]) => crate::mcp::delete(state, request),
-        ("POST", ["api", "v1", "hooks", "github"]) => github_hook(state, request),
+        ("POST", ["api", "v1", "hooks", "github", app]) => github_hook(state, request, app),
         ("POST", ["api", "v1", "intake", repo]) => generic_intake(state, request, repo),
         ("POST", ["api", "v1", "login"]) => login(state, request),
         ("POST", ["api", "v1", "logout"]) => logout(state, request),
@@ -1013,18 +1013,27 @@ fn wake_intake(state: &State, duplicate: bool) {
     }
 }
 
-fn github_hook(state: &State, request: &mut Request) -> Route {
-    let Some(secret) = state.github_webhook_secret.get().map(|s| &**s) else {
-        return Err(err(ErrorCode::NotFound, "no such route"));
-    };
+/// A delivery to one App's own address: only that App's secret is tried. An address of no App answers like a wrong
+/// signature, so nobody learns which Apps there are.
+fn github_hook(state: &State, request: &mut Request, app: &str) -> Route {
     let event =
         bounded_header(request, sentinel_github::webhook::EVENT_HEADER, 64).unwrap_or_default();
     let delivery = bounded_header(request, sentinel_github::webhook::DELIVERY_HEADER, 128);
     let signature = bounded_header(request, sentinel_github::webhook::SIGNATURE_HEADER, 128);
     let body = public_body_limit(request, MAX_WEBHOOK_BODY_BYTES)?;
+    let app = app
+        .parse()
+        .ok()
+        .and_then(|app| state.github_app.apps().get(app));
+    let Some((app, secret)) = app
+        .as_ref()
+        .and_then(|app| Some((app.id, app.webhook_secret.as_deref()?)))
+    else {
+        return Err(intake_error(ingest::Error::Unauthenticated));
+    };
     let outcome = ingest::github(
         &state.store,
-        secret,
+        (app, secret),
         &event,
         delivery.as_deref(),
         signature.as_deref(),
@@ -1693,16 +1702,24 @@ impl Standing {
     }
 }
 
-fn subscriber(state: &State, user: UserId) -> Result<crate::Subscriber<'_>, ApiError> {
-    state.subscribers.take(user).map_err(|refusal| {
-        let message = match refusal {
-            crate::SubscriberRefusal::Full => "too many parked subscribers; retry",
-            crate::SubscriberRefusal::UserFull => {
-                "too many parked subscribers for this user; retry"
-            }
-        };
-        err(ErrorCode::RateLimited, message).with_detail("retry_after_ms", SUBSCRIBER_RETRY_MS)
-    })
+fn subscriber(state: &State, user: UserId, tenant: TenantId) -> Result<crate::Seat, ApiError> {
+    state
+        .subscribers
+        .take(user, Some(tenant))
+        .map_err(|refusal| no_seat("parked subscribers", refusal))
+}
+
+fn no_seat(what: &str, refusal: crate::SeatRefusal) -> ApiError {
+    let whose = match refusal {
+        crate::SeatRefusal::Full => "",
+        crate::SeatRefusal::UserFull => " for this user",
+        crate::SeatRefusal::TenantFull => " for this organization",
+    };
+    err(
+        ErrorCode::RateLimited,
+        format!("too many {what}{whose}; retry"),
+    )
+    .with_detail("retry_after_ms", SUBSCRIBER_RETRY_MS)
 }
 
 fn attempt_log(
@@ -1873,7 +1890,7 @@ fn attempt_logs(state: &State, request: &mut Request, attempt: &str, query: &str
     let mut frontier = state.logs.frontier(attempt);
     let mut tail = read()?;
     let deadline = std::time::Instant::now() + LOG_WAIT;
-    let mut parked: Option<crate::Subscriber<'_>> = None;
+    let mut parked: Option<crate::Seat> = None;
     let mut standing: Option<Standing> = None;
     while wait
         && tail.frames.is_empty()
@@ -1882,7 +1899,7 @@ fn attempt_logs(state: &State, request: &mut Request, attempt: &str, query: &str
         && tail.next_after.is_none()
     {
         if parked.is_none() {
-            parked = Some(subscriber(state, who.principal.user)?);
+            parked = Some(subscriber(state, who.principal.user, tenant)?);
             standing = Some(Standing::new(state, tenant)?);
             request.yield_handler();
         }
@@ -2024,15 +2041,15 @@ fn events(
             "a stream needs its own credential",
         )
     })?;
-    let slot = state.streams.admit(who.principal.user).map_err(|refusal| {
-        let message = match refusal {
-            crate::SubscriberRefusal::Full => "too many open streams; retry",
-            crate::SubscriberRefusal::UserFull => "too many open streams for this user; retry",
-        };
-        err(ErrorCode::RateLimited, message).with_detail("retry_after_ms", SUBSCRIBER_RETRY_MS)
-    })?;
+    let seat = state
+        .streams
+        .admit(
+            who.principal.user,
+            subject.tenant().or(who.principal.tenant),
+        )
+        .map_err(|refusal| no_seat("open streams", refusal))?;
     Ok(Reply::Events(Box::new(Opening {
-        _slot: slot,
+        _seat: seat,
         who: presented,
         scope,
         subject,
@@ -2164,11 +2181,11 @@ fn run_wait(state: &State, request: &mut Request, run: &str, query: &str) -> Rou
     let mut seen = changes.generation();
     let mut current = version()?;
     let mut checked = std::time::Instant::now();
-    let mut parked: Option<crate::Subscriber<'_>> = None;
+    let mut parked: Option<crate::Seat> = None;
     let mut standing: Option<Standing> = None;
     while since == Some(current.version) && !current.finished {
         if parked.is_none() {
-            parked = Some(subscriber(state, who.principal.user)?);
+            parked = Some(subscriber(state, who.principal.user, tenant)?);
             standing = Some(Standing::new(state, tenant)?);
             request.yield_handler();
         }

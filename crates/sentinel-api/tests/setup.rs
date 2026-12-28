@@ -60,10 +60,8 @@ fn fresh_with(mail: Option<Arc<sentinel_mail::Resend>>) -> Fresh {
             controller: controller.handle(),
             secret_key: None,
             sessions: Policy::default(),
-            github_webhook_secret: None,
             intake: None,
             public_url: None,
-            github_sign_in: None,
             trusted_proxies: sentinel_api::TrustedProxy::loopback(),
         },
         sentinel_api::Options {
@@ -559,8 +557,15 @@ fn an_approved_user_creates_an_organization_when_policy_allows() {
     f.store
         .writer()
         .write(|tx| {
-            registration::record_installation(tx, "github", "9001", "Initech", UnixMillis::now())
-                .map(|_| ())
+            sentinel_store::github_app::stand_in(tx)?;
+            registration::record_installation(
+                tx,
+                sentinel_store::github_app::stand_in_id(),
+                "9001",
+                "Initech",
+                UnixMillis::now(),
+            )
+            .map(|_| ())
         })
         .unwrap();
     let (status, answer) = send(

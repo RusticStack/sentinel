@@ -295,7 +295,7 @@ fn every_resolution_of_a_foreign_namespace_is_the_same_answer_as_a_guess() {
                 .read(|c| auth::get_namespace(c, principal(who), Namespace::parse(slug).unwrap()))
                 .unwrap();
             w.store
-                .read(|c| auth::narrowing_by_name(c, who, slug, None))
+                .read(|c| auth::narrowing_by_name(c, principal(who), slug, None))
                 .unwrap();
         }
         for slug in theirs.into_iter().chain(["no-such-namespace", "root"]) {
@@ -310,7 +310,7 @@ fn every_resolution_of_a_foreign_namespace_is_the_same_answer_as_a_guess() {
             ));
             assert!(matches!(
                 w.store
-                    .read(|c| auth::narrowing_by_name(c, who, slug, Some("app"))),
+                    .read(|c| auth::narrowing_by_name(c, principal(who), slug, Some("app"))),
                 Err(Error::NotFound)
             ));
         }
@@ -743,8 +743,15 @@ fn an_invitation_to_one_organization_joins_nothing_else_even_beside_a_domain_mat
         0,
         "an unredeemed invitation grants nothing"
     );
-    match registration::accept_invitation(&w.store, carla, &invited.invitation.secret, None, at(82))
-        .unwrap()
+    match registration::accept_invitation(
+        &w.store,
+        carla,
+        None,
+        &invited.invitation.secret,
+        None,
+        at(82),
+    )
+    .unwrap()
     {
         Accepted::Joined(tenant) => assert_eq!(tenant, w.alpha),
         other => panic!("{other:?}"),
@@ -764,8 +771,15 @@ fn an_invitation_to_one_organization_joins_nothing_else_even_beside_a_domain_mat
     );
     let other = w.verified("dora@beta.test");
     assert!(matches!(
-        registration::accept_invitation(&w.store, other, &invited.invitation.secret, None, at(83))
-            .unwrap(),
+        registration::accept_invitation(
+            &w.store,
+            other,
+            None,
+            &invited.invitation.secret,
+            None,
+            at(83)
+        )
+        .unwrap(),
         Accepted::Unusable
     ));
     assert_eq!(w.role_in(w.alpha, other), 0);
@@ -798,7 +812,7 @@ fn an_invitation_cannot_be_redeemed_into_another_tenant_by_tampering_with_who_as
             )
         })
         .unwrap();
-    match registration::accept_invitation(&w.store, w.owner, &link_form.secret, None, at(91))
+    match registration::accept_invitation(&w.store, w.owner, None, &link_form.secret, None, at(91))
         .unwrap()
     {
         Accepted::Joined(tenant) => assert_eq!(tenant, w.beta),
@@ -883,9 +897,11 @@ fn github_org(w: &World) -> Hub {
                 NamespaceKind::Organization,
                 at(5),
             )?;
+            sentinel_store::github_app::stand_in(tx)?;
             let installation = sources_forge::refresh(
                 tx,
                 Snapshot {
+                    app: sentinel_store::github_app::stand_in_id(),
                     external_id: 4242,
                     account_id: 9001,
                     login: "ghorg",
@@ -932,7 +948,7 @@ fn person_with_github(w: &World, name: &'static str, subject: &'static str) -> U
         .writer()
         .write(move |tx| {
             provisioning::insert_human(tx, user, name, false, at(7))?;
-            provisioning::link_verified_identity(tx, user, "github", subject, at(7))
+            provisioning::link_verified_identity(tx, user, "github", subject, None, at(7))
         })
         .unwrap();
     user
@@ -1066,7 +1082,9 @@ fn leaving_github_removes_that_organizations_access_and_only_that() {
     let (tenant, beta) = (hub.tenant, w.beta);
     w.store
         .writer()
-        .write(move |tx| provisioning::link_verified_identity(tx, user, "github", "4004", at(8)))
+        .write(move |tx| {
+            provisioning::link_verified_identity(tx, user, "github", "4004", None, at(8))
+        })
         .unwrap();
     confirm_member(&w, &hub, user, 4004, OrgRole::Member, 300);
     assert_eq!(w.role_in(hub.tenant, user), 2);

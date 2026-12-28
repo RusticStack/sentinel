@@ -2,7 +2,7 @@
  * The fake controller's accounts: signing up, confirming, step-up, setup and the GitHub App. Its rules are the real
  * ones as far as a page can tell; its secrets are the constants below.
  */
-import type { GithubApp, Grant, Security, SetupStatus } from "../../src/api/types.ts";
+import type { GithubApp, Grant, Security, Session, SetupStatus } from "../../src/api/types.ts";
 import type { World } from "./data.ts";
 
 export const PASSWORD = "correct horse";
@@ -17,6 +17,7 @@ const CODES = Array.from({ length: 10 }, (_, i) => `K7WM${i}-9QXT${i}`);
 export interface AccountWorld {
   security: Security;
   grants: Grant[];
+  sessions: Session[];
   setup: SetupStatus;
   registration: "closed" | "invite-only" | "approval-required";
   /** Whether links travel by email or by hand. */
@@ -53,6 +54,11 @@ export function accountWorld(now: number): AccountWorld {
       grant(1, "sentinel-cli", "runs:read runs:write logs:read artifacts:read cache:read"),
       grant(2, "https://assistant.example/oauth/client.json", "runs:read logs:read", { tenant: "tnt_1", last_used_ms: null }),
       grant(3, "sentinel-cli", "runs:read", { kind: "device", revoked: true }),
+    ],
+    sessions: [
+      { id: "ses_1", created_ms: now - 2 * DAY, last_seen_ms: now, address: "203.0.113.7", agent: "Firefox on Linux", current: true },
+      { id: "ses_2", created_ms: now - 9 * DAY, last_seen_ms: now - 5 * 3_600_000, address: "2001:db8:85a3::8a2e:370:7334", agent: "Safari on iPhone", current: false },
+      { id: "ses_3", created_ms: now - 20 * DAY, last_seen_ms: now - 12 * DAY, address: null, agent: null, current: false },
     ],
     setup: { open: false, mail_configured: false },
     registration: "approval-required",
@@ -164,6 +170,8 @@ export function accountRoute(state: World, key: string, input: any): Answer | nu
       return answer(200, account.security);
     case "GET /api/v1/grants":
       return answer(200, { grants: account.grants });
+    case "GET /api/v1/me/sessions":
+      return answer(200, { sessions: account.sessions });
     case "POST /api/v1/step-up": {
       const right = input.method === "password" ? !mfa.enrolled && input.code === PASSWORD : input.method === "totp" ? input.code === CODE : input.code === CODES[0];
       if (!right) return refuse(403, "forbidden", "step-up refused", { step_up: true });
@@ -225,6 +233,14 @@ export function accountRoute(state: World, key: string, input: any): Answer | nu
       if (input.state !== GITHUB_STATE) return refuse(404, "not_found", "this GitHub setup link is not valid any more");
       if (!account.security.identities.length) return refuse(403, "forbidden", "link your GitHub account first", { reason: "link_github" });
       return answer(200, { tenant: "acme", account: "acme-inc" });
+  }
+  const ended = key.match(/^DELETE \/api\/v1\/me\/sessions\/(\w+)$/)?.[1];
+  if (ended) {
+    const found = account.sessions.find(({ id }) => id === ended);
+    if (!found) return refuse(404, "not_found", "session not found");
+    account.sessions = account.sessions.filter((each) => each !== found);
+    if (found.current) state.signedIn = false;
+    return answer(200, { session: ended, revoked: true }, found.current ? session("") : undefined);
   }
   const revoked = key.match(/^DELETE \/api\/v1\/grants\/(\w+-.*)$/)?.[1];
   if (revoked) {

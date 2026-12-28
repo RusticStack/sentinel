@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use super::{Failure, Host, Layout, Result, State, at, must, replace, say, tail};
+use super::{Failure, Host, Layout, Result, State, at, must, rename, replace, say, staged, tail};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -48,7 +48,7 @@ pub fn place(layout: &Layout, source: &Path, entries: &[(&str, &str)]) -> Result
     if release.is_dir() {
         return Ok(name);
     }
-    let staged = layout.release(&format!("{name}.new"));
+    let staged = staged(&release);
     let copied = (|| {
         if staged.exists() {
             fs::remove_dir_all(&staged)?;
@@ -65,7 +65,9 @@ pub fn place(layout: &Layout, source: &Path, entries: &[(&str, &str)]) -> Result
                 fs::copy(&from, &to)?;
             }
         }
-        fs::rename(&staged, &release)
+        // Before a link can name it: after a power cut the machine would start programs that are empty files.
+        rustix::fs::syncfs(fs::File::open(&staged)?)?;
+        rename(&staged, &release)
     })();
     copied.map_err(at("write", &release))?;
     Ok(name)
@@ -95,10 +97,10 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
 /// Replaces a symbolic link as a whole.
 pub fn point(layout: &Layout, link: &str, release: &str) -> Result<()> {
     let path = layout.prefix.join(link);
-    let staged = layout.prefix.join(format!("{link}.new"));
+    let staged = staged(&path);
     let _ = fs::remove_file(&staged);
     symlink(format!("releases/{release}"), &staged)
-        .and_then(|()| fs::rename(&staged, &path))
+        .and_then(|()| rename(&staged, &path))
         .map_err(at("write", &path))
 }
 

@@ -9,7 +9,7 @@ const stretch = (frames: LogFrame[], before: LogFrame[] = []): Stretch => ({
   frames,
   first_line: frames.length ? before.reduce((line, { text }) => line + text.split("\n").length - 1, 1) : null,
 });
-const texts = (window: LogWindow) => window.lines.map(({ kind, text }) => (kind === "step" ? "#" : kind === "gap" ? "!" : text));
+const texts = (window: LogWindow) => window.lines.map(({ kind, text }) => (kind === "gap" ? "!" : text));
 const names = (window: LogWindow) => window.lines.map(({ seq, row }) => `${seq}.${row}`);
 
 /** Every line of the window in full, to compare windows that got there on different ways. */
@@ -18,10 +18,10 @@ const all = (window: LogWindow) => window.lines.map((line) => ({ ...line }));
 test("frames become numbered lines, joined across frames per stream", () => {
   const window = new LogWindow();
   window.append(stretch([frame(1, "one\ntw"), frame(2, "err", { stream: "stderr" }), frame(3, "o\n\nthree"), frame(4, "or\n", { stream: "stderr" })]), []);
-  assert.deepEqual(texts(window), ["#", "one", "two", "error", "", "three"]);
-  assert.deepEqual(names(window), ["1.-1", "1.0", "1.1", "2.0", "3.1", "3.2"]);
+  assert.deepEqual(texts(window), ["one", "two", "error", "", "three"]);
+  assert.deepEqual(names(window), ["1.0", "1.1", "2.0", "3.1", "3.2"]);
   // "err" was written into the second line, so both have its number.
-  assert.deepEqual(window.lines.map(({ number }) => number), [0, 1, 2, 2, 3, 4]);
+  assert.deepEqual(window.lines.map(({ number }) => number), [1, 2, 2, 3, 4]);
   assert.equal(window.to, 4);
 });
 
@@ -29,23 +29,24 @@ test("a repeated page adds nothing", () => {
   const window = new LogWindow();
   window.append(stretch([frame(1, "a\n"), frame(2, "b\n")]), []);
   window.append(stretch([frame(2, "b\n"), frame(3, "c\n")], [frame(1, "a\n")]), []);
-  assert.deepEqual(texts(window), ["#", "a", "b", "c"]);
-  assert.deepEqual(window.lines.map(({ number }) => number), [0, 1, 2, 3]);
+  assert.deepEqual(texts(window), ["a", "b", "c"]);
+  assert.deepEqual(window.lines.map(({ number }) => number), [1, 2, 3]);
 });
 
-test("steps and missing frames are marked where they are", () => {
+test("missing frames are marked where they are, at the end too", () => {
   const window = new LogWindow();
-  window.append(stretch([frame(1, "a\n"), frame(5, "b\n"), frame(6, "c\n", { step: 1 })]), [[2, 4]]);
-  assert.deepEqual(texts(window), ["#", "a", "!", "b", "#", "c"]);
-  assert.match(window.lines[2]!.text, /2 to 4/);
+  window.append(stretch([frame(1, "a\n"), frame(5, "b\n"), frame(6, "c\n")]), [[2, 4]]);
+  window.finish([[2, 4], [7, 7]]);
+  assert.deepEqual(texts(window), ["a", "!", "b", "c", "!"]);
+  assert.match(window.lines[1]!.text, /2 to 4/);
 });
 
 test("reading backwards gives the same lines as reading forwards", () => {
   const frames = Array.from({ length: 60 }, (_, i) => {
     const seq = i + 1;
-    // Pieces that split lines in every way, on two streams, over three steps.
+    // Pieces that split lines in every way, on two streams.
     const text = ["alpha\nbe", "ta\n", "gam", "ma", "\n", "delta\n\n"][i % 6]!;
-    return frame(seq, text, { step: Math.floor(i / 20), stream: i % 5 === 4 ? "stderr" : "stdout" });
+    return frame(seq, text, { stream: i % 5 === 4 ? "stderr" : "stdout" });
   });
   const forward = new LogWindow();
   forward.append(stretch(frames), []);
@@ -64,7 +65,7 @@ test("reading backwards gives the same lines as reading forwards", () => {
 test("lines are numbered from the start of the log wherever reading begins", () => {
   const window = new LogWindow(700);
   window.append({ frames: [frame(701, "a\nb"), frame(702, "c\n")], first_line: 40_000 }, []);
-  assert.deepEqual(window.lines.map(({ number, text }) => [number, text]), [[0, ""], [40_000, "a"], [40_001, "bc"]]);
+  assert.deepEqual(window.lines.map(({ number, text }) => [number, text]), [[40_000, "a"], [40_001, "bc"]]);
 });
 
 test("a window stays within its bounds and can be read back at either end", () => {

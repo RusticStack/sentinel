@@ -132,6 +132,35 @@ test("a log is not read for a hidden tab, and goes on when it is seen", async ()
   assert.equal((await reading).length, 2);
 });
 
+test("a hidden tab holds no connection, for a run either, and goes on where it was", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const settle = async () => {
+    for (let i = 0; i < 20; i++) await new Promise(setImmediate);
+  };
+  const show = (state: string) => {
+    tab.visibilityState = state;
+    tab.dispatchEvent(new Event("visibilitychange"));
+  };
+  try {
+    script = ["silent", [live, state("b", "finished")]];
+    const reading = all(runChanges("run_1", "a", options()));
+    await settle();
+    show("hidden");
+    mock.timers.tick(5_000);
+    await settle();
+    mock.timers.tick(60_000);
+    await settle();
+    assert.equal(asked.length, 1);
+    show("visible");
+    await settle();
+    assert.equal((await reading).length, 1);
+    assert.equal(asked.length, 2);
+  } finally {
+    show("visible");
+    mock.timers.reset();
+  }
+});
+
 test("a connection without a sign of life is given up", async () => {
   mock.timers.enable({ apis: ["setTimeout"] });
   try {
