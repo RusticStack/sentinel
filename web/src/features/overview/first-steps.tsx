@@ -9,7 +9,8 @@ import { StateGlyph } from "@/components/state";
 import { buttonVariants } from "@/components/ui/button";
 import { Link } from "@/components/ui/link";
 import { standingOf } from "@/features/workers/machines";
-import { addRepositoriesHref, organizationHref, repositoryHref, workerHref, workersHref } from "@/lib/places";
+import { addRepositoriesHref, organizationHref, workerHref, workersHref } from "@/lib/places";
+import { namedRepositoryHref } from "@/lib/routes";
 import { cn } from "@/lib/utils";
 import { read } from "@/server/controller";
 import { repositoryPath, tenantPath } from "@/server/organizations";
@@ -84,7 +85,7 @@ function workerStep(work: Work, platform: boolean): Step {
   if (ready.length) return { title, done: true, says: `${ready[0]!.name}${ready.length > 1 ? ` and ${ready.length - 1} more` : ""} ${ready.length > 1 ? "are" : "is"} ready`, act: platform ? { say: "Add another", href: "/workers/add" } : null };
   const [broken] = machines;
   if (broken) {
-    const is = { offline: "is offline", unfit: "cannot run jobs", removing: "is being removed", draining: "takes no new jobs", ready: "" }[standingOf(broken)];
+    const is = { offline: "is offline", unfit: "cannot run jobs", "held-off": "is held off after it lost several jobs", removing: "is being removed", draining: "takes no new jobs", ready: "" }[standingOf(broken)];
     return { title: "Get a worker ready", done: false, says: `${broken.name} ${is}, and there is no other.`, act: { say: `See ${broken.name}`, href: workerHref(broken.id) }, or: platform ? { say: "Add another", href: "/workers/add" } : undefined };
   }
   return { title, done: false, says: platform ? "A Linux machine that does the jobs. It takes one command." : "A machine that does the jobs. A platform administrator adds it.", act: platform ? { say: "Add a worker", href: "/workers/add" } : null };
@@ -100,11 +101,11 @@ async function Pipeline({ repositories, tenants }: { repositories: { tenant: str
   if (!best) {
     const [first] = repositories;
     const failed = looked.find(({ answer }) => !answer.ok);
-    if (failed && !failed.answer.ok) return row(`The default branch of ${nameOf(failed.repository)} could not be read. ${failed.answer.error.message}`, { say: `Open ${failed.repository.name}`, href: repositoryHref(failed.repository.tenant, failed.repository.name) });
+    if (failed && !failed.answer.ok) return row(`The default branch of ${nameOf(failed.repository)} could not be read. ${failed.answer.error.message}`, { say: `Open ${failed.repository.name}`, href: namedRepositoryHref(failed.repository.tenant, failed.repository.name, "settings") });
     return row(<>Commit {FILE(".sentinel.yml")} to {nameOf(first!)}. That push starts the first run.</>, null);
   }
   const { repository, of } = best;
-  const href = repositoryHref(repository.tenant, repository.name);
+  const href = namedRepositoryHref(repository.tenant, repository.name, "settings");
   const name = nameOf(repository);
   switch (of.state) {
     case "valid":

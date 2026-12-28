@@ -3,6 +3,7 @@ import { get } from "@/api/browser";
 import type { Repositories, RepositoriesSummary, Tenants } from "@/api/types";
 
 export interface Known {
+  id: string;
   /** `organization/repository`. */
   name: string;
   state: string | null;
@@ -21,22 +22,22 @@ export function knownRepositories(): Promise<Known[]> {
 
 async function ask(): Promise<Known[]> {
   const [summary, tenants] = await Promise.all([get<RepositoriesSummary>("/api/v1/repositories/summary?limit=100"), get<Tenants>("/api/v1/tenants")]);
-  const recent = summary.ok ? summary.value.repositories.map(({ repository, state }) => ({ name: `${repository.tenant}/${repository.name}`, state })) : [];
+  const recent = summary.ok ? summary.value.repositories.map(({ id, repository, state }) => ({ id, name: `${repository.tenant}/${repository.name}`, state })) : [];
   if (summary.ok && summary.value.total <= recent.length) return recent;
   const names = await Promise.all(
     (tenants.ok ? tenants.value.tenants : []).map(async ({ slug }) => {
-      const all: string[] = [];
+      const all: Known[] = [];
       let after: string | null = null;
       for (let page = 0; page < PAGES; page++) {
         const answer: Awaited<ReturnType<typeof get<Repositories>>> = await get<Repositories>(`/api/v1/tenants/${encodeURIComponent(slug)}/repos${after ? `?after=${after}` : ""}`);
         if (!answer.ok) break;
-        all.push(...answer.value.repos.map(({ name }) => `${slug}/${name}`));
+        all.push(...answer.value.repos.map(({ id, name }) => ({ id, name: `${slug}/${name}`, state: null })));
         after = answer.value.next;
         if (!after) break;
       }
       return all;
     }),
   );
-  const known = new Set(recent.map(({ name }) => name));
-  return [...recent, ...names.flat().filter((name) => !known.has(name)).sort().map((name) => ({ name, state: null }))];
+  const known = new Set(recent.map(({ id }) => id));
+  return [...recent, ...names.flat().filter(({ id }) => !known.has(id)).sort((a, b) => (a.name < b.name ? -1 : 1))];
 }

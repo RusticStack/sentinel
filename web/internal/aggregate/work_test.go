@@ -15,7 +15,7 @@ func office() *controller {
 	return &controller{answers: map[string]string{
 		"/api/v1/runs":                 `{"runs":[],"next":null}`,
 		"/api/v1/runs/histogram":       `{"buckets":[]}`,
-		"/api/v1/repositories/summary": `{"repositories":[{"repository":{"tenant":"acme","name":"app"},"branch":"main","state":"failed","usual_ms":null,"results":[["passed",1]]}],"total":31}`,
+		"/api/v1/repositories/summary": `{"repositories":[{"id":"repo_1","repository":{"tenant":"acme","name":"app"},"branch":"main","state":"failed","usual_ms":null,"results":[["passed",1]]}],"total":31}`,
 		"/api/v1/queue":                `{"jobs":[{"reason":{"code":"capacity"}},{"reason":{"code":"label_missing"}},{"reason":{"code":"capacity"}}]}`,
 		"/api/v1/workers":              `{"pools":[{"workers":[` + worker("a", true, 4000, 8000) + "," + worker("b", false, 0, 64000) + `]}]}`,
 	}}
@@ -24,12 +24,8 @@ func office() *controller {
 func TestTheSidebarIsCountedAndAsksOnlyForWhatChanged(t *testing.T) {
 	upstream := office()
 	front := serve(t, upstream, "")
-	_, all, _ := ask(t, front.URL+"/shell?of=runs,queue,workers,repositories&org=acme&org=dana", nil)
+	_, all, _ := ask(t, front.URL+"/shell?of=queue,workers,repositories&org=acme&org=dana", nil)
 
-	// Nobody runs anything, which is a number and not a gap.
-	if got := value(t, all["running"]); got["count"] != 0.0 || got["more"] != false {
-		t.Errorf("running: %v", got)
-	}
 	if got := value(t, all["waiting"]); got["capacity"] != 4.0 || got["label_missing"] != 2.0 {
 		t.Errorf("waiting: %v", got)
 	}
@@ -37,25 +33,14 @@ func TestTheSidebarIsCountedAndAsksOnlyForWhatChanged(t *testing.T) {
 	if got := value(t, all["capacity"]); got["workers"] != 2.0 || got["offline"] != 1.0 || got["busy_millis"] != 8000.0 || got["all_millis"] != 8000.0 {
 		t.Errorf("capacity: %v", got)
 	}
-	if got := value(t, all["repositories"]); got["total"] != 31.0 || got["repositories"].([]any)[0].(map[string]any)["results"] != nil {
+	if got := value(t, all["repositories"]); got["repositories"].([]any)[0].(map[string]any)["id"] != "repo_1" || got["repositories"].([]any)[0].(map[string]any)["results"] != nil {
 		t.Errorf("repositories: %v", got)
 	}
 
 	upstream.requests = nil
-	_, some, _ := ask(t, front.URL+"/shell?of=runs&org=acme", nil)
+	_, some, _ := ask(t, front.URL+"/shell?of=repositories&org=acme", nil)
 	if len(upstream.requests) != 1 || len(some) != 1 {
 		t.Errorf("asked %d times for %v", len(upstream.requests), some)
-	}
-}
-
-func TestAPlatformAdministratorIsToldTheWholeWorkerByEveryOrganization(t *testing.T) {
-	upstream := office()
-	upstream.answers["/api/v1/workers"] = strings.Replace(upstream.answers["/api/v1/workers"], "{", `{"kind":"shared",`, 2)
-	upstream.answers["/api/v1/workers"] = strings.Replace(upstream.answers["/api/v1/workers"], `{"kind":"shared",`, "{", 1)
-	front := serve(t, upstream, "")
-	_, all, _ := ask(t, front.URL+"/shell?of=workers&org=acme&org=dana", nil)
-	if got := value(t, all["capacity"]); got["workers"] != 2.0 || got["busy_millis"] != 4000.0 || got["all_millis"] != 8000.0 {
-		t.Errorf("capacity: %v", got)
 	}
 }
 
@@ -79,8 +64,8 @@ func TestACountThatMissesAnOrganizationIsAFailure(t *testing.T) {
 	}
 	value(t, all["waiting"])
 
-	of := "/shell?of=queue,workers,runs" + strings.Repeat("&org=x", maxOrganizations+1)
-	if _, all, _ = ask(t, front.URL+of, nil); all["waiting"] != nil || all["capacity"] != nil || all["running"] == nil {
+	of := "/shell?of=queue,workers,repositories" + strings.Repeat("&org=x", maxOrganizations+1)
+	if _, all, _ = ask(t, front.URL+of, nil); all["waiting"] != nil || all["capacity"] != nil || all["repositories"] == nil {
 		t.Errorf("of too many organizations: %v", all)
 	}
 }

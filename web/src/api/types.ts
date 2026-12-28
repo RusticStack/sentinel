@@ -27,6 +27,8 @@ export interface ApiErrorBody {
 export interface Me {
   user: string;
   username: string | null;
+  /** What others in the organizations see. */
+  display_name: string;
   email: string | null;
   email_verified: boolean;
   super_admin: boolean;
@@ -137,6 +139,8 @@ export interface RunTimes {
 /** One row of a run list. */
 export interface RunSummary extends RunTimes {
   id: RunId;
+  /** Counted from 1 in its repository. */
+  number: number;
   repository: Place;
   sha: string;
   ref: string | null;
@@ -196,6 +200,8 @@ export interface Job {
 
 export interface Run extends RunTimes {
   id: RunId;
+  /** Counted from 1 in its repository. */
+  number: number;
   /** The ids; `repository` has the names. */
   tenant: string;
   repo: string;

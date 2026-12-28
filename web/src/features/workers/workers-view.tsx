@@ -20,7 +20,7 @@ import { cn } from "@/lib/utils";
 import { useWorkerActions } from "./controls";
 import { FEW, troubleOf } from "./fleet";
 import { Bars, CoreLanes, LaneScale } from "./lanes";
-import { isWorking, loadOf, type Machine, shareOf, standingOf, versionOf } from "./machines";
+import { loadOf, type Machine, shareOf, standingOf, versionOf } from "./machines";
 import { sentenceOf } from "./sentence";
 import { Doing, EverythingShown, MachineMark } from "./standing";
 import { type FleetProps, useFleet } from "./use-fleet";
@@ -137,7 +137,7 @@ export function WorkersView(props: FleetProps) {
     <div ref={list} data-stale={following.since || following.ended ? "" : undefined}>
       <WorkersBar add={props.all && !none} />
       <PageHead
-        title={failed.length && !machines.length ? "The workers could not be read" : capital(sentenceOf(machines, stuck.length, props.all))}
+        title={failed.length && !machines.length ? "The workers could not be read" : capital(sentenceOf(fleet.count, machines, stuck.length, props.all))}
         facts={
           following.ended ? (
             <span className="text-warn">
@@ -238,7 +238,7 @@ function Cores({ of, largest }: { of: Machine; largest: number }) {
   return (
     <span className="flex items-center gap-3 max-md:gap-2">
       <span className="min-w-0 flex-1 max-md:hidden">
-        <CoreTicks cores={Math.round(all)} busy={away ? 0 : busy} state={away ? "offline" : standing === "ready" ? "online" : "draining"} solid={largest > TICKS} share={Math.max(0.06, all / largest)} />
+        <CoreTicks cores={Math.round(all)} busy={away ? 0 : busy} state={away ? "offline" : standing === "ready" || standing === "held-off" ? "online" : "draining"} solid={largest > TICKS} share={Math.max(0.06, all / largest)} />
       </span>
       <span className={cn("shrink-0 whitespace-nowrap md:w-20", !away && "max-md:after:content-['_cores']")}>{away ? count(Math.round(all), "core") : `${Math.round(busy * 10) / 10} of ${Math.round(all)}`}</span>
     </span>
@@ -247,7 +247,7 @@ function Cores({ of, largest }: { of: Machine; largest: number }) {
 
 /** Whether there is room: the largest job that could start this moment. */
 function Capacity({ machines }: { machines: Machine[] }) {
-  const open = machines.flatMap((machine) => (isWorking(machine) && standingOf(machine) === "ready" && machine.work?.free ? [{ name: machine.name, free: machine.work.free }] : []));
+  const open = machines.flatMap((machine) => (standingOf(machine) === "ready" && machine.work?.free ? [{ name: machine.name, free: machine.work.free }] : []));
   const best = open.toSorted((a, b) => b.free.cpu_millis - a.free.cpu_millis)[0];
   if (!best) return "No worker takes new jobs at the moment.";
   const cores = Math.floor(best.free.cpu_millis / 1000);

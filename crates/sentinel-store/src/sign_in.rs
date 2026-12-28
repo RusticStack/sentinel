@@ -5,7 +5,7 @@ use sentinel_core::{GithubAppId, TenantId, UnixMillis, UserId};
 use crate::{
     Error, Result, Store,
     auth::Authority,
-    local_auth::{Event, Issued, Policy, audit},
+    local_auth::{Client, Event, Issued, Policy, audit, begin_session},
 };
 
 pub const STATE_TTL_MS: i64 = 10 * 60 * 1000;
@@ -106,7 +106,15 @@ pub fn complete(
     now: UnixMillis,
 ) -> Result<Outcome> {
     match linked(store, provider, subject, tenant)? {
-        Some(user) => finish(store, provider, user, tenant, None, policy, now),
+        Some(user) => finish(
+            store,
+            provider,
+            user,
+            tenant,
+            Browser::default(),
+            policy,
+            now,
+        ),
         None => {
             reject(store, provider)?;
             Ok(Outcome::NoAccount)
@@ -195,6 +203,13 @@ pub fn resolve(
     Ok(user)
 }
 
+/// The browser a sign-in comes from, with the session it had before, which ends.
+#[derive(Default)]
+pub struct Browser<'a> {
+    pub previous: Option<&'a Secret>,
+    pub client: Client,
+}
+
 // Through an organization's App the session reaches that organization alone.
 // The browser's previous session is revoked in the same transaction, so it cannot outlive the switch.
 pub fn finish(
@@ -202,11 +217,12 @@ pub fn finish(
     provider: &str,
     user: UserId,
     tenant: Option<TenantId>,
-    previous: Option<&Secret>,
+    browser: Browser<'_>,
     policy: Policy,
     now: UnixMillis,
 ) -> Result<Outcome> {
     let provider = provider.to_owned();
+    let Browser { previous, client } = browser;
     let previous = previous.map(Secret::digest);
     let issued = store.writer().write(move |tx| {
         if let Some(digest) = previous {
@@ -222,7 +238,7 @@ pub fn finish(
                 audit(tx, Event::Logout, Some(owner), Some(owner), false, None)?;
             }
         }
-        let issued = match crate::local_auth::issue_session_in(tx, user, tenant, policy, now) {
+        let issued = match begin_session(tx, user, &client, tenant, false, policy, now) {
             Err(Error::Sqlite(rusqlite::Error::SqliteFailure(code, _)))
                 if code.code == rusqlite::ErrorCode::ConstraintViolation =>
             {

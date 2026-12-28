@@ -23,7 +23,7 @@ use sentinel_protocol::error::ErrorCode;
 use sentinel_store::{
     auth::Authority,
     github_app as stored,
-    sign_in::{self, MAX_REDIRECT_BYTES, Outcome, STATE_TTL_MS},
+    sign_in::{self, Browser, MAX_REDIRECT_BYTES, Outcome, STATE_TTL_MS},
 };
 
 use crate::{
@@ -572,7 +572,10 @@ fn finish(state: &State, github: &Github, request: &Request) -> Reply {
         PROVIDER,
         handoff.user,
         handoff.tenant,
-        previous.as_ref(),
+        Browser {
+            previous: previous.as_ref(),
+            client: crate::browser::client(state, request),
+        },
         state.sessions,
         UnixMillis::now(),
     ) {

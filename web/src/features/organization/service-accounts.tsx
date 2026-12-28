@@ -11,7 +11,8 @@ import { FolderGit2Icon, KeyRoundIcon, SquareTerminalIcon } from "@/components/u
 import { DAY, days } from "@/lib/amounts";
 import { useOverTime } from "@/lib/clock";
 import { count, shortId, utc } from "@/lib/format";
-import { repositoryHref, serviceAccountHref } from "@/lib/places";
+import { serviceAccountHref } from "@/lib/places";
+import { namedRepositoryHref } from "@/lib/routes";
 import type { ServiceQuestion } from "./service-dialogs";
 import { SOON, scopeWords } from "./service-words";
 import { accessWords, memberName, roleName } from "./words";
@@ -216,12 +217,12 @@ export function ServiceRepositoryTable({ slug, account, repos }: { slug: string;
       head: "Repository",
       width: "md:w-[50%]",
       cell: ({ name }) => (
-        <RowLink href={repositoryHref(slug, name)} title={name} className="-my-1 truncate py-1">
+        <RowLink href={namedRepositoryHref(slug, name, "settings")} title={name} className="-my-1 truncate py-1">
           {name}
         </RowLink>
       ),
     },
     { head: "May", cell: ({ access }) => accessWords(access) },
   ];
-  return <DataTable label={`Repositories of ${account}`} columns={columns} groups={[{ key: "all", rows: repos }]} rowKey={({ name }) => name} opens={({ name }) => repositoryHref(slug, name)} mark={() => <FolderGit2Icon className="text-faint" />} />;
+  return <DataTable label={`Repositories of ${account}`} columns={columns} groups={[{ key: "all", rows: repos }]} rowKey={({ name }) => name} opens={({ name }) => namedRepositoryHref(slug, name, "settings")} mark={() => <FolderGit2Icon className="text-faint" />} />;
 }

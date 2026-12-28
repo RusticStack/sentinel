@@ -1,3 +1,5 @@
+use std::net::IpAddr;
+
 use sentinel_auth::{
     cookie,
     oauth::{self, Bearer},
@@ -58,17 +60,25 @@ fn refused(e: StoreError) -> Refusal {
     }
 }
 
+/// The headers of a request that say who sends it.
+pub struct Headers<'a> {
+    pub authorization: Option<&'a str>,
+    pub cookie: Option<&'a str>,
+    pub csrf: Option<&'a str>,
+}
+
+/// `address` is asked for only when a session is extended, once in some minutes.
+///
 /// A present Authorization header that is not a Sentinel bearer is refused, never falling back to the cookie.
 pub fn identify(
     store: &Store,
     sessions: local_auth::Policy,
-    authorization: Option<&str>,
-    cookie_header: Option<&str>,
-    csrf: Option<&str>,
+    headers: Headers<'_>,
     mutation: bool,
+    address: impl FnOnce() -> Option<IpAddr>,
     now: UnixMillis,
 ) -> Result<Identity, Refusal> {
-    if let Some(header) = authorization {
+    if let Some(header) = headers.authorization {
         return match oauth::bearer(header).ok_or(Refusal::Unauthenticated)? {
             Bearer::Credential(secret) => {
                 let authenticated = store
@@ -101,17 +111,17 @@ pub fn identify(
             }
         };
     }
-    let header = cookie_header.ok_or(Refusal::Unauthenticated)?;
+    let header = headers.cookie.ok_or(Refusal::Unauthenticated)?;
     let secret: Secret =
         cookie::read(cookie::SESSION_COOKIE, header).ok_or(Refusal::Unauthenticated)?;
     let session = store
         .read(|c| local_auth::authenticate(c, &secret, now))
         .map_err(refused)?;
-    if mutation && !cookie::csrf_accepted(&session.csrf, csrf) {
+    if mutation && !cookie::csrf_accepted(&session.csrf, headers.csrf) {
         return Err(Refusal::Csrf);
     }
     if local_auth::refresh_due(&session, sessions, now) {
-        let _ = local_auth::refresh(store, &secret, sessions, now);
+        let _ = local_auth::refresh(store, &secret, address(), sessions, now);
     }
     let principal = session.principal();
     Ok(Identity {

@@ -6,14 +6,14 @@ import { type Chosen, newerOf, type ShellParts, shellPath, type Standing, standi
 
 const Now = createContext<{ first: Promise<ShellParts>; newer: ShellParts | null } | null>(null);
 
-/** Holds the tab's stream of changes, and keeps what the sidebar says current by it. */
-export function LiveStanding({ first, chosen, at, position, children }: { first: Promise<ShellParts>; chosen: Chosen; /** When the server read it. */ at: number; /** Where in the changes. */ position: string | null; children: ReactNode }) {
+/** Follows the changes, and keeps what the sidebar says current by it. */
+export function LiveStanding({ reader, first, chosen, at, position, children }: { /** The account's ID. */ reader: string; first: Promise<ShellParts>; chosen: Chosen; /** When the server read it. */ at: number; /** Where in the changes. */ position: string | null; children: ReactNode }) {
   const [newer, setNewer] = useState<{ of: Promise<ShellParts>; parts: ShellParts } | null>(null);
   const { one } = chosen;
   const from = useRef(position);
   from.current = position;
   // Another organization is another stream; another page is not.
-  useEffect(() => listen(one, from.current), [one]);
+  useEffect(() => listen(reader, one, from.current), [reader, one]);
   useChanges(TOPICS, at, async (of) => {
     const answer = await get<ShellParts>(shellPath(of, chosen));
     if (!answer.ok) return answer.error;

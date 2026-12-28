@@ -1,4 +1,5 @@
 import type { Host, Hosts, Pools } from "@/api/administration.ts";
+import type { WorkersCount } from "@/api/aggregate.ts";
 import type { Capacity, Worker, Workers } from "@/api/work.ts";
 import { bytes } from "../../lib/format.ts";
 
@@ -19,14 +20,15 @@ export interface Machine {
 }
 
 /** In the order in which they need somebody. */
-const STANDINGS = ["offline", "unfit", "removing", "draining", "ready"] as const;
+const STANDINGS = ["offline", "unfit", "held-off", "removing", "draining", "ready"] as const;
 export type Standing = (typeof STANDINGS)[number];
 
 export function standingOf({ connected, work, host }: Machine): Standing {
   if (host?.uninstall_requested_ms) return "removing";
   if (!connected) return "offline";
   if (host && !host.ready) return "unfit";
-  return work?.draining ? "draining" : "ready";
+  if (work?.draining) return "draining";
+  return work?.held_off_until_ms ? "held-off" : "ready";
 }
 
 export const byNeed = (a: Machine, b: Machine) => STANDINGS.indexOf(standingOf(a)) - STANDINGS.indexOf(standingOf(b)) || Number(b.host?.outdated ?? false) - Number(a.host?.outdated ?? false) || a.name.localeCompare(b.name, "en", { numeric: true });
@@ -36,8 +38,6 @@ export const versionOf = ({ software }: Machine) => software?.replace(/^sentinel
 
 /** Whether its jobs may use the network. The label is what pipelines ask for. Null where only the platform's record is there, which has no labels. */
 export const hasNetwork = ({ work }: Machine): boolean | null => (work ? work.labels.includes("egress") : null);
-
-export const isWorking = (machine: Machine) => machine.connected && standingOf(machine) !== "unfit";
 
 /** Reserved and whole amounts, or null for what the worker has not reported. */
 export function loadOf({ work, host }: Machine): { cpu: [number, number] | null; memory: [number, number] | null; disk: [number, number] | null } {
@@ -95,4 +95,10 @@ export function merge(seen: Workers[], hosts: Hosts | null, pools: Pools | null)
     }
   }
   return [...machines.values()].sort((a, b) => (a.pool === b.pool ? (a.name < b.name ? -1 : 1) : a.pool < b.pool ? -1 : 1));
+}
+
+/** "9 of 24 cores are busy" for whoever sees every organization's jobs, "your jobs use 9 of 24 cores" for everybody else: the rest may be in use, which nobody tells them. */
+export function coresOf({ busy_millis, all_millis }: WorkersCount, all: boolean): string {
+  const [busy, whole] = [busy_millis, all_millis].map((millis) => Math.round(millis / 1000).toLocaleString("en"));
+  return all ? `${busy} of ${whole} cores are busy` : `your jobs use ${busy} of ${whole} cores`;
 }

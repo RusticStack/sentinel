@@ -65,7 +65,7 @@ export function Sessions({ sessions }: { sessions: Session[] }) {
       <Suspense fallback={null}>
         {ending ? (
           <Confirm title={ending.current ? "Sign out here?" : `Sign out ${browserOf(ending)}?`} action="Sign out" keep="Stay signed in" leaves onConfirm={end} onClose={() => setEnding(null)}>
-            <p>{ending.current ? "You leave this page, and sign in again to come back." : "Whoever uses that browser has to sign in again. If it was not you, change your password as well."}</p>
+            <p>{ending.current ? "You leave this page, and sign in again to come back." : "Whoever uses that browser has to sign in again. Tokens of service accounts that were made there end as well. If it was not you, change your password."}</p>
           </Confirm>
         ) : null}
       </Suspense>

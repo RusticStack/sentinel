@@ -157,6 +157,10 @@ CREATE TABLE sessions(
     id BLOB NOT NULL CHECK(length(id) = 16),
     stepped_up_ms INTEGER,
     step_up_failures INTEGER NOT NULL DEFAULT 0 CHECK(step_up_failures >= 0),
+    -- When it was last extended, which is at most a few minutes behind its last use, and from where.
+    seen_ms INTEGER NOT NULL,
+    address TEXT CHECK(length(address) <= 45),
+    agent TEXT CHECK(length(agent) BETWEEN 1 AND 64),
     -- The one organization a session reaches that was opened through that organization's own GitHub App.
     tenant_id BLOB REFERENCES tenants(id)
 ) WITHOUT ROWID;
@@ -372,6 +376,8 @@ CREATE TABLE repos(
     created_ms INTEGER NOT NULL,
     -- As the newest webhook named it; NULL for a repository no webhook has spoken of.
     default_branch TEXT CHECK(default_branch IS NULL OR length(default_branch) BETWEEN 1 AND 512),
+    -- The number of its newest run. It never falls, so a number names one run even after old ones are gone.
+    last_run INTEGER NOT NULL DEFAULT 0,
     UNIQUE(tenant_id, name)
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX repos_ownership ON repos(tenant_id, id);
@@ -1207,7 +1213,9 @@ CREATE TABLE runs(
     -- The median length of the runs before it that it can be compared with.
     usual_ms INTEGER CHECK(usual_ms IS NULL OR usual_ms >= 0),
     -- The provenance's, repeated because the index below needs it beside the state.
-    trigger TEXT
+    trigger TEXT,
+    -- What people call it by: the runs of a repository are counted from 1.
+    number INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 CREATE INDEX runs_by_tenant ON runs(tenant_id, created_ms);
 CREATE INDEX runs_by_repo ON runs(tenant_id, repo_id, created_ms);
@@ -1263,6 +1271,8 @@ CREATE TABLE run_provenance(
     actor_user_id BLOB CHECK(actor_user_id IS NULL OR length(actor_user_id) = 16),
     group_ref TEXT CHECK(group_ref IS NULL OR length(group_ref) BETWEEN 1 AND 1024),
     sender_id INTEGER,
+    -- As the delivery says, here for its index.
+    author TEXT,
     CHECK((delivery_id IS NULL) = (provider IS NULL)),
     FOREIGN KEY(tenant_id, repo_id) REFERENCES repos(tenant_id, id)
 ) WITHOUT ROWID;
@@ -1272,6 +1282,9 @@ CREATE INDEX provenance_by_pr ON run_provenance(tenant_id, repo_id, pr_number, c
     WHERE pr_number IS NOT NULL;
 CREATE INDEX provenance_by_sender ON run_provenance(tenant_id, repo_id, sender_id, created_ms)
     WHERE sender_id IS NOT NULL;
+CREATE INDEX provenance_by_author ON run_provenance(tenant_id, repo_id, author, created_ms)
+    WHERE author IS NOT NULL;
+CREATE INDEX provenance_by_trigger ON run_provenance(tenant_id, repo_id, trigger, created_ms);
 CREATE INDEX provenance_by_actor ON run_provenance(tenant_id, repo_id, actor_user_id, created_ms)
     WHERE actor_user_id IS NOT NULL;
 -- Runs of a branch itself: a pull request and a merge group are recorded under their base branch.

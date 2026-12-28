@@ -11,7 +11,7 @@ import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { Link } from "@/components/ui/link";
 import { MenuButton } from "@/components/ui/menu-button";
 import { count, duration } from "@/lib/format";
-import { refusedHref, repositoryHref } from "@/lib/places";
+import { refusedHref, repositoryHref } from "@/lib/routes";
 import { linksOf } from "./repository-links";
 
 export interface RepositoryRow {
@@ -48,12 +48,15 @@ export function RepositoryTable({ slug, admin, repositories }: { slug: string; a
   const late = matching.filter(({ github }) => github?.late);
   const rest = matching.filter(({ github }) => !github?.late);
 
+  // An administrator who comes from the organization's settings wants those of the repository.
+  const tab = admin ? "settings" : "";
+
   const columns: Column<RepositoryRow>[] = [
     {
       head: "Repository",
       width: "md:w-[38%]",
-      cell: ({ name }) => (
-        <RowLink href={repositoryHref(slug, name)} title={name} className="-my-1 truncate py-1">
+      cell: ({ id, name }) => (
+        <RowLink href={repositoryHref(id, tab)} title={name} className="-my-1 truncate py-1">
           {name}
         </RowLink>
       ),
@@ -84,12 +87,12 @@ export function RepositoryTable({ slug, admin, repositories }: { slug: string; a
       ? [
           {
             head: "Reported to GitHub",
-            cell: ({ name, github }: RepositoryRow) =>
+            cell: ({ id, github }: RepositoryRow) =>
               !github ? null : github.waiting || github.refused ? (
                 <>
                   {github.waiting ? <span className={github.late ? "block text-warn" : "block"}>{github.waiting}</span> : null}
                   {github.refused ? (
-                    <Link href={refusedHref(slug, name)} className="-my-0.5 inline-block py-0.5 text-warn underline decoration-current/40 hover:decoration-current">
+                    <Link href={refusedHref(id)} className="-my-0.5 inline-block py-0.5 text-warn underline decoration-current/40 hover:decoration-current">
                       {count(github.refused, "result")} refused in 24 hours
                     </Link>
                   ) : null}
@@ -114,8 +117,8 @@ export function RepositoryTable({ slug, admin, repositories }: { slug: string; a
       width: "w-14",
       align: "end",
       phone: "menu",
-      cell: ({ name }) => (
-        <MenuButton items={() => linksOf(slug, name, admin)} aria-label={`More about ${name}`} className={buttonVariants({ variant: "ghost", size: "icon-sm", className: "-my-1 -mr-1.5 align-middle" })}>
+      cell: ({ id, name }) => (
+        <MenuButton items={() => linksOf(id, slug, name, admin)} aria-label={`More about ${name}`} className={buttonVariants({ variant: "ghost", size: "icon-sm", className: "-my-1 -mr-1.5 align-middle" })}>
           <EllipsisIcon />
         </MenuButton>
       ),
@@ -141,7 +144,7 @@ export function RepositoryTable({ slug, admin, repositories }: { slug: string; a
             { key: "rest", head: late.length && rest.length ? "Up to date" : undefined, count: rest.length, rows: rest.slice(0, Math.max(0, drawn - late.length)) },
           ]}
           rowKey={({ id }) => id}
-          opens={({ name }) => repositoryHref(slug, name)}
+          opens={({ id }) => repositoryHref(id, tab)}
           mark={({ state }) => (state ? <StateGlyph state={state} size={16} label={`Newest result: ${state.replaceAll("_", " ")}`} /> : <StateGlyph state="skipped" size={16} />)}
         />
       ) : (

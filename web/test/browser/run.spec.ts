@@ -1,31 +1,134 @@
 import type { Page } from "@playwright/test";
-import { FAILED, FAILED_ATTEMPT, LIVE, LIVE_ATTEMPT, runId } from "../fake/data.ts";
+import { LOG_WRAP_COOKIE } from "../../src/components/shell/cookies.ts";
+import { EARLIER_ATTEMPT, FAILED, jobId, LIVE, LIVE_ATTEMPT, PASSED, runId } from "../fake/data.ts";
 import { UGLY } from "../fake/ugly.ts";
 import { expect, test } from "./base.ts";
 
 const heading = (page: Page) => page.getByRole("heading", { level: 1 });
 const row = (page: Page, name: string | RegExp) => page.getByRole("treegrid").getByRole("row", { name });
+const log = (page: Page) => page.getByRole("region", { name: /^Log of/ });
+const jobs = (page: Page) => page.getByRole("navigation", { name: "Jobs of this run" });
+/** What a phone says of itself, for which the server wraps lines from the start, is not in the width. */
+async function sized(page: Page, width: number) {
+  await page.setViewportSize({ width, height: 900 });
+  await page.context().addCookies([{ name: LOG_WRAP_COOKIE, value: width < 768 ? "1" : "0", url: "http://127.0.0.1" }]);
+}
+/** On a phone the log is a screen of its own, below what is said about the job. */
+const toLog = (page: Page) => log(page).evaluate((port) => port.scrollIntoView({ block: "end" }));
+const summary = (run: string) => `/runs/${run}/summary`;
+/** The job `test`, as the fake numbers it. */
+const TEST = `/runs/${FAILED}/jobs/${jobId(22)}`;
 const REASON = /a retried delivery must not start a second run/;
 
-test("a failed run says why, where and since when, and leads to the line", async ({ page }) => {
+test("a failed run opens at its error: the job, the step and the line", async ({ page }) => {
+  // Before a script has run: all of it is in the first answer.
+  await page.route("**/*.js", (route) => route.abort());
   await page.goto(`/runs/${FAILED}`);
   await expect(heading(page)).toHaveText("Retry deliveries without starting a second run");
   await expect(page).toHaveTitle(/^Failed: Retry deliveries/);
-  const why = page.getByRole("region", { name: "Why it failed" });
-  await expect(why.getByText("unit tests in test, exit code 101")).toBeVisible();
-  await expect(why.getByRole("heading", { name: REASON })).toBeVisible();
-  await expect(why.getByText("delivery.rs:214")).toBeVisible();
-  await expect(why.getByRole("region", { name: "Source around the failure" }).locator("[aria-current]")).toContainText("assert_eq!(store.runs_for");
-  // The band is about the failure alone; what is known around it stands below.
-  await expect(why.getByRole("button")).toHaveText(["Copy", "Copy for an agent"]);
-  await expect(page.getByText("On 9 of 80 commits")).toBeVisible();
-  await expect(page.getByRole("link", { name: "passed", exact: true })).toHaveCount(2);
+  await expect(page).toHaveURL(new RegExp(`/runs/${FAILED}$`));
   await expect(page.getByText("Failed in 1 of 4 jobs, 1 skipped")).toBeVisible();
   await expect(page.getByRole("navigation", { name: "Breadcrumb" }).getByRole("link", { name: "acme/app" })).toHaveAttribute("href", /^\/runs\?repository=acme/);
-  await expect(why.getByRole("link", { name: "Open log at line 30" })).toHaveAttribute("href", `/runs/${FAILED}/logs/${FAILED_ATTEMPT}?seq=25`);
+  await expect(jobs(page).getByRole("link")).toHaveText([/^Summary/, /^test/, /^lint/, /^build/, /^deploy-to-staging-environment/]);
+  await expect(jobs(page).getByRole("link", { name: /test/ })).toHaveAttribute("aria-current", "page");
+  const why = page.getByRole("region", { name: "Why it failed" });
+  await expect(why.getByText("unit tests failed, exit code 101")).toBeVisible();
+  await expect(why.getByRole("heading", { name: REASON })).toBeVisible();
+  await expect(why.getByText("crates/intake/src/delivery.rs:214")).toBeVisible();
+  await expect(why.getByRole("button")).toHaveText(["Copy", "Copy for an agent"]);
+  await expect(log(page).getByText(REASON)).toBeInViewport();
+  await expect(log(page).getByRole("button", { name: /unit tests/ })).toHaveAttribute("aria-expanded", "true");
+});
+
+test("the summary holds what there is about the run as a whole", async ({ page }) => {
+  await page.goto(summary(FAILED));
+  const why = page.getByRole("region", { name: "Why it failed" });
+  await expect(why.getByRole("link", { name: REASON })).toHaveAttribute("href", TEST);
+  await expect(page.getByText("On 9 of 80 commits")).toBeVisible();
+  await expect(page.getByRole("link", { name: "passed", exact: true })).toHaveCount(2);
   // The job that failed is open, with its steps.
   await expect(row(page, "unit tests")).toBeVisible();
   await expect(page.getByText("34 s longer than usual: build waited 27 s for a worker")).toBeVisible();
+  await expect(page.getByRole("complementary", { name: "About this run" })).toContainText("Artifacts");
+});
+
+test("what a run opens at follows from its state", async ({ page, fake }) => {
+  const open = async (run: string, name: string) => {
+    await page.goto(`/runs/${run}`);
+    await expect(jobs(page).locator("[aria-current]")).toHaveText(new RegExp(`^${name}`));
+    await expect(page).toHaveURL(new RegExp(`/runs/${run}$`));
+  };
+  await open(LIVE, "test");
+  await open(PASSED, "test");
+  await fake("ugly", { workers: 1 });
+  await open(UGLY.uneven, "Summary");
+  // The head of the jobs stays when they scroll, and until then it covers none of them.
+  const [head, first] = await Promise.all([0, 1].map((n) => page.getByRole("treegrid").getByRole("row").nth(n).boundingBox()));
+  expect(first!.y).toBeGreaterThanOrEqual(head!.y + head!.height - 1);
+  await open(UGLY.exitCode, "apply");
+  await open(UGLY.matrix, "shard 5/32");
+  // What is open stays open while the run goes on.
+  await open(LIVE, "test");
+  await fake("settle", { run: LIVE, jobs: { build: "failed" } });
+  await expect(jobs(page).getByRole("link", { name: /^Failed build/ })).toBeVisible();
+  await expect(log(page)).toHaveAccessibleName("Log of test");
+});
+
+test("another job opens in place, and the browser goes back to the one before", async ({ page, fake }) => {
+  await page.goto(`/runs/${FAILED}`);
+  await expect(log(page).getByText(REASON)).toBeInViewport();
+  const documents: string[] = [];
+  page.on("request", (request) => (request.isNavigationRequest() || request.url().includes("_rsc")) && documents.push(request.url()));
+  await expect(async () => {
+    await jobs(page).getByRole("link", { name: /build/ }).click();
+    await expect(log(page)).toHaveAccessibleName("Log of build", { timeout: 1000 });
+  }).toPass();
+  await expect(page).toHaveURL(new RegExp(`/runs/${FAILED}/jobs/${jobId(23)}$`));
+  await expect(page.getByRole("region", { name: "Why it failed" })).toHaveCount(0);
+  await jobs(page).getByRole("link", { name: /deploy/ }).click();
+  await expect(page.getByText("Skipped, needed test")).toBeVisible();
+  await jobs(page).getByRole("link", { name: "Summary" }).click();
+  await expect(page.getByRole("treegrid")).toBeVisible();
+  await expect(page).toHaveURL(new RegExp(`${summary(FAILED)}$`));
+  for (const _ of [1, 2, 3]) await page.goBack();
+  await expect(page).toHaveURL(new RegExp(`/runs/${FAILED}$`));
+  await expect(log(page).getByText(REASON)).toBeInViewport();
+  expect(documents).toEqual([]);
+
+  await fake("break", { match: "/logs", times: 9 });
+  await jobs(page).getByRole("link", { name: /lint/ }).click();
+  await expect(page.getByRole("button", { name: "Try again" })).toBeVisible();
+  await fake("calm");
+});
+
+test("a job has an address, for a line and for an earlier attempt too", async ({ page }) => {
+  await page.goto(TEST);
+  await expect(log(page).getByText(REASON)).toBeInViewport();
+  await page.goto("about:blank");
+  await page.goto(`${TEST}#24-26`);
+  await expect(page.getByRole("region", { name: "Selected lines" })).toContainText("24 to 26, 3 lines");
+  await page.goto(`${TEST}?attempt=${EARLIER_ATTEMPT}`);
+  await expect(page.getByText("An earlier attempt")).toBeVisible();
+  await page.getByRole("link", { name: "See the newest" }).click();
+  await expect(page.getByRole("region", { name: "Why it failed" })).toBeVisible();
+  for (const nowhere of [`/runs/${FAILED}/jobs/${jobId(999)}`, `/runs/${FAILED}/jobs`, `/runs/${FAILED}/logs/x`, `${TEST}/more`]) expect((await page.goto(nowhere))!.status(), nowhere).toBe(404);
+});
+
+test("on a phone the jobs are a menu", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`/runs/${FAILED}`);
+  await expect(jobs(page)).toBeHidden();
+  await expect(async () => {
+    await page.getByRole("heading", { level: 2 }).getByRole("button").click({ timeout: 500 });
+    await page.getByRole("menuitem", { name: /build/ }).click({ timeout: 500 });
+  }).toPass();
+  await expect(log(page)).toHaveAccessibleName("Log of build");
+});
+
+test("from the runs of a repository the error of a failed one is one press away", async ({ page }) => {
+  await page.goto("/runs?repository=acme/app");
+  await page.locator(`[data-run="${FAILED}"]`).getByRole("link", { name: /Retry deliveries/ }).click();
+  await expect(log(page).getByText(REASON)).toBeInViewport();
 });
 
 test("a failure can be handed on", async ({ page, context, fake }) => {
@@ -46,15 +149,24 @@ test("the failed jobs run again together, and the run comes back to life", async
   // The reason belonged to the attempt that was replaced.
   await expect(page.getByRole("region", { name: "Why it failed" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Cancel run" })).toBeVisible();
-  await expect(row(page, /deploy-to-staging-environment/)).toContainText("Waits for test");
+  await jobs(page).getByRole("link", { name: /deploy/ }).click();
+  await expect(page.getByText("Waits for test")).toBeVisible();
 
   await fake("settle", { run: FAILED, jobs: { test: "passed", "deploy-to-staging-environment": "passed" }, state: "passed" });
   await expect(page).toHaveTitle(/^Passed: Retry/);
   await expect(page.getByRole("button", { name: "Run failed jobs again" })).toHaveCount(0);
 });
 
-test("one job runs again by itself", async ({ page }) => {
+test("one job runs again by itself, from its page and from the timeline", async ({ page, fake }) => {
   await page.goto(`/runs/${FAILED}`);
+  const more = page.getByRole("banner").or(page.locator("main")).getByRole("button", { name: "More", exact: true }).first();
+  await expect(async () => {
+    await more.click({ timeout: 500 });
+    await page.getByRole("menuitem", { name: "Run test again" }).click({ timeout: 500 });
+  }).toPass();
+  await expect(page.getByText("test runs again.")).toBeVisible();
+  await fake("reset");
+  await page.goto(summary(FAILED));
   await row(page, /^Failed test/).hover();
   await page.getByRole("button", { name: "Run test again" }).click();
   await expect(page.getByRole("button", { name: "Cancel test" })).toBeAttached();
@@ -72,11 +184,11 @@ test("R asks first on a branch, because what runs there may deploy", async ({ pa
   await expect(page.getByText("apply runs again.")).toBeVisible();
 });
 
-test("E opens the error in the log", async ({ page }) => {
-  await page.goto(`/runs/${FAILED}`);
+test("E opens the error from the summary", async ({ page }) => {
+  await page.goto(summary(FAILED));
   await expect(async () => {
     await page.keyboard.press("e");
-    await expect(page).toHaveURL(new RegExp(`/logs/${FAILED_ATTEMPT}`), { timeout: 1500 });
+    await expect(page).toHaveURL(new RegExp(`${TEST}$`), { timeout: 1500 });
   }).toPass();
 });
 
@@ -84,9 +196,16 @@ test("equal failures of a matrix are one, and lead to each log", async ({ page, 
   await fake("ugly", { workers: 4 });
   await page.goto(`/runs/${UGLY.matrix}`);
   const why = page.getByRole("region", { name: "Why it failed" });
-  await expect(why.getByText("unit tests in 3 of 32 test jobs")).toBeVisible();
-  await expect(why.getByRole("list", { name: "Where it failed" }).getByRole("link")).toHaveCount(3);
-  await expect(why.getByRole("heading", { name: REASON })).toHaveCount(1);
+  await expect(why.getByText("unit tests failed, exit code 101, and so in 3 of 32 test jobs")).toBeVisible();
+  await expect(jobs(page).getByRole("button", { name: /test 3 of 32 failed/ })).toHaveAttribute("aria-expanded", "true");
+  // What failed comes first, and long lists wait to be asked for.
+  await expect(jobs(page).getByRole("listitem").getByRole("listitem")).toHaveCount(25);
+  await why.getByRole("list", { name: "Where else it failed" }).getByRole("link").first().click();
+  await expect(jobs(page).locator("[aria-current]")).toHaveText(/^shard 12\/32/);
+  await expect(log(page).getByText(REASON)).toBeInViewport();
+
+  await page.goto(summary(UGLY.matrix));
+  await expect(why.getByRole("link")).toHaveCount(1);
   const grid = page.getByRole("treegrid");
   await expect(grid.getByRole("row", { name: /32 jobs, 3 failed/ })).toHaveAttribute("aria-expanded", "true");
   await expect(grid.getByRole("row", { level: 2 })).toHaveCount(9);
@@ -96,20 +215,18 @@ test("equal failures of a matrix are one, and lead to each log", async ({ page, 
   await expect(grid.getByRole("row")).toHaveCount(5);
 });
 
-test("of several failures one is open, and any other can be", async ({ page, fake }) => {
+test("different failures are listed once each and lead to their jobs", async ({ page, fake }) => {
   await fake("ugly", { workers: 4 });
-  await page.goto(`/runs/${UGLY.manyFailures}`);
-  const why = page.getByRole("region", { name: "Why it failed" });
+  await page.goto(summary(UGLY.manyFailures));
   const failures = page.getByRole("region", { name: "11 different failures" });
-  await failures.getByRole("button", { name: /e2e-login/ }).click();
-  await expect(why.getByText("playwright in e2e-login, exit code 1")).toBeVisible();
+  await expect(failures.getByRole("link")).toHaveCount(11);
+  const why = page.getByRole("region", { name: "Why it failed" });
+  await failures.getByRole("link", { name: /e2e-login/ }).click();
+  await expect(why.getByText("playwright failed, exit code 1")).toBeVisible();
   await expect(why.getByText("checkout › step 3")).toBeVisible();
-  await expect(why.getByRole("region", { name: "Output around the failure" })).toContainText("test result: FAILED");
   await expect(why.getByText("This job had no network.")).toHaveCount(0);
-  await failures.getByRole("button", { name: /e2e-payment/ }).click();
+  await jobs(page).getByRole("link", { name: /e2e-payment/ }).click();
   await expect(why.getByText("let it run on a worker that allows it: runs_on: { labels: [egress] }")).toBeVisible();
-  await failures.getByRole("button", { name: "3 more failed jobs" }).click();
-  await expect(page.getByRole("button", { name: "Failed 11" })).toHaveAttribute("aria-pressed", "true");
 });
 
 test("a failure that nobody recognised is named by its line of the log", async ({ page, fake }) => {
@@ -117,13 +234,12 @@ test("a failure that nobody recognised is named by its line of the log", async (
   await page.goto(`/runs/${UGLY.exitCode}`);
   await expect(page.getByRole("heading", { name: "operation error S3: PutBucketVersioning, https response error StatusCode: 403", exact: true })).toBeVisible();
   await expect(page.getByText("Found in the log. No test or compiler format was recognized.")).toBeVisible();
-  await expect(page.getByText("Log of apply, its last lines")).toBeVisible();
-  await expect(page.getByRole("region", { name: "Output around the failure" }).locator("[aria-current]")).toContainText("error: operation error S3");
+  await expect(log(page).getByText("error: operation error S3")).toBeInViewport();
   await page.goto(`/runs/${UGLY.timedOut}`);
   await expect(page.getByRole("heading", { name: /Stopped after its limit of 10 min/ })).toBeVisible();
   await page.goto(`/runs/${UGLY.workerLost}`);
   await expect(page.getByRole("heading", { name: "The worker failed, not your change." })).toBeVisible();
-  await expect(page.getByRole("region", { name: "Why it failed" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Copy" })).toHaveCount(0);
 });
 
 test("a reason that is still being read is asked for until it is there", async ({ page, fake }) => {
@@ -134,7 +250,7 @@ test("a reason that is still being read is asked for until it is there", async (
 });
 
 test("the timeline is walked with the keys", async ({ page }) => {
-  await page.goto(`/runs/${FAILED}`);
+  await page.goto(summary(FAILED));
   const lint = row(page, /^Passed lint/);
   await expect(async () => {
     await lint.focus();
@@ -147,7 +263,7 @@ test("the timeline is walked with the keys", async ({ page }) => {
   await page.keyboard.press("ArrowDown");
   await expect(row(page, /^Failed test/)).toBeFocused();
   await page.keyboard.press("Enter");
-  await expect(page).toHaveURL(new RegExp(`/logs/${FAILED_ATTEMPT}\\?seq=25`));
+  await expect(page).toHaveURL(new RegExp(`${TEST}$`));
 });
 
 /** How far things have moved since the page began. */
@@ -165,35 +281,36 @@ const shifted = (page: Page) =>
 
 test("what is slow to come has its place, and nothing moves", async ({ page, fake }) => {
   for (const width of [390, 1024, 1440]) {
-    await page.setViewportSize({ width, height: 900 });
-    for (const match of ["/source", "/pipeline", "/flakes"]) {
+    await sized(page, width);
+    for (const match of ["/pipeline", "/flakes", "/artifacts"]) {
       await fake("reset");
       await fake("slow", { match, ms: 900 });
-      await page.goto(`/runs/${FAILED}`);
+      await page.goto(summary(FAILED));
       await expect(page.getByText("On 9 of 80 commits")).toBeVisible();
-      await expect(page.getByText("assert_eq!(store.runs_for")).toBeVisible();
       await page.waitForTimeout(200);
       expect(await shifted(page), `${match} at ${width}`).toBeLessThan(0.02);
     }
-    await fake("reset");
-    await fake("ugly", { workers: 1 });
-    await fake("slow", { match: "/log", ms: 900 });
-    await page.goto(`/runs/${UGLY.timedOut}`);
-    await expect(page.getByText("waits for the bank's page")).toBeVisible();
-    await page.waitForTimeout(200);
-    expect(await shifted(page), `the last lines at ${width}`).toBeLessThan(0.02);
+    for (const match of ["/pipeline", "/outline", "/logs"]) {
+      await fake("reset");
+      await fake("slow", { match, ms: 900 });
+      await page.goto(`/runs/${FAILED}`);
+      await toLog(page);
+      await expect(log(page).getByText(REASON)).toBeInViewport();
+      await page.waitForTimeout(200);
+      expect(await shifted(page), `${match} at ${width}`).toBeLessThan(0.02);
+    }
   }
 });
 
 test("artifacts appear when the job that stored them settles", async ({ page, fake }) => {
-  await page.goto(`/runs/${LIVE}`);
+  await page.goto(summary(LIVE));
   await expect(page.getByText("None yet.")).toBeVisible();
   await fake("settle", { run: LIVE, jobs: { test: "passed" }, artifacts: true });
   await expect(page.getByRole("button", { name: /^test-report/ })).toBeVisible();
 });
 
 test("a job says which jobs it waits for", async ({ page, fake }) => {
-  await page.goto(`/runs/${LIVE}`);
+  await page.goto(summary(LIVE));
   await expect(page.getByText("Waits for test and build")).toBeVisible();
   await fake("settle", { run: LIVE, jobs: { test: "passed" } });
   await expect(page.getByText("Waits for build")).toBeVisible();
@@ -202,21 +319,17 @@ test("a job says which jobs it waits for", async ({ page, fake }) => {
 test("a live run is watched without anything moving", async ({ page, fake }) => {
   for (const width of [390, 1440]) {
     await fake("reset");
-    await page.setViewportSize({ width, height: 900 });
+    await sized(page, width);
     await page.goto(`/runs/${LIVE}`);
-    const now = page.getByRole("region", { name: "Now" });
-    await expect(now.getByText("case_030")).toBeVisible();
-    await expect(now.getByText("unit tests")).toBeVisible();
-    await expect(now.getByRole("link", { name: "test" })).toHaveAttribute("href", `/runs/${LIVE}/logs/${LIVE_ATTEMPT}`);
+    await toLog(page);
+    await expect(log(page).getByText("case_030")).toBeInViewport();
     for (let i = 0; i < 5; i++) await fake("log", { attempt: LIVE_ATTEMPT, lines: [`line ${i} ${"and on ".repeat(i * 20)}`] });
-    await expect(now.getByText("line 4")).toBeVisible();
+    await expect(log(page).getByText("line 4")).toBeInViewport();
     await fake("settle", { run: LIVE, jobs: { test: "passed" } });
-    await expect(page.getByText("Waits for build")).toBeVisible();
-    // What is over stays where it was read.
-    await expect(now.getByText("line 4")).toBeVisible();
     await fake("settle", { run: LIVE, jobs: { build: "passed", "deploy-to-staging-environment": "passed" }, state: "passed" });
     await expect(page).toHaveTitle(/^Passed: /);
-    await expect(now.getByText("line 4")).toBeVisible();
+    // What is over stays where it was read.
+    await expect(log(page).getByText("line 4")).toBeInViewport();
     await page.waitForTimeout(300);
     expect(await shifted(page), `at ${width}`).toBeLessThan(0.02);
   }
@@ -224,7 +337,7 @@ test("a live run is watched without anything moving", async ({ page, fake }) => 
 
 test("a live run in which nothing happens asks for nothing", async ({ page, fake }) => {
   await page.goto(`/runs/${LIVE}`);
-  await expect(page.getByRole("region", { name: "Now" }).getByText("case_030")).toBeVisible();
+  await expect(log(page).getByText("case_030")).toBeVisible();
   await page.waitForTimeout(1500);
   const before = (await fake("seen")).length;
   await page.waitForTimeout(4000);
@@ -232,7 +345,7 @@ test("a live run in which nothing happens asks for nothing", async ({ page, fake
 });
 
 test("an artifact's files can be found, read and downloaded", async ({ page }) => {
-  await page.goto(`/runs/${FAILED}`);
+  await page.goto(summary(FAILED));
   const dialog = page.getByRole("dialog", { name: "test-report" });
   await expect(async () => {
     await page.getByRole("button", { name: /^test-report/ }).click({ timeout: 500 });
@@ -249,7 +362,7 @@ test("an artifact's files can be found, read and downloaded", async ({ page }) =
 });
 
 test("canceling asks first, reports a refusal in place and gives focus back", async ({ page, fake }) => {
-  await page.goto(`/runs/${LIVE}`);
+  await page.goto(summary(LIVE));
   const cancel = page.getByRole("button", { name: "Cancel test" });
   const dialog = page.getByRole("alertdialog", { name: "Cancel test?" });
   // The first press may come before the page listens.
@@ -270,7 +383,7 @@ test("canceling asks first, reports a refusal in place and gives focus back", as
 });
 
 test("an outage is said and mends itself", async ({ page, fake }) => {
-  await page.goto(`/runs/${LIVE}`);
+  await page.goto(summary(LIVE));
   await expect(page.getByRole("heading", { name: "Caches" })).toBeVisible();
   await fake("break", { match: "/events", status: 503, times: 3 });
   await fake("cut");
@@ -284,7 +397,7 @@ test("an outage is said and mends itself", async ({ page, fake }) => {
 });
 
 test("a controller that restarts is followed again without a word", async ({ page, fake }) => {
-  await page.goto(`/runs/${LIVE}`);
+  await page.goto(summary(LIVE));
   await expect(page.getByRole("heading", { name: "Caches" })).toBeVisible();
   const opened = async () => (await fake("seen")).filter((each: string) => /\/runs\/.*\/events/.test(each)).length;
   await expect.poll(opened).toBe(1);
@@ -319,11 +432,12 @@ test("a run in every state can be opened, and says where it came from", async ({
   }
   await expect(page.getByRole("navigation", { name: "Breadcrumb" })).toContainText("acme/storefront-web#41");
   await expect(heading(page)).toHaveText("Describe the release process");
+  await page.goto(summary(runId(10)));
   await expect(page.getByRole("complementary", { name: "About this run" }).getByText("mina-h")).toBeVisible();
 });
 
 test("an ended session stops the updates and says so", async ({ page, fake }) => {
-  await page.goto(`/runs/${LIVE}`);
+  await page.goto(summary(LIVE));
   await expect(page.getByRole("heading", { name: "Caches" })).toBeVisible();
   await fake("session", { signedIn: false });
   await expect(page.getByText("your session has ended")).toBeVisible();
@@ -331,7 +445,7 @@ test("an ended session stops the updates and says so", async ({ page, fake }) =>
 
 test("details that could not be read are a failure, not an empty run", async ({ page, fake }) => {
   await fake("break", { match: "/artifacts", times: 1 });
-  await page.goto(`/runs/${FAILED}`);
+  await page.goto(summary(FAILED));
   await expect(page.getByText("Could not read the artifacts.")).toBeVisible();
   await expect(page.getByText("This run stored none.")).toHaveCount(0);
   await page.getByRole("button", { name: "Try again" }).click();
@@ -347,7 +461,7 @@ test("a run that is not there, or not for this reader, is a 404", async ({ page 
 
 test("a finished run asks for nothing more", async ({ page, fake }) => {
   await page.goto(`/runs/${FAILED}`);
-  await expect(page.getByRole("heading", { name: "Caches" })).toBeVisible();
+  await expect(log(page).getByText(REASON)).toBeVisible();
   // The sidebar asks once for itself when the page has begun.
   await page.waitForTimeout(500);
   const before = (await fake("seen")).filter((each: string) => each.includes("/runs/run_") || each.includes("/attempts/")).length;

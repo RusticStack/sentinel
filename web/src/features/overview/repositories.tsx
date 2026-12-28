@@ -3,7 +3,7 @@ import { StateGlyph } from "@/components/state";
 import { passedOf, Stems, StepLine } from "@/components/time/stems";
 import { Link } from "@/components/ui/link";
 import { clock, count, percent } from "@/lib/format";
-import { runsHref } from "@/lib/routes";
+import { ALL_REPOSITORIES, repositoryHref } from "@/lib/routes";
 import { stateLabel } from "@/lib/states";
 import { cn } from "@/lib/utils";
 import { by } from "./by";
@@ -12,15 +12,19 @@ import { isSlower } from "./needs";
 const COLUMNS = "lg:grid-cols-[14px_minmax(0,12.5rem)_minmax(0,1fr)_3.25rem_7.5rem_4rem_3.25rem]";
 
 /** How the default branch of each does, and whether it is getting slower. */
-export function Repositories({ of: { repositories, total } }: { of: RepositoriesSummary }) {
+export function Repositories({ of: { repositories, total }, alone }: { of: RepositoriesSummary; /** The page is about them, and has said so. */ alone?: boolean }) {
   const names = repositories.map(({ repository }) => repository.name);
   return (
-    <section aria-labelledby="repositories" className="border-t">
-      <div className="flex min-h-10 items-center justify-between gap-4 px-(--gutter)">
-        <h2 id="repositories" className="text-sm font-medium">
-          Repositories
-        </h2>
-        {total > repositories.length ? <p className="text-xs text-muted-foreground">The {repositories.length} last used of {total.toLocaleString("en")}</p> : null}
+    <section aria-label="Repositories" className={alone ? "" : "border-t"}>
+      <div className={cn("flex min-h-10 items-center justify-between gap-4 px-(--gutter)", alone && total <= repositories.length && "hidden")}>
+        {alone ? null : <h2 className="text-sm font-medium">Repositories</h2>}
+        {total > repositories.length && alone ? (
+          <p className="text-xs text-muted-foreground">The {repositories.length} last used of {total.toLocaleString("en")}. Jump to finds the others.</p>
+        ) : total > repositories.length ? (
+          <Link href={ALL_REPOSITORIES} className="text-xs text-muted-foreground hover:text-foreground hover:underline">
+            All {total.toLocaleString("en")}
+          </Link>
+        ) : null}
       </div>
       <div aria-hidden="true" className={cn("grid h-7 items-center gap-x-4 border-t bg-well px-(--gutter) text-2xs text-faint max-lg:hidden", COLUMNS)}>
         <span className="col-start-2">Default branch</span>
@@ -49,7 +53,7 @@ function Row({ of, twice }: { of: RepositorySummary; /** Another organization ha
   const slower = isSlower(of);
   return (
     <li className="border-t last:border-b hover:bg-muted">
-      <Link href={runsHref({ repository: full })} title={full} className={cn("grid grid-cols-[14px_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 px-(--gutter) py-2.5 focus-visible:outline-offset-[-2px] lg:h-11 lg:gap-x-4 lg:py-0", COLUMNS)}>
+      <Link href={repositoryHref(of.id)} title={full} className={cn("grid grid-cols-[14px_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 px-(--gutter) py-2.5 focus-visible:outline-offset-[-2px] lg:h-11 lg:gap-x-4 lg:py-0", COLUMNS)}>
         {state ? <StateGlyph state={state} label={stateLabel(state)} /> : <span className="mx-auto size-1 rounded-full bg-trace-dim" />}
         <span className="flex min-w-0 items-baseline gap-1.5">
           <span className="shrink truncate font-medium">{twice ? full : repository.name}</span>

@@ -3,6 +3,7 @@
  * repositories do, what a worker ran, the outline of a log, lines of a file. Worked out from the world where it can be.
  */
 import type { FailureReason, JobShape, LogOutline, Outcome, RepositorySummary, Run, RunHistogram, RunSummary, RunTimes } from "../../src/api/types.ts";
+import type { Host } from "../../src/api/administration.ts";
 import type { Worker, WorkerJob } from "../../src/api/work.ts";
 import type { HeldJob, HeldRun, World } from "./data.ts";
 import type { FakeLog } from "./log.ts";
@@ -67,41 +68,94 @@ function shape(run: HeldRun, { name, state, terminal, timestamps }: HeldJob): Jo
 
 /** A row of a list of runs, with the parts that `include` names. */
 export function row(state: World, run: HeldRun, include: string[]): RunSummary {
-  const { id, repository, sha, ref, pr, subject, author, created_ms, state: is, trigger, pipeline } = run;
+  const { id, number, repository, sha, ref, pr, subject, author, created_ms, state: is, trigger, pipeline } = run;
   const failed = run.jobs.filter((job) => FAILED.includes(job.state));
   const reason = is !== "active" && failed[0] ? reasonOf(state, failed[0]) : null;
   return {
-    ...{ id, repository, sha, ref, pr, subject, author, created_ms, state: is, trigger, pipeline },
+    ...{ id, number, repository, sha, ref, pr, subject, author, created_ms, state: is, trigger, pipeline },
     ...times(state, run),
     ...(include.includes("jobs") ? { jobs: run.jobs.slice(0, 64).map((job) => shape(run, job)) } : null),
     ...(include.includes("failure") ? { failure: reason && { ...reason, job: { id: failed[0]!.id, name: failed[0]!.name }, failed_jobs: failed.length } } : null),
   };
 }
 
-const workerOf = (books: Office, attempt: string) => {
-  const connected = books.workers.filter((worker) => worker.connected);
-  return connected[Number(attempt.slice(-6)) % connected.length] ?? null;
+/** The workers that the world's jobs are spread over. A test says itself what is on the ones in `ran`. */
+const crew = (books: Office) => books.workers.filter((worker) => worker.connected && worker.capacity && !books.ran[worker.id] && !worker.held_off_until_ms && books.hosts.find(({ id }) => id === worker.id)?.ready !== false);
+
+/** Where each attempt that runs is: on a worker with room for it, as the dispatcher would have it. */
+function placed(state: World, books: Office): Map<string, Office["workers"][number]> {
+  const workers = crew(books);
+  const free = new Map(workers.map(({ id, capacity }) => [id, capacity!.cpu_millis - (books.elsewhere[id] ?? []).reduce((sum, job) => sum + job.cpu_millis, 0)]));
+  const places = new Map<string, Office["workers"][number]>();
+  for (const { run } of state.runs.values()) {
+    for (const { attempt, name, timestamps } of run.jobs) {
+      if (!attempt || !timestamps.leased_ms || timestamps.terminal_ms) continue;
+      const { cpu_millis } = sizeOf(state, run.id, name);
+      const from = Number(attempt.slice(-6)) % workers.length;
+      const worker = [...workers.slice(from), ...workers.slice(0, from)].find(({ id }) => free.get(id)! >= cpu_millis);
+      if (!worker) continue;
+      free.set(worker.id, free.get(worker.id)! - cpu_millis);
+      places.set(attempt, worker);
+    }
+  }
+  return places;
+}
+
+function sizeOf(state: World, run: string, name: string) {
+  const { cpu_millis = 2000, memory_bytes = 2 ** 31 } = state.pipelines.get(run)?.jobs.find((job) => job.name === name) ?? {};
+  return { cpu_millis, memory_bytes };
+}
+
+const workerOf = (books: Office, places: ReturnType<typeof placed>, attempt: string) => {
+  const workers = crew(books);
+  return places.get(attempt) ?? workers[Number(attempt.slice(-6)) % workers.length] ?? null;
 };
 
 /** What a worker ran since then, oldest first. */
 function ranOn(state: World, books: Office, worker: Office["workers"][number], since_ms: number, now: number): WorkerJob[] {
+  const places = placed(state, books);
   const jobs = books.ran[worker.id] ?? [...state.runs.values()].flatMap(({ run }) => {
-    const plan = state.pipelines.get(run.id)?.jobs ?? [];
     return run.jobs.flatMap((job): WorkerJob[] => {
       const { leased_ms, terminal_ms } = job.timestamps;
-      if (!job.attempt || !leased_ms || (terminal_ms ?? now) < since_ms || workerOf(books, job.attempt) !== worker) return [];
-      const { cpu_millis = 2000, memory_bytes = 2 ** 31 } = plan.find(({ name }) => name === job.name) ?? {};
-      return [{ attempt: job.attempt, job: job.id, name: job.name, run: run.id, repository: run.repository, state: job.state, cpu_millis, memory_bytes, from_ms: leased_ms, to_ms: terminal_ms }];
+      if (!job.attempt || !leased_ms || (terminal_ms ?? now) < since_ms || workerOf(books, places, job.attempt) !== worker) return [];
+      return [{ attempt: job.attempt, job: job.id, name: job.name, run: run.id, repository: run.repository, state: job.state, ...sizeOf(state, run.id, job.name), from_ms: leased_ms, to_ms: terminal_ms }];
     });
   });
   return jobs.sort((x, y) => x.from_ms - y.from_ms);
 }
 
+const DISK = 10 * 2 ** 30;
+const together = (jobs: { cpu_millis: number; memory_bytes: number }[]) => ({
+  cpu_millis: jobs.reduce((sum, job) => sum + job.cpu_millis, 0),
+  memory_bytes: jobs.reduce((sum, job) => sum + job.memory_bytes, 0),
+  disk_bytes: jobs.length * DISK,
+});
+
+/** A worker as a platform administrator reads it: what it holds is what its jobs hold, everybody's. */
+export function wholeWorker(state: World, books: Office, { pool: _, ...worker }: Office["workers"][number]): Worker {
+  const now = Date.now();
+  const jobs = [...ranOn(state, books, books.workers.find(({ id }) => id === worker.id)!, now, now).filter(({ to_ms }) => to_ms === null), ...(books.elsewhere[worker.id] ?? [])];
+  const held = together(jobs);
+  const { capacity } = worker;
+  const free = capacity && { cpu_millis: Math.max(0, capacity.cpu_millis - held.cpu_millis), memory_bytes: Math.max(0, capacity.memory_bytes - held.memory_bytes), disk_bytes: Math.max(0, capacity.disk_bytes! - held.disk_bytes) };
+  return { ...worker, held_attempts: jobs.length, held, free };
+}
+
+/** Its record at the platform: the same amounts, against the limits set there. */
+export function hostOf(state: World, books: Office, host: Host): Host {
+  const worker = books.workers.find(({ id }) => id === host.id);
+  if (!worker) return host;
+  const reserved = wholeWorker(state, books, worker).held;
+  const over = (part: "cpu_millis" | "memory_bytes" | "disk_bytes") => Math.max(0, reserved[part]! - host.host.effective![part]!);
+  const [cpu_millis, memory_bytes, disk_bytes] = [over("cpu_millis"), over("memory_bytes"), over("disk_bytes")];
+  return { ...host, host: { ...host.host, reserved: { cpu_millis: reserved.cpu_millis, memory_bytes: reserved.memory_bytes, disk_bytes: reserved.disk_bytes! }, over_cap: { over: cpu_millis + memory_bytes + disk_bytes > 0, cpu_millis, memory_bytes, disk_bytes } } };
+}
+
 /** A worker as an organization's member reads it: that organization's own jobs, and nothing that others' work moves. */
 export function ownPart(state: World, books: Office, worker: Office["workers"][number], slug: string): Worker {
-  const { pool: _, transport: _t, cache_bytes: _c, host_workers: _h, free: _f, capacity, ...rest } = worker;
+  const { pool: _, transport: _t, cache_bytes: _c, host_workers: _h, free: _f, held_off_until_ms: _o, capacity, ...rest } = worker;
   const own = ranOn(state, books, worker, Date.now(), Date.now()).filter(({ to_ms, repository }) => to_ms === null && repository.tenant === slug);
-  const held = { cpu_millis: own.reduce((sum, job) => sum + job.cpu_millis, 0), memory_bytes: own.reduce((sum, job) => sum + job.memory_bytes, 0) };
+  const { disk_bytes: _d, ...held } = together(own);
   if (!capacity) return { ...rest, held_attempts: own.length, held };
   const { cpu_millis, memory_bytes } = capacity;
   const free = { cpu_millis: Math.max(0, cpu_millis - held.cpu_millis), memory_bytes: Math.max(0, memory_bytes - held.memory_bytes) };
@@ -111,11 +165,12 @@ export function ownPart(state: World, books: Office, worker: Office["workers"][n
 /** A run as its own page reads it. */
 export function whole(state: World, books: Office, run: HeldRun): Run {
   const usual = usualOf(state, run);
+  const places = placed(state, books);
   return {
     ...run,
     ...times(state, run),
     jobs: run.jobs.map((job) => {
-      const worker = job.attempt ? workerOf(books, job.attempt) : null;
+      const worker = job.attempt ? workerOf(books, places, job.attempt) : null;
       return {
         ...job,
         worker: worker && { id: worker.id, name: worker.name },
@@ -141,13 +196,18 @@ function summaries(state: World): RepositorySummary[] {
           const good = on.filter((run) => run.state === "passed").map((run) => took(run)!);
           return on.length ? [{ day_ms, median_ms: good.length < 3 ? null : median(good), passed: good.length, failed: on.filter((run) => ["failed", "timed_out"].includes(run.state)).length }] : [];
         });
+        // Like the controller: the median of the days' medians of one week against the week before.
+        const week = (from: number, to: number) => {
+          const medians = days.flatMap(({ day_ms, median_ms }) => (day_ms >= today - from * DAY && day_ms < today - to * DAY && median_ms !== null ? [median_ms] : []));
+          return medians.length ? median(medians) : null;
+        };
         return {
           ...{ id, repository: { tenant, name }, branch: all.length ? "main" : null, pipeline: main.at(-1)?.pipeline ?? null, state: (main.at(-1)?.state as Outcome) ?? null },
           last_run_ms: all.at(-1)?.created_ms ?? null,
           usual_ms: passed.length < 3 ? null : median(passed.slice(-20)),
           results: main.slice(-60).map((run) => [run.state as Outcome, took(run)]),
           days,
-          change_ms: null,
+          change_ms: week(7, 0) === null || week(14, 7) === null ? null : week(7, 0)! - week(14, 7)!,
         };
       }),
     )
@@ -186,6 +246,12 @@ export function read(state: World, books: Office, { method, parts, query, body, 
     const all = summaries(state).filter(({ repository }) => !query.has("tenant") || repository.tenant === query.get("tenant"));
     return ok({ repositories: all.slice(0, Math.min(100, Number(query.get("limit") ?? 12))), total: all.length });
   }
+  if (area === "repositories" && a && !b) {
+    const [slug, held] = Object.entries(state.repositories).flatMap(([slug, all]) => all.map((each) => [slug, each] as const)).find(([, { id }]) => id === a) ?? [];
+    if (!slug || !held) return no(404, "not_found", "not found");
+    const none: RepositorySummary = { id: held.id, repository: { tenant: slug, name: held.name }, branch: null, pipeline: null, state: null, last_run_ms: null, usual_ms: null, results: [], days: [], change_ms: null };
+    return ok(summaries(state).find(({ id }) => id === a) ?? none);
+  }
   if (area === "runs" && a === "histogram") {
     const count = Number(query.get("buckets") ?? 96);
     const since_ms = Number(query.get("since_ms") ?? now - DAY);
@@ -218,9 +284,8 @@ export function read(state: World, books: Office, { method, parts, query, body, 
     if (!worker) return no(404, "not_found", "not found");
     const since_ms = Number(query.get("since_ms") ?? now - 30 * MINUTE);
     const jobs = ranOn(state, books, worker, since_ms, now);
-    const mine = jobs.reduce((sum, { to_ms, cpu_millis }) => sum + (to_ms === null ? cpu_millis : 0), 0);
-    const others = Math.max(0, worker.held.cpu_millis - mine);
-    return ok({ worker: { id: worker.id, name: worker.name }, since_ms, now_ms: now, jobs: jobs.slice(-500), truncated: jobs.length > 500, others: state.me.super_admin ? { jobs: Math.ceil(others / 4000), cpu_millis: others } : { jobs: 0, cpu_millis: 0 } });
+    const others = state.me.super_admin ? (books.elsewhere[worker.id] ?? []) : [];
+    return ok({ worker: { id: worker.id, name: worker.name }, since_ms, now_ms: now, jobs: jobs.slice(-500), truncated: jobs.length > 500, others: { jobs: others.length, cpu_millis: together(others).cpu_millis } });
   }
   if (area === "attempts" && b === "logs" && c === "outline") {
     const log = state.logs.get(a);
