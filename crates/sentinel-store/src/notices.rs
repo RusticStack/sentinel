@@ -277,11 +277,11 @@ pub fn record(
             .execute(params![tenant.as_bytes(), Delivery::Mail as u8])?;
         }
     }
-    local_auth::audit(
+    local_auth::audit_about(
         tx,
         Event::StorageNotice,
         None,
-        None,
+        local_auth::About::Tenant(tenant),
         false,
         Some(&format!(
             "{} at {}%",

@@ -2,7 +2,7 @@ import type { Route } from "next";
 import { Phase } from "@/components/page/phase";
 import { buttonVariants } from "@/components/ui/button";
 import { Link } from "@/components/ui/link";
-import { addRepositoriesHref } from "@/lib/places";
+import { addRepositoriesHref, organizationHref } from "@/lib/places";
 
 /** What a deployment still needs before its first run, in the order that works. */
 export function WhatNext({ organization }: { organization: string | null }) {
@@ -10,7 +10,7 @@ export function WhatNext({ organization }: { organization: string | null }) {
     {
       title: "Connect GitHub",
       text: `Pushes and pull requests then start runs, and results appear on commits. You create a GitHub App and install it on ${organization ? `the GitHub organization that belongs to ${organization}` : "a GitHub organization"}.`,
-      href: "/setup/github",
+      href: organization ? organizationHref(organization, "github") : "/setup/github",
       action: "Connect GitHub",
     },
     { title: "Add a worker", text: "A machine that does the jobs. Until there is one, runs wait in the queue.", href: "/workers/add", action: "Add a worker" },

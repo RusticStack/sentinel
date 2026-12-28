@@ -263,7 +263,12 @@ CREATE TABLE auth_audit(
     actor_user_id BLOB REFERENCES users(id),
     subject_user_id BLOB REFERENCES users(id),
     host_local INTEGER NOT NULL CHECK(host_local IN (0, 1)),
-    detail TEXT CHECK(detail IS NULL OR length(detail) <= 128)
+    detail TEXT CHECK(detail IS NULL OR length(detail) <= 128),
+    -- What an event that concerns no account is about: 0 an organization, 1 a pool, 2 a worker.
+    about_kind INTEGER CHECK(about_kind IN (0, 1, 2)),
+    about_id BLOB CHECK(length(about_id) = 16),
+    CHECK((about_kind IS NULL) = (about_id IS NULL)),
+    CHECK(about_id IS NULL OR subject_user_id IS NULL)
 );
 CREATE INDEX audit_by_time ON auth_audit(at_ms);
 CREATE TRIGGER audit_immutable BEFORE UPDATE ON auth_audit BEGIN

@@ -56,11 +56,20 @@ export default async function AccountPage({ searchParams }: PageProps<"/account"
         }
       >
         <div className="not-first:border-t [&>:first-child]:border-t-0">
-          <Setting title="Email address" lead="You can sign in with it, and organizations can invite it.">
-            <EmailAddress email={me.email} confirmed={me.email_verified} />
-          </Setting>
+          {security.ok && security.value.organization ? (
+            <Setting title="Your account">
+              <p>
+                You signed in through the GitHub App of {security.value.organization}, so this session reaches only {security.value.organization}.{" "}
+                <span className="text-muted-foreground">Sign in with your password to change your email address, your password, the authenticator app or the GitHub accounts you sign in with.</span>
+              </p>
+            </Setting>
+          ) : (
+            <Setting title="Email address" lead="You can sign in with it, and organizations can invite it.">
+              <EmailAddress email={me.email} confirmed={me.email_verified} />
+            </Setting>
+          )}
           {security.ok ? (
-            <Protection account={signInName(me)} security={security.value} returned={query.github === "linked"} />
+            security.value.organization ? null : <Protection account={signInName(me)} security={security.value} returned={query.github === "linked" ? (typeof query.app === "string" ? query.app : null) : undefined} />
           ) : (
             <Setting title="Password and authenticator app">
               <Problem inside fault={security.error} what="how your account is protected" />
@@ -68,7 +77,7 @@ export default async function AccountPage({ searchParams }: PageProps<"/account"
           )}
         </div>
         <Section title="Browsers">
-          {sessions.ok ? (
+          {sessions.ok && sessions.value.sessions.length ? (
             <Sessions sessions={sessions.value.sessions} />
           ) : (
             <div className="px-(--gutter) pb-4">
@@ -105,18 +114,24 @@ export default async function AccountPage({ searchParams }: PageProps<"/account"
   );
 }
 
-function Protection({ account, security, returned }: { account: string; security: Security; returned: boolean }) {
-  const { password, mfa, identities, github_link } = security;
-  const github = identities.find(({ provider }) => provider === "github");
+/** `returned`: through whose App the person was on GitHub just now; null is the shared one. */
+function Protection({ account, security, returned }: { account: string; security: Security; returned: string | null | undefined }) {
+  const { password, mfa, identities, github_links } = security;
+  const linked = new Map(identities.filter(({ provider }) => provider === "github").map(({ organization, linked_ms }) => [organization, linked_ms]));
+  const apps = [...new Set([...github_links.map(({ organization }) => organization), ...linked.keys()])];
   return (
     <>
       <Setting title="Password">{password ? <ChangePassword account={account} asksForCode={mfa.enrolled} /> : <Standing>Your account has none. You sign in with GitHub.</Standing>}</Setting>
       <Setting id="second-factor" title="Authenticator app" lead="A code from your phone confirms changes that matter: administration, tokens, your password.">
         <SecondFactor account={account} password={password} {...mfa} />
       </Setting>
-      {github || github_link ? (
+      {apps.length ? (
         <Setting title="GitHub" lead="Sign in with your GitHub account, and join the organizations whose members GitHub knows.">
-          <GithubLink linked={github?.linked_ms ?? null} returned={returned} />
+          <div className="flex flex-col gap-5">
+            {apps.map((organization) => (
+              <GithubLink key={organization} organization={organization} named={apps.length > 1 || organization !== null} linked={linked.get(organization) ?? null} returned={returned === organization} />
+            ))}
+          </div>
         </Setting>
       ) : null}
     </>

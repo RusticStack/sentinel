@@ -242,6 +242,8 @@ async function contract() {
     ["Grants", "/grants"],
     ["SetupStatus", "/setup"],
     ["GithubApp", "/github/app"],
+    ["GithubApp", "/tenants/acme/github/app"],
+    ["SignInWays", "/sign-in"],
     ["Repositories", "/tenants/acme/repos"],
     ["RunPage", "/runs?limit=2"],
     ["RunPage", "/tenants/acme/repos/app/runs?limit=2"],

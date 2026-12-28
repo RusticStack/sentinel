@@ -9,8 +9,15 @@ use crate::{
     Error, Result,
     auth::Authority,
     codec::TERMINAL_BASE,
-    local_auth::{Event, audit},
+    local_auth::{About, Event, audit_about},
 };
+
+fn slug(conn: &Connection, tenant: TenantId) -> Result<String> {
+    conn.prepare_cached("SELECT slug FROM tenants WHERE id = ?1")?
+        .query_row([tenant.as_bytes()], |r| r.get(0))
+        .optional()?
+        .ok_or(Error::NotFound)
+}
 
 pub fn epoch(conn: &Connection, tenant: TenantId) -> Result<i64> {
     conn.prepare_cached("SELECT authz_epoch FROM tenants WHERE id = ?1")?
@@ -109,11 +116,11 @@ pub fn suspend(
         done.jobs_canceled,
         done.jobs_cancel_requested
     );
-    audit(
+    audit_about(
         tx,
         Event::TenantSuspended,
         authority.actor(),
-        None,
+        About::Tenant(tenant),
         authority.host_local(),
         Some(&detail),
     )?;
@@ -136,11 +143,11 @@ pub fn reactivate(
         return Err(Error::NotFound);
     }
     bump_epoch(tx, tenant)?;
-    audit(
+    audit_about(
         tx,
         Event::TenantReactivated,
         authority.actor(),
-        None,
+        About::Tenant(tenant),
         authority.host_local(),
         None,
     )
@@ -161,11 +168,11 @@ pub fn create_organization(
         crate::auth::NamespaceKind::Organization,
         now,
     )?;
-    audit(
+    audit_about(
         tx,
         Event::NamespaceCreated,
         authority.actor(),
-        None,
+        About::Tenant(tenant),
         authority.host_local(),
         Some(slug.as_str()),
     )
@@ -208,11 +215,11 @@ pub fn create_pool(
             now.0
         ],
     )?;
-    audit(
+    audit_about(
         tx,
         Event::PoolCreated,
         authority.actor(),
-        None,
+        About::Pool(pool),
         authority.host_local(),
         Some(name),
     )
@@ -236,13 +243,14 @@ pub fn grant_pool(
         ],
     )?;
     bump_epoch(tx, tenant)?;
-    audit(
+    let slug = slug(tx, tenant)?;
+    audit_about(
         tx,
         Event::PoolGranted,
         authority.actor(),
-        None,
+        About::Pool(pool),
         authority.host_local(),
-        None,
+        Some(&slug),
     )
 }
 
@@ -263,13 +271,14 @@ pub fn revoke_pool_grant(
         return Err(Error::NotFound);
     }
     bump_epoch(tx, tenant)?;
-    audit(
+    let slug = slug(tx, tenant)?;
+    audit_about(
         tx,
         Event::PoolGrantRevoked,
         authority.actor(),
-        None,
+        About::Pool(pool),
         authority.host_local(),
-        None,
+        Some(&slug),
     )
 }
 

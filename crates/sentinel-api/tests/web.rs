@@ -769,6 +769,33 @@ fn platform_administration_needs_the_platform_and_privileged_changes_a_step_up()
     let events = first["events"].as_array().unwrap();
     assert_eq!(events.len(), 3);
     assert_eq!(events[0]["event"], "pool-granted");
+    // Names are the ones of now, and of a kind that fits what the event is about.
+    let (_, me) = get(&f, "/api/v1/me", &f.auth);
+    assert_eq!(events[0]["actor"], me["user"]);
+    assert_eq!(events[0]["actor_name"], "Root Admin");
+    assert_eq!(events[0]["subject"], pool);
+    assert_eq!(events[0]["subject_name"], "shared-arm");
+    assert_eq!(events[0]["detail"], "beta");
+    let (_, all) = get(&f, "/api/v1/admin/audit?limit=100", &f.auth);
+    let of = |event: &str| {
+        let events = all["events"].as_array().unwrap();
+        events.iter().find(|e| e["event"] == event).unwrap().clone()
+    };
+    let suspended = of("tenant-suspended");
+    assert_eq!(suspended["subject_name"], "beta");
+    assert!(
+        suspended["subject"].as_str().unwrap().starts_with("tnt_"),
+        "{suspended}"
+    );
+    let account = all["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["event"] == "login-accepted")
+        .unwrap();
+    assert_eq!(account["subject"], account["actor"]);
+    assert_eq!(account["subject_name"], account["actor_name"]);
+    assert!(account["subject_name"].is_string(), "{account}");
     let before = first["next"].as_i64().unwrap();
     let (_, older) = get(
         &f,

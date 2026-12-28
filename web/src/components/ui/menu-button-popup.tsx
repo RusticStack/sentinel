@@ -63,10 +63,13 @@ function entry(item: MenuEntry, close: () => void) {
         }}
       >
         <DropdownMenuLabel>{item.choice}</DropdownMenuLabel>
-        {item.options.map(({ value, label, icon, hint }) => (
-          <DropdownMenuRadioItem key={value} value={value} label={label}>
+        {item.options.map(({ value, label, icon, hint, about }) => (
+          <DropdownMenuRadioItem key={value} value={value} label={label} className={about ? "items-start!" : undefined}>
             {icon}
-            <span className="min-w-0 truncate">{label}</span>
+            <span className={about ? "min-w-0" : "min-w-0 truncate"}>
+              {label}
+              {about ? <span className="block text-xs text-muted-foreground">{about}</span> : null}
+            </span>
             {hint ? <DropdownMenuShortcut>{hint}</DropdownMenuShortcut> : null}
           </DropdownMenuRadioItem>
         ))}

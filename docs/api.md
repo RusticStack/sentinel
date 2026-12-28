@@ -375,7 +375,7 @@ Platform admin.
 | `POST /admin/registrations/{usr}/approve\|reject` | Rejecting an approved account needs step-up |
 | `GET\|PUT /admin/policy` | `{registration, tenant_creation, installation_binding}`. `PUT`: step-up |
 | `GET\|PATCH /admin/settings` | The [settings](configuration.md#settings), their defaults, and what follows from the disk. `PATCH` takes what to change; `null` returns one to its default. Step-up |
-| `GET /admin/audit?before&limit` | |
+| `GET /admin/audit?before&limit` | `subject` is the account, organization, pool or worker an event is about. `actor_name` and `subject_name` are what these are called now, null once they are gone |
 | `GET /admin/storage` | The disk, what is stored, the limits, and what was removed since the start |
 | `GET /admin/backups` | |
 | `POST /admin/backups` | Back up now → `202`; `conflict` while one runs or when none is configured |
