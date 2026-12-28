@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cellOf, failureGroups, jobsOf, reasonLine } from "../../src/features/runs/failures.ts";
+import { cellOf, errorLine, failureGroups, jobsOf, reasonLine } from "../../src/features/runs/failures.ts";
 import { FAILED, world } from "../fake/data.ts";
 import { office } from "../fake/office.ts";
 import { row, whole } from "../fake/reads.ts";
@@ -35,4 +35,11 @@ test("equal failures are one, with every job they hit", () => {
   const [unread] = failureGroups(jobs(UGLY.unread));
   assert.deepEqual([unread!.pending, unread!.reason], [true, null]);
   assert.equal(failureGroups(jobs(UGLY.workerLost))[0]!.failure_class, "worker_lost");
+});
+
+test("an error that no report names is said by its line of the log", () => {
+  const given = { page: { frames: [{ seq: 7, step: 0, stream: "stdout", text: "one\n\u001b[31m  error: operation error S3\u001b[0m\n" }] }, after: 6, step: 0 } as never;
+  assert.equal(errorLine({ error: { seq: 7, row: 1 }, given }), "operation error S3");
+  assert.equal(errorLine({ error: null, given }), null);
+  assert.equal(errorLine({ error: { seq: 9, row: 0 }, given }), null);
 });

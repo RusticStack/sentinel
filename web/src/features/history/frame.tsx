@@ -1,83 +1,92 @@
 import Form from "next/form";
 import type { Route } from "next";
-import type { ReactNode } from "react";
-import { durationsHref, flakyHref, searchLogsHref } from "@/lib/places";
-import { allRepositories } from "@/server/organizations";
-import { buttonLook } from "@/ui/button";
-import { Field } from "@/ui/field";
-import { Link } from "@/ui/link";
-import { Page } from "@/ui/page";
+import { type ReactNode, Suspense } from "react";
+import { PageHead } from "@/components/page/page-head";
+import { SectionLinks } from "@/components/page/section-links";
+import { TopBar } from "@/components/shell/top-bar";
+import { TableSkeleton } from "@/components/table/skeleton";
+import { Button } from "@/components/ui/button";
+import { Empty } from "@/components/ui/empty";
+import { Input } from "@/components/ui/input";
+import { NativeSelect } from "@/components/ui/native-select";
+import { Skeleton } from "@/components/ui/skeleton";
+import { count } from "@/lib/format";
+import { durationsHref, failuresHref, flakyHref, searchLogsHref, waitsHref } from "@/lib/places";
+import { repositoryNames } from "@/server/history";
 
-const VIEWS = [
-  { key: "durations", label: "Durations", href: durationsHref },
-  { key: "flaky", label: "Flaky tests", href: flakyHref },
-  { key: "search", label: "Log search", href: searchLogsHref },
-] as const;
+const VIEWS = { speed: ["Speed", durationsHref], failures: ["Failures", failuresHref], flaky: ["Flaky tests", flakyHref], waits: ["Waiting", waitsHref], search: ["Log search", searchLogsHref] } as const;
 
-/** The frame of the history pages. The repository stays the same when the reader goes from one view to the next. */
-export function HistoryPage({ view, title, repo, children }: { view: (typeof VIEWS)[number]["key"]; title: string; repo: string | null; children: ReactNode }) {
+/** One question on each page. The repository stays the same when the reader goes from one to the next. */
+export function HistoryFrame({ view, repo, reading, children }: { view: keyof typeof VIEWS; repo: string | null; /** What is read meanwhile: "Reading the runs". */ reading: string; children: ReactNode }) {
+  const sections = Object.values(VIEWS).map(([label, href]) => ({ label, href: href({ repo }) }));
   return (
-    <Page title={title}>
-      <nav aria-label="History" className="mt-3 -ml-3">
-        <ul className="flex flex-wrap gap-1">
-          {VIEWS.map(({ key, label, href }) => (
-            <li key={key}>
-              <Link
-                href={href({ repo })}
-                aria-current={key === view ? "page" : undefined}
-                className="flex min-h-8 items-center rounded-control px-3 hover:bg-surface aria-[current]:bg-raised aria-[current]:font-semibold"
-              >
-                {label}
-              </Link>
-            </li>
-          ))}
-        </ul>
-      </nav>
-      {children}
-    </Page>
+    <>
+      <TopBar page="History" />
+      <SectionLinks label="History" sections={sections} current={VIEWS[view][1]({ repo })} />
+      <Suspense key={repo} fallback={<HistorySkeleton label={reading} />}>
+        {children}
+      </Suspense>
+    </>
   );
 }
 
-/** A plain GET form, so that every view is an address. `children` are the fields of one view beside the repository. */
-export async function RepositoryForm({ action, label, submit, repo, children }: { action: Route; label: string; submit: string; repo: string | null; children?: ReactNode }) {
-  const { names, complete } = await allRepositories();
-  const options = repo && !names.includes(repo) ? [repo, ...names] : names;
+const HistorySkeleton = ({ label }: { label: string }) => (
+  <>
+    <div aria-hidden="true" className="px-(--gutter) pt-6 pb-4">
+      <Skeleton className="h-6 w-96 max-w-full" />
+      <Skeleton className="mt-2 h-4 w-80 max-w-full" />
+      <Skeleton className="mt-5 h-7 w-72 max-w-full" />
+    </div>
+    <TableSkeleton label={label} rows={8} />
+  </>
+);
+
+export const NoRepository = () => (
+  <>
+    <PageHead title="There is no repository yet" />
+    <Empty title="What its runs took, what failed and which tests are flaky will be here once one is connected and has run." className="border-t" />
+  </>
+);
+
+/** With more names than this a field that filters them finds one sooner than a list. */
+const MOST_LISTED = 30;
+
+/** A plain form, so that every view is an address. `children` are the fields of one view beside the repository. */
+export async function Filters({ action, repo, submit = "Show", children }: { action: Route; repo: string; submit?: string; children?: ReactNode }) {
+  const names = await repositoryNames();
+  const all = names.includes(repo) ? names : [repo, ...names];
   return (
-    <Form action={action} role="search" aria-label={label} className="mt-4 flex flex-wrap items-start gap-3">
-      <Field label="Repository" className="w-full sm:w-64" hint={complete ? undefined : "Some repositories could not be listed."}>
-        {(wiring) => (
-          <select key={repo} {...wiring} name="repo" required defaultValue={repo ?? ""} className="field">
-            {repo ? null : (
-              <option value="" disabled>
-                Choose one
-              </option>
-            )}
-            {options.map((name) => (
-              <option key={name}>{name}</option>
+    <Form action={action} role="search" aria-label="What to look at" className="flex flex-wrap items-center gap-2 px-(--gutter) pb-4">
+      {all.length > MOST_LISTED ? (
+        <>
+          <Input key={repo} name="repo" list="repositories" aria-label="Repository" required defaultValue={repo} pattern="[^\/\s]+\/[^\/\s]+" title="organization/repository" autoComplete="off" spellCheck={false} className="w-64! max-sm:w-full!" />
+          <datalist id="repositories">
+            {all.map((name) => (
+              <option key={name} value={name} />
             ))}
-          </select>
-        )}
-      </Field>
+          </datalist>
+        </>
+      ) : (
+        <NativeSelect key={repo} name="repo" aria-label="Repository" defaultValue={repo} className="max-sm:w-full">
+          {all.map((name) => (
+            <option key={name}>{name}</option>
+          ))}
+        </NativeSelect>
+      )}
       {children}
-      <button type="submit" className={buttonLook("plain", "mt-[1.4375rem]")}>
-        {submit}
-      </button>
+      <Button type="submit">{submit}</Button>
     </Form>
   );
 }
 
-export function WindowField({ label, name, value, options }: { label: string; name: string; value: string; options: { value: string; label: string }[] }) {
+export function WindowSelect({ name, label, value, options, of }: { name: string; label: string; value: string; options: readonly string[]; /** "run", "day". */ of: string }) {
   return (
-    <Field label={label} className="w-40">
-      {(wiring) => (
-        <select key={value} {...wiring} name={name} defaultValue={value} className="field">
-          {options.map((option) => (
-            <option key={option.value} value={option.value}>
-              {option.label}
-            </option>
-          ))}
-        </select>
-      )}
-    </Field>
+    <NativeSelect key={value} name={name} aria-label={label} defaultValue={value}>
+      {options.map((n) => (
+        <option key={n} value={n}>
+          Last {n === "1" ? of : count(Number(n), of)}
+        </option>
+      ))}
+    </NativeSelect>
   );
 }

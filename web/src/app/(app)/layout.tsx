@@ -39,7 +39,7 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
     settings,
     mac: /Mac|iPhone|iPad/.test(sent.get("user-agent") ?? ""),
   };
-  const reads = { one: chosen.narrow, slugs: chosen.chosen };
+  const reads = { one: chosen.narrow, slugs: chosen.chosen, platform: me.super_admin };
   // One element for both places, so that it travels once.
   const sidebar = <Sidebar reader={reader} />;
   return (

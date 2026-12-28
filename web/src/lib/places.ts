@@ -13,6 +13,8 @@ export const workerHref = (id: string) => address(`/workers/${id}`);
 type Query = Record<string, string | null | undefined>;
 export const queueHref = () => address("/queue");
 export const durationsHref = (query: Query = {}) => address("/history", query);
+export const failuresHref = (query: Query = {}) => address("/history/failures", query);
+export const waitsHref = (query: Query = {}) => address("/history/waits", query);
 export const flakyHref = (query: Query = {}) => address("/history/flaky", query);
 export const searchLogsHref = (query: Query = {}) => address("/history/search", query);
 export const compareHref = (query: Query) => address("/history/compare", query);

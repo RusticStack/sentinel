@@ -5,7 +5,7 @@
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { chromium, type Page } from "@playwright/test";
-import { FAILED, FAILED_ATTEMPT, LIVE, LIVE_ATTEMPT } from "./fake/data.ts";
+import { FAILED, FAILED_ATTEMPT, LIVE } from "./fake/data.ts";
 import { officeShots } from "./shots-office.ts";
 import { accountShots } from "./shots-account.ts";
 import { serving } from "./serving.ts";
@@ -43,7 +43,7 @@ const SHOTS: Record<string, Shot> = {
   "run-failed": { path: `/runs/${FAILED}`, whole: true },
   "run-live": { path: `/runs/${LIVE}`, whole: true },
   "run-files": {
-    path: `/runs/${FAILED}`,
+    path: `/runs/${FAILED}/summary`,
     whole: true,
     then: async (page) => {
       await page.getByRole("button", { name: /Show files/ }).click();
@@ -52,12 +52,12 @@ const SHOTS: Record<string, Shot> = {
     },
   },
   "run-cancel": { path: `/runs/${LIVE}`, then: (page) => page.getByRole("button", { name: "Cancel run" }).click() },
-  "run-details-broken": { path: `/runs/${FAILED}`, whole: true, before: () => fake("break", { match: "/artifacts", times: 9 }) },
-  "log-failed": { path: `/runs/${FAILED}/logs/${FAILED_ATTEMPT}` },
-  "log-live": { path: `/runs/${LIVE}/logs/${LIVE_ATTEMPT}` },
-  "log-line": { path: `/runs/${FAILED}/logs/${FAILED_ATTEMPT}?seq=25&row=1` },
+  "run-details-broken": { path: `/runs/${FAILED}/summary`, whole: true, before: () => fake("break", { match: "/artifacts", times: 9 }) },
+  "run-summary": { path: `/runs/${FAILED}/summary` },
+  "run-live-summary": { path: `/runs/${LIVE}/summary` },
+  "log-line": { path: `/runs/${FAILED}?attempt=${FAILED_ATTEMPT}&seq=25&row=1` },
   "log-search": {
-    path: `/runs/${FAILED}/logs/${FAILED_ATTEMPT}`,
+    path: `/runs/${FAILED}?attempt=${FAILED_ATTEMPT}`,
     then: async (page) => {
       await page.getByRole("searchbox").fill("case_01");
       await page.getByRole("button", { name: "Find" }).click();

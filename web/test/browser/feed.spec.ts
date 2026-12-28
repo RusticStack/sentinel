@@ -33,7 +33,7 @@ test("a press selects a run, its title opens it, and the choice is in the addres
   await expect(panel).toContainText("crates/intake/src/delivery.rs:214");
   await expect(panel.getByRole("region", { name: "Jobs" })).toContainText("deploy-to-staging");
   await panel.getByRole("link", { name: "Open the error" }).click();
-  await expect(page).toHaveURL(/\/logs\/att_.*\?seq=/);
+  await expect(page).toHaveURL(/\?attempt=att_.*&seq=/);
   await page.goBack();
   await expect(panel.getByRole("heading")).toHaveText("Retry deliveries without starting a second run");
 });

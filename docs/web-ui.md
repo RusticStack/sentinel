@@ -14,7 +14,7 @@ A reverse proxy serves one public origin and splits it by path ([nginx](../examp
 | Work | Path it takes |
 |---|---|
 | A page's data | A server component reads the controller with the reader's own session cookie |
-| A run's plan, failures, artifacts and caches | A Go route (`/aggregate/run/…`) combines several controller reads into one answer |
+| A run with the job it opens at and the first lines of its log | A Go route (`/aggregate/run/{run}`) combines several controller reads into one answer; `/aggregate/run/{run}/summary` does so for the summary |
 | Every change, every live update, every log page | The browser calls the controller directly |
 
 No upload, stream or change passes through Next.js, so its limits on bodies and its buffering do not apply to them. The controller authorizes every read and every change; `src/proxy.ts` only sets the script nonce and brings a reader back to the page they wanted after GitHub sign-in.
@@ -24,10 +24,14 @@ No upload, stream or change passes through Next.js, so its limits on bodies and 
 | Address | Shows |
 |---|---|
 | `/` | The newest runs of every repository the reader may read, by repository (`?repo=org/name`), state and branch; within one repository also by pull request or commit |
-| `/runs/{run}` | State, origin, why jobs failed, all jobs on one time axis, artifacts with file previews, caches; canceling and running again |
-| `/runs/{run}/logs/{attempt}` | The log of any attempt; `?seq=N&row=K` names line K of frame N |
+| `/runs/{run}` | State, origin and the jobs, open at what somebody comes for: the first failed job, else the one that runs, else the only one, else the summary; canceling and running again |
+| `/runs/{run}/jobs/{job}` | Why a job failed, and its steps with their log in one document; `?attempt=` names an earlier attempt, `#24` or `#24-31` lines of the log |
+| `/runs/{run}/summary` | Why the run failed, all jobs on one time axis, artifacts with file previews, caches, the runs beside it |
+| `/runs/{run}/attempts/{attempt}/log` | The whole log of an attempt as a file, with `?raw` as plain text in the browser |
 | `/queue` | The waiting jobs of the reader's organizations by run, each with why it waits, and whether waiting will end it |
-| `/history`, `/history/compare`, `/history/flaky`, `/history/search` | A repository's job durations by phase, two attempts side by side, its [flaky tests](flaky-tests.md), and a text search over the logs of its newest runs |
+| `/history` | Which repositories got slower; of one, since which run, in which job and phase; `/history/compare` sets two attempts side by side |
+| `/history/failures`, `/history/waits` | What fails most often and since which commit; how long jobs waited for a worker |
+| `/history/flaky`, `/history/search` | A repository's [flaky tests](flaky-tests.md), and a text search over the logs of its newest runs |
 | `/workers`, `/workers/{worker}` | Every worker the reader's organizations may use: state, load, version; for a platform administrator all of them, with isolation, limits, draining and removal |
 | `/workers/add` | One command that adds a machine, and its progress until the worker is connected |
 | `/organizations`, `/organizations/{name}` | The reader's organizations; for one: overview, repositories with their source and access, GitHub sync, its [GitHub App](github-app.md), members, invitations, service accounts, secrets, storage and its limits, runners for GitHub Actions, activity |
@@ -69,6 +73,14 @@ While `GET /setup` says that setup is open, sign-in leads to the wizard: the [se
 
 The browser holds one contiguous window of the log, at most 100,000 lines or 16 Mi characters, and draws only the rows on screen. It grows at the end the reader approaches and gives up lines at the other. Lines are numbered by the newlines before them in the whole log, whichever stream wrote them, so a number is right after a jump into the middle too; two streams that write into one line share its number.
 
+### History
+
+The pages count the runs that the controller lists, at most 500 (`src/features/history/measure.ts`); nothing is stored for them.
+
+- **Slower.** A length changed where cutting the row of runs in two leaves the least spread on both sides, with at least eight runs on each and medians that differ by at least a tenth and ten seconds. Only runs and jobs that passed are measured.
+- **Failures** are equal when the controller says so (`failure.group`) and the same job failed first.
+- **A wait** begins when the jobs before it have ended.
+
 ### Changes
 
 A page is rendered on the server; a form or a button on it sends its change straight to the controller (`useChange` in `src/components/form/use-change.ts`) and has the page read again. A refusal stands at the field it is about, or in the form or dialog it came from, and what was typed stays. What cannot be undone is asked first, with what it ends.
@@ -109,13 +121,13 @@ The controller limits sign-in attempts per client address, so both ways to it mu
 
 - **Session.** `__Host-sentinel_session` is `HttpOnly`; this process forwards that one cookie and nothing else from the browser. For a change the browser asks the controller (`GET /me`) for the session's CSRF secret and keeps it only as long as the page, so a session begun on the consent or device page can act here too.
 - **Scripts.** Each page has its own nonce; `script-src` has no `unsafe-inline` and no `unsafe-eval`. A style element needs the nonce too; only style attributes are open (`style-src-attr`), because a bar on a time axis stands where its attribute puts it. Such an attribute can move things, but neither run a script nor reach another address. A nonce needs a page rendered per request, and pages are personal anyway, so `cacheComponents` stays off and every page is `private, no-store`.
-- **Job output.** Logs are drawn as text nodes. Artifact previews are fetched as downloads, never opened as documents.
+- **Job output.** Logs are drawn as text nodes. Artifact previews are fetched as downloads, never opened as documents. A log that is opened as plain text is `text/plain` and never guessed to be anything else.
 - **Return addresses** are paths on this origin, or `/`.
 - **Forms** may go to this origin and to `https://github.com`, where creating the GitHub App ends. The two pages GitHub returns to are answered with a reload when the visit starts on another site, because the session cookie is `SameSite=Strict`.
 
 ## Go routes
 
-One route is written in Go, Next.js's experimental `goRoutes`: `src/app/aggregate/run/[id]/route.go`, a thin wrapper around `internal/aggregate`. It exists because the run page needs several reads whose number depends on the run. If the experiment changes or ends, see [replacing it](../web/internal/aggregate/README.md).
+The routes under `src/app/aggregate` are written in Go, Next.js's experimental `goRoutes`: thin wrappers around `internal/aggregate`. They exist because a page needs several reads, and what the next one is follows from the last: a run says which job failed, its failure which lines of the log to show. If the experiment changes or ends, see [replacing it](../web/internal/aggregate/README.md).
 
 ## Stack choice
 

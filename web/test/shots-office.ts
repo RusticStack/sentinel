@@ -13,6 +13,7 @@ interface Shot {
 export function officeShots(fake: (what: string, body?: object) => Promise<unknown>): Record<string, Shot> {
   const admin = () => fake("office", { admin: true });
   const platform = () => fake("office", { admin: true, platform: true });
+  const past = () => fake("history");
   const press = (name: string | RegExp) => (page: Page) => page.getByRole("button", { name }).first().click();
   const whole = true;
   const org = (section: string, before = admin, then?: Shot["then"]): Shot => ({ path: `/organizations/acme${section}`, whole, before, then });
@@ -41,9 +42,11 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
       },
     },
     "worker-add-unready": { path: "/workers/add", before: async () => (await platform(), fake("office", { set: { setup: { ready: false, problems: [{ code: "address", message: "the worker link listens on this machine only: set listen to an address workers can reach, such as 0.0.0.0:7443" }] } } })) },
-    history: { path: "/history?repo=acme/app", whole },
-    "history-choose": { path: "/history" },
-    "history-job": { path: "/history?repo=acme/app&job=test", whole },
+    history: { path: "/history", whole },
+    "history-speed": { path: "/history?repo=acme/app", whole, before: past },
+    "history-job": { path: "/history?repo=acme/app&job=test", whole, before: past },
+    "history-failures": { path: "/history/failures?repo=acme/app", whole, before: past },
+    "history-waits": { path: "/history/waits?repo=acme/app", whole, before: past },
     "history-compare": { path: `/history/compare?repo=acme/app&base=${attemptId(31)}&head=${FAILED_ATTEMPT}`, whole },
     "history-search": { path: "/history/search?repo=acme/app&q=panicked", whole },
     "history-flaky": { path: "/history/flaky?repo=acme/app", whole },

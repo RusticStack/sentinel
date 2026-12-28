@@ -826,6 +826,17 @@ fn a_home_page_covers_what_its_reader_may_read_and_nothing_else() {
     let one = format!("/repositories/{}", first["id"].as_str().unwrap());
     assert_eq!(&w.read(&one), first);
     assert_eq!(w.get(&outsider, &one).0, 404);
+    let runs = w.read("/runs?repository=acme/app")["runs"].clone();
+    let numbers: Vec<i64> = runs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| run["number"].as_i64().unwrap())
+        .collect();
+    let counted: Vec<i64> = (1..=numbers.len() as i64).rev().collect();
+    assert_eq!(numbers, counted, "counted for each repository from 1");
+    let newest = w.read(&format!("/runs/{}", runs[0]["id"].as_str().unwrap()));
+    assert_eq!(newest["number"], runs[0]["number"]);
     let listed = |filter: &str| w.read(&format!("/runs?{filter}"))["runs"].clone();
     let by_hand = listed("event=manual");
     assert_ne!(by_hand, json!([]));

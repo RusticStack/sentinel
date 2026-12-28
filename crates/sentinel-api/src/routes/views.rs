@@ -106,6 +106,7 @@ fn page_json(
     for r in &page.runs {
         let mut run = json!({
             "id": r.id.to_string(),
+            "number": r.number,
             "repository": { "tenant": r.tenant, "name": r.repository },
             "sha": r.sha,
             "ref": r.ref_name,

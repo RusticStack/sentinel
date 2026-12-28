@@ -17,6 +17,8 @@ use crate::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Listed {
     pub id: RunId,
+    /// The runs of a repository are counted from 1.
+    pub number: i64,
     pub tenant_id: TenantId,
     pub tenant: String,
     pub repository: String,
@@ -221,7 +223,7 @@ const BY_SHA: Way = by_repo!(
 const LISTED_SQL: &str =
     "SELECT t.slug, o.name, r.source_sha, r.state, r.started_ms, r.finished_ms,
         COALESCE(r.rerun_ms, r.created_ms), r.usual_ms, r.pipeline,
-        p.trigger, p.ref_name, p.pr_number, d.subject, d.author, q.head_ref
+        p.trigger, p.ref_name, p.pr_number, d.subject, d.author, q.head_ref, r.number
     FROM runs r JOIN tenants t ON t.id = r.tenant_id JOIN repos o ON o.id = r.repo_id
     LEFT JOIN run_provenance p ON p.run_id = r.id
     LEFT JOIN webhook_deliveries d ON d.id = p.delivery_id
@@ -406,6 +408,7 @@ pub fn page(
             subject: r.get(12)?,
             author: r.get(13)?,
             head_ref: r.get(14)?,
+            number: r.get(15)?,
         });
     }
     Ok(page)

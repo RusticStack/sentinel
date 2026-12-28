@@ -143,7 +143,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 ```json
 {
   "id": "run_...", "repository": { "tenant": "acme", "name": "app" },
-  "sha": "4f1c...", "ref": "refs/heads/main", "head_ref": null, "pr": null,
+  "number": 128, "sha": "4f1c...", "ref": "refs/heads/main", "head_ref": null, "pr": null,
   "subject": "Fix the parser", "author": "Alice", "trigger": "push", "pipeline": null,
   "state": "failed", "cancel_requested": false,
   "created_ms": 1767000000000, "queued_ms": 1767000000000, "started_ms": 1767000001200,
@@ -160,6 +160,8 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
   }]
 }
 ```
+
+`number` counts the runs of the repository from 1, and is never given twice.
 
 A job goes from `blocked` (waits for others) or `queued` through `offered`, `leased`, `preparing`, `running` and `finalizing` to its end. A rerun gives it a new `attempt` and raises `fence`. `lost` lists the attempts that an infrastructure fault ended and that the job [ran again after by itself](pipeline-schema.md#running-again-after-a-fault-repeatable), as `{attempt, failure_class}`. `usual_ms` is the median of the last passed runs of the kind. `subject`, `author` and the failure are text from outside. `actor` is there on runs a Sentinel account started.
 

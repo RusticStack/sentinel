@@ -33,7 +33,7 @@ export interface WaitReason {
   memory_short?: number;
   disk_short?: number;
   closest?: (Named & { lacks?: string[]; cpu_millis?: number; memory_bytes?: number; disk_bytes?: number }) | null;
-  /** The ones that could run it and are away or draining, and how many more. */
+  /** The ones that could run it and are away, draining or held off, and how many more. */
   workers?: Named[];
   more?: number;
 }
