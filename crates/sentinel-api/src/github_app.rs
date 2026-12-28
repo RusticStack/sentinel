@@ -211,6 +211,18 @@ pub(crate) fn route(
         ("DELETE", ["api", "v1", "tenants", slug, "github", "app"]) => {
             remove(state, request, Some(slug))
         }
+        (
+            "POST",
+            [
+                "api",
+                "v1",
+                "tenants",
+                slug,
+                "github",
+                "app",
+                "sign-in-address",
+            ],
+        ) => renew_sign_in(state, request, slug),
         ("POST", ["api", "v1", "tenants", slug, "github", "app", "manifest"]) => {
             create_manifest(state, request, Some(slug))
         }
@@ -397,12 +409,17 @@ fn app_view(state: &State, app: Option<&Facts>, own: Option<bool>, admin: bool) 
     } else {
         Some("forbidden")
     };
+    let code = app
+        .filter(|_| admin && own == Some(true))
+        .and_then(|facts| facts.sign_in_code.as_deref());
     // Where a shared App's webhooks go is the platform administrator's business.
     let hook = app.filter(|_| admin && own != Some(false));
     ok(json!({
         "app": app.map(|facts| runtime.app_json(facts)),
         "public_url": admin.then_some(&runtime.public_url),
         "webhook_url": hook.and_then(|facts| runtime.webhook_url(facts.id)),
+        "sign_in_url": runtime.public_url.as_ref().zip(code)
+            .map(|(url, code)| format!("{url}{}", stored::sign_in_path(code))),
         "webhook_reachable": runtime.reachable.is_ok(),
         "reason": runtime.reachable.err().map(Unreachable::as_str),
         "can_create": refusal.is_none(),
@@ -482,6 +499,25 @@ fn remove(state: &State, request: &mut Request, slug: Option<&str>) -> Route {
         .map_err(reasoned)?;
     state.github_app.setup.apps.remove(removed.id);
     ok(json!({ "removed": true, "html_url": removed.html_url }))
+}
+
+/// Another sign-in address for the people of the organization, when the one before got to somebody it was not for.
+fn renew_sign_in(state: &State, request: &mut Request, slug: &str) -> Route {
+    let who = identify(state, request, true)?;
+    crate::auth::require_scope(&who, Scopes::TENANT_ADMIN)?;
+    let body = reason_body(request)?;
+    let (authority, principal, slug) = (who.authority(), who.principal, slug.to_owned());
+    let app = state
+        .store
+        .writer()
+        .write(move |tx| {
+            let tenant = authz::member_tenant_by_slug(tx, principal, &slug)?;
+            authority.require_tenant_access_change(tx, tenant, true, body.reason.as_deref())?;
+            stored::renew_sign_in(tx, tenant, Some(principal.user))?;
+            stored::owned(tx, Some(tenant))
+        })
+        .map_err(reasoned)?;
+    app_view(state, app.as_ref(), Some(true), true)
 }
 
 /// A browser session's identity and the session it is: the states are bound to both.

@@ -90,6 +90,7 @@
       "install_url": null,
       "public_url": null,
       "reason": "no_public_url",
+      "sign_in_url": null,
       "webhook_reachable": false,
       "webhook_url": null
     },
@@ -105,6 +106,7 @@
       "install_url": null,
       "public_url": null,
       "reason": "no_public_url",
+      "sign_in_url": null,
       "webhook_reachable": false,
       "webhook_url": null
     },
