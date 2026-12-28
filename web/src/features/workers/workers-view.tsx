@@ -2,7 +2,7 @@
 import { PageHead } from "@/components/page/page-head";
 import { Problem } from "@/components/page/load";
 import { type Column, DataTable } from "@/components/table/data-table";
-import { RowLink } from "@/components/table/opens";
+import { OPENS, RowLink } from "@/components/table/opens";
 import { useRowKeys } from "@/components/table/use-row-keys";
 import { TopBar } from "@/components/shell/top-bar";
 import { CoreTicks } from "@/components/time/core-ticks";
@@ -174,13 +174,13 @@ export function WorkersView(props: FleetProps) {
       {stuck.length ? (
         <ul aria-label="Jobs that no worker can run" className="border-t">
           {stuck.slice(0, MOST_STUCK).map((each) => (
-            <li key={each.job + each.run} className="flex items-start gap-2.5 bg-warn-tint px-(--gutter) py-2.5 not-first:border-t">
+            <li key={each.job + each.run} className={cn("flex items-start gap-2.5 bg-warn-tint px-(--gutter) py-2.5 not-first:border-t", OPENS)}>
               <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-warn" />
               <div className="min-w-0 flex-1">
-                <Link href={runHref(each.run)} className="font-medium hover:underline">
+                <RowLink href={runHref(each.run)} className="font-medium hover:underline">
                   {each.job}
                   {each.place ? <span className="font-normal text-muted-foreground"> in {each.place}</span> : null}
-                </Link>
+                </RowLink>
                 <p className="text-muted-foreground">{capital(each.text)}</p>
               </div>
               <Elapsed since={each.since_ms} className="shrink-0 text-muted-foreground" />

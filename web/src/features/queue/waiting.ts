@@ -52,7 +52,10 @@ export function reasonsOf(jobs: Waiting["jobs"]): { reason: WaitReason; stuck: b
 }
 
 const IN_NAME = /[\p{L}\p{N}_.-]/u;
-/** The words of a reason, cut at the workers it names. The names stand at its end, where a label of the same name does not. */
+/**
+ * The words of a reason, cut at the workers it names. The names stand at its end, where a label of the same name does
+ * not. The worker that comes nearest is added where the words leave it out.
+ */
 export function wordsOf({ text, closest, workers = [] }: WaitReason): { text: string; worker?: string }[] {
   const found: { at: number; name: string; id: string }[] = [];
   for (const { id, name } of closest ? [closest, ...workers] : workers) {
@@ -68,5 +71,7 @@ export function wordsOf({ text, closest, workers = [] }: WaitReason): { text: st
     words.push({ text: text.slice(end, at) }, { text: name, worker: id });
     end = at + name.length;
   }
-  return [...words, { text: text.slice(end) }].filter((part) => part.text);
+  words.push({ text: text.slice(end) });
+  if (closest?.name && !found.some(({ id }) => id === closest.id)) words.push({ text: "; the closest is " }, { text: closest.name, worker: closest.id });
+  return words.filter((part) => part.text);
 }

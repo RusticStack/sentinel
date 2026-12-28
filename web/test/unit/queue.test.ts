@@ -69,5 +69,7 @@ test("the workers that a reason names are cut out of it, and nothing that only l
   const away = { code: "worker_offline", text: "the workers that could run it are offline: arm-1, arm-10", workers: [{ id: "wrk_10", name: "arm-10" }, { id: "wrk_1", name: "arm-1" }] };
   assert.deepEqual(wordsOf(away).map(({ worker }) => worker), [undefined, "wrk_1", undefined, "wrk_10"]);
   assert.deepEqual(wordsOf({ code: "capacity", text: "the workers that could run it are busy" }), [{ text: "the workers that could run it are busy" }]);
+  const unnamed = { code: "label_missing", text: "no worker has the label gpu", closest: { id: "wrk_1", name: "build-1" } };
+  assert.deepEqual(wordsOf(unnamed), [{ text: "no worker has the label gpu" }, { text: "; the closest is " }, { text: "build-1", worker: "wrk_1" }]);
   assert.deepEqual(wordsOf({ code: "drain", text: "all are draining", workers: [{ id: "wrk_1", name: "" }] }), [{ text: "all are draining" }]);
 });

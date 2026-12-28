@@ -26,7 +26,7 @@ No upload, stream or change passes through Next.js, so its limits on bodies and 
 | `/` | The newest runs of every repository the reader may read, by repository (`?repo=org/name`), state and branch; within one repository also by pull request or commit |
 | `/runs/{run}` | State, origin, why jobs failed, all jobs on one time axis, artifacts with file previews, caches; canceling and running again |
 | `/runs/{run}/logs/{attempt}` | The log of any attempt; `?seq=N&row=K` names line K of frame N |
-| `/queue` | The waiting jobs of the reader's organizations by run, each with why it waits, and whether waiting will end it |
+| `/queue` | The waiting jobs of the reader's organizations by run, each with what its jobs wait for, the workers that come nearest, and whether waiting will end it |
 | `/history`, `/history/compare`, `/history/flaky`, `/history/search` | A repository's job durations by phase, two attempts side by side, its [flaky tests](flaky-tests.md), and a text search over the logs of its newest runs |
 | `/workers`, `/workers/{worker}` | Every worker the reader's organizations may use: state, load, version; for a platform administrator all of them, with isolation, limits, draining and removal |
 | `/workers/add` | One command that adds a machine, and its progress until the worker is connected |
@@ -39,6 +39,8 @@ No upload, stream or change passes through Next.js, so its limits on bodies and 
 | `/setup` | [First-run setup](#first-run-setup) |
 
 Somebody in several organizations chooses at the top of the sidebar whether Overview, Runs, Queue, Workers and History are about one of them or about all. The browser remembers it. Without a choice it is one organization, their personal one first, and the names of the others stand only in the open menu.
+
+A row that has a page opens it wherever it is pressed (`src/components/table/opens.tsx`): one link stretches over it, and its other links and buttons lie above that. In the queue and the list of workers J and K move through the rows.
 
 A read that failed is shown as a failure with a way to try again, never as an empty list (`Loaded<T>` in `src/api/loaded.ts`; `Load` in `src/components/page/load.tsx` cannot render a value without its failure).
 
@@ -145,7 +147,6 @@ The parts in `web/src/components/ui` come from shadcn/ui and are ours since: a b
 
 ## Known limits
 
-- The queue names runs, not jobs: the controller's queue does not carry job names.
-- A worker that none of a platform administrator's own organizations may use shows no jobs, labels or drain state, for the same reason.
+- A worker that none of a platform administrator's own organizations may use shows no jobs, labels or drain state: the controller's record of machines does not carry them.
 - The account page can list the browsers somebody is signed in with only once the controller answers `GET /me/sessions`; until then it says that it cannot. The display name cannot be changed.
 - The sign-up page learns that sign-up is closed only when the form is sent.
