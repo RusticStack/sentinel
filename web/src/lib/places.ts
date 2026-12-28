@@ -32,9 +32,6 @@ export type OrganizationSection =
   | "activity";
 export const organizationHref = (slug: string, section: OrganizationSection = "", query?: Query) =>
   address(`/organizations/${slug}${section && `/${section}`}`, query);
-export const repositoryHref = (slug: string, name: string) => address(`/organizations/${slug}/repositories/${encodeURIComponent(name)}`);
-/** Where its page says what GitHub did not take. */
-export const refusedHref = (slug: string, name: string) => `${repositoryHref(slug, name)}#refused` as Route;
 
 /** Not under the repositories, where one may be called "add". `from`: another Git server than GitHub. */
 export const addRepositoriesHref = (slug: string, from?: "git") => address(`/organizations/${slug}/add-repositories${from ? `/${from}` : ""}`);

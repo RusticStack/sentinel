@@ -19,7 +19,7 @@ import type { LogLook } from "@/features/logs/store";
 import { failureGroups } from "@/features/runs/failures";
 import { placeOf, refOf, titleOf } from "@/features/runs/names";
 import { type RunLink, useDetails, useOpened, useRun } from "@/features/runs/use-run";
-import { jobHref, runsHref } from "@/lib/routes";
+import { jobHref, repositoryHref } from "@/lib/routes";
 import { lookOf, stateLabel } from "@/lib/states";
 import { cn } from "@/lib/utils";
 import type { Late } from "@/server/late";
@@ -122,7 +122,7 @@ export function RunView({ initial, pipeline: planned, first, details: given, loo
     <Choose value={choose}>
       {/* biome-ignore lint/a11y/noStaticElementInteractions lint/a11y/useKeyWithClickEvents: links inside it are followed */}
       <div data-stale={!finished && stale ? "" : undefined} onClickCapture={follow} className="flex flex-col md:h-[calc(100dvh-1rem)] md:min-h-120">
-        <TopBar trail={[{ label: "Runs", href: runsHref() }, { label: placeOf(run), href: runsHref({ repository: placeOf(run) }) }]} page={refOf(run)}>
+        <TopBar trail={[{ label: placeOf(run), href: repositoryHref(run.repo) }]} page={refOf(run)}>
           {again ? (
             <Button size="sm" onClick={() => void rerunFailed()} aria-keyshortcuts="r">
               <RotateCcwIcon className="size-3.5 sm:hidden" />

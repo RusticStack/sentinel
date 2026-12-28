@@ -34,7 +34,10 @@ export function tallyOf(jobs: Pick<Job, "state">[]): string {
   return [first, failed && canceled ? `${canceled} canceled` : "", failed && skipped ? `${skipped} skipped` : ""].filter(Boolean).join(", ");
 }
 
-const TRIGGERS: Record<string, string> = { push: "Push", pull_request: "Pull request", schedule: "Schedule", manual: "By hand", poll: "New commit" };
+const TRIGGERS: Record<string, string> = { push: "Push", pull_request: "Pull request", merge_group: "Merge queue", schedule: "Schedule", manual: "By hand", poll: "New commit" };
+/** What started a run, in the middle of a line. */
+export const eventWords = (trigger: string) => TRIGGERS[trigger]?.toLowerCase() ?? words(trigger);
+
 export function triggerOf({ trigger, pr }: Pick<Run, "trigger" | "pr">): string | null {
   if (trigger === null) return null;
   const said = words(trigger);

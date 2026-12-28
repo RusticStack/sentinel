@@ -52,12 +52,12 @@ export const NoRepository = () => (
 const MOST_LISTED = 30;
 
 /** A plain form, so that every view is an address. `children` are the fields of one view beside the repository. */
-export async function Filters({ action, repo, submit = "Show", children }: { action: Route; repo: string; submit?: string; children?: ReactNode }) {
-  const names = await repositoryNames();
+export async function Filters({ action, repo, fixed, submit = "Show", children }: { action: Route; repo: string; /** The page is about this repository alone. */ fixed?: boolean; submit?: string; children?: ReactNode }) {
+  const names = fixed ? [] : await repositoryNames();
   const all = names.includes(repo) ? names : [repo, ...names];
   return (
     <Form action={action} role="search" aria-label="What to look at" className="flex flex-wrap items-center gap-2 px-(--gutter) pb-4">
-      {all.length > MOST_LISTED ? (
+      {fixed ? null : all.length > MOST_LISTED ? (
         <>
           <Input key={repo} name="repo" list="repositories" aria-label="Repository" required defaultValue={repo} pattern="[^\/\s]+\/[^\/\s]+" title="organization/repository" autoComplete="off" spellCheck={false} className="w-64! max-sm:w-full!" />
           <datalist id="repositories">

@@ -63,18 +63,31 @@ export function day(iso: string): string {
   return `${Number(date)} ${MONTHS[Number(month) - 1]} ${year}`;
 }
 
-export function ago(ms: number, now: number): string {
-  const seconds = Math.round((now - ms) / 1000);
-  if (seconds < 10) return "just now";
-  if (seconds < 60) return `${seconds} s ago`;
-  const minutes = Math.round(seconds / 60);
+const DAY = 86_400_000;
+/** A few hours are said as such also across midnight. */
+const SHORT_NIGHT = 6;
+
+/** "just now", "23 min ago", "5 h ago", "yesterday 14:02", then the date. `zone`: minutes that the reader's clock is behind UTC. */
+export function ago(ms: number, now: number, zone = 0): string {
+  const minutes = Math.floor((now - ms) / 60_000);
+  if (minutes < 1) return "just now";
   if (minutes < 60) return `${minutes} min ago`;
-  const hours = Math.round(minutes / 60);
-  if (hours < 24) return `${hours} h ago`;
-  const d = new Date(ms);
+  const own = ms - zone * 60_000;
+  const back = Math.floor((now - zone * 60_000) / DAY) - Math.floor(own / DAY);
+  const hours = Math.floor(minutes / 60);
+  if (back < 1 || hours < SHORT_NIGHT) return `${hours} h ago`;
+  const d = new Date(own);
+  const time = `${two(d.getUTCHours())}:${two(d.getUTCMinutes())}`;
+  if (back === 1) return `yesterday ${time}`;
   const day = `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]}`;
   // A year only where leaving it out would mislead.
-  return now - ms < 300 * 86_400_000 ? `${day}, ${two(d.getUTCHours())}:${two(d.getUTCMinutes())}` : `${day} ${d.getUTCFullYear()}`;
+  return back < 300 ? `${day}, ${time}` : `${day} ${d.getUTCFullYear()}`;
+}
+
+/** To the second on the reader's own clock: "28 Dec 2026, 14:02:31". */
+export function exactly(ms: number, zone: number): string {
+  const d = new Date(ms - zone * 60_000);
+  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}, ${two(d.getUTCHours())}:${two(d.getUTCMinutes())}:${two(d.getUTCSeconds())}`;
 }
 
 /** For a refusal that says when to come back. */

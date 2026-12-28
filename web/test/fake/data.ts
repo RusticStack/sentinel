@@ -108,6 +108,7 @@ export function run(n: number, repo: string, state: RunState, created: number, o
   const repository = PLACES[repo]!;
   return {
     id: runId(n),
+    number: n,
     tenant: repository.tenant === "acme" ? "ten_1" : "ten_2",
     repo,
     repository,

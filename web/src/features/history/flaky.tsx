@@ -1,3 +1,4 @@
+import type { Route } from "next";
 import type { FlakyTest, FlakyTests } from "@/api/work";
 import { Problem } from "@/components/page/load";
 import { PageHead } from "@/components/page/page-head";
@@ -19,17 +20,17 @@ const LIMIT = 100;
 const rate = (bps: number) => `${(bps / 100).toFixed(bps < 1000 ? 1 : 0)}\u202f%`;
 
 /** Which test is flaky? */
-export async function Flaky({ where, days }: { where: Where; days: string }) {
+export async function Flaky({ where, days, inside }: { where: Where; days: string; /** The page of the repository that this is a part of. */ inside?: Route }) {
   const found = await required(await read<FlakyTests>(`${repositoryPath(where.tenant, where.name)}/flakes?days=${days}&limit=${LIMIT}`));
   const filters = (
-    <Filters action={flakyHref()} repo={where.repo}>
+    <Filters action={inside ?? flakyHref()} repo={where.repo} fixed={Boolean(inside)}>
       <WindowSelect name="days" label="How far back" value={days} options={WINDOWS} of="day" />
     </Filters>
   );
   if (!found.ok) {
     return (
       <>
-        <PageHead title="The flaky tests could not be read" />
+        <PageHead title="The flaky tests could not be read" part={Boolean(inside)} />
         {filters}
         <Problem fault={found.error} what={`the flaky tests of ${where.repo}`} />
       </>
@@ -66,6 +67,7 @@ export async function Flaky({ where, days }: { where: Where; days: string }) {
   return (
     <>
       <PageHead
+        part={Boolean(inside)}
         title={flakySentence(found.value, LIMIT)}
         facts={
           <>

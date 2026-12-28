@@ -15,7 +15,7 @@ import { Link } from "@/components/ui/link";
 import { Skeleton } from "@/components/ui/skeleton";
 import { count } from "@/lib/format";
 import { addRepositoriesHref } from "@/lib/places";
-import { feedHref, runHref } from "@/lib/routes";
+import { repositoryHref, runHref } from "@/lib/routes";
 import { read, required } from "@/server/controller";
 import { syncOf } from "@/server/exchange";
 import { membersOf, organization, repositoryPath, standing, tenantPath } from "@/server/organizations";
@@ -35,14 +35,14 @@ const SHOWN = 20;
 export const sourceOf = cache(async (slug: string, name: string) => required(await read<Source>(`${repositoryPath(slug, name)}/source`)));
 
 /** Where a repository's code comes from, what starts its runs, and who may use it. Needs the organization's `ReasonKeeper` around it. */
-export async function RepositorySettings({ slug, name }: { slug: string; name: string }) {
+export async function RepositorySettings({ id, slug, name }: { id: string; slug: string; name: string }) {
   const [{ admin, platform }, found] = await Promise.all([standing(slug), sourceOf(slug, name)]);
   const source = found.ok && found.value.bound ? found.value : null;
   return (
     <>
       {source ? <Trouble source={source} slug={slug} admin={admin} /> : null}
       <Suspense fallback={null}>
-        <Refused slug={slug} name={name} admin={admin} />
+        <Refused id={id} slug={slug} name={name} admin={admin} />
       </Suspense>
       <WithRail
         rail={
@@ -144,7 +144,7 @@ function Trouble({ source, slug, admin }: { source: BoundSource; slug: string; a
 }
 
 /** What GitHub did not take of late, and what its installation lacks where that is why. */
-async function Refused({ slug, name, admin }: { slug: string; name: string; admin: boolean }) {
+async function Refused({ id, slug, name, admin }: { id: string; slug: string; name: string; admin: boolean }) {
   const sync = await syncOf(slug);
   const of = sync?.of.get(name);
   if (!sync || !of?.refused) return null;
@@ -189,7 +189,7 @@ async function Refused({ slug, name, admin }: { slug: string; name: string; admi
             </>
           ) : refusals.length ? null : (
             <>
-              <Link href={feedHref({ repo: `${slug}/${name}` })} className={link}>
+              <Link href={repositoryHref(id)} className={link}>
                 Compare its runs
               </Link>{" "}
               with the commits on GitHub.
