@@ -6,7 +6,7 @@ use sentinel_protocol::negotiate::{Arch, Capabilities, Negotiated, ProtocolVersi
 use crate::{
     Error, Result,
     auth::Authority,
-    local_auth::{Event, audit},
+    local_auth::{About, Event, audit, audit_about},
 };
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -153,11 +153,11 @@ pub fn issue_enrollment_with(
             policy.priority
         ],
     )?;
-    audit(
+    audit_about(
         tx,
         Event::WorkerEnrollmentIssued,
         authority.actor(),
-        None,
+        About::Pool(pool),
         authority.host_local(),
         None,
     )?;
@@ -461,11 +461,11 @@ pub fn redeem(
     tx.prepare_cached("UPDATE worker_enrollments SET redeemed_ms = ?2, redeemed_worker = ?3 WHERE token_digest = ?1")?.execute(
         params![digest.0, now.0, presentation.worker.as_bytes()],
     )?;
-    audit(
+    audit_about(
         tx,
         Event::WorkerEnrolled,
         None,
-        None,
+        About::Worker(presentation.worker),
         false,
         Some(presentation.name),
     )?;
@@ -734,17 +734,17 @@ pub fn set_policy(
         return Err(Error::NotFound);
     }
     let detail = format!(
-        "{worker} cpu={} memory={} disk={} priority={}",
+        "cpu={} memory={} disk={} priority={}",
         ceiling(policy.cpu_millis),
         ceiling(policy.memory_bytes),
         ceiling(policy.disk_bytes),
         policy.priority
     );
-    audit(
+    audit_about(
         tx,
         Event::WorkerPolicyChanged,
         authority.actor(),
-        None,
+        About::Worker(worker),
         authority.host_local(),
         Some(&detail),
     )
@@ -861,11 +861,11 @@ pub fn request_uninstall(
     if changed == 0 {
         return Err(Error::NotFound);
     }
-    audit(
+    audit_about(
         tx,
         Event::WorkerUninstallRequested,
         authority.actor(),
-        None,
+        About::Worker(worker),
         authority.host_local(),
         None,
     )
@@ -882,14 +882,14 @@ pub fn uninstalling(conn: &Connection) -> Result<bool> {
         .query_row([], |r| r.get(0))?)
 }
 
-/// Revoke every worker whose uninstall was requested and which holds no unreleased attempt or runner.
+/// Revoke every worker whose uninstall was requested and which holds no attempt, settling ones included, and no runner.
 pub fn settle_uninstalls(tx: &Transaction<'_>, now: UnixMillis) -> Result<Vec<WorkerId>> {
     let ready: Vec<WorkerId> = {
         let mut stmt = tx.prepare_cached(
             "SELECT w.id FROM workers w
              WHERE w.uninstall_ms IS NOT NULL AND w.revoked_ms IS NULL
                AND NOT EXISTS(SELECT 1 FROM attempts a
-                              WHERE a.worker_id = w.id AND a.released_ms IS NULL)
+                              WHERE a.worker_id = w.id AND a.freed_ms IS NULL)
                AND NOT EXISTS(SELECT 1 FROM runner_leases r
                               WHERE r.worker_id = w.id AND r.released_ms IS NULL)",
         )?;
@@ -902,7 +902,14 @@ pub fn settle_uninstalls(tx: &Transaction<'_>, now: UnixMillis) -> Result<Vec<Wo
             "UPDATE workers SET revoked_ms = ?2 WHERE id = ?1 AND revoked_ms IS NULL",
         )?
         .execute(params![worker.as_bytes(), now.0])?;
-        audit(tx, Event::WorkerUninstalled, None, None, false, None)?;
+        audit_about(
+            tx,
+            Event::WorkerUninstalled,
+            None,
+            About::Worker(*worker),
+            false,
+            None,
+        )?;
     }
     Ok(ready)
 }
@@ -937,11 +944,11 @@ pub fn revoke(
     }
     // A revoked worker never reports its runners again.
     crate::runner_lease::release_worker(tx, worker, crate::runner_lease::REVOKED, now)?;
-    audit(
+    audit_about(
         tx,
         Event::WorkerRevoked,
         authority.actor(),
-        None,
+        About::Worker(worker),
         authority.host_local(),
         None,
     )
@@ -966,9 +973,12 @@ pub fn drain(
     Ok(())
 }
 
+/// Also ends what held the worker off: somebody has looked at it.
 pub fn undrain(tx: &Transaction<'_>, authority: Authority, worker: WorkerId) -> Result<()> {
     authority.require_platform(tx)?;
-    let changed = tx.prepare_cached("UPDATE workers SET drain_ms = NULL WHERE id = ?1 AND revoked_ms IS NULL AND drain_ms IS NOT NULL")?.execute(
+    let changed = tx.prepare_cached(
+        "UPDATE workers SET drain_ms = NULL, faults = 0, fault_ms = NULL, fault_tenant = NULL, held_off_until_ms = NULL
+         WHERE id = ?1 AND revoked_ms IS NULL AND (drain_ms IS NOT NULL OR faults > 0)")?.execute(
         [worker.as_bytes()],
     )?;
     let known: bool = tx

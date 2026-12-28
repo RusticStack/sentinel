@@ -132,7 +132,7 @@ pub(crate) fn tree(
     }
     // Creating an entry renews its directory, so these come last.
     for (dir, time) in dated {
-        date_dir(&dir, time)?;
+        date(&dir, time)?;
     }
     Ok(stats)
 }
@@ -204,13 +204,19 @@ fn ensure_dir(dst: &Path) -> io::Result<bool> {
 }
 
 #[cfg(unix)]
-fn date_dir(dir: &Path, time: SystemTime) -> io::Result<()> {
-    fs::File::open(dir)?.set_modified(time)
+pub(crate) fn date(path: &Path, time: SystemTime) -> io::Result<()> {
+    fs::File::open(path)?.set_modified(time)
 }
 
 #[cfg(not(unix))]
-fn date_dir(_dir: &Path, _time: SystemTime) -> io::Result<()> {
+pub(crate) fn date(_path: &Path, _time: SystemTime) -> io::Result<()> {
     Ok(())
+}
+
+/// Makes `dir` the empty upper layer over a sealed tree whose root has this time.
+pub(crate) fn upper(dir: &Path, mtime: i64) -> io::Result<()> {
+    empty(dir)?;
+    date(dir, times::from_ns(mtime))
 }
 
 pub(crate) fn empty(dir: &Path) -> io::Result<()> {

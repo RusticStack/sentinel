@@ -9,11 +9,12 @@ export function linksOf(slug: string, name: string, admin: boolean) {
     { label: "Durations", href: durationsHref({ repo }) },
     { label: "Flaky tests", href: flakyHref({ repo }) },
     { label: "Search its logs", href: searchLogsHref({ repo }) },
-    ...(admin
-      ? [
-          { label: "Secrets", href: organizationHref(slug, "secrets", { repo: name }) },
-          { label: "Storage limits", href: organizationHref(slug, "storage", { edit: name }) },
-        ]
-      : []),
+    ...(admin ? settingsOf(slug, name) : []),
   ];
 }
+
+/** What is set for it elsewhere, by administrators. */
+export const settingsOf = (slug: string, name: string) => [
+  { label: "Secrets", href: organizationHref(slug, "secrets", { repo: name }) },
+  { label: "Storage limits", href: organizationHref(slug, "storage", { edit: name }) },
+];

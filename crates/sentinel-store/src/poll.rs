@@ -128,6 +128,16 @@ pub fn due(conn: &Connection, now: UnixMillis, limit: u16) -> Result<Vec<Config>
     due_where(conn, now, usize::from(limit), |_, _| true)
 }
 
+pub(crate) const NEXT_DUE_SQL: &str = "SELECT MIN(next_poll_ms) FROM poll_configs";
+
+/// When the next configuration is due.
+pub fn next_due(conn: &Connection) -> Result<Option<UnixMillis>> {
+    let at: Option<i64> = conn
+        .prepare_cached(NEXT_DUE_SQL)?
+        .query_row([], |r| r.get(0))?;
+    Ok(at.map(UnixMillis))
+}
+
 /// Up to `limit` due configurations `take` accepts, the longest due first.
 pub fn due_where(
     conn: &Connection,

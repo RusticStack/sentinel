@@ -53,7 +53,7 @@ async function Events({ slug, from }: { slug: string; from: string | null }) {
       head: "Who",
       width: "md:w-[24%]",
       cell: ({ actor }) => {
-        const name = actor ? (names.get(actor) ?? shortId(actor)) : "The operator";
+        const name = actor ? (names.get(actor) ?? (members.ok ? "Somebody who has left" : shortId(actor))) : "The operator";
         return (
           <span title={name} className="block truncate text-foreground">
             {name}

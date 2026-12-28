@@ -60,13 +60,13 @@ Whoever waits is woken by the commit: the dispatcher, event streams, long polls,
 blocked ─> queued ─> leased ─> preparing ─> running ─> finalizing ─> passed
              ^          │      └──────────────┬──────────────┘
              └──────────┘                     └─> failed, timed_out, canceled, infra_failed
-         offer not taken
+         offer not taken, or lost to a fault and safe to run again
 ```
 
 A job that has not started can also end as `skipped`, `canceled` or `timed_out`. `sentinel-core::state` holds every edge and who may take it, and its tests walk all combinations.
 
 - **A fence makes an old worker harmless.** Every lease raises a counter on the job, and every report names the one it was given. A worker that was cut off, paused or replaced reports with an old number, and that changes nothing.
-- **Delivery is at least once, execution at most once per lease.** An attempt that was acknowledged and then lost ends as `infra_failed`. It is not queued again as it was, because nobody knows which of its side effects happened.
+- **Delivery is at least once, execution at most once per lease.** When an acknowledged attempt is lost, nobody knows which of its side effects happened. The job goes back to the queue only when its worker reported that preparation failed, so no step had run, or when the worker is gone and the pipeline calls the job `repeatable`; at most twice, and otherwise it ends as `infra_failed` ([the rule](pipeline-schema.md#running-again-after-a-fault-repeatable)).
 - **The worker gives up first.** It measures its lease on its own clock from the moment it sent the heartbeat, and stops the job some seconds before the controller could expire it. The two clocks are never compared.
 - **`infra_failed` is never the repository's fault.** It is kept apart from `failed` everywhere, so that a broken machine does not look like a broken test.
 - **A cancel is a wish that is stored.** It is pushed to the worker, and repeated with each heartbeat until the worker reports. The worker sends `TERM`, waits, then removes the sandbox. A finalizer is part of the job, not of the cleanup, so it cannot keep a cancelled job alive.
