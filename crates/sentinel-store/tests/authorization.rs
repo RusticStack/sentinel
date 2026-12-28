@@ -451,22 +451,22 @@ fn identity_linking_uses_immutable_provider_subject_not_display_name() {
     store
         .writer()
         .write(move |tx| {
-            provisioning::link_verified_identity(tx, i.alice, "github", "42", NOW)?;
-            provisioning::link_verified_identity(tx, i.outsider, "other_issuer", "42", NOW)
+            provisioning::link_verified_identity(tx, i.alice, "github", "42", None, NOW)?;
+            provisioning::link_verified_identity(tx, i.outsider, "other_issuer", "42", None, NOW)
         })
         .unwrap();
     store
         .read(|c| {
             assert_eq!(
-                provisioning::resolve_verified_identity(c, "github", "42")?,
+                provisioning::resolve_verified_identity(c, "github", "42", None)?,
                 i.alice
             );
             assert_eq!(
-                provisioning::resolve_verified_identity(c, "other_issuer", "42")?,
+                provisioning::resolve_verified_identity(c, "other_issuer", "42", None)?,
                 i.outsider
             );
             missing(provisioning::resolve_verified_identity(
-                c, "github", "alice",
+                c, "github", "alice", None,
             ));
             Ok(())
         })
@@ -475,19 +475,24 @@ fn identity_linking_uses_immutable_provider_subject_not_display_name() {
         store
             .writer()
             .write(move |tx| provisioning::link_verified_identity(
-                tx, i.outsider, "github", "42", NOW
+                tx, i.outsider, "github", "42", None, NOW
             ))
             .is_err()
     );
-    missing(
-        store
-            .writer()
-            .write(move |tx| provisioning::link_verified_identity(tx, i.bot, "github", "99", NOW)),
-    );
+    missing(store.writer().write(move |tx| {
+        provisioning::link_verified_identity(tx, i.bot, "github", "99", None, NOW)
+    }));
     let error = store
         .writer()
         .write(move |tx| {
-            provisioning::link_verified_identity(tx, i.alice, "github", "credential\nvalue", NOW)
+            provisioning::link_verified_identity(
+                tx,
+                i.alice,
+                "github",
+                "credential\nvalue",
+                None,
+                NOW,
+            )
         })
         .unwrap_err();
     assert!(!error.to_string().contains("credential"));
@@ -503,7 +508,9 @@ fn identity_linking_uses_immutable_provider_subject_not_display_name() {
         .unwrap();
     store
         .read(|c| {
-            missing(provisioning::resolve_verified_identity(c, "github", "42"));
+            missing(provisioning::resolve_verified_identity(
+                c, "github", "42", None,
+            ));
             missing(auth::get_repo(c, principal(i.alice), i.ar));
             Ok(())
         })
@@ -700,14 +707,16 @@ fn identities_memberships_and_grants_survive_reopen() {
     let (dir, store, i) = fixture();
     store
         .writer()
-        .write(move |tx| provisioning::link_verified_identity(tx, i.alice, "github", "1234", NOW))
+        .write(move |tx| {
+            provisioning::link_verified_identity(tx, i.alice, "github", "1234", None, NOW)
+        })
         .unwrap();
     drop(store);
     let store = Store::open(dir.path().join("auth.sqlite"), Durability::Full).unwrap();
     store
         .read(|c| {
             assert_eq!(
-                provisioning::resolve_verified_identity(c, "github", "1234")?,
+                provisioning::resolve_verified_identity(c, "github", "1234", None)?,
                 i.alice
             );
             auth::require_repo(c, principal(i.bot), i.ar, P::RUN)?;

@@ -1,4 +1,4 @@
-use std::{fmt, path::Path};
+use std::fmt;
 
 use crate::{Error, Result, http::Client};
 
@@ -10,18 +10,14 @@ pub struct Endpoints {
 }
 
 impl Endpoints {
-    pub fn github() -> Endpoints {
-        Endpoints {
-            authorize: "https://github.com/login/oauth/authorize".into(),
-            token: "https://github.com/login/oauth/access_token".into(),
-            user: "https://api.github.com/user".into(),
-        }
-    }
-
-    /// Both bases must be HTTPS: the flow carries the client secret and an access token.
-    pub fn enterprise(web_base: &str, api_base: &str) -> Result<Endpoints> {
+    /// Of a GitHub by its web and API origins. Both carry the client secret or an access token, so only a loopback
+    /// address may go without TLS.
+    pub fn of(web_base: &str, api_base: &str) -> Result<Endpoints> {
         for base in [web_base, api_base] {
-            if !base.starts_with("https://") || base.contains('?') || base.contains('#') {
+            let loopback = ["http://127.0.0.1:", "http://localhost:"]
+                .iter()
+                .any(|origin| base.starts_with(origin));
+            if !(base.starts_with("https://") || loopback) || base.contains(['?', '#', '@', ' ']) {
                 return Err(Error::Config("endpoint base"));
             }
         }
@@ -60,6 +56,12 @@ impl fmt::Debug for App {
     }
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        sentinel_auth::secret::wipe_string(&mut self.client_secret);
+    }
+}
+
 impl App {
     pub fn new(client_id: &str, client_secret: String, redirect_uri: &str) -> Result<App> {
         if client_id.is_empty()
@@ -88,11 +90,6 @@ impl App {
             client_secret,
             redirect_uri: redirect_uri.to_owned(),
         })
-    }
-
-    /// Never a command-line argument or a database value: both are readable by other processes or backed up.
-    pub fn load(client_id: &str, secret_path: &Path, redirect_uri: &str) -> Result<App> {
-        App::new(client_id, read_secret(secret_path)?, redirect_uri)
     }
 
     pub fn authorize_url(&self, endpoints: &Endpoints, state: &str) -> String {
@@ -135,26 +132,6 @@ impl App {
         }
         Ok(LoginToken(token.to_owned()))
     }
-}
-
-pub fn read_secret(path: &Path) -> Result<String> {
-    const FILE: Error = Error::Config("client secret file");
-    let mut file = sentinel_auth::secret_file::open(path).map_err(|_| FILE)?;
-    let bytes = sentinel_auth::secret_file::read(&mut file, 4096)
-        .map_err(|_| FILE)?
-        .ok_or(FILE)?;
-    let mut secret = String::from_utf8(bytes).map_err(|e| {
-        let mut bytes = e.into_bytes();
-        sentinel_auth::secret::wipe(&mut bytes);
-        FILE
-    })?;
-    if secret.ends_with('\n') {
-        secret.pop();
-        if secret.ends_with('\r') {
-            secret.pop();
-        }
-    }
-    Ok(secret)
 }
 
 pub struct LoginToken(String);
@@ -461,7 +438,10 @@ mod tests {
 
     #[test]
     fn the_authorize_url_pins_the_registration_and_requests_no_repository_scope() {
-        let url = app().authorize_url(&Endpoints::github(), "the+state/value");
+        let url = app().authorize_url(
+            &Endpoints::of("https://github.com", "https://api.github.com").unwrap(),
+            "the+state/value",
+        );
         assert!(url.starts_with("https://github.com/login/oauth/authorize?"));
         assert!(url.contains("client_id=Iv1.0123456789abcdef"));
         assert!(url.contains("redirect_uri=https%3A%2F%2Fci.example%2Fauth%2Fgithub%2Fcallback"));
@@ -506,59 +486,10 @@ mod tests {
                 "{redirect}"
             );
         }
-        assert!(Endpoints::enterprise("http://gh.corp", "https://gh.corp/api/v3").is_err());
-        assert!(Endpoints::enterprise("https://gh.corp/", "https://gh.corp/api/v3").is_ok());
+        assert!(Endpoints::of("http://gh.corp", "https://gh.corp/api/v3").is_err());
+        assert!(Endpoints::of("https://gh.corp/", "https://gh.corp/api/v3").is_ok());
         let app = app();
         assert!(!format!("{app:?}").contains("shhh-client-secret"));
-    }
-
-    #[test]
-    fn the_client_secret_is_loaded_from_a_file_not_a_command_line() {
-        let dir = std::env::temp_dir().join(format!("sentinel-gh-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("client-secret");
-        std::fs::write(&path, "shhh-client-secret\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-            assert_eq!(
-                App::load("Iv1.abc", &path, "https://ci.example/cb").unwrap_err(),
-                Error::Config("client secret file")
-            );
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-            let link = dir.join("client-secret-link");
-            std::os::unix::fs::symlink(&path, &link).unwrap();
-            assert_eq!(
-                App::load("Iv1.abc", &link, "https://ci.example/cb").unwrap_err(),
-                Error::Config("client secret file")
-            );
-        }
-        let app = App::load(
-            "Iv1.0123456789abcdef",
-            &path,
-            "https://ci.example/auth/github/callback",
-        )
-        .unwrap();
-        assert_eq!(
-            app.client_secret, "shhh-client-secret",
-            "newline is dropped"
-        );
-
-        std::fs::write(&path, "").unwrap();
-        assert_eq!(
-            App::load("Iv1.abc", &path, "https://ci.example/cb").unwrap_err(),
-            Error::Config("client secret")
-        );
-        assert_eq!(
-            App::load("Iv1.abc", &dir.join("absent"), "https://ci.example/cb").unwrap_err(),
-            Error::Config("client secret file")
-        );
-        assert_eq!(
-            App::load("Iv1.abc", &dir, "https://ci.example/cb").unwrap_err(),
-            Error::Config("client secret file")
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

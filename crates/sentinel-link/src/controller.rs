@@ -23,6 +23,7 @@ use sentinel_core::{
     AttemptId, Event, Fence, JobId, PoolId, RepoId, RunId, RunnerLeaseId, TenantId, UnixMillis,
     WorkerId, vital,
 };
+use sentinel_github::apps::Apps;
 use sentinel_protocol::limits::{MAX_ARTIFACT_BYTES, MAX_ARTIFACT_ENTRIES};
 use sentinel_protocol::logs::Frame;
 use sentinel_protocol::negotiate::{Hello, MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES, Profile};
@@ -629,7 +630,7 @@ impl<T> SpecDesk<T> {
 
 struct Inner {
     me: std::sync::OnceLock<std::sync::Weak<Inner>>,
-    source_app: Mutex<Option<Arc<sentinel_github::app::App>>>,
+    source_apps: std::sync::OnceLock<Apps>,
     specs: SpecDesk<SpecRequest>,
     source_key: Mutex<Option<Arc<sentinel_auth::sealed::Key>>>,
     store: Arc<Store>,
@@ -1592,11 +1593,8 @@ impl Inner {
         }
     }
 
-    fn source_app(&self) -> Option<Arc<sentinel_github::app::App>> {
-        self.source_app
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+    fn source_apps(&self) -> Apps {
+        self.source_apps.get().cloned().unwrap_or_default()
     }
 
     /// Runs one maintenance pass; `false` when a backup holds the maintenance lock and nothing ran.
@@ -2367,17 +2365,13 @@ impl Inner {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let app = self
-            .source_app
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+        let apps = self.source_apps();
         let settings = self.store.settings();
         for try_no in 0..SPEC_TRIES {
             match resolve_spec(
                 &self.store,
                 key.clone(),
-                app.as_ref(),
+                &apps,
                 &settings.source_destinations,
                 worker,
                 attempt,
@@ -3503,7 +3497,7 @@ fn approved(destinations: &[String], binding: &sentinel_intake::source::Binding)
 fn resolve_spec(
     store: &Store,
     key: Option<Arc<sentinel_auth::sealed::Key>>,
-    app: Option<&Arc<sentinel_github::app::App>>,
+    apps: &Apps,
     destinations: &[String],
     worker: WorkerId,
     attempt: AttemptId,
@@ -3638,12 +3632,17 @@ fn resolve_spec(
         ))
     })?;
     if let Some(binding) = binding {
-        let access =
-            sentinel_intake::source::issue(store, key.as_deref(), app, &binding, UnixMillis::now())
-                .map_err(|e| match e {
-                    sentinel_intake::source::Error::Unavailable(_) => SpecFault::Transient,
-                    sentinel_intake::source::Error::Refused(_) => SpecFault::Refused,
-                })?;
+        let access = sentinel_intake::source::issue(
+            store,
+            key.as_deref(),
+            apps,
+            &binding,
+            UnixMillis::now(),
+        )
+        .map_err(|e| match e {
+            sentinel_intake::source::Error::Unavailable(_) => SpecFault::Transient,
+            sentinel_intake::source::Error::Refused(_) => SpecFault::Refused,
+        })?;
         let (tenant, repo) = (binding.tenant, binding.repo);
         store.read(move |conn| {
             if sources::attempt_repo(conn, worker, attempt, UnixMillis::steady())? != (tenant, repo)
@@ -3661,7 +3660,7 @@ fn resolve_spec(
             let access = sentinel_intake::source::issue(
                 store,
                 key.as_deref(),
-                app,
+                apps,
                 &checkout.binding,
                 UnixMillis::now(),
             )
@@ -3824,12 +3823,9 @@ pub struct Controller {
 }
 
 impl Controller {
-    pub fn set_source_app(&self, app: Arc<sentinel_github::app::App>) {
-        *self
-            .inner
-            .source_app
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(app);
+    /// The GitHub Apps that open sources. The set is shared: an App put into it later counts at once.
+    pub fn set_source_apps(&self, apps: Apps) {
+        let _ = self.inner.source_apps.set(apps);
     }
     pub fn set_source_key(&self, key: Arc<sentinel_auth::sealed::Key>) {
         *self
@@ -3978,7 +3974,7 @@ impl Controller {
         }
         let inner = Arc::new(Inner {
             me: std::sync::OnceLock::new(),
-            source_app: Mutex::new(None),
+            source_apps: std::sync::OnceLock::new(),
             specs: SpecDesk::new(),
             source_key: Mutex::new(None),
             store,
@@ -4291,11 +4287,6 @@ pub struct Handle(Arc<Inner>);
 impl Handle {
     pub fn wake(&self) {
         self.0.wake();
-    }
-
-    /// Puts a GitHub App in force for source resolution without a restart.
-    pub fn set_source_app(&self, app: Arc<sentinel_github::app::App>) {
-        *self.0.source_app.lock().unwrap_or_else(|p| p.into_inner()) = Some(app);
     }
 
     /// An upload of `extra` bytes was refused for the tenant. When its own hard threshold is what the upload

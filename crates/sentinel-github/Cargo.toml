@@ -22,7 +22,7 @@ ureq = { workspace = true, features = ["gzip"] }
 fake = []
 
 [dev-dependencies]
-sentinel-store = { path = "../sentinel-store" }
+sentinel-store = { path = "../sentinel-store", features = ["test-support"] }
 tempfile.workspace = true
 
 [lints]

@@ -1,13 +1,14 @@
 /**
  * The interface against a real controller, which the fake cannot vouch for: `node test/real.ts <config.json>`, run by
  * `crates/sentinel-api/tests/web_browser.rs` with the fixture's ids. It checks two things: that every response the
- * interface reads has the shape `src/api/types.ts` says, and that the main pages work on them.
+ * interface reads has the shape `src/api` says, and that what needs this
+ * fixture works: a log that is still written, one with a gap, a very large one, and changes the controller may refuse.
+ * `deployment.ts` has the rest, with real jobs.
  */
-import { spawnSync } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import path from "node:path";
+import { readFile } from "node:fs/promises";
 import { chromium, expect } from "@playwright/test";
+import { type Answer, events, json, judge } from "./contract.ts";
 
 interface Config {
   origin: string;
@@ -23,7 +24,6 @@ interface Config {
 
 const config: Config = JSON.parse(await readFile(process.argv[2]!, "utf8"));
 const { origin, run } = config;
-const web = path.join(import.meta.dirname, "..");
 
 /** The type of each stream event's data. */
 const EVENTS: Record<string, string> = { status: "StatusEvent", run: "RunEvent", finished: "RunEvent", frames: "FramesEvent", complete: "CompleteEvent" };
@@ -33,7 +33,7 @@ const context = await browser.newContext({ baseURL: origin });
 const page = await context.newPage();
 const errors: string[] = [];
 page.on("pageerror", (error) => errors.push(error.message));
-page.on("console", (message) => message.type() === "error" && errors.push(message.text()));
+page.on("console", (message) => message.type() === "error" && errors.push(`${page.url()}: ${message.text()}`));
 
 async function step(name: string, work: () => Promise<unknown>) {
   await work();
@@ -47,20 +47,17 @@ try {
     await page.getByLabel("Password").fill(config.password);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(page).toHaveURL(`${origin}/runs/${run}`);
-    await expect(page.getByRole("heading", { level: 1 })).toContainText("Running");
+    await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
   });
   await step("every response has the shape its type says", contract);
-  await step("the run page explains the failure", async () => {
-    await expect(page.getByRole("heading", { name: "Why beta failed" })).toBeVisible();
-    await expect(page.getByText("Step unit failed with exit code 1.")).toBeVisible();
-    await expect(page.getByRole("link", { name: "acme/app" })).toBeVisible();
-    await expect(page.getByRole("heading", { name: "Caches" })).toBeVisible();
+  await step("the run page has the failure and both live and finished jobs", async () => {
+    await page.reload();
+    await expect(page.getByRole("region", { name: "Jobs" }).getByText("beta").first()).toBeVisible();
+    await expect(page.getByRole("button", { name: "Cancel run" })).toBeVisible();
   });
-  await step("the feed holds both repositories", async () => {
-    await page.goto("/");
-    await expect(page.getByRole("link", { name: "acme/web" })).toBeVisible();
-    await expect(page.getByRole("link", { name: "acme/app" }).first()).toBeVisible();
-    await expect(page.getByText("Pull request #42").first()).toBeAttached();
+  await step("the list holds both repositories", async () => {
+    await page.goto("/runs");
+    for (const name of ["app", "web"]) await expect(page.locator("#main").getByRole("listitem").filter({ hasText: new RegExp(`^${name}`) }).first()).toBeVisible();
   });
   await step("a live log is followed", async () => {
     await page.goto(`/runs/${run}/logs/${config.live_attempt}`);
@@ -89,47 +86,18 @@ try {
     expect(held.every((number, i) => !i || number === held[i - 1]! + 1)).toBe(true);
   });
   await step("a gap is marked", async () => {
-    await page.goto(`/runs/${run}/logs/${config.failed_attempt}`);
-    await page.getByRole("button", { name: "First line" }).click();
-    await expect(page.getByText(/^Frame \d+ was never stored$/)).toBeVisible();
+    await page.goto(`/runs/${run}/logs/${config.failed_attempt}?seq=1`);
+    await expect(page.getByText("Some of it was lost; the log marks where.")).toBeAttached();
   });
-  await step("the far end of a large log, and one line in it, are a step away", async () => {
+  await step("one line in a large log is a step away", async () => {
     await page.goto(`/runs/${config.bulk}/logs/${config.bulk_attempt}`);
-    await expect(page.getByText("preparing", { exact: true })).toBeVisible();
-    await page.getByRole("button", { name: "Last line" }).click();
-    await expect(page.locator(".log-row", { hasText: "needle-7f3a" })).toBeVisible();
-    await page.getByRole("button", { name: "First line" }).click();
     await page.getByRole("searchbox").fill("needle-7f3a");
-    const find = page.getByRole("button", { name: /^(Find|Search the rest of the log)$/ }).last();
-    // The controller reads a bounded stretch of the log per request, and the page a bounded number of those per press.
-    for (let i = 0; i < 20 && !(await page.getByText("1 of 1").isVisible()); i++) {
-      await expect(page.getByText("Searching…")).toHaveCount(0, { timeout: 60_000 });
-      if (await page.getByText("1 of 1").isVisible()) break;
-      await find.click();
-    }
-    await expect(page.getByRole("region", { name: "Selected line" })).toContainText("the one line worth finding");
+    await expect(page.locator(".log-row", { hasText: "needle-7f3a" })).toBeInViewport({ timeout: 60_000 });
   });
   await step("a job runs again", async () => {
     await page.goto(`/runs/${run}`);
-    await page.getByRole("button", { name: "Run again beta" }).click();
-    await expect(page.getByText("beta is running again.")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Cancel beta" })).toBeVisible();
-  });
-  await step("the pages for working and administering open", async () => {
-    for (const [address, heading] of [
-      ["/queue", "Queue"],
-      ["/workers", "Workers"],
-      ["/history?repo=acme/app", "Job durations"],
-      ["/history/flaky?repo=acme/app", "Flaky tests"],
-      ["/history/search?repo=acme/app&q=line", "Log search"],
-      ...["members", "invitations", "repositories", "repositories/app", "secrets", "secrets?repo=app", "service-accounts", "storage", "runner", "sync", "activity"].map((section) => [`/organizations/acme/${section}`, "acme"]),
-      ...["", "/applications", "/registration", "/pools", "/storage", "/audit"].map((section) => [`/platform${section}`, "Platform"]),
-    ] as [string, string][]) {
-      await page.goto(address);
-      await expect(page.getByRole("heading", { name: heading, level: 1 })).toBeVisible();
-      await expect(page.getByRole("status").filter({ hasText: /^Reading/ })).toHaveCount(0);
-      await expect(page.getByText(/Could not read/)).toHaveCount(0);
-    }
+    await page.getByRole("button", { name: "Run beta again" }).click();
+    await expect(page.getByText("beta runs again.")).toBeVisible();
   });
   await step("a change asks for a proof and is made", async () => {
     await page.goto("/platform/registration");
@@ -140,73 +108,59 @@ try {
     await proof.getByRole("button", { name: "Confirm" }).click();
     await expect(page.getByText("The policy is saved.")).toBeVisible();
   });
-  await step("a machine's command is given out, followed and withdrawn", async () => {
-    await page.goto("/workers/add");
-    await page.getByLabel("Name").fill("build-9");
-    const [answer] = await Promise.all([
-      page.waitForResponse((response) => response.request().method() === "POST" && response.url().endsWith("/admin/worker-enrollments")),
-      page.getByRole("button", { name: "Create the command" }).click(),
-    ]);
-    expect(answer.status()).toBe(201);
-    const issued = (await answer.json()) as { id: string };
-    await expect(page.getByRole("region", { name: "Command that adds the worker" })).toContainText("--name build-9");
-    await expect(page.getByText("Waiting for you to run the command")).toBeVisible();
-    await judge([
-      ["administration", "IssuedEnrollment", issued],
-      ["administration", "EnrollmentDetail", await json(`/api/v1/admin/worker-enrollments/${issued.id}`)],
-      ["administration", "Enrollments", await json("/api/v1/admin/worker-enrollments")],
-    ]);
-    await page.getByRole("button", { name: /^Withdraw/ }).click();
-    await expect(page.getByText("The command was withdrawn. No machine was added.")).toBeVisible();
-  });
-  await step("a secret is set, connected and deleted", async () => {
+  await step("a secret is set, given to a job and deleted", async () => {
     await page.goto("/organizations/acme/secrets?repo=app");
-    await page.getByLabel("Name", { exact: true }).fill("WEB_TEST");
-    await page.getByLabel("Value", { exact: true }).fill("not a real secret");
-    await page.getByRole("button", { name: "Set secret" }).click();
-    await expect(page.getByText("WEB_TEST is set.")).toBeVisible();
-    await page.getByLabel("Secret", { exact: true }).selectOption("WEB_TEST");
-    await page.getByRole("button", { name: "Connect", exact: true }).click();
-    await expect(page.getByText("WEB_TEST is connected.")).toBeVisible();
-    await page.getByRole("button", { name: "Delete WEB_TEST" }).click();
-    await page.getByRole("dialog").getByRole("button", { name: "Delete secret" }).click();
-    await expect(page.getByText("Deleted. Its value is destroyed.")).toBeVisible();
+    await page.getByRole("button", { name: "Add a secret" }).first().click();
+    const dialog = page.getByRole("dialog", { name: "Add a secret to app" });
+    await dialog.getByLabel("Name", { exact: true }).fill("WEB_TEST");
+    await dialog.getByLabel("Value", { exact: true }).fill("not a real secret");
+    await dialog.getByLabel("Job", { exact: true }).selectOption("Another job…");
+    await dialog.getByLabel("Another job", { exact: true }).fill("beta");
+    await dialog.getByRole("button", { name: "Add secret" }).click();
+    await expect(page.getByRole("row", { name: /WEB_TEST/ })).toContainText("beta");
+    await page.getByRole("button", { name: "More about WEB_TEST" }).click();
+    await page.getByRole("menuitem", { name: "Delete" }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Delete secret" }).click();
+    await expect(page.getByRole("button", { name: "More about WEB_TEST" })).toHaveCount(0);
   });
   await step("a repository's limits are set and taken back", async () => {
-    await page.goto("/organizations/acme/storage?edit=app");
-    await page.getByLabel("Keep logs, days").fill("0.5");
-    await page.getByRole("button", { name: "Save limits" }).click();
-    await expect(page.getByText("The limits of app are saved.")).toBeVisible();
-    await page.reload();
-    await expect(page.getByLabel("Keep logs, days")).toHaveValue("0.5");
-    await page.getByLabel("Keep logs, days").fill("");
-    await page.getByRole("button", { name: "Save limits" }).click();
-    await expect(page.getByText("The limits of app are saved.")).toBeVisible();
+    await page.goto("/organizations/acme/storage");
+    for (const days of ["0.5", ""]) {
+      await page.getByRole("link", { name: "Limits of app" }).click();
+      // The page before it has the organization's form, with the same fields.
+      await expect(page.getByRole("heading", { name: "Limits of app" })).toBeVisible();
+      await page.getByLabel("Keep logs", { exact: true }).fill(days);
+      await page.getByRole("button", { name: "Save limits" }).click();
+      await expect(page.getByText("The limits of app are saved.").first()).toBeVisible();
+      await page.goto("/organizations/acme/storage");
+    }
   });
   await step("a password change is refused for what it is, and a new address waits for its link", async () => {
     await page.goto("/account");
     const password = page.getByRole("region", { name: "Password" });
+    await password.getByRole("button", { name: "Change password" }).click();
     await password.getByLabel("Current password").fill("not the password");
     await password.getByLabel("New password").fill("twelve unrelated otters");
     await password.getByRole("button", { name: "Change password" }).click();
     await expect(password.getByText("That is not your current password.")).toBeVisible();
     const email = page.getByRole("region", { name: "Email address" });
+    await email.getByRole("button", { name: "Add an address" }).click();
     await email.getByRole("textbox").fill("root@example.com");
-    await email.getByRole("button", { name: /address$/ }).click();
+    await email.getByRole("button", { name: "Send the link" }).click();
     await expect(email.getByText("root@example.com").first()).toBeVisible();
     await expect(email.getByText("not confirmed")).toBeVisible();
   });
   await step("an authenticator app is set up, and a cold change asks for it", async () => {
     const section = page.getByRole("region", { name: "Authenticator app" });
+    await section.getByRole("button", { name: "Set up an app" }).click();
     await section.getByLabel("Your password").fill(config.password);
     await section.getByRole("button", { name: "Set up an app" }).click();
     const key = (await section.getByText(/^([A-Z2-7]{4} )+[A-Z2-7]{1,4}$/).textContent())!.replaceAll(" ", "");
     await section.getByLabel("Code from the app").fill(totp(key));
     await section.getByRole("button", { name: "Turn it on" }).click();
-    const codes = page.getByRole("dialog", { name: "Save your recovery codes" });
+    const codes = page.getByRole("region", { name: "Store your recovery codes" });
     const recovery = (await codes.getByRole("listitem").first().textContent())!;
-    await codes.getByLabel("I have saved them").check();
-    await codes.getByRole("button", { name: "Done" }).click();
+    await codes.getByRole("button", { name: "I have stored them" }).click();
     await expect(section.getByText("10 recovery codes left.")).toBeVisible();
 
     // A session that has just begun has proved nothing beyond the password.
@@ -216,13 +170,12 @@ try {
     await page.getByLabel("Password").fill(config.password);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await section.getByRole("button", { name: "Replace the codes" }).click();
-    await page.getByRole("button", { name: "Use a recovery code instead" }).click();
+    await page.getByRole("button", { name: "Use a recovery code" }).click();
     await page.getByLabel("Recovery code").fill(recovery);
     await page.getByRole("button", { name: "Confirm", exact: true }).click();
-    const fresh = page.getByRole("dialog", { name: "Your new recovery codes" });
+    const fresh = page.getByRole("region", { name: "Store your recovery codes" });
     await expect(fresh.getByRole("listitem")).toHaveCount(10);
-    await fresh.getByLabel("I have saved them").check();
-    await fresh.getByRole("button", { name: "Done" }).click();
+    await fresh.getByRole("button", { name: "I have stored them" }).click();
   });
   await step("the links' pages say what a wrong link is", async () => {
     await page.goto(`/verify-email#token=${"0a".repeat(32)}`);
@@ -231,20 +184,42 @@ try {
     await page.goto(`/invitations/accept#token=sntl_${"0a".repeat(32)}`);
     await page.getByRole("button", { name: "Accept the invitation" }).click();
     await expect(page.getByRole("heading", { name: "This invitation cannot be used" })).toBeVisible();
-    await page.goto("/setup/github");
-    await expect(page.getByRole("heading", { name: "GitHub App", level: 1 })).toBeVisible();
     await page.goto("/setup");
     await expect(page.getByRole("heading", { name: "Sentinel is set up" })).toBeVisible();
     await page.goto("/");
   });
+  await step("a machine's command is given out, followed and withdrawn", async () => {
+    await page.goto("/workers/add");
+    await page.getByLabel("Name").fill("build-9");
+    await page.getByRole("radio", { name: /^No/ }).check();
+    const [answer] = await Promise.all([
+      page.waitForResponse((response) => response.request().method() === "POST" && response.url().endsWith("/admin/worker-enrollments")),
+      page.getByRole("button", { name: "Create command" }).click(),
+    ]);
+    expect(answer.status()).toBe(201);
+    const issued = (await answer.json()) as { id: string };
+    await expect(page.getByRole("region", { name: "Command that adds the worker" })).toContainText("--name build-9");
+    await expect(page.getByText("Waiting for the machine.")).toBeVisible();
+    await judge([
+      ["administration", "IssuedEnrollment", issued],
+      ["administration", "EnrollmentDetail", await json(context, `/api/v1/admin/worker-enrollments/${issued.id}`)],
+      ["administration", "Enrollments", await json(context, "/api/v1/admin/worker-enrollments")],
+    ]);
+    await page.getByRole("button", { name: "Withdraw" }).click();
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("The command was withdrawn");
+  });
   await step("signing out ends the session", async () => {
-    await page.getByRole("button", { name: config.username }).click();
-    await page.getByRole("button", { name: "Sign out" }).click();
+    await page.getByRole("button", { name: /account menu$/ }).click();
+    await page.getByRole("menuitem", { name: "Sign out" }).click();
     await expect(page.getByText("You are signed out.")).toBeVisible();
     await page.goto("/");
     await expect(page).toHaveURL(/\/login/);
   });
-  expect(errors.filter((message) => !message.startsWith("Failed to load resource"))).toEqual([]);
+  expect(errors.filter((message) => !message.includes(": Failed to load resource"))).toEqual([]);
+} catch (error) {
+  console.error(`The page was ${page.url()} and said:\n${(await page.locator("body").innerText().catch(() => "")).slice(0, 3000)}`);
+  if (errors.length) console.error("Errors of the pages:", errors);
+  throw error;
 } finally {
   await browser.close();
 }
@@ -258,12 +233,8 @@ function totp(key: string): string {
   return String((mac.readUInt32BE(mac.at(-1)! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0");
 }
 
-/**
- * Writes the real responses down as literals that must satisfy their types, and lets the compiler judge. A literal is
- * checked in both directions: a field the type lacks is as much an error as one the response lacks.
- */
 async function contract() {
-  const artifacts = (await json(`/api/v1/runs/${run}/artifacts`)) as { artifacts: { id: string }[] };
+  const artifacts = (await json(context, `/api/v1/runs/${run}/artifacts`)) as { artifacts: { id: string }[] };
   const reads: [type: string, path: string][] = [
     ["Me", "/me"],
     ["Tenants", "/tenants"],
@@ -289,7 +260,7 @@ async function contract() {
     ["LogPage", `/attempts/${config.failed_attempt}/logs?line=9007199254740991&limit=1`],
     ["LogMatches", `/attempts/${config.failed_attempt}/logs/search?q=TestNoise1&limit=2`],
   ];
-  // The shapes of `work.ts` and `administration.ts`.
+  // The shapes of `work.ts`, `administration.ts` and `sources.ts`.
   const repo = "/tenants/acme/repos/app";
   const work: [type: string, path: string][] = [
     ["Queue", "/queue?tenant=acme"],
@@ -305,7 +276,6 @@ async function contract() {
     ["Organization", "/tenants/acme/settings"],
     ["Members", "/tenants/acme/members"],
     ["Invitations", "/tenants/acme/invitations"],
-    ["Source", `${repo}/source`],
     ["Secrets", "/tenants/acme/secrets"],
     ["SecretBindings", "/tenants/acme/secret-bindings?repo=app"],
     ["Storage", "/tenants/acme/storage"],
@@ -322,50 +292,23 @@ async function contract() {
     ["Backups", "/admin/backups"],
     ["PlatformAudit", "/admin/audit?limit=5"],
   ];
-  const read = (module: string, list: [string, string][]) => Promise.all(list.map(async ([type, at]): Promise<Answer> => [module, type, await json(`/api/v1${at}`)]));
+  const sources: [type: string, path: string][] = [
+    ["Source", `${repo}/source`],
+    ["Installations", "/tenants/acme/github/installations"],
+    ["Deliveries", `${repo}/deliveries?limit=5`],
+  ];
+  const read = (module: string, list: [string, string][]) => Promise.all(list.map(async ([type, at]): Promise<Answer> => [module, type, await json(context, `/api/v1${at}`)]));
   const told = [
-    ...(await events(`/runs/${run}/events`, "run")),
-    ...(await events(`/runs/${config.bulk}/events`, "finished")),
-    ...(await events(`/attempts/${config.failed_attempt}/logs/stream`, "complete")),
+    ...(await events(context, origin, `/runs/${run}/events`, "run")),
+    ...(await events(context, origin, `/runs/${config.bulk}/events`, "finished")),
+    ...(await events(context, origin, `/attempts/${config.failed_attempt}/logs/stream`, "complete")),
   ];
   await judge([
     ...(await read("types", reads)),
     ...(await read("work", work)),
     ...(await read("administration", administration)),
-    ["aggregate", "RunDetails", await json(`/aggregate/run/${run}`)],
+    ...(await read("sources", sources)),
+    ["aggregate", "RunDetails", await json(context, `/aggregate/run/${run}`)],
     ...told.map(([name, data]): Answer => ["types", EVENTS[name]!, JSON.parse(data)]),
   ]);
-}
-
-type Answer = [module: string, type: string, value: unknown];
-
-async function judge(answers: Answer[]) {
-  const source = answers.map(([module, type, value]) => `(${JSON.stringify(value, null, 1)}) satisfies import("../../src/api/${module}.ts").${type};`).join("\n");
-  const into = path.join(web, ".next/contract");
-  await mkdir(into, { recursive: true });
-  await writeFile(path.join(into, "responses.ts"), `export {};\n${source}\n`);
-  await writeFile(path.join(into, "tsconfig.json"), JSON.stringify({ extends: "../../tsconfig.json", include: ["responses.ts"], exclude: [], compilerOptions: { incremental: false, plugins: [] } }));
-  const checked = spawnSync(process.execPath, [path.join(web, "node_modules/typescript/bin/tsc"), "-p", into], { encoding: "utf8" });
-  if (checked.status !== 0) throw new Error(`a response does not match its type:\n${checked.stdout}${checked.stderr}`);
-}
-
-/** The first events of a stream, up to one called `last`. */
-async function events(at: string, last: string): Promise<[name: string, data: string][]> {
-  const cookie = (await context.cookies()).map(({ name, value }) => `${name}=${value}`).join("; ");
-  const response = await fetch(`${origin}/api/v1${at}`, { headers: { cookie }, signal: AbortSignal.timeout(20_000) });
-  if (response.headers.get("content-type") !== "text/event-stream") throw new Error(`${at}: status ${response.status}`);
-  let text = "";
-  for await (const piece of response.body!.pipeThrough(new TextDecoderStream())) {
-    text += piece;
-    const found = [...text.matchAll(/event: (.+)\n(?:id: .+\n)?data: (.+)\n\n/g)].map(([, name, data]): [string, string] => [name!, data!]);
-    const end = found.findIndex(([name]) => name === last);
-    if (end >= 0) return found.slice(0, end + 1);
-  }
-  throw new Error(`${at}: no ${last} event came`);
-}
-
-async function json(at: string): Promise<unknown> {
-  const response = await context.request.get(at);
-  if (!response.ok()) throw new Error(`${at}: status ${response.status()}`);
-  return response.json();
 }

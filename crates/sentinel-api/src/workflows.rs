@@ -5,8 +5,10 @@
 //! Every answer is made from the files GitHub holds at a commit, never from what the caller sends, so
 //! the change a person previewed is the change that is written.
 
+use std::sync::Arc;
+
 use sentinel_core::auth::Scopes;
-use sentinel_core::{RepoId, TenantId, UnixMillis};
+use sentinel_core::{GithubAppId, RepoId, TenantId, UnixMillis};
 use sentinel_github::{
     app::App,
     workflows::{
@@ -29,10 +31,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::auth::{self, Identity};
-use crate::github_app::busy;
 use crate::http::Request;
 use crate::routes::{Route, body_limit, err, identify, ok, parse, query_param, store_error};
-use crate::{State, routes::Slot};
+use crate::{Share, State};
 
 /// The answers' shapes ([compatibility](../../../docs/compatibility.md)).
 const INVENTORY_SCHEMA: &str = "sentinel.workflow-inventory/1";
@@ -69,6 +70,7 @@ struct JobName {
 
 /// The repository as the store binds it, read under the caller's authority.
 struct Bound {
+    app: GithubAppId,
     tenant: TenantId,
     repo: RepoId,
     installation: u64,
@@ -86,6 +88,7 @@ fn bound(c: &Connection, who: &Identity, slug: &str, name: &str) -> Result<Bound
     authz::require_tenant_admin(c, who.principal, tenant)?;
     let grant = sources_forge::grant(c, tenant, repo)?;
     Ok(Bound {
+        app: grant.app,
         tenant,
         repo,
         installation: grant.installation,
@@ -109,7 +112,7 @@ pub(crate) fn inventory(
     let who = identify(state, request, false)?;
     auth::require_scope(&who, Scopes::TENANT_ADMIN)?;
     let commit = query_param(query, "commit").map(commit_id).transpose()?;
-    let reader = Reader::open(state, &who, slug, name, Access::Read)?;
+    let reader = Reader::open(state, request, &who, slug, name, Access::Read)?;
     let at = reader.at(commit)?;
     let read = at.analyze(state)?;
     ok(json!({
@@ -138,7 +141,7 @@ pub(crate) fn preview(state: &State, request: &mut Request, slug: &str, name: &s
     auth::require_scope(&who, Scopes::TENANT_ADMIN)?;
     let asked: Preview = parse(&body_limit(request, MAX_BODY_BYTES)?)?;
     let commit = asked.commit.as_deref().map(commit_id).transpose()?;
-    let reader = Reader::open(state, &who, slug, name, Access::Read)?;
+    let reader = Reader::open(state, request, &who, slug, name, Access::Read)?;
     let at = reader.at(commit)?;
     let read = at.analyze(state)?;
     let change = Chosen::of(&read, asked.jobs.as_deref())?;
@@ -156,7 +159,7 @@ pub(crate) fn pull_request(state: &State, request: &mut Request, slug: &str, nam
     if asked.jobs.is_empty() {
         return Err(err(ErrorCode::InvalidRequest, "name the jobs to move"));
     }
-    let reader = Reader::open(state, &who, slug, name, Access::Write)?;
+    let reader = Reader::open(state, request, &who, slug, name, Access::Write)?;
     if !reader.repository.private {
         return Err(conflict(
             "public",
@@ -201,6 +204,7 @@ pub(crate) fn pull_request(state: &State, request: &mut Request, slug: &str, nam
         .map_err(store_error)
         .and_then(|bound| refuse_unready(&bound))?;
     let body = describe(&change);
+    let away = request.away();
     let written = reader.app.propose(
         &reader.repository,
         &base,
@@ -211,6 +215,7 @@ pub(crate) fn pull_request(state: &State, request: &mut Request, slug: &str, nam
             body: &body,
         },
     );
+    drop(away);
     let step = match &written {
         Ok(pull) if pull.opened => Step::Opened,
         Ok(_) => Step::Updated,
@@ -268,16 +273,18 @@ fn refuse_unready(bound: &Bound) -> Result<(), ApiError> {
 }
 
 /// One repository, open to be read or written through the App.
-struct Reader<'a> {
-    app: &'a App,
+struct Reader<'a, 'r> {
+    request: &'a Request<'r>,
+    app: Arc<App>,
     bound: Bound,
     repository: Repository,
-    _slot: Slot,
+    _slot: Share,
 }
 
-impl<'a> Reader<'a> {
+impl<'a, 'r> Reader<'a, 'r> {
     fn open(
-        state: &'a State,
+        state: &State,
+        request: &'a Request<'r>,
         who: &Identity,
         slug: &str,
         name: &str,
@@ -294,13 +301,9 @@ impl<'a> Reader<'a> {
         if access == Access::Write {
             refuse_unready(&bound)?;
         }
-        let app = state.github_app.app().ok_or_else(|| {
-            conflict(
-                "not_configured",
-                "the controller has no GitHub App in force",
-            )
-        })?;
-        let slot = state.github_app.take_call().ok_or_else(busy)?;
+        let app = state.github_app.app(bound.app)?;
+        let slot = crate::repositories::lookup(state, bound.tenant)?;
+        let away = request.away();
         let repository = app
             .workflow_repository(
                 bound.installation,
@@ -311,7 +314,9 @@ impl<'a> Reader<'a> {
                 access,
             )
             .map_err(upstream)?;
+        drop(away);
         Ok(Self {
+            request,
             app,
             bound,
             repository,
@@ -321,6 +326,7 @@ impl<'a> Reader<'a> {
 
     /// The workflow files at a commit, or at the default branch's head.
     fn at(&self, commit: Option<String>) -> Result<Read, ApiError> {
+        let _away = self.request.away();
         let commit = match commit {
             Some(commit) => commit,
             None => self.app.default_head(&self.repository).map_err(upstream)?,
@@ -340,6 +346,7 @@ impl<'a> Reader<'a> {
     /// The default branch as it is now, while it still holds the workflows of `previewed`: other
     /// files moving on does not make a preview stale.
     fn current(&self, previewed: &Snapshot) -> Result<Snapshot, ApiError> {
+        let _away = self.request.away();
         let head = self.app.default_head(&self.repository).map_err(upstream)?;
         if head == previewed.commit {
             return Ok(previewed.clone());

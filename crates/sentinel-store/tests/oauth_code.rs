@@ -18,6 +18,10 @@ use sentinel_store::{
 const NOW: UnixMillis = UnixMillis(1_000_000);
 const REDIRECT: &str = "http://127.0.0.1:49152/callback";
 
+fn whole(user: UserId) -> Principal {
+    Principal::new(user, P::ALL, None, None)
+}
+
 fn at(ms: i64) -> UnixMillis {
     UnixMillis(NOW.0 + ms)
 }
@@ -129,7 +133,9 @@ fn last_audit(store: &Store) -> local_auth::AuditRecord {
 #[test]
 fn consent_offers_the_accounts_active_memberships() {
     let (_dir, store, i) = fixture();
-    let choices = store.read(|c| code::consent_choices(c, i.dev)).unwrap();
+    let choices = store
+        .read(|c| code::consent_choices(c, whole(i.dev)))
+        .unwrap();
     assert_eq!(choices.len(), 1);
     assert_eq!(
         (choices[0].tenant, choices[0].slug.as_str(), choices[0].role),
@@ -137,18 +143,18 @@ fn consent_offers_the_accounts_active_memberships() {
     );
     assert!(
         store
-            .read(|c| code::consent_choices(c, i.root))
+            .read(|c| code::consent_choices(c, whole(i.root)))
             .unwrap()
             .is_empty()
     );
     assert_eq!(
         store
-            .read(|c| code::repo_named(c, i.dev, i.tenant, "app"))
+            .read(|c| code::repo_named(c, whole(i.dev), i.tenant, "app"))
             .unwrap(),
         i.repo
     );
     assert!(matches!(
-        store.read(|c| code::repo_named(c, i.dev, i.tenant, "missing")),
+        store.read(|c| code::repo_named(c, whole(i.dev), i.tenant, "missing")),
         Err(Error::NotFound)
     ));
 }
@@ -157,8 +163,8 @@ fn consent_offers_the_accounts_active_memberships() {
 #[test]
 fn consent_repository_lookup_hides_what_the_account_cannot_see() {
     let (_dir, store, i) = fixture();
-    let foreign_existing = store.read(|c| code::repo_named(c, i.dev, i.other, "app"));
-    let foreign_missing = store.read(|c| code::repo_named(c, i.dev, i.other, "missing"));
+    let foreign_existing = store.read(|c| code::repo_named(c, whole(i.dev), i.other, "app"));
+    let foreign_missing = store.read(|c| code::repo_named(c, whole(i.dev), i.other, "missing"));
     assert!(matches!(foreign_existing, Err(Error::NotFound)));
     assert!(matches!(foreign_missing, Err(Error::NotFound)));
     let hidden = RepoId::new();
@@ -170,7 +176,7 @@ fn consent_repository_lookup_hides_what_the_account_cannot_see() {
         })
         .unwrap();
     assert!(matches!(
-        store.read(|c| code::repo_named(c, i.dev, i.tenant, "private")),
+        store.read(|c| code::repo_named(c, whole(i.dev), i.tenant, "private")),
         Err(Error::NotFound)
     ));
 }

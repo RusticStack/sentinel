@@ -642,7 +642,7 @@ pub fn member_tenant_by_slug(
 
 pub fn narrowing_by_name(
     conn: &Connection,
-    user: UserId,
+    principal: Principal,
     slug: &str,
     repo: Option<&str>,
 ) -> Result<(TenantId, Option<RepoId>)> {
@@ -654,11 +654,17 @@ pub fn narrowing_by_name(
         LEFT JOIN repos r ON ?3 IS NOT NULL AND r.tenant_id = t.id AND r.name = ?3
             AND (m.role = 3 OR EXISTS(SELECT 1 FROM repo_grants g
                 WHERE g.tenant_id = t.id AND g.user_id = m.user_id AND g.repo_id = r.id))
-        WHERE t.slug = ?2 AND t.active = 1",
+        WHERE t.slug = ?2 AND t.active = 1 AND (?4 IS NULL OR t.id = ?4)",
         )?
-        .query_row(params![user.as_bytes(), slug, repo], |r| {
-            Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, Option<[u8; 16]>>(1)?))
-        })
+        .query_row(
+            params![
+                principal.user.as_bytes(),
+                slug,
+                repo,
+                principal.tenant.as_ref().map(TenantId::as_bytes)
+            ],
+            |r| Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, Option<[u8; 16]>>(1)?)),
+        )
         .optional()?
         .ok_or(Error::NotFound)?;
     let tenant = TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant_id"))?;
@@ -1060,18 +1066,26 @@ pub mod provisioning {
         Ok(())
     }
 
+    /// `tenant` is the organization whose own App proved the identity, `None` for the shared App.
     pub fn link_verified_identity(
         tx: &Transaction<'_>,
         user: UserId,
         provider: &str,
         subject: &str,
+        tenant: Option<TenantId>,
         now: UnixMillis,
     ) -> Result<()> {
         identity_input(provider, subject)?;
         let changed = tx.execute(
-            "INSERT INTO external_identities(provider, subject, user_id, created_ms)
-            SELECT ?1, ?2, id, ?4 FROM users WHERE id = ?3 AND kind = 0 AND status != 2",
-            params![provider, subject, user.as_bytes(), now.0],
+            "INSERT INTO external_identities(provider, subject, user_id, created_ms, tenant_id)
+            SELECT ?1, ?2, id, ?4, ?5 FROM users WHERE id = ?3 AND kind = 0 AND status != 2",
+            params![
+                provider,
+                subject,
+                user.as_bytes(),
+                now.0,
+                tenant.as_ref().map(TenantId::as_bytes)
+            ],
         )?;
         if changed == 0 {
             return Err(Error::NotFound);
@@ -1079,21 +1093,48 @@ pub mod provisioning {
         Ok(())
     }
 
+    const IDENTITY: &str = "SELECT u.id FROM external_identities e JOIN users u ON u.id = e.user_id
+         WHERE e.provider = ?1 AND e.subject = ?2 AND (e.tenant_id IS NULL OR e.tenant_id = ?3)
+           AND u.kind = 0 AND u.active = 1
+         ORDER BY e.tenant_id IS NULL LIMIT 1";
+    const IDENTITY_ELSEWHERE: &str = "SELECT u.id FROM external_identities e
+         JOIN users u ON u.id = e.user_id
+         WHERE e.provider = ?1 AND e.subject = ?2 AND u.kind = 0 AND u.active = 1
+           AND NOT EXISTS(SELECT 1 FROM local_credentials c WHERE c.user_id = u.id)
+         ORDER BY e.created_ms, u.id LIMIT 1";
+
+    /// The active account the identity is linked to: through the App of `tenant`, else through the shared one, whose proof
+    /// counts everywhere.
     pub fn resolve_verified_identity(
         conn: &Connection,
         provider: &str,
         subject: &str,
+        tenant: Option<TenantId>,
     ) -> Result<UserId> {
         identity_input(provider, subject)?;
         let id = conn
-            .prepare_cached(
-                "SELECT u.id FROM external_identities e JOIN users u ON u.id = e.user_id
-            WHERE e.provider = ?1 AND e.subject = ?2 AND u.kind = 0 AND u.active = 1",
-            )?
-            .query_row(params![provider, subject], |r| r.get::<_, [u8; 16]>(0))
+            .prepare_cached(IDENTITY)?
+            .query_row(
+                params![provider, subject, tenant.as_ref().map(TenantId::as_bytes)],
+                |r| r.get::<_, [u8; 16]>(0),
+            )
             .optional()?
             .ok_or(Error::NotFound)?;
         UserId::from_bytes(id).map_err(|_| Error::Corrupt("user_id"))
+    }
+
+    /// The active account another organization's App linked the identity to, when signing in with it is the only way into
+    /// that account. An account with a password could belong to somebody who only got hold of the link.
+    pub(crate) fn resolve_elsewhere(
+        conn: &Connection,
+        provider: &str,
+        subject: &str,
+    ) -> Result<Option<UserId>> {
+        conn.prepare_cached(IDENTITY_ELSEWHERE)?
+            .query_row(params![provider, subject], |r| r.get(0))
+            .optional()?
+            .map(|id| UserId::from_bytes(id).map_err(|_| Error::Corrupt("user_id")))
+            .transpose()
     }
 
     fn identity_input(provider: &str, subject: &str) -> Result<()> {
@@ -1106,6 +1147,24 @@ pub mod provisioning {
             return Err(Error::InvalidInput("identity provider"));
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn an_identity_is_found_by_its_index() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrate(&mut conn).unwrap();
+        for sql in [IDENTITY, IDENTITY_ELSEWHERE] {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let values = vec![rusqlite::types::Value::Null; stmt.parameter_count()];
+            let plan: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(values), |r| r.get(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            let by_index = |p: &String| p.contains("SEARCH e USING INDEX identities_by_subject");
+            assert!(plan.iter().any(by_index), "{plan:?}");
+        }
     }
 }
 

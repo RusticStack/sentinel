@@ -1,56 +1,89 @@
 import type { Metadata } from "next";
-import { CreateRepository } from "@/features/organization/repositories";
+import type { RepositoriesSummary } from "@/api/types";
+import { Problem } from "@/components/page/load";
+import { Refresh } from "@/components/shell/changes";
+import { TableSkeleton } from "@/components/table/skeleton";
+import { buttonVariants } from "@/components/ui/button";
+import { Empty } from "@/components/ui/empty";
+import { Link } from "@/components/ui/link";
+import { OrganizationPage } from "@/features/organization/page";
+import { type RepositoryRow, RepositoryTable } from "@/features/organization/repository-table";
 import { count } from "@/lib/format";
-import { durationsHref, repositoryHref } from "@/lib/places";
-import { feedHref } from "@/lib/routes";
-import { repositoriesOf, standing } from "@/server/organizations";
-import { Link } from "@/ui/link";
-import { Problem } from "@/ui/load";
-import { Nothing, Part } from "@/ui/page";
-import { Actions, Name, Row, Table } from "@/ui/table";
+import { addRepositoriesHref } from "@/lib/places";
+import { read } from "@/server/controller";
+import { reported, syncOf } from "@/server/exchange";
+import { repositoriesOf, standing, tenantPath } from "@/server/organizations";
 
 export const metadata: Metadata = { title: "Repositories" };
 
 export default async function RepositoriesPage({ params }: PageProps<"/organizations/[slug]/repositories">) {
   const { slug } = await params;
-  const [{ repositories, fault, complete }, { admin }] = await Promise.all([repositoriesOf(slug), standing(slug)]);
+  const { admin } = await standing(slug);
+  return (
+    <OrganizationPage
+      slug={slug}
+      section="repositories"
+      title="Repositories"
+      facts={<RepositoryFacts slug={slug} admin={admin} />}
+      actions={
+        admin ? (
+          <Link href={addRepositoriesHref(slug)} className={buttonVariants({ variant: "primary", size: "sm" })}>
+            Add<span className="max-sm:sr-only"> repositories</span>
+          </Link>
+        ) : null
+      }
+      skeleton={<TableSkeleton label="Reading the repositories" rows={8} columns={4} />}
+    >
+      <RepositoryList slug={slug} admin={admin} />
+    </OrganizationPage>
+  );
+}
+
+async function RepositoryFacts({ slug, admin }: { slug: string; admin: boolean }) {
+  const [{ repositories, complete, fault }, sync] = await Promise.all([repositoriesOf(slug), syncOf(slug)]);
+  if (fault && !repositories.length) return null;
+  const late = sync ? repositories.filter(({ name }) => sync.of.has(name) && reported(sync.of.get(name)!, sync.now).late).length : 0;
   return (
     <>
-      <Part title="Repositories" lead={admin ? null : "The ones you were given. An administrator can give you more."}>
-        {fault ? <Problem fault={fault} what={repositories.length ? "the rest of the repositories" : "the repositories"} /> : null}
-        {repositories.length ? (
-          <Table caption={`Repositories of ${slug}`} columns={["Repository", { label: "Links", silent: true }]} tight>
-            {repositories.map(({ id, name }) => (
-              <Row key={id}>
-                <Name>
-                  <Link href={repositoryHref(slug, name)} className="break-all underline">
-                    {name}
-                  </Link>
-                </Name>
-                <Actions>
-                  <Link href={feedHref({ repo: `${slug}/${name}` })} className="underline">
-                    Runs<span className="sr-only"> of {name}</span>
-                  </Link>
-                  <Link href={durationsHref({ repo: `${slug}/${name}` })} className="ml-3 underline">
-                    History<span className="sr-only"> of {name}</span>
-                  </Link>
-                </Actions>
-              </Row>
-            ))}
-          </Table>
-        ) : fault ? null : (
-          <Nothing>{admin ? "There is no repository yet." : "You were given no repository yet."}</Nothing>
-        )}
-        {!fault && !complete ? <p className="mt-3 text-quiet">Only the first {count(repositories.length, "repository", "repositories")} are shown.</p> : null}
-      </Part>
-      {admin ? (
-        <Part
-          title="Add a repository"
-          lead="Repositories of a GitHub App installation add themselves. For any other Git server, create the name here, then connect it on the controller's machine, where its credentials stay."
+      {complete ? "" : "The first "}
+      {count(repositories.length, "repository", "repositories")}
+      {admin ? "" : " that you were given"}
+      {late ? `, ${late} more than a minute behind on GitHub` : ""}.
+    </>
+  );
+}
+
+async function RepositoryList({ slug, admin }: { slug: string; admin: boolean }) {
+  const at = Date.now();
+  const [{ repositories, fault }, summary, sync] = await Promise.all([repositoriesOf(slug), read<RepositoriesSummary>(`/api/v1/repositories/summary?limit=100&tenant=${encodeURIComponent(slug)}`), syncOf(slug)]);
+  const known = new Map(summary.ok ? summary.value.repositories.filter(({ repository }) => repository.tenant === slug).map((each) => [each.repository.name, each]) : []);
+  const rows = repositories.map(({ id, name }): RepositoryRow => {
+    const of = known.get(name);
+    const github = sync?.of.get(name);
+    return { id, name, ...(of ? { state: of.state, last_run_ms: of.last_run_ms, usual_ms: of.usual_ms } : null), ...(github ? { github: reported(github, sync!.now) } : null) };
+  });
+  rows.sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true }));
+  return (
+    <>
+      <Refresh on={["repositories"]} at={at} />
+      {fault ? <Problem fault={fault} what={rows.length ? "the rest of the repositories" : "the repositories"} /> : null}
+      {rows.length ? (
+        <RepositoryTable slug={slug} admin={admin} repositories={rows} />
+      ) : fault ? null : (
+        <Empty
+          className="border-t"
+          title={admin ? "No repository yet" : "You were given no repository yet"}
+          action={
+            admin ? (
+              <Link href={addRepositoriesHref(slug)} className={buttonVariants({ variant: "primary" })}>
+                Add repositories
+              </Link>
+            ) : null
+          }
         >
-          <CreateRepository slug={slug} />
-        </Part>
-      ) : null}
+          {admin ? "Add one from GitHub or from any other Git server. Its next push starts a run." : `An administrator of ${slug} gives access, repository by repository.`}
+        </Empty>
+      )}
     </>
   );
 }

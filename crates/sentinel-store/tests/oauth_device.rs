@@ -356,6 +356,7 @@ fn only_an_admitted_active_person_can_decide() {
     let applicant = |subject: &'static str| match registration::register(
         &store,
         Applicant::External {
+            tenant: None,
             display_name: "Applicant",
             provider: "github",
             subject,

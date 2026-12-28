@@ -66,13 +66,16 @@ WHEN NEW.email IS NOT NULL OR NEW.email_verified_ms IS NOT NULL BEGIN
         OR NEW.email GLOB '*[^ -~]*' OR NEW.email GLOB '* *';
 END;
 
+-- tenant_id is the organization whose own App proved the identity, NULL for the shared App. Whoever owns an App controls
+-- where GitHub sends its sign-ins, so its proof counts in its own organization and nowhere else.
 CREATE TABLE external_identities(
     provider TEXT NOT NULL CHECK(length(provider) BETWEEN 1 AND 64),
     subject TEXT NOT NULL CHECK(length(subject) BETWEEN 1 AND 255),
     user_id BLOB NOT NULL REFERENCES users(id),
-    created_ms INTEGER NOT NULL,
-    PRIMARY KEY(provider, subject)
-) WITHOUT ROWID;
+    tenant_id BLOB REFERENCES tenants(id),
+    created_ms INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX identities_by_subject ON external_identities(provider, subject, COALESCE(tenant_id, x''));
 CREATE INDEX identities_by_user ON external_identities(user_id);
 CREATE TRIGGER identity_insert BEFORE INSERT ON external_identities BEGIN
     SELECT RAISE(ABORT, 'external identity requires human user') WHERE NOT EXISTS(
@@ -154,7 +157,9 @@ CREATE TABLE sessions(
     revoked_ms INTEGER,
     id BLOB NOT NULL CHECK(length(id) = 16),
     stepped_up_ms INTEGER,
-    step_up_failures INTEGER NOT NULL DEFAULT 0 CHECK(step_up_failures >= 0)
+    step_up_failures INTEGER NOT NULL DEFAULT 0 CHECK(step_up_failures >= 0),
+    -- The one organization a session reaches that was opened through that organization's own GitHub App.
+    tenant_id BLOB REFERENCES tenants(id)
 ) WITHOUT ROWID;
 CREATE INDEX sessions_by_user ON sessions(user_id) WHERE revoked_ms IS NULL;
 CREATE UNIQUE INDEX sessions_by_id ON sessions(id);
@@ -171,7 +176,7 @@ CREATE TRIGGER session_update BEFORE UPDATE ON sessions BEGIN
         NEW.token_digest != OLD.token_digest OR NEW.user_id != OLD.user_id OR
         NEW.csrf_digest != OLD.csrf_digest OR NEW.created_ms != OLD.created_ms OR
         NEW.absolute_deadline_ms != OLD.absolute_deadline_ms OR
-        NEW.id != OLD.id OR
+        NEW.id != OLD.id OR NEW.tenant_id IS NOT OLD.tenant_id OR
         (OLD.revoked_ms IS NOT NULL AND NEW.revoked_ms IS NULL) OR
         NEW.idle_deadline_ms > NEW.absolute_deadline_ms;
     -- Step-up freshness only ever moves forward, and never onto a revoked
@@ -190,13 +195,16 @@ CREATE TABLE sign_in_states(
         CHECK(redirect_to IS NULL OR (length(redirect_to) BETWEEN 1 AND 2048 AND substr(redirect_to, 1, 1) = '/' AND substr(redirect_to, 1, 2) != '//')),
     created_ms INTEGER NOT NULL,
     expires_ms INTEGER NOT NULL CHECK(expires_ms > created_ms),
-    consumed_ms INTEGER
+    consumed_ms INTEGER,
+    -- The App the person was sent to, the only one that may answer.
+    app_id BLOB NOT NULL CHECK(length(app_id) = 16)
 ) WITHOUT ROWID;
 CREATE INDEX sign_in_states_by_expiry ON sign_in_states(expires_ms);
 CREATE INDEX sign_in_states_consumed ON sign_in_states(consumed_ms) WHERE consumed_ms IS NOT NULL;
 CREATE TRIGGER sign_in_state_update BEFORE UPDATE ON sign_in_states BEGIN
     SELECT RAISE(ABORT, 'sign-in state is single use') WHERE
         NEW.state_digest != OLD.state_digest OR NEW.provider != OLD.provider OR
+        NEW.app_id != OLD.app_id OR
         NEW.redirect_to IS NOT OLD.redirect_to OR NEW.created_ms != OLD.created_ms OR
         NEW.expires_ms != OLD.expires_ms OR OLD.consumed_ms IS NOT NULL;
 END;
@@ -772,49 +780,68 @@ END;
 -- GitHub and source access
 -- ========================
 
-CREATE TABLE github_app(
-    id INTEGER PRIMARY KEY CHECK(id = 1),
+-- One GitHub App per organization that has its own, and at most one that organizations share (tenant_id NULL). A removed
+-- App keeps its row, because installations name it, and loses its credentials. credentials counts their replacements.
+CREATE TABLE github_apps(
+    id BLOB PRIMARY KEY NOT NULL CHECK(length(id) = 16),
+    tenant_id BLOB REFERENCES tenants(id),
+    web_url TEXT NOT NULL CHECK(length(web_url) BETWEEN 8 AND 256),
+    api_url TEXT NOT NULL CHECK(length(api_url) BETWEEN 8 AND 256),
     app_id INTEGER NOT NULL CHECK(app_id > 0),
     slug TEXT NOT NULL CHECK(length(slug) BETWEEN 1 AND 100),
     name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 100),
     owner TEXT NOT NULL CHECK(length(owner) BETWEEN 1 AND 128),
     owner_id INTEGER NOT NULL CHECK(owner_id > 0),
     html_url TEXT NOT NULL CHECK(length(html_url) BETWEEN 1 AND 256),
-    client_id TEXT NOT NULL CHECK(length(client_id) BETWEEN 1 AND 128),
-    sealed_key BLOB NOT NULL,
-    sealed_client_secret BLOB NOT NULL,
+    client_id TEXT CHECK(length(client_id) BETWEEN 1 AND 128),
+    sealed_key BLOB,
+    sealed_client_secret BLOB,
     sealed_webhook_secret BLOB,
-    created_by BLOB NOT NULL REFERENCES users(id),
-    created_ms INTEGER NOT NULL
-);
-CREATE TRIGGER github_app_update BEFORE UPDATE ON github_app BEGIN
+    credentials INTEGER NOT NULL DEFAULT 1 CHECK(credentials > 0),
+    created_by BLOB REFERENCES users(id),
+    created_ms INTEGER NOT NULL,
+    removed_ms INTEGER,
+    CHECK((sealed_key IS NULL) = (removed_ms IS NOT NULL)),
+    CHECK(removed_ms IS NULL OR (sealed_client_secret IS NULL AND sealed_webhook_secret IS NULL)),
+    CHECK(sealed_client_secret IS NULL OR client_id IS NOT NULL)
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX github_apps_by_owner ON github_apps(COALESCE(tenant_id, x'')) WHERE removed_ms IS NULL;
+CREATE UNIQUE INDEX github_apps_by_app ON github_apps(app_id, api_url) WHERE removed_ms IS NULL;
+CREATE TRIGGER github_app_update BEFORE UPDATE ON github_apps BEGIN
     SELECT RAISE(ABORT, 'GitHub App identity is immutable') WHERE
-        NEW.app_id != OLD.app_id OR NEW.slug != OLD.slug OR NEW.name != OLD.name OR
-        NEW.owner != OLD.owner OR NEW.owner_id != OLD.owner_id OR
-        NEW.html_url != OLD.html_url OR NEW.client_id != OLD.client_id OR
-        NEW.created_by != OLD.created_by OR NEW.created_ms != OLD.created_ms OR
-        (NEW.sealed_webhook_secret IS NULL) != (OLD.sealed_webhook_secret IS NULL);
+        NEW.id != OLD.id OR NEW.tenant_id IS NOT OLD.tenant_id OR NEW.app_id != OLD.app_id OR
+        NEW.web_url != OLD.web_url OR NEW.api_url != OLD.api_url OR
+        NEW.created_by IS NOT OLD.created_by OR NEW.created_ms != OLD.created_ms OR
+        NEW.credentials < OLD.credentials;
+    SELECT RAISE(ABORT, 'a removed GitHub App stays removed') WHERE OLD.removed_ms IS NOT NULL;
+    -- Resealing only moves a value to a newer key: one sealed before a rotation cannot come back after it.
     SELECT RAISE(ABORT, 'sealed values only move forward') WHERE
-        (NEW.sealed_key != OLD.sealed_key AND NOT (substr(NEW.sealed_key, 1, 1) = x'01'
+        NEW.removed_ms IS NULL AND NEW.credentials = OLD.credentials AND (
+        (NEW.sealed_webhook_secret IS NULL) != (OLD.sealed_webhook_secret IS NULL)
+        OR (NEW.sealed_client_secret IS NULL) != (OLD.sealed_client_secret IS NULL)
+        OR (NEW.sealed_key != OLD.sealed_key AND NOT (substr(NEW.sealed_key, 1, 1) = x'01'
             AND substr(NEW.sealed_key, 2, 4) > substr(OLD.sealed_key, 2, 4)))
         OR (NEW.sealed_client_secret != OLD.sealed_client_secret
             AND NOT (substr(NEW.sealed_client_secret, 1, 1) = x'01'
             AND substr(NEW.sealed_client_secret, 2, 4) > substr(OLD.sealed_client_secret, 2, 4)))
         OR (NEW.sealed_webhook_secret != OLD.sealed_webhook_secret
             AND NOT (substr(NEW.sealed_webhook_secret, 1, 1) = x'01'
-            AND substr(NEW.sealed_webhook_secret, 2, 4) > substr(OLD.sealed_webhook_secret, 2, 4)));
+            AND substr(NEW.sealed_webhook_secret, 2, 4) > substr(OLD.sealed_webhook_secret, 2, 4))));
 END;
 
+-- purpose 1 registers an App for tenant_id (NULL: the shared one) under the id app_id, which its webhook address names
+-- before the App exists; purpose 2 installs the App app_id for tenant_id.
 CREATE TABLE github_app_states(
     digest BLOB PRIMARY KEY NOT NULL CHECK(length(digest) = 32),
     purpose INTEGER NOT NULL CHECK(purpose IN (1, 2)),
     user_id BLOB NOT NULL REFERENCES users(id),
     session_id BLOB NOT NULL CHECK(length(session_id) = 16),
+    app_id BLOB NOT NULL CHECK(length(app_id) = 16),
     tenant_id BLOB REFERENCES tenants(id),
     created_ms INTEGER NOT NULL,
     expires_ms INTEGER NOT NULL CHECK(expires_ms > created_ms),
     used_ms INTEGER,
-    CHECK((purpose = 2) = (tenant_id IS NOT NULL))
+    CHECK(purpose = 1 OR tenant_id IS NOT NULL)
 ) WITHOUT ROWID;
 CREATE INDEX github_app_states_by_user ON github_app_states(user_id, created_ms);
 CREATE INDEX github_app_states_by_expiry ON github_app_states(expires_ms);
@@ -822,6 +849,7 @@ CREATE TRIGGER github_app_state_update BEFORE UPDATE ON github_app_states BEGIN
     SELECT RAISE(ABORT, 'a GitHub App state is immutable once written') WHERE
         NEW.digest != OLD.digest OR NEW.purpose != OLD.purpose OR
         NEW.user_id != OLD.user_id OR NEW.session_id != OLD.session_id OR
+        NEW.app_id != OLD.app_id OR
         NEW.tenant_id IS NOT OLD.tenant_id OR NEW.created_ms != OLD.created_ms OR
         NEW.expires_ms != OLD.expires_ms OR
         (OLD.used_ms IS NOT NULL AND NEW.used_ms IS NOT OLD.used_ms);
@@ -831,7 +859,7 @@ END;
 -- are the bits of the permission sets GitHub last reported.
 CREATE TABLE installations(
     id BLOB PRIMARY KEY NOT NULL CHECK(length(id) = 16),
-    provider TEXT NOT NULL CHECK(length(provider) BETWEEN 1 AND 64),
+    app_id BLOB NOT NULL REFERENCES github_apps(id),
     external_id TEXT NOT NULL CHECK(length(external_id) BETWEEN 1 AND 64),
     account_login TEXT NOT NULL CHECK(length(account_login) BETWEEN 1 AND 128),
     tenant_id BLOB REFERENCES tenants(id),
@@ -848,14 +876,17 @@ CREATE TABLE installations(
     -- Every repository of the installation, present and future, is added.
     follow INTEGER NOT NULL DEFAULT 0 CHECK(follow IN (0, 1)),
     CHECK((tenant_id IS NULL) = (bound_ms IS NULL)),
-    UNIQUE(provider, external_id)
+    UNIQUE(app_id, external_id)
 ) WITHOUT ROWID;
 CREATE INDEX installations_by_tenant ON installations(tenant_id) WHERE tenant_id IS NOT NULL;
-CREATE INDEX installations_by_github_login ON installations(lower(account_login)) WHERE provider = 'github';
+CREATE INDEX installations_by_github_login ON installations(lower(account_login));
 CREATE TRIGGER installation_update BEFORE UPDATE ON installations BEGIN
     SELECT RAISE(ABORT, 'installation identity is immutable') WHERE
-        NEW.id != OLD.id OR NEW.provider != OLD.provider OR
+        NEW.id != OLD.id OR NEW.app_id != OLD.app_id OR
         NEW.external_id != OLD.external_id OR NEW.first_seen_ms != OLD.first_seen_ms;
+    SELECT RAISE(ABORT, 'an organization''s own App serves only that organization') WHERE
+        NEW.tenant_id IS NOT NULL AND NEW.tenant_id IS NOT OLD.tenant_id AND EXISTS(
+            SELECT 1 FROM github_apps WHERE id = NEW.app_id AND tenant_id != NEW.tenant_id);
     -- Rebinding to a different tenant must go through an explicit unbind, so a
     -- repository's owner never changes underneath running work.
     SELECT RAISE(ABORT, 'installation is already bound') WHERE
@@ -865,10 +896,12 @@ END;
 
 -- Receipts of control events, so a redelivered webhook is recognized.
 CREATE TABLE github_events(
-    delivery TEXT PRIMARY KEY NOT NULL CHECK(length(delivery) BETWEEN 1 AND 128),
+    app_id BLOB NOT NULL CHECK(length(app_id) = 16),
+    delivery TEXT NOT NULL CHECK(length(delivery) BETWEEN 1 AND 128),
     digest BLOB NOT NULL CHECK(length(digest)=32),
     outcome TEXT NOT NULL CHECK(length(outcome) BETWEEN 1 AND 64),
-    created_ms INTEGER NOT NULL
+    created_ms INTEGER NOT NULL,
+    PRIMARY KEY(app_id, delivery)
 ) WITHOUT ROWID;
 CREATE INDEX github_events_by_age ON github_events(created_ms);
 

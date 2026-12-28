@@ -25,7 +25,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::{
-    cli::EnrollArgs,
+    cli::{EnrollArgs, JobNetwork},
     host::{Failure, Result, at, replace, say},
 };
 
@@ -53,7 +53,7 @@ pub fn run(args: &EnrollArgs) -> Result<()> {
     let enrolled =
         controller.redeem(&secret, &args.data_dir, &worker_name(args.name.as_deref())?)?;
     let written = enrolled
-        .config(&args.data_dir, None)
+        .config(&args.data_dir, JobNetwork::None, None)
         .and_then(|text| replace(&args.config, text.as_bytes(), 0o600));
     if let Err(failure) = written {
         forget(&args.data_dir);
@@ -239,7 +239,7 @@ impl Controller {
         ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
     ) -> Result<Vec<u8>> {
         let agent = ureq::Agent::new_with_config(
-            ureq::Agent::config_builder()
+            sentinel::client::agent_config()
                 .http_status_as_error(false)
                 .max_redirects(0)
                 .timeout_global(Some(CALL_TIMEOUT))
@@ -370,13 +370,19 @@ impl Enrolled {
     }
 
     /// The worker's configuration. `microvm` is the directory of the files a microVM needs, when it has them.
-    pub fn config(&self, data: &Path, microvm: Option<&PathBuf>) -> Result<String> {
+    pub fn config(
+        &self,
+        data: &Path,
+        network: JobNetwork,
+        microvm: Option<&PathBuf>,
+    ) -> Result<String> {
         self.target.parts()?;
         let mut text = format!(
-            "# Written when this worker was enrolled. Limits and priority are set on the controller.\ndata_dir = {}\ncontroller = {}\ncontroller_fingerprint = {}\n",
+            "# Written when this worker was enrolled. Limits and priority are set on the controller.\ndata_dir = {}\ncontroller = {}\ncontroller_fingerprint = {}\njob_network = \"{}\"\n",
             quoted(&data.display().to_string())?,
             quoted(&self.target.controller)?,
             quoted(&self.target.controller_fingerprint)?,
+            network.as_str(),
         );
         if let Some(dir) = microvm {
             text.push_str("\n[microvm]\n");

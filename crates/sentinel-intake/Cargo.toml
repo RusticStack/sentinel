@@ -23,6 +23,8 @@ ureq.workspace = true
 
 [dev-dependencies]
 rusqlite.workspace = true
+sentinel-github = { path = "../sentinel-github", features = ["fake"] }
+sentinel-store = { path = "../sentinel-store", features = ["test-support"] }
 tempfile.workspace = true
 time = { workspace = true, features = ["formatting"] }
 

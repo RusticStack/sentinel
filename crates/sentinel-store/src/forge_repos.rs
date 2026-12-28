@@ -4,7 +4,9 @@
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use sentinel_core::{InstallationId, RepoId, TenantId, UnixMillis, UserId, WritePermissions};
+use sentinel_core::{
+    GithubAppId, InstallationId, RepoId, TenantId, UnixMillis, UserId, WritePermissions,
+};
 use sentinel_protocol::source::Binding;
 
 use crate::{Error, Result, auth::Authority, github_events, local_auth};
@@ -500,24 +502,27 @@ pub fn add(
 
 /// The installation as the tenant holds it, while it gives access.
 pub struct Live {
+    pub app: GithubAppId,
     pub tenant: TenantId,
     pub external: u64,
     pub account: u64,
 }
 
 pub fn live(conn: &Connection, tenant: TenantId, installation: InstallationId) -> Result<Live> {
-    let row: Option<(String, Option<i64>, bool, bool)> = conn
+    type Row = (String, Option<i64>, bool, bool, [u8; 16]);
+    let row: Option<Row> = conn
         .prepare_cached(
-            "SELECT external_id, account_id, suspended, permissions_valid FROM installations
-             WHERE id = ?1 AND tenant_id = ?2 AND provider = 'github'",
+            "SELECT external_id, account_id, suspended, permissions_valid, app_id FROM installations
+             WHERE id = ?1 AND tenant_id = ?2",
         )?
         .query_row(params![installation.as_bytes(), tenant.as_bytes()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })
         .optional()?;
     match row {
         None => Err(Error::NotFound),
-        Some((external, Some(account), false, true)) => Ok(Live {
+        Some((external, Some(account), false, true, app)) => Ok(Live {
+            app: GithubAppId::from_bytes(app).map_err(|_| Error::Corrupt("github_apps.id"))?,
             tenant,
             external: external
                 .parse()
@@ -604,7 +609,7 @@ pub fn installations(conn: &Connection, tenant: TenantId) -> Result<Vec<Installa
         "SELECT id, external_id, account_login, COALESCE(account_personal, 0), suspended, permissions_valid, follow,
                 write_permissions,
                 (SELECT COUNT(*) FROM source_bindings b WHERE b.installation_id = i.id AND b.revoked = 0)
-         FROM installations i WHERE tenant_id = ?1 AND provider = 'github' ORDER BY account_login, id LIMIT 100",
+         FROM installations i WHERE tenant_id = ?1 ORDER BY account_login, id LIMIT 100",
     )?;
     let mut rows = stmt.query([tenant.as_bytes()])?;
     let mut found = Vec::new();

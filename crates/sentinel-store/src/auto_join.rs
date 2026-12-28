@@ -171,7 +171,7 @@ fn target(tx: &Transaction<'_>, slug: &str) -> Result<Target> {
         .prepare_cached(
             "SELECT t.id, t.kind, t.active = 1, t.membership_source,
                     EXISTS(SELECT 1 FROM installations i
-                           WHERE i.tenant_id = t.id AND i.provider = 'github')
+                           WHERE i.tenant_id = t.id)
              FROM tenants t WHERE t.slug = ?1",
         )?
         .query_row([slug], |r| {

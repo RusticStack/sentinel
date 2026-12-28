@@ -698,14 +698,13 @@ fn settings_report_only_the_callers_own_github_standing() {
 }
 
 impl World {
-    fn install(&self, provider: &str, external: &str, login: &str) {
-        let (provider, external, login) =
-            (provider.to_owned(), external.to_owned(), login.to_owned());
+    fn install(&self, external: &str, login: &str) {
+        let (external, login) = (external.to_owned(), login.to_owned());
         self.store
             .writer()
             .write(move |tx| {
-                registration::record_installation(tx, &provider, &external, &login, at(5))
-                    .map(|_| ())
+                let app = sentinel_store::github_app::stand_in(tx)?;
+                registration::record_installation(tx, app, &external, &login, at(5)).map(|_| ())
             })
             .unwrap();
     }
@@ -716,8 +715,8 @@ fn a_self_service_organization_cannot_take_the_name_of_an_unbound_github_organiz
     let w = world(TenantCreation::ApprovedUsers);
     let ada = w.member("ada");
     // GitHub spells logins in mixed case; organization names are lowercase.
-    w.install("github", "1001", "Initech");
-    w.install("github", "1002", "acme");
+    w.install("1001", "Initech");
+    w.install("1002", "acme");
 
     for name in ["initech", "acme"] {
         assert!(
@@ -749,8 +748,14 @@ fn a_github_name_stays_reserved_after_it_is_bound_to_a_differently_named_tenant(
     w.store
         .writer()
         .write(move |tx| {
-            let installation =
-                registration::record_installation(tx, "github", "2001", "acme", at(6))?;
+            sentinel_store::github_app::stand_in(tx)?;
+            let installation = registration::record_installation(
+                tx,
+                sentinel_store::github_app::stand_in_id(),
+                "2001",
+                "acme",
+                at(6),
+            )?;
             registration::bind_installation(tx, ada, installation, tenant, at(7))
         })
         .unwrap();
@@ -759,14 +764,10 @@ fn a_github_name_stays_reserved_after_it_is_bound_to_a_differently_named_tenant(
 }
 
 #[test]
-fn a_platform_administrator_and_other_providers_are_not_held_by_the_reservation() {
+fn a_platform_administrator_is_not_held_by_the_reservation() {
     let w = world(TenantCreation::ApprovedUsers);
-    let ada = w.member("ada");
-    w.install("github", "3001", "bigco");
-    w.install("gitlab", "3002", "gitlab-only");
+    w.install("3001", "bigco");
 
     // The operator names an organization first and binds the installation afterwards.
     w.create(w.admin, "bigco", 10).unwrap();
-    // Another forge's account name is not a GitHub organization.
-    w.create(ada, "gitlab-only", 11).unwrap();
 }
