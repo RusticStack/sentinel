@@ -52,35 +52,38 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
     "org-reader": org("", async () => fake("office", {})),
     "org-members": org("/members"),
     "org-members-outside": org("/members", () => fake("office", { platform: true, outside: true })),
-    "org-members-remove": { path: "/organizations/acme/members", before: admin, then: press("Remove rui") },
+    "org-members-remove": { path: "/organizations/acme/members", before: admin, then: press("More about Rui Tavares") },
     "org-invitations": org("/invitations"),
-    "org-invitation-link": {
+    "org-invite": {
       path: "/organizations/acme/invitations",
       before: admin,
       then: async (page) => {
-        await page.getByLabel("Email address").fill("kim@example.test");
         await press("Invite")(page);
         await page.getByRole("dialog").waitFor();
       },
     },
     "org-repositories": org("/repositories"),
     "org-repository": org("/repositories/app"),
-    "org-repository-errors": org("/repositories/app", admin, press("Replace access")),
+    "org-repository-errors": org("/repositories/app", admin, press("Set access")),
     "org-secrets": org("/secrets"),
     "org-secrets-repository": org("/secrets?repo=app"),
-    "org-secrets-allow": { path: "/organizations/acme/secrets", before: admin, then: press("Repositories that may use NPM_TOKEN") },
+    "org-secrets-allow": { path: "/organizations/acme/secrets", before: admin, then: press("More about NPM_TOKEN") },
     "org-service-accounts": org("/service-accounts"),
     "org-service-account": org(`/service-accounts/${BOT}`),
     "org-storage": org("/storage", platform),
     "org-storage-repository": org("/storage?edit=app"),
     "org-runner": org("/runner"),
-    "org-sync": org("/sync"),
+    "org-runner-jobs": org("/runner?repo=app"),
+    "org-repositories-add": org("/add-repositories"),
+    "org-repositories-add-git": org("/add-repositories/git"),
+    "org-repository-new": org("/repositories/infrastructure"),
     "org-activity": org("/activity"),
     "org-broken": org("/members", async () => (await admin(), fake("break", { match: "/members", times: 9 }))),
     "step-up": {
       path: "/platform/registration",
       before: async () => (await platform(), fake("office", { proven: false })),
       then: async (page) => {
+        await page.getByRole("radio", { name: /^Anybody may apply/ }).check();
         await press("Save policy")(page);
         await page.getByLabel("Your password").waitFor();
       },
@@ -90,7 +93,7 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
     "platform-registration": { path: "/platform/registration", whole, before: platform },
     "platform-pools": { path: "/platform/pools", whole, before: platform },
     "platform-storage": { path: "/platform/storage", whole, before: platform },
+    "platform-servers": { path: "/platform/servers", whole, before: platform },
     "platform-audit": { path: "/platform/audit", before: platform },
-    sections: { path: "/organizations/acme", before: admin, then: async (page) => page.getByText("Section:").click({ timeout: 500 }).catch(() => {}) },
   };
 }

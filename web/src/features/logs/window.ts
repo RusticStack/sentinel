@@ -1,6 +1,6 @@
 /**
- * The part of a log the browser holds: one contiguous range of frames as lines. It grows at either end and gives up
- * lines at the other, so a log of any size takes the same memory.
+ * The part of one step's output that the browser holds: a contiguous range of frames as lines. It grows at either end
+ * and gives up lines at the other, so a log of any size takes the same memory.
  */
 import type { LogFrame } from "@/api/types.ts";
 import { plain, settled } from "./ansi.ts";
@@ -12,7 +12,7 @@ export const LIMITS = {
   line: 256 << 10,
 };
 
-export type LineKind = "stdout" | "stderr" | "step" | "gap";
+export type LineKind = "stdout" | "stderr" | "gap";
 
 export interface Line {
   kind: LineKind;
@@ -57,7 +57,7 @@ export class LogWindow {
     this.to = after;
   }
 
-  /** Adds frames that follow the held ones. */
+  /** Adds frames of the step that follow the held ones. */
   append({ frames, first_line }: Stretch, gaps: Gaps): void {
     let next = first_line ?? 0;
     for (const frame of frames) {
@@ -66,7 +66,6 @@ export class LogWindow {
       next += pieces.length - 1;
       if (frame.seq <= this.to) continue;
       this.#gap(gaps, this.to, frame.seq, frame.step);
-      if (this.lines.at(-1)?.step !== frame.step || !this.lines.length) this.#push("step", frame.step, frame.seq, -1, "", false);
       // Text that ends in a newline ends its last line; it does not begin an empty one.
       const ended = pieces.at(-1) === "";
       if (ended) pieces.pop();
@@ -92,12 +91,9 @@ export class LogWindow {
     const first = this.lines[0];
     if (first && earlier.lines.length) {
       earlier.#gap(gaps, earlier.to, first.seq, first.step);
-      // The header at the top of a window repeats when its step in fact began earlier.
-      const continues = earlier.lines.at(-1)!.step === first.step;
-      if (first.kind === "step" && continues) this.#drop(0, 1);
-      for (const stream of continues ? (["stdout", "stderr"] as const) : []) {
+      for (const stream of ["stdout", "stderr"] as const) {
         const start = earlier.#openLine(stream);
-        const index = this.lines.slice(0, LOOK_BACK).findIndex((line) => line.kind === stream || line.kind === "step");
+        const index = this.lines.slice(0, LOOK_BACK).findIndex((line) => line.kind === stream);
         const rest = this.lines[index];
         if (!start || rest?.kind !== stream || rest.row !== 0) continue;
         start.text += rest.text;
@@ -111,6 +107,11 @@ export class LogWindow {
     this.chars += earlier.chars;
     this.from = after;
     return this.lines.length - held;
+  }
+
+  /** Nothing follows: what is missing at the end is marked too. */
+  finish(gaps: Gaps) {
+    this.#gap(gaps, this.to, Number.POSITIVE_INFINITY, this.lines.at(-1)?.step ?? 0);
   }
 
   /** Gives up lines at the start until the bounds hold again. Returns how many went. */
@@ -170,7 +171,6 @@ export class LogWindow {
   #openLine(stream: LogFrame["stream"]): Line | undefined {
     for (let i = this.lines.length - 1, seen = 0; i >= 0 && seen < LOOK_BACK; i--, seen++) {
       const line = this.lines[i]!;
-      if (line.kind === "step") return undefined;
       if (line.kind === stream) return line.open ? line : undefined;
     }
     return undefined;
@@ -179,14 +179,14 @@ export class LogWindow {
   #gap(gaps: Gaps, after: number, before: number, step: number) {
     for (const [from, to] of gaps) {
       if (from <= after || to >= before) continue;
-      const text = from === to ? `Frame ${from} was never stored` : `Frames ${from} to ${to} were never stored`;
+      const text = from === to ? `Frame ${from} was lost` : `Frames ${from} to ${to} were lost`;
       this.#push("gap", step, from, -1, text, false);
       this.lines.at(-1)!.last = to;
     }
   }
 
   #push(kind: LineKind, step: number, seq: number, row: number, text: string, open: boolean, number = 0) {
-    this.lines.push({ kind, step, seq, row, last: kind === "step" ? seq - 1 : seq, text, open, number });
+    this.lines.push({ kind, step, seq, row, last: seq, text, open, number });
     this.chars += text.length;
   }
 

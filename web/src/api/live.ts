@@ -1,5 +1,5 @@
 /**
- * Live updates of a run and of a log, over the controller's event streams.
+ * Live updates of a run, of a log and of everything else a reader may see, over the controller's event streams.
  *
  * The rest of the interface sees two async generators. Asking for the next value is what reads on, so a reader that
  * falls behind slows the controller down instead of filling a buffer. The position passed in is the resume token:
@@ -33,13 +33,26 @@ export interface LiveOptions {
 
 /**
  * Each new state of a run after version `since`, ending with the finished one. States in between may be missing: the
- * newest is what counts. A hidden tab keeps its stream, because its title says how the run is doing.
+ * newest is what counts.
  */
 export async function* runChanges(id: RunId, since: string, options: LiveOptions): AsyncGenerator<RunEvent> {
-  for await (const { name, data } of follow(`/api/v1/runs/${id}/events`, since, options, false)) {
+  for await (const { name, data } of follow(`/api/v1/runs/${id}/events`, since, options)) {
     if (name !== "run" && name !== "finished") continue;
     yield JSON.parse(data) as RunEvent;
     if (name === "finished") return;
+  }
+}
+
+/** What the pages about work are made of. */
+export type Topic = "runs" | "queue" | "workers" | "repositories";
+
+/**
+ * What changed after `position`, for one organization or all of the reader's. Without a position it begins with the
+ * next change.
+ */
+export async function* changes(tenant: string | null, position: string | null, options: LiveOptions): AsyncGenerator<Topic[]> {
+  for await (const { name, data } of follow(`/api/v1/events${tenant ? `?tenant=${encodeURIComponent(tenant)}` : ""}`, position ?? "", options)) {
+    if (name === "changed") yield (JSON.parse(data) as { of: Topic[] }).of;
   }
 }
 
@@ -56,9 +69,9 @@ export interface LogChunk {
   expired_ms?: number;
 }
 
-/** The log after frame `after`, as it is written, ending with a `complete` chunk. A hidden tab lets go until it is seen. */
+/** The log after frame `after`, as it is written, ending with a `complete` chunk. */
 export async function* logChunks(attempt: AttemptId, after: number, options: LiveOptions): AsyncGenerator<LogChunk> {
-  for await (const { name, data } of follow(`/api/v1/attempts/${attempt}/logs/stream`, String(after), options, true)) {
+  for await (const { name, data } of follow(`/api/v1/attempts/${attempt}/logs/stream`, String(after), options)) {
     if (name === "frames") yield { ...(JSON.parse(data) as FramesEvent), complete: false };
     else if (name === "complete") {
       const { gaps, expired_ms } = JSON.parse(data) as CompleteEvent;
@@ -81,12 +94,15 @@ const HIDDEN_MS = 5_000;
 /** A connection that held this long was a good one, so the next failure is the first of a new row. */
 const STEADY_MS = 10_000;
 
-/** The events of a stream across all its connections, without the ones about the connection itself. */
-async function* follow(path: string, lastId: string, { signal, onLink }: LiveOptions, untilHidden: boolean): AsyncGenerator<ServerEvent> {
+/**
+ * The events of a stream across all its connections, without the ones about the connection itself. A hidden tab lets go
+ * until it is seen: without HTTP/2 a browser has six connections to a host for all of its tabs together.
+ */
+async function* follow(path: string, lastId: string, { signal, onLink }: LiveOptions): AsyncGenerator<ServerEvent> {
   for (let failures = 0; ; failures++) {
-    if (untilHidden) await visible(signal);
+    await visible(signal);
     const connection = new AbortController();
-    const stopWatching = untilHidden ? whenHidden(HIDDEN_MS, () => connection.abort()) : undefined;
+    const stopWatching = whenHidden(HIDDEN_MS, () => connection.abort());
     const opened = performance.now();
     let accepted = false;
     let fault = UNREACHABLE;
@@ -113,7 +129,7 @@ async function* follow(path: string, lastId: string, { signal, onLink }: LiveOpt
       } else if (!(error instanceof DOMException) && !(error instanceof TypeError)) throw error;
       // The rest is what a broken connection throws.
     } finally {
-      stopWatching?.();
+      stopWatching();
       connection.abort();
     }
     signal.throwIfAborted();
@@ -138,7 +154,7 @@ export async function* events(path: string, lastId: string, signal: AbortSignal)
   };
   const response = await until(
     fetch(path, {
-      headers: { accept: "text/event-stream", "last-event-id": lastId },
+      headers: { accept: "text/event-stream", ...(lastId ? { "last-event-id": lastId } : null) },
       credentials: "same-origin",
       cache: "no-store",
       signal: AbortSignal.any([signal, silent.signal]),

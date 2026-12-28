@@ -49,7 +49,7 @@ sudo sentinel admin source hook-token --repo rep_…      # for examples/hooks/p
 
 ## 4. Add a machine
 
-On the Workers page choose **Add worker** and paste the command it shows on the machine. The page says when it is ready ([workers](workers.md)).
+On the Workers page choose **Add a worker** and paste the command it shows on the machine. The page says when it is ready ([workers](workers.md)).
 
 Choose there whether jobs may use the network. They have none by default, and most projects download their dependencies. Allow it if you trust the code that will run; you can change it later on the machine with `sudo sentinel-worker job-network egress --with-packages`, or `none`.
 

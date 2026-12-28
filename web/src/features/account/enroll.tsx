@@ -1,19 +1,31 @@
 "use client";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { explain, post } from "@/api/browser";
+import { BusyButton } from "@/components/form/busy-button";
+import { Field } from "@/components/form/field";
+import { FormProblem } from "@/components/form/form-problem";
+import { CurrentPassword, ForAccount } from "@/components/form/password";
+import { ShowOnce } from "@/components/form/show-once";
+import { useForm } from "@/components/form/use-form";
+import { CopyButton } from "@/components/run/copy-button";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { tooMany } from "@/lib/format";
 import { encodeQr, qrPath } from "@/lib/qr";
 import { totpKey } from "@/lib/totp";
-import { Button } from "@/ui/button";
-import { Copy } from "@/ui/copy";
-import { Field } from "@/ui/field";
-import { CurrentPassword, ForAccount, FormProblem, useForm } from "@/ui/form";
-import { ShowOnce } from "@/ui/show-once";
 
-export const RECOVERY = {
-  lead: "Each of them confirms once that it is you when the app is not at hand. Keep them apart from the device with the app. They are not shown again.",
-  file: "sentinel-recovery-codes.txt",
-};
+const takeFocus = (heading: HTMLElement | null) => heading?.focus();
+
+/** Takes the place of the form that made them, and the focus with it. */
+export const RecoveryCodes = ({ codes, onDone }: { codes: string[]; onDone: () => void }) => (
+  <section aria-labelledby="recovery-codes" className="flex max-w-120 flex-col gap-3">
+    <div>
+      <h2 id="recovery-codes" tabIndex={-1} ref={takeFocus} className="text-base font-medium outline-none">Store your recovery codes</h2>
+      <p className="text-muted-foreground">Each of them confirms once that it is you when the app is not at hand. Keep them apart from the device with the app. They are not shown again.</p>
+    </div>
+    <ShowOnce secrets={codes} file="sentinel-recovery-codes.txt" done="I have stored them" onDone={onDone} />
+  </section>
+);
 
 /** Sets up an authenticator app: proof of the account, the key, and a first code that shows the app has it. */
 export function Enroll({
@@ -50,7 +62,7 @@ export function Enroll({
     return { form: error.status === 429 ? tooMany(error) : error.details?.reauthenticate ? "You signed in a while ago. Sign in again, then set up the app within ten minutes." : explain(error) };
   });
 
-  if (codes) return <ShowOnce {...RECOVERY} title="Save your recovery codes" secrets={codes} onDone={onDone} />;
+  if (codes) return <RecoveryCodes codes={codes} onDone={onDone} />;
   if (uri) return <Confirm uri={uri} onCodes={setCodes} onCancel={() => setUri(null)} />;
 
   async function signInAgain() {
@@ -59,7 +71,7 @@ export function Enroll({
   }
 
   return (
-    <form {...form} className="space-y-4">
+    <form {...form} className="flex flex-col gap-4">
       {pending ? <p>You started this before and did not finish. Starting again makes a new key, and the earlier one stops working.</p> : null}
       {asks ? (
         <>
@@ -68,13 +80,13 @@ export function Enroll({
         </>
       ) : null}
       <FormProblem>{problems.form}</FormProblem>
-      <div className="flex flex-wrap gap-3">
+      <div className="flex flex-wrap gap-2">
         {stale ? (
           <Button onClick={signInAgain}>Sign in again</Button>
         ) : (
-          <Button type="submit" look={other ? "primary" : "plain"} busy={busy}>
+          <BusyButton type="submit" variant={other ? "primary" : "secondary"} size={other ? "lg" : "md"} busy={busy}>
             {busy ? "Preparing…" : "Set up an app"}
-          </Button>
+          </BusyButton>
         )}
         {other}
       </div>
@@ -98,39 +110,37 @@ function Confirm({ uri, onCodes, onCancel }: { uri: string; onCodes: (codes: str
   });
   useEffect(() => form.ref.current?.querySelector<HTMLInputElement>("[name=code]")?.focus({ preventScroll: true }), [form.ref]);
   return (
-    <form {...form} className="space-y-4">
+    <form {...form} className="flex flex-col gap-4">
       <p>Scan this with an authenticator app, then enter the code it shows.</p>
       <div className="flex flex-wrap items-start gap-5">
         {qr ? (
-          <svg viewBox={`0 0 ${qr.size + 8} ${qr.size + 8}`} className="size-48 shrink-0 rounded-panel" shapeRendering="crispEdges" role="img" aria-label="QR code with the key">
+          <svg viewBox={`0 0 ${qr.size + 8} ${qr.size + 8}`} className="size-44 shrink-0 rounded-md border" shapeRendering="crispEdges" role="img" aria-label="QR code with the key">
             <path fill="#fff" d={`M0 0h${qr.size + 8}v${qr.size + 8}H0z`} />
             <path fill="#000" d={qrPath(qr)} />
           </svg>
         ) : null}
-        <div className="min-w-0 flex-1 basis-56 space-y-3">
+        <div className="flex min-w-0 flex-1 basis-56 flex-col items-start gap-3">
           {key ? (
             <div>
-              <p className="text-small text-quiet">Or enter this key by hand</p>
-              <p className="mb-2 font-mono break-words select-all">{key}</p>
-              <Copy text={key.replaceAll(" ", "")} what="the key" />
+              <p className="text-muted-foreground">Or enter this key by hand</p>
+              <p className="mt-1 mb-2 font-mono text-xs leading-5 wrap-anywhere select-all">{key}</p>
+              <CopyButton text={key.replaceAll(" ", "")} size="sm">Copy the key</CopyButton>
             </div>
           ) : null}
-          <p className="text-small">
-            <a href={uri} className="underline">
-              Open the app on this device
-            </a>
-          </p>
+          <a href={uri} className="underline decoration-line-strong hover:decoration-current">
+            Open the app on this device
+          </a>
         </div>
       </div>
       <Field label="Code from the app" error={problems.code}>
-        {(wiring) => <input {...wiring} name="code" autoComplete="one-time-code" inputMode="numeric" className="field max-w-40 font-mono" />}
+        {(wiring) => <Input large {...wiring} name="code" autoComplete="one-time-code" inputMode="numeric" className="max-w-40 font-mono tracking-widest" />}
       </Field>
       <FormProblem>{problems.form}</FormProblem>
-      <div className="flex flex-wrap gap-3">
-        <Button type="submit" look="primary" busy={busy}>
+      <div className="flex flex-wrap gap-2">
+        <BusyButton type="submit" variant="primary" size="lg" busy={busy}>
           {busy ? "Checking…" : "Turn it on"}
-        </Button>
-        <Button onClick={onCancel}>Cancel</Button>
+        </BusyButton>
+        <Button size="lg" onClick={onCancel}>Cancel</Button>
       </div>
     </form>
   );

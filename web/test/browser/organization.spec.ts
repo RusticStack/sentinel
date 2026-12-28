@@ -1,7 +1,10 @@
+import type { Page } from "@playwright/test";
 import { BOT, NEWCOMER } from "../fake/office.ts";
 import { expect, test } from "./base.ts";
 
 const org = (section = "") => `/organizations/acme${section}`;
+/** The page as it is seen: what a server streams stands outside of it until it is put in its place. */
+const main = (page: Page) => page.locator("#main");
 
 test("a member sees the pages that are for members", async ({ page }) => {
   await page.goto("/organizations");
@@ -11,13 +14,17 @@ test("a member sees the pages that are for members", async ({ page }) => {
   await expect(pages.getByRole("link", { name: "Repositories" })).toBeVisible();
   await expect(pages.getByRole("link", { name: "Members" })).toHaveCount(0);
   await page.goto(org("/members"));
-  await expect(page.getByText("Could not read the members of acme.")).toBeVisible();
+  await expect(page.getByText("You may not see this.")).toBeVisible();
+  await expect(page.getByText("It takes the role administrator in acme.")).toBeVisible();
+  await expect(page.getByRole("main").getByRole("button", { name: "Try again" })).toHaveCount(0);
 });
 
 test("an organization is created, and a refused name is told at the field", async ({ page, fake }) => {
   await page.goto("/organizations");
-  const name = page.getByLabel("Name");
-  const create = page.getByRole("button", { name: "Create organization" });
+  await page.getByRole("button", { name: "Create an organization" }).click();
+  const dialog = page.getByRole("dialog");
+  const name = dialog.getByLabel("Name");
+  const create = dialog.getByRole("button", { name: "Create organization" });
   await name.fill("My Team");
   await create.click();
   await expect(name).toBeFocused();
@@ -29,16 +36,19 @@ test("an organization is created, and a refused name is told at the field", asyn
   await fake("office", { set: { policy: { registration: "closed", tenant_creation: "approved_users", installation_binding: "tenant_admins" } } });
   await name.fill("acme");
   await create.click();
-  await expect(name).toHaveAccessibleDescription(/This name is taken/);
+  await expect(name).toHaveAccessibleDescription(/This name cannot be used/);
   await name.fill("my-team");
   await create.click();
   await expect(page.getByRole("heading", { name: "my-team", level: 1 })).toBeVisible();
 });
 
-test("the sync state shows what is behind", async ({ page }) => {
+test("the repositories say what GitHub has not been told, and the page for that alone leads to them", async ({ page }) => {
   await page.goto(org("/sync"));
-  await expect(page.getByText("1 repository is more than a minute behind.")).toBeVisible();
-  await expect(page.getByRole("row", { name: /storefront-web/ })).toContainText("3 waiting, the oldest for 9 min");
+  await expect(page).toHaveURL(/\/organizations\/acme\/repositories$/);
+  await expect(main(page).getByText("1 more than a minute behind on GitHub.")).toBeVisible();
+  await expect(page.getByRole("row", { name: /storefront-web/ })).toContainText("3 results and 1 event waiting for 9 min");
+  // The one that waits stands above the others.
+  await expect(page.getByRole("row").nth(2)).toContainText("storefront-web");
 });
 
 test.describe("as an administrator", () => {
@@ -50,31 +60,43 @@ test.describe("as an administrator", () => {
       ["/invitations", "/invitations", "the invitations of acme"],
       ["/repositories", "/repos", "the repositories"],
       ["/service-accounts", "/members", "the service accounts"],
-      ["/secrets", "/secrets", "the secrets"],
+      ["/secrets", "/secrets", "the secrets of acme"],
       ["/storage", "/storage", "the storage of acme"],
       ["/runner", "/runner-mode", "whether it is on"],
-      ["/sync", "/sync", "the sync state of acme"],
       ["/activity", "/audit", "the activity of acme"],
     ] as const) {
       await fake("mend");
       await fake("break", { match, times: 9 });
       await page.goto(org(section));
-      await expect(page.getByText(`Could not read ${what}.`)).toBeVisible();
+      await expect(main(page).getByText(`Could not read ${what}.`)).toBeVisible();
     }
   });
 
-  test("a role changes only when it is saved, and the last administrator stays", async ({ page, fake }) => {
+  test("a member's last visit and second factor stand in the row", async ({ page }) => {
     await page.goto(org("/members"));
-    const role = page.getByLabel("Role of rui");
-    await role.focus();
-    await page.keyboard.press("ArrowUp");
-    expect(await fake("changes")).toEqual([]);
-    await page.getByRole("button", { name: "Save the role of rui" }).click();
-    await expect(page.getByText("rui is now a reader.")).toBeVisible();
+    const row = page.getByRole("row", { name: /Mina Haddad/ });
+    await expect(row).toContainText("Off");
+    await expect(page.getByRole("columnheader", { name: "Last here" })).toBeVisible();
+    await expect(page.getByRole("row", { name: /release-bot/ })).not.toContainText(/On|Off|Never/);
+  });
 
-    await page.getByLabel("Role of dana").selectOption("Operator");
-    await page.getByRole("button", { name: "Save the role of dana" }).click();
-    const dialog = page.getByRole("dialog", { name: "Give up administering this organization?" });
+  test("a role is chosen in the row, and the last administrator stays", async ({ page, fake }) => {
+    await page.goto(org("/members"));
+    const role = page.getByRole("button", { name: /role of Rui Tavares$/ });
+    await role.focus();
+    await page.keyboard.press("ArrowDown");
+    await expect(page.getByRole("menuitemradio", { name: /^Reader/ })).toBeFocused();
+    await expect(page.getByRole("menuitemradio", { name: /^Operator/ })).toBeChecked();
+    expect(await fake("changes")).toEqual([]);
+    await page.keyboard.press("Enter");
+    await expect(page.getByText("Rui Tavares is now a reader.")).toBeVisible();
+    // The row has moved to the readers, and the focus with it.
+    await expect(role).toHaveText("Reader");
+    await expect(role).toBeFocused();
+
+    await page.getByRole("button", { name: /role of Dana Okafor$/ }).click();
+    await page.getByRole("menuitemradio", { name: /^Operator/ }).click();
+    const dialog = page.getByRole("alertdialog", { name: "Give up administering acme?" });
     await dialog.getByRole("button", { name: "Give it up" }).click();
     await expect(dialog.getByRole("alert")).toHaveText("The tenant's last administrator keeps the admin role.");
   });
@@ -82,30 +104,34 @@ test.describe("as an administrator", () => {
   test("making an administrator asks for a proof, and declining changes nothing", async ({ page, fake }) => {
     await fake("office", { proven: false });
     await page.goto(org("/members"));
-    await page.getByLabel("Role of rui").selectOption("Administrator");
-    await page.getByRole("button", { name: "Save the role of rui" }).click();
+    const promote = async () => {
+      await page.getByRole("button", { name: /role of Rui Tavares$/ }).click();
+      await page.getByRole("menuitemradio", { name: /^Administrator/ }).click();
+    };
+    await promote();
     const proof = page.getByRole("dialog", { name: "Confirm that it is you" });
     await expect(proof.getByLabel("Your password")).toBeFocused();
     await proof.getByLabel("Your password").fill("wrong");
     await page.keyboard.press("Enter");
     await expect(proof.getByLabel("Your password")).toHaveAccessibleDescription(/That password was not accepted/);
     await page.keyboard.press("Escape");
-    await expect(page.getByText("The role of rui did not change. Nothing was changed, because you did not confirm that it is you.")).toBeVisible();
-    await page.getByRole("button", { name: "Save the role of rui" }).click();
+    await expect(page.getByText("The role of Rui Tavares did not change. Nothing was changed, because you did not confirm that it is you.")).toBeVisible();
+    await promote();
     await proof.getByLabel("Your password").fill("correct horse");
     await page.keyboard.press("Enter");
-    await expect(page.getByText("rui is now an administrator.")).toBeVisible();
+    await expect(page.getByText("Rui Tavares is now an administrator.")).toBeVisible();
   });
 
   test("a second factor can be proved with a recovery code or an app", async ({ page, fake }) => {
     await fake("office", { proven: false, mfa: true });
     await page.goto(org("/service-accounts"));
-    await page.getByLabel("Name").fill("deploy-bot");
-    await page.getByRole("button", { name: "Create service account" }).click();
+    await page.getByRole("button", { name: "Create account" }).click();
+    await page.getByLabel("Name", { exact: true }).fill("deploy-bot");
+    await page.getByRole("dialog").getByRole("button", { name: "Create account" }).click();
     const proof = page.getByRole("dialog", { name: "Confirm that it is you" });
     await proof.getByRole("button", { name: /recovery code/ }).click();
     await expect(proof.getByLabel("Recovery code")).toBeFocused();
-    await proof.getByRole("button", { name: /authenticator app/ }).click();
+    await proof.getByRole("button", { name: "Use the app" }).click();
     await proof.getByLabel("Code from your authenticator app").fill("123 456");
     await proof.getByRole("button", { name: "Confirm" }).click();
     await expect(page.getByRole("heading", { name: "deploy-bot" })).toBeVisible();
@@ -113,169 +139,316 @@ test.describe("as an administrator", () => {
 
   test("a member is added by ID and removed after a warning", async ({ page }) => {
     await page.goto(org("/members"));
-    const field = page.getByLabel("User ID");
+    await page.getByRole("button", { name: "Add people" }).click();
+    const adding = page.getByRole("dialog", { name: "Add people to acme" });
+    const field = adding.getByLabel("Email address or user ID");
+    const add = adding.getByRole("button", { name: "Add", exact: true });
     await field.fill("rui");
-    await page.getByRole("button", { name: "Add member" }).click();
-    await expect(field).toHaveAccessibleDescription(/This is not a user ID/);
+    await add.click();
+    await expect(field).toHaveAccessibleDescription(/A name is not enough/);
+    await field.fill("usr_00000000");
+    await add.click();
+    await expect(field).toHaveAccessibleDescription(/Part of this ID is missing/);
     await field.fill("usr_00000000-0000-4000-8000-000000000000");
-    await page.getByRole("button", { name: "Add member" }).click();
+    await add.click();
     await expect(field).toHaveAccessibleDescription(/No active account has this ID/);
     await field.fill(NEWCOMER);
-    await page.getByRole("button", { name: "Add member" }).click();
+    await add.click();
     await expect(page.getByRole("row", { name: /New Person/ })).toBeVisible();
-    await expect(field).toHaveValue("");
+    await expect(adding).toBeHidden();
 
-    await page.getByRole("button", { name: "Remove New Person" }).click();
-    const dialog = page.getByRole("dialog");
-    await expect(dialog).toContainText("They lose access to every repository of acme at once, together with every token");
+    const more = page.getByRole("button", { name: "More about New Person" });
+    await more.click();
+    await page.getByRole("menuitem", { name: "Remove from acme" }).click();
+    const dialog = page.getByRole("alertdialog", { name: "Remove New Person from acme?" });
+    await expect(dialog).toContainText("New Person loses access to every repository of acme at once.");
+    await page.keyboard.press("Escape");
+    await expect(more).toBeFocused();
+    await more.click();
+    await page.getByRole("menuitem", { name: "Remove from acme" }).click();
     await dialog.getByRole("button", { name: "Remove" }).click();
     await expect(page.getByRole("row", { name: /New Person/ })).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "Members", level: 1 })).toBeFocused();
   });
 
-  test("an invitation gives its link once when the controller sends no email", async ({ page, fake }) => {
-    await page.goto(org("/invitations"));
-    await page.getByLabel("Email address").fill("kim@example.test");
-    await page.getByRole("button", { name: "Invite" }).click();
+  test("members from GitHub say when they were confirmed and are not changed here", async ({ page, fake }) => {
+    const member = (n: number, display_name: string, synced_ms: number | null) => ({ user: `usr_${n}`, display_name, username: null, kind: "person", role: "reader", active: true, source: "github", synced_ms });
+    await fake("office", { admin: true, set: { members: { acme: [member(1, "Priya Raman", Date.now() - 240_000), member(2, "Tomás Rivera", null)] } } });
+    await page.goto(org("/members"));
+    await expect(page.getByRole("row", { name: /Priya Raman/ })).toContainText("GitHub, confirmed 4 min ago");
+    await expect(page.getByRole("row", { name: /Tomás Rivera/ })).toContainText("GitHub, not confirmed yet");
+    await expect(page.getByRole("button", { name: /role of/ })).toHaveCount(0);
+    await page.getByRole("button", { name: "More about Priya Raman" }).click();
+    await expect(page.getByRole("menuitem")).toHaveText(["Copy user ID"]);
+  });
+
+  test("many members are found by typing, and drawn a hundred at a time", async ({ page, fake }) => {
+    const members = Array.from({ length: 140 }, (_, i) => ({ user: `usr_${i}`, display_name: `Person ${i}`, username: `person.${i}`, kind: "person", role: i ? "reader" : "admin", active: true, source: "app", synced_ms: null }));
+    await fake("office", { admin: true, set: { members: { acme: members } } });
+    await page.goto(org("/members"));
+    const rows = page.getByRole("button", { name: /^More about/ });
+    await expect(rows).toHaveCount(100);
+    await page.getByRole("button", { name: "Show more" }).click();
+    await expect(rows).toHaveCount(140);
+    await page.getByLabel("Find a member").fill("person.77");
+    await expect(rows).toHaveCount(1);
+    await page.getByLabel("Find a member").fill("nobody at all");
+    await expect(page.getByText("Nobody matches")).toBeVisible();
+    await page.getByRole("button", { name: "Show all members" }).click();
+    await expect(rows).toHaveCount(140);
+  });
+
+  test("an address gets an invitation, as a link where the controller sends no email", async ({ page, fake }) => {
+    await page.goto(org("/members"));
+    const invitations = page.getByRole("navigation", { name: "Pages of acme" }).getByRole("link", { name: /^Invitations/ });
+    await expect(invitations).toHaveText("Invitations1");
+    const invite = async (email: string) => {
+      await page.getByRole("button", { name: "Add people" }).click();
+      const adding = page.getByRole("dialog", { name: "Add people to acme" });
+      await adding.getByLabel("Email address or user ID").fill(email);
+      await adding.getByRole("radio", { name: /^Operator/ }).check();
+      await adding.getByRole("button", { name: "Add", exact: true }).click();
+    };
+    await invite("kim@example.test");
     const link = page.getByRole("dialog", { name: "Send this link to kim@example.test" });
     await expect(link).toContainText("/invitations/accept#token=sntl_");
     // It would be gone for good.
     await page.keyboard.press("Escape");
     await page.keyboard.press("Escape");
     await expect(link).toBeVisible();
-    await link.getByRole("button", { name: "Done" }).click();
-    await expect(link.getByText("Save them first.")).toBeVisible();
-    await link.getByRole("checkbox").check();
-    await link.getByRole("button", { name: "Done" }).click();
+    await link.getByRole("button", { name: "I have the link" }).click();
     await expect(link).toBeHidden();
+    await expect(invitations).toHaveText("Invitations2");
+    expect((await fake("changes")).at(-1).body).toEqual({ email: "kim@example.test", role: "operator", expires_in_secs: 7 * 86_400 });
+
+    await invitations.click();
+    await expect(page.getByRole("row", { name: /kim@example.test/ })).toContainText("6 days left");
     await page.getByRole("button", { name: "Withdraw the invitation of kim@example.test" }).click();
-    await page.getByRole("dialog").getByRole("button", { name: "Withdraw" }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Withdraw" }).click();
     await expect(page.getByRole("row", { name: /kim@example.test/ })).toContainText("Withdrawn");
+    await expect(invitations).toHaveText("Invitations1");
 
     await fake("office", { set: { mail: true } });
-    await page.getByLabel("Email address").fill("lee@example.test");
-    await page.getByRole("button", { name: "Invite" }).click();
-    await expect(page.getByText("The invitation is on its way to lee@example.test.")).toBeVisible();
+    await invite("lee@example.test");
+    await expect(page.getByText("An invitation is on its way to lee@example.test.")).toBeVisible();
+  });
+
+  test("a changed role is taken back from the message", async ({ page, fake }) => {
+    await page.goto(org("/members"));
+    await page.getByRole("button", { name: "Operator, role of Rui Tavares" }).click();
+    await page.getByRole("menuitemradio", { name: /^Reader/ }).click();
+    await expect(page.getByText("Rui Tavares is now a reader.")).toBeVisible();
+    await page.getByRole("button", { name: "Undo" }).click();
+    await expect(page.getByText("Rui Tavares is now an operator.")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Operator, role of Rui Tavares" })).toBeVisible();
+    expect((await fake("changes")).map(({ body }: { body: unknown }) => body)).toEqual([{ role: "reader" }, { role: "operator" }]);
+  });
+
+  test("the members can come from GitHub once it is connected", async ({ page, fake }) => {
+    await fake("office", { set: { domains: ["example.test"] } });
+    await page.goto(org("/members"));
+    await expect(main(page).getByText("Whoever confirms an address at example.test joins as a reader.")).toBeVisible();
+    const choose = async () => {
+      await page.getByRole("button", { name: "Change who may join" }).click();
+      await page.getByRole("radio", { name: /^GitHub decides/ }).check();
+      await page.getByRole("button", { name: "Save" }).click();
+    };
+    await choose();
+    await expect(page.getByRole("alert").filter({ hasText: "is not connected to an organization on GitHub yet" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await fake("office", { set: { settings: { acme: { slug: "acme", kind: "organization", membership: "app", github_installation: true, created_ms: 1 } } } });
+    await choose();
+    await expect(page.getByText("Members and their roles come from the organization on GitHub.")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Add people" })).toHaveCount(0);
   });
 
   test("access to a repository starts from nothing chosen", async ({ page, fake }) => {
     await page.goto(org("/repositories"));
-    await page.getByRole("link", { name: "app", exact: true }).click();
-    await expect(page.getByText("https://github.com/acme/app.git")).toBeVisible();
-    for (const option of await page.getByRole("radio").all()) await expect(option).not.toBeChecked();
-    await page.getByLabel("Member").selectOption({ label: "rui" });
-    await page.getByRole("button", { name: "Replace access" }).click();
-    await expect(page.getByText("Choose what they may do.")).toBeVisible();
+    await page.getByRole("table").getByRole("link", { name: "app", exact: true }).click();
+    await page.getByRole("button", { name: "Set access" }).click();
+    const dialog = page.getByRole("dialog");
+    for (const option of await dialog.getByRole("radio").all()) await expect(option).not.toBeChecked();
+    await dialog.getByRole("button", { name: "Replace access" }).click();
+    await expect(dialog.getByText("Choose what they may do.")).toBeVisible();
+    await dialog.getByLabel("Member").selectOption({ label: "Rui Tavares" });
+    await expect(dialog.getByRole("radio", { name: /^None/ })).toBeChecked();
     expect(await fake("changes")).toEqual([]);
-    await page.getByRole("radio", { name: /^Read and run/ }).check();
-    await page.getByRole("checkbox", { name: /set the repository's secrets/ }).check();
-    await page.getByRole("button", { name: "Replace access" }).click();
-    await expect(page.getByText("rui has the new access.")).toBeVisible();
+    await dialog.getByRole("radio", { name: /^Read and run/ }).check();
+    await dialog.getByRole("checkbox", { name: /set the repository's secrets/ }).check();
+    await dialog.getByRole("button", { name: "Replace access" }).click();
+    await expect(page.getByText("Rui Tavares has the new access.")).toBeVisible();
     expect((await fake("changes"))[0].body).toEqual({ access: ["read", "run", "secrets"] });
-  });
-
-  test("a repository that is not connected, or no longer, says so", async ({ page }) => {
-    await page.goto(org("/repositories/storefront-web"));
-    await expect(page.getByText("This connection was revoked.")).toBeVisible();
-    await page.goto(org("/repositories/infrastructure"));
-    await expect(page.getByText("It is not connected to a Git server yet")).toBeVisible();
-    await page.goto(org("/repositories"));
-    await page.getByLabel("Name").fill("app");
-    await page.getByRole("button", { name: "Add repository" }).click();
-    await expect(page.getByLabel("Name")).toHaveAccessibleDescription(/There is a repository with this name already/);
   });
 
   test("a secret goes in and never comes out", async ({ page, fake }) => {
     await page.goto(org("/secrets?repo=app"));
-    await page.getByLabel("Name", { exact: true }).fill("deploy_key");
-    await expect(page.getByText("DEPLOY_KEY exists. This replaces its value")).toBeVisible();
-    await page.getByLabel("Value", { exact: true }).fill("abc");
-    await page.getByRole("button", { name: "Replace value" }).click();
-    await expect(page.getByLabel("Value", { exact: true })).toHaveAccessibleDescription(/Use at least 4 characters/);
-    await page.getByLabel("Value", { exact: true }).fill("line one\nline two\n");
-    await page.getByRole("button", { name: "Replace value" }).click();
-    await expect(page.getByText("DEPLOY_KEY is replaced.")).toBeVisible();
+    await page.getByRole("button", { name: "Add a secret" }).click();
+    const dialog = page.getByRole("dialog", { name: "Add a secret to app" });
+    const value = dialog.getByLabel("Value", { exact: true });
+    await dialog.getByLabel("Name", { exact: true }).fill("deploy_key");
+    await expect(dialog.getByText("DEPLOY_KEY exists. This replaces its value")).toBeVisible();
+    await value.fill("abc");
+    await dialog.getByRole("button", { name: "Replace value" }).click();
+    await expect(value).toHaveAccessibleDescription(/Use at least 4 characters/);
+    await value.fill("line one\nline two\n");
+    await dialog.getByRole("button", { name: "Replace value" }).click();
+    await expect(page.getByText("DEPLOY_KEY has the new value.")).toBeVisible();
+    await expect(dialog).toHaveCount(0);
     const [change] = await fake("changes");
     expect(change.body).toEqual({ raw: "line one\nline two\n" });
     expect(change.headers["if-match"]).toBe("2");
-    await expect(page.getByLabel("Value", { exact: true })).toHaveValue("");
-    await expect(page.getByRole("row", { name: /DEPLOY_KEY/ }).first()).toContainText("3");
     expect(await page.content()).not.toContain("line one");
+  });
+
+  test("a new secret is given to its job in the same step", async ({ page, fake }) => {
+    await page.goto(org("/secrets?repo=app"));
+    await page.getByRole("button", { name: "Add a secret" }).click();
+    const dialog = page.getByRole("dialog", { name: "Add a secret to app" });
+    await dialog.getByLabel("Name", { exact: true }).fill("SENTRY_DSN");
+    await dialog.getByLabel("Value", { exact: true }).fill("a value");
+    // The jobs there are, and a name that no job has yet.
+    const job = dialog.getByLabel("Job", { exact: true });
+    await expect(job.getByRole("option", { name: "clippy" })).toHaveCount(1);
+    await job.selectOption("Another job…");
+    const other = dialog.getByLabel("Another job", { exact: true });
+    await dialog.getByRole("button", { name: "Add secret" }).click();
+    await expect(other).toHaveAccessibleDescription(/Enter the job's name/);
+    expect(await fake("changes")).toEqual([]);
+    await other.fill("deploy");
+    await expect(dialog.getByText("No job of that name yet.")).toBeVisible();
+    await dialog.getByLabel("Step", { exact: true }).selectOption("Another step…");
+    await dialog.getByLabel("Another step", { exact: true }).fill("push");
+    await dialog.getByRole("button", { name: "Add secret" }).click();
+    await expect(page.getByRole("row", { name: /SENTRY_DSN/ })).toContainText("deploy, step push");
+    await page.getByRole("button", { name: "More about SENTRY_DSN" }).click();
+    await page.getByRole("menuitem", { name: "Jobs that get it" }).click();
+    await expect(page.getByRole("dialog").getByRole("listitem")).toContainText("No job of that name yet");
+  });
+
+  test("a deleted secret says which job still expects it, and is not taken for one of the organization", async ({ page }) => {
+    await page.goto(org("/secrets?repo=app"));
+    await page.getByRole("button", { name: "Add a secret" }).click();
+    const dialog = page.getByRole("dialog", { name: "Add a secret to app" });
+    await dialog.getByLabel("Name", { exact: true }).fill("SENTRY_DSN");
+    await dialog.getByLabel("Value", { exact: true }).fill("a value");
+    await dialog.getByLabel("Job", { exact: true }).selectOption("Another job…");
+    await dialog.getByLabel("Another job", { exact: true }).fill("deploy");
+    await dialog.getByRole("button", { name: "Add secret" }).click();
+    await page.getByRole("button", { name: "More about SENTRY_DSN" }).click();
+    await page.getByRole("menuitem", { name: "Delete" }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Delete secret" }).click();
+    await expect(page.getByRole("row", { name: /SENTRY_DSN/ })).toHaveCount(1);
+    await expect(page.getByRole("row", { name: /SENTRY_DSN/ })).toContainText("deploy still expects it");
   });
 
   test("a secret that somebody else changed is not overwritten", async ({ page, fake }) => {
     await page.goto(org("/secrets?repo=app"));
     await fake("break", { match: "/secrets/DEPLOY_KEY", status: 409, body: { code: "conflict", message: "not allowed from the current state" } });
-    await page.getByLabel("Name", { exact: true }).fill("DEPLOY_KEY");
-    await page.getByLabel("Value", { exact: true }).fill("another value");
-    await page.getByRole("button", { name: "Replace value" }).click();
-    await expect(page.getByLabel("Name", { exact: true })).toHaveAccessibleDescription(/Somebody else changed this secret/);
-    await expect(page.getByLabel("Value", { exact: true })).toHaveValue("another value");
+    await page.getByRole("button", { name: "More about DEPLOY_KEY" }).click();
+    await page.getByRole("menuitem", { name: "Replace the value" }).click();
+    const dialog = page.getByRole("dialog", { name: "Replace the value of DEPLOY_KEY" });
+    await dialog.getByLabel("Value", { exact: true }).fill("another value");
+    await dialog.getByRole("button", { name: "Replace value" }).click();
+    await expect(dialog.getByText(/Somebody else changed this secret/)).toBeVisible();
+    await expect(dialog.getByLabel("Value", { exact: true })).toHaveValue("another value");
   });
 
   test("deleting a secret says that its value is destroyed", async ({ page }) => {
     await page.goto(org("/secrets"));
-    await page.getByRole("button", { name: "Delete NPM_TOKEN" }).click();
-    const dialog = page.getByRole("dialog");
+    await page.getByRole("button", { name: "More about NPM_TOKEN" }).click();
+    await page.getByRole("menuitem", { name: "Delete" }).click();
+    const dialog = page.getByRole("alertdialog");
     await expect(dialog).toContainText("Every version of its value is destroyed and cannot be brought back.");
     await dialog.getByRole("button", { name: "Delete secret" }).click();
-    await expect(page.getByRole("row", { name: /NPM_TOKEN/ })).toContainText("Deleted. Its value is destroyed.");
+    await expect(page.getByRole("row", { name: /^Deleted/ })).toContainText("The values are destroyed.");
+    await expect(page.getByRole("button", { name: "More about NPM_TOKEN" })).toHaveCount(0);
   });
 
-  test("a secret of the organization is allowed first and then connected", async ({ page }) => {
+  test("a secret of the organization is allowed and given in one step, and taken away again", async ({ page, fake }) => {
     await page.goto(org("/secrets?repo=app"));
-    await page.getByLabel("Secret", { exact: true }).selectOption("REGISTRY_LOGIN");
-    await page.getByRole("button", { name: "Connect", exact: true }).click();
-    await expect(page.getByLabel("Secret", { exact: true })).toHaveAccessibleDescription(/may not use this secret yet/);
-    await page.getByRole("link", { name: "allow app to use it" }).click();
-    await page.getByRole("button", { name: "Repositories that may use REGISTRY_LOGIN" }).click();
-    const dialog = page.getByRole("dialog", { name: "Repositories that may use REGISTRY_LOGIN" });
-    await dialog.getByRole("button", { name: "Allow app" }).click();
-    await expect(dialog.getByRole("button", { name: "Take off app" })).toBeVisible();
-    await dialog.getByRole("button", { name: "Close" }).click();
-    await page.goto(org("/secrets?repo=app"));
-    await page.getByLabel("Secret", { exact: true }).selectOption("REGISTRY_LOGIN");
-    await page.getByLabel("Step").fill("push");
-    await page.getByRole("button", { name: "Connect", exact: true }).click();
-    await expect(page.getByRole("textbox", { name: "Job" })).toHaveAccessibleDescription(/Name the job this step belongs to/);
-    await page.getByRole("textbox", { name: "Job" }).fill("build");
-    await page.getByRole("button", { name: "Connect", exact: true }).click();
+    await page.getByRole("button", { name: "Use a secret of acme" }).click();
+    const use = page.getByRole("dialog", { name: "Use a secret of acme in app" });
+    await use.getByLabel("Secret", { exact: true }).selectOption("REGISTRY_LOGIN");
+    await use.getByLabel("Job", { exact: true }).selectOption("test");
+    await use.getByRole("button", { name: "Allow and give" }).click();
     const row = page.getByRole("row", { name: /REGISTRY_LOGIN/ });
-    await expect(row).toContainText("the whole organization");
-    await row.getByRole("button", { name: /^Disconnect/ }).click();
-    await expect(row).toHaveCount(0);
+    await expect(row).toContainText("test");
+    expect((await fake("changes")).map(({ path }: { path: string }) => path.replace(/\?.*/, ""))).toEqual(["/tenants/acme/secrets/REGISTRY_LOGIN/allow", "/tenants/acme/secret-bindings/REGISTRY_LOGIN"]);
+    await page.getByRole("button", { name: "More about REGISTRY_LOGIN" }).click();
+    await page.getByRole("menuitem", { name: "Jobs that get it" }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "Take away from test" }).click();
+    await expect(page.getByRole("dialog")).toContainText("No job gets it yet.");
+  });
+
+  test("the repositories that may use a secret are switched one by one", async ({ page }) => {
+    await page.goto(org("/secrets"));
+    await page.getByRole("button", { name: "More about REGISTRY_LOGIN" }).click();
+    await page.getByRole("menuitem", { name: "Repositories that may use it" }).click();
+    const dialog = page.getByRole("dialog", { name: "Repositories that may use REGISTRY_LOGIN" });
+    const app = dialog.getByRole("switch", { name: "app may use REGISTRY_LOGIN" });
+    await expect(app).not.toBeChecked();
+    await app.click();
+    await expect(app).toBeChecked();
+    await dialog.getByRole("button", { name: "Close" }).last().click();
+    await expect(page.getByRole("row", { name: /REGISTRY_LOGIN/ })).toContainText("app");
   });
 
   test("a service account gets a token that is shown once, and loses it", async ({ page }) => {
     await page.goto(org("/service-accounts"));
     await page.getByRole("link", { name: "release-bot" }).click();
-    await page.getByRole("button", { name: "Issue token" }).click();
-    await expect(page.getByLabel("Name", { exact: true })).toHaveAccessibleDescription(/Enter a name/);
-    await page.getByLabel("Name", { exact: true }).fill("nightly");
-    await page.getByLabel("For", { exact: true }).selectOption("app");
-    await page.getByRole("button", { name: "Issue token" }).click();
-    const token = page.getByRole("dialog", { name: "Token for release-bot" });
-    await expect(token).toContainText("sntl_rt_");
-    await token.getByRole("checkbox").check();
-    await token.getByRole("button", { name: "Done" }).click();
+    await page.getByRole("button", { name: "Issue a token" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByRole("button", { name: "Issue token" }).click();
+    await expect(dialog.getByLabel("Name", { exact: true })).toHaveAccessibleDescription(/Enter a name/);
+    await dialog.getByLabel("Name", { exact: true }).fill("nightly");
+    await dialog.getByLabel("In", { exact: true }).selectOption("app");
+    await dialog.getByRole("button", { name: "Issue token" }).click();
+    await expect(page.getByRole("dialog", { name: "Store the token nightly" })).toContainText("sntl_rt_");
+    // It is told only once, so a stray key does not take it away.
+    await page.keyboard.press("Escape");
+    await expect(dialog).toContainText("sntl_rt_");
+    await dialog.getByRole("button", { name: "I have stored it" }).click();
     await expect(page.getByText("sntl_rt_")).toHaveCount(0);
     await page.getByRole("button", { name: "Revoke nightly" }).click();
-    await page.getByRole("dialog").getByRole("button", { name: "Revoke token" }).click();
-    await expect(page.getByRole("row", { name: /nightly/ })).toContainText("(revoked)");
+    await page.getByRole("alertdialog").getByRole("button", { name: "Revoke token" }).click();
+    await expect(page.getByRole("row", { name: /nightly/ })).toContainText("Revoked");
     expect(page.url()).toContain(BOT);
   });
 
-  test("a repository's limits: a typed 0 is refused, an empty field inherits", async ({ page, fake }) => {
+  test("a service account shows its repositories, and what it may do there is replaced", async ({ page, fake }) => {
+    await page.goto(org(`/service-accounts/${BOT}`));
+    await expect(page.getByRole("table", { name: "Repositories of release-bot" }).getByRole("row", { name: /app/ })).toContainText("Read and run");
+    await page.getByRole("button", { name: "Give it a repository" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("Repository", { exact: true }).selectOption("app");
+    await expect(dialog.getByRole("radio", { name: /^Read and run/ })).toBeChecked();
+    await dialog.getByRole("checkbox", { name: /set the repository's secrets/ }).check();
+    await dialog.getByRole("button", { name: "Replace access" }).click();
+    await expect(page.getByRole("table", { name: "Repositories of release-bot" }).getByRole("row", { name: /app/ })).toContainText("Read and run, set its secrets");
+    expect((await fake("changes"))[0].body).toEqual({ access: ["read", "run", "secrets"] });
+    await page.getByRole("button", { name: "Give it a repository" }).click();
+    await dialog.getByLabel("Repository", { exact: true }).selectOption("app");
+    await dialog.getByRole("radio", { name: /^None/ }).check();
+    await expect(dialog.getByRole("checkbox")).toHaveCount(0);
+    await dialog.getByRole("button", { name: "Replace access" }).click();
+    await expect(page.getByText("None yet, so its tokens reach nothing.")).toBeVisible();
+    expect((await fake("changes")).at(-1).body).toEqual({ access: [] });
+  });
+
+  test("a repository's limits: a typed 0 is refused, an empty field inherits, a shorter time says what it deletes", async ({ page, fake }) => {
     await page.goto(org("/storage"));
-    await page.getByRole("link", { name: "Change limits of app" }).click();
+    await page.getByRole("link", { name: "Limits of app" }).click();
     const quota = page.getByLabel("Quota in GiB");
     await expect(quota).toHaveValue("50");
+    await expect(page.getByRole("button", { name: "Save limits" })).toBeDisabled();
     await quota.fill("0");
     await page.getByRole("button", { name: "Save limits" }).click();
     await expect(quota).toHaveAccessibleDescription(/The least is 0.001/);
     await expect(quota).toHaveValue("0");
     expect(await fake("changes")).toEqual([]);
     await quota.fill("25");
-    await page.getByLabel("Keep logs, days").fill("7");
+    await page.getByLabel("Keep logs", { exact: true }).fill("7");
+    await expect(page.getByText("Logs older than 7 days are deleted for good within minutes.")).toBeVisible();
     await page.getByRole("button", { name: "Save limits" }).click();
     await expect(page.getByText("The limits of app are saved.")).toBeVisible();
     expect((await fake("changes"))[0].body).toEqual({ quota_bytes: 25 * 2 ** 30, log_retention_secs: 7 * 86_400, artifact_retention_secs: null });
@@ -287,31 +460,50 @@ test.describe("as an administrator", () => {
     storage.notice = { threshold_percent: 80, used_bytes: 81 * 2 ** 30, limit_bytes: 100 * 2 ** 30, delivery: "in_app", notified_ms: Date.now() - 60_000 };
     await fake("office", { set: { storage } });
     await page.goto(org());
-    await expect(page.getByText("Storage is running out.")).toBeVisible();
-    await expect(page.getByText("81 GiB of 100 GiB were used")).toBeVisible();
+    await expect(main(page).getByText("Storage is running out", { exact: true })).toBeVisible();
+    await expect(main(page).getByText("81 GiB of 100 GiB were used")).toBeVisible();
   });
 
   test("runner mode is turned on, off, and refused with what is missing", async ({ page, fake }) => {
-    await fake("office", { set: { runner: { enabled: false, classes: ["sentinel-2x"], missing: ["administration"] } } });
+    await fake("office", { set: { runner: { enabled: false, classes: ["sentinel-4vcpu-ubuntu-2404"], missing: ["administration"] } } });
     await page.goto(org("/runner"));
     await page.getByRole("button", { name: "Turn on" }).click();
     await expect(page.getByRole("alert").filter({ hasText: "lacks permissions" })).toContainText("Administration (read and write)");
-    await fake("office", { set: { runner: { enabled: false, classes: ["sentinel-2x"], missing: [] } } });
+    await fake("office", { set: { runner: { enabled: false, classes: ["sentinel-4vcpu-ubuntu-2404"], missing: [] } } });
     await page.getByRole("button", { name: "Turn on" }).click();
     await expect(page.getByText("On", { exact: true })).toBeVisible();
     await expect(page.getByText("Not served, because GitHub does not call them private")).toBeVisible();
-    await expect(page.getByText("runs-on: sentinel-2x")).toBeVisible();
+    await expect(page.getByText("runs-on: sentinel-4vcpu-ubuntu-2404")).toBeVisible();
     await page.getByRole("button", { name: "Turn off" }).click();
-    await page.getByRole("dialog").getByRole("button", { name: "Turn off" }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Turn off" }).click();
     await expect(page.getByText("Off", { exact: true })).toBeVisible();
   });
+  test("jobs of GitHub Actions move with a pull request, those that deliver only when chosen", async ({ page, fake }) => {
+    await page.goto(org("/runner?repo=app"));
+    const jobs = page.getByRole("table", { name: "Jobs of the workflows of app" });
+    await expect(jobs.getByRole("checkbox", { name: "Move test" })).toBeChecked();
+    await expect(jobs.getByRole("checkbox", { name: "Move publish" })).not.toBeChecked();
+    await expect(jobs.getByRole("row", { name: /publish/ })).toContainText("Seems to publish or deploy");
+    await expect(jobs.getByRole("checkbox", { name: /macos/ })).toHaveCount(0);
+    await expect(page.getByText("nightly.yml could not be read")).toBeVisible();
+    await jobs.getByRole("checkbox", { name: "Move integration" }).uncheck();
+    await page.getByRole("button", { name: "Show the change" }).click();
+    await expect(page.getByRole("region", { name: "Change of .github/workflows/ci.yml" })).toContainText("+    runs-on: sentinel-4vcpu-ubuntu-2404");
+    await page.getByRole("button", { name: "Open a pull request" }).click();
+    await expect(page.getByRole("alert").filter({ hasText: "Turn the runners on first" })).toBeVisible();
+    await fake("office", { set: { runner: { enabled: true, classes: ["sentinel-4vcpu-ubuntu-2404"], missing: [] } } });
+    await page.getByRole("button", { name: "Open a pull request" }).click();
+    await expect(page.getByRole("link", { name: "Pull request #31" })).toHaveAttribute("href", "https://github.com/acme/app/pull/31");
+    expect((await fake("changes")).at(-1).body.jobs).toEqual([{ workflow: ".github/workflows/ci.yml", job: "test" }]);
+  });
+
 
   test("activity goes back page by page", async ({ page }) => {
     await page.goto(org("/activity"));
     await expect(page.getByRole("row")).toHaveCount(51);
     await page.getByRole("link", { name: "Older" }).click();
     await expect(page.getByRole("row")).toHaveCount(11);
-    await expect(page.getByText("These are the oldest.")).toBeVisible();
+    await expect(page.getByRole("link", { name: "Older" })).toHaveCount(0);
     await page.getByRole("link", { name: "Newest" }).click();
     await expect(page.getByRole("row")).toHaveCount(51);
   });
@@ -320,18 +512,21 @@ test.describe("as an administrator", () => {
 test("a platform administrator from outside gives a reason first", async ({ page, fake }) => {
   await fake("office", { platform: true, outside: true, proven: false });
   await page.goto(org("/members"));
-  await page.getByRole("button", { name: "Remove rui" }).click();
-  const dialog = page.getByRole("dialog", { name: "Remove rui from acme?" });
+  const remove = async () => {
+    await page.getByRole("button", { name: "More about Rui Tavares" }).click();
+    await page.getByRole("menuitem", { name: "Remove from acme" }).click();
+  };
+  await remove();
+  const dialog = page.getByRole("alertdialog", { name: "Remove Rui Tavares from acme?" });
   await dialog.getByRole("button", { name: "Remove" }).click();
-  await expect(dialog.getByRole("alert")).toHaveText("Give your reason at the top of the page first.");
+  await expect(dialog.getByRole("alert")).toHaveText("Give your reason first.");
+  await expect(dialog.getByLabel("Your reason")).toBeFocused();
   expect(await fake("changes")).toEqual([]);
-  await page.keyboard.press("Escape");
-  await page.getByLabel("Your reason").fill("their account was taken over");
-  await page.getByRole("button", { name: "Remove rui" }).click();
+  await dialog.getByLabel("Your reason").fill("their account was taken over");
   await dialog.getByRole("button", { name: "Remove" }).click();
   const proof = page.getByRole("dialog", { name: "Confirm that it is you" });
   await proof.getByLabel("Your password").fill("correct horse");
   await proof.getByRole("button", { name: "Confirm" }).click();
-  await expect(page.getByRole("row", { name: /rui/ })).toHaveCount(0);
+  await expect(page.getByRole("row", { name: /Rui Tavares/ })).toHaveCount(0);
   expect((await fake("changes")).at(-1).body).toEqual({ reason: "their account was taken over" });
 });

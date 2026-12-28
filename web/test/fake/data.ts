@@ -5,22 +5,26 @@ import type {
   AttemptCaches,
   AttemptSteps,
   Failure,
+  FailureReason,
   Job,
   JobState,
   JobTimes,
   Me,
   Pipeline,
   Place,
+  RepositorySummary,
   Run,
+  RunHistogram,
   RunState,
+  RunTimes,
   Tenant,
 } from "../../src/api/types.ts";
 import { type AccountWorld, accountWorld } from "./account.ts";
 import { bulkLog, type FakeLog, GrowingLog } from "./log.ts";
 
-const uuid = (n: number) => `019b4c7e-${String(n).padStart(4, "0")}-7000-8000-${String(n * 7919).padStart(12, "0")}`;
+const uuid = (n: number) => `019b4c7e-${String(n % 10_000).padStart(4, "0")}-7000-8000-${String(n * 7919).padStart(12, "0")}`;
 export const runId = (n: number) => `run_${uuid(n)}`;
-const jobId = (n: number) => `job_${uuid(n)}`;
+export const jobId = (n: number) => `job_${uuid(n)}`;
 export const attemptId = (n: number) => `att_${uuid(n)}`;
 
 export const LIVE = runId(1);
@@ -32,6 +36,10 @@ export const EARLIER_ATTEMPT = attemptId(29);
 export const BULK_ATTEMPT = attemptId(31);
 export const BULK_BYTES = 256 << 20;
 
+/** What the world holds. `reads.ts` works out the rest of a run and its jobs. */
+export type HeldJob = Omit<Job, "worker" | "usual_ms" | "failure" | "failure_pending">;
+export type HeldRun = Omit<Run, "jobs" | keyof RunTimes> & Partial<RunTimes> & { jobs: HeldJob[] };
+
 export interface World {
   me: Me;
   signedIn: boolean;
@@ -39,20 +47,31 @@ export interface World {
   tenants: Tenant[];
   repositories: Record<string, { id: string; name: string }[]>;
   /** The feed is made of these, so whatever happens to a run shows in every place. */
-  runs: Map<string, { run: Run; version: number }>;
+  runs: Map<string, { run: HeldRun; version: number }>;
   pipelines: Map<string, Pipeline>;
   artifacts: Map<string, ArtifactDetail[]>;
   steps: Map<string, AttemptSteps>;
   caches: Map<string, AttemptCaches>;
   failures: Map<string, Failure>;
   logs: Map<string, FakeLog>;
+  /** By attempt, where the output says more than which step failed. */
+  reasons: Map<string, FailureReason>;
+  /** By run, where the usual time does not follow from the runs before it. `null` for a run that has none. */
+  usual: Map<string, { run: number; jobs: Record<string, number> } | null>;
+  /** By path, the files of every commit. */
+  files: Map<string, string[]>;
+  /** Attempts whose log is still being read for the reason. */
+  unread: Set<string>;
+  /** Written out where the few runs of this world would give a poor picture. */
+  summaries: RepositorySummary[] | null;
+  histogram: RunHistogram["buckets"] | null;
   account: AccountWorld;
 }
 
 const NO_TIMES: JobTimes = { queued_ms: null, leased_ms: null, preparing_ms: null, running_ms: null, finalizing_ms: null, terminal_ms: null };
 
 /** `marks`: seconds after `start` at which the job was queued, leased, running, finishing and done. */
-function job(n: number, name: string, state: JobState, start: number, marks: number[], extra: Partial<Job> = {}): Job {
+export function job(n: number, name: string, state: JobState, start: number, marks: number[], extra: Partial<HeldJob> = {}): HeldJob {
   const at = (i: number) => (marks[i] === undefined ? null : start + marks[i] * 1000);
   const terminal = ["passed", "failed", "infra_failed", "timed_out", "canceled", "skipped"].includes(state);
   return {
@@ -72,19 +91,19 @@ function job(n: number, name: string, state: JobState, start: number, marks: num
   };
 }
 
-const PLACES: Record<string, Place> = {
+export const PLACES: Record<string, Place> = {
   repo_app: { tenant: "acme", name: "app" },
   repo_web: { tenant: "acme", name: "storefront-web" },
   repo_infra: { tenant: "acme", name: "infrastructure" },
   repo_dots: { tenant: "dana", name: "dotfiles" },
 };
 
-type Origin = Pick<Run, "trigger" | "ref" | "pr" | "subject" | "author">;
-const push = (branch: string, subject: string, author: string): Origin => ({ trigger: "push", ref: `refs/heads/${branch}`, pr: null, subject, author });
-const pull = (pr: number, branch: string, subject: string, author: string): Origin => ({ trigger: "pull_request", ref: `refs/heads/${branch}`, pr, subject, author });
-const schedule: Origin = { trigger: "schedule", ref: "refs/heads/main", pr: null, subject: null, author: null };
+export type Origin = Pick<HeldRun, "trigger" | "ref" | "head_ref" | "pr" | "subject" | "author">;
+export const push = (branch: string, subject: string, author: string): Origin => ({ trigger: "push", ref: `refs/heads/${branch}`, pr: null, subject, author });
+export const pull = (pr: number, branch: string, subject: string, author: string): Origin => ({ trigger: "pull_request", ref: "refs/heads/main", head_ref: branch, pr, subject, author });
+export const schedule: Origin = { trigger: "schedule", ref: "refs/heads/main", pr: null, subject: null, author: null };
 
-export function run(n: number, repo: string, state: RunState, created: number, origin: Origin, jobs: Job[], extra: Partial<Run> = {}): Run {
+export function run(n: number, repo: string, state: RunState, created: number, origin: Origin, jobs: HeldJob[], extra: Partial<HeldRun> = {}): HeldRun {
   const repository = PLACES[repo]!;
   return {
     id: runId(n),
@@ -96,7 +115,7 @@ export function run(n: number, repo: string, state: RunState, created: number, o
     cancel_requested: false,
     state,
     ...origin,
-    pipeline: ".sentinel.yml",
+    pipeline: null,
     jobs,
     ...extra,
   };
@@ -104,11 +123,11 @@ export function run(n: number, repo: string, state: RunState, created: number, o
 
 const sha = (n: number) => `${(n * 2654435761).toString(16).padStart(10, "0")}c41d7be09f35aa186e2dfb${String(n).padStart(8, "0")}`.slice(0, 40).padEnd(40, "0");
 
-const IMAGE = "docker.io/library/rust@sha256:5b1d5f1c0b3f0c4ad0e6c9c4d3f1b2a7988e7c5b4a3d2e1f0a9b8c7d6e5f4a3b";
+export const IMAGE = "docker.io/library/rust@sha256:5b1d5f1c0b3f0c4ad0e6c9c4d3f1b2a7988e7c5b4a3d2e1f0a9b8c7d6e5f4a3b";
 
 const PLAN: Pipeline = {
   jobs: [
-    { name: "lint", needs: [], image: IMAGE, cpu_millis: 2000, memory_bytes: 2 << 30, steps: [{ id: "clippy", timeout_secs: 600 }] },
+    { name: "lint", needs: [], image: IMAGE, cpu_millis: 2000, memory_bytes: 2 * 2 ** 30, steps: [{ id: "clippy", timeout_secs: 600 }] },
     {
       name: "test",
       needs: ["lint"],
@@ -127,11 +146,11 @@ const PLAN: Pipeline = {
 };
 
 /** A run of the two usual jobs that went as its state says. Its test job's attempt is `attemptId(n * 10 + 1)`. */
-function usual(n: number, repo: string, state: RunState, created: number, origin: Origin, seconds = 60): Run {
+function usual(n: number, repo: string, state: RunState, created: number, origin: Origin, seconds = 60): HeldRun {
   const [test, lint] = [n * 10 + 1, n * 10 + 2];
   const linted = job(lint, "lint", "passed", created, [0, 2, 8, 39, 41]);
-  const tested = (outcome: JobState, extra?: Partial<Job>) => job(test, "test", outcome, created, [41, 43, 52, 52 + seconds, 54 + seconds], extra);
-  const jobs: Partial<Record<RunState, Job[]>> = {
+  const tested = (outcome: JobState, extra?: Partial<HeldJob>) => job(test, "test", outcome, created, [41, 43, 52, 52 + seconds, 54 + seconds], extra);
+  const jobs: Partial<Record<RunState, HeldJob[]>> = {
     pending: [job(lint, "lint", "queued", created, [0]), job(test, "test", "blocked", created, [])],
     passed: [linted, tested("passed")],
     failed: [linted, tested("failed", { failure_class: "step_failed" })],
@@ -177,6 +196,7 @@ function failure(attempt: string): Failure {
     truncated: true,
     omitted_diagnostics: 0,
     log_complete: true,
+    no_network: null,
   };
 }
 
@@ -216,7 +236,7 @@ function artifact(n: number, name: string, job_name: string, created: number, fi
 }
 
 /** What the test job of a usual run printed. */
-function usualLog({ state }: Job): GrowingLog {
+function usualLog({ state }: Pick<HeldJob, "state">): GrowingLog {
   const log = new GrowingLog().add(0, "Fetching the toolchain\nrustc 1.97.0\n");
   for (let i = 1; i <= 8; i++) log.add(1, `test store::case_${String(i).padStart(3, "0")} ... ok\n`);
   if (state === "infra_failed") {
@@ -230,7 +250,7 @@ function usualLog({ state }: Job): GrowingLog {
 }
 
 /** Why a usual run's test job did not pass. */
-function usualFailure({ id, attempt, state, failure_class }: Job, run: string): Failure {
+function usualFailure({ id, attempt, state, failure_class }: HeldJob, run: string): Failure {
   const lost = state === "infra_failed";
   return {
     ...failure(attempt!),
@@ -239,7 +259,7 @@ function usualFailure({ id, attempt, state, failure_class }: Job, run: string): 
     authoritative: { current_attempt: true, job_state: state, failure_class },
     failed_step: lost ? null : { index: 1, id: "unit tests", outcome: state === "timed_out" ? "timed_out" : "failed", exit_code: state === "failed" ? 101 : null, signal: null },
     reports: [],
-    tail: { frames: usualLog({ state } as Job).frames.slice(-3).map(({ seq, ...frame }) => ({ sequence: seq, ...frame })) },
+    tail: { frames: usualLog({ state }).frames.slice(-3).map(({ seq, ...frame }) => ({ sequence: seq, ...frame })) },
     truncated: false,
     log_complete: !lost,
   };
@@ -285,6 +305,7 @@ export function world(now = Date.now()): World {
   ];
   const others = [
     usual(4, "repo_web", "pending", ago(0.5), push("checkout/one-page-with-saved-addresses", "Check out on one page, with saved addresses", "Ines Carvalho")),
+    usual(12, "repo_infra", "pending", ago(0.7), push("main", "Give the staging database a second replica", "Rui Tavares")),
     usual(5, "repo_infra", "infra_failed", ago(41), schedule),
     usual(6, "repo_web", "passed", ago(58), push("main", "Fix the total when a voucher covers all of it", "Ines Carvalho"), 412),
     usual(7, "repo_dots", "canceled", ago(72), push("wip", "wip", "Dana Okafor"), 9),
@@ -365,7 +386,50 @@ export function world(now = Date.now()): World {
   // The oldest runs outlive their logs.
   for (const { jobs } of others.slice(-4)) for (const { attempt } of jobs) logs.set(attempt!, Object.assign(new GrowingLog().finish(), { expired_ms: now - 3 * 86_400_000 }));
 
+  const excerpt = Array.from({ length: 240 }, (_, i) => (i % 9 === 8 ? "" : `    let step_${i + 1} = intake.advance(${i + 1}).await?;`));
+  excerpt.splice(
+    209,
+    7,
+    "    let first = intake.accept(&event).await?;",
+    "    clock.advance(retry.next_delay(&mut rng));",
+    "    let again = intake.accept(&event).await?;",
+    "",
+    "    assert_eq!(store.runs_for(&event.id).len(), 1,",
+    '        "a retried delivery must not start a second run");',
+    "    Ok(())",
+  );
+  const known = (attempt: string): [string, FailureReason] => [
+    attempt,
+    {
+      attempt,
+      kind: "values",
+      step: { index: 1, id: "unit tests", outcome: "failed", exit_code: 101, signal: null },
+      message: "assertion `left == right` failed: a retried delivery must not start a second run",
+      test: "delivery::tests::a_retry_starts_one_run",
+      path: "crates/intake/src/delivery.rs",
+      line: 214,
+      values: [
+        { label: "left", value: "2" },
+        { label: "right", value: "1" },
+      ],
+      log_seq: 25,
+      log_line: 30,
+      end_line: 34,
+      no_network: null,
+      group: "9f3c1a0be2d44c17",
+    },
+  ];
+
   return {
+    reasons: new Map([known(FAILED_ATTEMPT), known(EARLIER_ATTEMPT)]),
+    usual: new Map([
+      [LIVE, { run: 160_000, jobs: { lint: 40_000, test: 60_000, build: 90_000, "deploy-to-staging-environment": 20_000 } }],
+      [FAILED, { run: 170_000, jobs: { lint: 38_000, test: 74_000, build: 118_000, "deploy-to-staging-environment": 21_000 } }],
+    ]),
+    files: new Map([["crates/intake/src/delivery.rs", excerpt]]),
+    unread: new Set(),
+    summaries: null,
+    histogram: null,
     account: accountWorld(now),
     me: {
       user: "usr_1",
@@ -399,6 +463,7 @@ export function world(now = Date.now()): World {
     runs: new Map([live, failed, passed, ...others].map((value) => [value.id, { run: value, version: 1 }])),
     pipelines: new Map([
       ...others.map(({ id }): [string, Pipeline] => [id, { jobs: PLAN.jobs.slice(0, 2) }]),
+      [runId(4), { jobs: [{ ...PLAN.jobs[0]!, cpu_millis: 32_000, memory_bytes: 16 * 2 ** 30 }, PLAN.jobs[1]!, { ...PLAN.jobs[1]!, name: "end-to-end", needs: ["test"] }] }],
       [LIVE, PLAN],
       [FAILED, PLAN],
       [PASSED, { jobs: [{ ...PLAN.jobs[1]!, needs: [] }] }],

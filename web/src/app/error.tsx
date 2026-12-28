@@ -1,23 +1,19 @@
 "use client";
-import { Button } from "@/ui/button";
-import { Notice } from "@/ui/notice";
+import { SignedOut } from "@/components/page/signed-out";
+import { Button } from "@/components/ui/button";
 
+/** For a page outside the frame, and for the frame itself. */
 export default function ErrorPage({ error, reset }: { error: Error & { digest?: string }; reset: () => void }) {
   return (
-    <Notice
-      title="This page broke"
-      action={
-        <Button look="primary" onClick={reset}>
-          Try again
-        </Button>
-      }
-    >
-      <p>Something in the interface failed while showing it. Your runs are not affected.</p>
+    <SignedOut title="This page could not be made" lead="Something in the interface failed. Your runs are not affected.">
       {error.digest ? (
-        <p>
-          The web server's log has the details under <code className="font-mono text-ink">{error.digest}</code>.
+        <p className="mb-5 text-muted-foreground">
+          The web server's log has the details under <code className="font-mono text-xs text-foreground">{error.digest}</code>.
         </p>
       ) : null}
-    </Notice>
+      <Button variant="primary" size="lg" className="w-full" onClick={reset}>
+        Try again
+      </Button>
+    </SignedOut>
   );
 }

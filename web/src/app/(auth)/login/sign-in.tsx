@@ -2,10 +2,15 @@
 import { type SubmitEvent, useRef, useState } from "react";
 import { explain, signIn } from "@/api/browser";
 import type { Fault } from "@/api/loaded";
+import { BusyButton } from "@/components/form/busy-button";
+import { Field } from "@/components/form/field";
+import { FormProblem } from "@/components/form/form-problem";
+import { buttonVariants } from "@/components/ui/button";
+import { GitHubMark } from "@/components/ui/github-mark";
+import { Input } from "@/components/ui/input";
+import { Link } from "@/components/ui/link";
 import { tooMany } from "@/lib/format";
 import { returnCookie } from "@/lib/path";
-import { Button, buttonLook } from "@/ui/button";
-import { Field } from "@/ui/field";
 
 function refusal(fault: Fault): string {
   if (fault.status === 401) return "That name and password do not match an account. An email address works once it is confirmed.";
@@ -46,29 +51,36 @@ export function SignIn({ next, github, onLeave }: { next: string; github: boolea
 
   return (
     <>
-      <form ref={form} onSubmit={submit} noValidate className="space-y-4">
+      <form ref={form} onSubmit={submit} noValidate className="flex flex-col gap-4">
         <Field label="User name or email address" error={missing.username}>
-          {(wiring) => <input {...wiring} name="username" autoComplete="username" autoCapitalize="none" spellCheck={false} className="field" />}
+          {(wiring) => <Input large {...wiring} name="username" autoComplete="username" autoCapitalize="none" spellCheck={false} />}
         </Field>
-        <Field label="Password" error={missing.password}>
-          {(wiring) => <input {...wiring} name="password" type="password" autoComplete="current-password" className="field" />}
+        <Field
+          label="Password"
+          error={missing.password}
+          aside={
+            <Link href="/forgot-password" className="text-muted-foreground transition-colors hover:text-foreground hover:underline">
+              Forgot your password?
+            </Link>
+          }
+        >
+          {(wiring) => <Input large {...wiring} name="password" type="password" autoComplete="current-password" />}
         </Field>
-        <p role="alert" className="text-fail empty:hidden">
-          {error}
-        </p>
-        <Button type="submit" look="primary" busy={busy} className="w-full">
+        <FormProblem>{error}</FormProblem>
+        <BusyButton type="submit" variant="primary" size="lg" busy={busy} className="mt-1 w-full">
           {busy ? "Signing in…" : "Sign in"}
-        </Button>
+        </BusyButton>
       </form>
       {github ? (
         <a
           href="/auth/github/start"
-          className={buttonLook("plain", "mt-3 w-full")}
+          className={buttonVariants({ size: "lg", className: "mt-2.5 w-full" })}
           onClick={() => {
             onLeave?.();
             document.cookie = returnCookie(next, location.protocol === "https:");
           }}
         >
+          <GitHubMark />
           Sign in with GitHub
         </a>
       ) : null}
