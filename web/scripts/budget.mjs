@@ -41,7 +41,8 @@ try {
     "log search": "/history/search?repo=acme/app&q=panicked",
     "flaky tests": "/history/flaky?repo=acme/app",
     organizations: "/organizations",
-    ...Object.fromEntries(["", "/members", "/invitations", "/repositories", "/add-repositories", "/add-repositories/git", "/repositories/app", "/repositories/infrastructure", "/secrets?repo=app", "/service-accounts", "/service-accounts/usr_019b4c7e-0007-4000-8000-000000043057", "/storage", "/runner", "/runner?repo=app", "/activity", "/github"].map((section) => [`organization${section.replace(/usr_.*/, "one")}`, org + section])),
+    ...Object.fromEntries(["", "/members", "/invitations", "/repositories", "/add-repositories", "/add-repositories/git", "/secrets?repo=app", "/service-accounts", "/service-accounts/usr_019b4c7e-0007-4000-8000-000000043057", "/storage", "/runner", "/runner?repo=app", "/activity", "/github"].map((section) => [`organization${section.replace(/usr_.*/, "one")}`, org + section])),
+    ...Object.fromEntries(["app", "app/insights", "app/settings", "infra/settings"].map((page) => [`repository ${page}`, `/repositories/repo_${page}`])),
     ...Object.fromEntries(["", "/applications", "/registration", "/pools", "/servers", "/storage", "/audit"].map((section) => [`platform${section}`, `/platform${section}`])),
   };
   const pages = { "run page": `/runs/${run}`, "run summary": `/runs/${run}/summary`, overview: "/", runs: "/runs", "sign-in": "/login", "sign-up": "/register", "confirm address": "/verify-email", invitation: "/invitations/accept", account: "/account", "GitHub App": "/setup/github", "from GitHub": "/setup/github/created", ...office, setup: "/setup" };

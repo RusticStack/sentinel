@@ -7,7 +7,7 @@ import { Problem } from "@/components/page/load";
 import { PageHead } from "@/components/page/page-head";
 import { useChanges } from "@/components/shell/changes";
 import { StateGlyph } from "@/components/state";
-import { OPENS, RowLink } from "@/components/table/opens";
+import { ListRow } from "@/components/table/list-row";
 import { useRowKeys } from "@/components/table/use-row-keys";
 import { Elapsed } from "@/components/time/elapsed";
 import { TriangleAlertIcon } from "@/components/ui/icons";
@@ -24,7 +24,6 @@ import { reasonsOf, sentenceOf, type Waiting, waitingOf } from "./waiting";
 const TOPICS: readonly Topic[] = ["queue"];
 /** Runs, because the queue knows their numbers only. */
 const PARTS: (keyof Work)[] = ["queue", "pending", "active"];
-const COLUMNS = "lg:grid-cols-[14px_minmax(0,2fr)_minmax(0,3fr)_4.5rem]";
 const MOST_REASONS = 12;
 
 export function QueueList({ initial, about, at: first }: { initial: Work; about: About; /** When the server read it. */ at: number }) {
@@ -79,14 +78,7 @@ export function QueueList({ initial, about, at: first }: { initial: Work; about:
           <Problem fault={failed[0].error} what={`the queue of ${listed(failed.map(({ organization }) => organization))}`} />
         </div>
       ) : null}
-      {waiting.length ? (
-        <div className={cn("sticky top-(--sticky-top) z-10 grid h-7 items-center gap-x-4 border-y bg-well px-(--gutter) text-2xs text-faint max-lg:hidden", COLUMNS)} aria-hidden="true">
-          <span className="col-start-2">Change</span>
-          <span>What it waits for</span>
-          <span className="text-right">Waited</span>
-        </div>
-      ) : null}
-      <div className={waiting.length ? "max-lg:border-t" : ""}>
+      <div className={waiting.length ? "border-t" : ""}>
         <Group title="Need somebody" of={stuck} at={at} />
         <Group title={stuck.length ? "Start by themselves" : "Waiting"} of={others} at={at} />
       </div>
@@ -116,33 +108,24 @@ function Row({ of: { run, known, jobs, age_ms, stuck }, at }: { of: Waiting; at:
   const shown = reasons.length > MOST_REASONS ? reasons.slice(0, MOST_REASONS - 1) : reasons;
   const rest = reasons.slice(shown.length).reduce((sum, { names }) => sum + names.length, 0);
   return (
-    <li className={cn("border-b transition-colors hover:bg-muted", OPENS)}>
-      <div className={cn("grid grid-cols-[14px_minmax(0,1fr)_auto] items-start gap-x-3 gap-y-1 px-(--gutter) py-2.5 lg:gap-x-4", COLUMNS)}>
-        <StateGlyph state={stuck ? "warning" : "queued"} label={stuck ? "Will not start by itself" : "Waits"} className="mt-[3px]" />
-        <div className="min-w-0">
-          <RowLink href={runHref(run)} title={title} className="block truncate font-medium focus-visible:outline-offset-1">
-            {title}
-          </RowLink>
-          {known ? (
-            <p className="flex gap-1 text-xs text-muted-foreground" title={`${known.repository.tenant}/${known.repository.name} ${refOf(known)}`}>
-              <span className="max-w-1/2 shrink-0 truncate">{known.repository.name}</span>
-              <span className="min-w-0 truncate">· {refOf(known)}</span>
-              {known.author ? <span className="max-w-1/3 shrink-0 truncate">· {known.author}</span> : null}
-            </p>
-          ) : null}
-        </div>
-        <Elapsed since={at - age_ms} className="text-right lg:order-last" />
-        <ul className="flex min-w-0 flex-col gap-1 text-xs max-lg:col-span-2 max-lg:col-start-2">
-          {shown.map(({ reason, names, stuck: is }) => (
-            <li key={reason.text} className={cn("text-pretty wrap-anywhere", is ? "text-foreground" : "text-muted-foreground")}>
-              <span className="font-medium text-foreground">{listed(names)}</span>
-              {": "}
-              <ReasonText of={reason} />
-            </li>
-          ))}
-          {rest ? <li className="text-faint">{count(rest, "more job")} for other reasons</li> : null}
-        </ul>
-      </div>
-    </li>
+    <ListRow
+      href={runHref(run)}
+      mark={<StateGlyph state={stuck ? "warning" : "queued"} label={stuck ? "Will not start by itself" : "Waits"} />}
+      title={title}
+      tip={title}
+      line={known ? [known.repository.name, `#${known.number}`, known.pr === null ? refOf(known) : `PR #${known.pr}`, known.author].filter(Boolean).join(" · ") : null}
+      end={<Elapsed since={at - age_ms} />}
+    >
+      <ul className="mt-1.5 flex max-w-3xl flex-col gap-1 text-xs">
+        {shown.map(({ reason, names, stuck: is }) => (
+          <li key={reason.text} className={cn("text-pretty wrap-anywhere", is ? "text-foreground" : "text-muted-foreground")}>
+            <span className="font-medium text-foreground">{listed(names)}</span>
+            {": "}
+            <ReasonText of={reason} />
+          </li>
+        ))}
+        {rest ? <li className="text-faint">{count(rest, "more job")} for other reasons</li> : null}
+      </ul>
+    </ListRow>
   );
 }
