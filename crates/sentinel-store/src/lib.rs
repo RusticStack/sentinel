@@ -117,6 +117,10 @@ pub enum Error {
         database: u32,
         binary: u32,
     },
+    /// The database has the number of a schema this build knows, and another schema.
+    SchemaDiffers {
+        database: u32,
+    },
     /// The file is not a database a release of Sentinel made.
     SchemaForeign,
 }
@@ -157,6 +161,10 @@ impl fmt::Display for Error {
             Self::SchemaNewer { database, binary } => write!(
                 f,
                 "the database is at schema {database} and this build reads up to {binary}; start the release that upgraded it, or restore the copy taken before that upgrade (metadata.sqlite.vNNN) or a backup"
+            ),
+            Self::SchemaDiffers { database } => write!(
+                f,
+                "the database was made by a development build whose schema {database} is not the one this build has; go on with that build, or start with an empty data directory"
             ),
             Self::SchemaForeign => f.write_str(
                 "the database was not made by a release of Sentinel (development builds from before the first release format cannot be upgraded); start with an empty data directory",
@@ -218,6 +226,7 @@ impl Error {
             Self::Io(_) => "io",
             Self::MigrationFailed { .. } => "migration_failed",
             Self::SchemaNewer { .. } => "schema_newer",
+            Self::SchemaDiffers { .. } => "schema_differs",
             Self::SchemaForeign => "schema_foreign",
         }
     }
