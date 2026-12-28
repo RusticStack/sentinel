@@ -117,6 +117,7 @@ struct Target {
     user: String,
     worker: String,
     pool: String,
+    repo_id: String,
 }
 
 impl Target {
@@ -135,6 +136,7 @@ impl Target {
             &self.user,
             &self.worker,
             &self.pool,
+            &self.repo_id,
         ]
     }
 
@@ -153,6 +155,7 @@ impl Target {
             user: UserId::new().to_string(),
             worker: WorkerId::new().to_string(),
             pool: PoolId::new().to_string(),
+            repo_id: RepoId::new().to_string(),
         }
     }
 }
@@ -243,6 +246,7 @@ fn camp(
     let user = local_user(store, username);
     let (org, home) = (TenantId::new(), TenantId::new());
     let (pool, worker) = (PoolId::new(), WorkerId::new());
+    let repo_id = RepoId::new();
     let now = UnixMillis::now();
     store
         .writer()
@@ -265,7 +269,7 @@ fn camp(
                 now,
             )?;
             auth::set_membership(tx, admin, org, user, Role::TenantAdmin)?;
-            auth::create_repo(tx, admin, org, RepoId::new(), repo, now)?;
+            auth::create_repo(tx, admin, org, repo_id, repo, now)?;
             auth::create_repo(tx, admin, home, RepoId::new(), home_repo, now)?;
             tenancy::create_pool(
                 tx,
@@ -324,6 +328,7 @@ fn camp(
             user: user.to_string(),
             worker: worker.to_string(),
             pool: pool.to_string(),
+            repo_id: repo_id.to_string(),
         },
     }
 }
@@ -592,6 +597,7 @@ fn probes(t: &Target) -> Vec<Probe> {
             "/tenants/{}/repos/{}/runs",
             t.home, t.home_repo
         ))),
+        get(v1(&format!("/repositories/{}", t.repo_id))),
         get(v1(&format!("/runs/{}", t.run))),
         get(v1(&format!("/runs/{}/pipeline", t.run))),
         get(v1(&format!("/runs/{}/wait?timeout_ms=1", t.run))),
@@ -1518,6 +1524,7 @@ const ACCESS: &[(Who, &[&str])] = &[
             "GET /api/v1/workers",
             "GET /api/v1/workers/{}/jobs",
             "GET /api/v1/queue",
+            "GET /api/v1/repositories/{}",
             "GET /api/v1/tenants/{}/settings",
             "GET /api/v1/tenants/{}/sync",
             "GET /api/v1/tenants/{}/github/app",
@@ -1698,6 +1705,7 @@ fn filled(route: &str, t: &Target) -> String {
         let value = match (*segment, segments.get(at.wrapping_sub(1)).copied()) {
             ("{}", Some("tenants")) => t.org.clone(),
             ("{}", Some("repos")) => t.repo.clone(),
+            ("{}", Some("repositories")) => t.repo_id.clone(),
             ("{}", Some("runs")) => t.run.clone(),
             ("{}", Some("jobs")) => t.job.clone(),
             ("{}", Some("attempts")) => t.attempt.clone(),

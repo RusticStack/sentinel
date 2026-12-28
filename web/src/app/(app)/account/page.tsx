@@ -77,7 +77,7 @@ export default async function AccountPage({ searchParams }: PageProps<"/account"
           )}
         </div>
         <Section title="Browsers">
-          {sessions.ok && sessions.value.sessions.length ? (
+          {sessions.ok ? (
             <Sessions sessions={sessions.value.sessions} />
           ) : (
             <div className="px-(--gutter) pb-4">

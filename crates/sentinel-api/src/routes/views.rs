@@ -205,6 +205,7 @@ pub(super) fn feed(state: &State, request: &crate::http::Request, query: &str) -
         }
         (_, Some(_)) => return Err(err(ErrorCode::InvalidRequest, "mine is 1 or 0")),
     };
+    let (event, author) = (decoded(query, "event")?, decoded(query, "author")?);
     let page = state
         .store
         .read(|c| {
@@ -212,6 +213,8 @@ pub(super) fn feed(state: &State, request: &crate::http::Request, query: &str) -
             let filter = feed::Filter {
                 repo: readable(c, principal, repository.as_ref())?,
                 state: run_state,
+                event: event.as_deref(),
+                author: author.as_deref(),
                 by,
             };
             let page = feed::page(c, principal, &filter, after, limit)?;
@@ -265,8 +268,8 @@ pub(super) fn runs(
             authz::require_repo(c, who.principal, repo, Permissions::READ)?;
             let filter = feed::Filter {
                 repo: Some(repo),
-                state: None,
                 by,
+                ..feed::Filter::default()
             };
             let page = feed::page(c, who.principal, &filter, after, limit)?;
             page_json(c, &page, include)

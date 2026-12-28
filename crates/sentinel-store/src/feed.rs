@@ -79,6 +79,10 @@ pub enum By<'a> {
 pub struct Filter<'a> {
     pub repo: Option<RepoId>,
     pub state: Option<RunState>,
+    /// What started it, as the run's provenance names it. Not together with [`By::Sha`].
+    pub event: Option<&'a str>,
+    /// Who made the change, exactly as the event said. Not together with [`By::Sha`].
+    pub author: Option<&'a str>,
     pub by: Option<By<'a>>,
 }
 
@@ -94,14 +98,14 @@ pub struct Page {
 /// the number of runs.
 struct Way {
     /// ?1 to ?4 are the principal, ?5 the repository, ?6 and ?7 the cursor, ?8 the state, ?9 and ?10 what the runs are
-    /// looked up by.
+    /// looked up by, ?11 the event and ?12 the author.
     heads: &'static str,
     /// ?1 and ?2 are the source, ?3 the number of rows; the others are those of `heads`.
     next: &'static str,
 }
 
 macro_rules! behind {
-    ($column:literal, $table:literal, $id:literal, $index:literal, $of:literal, $where:literal, $limit:literal) => {
+    ($column:literal, $table:literal, $id:literal, $index:literal, $of:literal, $where:expr, $limit:literal) => {
         concat!(
             "SELECT x.created_ms",
             $column,
@@ -122,7 +126,7 @@ macro_rules! behind {
     };
 }
 macro_rules! by_repo {
-    ($table:literal, $id:literal, $column:literal, $index:literal, $where:literal) => {
+    ($table:literal, $id:literal, $column:literal, $index:literal, $where:expr) => {
         Way {
             heads: concat!(
                 "WITH visible(tenant_id, repo_id) AS MATERIALIZED (",
@@ -152,8 +156,18 @@ macro_rules! by_repo {
     };
 }
 macro_rules! by_provenance {
-    ($index:literal, $where:literal) => {
-        by_repo!("run_provenance", "run_id", ", x.run_id", $index, $where)
+    ($index:literal, $where:expr) => {
+        by_repo!(
+            "run_provenance",
+            "run_id",
+            ", x.run_id",
+            $index,
+            concat!(
+                $where,
+                " AND (?8 IS NULL OR ?8 = (SELECT state FROM runs WHERE id = x.run_id))
+                  AND (?11 IS NULL OR x.trigger = ?11) AND (?12 IS NULL OR x.author = ?12)"
+            )
+        )
     };
 }
 
@@ -189,22 +203,12 @@ const READS_ALL: &str = "SELECT NOT EXISTS(
     WHERE m.user_id = ?1 AND (?2 IS NULL OR m.tenant_id = ?2) AND NOT (m.role = 3 AND u.kind = 0))";
 const NEWEST: Way = by_repo!("runs", "id", ", x.id", "runs_by_repo", "");
 const BY_STATE: Way = by_repo!("runs", "id", ", x.id", "runs_by_state", " AND x.state = ?8");
-const BY_REF: Way = by_provenance!(
-    "provenance_by_ref",
-    " AND x.ref_name = ?9 AND (?8 IS NULL OR ?8 = (SELECT state FROM runs WHERE id = x.run_id))"
-);
-const BY_PR: Way = by_provenance!(
-    "provenance_by_pr",
-    " AND x.pr_number = ?9 AND (?8 IS NULL OR ?8 = (SELECT state FROM runs WHERE id = x.run_id))"
-);
-const STARTED: Way = by_provenance!(
-    "provenance_by_actor",
-    " AND x.actor_user_id = ?9 AND (?8 IS NULL OR ?8 = (SELECT state FROM runs WHERE id = x.run_id))"
-);
-const SENT: Way = by_provenance!(
-    "provenance_by_sender",
-    " AND x.sender_id = ?10 AND (?8 IS NULL OR ?8 = (SELECT state FROM runs WHERE id = x.run_id))"
-);
+const BY_REF: Way = by_provenance!("provenance_by_ref", " AND x.ref_name = ?9");
+const BY_PR: Way = by_provenance!("provenance_by_pr", " AND x.pr_number = ?9");
+const STARTED: Way = by_provenance!("provenance_by_actor", " AND x.actor_user_id = ?9");
+const SENT: Way = by_provenance!("provenance_by_sender", " AND x.sender_id = ?10");
+const BY_AUTHOR: Way = by_provenance!("provenance_by_author", " AND x.author = ?12");
+const BY_EVENT: Way = by_provenance!("provenance_by_trigger", " AND x.trigger = ?11");
 // Hex digits sort below 'g', so a prefix and the prefix with a 'g' bound every commit it starts.
 const BY_SHA: Way = by_repo!(
     "runs",
@@ -247,6 +251,8 @@ pub fn page(
     let sender;
     let none = None::<i64>;
     let (ways, by, to): (&[Way], &dyn ToSql, &dyn ToSql) = match &filter.by {
+        None if filter.author.is_some() => (&[BY_AUTHOR], &none, &none),
+        None if filter.event.is_some() => (&[BY_EVENT], &none, &none),
         None if filter.state.is_some() => (&[BY_STATE], &none, &none),
         None => {
             let all = filter.repo.is_none()
@@ -301,7 +307,7 @@ pub fn page(
     for (way, sql) in ways.iter().enumerate() {
         next.push(conn.prepare_cached(sql.next)?);
         let mut heads = conn.prepare_cached(sql.heads)?;
-        let params: [&dyn ToSql; 10] = [
+        let params: [&dyn ToSql; 12] = [
             user,
             &Permissions::READ.bits(),
             &tenant,
@@ -312,6 +318,8 @@ pub fn page(
             &state,
             by,
             to,
+            &filter.event,
+            &filter.author,
         ];
         let used = heads.parameter_count();
         let mut rows = heads.query(&params[..used])?;
@@ -336,7 +344,7 @@ pub fn page(
         if !is_run {
             // A single source is read in one go, and of many no more than they are likely to give to the page.
             let rows = (limit + 1 - page.runs.len()).div_ceil(heap.len() + 1);
-            let params: [&dyn ToSql; 10] = [
+            let params: [&dyn ToSql; 12] = [
                 tenant,
                 repo,
                 &(rows as i64),
@@ -347,6 +355,8 @@ pub fn page(
                 &state,
                 by,
                 to,
+                &filter.event,
+                &filter.author,
             ];
             let next = &mut next[*way];
             let used = next.parameter_count();
@@ -496,8 +506,8 @@ mod tests {
             .unwrap();
             tx.prepare_cached(
                 "INSERT INTO run_provenance(run_id, tenant_id, repo_id, trigger, ref_name, pipeline_sha,
-                    pipeline_digest, pr_number, created_ms)
-                 VALUES (?1, ?2, ?3, 'push', ?4, 'x', zeroblob(16), ?5, ?6)",
+                    pipeline_digest, pr_number, created_ms, author)
+                 VALUES (?1, ?2, ?3, ?7, ?4, 'x', zeroblob(16), ?5, ?6, ?8)",
             )
             .unwrap()
             .execute(params![
@@ -506,7 +516,9 @@ mod tests {
                 repo.as_bytes(),
                 if i % 50 == 0 { "refs/heads/rare" } else { "refs/heads/main" },
                 (i % 500 == 0).then_some(7),
-                i / 10
+                i / 10,
+                if i % 100 == 0 { "schedule" } else { "push" },
+                if i % 40 == 0 { "bob" } else { "ada" }
             ])
             .unwrap();
         }
@@ -547,7 +559,17 @@ mod tests {
             ..Filter::default()
         };
         let sha = format!("{:036x}", 0);
-        let cases: [(Filter<'_>, &[Way], &[&str]); 7] = [
+        let scheduled = Filter {
+            event: Some("schedule"),
+            ..Filter::default()
+        };
+        let of_bob = Filter {
+            author: Some("bob"),
+            ..Filter::default()
+        };
+        let cases: [(Filter<'_>, &[Way], &[&str]); 9] = [
+            (scheduled, &[BY_EVENT], &["provenance_by_trigger"]),
+            (of_bob, &[BY_AUTHOR], &["provenance_by_author"]),
             (Filter::default(), &[NEWEST_OF_ALL], &["runs_by_tenant"]),
             (one, &[NEWEST], &["runs_by_repo"]),
             (failed, &[BY_STATE], &["runs_by_state"]),
@@ -653,6 +675,21 @@ mod tests {
             ..failed
         };
         assert_eq!(all(&w, w.admin, &rare, 7).len(), 100);
+        let by_event = Filter {
+            event: Some("schedule"),
+            ..Filter::default()
+        };
+        assert_eq!(all(&w, w.admin, &by_event, 7).len(), 100);
+        let both = Filter {
+            author: Some("bob"),
+            ..by_event
+        };
+        assert_eq!(all(&w, w.admin, &both, 7).len(), 50);
+        let every = Filter {
+            by: Some(By::Ref("refs/heads/main")),
+            ..both
+        };
+        assert!(all(&w, w.admin, &every, 7).is_empty());
         let one = Filter {
             repo: Some(w.repos[1]),
             by: Some(By::Pr(7)),

@@ -1270,6 +1270,8 @@ CREATE TABLE run_provenance(
     actor_user_id BLOB CHECK(actor_user_id IS NULL OR length(actor_user_id) = 16),
     group_ref TEXT CHECK(group_ref IS NULL OR length(group_ref) BETWEEN 1 AND 1024),
     sender_id INTEGER,
+    -- As the delivery says, here for its index.
+    author TEXT,
     CHECK((delivery_id IS NULL) = (provider IS NULL)),
     FOREIGN KEY(tenant_id, repo_id) REFERENCES repos(tenant_id, id)
 ) WITHOUT ROWID;
@@ -1279,6 +1281,9 @@ CREATE INDEX provenance_by_pr ON run_provenance(tenant_id, repo_id, pr_number, c
     WHERE pr_number IS NOT NULL;
 CREATE INDEX provenance_by_sender ON run_provenance(tenant_id, repo_id, sender_id, created_ms)
     WHERE sender_id IS NOT NULL;
+CREATE INDEX provenance_by_author ON run_provenance(tenant_id, repo_id, author, created_ms)
+    WHERE author IS NOT NULL;
+CREATE INDEX provenance_by_trigger ON run_provenance(tenant_id, repo_id, trigger, created_ms);
 CREATE INDEX provenance_by_actor ON run_provenance(tenant_id, repo_id, actor_user_id, created_ms)
     WHERE actor_user_id IS NOT NULL;
 -- Runs of a branch itself: a pull request and a merge group are recorded under their base branch.
