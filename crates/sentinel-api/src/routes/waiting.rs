@@ -82,6 +82,8 @@ pub(super) fn wait_reason_json(reason: &WaitReason) -> Value {
         R::Drain(machines) => of_machines("drain", machines),
         R::FairnessHold => json!({ "code": "fairness_hold" }),
         R::LocalityWait => json!({ "code": "locality_wait" }),
+        R::RunsAgain => json!({ "code": "runs_again" }),
+        R::HeldOff(machines) => of_machines("held_off", machines),
         R::Ready => json!({ "code": "ready" }),
     };
     out["text"] = json!(reason.text());
@@ -284,6 +286,7 @@ mod tests {
             (R::Capacity, "capacity"),
             (R::FairnessHold, "fairness_hold"),
             (R::LocalityWait, "locality_wait"),
+            (R::RunsAgain, "runs_again"),
             (R::Ready, "ready"),
         ] {
             let out = wait_reason_json(&reason);

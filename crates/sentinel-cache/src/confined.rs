@@ -12,6 +12,8 @@ use std::{
 pub(crate) enum Kind {
     Dir,
     File,
+    /// What the upper layer of an overlay holds where the job removed something of the lower one.
+    Whiteout,
     Other,
 }
 
@@ -21,6 +23,8 @@ pub(crate) struct Meta {
     pub mode: u32,
     pub mtime: i64,
     pub allocated: Option<u64>,
+    /// Which file this is, where it has more than one name.
+    pub shared: Option<(u64, u64)>,
 }
 
 impl Meta {
@@ -70,12 +74,17 @@ mod imp {
             .saturating_add(stat.st_mtime_nsec as i64)
     }
 
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "the field types differ per architecture"
+    )]
     fn meta(stat: &Stat) -> Meta {
         Meta {
             size: stat.st_size as u64,
             mode: stat.st_mode & 0o7777,
             mtime: mtime(stat),
             allocated: Some((stat.st_blocks as u64).saturating_mul(512)),
+            shared: (stat.st_nlink > 1).then_some((stat.st_dev as u64, stat.st_ino as u64)),
         }
     }
 
@@ -83,6 +92,7 @@ mod imp {
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::Directory => Kind::Dir,
             FileType::RegularFile => Kind::File,
+            FileType::CharacterDevice if stat.st_rdev == 0 => Kind::Whiteout,
             _ => Kind::Other,
         }
     }
@@ -104,6 +114,17 @@ mod imp {
 
         pub(crate) fn mtime(&self) -> io::Result<i64> {
             Ok(mtime(&rustix::fs::fstat(&self.fd)?))
+        }
+
+        /// Whether this directory of an upper layer hides the lower one of its name instead of adding to it. No job
+        /// can set the attribute: an overlay refuses its own names, and the layer itself is masked from the job.
+        pub(crate) fn opaque(&self) -> io::Result<bool> {
+            let mut value = [0u8; 1];
+            match rustix::fs::fgetxattr(&self.fd, "user.overlay.opaque", &mut value[..]) {
+                Ok(read) => Ok(read == 1 && value == *b"y"),
+                Err(Errno::NODATA | Errno::OPNOTSUPP | Errno::RANGE) => Ok(false),
+                Err(e) => Err(e.into()),
+            }
         }
 
         pub(crate) fn resolve(&self, rel: &Path) -> io::Result<Node> {
@@ -133,7 +154,7 @@ mod imp {
                     Err(e) if refused(e) => Node::Other,
                     Err(e) => return Err(e.into()),
                 },
-                Kind::File | Kind::Other => Node::Other,
+                Kind::File | Kind::Whiteout | Kind::Other => Node::Other,
             })
         }
 
@@ -148,7 +169,7 @@ mod imp {
                 let kind = match entry.file_type() {
                     FileType::Directory => Kind::Dir,
                     FileType::RegularFile => Kind::File,
-                    FileType::Unknown => {
+                    FileType::Unknown | FileType::CharacterDevice => {
                         match rustix::fs::statat(
                             &self.fd,
                             entry.file_name(),
@@ -245,6 +266,7 @@ mod imp {
             mode: crate::publish::file_mode(m),
             mtime: m.modified().map_or(0, crate::times::to_ns),
             allocated: None,
+            shared: None,
         }
     }
 
@@ -272,6 +294,10 @@ mod imp {
             fs::metadata(&self.path)?
                 .modified()
                 .map(crate::times::to_ns)
+        }
+
+        pub(crate) fn opaque(&self) -> io::Result<bool> {
+            Ok(false)
         }
 
         pub(crate) fn resolve(&self, rel: &Path) -> io::Result<Node> {

@@ -3,7 +3,7 @@
 use std::cmp::Reverse;
 
 use rusqlite::Connection;
-use sentinel_core::{PoolId, TenantId, WorkerId};
+use sentinel_core::{PoolId, TenantId, UnixMillis, WorkerId};
 use sentinel_protocol::negotiate::Capabilities as C;
 
 use super::{Capacity, Pick, WorkerFacts, labels_subset, runtime_fits, share_of, worker_runtime};
@@ -94,6 +94,10 @@ pub enum WaitReason {
     Capacity,
     FairnessHold,
     LocalityWait,
+    /// It was lost to a fault and rests before it runs again.
+    RunsAgain,
+    /// Every connected worker that could run it lost several jobs that others then ran.
+    HeldOff(Machines),
     Ready,
 }
 
@@ -178,7 +182,7 @@ impl WaitReason {
                 closest: Some((worker, disk)),
                 ..
             } => format!("; the closest, {}, has {}", worker.name, bytes(*disk)),
-            Self::WorkerOffline(machines) | Self::Drain(machines) => {
+            Self::WorkerOffline(machines) | Self::Drain(machines) | Self::HeldOff(machines) => {
                 let mut names: Vec<String> =
                     machines.named.iter().map(|m| m.name.clone()).collect();
                 if machines.more > 0 {
@@ -263,6 +267,13 @@ impl WaitReason {
             Self::Drain(_) => "the workers that could run it are draining".into(),
             Self::FairnessHold => "other work goes first, so that everybody gets a share".into(),
             Self::LocalityWait => "a worker that holds its caches is about to be free".into(),
+            Self::RunsAgain => {
+                "a fault ended its last attempt, and it runs again in a moment".into()
+            }
+            Self::HeldOff(_) => {
+                "the workers that could run it have lost several jobs in a row and are held off"
+                    .into()
+            }
             Self::Ready => "it starts next".into(),
         }
     }
@@ -332,6 +343,8 @@ pub(super) struct Reachable {
     pub(super) facts: WorkerFacts,
     /// The organization has a share of it.
     pub(super) shared: bool,
+    /// Its pool is the organization's own and nobody else's to use, so all that happened on it is the organization's to know.
+    pub(super) alone: bool,
 }
 
 impl Reachable {
@@ -347,7 +360,10 @@ pub(super) fn reachable(conn: &Connection, tenant: TenantId) -> Result<Vec<Reach
     let mut stmt = conn.prepare_cached(
         "SELECT w.id, w.pool_id, w.arch, w.labels, w.drain_ms IS NOT NULL, w.disk_bytes,
                 w.avail_images, w.cpu_millis, w.memory_bytes, w.capabilities, w.name,
-                g.share_cpu_millis, g.share_memory_bytes, g.share_disk_bytes
+                g.share_cpu_millis, g.share_memory_bytes, g.share_disk_bytes,
+                w.held_off_until_ms,
+                p.owner_tenant_id = t.id AND NOT EXISTS(
+                    SELECT 1 FROM pool_grants o WHERE o.pool_id = p.id AND o.tenant_id <> t.id)
          FROM workers w
          JOIN pools p ON p.id = w.pool_id
          JOIN tenants t ON t.id = ?1 AND t.active = 1
@@ -372,6 +388,7 @@ pub(super) fn reachable(conn: &Connection, tenant: TenantId) -> Result<Vec<Reach
                 arch: r.get(2)?,
                 labels: r.get(3)?,
                 draining: r.get(4)?,
+                held_off: r.get::<_, Option<i64>>(14)?.map(UnixMillis),
                 disk_bytes: size.disk_bytes,
                 avail_images: r.get(6)?,
                 cpu_millis: size.cpu_millis,
@@ -379,6 +396,7 @@ pub(super) fn reachable(conn: &Connection, tenant: TenantId) -> Result<Vec<Reach
                 runtime: worker_runtime(r.get(9)?),
             },
             shared: share.is_some(),
+            alone: r.get::<_, Option<bool>>(15)?.unwrap_or(false),
         });
     }
     Ok(out)

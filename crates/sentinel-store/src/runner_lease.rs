@@ -91,9 +91,10 @@ pub fn place(
     let facts: Option<([u8; 16], Vec<u8>, Capacity)> = tx
         .prepare_cached(
             "SELECT pool_id, labels, cpu_millis, memory_bytes, disk_bytes FROM workers
-             WHERE id = ?1 AND revoked_ms IS NULL AND drain_ms IS NULL",
+             WHERE id = ?1 AND revoked_ms IS NULL AND drain_ms IS NULL
+               AND (held_off_until_ms IS NULL OR held_off_until_ms <= ?2)",
         )?
-        .query_row([worker.as_bytes()], |r| {
+        .query_row(params![worker.as_bytes(), now.0], |r| {
             let size = Capacity {
                 cpu_millis: r.get(2)?,
                 memory_bytes: r.get(3)?,

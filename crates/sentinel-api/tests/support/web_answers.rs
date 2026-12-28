@@ -16,6 +16,9 @@ const READS: &[(&str, &str, &str)] = &[
     ("types", "Health", "/health"),
     ("types", "Grants", "/grants"),
     ("types", "SetupStatus", "/setup"),
+    ("types", "SignInWays", "/sign-in"),
+    ("types", "GithubApp", "/github/app"),
+    ("types", "GithubApp", "/tenants/acme/github/app"),
     ("types", "Repositories", "/tenants/acme/repos"),
     ("types", "RunPage", "/runs?limit=50&include=jobs,failure"),
     (

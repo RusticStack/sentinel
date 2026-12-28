@@ -239,6 +239,9 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
             "runtime",
             "outputs",
             "locks",
+            "repeatable",
+            "lost_reruns",
+            "lost_worker",
         ],
     ),
     (
@@ -261,6 +264,7 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
             "log_bytes",
             "log_expires_ms",
             "log_expired_ms",
+            "failure_class",
         ],
     ),
     ("attempt_failures", &["run_id", "attempt_id", "tenant_id"]),
@@ -295,6 +299,9 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
             "reported_cpu_millis",
             "reported_memory_bytes",
             "reported_disk_bytes",
+            "faults",
+            "fault_ms",
+            "fault_tenant",
         ],
     ),
     (
@@ -502,6 +509,15 @@ fn a_job_is_told_by_its_repository_and_its_lease_renewal_is_not() {
     assert_eq!(marks, [(here, ALL), (Scope::Load, WORKERS)]);
     fx.write(move |tx| quiet(tx, attempt));
     assert_eq!(fx.marks(), []);
+    // The job has ended, and its worker is free only once it has put away what the job left.
+    for free in ["released_ms", "freed_ms"] {
+        fx.write(move |tx| {
+            let update = format!("UPDATE attempts SET {free} = 3 WHERE id = ?1");
+            Ok(tx.execute(&update, [attempt.as_bytes()])?)
+        });
+        let marks = fx.marks();
+        assert!(marks.contains(&(Scope::Load, WORKERS)), "{free}: {marks:?}");
+    }
 }
 
 fn quiet(tx: &Transaction<'_>, attempt: AttemptId) -> Result<()> {

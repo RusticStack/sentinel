@@ -1151,7 +1151,6 @@ fn parse_run_state(name: &str) -> Option<RunState> {
         .find(|state| run_state(*state) == name)
 }
 
-/// `logs`: the reader may read logs, and with them why a job failed.
 #[derive(Deserialize)]
 struct LoginBody {
     username: String,

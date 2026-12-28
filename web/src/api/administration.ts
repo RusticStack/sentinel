@@ -342,7 +342,7 @@ export interface Backups {
 }
 
 export interface PlatformAudit {
-  events: { seq: number; at_ms: number; event: string; actor: string | null; subject: string | null; /** Missing from a controller that tells only the IDs. */ actor_name?: string | null; subject_name?: string | null; host_local: boolean; detail: string | null }[];
+  events: { seq: number; at_ms: number; event: string; actor: string | null; /** Names are null once what they name is gone. */ actor_name: string | null; /** An account, an organization, a pool or a worker. */ subject: string | null; subject_name: string | null; host_local: boolean; detail: string | null }[];
   next: number | null;
 }
 

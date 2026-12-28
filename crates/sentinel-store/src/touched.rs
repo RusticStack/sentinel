@@ -58,6 +58,7 @@ struct Rule {
 const REPO: i64 = 0;
 const WORKER: i64 = 1;
 const ACCESS: i64 = 2;
+const LOAD: i64 = 3;
 
 const RUN: &str = "0, 9, {row}.repo_id";
 const JOB: &str = "0, CASE WHEN {row}.state_code < 2 THEN 3 ELSE 1 END,
@@ -75,6 +76,10 @@ const FAILURE: &str = "0, 1, (SELECT repo_id FROM runs WHERE id = {row}.run_id)"
 const REPOSITORY: &str = "0, 8, {row}.id";
 const DAY: &str = "0, 8, {row}.repo_id";
 const MACHINE: &str = "1, 6, {row}.id";
+/// On a machine others use too, their jobs may have brought it about: then it is the platform administrators' to know.
+const HELD_OFF: &str = "(SELECT CASE WHEN p.owner_tenant_id IS NOT NULL AND NOT EXISTS(
+        SELECT 1 FROM pool_grants g WHERE g.pool_id = p.id AND g.tenant_id <> p.owner_tenant_id)
+      THEN 1 ELSE 3 END FROM pools p WHERE p.id = {row}.pool_id), 6, {row}.id";
 /// Its one kind is nobody's to see: it only makes the scope one that changed.
 const ASK_AGAIN: &str = "2, 128, NULL";
 
@@ -127,7 +132,7 @@ const RULES: &[Rule] = &[
     ),
     rule("attempts", On::Insert, HELD),
     rule("attempts", On::Delete, HELD),
-    rule("attempts", On::Update(&["released_ms"]), HELD),
+    rule("attempts", On::Update(&["released_ms", "freed_ms"]), HELD),
     rule("runner_leases", On::Insert, LEASED),
     rule(
         "runner_leases",
@@ -165,6 +170,7 @@ const RULES: &[Rule] = &[
         ]),
         MACHINE,
     ),
+    rule("workers", On::Update(&["held_off_until_ms"]), HELD_OFF),
     // A repository, pool or worker that came or went is seen by comparing what a reader may read before and after.
     rule("repos", On::Insert, ASK_AGAIN),
     rule("repos", On::Delete, ASK_AGAIN),
@@ -246,6 +252,7 @@ impl Noted {
                     REPO => id()?.map(Scope::Repo),
                     WORKER => id()?.map(Scope::Worker),
                     ACCESS => Some(Scope::Access),
+                    LOAD => Some(Scope::Load),
                     _ => None,
                 };
                 if let Some(scope) = scope {

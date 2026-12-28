@@ -65,7 +65,7 @@ A token lasts at most 90 days, so plan to replace it. No metric names an organiz
 |---|---|
 | `sentinel_jobs_waiting{state}`, `sentinel_jobs_oldest_queued_seconds` | Jobs that wait (`queued`, `blocked`) and how long the oldest ready one has |
 | `sentinel_attempts_held` | Jobs on workers now |
-| `sentinel_workers{state}` | `enrolled`, `connected`, `draining`, `no_disk` |
+| `sentinel_workers{state}` | `enrolled`, `connected`, `draining`, `no_disk`, `held_off` ([lost several jobs in a row](workers.md#a-worker-that-loses-jobs)) |
 | `sentinel_link_events_total{event}` | What happened on the connections to workers |
 | `sentinel_storage_free_bytes`, `_reserve_bytes`, `_metadata_bytes`, `_stored_bytes`, `_inflight_bytes`, `_admission_open` | The disk; `_admission_open` is 0 when new work waits for space |
 | `sentinel_storage_class_bytes{class}` | `artifacts`, `uploads`, `logs`, `remote_cache`, `worker_cache` |

@@ -89,6 +89,16 @@ impl Sandbox {
         }
     }
 
+    /// Ends every process of the job at once. What they left stays readable on the host; [`Sandbox::destroy`]
+    /// removes the sandbox itself, which takes far longer.
+    pub fn halt(&self) -> Result<()> {
+        match self {
+            Sandbox::Container(c) => c.halt(),
+            // A guest ends with its machine.
+            Sandbox::Vm(vm) => vm.halt(),
+        }
+    }
+
     pub fn destroy(self) -> Result<()> {
         match self {
             Sandbox::Container(c) => c.destroy(),

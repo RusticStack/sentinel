@@ -330,7 +330,7 @@ export function office(now = Date.now()): Office {
       at_ms: now - i * 7 * HOUR,
       action: i % 3 ? "rerun_job" : "cancel_run",
       target: i % 3 ? id("job", 22) : FAILED,
-      actor: i % 4 === 3 ? null : i % 2 ? id("usr", 2) : "usr_1",
+      actor: i % 4 === 3 ? null : i % 8 === 5 ? id("usr", 99) : i % 2 ? id("usr", 2) : "usr_1",
       via: i % 4 === 3 ? "host_local" : "session",
       client: null,
     })),
@@ -381,7 +381,9 @@ export function office(now = Date.now()): Office {
       at_ms: now - i * 3 * HOUR,
       event: ["session-created", "membership-set", "platform-override", "step-up-failed", "worker-enrollment-issued"][i % 5]!,
       actor: i % 6 === 5 ? null : "usr_1",
-      subject: i % 5 === 1 ? id("usr", 2) : null,
+      actor_name: i % 6 === 5 ? null : "Dana Okafor",
+      subject: [null, id("usr", 2), "ten_1", null, i % 2 ? "pool_shared" : "pool_gone"][i % 5]!,
+      subject_name: [null, "Mina Park", "acme", null, i % 2 ? "default" : null][i % 5]!,
       host_local: i % 6 === 5,
       detail: i % 5 === 2 ? "covering for the administrator on leave" : null,
     })),
@@ -736,7 +738,8 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       }
       const pool = it.pools.find((each) => each.id === b)!;
       if (!it.tenants.some(({ slug, active }) => slug === d && active)) return missing();
-      pool.grants = method === "PUT" ? [...pool.grants, d] : pool.grants.filter((slug) => slug !== d);
+      const others = pool.grants.filter((slug) => slug !== d);
+      pool.grants = method === "PUT" ? [...others, d] : others;
       return ok({ pool: b, granted: method === "PUT" });
     }
     if (a === "workers") {

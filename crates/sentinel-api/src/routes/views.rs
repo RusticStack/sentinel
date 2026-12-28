@@ -316,6 +316,7 @@ pub(super) fn attempt_steps(state: &State, request: &crate::http::Request, attem
         ("container_start", summary.container_start_ns),
         ("steps", summary.steps_ns),
         ("finalize", summary.finalize_ns),
+        ("settle", summary.settle_ns),
     ] {
         if let Some(ns) = value {
             timings.insert(name.to_owned(), json!(ns));
@@ -416,6 +417,9 @@ pub(super) fn workers_view(state: &State, request: &crate::http::Request, query:
                 }
                 if let Some(since) = load.draining_since {
                     worker["draining_since_ms"] = json!(since);
+                }
+                if let Some(until) = load.held_off_until {
+                    worker["held_off_until_ms"] = json!(until);
                 }
                 if let Some(bytes) = load.cache_bytes {
                     worker["cache_bytes"] = json!(bytes);

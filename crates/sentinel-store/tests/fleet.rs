@@ -15,6 +15,7 @@ use sentinel_store::{
     provenance::{self, Provenance},
     runs,
     tenancy::{self, PoolKind},
+    views,
     workers::{self, Presentation},
 };
 
@@ -859,6 +860,47 @@ fn a_member_is_told_the_same_of_a_wait_whatever_another_organization_does() {
     ] {
         assert_eq!(told_beside(theirs), alone, "{theirs:?}");
     }
+}
+
+#[test]
+fn a_member_is_told_that_a_worker_is_held_off_only_if_nobody_else_uses_it() {
+    let f = fixture();
+    let (pool, tenant) = (PoolId::new(), f.tenant);
+    f.store
+        .writer()
+        .write(move |tx| {
+            let kind = PoolKind::Dedicated(tenant);
+            tenancy::create_pool(tx, Authority::HostLocal, pool, "own", kind, NOW)
+        })
+        .unwrap();
+    let of = |pool| worker(&f, pool, 8_000, 16 << 30, 20 << 30, &[], None, &[]);
+    let (shared, own) = (of(f.pool), of(pool));
+    run(
+        &f,
+        f.tenant,
+        f.repo,
+        &single_job(1, "1GiB", "1GiB"),
+        at(2_000),
+    );
+    let until = UnixMillis::steady().0 + 60_000;
+    f.store
+        .writer()
+        .write(move |tx| Ok(tx.execute("UPDATE workers SET held_off_until_ms = ?1", [until])?))
+        .unwrap();
+    assert_eq!(told(&f, &[shared]), [WaitReason::FreeWorker]);
+    assert_matches!(&told(&f, &[own])[..], [WaitReason::HeldOff(on)] if on.named[0].id == own && on.named.len() == 1);
+    let seen = |worker, member| {
+        f.store
+            .read(|c| views::worker_load(c, worker, member))
+            .unwrap()
+            .held_off_until
+    };
+    let member = Some((tenant, None));
+    assert_eq!(
+        (seen(shared, member), seen(own, member)),
+        (None, Some(until))
+    );
+    assert_eq!(seen(shared, None), Some(until));
 }
 
 #[test]

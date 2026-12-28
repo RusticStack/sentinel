@@ -12,11 +12,14 @@ use std::{
 
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
-    Event, FailureClass, PoolId, RepoId, RunId, TenantId, UnixMillis, UserId, WorkerId,
+    PoolId, RepoId, RunId, TenantId, UnixMillis, UserId, WorkerId,
     auth::{Namespace, Permissions as P, Principal},
 };
 use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
-use sentinel_protocol::negotiate::{Arch, Capabilities, Negotiated, ProtocolVersion};
+use sentinel_protocol::{
+    negotiate::{Arch, Capabilities, Negotiated, ProtocolVersion},
+    summary::AttemptSummary,
+};
 use sentinel_store::{
     Durability, Store,
     auth::{self, Authority, NamespaceKind, provisioning},
@@ -257,12 +260,13 @@ fn drain(dir: &Path, quick: bool, shared: bool) -> Result<serde_json::Value, Str
         if held.is_empty() {
             return Err(format!("placement stalled at {} of {total}", placed.len()));
         }
+        let summary = AttemptSummary::default().encode().map_err(err("summary"))?;
         f.store
             .writer()
             .write(move |tx| {
                 for (worker, o) in held {
-                    let failed = Event::Failed(FailureClass::Preparation);
-                    dispatch::report(tx, worker, o.attempt, o.fence, failed, None, NOW, None)?;
+                    // Any other fault before the first step would put the job back in the queue.
+                    dispatch::refuse(tx, worker, o.attempt, o.fence, &summary, NOW)?;
                 }
                 Ok(())
             })

@@ -153,7 +153,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
     "attempt": "att_...", "fence": 1, "log_state": "complete", "worker": { "id": "wrk_...", "name": "build-1" },
     "timestamps": { "queued_ms": 1767000000000, "leased_ms": 1767000001200, "running_ms": 1767000003000,
                     "terminal_ms": 1767000093000 },
-    "outputs": {}, "lock_wait": null, "failure_pending": false,
+    "lost": [], "outputs": {}, "lock_wait": null, "failure_pending": false,
     "failure": { "kind": "values", "message": "assertion failed", "test": "parser::empty", "path": "src/parser.rs",
                  "line": 41, "values": [{ "label": "left", "value": "1" }, { "label": "right", "value": "2" }],
                  "log_line": 212, "end_line": 230, "no_network": null }
@@ -161,7 +161,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 }
 ```
 
-A job goes from `blocked` (waits for others) or `queued` through `offered`, `leased`, `preparing`, `running` and `finalizing` to its end. A rerun gives it a new `attempt` and raises `fence`. `usual_ms` is the median of the last passed runs of the kind. `subject`, `author` and the failure are text from outside. `actor` is there on runs a Sentinel account started.
+A job goes from `blocked` (waits for others) or `queued` through `offered`, `leased`, `preparing`, `running` and `finalizing` to its end. A rerun gives it a new `attempt` and raises `fence`. `lost` lists the attempts that an infrastructure fault ended and that the job [ran again after by itself](pipeline-schema.md#running-again-after-a-fault-repeatable), as `{attempt, failure_class}`. `usual_ms` is the median of the last passed runs of the kind. `subject`, `author` and the failure are text from outside. `actor` is there on runs a Sentinel account started.
 
 `failure` is a short account of why the job failed; `failure_pending` is true for the moment until the log was read. `kind` is `values` (compared values are known), `message` (an error was recognized) or `output` (only the log is there). `log_line` is the line that states the error, counted from 1, and null when no line does; `end_line` is where the step's output stopped. A line counts as the error only when it has a form that shells, compilers and build tools use for one, among the last 20 lines of a step that failed by its exit code. `group` is equal for failures that look the same. `no_network` is null, or a sentence that says the job had no network and what to write to give it one: when a step failed by its exit code on a worker without network for jobs, and one of its last 20 lines says that a name or a network could not be reached. It is a hint beside the failure and changes nothing else. `GET /attempts/{id}/failure` and `…/evidence` have it at the top level, and the command line prints it.
 
@@ -336,15 +336,15 @@ Org admin, unless marked.
 
 | Route | Who | |
 |---|---|---|
-| `GET /workers?tenant` | member | The organization's pools and their machines: connected or not, size, labels, and what its own jobs hold and leave. With a [share](tenancy.md#give-each-a-share) the size is the share, and a pool says `share: true` to somebody who has another organization's share of it too, so that both can be added up. Platform admins get the whole machine: every job, its disk, `kind` of the pool, `transport`, `cache_bytes`, `host_workers` |
+| `GET /workers?tenant` | member | The organization's pools and their machines: connected or not, size, labels, and what its own jobs hold and leave. With a [share](tenancy.md#give-each-a-share) the size is the share, and a pool says `share: true` to somebody who has another organization's share of it too, so that both can be added up. `held_off_until_ms` is there while a machine [has to prove itself](workers.md#a-worker-that-loses-jobs), if nobody else uses its pool. Platform admins get the whole machine: every job, its disk, `kind` of the pool, `transport`, `cache_bytes`, `host_workers` |
 | `GET /workers/{wrk}/jobs?since_ms` | member | What a machine ran in the last 30 minutes (at most 24 hours), as far as you may read it, and a total for the rest of your organizations |
 | `GET /queue?tenant&limit` | member | Waiting jobs, oldest first, each with a `reason` |
 | `POST /workers/{wrk}/drain` | platform admin | Give it no new jobs |
-| `POST /workers/{wrk}/undrain` | platform admin | |
+| `POST /workers/{wrk}/undrain` | platform admin | Give it jobs again, also when it was held off |
 
-Reasons a job waits: `dependency`, `policy`, `concurrency_limit`, `resource_lock` (held by another job), `drain`, `worker_offline`, `own_jobs` (its organization's own jobs use the machines that could run it), `free_worker` (it waits for a free one). Every reason has `text`, the same in words.
+Reasons a job waits: `dependency`, `policy`, `concurrency_limit`, `resource_lock` (held by another job), `drain`, `worker_offline`, `runs_again` (a fault ended its last attempt and it rests for a moment), `held_off` (the machines [lost several jobs in a row](workers.md#a-worker-that-loses-jobs)), `own_jobs` (its organization's own jobs use the machines that could run it), `free_worker` (it waits for a free one). Every reason has `text`, the same in words.
 
-Platform admins get the exact reason instead of the last two: `capacity`, `fairness_hold` (others are first), `locality_wait` (a machine with its caches is about to be free), `storage` (the controller's disk is too full; also as `placement_paused`), and `ready` when it starts next. To anybody else these would tell of [other organizations](tenancy.md).
+Platform admins get the exact reason instead of the last two: `capacity`, `fairness_hold` (others are first), `locality_wait` (a machine with its caches is about to be free), `storage` (the controller's disk is too full; also as `placement_paused`), and `ready` when it starts next. They get `held_off` for every machine; others only for machines nobody else uses, and `free_worker` otherwise. To anybody else these would tell of [other organizations](tenancy.md).
 
 When no machine fits, waiting does not help, and the reason says what was asked and what there is. It speaks only of machines in pools the organization may use:
 
@@ -357,7 +357,7 @@ When no machine fits, waiting does not help, and the reason says what was asked 
 | `no_matching_worker` | `cpu_millis` and `memory_bytes` asked, `closest` with its own, and `cpu_short` and `memory_short` between the two |
 | `disk_short` | `disk_bytes` asked. Platform admins also get `disk_short` and `closest` in the same way |
 
-`closest` is null when no machine comes near or none has stated its size. `worker_offline` and `drain` name the `workers` that could run the job, at most eight, and count the rest in `more`.
+`closest` is null when no machine comes near or none has stated its size. `worker_offline`, `drain` and `held_off` name the `workers` that could run the job, at most eight, and count the rest in `more`.
 
 ### Administer the deployment
 
@@ -374,7 +374,7 @@ Platform admin.
 | `POST /admin/registrations/{usr}/approve\|reject` | Rejecting an approved account needs step-up |
 | `GET\|PUT /admin/policy` | `{registration, installation_binding}`. `PUT`: step-up |
 | `GET\|PATCH /admin/settings` | The [settings](configuration.md#settings), their defaults, and what follows from the disk. `PATCH` takes what to change; `null` returns one to its default. Step-up |
-| `GET /admin/audit?before&limit` | |
+| `GET /admin/audit?before&limit` | `subject` is the account, organization, pool or worker an event is about. `actor_name` and `subject_name` are what these are called now, null once they are gone |
 | `GET /admin/storage` | The disk, what is stored, the limits, and what was removed since the start |
 | `GET /admin/backups` | |
 | `POST /admin/backups` | Back up now → `202`; `conflict` while one runs or when none is configured |

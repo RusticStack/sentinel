@@ -9,7 +9,7 @@ use sentinel_core::{
 
 use crate::{
     Error, Result, Store,
-    local_auth::{Event, audit, audit_flood, record_flood},
+    local_auth::{About, Event, audit, audit_about, audit_flood, record_flood},
 };
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -1260,11 +1260,11 @@ pub fn bind_installation(
     if bound == 0 {
         return Err(Error::Conflict);
     }
-    audit(
+    audit_about(
         tx,
         Event::InstallationBound,
         Some(principal.user),
-        None,
+        About::Tenant(tenant),
         false,
         None,
     )
@@ -1333,7 +1333,14 @@ pub fn bind_installation_trusted(
     if bound == 0 {
         return Err(Error::Conflict);
     }
-    audit(tx, Event::InstallationBound, None, None, true, None)
+    audit_about(
+        tx,
+        Event::InstallationBound,
+        None,
+        About::Tenant(tenant),
+        true,
+        None,
+    )
 }
 
 pub fn installation_tenant(

@@ -1735,6 +1735,17 @@ fn what_another_organization_does_is_heard_by_nobody_else() {
     assert_eq!(shown(), before, "while its job runs on the machine of both");
     world.fail(attempt, fence);
     assert_eq!(shown(), before, "after it");
+    // Jobs were lost there, which may have been A's.
+    let (worker, until) = (world.worker, UnixMillis::steady().0 + 60_000);
+    let held_off = |until: Option<i64>| {
+        world.write(move |tx| {
+            let hold = "UPDATE workers SET held_off_until_ms = ?2 WHERE id = ?1";
+            Ok(tx.execute(hold, rusqlite::params![worker.as_bytes(), until])?)
+        })
+    };
+    held_off(Some(until));
+    assert_eq!(shown(), before, "while the machine is held off");
+    held_off(None);
     // Somebody fills the disk of all.
     let disk = |free: u64| {
         let marks = space::Watermarks {

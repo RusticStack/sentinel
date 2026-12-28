@@ -13,6 +13,8 @@ export interface AmountRow {
   whole?: boolean;
   /** 0 is "no limit", which is a choice of its own; `sized` where null follows the disk. */
   quota?: "sized" | "limit";
+  /** Seconds, shown in hours where they are whole ones. */
+  time?: boolean;
   /** What a smaller value deletes. */
   deletes?: "Logs" | "Artifacts";
 }
@@ -32,7 +34,7 @@ export const STORAGE_ROWS: AmountRow[] = [
 ];
 
 export const BACKUP_ROWS: AmountRow[] = [
-  { key: "backup.interval_secs", label: "Make one every", unit: 60, after: "min", least: 300, most: 604_800 },
+  { key: "backup.interval_secs", label: "Make one every", unit: 60, after: "min", least: 300, most: 604_800, time: true },
   { key: "backup.keep", label: "Keep the newest", hint: "Older ones are deleted after each backup.", unit: 1, after: "", least: 1, most: 1000, whole: true },
 ];
 
@@ -48,6 +50,20 @@ export type AllTyped = Record<string, Typed>;
 export function valueOf(settings: PlatformSettings, key: AmountRow["key"]): number | null {
   const [group, name] = key.split(".") as ["storage", "soft_percent"];
   return settings[group][name];
+}
+
+/** 21,600 s are 6 h rather than 360 min. */
+const inHours = (secs: number | null) => secs !== null && secs > 0 && secs % HOUR === 0;
+
+/** The row in the unit in which its value now is a plain number. */
+export function rowOf(row: AmountRow, settings: Settings): AmountRow {
+  return row.time && inHours(valueOf(settings.settings, row.key)) ? { ...row, unit: HOUR, after: "h" } : row;
+}
+
+/** An amount with its unit, as a sentence says it. */
+export function inWords(row: AmountRow, value: number): string {
+  const { unit, after } = row.time ? (inHours(value) ? { unit: HOUR, after: "h" } : { unit: 60, after: "min" }) : row;
+  return `${shown(value, unit)}${after === "%" ? "%" : after ? ` ${after}` : ""}`;
 }
 
 /** An empty field stands for the default, which it shows as its placeholder. */
@@ -66,6 +82,7 @@ export interface ReadRows {
   deletes: { what: "Logs" | "Artifacts"; ms: number }[];
 }
 
+/** `rows` in the units in which they were typed, as `rowOf` gives them. */
 export function readRows(rows: AmountRow[], typed: AllTyped, of: Settings): ReadRows {
   const problems: Record<string, string> = {};
   const deletes: ReadRows["deletes"] = [];
@@ -80,7 +97,7 @@ export function readRows(rows: AmountRow[], typed: AllTyped, of: Settings): Read
     else if (choice === "none") value = 0;
     else if (!text.trim() && !row.quota) value = standard;
     else {
-      const parsed = amount(text, { unit: row.unit, least: row.least, most: row.most, whole: row.whole, current: now });
+      const parsed = amount(text, { unit: row.unit, least: row.least, most: row.most, whole: row.whole, current: now, say: row.time ? (value) => inWords(row, value) : undefined });
       if (!parsed.ok) {
         problems[row.key] = parsed.error;
         continue;

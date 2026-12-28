@@ -157,6 +157,7 @@ mod tests {
             cache: Vec::new(),
             artifacts: Vec::new(),
             locks: Vec::new(),
+            repeatable: false,
             secrets: Vec::new(),
             registry_auth: None,
             outputs: Vec::new(),

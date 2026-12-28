@@ -38,7 +38,7 @@ The organization then sees machines of exactly that size. Its jobs are placed wi
 
 **On a shared pool without shares**
 
-- A job waits although the organization's own jobs leave room. The reason it is given is "waiting for a free worker", which is the same for everything others can cause.
+- A job waits although the organization's own jobs leave room. The reason it is given is "waiting for a free worker", which is the same for everything others can cause, a machine that is [held off](workers.md#a-worker-that-loses-jobs) included.
 - Free disk moves without its doing, so a job that asks for much disk can be told that no worker has as much.
 
 **On any machine that others use, with shares too**

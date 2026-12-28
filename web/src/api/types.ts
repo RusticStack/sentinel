@@ -182,6 +182,8 @@ export interface Job {
   fence: number;
   outputs: Record<string, string>;
   lock_wait: string | null;
+  /** Attempts lost to infrastructure faults that the job was run again after by itself, newest first. */
+  lost: { attempt: AttemptId; failure_class: string }[];
   timestamps: JobTimes;
   /** Of the newest attempt. */
   worker: { id: string; name: string } | null;

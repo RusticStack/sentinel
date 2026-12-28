@@ -4,11 +4,11 @@ import { lazy, type ReactNode, Suspense, useState } from "react";
 import type { Secret, SecretBinding } from "@/api/administration";
 import { useChange, why } from "@/components/form/use-change";
 import { type Column, DataTable } from "@/components/table/data-table";
-import { type MenuEntry, RowMenu, useRowMenu } from "@/components/table/row-menu";
 import { Ago } from "@/components/time/elapsed";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Empty } from "@/components/ui/empty";
 import { EllipsisIcon, KeyRoundIcon, ListEndIcon, PencilIcon, Trash2Icon } from "@/components/ui/icons";
+import { MenuButton, type MenuEntry } from "@/components/ui/menu-button";
 import { NativeSelect } from "@/components/ui/native-select";
 import { organizationHref } from "@/lib/places";
 import type { SecretQuestion } from "./secret-dialogs";
@@ -75,7 +75,6 @@ interface Line {
 
 export function SecretTable({ given: allowed, ...view }: SecretsView & { /** For the organization's own: the repositories that may use each, by name; missing where it was not read. */ given: Record<string, { names: string[]; more: boolean }> }) {
   const { slug, repo, secrets, bindings, shared } = view;
-  const menu = useRowMenu();
   const { send } = useChange();
   const [ask, dialog] = useQuestions(view);
   const [deleting, setDeleting] = useState<Secret | null>(null);
@@ -87,7 +86,6 @@ export function SecretTable({ given: allowed, ...view }: SecretsView & { /** For
   const lines: Line[] = live.map((secret) => ({ key: secret.id, name: secret.name, secret, given: of(secret.name, bindings) }));
   const used: Line[] = [...new Set(foreign.map(({ name }) => name))].map((name) => ({ key: `shared ${name}`, name, secret: shared.find((each) => each.name === name) ?? null, given: of(name, foreign) }));
   const gone: Line[] = secrets.filter(({ active }) => !active).map((secret) => ({ key: secret.id, name: secret.name, secret, given: bindings.filter((each) => each.secret === secret.id) }));
-  const chosen = [...lines, ...used].find(({ key }) => key === menu.at?.key);
 
   const columns: Column<Line>[] = [
     {
@@ -145,11 +143,11 @@ export function SecretTable({ given: allowed, ...view }: SecretsView & { /** For
       width: "w-14",
       align: "end",
       phone: "menu",
-      cell: ({ key, name, secret }) =>
-        secret && !secret.active ? null : (
-          <Button variant="ghost" size="icon-sm" className="-my-1 -mr-1.5 align-middle" aria-label={`More about ${name}`} {...menu.trigger(key)}>
+      cell: (line) =>
+        line.secret && !line.secret.active ? null : (
+          <MenuButton items={() => entries(line)} aria-label={`More about ${line.name}`} className={buttonVariants({ variant: "ghost", size: "icon-sm", className: "-my-1 -mr-1.5 align-middle" })}>
             <EllipsisIcon />
-          </Button>
+          </MenuButton>
         ),
     },
   ];
@@ -166,12 +164,12 @@ export function SecretTable({ given: allowed, ...view }: SecretsView & { /** For
     const mine = secret !== null && own.has(secret.id);
     const icon = "size-4 text-muted-foreground";
     return [
-      ...(repo ? [{ kind: "action", label: "Jobs that get it", icon: <ListEndIcon className={icon} />, onSelect: () => ask({ of: "jobs", name, shared: !mine }) } as const] : [{ kind: "action", label: "Repositories that may use it", icon: <ListEndIcon className={icon} />, onSelect: () => ask({ of: "repositories", name }) } as const]),
+      ...(repo ? [{ label: "Jobs that get it", icon: <ListEndIcon className={icon} />, onSelect: () => ask({ of: "jobs", name, shared: !mine }) } as const] : [{ label: "Repositories that may use it", icon: <ListEndIcon className={icon} />, onSelect: () => ask({ of: "repositories", name }) } as const]),
       ...(mine
         ? ([
-            { kind: "action", label: "Replace the value", icon: <PencilIcon className={icon} />, onSelect: () => ask({ of: "set", name }) },
-            { kind: "line" },
-            { kind: "action", danger: true, label: "Delete", icon: <Trash2Icon className="size-4" />, onSelect: () => setDeleting(secret) },
+            { label: "Replace the value", icon: <PencilIcon className={icon} />, onSelect: () => ask({ of: "set", name }) },
+            "separator",
+            { danger: true, label: "Delete", icon: <Trash2Icon className="size-4" />, onSelect: () => setDeleting(secret) },
           ] as const)
         : []),
     ];
@@ -197,7 +195,6 @@ export function SecretTable({ given: allowed, ...view }: SecretsView & { /** For
         </Empty>
       )}
       {useShared && any ? <div className="px-(--gutter) py-3">{useShared}</div> : null}
-      {chosen ? <RowMenu menu={menu} align="end" label={`More about ${chosen.name}`} entries={entries(chosen)} /> : null}
       {dialog}
       <Suspense fallback={null}>
         {deleting ? (

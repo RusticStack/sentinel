@@ -122,7 +122,10 @@ pub struct AttemptSummary {
     pub image_present: Option<bool>,
     pub container_start_ns: Option<u64>,
     pub steps_ns: Option<u64>,
+    /// From the last step to the verdict.
     pub finalize_ns: Option<u64>,
+    /// From the verdict until the worker was done with the attempt; absent until it said so.
+    pub settle_ns: Option<u64>,
     pub steps: Vec<StepRecord>,
     pub caches: Vec<CacheRecord>,
     /// Present for microVM attempts only.
@@ -146,7 +149,45 @@ pub enum SummaryError {
     TooLarge,
 }
 
+/// What a worker learned about an attempt after its verdict, while it put away what the job left. It never says
+/// anything about the outcome.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settlement {
+    /// The summary's cache records again, now with what publishing each cache came to.
+    pub caches: Vec<CacheRecord>,
+    pub settle_ns: Option<u64>,
+}
+
+impl Settlement {
+    pub fn encode(&self) -> Result<Vec<u8>, SummaryError> {
+        if self.caches.len() > MAX_CACHE_RECORDS {
+            return Err(SummaryError::TooLarge);
+        }
+        let out = postcard::to_allocvec(self).map_err(|_| SummaryError::Encode)?;
+        if out.len() > MAX_SUMMARY_BYTES {
+            return Err(SummaryError::TooLarge);
+        }
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, SummaryError> {
+        if bytes.len() > MAX_SUMMARY_BYTES {
+            return Err(SummaryError::TooLarge);
+        }
+        let settlement: Self = postcard::from_bytes(bytes).map_err(|_| SummaryError::Decode)?;
+        if settlement.caches.len() > MAX_CACHE_RECORDS {
+            return Err(SummaryError::TooLarge);
+        }
+        Ok(settlement)
+    }
+}
+
 impl AttemptSummary {
+    pub fn settle(&mut self, settlement: Settlement) {
+        self.caches = settlement.caches;
+        self.settle_ns = settlement.settle_ns;
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, SummaryError> {
         if self.steps.len() > MAX_STEP_RECORDS
             || self.caches.len() > MAX_CACHE_RECORDS
@@ -235,6 +276,7 @@ mod tests {
             container_start_ns: Some(3),
             steps_ns: Some(4),
             finalize_ns: Some(5),
+            settle_ns: Some(6),
             steps: vec![
                 StepRecord {
                     index: 0,
