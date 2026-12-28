@@ -337,13 +337,13 @@ Org admin, unless marked.
 
 | Route | Who | |
 |---|---|---|
-| `GET /workers?tenant` | member | The organization's pools and their machines: connected or not, size, free capacity, labels |
+| `GET /workers?tenant` | member | The organization's pools and their machines: connected or not, size, free capacity, labels. `held_off_until_ms` is there while a machine [has to prove itself](workers.md#a-worker-that-loses-jobs) |
 | `GET /workers/{wrk}/jobs?since_ms` | member | What a machine ran in the last 30 minutes (at most 24 hours), as far as you may read it, and a total for the rest |
 | `GET /queue?tenant&limit` | member | Waiting jobs, oldest first, each with a `reason` |
 | `POST /workers/{wrk}/drain` | platform admin | Give it no new jobs |
-| `POST /workers/{wrk}/undrain` | platform admin | |
+| `POST /workers/{wrk}/undrain` | platform admin | Give it jobs again, also when it was held off |
 
-Reasons a job waits: `dependency`, `policy`, `concurrency_limit`, `resource_lock` (held by another job), `fairness_hold` (others are first), `locality_wait` (a machine with its caches is about to be free), `capacity`, `drain`, `worker_offline`, `storage` (the controller's disk is too full). `ready` means that it starts next. Every reason has `text`, the same in words.
+Reasons a job waits: `dependency`, `policy`, `concurrency_limit`, `resource_lock` (held by another job), `fairness_hold` (others are first), `locality_wait` (a machine with its caches is about to be free), `runs_again` (a fault ended its last attempt and it rests for a moment), `capacity`, `drain`, `held_off` (the machines [lost several jobs in a row](workers.md#a-worker-that-loses-jobs)), `worker_offline`, `storage` (the controller's disk is too full). `ready` means that it starts next. Every reason has `text`, the same in words.
 
 When no machine fits, waiting does not help, and the reason says what was asked and what there is. It speaks only of machines in pools the organization may use:
 
@@ -356,7 +356,7 @@ When no machine fits, waiting does not help, and the reason says what was asked 
 | `no_matching_worker` | `cpu_millis` and `memory_bytes` asked, `closest` with its own, and `cpu_short` and `memory_short` between the two |
 | `disk_short` | `disk_bytes`, `disk_short` and `closest` in the same way |
 
-`closest` is null when no machine comes near or none has stated its size. `worker_offline` and `drain` name the `workers` that could run the job, at most eight, and count the rest in `more`.
+`closest` is null when no machine comes near or none has stated its size. `worker_offline`, `drain` and `held_off` name the `workers` that could run the job, at most eight, and count the rest in `more`.
 
 ### Administer the deployment
 

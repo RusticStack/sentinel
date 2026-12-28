@@ -692,6 +692,8 @@ pub struct WorkerLoad {
     pub held: Capacity,
     pub labels: Vec<String>,
     pub draining_since: Option<i64>,
+    /// Until when it gets no job because it lost several in a row; past it, it gets one at a time until one starts.
+    pub held_off_until: Option<i64>,
     pub cache_bytes: Option<u64>,
     pub host_workers: Option<u64>,
 }
@@ -702,7 +704,8 @@ pub fn worker_load(conn: &Connection, worker: WorkerId) -> Result<WorkerLoad> {
             "SELECT cpu_millis, memory_bytes, disk_bytes, labels, drain_ms, cache_bytes,
                 CASE WHEN host_id IS NULL THEN NULL
                      ELSE (SELECT COUNT(*) FROM workers h
-                           WHERE h.host_id = w.host_id AND h.revoked_ms IS NULL) END
+                           WHERE h.host_id = w.host_id AND h.revoked_ms IS NULL) END,
+                held_off_until_ms
              FROM workers w WHERE id = ?1 AND revoked_ms IS NULL",
         )?
         .query_row([worker.as_bytes()], |r| {
@@ -714,6 +717,7 @@ pub fn worker_load(conn: &Connection, worker: WorkerId) -> Result<WorkerLoad> {
                 r.get::<_, Option<i64>>(4)?,
                 r.get::<_, i64>(5)?,
                 r.get::<_, Option<i64>>(6)?,
+                r.get::<_, Option<i64>>(7)?,
             ))
         })
         .optional()?
@@ -748,6 +752,7 @@ pub fn worker_load(conn: &Connection, worker: WorkerId) -> Result<WorkerLoad> {
         },
         labels,
         draining_since: row.4,
+        held_off_until: row.7,
         // 0 is the column's "never reported", not an empty cache.
         cache_bytes: u64::try_from(row.5).ok().filter(|b| *b > 0),
         host_workers: row.6.and_then(|n| u64::try_from(n).ok()),

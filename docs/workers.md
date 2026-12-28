@@ -99,6 +99,12 @@ The controller decides how much of a machine it uses. A machine reports its size
 
 A lower limit never stops running work: the machine gets nothing new until what it holds fits. By default the machine expected to finish first gets the job. With `placement_order` set to `priority` in the [settings](configuration.md#settings) a higher priority goes first. Neither gives a job to a machine that lacks its architecture, isolation, labels, pool or room. `GET /api/v1/admin/placement` shows the order and what decided it.
 
+## A worker that loses jobs
+
+When a job is lost on a worker and then starts on another one, the fault was the worker's. After three such jobs in a row, with none of its own that started in between, it is held off: it gets no job for a minute, then one at a time. As soon as the steps of one start, it works as before. Each further loss holds it off longer, up to ten minutes. The worker list says so (`held_off_until_ms`), and so do the jobs that wait for it and the metric `sentinel_workers{state="held_off"}`. Look at the worker's journal for the cause. `workers undrain` gives it jobs again at once.
+
+On a shared pool the losses have to be of different organizations, so that none can have a worker held off alone.
+
 ## Upgrade
 
 Upgrade the controller first. The page marks workers of another release; on each one run:

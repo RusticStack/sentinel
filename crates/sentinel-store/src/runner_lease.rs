@@ -89,9 +89,12 @@ pub fn place(
     let facts: Option<([u8; 16], Vec<u8>)> = tx
         .prepare_cached(
             "SELECT pool_id, labels FROM workers
-             WHERE id = ?1 AND revoked_ms IS NULL AND drain_ms IS NULL",
+             WHERE id = ?1 AND revoked_ms IS NULL AND drain_ms IS NULL
+               AND (held_off_until_ms IS NULL OR held_off_until_ms <= ?2)",
         )?
-        .query_row([worker.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row(params![worker.as_bytes(), now.0], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .optional()?;
     let Some((pool, labels)) = facts else {
         return Ok(None);
