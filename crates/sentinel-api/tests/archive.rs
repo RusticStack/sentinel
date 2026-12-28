@@ -270,19 +270,22 @@ fn publish(d: &Deployment, name: &str, bodies: &[(&str, Vec<u8>)], retain_ms: i6
         staged.push(one);
     }
     let listed = entries.clone();
+    // Synced to disk before the transaction: a write to the store waits for its answer only so long.
+    let manifest = objects
+        .stage_manifest(
+            tenant,
+            Kind::Artifact,
+            &artifacts::manifest_name(job, &name),
+            &listed,
+        )
+        .unwrap();
     let artifact = store
         .writer()
         .write(move |tx| {
             for one in &staged {
                 objects.commit(tx, one)?;
             }
-            let version = objects.commit_manifest(
-                tx,
-                tenant,
-                Kind::Artifact,
-                &artifacts::manifest_name(job, &name),
-                &listed,
-            )?;
+            let version = objects.commit_staged_manifest(tx, manifest)?;
             artifacts::record(
                 tx,
                 tenant,
