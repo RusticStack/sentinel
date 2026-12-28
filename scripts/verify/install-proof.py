@@ -2,16 +2,17 @@
 """Proves the installers on real machines: disposable virtual machines with the distributions' own cloud images.
 
     scripts/verify/install-proof.py packages DIR [--tcg]
-    scripts/verify/install-proof.py run DIR [--distro NAME]... [--only STEP,..] [--tcg]
+    scripts/verify/install-proof.py run DIR [--distro NAME]... [--proxy nginx] [--only STEP,..] [--tcg]
 
 "packages" builds the packages the proof installs, from the commit that is checked out: DIR/one is this release, DIR/two
-the next one, with a migration more, and DIR/half one whose second migration fails after the first was applied. The guest
-kernel (docs/releasing.md#microvm-assets) has to be in DIR/assets, except with --tcg, which leaves microVMs out.
+the next build of the same version, with a migration more, and DIR/half one whose second migration fails after the first was applied. --tcg
+leaves microVMs out.
 
 "run" starts a controller's machine and a worker's machine per distribution and takes them through installation, a first
 run, a reboot, upgrades and removal, the way docs/onboarding.md tells an owner to. It needs rootless Podman and
 /dev/kvm. QEMU and the other tools are in a container, so the host gets no package, no bridge and no root process. The
-machines share a network of their own and reach the internet through QEMU. --tcg emulates the processor where there is no
+machines reach the internet through QEMU, and nothing reaches the worker's: it has outgoing connections only. With --proxy
+nginx, the controller's machine serves another site on ports 80 and 443 already, and Sentinel is added to that server. --tcg emulates the processor where there is no
 /dev/kvm, which is many times slower.
 
 Images are checked against the checksums their distribution publishes and kept in DIR/images, 6 GiB at most. What every
@@ -63,7 +64,6 @@ RUN apt-get update && apt-get install --yes --no-install-recommends \\
     && rm -rf /var/lib/apt/lists/* && useradd --create-home --shell /bin/sh git && usermod -p '*' git && mkdir -p /run/sshd
 """
 NAME = "ci.example.com"
-SERVER, WORKER = "192.168.77.10", "192.168.77.11"
 KVM = 3
 PASSWORD = "correct horse battery staple"
 
@@ -78,23 +78,24 @@ def sh(*command, **options):
 def packages(out: Path, microvm: bool):
     out.mkdir(parents=True, exist_ok=True)
     assets = ["--assets", out / "assets"]
-    if not any((out / "assets").glob("node-*")):
-        sh("scripts/release/package.sh", "fetch-assets", *assets, cwd=ROOT)
+    if not microvm:
+        assets.append("--skip-microvm")
+    sh("scripts/release/package.sh", "fetch-assets", *assets, cwd=ROOT)
     build = ["scripts/release/package.sh", "build", *assets]
     if not microvm:
-        build += ["--skip-microvm", "--skip-agent"]
+        build.append("--skip-agent")
     sh(*build, "--out", out / "one", cwd=ROOT)
     source = out / "source"
     shutil.rmtree(source, ignore_errors=True)
     sh("git", "clone", "--quiet", ROOT, source)
-    version = change(source, "1", "CREATE TABLE proof(id INTEGER PRIMARY KEY) STRICT;")
+    change(source, "1", "CREATE TABLE proof(id INTEGER PRIMARY KEY) STRICT;")
     sh(*build, "--out", out / "two", cwd=source)
     change(source, "2", "CREATE TABLE proof_too(id INTEGER) STRICT; INSERT INTO missing VALUES (1);")
     sh("cargo", "build", "--locked", "--release", "-p", "sentinel", "--features", "server", cwd=source)
     half = out / "half"
     shutil.rmtree(half, ignore_errors=True)
     half.mkdir()
-    name = f"sentinel-{version}-{ARCH}-linux-server"
+    name = next((out / "two").glob("*-linux-server.tar.gz")).name.removesuffix(".tar.gz")
     sh("tar", "-xzf", out / "two" / f"{name}.tar.gz", "-C", half)
     target = Path(os.environ.get("CARGO_TARGET_DIR", source / "target"))
     shutil.copy(target / "release/sentinel", half / name / "bin/sentinel")
@@ -103,22 +104,14 @@ def packages(out: Path, microvm: bool):
     print("packages are in", out)
 
 
-def change(source: Path, patch: str, sql: str) -> str:
-    """Makes the checkout the release after this one, with one more migration."""
+def change(source: Path, patch: str, sql: str):
+    """Commits one more migration. The version stays, as it does between two builds of one's own."""
     schema = source / "crates/sentinel-store/src/schema.rs"
     text = schema.read_text()
     changed = re.sub(r"(MIGRATIONS: &\[&str\] = &\[.*?)\];", lambda m: f"{m[1]}, {json.dumps(sql)}];", text, count=1, flags=re.S)
     assert changed != text
     schema.write_text(changed)
-    cargo = source / "Cargo.toml"
-    text = cargo.read_text()
-    version = re.search(r'\[workspace\.package\][^\[]*?\nversion *= *"([0-9.]+)', text)[1]
-    new = f"{version.rsplit('.', 1)[0]}.{int(version.rsplit('.', 1)[1]) + 1}"
-    text = re.sub(r'(\[workspace\.package\][^\[]*?\nversion *= *")[^"]*', lambda m: m[1] + new, text, count=1)
-    cargo.write_text(text)
-    sh("cargo", "update", "--workspace", "--offline", cwd=source)
     sh("git", "-c", "user.name=proof", "-c", "user.email=proof@example.invalid", "commit", "--quiet", "--all", "-m", f"proof {patch}", cwd=source)
-    return new
 
 
 # --- the host ---------------------------------------------------------------------------------------------------------
@@ -199,7 +192,7 @@ def say(text: str):
 class Machine:
     """One virtual machine, with an owner who may use sudo, as cloud images come."""
 
-    def __init__(self, work: Path, record: Path, image: Path, name: str, address: str, port: int, tcg: bool, forwards=(), cpus=2, memory=4096):
+    def __init__(self, work: Path, record: Path, image: Path, name: str, port: int, tcg: bool, forwards=(), cpus=2, memory=4096):
         self.name, self.port, self.record, self.tcg = name, port, record, tcg
         self.dir = work / name
         self.dir.mkdir()
@@ -208,24 +201,21 @@ class Machine:
             sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", self.key)
         disk, seed = self.dir / "disk.qcow2", self.dir / "seed.iso"
         sh("qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", image, disk, "30G")
-        number = address.rsplit(".", 1)[1]
-        out, lan = f"52:54:00:77:01:{number}", f"52:54:00:77:02:{number}"
+        mac = "52:54:00:77:01:10"
         (self.dir / "meta-data").write_text(f"instance-id: {name}\nlocal-hostname: {name}\n")
         (self.dir / "user-data").write_text("#cloud-config\n" + json.dumps({
             "users": [{"name": "owner", "shell": "/bin/bash", "sudo": "ALL=(ALL) NOPASSWD:ALL",
                        "ssh_authorized_keys": [self.key.with_suffix(".pub").read_text().strip()]}],
             "ssh_pwauth": False,
-            # Stands in for the DNS records an owner makes. git.example.com is this container.
-            "bootcmd": [f"grep -q {NAME} /etc/hosts || printf '{SERVER} {NAME}\\n10.0.2.2 git.example.com\\n' >>/etc/hosts"],
+            # Stands in for the DNS records an owner makes: 10.0.2.2 is this container, which has the Git server and passes
+            # the controller's ports on.
+            "bootcmd": [f"grep -q {NAME} /etc/hosts || echo '10.0.2.2 {NAME} git.example.com' >>/etc/hosts"],
         }))
         (self.dir / "network-config").write_text(json.dumps({"version": 2, "ethernets": {
-            "out": {"match": {"macaddress": out}, "set-name": "out", "dhcp4": True},
-            "lan": {"match": {"macaddress": lan}, "set-name": "lan", "addresses": [f"{address}/24"]},
+            "out": {"match": {"macaddress": mac}, "set-name": "out", "dhcp4": True},
         }}))
         sh("xorriso", "-as", "mkisofs", "-quiet", "-volid", "cidata", "-joliet", "-rock", "-output", seed,
            *(self.dir / f for f in ("meta-data", "user-data", "network-config")), stderr=subprocess.DEVNULL)
-        link = work / "lan"
-        end = ("stream,id=lan,server=on" if address == SERVER else "stream,id=lan,server=off,reconnect-ms=1000")
         forward = "".join(f",hostfwd=tcp:127.0.0.1:{a}-:{b}" for a, b in [(port, 22), *forwards])
         if ARCH == "x86_64":
             command = ["qemu-system-x86_64", "-machine", "q35"]
@@ -235,8 +225,7 @@ class Machine:
         command += [
             "-smp", str(cpus), "-m", str(memory), "-display", "none", "-serial", f"file:{record / (name + '.console')}",
             "-drive", f"file={disk},if=virtio,discard=unmap", "-drive", f"file={seed},if=virtio,format=raw,readonly=on",
-            "-netdev", f"user,id=out{forward}", "-device", f"virtio-net-pci,netdev=out,mac={out}",
-            "-netdev", f"{end},addr.type=unix,addr.path={link}", "-device", f"virtio-net-pci,netdev=lan,mac={lan}",
+            "-netdev", f"user,id=out{forward}", "-device", f"virtio-net-pci,netdev=out,mac={mac}",
             "-device", "virtio-rng-pci", "-qmp", f"unix:{self.dir / 'qmp'},server=on,wait=off",
         ]
         self.started = time.monotonic()
@@ -399,11 +388,9 @@ class Proof:
             os.chmod(work, 0o755)
             self.git_server()
             both = (self.work, self.record, base)
-            self.server = Machine(*both, "controller", SERVER, 2210, self.args.tcg, forwards=[(443, 443), (7443, 7443)], memory=1536 if self.args.tcg else 4096)
-            # QEMU makes the network when the first machine starts.
-            time.sleep(1)
+            self.server = Machine(*both, "controller", 2210, self.args.tcg, forwards=[(443, 443), (7443, 7443)], memory=1536 if self.args.tcg else 4096)
             memory = 2048 if self.args.tcg else 6144
-            self.worker = Machine(*both, "build-1", WORKER, 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, memory=memory)
+            self.worker = Machine(*both, "build-1", 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, memory=memory)
             try:
                 if self.step("start", self.start) and self.step("server", self.install_server) and self.step("worker", self.install_worker):
                     for name in ("job", "network", "microvm", "reboot", "upgrade", "remove"):
@@ -445,11 +432,53 @@ class Proof:
             say(f"{machine.name} answers {time.monotonic() - machine.started:.0f} s after its start")
         self.system = self.server.ok("uname -r; systemctl --version | head -1; ldd --version 2>&1 | head -1; getenforce 2>/dev/null || true; systemd-detect-virt")
         self.show("a fresh machine, systemd as PID 1", self.server.ok("cat /proc/1/comm").strip() == "systemd", self.system)
+        if self.args.proxy == "nginx":
+            self.other_site()
         self.clean = {m.name: m.files() for m in (self.server, self.worker)}
         archive = next((Path("/data") / "one").glob("*-linux-server.tar.gz"))
         self.archive = archive.name
         self.server.put(archive, archive.name)
         self.clock = time.monotonic()
+
+    def other_site(self):
+        """nginx with a site of its own, and an authority of the owner's that signed for both names."""
+        self.server.ok("(command -v apt-get >/dev/null && sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq -y nginx openssl || sudo dnf install -qy nginx openssl) >/dev/null 2>&1")
+        self.server.ok(f"""set -e; cd "$(mktemp -d)"
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj '/CN=The owner' -keyout ca.key -out ca.pem -addext keyUsage=critical,keyCertSign 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -subj /CN=old.example.com -keyout privkey.pem -out site.csr 2>/dev/null
+printf 'subjectAltName=DNS:old.example.com,DNS:{NAME}' >names
+openssl x509 -req -in site.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 30 -extfile names -out site.pem 2>/dev/null
+sudo mkdir -p /etc/ssl/sentinel; cat site.pem ca.pem | sudo tee /etc/ssl/sentinel/fullchain.pem >/dev/null; sudo cp privkey.pem ca.pem /etc/ssl/sentinel/
+sudo tee /etc/nginx/conf.d/old.conf >/dev/null <<'E'
+server {{ listen 80; listen 443 ssl; server_name old.example.com; ssl_certificate /etc/ssl/sentinel/fullchain.pem; ssl_certificate_key /etc/ssl/sentinel/privkey.pem; location / {{ return 200 "the old site"; }} }}
+E
+sudo systemctl enable --quiet nginx; sudo systemctl restart nginx""")
+        self.show("another site has ports 80 and 443", self.old_site(), self.server.ok("sudo ss -Hltnp 'sport = :80 or sport = :443'"))
+
+    def old_site(self) -> bool:
+        ask = "curl -s --cacert /etc/ssl/sentinel/ca.pem --resolve old.example.com:443:127.0.0.1 https://old.example.com/"
+        return "the old site" in self.server.run(f"sudo {ask}")[1]
+
+    def behind_caddy(self):
+        s = self.server
+        # A public authority gives no certificate here, so Caddy signs with its own; the machines trust it as they would a public one.
+        s.ok("sudo sed -i '1i {\\n\\tlocal_certs\\n}' /etc/caddy/Caddyfile && sudo systemctl restart caddy")
+        find = "sudo sh -c 'cat $(find / -xdev -path \"*pki/authorities/local/root.crt\" 2>/dev/null | head -1)'"
+        for _ in range(60 * self.slow):
+            self.ca = s.run(find, quiet=True)[1]
+            if "BEGIN CERTIFICATE" in self.ca:
+                break
+            time.sleep(1)
+        else:
+            raise Failed("Caddy made no authority")
+
+    def behind_nginx(self, text: str):
+        s = self.server
+        self.show("the installer says what the proxy needs", "/etc/sentinel/proxy" in text, text)
+        self.show("nginx takes the file of the installer", *(lambda ran: (ran[0] == 0, ran[1]))(
+            s.run("sudo cp /etc/sentinel/proxy/nginx.conf /etc/nginx/conf.d/sentinel.conf && sudo nginx -t && sudo systemctl reload nginx")))
+        self.show("the old site is still there", self.old_site(), "https://old.example.com/ answers as before")
+        self.ca = s.ok("sudo cat /etc/ssl/sentinel/ca.pem")
 
     def lap(self, what: str):
         self.minutes[what] = round((time.monotonic() - self.clock) / 60, 2)
@@ -465,20 +494,16 @@ class Proof:
         page = Path("/repo/docs/onboarding.md").read_text()
         unpack, install = re.search(r"```sh\n(tar .*)\n(sudo .*)\n```", page).groups()
         s.ok(re.sub(r"tar -xzf \S+", f"tar -xzf {self.archive}", unpack))
-        self.show("a refusal names what is missing and changes nothing", *self.refused(install.replace(" --with-packages", "")))
+        if self.args.proxy == "nginx":
+            code, text = s.run(install)
+            self.show("--caddy is refused where another server has its ports", code == 2 and "0.0.0.0:80 cannot be used" in text, text)
+            install = install.replace(" --caddy", "")
+        else:
+            self.show("a refusal names what is missing and changes nothing", *self.refused(install.replace(" --with-packages", "")))
         text = s.ok(install)
         self.show("server install", "setup " in text, text)
         self.lap("controller installed")
-        # A public authority gives no certificate here, so Caddy signs with its own; the machines trust it as they would a public one.
-        s.ok("sudo sed -i '1i {\\n\\tlocal_certs\\n}' /etc/caddy/Caddyfile && sudo systemctl restart caddy")
-        find = "sudo sh -c 'cat $(find / -xdev -path \"*pki/authorities/local/root.crt\" 2>/dev/null | head -1)'"
-        for _ in range(60 * self.slow):
-            self.ca = s.run(find, quiet=True)[1]
-            if "BEGIN CERTIFICATE" in self.ca:
-                break
-            time.sleep(1)
-        else:
-            raise Failed("Caddy made no authority")
+        self.behind_nginx(text) if self.args.proxy == "nginx" else self.behind_caddy()
         self.api = Api(self.ca)
         for machine in (self.server, self.worker):
             machine.ok("if [ -d /usr/local/share/ca-certificates ]; then sudo tee /usr/local/share/ca-certificates/proof.crt >/dev/null && sudo update-ca-certificates; "
@@ -507,15 +532,15 @@ class Proof:
 
     def services(self):
         s = self.server
-        for unit in ("sentinel-server", "sentinel-web", "caddy"):
+        for unit in ("sentinel-server", "sentinel-web", self.args.proxy):
             state = s.ok(f"systemctl show {unit} -p ActiveState,SubState,Type,StatusText,User,NRestarts,ProtectSystem,NoNewPrivileges,UnitFileState")
             facts = dict(line.split("=", 1) for line in state.splitlines())
             wanted = {"ActiveState": "active", "UnitFileState": "enabled"}
-            if unit != "caddy":
+            if unit != self.args.proxy:
                 wanted |= {"NRestarts": "0", "ProtectSystem": "strict", "NoNewPrivileges": "yes"}
             if unit == "sentinel-server":
                 wanted |= {"Type": "notify", "User": "sentinel"}
-            self.show(f"{unit} is active under its sandbox" if unit != "caddy" else "caddy is active", all(facts.get(k) == v for k, v in wanted.items()), state)
+            self.show(f"{unit} is active under its sandbox" if unit != self.args.proxy else f"{unit} is active", all(facts.get(k) == v for k, v in wanted.items()), state)
         exposure = s.run("systemd-analyze security --no-pager sentinel-server sentinel-web")[1]
         self.show("systemd's own rating of the sandboxes", True, "; ".join(line for line in exposure.splitlines() if "exposure level" in line))
         socket_path = "/var/lib/sentinel/admin.sock"
@@ -524,7 +549,7 @@ class Proof:
         for account in ("root", "sentinel", "sentinel-web", "nobody", "owner"):
             code[account] = s.run(f"sudo runuser -u {account} -- sentinel admin status")[0]
         self.show("admin.sock is for root and the service account", [a for a, c in code.items() if c == 0] == ["root", "sentinel"], f"{facts}; exit status by account: {code}")
-        denied = s.run("sudo journalctl -k --no-pager | grep -iE 'avc: +denied|type=1326|apparmor=\"DENIED\"' | grep -E 'sentinel|caddy|node' | tail -5")[1]
+        denied = s.run("sudo journalctl -k --no-pager | grep -iE 'avc: +denied|type=1326|apparmor=\"DENIED\"' | grep -E 'sentinel|caddy|nginx|node' | tail -5")[1]
         self.show("the kernel refused the services nothing", not denied.strip(), denied or "no denial in the kernel's log")
 
     def install_worker(self):
@@ -742,7 +767,7 @@ class Proof:
         self.show("the old worker runs a job for the new controller", ran["state"] == "passed", self.ended(ran))
         text = self.worker.ok("sudo sentinel-worker upgrade")
         ran = self.quick()
-        self.show("worker upgrade", ran["state"] == "passed", text)
+        self.show("worker upgrade to another build of the same version", ran["state"] == "passed" and "rollback" in text, text)
         code, text = s.run("sudo sentinel server rollback")
         self.show("rollback says what it would lose", code == 2 and self.release() == two, f"exit {code}: {text}")
         text = s.ok("sudo sentinel server rollback --discard-changes")
@@ -764,13 +789,16 @@ class Proof:
         (self.record / "worker.left").write_text("\n".join(self.left(w)))
         self.show("worker uninstall leaves nothing of Sentinel", not left, f"{text}; left: {left or 'nothing'}")
         text = s.ok("sudo sentinel server uninstall --keep-data")
-        left = [line for line in self.left(s) if "sentinel" in line and "/var/lib/sentinel" not in line]
+        left = [line for line in self.left(s) if "sentinel" in line and "/var/lib/sentinel" not in line and "/etc/nginx" not in line]
         owner = s.ok("sudo stat -c '%A %U:%G %n' /var/lib/sentinel /var/lib/sentinel/master.key")
         self.show("uninstall --keep-data keeps the data alone, for root", not left and "root:root" in owner, f"{text}; {owner}; left: {left or 'nothing'}")
-        s.ok(f"rm -rf two half && sudo sentinel-*/bin/sentinel server install --public-url https://{NAME} --caddy")
-        s.ok("sudo grep -q local_certs /etc/caddy/Caddyfile")
+        caddy = self.args.proxy == "caddy"
+        s.ok(f"rm -rf two half && sudo sentinel-*/bin/sentinel server install --public-url https://{NAME}{' --caddy' if caddy else ''}")
         self.show("a new installation takes the data over", self.intact(kept), "the run from before is there")
         text = s.ok("sudo sentinel server uninstall --delete-data")
+        if not caddy:
+            s.ok("sudo rm /etc/nginx/conf.d/sentinel.conf && sudo systemctl reload nginx")
+            self.show("the old site outlives Sentinel", self.old_site(), "https://old.example.com/ answers as before")
         (self.record / "controller.left").write_text("\n".join(self.left(s)))
         left = [line for line in self.left(s) if "sentinel" in line]
         self.show("uninstall --delete-data leaves nothing of Sentinel", not left, f"{text}; left: {left or 'nothing'}")
@@ -781,6 +809,7 @@ def main():
     parser.add_argument("mode", choices=("packages", "run"))
     parser.add_argument("dir", type=Path)
     parser.add_argument("--distro", action="append", choices=list(IMAGES))
+    parser.add_argument("--proxy", choices=("caddy", "nginx"), default="caddy")
     parser.add_argument("--only", type=lambda text: text.split(","), default=[])
     parser.add_argument("--tcg", action="store_true")
     args = parser.parse_args()
