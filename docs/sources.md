@@ -44,7 +44,7 @@ The repository's page says whether the default branch has a pipeline file and wh
 - commit it on GitHub's page for a new file, which the link opens;
 - copy the text.
 
-Most of them download dependencies, so they ask for a worker with the label `egress`. A worker has it when its operator set `job_network = "egress"` ([configuration](configuration.md)).
+Most of them download dependencies, so they ask for a worker with the label `egress`. A worker has it when its owner [allowed its jobs the network](workers.md#network-of-jobs).
 
 Sentinel writes to a repository only in this pull request and in the [runner label change](github-app.md#the-runner-label-pull-request), each on a branch of its own and only when an administrator asks. A branch that holds someone else's commit is left alone.
 

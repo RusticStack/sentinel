@@ -18,6 +18,7 @@ use std::{
 use sentinel_auth::secret::Digest;
 use sentinel_core::{TokenId, UnixMillis, hex};
 use sentinel_link::address::{Endpoint, Host, canonical, is_private};
+use serde::Deserialize;
 
 use crate::evidence::sha256_hex;
 
@@ -114,14 +115,28 @@ impl Script {
     /// The command an administrator pastes on the machine. The script is a file that is checked before it runs. The
     /// secret goes in on standard input, so it is in no URL and no process's arguments. Where `sudo` is missing, on
     /// a root shell, the script runs directly.
-    pub fn command(&self, secret: &str, name: Option<&str>) -> String {
+    ///
+    /// `network` is only written into the command: what jobs may reach is for whoever runs it as root to decide.
+    pub fn command(&self, secret: &str, name: Option<&str>, network: Option<JobNetwork>) -> String {
         let name = name.map_or_else(String::new, |name| format!(" --name {name}"));
+        let network = network.map_or("", |network| match network {
+            JobNetwork::None => " --job-network none",
+            JobNetwork::Egress => " --job-network egress",
+        });
         format!(
-            "f=$(mktemp) && curl -fsSL {url} -o \"$f\" \\\n  && echo \"{sha256}  $f\" | sha256sum -c --quiet - \\\n  && $(command -v sudo) sh \"$f\" install{name} <<'EOF'\n{secret}\nEOF\n",
+            "f=$(mktemp) && curl -fsSL {url} -o \"$f\" \\\n  && echo \"{sha256}  $f\" | sha256sum -c --quiet - \\\n  && $(command -v sudo) sh \"$f\" install{name}{network} --with-packages <<'EOF'\n{secret}\nEOF\n",
             url = self.url,
             sha256 = self.sha256,
         )
     }
+}
+
+/// What the jobs of a new worker may reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JobNetwork {
+    None,
+    Egress,
 }
 
 /// Whether `name` can stand unquoted in the pasted command.

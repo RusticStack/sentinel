@@ -124,7 +124,7 @@ The sandbox is weaker than the controller's, because rootless Podman needs user 
 The same file runs in the account's own manager. Copy it to `~/.config/systemd/user/` and:
 
 - delete `User=`, `Group=`, `CapabilityBoundingSet=`, `AmbientCapabilities=`, `DevicePolicy=` and `DeviceAllow=`, which a user manager cannot apply;
-- delete `ProtectSystem=`, `ProtectHome=`, `PrivateTmp=` and `PrivateMounts=`: with any of them Podman fails with `cannot clone: Operation not permitted`;
+- delete `ProtectSystem=`, `ProtectHome=`, `TemporaryFileSystem=` and `PrivateMounts=`: with any of them Podman fails with `cannot clone: Operation not permitted`;
 - set `WantedBy=default.target`, and pass `--data-dir` and `TMPDIR` if the account does not own `/var/lib/sentinel-worker`.
 
 Then run `systemctl --user enable --now sentinel-worker` as the account.

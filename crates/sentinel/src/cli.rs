@@ -1027,6 +1027,8 @@ pub struct WorkerRoleArgs {
 pub enum WorkerHostCommand {
     /// Make this machine a worker and start its service; the controller's install script runs this
     Install(InstallArgs),
+    /// Allow or take away the network of this worker's jobs, and restart it
+    JobNetwork(JobNetworkArgs),
     /// Switch to the controller's current worker release
     Upgrade(UpgradeArgs),
     /// Switch back to the release before the last upgrade
@@ -1052,7 +1054,40 @@ pub struct InstallArgs {
     #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
 
+    /// Whether jobs may use the network [default: none]. On a machine that is a worker already, another value changes it
+    #[arg(long, value_name = "NETWORK")]
+    pub job_network: Option<JobNetwork>,
+
     /// Install Podman and what it needs with the distribution's package manager if they are missing
+    #[arg(long)]
+    pub with_packages: bool,
+}
+
+/// What the jobs of a worker can reach.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum JobNetwork {
+    /// Nothing
+    #[default]
+    None,
+    /// The internet and the networks of this machine, for code you trust
+    Egress,
+}
+
+#[cfg(feature = "worker")]
+impl JobNetwork {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobNetwork::None => "none",
+            JobNetwork::Egress => "egress",
+        }
+    }
+}
+
+#[derive(Args)]
+pub struct JobNetworkArgs {
+    pub network: JobNetwork,
+
+    /// Install what the network needs with the distribution's package manager if it is missing
     #[arg(long)]
     pub with_packages: bool,
 }
