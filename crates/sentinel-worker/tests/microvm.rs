@@ -1999,6 +1999,7 @@ fn the_container_and_the_microvm_job_networks_agree() {
         let attempt = AttemptId::new();
         let ws = sentinel_worker::workspace::Workspace::create(temp.path(), attempt).unwrap();
         let container = podman::Container::start(
+            temp.path(),
             WorkerId::new(),
             attempt,
             IMAGE,
