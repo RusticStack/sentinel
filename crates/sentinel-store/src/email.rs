@@ -317,14 +317,17 @@ pub(crate) fn invitation_message(
     url: &str,
     secret: &Secret,
     tenant_slug: &str,
+    sign_in_code: Option<&str>,
 ) -> (String, String) {
     let link = token::format(secret);
+    // So that the page offers the way in through the organization's own App.
+    let at = sign_in_code.map_or_default(|code| format!("?organization={code}"));
     let body = format!(
         "You have been invited to join {tenant_slug} on Sentinel.\n\
          \n\
          To accept, sign in (or register with this address) and open this link:\n\
          \n\
-         {url}/invitations/accept#token={link}\n\
+         {url}/invitations/accept{at}#token={link}\n\
          \n\
          The link works once and expires. If you did not expect this invitation, ignore this message.\n"
     );
@@ -1098,6 +1101,16 @@ pub fn counts(conn: &Connection) -> Result<(i64, i64, i64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_invitation_leads_to_the_sign_in_of_its_organization() {
+        let secret = Secret::generate();
+        let link = token::format(&secret);
+        let mail = |code| invitation_message("https://ci.example.com", &secret, "acme", code).1;
+        let page = "https://ci.example.com/invitations/accept";
+        assert!(mail(None).contains(&format!("\n{page}#token={link}\n")));
+        assert!(mail(Some("c0de")).contains(&format!("\n{page}?organization=c0de#token={link}\n")));
+    }
 
     #[test]
     fn addresses_are_canonicalized_and_hostile_ones_refused() {

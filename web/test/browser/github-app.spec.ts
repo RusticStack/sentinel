@@ -52,7 +52,12 @@ test("an organization gets an App of its own, installs it, and removes it knowin
   await page.goto(`/setup/github/created?code=abc&state=${GITHUB_STATE}`);
   await expect(page.getByRole("link", { name: "Install it on GitHub" })).toHaveAttribute("href", `${OWN.install_url}?state=${GITHUB_STATE}`);
   await page.goto("/organizations/dana/github");
-  await expect(page.getByRole("region", { name: "The App" })).toContainText("https://ci.example.test/login?organization=dana");
+  const address = page.getByRole("region", { name: "Sign-in address" });
+  await expect(address).toContainText(OWN.sign_in_url!);
+  await expect(address.getByRole("button", { name: "Copy the address" })).toBeVisible();
+  await address.getByRole("button", { name: "Renew it" }).click();
+  await page.getByRole("alertdialog", { name: "Renew the sign-in address?" }).getByRole("button", { name: "Renew", exact: true }).click();
+  await expect(address).toContainText(`organization=${"6f".repeat(16)}`);
   await page.getByRole("button", { name: "Remove the App" }).click();
   const question = page.getByRole("alertdialog", { name: "Remove Acme CI 7f3a?" });
   await expect(question).toContainText("The repositories of dana that came through it stop building at once");

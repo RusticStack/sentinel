@@ -34,7 +34,7 @@ No upload, stream or change passes through Next.js, so its limits on bodies and 
 | `/platform` | For platform administrators: organizations, applications, registration and the domains that join by themselves, worker pools and placement, storage limits and backups, Git servers and runner labels, audit |
 | `/account` | The account's address, password, authenticator app and recovery codes, GitHub link, the browsers it is signed in with, and the apps that act as it |
 | `/setup/github` | For platform administrators: the [GitHub App](github-app.md) that organizations without one of their own share. GitHub returns to `/setup/github/created` and `/setup/github/installed`, whoever set out |
-| `/login`, `/register`, `/forgot-password` | Password and GitHub sign-in (`/login?organization={name}` through the App of one organization); sign-up as the [registration policy](accounts.md#who-may-come-in) allows; who can set a new password |
+| `/login`, `/register`, `/forgot-password` | Password and GitHub sign-in (`/login?organization={code}` through the App of one organization); sign-up as the [registration policy](accounts.md#who-may-come-in) allows; who can set a new password |
 | `/verify-email`, `/invitations/accept` | The pages the mailed links open |
 | `/setup` | [First-run setup](#first-run-setup) |
 
