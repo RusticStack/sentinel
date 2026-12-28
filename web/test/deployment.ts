@@ -328,7 +328,7 @@ public_url = "${origin}"
     await page.goto("/organizations/acme/members");
     await expect(page.locator("main").getByText(/admin/i).first()).toBeVisible();
     await picture("members");
-    await page.goto("/organizations/acme/repositories/ledger");
+    await page.goto("/repositories?open=acme/ledger&tab=settings");
     await expect(page.getByRole("row", { name: /render/ })).toBeVisible();
     await picture("repository");
     for (const address of ["/workers", "/history?repo=acme/ledger", "/history/flaky?repo=acme/ledger", "/history/search?repo=acme/ledger&q=round", ...["", "/invitations", "/repositories", "/secrets", "/service-accounts", "/storage", "/runner", "/activity"].map((each) => "/organizations/acme" + each), ...["", "/applications", "/registration", "/pools", "/storage", "/audit"].map((each) => "/platform" + each), "/account", "/setup/github"]) {

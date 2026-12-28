@@ -983,6 +983,8 @@ impl World {
                 Value::Array(items)
             }
             Value::Number(_) if MEASURED.contains(&key) => json!("<measured>"),
+            // Where a session was used from: every question here comes from another address.
+            Value::String(_) if key == "address" => json!("<caller>"),
             Value::Number(n) if n.as_i64().is_some_and(|n| n > 1_600_000_000_000) => {
                 json!("<time>")
             }
