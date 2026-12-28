@@ -63,12 +63,11 @@ const both = (a: Capacity, b: Capacity, of: (x: number, y: number) => number): C
   ...(a.disk_bytes === undefined && b.disk_bytes === undefined ? {} : { disk_bytes: of(a.disk_bytes ?? 0, b.disk_bytes ?? 0) }),
 });
 
-/** A worker as two of the reader's organizations see it: each answer has that organization's jobs alone. */
-function together(a: Worker, b: Worker): Worker {
-  const held = both(a.held, b.held, (x, y) => x + y);
-  const capacity = a.capacity && b.capacity ? both(a.capacity, b.capacity, Math.max) : (a.capacity ?? b.capacity);
-  // Each may have a share of the machine: together they can hold more than the larger one.
-  return { ...b, held_attempts: a.held_attempts + b.held_attempts, held, capacity: capacity && both(capacity, held, Math.max) };
+/** A worker as two of the reader's organizations see it: each answer has that organization's jobs alone, and with `shares` its part of the machine alone. */
+function together(a: Worker, b: Worker, shares: boolean): Worker {
+  const sum = (x: number, y: number) => x + y;
+  const capacity = a.capacity && b.capacity ? both(a.capacity, b.capacity, shares ? sum : Math.max) : (a.capacity ?? b.capacity);
+  return { ...b, held_attempts: a.held_attempts + b.held_attempts, held: both(a.held, b.held, sum), capacity };
 }
 
 /** One machine per worker, although one is in the answer of every organization that may use it. */
@@ -81,7 +80,7 @@ export function merge(seen: Workers[], hosts: Hosts | null, pools: Pools | null)
         const known = machines.get(id)?.work;
         // Whoever is told the pool's kind administers the platform, and has the whole worker in every answer.
         // Nobody else learns what is free: theirs leaves out only their own jobs, and room may not be there.
-        const work = pool.kind ? worker : { ...(known ? together(known, worker) : worker), free: undefined };
+        const work = pool.kind ? worker : { ...(known ? together(known, worker, pool.share === true) : worker), free: undefined };
         machines.set(id, { id, name, arch, connected, last_seen_ms, software, pool: pool.name, poolKind: pool.kind ?? null, work, host: null });
       }
     }

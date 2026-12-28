@@ -59,6 +59,16 @@ func TestAPlatformAdministratorIsToldTheWholeWorkerByEveryOrganization(t *testin
 	}
 }
 
+func TestTheSharesOfTwoOrganizationsAreAddedUp(t *testing.T) {
+	upstream := office()
+	upstream.answers["/api/v1/workers"] = strings.Replace(upstream.answers["/api/v1/workers"], `{"workers"`, `{"share":true,"workers"`, 1)
+	front := serve(t, upstream, "")
+	_, all, _ := ask(t, front.URL+"/shell?of=workers&org=acme&org=dana", nil)
+	if got := value(t, all["capacity"]); got["workers"] != 2.0 || got["busy_millis"] != 8000.0 || got["all_millis"] != 16000.0 {
+		t.Errorf("capacity: %v", got)
+	}
+}
+
 func TestACountThatMissesAnOrganizationIsAFailure(t *testing.T) {
 	upstream := office()
 	upstream.broken = map[string]int{"/api/v1/workers": http.StatusInternalServerError}

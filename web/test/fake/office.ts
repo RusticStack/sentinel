@@ -16,6 +16,7 @@ import type {
   Organization,
   OrganizationAudit,
   PlatformAudit,
+  Share,
   PlatformSettings,
   PlatformStorage,
   PlatformTenant,
@@ -739,7 +740,19 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       const pool = it.pools.find((each) => each.id === b)!;
       if (!it.tenants.some(({ slug, active }) => slug === d && active)) return missing();
       const others = pool.grants.filter((slug) => slug !== d);
-      pool.grants = method === "PUT" ? [...others, d] : others;
+      const share: Share | null = method === "PUT" && body?.cpu_millis ? body : null;
+      const held = others.flatMap((slug) => pool.shares[slug] ?? []);
+      // The three refusals of `grant_pool_share`.
+      if (method === "PUT") {
+        if (others.length && held.length > 0 !== (share !== null)) return invalid("share: every organization of a pool has one, or none has");
+        if (share && !(share.memory_bytes > 0 && share.disk_bytes > 0)) return invalid("share");
+        const sizes = it.hosts.filter((host) => host.pool === b).map(({ host }) => host.effective);
+        const wanted = (key: keyof Share) => [...held, share!].reduce((sum, each) => sum + each[key], 0);
+        if (share && sizes.some((size) => size.cpu_millis < wanted("cpu_millis") || size.memory_bytes < wanted("memory_bytes") || (size.disk_bytes > 0 && size.disk_bytes < wanted("disk_bytes")))) return invalid("share: together they are larger than the smallest worker");
+      }
+      pool.grants = method === "PUT" ? [...others, d].sort() : others;
+      delete pool.shares[d];
+      if (share) pool.shares[d] = share;
       return ok({ pool: b, granted: method === "PUT" });
     }
     if (a === "workers") {

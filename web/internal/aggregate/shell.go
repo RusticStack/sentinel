@@ -55,7 +55,9 @@ type queue struct {
 type workers struct {
 	Pools []struct {
 		// Only platform administrators are told it, and only they are told what everybody uses of a worker.
-		Kind    string   `json:"kind"`
+		Kind string `json:"kind"`
+		// Another of the reader's organizations has a share of the pool too, and each answer has its own alone.
+		Share   bool     `json:"share"`
 		Workers []worker `json:"workers"`
 	} `json:"pools"`
 }
@@ -128,7 +130,11 @@ func sum(answers []ofOrganization[workers]) Part[capacity] {
 				if known, again := seen[one.ID]; again && pool.Kind == "" {
 					// Each answer has what that organization uses, and what it may use of the machine.
 					one.Held.CPUMillis += known.Held.CPUMillis
-					one.Capacity.CPUMillis = max(one.Capacity.CPUMillis, known.Capacity.CPUMillis, one.Held.CPUMillis)
+					if pool.Share {
+						one.Capacity.CPUMillis += known.Capacity.CPUMillis
+					} else {
+						one.Capacity.CPUMillis = max(one.Capacity.CPUMillis, known.Capacity.CPUMillis)
+					}
 				}
 				seen[one.ID] = one
 			}
