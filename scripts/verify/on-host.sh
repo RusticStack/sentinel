@@ -82,6 +82,21 @@ if [ "${pressure:-0}" -ge 40 ] && [ "$force" = 0 ]; then
   echo "host is busy (CPU pressure ${pressure}%); try later or pass -f" >&2
   exit 75
 fi
+# Podman's pause process, microVMs and Chromium run in scopes of the account's service manager, which outlive this
+# unit. The unit runs this at its end, however it ends. A scope is this name's when a process in it works in its
+# directory or was started with one below it; Chromium wipes its environment and keeps the arguments.
+cat >"$root/clean-up" <<'CLEAN' || exit 90
+root=$1/
+manager=/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service
+find "$manager" -type d -name '*.scope' ! -name init.scope 2>/dev/null | while read -r scope; do
+  while read -r pid; do
+    case $(readlink "/proc/$pid/cwd" 2>/dev/null)/ in "$root"*) ours=1 ;; *) ours= ;; esac
+    [ -n "$ours" ] || ! grep -qszF "=$root" "/proc/$pid/environ" "/proc/$pid/cmdline" || ours=1
+    [ -z "$ours" ] || { echo 1 >"$scope/cgroup.kill"; break; }
+  done <"$scope/cgroup.procs"
+done 2>/dev/null
+exit 0
+CLEAN
 # Every name has its own Podman storage, and every run a fresh runtime directory, like a reboot. With
 # the unit's private /dev/shm, where Podman keeps one lock table per account, no run can block another.
 rm -rf "${root:?}/run"
@@ -188,5 +203,5 @@ script=$(printf %s "$remote" | base64 | tr -d '\n')
 "${ssh_command[@]}" "$dest" "if systemctl -q is-active $unit; then echo '$name is still running a command: use another name, or end it with -k $name' >&2; exit 75; fi; \
   $as_root systemd-run -q --pipe --wait --collect --unit=$unit --description=$unit \
   -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p TemporaryFileSystem=/dev/shm:mode=1777 -p WorkingDirectory=/var/tmp \
-  -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=12h -p TimeoutStopSec=5 \
+  -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=12h -p TimeoutStopSec=5 -p 'ExecStopPost=-/bin/bash /var/tmp/sv/$name/clean-up /var/tmp/sv/$name' \
   /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $plain $encoded" <"$work/bundle"
