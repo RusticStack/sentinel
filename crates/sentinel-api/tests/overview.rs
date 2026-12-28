@@ -840,7 +840,8 @@ fn a_home_page_covers_what_its_reader_may_read_and_nothing_else() {
     let listed = |filter: &str| w.read(&format!("/runs?{filter}"))["runs"].clone();
     let by_hand = listed("event=manual");
     assert_ne!(by_hand, json!([]));
-    assert_eq!(by_hand, listed("repository=acme/app&event=manual"));
+    assert_eq!(by_hand, listed("repository=acme/web&event=manual"));
+    assert_eq!(listed("repository=acme/app&event=manual"), json!([]));
     assert_eq!(listed("event=schedule"), json!([]));
     assert_eq!(listed("event=manual&author=nobody"), json!([]));
     let (status, none) = w.get(&outsider, "/repositories/summary");

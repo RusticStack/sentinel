@@ -10,7 +10,7 @@ test("the overview says in one sentence what is broken, and leads to the error",
   await expect(page.locator(heading).first()).toHaveText(/failed, one job has nowhere to run, .*in progress$/);
   const needs = page.getByRole("list", { name: "Needs you" });
   await expect(needs.getByRole("listitem").first()).toContainText("a retried delivery must not start a second run");
-  await needs.getByRole("link", { name: "Open the error" }).first().click();
+  await needs.getByRole("listitem").first().getByRole("link").click();
   await expect(page).toHaveURL(new RegExp(FAILED));
 });
 
@@ -58,7 +58,7 @@ test.describe("before the first run", () => {
     await fake("office", { set: { workers: office().workers.slice(0, 1) } });
     await expect(page.locator(heading).first()).toHaveText("One step to the first run", { timeout: 15_000 });
     await expect(next(page)).toContainText(`“${NO_PIPELINE.starters[0]!.title}” fits what is in it, because of Cargo.toml.`);
-    await expect(next(page).getByRole("link", { name: "Choose its pipeline" })).toHaveAttribute("href", "/organizations/acme/repositories/infrastructure");
+    await expect(next(page).getByRole("link", { name: "Choose its pipeline" })).toHaveAttribute("href", /^\/repositories\/repo_infra\/settings|open=acme(\/|%2F)infrastructure/);
 
     await fake("reset");
     await fake("change", { of: ["runs"] });

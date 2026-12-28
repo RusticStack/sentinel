@@ -1,7 +1,9 @@
 #![allow(dead_code)]
 //! Every route of the API, who may call it, and how to ask for it: shared by the tests that try each of them.
 
-use sentinel_core::{ArtifactId, AttemptId, JobId, PoolId, RepoId, RunId, UploadId, UserId, WorkerId};
+use sentinel_core::{
+    ArtifactId, AttemptId, JobId, PoolId, RepoId, RunId, UploadId, UserId, WorkerId,
+};
 use serde_json::{Value, json};
 
 pub const PIPELINE: &str = "schema: 1
