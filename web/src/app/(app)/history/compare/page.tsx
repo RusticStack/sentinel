@@ -45,9 +45,11 @@ export default async function ComparePage({ searchParams }: PageProps<"/history/
     );
   if (!where || !base || !head) return none("Open a job in the speed of a repository, and choose two of its attempts there.");
   if (base === head) return none("You chose the same attempt twice. Choose two different ones.");
-  const comparison = await required(await read<Comparison>(`${repositoryPath(where.tenant, where.name)}/compare?${new URLSearchParams({ base, head })}`));
+  const comparison = await read<Comparison>(`${repositoryPath(where.tenant, where.name)}/compare?${new URLSearchParams({ base, head })}`);
   if (!comparison.ok) {
+    // An attempt that is not there is part of this page's own story, not a page that does not exist.
     if (comparison.error.status === 404) return none(`One of these attempts is not in ${where.repo}, or no longer exists.`);
+    await required(comparison);
     return frame(
       <>
         <PageHead title="The attempts could not be compared" />

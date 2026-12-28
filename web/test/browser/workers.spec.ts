@@ -116,7 +116,7 @@ test.describe("as a platform administrator", () => {
     await page.goto(`/workers/${REMOTE_WORKER}`);
     await page.getByRole("button", { name: "Drain" }).click();
     await expect(page.getByText("build-1 takes no new jobs.")).toBeVisible();
-    const left = await page.locator("#main").getByText(/^Draining, \d+ jobs? left$/).first().innerText();
+    const [left] = (await page.locator("#main").getByText(/Draining, \d+ jobs? left/).first().innerText()).match(/Draining, \d+ jobs? left/)!;
     await page.getByRole("button", { name: "Take jobs again" }).click();
     await expect(page.getByRole("button", { name: "Drain" })).toBeVisible();
     await page.goto("/workers");

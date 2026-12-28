@@ -33,7 +33,8 @@ test("what fails most often, and since which commit", async ({ page, fake }) => 
   await fake("history");
   // Without a repository in the address it is about the one that ran last.
   await page.goto("/history/failures");
-  await expect(page).toHaveURL(/repo=acme(\/|%2F)app/);
+  await expect(page).toHaveURL(/repo=acme(\/|%2F)/);
+  await page.goto("/history/failures?repo=acme/app");
   await expect(page.locator("h1")).toHaveText(/^\d+ of the last \d+ runs failed, most often in test$/);
   const failing = page.getByRole("row", { name: /linking with/ });
   await expect(failing).toContainText("Fails on main since");

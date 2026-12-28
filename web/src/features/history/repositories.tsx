@@ -39,8 +39,8 @@ const COLUMNS: Column<RepositorySummary>[] = [
       const [passed, failed] = [of.days.reduce((sum, day) => sum + day.passed, 0), of.days.reduce((sum, day) => sum + day.failed, 0)];
       if (!passed && !failed) return null;
       return (
-        <Link href={failuresHref({ repo: nameOf(of) })} className="hover:text-foreground hover:underline">
-          {percent(passed / (passed + failed))} of {(passed + failed).toLocaleString("en")}
+        <Link href={failuresHref({ repo: nameOf(of) })} className="inline-flex min-h-6 items-center hover:text-foreground hover:underline">
+          {`${percent(passed / (passed + failed))} of ${(passed + failed).toLocaleString("en")}`}
         </Link>
       );
     },
