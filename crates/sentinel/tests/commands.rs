@@ -91,10 +91,8 @@ fn deployment() -> Deployment {
         objects: Arc::clone(&objects),
         controller: controller.handle(),
         sessions: local_auth::Policy::default(),
-        github_webhook_secret: None,
         intake: None,
         public_url: None,
-        github_sign_in: None,
         trusted_proxies: sentinel_api::TrustedProxy::loopback(),
         secret_key: Some(Arc::clone(&key)),
     })
@@ -1022,9 +1020,11 @@ fn wait_rides_out_rate_limited_answers_instead_of_failing() {
         "holder-0", "holder-1", "holder-2", "holder-3", "holder-4", "holder-5", "holder-6",
         "holder-7",
     ];
-    let users = sentinel_api::SUBSCRIBERS.div_ceil(sentinel_api::SUBSCRIBERS_PER_USER);
+    // One organization's share.
+    let share = sentinel_api::SUBSCRIBERS - sentinel_api::SUBSCRIBERS_PER_USER;
+    let users = share.div_ceil(sentinel_api::SUBSCRIBERS_PER_USER);
     let others: Vec<String> = NAMES[..users].iter().map(|n| other_user(&d, n)).collect();
-    let holders: Vec<_> = (0..sentinel_api::SUBSCRIBERS)
+    let holders: Vec<_> = (0..share)
         .map(|i| {
             let url = format!(
                 "{}/api/v1/runs/{busy}/wait?since={version}&timeout_ms=2000",

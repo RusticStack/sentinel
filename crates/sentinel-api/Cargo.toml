@@ -14,6 +14,7 @@ base64.workspace = true
 blake3.workspace = true
 crc32fast.workspace = true
 form_urlencoded.workspace = true
+memchr.workspace = true
 sentinel-auth = { path = "../sentinel-auth" }
 sentinel-core = { path = "../sentinel-core" }
 sentinel-git = { path = "../sentinel-git" }
@@ -39,6 +40,7 @@ rustix = { workspace = true, features = ["event", "net"] }
 sentinel-link = { path = "../sentinel-link", features = ["testing"] }
 sentinel-github = { path = "../sentinel-github", features = ["fake"] }
 sentinel-mail = { path = "../sentinel-mail", features = ["test-endpoint"] }
+sentinel-store = { path = "../sentinel-store", features = ["test-support"] }
 tempfile.workspace = true
 tracing-subscriber.workspace = true
 

@@ -17,10 +17,10 @@ There is no release yet, so nothing stored or sent needs compatibility: change t
 ```sh
 scripts/verify/on-host.sh NAME 'cargo lint-linux'
 scripts/verify/on-host.sh NAME 'cargo nextest run --locked --all-features -p sentinel-store --test dispatch part_of_a_test_name'
-scripts/verify/on-host.sh NAME 'cargo test-linux'     # the whole suite: once, at the end
+scripts/verify/on-host.sh -p NAME 'cargo test-linux'  # the whole suite: once, at the end
 ```
 
-`on-host.sh` runs the command on a Linux verification host against this checkout, uncommitted changes included, and returns its output and exit code. Each NAME keeps its own incremental build and runs one command at a time; `-k NAME` ends the one that is running or waiting. `-H reference` and `-H arm64` pick another host, `-x` waits for the machine to itself for a measurement. Those hosts also run production services: this script is the only way to use them, and nothing on them is to be started, stopped or changed outside it. On a Linux machine the quoted commands also run directly.
+`on-host.sh` runs the command on a Linux verification host against this checkout, uncommitted changes included, and returns its output and exit code. Each NAME keeps its own incremental build, takes from a shared cache what another has compiled, and runs one command at a time. `-p` builds without that cache: the suite before a merge runs this way. `-k NAME` ends the command that is running or waiting, and `-d NAME` removes what the name left on the host once its work is merged. `-H reference` and `-H arm64` pick another host, `-x` waits for the machine to itself for a measurement. Those hosts also run production services: this script is the only way to use them, and nothing on them is to be started, stopped or changed outside it. On a Linux machine the quoted commands also run directly.
 
 - A green build elsewhere proves little: off Linux most of the worker is compiled out, and without `--all-features` only the portable CLI is built.
 - Tests that need Podman, KVM or a browser are `#[ignore]`d, so a green suite says nothing about running jobs. `crates/sentinel-worker/CLAUDE.md` says how to run the first two, `docs/development.md` the browser ones.

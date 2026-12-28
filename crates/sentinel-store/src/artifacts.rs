@@ -337,31 +337,31 @@ fn insert(
         Identity::Run { run, uploader } => (Origin::Run, run, None, None, Some(uploader)),
     };
     let id = ArtifactId::new();
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO artifacts(id, tenant_id, origin_code, run_id, job_id, attempt_id, uploader_id,
              name, class, charged_bytes, state_code, manifest_version, entries, bytes,
              retain_until_ms, created_ms, failure)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-        params![
-            id.as_bytes().as_slice(),
-            tenant.as_bytes().as_slice(),
-            origin as i64,
-            run.as_bytes().as_slice(),
-            job.map(|j| j.as_bytes().to_vec()),
-            attempt.map(|a| a.as_bytes().to_vec()),
-            uploader.map(|u| u.as_bytes().to_vec()),
-            name,
-            charge.class,
-            charge.charged as i64,
-            state.code(),
-            manifest_version.map(|v| v as i64),
-            entries as i64,
-            bytes as i64,
-            retain_until.0,
-            now.0,
-            failure,
-        ],
-    )?;
+    )?
+    .execute(params![
+        id.as_bytes().as_slice(),
+        tenant.as_bytes().as_slice(),
+        origin as i64,
+        run.as_bytes().as_slice(),
+        job.map(|j| j.as_bytes().to_vec()),
+        attempt.map(|a| a.as_bytes().to_vec()),
+        uploader.map(|u| u.as_bytes().to_vec()),
+        name,
+        charge.class,
+        charge.charged as i64,
+        state.code(),
+        manifest_version.map(|v| v as i64),
+        entries as i64,
+        bytes as i64,
+        retain_until.0,
+        now.0,
+        failure,
+    ])?;
     Ok(id)
 }
 
@@ -727,10 +727,8 @@ pub fn sweep_expired_counted(
                 paths.push(path);
             }
         }
-        tx.execute(
-            "DELETE FROM artifacts WHERE id = ?1",
-            params![id.as_slice()],
-        )?;
+        tx.prepare_cached("DELETE FROM artifacts WHERE id = ?1")?
+            .execute(params![id.as_slice()])?;
     }
     Ok((paths, expired))
 }

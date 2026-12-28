@@ -257,10 +257,8 @@ impl Redactor {
 
     pub fn excerpt(&self, tail: &[u8], wrapped: bool) -> String {
         let tail = if wrapped {
-            match tail.iter().position(|b| *b == b'\n') {
-                Some(end) => &tail[end + 1..],
-                None => &[][..],
-            }
+            tail.split_once(|b| *b == b'\n')
+                .map_or(&[][..], |(_, rest)| rest)
         } else {
             tail
         };
@@ -377,13 +375,19 @@ pub fn mask<'a>(bytes: &'a [u8], window: Range<usize>, spans: &[Range<usize>]) -
     Cow::Owned(out)
 }
 
+/// The line of an error output that says what happened: the last one, or what a Go program that ends in a stack trace said
+/// before it.
 pub fn excerpt(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
-    let line = text
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("");
+    let mut lines = text.lines().rev().filter(|l| !l.trim().is_empty());
+    let last = lines.next().unwrap_or("");
+    let line = if last.starts_with('\t') {
+        lines
+            .find(|l| l.starts_with("panic: ") || l.starts_with("fatal error: "))
+            .unwrap_or(last)
+    } else {
+        last
+    };
     let mut out: String = line
         .chars()
         .filter(|c| !c.is_control())
@@ -477,7 +481,6 @@ fn json_escapings(value: &[u8], mut each: impl FnMut(&[u8])) {
     if !needs {
         return;
     }
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut seen: Vec<Vec<u8>> = Vec::with_capacity(4);
     for (short, html) in [(true, false), (false, false), (true, true), (false, true)] {
         let mut out = Vec::with_capacity(value.len() + 16);
@@ -495,13 +498,11 @@ fn json_escapings(value: &[u8], mut each: impl FnMut(&[u8])) {
                 0x0c if short => out.extend_from_slice(b"\\f"),
                 b'<' | b'>' | b'&' if html => {
                     out.extend_from_slice(b"\\u00");
-                    out.push(HEX[usize::from(byte >> 4)]);
-                    out.push(HEX[usize::from(byte & 15)]);
+                    out.extend(sentinel_core::hex::pair(byte));
                 }
                 0..=0x1f => {
                     out.extend_from_slice(b"\\u00");
-                    out.push(HEX[usize::from(byte >> 4)]);
-                    out.push(HEX[usize::from(byte & 15)]);
+                    out.extend(sentinel_core::hex::pair(byte));
                 }
                 0xe2 if html && matches!(value.get(at..at + 2), Some([0x80, 0xa8 | 0xa9])) => {
                     out.extend_from_slice(if value[at + 1] == 0xa8 {
@@ -873,6 +874,9 @@ mod tests {
         assert_eq!(excerpt, "Error: step failed");
         assert_eq!(Redactor::new().excerpt(b"a\nlast\n\n", false), "last");
         assert_eq!(Redactor::new().excerpt(b"", false), "no diagnostic output");
+        let crashed = b"pulling\npanic: no such thing\n\ngoroutine 1 [running]:\nmain.main()\n\tgithub.com/x/main.go:60 +0x452\n";
+        assert_eq!(r.excerpt(crashed, false), "panic: no such thing");
+        assert_eq!(r.excerpt(b"a\n\tindented", false), "indented");
     }
 
     #[test]

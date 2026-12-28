@@ -4,22 +4,20 @@
 
 use std::{
     collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use sentinel_core::UnixMillis;
+use sentinel_core::{InstallationId, UnixMillis};
 use sentinel_github::{
     app::{Answer, App, OrgRole, Token},
+    apps::Apps,
     checks::repository_path,
 };
 use sentinel_store::{
     Store,
     github_members::{self, Check, Membership, Observed, RepoAccess, Target, Timing},
+    lane::{Lane, Stop, backoff},
 };
 
 const TOKEN_MARGIN_MS: i64 = 120_000;
@@ -62,54 +60,30 @@ pub struct Notice {
 }
 
 pub struct Members {
-    store: Arc<Store>,
-    stop: Arc<AtomicBool>,
-    settled: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
-    thread: Option<thread::JoinHandle<()>>,
+    _lane: Lane,
 }
 
 impl Members {
     pub fn start(
         store: Arc<Store>,
-        app: Arc<App>,
+        apps: Apps,
         config: Config,
         notice: impl Fn(&Notice) + Send + Sync + 'static,
     ) -> Members {
-        let stop = Arc::new(AtomicBool::new(false));
-        let settled = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-        let handle = Arc::clone(&store);
-        let thread = {
-            let (stop, settled) = (Arc::clone(&stop), Arc::clone(&settled));
-            sentinel_core::vital::spawn("sentinel-github-members", move || {
+        let lane = Lane::start(
+            "sentinel-github-members",
+            Arc::clone(&store),
+            move |_, stop| {
                 let mut worker = Worker {
                     store,
-                    app,
+                    apps,
                     sessions: HashMap::new(),
                     paused: HashMap::new(),
                 };
-                run(&mut worker, &config, &stop, &settled, &notice)
-            })
-            .expect("spawn github members lane")
-        };
-        Members {
-            store: handle,
-            stop,
-            settled,
-            thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for Members {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        let (lock, cv) = &*self.settled;
-        *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
-        cv.notify_all();
-        self.store.changes().nudge();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+                run(&mut worker, &config, stop, &notice)
+            },
+        );
+        Members { _lane: lane }
     }
 }
 
@@ -121,9 +95,9 @@ struct Session {
 
 struct Worker {
     store: Arc<Store>,
-    app: Arc<App>,
-    sessions: HashMap<u64, Session>,
-    paused: HashMap<u64, i64>,
+    apps: Apps,
+    sessions: HashMap<InstallationId, Session>,
+    paused: HashMap<InstallationId, i64>,
 }
 
 const STORE: &str = "store";
@@ -138,15 +112,9 @@ fn pause(error: &sentinel_github::Error) -> Option<i64> {
     }
 }
 
-fn run(
-    worker: &mut Worker,
-    config: &Config,
-    stop: &AtomicBool,
-    settled: &(std::sync::Mutex<bool>, std::sync::Condvar),
-    notice: &dyn Fn(&Notice),
-) {
+fn run(worker: &mut Worker, config: &Config, stop: &Stop, notice: &dyn Fn(&Notice)) {
     let mut failures: u32 = 0;
-    while !stop.load(Ordering::Acquire) {
+    while !stop.requested() {
         let seeded = worker
             .store
             .writer()
@@ -156,12 +124,12 @@ fn run(
             break;
         }
         failures = failures.saturating_add(1);
-        wait(settled, backoff(config, failures));
+        stop.wait(backoff(config.min_backoff, config.max_backoff, failures));
     }
     loop {
         // Read before the stop flag: a drop that lands in between has already moved the generation.
         let seen = worker.store.changes().generation();
-        if stop.load(Ordering::Acquire) {
+        if stop.requested() {
             break;
         }
         let polled = Instant::now();
@@ -172,13 +140,21 @@ fn run(
             Ok(due) => due,
             Err(_) => {
                 failures = failures.saturating_add(1);
-                wait(settled, backoff(config, failures));
+                stop.wait(backoff(config.min_backoff, config.max_backoff, failures));
                 continue;
             }
         };
         let Some(check) = due else {
             failures = 0;
-            sleep_until_work(&worker.store, config, settled, seen, polled);
+            let (ceiling, gap) = (polled + config.idle, COMMIT_GAP.min(config.idle));
+            stop.idle(
+                &worker.store,
+                seen,
+                polled,
+                ceiling,
+                gap,
+                github_members::next_due_ms,
+            );
             continue;
         };
         let outcome = worker.pass(&check, config.timing);
@@ -190,7 +166,7 @@ fn run(
         };
         notice(&Notice { outcome });
         if unrecorded {
-            wait(settled, backoff(config, failures));
+            stop.wait(backoff(config.min_backoff, config.max_backoff, failures));
         }
     }
 }
@@ -271,19 +247,17 @@ impl Worker {
         if target.unusable {
             return Err(None);
         }
-        if let Some(until) = self.paused.get(&target.installation).copied() {
+        if let Some(until) = self.paused.get(&target.id).copied() {
             if until > now.0 {
                 return Err(Some(until - now.0));
             }
-            self.paused.remove(&target.installation);
+            self.paused.remove(&target.id);
         }
-        let app = Arc::clone(&self.app);
+        let app = self.apps.app(target.app).ok_or(None)?;
         let outcome = self.ask(&app, target, github_id, now);
         if let Err(Some(wait_ms)) = outcome {
-            self.paused.insert(
-                target.installation,
-                now.0.saturating_add(wait_ms.min(MAX_PAUSE_MS)),
-            );
+            self.paused
+                .insert(target.id, now.0.saturating_add(wait_ms.min(MAX_PAUSE_MS)));
         }
         outcome
     }
@@ -403,7 +377,7 @@ impl Worker {
         let fresh = match app.installation_status(target.installation, now.0) {
             Ok(Some(installed)) => installed,
             other => {
-                self.sessions.remove(&target.installation);
+                self.sessions.remove(&target.id);
                 return Err(other.err().as_ref().and_then(pause));
             }
         };
@@ -411,10 +385,10 @@ impl Worker {
             && fresh.account_id == target.org_id
             && self
                 .sessions
-                .get(&target.installation)
+                .get(&target.id)
                 .is_some_and(|s| s.org_login == fresh.login);
         if !same {
-            self.sessions.remove(&target.installation);
+            self.sessions.remove(&target.id);
             return Err(None);
         }
         Ok(())
@@ -428,7 +402,7 @@ impl Worker {
     ) -> Result<&Session, Option<i64>> {
         let fresh_enough = self
             .sessions
-            .get(&target.installation)
+            .get(&target.id)
             .is_some_and(|s| s.token.expires_ms > now.0 + TOKEN_MARGIN_MS);
         if !fresh_enough {
             let installed = match app.installation_status(target.installation, now.0) {
@@ -437,7 +411,7 @@ impl Worker {
                 Err(error) => return Err(pause(&error)),
             };
             if installed.personal || installed.account_id != target.org_id {
-                self.sessions.remove(&target.installation);
+                self.sessions.remove(&target.id);
                 return Err(None);
             }
             let token = match app.membership_token(&installed, now.0) {
@@ -446,7 +420,7 @@ impl Worker {
             };
             self.sessions.retain(|_, s| s.token.expires_ms > now.0);
             if self.sessions.len() >= MAX_CACHED
-                && !self.sessions.contains_key(&target.installation)
+                && !self.sessions.contains_key(&target.id)
                 && let Some(oldest) = self
                     .sessions
                     .iter()
@@ -456,7 +430,7 @@ impl Worker {
                 self.sessions.remove(&oldest);
             }
             self.sessions.insert(
-                target.installation,
+                target.id,
                 Session {
                     token,
                     org_login: installed.login,
@@ -464,53 +438,6 @@ impl Worker {
                 },
             );
         }
-        self.sessions.get(&target.installation).ok_or(None)
+        self.sessions.get(&target.id).ok_or(None)
     }
-}
-
-/// Sleeps until a commit may have queued work or the earliest row falls due, never longer than `config.idle`.
-fn sleep_until_work(
-    store: &Store,
-    config: &Config,
-    settled: &(std::sync::Mutex<bool>, std::sync::Condvar),
-    seen: u64,
-    polled: Instant,
-) {
-    let ceiling = polled + config.idle;
-    // A commit since `seen` ends the wait at once, so the earliest-row read would be wasted: on a busy
-    // store this keeps the lane at one read per gap, as the fixed poll it replaced.
-    let deadline = if store.changes().generation() != seen {
-        ceiling
-    } else {
-        match store.read(github_members::next_due_ms) {
-            Ok(Some(due_ms)) => {
-                let wait_ms = due_ms.saturating_sub(UnixMillis::now().0).max(0) as u64;
-                (polled + Duration::from_millis(wait_ms)).min(ceiling)
-            }
-            _ => ceiling,
-        }
-    };
-    store.changes().wait_past(seen, deadline);
-    if let Some(rest) = COMMIT_GAP.min(config.idle).checked_sub(polled.elapsed()) {
-        wait(settled, rest);
-    }
-}
-
-fn backoff(config: &Config, failures: u32) -> Duration {
-    config
-        .min_backoff
-        .saturating_mul(1u32 << failures.min(5))
-        .min(config.max_backoff)
-}
-
-fn wait(settled: &(std::sync::Mutex<bool>, std::sync::Condvar), timeout: Duration) {
-    let (lock, cv) = settled;
-    let settled = lock.lock().unwrap_or_else(|p| p.into_inner());
-    if *settled {
-        return;
-    }
-    let (mut settled, _) = cv
-        .wait_timeout(settled, timeout)
-        .unwrap_or_else(|p| p.into_inner());
-    *settled = false;
 }

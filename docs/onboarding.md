@@ -8,7 +8,7 @@ Download the server package of the release for the machine's architecture and ch
 
 ```sh
 tar -xzf sentinel-<version>-x86_64-linux-server.tar.gz
-sudo sentinel-*/bin/sentinel server install --public-url https://ci.example.com --caddy
+sudo sentinel-*/bin/sentinel server install --public-url https://ci.example.com --caddy --with-packages
 ```
 
 ```text
@@ -18,12 +18,12 @@ started   sentinel-server.service
 started   sentinel-web.service
 proxy     Caddy answers for ci.example.com. It obtains the certificate once the name leads here and ports 80 and 443 are open
 workers   connect to port 7443; open it in this machine's firewall
-backup    none yet: name a directory on another disk in /etc/sentinel/server.toml (docs/backup.md)
+backup    none yet: name a directory on another disk in /etc/sentinel/server.toml (docs/operate.md)
 setup     https://ci.example.com/setup
 token     5f0e…   (works for an hour; a restart of the service writes a new one to /var/lib/sentinel/setup-token)
 ```
 
-Leave `--caddy` out if you have a reverse proxy already: the installer then prints what to put into it. [Deployment](deployment.md) says what is on the machine and what the options are.
+`--with-packages` installs what the machine lacks of Git, an SSH client and Caddy; without it, the installer names what is missing and stops. Leave `--caddy` out if you have a reverse proxy already: the installer then prints what to put into it. [Deployment](deployment.md) says what is on the machine and what the options are.
 
 ## 2. Set it up
 
@@ -49,20 +49,28 @@ sudo sentinel admin source hook-token --repo rep_…      # for examples/hooks/p
 
 ## 4. Add a machine
 
-On the Workers page choose **Add a worker** and paste the command it shows on the machine. The page says when it is ready ([workers](workers.md)). The organization needs a pool; the page makes one, or `sudo sentinel admin pool create --name default --tenant acme`.
+On the Workers page choose **Add a worker** and paste the command it shows on the machine. The page says when it is ready ([workers](workers.md)).
+
+Choose there whether jobs may use the network. They have none by default, and most projects download their dependencies. Allow it if you trust the code that will run; you can change it later on the machine with `sudo sentinel-worker job-network egress --with-packages`, or `none`.
+
+The organization needs a pool; the page makes one, or `sudo sentinel admin pool create --name default --tenant acme`.
 
 ## 5. Run something
 
-Commit a `.sentinel.yml` ([pipelines](pipeline-schema.md)) and push:
+The repository's page offers a pipeline that fits its files ([first pipeline](sources.md#the-first-pipeline)). Commit it as `.sentinel.yml` and push. For a Rust project without a cache ([pipelines](pipeline-schema.md)):
 
 ```yaml
 schema: 1
 on: [push, pull_request]
 jobs:
   test:
-    image: docker.io/library/rust:1-slim@sha256:…
+    image: rust:1
+    runs_on: {labels: [egress]}  # a worker whose jobs may use the network
+    env:
+      HOME: /tmp
     steps:
-      - run: cargo test
+      - id: test
+        run: cargo test
 ```
 
 `sentinel pipeline validate .sentinel.yml` checks it on any machine. The run is on the first page a few seconds after the push. If it is not, `sudo sentinel admin intake list --repo rep_…` says what became of the push.

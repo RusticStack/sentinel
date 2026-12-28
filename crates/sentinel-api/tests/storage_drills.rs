@@ -178,10 +178,8 @@ impl Api {
                 controller: self.controller.handle(),
                 secret_key: None,
                 sessions: sentinel_store::local_auth::Policy::default(),
-                github_webhook_secret: None,
                 intake: None,
                 public_url: None,
-                github_sign_in: None,
                 trusted_proxies: sentinel_api::TrustedProxy::loopback(),
             },
             sentinel_api::Options {

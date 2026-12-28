@@ -3,20 +3,21 @@
 //! The lane never holds the writer while a request is on the wire.
 
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use sentinel_core::UnixMillis;
-use sentinel_github::app::{App, Installation, InstallationRepos};
+use sentinel_github::{
+    app::{App, Installation, InstallationRepos},
+    apps::Apps,
+};
 use sentinel_store::{
     Error as StoreError, Store,
     forge_repos::{self, Change, MAX_CHANGES, Seen},
-    github_events, sources_forge,
+    github_events,
+    lane::{Lane, Stop, backoff},
+    sources_forge,
 };
 
 /// The shortest gap between two reads of the queue: a commit wakes an idle lane, but a busy store must not
@@ -48,66 +49,36 @@ pub struct Notice {
 }
 
 pub struct Reconcile {
-    store: Arc<Store>,
-    stop: Arc<AtomicBool>,
-    settled: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
-    thread: Option<thread::JoinHandle<()>>,
+    _lane: Lane,
 }
 
 impl Reconcile {
     pub fn start(
         store: Arc<Store>,
-        app: Arc<App>,
+        apps: Apps,
         config: Config,
         notice: impl Fn(&Notice) + Send + Sync + 'static,
     ) -> Reconcile {
-        let stop = Arc::new(AtomicBool::new(false));
-        let settled = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-        let handle = Arc::clone(&store);
-        let thread = {
-            let (stop, settled) = (Arc::clone(&stop), Arc::clone(&settled));
-            sentinel_core::vital::spawn("sentinel-github-reconcile", move || {
-                let worker = Worker { store, app };
-                run(&worker, &config, &stop, &settled, &notice)
-            })
-            .expect("spawn github reconcile lane")
-        };
-        Reconcile {
-            store: handle,
-            stop,
-            settled,
-            thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for Reconcile {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        let (lock, cv) = &*self.settled;
-        *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
-        cv.notify_all();
-        self.store.changes().nudge();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        let lane = Lane::start(
+            "sentinel-github-reconcile",
+            Arc::clone(&store),
+            move |_, stop| {
+                let worker = Worker { store, apps };
+                run(&worker, &config, stop, &notice)
+            },
+        );
+        Reconcile { _lane: lane }
     }
 }
 
 struct Worker {
     store: Arc<Store>,
-    app: Arc<App>,
+    apps: Apps,
 }
 
-fn run(
-    worker: &Worker,
-    config: &Config,
-    stop: &AtomicBool,
-    settled: &(std::sync::Mutex<bool>, std::sync::Condvar),
-    notice: &dyn Fn(&Notice),
-) {
+fn run(worker: &Worker, config: &Config, stop: &Stop, notice: &dyn Fn(&Notice)) {
     let mut failures: u32 = 0;
-    while !stop.load(Ordering::Acquire) {
+    while !stop.requested() {
         let seeded = worker
             .store
             .writer()
@@ -117,12 +88,12 @@ fn run(
             break;
         }
         failures = failures.saturating_add(1);
-        wait(settled, backoff(config, failures));
+        stop.wait(backoff(config.min_backoff, config.max_backoff, failures));
     }
     loop {
         // Read before the stop flag: a drop that lands in between has already moved the generation.
         let seen = worker.store.changes().generation();
-        if stop.load(Ordering::Acquire) {
+        if stop.requested() {
             break;
         }
         let polled = Instant::now();
@@ -133,13 +104,21 @@ fn run(
             Ok(work) => work,
             Err(_) => {
                 failures = failures.saturating_add(1);
-                wait(settled, backoff(config, failures));
+                stop.wait(backoff(config.min_backoff, config.max_backoff, failures));
                 continue;
             }
         };
         let Some(work) = work else {
             failures = 0;
-            sleep_until_work(&worker.store, config, settled, seen, polled);
+            let (ceiling, gap) = (polled + config.idle, COMMIT_GAP.min(config.idle));
+            stop.idle(
+                &worker.store,
+                seen,
+                polled,
+                ceiling,
+                gap,
+                github_events::next_due_ms,
+            );
             continue;
         };
         let outcome = worker.installation(&work);
@@ -151,7 +130,7 @@ fn run(
         }
         notice(&Notice { outcome });
         if unrecorded {
-            wait(settled, backoff(config, failures));
+            stop.wait(backoff(config.min_backoff, config.max_backoff, failures));
         }
     }
 }
@@ -205,10 +184,10 @@ impl Worker {
             Ok(None) => return self.finish(work).into(),
             Err(error) => return self.unreadable(work, &error),
         };
-        let mut installed = match self
-            .app
-            .installation_status(target.external, UnixMillis::now().0)
-        {
+        let Some(app) = self.apps.app(target.app) else {
+            return self.settle(work, true).into();
+        };
+        let mut installed = match app.installation_status(target.external, UnixMillis::now().0) {
             Ok(Some(installed)) => installed,
             Ok(None) => {
                 let work = *work;
@@ -228,12 +207,13 @@ impl Worker {
         let (changes, more) = if installed.suspended || !installed.permissions_valid {
             (Vec::new(), false)
         } else {
-            match self.repositories(&installed, &work.id) {
+            match self.repositories(&app, &installed, &work.id) {
                 Ok(changes) => changes,
                 Err(()) => return self.settle(work, true).into(),
             }
         };
         let snapshot = sources_forge::Snapshot {
+            app: target.app,
             external_id: installed.id,
             account_id: installed.account_id,
             login: "",
@@ -275,14 +255,14 @@ impl Worker {
     /// What brings the tenant's repositories in step with GitHub's list, and whether some was left for the next pass.
     fn repositories(
         &self,
+        app: &App,
         installed: &Installation,
         row: &[u8; 16],
     ) -> Result<(Vec<Change>, bool), ()> {
-        let token = self
-            .app
+        let token = app
             .reconciliation_token(installed, UnixMillis::now().0)
             .map_err(|_| ())?;
-        let list = self.app.installation_repositories(&token).map_err(|_| ())?;
+        let list = app.installation_repositories(&token).map_err(|_| ())?;
         let seen = seen(&list, installed.account_id);
         let mut changes = self
             .store
@@ -307,51 +287,4 @@ pub fn seen(list: &InstallationRepos, account: u64) -> Vec<Seen> {
             archived: repo.archived,
         })
         .collect()
-}
-
-/// Sleeps until a commit may have queued work or the earliest row falls due, never longer than `config.idle`.
-fn sleep_until_work(
-    store: &Store,
-    config: &Config,
-    settled: &(std::sync::Mutex<bool>, std::sync::Condvar),
-    seen: u64,
-    polled: Instant,
-) {
-    let ceiling = polled + config.idle;
-    // A commit since `seen` ends the wait at once, so the earliest-row read would be wasted: on a busy
-    // store this keeps the lane at one read per gap, as the fixed poll it replaced.
-    let deadline = if store.changes().generation() != seen {
-        ceiling
-    } else {
-        match store.read(github_events::next_due_ms) {
-            Ok(Some(due_ms)) => {
-                let wait_ms = due_ms.saturating_sub(UnixMillis::now().0).max(0) as u64;
-                (polled + Duration::from_millis(wait_ms)).min(ceiling)
-            }
-            _ => ceiling,
-        }
-    };
-    store.changes().wait_past(seen, deadline);
-    if let Some(rest) = COMMIT_GAP.min(config.idle).checked_sub(polled.elapsed()) {
-        wait(settled, rest);
-    }
-}
-
-fn backoff(config: &Config, failures: u32) -> Duration {
-    config
-        .min_backoff
-        .saturating_mul(1u32 << failures.min(5))
-        .min(config.max_backoff)
-}
-
-fn wait(settled: &(std::sync::Mutex<bool>, std::sync::Condvar), timeout: Duration) {
-    let (lock, cv) = settled;
-    let settled = lock.lock().unwrap_or_else(|p| p.into_inner());
-    if *settled {
-        return;
-    }
-    let (mut settled, _) = cv
-        .wait_timeout(settled, timeout)
-        .unwrap_or_else(|p| p.into_inner());
-    *settled = false;
 }

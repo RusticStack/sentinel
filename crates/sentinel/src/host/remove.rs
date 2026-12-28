@@ -2,7 +2,7 @@
 
 use std::{fs, io, path::Path};
 
-use super::{Account, Failure, Host, Layout, Result, State, hand_over};
+use super::{Account, Failure, Host, Layout, Result, State, hand_over, staged};
 
 /// Removes what `state` says may exist, in an order that leaves the record until everything else is gone: a removal
 /// that fails can be repeated.
@@ -20,6 +20,7 @@ pub fn everything(
             gone(&layout.unit(service), &mut left);
             units += 1;
         }
+        gone(&staged(&layout.unit(service)), &mut left);
     }
     if units > 0 {
         host.run(&["systemctl", "daemon-reload"]);

@@ -28,13 +28,7 @@ The installers write both files: `sentinel server install` ([deployment](deploym
 
 Beside the database, the data directory holds what the controller makes itself: `master.key`, which seals every stored secret and has to be backed up apart from the database ([sealed storage](operate.md#the-key)), and `controller.crt` and `controller.key`, which workers pin. A first start makes all three. If the database holds sealed values and the key is missing or another one, the controller does not start.
 
-A GitHub App is normally made with one click and kept in the database ([GitHub App](github-app.md)). For GitHub Enterprise Server, or to manage the credentials as files, three files in the data directory take its place and win over it:
-
-| File | Content |
-|---|---|
-| `github-app.json` | `{"app_id": 1234, "private_key_file": "/absolute/key.pem"}`, and `api_url` for an Enterprise Server |
-| `github-webhook.json` | `{"secret": "…"}`, 16 to 256 printable ASCII characters |
-| `github-sign-in.json` | `{"client_id": "…", "client_secret_file": "/absolute/file"}`, and `web_url` with `api_url` for an Enterprise Server |
+GitHub Apps are kept in the database, sealed: they are made with one click or [added from the machine](github-app.md#from-the-machine).
 
 Every file that holds a secret must belong to the service account with no access for anybody else, and must not be a link.
 
@@ -50,7 +44,7 @@ Enrolling writes the first three. The rest is for the owner of the machine: how 
 | `labels` | none | At most 16 names a pipeline can select this machine by |
 | `job_network` | `none` | `egress` gives jobs outbound network and adds the label `egress`; for code you trust ([executor](architecture.md#isolation)) |
 | `manual_destinations` | none | Internal `https://host[:port]` that a run without a bound repository may be fetched from ([sources](sources.md)) |
-| `isolation` | `auto` | `container` or `microvm` instead of the strongest one the machine has; `microvm` refuses to start without it |
+| `isolation` | `auto` | `container` or `microvm` instead of the strongest one the machine has; `microvm` refuses to start without it. A container's limits, its disk limit above all, hold against mistakes, a microVM's against intent ([isolation](architecture.md#isolation)) |
 | `[microvm] firecracker`, `kernel`, `agent` | no microVMs | The files a microVM needs; the installer sets them on a machine with `/dev/kvm` |
 | `[runner] image`, `sandbox` | no runners | [Runner image](#runner-image) |
 | `metrics_listen` | off | A loopback address for `GET /metrics` ([monitoring](operate.md#metrics)) |

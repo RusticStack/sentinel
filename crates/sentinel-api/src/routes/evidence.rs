@@ -431,24 +431,13 @@ fn cut_start(text: &mut String, keep: usize) -> bool {
     if text.len() <= keep {
         return false;
     }
-    let mut start = text.len() - keep;
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    text.replace_range(..start, "");
+    text.replace_range(..text.ceil_char_boundary(text.len() - keep), "");
     true
 }
 
 /// The first bytes of one value survive a cut, where an assertion is.
 fn cut_end(mut text: String, keep: usize) -> String {
-    if text.len() <= keep {
-        return text;
-    }
-    let mut end = keep;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.truncate(end);
+    text.truncate(text.floor_char_boundary(keep));
     text
 }
 

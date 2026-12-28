@@ -1,8 +1,10 @@
 //! Hashing costs ~19 MiB and tens of milliseconds: never run it inside a database write transaction.
 
+use std::sync::LazyLock;
+
 use argon2::{
-    Algorithm, Argon2, Params, PasswordHasher, PasswordVerifier, Version,
-    password_hash::phc::PasswordHash,
+    Algorithm, Argon2, Params, Version,
+    password_hash::phc::{Output, ParamsString, PasswordHash, Salt},
 };
 
 /// OWASP's second Argon2id option. One lane keeps a login from taking a core from job scheduling.
@@ -46,19 +48,75 @@ pub fn hash(password: &[u8]) -> Result<String, PasswordError> {
     acceptable(password)?;
     let mut salt = [0u8; SALT_LEN];
     getrandom::fill(&mut salt).expect("operating system entropy");
-    let hash = argon2()
-        .hash_password_with_salt(password, &salt)
-        .map_err(|_| PasswordError::Hashing)?;
-    Ok(hash.to_string())
+    record(&argon2(), password, &salt)
+        .map(|record| record.to_string())
+        .ok_or(PasswordError::Hashing)
+}
+
+fn record(argon2: &Argon2<'_>, password: &[u8], salt: &[u8]) -> Option<PasswordHash> {
+    let mut out = [0u8; Params::DEFAULT_OUTPUT_LEN];
+    derive(argon2, password, salt, &mut out)?;
+    Some(PasswordHash {
+        algorithm: Algorithm::Argon2id.ident(),
+        version: Some(Version::V0x13.into()),
+        params: ParamsString::try_from(argon2.params()).ok()?,
+        salt: Some(Salt::new(salt).ok()?),
+        hash: Some(Output::new(&out).ok()?),
+    })
+}
+
+/// Works in a mapping of its own: the allocator would keep the memory of the last sign-in for as long as the process
+/// lives, which is more than an idle controller needs for everything else.
+fn derive(argon2: &Argon2<'_>, password: &[u8], salt: &[u8], out: &mut [u8]) -> Option<()> {
+    cfg_select! {
+        unix => {
+            use std::{mem::DropGuard, ptr, slice};
+
+            use argon2::Block;
+            use rustix::mm::{MapFlags, ProtFlags, mmap_anonymous, munmap};
+
+            let count = argon2.params().block_count();
+            let len = count * size_of::<Block>();
+            let access = ProtFlags::READ | ProtFlags::WRITE;
+            // SAFETY: a new private mapping where the kernel finds room for it touches no other memory.
+            let map = unsafe { mmap_anonymous(ptr::null_mut(), len, access, MapFlags::PRIVATE) };
+            let map = DropGuard::new(map.ok()?, |map| {
+                // SAFETY: it was mapped above with this length, and what borrowed it is gone.
+                let _ = unsafe { munmap(map, len) };
+            });
+            // SAFETY: the mapping holds `count` blocks, is aligned to a page, belongs to nobody else and is zeroed,
+            // which is a valid value of the integers a block is made of.
+            let blocks = unsafe { slice::from_raw_parts_mut(map.cast::<Block>(), count) };
+            argon2.hash_password_into_with_memory(password, salt, out, blocks).ok()
+        }
+        _ => { argon2.hash_password_into(password, salt, out).ok() }
+    }
 }
 
 pub fn verify(stored: &str, password: &[u8]) -> Verdict {
     let Ok(parsed) = PasswordHash::new(stored) else {
         return Verdict::Unusable;
     };
-    match argon2().verify_password(password, &parsed) {
-        Ok(()) => Verdict::Accepted,
-        Err(_) => Verdict::Rejected,
+    let (Ok(algorithm), Ok(params), Some(salt), Some(hash)) = (
+        Algorithm::try_from(parsed.algorithm.as_str()),
+        Params::try_from(&parsed),
+        parsed.salt,
+        parsed.hash,
+    ) else {
+        return Verdict::Unusable;
+    };
+    let version = parsed.version.map_or(Ok(Version::V0x13), Version::try_from);
+    let Ok(version) = version else {
+        return Verdict::Unusable;
+    };
+    let mut out = [0u8; Output::MAX_LENGTH];
+    let out = &mut out[..hash.len()];
+    let argon2 = Argon2::new(algorithm, version, params);
+    // `Output` compares in constant time.
+    if derive(&argon2, password, &salt, out).is_some() && Output::new(out) == Ok(hash) {
+        Verdict::Accepted
+    } else {
+        Verdict::Rejected
     }
 }
 
@@ -83,17 +141,18 @@ pub fn spend_equal_work(password: &[u8]) {
 }
 
 fn placeholder() -> &'static str {
-    use std::sync::OnceLock;
-    static PLACEHOLDER: OnceLock<String> = OnceLock::new();
-    PLACEHOLDER.get_or_init(|| {
+    static PLACEHOLDER: LazyLock<String> = LazyLock::new(|| {
         let mut unknown = [0u8; 32];
         getrandom::fill(&mut unknown).expect("operating system entropy");
         hash(&unknown).expect("placeholder record")
-    })
+    });
+    &PLACEHOLDER
 }
 
 #[cfg(test)]
 mod tests {
+    use argon2::{PasswordHasher, PasswordVerifier};
+
     use super::*;
 
     #[test]
@@ -108,6 +167,8 @@ mod tests {
             Verdict::Rejected
         );
         assert_eq!(verify(&stored, b""), Verdict::Rejected);
+        let library = argon2().verify_password(b"correct horse battery staple", stored.as_str());
+        assert_eq!(library, Ok(()), "a record is what every Argon2 reads");
     }
 
     #[test]
@@ -124,14 +185,11 @@ mod tests {
 
     #[test]
     fn weaker_or_unreadable_records_verify_but_ask_for_rehash() {
-        let weak = Argon2::new(
-            Algorithm::Argon2id,
-            Version::V0x13,
-            Params::new(8 * 1024, 1, 1, None).unwrap(),
-        )
-        .hash_password_with_salt(b"legacy password", b"sixteen-byte-sal")
-        .unwrap()
-        .to_string();
+        let params = Params::new(8 * 1024, 1, 1, None).unwrap();
+        let weak = Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+            .hash_password_with_salt(b"legacy password", b"sixteen-byte-sal")
+            .unwrap()
+            .to_string();
         assert_eq!(verify(&weak, b"legacy password"), Verdict::Accepted);
         assert!(needs_rehash(&weak));
         assert_eq!(
@@ -139,6 +197,25 @@ mod tests {
             Verdict::Unusable
         );
         assert!(needs_rehash("not a phc string"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hashing_leaves_no_memory_behind() {
+        let resident = || {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let line = status.lines().find_map(|l| l.strip_prefix("RssAnon:"));
+            let kib = line.unwrap().trim().trim_suffix(" kB");
+            kib.parse::<u64>().unwrap()
+        };
+        let before = resident();
+        // The allocator keeps a freed block from the second time on that it is asked for one as large.
+        for _ in 0..3 {
+            let stored = hash(b"same password here").unwrap();
+            assert_eq!(verify(&stored, b"same password here"), Verdict::Accepted);
+        }
+        let kept = resident().saturating_sub(before);
+        assert!(kept < 4 * 1024, "{kept} KiB");
     }
 
     #[test]

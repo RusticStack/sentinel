@@ -142,12 +142,16 @@ Open a shared pool to an organization on the pools page.
 
 **With a password.** Use the username or a proven address. Passwords have 12 to 256 bytes and no other rules. After ten wrong attempts the client that made them is refused for 15 minutes; the account's owner can still sign in from elsewhere. Forty, from any number of clients, lock the account for as long. Changing a password signs out everywhere, clients authorized with `sentinel auth login` included.
 
-**With GitHub.** The button appears once a [GitHub App](github-app.md) or `github-sign-in.json` is set up. Sentinel reads only the numeric account id, asks for no permission and keeps no GitHub token. It signs in an account that is already linked, or one an invitation names. An existing account links GitHub on its account page. No command can do that, because whoever could type an id could sign in as anybody. Unlinking is done on the machine:
+**With GitHub.** GitHub's page names the [App](github-app.md#whose-app) a person signs in through, so a sign-in belongs to an organization. One with an App of its own has its own sign-in address, `/login?organization=acme`; give it to your members. The general page has the button only if there is a shared App, and lists no organizations. An address of an organization that does not exist looks like that of one without an App.
+
+Sentinel reads only the numeric account id, asks for no permission and keeps no GitHub token. It signs in an account that is already linked, or one an invitation names. An existing account links GitHub on its account page, separately for each App. No command can do that, because whoever could type an id could sign in as anybody. Unlinking is done on the machine:
 
 ```sh
 sudo sentinel admin identity list --user alice
 sudo sentinel admin identity unlink --user alice --provider github
 ```
+
+**What an organization's sign-in opens.** An organization controls its own App, so its word counts for that organization and no other. A session from its address reaches that organization alone, even if the person belongs to several or administers the platform, and shows nothing of the others. It stays one account. In such a session the account's password, address, second factor and GitHub links cannot be changed. To reach everything, sign in with a password or through a shared App; to reach another organization, use its address.
 
 A session ends after 8 hours without use, and after 7 days in any case.
 
@@ -170,8 +174,8 @@ Changes that decide who gets in ask for a fresh code, or for the password if the
 | Who | Change |
 |---|---|
 | Anybody, on their own account | Link GitHub; replace recovery codes; change the password when a second factor is set; replace a proven address when the session is older than 10 minutes |
-| Organization administrators | Make or invite an administrator; anything about service accounts; follow GitHub's membership; open a pull request in the repository; authorize a client for `tenant:admin` |
-| Platform administrators | Registration policy and settings; suspend an organization; reject an approved account; create the GitHub App; enroll a worker, change its limits, remove it; authorize a client for `platform:admin`; act in an organization they do not administer, with a reason |
+| Organization administrators | Make or invite an administrator; create or remove the organization's GitHub App; anything about service accounts; follow GitHub's membership; open a pull request in the repository; authorize a client for `tenant:admin` |
+| Platform administrators | Registration policy and settings; suspend an organization; reject an approved account; create or remove the shared GitHub App; enroll a worker, change its limits, remove it; authorize a client for `platform:admin`; act in an organization they do not administer, with a reason |
 
 Commands on the machine need no confirmation: whoever can run them already has the database.
 

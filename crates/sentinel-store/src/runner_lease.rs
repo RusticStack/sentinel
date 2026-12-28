@@ -7,7 +7,9 @@
 //! its worker says nothing of the sandbox is left; its capacity is held until then.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use sentinel_core::{RepoId, RunnerClass, RunnerLeaseId, TenantId, UnixMillis, WorkerId};
+use sentinel_core::{
+    GithubAppId, InstallationId, RepoId, RunnerClass, RunnerLeaseId, TenantId, UnixMillis, WorkerId,
+};
 
 use crate::{Error, Result, dispatch};
 
@@ -156,13 +158,7 @@ pub fn place(
 /// The name GitHub registers the runner under and states in every `workflow_job` for it. The whole lease id, so
 /// no two registrations ever share one.
 pub fn runner_name(id: RunnerLeaseId) -> String {
-    use std::fmt::Write as _;
-    let mut name = String::with_capacity(9 + 32);
-    name.push_str("sentinel-");
-    for byte in id.as_bytes() {
-        let _ = write!(name, "{byte:02x}");
-    }
-    name
+    format!("sentinel-{}", sentinel_core::hex::encode(id.as_bytes()))
 }
 
 /// The worker took the offer. False when the lease is no longer an open offer of that worker.
@@ -217,12 +213,13 @@ pub fn release_worker(
     reason: &str,
     now: UnixMillis,
 ) -> Result<usize> {
-    Ok(tx.execute(
-        "UPDATE runner_leases SET state_code = 2, released_ms = MAX(offered_ms, ?2),
+    Ok(tx
+        .prepare_cached(
+            "UPDATE runner_leases SET state_code = 2, released_ms = MAX(offered_ms, ?2),
                 reason = COALESCE(reason, ?3)
          WHERE worker_id = ?1 AND released_ms IS NULL",
-        params![worker.as_bytes(), now.0, reason],
-    )?)
+        )?
+        .execute(params![worker.as_bytes(), now.0, reason])?)
 }
 
 /// What a worker's statement of the leases it holds changes.
@@ -289,16 +286,18 @@ pub fn sweep_due(conn: &Connection, now: UnixMillis) -> Result<bool> {
 
 /// Release the offers nobody answered (nothing was started for them) and end the leases past their lifetime.
 pub fn sweep(tx: &Transaction<'_>, now: UnixMillis) -> Result<usize> {
-    let lapsed = tx.execute(
-        "UPDATE runner_leases SET state_code = 2, released_ms = ?2, reason = ?3
+    let lapsed = tx
+        .prepare_cached(
+            "UPDATE runner_leases SET state_code = 2, released_ms = ?2, reason = ?3
          WHERE released_ms IS NULL AND state_code = 0 AND offered_ms <= ?1",
-        params![now.0 - dispatch::OFFER_ACK_MS, now.0, LAPSED],
-    )?;
-    let expired = tx.execute(
-        "UPDATE runner_leases SET reason = ?2
+        )?
+        .execute(params![now.0 - dispatch::OFFER_ACK_MS, now.0, LAPSED])?;
+    let expired = tx
+        .prepare_cached(
+            "UPDATE runner_leases SET reason = ?2
          WHERE released_ms IS NULL AND reason IS NULL AND ends_ms <= ?1",
-        params![now.0, LIFETIME],
-    )?;
+        )?
+        .execute(params![now.0, LIFETIME])?;
     Ok(lapsed + expired)
 }
 
@@ -489,17 +488,19 @@ pub fn withdraw(
     reason: &str,
 ) -> Result<bool> {
     let repo = repo.as_ref().map(RepoId::as_bytes);
-    let jobs = tx.execute(
-        "DELETE FROM runner_jobs
+    let jobs = tx
+        .prepare_cached(
+            "DELETE FROM runner_jobs
          WHERE tenant_id = ?1 AND (?2 IS NULL OR repo_id = ?2) AND state_code = 0",
-        params![tenant.as_bytes(), repo],
-    )?;
-    let leases = tx.execute(
-        "UPDATE runner_leases SET reason = ?3
+        )?
+        .execute(params![tenant.as_bytes(), repo])?;
+    let leases = tx
+        .prepare_cached(
+            "UPDATE runner_leases SET reason = ?3
          WHERE tenant_id = ?1 AND (?2 IS NULL OR repo_id = ?2) AND released_ms IS NULL
            AND reason IS NULL AND job_id IS NULL",
-        params![tenant.as_bytes(), repo, reason],
-    )?;
+        )?
+        .execute(params![tenant.as_bytes(), repo, reason])?;
     Ok(jobs + leases > 0)
 }
 
@@ -598,6 +599,9 @@ pub fn unsettled(
 /// What GitHub calls about one repository need: the remote its binding names, and the installation to act through.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Binding {
+    pub app: GithubAppId,
+    /// Our id of the installation, unique where GitHub's is so only within its App.
+    pub id: InstallationId,
     pub remote: String,
     pub installation: u64,
     pub account: u64,
@@ -621,7 +625,7 @@ pub fn tenant_bindings(conn: &Connection, tenant: TenantId) -> Result<Vec<Bindin
 fn bindings(conn: &Connection, tenant: TenantId, repo: Option<RepoId>) -> Result<Vec<Binding>> {
     let mut stmt = conn.prepare_cached(
         "SELECT b.binding, i.external_id, i.account_id, b.forge_repo_id, i.account_login,
-                i.account_personal
+                i.account_personal, i.app_id, i.id
          FROM source_bindings b
          JOIN tenants t ON t.id = b.tenant_id AND t.active = 1
          JOIN installations i ON i.id = b.installation_id AND i.tenant_id = b.tenant_id
@@ -638,6 +642,10 @@ fn bindings(conn: &Connection, tenant: TenantId, repo: Option<RepoId>) -> Result
             serde_json::from_slice(&row.get::<_, Vec<u8>>(0)?)
                 .map_err(|_| Error::Corrupt("source binding"))?;
         out.push(Binding {
+            app: GithubAppId::from_bytes(row.get(6)?)
+                .map_err(|_| Error::Corrupt("github_apps.id"))?,
+            id: InstallationId::from_bytes(row.get(7)?)
+                .map_err(|_| Error::Corrupt("installation id"))?,
             remote: binding.remote,
             installation: row
                 .get::<_, String>(1)?

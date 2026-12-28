@@ -46,8 +46,7 @@ pub fn idempotency_replay(
         return Ok(None);
     };
     if created < now.0.saturating_sub(IDEMPOTENCY_TTL_MS) {
-        tx.execute(
-            "DELETE FROM secret_idempotency WHERE tenant_id=?1 AND principal=?2 AND route=?3 AND key=?4",
+        tx.prepare_cached("DELETE FROM secret_idempotency WHERE tenant_id=?1 AND principal=?2 AND route=?3 AND key=?4")?.execute(
             params![
                 idempotency.tenant.as_bytes(),
                 idempotency.principal,
@@ -101,9 +100,11 @@ pub(crate) const PURGE_IDEMPOTENCY_SQL: &str = "WITH due AS MATERIALIZED (
 
 pub fn purge_idempotency(store: &crate::Store, now: UnixMillis, limit: u32) -> Result<usize> {
     let cutoff = now.0 - IDEMPOTENCY_TTL_MS;
-    store
-        .writer()
-        .write(move |tx| Ok(tx.execute(PURGE_IDEMPOTENCY_SQL, params![cutoff, limit])?))
+    store.writer().write(move |tx| {
+        Ok(tx
+            .prepare_cached(PURGE_IDEMPOTENCY_SQL)?
+            .execute(params![cutoff, limit])?)
+    })
 }
 
 type MetadataRow = (
@@ -671,10 +672,10 @@ pub fn delete(
     if !meta.active || meta.version != expected {
         return Err(Error::Conflict);
     }
-    tx.execute(
+    tx.prepare_cached(
         "UPDATE secrets SET active=0,updated_ms=?2 WHERE id=?1 AND current_version=?3 AND active=1",
-        params![meta.id.as_bytes(), now.0, expected as i64],
-    )?;
+    )?
+    .execute(params![meta.id.as_bytes(), now.0, expected as i64])?;
     destroy(tx, meta.id, None)?;
     audit(
         tx,
@@ -1460,12 +1461,15 @@ pub fn refuse_delivery(
     else {
         return Ok(None);
     };
-    let (repo, job_name): ([u8; 16], String) = tx.query_row(
-        "SELECT r.repo_id,j.name FROM jobs j JOIN runs r ON r.id=j.run_id
+    let (repo, job_name): ([u8; 16], String) = tx
+        .prepare_cached(
+            "SELECT r.repo_id,j.name FROM jobs j JOIN runs r ON r.id=j.run_id
          WHERE j.id=?1 AND j.tenant_id=?2 AND r.tenant_id=?2 AND r.id=?3",
-        params![job.as_bytes(), tenant.as_bytes(), run.as_bytes()],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+        )?
+        .query_row(
+            params![job.as_bytes(), tenant.as_bytes(), run.as_bytes()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
     let repo = RepoId::from_bytes(repo).map_err(|_| Error::Corrupt("attempt repo"))?;
     let bytes = dispatch::spec_bytes(tx, worker, attempt)?;
     let spec =
@@ -1496,7 +1500,7 @@ pub fn refuse_delivery(
             Err(e) => return Err(e),
         };
         let bound: Option<(bool, bool)> = tx
-            .query_row(
+            .prepare_cached(
                 "SELECT s.active,
                         EXISTS(SELECT 1 FROM secret_versions v WHERE v.secret_id=s.id
                                AND v.version=s.current_version AND v.revoked=0)
@@ -1504,9 +1508,10 @@ pub fn refuse_delivery(
                  WHERE b.repo_id=?1 AND b.name=?2 AND (b.job=?3 OR b.job='')
                    AND (b.step=?4 OR b.step='')
                  ORDER BY (b.job=?3) DESC,(b.step=?4 AND b.step!='') DESC LIMIT 1",
-                params![repo.as_bytes(), name, job_name, step],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            )?
+            .query_row(params![repo.as_bytes(), name, job_name, step], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()?;
         let reason = match (reason, bound) {
             (Some(reason), _) => reason,
