@@ -333,11 +333,11 @@ impl Authority {
         if !member_admin {
             let reason = reason.ok_or(Error::InvalidInput("reason"))?;
             bounded_text(reason, 100, "reason")?;
-            crate::local_auth::audit(
+            crate::local_auth::audit_about(
                 tx,
                 crate::local_auth::Event::PlatformOverride,
                 Some(principal.user),
-                None,
+                crate::local_auth::About::Tenant(tenant),
                 false,
                 Some(reason),
             )?;

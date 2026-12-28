@@ -579,11 +579,11 @@ pub fn release(
         return Err(Error::NotFound);
     }
     crate::registration::release_installation(tx, installation, Some(principal.user), now)?;
-    local_auth::audit(
+    local_auth::audit_about(
         tx,
         local_auth::Event::InstallationUnbound,
         Some(principal.user),
-        None,
+        local_auth::About::Tenant(tenant),
         false,
         None,
     )

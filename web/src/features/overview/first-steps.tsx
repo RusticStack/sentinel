@@ -9,10 +9,10 @@ import { StateGlyph } from "@/components/state";
 import { buttonVariants } from "@/components/ui/button";
 import { Link } from "@/components/ui/link";
 import { standingOf } from "@/features/workers/machines";
-import { addRepositoriesHref, repositoryHref, workerHref, workersHref } from "@/lib/places";
+import { addRepositoriesHref, organizationHref, repositoryHref, workerHref, workersHref } from "@/lib/places";
 import { cn } from "@/lib/utils";
 import { read } from "@/server/controller";
-import { repositoryPath } from "@/server/organizations";
+import { repositoryPath, tenantPath } from "@/server/organizations";
 import { capital, inWords } from "@/lib/in-words";
 import { machinesOf } from "./needs";
 
@@ -33,9 +33,9 @@ const LOOKED_AT = 3;
 export async function FirstSteps({ work, tenants, platform, at }: { work: Work; /** The ones that the page is about. */ tenants: Tenant[]; platform: boolean; /** When it was read. */ at: number }) {
   // A shared organization before somebody's own namespace.
   const own = tenants.filter(({ role }) => role === "admin").sort((a, b) => Number(a.kind === "personal") - Number(b.kind === "personal"))[0]?.slug ?? null;
-  const github = await read<GithubApp>("/api/v1/github/app");
+  const github = own ? await read<GithubApp>(`${tenantPath(own)}/github/app`) : null;
   const repositories = (work.repositories?.ok ? work.repositories.value.repositories : []).map(({ repository }) => repository);
-  const steps = [repositoryStep({ github: github.ok && github.value.configured, own, platform, repositories, tenants }), workerStep(work, platform)];
+  const steps = [repositoryStep({ github: github?.ok ? github.value : null, own, platform, repositories, tenants }), workerStep(work, platform)];
   const left = steps.filter(({ done }) => !done).length + 1;
   const next = steps.findIndex(({ done }) => !done);
   return (
@@ -61,7 +61,7 @@ export async function FirstSteps({ work, tenants, platform, at }: { work: Work; 
 const PUSH = { title: "Push a pipeline", done: false };
 const nameOf = ({ tenant, name }: { tenant: string; name: string }) => `${tenant}/${name}`;
 
-function repositoryStep({ github, own, platform, repositories, tenants }: { github: boolean; own: string | null; platform: boolean; repositories: { tenant: string; name: string }[]; tenants: Tenant[] }): Step {
+function repositoryStep({ github, own, platform, repositories, tenants }: { /** Null when it could not be read. */ github: GithubApp | null; own: string | null; platform: boolean; repositories: { tenant: string; name: string }[]; tenants: Tenant[] }): Step {
   const [first] = repositories;
   if (first) {
     const others = repositories.length - 1;
@@ -71,8 +71,8 @@ function repositoryStep({ github, own, platform, repositories, tenants }: { gith
   if (!tenants.length) return platform ? { title: "Create an organization", done: false, says: "Repositories and their runs belong to one.", act: { say: "Create an organization", href: "/organizations" } } : { title, done: false, says: "You are not in an organization yet. Somebody who administers one has to add you.", act: null };
   if (!own) return { title, done: false, says: `Somebody who administers ${tenants.map(({ slug }) => slug).join(" or ")} does this.`, act: null };
   const git = { say: "Use another Git server", href: addRepositoriesHref(own, "git") };
-  if (github) return { title, done: false, says: "From GitHub, or from any other Git server.", act: { say: "Add a repository", href: addRepositoriesHref(own) }, or: git };
-  if (platform) return { title: "Connect GitHub and add a repository", done: false, says: "Pushes and pull requests then start runs, and results appear on commits. Any other Git server works too.", act: { say: "Connect GitHub", href: "/setup/github" }, or: git };
+  if (github?.app) return { title, done: false, says: "From GitHub, or from any other Git server.", act: { say: "Add a repository", href: addRepositoriesHref(own) }, or: git };
+  if (github?.can_create || platform) return { title: "Connect GitHub and add a repository", done: false, says: "Pushes and pull requests then start runs, and results appear on commits. Any other Git server works too.", act: { say: "Connect GitHub", href: organizationHref(own, "github") }, or: git };
   return { title, done: false, says: "From any Git server. GitHub is not connected yet, which is up to a platform administrator.", act: { say: "Add from a Git server", href: git.href } };
 }
 

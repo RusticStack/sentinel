@@ -66,6 +66,21 @@ test("a sign-out that failed does not look like one that worked", async ({ page,
   await expect(page.getByText("You are signed out.")).toBeVisible();
 });
 
+test("an organization's sign-in address offers its own App, and an unknown one looks like one without", async ({ page, context, fake }) => {
+  const { OWN } = await import("../fake/account.ts");
+  await fake("account", { own: { acme: OWN } });
+  await context.clearCookies();
+  await page.goto("/login?organization=acme");
+  await expect(page.getByRole("link", { name: /GitHub/ })).toHaveAttribute("href", "/auth/github/start?organization=acme");
+  const shown = async (slug: string) => {
+    await page.goto(`/login?organization=${slug}`);
+    await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
+    await expect(page.getByRole("link", { name: /GitHub/ })).toHaveCount(0);
+    return page.locator("main").innerText();
+  };
+  expect(await shown("nobody-has-this")).toBe(await shown("dana"));
+});
+
 test("a sign-in in another tab does not break the changes of this one", async ({ page, fake }) => {
   await page.goto(`/runs/${LIVE}`);
   const cancel = async (opener: string, action: string) => {

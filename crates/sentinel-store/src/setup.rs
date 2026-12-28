@@ -10,7 +10,7 @@ use sentinel_core::{TenantId, UnixMillis, UserId};
 use crate::{
     Error, Result, Store,
     auth::Authority,
-    local_auth::{self, Event, Issued, Policy, audit},
+    local_auth::{self, About, Event, Issued, Policy, audit, audit_about},
     registration::{self, DeploymentPolicy, Registration, TenantCreation},
 };
 
@@ -241,11 +241,11 @@ pub fn complete(
                     crate::auth::NamespaceKind::Personal(user),
                     now,
                 ))?;
-                audit(
+                audit_about(
                     tx,
                     Event::NamespaceCreated,
                     Some(user),
-                    None,
+                    About::Tenant(tenant),
                     true,
                     Some(slug.as_str()),
                 )?;

@@ -13,6 +13,7 @@ import { organization, standing, tenantPath } from "@/server/organizations";
 const SECTIONS: { label: string; section: OrganizationSection; for: "all" | "operator" | "admin" }[] = [
   { label: "Overview", section: "", for: "all" },
   { label: "Repositories", section: "repositories", for: "all" },
+  { label: "GitHub", section: "github", for: "admin" },
   { label: "Members", section: "members", for: "admin" },
   { label: "Invitations", section: "invitations", for: "admin" },
   { label: "Service accounts", section: "service-accounts", for: "admin" },

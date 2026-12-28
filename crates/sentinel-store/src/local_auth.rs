@@ -7,7 +7,7 @@ use sentinel_auth::{
     secret::{Digest, Secret},
 };
 use sentinel_core::{
-    SessionId, TenantId, UnixMillis, UserId,
+    PoolId, SessionId, TenantId, UnixMillis, UserId, WorkerId,
     auth::{Permissions, Principal},
 };
 
@@ -395,6 +395,69 @@ pub(crate) fn audit(
         subject.as_ref().map(UserId::as_bytes),
         host_local,
         detail.map(bounded_detail)
+    ])?;
+    Ok(())
+}
+
+/// What an event that concerns no account is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum About {
+    Tenant(TenantId),
+    Pool(PoolId),
+    Worker(WorkerId),
+}
+
+impl About {
+    fn code(&self) -> (u8, &[u8; 16]) {
+        match self {
+            About::Tenant(id) => (0, id.as_bytes()),
+            About::Pool(id) => (1, id.as_bytes()),
+            About::Worker(id) => (2, id.as_bytes()),
+        }
+    }
+
+    fn from_code(kind: u8, id: [u8; 16]) -> Option<Self> {
+        match kind {
+            0 => TenantId::from_bytes(id).ok().map(About::Tenant),
+            1 => PoolId::from_bytes(id).ok().map(About::Pool),
+            2 => WorkerId::from_bytes(id).ok().map(About::Worker),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for About {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            About::Tenant(id) => id.fmt(f),
+            About::Pool(id) => id.fmt(f),
+            About::Worker(id) => id.fmt(f),
+        }
+    }
+}
+
+/// [`audit`] for an event about an organization, a pool or a worker.
+pub(crate) fn audit_about(
+    tx: &Transaction<'_>,
+    event: Event,
+    actor: Option<UserId>,
+    about: About,
+    host_local: bool,
+    detail: Option<&str>,
+) -> Result<()> {
+    let (kind, id) = about.code();
+    tx.prepare_cached(
+        "INSERT INTO auth_audit(at_ms, event, actor_user_id, host_local, detail, about_kind, about_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?
+    .execute(params![
+        UnixMillis::now().0,
+        event as u8,
+        actor.as_ref().map(UserId::as_bytes),
+        host_local,
+        detail.map(bounded_detail),
+        kind,
+        id
     ])?;
     Ok(())
 }
@@ -1226,10 +1289,27 @@ pub struct AuditRecord {
     pub at: UnixMillis,
     pub event: Event,
     pub actor: Option<UserId>,
+    pub actor_name: Option<String>,
     pub subject: Option<UserId>,
+    /// Never beside a `subject`.
+    pub about: Option<About>,
+    /// The name now of the `subject`, or of what it is `about`. `None` where that is gone.
+    pub subject_name: Option<String>,
     pub host_local: bool,
     pub detail: Option<String>,
 }
+
+const AUDIT_PAGE: &str =
+    "SELECT a.seq, a.at_ms, a.event, a.actor_user_id, a.subject_user_id, a.host_local, a.detail,
+            a.about_kind, a.about_id, actor.display_name,
+            COALESCE(subject.display_name, t.slug, p.name, w.name)
+     FROM auth_audit a
+     LEFT JOIN users actor ON actor.id = a.actor_user_id
+     LEFT JOIN users subject ON subject.id = a.subject_user_id
+     LEFT JOIN tenants t ON a.about_kind = 0 AND t.id = a.about_id
+     LEFT JOIN pools p ON a.about_kind = 1 AND p.id = a.about_id
+     LEFT JOIN workers w ON a.about_kind = 2 AND w.id = a.about_id
+     WHERE a.seq < ?1 ORDER BY a.seq DESC LIMIT ?2";
 
 pub fn recent_audit(conn: &Connection, limit: u16) -> Result<Vec<AuditRecord>> {
     audit_page(conn, None, limit)
@@ -1239,10 +1319,7 @@ pub fn audit_page(conn: &Connection, before: Option<i64>, limit: u16) -> Result<
     if !(1..=100).contains(&limit) {
         return Err(Error::InvalidInput("page size"));
     }
-    let mut stmt = conn.prepare_cached(
-        "SELECT seq, at_ms, event, actor_user_id, subject_user_id, host_local, detail
-         FROM auth_audit WHERE seq < ?1 ORDER BY seq DESC LIMIT ?2",
-    )?;
+    let mut stmt = conn.prepare_cached(AUDIT_PAGE)?;
     let rows = stmt.query_map(params![before.unwrap_or(i64::MAX), limit], |r| {
         Ok((
             r.get::<_, i64>(0)?,
@@ -1252,6 +1329,10 @@ pub fn audit_page(conn: &Connection, before: Option<i64>, limit: u16) -> Result<
             r.get::<_, Option<[u8; 16]>>(4)?,
             r.get::<_, bool>(5)?,
             r.get::<_, Option<String>>(6)?,
+            r.get::<_, Option<u8>>(7)?
+                .zip(r.get::<_, Option<[u8; 16]>>(8)?),
+            r.get::<_, Option<String>>(9)?,
+            r.get::<_, Option<String>>(10)?,
         ))
     })?;
     let id = |bytes: Option<[u8; 16]>| match bytes {
@@ -1267,7 +1348,15 @@ pub fn audit_page(conn: &Connection, before: Option<i64>, limit: u16) -> Result<
             at: UnixMillis(row.1),
             event: Event::from_code(row.2).ok_or(Error::Corrupt("auth_audit.event"))?,
             actor: id(row.3)?,
+            actor_name: row.8,
             subject: id(row.4)?,
+            about: row
+                .7
+                .map(|(kind, id)| {
+                    About::from_code(kind, id).ok_or(Error::Corrupt("auth_audit.about"))
+                })
+                .transpose()?,
+            subject_name: row.9,
             host_local: row.5,
             detail: row.6,
         })
@@ -1298,13 +1387,14 @@ mod tests {
     }
 
     #[test]
-    fn purges_find_their_rows_by_index() {
+    fn purges_and_the_audit_find_their_rows_by_index() {
         let mut conn = Connection::open_in_memory().unwrap();
         crate::migrate(&mut conn).unwrap();
         for sql in [
             super::PURGE_SESSIONS,
             crate::tokens::PURGE_TOKENS,
             crate::sign_in::PURGE_STATES,
+            super::AUDIT_PAGE,
         ] {
             let plans: Vec<String> = conn
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))

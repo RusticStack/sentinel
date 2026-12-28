@@ -29,7 +29,7 @@ function titleOf(state: State): string {
   return outcome.status === "verification_sent" ? "Confirm your address to join" : "The invitation is accepted";
 }
 
-export function Invitation({ me, github }: { me: string | null; github: boolean }) {
+export function Invitation({ me, github }: { me: string | null; github: string | null }) {
   const [state, setState] = useState<State>({ phase: "reading" });
   const token = useRef<string | null>(null);
   useEffect(() => {
@@ -123,7 +123,7 @@ function Accept({ me, token, onLeave, onDone }: { me: string; token: string; onL
   );
 }
 
-function Arrive({ github, token, onLeave, onSignedUp }: { github: boolean; token: string; onLeave: () => void; onSignedUp: (result: SignedUp) => void }) {
+function Arrive({ github, token, onLeave, onSignedUp }: { github: string | null; token: string; onLeave: () => void; onSignedUp: (result: SignedUp) => void }) {
   const [known, setKnown] = useState(false);
   return (
     <>
