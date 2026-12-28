@@ -2,6 +2,7 @@
 import { useDeferredValue, useState } from "react";
 import { StateGlyph } from "@/components/state";
 import { type Column, DataTable } from "@/components/table/data-table";
+import { RowLink } from "@/components/table/opens";
 import { Ago } from "@/components/time/elapsed";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Empty } from "@/components/ui/empty";
@@ -52,9 +53,9 @@ export function RepositoryTable({ slug, admin, repositories }: { slug: string; a
       head: "Repository",
       width: "md:w-[38%]",
       cell: ({ name }) => (
-        <Link href={repositoryHref(slug, name)} title={name} className="-my-1 truncate py-1 decoration-line-strong hover:underline">
+        <RowLink href={repositoryHref(slug, name)} title={name} className="-my-1 truncate py-1">
           {name}
-        </Link>
+        </RowLink>
       ),
     },
     {
@@ -137,6 +138,7 @@ export function RepositoryTable({ slug, admin, repositories }: { slug: string; a
             { key: "rest", head: late.length && rest.length ? "Up to date" : undefined, count: rest.length, rows: rest.slice(0, Math.max(0, drawn - late.length)) },
           ]}
           rowKey={({ id }) => id}
+          opens={({ name }) => repositoryHref(slug, name)}
           mark={({ state }) => (state ? <StateGlyph state={state} size={16} label={`Newest result: ${state.replaceAll("_", " ")}`} /> : <StateGlyph state="skipped" size={16} />)}
         />
       ) : (
