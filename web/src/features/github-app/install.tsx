@@ -1,13 +1,13 @@
 "use client";
 import { useState } from "react";
-import { explain, post } from "@/api/browser";
+import { explain } from "@/api/browser";
 import type { Installation } from "@/api/sources";
 import type { Tenant } from "@/api/types";
 import { BusyButton } from "@/components/form/busy-button";
 import { FormProblem } from "@/components/form/form-problem";
-import { withStepUp } from "@/components/form/step-up";
 import { buttonVariants } from "@/components/ui/button";
 import { Link } from "@/components/ui/link";
+import { useAccessChange } from "@/features/organization/reason";
 import { count, tooMany } from "@/lib/format";
 import { INSTALL_REFUSAL, isGithubUrl } from "@/lib/github-app";
 import { addRepositoriesHref } from "@/lib/places";
@@ -20,13 +20,14 @@ export interface Connectable {
 }
 
 export function Install({ organizations }: { organizations: Connectable[] }) {
+  const { send } = useAccessChange();
   const [going, setGoing] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
 
   async function install(slug: string) {
     setGoing(slug);
     setProblem(null);
-    const result = await withStepUp(() => post<{ install_url: string }>(`/api/v1/tenants/${encodeURIComponent(slug)}/github/installation-url`));
+    const result = await send<{ install_url: string }>("install", `/api/v1/tenants/${encodeURIComponent(slug)}/github/installation-url`, { method: "POST" });
     if (result.ok && isGithubUrl(result.value.install_url)) return location.assign(result.value.install_url);
     setGoing(null);
     if (result.ok) return setProblem("The controller gave an address that is not GitHub's.");

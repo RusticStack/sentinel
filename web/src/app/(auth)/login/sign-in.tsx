@@ -18,7 +18,7 @@ function refusal(fault: Fault): string {
   return explain(fault);
 }
 
-export function SignIn({ next, github, onLeave }: { next: string; github: boolean; /** Called just before the browser leaves the page. */ onLeave?: () => void }) {
+export function SignIn({ next, github, onLeave }: { next: string; /** Where signing in with GitHub starts. */ github: string | null; /** Called just before the browser leaves the page. */ onLeave?: () => void }) {
   const [busy, setBusy] = useState(false);
   const [missing, setMissing] = useState<{ username?: string; password?: string }>({});
   const [error, setError] = useState<string | null>(null);
@@ -73,7 +73,7 @@ export function SignIn({ next, github, onLeave }: { next: string; github: boolea
       </form>
       {github ? (
         <a
-          href="/auth/github/start"
+          href={github}
           className={buttonVariants({ size: "lg", className: "mt-2.5 w-full" })}
           onClick={() => {
             onLeave?.();

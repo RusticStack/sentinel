@@ -497,10 +497,10 @@ test.describe("as an administrator", () => {
     expect((await fake("changes")).at(-1).body.jobs).toEqual([{ workflow: ".github/workflows/ci.yml", job: "test" }]);
   });
 
-
   test("activity goes back page by page", async ({ page }) => {
     await page.goto(org("/activity"));
     await expect(page.getByRole("row")).toHaveCount(51);
+    await expect(page.getByRole("row").filter({ hasText: "Somebody who has left" }).first()).toBeVisible();
     await page.getByRole("link", { name: "Older" }).click();
     await expect(page.getByRole("row")).toHaveCount(11);
     await expect(page.getByRole("link", { name: "Older" })).toHaveCount(0);

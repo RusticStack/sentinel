@@ -1,6 +1,6 @@
 /** The accounts, first-run and GitHub App pages for `shots.ts`. */
 import type { Page } from "@playwright/test";
-import { APP, CODE, GITHUB_STATE, INVITATION, PASSWORD, SETUP_TOKEN, VERIFICATION } from "./fake/account.ts";
+import { APP, CODE, GITHUB_STATE, INVITATION, NO_APP, OWN, PASSWORD, SETUP_TOKEN, VERIFICATION } from "./fake/account.ts";
 import type { Shot } from "./shots.ts";
 
 type Fake = (what: string, body?: object) => Promise<unknown>;
@@ -8,7 +8,7 @@ const press = (page: Page, name: string | RegExp) => page.getByRole("button", { 
 
 export function accountShots(fake: Fake): Record<string, Shot> {
   const account = (body: object) => () => fake("account", body);
-  const enrolled = { security: { password: true, mfa: { enrolled: true, pending: false, recovery_codes_remaining: 3 }, identities: [{ provider: "github", linked_ms: Date.now() - 40 * 86_400_000 }], github_link: true } };
+  const enrolled = { security: { password: true, mfa: { enrolled: true, pending: false, recovery_codes_remaining: 3 }, identities: [{ provider: "github", organization: null, linked_ms: Date.now() - 40 * 86_400_000 }], github_links: [{ organization: null }], organization: null } };
   const open = (mail_configured: boolean) => account({ setup: { open: true, mail_configured } });
 
   /** Goes through the wizard up to, and not past, step `to`. */
@@ -124,16 +124,20 @@ export function accountShots(fake: Fake): Record<string, Shot> {
       },
     },
     "account-sign-out-app": { path: "/account", then: (page) => press(page, "Sign out Sentinel command line") },
-    "github-app": { path: "/setup/github", whole: true, before: account({ app: APP }) },
+    "github-app": { path: "/setup/github", whole: true, before: async () => { await fake("me", { super_admin: true }); await account({ app: APP })(); } },
     "github-app-create": {
       path: "/setup/github",
       whole: true,
       before: async () => {
         await fake("me", { super_admin: true });
-        await account({ app: { ...APP, configured: false, app: null, source: null, can_create: true, create_refusal: null, webhook_reachable: false, reason: "private_address" } })();
+        await account({ app: { ...NO_APP, webhook_reachable: false, reason: "private_address" } })();
       },
     },
-    "github-app-none": { path: "/setup/github" },
+    "org-github-own": { path: "/organizations/dana/github", whole: true, before: account({ own: { dana: OWN } }) },
+    "org-github-shared": { path: "/organizations/dana/github", whole: true, before: account({ app: APP }) },
+    "org-github-none": { path: "/organizations/dana/github", whole: true },
+    "org-github-remove": { path: "/organizations/dana/github", before: account({ own: { dana: OWN } }), then: (page) => press(page, "Remove the App") },
+    "account-through-app": { path: "/account", before: account({ security: { ...enrolled.security, organization: "acme" } }) },
     "github-created": { path: `/setup/github/created?code=abc&state=${GITHUB_STATE}` },
     "github-installed-unlinked": { path: `/setup/github/installed?installation_id=1&setup_action=install&state=${GITHUB_STATE}` },
   };
