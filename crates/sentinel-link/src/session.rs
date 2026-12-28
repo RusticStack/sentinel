@@ -5088,11 +5088,11 @@ mod tests {
         for bad in [3u8, 9, 255] {
             let mut wire = context(Trust::Protected).to_wire(attempt);
             wire.trust = bad;
-            assert!(JobContext::from_wire(*wire).is_err(), "trust {bad}");
+            assert!(JobContext::from_wire(wire).is_err(), "trust {bad}");
         }
         let mut wire = context(Trust::Protected).to_wire(attempt);
         wire.needs = vec![("x".to_string(), 0); MAX_LIST_ITEMS + 1];
-        assert!(JobContext::from_wire(*wire).is_err());
+        assert!(JobContext::from_wire(wire).is_err());
     }
 
     #[test]

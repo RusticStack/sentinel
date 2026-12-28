@@ -937,7 +937,6 @@ pub fn changed_files(
         return Ok(Vec::new());
     }
     if !object_present(work, &base, deadline) {
-        partial_origin(work, remote, deadline)?;
         let private = access.map(|a| Private::install(work, a)).transpose()?;
         fetch_with(
             work,

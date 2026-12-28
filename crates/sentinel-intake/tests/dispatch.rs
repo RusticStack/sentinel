@@ -2168,7 +2168,10 @@ fn a_push_leaves_out_what_did_not_change_since_the_last_good_run() {
     assert_eq!(left_out(&f.jobs_of(behind_open)), ["server"]);
     f.end(behind_open, 16);
     let after_green = push("p5", commit("p5", &[("README", "3")]));
-    assert_eq!(left_out(&f.jobs_of(after_green)), ["docs", "server"]);
+    assert_eq!(
+        left_out(&f.jobs_of(after_green)),
+        ["docs", "server", "site"]
+    );
     f.end(after_green, 16);
 
     let changed = text.replace("run: 'true'", "run: 'false'");
@@ -2269,11 +2272,11 @@ impl Fetch for FilteredMerge {
 #[test]
 fn a_pull_request_that_concerns_no_job_completes_its_checks_as_skipped() {
     prerequisites();
-    let f = fixture();
     let text = format!(
         "schema: 1\non: [pull_request]\npaths: [src]\njobs:\n  build: {{ image: {IMAGE}, steps: [{{ id: s, run: 'true' }}] }}\n  test: {{ needs: [build], image: {IMAGE}, steps: [{{ id: s, run: 'true' }}] }}\n"
     );
     let resolve = |id: &str, changed: Option<Vec<String>>| {
+        let f = fixture();
         let (resolver, _stub) = app_resolver(
             &f,
             id,
@@ -2297,12 +2300,12 @@ fn a_pull_request_that_concerns_no_job_completes_its_checks_as_skipped() {
             .store
             .read(move |c| sentinel_store::checks::of_run(c, tenant, run))
             .unwrap();
-        (run, checks)
+        (f.jobs_of(run), checks)
     };
 
-    let (run, checks) = resolve("docs-only", Some(vec!["docs/a.md".into()]));
+    let (jobs, checks) = resolve("docs-only", Some(vec!["docs/a.md".into()]));
     let skipped = |name: &str| (name.to_owned(), "skipped", "paths");
-    assert_eq!(f.jobs_of(run), [skipped("build"), skipped("test")]);
+    assert_eq!(jobs, [skipped("build"), skipped("test")]);
     assert_eq!(checks.len(), 3);
     for check in &checks {
         assert_eq!(
@@ -2326,7 +2329,7 @@ fn a_pull_request_that_concerns_no_job_completes_its_checks_as_skipped() {
         "{checks:?}"
     );
 
-    let (run, checks) = resolve("unknown", None);
-    assert_eq!(left_out(&f.jobs_of(run)), [""; 0], "unknown: it runs");
+    let (jobs, checks) = resolve("unknown", None);
+    assert_eq!(left_out(&jobs), [""; 0], "unknown: it runs");
     assert!(checks.iter().all(|c| c.conclusion.is_none()));
 }
