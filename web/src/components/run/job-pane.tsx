@@ -10,9 +10,10 @@ import { Link } from "@/components/ui/link";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { LogLook } from "@/features/logs/store";
 import { failureGroups } from "@/features/runs/failures";
+import { words } from "@/lib/format";
 import { jobHref } from "@/lib/routes";
 import { isFailure } from "@/lib/states";
-import { ErrorPanel } from "./error-panel";
+import { ErrorPanel, MACHINE } from "./error-panel";
 import { Took } from "./job-column";
 import { PaneHead } from "./pane-head";
 
@@ -33,13 +34,15 @@ export interface JobPaneProps {
 /** One job: how it stands, why it failed, and its steps with their log. */
 export function JobPane({ run, job, attempt, pipeline, opened, fault, onRetry, look, search, nonce }: JobPaneProps) {
   const earlier = attempt !== job.attempt;
+  const before = lostOf(job);
+  const lost = before.find((each) => each.attempt === attempt);
   const group = !earlier && isFailure(job.state) ? failureGroups(run.jobs).find(({ jobs }) => jobs.some(({ id }) => id === job.id)) : undefined;
   return (
     <>
       <PaneHead run={run} job={job}>
         {earlier ? (
           <>
-            An earlier attempt.{" "}
+            {lost ? `Attempt ${lost.number}. ${lost.why}` : "An earlier attempt."}{" "}
             <Link href={jobHref(run.id, job.id)} className="text-foreground underline decoration-line-strong underline-offset-3 hover:decoration-current">
               See the newest
             </Link>
@@ -51,6 +54,7 @@ export function JobPane({ run, job, attempt, pipeline, opened, fault, onRetry, l
           </>
         )}
       </PaneHead>
+      {!earlier && before.length ? <RanAgain run={run} job={job} before={before} /> : null}
       {group ? <ErrorPanel run={run} group={group} job={job.id} pipeline={pipeline} opened={opened} /> : null}
       {attempt === null ? (
         <NotBegun run={run} job={job} pipeline={pipeline} />
@@ -70,6 +74,21 @@ export function JobPane({ run, job, attempt, pipeline, opened, fault, onRetry, l
     </>
   );
 }
+
+/** The attempts before this one that a fault of the machines ended, newest first. */
+const lostOf = ({ fence, lost }: Job) => lost.map(({ attempt, failure_class }, i) => ({ attempt, number: fence - 1 - i, why: MACHINE[failure_class] ?? `${words(failure_class)}.` }));
+
+/** Why a job that nobody ran again has several attempts, and where the logs of the others are. */
+const RanAgain = ({ run, job, before }: { run: Run; job: Job; before: ReturnType<typeof lostOf> }) => (
+  <section aria-label="Earlier attempts" className="flex shrink-0 flex-wrap items-baseline gap-x-3 gap-y-1 border-b bg-warn-tint px-(--gutter) py-2 text-xs">
+    <p>{before.length === 1 ? before[0]!.why : `The machines failed ${before.length} times, last: ${before[0]!.why}`} It ran again by itself.</p>
+    {before.map(({ attempt, number, why }) => (
+      <Link key={attempt} href={jobHref(run.id, job.id, { attempt })} title={why} className="py-1 underline decoration-line-strong underline-offset-3 hover:decoration-current">
+        Log of attempt {number}
+      </Link>
+    ))}
+  </section>
+);
 
 /** A job that no worker has taken: what it waits for, or why it never ran. */
 function NotBegun({ run, job, pipeline }: { run: Run; job: Job; pipeline: Pipeline | null }) {

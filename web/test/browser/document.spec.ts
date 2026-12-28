@@ -1,6 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { FAILED, FAILED_ATTEMPT, LIVE, LIVE_ATTEMPT } from "../fake/data.ts";
-import { expect, test } from "./base.ts";
+import { expect, shiftOf, test } from "./base.ts";
 
 const PAGES = { runs: "/runs", repository: "/runs?repository=acme/app", run: `/runs/${FAILED}`, "live run": `/runs/${LIVE}`, log: `/runs/${FAILED}?attempt=${FAILED_ATTEMPT}&seq=25`, "live log": `/runs/${LIVE}?attempt=${LIVE_ATTEMPT}`, summary: `/runs/${FAILED}/summary`, "live summary": `/runs/${LIVE}/summary`, "not found": "/nowhere" };
 
@@ -80,17 +80,8 @@ test("nothing on a page moves while it loads", async ({ page }) => {
   for (const address of ["/runs", `/runs/${FAILED}`, `/runs/${FAILED}?attempt=${FAILED_ATTEMPT}`]) {
     await page.goto(address);
     await page.waitForTimeout(800);
-    const shift = await page.evaluate(
-      () =>
-        new Promise<number>((resolve) => {
-          let total = 0;
-          new PerformanceObserver((list) => {
-            for (const entry of list.getEntries() as (PerformanceEntry & { value: number; hadRecentInput: boolean })[]) if (!entry.hadRecentInput) total += entry.value;
-          }).observe({ type: "layout-shift", buffered: true });
-          setTimeout(() => resolve(total), 100);
-        }),
-    );
+    const { total: shift, moved } = await shiftOf(page);
     console.log(`layout shift of ${address.split("?")[0]!.replace(/_[0-9a-f-]{36}/g, "")}: ${shift.toFixed(4)}`);
-    expect(shift).toBeLessThan(address === "/runs" ? 0.02 : 0.1);
+    expect(shift, moved).toBeLessThan(address === "/runs" ? 0.02 : 0.1);
   }
 });
