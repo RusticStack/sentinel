@@ -282,7 +282,7 @@ pub fn complete(
             }
             None => None,
         };
-        let issued = local_auth::begin_session(tx, user, &client, true, sessions, now)?;
+        let issued = local_auth::begin_session(tx, user, &client, None, true, sessions, now)?;
         Ok(Completed {
             user,
             issued,

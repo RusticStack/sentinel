@@ -1420,6 +1420,7 @@ dependencies = [
  "sentinel-core",
  "sentinel-pipeline",
  "sentinel-protocol",
+ "sentinel-store",
  "serde",
  "serde_json",
  "tempfile",

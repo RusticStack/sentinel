@@ -1,7 +1,10 @@
+//! Sign in with GitHub. GitHub's own page names the App a person signs in through, and with it the App's owner, so a
+//! sign-in belongs to one organization: its address carries the organization, and only an App shared on purpose serves
+//! the general one. An address nobody offers a sign-in at answers the same whether the organization exists or not.
+
 use std::{
     collections::VecDeque,
-    fmt,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -9,15 +12,18 @@ use sentinel_auth::{
     cookie,
     secret::{Secret, digest_eq},
 };
-use sentinel_core::{UnixMillis, UserId};
+use sentinel_core::{GithubAppId, TenantId, UnixMillis, UserId};
 use sentinel_github::{
     PROVIDER,
+    apps::{Apps, Registered},
     http::Client,
-    oauth::{self, App, Endpoints},
+    oauth::{self, App},
 };
+use sentinel_protocol::error::ErrorCode;
 use sentinel_store::{
     auth::Authority,
-    sign_in::{self, MAX_REDIRECT_BYTES, Outcome, STATE_TTL_MS},
+    github_app as stored,
+    sign_in::{self, Browser, MAX_REDIRECT_BYTES, Outcome, STATE_TTL_MS},
 };
 
 use crate::{
@@ -30,29 +36,15 @@ use crate::{
     routes::{self, Reply, Route},
 };
 
-pub struct GithubSignIn {
-    pub client_id: String,
-    pub client_secret: String,
-    pub endpoints: Endpoints,
-}
-
-impl fmt::Debug for GithubSignIn {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GithubSignIn")
-            .field("client_id", &self.client_id)
-            .field("endpoints", &self.endpoints)
-            .finish_non_exhaustive()
-    }
-}
-
 const CLIENT: Rate = Rate::new(std::time::Duration::from_secs(2), 10);
 const CEILING: Rate = Rate::per_sec(20, 40);
 
 pub(crate) struct Github {
-    app: App,
-    endpoints: Endpoints,
+    apps: Apps,
     http: Client,
-    pub start_url: String,
+    /// GitHub returns every sign-in here, whichever App it went through: the state names the App.
+    callback_url: String,
+    start_url: String,
     budget: Mutex<Limiter>,
     handoffs: Mutex<VecDeque<Handoff>>,
     links: Mutex<VecDeque<PendingLink>>,
@@ -62,6 +54,7 @@ struct PendingLink {
     state: sentinel_auth::secret::Digest,
     user: UserId,
     session: sentinel_auth::secret::Digest,
+    app: GithubAppId,
     deadline: Instant,
 }
 
@@ -87,27 +80,78 @@ const MAX_HANDOFFS: usize = 1024;
 struct Handoff {
     cookie: sentinel_auth::secret::Digest,
     user: UserId,
+    /// The organization whose App confirmed the person; `None` for the shared one.
+    tenant: Option<TenantId>,
     destination: Option<String>,
     purpose: Purpose,
     deadline: Instant,
 }
 
 impl Github {
-    pub(crate) fn new(
-        config: GithubSignIn,
-        issuer: &str,
-    ) -> Result<Github, sentinel_github::Error> {
-        let redirect = format!("{issuer}/auth/github/callback");
-        let app = App::new(&config.client_id, config.client_secret, &redirect)?;
-        Ok(Github {
-            app,
-            endpoints: config.endpoints,
+    pub(crate) fn new(apps: Apps, issuer: &str) -> Github {
+        Github {
+            apps,
             http: Client::new(),
+            callback_url: format!("{issuer}/auth/github/callback"),
             start_url: format!("{issuer}/auth/github/start"),
             budget: Mutex::new(Limiter::new(CLIENT, Some(CEILING), Instant::now())),
             handoffs: Mutex::new(VecDeque::new()),
             links: Mutex::new(VecDeque::new()),
-        })
+        }
+    }
+
+    /// Where the general sign-in page sends people: only an App shared on purpose serves it.
+    pub(crate) fn shared_start(&self) -> Option<&str> {
+        let shared = self.apps.of(None)?;
+        shared.sign_in.is_some().then_some(self.start_url.as_str())
+    }
+
+    /// The App that signs people in at the address of `organization`: its own, else the shared one. `None` says nothing
+    /// about whether there is such an organization.
+    fn signs_in(
+        &self,
+        state: &State,
+        organization: Option<&str>,
+    ) -> Result<Option<Arc<Registered>>, sentinel_store::Error> {
+        let own = match organization {
+            Some(slug) => state.store.read(|c| stored::of_organization(c, slug))?,
+            None => None,
+        };
+        let app = match own {
+            Some(id) => self.apps.get(id),
+            None => self.apps.of(None),
+        };
+        Ok(app.filter(|app| app.sign_in.is_some()))
+    }
+
+    fn client(&self, app: &Registered) -> Option<App> {
+        let sign_in = app.sign_in.as_ref()?;
+        App::new(
+            &sign_in.client_id,
+            sign_in.client_secret.clone(),
+            &self.callback_url,
+        )
+        .ok()
+    }
+
+    fn authorize_url(&self, app: &Registered, state: &str) -> Option<String> {
+        let endpoints = &app.sign_in.as_ref()?.endpoints;
+        Some(self.client(app)?.authorize_url(endpoints, state))
+    }
+
+    /// Who GitHub says the bearer of `code` is.
+    fn identity(
+        &self,
+        app: &Registered,
+        code: &str,
+    ) -> sentinel_github::Result<oauth::VerifiedIdentity> {
+        const GONE: sentinel_github::Error = sentinel_github::Error::Config("sign-in");
+        let endpoints = &app.sign_in.as_ref().ok_or(GONE)?.endpoints;
+        let token = self
+            .client(app)
+            .ok_or(GONE)?
+            .exchange(&self.http, endpoints, code)?;
+        oauth::verified_identity(&self.http, endpoints, &token)
     }
 
     fn park_link(&self, link: PendingLink, now: Instant) {
@@ -183,13 +227,14 @@ fn admit_link(queue: &mut VecDeque<PendingLink>, link: PendingLink, now: Instant
 
 pub(crate) fn route(
     state: &State,
-    request: &Request,
+    request: &mut Request,
     method: &str,
     parts: &[&str],
     query: &str,
 ) -> Option<Route> {
-    let github = state.github.get()?;
+    let github = &state.github;
     Some(match (method, parts) {
+        ("GET", ["api", "v1", "sign-in"]) => offered(state, github, request, query),
         ("GET", ["auth", "github", "start"]) => Ok(start(state, github, request, query)),
         ("GET", ["auth", "github", "callback"]) => Ok(callback(state, github, request, query)),
         ("GET", ["auth", "github", "finish"]) => Ok(finish(state, github, request)),
@@ -200,14 +245,55 @@ pub(crate) fn route(
     })
 }
 
-fn link_start(state: &State, github: &Github, request: &Request) -> routes::Route {
-    let (presented, session, now) = routes::account::browser_session(state, request, true)?;
+fn too_many() -> sentinel_protocol::error::ApiError {
+    routes::err(
+        ErrorCode::RateLimited,
+        "too many sign-in attempts; retry shortly",
+    )
+    .with_detail("retry_after_ms", 2000)
+}
+
+/// `GET /sign-in?organization=`: how a person signs in at that address, besides a password. An organization that does
+/// not exist is answered like one without an App of its own.
+fn offered(state: &State, github: &Github, request: &Request, query: &str) -> Route {
     if !github.admit(state, request) {
-        return Err(routes::err(
-            sentinel_protocol::error::ErrorCode::RateLimited,
-            "too many sign-in attempts; retry shortly",
-        )
-        .with_detail("retry_after_ms", 2000));
+        return Err(too_many());
+    }
+    let organization = form_urlencoded::parse(query.as_bytes())
+        .find(|(name, _)| name == "organization")
+        .map(|(_, value)| value);
+    let app = github
+        .signs_in(state, organization.as_deref())
+        .map_err(routes::store_error)?;
+    let start = app.map(|app| match (&organization, app.tenant) {
+        (Some(slug), Some(_)) => {
+            let mut url = format!("{}?organization=", github.start_url);
+            url.extend(form_urlencoded::byte_serialize(slug.as_bytes()));
+            url
+        }
+        _ => github.start_url.clone(),
+    });
+    routes::ok(serde_json::json!({ "github": start }))
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct LinkBody {
+    /// Through whose App; without it, through the shared one.
+    #[serde(default)]
+    organization: Option<String>,
+}
+
+fn link_start(state: &State, github: &Github, request: &mut Request) -> Route {
+    let (presented, session, now) = routes::account::whole_session(state, request)?;
+    let bytes = routes::body_limit(request, 1024)?;
+    let body: LinkBody = if bytes.is_empty() {
+        LinkBody::default()
+    } else {
+        routes::parse(&bytes)?
+    };
+    if !github.admit(state, request) {
+        return Err(too_many());
     }
     session
         .require_step_up(state.sessions, now)
@@ -215,13 +301,23 @@ fn link_start(state: &State, github: &Github, request: &Request) -> routes::Rout
     let secret = Secret::generate();
     let mut text = String::with_capacity(Secret::TEXT_LEN);
     secret.expose(&mut text);
-    let authorize_url = github.app.authorize_url(&github.endpoints, &text);
+    let offered = github
+        .signs_in(state, body.organization.as_deref())
+        .map_err(routes::store_error)?
+        .and_then(|app| Some((app.id, github.authorize_url(&app, &text)?)));
+    let Some((app, authorize_url)) = offered else {
+        return Err(routes::err(
+            ErrorCode::NotFound,
+            "GitHub sign-in is not offered here",
+        ));
+    };
     let at = Instant::now();
     github.park_link(
         PendingLink {
             state: secret.digest(),
             user: session.user,
             session: presented.digest(),
+            app,
             deadline: at + Duration::from_millis(STATE_TTL_MS as u64),
         },
         at,
@@ -280,13 +376,15 @@ fn start(state: &State, github: &Github, request: &Request, query: &str) -> Repl
             "Too many sign-in attempts from this address. Wait a moment, then try again.",
         );
     }
-    let mut return_to = None;
+    let (mut return_to, mut organization) = (None, None);
     for (name, value) in form_urlencoded::parse(query.as_bytes()) {
-        if name == "return_to" {
-            if return_to.is_some() {
-                return html::error_page(400, "This sign-in link is malformed.");
-            }
-            return_to = Some(value.into_owned());
+        let slot = match &*name {
+            "return_to" => &mut return_to,
+            "organization" => &mut organization,
+            _ => continue,
+        };
+        if slot.replace(value.into_owned()).is_some() {
+            return html::error_page(400, "This sign-in link is malformed.");
         }
     }
     let return_to = return_to.unwrap_or_else(|| "/".to_owned());
@@ -296,9 +394,15 @@ fn start(state: &State, github: &Github, request: &Request, query: &str) -> Repl
             "This sign-in link cannot return to that page. Start again from the page you were on.",
         );
     }
+    let app = match github.signs_in(state, organization.as_deref()) {
+        Ok(Some(app)) => app,
+        Ok(None) => return html::error_page(404, "GitHub sign-in is not offered here."),
+        Err(_) => return busy_page(503, "Sentinel is busy. Try again in a moment."),
+    };
     let secret = match sign_in::begin(
         &state.store,
         PROVIDER,
+        app.id,
         Some(&return_to),
         UnixMillis::now(),
         STATE_TTL_MS,
@@ -308,7 +412,9 @@ fn start(state: &State, github: &Github, request: &Request, query: &str) -> Repl
     };
     let mut text = String::with_capacity(Secret::TEXT_LEN);
     secret.expose(&mut text);
-    let location = github.app.authorize_url(&github.endpoints, &text);
+    let Some(location) = github.authorize_url(&app, &text) else {
+        return html::error_page(404, "GitHub sign-in is not offered here.");
+    };
     let max_age = u32::try_from(STATE_TTL_MS / 1000).unwrap_or(600);
     Reply::Html(
         303,
@@ -357,26 +463,26 @@ fn callback(state: &State, github: &Github, request: &Request, query: &str) -> R
     if !digest_eq(&presented.digest(), &parameter.digest()) {
         return html::error_page(400, START_AGAIN);
     }
-    let Some(_slot) = state.exchanges.take() else {
-        return busy_page(
-            503,
-            "Sentinel is busy signing someone else in. Reload this page in a moment.",
-        );
-    };
     let link = github.take_link(&presented.digest(), Instant::now());
-    let destination = if link.is_some() {
-        None
+    let (app, destination) = if let Some(link) = &link {
+        (link.app, None)
     } else {
         match sign_in::consume(&state.store, PROVIDER, &presented, UnixMillis::now()) {
-            Ok(destination) => destination,
+            Ok(begun) => begun,
             Err(sentinel_store::Error::NotFound) => return ended(400, START_AGAIN),
             Err(_) => return busy_page(503, "Sentinel is busy. Reload this page in a moment."),
         }
     };
-    let identity = github
-        .app
-        .exchange(&github.http, &github.endpoints, &callback.code)
-        .and_then(|token| oauth::verified_identity(&github.http, &github.endpoints, &token));
+    let Some(app) = github.apps.get(app) else {
+        return ended(400, START_AGAIN);
+    };
+    let identity = {
+        let Some(_slot) = state.exchanges.take(app.tenant) else {
+            return ended(503, "Sentinel is busy. Start again in a moment.");
+        };
+        let _away = request.away();
+        github.identity(&app, &callback.code)
+    };
     let Ok(identity) = identity else {
         return ended(
             502,
@@ -396,6 +502,7 @@ fn callback(state: &State, github: &Github, request: &Request, query: &str) -> R
             PROVIDER,
             &identity.subject,
             display_name(&identity),
+            app.tenant,
             UnixMillis::now(),
         ) {
             Ok(Some(user)) => (user, Purpose::SignIn),
@@ -409,6 +516,7 @@ fn callback(state: &State, github: &Github, request: &Request, query: &str) -> R
         Handoff {
             cookie: presented.digest(),
             user,
+            tenant: app.tenant,
             destination,
             purpose,
             deadline: now + HANDOFF_TTL,
@@ -456,15 +564,18 @@ fn finish(state: &State, github: &Github, request: &Request) -> Reply {
         return ended(400, START_AGAIN);
     };
     if let Purpose::Link { subject, session } = &handoff.purpose {
-        return finish_link(state, cookies, handoff.user, subject, session);
+        return finish_link(state, cookies, &handoff, subject, session);
     }
     let previous = cookies.and_then(|header| cookie::read(cookie::SESSION_COOKIE, header));
     let issued = match sign_in::finish(
         &state.store,
         PROVIDER,
         handoff.user,
-        previous.as_ref(),
-        crate::browser::client(state, request),
+        handoff.tenant,
+        Browser {
+            previous: previous.as_ref(),
+            client: crate::browser::client(state, request),
+        },
         state.sessions,
         UnixMillis::now(),
     ) {
@@ -503,7 +614,7 @@ const LINK_AGAIN: &str = "Sign in again, then link GitHub from your account page
 fn finish_link(
     state: &State,
     cookies: Option<&str>,
-    user: UserId,
+    handoff: &Handoff,
     subject: &str,
     began_with: &sentinel_auth::secret::Digest,
 ) -> Reply {
@@ -519,13 +630,20 @@ fn finish_link(
                 .read(|c| sentinel_store::local_auth::authenticate(c, presented, now))
                 .ok()
         })
-        .filter(|session| session.user == user);
+        .filter(|session| session.user == handoff.user);
     let Some((session, presented)) = session.zip(presented) else {
         return ended(403, LINK_AGAIN);
     };
     // A live session authority, so the step-up is judged from its row inside the linking transaction.
     let authority = Authority::live_session(&session, presented.digest(), state.sessions);
-    match sign_in::link(&state.store, authority, PROVIDER, subject, now) {
+    match sign_in::link(
+        &state.store,
+        authority,
+        PROVIDER,
+        subject,
+        handoff.tenant,
+        now,
+    ) {
         Ok(()) => {}
         Err(sentinel_store::Error::StepUpRequired) => {
             return ended(
@@ -533,6 +651,7 @@ fn finish_link(
                 "Confirm it is you again, then link GitHub from your account page.",
             );
         }
+        Err(sentinel_store::Error::Forbidden) => return ended(403, LINK_AGAIN),
         Err(sentinel_store::Error::Conflict) => {
             return ended(
                 409,
@@ -604,6 +723,7 @@ mod tests {
             state: Secret::generate().digest(),
             user,
             session: Secret::generate().digest(),
+            app: GithubAppId::new(),
             deadline: at + Duration::from_secs(600),
         }
     }

@@ -18,13 +18,17 @@ pub struct Machine {
     pub installed: Vec<&'static str>,
 }
 
-fn podman_version(host: &mut dyn Host) -> Option<(u32, String)> {
-    let out = host.run(&["podman", "--version"]).out;
-    let version = out
+/// The oldest Podman jobs are tested with.
+const PODMAN: (u32, u32) = (4, 9);
+
+/// What `podman --version` prints ("podman version 4.9.4-rhel"), as numbers to compare and as it stands there.
+fn podman_version(printed: &str) -> Option<((u32, u32), &str)> {
+    let version = printed
         .split_whitespace()
         .find(|word| word.contains('.') && word.starts_with(|c: char| c.is_ascii_digit()))?;
-    let major = version.split('.').next()?.parse().ok()?;
-    Some((major, version.to_owned()))
+    let mut numbers = version.split('.');
+    let number = |part: Option<&str>| part?.parse().ok();
+    Some(((number(numbers.next())?, number(numbers.next())?), version))
 }
 
 /// What jobs with a network need besides: the tap and the address of a microVM, its rules, and the way out.
@@ -129,11 +133,13 @@ pub fn check(
         lacks.extend(network_lacks(layout));
     }
     let installed = packages::provide(layout, host, lacks, with_packages)?;
-    let podman = match podman_version(host) {
-        Some((major, version)) if major >= 4 => version,
+    let printed = host.run(&["podman", "--version"]).out;
+    let podman = match podman_version(&printed) {
+        Some((numbers, version)) if numbers >= PODMAN => version,
         Some((_, version)) => {
             return refuse(format!(
-                "Podman 4 or newer is needed, and this is {version}"
+                "Podman {}.{} or newer is needed, and this is {version}. Debian 13, Ubuntu 24.04, Fedora and Enterprise Linux 9.4 have it, and so have later releases: use one of them, or install a newer Podman and run the same command again",
+                PODMAN.0, PODMAN.1
             ));
         }
         None => return refuse("`podman --version` does not work on this machine".into()),
@@ -257,12 +263,47 @@ mod tests {
             let message = refusal(&dir, &mut fake(), false);
             assert!(message.contains(reason), "{reason}: {message}");
         }
-        let old = Fake::default()
-            .answer("podman --version", true, "podman version 3.4.2")
-            .answer("getent passwd", false, "");
-        assert!(refusal(&machine(), &mut { old }, false).contains("3.4.2"));
         let foreign = Fake::default().answer("getent passwd", true, "sentinel-worker:x:998:");
         assert!(refusal(&machine(), &mut { foreign }, false).contains("did not create"));
+    }
+
+    #[test]
+    fn podman_is_judged_by_what_distributions_print() {
+        let judge = |printed: &str| {
+            let mut host = Fake::default()
+                .answer("podman --version", true, printed)
+                .answer("getent passwd", false, "");
+            let dir = machine();
+            let layout = Layout::under(dir.path(), &PRODUCT);
+            check(&layout, &mut host, JobNetwork::None, false)
+                .map(drop)
+                .map_err(|f| f.message)
+        };
+        for works in [
+            "4.9.3",
+            "4.9.4-rhel",
+            "4.10.0",
+            "5.4.2",
+            "5.8.0-dev",
+            "10.0.1",
+        ] {
+            judge(&format!("podman version {works}\n")).unwrap();
+        }
+        // Ubuntu 22.04, Debian 12 and Enterprise Linux 9.2.
+        for old in ["3.4.4", "4.3.1", "4.4.1"] {
+            let refused = judge(&format!("podman version {old}\n")).unwrap_err();
+            assert!(
+                refused.contains(&format!(
+                    "4.9 or newer is needed, and this is {old}. Debian 13"
+                )),
+                "{refused}"
+            );
+        }
+        assert!(
+            judge("sh: podman: not found\n")
+                .unwrap_err()
+                .contains("does not work")
+        );
     }
 
     #[test]

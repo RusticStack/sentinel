@@ -181,6 +181,8 @@ pub struct AdminArgs {
 pub enum AdminCommand {
     /// Bind source repositories, rotate deploy credentials and manage App installations
     Source(SourceArgs),
+    /// Add, list and remove the GitHub Apps
+    Github(GithubArgs),
     /// Show the events that arrived for a repository and what became of them
     Intake(IntakeArgs),
     /// Configure, list and stop a repository's durable UTC schedule
@@ -268,6 +270,29 @@ pub struct SourceArgs {
     pub command: SourceCommand,
 }
 
+#[derive(Args)]
+pub struct GithubArgs {
+    #[command(subcommand)]
+    pub command: GithubCommand,
+}
+
+#[derive(Subcommand)]
+pub enum GithubCommand {
+    /// Put an App registered by hand in force, or give one new credentials; reads JSON from standard input
+    Add {
+        /// The organization that has the App for itself; without it, every organization that has none shares it and
+        /// sees its name and owner
+        #[arg(long, value_name = "SLUG")]
+        tenant: Option<String>,
+    },
+    List,
+    /// Forget an App, its credentials and its installations
+    Remove {
+        #[arg(long)]
+        app: String,
+    },
+}
+
 #[derive(Subcommand)]
 pub enum SourceCommand {
     Create {
@@ -316,8 +341,11 @@ pub enum SourceCommand {
         #[arg(long)]
         disable: bool,
     },
-    /// Fetch a fresh authenticated GitHub App installation snapshot
+    /// Fetch a fresh authenticated snapshot of an installation of one GitHub App
     RefreshInstallation {
+        /// The App, by the `gha_` identifier that `admin github list` shows
+        #[arg(long)]
+        app: String,
         #[arg(long)]
         external_id: u64,
         #[arg(long)]

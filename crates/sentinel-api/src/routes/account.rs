@@ -2,12 +2,13 @@ use sentinel_auth::cookie;
 use sentinel_core::{SessionId, UnixMillis};
 use sentinel_protocol::error::{ApiError, ErrorCode};
 use sentinel_store::{
-    Error as StoreError,
+    Connection, Error as StoreError,
     auth::Authority,
     local_auth,
     local_auth::Session,
     mfa::{self, Proof},
-    sign_in,
+    oauth::code::consent_choices,
+    registration, sign_in,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -64,6 +65,24 @@ pub(crate) fn browser_session(
     Ok((presented, session, now))
 }
 
+/// [`browser_session`] for what belongs to the whole account: its password, second factor, address and GitHub links. A
+/// session opened through one organization's GitHub App rests on that organization's word, which must not reach what
+/// opens the others.
+pub(crate) fn whole_session(
+    state: &State,
+    request: &Request,
+) -> Result<(sentinel_auth::secret::Secret, Session, UnixMillis), ApiError> {
+    let found = browser_session(state, request, true)?;
+    if found.1.tenant.is_some() {
+        return Err(err(
+            ErrorCode::Forbidden,
+            "this sign-in opens one organization only; sign in with your password to change the account",
+        )
+        .with_detail("reason", "organization_session"));
+    }
+    Ok(found)
+}
+
 fn master_key(state: &State) -> Result<&sentinel_auth::sealed::Key, ApiError> {
     state.secret_key.as_deref().ok_or_else(|| {
         err(
@@ -99,7 +118,7 @@ fn security(state: &State, request: &mut Request) -> Route {
     let (_, session, now) = browser_session(state, request, false)?;
     let user = session.user;
     let authority = Authority::session(&session, state.sessions, now);
-    let (password, enrolled, pending, remaining, identities) = state
+    let (password, enrolled, pending, remaining, identities, organization, links) = state
         .store
         .read(|c| {
             Ok((
@@ -108,6 +127,11 @@ fn security(state: &State, request: &mut Request) -> Route {
                 mfa::enrollment_pending(c, user)?,
                 mfa::recovery_codes_remaining(c, user)?,
                 sign_in::identities(c, authority, user)?,
+                match session.tenant {
+                    Some(tenant) => registration::tenant_slug(c, tenant)?,
+                    None => None,
+                },
+                linkable(state, c, &session)?,
             ))
         })
         .map_err(store_error)?;
@@ -120,9 +144,12 @@ fn security(state: &State, request: &mut Request) -> Route {
         },
         "identities": identities.iter().map(|identity| json!({
             "provider": identity.provider,
+            "organization": identity.organization,
             "linked_ms": identity.linked.0,
         })).collect::<Vec<_>>(),
-        "github_link": state.github.get().is_some(),
+        // The one organization this session reaches, when it was opened through that organization's GitHub App.
+        "organization": organization,
+        "github_links": links,
     }))
 }
 
@@ -130,7 +157,7 @@ fn sessions(state: &State, request: &mut Request) -> Route {
     let (_, session, now) = browser_session(state, request, false)?;
     let found = state
         .store
-        .read(|c| local_auth::signed_in(c, session.user, session.id, now))
+        .read(|c| local_auth::signed_in(c, &session, now))
         .map_err(store_error)?;
     ok(json!({
         "sessions": found.iter().map(|each| json!({
@@ -165,6 +192,28 @@ fn end(state: &State, request: &mut Request, text: &str) -> Route {
     ok(json!({ "ok": true, "signed_out": false }))
 }
 
+/// Through whose App this account can link a GitHub identity: the shared one (`null`) and those of its organizations.
+fn linkable(
+    state: &State,
+    c: &Connection,
+    session: &Session,
+) -> Result<Vec<serde_json::Value>, StoreError> {
+    let mut out = Vec::new();
+    if session.tenant.is_some() {
+        return Ok(out);
+    }
+    if state.github.shared_start().is_some() {
+        out.push(json!({ "organization": null }));
+    }
+    for choice in consent_choices(c, session.principal())? {
+        let own = state.github_app.apps().of(Some(choice.tenant));
+        if own.is_some_and(|app| app.sign_in.is_some()) {
+            out.push(json!({ "organization": choice.slug }));
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct EnrollBody {
@@ -172,7 +221,7 @@ struct EnrollBody {
 }
 
 fn enroll(state: &State, request: &mut Request) -> Route {
-    let (presented, session, now) = browser_session(state, request, true)?;
+    let (presented, session, now) = whole_session(state, request)?;
     let key = master_key(state)?;
     let user = session.user;
     let (enrolled, username) = state
@@ -234,7 +283,7 @@ struct ConfirmBody {
 
 /// The code's time step is spent, so the same code cannot step up afterwards.
 fn confirm(state: &State, request: &mut Request) -> Route {
-    let (presented, session, now) = browser_session(state, request, true)?;
+    let (presented, session, now) = whole_session(state, request)?;
     let key = master_key(state)?;
     let code: ConfirmBody = parse(&body_limit(request, MAX_BODY_BYTES)?)?;
     if code.code.is_empty() || code.code.len() > MAX_CODE_BYTES {
@@ -256,7 +305,7 @@ fn confirm(state: &State, request: &mut Request) -> Route {
 }
 
 fn recovery_codes(state: &State, request: &mut Request) -> Route {
-    let (_, session, now) = browser_session(state, request, true)?;
+    let (_, session, now) = whole_session(state, request)?;
     let codes = mfa::reissue_recovery_codes(&state.store, &session, state.sessions, now)
         .map_err(store_error)?;
     ok(json!({
@@ -272,7 +321,7 @@ struct PasswordBody {
 }
 
 fn change_password(state: &State, request: &mut Request) -> Route {
-    let (presented, session, now) = browser_session(state, request, true)?;
+    let (presented, session, now) = whole_session(state, request)?;
     admit(state, request)?;
     let passwords: PasswordBody = parse(&body_limit(request, MAX_BODY_BYTES)?)?;
     let max = sentinel_auth::password::MAX_LEN;

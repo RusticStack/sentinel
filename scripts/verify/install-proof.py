@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Proves the installers on real machines: disposable virtual machines with the distributions' own cloud images.
 
-    scripts/verify/install-proof.py packages DIR
+    scripts/verify/install-proof.py packages DIR [--tcg]
     scripts/verify/install-proof.py run DIR [--distro NAME]... [--only STEP,..] [--tcg]
 
 "packages" builds the packages the proof installs, from the commit that is checked out: DIR/one is this release, DIR/two
-the next one, with a migration more, and DIR/half one whose second migration fails after the first was applied. The
-inputs of a release (docs/releasing.md#microvm-assets) have to be in DIR/assets.
+the next one, with a migration more, and DIR/half one whose second migration fails after the first was applied. The guest
+kernel (docs/releasing.md#microvm-assets) has to be in DIR/assets, except with --tcg, which leaves microVMs out.
 
 "run" starts a controller's machine and a worker's machine per distribution and takes them through installation, a first
 run, a reboot, upgrades and removal, the way docs/onboarding.md tells an owner to. It needs rootless Podman and
@@ -75,13 +75,13 @@ def sh(*command, **options):
 # --- the packages -----------------------------------------------------------------------------------------------------
 
 
-def packages(out: Path):
+def packages(out: Path, microvm: bool):
     out.mkdir(parents=True, exist_ok=True)
     assets = ["--assets", out / "assets"]
     if not any((out / "assets").glob("node-*")):
         sh("scripts/release/package.sh", "fetch-assets", *assets, cwd=ROOT)
     build = ["scripts/release/package.sh", "build", *assets]
-    if ARCH != "x86_64":
+    if not microvm:
         build += ["--skip-microvm", "--skip-agent"]
     sh(*build, "--out", out / "one", cwd=ROOT)
     source = out / "source"
@@ -708,8 +708,8 @@ class Proof:
         return self.server.ok("readlink /opt/sentinel/current").strip().rsplit("/", 1)[-1]
 
     def schema(self) -> str:
-        # Bytes 60 to 63 of a SQLite file are its user_version.
-        return self.server.ok("sudo od -An -tu1 -j63 -N1 /var/lib/sentinel/metadata.sqlite").strip()
+        text = self.server.run("sudo runuser -u sentinel -- /opt/sentinel/current/bin/sentinel admin upgrade check --data-dir /var/lib/sentinel")[1]
+        return re.search(r'"schema":(\{[^}]*\})', text)[1]
 
     def intact(self, run: str) -> bool:
         def look():
@@ -785,7 +785,7 @@ def main():
     parser.add_argument("--tcg", action="store_true")
     args = parser.parse_args()
     if args.mode == "packages":
-        return packages(args.dir.resolve())
+        return packages(args.dir.resolve(), microvm=ARCH == "x86_64" and not args.tcg)
     if "INSIDE" not in os.environ:
         return launch(args)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))

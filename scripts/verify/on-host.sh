@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Runs a command against this checkout on a Linux verification host.
 #
-#   scripts/verify/on-host.sh [-H kvm|reference|arm64] [-x] [-f] <name> '<command>'
-#   scripts/verify/on-host.sh [-H kvm|reference|arm64] -k <name>
+#   scripts/verify/on-host.sh [-H kvm|reference|arm64] [-x] [-f] [-p] <name> '<command>'
+#   scripts/verify/on-host.sh [-H kvm|reference|arm64] -k|-d <name>
 #
 # Ships HEAD plus uncommitted and untracked files, then runs the command as the hosts' unprivileged
-# account. <name> picks a persistent checkout and target directory on the host, so repeated runs build
-# incrementally; use one per line of work. -x takes the host lock exclusively, for measurements.
+# account. <name> picks a persistent checkout on the host, so repeated runs build incrementally; use one per
+# line of work, and -d removes it once the work is merged. What one name has compiled, the others reuse (mbx).
+# -p builds without that cache and keeps nothing: for the suite before a merge. -x takes the host lock
+# exclusively, for measurements.
 # -f runs even when the host is under CPU pressure. A machine takes one run per four cores, and the others
 # wait in the order they came. A name runs one command at a time; -k ends the one
 # that is running or waiting. A command that runs longer than SENTINEL_VERIFY_MAX seconds (5400) is ended.
@@ -20,12 +22,12 @@ set -euo pipefail
 
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
 
-host=kvm lock=-s force=0 end=0
-while getopts H:xfkh opt; do
-  case $opt in H) host=$OPTARG ;; x) lock=-x ;; f) force=1 ;; k) end=1 ;; *) usage ;; esac
+host=kvm lock=-s force=0 end=0 plain=0
+while getopts H:xfpkdh opt; do
+  case $opt in H) host=$OPTARG ;; x) lock=-x ;; f) force=1 ;; p) plain=1 ;; k) end=1 ;; d) end=2 ;; *) usage ;; esac
 done
 shift $((OPTIND - 1))
-[ $# -eq $((2 - end)) ] || usage
+[ $# -eq $((end ? 1 : 2)) ] || usage
 name=$1 command=${2:-}
 case $name in *[!a-z0-9-]* | '') echo "name: lower-case letters, digits and dashes" >&2; exit 2 ;; esac
 
@@ -52,6 +54,10 @@ if [ $end = 1 ]; then
   "${ssh_command[@]}" "$dest" "systemctl -q is-active $unit || { echo 'nothing runs under that name'; exit 0; }; $as_root systemctl stop $unit && echo ended"
   exit
 fi
+if [ $end = 2 ]; then
+  "${ssh_command[@]}" "$dest" "! systemctl -q is-active $unit || { echo '$name is running a command: end it with -k $name' >&2; exit 75; }; $as_root rm -rf --one-file-system /var/tmp/sv/$name && echo removed"
+  exit
+fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -66,10 +72,10 @@ git bundle create -q "$work/bundle" "refs/verify/$name"
 
 remote=$(cat <<'REMOTE'
 set -uo pipefail
-root=/var/tmp/sv/$1 lock=$2 force=$3 limit=$4
-command=$(printf %s "$5" | base64 -d)
+root=/var/tmp/sv/$1 lock=$2 force=$3 limit=$4 plain=$5
+command=$(printf %s "$6" | base64 -d)
 umask 022
-mkdir -p "$root/tmp" || exit 90
+mkdir -p "$root" || exit 90
 cat >"$root/bundle" || exit 90
 pressure=$(sed -n 's/^some .*avg60=\([0-9]*\).*/\1/p' /proc/pressure/cpu 2>/dev/null)
 if [ "${pressure:-0}" -ge 40 ] && [ "$force" = 0 ]; then
@@ -79,6 +85,9 @@ fi
 # Every name has its own Podman storage, and every run a fresh runtime directory, like a reboot. With
 # the unit's private /dev/shm, where Podman keeps one lock table per account, no run can block another.
 rm -rf "${root:?}/run"
+# Containers leave files of other users behind.
+rm -rf "${root:?}/tmp" 2>/dev/null || podman unshare rm -rf "$root/tmp"
+mkdir -p "$root/tmp" || exit 90
 # microVMs run in scopes of the account's own service manager, when it is up. Nothing here starts it: a
 # login session would, along with whatever else that account has enabled.
 [ ! -S "/run/user/$(id -u)/bus" ] || export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus
@@ -99,10 +108,20 @@ location = "docker.io"
 [[registry.mirror]]
 location = "mirror.gcr.io"
 CONF
-export CARGO_TARGET_DIR=$root/target TMPDIR=$root/tmp CARGO_TERM_COLOR=never
-# Backtraces need line tables; full debug information makes a target directory of this workspace 100 GB.
-export CARGO_PROFILE_DEV_DEBUG=line-tables-only
-export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$(( ($(nproc) + 2) / 3 ))}
+export TMPDIR=$root/tmp CARGO_TERM_COLOR=never
+shims=$HOME/.local/share/mbx/bin
+if [ "$plain" = 0 ] && [ -x "$shims/cargo" ]; then
+  # One cache and one budget of processors and memory for the compilers of all runs together. It places the target
+  # directories too, and removes the ones used longest ago when everything together is over its size.
+  export MBX_CACHE_DIR=/var/tmp/sv/.mbx MBX_SUMMARY=short MBX_SAVINGS=off MBX_GC_AUTO=0
+  size=$(($(df --output=size -BG /var/tmp | tail -n 1 | tr -dc 0-9) / 5))
+  export MBX_GC_MAX_TOTAL_SIZE=$((size < 100 ? size : 100))GiB
+  export MBX_SCHEDULER_CPUS=$(($(nproc) * 2 / 3)) MBX_SCHEDULER_MEMORY=$(($(sed -n 's/^MemTotal: *\([0-9]*\).*/\1/p' /proc/meminfo) / 2048))MiB
+  export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$MBX_SCHEDULER_CPUS}
+else
+  shims=
+  export CARGO_TARGET_DIR=$root/target CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$((($(nproc) + 2) / 3))}
+fi
 export GIT_CONFIG_COUNT=3
 export GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=verify
 export GIT_CONFIG_KEY_1=user.email GIT_CONFIG_VALUE_1=verify@sentinel.invalid
@@ -140,14 +159,26 @@ set +e
 # The limit counts from here, so that waiting for the machine costs a run nothing.
 timeout -k 5 "$limit" bash -lc '
   # After the profile, which may name the runtime directory of a login session.
-  PATH=$HOME/.cargo/bin:$HOME/.local/bin:$PATH
+  PATH=${3:+$3:}$HOME/.cargo/bin:$HOME/.local/bin:$PATH
   for go in "$HOME"/.local/go-*/bin; do [ ! -d "$go" ] || PATH=$go:$PATH; done
   export XDG_RUNTIME_DIR=$1
   [ -S "/run/user/$(id -u)/bus" ] || unset DBUS_SESSION_BUS_ADDRESS
+  # mbx runs an alias that holds a -- without the cache.
+  cargo() {
+    case ${1:-} in lint | lint-linux) set -- $(sed -n "s/^$1 = \"\(.*\)\"$/\1/p" .cargo/config.toml) "${@:2}" ;; esac
+    command cargo "$@"
+  }
   eval "$2"
-' command "$root/run" "$command" </dev/null >"$root/log" 2>&1 9<&- 7<&- &
+' command "$root/run" "$command" "$shims" </dev/null >"$root/log" 2>&1 9<&- 7<&- &
 tail -n +1 -f --pid=$! "$root/log" 9<&- 7<&-
 wait $!
+code=$?
+[ "$plain" = 0 ] || rm -rf "${root:?}/target"
+# Here, because everything the run leaves in the background ends with it.
+if [ -n "$shims" ] && [ -z "$(find "$MBX_CACHE_DIR/swept" -mmin -30 2>/dev/null)" ]; then
+  "$HOME/.local/bin/mbx" gc >"$root/gc.log" 2>&1 7<&- && touch "$MBX_CACHE_DIR/swept"
+fi
+exit $code
 REMOTE
 )
 
@@ -158,4 +189,4 @@ script=$(printf %s "$remote" | base64 | tr -d '\n')
   $as_root systemd-run -q --pipe --wait --collect --unit=$unit --description=$unit \
   -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p TemporaryFileSystem=/dev/shm:mode=1777 -p WorkingDirectory=/var/tmp \
   -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=12h -p TimeoutStopSec=5 \
-  /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $encoded" <"$work/bundle"
+  /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $plain $encoded" <"$work/bundle"

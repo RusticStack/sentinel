@@ -744,3 +744,77 @@ fn a_session_notes_the_day_it_began_and_each_day_it_goes_on() {
     local_auth::refresh(&store, &issued.session, None, policy, at(4 * DAY)).unwrap();
     assert_eq!(day(), Some(3));
 }
+
+#[test]
+fn an_account_sees_its_live_sessions_and_a_session_of_one_organization_only_those_there() {
+    let (_dir, store) = store();
+    let (user, here) = bootstrapped(&store);
+    let there = local_auth::login_from(
+        &store,
+        "root",
+        PASSWORD,
+        local_auth::Client {
+            address: Some("203.0.113.7".parse().unwrap()),
+            agent: Some("Firefox on Linux".into()),
+        },
+        Policy::default(),
+        at(3_000),
+    );
+    let there = accept(there.unwrap());
+    let ended =
+        accept(local_auth::login(&store, "root", PASSWORD, Policy::default(), at(3_100)).unwrap());
+    local_auth::logout(&store, &ended.session, at(3_200)).unwrap();
+    let session = |issued: &local_auth::Issued| {
+        store
+            .read(|c| local_auth::authenticate(c, &issued.session, at(4_000)))
+            .unwrap()
+    };
+    let current = session(&here);
+    let found = store
+        .read(|c| local_auth::signed_in(c, &current, at(4_000)))
+        .unwrap();
+    assert_eq!(
+        found.iter().map(|s| s.id).collect::<Vec<_>>(),
+        [current.id, session(&there).id]
+    );
+    assert_eq!(found[1].address.as_deref(), Some("203.0.113.7"));
+    assert_eq!(found[1].agent.as_deref(), Some("Firefox on Linux"));
+
+    let elsewhere = "2001:db8::7".parse().ok();
+    let later = at(3_000 + Policy::default().refresh_after_ms);
+    assert!(local_auth::refresh_due(
+        &session(&there),
+        Policy::default(),
+        later
+    ));
+    for address in [elsewhere, None] {
+        local_auth::refresh(&store, &there.session, address, Policy::default(), later).unwrap();
+        let found = store
+            .read(|c| local_auth::signed_in(c, &current, later))
+            .unwrap();
+        assert_eq!(found[1].seen, later);
+        assert_eq!(found[1].address.as_deref(), Some("2001:db8::7"));
+    }
+
+    let confined = local_auth::Session {
+        tenant: Some(sentinel_core::TenantId::new()),
+        ..current
+    };
+    let found = store
+        .read(|c| local_auth::signed_in(c, &confined, at(4_000)))
+        .unwrap();
+    assert_eq!(found, []);
+
+    let plan: Vec<String> = store
+        .read(|c| {
+            let sql = format!("EXPLAIN QUERY PLAN {}", local_auth::SIGNED_IN);
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params![user.as_bytes(), &[0u8; 16], 0, 1, None::<i64>],
+                |r| r.get(3),
+            )?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    assert!(plan[0].contains("sessions_by_user"), "{plan:?}");
+}

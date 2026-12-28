@@ -1,6 +1,6 @@
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_auth::secret::Secret;
-use sentinel_core::{UnixMillis, UserId};
+use sentinel_core::{GithubAppId, TenantId, UnixMillis, UserId};
 
 use crate::{
     Error, Result, Store,
@@ -31,6 +31,7 @@ fn destination(redirect_to: Option<&str>) -> Result<Option<String>> {
 pub fn begin(
     store: &Store,
     provider: &str,
+    app: GithubAppId,
     redirect_to: Option<&str>,
     now: UnixMillis,
     ttl_ms: i64,
@@ -47,14 +48,15 @@ pub fn begin(
     let digest = state.digest();
     store.writer().write(move |tx| {
         tx.execute(
-            "INSERT INTO sign_in_states(state_digest, provider, redirect_to, created_ms, expires_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO sign_in_states(state_digest, provider, redirect_to, created_ms, expires_ms, app_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 digest.0,
                 provider,
                 destination,
                 now.0,
-                now.0.saturating_add(ttl_ms)
+                now.0.saturating_add(ttl_ms),
+                app.as_bytes()
             ],
         )?;
         Ok(())
@@ -62,25 +64,30 @@ pub fn begin(
     Ok(state)
 }
 
+/// The App the person was sent to, and where they wanted to go.
 pub fn consume(
     store: &Store,
     provider: &str,
     presented: &Secret,
     now: UnixMillis,
-) -> Result<Option<String>> {
+) -> Result<(GithubAppId, Option<String>)> {
     let digest = presented.digest();
     let provider = provider.to_owned();
     store.writer().write(move |tx| {
-        let destination: Option<String> = tx
+        let (app, destination): ([u8; 16], Option<String>) = tx
             .prepare_cached(
                 "UPDATE sign_in_states SET consumed_ms = ?3
                  WHERE state_digest = ?1 AND provider = ?2 AND consumed_ms IS NULL
-                 AND expires_ms > ?3 RETURNING redirect_to",
+                 AND expires_ms > ?3 RETURNING app_id, redirect_to",
             )?
-            .query_row(params![digest.0, provider, now.0], |r| r.get(0))
+            .query_row(params![digest.0, provider, now.0], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()?
             .ok_or(Error::NotFound)?;
-        Ok(destination)
+        let app =
+            GithubAppId::from_bytes(app).map_err(|_| Error::Corrupt("sign_in_states.app_id"))?;
+        Ok((app, destination))
     })
 }
 
@@ -94,11 +101,20 @@ pub fn complete(
     store: &Store,
     provider: &str,
     subject: &str,
+    tenant: Option<TenantId>,
     policy: Policy,
     now: UnixMillis,
 ) -> Result<Outcome> {
-    match linked(store, provider, subject)? {
-        Some(user) => finish(store, provider, user, None, policy, now),
+    match linked(store, provider, subject, tenant)? {
+        Some(user) => finish(
+            store,
+            provider,
+            user,
+            tenant,
+            Browser::default(),
+            policy,
+            now,
+        ),
         None => {
             reject(store, provider)?;
             Ok(Outcome::NoAccount)
@@ -106,10 +122,15 @@ pub fn complete(
     }
 }
 
-fn linked(store: &Store, provider: &str, subject: &str) -> Result<Option<UserId>> {
-    match store
-        .read(|conn| crate::auth::provisioning::resolve_verified_identity(conn, provider, subject))
-    {
+fn linked(
+    store: &Store,
+    provider: &str,
+    subject: &str,
+    tenant: Option<TenantId>,
+) -> Result<Option<UserId>> {
+    match store.read(|conn| {
+        crate::auth::provisioning::resolve_verified_identity(conn, provider, subject, tenant)
+    }) {
         Ok(user) => Ok(Some(user)),
         Err(Error::NotFound) => Ok(None),
         Err(other) => Err(other),
@@ -123,18 +144,58 @@ fn reject(store: &Store, provider: &str) -> Result<()> {
         .write(move |tx| audit(tx, Event::LoginRejected, None, None, false, Some(&provider)))
 }
 
-/// The active account a verified identity signs in to. An identity nobody linked is admitted when an
-/// invitation names it; any other gets none, and the attempt is audited.
+/// The active account a verified identity signs in to, through the App of `tenant` or the shared one. An identity nobody
+/// linked is admitted when an invitation names it; any other gets none, and the attempt is audited.
+///
+/// An organization's App admits its members and nobody else, and every other person is answered alike: it must not tell
+/// an administrator of the organization that somebody has an account here.
 pub fn resolve(
     store: &Store,
     provider: &str,
     subject: &str,
     display_name: &str,
+    tenant: Option<TenantId>,
     now: UnixMillis,
 ) -> Result<Option<UserId>> {
-    let user = match linked(store, provider, subject)? {
-        Some(user) => Some(user),
-        None => crate::registration::admit_identity(store, provider, subject, display_name, now)?,
+    let known = match linked(store, provider, subject, tenant)? {
+        Some(user) => Some((user, true)),
+        None => store
+            .read(|c| crate::auth::provisioning::resolve_elsewhere(c, provider, subject))?
+            .map(|user| (user, false)),
+    };
+    let user = match known {
+        None => crate::registration::admit_identity(
+            store,
+            provider,
+            subject,
+            tenant,
+            display_name,
+            now,
+        )?,
+        Some((user, linked)) => {
+            let (provider, subject) = (provider.to_owned(), subject.to_owned());
+            let entered = store.writer().write(move |tx| {
+                if let Some(tenant) = tenant
+                    && !crate::registration::enter(tx, &provider, &subject, tenant, user, now)?
+                {
+                    // GitHub may count them among its members already: linked, they are looked up at once.
+                    if !linked && crate::github_members::is_github_backed(tx, tenant)? {
+                        record_link(tx, user, &provider, &subject, Some(tenant), now)?;
+                    }
+                    crate::github_members::enqueue_user(tx, user, now)?;
+                    return Ok(None);
+                }
+                if !linked {
+                    record_link(tx, user, &provider, &subject, tenant, now)?;
+                }
+                Ok(Some(user))
+            });
+            match entered {
+                // A deactivated account holds the link.
+                Err(Error::Conflict) => None,
+                other => other?,
+            }
+        }
     };
     if user.is_none() {
         reject(store, provider)?;
@@ -142,17 +203,26 @@ pub fn resolve(
     Ok(user)
 }
 
+/// The browser a sign-in comes from, with the session it had before, which ends.
+#[derive(Default)]
+pub struct Browser<'a> {
+    pub previous: Option<&'a Secret>,
+    pub client: Client,
+}
+
+// Through an organization's App the session reaches that organization alone.
 // The browser's previous session is revoked in the same transaction, so it cannot outlive the switch.
 pub fn finish(
     store: &Store,
     provider: &str,
     user: UserId,
-    previous: Option<&Secret>,
-    client: Client,
+    tenant: Option<TenantId>,
+    browser: Browser<'_>,
     policy: Policy,
     now: UnixMillis,
 ) -> Result<Outcome> {
     let provider = provider.to_owned();
+    let Browser { previous, client } = browser;
     let previous = previous.map(Secret::digest);
     let issued = store.writer().write(move |tx| {
         if let Some(digest) = previous {
@@ -168,7 +238,7 @@ pub fn finish(
                 audit(tx, Event::Logout, Some(owner), Some(owner), false, None)?;
             }
         }
-        let issued = match begin_session(tx, user, &client, false, policy, now) {
+        let issued = match begin_session(tx, user, &client, tenant, false, policy, now) {
             Err(Error::Sqlite(rusqlite::Error::SqliteFailure(code, _)))
                 if code.code == rusqlite::ErrorCode::ConstraintViolation =>
             {
@@ -202,31 +272,47 @@ pub fn link(
     authority: Authority,
     provider: &str,
     subject: &str,
+    tenant: Option<TenantId>,
     now: UnixMillis,
 ) -> Result<()> {
-    let user = authority.actor().ok_or(Error::Forbidden)?;
+    let principal = authority.principal().ok_or(Error::Forbidden)?;
+    if principal.tenant.is_some() {
+        return Err(Error::Forbidden);
+    }
+    let user = principal.user;
     let (provider, subject) = (provider.to_owned(), subject.to_owned());
     store.writer().write(move |tx| {
         authority.require_fresh(tx)?;
-        crate::auth::provisioning::link_verified_identity(tx, user, &provider, &subject, now)
-            .map_err(|error| match error {
-                Error::Sqlite(rusqlite::Error::SqliteFailure(code, _))
-                    if code.code == rusqlite::ErrorCode::ConstraintViolation =>
-                {
-                    Error::Conflict
-                }
-                other => other,
-            })?;
-        crate::github_members::enqueue_user(tx, user, now)?;
-        audit(
-            tx,
-            Event::IdentityLinked,
-            Some(user),
-            Some(user),
-            false,
-            Some(&provider),
-        )
+        record_link(tx, user, &provider, &subject, tenant, now)
     })
+}
+
+fn record_link(
+    tx: &Transaction<'_>,
+    user: UserId,
+    provider: &str,
+    subject: &str,
+    tenant: Option<TenantId>,
+    now: UnixMillis,
+) -> Result<()> {
+    crate::auth::provisioning::link_verified_identity(tx, user, provider, subject, tenant, now)
+        .map_err(|error| match error {
+            Error::Sqlite(rusqlite::Error::SqliteFailure(code, _))
+                if code.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Error::Conflict
+            }
+            other => other,
+        })?;
+    crate::github_members::enqueue_user(tx, user, now)?;
+    audit(
+        tx,
+        Event::IdentityLinked,
+        Some(user),
+        Some(user),
+        false,
+        Some(provider),
+    )
 }
 
 pub fn unlink_host_local(
@@ -262,9 +348,13 @@ pub fn unlink_host_local(
 pub struct Identity {
     pub provider: String,
     pub subject: String,
+    /// The organization whose App proved it, by its address; `None` for the shared App.
+    pub organization: Option<String>,
     pub linked: UnixMillis,
 }
 
+/// What `authority` may see of the account's identities: one confined to an organization sees none that another
+/// organization's App proved.
 pub fn identities(conn: &Connection, authority: Authority, user: UserId) -> Result<Vec<Identity>> {
     if authority.actor() != Some(user) {
         authority
@@ -272,14 +362,19 @@ pub fn identities(conn: &Connection, authority: Authority, user: UserId) -> Resu
             .map_err(|_| Error::NotFound)?;
     }
     let mut stmt = conn.prepare_cached(
-        "SELECT provider, subject, created_ms FROM external_identities
-         WHERE user_id = ?1 ORDER BY provider",
+        "SELECT e.provider, e.subject, e.created_ms, t.slug FROM external_identities e
+         LEFT JOIN tenants t ON t.id = e.tenant_id
+         WHERE e.user_id = ?1 AND (?2 IS NULL OR e.tenant_id IS NULL OR e.tenant_id = ?2)
+         ORDER BY e.provider, e.created_ms, e.subject",
     )?;
-    let rows = stmt.query_map([user.as_bytes()], |r| {
+    let within = authority.principal().and_then(|p| p.tenant);
+    let within = within.as_ref().map(TenantId::as_bytes);
+    let rows = stmt.query_map(params![user.as_bytes(), within], |r| {
         Ok(Identity {
             provider: r.get(0)?,
             subject: r.get(1)?,
             linked: UnixMillis(r.get(2)?),
+            organization: r.get(3)?,
         })
     })?;
     rows.map(|row| row.map_err(Error::from)).collect()

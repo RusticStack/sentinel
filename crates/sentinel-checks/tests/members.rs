@@ -343,7 +343,14 @@ fn fixture() -> Fixture {
         .write(move |tx| {
             provisioning::insert_human(tx, root, "root", true, now)?;
             provisioning::insert_human(tx, alice, "alice", false, now)?;
-            provisioning::link_verified_identity(tx, alice, "github", &ALICE_ID.to_string(), now)?;
+            provisioning::link_verified_identity(
+                tx,
+                alice,
+                "github",
+                &ALICE_ID.to_string(),
+                None,
+                now,
+            )?;
             auth::create_namespace(
                 tx,
                 admin,
@@ -353,9 +360,11 @@ fn fixture() -> Fixture {
                 now,
             )?;
             auth::create_repo(tx, admin, tenant, repo, "app", now)?;
+            sentinel_store::github_app::stand_in(tx)?;
             let installation = sources_forge::refresh(
                 tx,
                 Snapshot {
+                    app: sentinel_store::github_app::stand_in_id(),
                     external_id: INSTALLATION,
                     account_id: ORG,
                     login: "acme",
@@ -440,7 +449,10 @@ impl Fixture {
         let notices = Arc::clone(&self.notices);
         Members::start(
             Arc::clone(&self.store),
-            Arc::clone(&self.app),
+            sentinel_github::apps::Apps::only(
+                sentinel_store::github_app::stand_in_id(),
+                Arc::clone(&self.app),
+            ),
             Config {
                 idle: Duration::from_millis(20),
                 ..Config::default()
@@ -883,7 +895,10 @@ impl Fixture {
         let notices = Arc::clone(&self.notices);
         Members::start(
             Arc::clone(&self.store),
-            Arc::clone(&self.app),
+            sentinel_github::apps::Apps::only(
+                sentinel_store::github_app::stand_in_id(),
+                Arc::clone(&self.app),
+            ),
             Config {
                 idle: Duration::from_secs(120),
                 ..Config::default()

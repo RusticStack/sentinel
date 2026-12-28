@@ -9,7 +9,7 @@ use sentinel_auth::{
     secret::{Digest, Secret},
 };
 use sentinel_core::{
-    SessionId, UnixMillis, UserId,
+    SessionId, TenantId, UnixMillis, UserId,
     auth::{Permissions, Principal},
 };
 
@@ -120,6 +120,9 @@ pub enum Event {
     WorkerPolicyChanged = 94,
     RunnerModeChanged = 98,
     StorageNotice = 99,
+    GithubAppReplaced = 100,
+    GithubAppRemoved = 101,
+    InstallationRefused = 102,
 }
 
 impl Event {
@@ -201,6 +204,9 @@ impl Event {
             Event::WorkerPolicyChanged => "worker-policy-changed",
             Event::RunnerModeChanged => "runner-mode-changed",
             Event::StorageNotice => "storage-threshold-notified",
+            Event::GithubAppReplaced => "github-app-replaced",
+            Event::GithubAppRemoved => "github-app-removed",
+            Event::InstallationRefused => "installation-refused",
         }
     }
 
@@ -282,6 +288,9 @@ impl Event {
             94 => Event::WorkerPolicyChanged,
             98 => Event::RunnerModeChanged,
             99 => Event::StorageNotice,
+            100 => Event::GithubAppReplaced,
+            101 => Event::GithubAppRemoved,
+            102 => Event::InstallationRefused,
             _ => return None,
         })
     }
@@ -321,6 +330,9 @@ pub struct Session {
     /// When it was last extended.
     pub seen: UnixMillis,
     pub stepped_up: Option<UnixMillis>,
+    /// The one organization this session reaches: it was opened through that organization's own GitHub App, whose
+    /// owner's word counts there and nowhere else.
+    pub tenant: Option<TenantId>,
 }
 
 impl Session {
@@ -343,10 +355,10 @@ impl Session {
 
     pub fn principal(&self) -> Principal {
         let mut permissions = Permissions::REPOSITORY.union(Permissions::TENANT_ADMIN);
-        if self.super_admin {
+        if self.super_admin && self.tenant.is_none() {
             permissions = permissions.union(Permissions::PLATFORM_ADMIN);
         }
-        Principal::new(self.user, permissions, None, None)
+        Principal::new(self.user, permissions, self.tenant, None)
     }
 }
 
@@ -680,7 +692,7 @@ pub fn login_from(
              WHERE user_id = ?1",
             params![user.as_bytes(), upgraded, now.0],
         )?;
-        let issued = begin_session(tx, user, &client, true, policy, now)?;
+        let issued = begin_session(tx, user, &client, None, true, policy, now)?;
         audit(
             tx,
             Event::LoginAccepted,
@@ -757,14 +769,16 @@ pub(crate) fn begin_session(
     tx: &Transaction<'_>,
     user: UserId,
     client: &Client,
+    tenant: Option<TenantId>,
     password_given: bool,
     policy: Policy,
     now: UnixMillis,
 ) -> Result<Issued> {
-    let issued = issue_session(tx, user, policy, now)?;
+    let issued = issue_session_in(tx, user, tenant, policy, now)?;
     let proven = password_given && !crate::mfa::enrolled(tx, user)?;
     tx.execute(
-        "UPDATE sessions SET address = ?2, agent = ?3, stepped_up_ms = ?4 WHERE token_digest = ?1",
+        "UPDATE sessions SET address = ?2, agent = ?3, stepped_up_ms = COALESCE(?4, stepped_up_ms)
+         WHERE token_digest = ?1",
         params![
             issued.session.digest().0,
             client.address.map(|address| address.to_string()),
@@ -781,13 +795,28 @@ pub fn issue_session(
     policy: Policy,
     now: UnixMillis,
 ) -> Result<Issued> {
+    issue_session_in(tx, user, None, policy, now)
+}
+
+/// A session that reaches only `tenant`, where there is one. An account that has neither password nor second factor can
+/// prove its presence in no other way than by signing in, so such a session starts out proven.
+pub(crate) fn issue_session_in(
+    tx: &Transaction<'_>,
+    user: UserId,
+    tenant: Option<TenantId>,
+    policy: Policy,
+    now: UnixMillis,
+) -> Result<Issued> {
     let session = Secret::generate();
     let csrf = session.csrf();
     let absolute = now.0.saturating_add(policy.absolute_ms);
     tx.execute(
         "INSERT INTO sessions(token_digest, user_id, csrf_digest, created_ms,
-            idle_deadline_ms, absolute_deadline_ms, id, seen_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?4)",
+            idle_deadline_ms, absolute_deadline_ms, id, tenant_id, seen_ms, stepped_up_ms)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?4, CASE WHEN ?8 IS NOT NULL
+             AND NOT EXISTS(SELECT 1 FROM local_credentials WHERE user_id = ?2)
+             AND NOT EXISTS(SELECT 1 FROM mfa_totp WHERE user_id = ?2 AND confirmed_ms IS NOT NULL)
+             THEN ?4 END",
         params![
             session.digest().0,
             user.as_bytes(),
@@ -795,7 +824,8 @@ pub fn issue_session(
             now.0,
             now.0.saturating_add(policy.idle_ms).min(absolute),
             absolute,
-            SessionId::new().as_bytes()
+            SessionId::new().as_bytes(),
+            tenant.as_ref().map(TenantId::as_bytes)
         ],
     )?;
     here(tx, user, now)?;
@@ -814,7 +844,8 @@ pub fn authenticate(conn: &Connection, presented: &Secret, now: UnixMillis) -> R
     let row = conn
         .prepare_cached(
             "SELECT s.user_id, s.csrf_digest, s.idle_deadline_ms, s.absolute_deadline_ms,
-                    u.super_admin, s.id, s.stepped_up_ms, s.created_ms, s.seen_ms
+                    u.super_admin AND s.tenant_id IS NULL, s.id, s.stepped_up_ms, s.created_ms, s.tenant_id,
+                    s.seen_ms
              FROM sessions s JOIN users u ON u.id = s.user_id
              WHERE s.token_digest = ?1 AND s.revoked_ms IS NULL
              AND s.idle_deadline_ms > ?2 AND s.absolute_deadline_ms > ?2
@@ -830,12 +861,17 @@ pub fn authenticate(conn: &Connection, presented: &Secret, now: UnixMillis) -> R
                 r.get::<_, [u8; 16]>(5)?,
                 r.get::<_, Option<i64>>(6)?,
                 r.get::<_, i64>(7)?,
-                r.get::<_, i64>(8)?,
+                r.get::<_, Option<[u8; 16]>>(8)?,
+                r.get::<_, i64>(9)?,
             ))
         })
         .optional()?
         .ok_or(Error::NotFound)?;
     Ok(Session {
+        tenant: row
+            .8
+            .map(|t| TenantId::from_bytes(t).map_err(|_| Error::Corrupt("tenant_id")))
+            .transpose()?,
         id: SessionId::from_bytes(row.5).map_err(|_| Error::Corrupt("session id"))?,
         user: UserId::from_bytes(row.0).map_err(|_| Error::Corrupt("user_id"))?,
         super_admin: row.4,
@@ -843,7 +879,7 @@ pub fn authenticate(conn: &Connection, presented: &Secret, now: UnixMillis) -> R
         idle_deadline: UnixMillis(row.2),
         absolute_deadline: UnixMillis(row.3),
         created: UnixMillis(row.7),
-        seen: UnixMillis(row.8),
+        seen: UnixMillis(row.9),
         stepped_up: row.6.map(UnixMillis),
     })
 }
@@ -929,10 +965,36 @@ pub fn revoke_all(tx: &Transaction<'_>, user: UserId, now: UnixMillis) -> Result
     Ok(revoked)
 }
 
+/// Ends what a session confined to `tenant` can speak for: the account's sessions there.
+fn revoke_all_in(
+    tx: &Transaction<'_>,
+    user: UserId,
+    tenant: TenantId,
+    now: UnixMillis,
+) -> Result<usize> {
+    let ended: Vec<([u8; 16], i64)> = tx
+        .prepare_cached(
+            "UPDATE sessions SET revoked_ms = ?3
+             WHERE user_id = ?1 AND tenant_id = ?2 AND revoked_ms IS NULL RETURNING id, created_ms",
+        )?
+        .query_map(params![user.as_bytes(), tenant.as_bytes(), now.0], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, created) in &ended {
+        let session = SessionId::from_bytes(*id).map_err(|_| Error::Corrupt("session id"))?;
+        crate::oauth::revoke_minted_for_session(tx, user, session, UnixMillis(*created), now)?;
+    }
+    Ok(ended.len())
+}
+
 pub fn logout_all(store: &Store, session: &Session, now: UnixMillis) -> Result<usize> {
-    let user = session.user;
+    let (user, tenant) = (session.user, session.tenant);
     store.writer().write(move |tx| {
-        let revoked = revoke_all(tx, user, now)?;
+        let revoked = match tenant {
+            None => revoke_all(tx, user, now)?,
+            Some(tenant) => revoke_all_in(tx, user, tenant, now)?,
+        };
         audit(tx, Event::LogoutAll, Some(user), Some(user), false, None)?;
         Ok(revoked)
     })
@@ -1135,22 +1197,20 @@ pub const MOST_SIGNED_IN: usize = 50;
 #[doc(hidden)]
 pub const SIGNED_IN: &str = "SELECT id, created_ms, seen_ms, address, agent FROM sessions
      WHERE user_id = ?1 AND revoked_ms IS NULL AND idle_deadline_ms > ?3
+     AND (?5 IS NULL OR tenant_id = ?5)
      ORDER BY id = ?2 DESC, seen_ms DESC, id LIMIT ?4";
 
-/// The live sessions of an account, `current` first and then the most recently used, at most `MOST_SIGNED_IN`.
-pub fn signed_in(
-    conn: &Connection,
-    user: UserId,
-    current: SessionId,
-    now: UnixMillis,
-) -> Result<Vec<SignedIn>> {
+/// The live sessions of an account that `current` may see, itself first and then the most recently used, at most
+/// `MOST_SIGNED_IN`.
+pub fn signed_in(conn: &Connection, current: &Session, now: UnixMillis) -> Result<Vec<SignedIn>> {
     let mut stmt = conn.prepare_cached(SIGNED_IN)?;
     let rows = stmt.query_map(
         params![
-            user.as_bytes(),
-            current.as_bytes(),
+            current.user.as_bytes(),
+            current.id.as_bytes(),
             now.0,
-            MOST_SIGNED_IN as i64
+            MOST_SIGNED_IN as i64,
+            current.tenant.as_ref().map(TenantId::as_bytes)
         ],
         |r| {
             Ok((
@@ -1175,13 +1235,21 @@ pub fn signed_in(
     .collect()
 }
 
-fn may_administer(conn: &Connection, authority: Authority, user: UserId) -> Result<()> {
-    if authority.actor() == Some(user) {
-        return Ok(());
+/// The organization whose sessions `authority` may see and end; `None` for all of the account's.
+fn may_administer(
+    conn: &Connection,
+    authority: Authority,
+    user: UserId,
+) -> Result<Option<TenantId>> {
+    if let Some(principal) = authority.principal()
+        && principal.user == user
+    {
+        return Ok(principal.tenant);
     }
     authority
         .require_platform(conn)
-        .map_err(|_| Error::NotFound)
+        .map_err(|_| Error::NotFound)?;
+    Ok(None)
 }
 
 pub fn sessions(
@@ -1193,12 +1261,14 @@ pub fn sessions(
     if !(1..=100).contains(&limit) {
         return Err(Error::InvalidInput("page size"));
     }
-    may_administer(conn, authority, user)?;
+    let within = may_administer(conn, authority, user)?;
     let mut stmt = conn.prepare_cached(
         "SELECT id, created_ms, idle_deadline_ms, absolute_deadline_ms, stepped_up_ms, revoked_ms
-         FROM sessions WHERE user_id = ?1 ORDER BY created_ms DESC, token_digest LIMIT ?2",
+         FROM sessions WHERE user_id = ?1 AND (?3 IS NULL OR tenant_id = ?3)
+         ORDER BY created_ms DESC, token_digest LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![user.as_bytes(), limit], |r| {
+    let within = within.as_ref().map(TenantId::as_bytes);
+    let rows = stmt.query_map(params![user.as_bytes(), limit, within], |r| {
         Ok((
             r.get::<_, [u8; 16]>(0)?,
             r.get::<_, i64>(1)?,
@@ -1229,12 +1299,20 @@ pub fn revoke_session(
     session: SessionId,
     now: UnixMillis,
 ) -> Result<()> {
-    may_administer(tx, authority, user)?;
+    let within = may_administer(tx, authority, user)?;
     let created: i64 = tx
         .prepare_cached(
-            "SELECT created_ms FROM sessions WHERE id = ?1 AND user_id = ?2 AND revoked_ms IS NULL",
+            "SELECT created_ms FROM sessions WHERE id = ?1 AND user_id = ?2 AND revoked_ms IS NULL
+             AND (?3 IS NULL OR tenant_id = ?3)",
         )?
-        .query_row(params![session.as_bytes(), user.as_bytes()], |r| r.get(0))
+        .query_row(
+            params![
+                session.as_bytes(),
+                user.as_bytes(),
+                within.as_ref().map(TenantId::as_bytes)
+            ],
+            |r| r.get(0),
+        )
         .optional()?
         .ok_or(Error::NotFound)?;
     let revoked = tx.execute(
@@ -1348,8 +1426,8 @@ mod tests {
                 assert!(names.insert(event.name()), "name {} reused", event.name());
             }
         }
-        // 62 contiguous codes, then 70..=77, 90, 91, 93, 94, 98 and 99; a new event must be added to `from_code` too.
-        assert_eq!(known, 62 + 8 + 6, "an event is missing from from_code");
+        // 62 contiguous codes, then 70..=77, 90, 91, 93, 94 and 98..=102; a new event must be added to `from_code` too.
+        assert_eq!(known, 62 + 8 + 9, "an event is missing from from_code");
         assert!(Event::from_code(0).is_none() && Event::from_code(63).is_none());
     }
 

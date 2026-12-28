@@ -3,7 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_auth::{password, secret::Secret};
 use sentinel_core::{
-    InstallationId, InvitationId, TenantId, UnixMillis, UserId,
+    GithubAppId, InstallationId, InvitationId, TenantId, UnixMillis, UserId,
     auth::{Namespace, Principal, Role},
 };
 
@@ -501,27 +501,66 @@ pub(crate) fn usable_invitation(
     }))
 }
 
+/// Through an organization's own App only that organization's invitations count.
 fn invitation_for_identity(
     conn: &Connection,
     provider: &str,
     subject: &str,
+    tenant: Option<TenantId>,
     now: UnixMillis,
 ) -> Result<Option<InvitationId>> {
     conn.prepare_cached(concat!(
-        usable_sql!("i.provider = ?1 AND i.subject = ?3 AND i.email IS NULL"),
+        usable_sql!(
+            "i.provider = ?1 AND i.subject = ?3 AND i.email IS NULL
+             AND (?4 IS NULL OR i.tenant_id = ?4)"
+        ),
         " ORDER BY i.created_ms, i.id LIMIT 1"
     ))?
-    .query_row(params![provider, now.0, subject], |r| r.get(0))
+    .query_row(
+        params![
+            provider,
+            now.0,
+            subject,
+            tenant.as_ref().map(TenantId::as_bytes)
+        ],
+        |r| r.get(0),
+    )
     .optional()?
     .map(|id| InvitationId::from_bytes(id).map_err(|_| Error::Corrupt("invitation id")))
     .transpose()
 }
 
+/// Whether an account whose identity was just verified may enter `tenant`: as a member, or by an invitation that names the
+/// identity, which it spends.
+pub(crate) fn enter(
+    tx: &Transaction<'_>,
+    provider: &str,
+    subject: &str,
+    tenant: TenantId,
+    user: UserId,
+    now: UnixMillis,
+) -> Result<bool> {
+    let member: bool = tx
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM memberships m JOIN tenants t ON t.id = m.tenant_id AND t.active = 1
+             WHERE m.tenant_id = ?1 AND m.user_id = ?2)",
+        )?
+        .query_row(params![tenant.as_bytes(), user.as_bytes()], |r| r.get(0))?;
+    if member {
+        return Ok(true);
+    }
+    let Some(id) = invitation_for_identity(tx, provider, subject, Some(tenant), now)? else {
+        return Ok(false);
+    };
+    let Some(invitation) = usable_invitation(tx, Select::Id(id), now)? else {
+        return Ok(false);
+    };
+    Ok(redeem(tx, &invitation, user, now)?.is_some())
+}
+
 pub fn tenant_is_github_backed(conn: &Connection, tenant: TenantId) -> Result<bool> {
     Ok(conn
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM installations WHERE tenant_id = ?1 AND provider = 'github')",
-        )?
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM installations WHERE tenant_id = ?1)")?
         .query_row([tenant.as_bytes()], |r| r.get(0))?)
 }
 
@@ -636,9 +675,11 @@ pub enum Accepted {
     Unusable,
 }
 
+/// `within` is the one organization a confined session reaches: it accepts no invitation to another.
 pub fn accept_invitation(
     store: &Store,
     user: UserId,
+    within: Option<TenantId>,
     secret: &Secret,
     key: Option<std::sync::Arc<sentinel_auth::sealed::Key>>,
     now: UnixMillis,
@@ -648,6 +689,9 @@ pub fn accept_invitation(
         let Some(invitation) = usable_invitation(tx, Select::Digest(digest.0), now)? else {
             return Ok(Accepted::Unusable);
         };
+        if within.is_some() && within != invitation.tenant {
+            return Ok(Accepted::Unusable);
+        }
         let active: bool = tx
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND kind = 0 AND active = 1)",
@@ -660,9 +704,18 @@ pub fn accept_invitation(
             let linked: bool = tx
                 .prepare_cached(
                     "SELECT EXISTS(SELECT 1 FROM external_identities
-                     WHERE provider = ?1 AND subject = ?2 AND user_id = ?3)",
+                     WHERE provider = ?1 AND subject = ?2 AND user_id = ?3
+                       AND (tenant_id IS NULL OR tenant_id = ?4))",
                 )?
-                .query_row(params![provider, subject, user.as_bytes()], |r| r.get(0))?;
+                .query_row(
+                    params![
+                        provider,
+                        subject,
+                        user.as_bytes(),
+                        invitation.tenant.as_ref().map(TenantId::as_bytes)
+                    ],
+                    |r| r.get(0),
+                )?;
             if !linked {
                 return Ok(Accepted::Unusable);
             }
@@ -723,6 +776,8 @@ pub enum Applicant<'a> {
         display_name: &'a str,
         provider: &'a str,
         subject: &'a str,
+        /// The organization whose own App proved the identity; `None` for the shared App.
+        tenant: Option<TenantId>,
     },
 }
 
@@ -838,11 +893,12 @@ pub(crate) fn admit_identity(
     store: &Store,
     provider: &str,
     subject: &str,
+    tenant: Option<TenantId>,
     display_name: &str,
     now: UnixMillis,
 ) -> Result<Option<UserId>> {
     let Some(invitation) =
-        store.read(|conn| invitation_for_identity(conn, provider, subject, now))?
+        store.read(|conn| invitation_for_identity(conn, provider, subject, tenant, now))?
     else {
         return Ok(None);
     };
@@ -850,6 +906,7 @@ pub(crate) fn admit_identity(
         display_name,
         provider,
         subject,
+        tenant,
     };
     match apply(store, applicant, Some(Select::Id(invitation)), None, now)? {
         Admission::Admitted(user) => Ok(Some(user)),
@@ -865,6 +922,10 @@ fn apply(
     now: UnixMillis,
 ) -> Result<Admission> {
     let display_name = applicant.display_name().to_owned();
+    let proven_by = match applicant {
+        Applicant::External { tenant, .. } => tenant,
+        _ => None,
+    };
     let (provider, subject, address) = match applicant {
         Applicant::Local { .. } => (None, None, None),
         Applicant::Email { email, .. } => (None, None, Some(crate::email::normalize(email)?)),
@@ -917,9 +978,16 @@ fn apply(
             (_, Some(provider), Some(subject), _) => tx
                 .prepare_cached(
                     "SELECT EXISTS(SELECT 1 FROM external_identities
-                     WHERE provider = ?1 AND subject = ?2)",
+                     WHERE provider = ?1 AND subject = ?2 AND tenant_id IS ?3)",
                 )?
-                .query_row(params![provider, subject], |r| r.get(0))?,
+                .query_row(
+                    params![
+                        provider,
+                        subject,
+                        proven_by.as_ref().map(TenantId::as_bytes)
+                    ],
+                    |r| r.get(0),
+                )?,
             (_, _, _, Some(email)) => tx
                 .prepare_cached(
                     "SELECT EXISTS(SELECT 1 FROM users
@@ -954,7 +1022,9 @@ fn apply(
                 crate::local_auth::insert_credential(tx, user, &generated_username(user), phc, now)
             }
             (_, _, Some(provider), Some(subject), _) => {
-                crate::auth::provisioning::link_verified_identity(tx, user, provider, subject, now)
+                crate::auth::provisioning::link_verified_identity(
+                    tx, user, provider, subject, proven_by, now,
+                )
             }
             _ => Err(Error::InvalidInput("applicant")),
         };
@@ -1144,16 +1214,12 @@ pub fn create_personal_namespace(
 
 pub fn record_installation(
     tx: &Transaction<'_>,
-    provider: &str,
+    app: GithubAppId,
     external_id: &str,
     account_login: &str,
     now: UnixMillis,
 ) -> Result<InstallationId> {
-    if provider.is_empty()
-        || provider.len() > 64
-        || external_id.is_empty()
-        || external_id.len() > 64
-    {
+    if external_id.is_empty() || external_id.len() > 64 {
         return Err(Error::InvalidInput("installation identity"));
     }
     if account_login.is_empty() || account_login.len() > 128 {
@@ -1161,16 +1227,45 @@ pub fn record_installation(
     }
     let id = InstallationId::new();
     tx.execute(
-        "INSERT INTO installations(id, provider, external_id, account_login, first_seen_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(provider, external_id) DO NOTHING",
-        params![id.as_bytes(), provider, external_id, account_login, now.0],
+        "INSERT INTO installations(id, app_id, external_id, account_login, first_seen_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(app_id, external_id) DO NOTHING",
+        params![
+            id.as_bytes(),
+            app.as_bytes(),
+            external_id,
+            account_login,
+            now.0
+        ],
     )?;
     let stored: [u8; 16] = tx
-        .prepare_cached("SELECT id FROM installations WHERE provider = ?1 AND external_id = ?2")?
-        .query_row(params![provider, external_id], |r| r.get(0))?;
+        .prepare_cached("SELECT id FROM installations WHERE app_id = ?1 AND external_id = ?2")?
+        .query_row(params![app.as_bytes(), external_id], |r| r.get(0))?;
     InstallationId::from_bytes(stored).map_err(|_| Error::Corrupt("installation id"))
 }
 
+/// The organization whose own App the installation is of; `None` for the shared App. `Forbidden` for any other
+/// organization than that one.
+fn app_owner(
+    tx: &Transaction<'_>,
+    installation: InstallationId,
+    tenant: TenantId,
+) -> Result<Option<TenantId>> {
+    let owner: Option<Option<[u8; 16]>> = tx
+        .prepare_cached(
+            "SELECT a.tenant_id FROM installations i JOIN github_apps a ON a.id = i.app_id
+             WHERE i.id = ?1 AND a.removed_ms IS NULL",
+        )?
+        .query_row([installation.as_bytes()], |r| r.get(0))
+        .optional()?;
+    match owner {
+        None => Err(Error::Conflict),
+        Some(Some(owner)) if owner != *tenant.as_bytes() => Err(Error::Forbidden),
+        Some(owner) => Ok(owner.map(|_| tenant)),
+    }
+}
+
+/// Who may connect a GitHub account through the shared App is the platform's decision; an organization's own App is its
+/// administrators' business.
 pub fn bind_installation(
     tx: &Transaction<'_>,
     principal: Principal,
@@ -1178,8 +1273,9 @@ pub fn bind_installation(
     tenant: TenantId,
     now: UnixMillis,
 ) -> Result<()> {
+    let own = app_owner(tx, installation, tenant)?.is_some();
     if crate::auth::require_platform_admin(tx, principal).is_err() {
-        if policy(tx)?.installation_binding != InstallationBinding::TenantAdmins {
+        if !own && policy(tx)?.installation_binding != InstallationBinding::TenantAdmins {
             return Err(Error::Forbidden);
         }
         crate::auth::require_tenant_admin(tx, principal, tenant)?;
@@ -1241,7 +1337,7 @@ pub(crate) fn release_installation(
 #[derive(Debug, PartialEq, Eq)]
 pub struct InstallationRecord {
     pub id: InstallationId,
-    pub provider: String,
+    pub app: GithubAppId,
     pub external_id: String,
     pub account_login: String,
     pub tenant: Option<TenantId>,
@@ -1261,6 +1357,7 @@ pub fn bind_installation_trusted(
     if !known {
         return Err(Error::NotFound);
     }
+    app_owner(tx, installation, tenant)?;
     let bound = tx.execute(
         "UPDATE installations SET tenant_id = ?2, bound_by = NULL, bound_ms = ?3
          WHERE id = ?1 AND tenant_id IS NULL",
@@ -1274,15 +1371,15 @@ pub fn bind_installation_trusted(
 
 pub fn installation_tenant(
     conn: &Connection,
-    provider: &str,
+    app: GithubAppId,
     external_id: &str,
 ) -> Result<Option<TenantId>> {
     let bytes: Option<[u8; 16]> = conn
         .prepare_cached(
             "SELECT tenant_id FROM installations
-             WHERE provider = ?1 AND external_id = ?2 AND suspended = 0",
+             WHERE app_id = ?1 AND external_id = ?2 AND suspended = 0",
         )?
-        .query_row(params![provider, external_id], |r| r.get(0))
+        .query_row(params![app.as_bytes(), external_id], |r| r.get(0))
         .optional()?
         .ok_or(Error::NotFound)?;
     match bytes {
@@ -1303,13 +1400,13 @@ pub fn installations(
     }
     crate::auth::require_platform_admin(conn, principal)?;
     let mut stmt = conn.prepare_cached(
-        "SELECT id, provider, external_id, account_login, tenant_id FROM installations
+        "SELECT id, app_id, external_id, account_login, tenant_id FROM installations
          ORDER BY first_seen_ms, id LIMIT ?1",
     )?;
     let rows = stmt.query_map([limit], |r| {
         Ok((
             r.get::<_, [u8; 16]>(0)?,
-            r.get::<_, String>(1)?,
+            r.get::<_, [u8; 16]>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
             r.get::<_, Option<[u8; 16]>>(4)?,
@@ -1319,7 +1416,7 @@ pub fn installations(
         let row = row?;
         Ok(InstallationRecord {
             id: InstallationId::from_bytes(row.0).map_err(|_| Error::Corrupt("installation id"))?,
-            provider: row.1,
+            app: GithubAppId::from_bytes(row.1).map_err(|_| Error::Corrupt("github_apps.id"))?,
             external_id: row.2,
             account_login: row.3,
             tenant: match row.4 {

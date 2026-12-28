@@ -178,6 +178,7 @@ fn decide_in(
             if scopes.contains(Scopes::PLATFORM_ADMIN) && !super_admin {
                 return Err(Error::Forbidden);
             }
+            let tenant = super::consent_tenant(authority, tenant, scopes)?;
             match (tenant, repo) {
                 (None, Some(_)) => return Err(Error::InvalidInput("repository without tenant")),
                 (None, None) => {}

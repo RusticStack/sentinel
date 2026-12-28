@@ -43,8 +43,7 @@ use sentinel_core::{TenantId, UserId};
 use sentinel_link::controller::Handle;
 use sentinel_store::{Store, logs::LogStore, objects::Objects};
 
-pub use github::GithubSignIn;
-pub use github_app::{Activation, AppSource, GithubAppSetup, OnActivate};
+pub use github_app::{GithubAppSetup, OnActivate, put_in_force};
 pub use oauth::limit::TrustedProxy;
 pub use worker_setup::{
     Problem as WorkerSetupProblem, Settings as WorkerSetupSettings, WorkerSetup, archive_name,
@@ -88,7 +87,7 @@ const _: () = assert!(
 /// Keeps a handler permit free for control requests: a third-party call past the budget is refused, never queued.
 pub const OUTBOUND: usize = 1;
 const _: () = assert!(
-    WORKERS - TRANSFERS - 4 * OUTBOUND >= 1,
+    WORKERS - TRANSFERS - 3 * OUTBOUND >= 1,
     "keep a handler permit for control requests"
 );
 
@@ -111,17 +110,15 @@ pub struct Config {
     pub controller: Handle,
     pub secret_key: Option<Arc<sentinel_auth::sealed::Key>>,
     pub sessions: sentinel_store::local_auth::Policy,
-    pub github_webhook_secret: Option<Arc<[u8]>>,
     pub intake: Option<sentinel_intake::Waker>,
     pub public_url: Option<String>,
-    pub github_sign_in: Option<GithubSignIn>,
     pub trusted_proxies: Vec<TrustedProxy>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
     pub mail: Option<Arc<sentinel_mail::Resend>>,
-    /// The GitHub App in force and the one-click manifest flow ([`GithubAppSetup`]).
+    /// The GitHub Apps in force and the one-click manifest flow ([`GithubAppSetup`]).
     pub github_app: GithubAppSetup,
     /// What a machine needs to become a worker of this controller.
     pub worker_setup: Option<Arc<WorkerSetup>>,
@@ -146,12 +143,15 @@ impl std::fmt::Debug for Sources {
 /// Requests that wait for a Git server, GitHub or a registry at once. They hold no handler permit while they wait.
 /// One organization never holds the last ([`Shares`]).
 pub(crate) const LOOKUPS: usize = 5;
+/// People GitHub is confirming at once, bounded in the same way.
+const EXCHANGES: usize = 4;
 
 /// Slots that the organizations share. How long one is held is up to a client or to a server an organization named, so
 /// no organization takes the last: there is always one that only another can have.
 pub(crate) struct Shares {
     slots: usize,
-    held: Mutex<Vec<TenantId>>,
+    /// `None` is the platform itself, which holds no more than an organization.
+    held: Mutex<Vec<Option<TenantId>>>,
 }
 
 impl Shares {
@@ -162,11 +162,12 @@ impl Shares {
         })
     }
 
-    fn held(&self) -> std::sync::MutexGuard<'_, Vec<TenantId>> {
+    fn held(&self) -> std::sync::MutexGuard<'_, Vec<Option<TenantId>>> {
         self.held.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    pub(crate) fn take(self: &Arc<Self>, tenant: TenantId) -> Option<Share> {
+    pub(crate) fn take(self: &Arc<Self>, tenant: impl Into<Option<TenantId>>) -> Option<Share> {
+        let tenant = tenant.into();
         let mut held = self.held();
         let own = held.iter().filter(|holder| **holder == tenant).count();
         if held.len() == self.slots || own + 1 == self.slots {
@@ -178,7 +179,7 @@ impl Shares {
 }
 
 /// Given back when dropped.
-pub(crate) struct Share(Arc<Shares>, TenantId);
+pub(crate) struct Share(Arc<Shares>, Option<TenantId>);
 
 impl Drop for Share {
     fn drop(&mut self) {
@@ -203,8 +204,6 @@ pub(crate) struct State {
     pub controller: Handle,
     pub secret_key: Option<Arc<sentinel_auth::sealed::Key>>,
     pub sessions: sentinel_store::local_auth::Policy,
-    /// Set at most once: at start, or when a manifest conversion puts a new App in force.
-    pub github_webhook_secret: std::sync::OnceLock<Arc<[u8]>>,
     pub intake: Option<sentinel_intake::Waker>,
     pub transfers: Arc<Shares>,
     pub subscribers: Arc<Seats>,
@@ -212,12 +211,12 @@ pub(crate) struct State {
     pub stop: Arc<AtomicBool>,
     pub oauth: oauth::OAuthState,
     pub mcp_sessions: mcp::Sessions,
-    pub github: std::sync::OnceLock<github::Github>,
+    pub github: github::Github,
     pub github_app: github_app::Runtime,
     pub trusted_proxies: Vec<TrustedProxy>,
     pub fetches: Outbound,
     pub logins: login_guard::LoginGuard,
-    pub exchanges: Outbound,
+    pub exchanges: Arc<Shares>,
     pub requests: metrics::Requests,
     pub refresh: refresh::Refresh,
     pub excerpts: excerpt::Excerpts,
@@ -340,23 +339,9 @@ impl Server {
             Some(url) => url.trim_end_matches('/').to_owned(),
             None => format!("http://{addr}"),
         };
-        let github = config
-            .github_sign_in
-            .map(|sign_in| github::Github::new(sign_in, &issuer))
-            .transpose()
-            .map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("GitHub sign-in: {e}"),
-                )
-            })?;
         let stop = Arc::new(AtomicBool::new(false));
         let proxies = config.trusted_proxies.clone();
-        let github = github.map(std::sync::OnceLock::from).unwrap_or_default();
-        let github_webhook_secret = config
-            .github_webhook_secret
-            .map(std::sync::OnceLock::from)
-            .unwrap_or_default();
+        let github = github::Github::new(options.github_app.apps.clone(), &issuer);
         let github_app = github_app::Runtime::new(
             options.github_app,
             config
@@ -401,7 +386,6 @@ impl Server {
             controller: config.controller,
             secret_key: config.secret_key,
             sessions: config.sessions,
-            github_webhook_secret,
             intake: config.intake,
             transfers: Shares::new(TRANSFERS),
             subscribers: Seats::new(SUBSCRIBERS, SUBSCRIBERS_PER_USER),
@@ -414,7 +398,7 @@ impl Server {
             trusted_proxies: config.trusted_proxies,
             fetches: Outbound::default(),
             logins: login_guard::LoginGuard::default(),
-            exchanges: Outbound::default(),
+            exchanges: Shares::new(EXCHANGES),
             requests: metrics::Requests::default(),
             refresh,
             lookups: Shares::new(LOOKUPS),

@@ -58,9 +58,11 @@ fn fixture() -> Fixture {
     .unwrap();
     auth::create_repo(&tx, alice, tenant, repo, "app", NOW).unwrap();
     auth::create_repo(&tx, alice, tenant, generic, "generic", NOW).unwrap();
+    sentinel_store::github_app::stand_in(&tx).unwrap();
     let installation = sources_forge::refresh(
         &tx,
         Snapshot {
+            app: sentinel_store::github_app::stand_in_id(),
             external_id: 42,
             account_id: 73,
             login: "account",

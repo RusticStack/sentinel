@@ -9,10 +9,13 @@ mod support;
 use support::{CLIENT_SECRET, WEBHOOK_SECRET, test_key};
 
 use sentinel_core::{
-    TenantId, UnixMillis, UserId,
+    GithubAppId, TenantId, UnixMillis, UserId,
     auth::{Namespace, Permissions as P, Principal, Role},
 };
-use sentinel_github::fake::FakeGithub;
+use sentinel_github::{
+    apps::Apps,
+    fake::{Account, FakeGithub},
+};
 use sentinel_link::{controller::Controller, identity::Identity};
 use sentinel_store::{
     Durability, Store,
@@ -39,6 +42,8 @@ struct Deployment {
     root: UserId,
     tenants: Vec<(&'static str, TenantId)>,
     activated: Arc<Mutex<Vec<u64>>>,
+    apps: Apps,
+    key: Arc<sentinel_auth::sealed::Key>,
     seen: Seen,
 }
 
@@ -50,12 +55,7 @@ impl Drop for Deployment {
     }
 }
 
-enum Files {
-    None,
-    App,
-}
-
-fn deployment(public_url: Option<&str>, files: Files) -> Deployment {
+fn deployment(public_url: Option<&str>) -> Deployment {
     let dir = tempfile::tempdir().unwrap();
     let store =
         Arc::new(Store::open(dir.path().join("metadata.sqlite"), Durability::Normal).unwrap());
@@ -124,7 +124,14 @@ fn deployment(public_url: Option<&str>, files: Files) -> Deployment {
             store
                 .writer()
                 .write(move |tx| {
-                    provisioning::link_verified_identity(tx, user, "github", &id.to_string(), now)
+                    provisioning::link_verified_identity(
+                        tx,
+                        user,
+                        "github",
+                        &id.to_string(),
+                        None,
+                        now,
+                    )
                 })
                 .unwrap();
         }
@@ -149,24 +156,7 @@ fn deployment(public_url: Option<&str>, files: Files) -> Deployment {
     .unwrap();
     let github = FakeGithub::start("unused-oauth-secret");
     let activated = Arc::new(Mutex::new(Vec::new()));
-    let (current, source, webhook) = match files {
-        Files::None => (
-            sentinel_github::app::Current::default(),
-            None,
-            None::<Arc<[u8]>>,
-        ),
-        Files::App => (
-            Some(Arc::new(
-                sentinel_github::app::App::new(1234, test_key())
-                    .unwrap()
-                    .with_endpoint(&github.base())
-                    .unwrap(),
-            ))
-            .into(),
-            Some(sentinel_api::AppSource::Files),
-            Some(Arc::from(&b"file-webhook-secret-0123456789"[..])),
-        ),
-    };
+    let apps = Apps::default();
     let recorder = Arc::clone(&activated);
     let server = sentinel_api::Server::start_with(
         sentinel_api::Config {
@@ -175,23 +165,19 @@ fn deployment(public_url: Option<&str>, files: Files) -> Deployment {
             logs,
             objects,
             controller: controller.handle(),
-            secret_key: Some(key),
+            secret_key: Some(Arc::clone(&key)),
             sessions: local_auth::Policy::default(),
-            github_webhook_secret: webhook,
             intake: None,
             public_url: public_url.map(str::to_owned),
-            github_sign_in: None,
             trusted_proxies: sentinel_api::TrustedProxy::loopback(),
         },
         sentinel_api::Options {
             github_app: sentinel_api::GithubAppSetup {
                 web_url: github.base(),
                 api_url: github.base(),
-                sign_in_endpoints: github.endpoints(),
-                current,
-                source,
-                on_activate: Some(Arc::new(move |activation: &sentinel_api::Activation| {
-                    recorder.lock().unwrap().push(activation.app_id);
+                apps: apps.clone(),
+                on_activate: Some(Arc::new(move |app| {
+                    recorder.lock().unwrap().push(app.app_id);
                 })),
             },
             ..sentinel_api::Options::default()
@@ -209,6 +195,8 @@ fn deployment(public_url: Option<&str>, files: Files) -> Deployment {
         root,
         tenants,
         activated,
+        apps,
+        key,
         seen: Seen::default(),
     }
 }
@@ -245,6 +233,12 @@ impl Deployment {
         let url = format!("{}{path}", self.base);
         let response = if method == "GET" {
             let mut r = agent.get(&url);
+            for (k, v) in headers {
+                r = r.header(*k, *v);
+            }
+            r.call()
+        } else if method == "DELETE" {
+            let mut r = agent.delete(&url);
             for (k, v) in headers {
                 r = r.header(*k, *v);
             }
@@ -323,7 +317,17 @@ impl Deployment {
         assert_eq!(status, 200, "{body}");
     }
 
-    fn hook(&self, secret: &[u8], body: &str) -> (u16, Value) {
+    fn delete(&self, s: &Session, path: &str) -> (u16, Value) {
+        let (status, _, body) = self.call(
+            "DELETE",
+            path,
+            None,
+            &[("cookie", &s.cookie), ("x-sentinel-csrf", &s.csrf)],
+        );
+        (status, body)
+    }
+
+    fn hook(&self, app: &str, secret: &[u8], body: &str) -> (u16, Value) {
         let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret);
         let tag = aws_lc_rs::hmac::sign(&key, body.as_bytes());
         let signature = format!(
@@ -335,7 +339,7 @@ impl Deployment {
         );
         let (status, _, body) = self.call_raw(
             "POST",
-            "/api/v1/hooks/github",
+            &format!("/api/v1/hooks/github/{app}"),
             Some(body.to_owned()),
             &[
                 ("x-github-event", "ping"),
@@ -457,20 +461,16 @@ fn state_of(url: &str) -> String {
 
 #[test]
 fn one_click_setup_puts_the_app_in_force_without_a_restart_and_leaks_no_secret() {
-    let d = deployment(Some(PUBLIC_URL), Files::None);
+    let d = deployment(Some(PUBLIC_URL));
     let root = d.login("root");
     let (status, view) = d.get(&root, "/api/v1/github/app");
     assert_eq!(status, 200);
-    assert_eq!(view["configured"], false);
-    assert_eq!(view["source"], Value::Null);
+    assert_eq!(view["app"], Value::Null);
     assert_eq!(view["can_create"], true);
     assert_eq!(view["webhook_reachable"], true);
     assert_eq!(view["reason"], Value::Null);
     assert_eq!(view["public_url"], PUBLIC_URL);
-    assert_eq!(
-        view["webhook_url"],
-        "https://ci.example.com/api/v1/hooks/github"
-    );
+    assert_eq!(view["webhook_url"], Value::Null);
 
     let (status, refused) = d.post(
         &root,
@@ -499,10 +499,13 @@ fn one_click_setup_puts_the_app_in_force_without_a_restart_and_leaks_no_secret()
     assert!(manifest["expires_ms"].as_i64().unwrap() > UnixMillis::now().0);
     let text: Value = serde_json::from_str(manifest["manifest"].as_str().unwrap()).unwrap();
     assert_eq!(text["url"], PUBLIC_URL);
-    assert_eq!(
-        text["hook_attributes"],
-        json!({ "url": "https://ci.example.com/api/v1/hooks/github", "active": true })
-    );
+    assert_eq!(text["hook_attributes"]["active"], true);
+    let app = text["hook_attributes"]["url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("https://ci.example.com/api/v1/hooks/github/")
+        .unwrap()
+        .to_owned();
     assert_eq!(
         text["redirect_url"],
         "https://ci.example.com/setup/github/created"
@@ -515,11 +518,11 @@ fn one_click_setup_puts_the_app_in_force_without_a_restart_and_leaks_no_secret()
         text["callback_urls"],
         json!(["https://ci.example.com/auth/github/callback"])
     );
-    assert_eq!(text["public"], false);
+    assert_eq!(text["public"], true, "others install a shared App");
     assert!(text["name"].as_str().unwrap().len() <= 34);
 
-    // Before the conversion there is no webhook route and no GitHub sign-in.
-    assert_eq!(d.hook(WEBHOOK_SECRET.as_bytes(), "{}").0, 404);
+    // Before the conversion no webhook passes and there is no GitHub sign-in.
+    assert_eq!(d.hook(&app, WEBHOOK_SECRET.as_bytes(), "{}").0, 401);
     let (_, health) = d.get(&root, "/api/v1/health");
     assert_eq!(health["github_sign_in"], false);
 
@@ -533,8 +536,9 @@ fn one_click_setup_puts_the_app_in_force_without_a_restart_and_leaks_no_secret()
     assert_eq!(
         converted["app"],
         json!({
-            "id": APP_ID, "slug": "acme-ci", "name": "Acme CI", "owner": "acme-gh",
-            "html_url": format!("{}/apps/acme-ci", d.github.base()),
+            "id": app, "github_id": APP_ID, "slug": "acme-ci", "name": "Acme CI",
+            "owner": "acme-gh", "html_url": format!("{}/apps/acme-ci", d.github.base()),
+            "shared": true, "usable": true,
         })
     );
     assert_eq!(
@@ -545,11 +549,12 @@ fn one_click_setup_puts_the_app_in_force_without_a_restart_and_leaks_no_secret()
 
     // In force at once: the webhook verifies with the new secret, sign-in uses the App's client.
     assert_eq!(
-        d.hook(WEBHOOK_SECRET.as_bytes(), "{\"zen\":\"x\"}"),
+        d.hook(&app, WEBHOOK_SECRET.as_bytes(), "{\"zen\":\"x\"}"),
         (200, json!({ "pong": true }))
     );
     assert_ne!(
-        d.hook(b"some-other-secret-0123456789", "{\"zen\":\"x\"}").0,
+        d.hook(&app, b"some-other-secret-0123456789", "{\"zen\":\"x\"}")
+            .0,
         200
     );
     let (_, health) = d.get(&root, "/api/v1/health");
@@ -557,8 +562,10 @@ fn one_click_setup_puts_the_app_in_force_without_a_restart_and_leaks_no_secret()
 
     let (status, view) = d.get(&root, "/api/v1/github/app");
     assert_eq!(status, 200);
-    assert_eq!(view["configured"], true);
-    assert_eq!(view["source"], "manifest");
+    assert_eq!(
+        view["webhook_url"],
+        format!("https://ci.example.com/api/v1/hooks/github/{app}")
+    );
     assert_eq!(view["can_create"], false);
     assert_eq!(view["create_refusal"], "configured");
     assert_eq!(view["app"]["slug"], "acme-ci");
@@ -569,7 +576,7 @@ fn one_click_setup_puts_the_app_in_force_without_a_restart_and_leaks_no_secret()
         "/api/v1/github/app/conversion",
         json!({ "code": "code0123", "state": state }),
     );
-    assert_eq!(status, 409, "{replay}");
+    assert_eq!(status, 404, "{replay}");
     let (status, again) = d.post(
         &root,
         "/api/v1/github/app/manifest",
@@ -580,15 +587,20 @@ fn one_click_setup_puts_the_app_in_force_without_a_restart_and_leaks_no_secret()
         (409, &json!("configured"))
     );
 
-    // A signed-in non-administrator sees the reduced view.
-    let alice = d.login("alice");
-    let (status, reduced) = d.get(&alice, "/api/v1/github/app");
+    // A member sees what GitHub shows of the App; an organization's administrator may still make one of their own.
+    let carol = d.login("carol");
+    assert_eq!(d.get(&carol, "/api/v1/github/app").0, 403);
+    let (status, reduced) = d.get(&carol, "/api/v1/tenants/beta/github/app");
     assert_eq!(status, 200);
-    assert_eq!(reduced["configured"], true);
+    assert_eq!(reduced["app"]["shared"], true);
     assert_eq!(reduced["public_url"], Value::Null);
     assert_eq!(reduced["webhook_url"], Value::Null);
     assert_eq!(reduced["can_create"], false);
     assert_eq!(reduced["app"]["slug"], "acme-ci");
+    let alice = d.login("alice");
+    let (_, administrators) = d.get(&alice, "/api/v1/tenants/beta/github/app");
+    assert_eq!(administrators["can_create"], true);
+    assert_eq!(administrators["webhook_url"], Value::Null);
     let (status, _, _) = d.call("GET", "/api/v1/github/app", None, &[]);
     assert_eq!(status, 401);
 
@@ -621,7 +633,7 @@ fn assert_no_canary(d: &Deployment) {
 
 #[test]
 fn a_refused_state_answers_one_way_and_is_audited() {
-    let d = deployment(Some(PUBLIC_URL), Files::None);
+    let d = deployment(Some(PUBLIC_URL));
     let root = d.login("root");
     d.step_up(&root);
     let manifest = |s: &Session| {
@@ -697,7 +709,7 @@ fn a_refused_state_answers_one_way_and_is_audited() {
         json!({ "owner": { "kind": "user" } }),
     );
     assert_eq!((status, body.get("details")), (403, None));
-    assert_eq!(convert(&alice, &state).0, 403);
+    assert_eq!(convert(&alice, &state).0, 404);
     let (status, body) = d.post(
         &root,
         "/api/v1/github/app/manifest",
@@ -718,7 +730,7 @@ fn a_refused_state_answers_one_way_and_is_audited() {
 
 #[test]
 fn an_installation_binds_only_for_its_account_or_an_owner_and_only_once() {
-    let d = deployment(Some(PUBLIC_URL), Files::None);
+    let d = deployment(Some(PUBLIC_URL));
     let root = d.configure();
     d.installation(11, "beta-gh", 8001, false);
     d.installation(12, "gamma-gh", 8002, false);
@@ -777,7 +789,18 @@ fn an_installation_binds_only_for_its_account_or_an_owner_and_only_once() {
     let bob = d.login("bob");
     assert_eq!(
         refusal(d.bind(&bob, 11, &next(&bob, "gamma"))),
-        (409, json!("bound_elsewhere"))
+        (409, json!("not_connectable"))
+    );
+    // Bob is told whom to ask, and the audit log says why.
+    let (_, told) = d.bind(&bob, 11, &next(&bob, "gamma"));
+    assert_eq!(
+        told["message"],
+        "this GitHub account cannot be connected here; ask the administrator of this Sentinel"
+    );
+    assert!(
+        d.audit_details()
+            .iter()
+            .any(|line| line.ends_with("installation 11 is bound elsewhere"))
     );
     // A state belongs to the person who minted it.
     let alices = next(&alice, "beta");
@@ -840,52 +863,8 @@ fn an_installation_binds_only_for_its_account_or_an_owner_and_only_once() {
 }
 
 #[test]
-fn a_file_configuration_keeps_working_and_blocks_one_click_setup() {
-    let d = deployment(Some(PUBLIC_URL), Files::App);
-    let root = d.login("root");
-    d.step_up(&root);
-    let (status, view) = d.get(&root, "/api/v1/github/app");
-    assert_eq!(status, 200);
-    assert_eq!(view["configured"], true);
-    assert_eq!(view["source"], "files");
-    assert_eq!(view["app"]["id"], 1234);
-    assert_eq!(view["can_create"], false);
-    assert_eq!(view["create_refusal"], "files");
-    let (status, body) = d.post(
-        &root,
-        "/api/v1/github/app/manifest",
-        json!({ "owner": { "kind": "user" } }),
-    );
-    assert_eq!((status, &body["details"]["reason"]), (409, &json!("files")));
-    assert_eq!(
-        d.hook(b"file-webhook-secret-0123456789", "{\"zen\":\"x\"}"),
-        (200, json!({ "pong": true }))
-    );
-    // The installation link reads the App's slug from GitHub once.
-    d.github.set_app(
-        &json!({
-            "id": 1234, "slug": "files-ci", "name": "Files CI",
-            "html_url": format!("{}/apps/files-ci", d.github.base()),
-            "owner": { "login": "acme-gh", "id": 9000 },
-        })
-        .to_string(),
-    );
-    let (status, minted) = d.mint(&root, "acme", json!({}));
-    assert_eq!(status, 200, "{minted}");
-    assert!(
-        minted["install_url"]
-            .as_str()
-            .unwrap()
-            .starts_with(&format!(
-                "{}/apps/files-ci/installations/new?state=",
-                d.github.base()
-            ))
-    );
-}
-
-#[test]
 fn an_unreachable_controller_is_told_so_and_gets_an_inactive_webhook() {
-    let d = deployment(Some("https://ci.tail1234.ts.net"), Files::None);
+    let d = deployment(Some("https://ci.tail1234.ts.net"));
     let root = d.login("root");
     d.step_up(&root);
     let (_, view) = d.get(&root, "/api/v1/github/app");
@@ -902,7 +881,7 @@ fn an_unreachable_controller_is_told_so_and_gets_an_inactive_webhook() {
     assert_eq!(text["hook_attributes"]["active"], false);
     assert!(text.get("default_events").is_none());
 
-    let none = deployment(None, Files::None);
+    let none = deployment(None);
     let root = none.login("root");
     let (_, view) = none.get(&root, "/api/v1/github/app");
     assert_eq!(view["webhook_reachable"], false);
@@ -910,4 +889,408 @@ fn an_unreachable_controller_is_told_so_and_gets_an_inactive_webhook() {
     assert_eq!(view["webhook_url"], Value::Null);
     assert_eq!(view["can_create"], false);
     assert_eq!(view["create_refusal"], "no_public_url");
+}
+
+/// One organization's own App as its administrator makes it: the id here, its webhook secret and its answer.
+struct Own {
+    app: String,
+    secret: String,
+    converted: Value,
+}
+
+impl Deployment {
+    /// `login` owns the App `github_id` on GitHub, as account `owner_id`.
+    fn own_app(&self, s: &Session, slug: &str, github_id: u64, login: &str, owner_id: u64) -> Own {
+        let (status, manifest) = self.post(
+            s,
+            &format!("/api/v1/tenants/{slug}/github/app/manifest"),
+            json!({ "owner": { "kind": "organization", "login": login } }),
+        );
+        assert_eq!(status, 200, "{manifest}");
+        let text: Value = serde_json::from_str(manifest["manifest"].as_str().unwrap()).unwrap();
+        assert_eq!(text["public"], false);
+        let (client, client_secret, secret) = (
+            format!("Iv23.{login}"),
+            format!("client-secret-of-{login}"),
+            format!("webhook-secret-of-{login}"),
+        );
+        let app = json!({
+            "id": github_id,
+            "slug": format!("{login}-ci"),
+            "node_id": "A_kwHO",
+            "name": format!("{login} CI"),
+            "owner": { "login": login, "id": owner_id, "type": "Organization" },
+            "html_url": format!("{}/apps/{login}-ci", self.github.base()),
+        });
+        self.github
+            .add_app(github_id, &app.to_string(), &client, &client_secret);
+        let mut conversion = app;
+        conversion["client_id"] = json!(client);
+        conversion["client_secret"] = json!(client_secret);
+        conversion["webhook_secret"] = json!(secret);
+        conversion["pem"] = json!(test_key());
+        let code = format!("code{github_id}");
+        self.github.add_manifest(&code, &conversion.to_string());
+        let (status, converted) = self.post(
+            s,
+            "/api/v1/github/app/conversion",
+            json!({ "code": code, "state": manifest["state"] }),
+        );
+        assert_eq!(status, 200, "{converted}");
+        Own {
+            app: converted["app"]["id"].as_str().unwrap().to_owned(),
+            secret,
+            converted,
+        }
+    }
+
+    /// Everything a browser does from the sign-in address of `organization` on.
+    fn through_github(&self, organization: &str, account: u64) -> (u16, Option<Session>, String) {
+        self.github.sign_in_as(Some(Account {
+            id: account,
+            login: format!("gh-{account}"),
+            email: format!("{account}@example.com"),
+        }));
+        let (status, headers, page) = self.call(
+            "GET",
+            &format!("/auth/github/start?organization={organization}&return_to=%2F"),
+            None,
+            &[],
+        );
+        assert_eq!(status, 303, "{page}");
+        self.finish(&headers)
+    }
+
+    /// From GitHub's authorization page back, with the cookie the start set.
+    fn finish(&self, started: &[(String, String)]) -> (u16, Option<Session>, String) {
+        let header = |name: &str| {
+            started
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.as_str())
+                .unwrap()
+        };
+        let cookie = header("set-cookie").split(';').next().unwrap();
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .max_redirects(0)
+                .build(),
+        );
+        let at_github = agent.get(header("location")).call().unwrap();
+        let back = at_github.headers()["location"].to_str().unwrap().to_owned();
+        let query = back
+            .strip_prefix("https://ci.example.com/auth/github/callback?")
+            .unwrap();
+        let (status, _, page) = self.call(
+            "GET",
+            &format!("/auth/github/callback?{query}"),
+            None,
+            &[("cookie", cookie)],
+        );
+        assert_eq!(status, 200, "{page}");
+        let (status, headers, page) = self.call(
+            "GET",
+            "/auth/github/finish",
+            None,
+            &[("cookie", cookie), ("sec-fetch-site", "same-origin")],
+        );
+        let page = page.as_str().unwrap_or_default().to_owned();
+        let session = headers
+            .iter()
+            .filter(|(n, _)| n == "set-cookie")
+            .find(|(_, v)| v.starts_with("__Host-sentinel_session=") && !v.contains("Max-Age=0"))
+            .map(|(_, v)| Session {
+                cookie: v.split(';').next().unwrap().to_owned(),
+                csrf: String::new(),
+            });
+        (status, session, page)
+    }
+
+    /// Links the GitHub account through the App of `organization`, as the person does on their account page.
+    fn link(&self, s: &Session, organization: &str, account: u64) {
+        self.github.sign_in_as(Some(Account {
+            id: account,
+            login: format!("gh-{account}"),
+            email: format!("{account}@example.com"),
+        }));
+        let (status, headers, started) = self.call(
+            "POST",
+            "/api/v1/identities/github/link",
+            Some(&json!({ "organization": organization })),
+            &[("cookie", &s.cookie), ("x-sentinel-csrf", &s.csrf)],
+        );
+        assert_eq!(status, 200, "{started}");
+        let signin = headers
+            .iter()
+            .find(|(n, _)| n == "set-cookie")
+            .map(|(_, v)| v.split(';').next().unwrap().to_owned())
+            .unwrap();
+        // The finish sees the session too: a link belongs to the session it was started in.
+        let cookie = format!("{signin}; {}", s.cookie);
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .max_redirects(0)
+                .build(),
+        );
+        let at_github = agent
+            .get(started["authorize_url"].as_str().unwrap())
+            .call()
+            .unwrap();
+        let back = at_github.headers()["location"].to_str().unwrap().to_owned();
+        let query = back.split_once('?').unwrap().1;
+        let (status, _, page) = self.call(
+            "GET",
+            &format!("/auth/github/callback?{query}"),
+            None,
+            &[("cookie", &signin)],
+        );
+        assert_eq!(status, 200, "{page}");
+        let (status, _, page) = self.call(
+            "GET",
+            "/auth/github/finish",
+            None,
+            &[("cookie", &cookie), ("sec-fetch-site", "same-origin")],
+        );
+        assert_eq!(status, 200, "{page}");
+    }
+}
+
+const PING: &str = "{\"zen\":\"x\"}";
+
+#[test]
+fn two_organizations_have_an_app_each_and_neither_sees_the_other() {
+    let d = deployment(Some(PUBLIC_URL));
+    let (alice, bob) = (d.login("alice"), d.login("bob"));
+    let (status, body) = d.post(
+        &alice,
+        "/api/v1/tenants/beta/github/app/manifest",
+        json!({ "owner": { "kind": "user" } }),
+    );
+    assert_eq!((status, &body["details"]["step_up"]), (403, &json!(true)));
+    d.step_up(&alice);
+    d.step_up(&bob);
+    let before = d.get(&alice, "/api/v1/tenants/beta/github/app");
+    let gamma = d.own_app(&bob, "gamma", 5002, "gamma-gh", 8002);
+    assert_eq!(
+        d.get(&alice, "/api/v1/tenants/beta/github/app"),
+        before,
+        "another organization's App changes nothing here"
+    );
+    let beta = d.own_app(&alice, "beta", 5001, "beta-gh", 8001);
+
+    // Each sees its own, and what belongs to the platform is closed to both.
+    for (session, slug, login, own) in [
+        (&alice, "beta", "beta-gh", &beta),
+        (&bob, "gamma", "gamma-gh", &gamma),
+    ] {
+        let (_, view) = d.get(session, &format!("/api/v1/tenants/{slug}/github/app"));
+        assert_eq!(view["app"]["id"], *own.app);
+        assert_eq!(view["app"]["owner"], login);
+        assert_eq!(view["app"]["shared"], false);
+        assert_eq!(view["create_refusal"], "configured");
+        assert_eq!(d.get(session, "/api/v1/github/apps").0, 403);
+        assert_eq!(d.get(session, "/api/v1/github/app").0, 403);
+    }
+    let root = d.login("root");
+    let (_, all) = d.get(&root, "/api/v1/github/apps");
+    assert_eq!(all["apps"].as_array().unwrap().len(), 2, "{all}");
+
+    // A delivery is checked against the secret of the App it is addressed to and no other. An address of no App answers
+    // like a wrong signature.
+    assert_eq!(d.hook(&beta.app, beta.secret.as_bytes(), PING).0, 200);
+    assert_eq!(d.hook(&gamma.app, gamma.secret.as_bytes(), PING).0, 200);
+    let crossed = d.hook(&gamma.app, beta.secret.as_bytes(), PING);
+    assert_eq!(crossed.0, 401);
+    assert_eq!(d.hook(&beta.app, gamma.secret.as_bytes(), PING), crossed);
+    let nobody = GithubAppId::new().to_string();
+    assert_eq!(d.hook(&nobody, beta.secret.as_bytes(), PING), crossed);
+    assert_eq!(d.hook("nothing", beta.secret.as_bytes(), PING), crossed);
+
+    // The general page offers nothing, and an organization without an App is the same as none.
+    let ask = |query: &str| {
+        d.call("GET", &format!("/api/v1/sign-in{query}"), None, &[])
+            .2
+    };
+    assert_eq!(ask(""), json!({ "github": null }));
+    assert_eq!(ask("?organization=acme"), json!({ "github": null }));
+    assert_eq!(ask("?organization=nobody-here"), json!({ "github": null }));
+    assert_eq!(
+        ask("?organization=beta")["github"],
+        "https://ci.example.com/auth/github/start?organization=beta"
+    );
+    let start = |slug: &str| {
+        let path = format!("/auth/github/start?organization={slug}");
+        let (status, _, page) = d.call("GET", &path, None, &[]);
+        (status, page)
+    };
+    assert_eq!(start("acme").0, 404);
+    assert_eq!(start("acme"), start("nobody-here"));
+    let (_, _, health) = d.call("GET", "/api/v1/health", None, &[]);
+    assert_eq!(health["github_sign_in"], false);
+
+    // The account that owns the App needs no proof: registering the App there took its administrator. One App cannot read
+    // another's installation.
+    d.github.add_installation(
+        21,
+        &json!({
+            "id": 21, "app_id": 5001,
+            "account": { "id": 8001, "login": "beta-gh", "type": "Organization" },
+            "suspended_at": null,
+            "permissions": { "checks": "write", "contents": "read", "metadata": "read" },
+        })
+        .to_string(),
+    );
+    let (_, minted) = d.mint(&bob, "gamma", json!({}));
+    let (status, refused) = d.bind(&bob, 21, &state_of(minted["install_url"].as_str().unwrap()));
+    assert_eq!(
+        (status, &refused["details"]["reason"]),
+        (403, &json!("foreign_installation"))
+    );
+    let install = beta.converted["install_url"].as_str().unwrap();
+    assert!(install.contains("/apps/beta-gh-ci/installations/new?state="));
+    assert_eq!(
+        d.bind(&alice, 21, &state_of(install)),
+        (200, json!({ "tenant": "beta", "account": "beta-gh" }))
+    );
+
+    // Removing one leaves the other.
+    let (status, removed) = d.delete(&alice, "/api/v1/tenants/beta/github/app");
+    assert_eq!(status, 200, "{removed}");
+    assert_eq!(d.hook(&beta.app, beta.secret.as_bytes(), PING), crossed);
+    assert_eq!(ask("?organization=beta"), json!({ "github": null }));
+    assert_eq!(d.hook(&gamma.app, gamma.secret.as_bytes(), PING).0, 200);
+}
+
+#[test]
+fn a_person_in_two_organizations_is_one_account_and_each_sign_in_opens_one() {
+    let d = deployment(Some(PUBLIC_URL));
+    let (alice, bob) = (d.login("alice"), d.login("bob"));
+    d.step_up(&alice);
+    d.step_up(&bob);
+    d.own_app(&alice, "beta", 5001, "beta-gh", 8001);
+    d.own_app(&bob, "gamma", 5002, "gamma-gh", 8002);
+    let (root, gamma) = (d.root, d.tenant("gamma"));
+    let carol = d.login("carol");
+    let (_, me) = d.get(&carol, "/api/v1/me");
+    let id: UserId = me["user"].as_str().unwrap().parse().unwrap();
+    d.store
+        .writer()
+        .write(move |tx| {
+            let admin = Principal::new(root, P::ALL, None, None);
+            auth::set_membership(tx, admin, gamma, id, Role::Reader)
+        })
+        .unwrap();
+    d.step_up(&carol);
+    let (_, security) = d.get(&carol, "/api/v1/me/security");
+    assert_eq!(
+        security["github_links"],
+        json!([{ "organization": "beta" }, { "organization": "gamma" }])
+    );
+    d.link(&carol, "beta", 7100);
+    d.link(&carol, "gamma", 7100);
+
+    for (slug, other) in [("beta", "gamma"), ("gamma", "beta")] {
+        let (status, session, page) = d.through_github(slug, 7100);
+        assert_eq!(status, 200, "{page}");
+        let mut session = session.unwrap();
+        session.csrf = d.get(&session, "/api/v1/me").1["csrf"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(d.get(&session, "/api/v1/me").1["user"], me["user"]);
+        let (_, tenants) = d.get(&session, "/api/v1/tenants");
+        let slugs: Vec<&str> = tenants["tenants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["slug"].as_str().unwrap())
+            .collect();
+        assert_eq!(slugs, [slug]);
+        // The other one answers as it does to a stranger.
+        let hidden = d.get(&session, &format!("/api/v1/tenants/{other}/repos"));
+        assert_eq!(hidden.0, 404);
+        assert_eq!(
+            hidden,
+            d.get(&session, "/api/v1/tenants/nobody-here/repos"),
+            "{other}"
+        );
+        let (_, security) = d.get(&session, "/api/v1/me/security");
+        assert_eq!(security["organization"], slug);
+        assert_eq!(security["github_links"], json!([]));
+        assert!(!security.to_string().contains(other), "{security}");
+        // What belongs to the whole account stays closed.
+        for (path, body) in [
+            ("/api/v1/me/email", json!({ "email": "new@example.com" })),
+            ("/api/v1/mfa/enroll", json!({ "password": PASSWORD })),
+            (
+                "/api/v1/password",
+                json!({ "current": PASSWORD, "new": "another long password" }),
+            ),
+            (
+                "/api/v1/identities/github/link",
+                json!({ "organization": other }),
+            ),
+        ] {
+            let (status, refused) = d.post(&session, path, body);
+            assert_eq!(
+                (status, &refused["details"]["reason"]),
+                (403, &json!("organization_session")),
+                "{path}: {refused}"
+            );
+        }
+    }
+}
+
+#[test]
+fn one_app_with_a_lost_key_stops_nobody_else() {
+    let d = deployment(Some(PUBLIC_URL));
+    let (alice, bob) = (d.login("alice"), d.login("bob"));
+    d.step_up(&alice);
+    d.step_up(&bob);
+    let beta = d.own_app(&alice, "beta", 5001, "beta-gh", 8001);
+    let gamma = d.own_app(&bob, "gamma", 5002, "gamma-gh", 8002);
+    let stored = d
+        .store
+        .writer()
+        .write(|tx| {
+            tx.execute_batch(
+                "DROP TRIGGER github_app_update;
+                 UPDATE github_apps SET sealed_key = zeroblob(64) WHERE app_id = 5001;",
+            )?;
+            sentinel_store::github_app::all(tx)
+        })
+        .unwrap();
+    for facts in stored {
+        sentinel_api::put_in_force(&d.store, &d.key, &d.apps, facts).unwrap();
+    }
+
+    let (_, broken) = d.get(&alice, "/api/v1/tenants/beta/github/app");
+    assert_eq!(broken["app"]["usable"], false);
+    let (_, whole) = d.get(&bob, "/api/v1/tenants/gamma/github/app");
+    assert_eq!(whole["app"]["usable"], true);
+    // Its webhooks still verify, so nothing GitHub says meanwhile is lost.
+    assert_eq!(d.hook(&beta.app, beta.secret.as_bytes(), PING).0, 200);
+    let bind = |s: &Session, slug: &str, app: u64, owner: u64, id: u64| {
+        d.github.add_installation(
+            id,
+            &json!({
+                "id": id, "app_id": app,
+                "account": { "id": owner, "login": format!("{slug}-gh"), "type": "Organization" },
+                "suspended_at": null,
+                "permissions": { "checks": "write", "contents": "read", "metadata": "read" },
+            })
+            .to_string(),
+        );
+        let (_, minted) = d.mint(s, slug, json!({}));
+        d.bind(s, id, &state_of(minted["install_url"].as_str().unwrap()))
+    };
+    let (status, refused) = bind(&alice, "beta", 5001, 8001, 31);
+    assert_eq!(
+        (status, &refused["details"]["reason"]),
+        (409, &json!("not_configured"))
+    );
+    assert_eq!(bind(&bob, "gamma", 5002, 8002, 32).0, 200);
+    assert_eq!(d.hook(&gamma.app, gamma.secret.as_bytes(), PING).0, 200);
 }

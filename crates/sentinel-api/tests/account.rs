@@ -485,11 +485,7 @@ fn an_account_sees_where_it_is_signed_in_and_ends_any_of_it() {
     assert_eq!(
         seen.iter().map(brief).collect::<Vec<_>>(),
         [
-            (
-                json!("Firefox on Linux"),
-                json!("203.0.113.7"),
-                json!(true)
-            ),
+            (json!("Firefox on Linux"), json!("203.0.113.7"), json!(true)),
             (json!("curl"), json!("2001:db8::7"), json!(false)),
         ]
     );

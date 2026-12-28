@@ -317,6 +317,7 @@ fn a_manual_remote_cannot_name_an_internal_destination() {
 fn installation_lifecycle_requires_binding_and_fresh_permissions() {
     let mut f = fixture();
     let snapshot = |expected, personal, suspended| sources_forge::Snapshot {
+        app: sentinel_store::github_app::stand_in_id(),
         external_id: 42,
         account_id: 73,
         login: "account",
@@ -328,6 +329,7 @@ fn installation_lifecycle_requires_binding_and_fresh_permissions() {
         expected,
     };
     let tx = f.conn.transaction().unwrap();
+    sentinel_store::github_app::stand_in(&tx).unwrap();
     let id = sources_forge::refresh(&tx, snapshot(0, true, false), NOW).unwrap();
     let mut b = binding();
     b.remote = "https://github.com/account/repo.git".into();
@@ -370,16 +372,19 @@ fn installation_lifecycle_requires_binding_and_fresh_permissions() {
     );
     assert!(sources_forge::grant(&f.conn, f.other, f.repo).is_err());
     let tx = f.conn.transaction().unwrap();
+    sentinel_store::github_app::stand_in(&tx).unwrap();
     sources_forge::refresh(&tx, snapshot(1, true, true), NOW).unwrap();
     tx.commit().unwrap();
     assert!(sources_forge::grant(&f.conn, f.tenant, f.repo).is_err());
     let tx = f.conn.transaction().unwrap();
+    sentinel_store::github_app::stand_in(&tx).unwrap();
     assert!(matches!(
         sources_forge::refresh(&tx, snapshot(1, true, false), NOW),
         Err(Error::Conflict)
     ));
     tx.rollback().unwrap();
     let tx = f.conn.transaction().unwrap();
+    sentinel_store::github_app::stand_in(&tx).unwrap();
     sources_forge::refresh(&tx, snapshot(2, false, false), NOW).unwrap();
     sources_forge::remove(&tx, id).unwrap();
     tx.commit().unwrap();
@@ -390,6 +395,7 @@ fn installation_lifecycle_requires_binding_and_fresh_permissions() {
 fn a_transfer_never_reauthorizes_the_old_accounts_bindings() {
     let mut f = fixture();
     let snapshot = |account_id, expected| sources_forge::Snapshot {
+        app: sentinel_store::github_app::stand_in_id(),
         external_id: 7,
         account_id,
         login: "account",
@@ -401,6 +407,7 @@ fn a_transfer_never_reauthorizes_the_old_accounts_bindings() {
         expected,
     };
     let tx = f.conn.transaction().unwrap();
+    sentinel_store::github_app::stand_in(&tx).unwrap();
     let id = sources_forge::refresh(&tx, snapshot(73, 0), NOW).unwrap();
     registration::bind_installation_trusted(&tx, id, f.tenant, NOW).unwrap();
     let mut b = binding();
@@ -424,6 +431,7 @@ fn a_transfer_never_reauthorizes_the_old_accounts_bindings() {
     tx.commit().unwrap();
     assert!(sources_forge::grant(&f.conn, f.tenant, f.repo).is_ok());
     let tx = f.conn.transaction().unwrap();
+    sentinel_store::github_app::stand_in(&tx).unwrap();
     sources_forge::refresh(&tx, snapshot(99, 1), NOW).unwrap();
     tx.commit().unwrap();
     assert!(sources_forge::grant(&f.conn, f.tenant, f.repo).is_err());

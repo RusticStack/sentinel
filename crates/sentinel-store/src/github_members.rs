@@ -2,7 +2,7 @@
 //! A webhook is only a hint, except a signed member_removed, which revokes at once.
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_core::{
-    RepoId, TenantId, UnixMillis, UserId,
+    GithubAppId, InstallationId, RepoId, TenantId, UnixMillis, UserId,
     auth::{Permissions, Role},
 };
 
@@ -134,7 +134,8 @@ pub fn set_backing(
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM memberships WHERE tenant_id = ?1 AND user_id = ?2)
                  AND NOT EXISTS(SELECT 1 FROM external_identities
-                                WHERE provider = ?3 AND user_id = ?2)",
+                                WHERE provider = ?3 AND user_id = ?2
+                                  AND (tenant_id IS NULL OR tenant_id = ?1))",
             )?
             .query_row(
                 params![tenant.as_bytes(), principal.user.as_bytes(), PROVIDER],
@@ -175,10 +176,10 @@ fn apply_backing(
         }
         let organization: bool = tx
             .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM installations WHERE tenant_id = ?1 AND provider = ?2
+                "SELECT EXISTS(SELECT 1 FROM installations WHERE tenant_id = ?1
                  AND account_personal = 0 AND account_id IS NOT NULL)",
             )?
-            .query_row(params![tenant.as_bytes(), PROVIDER], |r| r.get(0))?;
+            .query_row([tenant.as_bytes()], |r| r.get(0))?;
         if !organization {
             return Err(Error::Conflict);
         }
@@ -247,10 +248,10 @@ pub(crate) fn installation_released(
 ) -> Result<()> {
     let still_backed: bool = tx
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM installations WHERE tenant_id = ?1 AND provider = ?2
+            "SELECT EXISTS(SELECT 1 FROM installations WHERE tenant_id = ?1
              AND account_personal = 0)",
         )?
-        .query_row(params![tenant.as_bytes(), PROVIDER], |r| r.get(0))?;
+        .query_row([tenant.as_bytes()], |r| r.get(0))?;
     if still_backed {
         return Ok(());
     }
@@ -291,7 +292,8 @@ pub fn enqueue_user(tx: &Transaction<'_>, user: UserId, now: UnixMillis) -> Resu
              SELECT t.id, ?1, ?2 FROM tenants t
              WHERE t.membership_source = 1 AND t.active = 1
                AND EXISTS(SELECT 1 FROM external_identities e
-                          WHERE e.provider = ?3 AND e.user_id = ?1)
+                          WHERE e.provider = ?3 AND e.user_id = ?1
+                            AND (e.tenant_id IS NULL OR e.tenant_id = t.id))
              LIMIT ?5
              ON CONFLICT(tenant_id, user_id) DO UPDATE SET
                 next_ms = MIN(next_ms, excluded.next_ms), seq = seq + 1
@@ -346,16 +348,19 @@ fn enqueue_pair(
     Ok(())
 }
 
-fn linked_user(conn: &Connection, github_id: u64) -> Result<Option<UserId>> {
+/// The accounts whose link to this GitHub account counts for `tenant`: at most one through its own App and one through the
+/// shared App.
+fn linked_users(conn: &Connection, tenant: TenantId, github_id: u64) -> Result<Vec<UserId>> {
     conn.prepare_cached(
-        "SELECT user_id FROM external_identities WHERE provider = ?1 AND subject = ?2",
+        "SELECT DISTINCT user_id FROM external_identities
+         WHERE provider = ?1 AND subject = ?2 AND (tenant_id IS NULL OR tenant_id = ?3)",
     )?
-    .query_row(params![PROVIDER, github_id.to_string()], |r| {
-        r.get::<_, [u8; 16]>(0)
-    })
-    .optional()?
-    .map(|bytes| UserId::from_bytes(bytes).map_err(|_| Error::Corrupt("user_id")))
-    .transpose()
+    .query_map(
+        params![PROVIDER, github_id.to_string(), tenant.as_bytes()],
+        |r| r.get::<_, [u8; 16]>(0),
+    )?
+    .map(|bytes| UserId::from_bytes(bytes?).map_err(|_| Error::Corrupt("user_id")))
+    .collect()
 }
 
 pub fn hint(
@@ -366,7 +371,7 @@ pub fn hint(
 ) -> Result<()> {
     match github_user {
         Some(id) => {
-            if let Some(user) = linked_user(tx, id)? {
+            for user in linked_users(tx, tenant, id)? {
                 enqueue_pair(tx, tenant, user, now)?;
             }
         }
@@ -387,14 +392,14 @@ pub fn member_removed(
     github_user: u64,
     now: UnixMillis,
 ) -> Result<bool> {
-    let Some(user) = linked_user(tx, github_user)? else {
-        return Ok(false);
-    };
     if !is_github_backed(tx, tenant)? {
         return Ok(false);
     }
-    let removed = remove_derived(tx, tenant, user, now, "webhook")?;
-    enqueue_pair(tx, tenant, user, now)?;
+    let mut removed = false;
+    for user in linked_users(tx, tenant, github_user)? {
+        removed |= remove_derived(tx, tenant, user, now, "webhook")?;
+        enqueue_pair(tx, tenant, user, now)?;
+    }
     Ok(removed)
 }
 
@@ -510,6 +515,9 @@ pub struct TargetRepo {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
+    pub app: GithubAppId,
+    /// Our id of the installation, unique where GitHub's is so only within its App.
+    pub id: InstallationId,
     pub installation: u64,
     pub org_id: u64,
     pub org_login: String,
@@ -521,29 +529,31 @@ pub struct Target {
 }
 
 pub fn target(conn: &Connection, check: &Check) -> Result<Option<Target>> {
-    type Install = (String, i64, String, bool);
+    type Install = (String, i64, String, bool, [u8; 16], [u8; 16]);
     let install: Option<Install> = conn
         .prepare_cached(
             "SELECT i.external_id, i.account_id, i.account_login,
-                    (i.suspended = 1 OR i.permissions_valid = 0)
+                    (i.suspended = 1 OR i.permissions_valid = 0), i.app_id, i.id
              FROM installations i JOIN tenants t ON t.id = i.tenant_id
-             WHERE i.tenant_id = ?1 AND i.provider = ?2 AND i.account_personal = 0
+             WHERE i.tenant_id = ?1 AND i.account_personal = 0
                AND i.account_id IS NOT NULL AND t.membership_source = 1
              ORDER BY i.bound_ms, i.id LIMIT 1",
         )?
-        .query_row(params![check.tenant.as_bytes(), PROVIDER], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        .query_row([check.tenant.as_bytes()], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
         })
         .optional()?;
-    let Some((external, account, login, unusable)) = install else {
+    let Some((external, account, login, unusable, app, id)) = install else {
         return Ok(None);
     };
-    let github_id: Option<String> = conn
-        .prepare_cached(
-            "SELECT subject FROM external_identities WHERE provider = ?1 AND user_id = ?2",
-        )?
-        .query_row(params![PROVIDER, check.user.as_bytes()], |r| r.get(0))
-        .optional()?;
+    let github_id = crate::github_app::linked_github_id(conn, check.user, Some(check.tenant))?;
     let role: Option<i64> = conn
         .prepare_cached("SELECT role FROM memberships WHERE tenant_id = ?1 AND user_id = ?2")?
         .query_row(
@@ -556,13 +566,12 @@ pub fn target(conn: &Connection, check: &Check) -> Result<Option<Target>> {
     let mut stmt = conn.prepare_cached(
         "SELECT b.repo_id, b.binding FROM source_bindings b
          JOIN installations i ON i.id = b.installation_id AND i.tenant_id = b.tenant_id
-         WHERE b.tenant_id = ?1 AND b.revoked = 0 AND i.provider = ?2 AND i.account_personal = 0
-           AND b.repo_id > ?3 ORDER BY b.repo_id LIMIT ?4",
+         WHERE b.tenant_id = ?1 AND b.revoked = 0 AND i.account_personal = 0
+           AND b.repo_id > ?2 ORDER BY b.repo_id LIMIT ?3",
     )?;
     let rows = stmt.query_map(
         params![
             check.tenant.as_bytes(),
-            PROVIDER,
             check.cursor.as_ref().map_or(&[0u8; 16], RepoId::as_bytes),
             REPOS_PER_STEP + 1
         ],
@@ -582,15 +591,15 @@ pub fn target(conn: &Connection, check: &Check) -> Result<Option<Target>> {
         });
     }
     Ok(Some(Target {
+        app: GithubAppId::from_bytes(app).map_err(|_| Error::Corrupt("github_apps.id"))?,
+        id: InstallationId::from_bytes(id).map_err(|_| Error::Corrupt("installation id"))?,
         installation: external
             .parse()
             .map_err(|_| Error::Corrupt("installation id"))?,
         org_id: u64::try_from(account).map_err(|_| Error::Corrupt("account"))?,
         org_login: login,
         unusable,
-        github_id: github_id
-            .map(|s| s.parse().map_err(|_| Error::Corrupt("github subject")))
-            .transpose()?,
+        github_id,
         member: match role {
             Some(1) => Some(Role::Reader),
             Some(2) => Some(Role::Operator),
@@ -632,13 +641,7 @@ pub fn apply(
     if superseded(tx, check)? {
         return Ok("superseded");
     }
-    let linked: Option<String> = tx
-        .prepare_cached(
-            "SELECT subject FROM external_identities WHERE provider = ?1 AND user_id = ?2",
-        )?
-        .query_row(params![PROVIDER, check.user.as_bytes()], |r| r.get(0))
-        .optional()?;
-    let linked = linked.and_then(|s| s.parse::<u64>().ok());
+    let linked = crate::github_app::linked_github_id(tx, check.user, Some(check.tenant))?;
     if linked != observed.github_id {
         reschedule(tx, check, now.0, check.attempts, check.cursor)?;
         return Ok("identity changed");

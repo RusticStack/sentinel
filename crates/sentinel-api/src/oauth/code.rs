@@ -93,8 +93,8 @@ fn sign_in(state: &State, query: &str, client_name: Option<&str>) -> Reply {
     let here = format!("/oauth/authorize?{query}");
     let github = state
         .github
-        .get()
-        .map(|g| (g.start_url.as_str(), here.as_str()));
+        .shared_start()
+        .map(|start| (start, here.as_str()));
     html::sign_in_page(
         &state.oauth.login_url,
         github,
@@ -171,7 +171,7 @@ fn approve(
         (Some(name), Some(tenant)) => {
             match state
                 .store
-                .read(|c| codes::repo_named(c, who.user, tenant, name))
+                .read(|c| codes::repo_named(c, who.principal, tenant, name))
             {
                 Ok(repo) => Some(repo),
                 Err(sentinel_store::Error::NotFound) => {

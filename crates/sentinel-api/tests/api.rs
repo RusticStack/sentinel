@@ -32,6 +32,8 @@ use sentinel_store::{
 
 const DIGEST: &str = "sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
 const WEBHOOK_SECRET: &[u8] = b"a-webhook-secret-value";
+/// The address of the one App of these tests, `sentinel_store::github_app::stand_in_id`.
+const HOOK_PATH: &str = "/api/v1/hooks/github/gha_11111111-1111-4111-8111-111111111111";
 const GITHUB_REPO_ID: u64 = 91;
 
 struct Deployment {
@@ -144,9 +146,11 @@ fn deployment_with(sessions: local_auth::Policy) -> Deployment {
                 &key,
                 now,
             )?;
+            sentinel_store::github_app::stand_in(tx)?;
             let installation = sources_forge::refresh(
                 tx,
                 sources_forge::Snapshot {
+                    app: sentinel_store::github_app::stand_in_id(),
                     external_id: 42,
                     account_id: 73,
                     login: "account",
@@ -221,20 +225,35 @@ fn deployment_with(sessions: local_auth::Policy) -> Deployment {
         "127.0.0.1:0".parse().unwrap(),
     )
     .unwrap();
-    let server = sentinel_api::Server::start(sentinel_api::Config {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        store: Arc::clone(&store),
-        logs: Arc::clone(&logs),
-        objects,
-        controller: controller.handle(),
-        secret_key: Some(api_secret_key),
-        sessions,
-        github_webhook_secret: Some(Arc::from(WEBHOOK_SECRET)),
-        intake: None,
-        public_url: None,
-        github_sign_in: None,
-        trusted_proxies: sentinel_api::TrustedProxy::loopback(),
-    })
+    let apps = sentinel_github::apps::Apps::default();
+    apps.put(sentinel_github::apps::Registered {
+        id: sentinel_store::github_app::stand_in_id(),
+        tenant: None,
+        app: None,
+        webhook_secret: Some(WEBHOOK_SECRET.into()),
+        sign_in: None,
+    });
+    let server = sentinel_api::Server::start_with(
+        sentinel_api::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            store: Arc::clone(&store),
+            logs: Arc::clone(&logs),
+            objects,
+            controller: controller.handle(),
+            secret_key: Some(api_secret_key),
+            sessions,
+            intake: None,
+            public_url: None,
+            trusted_proxies: sentinel_api::TrustedProxy::loopback(),
+        },
+        sentinel_api::Options {
+            github_app: sentinel_api::GithubAppSetup {
+                apps,
+                ..sentinel_api::GithubAppSetup::default()
+            },
+            ..sentinel_api::Options::default()
+        },
+    )
     .unwrap();
     let base = format!("http://{}", server.local_addr());
     let _ = provisioning::insert_human;
@@ -1795,19 +1814,12 @@ fn intake_routes_authenticate_deduplicate_and_report_explicitly() {
     let payload = push_payload(GITHUB_REPO_ID);
     let raw = payload.to_string();
     let signed = webhook_signature(raw.as_bytes());
-    let (status, _) = call(
-        &d,
-        "POST",
-        "/api/v1/hooks/github",
-        Some(&payload),
-        None,
-        &[],
-    );
+    let (status, _) = call(&d, "POST", HOOK_PATH, Some(&payload), None, &[]);
     assert_eq!(status, 401, "no signature");
     let (status, _) = call(
         &d,
         "POST",
-        "/api/v1/hooks/github",
+        HOOK_PATH,
         Some(&payload),
         None,
         &[
@@ -1822,7 +1834,7 @@ fn intake_routes_authenticate_deduplicate_and_report_explicitly() {
     let (status, body) = call(
         &d,
         "POST",
-        "/api/v1/hooks/github",
+        HOOK_PATH,
         Some(&ping),
         None,
         &[
@@ -1840,7 +1852,7 @@ fn intake_routes_authenticate_deduplicate_and_report_explicitly() {
     let (status, body) = call(
         &d,
         "POST",
-        "/api/v1/hooks/github",
+        HOOK_PATH,
         Some(&unbound),
         None,
         &[
@@ -1859,7 +1871,7 @@ fn intake_routes_authenticate_deduplicate_and_report_explicitly() {
     let (status, body) = call(
         &d,
         "POST",
-        "/api/v1/hooks/github",
+        HOOK_PATH,
         Some(&payload),
         None,
         &[("x-hub-signature-256", &signed), ("x-github-event", "push")],
@@ -1871,7 +1883,7 @@ fn intake_routes_authenticate_deduplicate_and_report_explicitly() {
     let (status, first) = call(
         &d,
         "POST",
-        "/api/v1/hooks/github",
+        HOOK_PATH,
         Some(&payload),
         None,
         &[
@@ -1890,7 +1902,7 @@ fn intake_routes_authenticate_deduplicate_and_report_explicitly() {
     let (status, again) = call(
         &d,
         "POST",
-        "/api/v1/hooks/github",
+        HOOK_PATH,
         Some(&payload),
         None,
         &[
@@ -1904,7 +1916,7 @@ fn intake_routes_authenticate_deduplicate_and_report_explicitly() {
     let (status, body) = call(
         &d,
         "POST",
-        "/api/v1/hooks/github",
+        HOOK_PATH,
         Some(&payload),
         None,
         &[
@@ -1922,7 +1934,7 @@ fn intake_routes_authenticate_deduplicate_and_report_explicitly() {
     let (status, body) = call(
         &d,
         "POST",
-        "/api/v1/hooks/github",
+        HOOK_PATH,
         Some(&pr),
         None,
         &[
@@ -1943,7 +1955,7 @@ fn intake_routes_authenticate_deduplicate_and_report_explicitly() {
     let (status, body) = call(
         &d,
         "POST",
-        "/api/v1/hooks/github",
+        HOOK_PATH,
         Some(&labeled),
         None,
         &[
@@ -1961,7 +1973,7 @@ fn intake_routes_authenticate_deduplicate_and_report_explicitly() {
     let (status, body) = call(
         &d,
         "POST",
-        "/api/v1/hooks/github",
+        HOOK_PATH,
         Some(&broken),
         None,
         &[
@@ -1996,14 +2008,7 @@ fn intake_routes_authenticate_deduplicate_and_report_explicitly() {
         .iter()
         .map(|(k, v)| (*k, v.as_str()))
         .collect();
-    let (status, body) = call(
-        &d,
-        "POST",
-        "/api/v1/hooks/github",
-        Some(&suite),
-        None,
-        &suite_headers,
-    );
+    let (status, body) = call(&d, "POST", HOOK_PATH, Some(&suite), None, &suite_headers);
     assert_eq!(
         (
             status,
@@ -2013,14 +2018,7 @@ fn intake_routes_authenticate_deduplicate_and_report_explicitly() {
         (200, Some("unknown_check"), Some(false)),
         "{body}"
     );
-    let (status, body) = call(
-        &d,
-        "POST",
-        "/api/v1/hooks/github",
-        Some(&suite),
-        None,
-        &suite_headers,
-    );
+    let (status, body) = call(&d, "POST", HOOK_PATH, Some(&suite), None, &suite_headers);
     assert_eq!(
         (
             status,
@@ -2039,7 +2037,7 @@ fn intake_routes_authenticate_deduplicate_and_report_explicitly() {
     let (status, body) = call(
         &d,
         "POST",
-        "/api/v1/hooks/github",
+        HOOK_PATH,
         Some(&renamed),
         None,
         &[
@@ -2059,7 +2057,7 @@ fn intake_routes_authenticate_deduplicate_and_report_explicitly() {
     let (status, body) = call(
         &d,
         "POST",
-        "/api/v1/hooks/github",
+        HOOK_PATH,
         Some(&renamed),
         None,
         &[
@@ -3583,7 +3581,14 @@ fn listing_repositories_as_a_stale_github_member_takes_no_writer_and_files_one_r
     d.store
         .writer()
         .write(move |tx| {
-            provisioning::link_verified_identity(tx, member, "github", "3030", UnixMillis(1))?;
+            provisioning::link_verified_identity(
+                tx,
+                member,
+                "github",
+                "3030",
+                None,
+                UnixMillis(1),
+            )?;
             tx.execute(
                 "UPDATE tenants SET membership_source = 1 WHERE id = ?1",
                 [tenant.as_bytes()],
@@ -4739,7 +4744,7 @@ fn every_route_class_enforces_its_own_body_limit() {
         class(
             "GitHub webhook (MAX_WEBHOOK_BODY_BYTES)",
             "POST",
-            "/api/v1/hooks/github",
+            HOOK_PATH,
             vec![json],
             MAX_WEBHOOK_BODY_BYTES,
             "payload_too_large",

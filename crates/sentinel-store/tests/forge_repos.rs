@@ -27,9 +27,11 @@ struct Fixture {
 }
 
 fn installed(tx: &rusqlite::Transaction<'_>, external: u64, tenant: TenantId) -> InstallationId {
+    sentinel_store::github_app::stand_in(tx).unwrap();
     let id = sources_forge::refresh(
         tx,
         Snapshot {
+            app: sentinel_store::github_app::stand_in_id(),
             external_id: external,
             account_id: 73,
             login: "acme-inc",
@@ -145,6 +147,7 @@ impl Fixture {
                 tx,
                 &work,
                 Snapshot {
+                    app: sentinel_store::github_app::stand_in_id(),
                     external_id: 42,
                     account_id: 73,
                     login: "acme-inc",
@@ -210,7 +213,8 @@ fn only_chosen_repositories_are_added_until_the_installation_is_followed() {
     ]);
     assert_eq!(f.names(), ["api", "docs", "new", "web"]);
 
-    let target = intake::github_target(&f.conn, "42", 5).unwrap();
+    let target =
+        intake::github_target(&f.conn, sentinel_store::github_app::stand_in_id(), "42", 5).unwrap();
     let branch: String = f
         .conn
         .query_row(
@@ -350,7 +354,7 @@ fn a_released_installation_can_serve_another_tenant_and_returns_what_it_had() {
     f.write(|tx| release(tx, fresh)).unwrap();
     assert!(sources::load_metadata(&f.conn, repo).unwrap().lost);
     assert_matches!(
-        intake::github_target(&f.conn, "42", 1),
+        intake::github_target(&f.conn, sentinel_store::github_app::stand_in_id(), "42", 1),
         Err(Error::NotFound)
     );
 
@@ -369,7 +373,12 @@ fn a_released_installation_can_serve_another_tenant_and_returns_what_it_had() {
             Ok((other, theirs))
         })
         .unwrap();
-    assert_eq!(intake::github_target(&f.conn, "42", 1).unwrap().0, theirs);
+    assert_eq!(
+        intake::github_target(&f.conn, sentinel_store::github_app::stand_in_id(), "42", 1)
+            .unwrap()
+            .0,
+        theirs
+    );
     // The first tenant's administrator has no word in it any more.
     assert!(f.add(&[seen(1, "api")]).is_err());
 
@@ -389,7 +398,7 @@ fn a_released_installation_can_serve_another_tenant_and_returns_what_it_had() {
     .unwrap();
     f.pass(&[seen(1, "api")]);
     assert_eq!(
-        intake::github_target(&f.conn, "42", 1).unwrap(),
+        intake::github_target(&f.conn, sentinel_store::github_app::stand_in_id(), "42", 1).unwrap(),
         (tenant, repo)
     );
 }

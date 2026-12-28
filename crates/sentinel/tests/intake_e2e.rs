@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use sentinel_core::GithubAppId;
 use tempfile::tempdir;
 
 const PIPELINE: &str = "schema: 1\non: {push: {branches: [main]}}\njobs:\n  build:\n    image: docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662\n    steps: [{ id: s, run: 'true' }]\n";
@@ -351,21 +352,6 @@ fn a_ref_update_is_accepted_durably_and_dispatches_through_the_source_policy() {
     let hook_token = admin_path(data, &source, &["hook-token", "--repo", &repo]);
     let hook_token = hook_token.trim().to_owned();
     assert!(hook_token.starts_with("sentinel_hook_"));
-    let webhook = serde_json::json!({ "secret": "a-webhook-secret-value" });
-    fs::write(
-        temp.path().join("controller/github-webhook.json"),
-        webhook.to_string(),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            temp.path().join("controller/github-webhook.json"),
-            fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
-    }
-
     let mut server_process = Server::spawn(temp.path(), data);
     let api = server_process.event("api_listening");
     let base = format!("http://{}", api["fields"]["addr"].as_str().unwrap());
@@ -380,11 +366,11 @@ fn a_ref_update_is_accepted_durably_and_dispatches_through_the_source_policy() {
     let (status, _) = post(&intake, "sentinel_hook_00", &update);
     assert_eq!(status, 401);
     let (status, _) = post(
-        &format!("{base}/api/v1/hooks/github"),
+        &format!("{base}/api/v1/hooks/github/{}", GithubAppId::new()),
         "irrelevant",
         &serde_json::json!({}),
     );
-    assert_eq!(status, 401, "the webhook secret is loaded and required");
+    assert_eq!(status, 401, "no App there answers like a wrong signature");
 
     let (status, first_answer) = post(&intake, &hook_token, &update);
     assert_eq!(
@@ -597,6 +583,17 @@ fn github_reply(
                 "permissions": {"contents": "read", "checks": "write"},
             }),
         )
+    } else if method == "GET" && path.ends_with("/app") {
+        (
+            200,
+            serde_json::json!({
+                "id": 1234,
+                "slug": "acme-ci",
+                "name": "Acme CI",
+                "owner": {"id": 73, "login": "account", "type": "Organization"},
+                "html_url": "https://github.com/apps/acme-ci",
+            }),
+        )
     } else if method == "POST" && path.contains("/access_tokens") {
         (
             201,
@@ -673,40 +670,38 @@ fn a_refused_fork_pull_request_publishes_a_completed_check() {
         .to_owned();
 
     let api = GithubApi::start();
-    let app_key = temp.path().join("app.pem");
-    fs::write(&app_key, test_key()).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&app_key, fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    fs::write(
-        temp.path().join("controller/github-app.json"),
-        serde_json::json!({
-            "app_id": 1234,
-            "private_key_file": app_key.to_str().unwrap(),
-            "api_url": api.endpoint(),
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        temp.path().join("controller/github-webhook.json"),
-        serde_json::json!({"secret": "a-webhook-secret-value"}).to_string(),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            temp.path().join("controller/github-webhook.json"),
-            fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
-    }
+    let app = serde_json::json!({
+        "app_id": 1234,
+        "private_key": test_key(),
+        "webhook_secret": "a-webhook-secret-value",
+        "api_url": api.endpoint(),
+    });
+    let added = admin_stdin(
+        data,
+        &["github"],
+        &["add", "--tenant", "acme"],
+        app.to_string().as_bytes(),
+    );
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let added: serde_json::Value = serde_json::from_slice(&added.stdout).unwrap();
+    assert_eq!(added["slug"], "acme-ci");
+    let app = added["app"].as_str().unwrap().to_owned();
+    let hook = added["webhook_path"].as_str().unwrap().to_owned();
+    let listed = admin_path(data, &["github"], &["list"]);
+    let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(listed["organization"], "acme");
+    assert_eq!(listed["app"], *app);
     let refreshed = admin_path(
         data,
         &source,
         &[
             "refresh-installation",
+            "--app",
+            &app,
             "--external-id",
             "42",
             "--expected",
@@ -760,7 +755,8 @@ fn a_refused_fork_pull_request_publishes_a_completed_check() {
 
     let mut server_process = Server::spawn(temp.path(), data);
     let start = server_process.event("github_configured");
-    assert_eq!(start["fields"]["app"], true);
+    assert_eq!(start["fields"]["apps"], 1);
+    assert_eq!(start["fields"]["unusable"], 0);
     let api_info = server_process.event("api_listening");
     let base = format!("http://{}", api_info["fields"]["addr"].as_str().unwrap());
 
@@ -778,7 +774,7 @@ fn a_refused_fork_pull_request_publishes_a_completed_check() {
         },
     });
     let raw = pr.to_string();
-    let (status, body) = post(&format!("{base}/api/v1/hooks/github"), "irrelevant", &pr);
+    let (status, body) = post(&format!("{base}{hook}"), "irrelevant", &pr);
     assert_eq!(status, 401, "{body}");
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
@@ -787,7 +783,7 @@ fn a_refused_fork_pull_request_publishes_a_completed_check() {
     );
     let signature = webhook_signature(b"a-webhook-secret-value", raw.as_bytes());
     let response = agent
-        .post(format!("{base}/api/v1/hooks/github"))
+        .post(format!("{base}{hook}"))
         .header("content-type", "application/json")
         .header("x-hub-signature-256", &signature)
         .header("x-github-event", "pull_request")

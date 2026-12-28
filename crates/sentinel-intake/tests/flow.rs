@@ -86,9 +86,11 @@ fn fixture() -> Fixture {
                 &key,
                 now,
             )?;
+            sentinel_store::github_app::stand_in(tx)?;
             let installation = sources_forge::refresh(
                 tx,
                 sources_forge::Snapshot {
+                    app: sentinel_store::github_app::stand_in_id(),
                     external_id: 42,
                     account_id: 73,
                     login: "account",
@@ -225,7 +227,7 @@ fn a_delivery_keeps_what_its_event_says_of_the_change() {
     ] {
         ingest::github(
             &f.store,
-            WEBHOOK_SECRET,
+            (sentinel_store::github_app::stand_in_id(), WEBHOOK_SECRET),
             event,
             Some(id),
             Some(&signature),
@@ -295,7 +297,7 @@ fn with_merge_group(
     let event = "merge_group";
     ingest::github(
         &f.store,
-        WEBHOOK_SECRET,
+        (sentinel_store::github_app::stand_in_id(), WEBHOOK_SECRET),
         event,
         Some(delivery),
         Some(signature),
@@ -446,7 +448,7 @@ fn the_github_path_verifies_the_raw_body_and_maps_the_installation() {
     assert_eq!(
         ingest::github(
             &f.store,
-            WEBHOOK_SECRET,
+            (sentinel_store::github_app::stand_in_id(), WEBHOOK_SECRET),
             "ping",
             None,
             Some(&signature),
@@ -461,7 +463,7 @@ fn the_github_path_verifies_the_raw_body_and_maps_the_installation() {
     assert_eq!(
         ingest::github(
             &f.store,
-            WEBHOOK_SECRET,
+            (sentinel_store::github_app::stand_in_id(), WEBHOOK_SECRET),
             "push",
             delivery.as_deref(),
             Some(&signature),
@@ -471,13 +473,21 @@ fn the_github_path_verifies_the_raw_body_and_maps_the_installation() {
         Err(IngestError::Unauthenticated)
     );
     assert_eq!(
-        ingest::github(&f.store, WEBHOOK_SECRET, "push", None, None, &body, now),
+        ingest::github(
+            &f.store,
+            (sentinel_store::github_app::stand_in_id(), WEBHOOK_SECRET),
+            "push",
+            None,
+            None,
+            &body,
+            now
+        ),
         Err(IngestError::Unauthenticated)
     );
     assert_eq!(
         ingest::github(
             &f.store,
-            WEBHOOK_SECRET,
+            (sentinel_store::github_app::stand_in_id(), WEBHOOK_SECRET),
             "push",
             None,
             Some(&signature),
@@ -490,7 +500,7 @@ fn the_github_path_verifies_the_raw_body_and_maps_the_installation() {
     assert_eq!(
         ingest::github(
             &f.store,
-            WEBHOOK_SECRET,
+            (sentinel_store::github_app::stand_in_id(), WEBHOOK_SECRET),
             "push",
             other_delivery.as_deref(),
             Some(&other_signature),
@@ -503,7 +513,7 @@ fn the_github_path_verifies_the_raw_body_and_maps_the_installation() {
     assert_eq!(
         ingest::github(
             &f.store,
-            WEBHOOK_SECRET,
+            (sentinel_store::github_app::stand_in_id(), WEBHOOK_SECRET),
             "workflow_run",
             Some("gh-3"),
             Some(&signature),
@@ -517,7 +527,7 @@ fn the_github_path_verifies_the_raw_body_and_maps_the_installation() {
     assert!(matches!(
         ingest::github(
             &f.store,
-            WEBHOOK_SECRET,
+            (sentinel_store::github_app::stand_in_id(), WEBHOOK_SECRET),
             "pull_request",
             Some("gh-4"),
             Some(&pr.1),
@@ -531,7 +541,7 @@ fn the_github_path_verifies_the_raw_body_and_maps_the_installation() {
     assert_eq!(
         ingest::github(
             &f.store,
-            WEBHOOK_SECRET,
+            (sentinel_store::github_app::stand_in_id(), WEBHOOK_SECRET),
             "pull_request",
             Some("gh-5"),
             Some(&labeled.1),
@@ -567,7 +577,7 @@ fn the_github_path_verifies_the_raw_body_and_maps_the_installation() {
     assert_eq!(terms.merge_sha.as_deref(), Some("e".repeat(40).as_str()));
     let accepted = ingest::github(
         &f.store,
-        WEBHOOK_SECRET,
+        (sentinel_store::github_app::stand_in_id(), WEBHOOK_SECRET),
         "push",
         delivery.as_deref(),
         Some(&signature),
@@ -581,7 +591,7 @@ fn the_github_path_verifies_the_raw_body_and_maps_the_installation() {
     assert!(!accepted.duplicate);
     let again = ingest::github(
         &f.store,
-        WEBHOOK_SECRET,
+        (sentinel_store::github_app::stand_in_id(), WEBHOOK_SECRET),
         "push",
         delivery.as_deref(),
         Some(&signature),
@@ -603,7 +613,10 @@ fn the_github_path_verifies_the_raw_body_and_maps_the_installation() {
     assert_eq!(
         ingest::github(
             &f.store,
-            b"another-webhook-secret",
+            (
+                sentinel_store::github_app::stand_in_id(),
+                b"another-webhook-secret"
+            ),
             "push",
             delivery.as_deref(),
             Some(&signature),
@@ -619,7 +632,7 @@ fn the_github_path_verifies_the_raw_body_and_maps_the_installation() {
     let (suspend_body, suspend_sig, _) = sign(suspend, Some("gh-6"));
     let suspended = ingest::github(
         &f.store,
-        WEBHOOK_SECRET,
+        (sentinel_store::github_app::stand_in_id(), WEBHOOK_SECRET),
         "installation",
         Some("gh-6"),
         Some(&suspend_sig),
@@ -636,7 +649,7 @@ fn the_github_path_verifies_the_raw_body_and_maps_the_installation() {
     );
     let replay = ingest::github(
         &f.store,
-        WEBHOOK_SECRET,
+        (sentinel_store::github_app::stand_in_id(), WEBHOOK_SECRET),
         "installation",
         Some("gh-6"),
         Some(&suspend_sig),
@@ -659,7 +672,7 @@ fn the_github_path_verifies_the_raw_body_and_maps_the_installation() {
     assert_eq!(
         ingest::github(
             &f.store,
-            WEBHOOK_SECRET,
+            (sentinel_store::github_app::stand_in_id(), WEBHOOK_SECRET),
             "installation",
             Some("gh-6"),
             Some(&deleted_sig),

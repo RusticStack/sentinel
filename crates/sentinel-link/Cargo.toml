@@ -38,11 +38,11 @@ libc.workspace = true
 [dev-dependencies]
 sentinel-link = { path = ".", features = ["testing"] }
 sentinel-auth = { path = "../sentinel-auth" }
-sentinel-github = { path = "../sentinel-github" }
+sentinel-github = { path = "../sentinel-github", features = ["fake"] }
 sentinel-pipeline = { path = "../sentinel-pipeline" }
 sentinel-protocol = { path = "../sentinel-protocol" }
 rusqlite.workspace = true
-sentinel-store = { path = "../sentinel-store" }
+sentinel-store = { path = "../sentinel-store", features = ["test-support"] }
 serde_json.workspace = true
 tempfile.workspace = true
 time.workspace = true
