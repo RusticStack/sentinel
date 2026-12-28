@@ -4,8 +4,8 @@ import { read } from "@/server/controller";
 
 const FRAMES = 500;
 
-/** The whole stored log as the job wrote it. One page is held at a time, and the reader's pace is the pace of reading. */
-export async function GET(_: NextRequest, { params }: RouteContext<"/runs/[id]/logs/[attempt]/download">) {
+/** The whole stored log as the job wrote it, to save, or with `?raw` to read in the browser. One page is held at a time, and the reader's pace is the pace of reading. */
+export async function GET(request: NextRequest, { params }: RouteContext<"/runs/[id]/attempts/[attempt]/log">) {
   const { attempt } = await params;
   if (!/^att_[0-9a-f-]{36}$/.test(attempt)) return new Response("Not found", { status: 404 });
   const pageAt = (after: number) => read<LogPage>(`/api/v1/attempts/${attempt}/logs?after=${after}&limit=${FRAMES}`);
@@ -28,5 +28,5 @@ export async function GET(_: NextRequest, { params }: RouteContext<"/runs/[id]/l
       controller.enqueue(encoder.encode(frames.map(({ text }) => text).join("")));
     },
   });
-  return new Response(body, { headers: { "content-type": "text/plain; charset=utf-8", "content-disposition": `attachment; filename="${attempt}.log"`, "x-content-type-options": "nosniff", "cache-control": "private, no-store" } });
+  return new Response(body, { headers: { "content-type": "text/plain; charset=utf-8", "content-disposition": `${request.nextUrl.searchParams.has("raw") ? "inline" : "attachment"}; filename="${attempt}.log"`, "x-content-type-options": "nosniff", "cache-control": "private, no-store" } });
 }

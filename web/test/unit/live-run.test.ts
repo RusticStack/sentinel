@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { Job, LogFrame, Pipeline, Run } from "../../src/api/types.ts";
+import type { Job, Pipeline, Run } from "../../src/api/types.ts";
 import { forecast, timeLeft } from "../../src/components/time/forecast.ts";
 import { listed, refOf, tallyOf, titleOf } from "../../src/features/runs/names.ts";
-import { slotsOf } from "../../src/features/runs/slots.ts";
-import { follow, lastLines, NOTHING } from "../../src/features/runs/tail.ts";
 
 const NONE = { queued_ms: null, leased_ms: null, preparing_ms: null, running_ms: null, finalizing_ms: null, terminal_ms: null };
 const job = (name: string, state: string, times: Partial<typeof NONE> | object = {}, usual_ms: number | null = 60_000) =>
@@ -39,23 +37,6 @@ test("what is left is what is planned, and no number where a job has no plan", (
   // What needs a failed job takes no time, however little is known of it.
   const failed = job("lint", "failed", { leased_ms: 1000, terminal_ms: 31_000 });
   assert.equal(timeLeft(runOf([failed, job("test", "blocked", {}, null), job("deploy", "blocked", {}, null), job("other", "running", { leased_ms: 31_000 })]), all, 50_000), 40_000);
-});
-
-test("a watched job keeps its place until another needs it", () => {
-  const live = (name: string, leased_ms: number) => job(name, "running", { leased_ms });
-  const done = (name: string) => job(name, "passed", { leased_ms: 1, terminal_ms: 2 });
-  assert.deepEqual(slotsOf([job("q", "queued"), live("b", 9), live("a", 5), live("c", 7)], []), ["a", "c"]);
-  assert.deepEqual(slotsOf([done("a"), live("b", 9), live("c", 7)], ["a", "c"]), ["b", "c"]);
-  assert.deepEqual(slotsOf([done("a"), done("b"), live("c", 7)], ["b", "c"]), ["b", "c"]);
-});
-
-test("the end of a log is kept short, and settled as a terminal shows it", () => {
-  const frame = (seq: number, text: string): LogFrame => ({ seq, step: seq > 2 ? 1 : 0, stream: "stdout", text });
-  let tail = follow(NOTHING, [frame(1, "one\ntw"), frame(2, "o\n10 %\r")]);
-  tail = follow(tail, [frame(2, "again"), frame(3, "\u001b[32m90 %\u001b[0m\n\n")]);
-  assert.deepEqual(lastLines(tail, 4), ["one", "two", "90 %"]);
-  assert.deepEqual([tail.step, tail.to], [1, 3]);
-  assert.ok(follow(tail, [frame(4, "x".repeat(100_000))]).text.length <= 8192);
 });
 
 test("a run is called what it is", () => {

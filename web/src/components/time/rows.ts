@@ -103,16 +103,19 @@ export const countOf = (jobs: Job[], filter: Filter) => jobs.filter(({ state }) 
 const inOrder = (a: { job: Job; bar: Bar }, b: { job: Job; bar: Bar }) =>
   Number(isFailure(b.job.state)) - Number(isFailure(a.job.state)) || (a.bar.start ?? Infinity) - (b.bar.start ?? Infinity) || 0;
 
-function togetherAs(jobs: Job[]): string {
+/** What several jobs of one name come to. */
+export function togetherAs(jobs: Job[]): string {
   const states = jobs.map(({ state }) => state);
   return states.find(isFailure) ?? states.find(isLive) ?? states.find((state) => !isOver(state)) ?? (states.includes("passed") ? "passed" : states[0]!);
 }
 
-/** The parts of the cells' names that differ: what all of them share is in none. */
+/** The parts of the cells' names that differ, first the one that tells most of them apart: a name may be cut at its end. */
 export function cellLabels(names: string[]): string[] {
   const cells = names.map((name) => cellOf(name).values!.split(", "));
-  const same = cells[0]!.map((part, i) => cells.every((cell) => cell.length === cells[0]!.length && cell[i] === part));
-  return cells.map((cell) => (same.every(Boolean) ? cell : cell.filter((_, i) => !same[i])).join(", "));
+  if (cells.some((cell) => cell.length !== cells[0]!.length)) return cells.map((cell) => cell.join(", "));
+  const axes = cells[0]!.map((_, i) => ({ i, values: new Set(cells.map((cell) => cell[i])).size })).sort((a, b) => b.values - a.values);
+  const telling = axes.filter(({ values }) => values > 1);
+  return cells.map((cell) => (telling.length ? telling : axes).map(({ i }) => cell[i]).join(", "));
 }
 
 export const PAGE = 8;

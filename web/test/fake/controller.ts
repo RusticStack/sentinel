@@ -425,7 +425,7 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       for (const [name, outcome] of Object.entries(input.jobs) as [string, JobState][]) {
         const job = run.jobs.find((each) => each.name === name)!;
         Object.assign(job, { state: outcome, terminal: true, log_state: job.attempt ? "complete" : null });
-        job.timestamps.terminal_ms = Date.now();
+        job.timestamps.terminal_ms ??= Date.now();
         if (input.artifacts) state.artifacts.set(input.run, world().artifacts.get(FAILED)!);
       }
       if (input.state) run.state = input.state as RunState;

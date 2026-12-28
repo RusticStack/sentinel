@@ -52,7 +52,7 @@ try {
   await step("every response has the shape its type says", contract);
   await step("the run page has the failure and both live and finished jobs", async () => {
     await page.reload();
-    await expect(page.getByRole("region", { name: "Jobs" }).getByText("beta").first()).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Jobs of this run" }).getByText("beta").first()).toBeVisible();
     await expect(page.getByRole("button", { name: "Cancel run" })).toBeVisible();
   });
   await step("the list holds both repositories", async () => {
@@ -60,7 +60,7 @@ try {
     for (const name of ["app", "web"]) await expect(page.locator("#main").getByRole("listitem").filter({ hasText: new RegExp(`^${name}`) }).first()).toBeVisible();
   });
   await step("a live log is followed", async () => {
-    await page.goto(`/runs/${run}/logs/${config.live_attempt}`);
+    await page.goto(`/runs/${run}?attempt=${config.live_attempt}`);
     const last = page.locator(".log-row", { hasText: /^\d*live line \d+$/ }).last();
     await expect(last).toBeVisible();
     const before = await last.textContent();
@@ -86,16 +86,16 @@ try {
     expect(held.every((number, i) => !i || number === held[i - 1]! + 1)).toBe(true);
   });
   await step("a gap is marked", async () => {
-    await page.goto(`/runs/${run}/logs/${config.failed_attempt}?seq=1`);
+    await page.goto(`/runs/${run}?attempt=${config.failed_attempt}&seq=1`);
     await expect(page.getByText("Some of it was lost; the log marks where.")).toBeAttached();
   });
   await step("one line in a large log is a step away", async () => {
-    await page.goto(`/runs/${config.bulk}/logs/${config.bulk_attempt}`);
+    await page.goto(`/runs/${config.bulk}?attempt=${config.bulk_attempt}`);
     await page.getByRole("searchbox").fill("needle-7f3a");
     await expect(page.locator(".log-row", { hasText: "needle-7f3a" })).toBeInViewport({ timeout: 60_000 });
   });
   await step("a job runs again", async () => {
-    await page.goto(`/runs/${run}`);
+    await page.goto(`/runs/${run}/summary`);
     await page.getByRole("button", { name: "Run beta again" }).click();
     await expect(page.getByText("beta runs again.")).toBeVisible();
   });
@@ -308,7 +308,8 @@ async function contract() {
     ...(await read("work", work)),
     ...(await read("administration", administration)),
     ...(await read("sources", sources)),
-    ["aggregate", "RunDetails", await json(context, `/aggregate/run/${run}`)],
+    ["aggregate", "RunOpening", await json(context, `/aggregate/run/${run}`)],
+    ["aggregate", "RunDetails", await json(context, `/aggregate/run/${run}/summary`)],
     ...told.map(([name, data]): Answer => ["types", EVENTS[name]!, JSON.parse(data)]),
   ]);
 }
