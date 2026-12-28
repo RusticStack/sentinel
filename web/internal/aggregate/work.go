@@ -34,13 +34,15 @@ type ofOrganization[T any] struct {
 
 // asked is what a page wants to know: `of` names the parts, `org` the organizations with a queue and workers to
 // read, `admin` those the reader looks after, and `tenant` narrows the reads over everything to one of several.
+// `platform` counts the workers of the whole deployment, which the controller tells its administrators alone.
 type asked struct {
 	of, organizations, administered []string
 	tenant                          string
+	platform                        bool
 }
 
 func (r *reader) asked(query url.Values) asked {
-	return asked{strings.Split(query.Get("of"), ","), query["org"], query["admin"], query.Get("tenant")}
+	return asked{strings.Split(query.Get("of"), ","), query["org"], query["admin"], query.Get("tenant"), query.Get("platform") != ""}
 }
 
 func (a asked) narrow(path string) string {
@@ -79,8 +81,10 @@ type work struct {
 	Repositories *Raw                             `json:"repositories,omitzero"`
 	Queue        []ofOrganization[jsontext.Value] `json:"queue,omitzero"`
 	Workers      []ofOrganization[jsontext.Value] `json:"workers,omitzero"`
-	Care         []ofOrganization[care]           `json:"care,omitzero"`
-	Hosts        *Part[hosts]                     `json:"hosts,omitzero"`
+	// With the workers.
+	Capacity *Part[capacity]        `json:"capacity,omitzero"`
+	Care     []ofOrganization[care] `json:"care,omitzero"`
+	Hosts    *Part[hosts]           `json:"hosts,omitzero"`
 }
 
 // care is what only an administrator of an organization can put right.
@@ -110,6 +114,7 @@ func (s *Server) Work(w http.ResponseWriter, r *http.Request) {
 }
 
 func (r *reader) work(a asked) (out work) {
+	all := sync.OnceValue(r.hosts)
 	raw := func(path string) *Raw { return new(r.raw(a.narrow(path))) }
 	parts := map[string]func(){
 		"active":  func() { out.Active = raw(fmt.Sprintf("/api/v1/runs?state=active&include=jobs&limit=%d", maxActive)) },
@@ -131,7 +136,17 @@ func (r *reader) work(a asked) (out work) {
 		"queue": func() {
 			out.Queue = each[jsontext.Value](r, a, fmt.Sprintf("/api/v1/queue?limit=%d&tenant=", maxWaiting))
 		},
-		"workers": func() { out.Workers = each[jsontext.Value](r, a, "/api/v1/workers?tenant=") },
+		"workers": func() {
+			var group sync.WaitGroup
+			if a.platform {
+				group.Go(func() { out.Capacity = new(capacityOfAll(all())) })
+			}
+			out.Workers = each[jsontext.Value](r, a, "/api/v1/workers?tenant=")
+			group.Wait()
+			if !a.platform {
+				out.Capacity = new(capacityOf(decoded[workers](out.Workers)))
+			}
+		},
 		"care": func() {
 			out.Care = make([]ofOrganization[care], len(a.administered))
 			var group sync.WaitGroup
@@ -140,7 +155,7 @@ func (r *reader) work(a asked) (out work) {
 			}
 			group.Wait()
 		},
-		"hosts": func() { out.Hosts = new(r.hosts()) },
+		"hosts": func() { out.Hosts = new(outdatedOf(all())) },
 	}
 	var group sync.WaitGroup
 	for name, read := range parts {
@@ -188,20 +203,12 @@ func (r *reader) care(slug string) Part[care] {
 	return Part[care]{OK: true, Value: out}
 }
 
-func (r *reader) hosts() Part[hosts] {
-	var all struct {
-		Workers []struct {
-			Outdated bool `json:"outdated"`
-		} `json:"workers"`
-	}
-	if fault := r.into("/api/v1/admin/workers", &all); fault != nil {
-		return Part[hosts]{Error: fault}
-	}
+func outdatedOf(all Part[[]host]) Part[hosts] {
 	var out hosts
-	for _, worker := range all.Workers {
+	for _, worker := range all.Value {
 		if worker.Outdated {
 			out.Outdated++
 		}
 	}
-	return Part[hosts]{OK: true, Value: out}
+	return Part[hosts]{all.OK, out, all.Error}
 }

@@ -325,14 +325,16 @@ pub fn all(conn: &Connection) -> Result<Vec<Schedule>> {
     Ok(out)
 }
 
-/// Whether a pass has anything to claim, so that an idle one takes no writer.
-pub fn any_due(conn: &Connection, now: UnixMillis) -> Result<bool> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM schedules WHERE enabled = 1 AND next_at_ms <= ?1)
-                 OR EXISTS(SELECT 1 FROM schedule_occurrences WHERE state = 1 AND claimed_ms <= ?2)",
-        )?
-        .query_row(params![now.0, now.0 - CLAIM_TTL_MS], |r| r.get(0))?)
+const NEXT_DUE_SQL: &str = "SELECT MIN(at) FROM (
+    SELECT MIN(next_at_ms) AS at FROM schedules WHERE enabled = 1
+    UNION ALL SELECT MIN(claimed_ms) + ?1 FROM schedule_occurrences WHERE state = 1)";
+
+/// When a pass next has something to claim, so that an idle one takes no writer.
+pub fn next_due(conn: &Connection) -> Result<Option<UnixMillis>> {
+    let at: Option<i64> = conn
+        .prepare_cached(NEXT_DUE_SQL)?
+        .query_row([CLAIM_TTL_MS], |r| r.get(0))?;
+    Ok(at.map(UnixMillis))
 }
 
 /// One pass: claim every occurrence that is due, and re-claim the ones a dead controller left
@@ -731,6 +733,32 @@ pub fn purge_settled(tx: &Transaction<'_>, before: UnixMillis, limit: u32) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_next_due_row_of_each_lane_is_found_in_an_index() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrate(&mut conn).unwrap();
+        for (sql, params, indexes) in [
+            (
+                NEXT_DUE_SQL,
+                &[CLAIM_TTL_MS][..],
+                &["schedules_due", "schedule_occurrences_by_claim"][..],
+            ),
+            (crate::poll::NEXT_DUE_SQL, &[], &["poll_due"]),
+            (crate::intake::NEXT_DUE_SQL, &[], &["deliveries_open"]),
+        ] {
+            let plan: Vec<String> = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(rusqlite::params_from_iter(params), |r| r.get(3))
+                .unwrap()
+                .map(|step| step.unwrap())
+                .collect();
+            for index in indexes {
+                assert!(plan.iter().any(|p| p.contains(index)), "{index}: {plan:?}");
+            }
+        }
+    }
 
     #[test]
     fn overlap_names_round_trip() {

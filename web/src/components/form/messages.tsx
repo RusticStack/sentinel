@@ -3,7 +3,7 @@ import { useSyncExternalStore } from "react";
 import { Button } from "@/components/ui/button";
 import { CircleCheckIcon, OctagonXIcon, XIcon } from "@/components/ui/icons";
 
-/* Not UI SDK's toast: that is 70 kB for what stands here. */
+/* Not UI SDK's toast: that is 33 kB of script for what stands here, and 11 kB beside its menu and dialog. */
 
 interface Message {
   id: number;

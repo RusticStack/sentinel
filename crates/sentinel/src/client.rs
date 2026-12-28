@@ -218,6 +218,15 @@ pub fn waiting_line(job: &Value) -> String {
     )
 }
 
+/// The kind of a pool is told to platform administrators only.
+pub fn pool_line(pool: &Value) -> String {
+    let name = pool["name"].as_str().unwrap_or("");
+    match pool["kind"].as_str() {
+        Some(kind) => format!("pool {name} ({kind})\n"),
+        None => format!("pool {name}\n"),
+    }
+}
+
 pub fn push_worker_line(out: &mut String, worker: &Value) {
     use fmt::Write as _;
     let str_of = |key: &str| worker[key].as_str().unwrap_or("");
@@ -228,17 +237,18 @@ pub fn push_worker_line(out: &mut String, worker: &Value) {
     };
     let _ = write!(
         out,
-        "  {} {} {} {state} ",
+        "  {} {} {} {state}",
         str_of("id"),
         str_of("name"),
         str_of("arch")
     );
     let _ = match worker["transport"].as_object() {
         Some(t) => match t.get("rtt_ns").and_then(Value::as_u64) {
-            Some(ns) => writeln!(out, "rtt={:.1}ms", ns as f64 / 1_000_000.0),
-            None => writeln!(out, "rtt=-"),
+            Some(ns) => writeln!(out, " rtt={:.1}ms", ns as f64 / 1_000_000.0),
+            None => writeln!(out, " rtt=-"),
         },
-        None => writeln!(out, "transport=-"),
+        // Only a platform administrator is told of it.
+        None => writeln!(out),
     };
 }
 

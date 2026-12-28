@@ -99,13 +99,10 @@ try {
     await page.getByRole("button", { name: "Run beta again" }).click();
     await expect(page.getByText("beta runs again.")).toBeVisible();
   });
-  await step("a change asks for a proof and is made", async () => {
+  await step("a change right after signing in with the password asks for no other proof", async () => {
     await page.goto("/platform/registration");
     await page.getByRole("radio", { name: "Nobody new" }).check();
     await page.getByRole("button", { name: "Save policy" }).click();
-    const proof = page.getByRole("dialog", { name: "Confirm that it is you" });
-    await proof.getByLabel("Your password").fill(config.password);
-    await proof.getByRole("button", { name: "Confirm" }).click();
     await expect(page.getByText("The policy is saved.")).toBeVisible();
   });
   await step("a secret is set, given to a job and deleted", async () => {
@@ -137,6 +134,7 @@ try {
   });
   await step("a password change is refused for what it is, and a new address waits for its link", async () => {
     await page.goto("/account");
+    await expect(page.getByRole("table", { name: "Browsers" }).getByRole("row", { name: /this one/ })).toContainText("Chrome on Linux");
     const password = page.getByRole("region", { name: "Password" });
     await password.getByRole("button", { name: "Change password" }).click();
     await password.getByLabel("Current password").fill("not the password");
@@ -240,9 +238,12 @@ async function contract() {
     ["Tenants", "/tenants"],
     ["Health", "/health"],
     ["Security", "/me/security"],
+    ["Sessions", "/me/sessions"],
     ["Grants", "/grants"],
     ["SetupStatus", "/setup"],
     ["GithubApp", "/github/app"],
+    ["GithubApp", "/tenants/acme/github/app"],
+    ["SignInWays", "/sign-in"],
     ["Repositories", "/tenants/acme/repos"],
     ["RunPage", "/runs?limit=2"],
     ["RunPage", "/tenants/acme/repos/app/runs?limit=2"],

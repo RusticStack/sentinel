@@ -5,12 +5,14 @@ use sentinel_core::{
     auth::{Permissions as P, Principal, Role},
 };
 use sentinel_store::{
-    Durability, Error, Store, email,
+    Durability, Error, Store,
+    auth::{self, NamespaceKind},
+    email,
     local_auth::{self, Login, Policy},
     organizations,
     registration::{
         self, Admission, Applicant, Authority, DeploymentPolicy, InstallationBinding, Registration,
-        TenantCreation, Terms,
+        Terms,
     },
     setup::{self, Setup},
 };
@@ -34,11 +36,11 @@ fn request<'a>(token: &'a Secret, email: &'a str) -> Setup<'a> {
         display_name: "Ada",
         password: PASSWORD,
         registration: Registration::ApprovalRequired,
-        tenant_creation: TenantCreation::ApprovedUsers,
         instance_name: "Acme CI",
         base_url: Some("https://ci.example.com"),
         personal_namespace: None,
         organization: None,
+        client: local_auth::Client::default(),
     }
 }
 
@@ -73,6 +75,10 @@ fn setup_creates_the_administrator_policy_and_session_in_one_commit() {
     .unwrap();
 
     assert!(!store.read(setup::is_open).unwrap());
+    let session = store
+        .read(|c| local_auth::authenticate(c, &done.issued.session, at(2_001)))
+        .unwrap();
+    assert_eq!(session.stepped_up, Some(at(2_000)));
     assert_eq!(count(&store, "SELECT COUNT(*) FROM bootstrap"), 1);
     assert_eq!(count(&store, "SELECT COUNT(*) FROM setup_token"), 0);
     assert!(matches!(
@@ -104,7 +110,6 @@ fn setup_creates_the_administrator_policy_and_session_in_one_commit() {
 
     let policy = store.read(registration::policy).unwrap();
     assert_eq!(policy.registration, Registration::ApprovalRequired);
-    assert_eq!(policy.tenant_creation, TenantCreation::ApprovedUsers);
     let (name, url) = store.read(setup::instance).unwrap().unwrap();
     assert_eq!(name, "Acme CI");
     assert_eq!(url.as_deref(), Some("https://ci.example.com"));
@@ -426,7 +431,7 @@ struct World {
     admin: Principal,
 }
 
-fn world(creation: TenantCreation) -> World {
+fn world() -> World {
     let (dir, store) = open();
     let root =
         local_auth::bootstrap(&store, "root", "Root", b"an operator password", at(0)).unwrap();
@@ -438,7 +443,6 @@ fn world(creation: TenantCreation) -> World {
                 Authority::HostLocal,
                 DeploymentPolicy {
                     registration: Registration::InviteOnly,
-                    tenant_creation: creation,
                     installation_binding: InstallationBinding::TenantAdmins,
                 },
                 at(1),
@@ -476,156 +480,35 @@ impl World {
         Principal::new(user, P::REPOSITORY.union(P::TENANT_ADMIN), None, None)
     }
 
-    fn create(&self, who: Principal, slug: &str, now: i64) -> Result<TenantId, Error> {
-        let tenant = TenantId::new();
+    /// An organization that `who` administers.
+    fn create(&self, who: Principal, slug: &str) -> TenantId {
+        let (tenant, admin) = (TenantId::new(), self.admin);
         let slug = slug.to_owned();
         self.store
             .writer()
-            .write(move |tx| organizations::create_self_service(tx, who, tenant, &slug, at(now)))
-            .map(|()| tenant)
+            .write(move |tx| {
+                let name = organizations::slug(&slug)?;
+                auth::create_namespace(
+                    tx,
+                    admin,
+                    tenant,
+                    name,
+                    NamespaceKind::Organization,
+                    at(4),
+                )?;
+                auth::set_membership(tx, admin, tenant, who.user, Role::TenantAdmin)
+            })
+            .unwrap();
+        tenant
     }
-}
-
-#[test]
-fn an_approved_user_creates_an_organization_and_administers_it() {
-    let w = world(TenantCreation::ApprovedUsers);
-    let ada = w.member("ada");
-    w.create(ada, "acme", 10).unwrap();
-    let settings = w
-        .store
-        .read(|c| organizations::settings(c, ada, "acme"))
-        .unwrap();
-    assert_eq!(settings.role, Some(Role::TenantAdmin));
-    assert!(!settings.personal && !settings.github_backed && !settings.installation_bound);
-    assert_eq!(
-        count(
-            &w.store,
-            "SELECT COUNT(*) FROM auth_audit WHERE event = 43 AND detail = 'acme'"
-        ),
-        1
-    );
-    let bob = w.member("bob");
-    assert!(matches!(w.create(bob, "acme", 11), Err(Error::Conflict)));
-}
-
-#[test]
-fn the_default_policy_keeps_organization_creation_with_the_platform() {
-    let w = world(TenantCreation::SuperAdminOnly);
-    let ada = w.member("ada");
-    assert!(matches!(w.create(ada, "acme", 10), Err(Error::Forbidden)));
-    assert_eq!(
-        count(&w.store, "SELECT COUNT(*) FROM tenants WHERE slug = 'acme'"),
-        0
-    );
-    w.create(w.admin, "acme", 11).unwrap();
-}
-
-#[test]
-fn reserved_and_malformed_names_are_refused() {
-    let w = world(TenantCreation::ApprovedUsers);
-    let ada = w.member("ada");
-    for bad in [
-        "api", "settings", "a", "Acme", "-acme", "acme-", "ac me", "",
-    ] {
-        assert!(
-            matches!(w.create(ada, bad, 10), Err(Error::InvalidInput(_))),
-            "{bad:?}"
-        );
-    }
-    assert_eq!(count(&w.store, "SELECT COUNT(*) FROM tenants"), 0);
-}
-
-#[test]
-fn a_scoped_credential_cannot_create_an_organization() {
-    let w = world(TenantCreation::ApprovedUsers);
-    let ada = w.member("ada");
-    let tenant = w.create(ada, "acme", 10).unwrap();
-    let scoped = Principal::new(ada.user, P::REPOSITORY, Some(tenant), None);
-    assert!(matches!(
-        w.create(scoped, "other", 11),
-        Err(Error::Forbidden)
-    ));
-}
-
-#[test]
-fn a_pending_account_cannot_create_an_organization() {
-    let w = world(TenantCreation::ApprovedUsers);
-    w.store
-        .writer()
-        .write(|tx| {
-            registration::set_policy(
-                tx,
-                Authority::HostLocal,
-                DeploymentPolicy {
-                    registration: Registration::ApprovalRequired,
-                    tenant_creation: TenantCreation::ApprovedUsers,
-                    installation_binding: InstallationBinding::TenantAdmins,
-                },
-                at(5),
-            )
-        })
-        .unwrap();
-    let Admission::Pending(user) = registration::register(
-        &w.store,
-        Applicant::Local {
-            display_name: "Pat",
-            username: "pat",
-            password: b"an acceptable member password",
-        },
-        None,
-        at(6),
-    )
-    .unwrap() else {
-        panic!("expected a pending account");
-    };
-    let pending = Principal::new(user, P::REPOSITORY.union(P::TENANT_ADMIN), None, None);
-    assert!(matches!(
-        w.create(pending, "acme", 7),
-        Err(Error::Forbidden)
-    ));
-}
-
-#[test]
-fn quotas_bound_how_many_organizations_an_account_creates() {
-    let w = world(TenantCreation::ApprovedUsers);
-    let ada = w.member("ada");
-    let hour = 60 * 60 * 1000;
-    for n in 0..organizations::SELF_SERVICE_PER_HOUR {
-        w.create(ada, &format!("org-{n}"), 100 + n).unwrap();
-    }
-    assert!(matches!(
-        w.create(ada, "one-too-many", 200),
-        Err(Error::QuotaExceeded)
-    ));
-    let bob = w.member("bob");
-    w.create(bob, "bobs-org", 201).unwrap();
-    let mut made = organizations::SELF_SERVICE_PER_HOUR;
-    let mut hours = 1;
-    while made < organizations::MAX_SELF_SERVICE_ORGS {
-        let base = hours * hour * 2;
-        for n in 0..organizations::SELF_SERVICE_PER_HOUR {
-            if made == organizations::MAX_SELF_SERVICE_ORGS {
-                break;
-            }
-            w.create(ada, &format!("later-{made}"), base + n).unwrap();
-            made += 1;
-        }
-        hours += 1;
-    }
-    assert!(matches!(
-        w.create(ada, "past-the-cap", hours * hour * 2 + 5),
-        Err(Error::QuotaExceeded)
-    ));
-    w.create(w.admin, "platform-made", hours * hour * 2 + 6)
-        .unwrap();
 }
 
 #[test]
 fn settings_are_not_found_for_a_stranger_and_hide_nothing_by_guessing() {
-    let w = world(TenantCreation::ApprovedUsers);
+    let w = world();
     let ada = w.member("ada");
     let bob = w.member("bob");
-    w.create(ada, "acme", 10).unwrap();
+    w.create(ada, "acme");
     for slug in ["acme", "no-such-org"] {
         let outcome = w.store.read(|c| organizations::settings(c, bob, slug));
         assert!(matches!(outcome, Err(Error::NotFound)), "{slug}");
@@ -634,9 +517,9 @@ fn settings_are_not_found_for_a_stranger_and_hide_nothing_by_guessing() {
 
 #[test]
 fn settings_report_github_backing_apart_from_a_bound_installation() {
-    let w = world(TenantCreation::ApprovedUsers);
+    let w = world();
     let ada = w.member("ada");
-    let tenant = w.create(ada, "acme", 10).unwrap();
+    let tenant = w.create(ada, "acme");
     w.store
         .writer()
         .write(move |tx| {
@@ -660,10 +543,10 @@ fn settings_report_github_backing_apart_from_a_bound_installation() {
 
 #[test]
 fn settings_report_only_the_callers_own_github_standing() {
-    let w = world(TenantCreation::ApprovedUsers);
+    let w = world();
     let ada = w.member("ada");
     let bob = w.member("bob");
-    let tenant = w.create(ada, "acme", 10).unwrap();
+    let tenant = w.create(ada, "acme");
     let (ada_id, bob_id) = (ada.user, bob.user);
     w.store
         .writer()
@@ -695,79 +578,4 @@ fn settings_report_only_the_callers_own_github_standing() {
         w.store.read(|c| organizations::settings(c, bob, "acme")),
         Err(Error::NotFound)
     ));
-}
-
-impl World {
-    fn install(&self, external: &str, login: &str) {
-        let (external, login) = (external.to_owned(), login.to_owned());
-        self.store
-            .writer()
-            .write(move |tx| {
-                let app = sentinel_store::github_app::stand_in(tx)?;
-                registration::record_installation(tx, app, &external, &login, at(5)).map(|_| ())
-            })
-            .unwrap();
-    }
-}
-
-#[test]
-fn a_self_service_organization_cannot_take_the_name_of_an_unbound_github_organization() {
-    let w = world(TenantCreation::ApprovedUsers);
-    let ada = w.member("ada");
-    // GitHub spells logins in mixed case; organization names are lowercase.
-    w.install("1001", "Initech");
-    w.install("1002", "acme");
-
-    for name in ["initech", "acme"] {
-        assert!(
-            matches!(w.create(ada, name, 10), Err(Error::Conflict)),
-            "{name}"
-        );
-    }
-    assert_eq!(
-        count(
-            &w.store,
-            "SELECT COUNT(*) FROM tenants WHERE created_by IS NOT NULL"
-        ),
-        0
-    );
-    // The refusal is the same value as a taken name, so it adds no oracle beyond the slug check.
-    w.create(ada, "free-name", 11).unwrap();
-    let bob = w.member("bob");
-    assert!(matches!(
-        w.create(bob, "free-name", 12).unwrap_err(),
-        Error::Conflict
-    ));
-}
-
-#[test]
-fn a_github_name_stays_reserved_after_it_is_bound_to_a_differently_named_tenant() {
-    let w = world(TenantCreation::ApprovedUsers);
-    let ada = w.member("ada");
-    let tenant = w.create(ada, "acme-ci", 10).unwrap();
-    w.store
-        .writer()
-        .write(move |tx| {
-            sentinel_store::github_app::stand_in(tx)?;
-            let installation = registration::record_installation(
-                tx,
-                sentinel_store::github_app::stand_in_id(),
-                "2001",
-                "acme",
-                at(6),
-            )?;
-            registration::bind_installation(tx, ada, installation, tenant, at(7))
-        })
-        .unwrap();
-    let bob = w.member("bob");
-    assert!(matches!(w.create(bob, "acme", 20), Err(Error::Conflict)));
-}
-
-#[test]
-fn a_platform_administrator_is_not_held_by_the_reservation() {
-    let w = world(TenantCreation::ApprovedUsers);
-    w.install("3001", "bigco");
-
-    // The operator names an organization first and binds the installation afterwards.
-    w.create(w.admin, "bigco", 10).unwrap();
 }

@@ -33,7 +33,7 @@ export interface WaitReason {
   memory_short?: number;
   disk_short?: number;
   closest?: (Named & { lacks?: string[]; cpu_millis?: number; memory_bytes?: number; disk_bytes?: number }) | null;
-  /** The ones that could run it and are away or draining, and how many more. */
+  /** The ones that could run it and are away, draining or held off, and how many more. */
   workers?: Named[];
   more?: number;
 }
@@ -73,6 +73,8 @@ export interface Worker {
   transport?: { reconnects: number; bytes_in: number; bytes_out: number; rtt_ns?: number } | null;
   draining: boolean;
   draining_since_ms?: number;
+  /** It lost several jobs in a row that others then ran. Until this time it gets none, then one at a time until one starts. */
+  held_off_until_ms?: number;
   labels: string[];
   /** Of the asked organization alone, unless a platform administrator asks. */
   held_attempts: number;
@@ -86,8 +88,8 @@ export interface Worker {
 }
 
 export interface Workers {
-  /** `kind` is there for platform administrators only. */
-  pools: { id: string; name: string; kind?: "shared" | "dedicated"; workers: Worker[] }[];
+  /** `kind` is there for platform administrators only, `share` for who has another organization's share of the pool too. */
+  pools: { id: string; name: string; kind?: "shared" | "dedicated"; share?: true; workers: Worker[] }[];
 }
 
 /** An attempt that held a part of a worker. */

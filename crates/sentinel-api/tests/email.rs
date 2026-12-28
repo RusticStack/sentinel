@@ -1,3 +1,6 @@
+#[path = "support/cold.rs"]
+mod cold;
+
 #[path = "support/web_fixture.rs"]
 mod fixture;
 
@@ -413,8 +416,11 @@ fn an_account_cannot_quietly_take_an_address_another_account_verified() {
     );
     assert_eq!((own, &own_body), (taken, &taken_body));
     let (_, me) = send(&f, "GET", "/api/v1/me", None, &rui);
-    assert_eq!(me["email"], "rui@example.com");
-    assert_eq!(accounts_claiming(&f, "dana@example.com"), 1);
+    // Claimed like an address nobody has, until the link that never comes proves it.
+    assert_eq!(
+        (&me["email"], &me["email_verified"]),
+        (&json!("dana@example.com"), &json!(false))
+    );
 
     let mut throttled = false;
     for _ in 0..(email::RESENDS_PER_WINDOW + 2) {
@@ -908,6 +914,7 @@ fn a_platform_administrator_joins_a_tenant_only_through_the_audited_override() {
     assert_eq!(reply["details"]["step_up"], true);
 
     let root = session(&f, "root");
+    cold::forget_proof(&f.store, &root.0);
     let (status, reply) = send(&f, "PUT", &path, Some(body.clone()), &root);
     assert_eq!(status, 403, "{reply}");
     assert_eq!(reply["details"]["step_up"], true);

@@ -10,8 +10,8 @@ use sentinel_core::{TenantId, UnixMillis, UserId};
 use crate::{
     Error, Result, Store,
     auth::Authority,
-    local_auth::{self, Event, Issued, Policy, audit},
-    registration::{self, DeploymentPolicy, Registration, TenantCreation},
+    local_auth::{self, About, Event, Issued, Policy, audit, audit_about},
+    registration::{self, DeploymentPolicy, Registration},
 };
 
 pub const TOKEN_TTL_MS: i64 = 60 * 60 * 1000;
@@ -45,11 +45,11 @@ pub struct Setup<'a> {
     pub display_name: &'a str,
     pub password: &'a [u8],
     pub registration: Registration,
-    pub tenant_creation: TenantCreation,
     pub instance_name: &'a str,
     pub base_url: Option<&'a str>,
     pub personal_namespace: Option<&'a str>,
     pub organization: Option<&'a str>,
+    pub client: local_auth::Client,
 }
 
 pub fn verify(store: &Store, token: &Secret, now: UnixMillis) -> Result<()> {
@@ -177,7 +177,8 @@ pub fn complete(
     let base_url = setup.base_url.map(str::to_owned);
     let personal = setup.personal_namespace.map(str::to_owned);
     let organization = setup.organization.map(str::to_owned);
-    let (registration, tenant_creation) = (setup.registration, setup.tenant_creation);
+    let client = setup.client.clone();
+    let registration = setup.registration;
     store.writer().write(move |tx| {
         if judge(tx, &presented, now)? != Verdict::Good {
             return Err(Error::Forbidden);
@@ -212,7 +213,6 @@ pub fn complete(
             Authority::HostLocal,
             DeploymentPolicy {
                 registration,
-                tenant_creation,
                 ..current
             },
             now,
@@ -241,11 +241,11 @@ pub fn complete(
                     crate::auth::NamespaceKind::Personal(user),
                     now,
                 ))?;
-                audit(
+                audit_about(
                     tx,
                     Event::NamespaceCreated,
                     Some(user),
-                    None,
+                    About::Tenant(tenant),
                     true,
                     Some(slug.as_str()),
                 )?;
@@ -280,7 +280,7 @@ pub fn complete(
             }
             None => None,
         };
-        let issued = local_auth::issue_session(tx, user, sessions, now)?;
+        let issued = local_auth::begin_session(tx, user, &client, None, true, sessions, now)?;
         Ok(Completed {
             user,
             issued,

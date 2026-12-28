@@ -232,6 +232,18 @@ pub(crate) fn render(state: &State) -> String {
         "Event streams open right now.",
         state.streams.held(),
     );
+    out.family(
+        "sentinel_http_waiting_refused_total",
+        "counter",
+        "Event streams and long polls refused, by the limit that was reached.",
+    );
+    for (refusal, limit) in crate::SeatRefusal::LIMITS {
+        out.value(
+            "sentinel_http_waiting_refused_total",
+            &format!("limit=\"{limit}\""),
+            state.streams.refused(refusal) + state.subscribers.refused(refusal),
+        );
+    }
 
     let queue = state.store.read(|c| {
         let count = |sql: &str| -> sentinel_store::Result<i64> {
@@ -239,15 +251,16 @@ pub(crate) fn render(state: &State) -> String {
         };
         Ok((
             sentinel_store::status::waiting(c)?,
-            count("SELECT COUNT(*) FROM attempts WHERE released_ms IS NULL")?,
+            count(sentinel_store::dispatch::HELD_COUNT_SQL)?,
             count("SELECT COUNT(*) FROM workers WHERE revoked_ms IS NULL")?,
             count(
                 "SELECT COUNT(*) FROM workers WHERE revoked_ms IS NULL AND drain_ms IS NOT NULL",
             )?,
             count("SELECT COUNT(*) FROM workers WHERE revoked_ms IS NULL AND disk_bytes = 0")?,
+            count("SELECT COUNT(*) FROM workers WHERE revoked_ms IS NULL AND held_off_until_ms IS NOT NULL")?,
         ))
     });
-    if let Ok((waiting, held, enrolled, draining, no_disk)) = queue {
+    if let Ok((waiting, held, enrolled, draining, no_disk, held_off)) = queue {
         out.family(
             "sentinel_jobs_waiting",
             "gauge",
@@ -278,7 +291,7 @@ pub(crate) fn render(state: &State) -> String {
         out.family(
             "sentinel_workers",
             "gauge",
-            "Enrolled workers: connected now, draining, without scratch disk, and all.",
+            "Enrolled workers: connected now, draining, without scratch disk, held off after losing jobs, and all.",
         );
         out.value("sentinel_workers", "state=\"enrolled\"", enrolled);
         out.value(
@@ -287,6 +300,7 @@ pub(crate) fn render(state: &State) -> String {
             state.controller.connected().len(),
         );
         out.value("sentinel_workers", "state=\"draining\"", draining);
+        out.value("sentinel_workers", "state=\"held_off\"", held_off);
         out.value("sentinel_workers", "state=\"no_disk\"", no_disk);
     }
 

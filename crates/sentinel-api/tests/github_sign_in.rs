@@ -22,6 +22,9 @@ use sentinel_store::{
 };
 use serde_json::{Value, json};
 
+#[path = "support/cold.rs"]
+mod cold;
+
 const PASSWORD: &str = "correct horse battery staple";
 const SECRET: &str = "fake-client-secret-0123456789";
 const REDIRECT: &str = "http://127.0.0.1:49152/callback";
@@ -1262,6 +1265,7 @@ fn a_signed_in_account_links_github_through_its_own_session_after_a_step_up() {
         email: "root@example.com".into(),
     }));
     let (mut browser, csrf) = signed_in(&d, "root");
+    cold::forget_proof(&d.store, &browser.cookie_header(false));
     let link = format!("{}/api/v1/identities/github/link", d.base);
 
     let cold = browser.request("POST", &link, Some("{}"), &[("x-sentinel-csrf", &csrf)]);

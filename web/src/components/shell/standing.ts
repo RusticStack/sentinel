@@ -1,3 +1,4 @@
+import type { WorkersCount } from "@/api/aggregate";
 import type { Loaded } from "@/api/loaded";
 import type { Topic } from "@/api/live";
 import { isStuck } from "@/features/queue/stuck";
@@ -8,7 +9,7 @@ export interface Standing {
   /** Jobs that waiting will not start. */
   stuck: number | null;
   offline: number | null;
-  /** Of the connected workers. */
+  /** Of the workers that can run jobs. */
   cores: { busy: number; all: number } | null;
   repositories: { name: string; full: string; branch: string | null; state: string | null; usual_ms: number | null }[];
   /** There are repositories beside these. */
@@ -18,6 +19,7 @@ export interface Standing {
 export interface Chosen {
   one: string | null;
   slugs: string[];
+  platform: boolean;
 }
 
 /** `/aggregate/shell`: the parts that were asked for. */
@@ -25,7 +27,7 @@ export interface ShellParts {
   running?: Loaded<{ count: number; more: boolean }>;
   /** Waiting jobs by the code of their reason. */
   waiting?: Loaded<Record<string, number>>;
-  capacity?: Loaded<{ workers: number; offline: number; busy_millis: number; all_millis: number }>;
+  capacity?: Loaded<WorkersCount>;
   repositories?: Loaded<{ repositories: { repository: { tenant: string; name: string }; branch: string | null; state: string | null; usual_ms: number | null }[]; total: number }>;
 }
 
@@ -34,9 +36,10 @@ export const TOPICS: readonly Topic[] = ["runs", "queue", "workers", "repositori
 /** Only the runs and repositories of one organization, when the reader chose one of several. */
 export const inScope = (path: string, one: string | null) => (one ? `${path}${path.includes("?") ? "&" : "?"}tenant=${encodeURIComponent(one)}` : path);
 
-export function shellPath(of: readonly Topic[], { one, slugs }: Chosen): string {
+export function shellPath(of: readonly Topic[], { one, slugs, platform }: Chosen): string {
   const query = new URLSearchParams({ of: of.join(",") });
   if (one) query.set("tenant", one);
+  if (platform) query.set("platform", "1");
   for (const slug of slugs) query.append("org", slug);
   return `/aggregate/shell?${query}`;
 }

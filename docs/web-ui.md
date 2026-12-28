@@ -27,14 +27,16 @@ No upload, stream or change passes through Next.js, so its limits on bodies and 
 | `/runs/{run}` | State, origin, why jobs failed, all jobs on one time axis, artifacts with file previews, caches; canceling and running again |
 | `/runs/{run}/logs/{attempt}` | The log of any attempt; `?seq=N&row=K` names line K of frame N |
 | `/queue` | The waiting jobs of the reader's organizations by run, each with why it waits, and whether waiting will end it |
-| `/history`, `/history/compare`, `/history/flaky`, `/history/search` | A repository's job durations by phase, two attempts side by side, its [flaky tests](flaky-tests.md), and a text search over the logs of its newest runs |
+| `/history` | Which repositories got slower; of one, since which run, in which job and phase; `/history/compare` sets two attempts side by side |
+| `/history/failures`, `/history/waits` | What fails most often and since which commit; how long jobs waited for a worker |
+| `/history/flaky`, `/history/search` | A repository's [flaky tests](flaky-tests.md), and a text search over the logs of its newest runs |
 | `/workers`, `/workers/{worker}` | Every worker the reader's organizations may use: state, load, version; for a platform administrator all of them, with isolation, limits, draining and removal |
 | `/workers/add` | One command that adds a machine, and its progress until the worker is connected |
-| `/organizations`, `/organizations/{name}` | The reader's organizations; for one: overview, repositories with their source and access, GitHub sync, members, invitations, service accounts, secrets, storage and its limits, runners for GitHub Actions, activity |
+| `/organizations`, `/organizations/{name}` | The reader's organizations; for one: overview, repositories with their source and access, GitHub sync, its [GitHub App](github-app.md), members, invitations, service accounts, secrets, storage and its limits, runners for GitHub Actions, activity |
 | `/platform` | For platform administrators: organizations, applications, registration and the domains that join by themselves, worker pools and placement, storage limits and backups, Git servers and runner labels, audit |
 | `/account` | The account's address, password, authenticator app and recovery codes, GitHub link, the browsers it is signed in with, and the apps that act as it |
-| `/setup/github` | The [GitHub App](github-app.md) of an organization the reader administers, and the shared one for a platform administrator: creating and installing it. GitHub returns to `/setup/github/created` and `/setup/github/installed` |
-| `/login`, `/register`, `/forgot-password` | Password and GitHub sign-in; sign-up as the [registration policy](accounts.md#who-may-come-in) allows; who can set a new password |
+| `/setup/github` | For platform administrators: the [GitHub App](github-app.md) that organizations without one of their own share. GitHub returns to `/setup/github/created` and `/setup/github/installed`, whoever set out |
+| `/login`, `/register`, `/forgot-password` | Password and GitHub sign-in (`/login?organization={code}` through the App of one organization); sign-up as the [registration policy](accounts.md#who-may-come-in) allows; who can set a new password |
 | `/verify-email`, `/invitations/accept` | The pages the mailed links open |
 | `/setup` | [First-run setup](#first-run-setup) |
 
@@ -58,15 +60,24 @@ While `GET /setup` says that setup is open, sign-in leads to the wizard: the [se
 
 ### Live updates
 
-`src/api/live.ts` is the only module that knows how updates arrive. It offers two async generators, the versions of a run and the stretches of a log, over the controller's [event streams](api.md#follow-a-run). Asking for the next value is what reads on, so a slow reader slows the source down. The run version and the frame number are the resume tokens: a reconnect repeats and loses nothing.
+`src/api/live.ts` is the only module that knows how updates arrive. It offers three async generators, the changes in the lists, the versions of a run and the stretches of a log, over the controller's [event streams](api.md#follow-a-run). Asking for the next value is what reads on, so a slow reader slows the source down. The run version and the frame number are the resume tokens: a reconnect repeats and loses nothing.
 
+- **The changes in the lists** (`changes`) come over one connection for all visible tabs of a browser that show the same organization, because without HTTP/2 a browser has six for all of them. A Web Lock says which tab holds it, a `BroadcastChannel` passes on what it hears, and when that tab closes or is hidden the next one goes on from the last event. The streams of a run and of a log belong to their tab.
 - **A cut** is mended without a word. When the controller does not answer or asks to wait, the page says so and goes on trying, at most 15 s apart. 40 s without a sign of life count as a cut.
 - **A refusal**, before or during a stream, ends it: the page says why and asks for nothing more.
-- **A log in a hidden tab** lets go of its connection after 5 s and goes on from the same frame when it is seen. A run keeps its stream, because the tab's title shows its state.
+- **A hidden tab** lets go of its connections after 5 s and goes on where it was when it is seen.
 
 ### The log
 
 The browser holds one contiguous window of the log, at most 100,000 lines or 16 Mi characters, and draws only the rows on screen. It grows at the end the reader approaches and gives up lines at the other. Lines are numbered by the newlines before them in the whole log, whichever stream wrote them, so a number is right after a jump into the middle too; two streams that write into one line share its number.
+
+### History
+
+The pages count the runs that the controller lists, at most 500 (`src/features/history/measure.ts`); nothing is stored for them.
+
+- **Slower.** A length changed where cutting the row of runs in two leaves the least spread on both sides, with at least eight runs on each and medians that differ by at least a tenth and ten seconds. Only runs and jobs that passed are measured.
+- **Failures** are equal when the controller says so (`failure.group`) and the same job failed first.
+- **A wait** begins when the jobs before it have ended.
 
 ### Changes
 
@@ -147,5 +158,5 @@ The parts in `web/src/components/ui` come from shadcn/ui and are ours since: a b
 
 - The queue names runs, not jobs: the controller's queue does not carry job names.
 - A worker that none of a platform administrator's own organizations may use shows no jobs, labels or drain state, for the same reason.
-- The account page can list the browsers somebody is signed in with only once the controller answers `GET /me/sessions`; until then it says that it cannot. The display name cannot be changed.
+- The display name cannot be changed.
 - The sign-up page learns that sign-up is closed only when the form is sent.

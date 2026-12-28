@@ -1888,7 +1888,7 @@ impl Vm {
             Ok(())
         })();
         if let Err(e) = prepared {
-            let _ = vm.destroy_inner();
+            let _ = vm.halt();
             return Err(e);
         }
         Ok(vm)
@@ -2161,10 +2161,14 @@ impl Vm {
     }
 
     pub fn destroy(self) -> Result<()> {
-        self.destroy_inner()
+        self.halt()
     }
 
-    fn destroy_inner(&self) -> Result<()> {
+    /// Stops the machine and removes what it ran from; once is enough.
+    pub fn halt(&self) -> Result<()> {
+        if self.gone.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let _ = self.client.send(&Request::Shutdown);
         let mut child = self
             .child
@@ -2195,9 +2199,7 @@ impl Vm {
 /// without running destructors (`kill -9`, power loss) leaves the VM to startup reconciliation instead.
 impl Drop for Vm {
     fn drop(&mut self) {
-        if !self.gone.load(Ordering::Acquire) {
-            let _ = self.destroy_inner();
-        }
+        let _ = self.halt();
     }
 }
 

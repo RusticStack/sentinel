@@ -9,13 +9,14 @@ import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { NativeSelect } from "@/components/ui/native-select";
 import { days, shown } from "@/lib/amounts";
 import { bytes } from "@/lib/format";
-import { type AllTyped, type AmountRow, readRows, refusedField, type Typed, typedOf, valueOf } from "./settings";
+import { type AllTyped, type AmountRow, inWords, readRows, refusedField, rowOf, type Typed, typedOf, valueOf } from "./settings";
 
 export const SETTINGS = "/api/v1/admin/settings";
 
 /** Numbers of the deployment, saved together. Only what changed is sent, so that two administrators do not undo each other. */
-export function AmountsForm({ label, action, rows, of }: { label: string; action: string; rows: AmountRow[]; of: Settings }) {
+export function AmountsForm({ label, action, rows: all, of }: { label: string; action: string; rows: AmountRow[]; of: Settings }) {
   const { busy, send } = useChange();
+  const rows = all.map((row) => rowOf(row, of));
   const start: AllTyped = Object.fromEntries(rows.map((row) => [row.key, typedOf(row, of)]));
   const [edits, setEdits] = useState<AllTyped>({});
   const [sent, setSent] = useState<{ start: string; edits: AllTyped } | null>(null);
@@ -50,7 +51,7 @@ export function AmountsForm({ label, action, rows, of }: { label: string; action
           </InputGroup>
         );
         return (
-          <FormRow key={row.key} label={row.label} hint={row.hint} applies={row.quota || standard === null || !text.trim() ? null : `Usually ${shown(standard, row.unit)}${row.after === "%" ? "%" : row.after ? ` ${row.after}` : ""}.`} error={problems[row.key]}>
+          <FormRow key={row.key} label={row.label} hint={row.hint} applies={row.quota || standard === null || !text.trim() ? null : `Without a value: ${inWords(row, standard)}.`} error={problems[row.key]}>
             {(wiring) =>
               row.quota ? (
                 <>

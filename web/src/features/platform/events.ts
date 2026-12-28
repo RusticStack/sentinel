@@ -55,6 +55,7 @@ const EVENTS: Record<string, string> = {
   "domain-auto-joined": "Joined through their email domain",
   "github-app-created": "GitHub App created",
   "github-app-state-refused": "Return from GitHub refused",
+  "sign-in-address-renewed": "Sign-in address renewed",
   "runner-mode-changed": "Runners for GitHub Actions switched",
   "storage-threshold-notified": "Warned about storage",
 };

@@ -34,10 +34,13 @@ const SELDOM = [
   "RunHistogram.buckets[]",
   "Queue.jobs[].reason",
   "Workers.pools[].workers[].draining_since_ms",
+  "Durations.jobs[].phases.checkout_",
   "Comparison.base",
   "Comparison.head",
   "Comparison.delta_ns",
   "Backups.scheduler",
+  "Durations.jobs[].phases.checkout_fetch",
+  "Durations.jobs[].phases.checkout_materialize",
 ];
 
 const { server } = fakeController();

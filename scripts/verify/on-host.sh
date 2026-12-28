@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Runs a command against this checkout on a Linux verification host.
 #
-#   scripts/verify/on-host.sh [-H kvm|reference|arm64] [-x] [-f] [-p] <name> '<command>'
-#   scripts/verify/on-host.sh [-H kvm|reference|arm64] -k|-d <name>
+#   scripts/verify/on-host.sh [-H kvm|reference|arm64|local] [-x] [-f] [-p] <name> '<command>'
+#   scripts/verify/on-host.sh [-H kvm|reference|arm64|local] -k|-d <name>
 #
 # Ships HEAD plus uncommitted and untracked files, then runs the command as the hosts' unprivileged
 # account. <name> picks a persistent checkout on the host, so repeated runs build incrementally; use one per
 # line of work, and -d removes it once the work is merged. What one name has compiled, the others reuse (mbx).
 # -p builds without that cache and keeps nothing: for the suite before a merge. -x takes the host lock
 # exclusively, for measurements.
-# -f runs even when the host is under CPU pressure. A machine takes one run per four cores, and the others
+# -f runs even when the host is under CPU pressure. A machine takes one run per three cores, and the others
 # wait in the order they came. A name runs one command at a time; -k ends the one
 # that is running or waiting. A command that runs longer than SENTINEL_VERIFY_MAX seconds (5400) is ended.
 #
@@ -17,7 +17,8 @@
 # priority, under a memory limit, and never as root.
 #
 # Needs in .env (git-ignored): SENTINEL_KVM_SSH, SENTINEL_REFERENCE_SSH or SENTINEL_ARM64_SSH, an ssh
-# destination each; optional SENTINEL_SSH_CONFIG (ssh -F) and SENTINEL_VERIFY_USER (sentinel-verify).
+# destination each; SENTINEL_LOCAL_SSH for a machine of your own, which can be wsl:DISTRIBUTION on Windows;
+# optional SENTINEL_SSH_CONFIG (ssh -F) and SENTINEL_VERIFY_USER (sentinel-verify).
 set -euo pipefail
 
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
@@ -41,21 +42,30 @@ case $host in
   kvm) dest=${SENTINEL_KVM_SSH:-} ;;
   reference) dest=${SENTINEL_REFERENCE_SSH:-} ;;
   arm64) dest=${SENTINEL_ARM64_SSH:-} ;;
+  local) dest=${SENTINEL_LOCAL_SSH:-} ;;
   *) usage ;;
 esac
 [ -n "$dest" ] || { echo "no ssh destination for '$host' in $env_file" >&2; exit 2; }
 user=${SENTINEL_VERIFY_USER:-sentinel-verify}
+# Without the keepalive a connection that died under a long run is waited for until someone notices.
 ssh_command=(ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=4)
 [ -z "${SENTINEL_SSH_CONFIG:-}" ] || ssh_command+=(-F "$SENTINEL_SSH_CONFIG")
+on_host() {
+  case $dest in
+    # In base64, because Windows has quoting rules of its own.
+    wsl:*) MSYS_NO_PATHCONV=1 wsl.exe -d "${dest#wsl:}" -u root -e bash -c "eval \$(echo $(printf 'eval "$(echo %s | base64 -d)"' "$(printf %s "$1" | base64 | tr -d '\n')" | base64 | tr -d '\n') | base64 -d)" ;;
+    *) "${ssh_command[@]}" "$dest" "$1" ;;
+  esac
+}
 unit=sentinel-verify-$name.service
 as_root='$([ "$(id -u)" = 0 ] || echo sudo -n)'
 
 if [ $end = 1 ]; then
-  "${ssh_command[@]}" "$dest" "systemctl -q is-active $unit || { echo 'nothing runs under that name'; exit 0; }; $as_root systemctl stop $unit && echo ended"
+  on_host "systemctl -q is-active $unit || { echo 'nothing runs under that name'; exit 0; }; $as_root systemctl stop $unit && echo ended"
   exit
 fi
 if [ $end = 2 ]; then
-  "${ssh_command[@]}" "$dest" "! systemctl -q is-active $unit || { echo '$name is running a command: end it with -k $name' >&2; exit 75; }; $as_root rm -rf --one-file-system /var/tmp/sv/$name && echo removed"
+  on_host "! systemctl -q is-active $unit || { echo '$name is running a command: end it with -k $name' >&2; exit 75; }; $as_root rm -rf --one-file-system /var/tmp/sv/$name && echo removed"
   exit
 fi
 
@@ -68,7 +78,6 @@ export GIT_AUTHOR_NAME=verify GIT_AUTHOR_EMAIL=verify@sentinel.invalid
 export GIT_COMMITTER_NAME=$GIT_AUTHOR_NAME GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
 snapshot=$(git commit-tree "$tree" -p HEAD -m "snapshot on $(git rev-parse --short HEAD)")
 git update-ref "refs/verify/$name" "$snapshot"
-git bundle create -q "$work/bundle" "refs/verify/$name"
 
 remote=$(cat <<'REMOTE'
 set -uo pipefail
@@ -123,7 +132,8 @@ location = "docker.io"
 [[registry.mirror]]
 location = "mirror.gcr.io"
 CONF
-export TMPDIR=$root/tmp CARGO_TERM_COLOR=never
+# SENTINEL_TEST_DISK is for a test that writes more than memory should hold.
+export TMPDIR=$root/tmp SENTINEL_TEST_DISK=$root/tmp CARGO_TERM_COLOR=never
 shims=$HOME/.local/share/mbx/bin
 if [ "$plain" = 0 ] && [ -x "$shims/cargo" ]; then
   # One cache and one budget of processors and memory for the compilers of all runs together. It places the target
@@ -135,14 +145,21 @@ if [ "$plain" = 0 ] && [ -x "$shims/cargo" ]; then
   export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$MBX_SCHEDULER_CPUS}
 else
   shims=
-  export CARGO_TARGET_DIR=$root/target CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$((($(nproc) + 2) / 3))}
+  export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$((($(nproc) + 2) / 3))}
 fi
 export GIT_CONFIG_COUNT=3
 export GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=verify
 export GIT_CONFIG_KEY_1=user.email GIT_CONFIG_VALUE_1=verify@sentinel.invalid
 export GIT_CONFIG_KEY_2=init.defaultBranch GIT_CONFIG_VALUE_2=main
+# One store of commits for all names, so that only what is new travels. 93 asks for everything.
+commits=/var/tmp/sv/.git
+[ -d "$commits/objects" ] || git init -q --bare "$commits" || exit 91
+git -C "$commits" -c gc.auto=0 -c maintenance.auto=false fetch -q --no-write-fetch-head "$root/bundle" "+refs/verify/$1:refs/verify/$1" 2>"$root/fetch.log" || exit 93
 [ -d "$root/src/.git" ] || git init -q "$root/src" || exit 91
-cd "$root/src" && git fetch -q "$root/bundle" "refs/verify/$1" && git checkout -q -f --detach FETCH_HEAD && git clean -qfd || exit 91
+echo "$commits/objects" >"$root/src/.git/objects/info/alternates"
+# What the cache put there is not a build from nothing.
+[ "$plain" = 0 ] || rm -rf "$root/src/target"
+cd "$root/src" && git checkout -q -f --detach "$(git -C "$commits" rev-parse "refs/verify/$1")" && git clean -qfd || exit 91
 # Read-only, because the lock file can belong to another account. The command does not inherit it.
 [ -e /var/tmp/sentinel-verify.lock ] || (umask 0; : >/var/tmp/sentinel-verify.lock)
 exec 9</var/tmp/sentinel-verify.lock || exit 92
@@ -155,7 +172,7 @@ flock -x 8
 # So many runs share the machine, and the next one waits with the turn in its hand: more of them only make
 # every test that measures time fail.
 if [ "$lock" = -s ]; then
-  places=$((($(nproc) + 3) / 4))
+  places=$((($(nproc) + 2) / 3))
   while :; do
     for place in $(seq "$places"); do
       place=/var/tmp/sentinel-verify.place.$place
@@ -178,17 +195,24 @@ timeout -k 5 "$limit" bash -lc '
   for go in "$HOME"/.local/go-*/bin; do [ ! -d "$go" ] || PATH=$go:$PATH; done
   export XDG_RUNTIME_DIR=$1
   [ -S "/run/user/$(id -u)/bus" ] || unset DBUS_SESSION_BUS_ADDRESS
-  # mbx runs an alias that holds a -- without the cache.
+  cache=$3
   cargo() {
+    # mbx runs an alias that holds a -- without the cache.
     case ${1:-} in lint | lint-linux) set -- $(sed -n "s/^$1 = \"\(.*\)\"$/\1/p" .cargo/config.toml) "${@:2}" ;; esac
-    command cargo "$@"
+    # Test data in memory: most of the time of the suite goes into waiting for the disk to confirm writes. Not for
+    # the ignored tests, which bring container images and virtual machines, and not with -p.
+    case "$cache:$* " in
+      :* | *"--run-ignored "* | *"--ignored "*) command cargo "$@" ;;
+      *:nextest\ * | *:test*) mkdir -p /dev/shm/tmp && TMPDIR=/dev/shm/tmp command cargo "$@" ;;
+      *) command cargo "$@" ;;
+    esac
   }
   eval "$2"
 ' command "$root/run" "$command" "$shims" </dev/null >"$root/log" 2>&1 9<&- 7<&- &
 tail -n +1 -f --pid=$! "$root/log" 9<&- 7<&-
 wait $!
 code=$?
-[ "$plain" = 0 ] || rm -rf "${root:?}/target"
+[ "$plain" = 0 ] || rm -rf "${root:?}/src/target"
 # Here, because everything the run leaves in the background ends with it.
 if [ -n "$shims" ] && [ -z "$(find "$MBX_CACHE_DIR/swept" -mmin -30 2>/dev/null)" ]; then
   "$HOME/.local/bin/mbx" gc >"$root/gc.log" 2>&1 7<&- && touch "$MBX_CACHE_DIR/swept"
@@ -197,11 +221,25 @@ exit $code
 REMOTE
 )
 
-# Without the keepalive a connection that died under a long run is waited for until someone notices.
 encoded=$(printf %s "$command" | base64 | tr -d '\n')
 script=$(printf %s "$remote" | base64 | tr -d '\n')
-"${ssh_command[@]}" "$dest" "if systemctl -q is-active $unit; then echo '$name is still running a command: use another name, or end it with -k $name' >&2; exit 75; fi; \
-  $as_root systemd-run -q --pipe --wait --collect --unit=$unit --description=$unit \
-  -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p TemporaryFileSystem=/dev/shm:mode=1777 -p WorkingDirectory=/var/tmp \
-  -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=12h -p TimeoutStopSec=5 -p 'ExecStopPost=-/bin/bash /var/tmp/sv/$name/clean-up /var/tmp/sv/$name' \
-  /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $plain $encoded" <"$work/bundle"
+run_on_host() {
+  git bundle create -q "$work/bundle" "refs/verify/$name" "$@"
+  on_host "if systemctl -q is-active $unit; then echo '$name is still running a command: use another name, or end it with -k $name' >&2; exit 75; fi; \
+    $as_root systemd-run -q --pipe --wait --collect --unit=$unit --description=$unit \
+    -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p TemporaryFileSystem=/dev/shm:mode=1777 -p WorkingDirectory=/var/tmp \
+    -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=12h -p TimeoutStopSec=5 \
+    -p 'ExecStopPost=-/bin/bash /var/tmp/sv/$name/clean-up /var/tmp/sv/$name' \
+    /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $plain $encoded" <"$work/bundle"
+}
+# What the host has already stays here.
+sent=refs/verify-sent/$host code=0
+mapfile -t known < <(git for-each-ref --format='^%(objectname)' "$sent/" | grep -v "$snapshot")
+run_on_host "${known[@]}" || code=$?
+if [ $code = 93 ]; then
+  git for-each-ref --format='delete %(refname)' "$sent/" | git update-ref --stdin
+  code=0
+  run_on_host || code=$?
+fi
+case $code in 75 | 9[0-3] | 255) ;; *) git update-ref "$sent/$name" "$snapshot" ;; esac
+exit $code

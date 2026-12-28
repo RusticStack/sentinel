@@ -224,9 +224,7 @@ public_url = "${origin}"
     await page.getByLabel("Host key").fill(`[127.0.0.1]:${sshPort} ${readFileSync(at("ssh/host.pub"), "utf8").trim()}`);
     await page.getByLabel("Runs start").selectOption({ label: "When the Git server reports a push" });
     await page.getByRole("button", { name: "Add repository" }).click();
-    const proof = page.getByRole("dialog", { name: "Confirm that it is you" });
-    await proof.getByLabel("Your password").fill(PASSWORD);
-    await proof.getByRole("button", { name: "Confirm" }).click();
+    // Nothing asks for the password that the setup was given a minute ago.
     await page.getByRole("button", { name: "Allow it and add the repository" }).click();
     await expect(page.getByText(/^SENTINEL_HOOK_SECRET=/)).toBeVisible({ timeout: 30_000 });
     const hook = await page.getByText(/^SENTINEL_(INTAKE_URL|HOOK_SECRET)=/).allTextContents();

@@ -69,6 +69,7 @@ The script ships the working tree, uncommitted changes included, and runs the co
 | `kvm` (default) | x86_64 with KVM: everything, microVMs included |
 | `reference` | x86_64 without KVM |
 | `arm64` | arm64 without KVM |
+| `local` | A machine of your own, over SSH or a WSL 2 distribution with systemd on Windows |
 
 [`bench/hosts/align-toolchain.sh`](../bench/hosts/align-toolchain.sh) prepares a host.
 
@@ -106,7 +107,7 @@ The fake controller only confirms what its authors believe. Before a release, an
 scripts/verify/on-host.sh NAME '
   pnpm -C web install --frozen-lockfile && pnpm -C web build
   cargo build --locked --all-features -p sentinel
-  node web/test/deployment.ts "$CARGO_TARGET_DIR/debug/sentinel"'
+  node web/test/deployment.ts target/debug/sentinel'
 ```
 
 There is no Chromium for Linux on arm64 that they could use.

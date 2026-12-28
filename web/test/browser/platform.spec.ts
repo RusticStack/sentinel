@@ -94,6 +94,15 @@ test("the registration policy is saved after a proof", async ({ page, fake }) =>
   await expect(page.getByRole("radio", { name: /^Anybody may apply/ })).toBeChecked();
 });
 
+test("the audit says by name who did what to whom", async ({ page }) => {
+  await page.goto("/platform/audit");
+  const table = page.getByRole("table", { name: "Audit, newest first" });
+  await expect(table.getByRole("row").filter({ hasText: "Mina Park" }).first()).toBeVisible();
+  await expect(table.getByRole("row").filter({ hasText: "acme" }).first()).toBeVisible();
+  // What is gone keeps its ID.
+  await expect(table.getByText("pool_gone").first()).toBeVisible();
+});
+
 test("a pool is created, given to an organization and withdrawn", async ({ page, fake }) => {
   await page.goto("/platform/pools");
   await page.getByRole("button", { name: "Create a pool" }).click();

@@ -226,12 +226,12 @@ fn sessions_expire_on_idle_and_absolute_deadlines_and_refresh_cannot_exceed_them
         .unwrap();
     assert_eq!(session.idle_deadline.0, 1_000);
     assert!(local_auth::refresh_due(&session, policy, at(900)));
-    local_auth::refresh(&store, &issued.session, policy, at(900)).unwrap();
+    local_auth::refresh(&store, &issued.session, None, policy, at(900)).unwrap();
     let session = store
         .read(|conn| local_auth::authenticate(conn, &issued.session, at(1_400)))
         .unwrap();
     assert_eq!(session.idle_deadline.0, 1_900);
-    local_auth::refresh(&store, &issued.session, policy, at(1_800)).unwrap();
+    local_auth::refresh(&store, &issued.session, None, policy, at(1_800)).unwrap();
     let session = store
         .read(|conn| local_auth::authenticate(conn, &issued.session, at(1_800)))
         .unwrap();
@@ -241,7 +241,7 @@ fn sessions_expire_on_idle_and_absolute_deadlines_and_refresh_cannot_exceed_them
         store.read(|conn| local_auth::authenticate(conn, &issued.session, at(2_500))),
         Err(Error::NotFound)
     ));
-    local_auth::refresh(&store, &issued.session, policy, at(2_600)).unwrap();
+    local_auth::refresh(&store, &issued.session, None, policy, at(2_600)).unwrap();
     assert!(matches!(
         store.read(|conn| local_auth::authenticate(conn, &issued.session, at(2_600))),
         Err(Error::NotFound)
@@ -716,31 +716,75 @@ fn the_cookie_and_csrf_policy_binds_a_state_change_to_its_own_session() {
 }
 
 #[test]
-fn a_session_notes_the_day_it_began_and_each_day_it_goes_on() {
-    const DAY: i64 = 86_400_000;
+fn an_account_sees_its_live_sessions_and_a_session_of_one_organization_only_those_there() {
     let (_dir, store) = store();
-    local_auth::bootstrap(&store, "root", "Root", PASSWORD, at(0)).unwrap();
-    let day = || {
+    let (user, here) = bootstrapped(&store);
+    let there = local_auth::login_from(
+        &store,
+        "root",
+        PASSWORD,
+        local_auth::Client {
+            address: Some("203.0.113.7".parse().unwrap()),
+            agent: Some("Firefox on Linux".into()),
+        },
+        Policy::default(),
+        at(3_000),
+    );
+    let there = accept(there.unwrap());
+    let ended =
+        accept(local_auth::login(&store, "root", PASSWORD, Policy::default(), at(3_100)).unwrap());
+    local_auth::logout(&store, &ended.session, at(3_200)).unwrap();
+    let session = |issued: &local_auth::Issued| {
         store
-            .read(|c| {
-                c.query_row("SELECT last_here_day FROM users", [], |r| {
-                    r.get::<_, Option<i64>>(0)
-                })
-                .map_err(Error::from)
-            })
+            .read(|c| local_auth::authenticate(c, &issued.session, at(4_000)))
             .unwrap()
     };
-    assert_eq!(day(), None);
-    let policy = Policy::default();
-    let begins = 3 * DAY - 60_000;
-    let issued = accept(local_auth::login(&store, "root", PASSWORD, policy, at(begins)).unwrap());
-    assert_eq!(day(), Some(2));
-    local_auth::refresh(&store, &issued.session, policy, at(3 * DAY + 60_000)).unwrap();
-    assert_eq!(day(), Some(3));
-    // A clock that went back takes nothing back, and a session that is over says nothing.
-    local_auth::refresh(&store, &issued.session, policy, at(begins)).unwrap();
-    assert_eq!(day(), Some(3));
-    local_auth::logout(&store, &issued.session, at(3 * DAY + 70_000)).unwrap();
-    local_auth::refresh(&store, &issued.session, policy, at(4 * DAY)).unwrap();
-    assert_eq!(day(), Some(3));
+    let current = session(&here);
+    let found = store
+        .read(|c| local_auth::signed_in(c, &current, at(4_000)))
+        .unwrap();
+    assert_eq!(
+        found.iter().map(|s| s.id).collect::<Vec<_>>(),
+        [current.id, session(&there).id]
+    );
+    assert_eq!(found[1].address.as_deref(), Some("203.0.113.7"));
+    assert_eq!(found[1].agent.as_deref(), Some("Firefox on Linux"));
+
+    let elsewhere = "2001:db8::7".parse().ok();
+    let later = at(3_000 + Policy::default().refresh_after_ms);
+    assert!(local_auth::refresh_due(
+        &session(&there),
+        Policy::default(),
+        later
+    ));
+    for address in [elsewhere, None] {
+        local_auth::refresh(&store, &there.session, address, Policy::default(), later).unwrap();
+        let found = store
+            .read(|c| local_auth::signed_in(c, &current, later))
+            .unwrap();
+        assert_eq!(found[1].seen, later);
+        assert_eq!(found[1].address.as_deref(), Some("2001:db8::7"));
+    }
+
+    let confined = local_auth::Session {
+        tenant: Some(sentinel_core::TenantId::new()),
+        ..current
+    };
+    let found = store
+        .read(|c| local_auth::signed_in(c, &confined, at(4_000)))
+        .unwrap();
+    assert_eq!(found, []);
+
+    let plan: Vec<String> = store
+        .read(|c| {
+            let sql = format!("EXPLAIN QUERY PLAN {}", local_auth::SIGNED_IN);
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params![user.as_bytes(), &[0u8; 16], 0, 1, None::<i64>],
+                |r| r.get(3),
+            )?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    assert!(plan[0].contains("sessions_by_user"), "{plan:?}");
 }

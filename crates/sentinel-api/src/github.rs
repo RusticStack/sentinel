@@ -1,6 +1,7 @@
 //! Sign in with GitHub. GitHub's own page names the App a person signs in through, and with it the App's owner, so a
-//! sign-in belongs to one organization: its address carries the organization, and only an App shared on purpose serves
-//! the general one. An address nobody offers a sign-in at answers the same whether the organization exists or not.
+//! sign-in belongs to one organization: its address carries a random code of the organization, and only an App shared on
+//! purpose serves the general one. Any other code, a name included, is answered like the general address, so nobody can
+//! ask whether an organization is here.
 
 use std::{
     collections::VecDeque,
@@ -23,7 +24,7 @@ use sentinel_protocol::error::ErrorCode;
 use sentinel_store::{
     auth::Authority,
     github_app as stored,
-    sign_in::{self, MAX_REDIRECT_BYTES, Outcome, STATE_TTL_MS},
+    sign_in::{self, Browser, MAX_REDIRECT_BYTES, Outcome, STATE_TTL_MS},
 };
 
 use crate::{
@@ -106,22 +107,26 @@ impl Github {
         shared.sign_in.is_some().then_some(self.start_url.as_str())
     }
 
-    /// The App that signs people in at the address of `organization`: its own, else the shared one. `None` says nothing
-    /// about whether there is such an organization.
-    fn signs_in(
-        &self,
-        state: &State,
-        organization: Option<&str>,
-    ) -> Result<Option<Arc<Registered>>, sentinel_store::Error> {
-        let own = match organization {
-            Some(slug) => state.store.read(|c| stored::of_organization(c, slug))?,
-            None => None,
-        };
+    /// The App that signs people in: an organization's `own`, else the shared one.
+    fn signs_in(&self, own: Option<GithubAppId>) -> Option<Arc<Registered>> {
         let app = match own {
             Some(id) => self.apps.get(id),
             None => self.apps.of(None),
         };
-        Ok(app.filter(|app| app.sign_in.is_some()))
+        app.filter(|app| app.sign_in.is_some())
+    }
+
+    /// The same at the address with this code.
+    fn at(
+        &self,
+        state: &State,
+        code: Option<&str>,
+    ) -> Result<Option<Arc<Registered>>, sentinel_store::Error> {
+        let own = match code {
+            Some(code) => state.store.read(|c| stored::at_sign_in(c, code))?,
+            None => None,
+        };
+        Ok(self.signs_in(own))
     }
 
     fn client(&self, app: &Registered) -> Option<App> {
@@ -253,8 +258,7 @@ fn too_many() -> sentinel_protocol::error::ApiError {
     .with_detail("retry_after_ms", 2000)
 }
 
-/// `GET /sign-in?organization=`: how a person signs in at that address, besides a password. An organization that does
-/// not exist is answered like one without an App of its own.
+/// `GET /sign-in?organization=`: how a person signs in at the address with that code, besides a password.
 fn offered(state: &State, github: &Github, request: &Request, query: &str) -> Route {
     if !github.admit(state, request) {
         return Err(too_many());
@@ -263,12 +267,12 @@ fn offered(state: &State, github: &Github, request: &Request, query: &str) -> Ro
         .find(|(name, _)| name == "organization")
         .map(|(_, value)| value);
     let app = github
-        .signs_in(state, organization.as_deref())
+        .at(state, organization.as_deref())
         .map_err(routes::store_error)?;
     let start = app.map(|app| match (&organization, app.tenant) {
-        (Some(slug), Some(_)) => {
+        (Some(code), Some(_)) => {
             let mut url = format!("{}?organization=", github.start_url);
-            url.extend(form_urlencoded::byte_serialize(slug.as_bytes()));
+            url.extend(form_urlencoded::byte_serialize(code.as_bytes()));
             url
         }
         _ => github.start_url.clone(),
@@ -279,7 +283,7 @@ fn offered(state: &State, github: &Github, request: &Request, query: &str) -> Ro
 #[derive(serde::Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct LinkBody {
-    /// Through whose App; without it, through the shared one.
+    /// The name of the organization through whose App; without it, through the shared one.
     #[serde(default)]
     organization: Option<String>,
 }
@@ -301,9 +305,22 @@ fn link_start(state: &State, github: &Github, request: &mut Request) -> Route {
     let secret = Secret::generate();
     let mut text = String::with_capacity(Secret::TEXT_LEN);
     secret.expose(&mut text);
+    let own = match &body.organization {
+        // Only a member may ask by name; to anybody else the organization is not there.
+        Some(slug) => state
+            .store
+            .read(|c| {
+                match sentinel_store::auth::member_tenant_by_slug(c, session.principal(), slug) {
+                    Ok(tenant) => stored::owned(c, Some(tenant)),
+                    Err(sentinel_store::Error::NotFound) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })
+            .map_err(routes::store_error)?,
+        None => None,
+    };
     let offered = github
-        .signs_in(state, body.organization.as_deref())
-        .map_err(routes::store_error)?
+        .signs_in(own.map(|app| app.id))
         .and_then(|app| Some((app.id, github.authorize_url(&app, &text)?)));
     let Some((app, authorize_url)) = offered else {
         return Err(routes::err(
@@ -394,7 +411,7 @@ fn start(state: &State, github: &Github, request: &Request, query: &str) -> Repl
             "This sign-in link cannot return to that page. Start again from the page you were on.",
         );
     }
-    let app = match github.signs_in(state, organization.as_deref()) {
+    let app = match github.at(state, organization.as_deref()) {
         Ok(Some(app)) => app,
         Ok(None) => return html::error_page(404, "GitHub sign-in is not offered here."),
         Err(_) => return busy_page(503, "Sentinel is busy. Try again in a moment."),
@@ -572,7 +589,10 @@ fn finish(state: &State, github: &Github, request: &Request) -> Reply {
         PROVIDER,
         handoff.user,
         handoff.tenant,
-        previous.as_ref(),
+        Browser {
+            previous: previous.as_ref(),
+            client: crate::browser::client(state, request),
+        },
         state.sessions,
         UnixMillis::now(),
     ) {

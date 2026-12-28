@@ -6,7 +6,7 @@ import type { Fault } from "@/api/loaded";
 import { now } from "@/lib/now";
 
 /**
- * The one stream of a tab about the reader's work, and who reads again when it says that something changed. Between two
+ * What a tab hears about the reader's work, and who reads again when it says that something changed. Between two
  * changes nothing is asked, and nothing at all while nobody can see the tab.
  */
 
@@ -86,8 +86,8 @@ const seen = () => {
   for (const each of readers) want(each, ["shown"]);
 };
 
-/** Follows the stream until the returned function is called. `position`: where the page's reads began. */
-export function listen(tenant: string | null, position: string | null): () => void {
+/** Follows the stream until the returned function is called. `reader`: whose session it is. `position`: where the page's reads began. */
+export function listen(reader: string, tenant: string | null, position: string | null): () => void {
   const over = new AbortController();
   say(START);
   document.addEventListener("visibilitychange", seen);
@@ -98,7 +98,7 @@ export function listen(tenant: string | null, position: string | null): () => vo
     if (!live) return say({ since: now() });
     try {
       const options = { signal: over.signal, onLink: (link: string) => say({ since: link === "live" ? null : (stream.since ?? now()) }) };
-      for await (const topics of live.changes(tenant, position, options)) {
+      for await (const topics of live.changes(reader, tenant, position, options)) {
         for (const topic of topics) newest.set(topic, now());
         for (const each of readers) want(each, topics);
       }
