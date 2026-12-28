@@ -9,11 +9,11 @@ use std::{
         mpsc::{Receiver, Sender, channel},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use sentinel_core::{RepoId, TenantId};
-use sentinel_store::Error as StoreError;
+use sentinel_core::{RepoId, TenantId, UnixMillis};
+use sentinel_store::{Changes, Error as StoreError, Wake};
 
 /// Items a lane works on at once, and how many of them one tenant may have.
 #[derive(Clone, Copy, Debug)]
@@ -31,8 +31,12 @@ impl Default for Share {
     }
 }
 
+/// The longest rest. Due times are of the wall clock, so this is how late a step of that clock is noticed.
+const REST: Duration = Duration::from_secs(10);
+
 #[derive(Clone, Copy)]
 pub(crate) struct Pace {
+    /// The shortest time between two looks at the store that nobody asked for.
     pub idle: Duration,
     pub min_backoff: Duration,
     pub max_backoff: Duration,
@@ -46,34 +50,54 @@ impl Pace {
     }
 }
 
+#[derive(Default)]
+struct Told {
+    asked: bool,
+    changed: bool,
+}
+
 #[derive(Clone)]
 pub struct Waker {
-    state: Arc<(Mutex<bool>, Condvar)>,
+    state: Arc<(Mutex<Told>, Condvar)>,
 }
 
 impl Waker {
     fn new() -> Waker {
         Waker {
-            state: Arc::new((Mutex::new(false), Condvar::new())),
+            state: Arc::default(),
         }
     }
 
     pub fn wake(&self) {
-        let (flag, cv) = &*self.state;
-        *lock(flag) = true;
+        let (told, cv) = &*self.state;
+        lock(told).asked = true;
         cv.notify_one();
     }
 
-    /// A wake that arrives before the wait is not lost.
-    fn wait(&self, timeout: Duration) {
-        let (flag, cv) = &*self.state;
-        let mut flag = lock(flag);
-        if !*flag {
-            (flag, _) = cv
-                .wait_timeout(flag, timeout)
+    fn changed(&self) {
+        let (told, cv) = &*self.state;
+        if !std::mem::replace(&mut lock(told).changed, true) {
+            cv.notify_one();
+        }
+    }
+
+    /// Sleeps until somebody asks, for `idle` at least once the store has changed, and for `rest` at most. What
+    /// arrives before the wait is not lost.
+    fn wait(&self, idle: Duration, rest: Duration) {
+        let began = Instant::now();
+        let (told, cv) = &*self.state;
+        let mut told = lock(told);
+        while !told.asked {
+            let limit = if told.changed { idle } else { rest };
+            let left = limit.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            (told, _) = cv
+                .wait_timeout(told, left)
                 .unwrap_or_else(|p| p.into_inner());
         }
-        *flag = false;
+        *told = Told::default();
     }
 }
 
@@ -116,12 +140,17 @@ pub(crate) struct Next<T> {
     pub items: Vec<T>,
     /// Work was done that may have made more due, so look again without waiting.
     pub again: bool,
+    /// When the first item is due, those that found no place included.
+    pub due: Option<UnixMillis>,
 }
 
 pub(crate) trait Work: Send + Sync + 'static {
     type Item: Send + 'static;
 
     fn key(item: &Self::Item) -> (TenantId, RepoId);
+
+    /// Of the store the items are in.
+    fn changes(&self) -> &Changes;
 
     /// The items to start now, each one admitted by `busy`.
     fn next(&self, busy: Busy) -> Result<Next<Self::Item>, StoreError>;
@@ -207,7 +236,12 @@ impl<W: Work> Shared<W> {
             running: Vec::with_capacity(share.workers),
         };
         let mut failures: u32 = 0;
+        let waker = self.waker.clone();
+        let wake: Arc<Wake> = Arc::new(move || waker.changed());
+        self.work.changes().watch(&wake);
         while !self.stopping() {
+            // Before the look, so that a commit it does not see ends the rest.
+            self.work.changes().arm();
             let mut unrecorded = false;
             for (repo, recorded) in lock(&self.done).drain(..) {
                 busy.release(repo);
@@ -228,7 +262,8 @@ impl<W: Work> Shared<W> {
             };
             let Some(next) = next else {
                 failures = failures.saturating_add(1);
-                self.waker.wait(pace.backoff(failures));
+                let backoff = pace.backoff(failures);
+                self.waker.wait(backoff, backoff);
                 continue;
             };
             failures = 0;
@@ -241,7 +276,10 @@ impl<W: Work> Shared<W> {
                 }
             }
             if idle {
-                self.waker.wait(pace.idle);
+                let left = next.due.map_or(REST, |due| {
+                    Duration::from_millis((due.0 - UnixMillis::now().0).max(0).unsigned_abs())
+                });
+                self.waker.wait(pace.idle, left.min(REST).max(pace.idle));
             }
         }
     }
@@ -274,6 +312,73 @@ impl<W: Work> Shared<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Default)]
+    struct Quiet {
+        changes: Changes,
+        looks: AtomicUsize,
+        due: Mutex<Option<UnixMillis>>,
+    }
+
+    impl Work for Arc<Quiet> {
+        type Item = (TenantId, RepoId);
+
+        fn key(item: &Self::Item) -> (TenantId, RepoId) {
+            *item
+        }
+
+        fn changes(&self) -> &Changes {
+            &self.changes
+        }
+
+        fn next(&self, _: Busy) -> Result<Next<Self::Item>, StoreError> {
+            self.looks.fetch_add(1, Ordering::SeqCst);
+            Ok(Next {
+                items: Vec::new(),
+                again: false,
+                due: lock(&self.due).take(),
+            })
+        }
+
+        fn run(&self, _: Self::Item, _: &AtomicBool) -> Result<(), StoreError> {
+            Ok(())
+        }
+
+        fn failed(&self, _: &StoreError) {}
+    }
+
+    #[test]
+    fn a_lane_with_nothing_due_looks_again_only_for_a_change_a_due_time_or_a_wake() {
+        let quiet = Arc::new(Quiet::default());
+        let share = Share {
+            workers: 1,
+            per_tenant: 1,
+        };
+        let ms = Duration::from_millis;
+        let pace = Pace {
+            idle: ms(20),
+            min_backoff: ms(20),
+            max_backoff: ms(20),
+        };
+        let pool = Pool::start("test", Arc::clone(&quiet), share, pace).unwrap();
+        let looks = |wanted: usize, after: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while quiet.looks.load(Ordering::SeqCst) < wanted {
+                assert!(Instant::now() < deadline, "no look after {after}");
+                thread::sleep(ms(1));
+            }
+            thread::sleep(ms(200));
+            assert_eq!(quiet.looks.load(Ordering::SeqCst), wanted, "{after}");
+        };
+        looks(1, "the start");
+        *lock(&quiet.due) = Some(UnixMillis(UnixMillis::now().0 + 1_500));
+        quiet.changes.nudge();
+        looks(2, "a commit");
+        looks(3, "the due time");
+        pool.waker().wake();
+        looks(4, "a wake");
+    }
 
     #[test]
     fn a_tenant_gets_its_share_and_a_repository_one_item_at_a_time() {
