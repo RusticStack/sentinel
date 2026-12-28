@@ -386,6 +386,15 @@ pub fn require_platform_admin(conn: &Connection, principal: Principal) -> Result
     }
 }
 
+/// Whether the reader may know of every organization.
+pub fn is_platform_admin(conn: &Connection, principal: Principal) -> Result<bool> {
+    match require_platform_admin(conn, principal) {
+        Ok(()) => Ok(true),
+        Err(Error::Forbidden) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn require_tenant_admin(
     conn: &Connection,
     principal: Principal,

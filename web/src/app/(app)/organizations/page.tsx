@@ -7,7 +7,6 @@ import { TopBar } from "@/components/shell/top-bar";
 import { type Column, DataTable } from "@/components/table/data-table";
 import { RowLink } from "@/components/table/opens";
 import { Empty } from "@/components/ui/empty";
-import { CreateOrganization } from "@/features/organization/create";
 import { roleName } from "@/features/organization/words";
 import { count } from "@/lib/format";
 import { organizationHref } from "@/lib/places";
@@ -49,15 +48,13 @@ export default async function OrganizationsPage() {
   ];
   return (
     <>
-      <TopBar page="Organizations">
-        <CreateOrganization size="sm" />
-      </TopBar>
+      <TopBar page="Organizations" />
       <PageHead title="Organizations" facts={tenants.length ? (shared ? `You belong to ${count(shared, "organization")}.` : "Only your own space so far.") : null} />
       {tenants.length ? (
         <DataTable label="Your organizations" columns={columns} groups={[{ key: "all", rows: tenants }]} rowKey={({ slug }) => slug} opens={({ slug }) => organizationHref(slug)} />
       ) : (
-        <Empty title="You are not in an organization yet" className="border-t" action={<CreateOrganization />}>
-          Open the link in an invitation, ask an administrator to add you, or create one.
+        <Empty title="You are not in an organization yet" className="border-t">
+          Open the link in an invitation, or ask a platform administrator to create an organization for you.
         </Empty>
       )}
       <p className="max-w-[72ch] px-(--gutter) py-4 text-xs text-muted-foreground">One that takes its members from GitHub appears once GitHub confirms that you belong to it. Sentinel asks at every sign-in.</p>

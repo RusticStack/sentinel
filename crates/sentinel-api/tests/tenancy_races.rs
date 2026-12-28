@@ -197,7 +197,6 @@ fn clients_racing_one_setup_token_create_one_administrator() {
                             "email": format!("ada{n}@example.com"),
                             "password": PASSWORD,
                             "registration": "approval-required",
-                            "tenant_creation": "approved-users",
                             "instance_name": "Acme CI",
                             "organization": "acme",
                         })),

@@ -19,29 +19,6 @@ test("a member sees the pages that are for members", async ({ page }) => {
   await expect(page.getByRole("main").getByRole("button", { name: "Try again" })).toHaveCount(0);
 });
 
-test("an organization is created, and a refused name is told at the field", async ({ page, fake }) => {
-  await page.goto("/organizations");
-  await page.getByRole("button", { name: "Create an organization" }).click();
-  const dialog = page.getByRole("dialog");
-  const name = dialog.getByLabel("Name");
-  const create = dialog.getByRole("button", { name: "Create organization" });
-  await name.fill("My Team");
-  await create.click();
-  await expect(name).toBeFocused();
-  await expect(name).toHaveAccessibleDescription(/^Use lowercase letters, digits and hyphens/);
-  await name.fill("my-team");
-  await create.click();
-  await expect(page.getByText("You may not create organizations here.")).toBeVisible();
-  await expect(name).toHaveValue("my-team");
-  await fake("office", { set: { policy: { registration: "closed", tenant_creation: "approved_users", installation_binding: "tenant_admins" } } });
-  await name.fill("acme");
-  await create.click();
-  await expect(name).toHaveAccessibleDescription(/This name cannot be used/);
-  await name.fill("my-team");
-  await create.click();
-  await expect(page.getByRole("heading", { name: "my-team", level: 1 })).toBeVisible();
-});
-
 test("the repositories say what GitHub has not been told, and the page for that alone leads to them", async ({ page }) => {
   await page.goto(org("/sync"));
   await expect(page).toHaveURL(/\/organizations\/acme\/repositories$/);

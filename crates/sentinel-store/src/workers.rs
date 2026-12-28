@@ -882,14 +882,14 @@ pub fn uninstalling(conn: &Connection) -> Result<bool> {
         .query_row([], |r| r.get(0))?)
 }
 
-/// Revoke every worker whose uninstall was requested and which holds no unreleased attempt or runner.
+/// Revoke every worker whose uninstall was requested and which holds no attempt, settling ones included, and no runner.
 pub fn settle_uninstalls(tx: &Transaction<'_>, now: UnixMillis) -> Result<Vec<WorkerId>> {
     let ready: Vec<WorkerId> = {
         let mut stmt = tx.prepare_cached(
             "SELECT w.id FROM workers w
              WHERE w.uninstall_ms IS NOT NULL AND w.revoked_ms IS NULL
                AND NOT EXISTS(SELECT 1 FROM attempts a
-                              WHERE a.worker_id = w.id AND a.released_ms IS NULL)
+                              WHERE a.worker_id = w.id AND a.freed_ms IS NULL)
                AND NOT EXISTS(SELECT 1 FROM runner_leases r
                               WHERE r.worker_id = w.id AND r.released_ms IS NULL)",
         )?;
@@ -973,9 +973,12 @@ pub fn drain(
     Ok(())
 }
 
+/// Also ends what held the worker off: somebody has looked at it.
 pub fn undrain(tx: &Transaction<'_>, authority: Authority, worker: WorkerId) -> Result<()> {
     authority.require_platform(tx)?;
-    let changed = tx.prepare_cached("UPDATE workers SET drain_ms = NULL WHERE id = ?1 AND revoked_ms IS NULL AND drain_ms IS NOT NULL")?.execute(
+    let changed = tx.prepare_cached(
+        "UPDATE workers SET drain_ms = NULL, faults = 0, fault_ms = NULL, fault_tenant = NULL, held_off_until_ms = NULL
+         WHERE id = ?1 AND revoked_ms IS NULL AND (drain_ms IS NOT NULL OR faults > 0)")?.execute(
         [worker.as_bytes()],
     )?;
     let known: bool = tx

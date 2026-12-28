@@ -31,10 +31,6 @@ const REGISTRATION = [
   { value: "approval-required", label: "Anyone, after your approval", hint: "Everyone who can open this address can ask for an account. It waits until you approve it." },
   { value: "closed", label: "Nobody", hint: "Not even with an invitation. You can open it later." },
 ];
-const CREATION = [
-  { value: "super-admin-only", label: "Platform administrators", hint: "You create them and add people." },
-  { value: "approved-users", label: "Everyone with an account", hint: "Each person can create up to 10 and administers those." },
-];
 
 const WORDS: { title: string; lead: ReactNode }[] = [
   {
@@ -151,7 +147,6 @@ export function SetupWizard({ mail }: { mail: boolean }) {
       password,
       email: answers.email.trim(),
       registration: answers.registration,
-      tenant_creation: answers.tenant_creation,
       instance_name: answers.instance_name.trim(),
       ...optional("display_name"),
       ...(answers.base_url.trim() ? { base_url: answers.base_url.trim().replace(/\/+$/, "") } : null),
@@ -218,12 +213,7 @@ export function SetupWizard({ mail }: { mail: boolean }) {
                   <NewPassword label="Password" name="password" error={problems.password} defaultValue={password} context={[answers.email, answers.display_name]} />
                 </>
               ) : null}
-              {step === ACCOUNTS ? (
-                <>
-                  <Choices name="registration" legend="Who can get an account?" options={REGISTRATION} chosen={answers.registration} />
-                  <Choices name="tenant_creation" legend="Who can create organizations?" options={CREATION} chosen={answers.tenant_creation} />
-                </>
-              ) : null}
+              {step === ACCOUNTS ? <Choices name="registration" legend="Who can get an account?" options={REGISTRATION} chosen={answers.registration} /> : null}
               {step === DEPLOYMENT ? (
                 <>
                   <Text name="organization" label="First organization" hint="Optional. Lowercase letters, digits and hyphens, such as acme." code initial={answers.organization} problem={problems.organization} />
@@ -333,7 +323,6 @@ function Review({ answers, onChange }: { answers: Answers; onChange: (step: numb
       ACCOUNTS!,
       [
         ["Accounts for", REGISTRATION.find(({ value }) => value === answers.registration)!.label],
-        ["Organizations by", CREATION.find(({ value }) => value === answers.tenant_creation)!.label],
       ],
     ],
     [

@@ -43,6 +43,9 @@ pub struct Context<'a> {
     /// The compiler entries already restored into this workspace. Restore those first: what they were built beside
     /// decides which times every other entry's files get.
     pub compiled: &'a [Attached],
+    /// Where the scratch directories of overlay mounts go, on the workspace's file system and outside the workspace.
+    /// `None` when the job's sandbox cannot mount one: every target is then a copy.
+    pub overlay: Option<&'a Path>,
 }
 
 pub fn restore(
@@ -343,8 +346,24 @@ pub(crate) fn materialize(
     }
     settled::ensure(gen_dir, &blob)?;
     let times = times_for(env, manifest, before);
+    let mut overlays = vec![None; targets.len()];
     for (index, (tree, target)) in trees.iter().zip(targets).enumerate() {
         let src = gen_dir.join("payload").join(index.to_string());
+        // The sealed tree can only be shown as it is: with other times than it carries, it has to be copied.
+        if let Some(scratch) = env.overlay
+            && target.mount
+            && times == Times::Listed
+            && let Some((_, mtime)) = tree.dirs.iter().find(|(rel, _)| rel.is_empty())
+        {
+            let work = scratch.join(&attached.name).join(index.to_string());
+            clone::upper(&target.dir, *mtime)
+                .and_then(|()| fs::create_dir_all(&work))
+                .map_err(|_| Miss::Unavailable)?;
+            overlays[index] = Some(attach::Overlay { lower: src, work });
+            attached.stats.files += tree.files.len() as u64;
+            attached.stats.bytes += tree.files.iter().map(|(_, e)| e.size).sum::<u64>();
+            continue;
+        }
         match clone::tree(tree, &src, &target.dir, times, env.backend) {
             Ok(cloned) => {
                 attached.stats.files += cloned.files;
@@ -366,6 +385,9 @@ pub(crate) fn materialize(
         Times::Listed => None,
         Times::At(at) => Some(at),
     };
+    for (target, overlay) in attached.targets.iter_mut().zip(overlays) {
+        target.overlay = overlay;
+    }
     Ok(blob)
 }
 
@@ -392,7 +414,8 @@ pub(crate) fn first_touch(blob: &FilesBlob, targets: &[Target]) -> Option<u64> {
         let Some((_, rel)) = pick else {
             continue;
         };
-        let Ok(mut file) = fs::File::open(target.dir.join(rel)) else {
+        let shown = target.overlay.as_ref().map_or(&target.dir, |o| &o.lower);
+        let Ok(mut file) = fs::File::open(shown.join(rel)) else {
             continue;
         };
         sampled |= file.read(&mut [0u8; FIRST_TOUCH_BYTES]).is_ok();
@@ -411,6 +434,7 @@ fn target(env: &Context<'_>, name: &str, index: usize, declared: &str) -> (Targe
                 dir: env.workspace.to_path_buf(),
                 container: declared.to_owned(),
                 mount: false,
+                overlay: None,
             },
             Some(Miss::Invalid),
         );
@@ -446,6 +470,7 @@ fn target(env: &Context<'_>, name: &str, index: usize, declared: &str) -> (Targe
         dir,
         container,
         mount,
+        overlay: None,
     };
     if refused {
         return (
@@ -646,6 +671,7 @@ mod tests {
             backend: Backend::Copy,
             checkout_began: SystemTime::now(),
             compiled: &[],
+            overlay: None,
         }
     }
 
@@ -1080,6 +1106,7 @@ mod tests {
             let built = [restore_one(&root, &ws, &cd, cs.clone())];
             let env = Context {
                 compiled: &built,
+                overlay: None,
                 ..env(&root, &ws)
             };
             let a = restore(&env, &dd, Some(KEY.to_owned()), ds.clone(), "attempt-1");

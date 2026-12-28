@@ -94,13 +94,17 @@ struct Seed {
 
 /// A tenant, a pool, one run of one job and one enrolled worker, committed before any controller runs.
 fn seed(dir: &Path) -> Seed {
+    seed_with(dir, ONE_JOB)
+}
+
+fn seed_with(dir: &Path, yaml: &str) -> Seed {
     let (store, _, _) = open(dir);
     let (root, tenant, repo, pool) = (UserId::new(), TenantId::new(), RepoId::new(), PoolId::new());
     let run = RunId::new();
     let worker = WorkerId::new();
     let spec = RunSpec::new(
         PinnedSource::new("https://github.com/o/r.git", SHA, Some("main")).unwrap(),
-        compile_str(ONE_JOB).unwrap(),
+        compile_str(yaml).unwrap(),
     )
     .unwrap();
     let (job, enrollment) = store
@@ -571,22 +575,12 @@ fn a_worker_killed_mid_attempt_is_settled_once_by_its_lease_and_never_replayed()
     let dir = tempfile::tempdir().unwrap();
     let seed = seed(dir.path());
     let fixture = Fixture::deploy(dir.path(), &seed);
-    let addr = fixture.controller().local_addr();
     let fingerprint = server_of(dir.path());
-    let mut child = Command::new(env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "a_worker_killed_mid_attempt_is_settled_once_by_its_lease_and_never_replayed",
-            "--nocapture",
-        ])
-        .env(WORKER_CHILD, &fixture.dir)
-        .env("SENTINEL_R07_ADDR", addr.to_string())
-        .env("SENTINEL_R07_SERVER", hex_of(&fingerprint))
-        .env("SENTINEL_R07_WORKER", seed.worker.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = spawn_worker(
+        "a_worker_killed_mid_attempt_is_settled_once_by_its_lease_and_never_replayed",
+        &fixture,
+        &seed,
+    );
 
     eventually("the child's acknowledged hold", || {
         fixture.held(seed.worker).iter().any(|h| h.acknowledged)
@@ -604,27 +598,7 @@ fn a_worker_killed_mid_attempt_is_settled_once_by_its_lease_and_never_replayed()
     // The killed worker's lease is still in the rows: the controller does not decide on its own that the work
     // never happened, and it does not hand the job to anyone else while the lease stands.
     let rig = Rig::new();
-    let second = {
-        let pool = seed.pool;
-        fixture
-            .store
-            .writer()
-            .write(move |tx| {
-                workers::issue_enrollment(
-                    tx,
-                    Authority::HostLocal,
-                    pool,
-                    600_000,
-                    UnixMillis::now(),
-                )
-            })
-            .unwrap()
-            .secret
-    };
-    let (identity, id) = (Identity::generate("second").unwrap(), WorkerId::new());
-    sentinel_link::testing::enroll(&fixture.store, &second, id, &identity).unwrap();
-    let runner = Runner::start(addr, fingerprint, identity, id, Arc::clone(&rig));
-    runner.wait_for("Connected", 1);
+    let (runner, _) = second_worker(&fixture, &seed, fingerprint, &rig);
     thread::sleep(Duration::from_millis(1_500));
     assert!(rig.offers.lock().unwrap().is_empty(), "nothing re-offered");
     assert_eq!(fixture.state(seed.job), JobState::Leased);
@@ -682,6 +656,130 @@ fn a_worker_killed_mid_attempt_is_settled_once_by_its_lease_and_never_replayed()
         rig.offers.lock().unwrap().is_empty(),
         "the job was replayed"
     );
+    runner.stop();
+}
+
+/// A second worker in the pool, connected and served by `rig`.
+fn second_worker(
+    fixture: &Fixture,
+    seed: &Seed,
+    fingerprint: sentinel_auth::secret::Digest,
+    rig: &Arc<Rig>,
+) -> (Runner, WorkerId) {
+    let pool = seed.pool;
+    let enrollment = fixture
+        .store
+        .writer()
+        .write(move |tx| {
+            workers::issue_enrollment(tx, Authority::HostLocal, pool, 600_000, UnixMillis::now())
+        })
+        .unwrap()
+        .secret;
+    let (identity, id) = (Identity::generate("second").unwrap(), WorkerId::new());
+    sentinel_link::testing::enroll(&fixture.store, &enrollment, id, &identity).unwrap();
+    let addr = fixture.controller().local_addr();
+    let runner = Runner::start(addr, fingerprint, identity, id, Arc::clone(rig));
+    runner.wait_for("Connected", 1);
+    (runner, id)
+}
+
+/// Runs `test` of this binary as the seeded worker, in a process that can be killed.
+fn spawn_worker(test: &str, fixture: &Fixture, seed: &Seed) -> Child {
+    Command::new(env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(WORKER_CHILD, &fixture.dir)
+        .env(
+            "SENTINEL_R07_ADDR",
+            fixture.controller().local_addr().to_string(),
+        )
+        .env("SENTINEL_R07_SERVER", hex_of(&server_of(&fixture.dir)))
+        .env("SENTINEL_R07_WORKER", seed.worker.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn a_repeatable_job_of_a_killed_worker_runs_again_on_another_and_only_that_one_counts() {
+    if let Some(dir) = env::var_os(WORKER_CHILD) {
+        serve_as_worker(Path::new(&dir));
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = ONE_JOB.replacen("    steps:", "    repeatable: true\n    steps:", 1);
+    let seed = seed_with(dir.path(), &yaml);
+    let fixture = Fixture::deploy(dir.path(), &seed);
+    let mut child = spawn_worker(
+        "a_repeatable_job_of_a_killed_worker_runs_again_on_another_and_only_that_one_counts",
+        &fixture,
+        &seed,
+    );
+    eventually("the child's acknowledged hold", || {
+        fixture.held(seed.worker).iter().any(|h| h.acknowledged)
+    });
+    let (lost, fence) = {
+        let held = fixture.held(seed.worker);
+        (held[0].attempt, held[0].fence)
+    };
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let rig = Rig::new();
+    let (runner, second) = second_worker(&fixture, &seed, server_of(dir.path()), &rig);
+    // The lease is moved into the past rather than waited out; the controller's own sweep does the rest.
+    fixture
+        .store
+        .writer()
+        .write(move |tx| {
+            Ok(tx.execute(
+                "UPDATE attempts SET lease_until_ms = ?2 WHERE id = ?1",
+                (lost.as_bytes().as_slice(), UnixMillis::steady().0 - 1),
+            )?)
+        })
+        .unwrap();
+    fixture.controller().wake();
+    eventually("the job offered to the other worker", || {
+        fixture.held(second).iter().any(|h| h.acknowledged)
+    });
+    let again = fixture.held(second)[0];
+    assert!(again.fence > fence);
+    assert!(!fixture.state(seed.job).is_terminal());
+
+    // The killed worker comes back with a verdict: it is too late, and the attempt that runs is untouched.
+    let from = seed.worker;
+    let late = fixture.store.writer().write(move |tx| {
+        let now = UnixMillis::steady();
+        dispatch::report(tx, from, lost, fence, Event::Passed, None, now, None)
+    });
+    assert!(matches!(late, Err(sentinel_store::Error::NotFound)));
+    assert!(!fixture.state(seed.job).is_terminal());
+
+    let (attempt, fence) = (again.attempt, again.fence);
+    fixture
+        .store
+        .writer()
+        .write(move |tx| {
+            let now = UnixMillis::steady();
+            for event in [
+                Event::PreparationStarted,
+                Event::StepsStarted,
+                Event::FinalizationStarted,
+                Event::Passed,
+            ] {
+                dispatch::report(tx, second, attempt, fence, event, None, now, None)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(fixture.state(seed.job), JobState::Terminal(Outcome::Passed));
+    let (tenant, run) = (seed.tenant, seed.run);
+    let run = fixture
+        .store
+        .read(|c| sentinel_store::status::run(c, tenant, run))
+        .unwrap();
+    let lost_attempts: Vec<_> = run.jobs[0].lost.iter().map(|(id, _)| *id).collect();
+    assert_eq!(lost_attempts, [lost], "the run shows both");
     runner.stop();
 }
 

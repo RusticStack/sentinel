@@ -673,7 +673,7 @@ fn who_may_use_a_repository_is_for_administrators_and_for_the_person() {
 }
 
 #[test]
-fn an_administrator_sees_when_a_member_was_last_here_and_who_has_a_second_factor() {
+fn an_administrator_sees_when_a_member_was_last_there_and_who_has_a_second_factor() {
     let f = fixture();
     let admin = Principal::new(f.root, P::ALL, None, None);
     let (acme, dev, bot) = (f.acme, f.dev, f.bot);
@@ -692,10 +692,6 @@ fn an_administrator_sees_when_a_member_was_last_here_and_who_has_a_second_factor
             .writer()
             .write(move |tx| {
                 tx.execute(
-                    "UPDATE users SET last_here_day = 20814 WHERE id = ?1",
-                    [dev.as_bytes()],
-                )?;
-                tx.execute(
                     "INSERT INTO mfa_totp(user_id, sealed_seed, created_ms, confirmed_ms)
                      VALUES(?1, zeroblob(32), 1, ?2)
                      ON CONFLICT(user_id) DO UPDATE SET confirmed_ms = excluded.confirmed_ms",
@@ -706,6 +702,15 @@ fn an_administrator_sees_when_a_member_was_last_here_and_who_has_a_second_factor
             .unwrap();
     };
     seed(None);
+    let here = |user, slug, day| local_auth::here(&f.store, user, slug, day).unwrap();
+    here(dev, "other", 20815);
+    assert_eq!(
+        of(dev).0,
+        None,
+        "a visit to another organization is not told"
+    );
+    here(dev, "acme", 20814);
+    here(dev, "acme", 20813);
     assert_eq!(
         of(dev),
         (Some("2026-12-27".into()), Some(false)),

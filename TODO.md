@@ -23,7 +23,7 @@ The four gates and their latest results are in [performance](docs/performance.md
 - [ ] Runner mode with a real private GitHub repository ([what it has to show](docs/runner-mode.md)).
 - [ ] The worker installer on real machines: install, reboot, upgrade, uninstall, on x86_64 and arm64.
 - [ ] MicroVM start times and capacity, and the pilot lanes in microVMs beside containers.
-- [ ] A backup and restore of 100 GiB, and what an idle controller and worker use.
+- [ ] A backup and restore of 100 GiB.
 
 ## Before the release
 
