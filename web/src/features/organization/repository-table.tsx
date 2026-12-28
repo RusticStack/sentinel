@@ -103,7 +103,10 @@ export function RepositoryTable({ slug, admin, repositories }: { slug: string; a
                   <Ago ms={github.published_ms} />
                 </>
               ) : (
-                <span className="text-faint max-md:hidden">Nothing yet</span>
+                <span className="text-faint">
+                  <span className="max-md:hidden">Nothing yet</span>
+                  <span className="md:hidden">nothing told to GitHub yet</span>
+                </span>
               ),
           } satisfies Column<RepositoryRow>,
         ]

@@ -76,7 +76,8 @@ function State({ of: { account, state, repositories, settings_url }, slug }: { o
   if (state === "active") {
     return (
       <p className="text-muted-foreground">
-        {account === slug ? "Connected" : `${account} on GitHub`}, {repositories ? `${count(repositories, "repository", "repositories")} added` : "no repository added yet"}
+        {account === slug ? (repositories ? "" : "Connected, ") : `${account} on GitHub, `}
+        {repositories ? `${count(repositories, "repository", "repositories")} added` : "no repository added yet"}
       </p>
     );
   }

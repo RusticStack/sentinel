@@ -112,7 +112,6 @@ function Group({ title, of, at }: { title: string; of: Waiting[]; at: number }) 
 
 function Row({ of: { run, known, jobs, age_ms, stuck }, at }: { of: Waiting; at: number }) {
   const title = known ? titleOf(known) : jobs[0]!.name;
-  const place = known && [known.repository.name, refOf(known), known.author].filter(Boolean).join(" · ");
   const reasons = reasonsOf(jobs);
   const shown = reasons.length > MOST_REASONS ? reasons.slice(0, MOST_REASONS - 1) : reasons;
   const rest = reasons.slice(shown.length).reduce((sum, { names }) => sum + names.length, 0);
@@ -125,8 +124,10 @@ function Row({ of: { run, known, jobs, age_ms, stuck }, at }: { of: Waiting; at:
             {title}
           </RowLink>
           {known ? (
-            <p className="truncate text-xs text-muted-foreground" title={`${known.repository.tenant}/${place}`}>
-              {place}
+            <p className="flex gap-1 text-xs text-muted-foreground" title={`${known.repository.tenant}/${known.repository.name} ${refOf(known)}`}>
+              <span className="max-w-1/2 shrink-0 truncate">{known.repository.name}</span>
+              <span className="min-w-0 truncate">· {refOf(known)}</span>
+              {known.author ? <span className="max-w-1/3 shrink-0 truncate">· {known.author}</span> : null}
             </p>
           ) : null}
         </div>

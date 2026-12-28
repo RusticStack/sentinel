@@ -4,6 +4,7 @@ import type { Pool } from "@/api/administration";
 import { type Column, DataTable } from "@/components/table/data-table";
 import { Button } from "@/components/ui/button";
 import { count } from "@/lib/format";
+import { shareWords } from "./shares";
 
 const load = () => import("./pool-dialogs");
 const UsersDialog = lazy(() => load().then((all) => ({ default: all.UsersDialog })));
@@ -36,16 +37,22 @@ export function PoolTable({ pools }: { pools: Pool[] }) {
       ),
     },
     {
-      head: "Who may use it",
+      head: "Who may use it, and what of each worker is theirs alone",
       flows: true,
-      cell: ({ kind, owner, grants }) =>
+      cell: ({ kind, owner, grants, shares }) =>
         kind === "dedicated" ? (
           <>
             Only <span className="text-foreground">{owner}</span>
           </>
         ) : grants.length ? (
           <span className="break-words">
-            {grants.slice(0, NAMED).join(", ")}
+            {grants.slice(0, NAMED).map((slug, i) => (
+              <span key={slug} className={shares[slug] ? "md:block" : undefined}>
+                {i ? <span className={shares[slug] ? "md:sr-only" : undefined}>{shares[slug] ? "; " : ", "}</span> : null}
+                <span className="text-foreground">{slug}</span>
+                {shares[slug] ? `: ${shareWords(shares[slug])}` : ""}
+              </span>
+            ))}
             {grants.length > NAMED ? ` and ${count(grants.length - NAMED, "other")}` : ""}
           </span>
         ) : (

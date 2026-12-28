@@ -23,7 +23,7 @@ import { ReasonText } from "./reason-text";
 const MOST_WORKERS = 10;
 const TOPICS: readonly Topic[] = ["queue", "workers"];
 const PARTS: (keyof Work)[] = ["queue", "workers"];
-const ABOUT_WORKERS = ["no_worker", "arch_mismatch", "label_missing", "runtime_missing", "no_matching_worker", "disk_short", "worker_offline", "capacity", "free_worker", "own_jobs", "drain", "fairness_hold", "locality_wait", "ready"];
+const ABOUT_WORKERS = ["no_worker", "arch_mismatch", "label_missing", "runtime_missing", "no_matching_worker", "disk_short", "worker_offline", "capacity", "free_worker", "own_jobs", "drain", "held_off", "fairness_hold", "locality_wait", "ready"];
 
 const needsOf = (parts: string[]) => (parts.length > 1 ? `${parts.slice(0, -1).join(", ")}, and ${parts.at(-1)}` : parts[0]);
 
