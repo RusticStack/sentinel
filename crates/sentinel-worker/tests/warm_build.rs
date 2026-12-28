@@ -251,7 +251,8 @@ jobs:
     image: docker.io/library/golang:1.27.3-trixie
     resources: { cpu: 2, memory: 2GiB }
     timeout: 10m
-    env: { GOFLAGS: -mod=mod, GOTOOLCHAIN: local, GOCACHE: /cache/go, GOPATH: /tmp/go, HOME: /tmp }
+    # With this Go says why it did not take a cached result.
+    env: { GOFLAGS: -mod=mod, GOTOOLCHAIN: local, GOCACHE: /cache/go, GOPATH: /tmp/go, HOME: /tmp, GODEBUG: gocachetest=1 }
     cache:
       - { name: go, class: compiler, key: "go-${{ hash_files('go.mod') }}", paths: [/cache/go] }
     steps:
@@ -285,7 +286,7 @@ func TestWords(t *testing.T) {
 "#;
 
 #[test]
-#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn a_cached_go_test_is_run_again_when_anything_it_read_changed() {
     isolation::require();
     let temp = tempfile::tempdir().unwrap();
@@ -311,9 +312,11 @@ fn a_cached_go_test_is_run_again_when_anything_it_read_changed() {
         cold.contains("word=one entries=1") && !cached(&cold),
         "{cold}"
     );
+    // The host cannot see whether a job in a microVM changed a source, so there every checkout is new.
+    let kept = !isolation::microvm();
     let same = run(&first);
     assert!(
-        same.contains("word=one entries=1") && cached(&same),
+        same.contains("word=one entries=1") && cached(&same) == kept,
         "{same}"
     );
 
@@ -335,7 +338,10 @@ fn a_cached_go_test_is_run_again_when_anything_it_read_changed() {
     let settled = commit(&origin, &[]);
     run(&settled);
     let again = run(&settled);
-    assert!(again.contains("entries=2") && cached(&again), "{again}");
+    assert!(
+        again.contains("entries=2") && cached(&again) == kept,
+        "{again}"
+    );
 }
 
 const MAKE_PIPELINE: &str = r#"
