@@ -153,7 +153,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
     "attempt": "att_...", "fence": 1, "log_state": "complete", "worker": { "id": "wrk_...", "name": "build-1" },
     "timestamps": { "queued_ms": 1767000000000, "leased_ms": 1767000001200, "running_ms": 1767000003000,
                     "terminal_ms": 1767000093000 },
-    "outputs": {}, "lock_wait": null, "failure_pending": false,
+    "lost": [], "outputs": {}, "lock_wait": null, "failure_pending": false,
     "failure": { "kind": "values", "message": "assertion failed", "test": "parser::empty", "path": "src/parser.rs",
                  "line": 41, "values": [{ "label": "left", "value": "1" }, { "label": "right", "value": "2" }],
                  "log_line": 212, "end_line": 230, "no_network": null }
@@ -161,7 +161,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 }
 ```
 
-A job goes from `blocked` (waits for others) or `queued` through `offered`, `leased`, `preparing`, `running` and `finalizing` to its end. A rerun gives it a new `attempt` and raises `fence`. `usual_ms` is the median of the last passed runs of the kind. `subject`, `author` and the failure are text from outside. `actor` is there on runs a Sentinel account started.
+A job goes from `blocked` (waits for others) or `queued` through `offered`, `leased`, `preparing`, `running` and `finalizing` to its end. A rerun gives it a new `attempt` and raises `fence`. `lost` lists the attempts that an infrastructure fault ended and that the job [ran again after by itself](pipeline-schema.md#running-again-after-a-fault-repeatable), as `{attempt, failure_class}`. `usual_ms` is the median of the last passed runs of the kind. `subject`, `author` and the failure are text from outside. `actor` is there on runs a Sentinel account started.
 
 `failure` is a short account of why the job failed; `failure_pending` is true for the moment until the log was read. `kind` is `values` (compared values are known), `message` (an error was recognized) or `output` (only the log is there). `log_line` is the line that states the error, counted from 1, and null when no line does; `end_line` is where the step's output stopped. A line counts as the error only when it has a form that shells, compilers and build tools use for one, among the last 20 lines of a step that failed by its exit code. `group` is equal for failures that look the same. `no_network` is null, or a sentence that says the job had no network and what to write to give it one: when a step failed by its exit code on a worker without network for jobs, and one of its last 20 lines says that a name or a network could not be reached. It is a hint beside the failure and changes nothing else. `GET /attempts/{id}/failure` and `…/evidence` have it at the top level, and the command line prints it.
 

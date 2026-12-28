@@ -756,17 +756,13 @@ jobs:
                 .all(|s| s.outcome == StepOutcome::NotRun)
         );
     }
-    let log = notices.lock().unwrap().clone();
-    assert!(
-        log.iter()
-            .any(|n| n.contains("Canceled") && n.contains("forced: false")),
-        "{log:?}"
-    );
-    assert!(
-        log.iter()
-            .any(|n| n.contains("Canceled") && n.contains("forced: true")),
-        "{log:?}"
-    );
+    for forced in ["forced: false", "forced: true"] {
+        eventually(forced, || {
+            let log = notices.lock().unwrap();
+            log.iter()
+                .any(|n| n.contains("Canceled") && n.contains(forced))
+        });
+    }
     eventually("sandboxes gone", || sandboxes(worker_id, &worker_dir) == 0);
 
     let stamps = state(inspect).timestamps;

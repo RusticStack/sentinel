@@ -239,7 +239,7 @@ pub(crate) fn render(state: &State) -> String {
         };
         Ok((
             sentinel_store::status::waiting(c)?,
-            count("SELECT COUNT(*) FROM attempts WHERE released_ms IS NULL")?,
+            count(sentinel_store::dispatch::HELD_COUNT_SQL)?,
             count("SELECT COUNT(*) FROM workers WHERE revoked_ms IS NULL")?,
             count(
                 "SELECT COUNT(*) FROM workers WHERE revoked_ms IS NULL AND drain_ms IS NOT NULL",
