@@ -3,11 +3,13 @@
  * world or breaks an endpoint, which is how a test makes happen what a healthy controller never does.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { JobState, Run, RunState, RunSummary } from "../../src/api/types.ts";
+import type { JobState, RunState } from "../../src/api/types.ts";
 import { accountRoute, type Answer, publicRoute } from "./account.ts";
-import { FAILED, type World, world } from "./data.ts";
+import { FAILED, type HeldRun, type World, world } from "./data.ts";
 import { GrowingLog, page, search, stretch } from "./log.ts";
 import { arrange, handle, office } from "./office.ts";
+import { read, row, whole } from "./reads.ts";
+import { type Ugly, uglify } from "./ugly.ts";
 
 const SESSION = "__Host-sentinel_session";
 const OUTCOMES = ["passed", "failed", "infra_failed", "timed_out", "canceled", "skipped"];
@@ -29,13 +31,28 @@ export interface Fake {
   world: () => World;
 }
 
-export function fakeController(): Fake {
+/** `ugly`: begins with the ugly world, and goes back to it on `reset`. */
+export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
   let state = world();
   let books = office();
+  if (ugly) uglify(state, books, ugly);
   let breaks: Break[] = [];
+  /** Answers that take their time. */
+  let slows: { match: string; ms: number }[] = [];
   let seen: string[] = [];
   let waiting = new Set<() => void>();
   const streams = new Set<{ response: ServerResponse; emit: Emit }>();
+
+  /** By topic, the change that touched it last. The count goes on over a reset, so that no position comes twice. */
+  const TOPICS = ["runs", "queue", "workers", "repositories"];
+  const touched = new Map<string, number>();
+  let change = 1;
+  const position = () => change.toString(16).padStart(16, "0");
+  const touch = (...topics: string[]) => {
+    change++;
+    for (const topic of topics.length ? topics : TOPICS) touched.set(topic, change);
+    wake();
+  };
 
   const wake = () => {
     const woken = waiting;
@@ -56,6 +73,8 @@ export function fakeController(): Fake {
     if (path.startsWith("/__fake/")) return control(path.slice(8), await body(request), send);
     seen.push(`${request.method} ${request.url}`);
 
+    const slow = slows.find((each) => request.url!.includes(each.match));
+    if (slow) await new Promise((resolve) => setTimeout(resolve, slow.ms));
     const broken = breaks.find((each) => each.times > 0 && request.url!.includes(each.match));
     if (broken) {
       broken.times--;
@@ -84,14 +103,16 @@ export function fakeController(): Fake {
       state.signedIn = false;
       return send(200, { ok: true });
     }
-    if (path === "/api/v1/me") return send(200, { ...state.me, csrf: state.csrf });
+    if (path === "/api/v1/me") return send(200, { ...state.me, csrf: state.csrf, changes: position() });
     if (path === "/api/v1/tenants") return send(200, { tenants: state.tenants, super_admin: state.me.super_admin });
 
     const asked = { method: request.method!, parts: path.split("/").slice(3).map(decodeURIComponent), query: url.searchParams, body: input as any, headers: request.headers as Record<string, string | undefined>, send, refuse };
     const own = accountRoute(state, key, input);
     if (own) return reply(own);
-    if (handle(state, books, asked)) return;
+    if (read(state, books, asked)) return void (request.method === "GET" || touch());
+    if (handle(state, books, asked)) return void (request.method === "GET" || touch("workers", "repositories"));
     const [, , , kind, id = "", rest = "", name = "", last = ""] = path.split("/").map(decodeURIComponent);
+    if (path === "/api/v1/events") return events(url.searchParams, request, gone.signal, refuse, response);
     if (kind === "tenants") return tenant(id, rest, name, last, url.searchParams, send, refuse, response);
     if (kind === "runs" && !id) return feed(state.repositories, url.searchParams, send, refuse);
     if (kind === "runs") return run(id, rest, name, last, url.searchParams, request, gone.signal, send, refuse, response);
@@ -103,6 +124,22 @@ export function fakeController(): Fake {
   type Send = (status: number, body: unknown, headers?: Record<string, string>) => void;
   type Refuse = (status: number, code: string, message: string, details?: object) => void;
 
+  /** Not in the controller yet: the contract stands in the interface's requests to it. */
+  function events(query: URLSearchParams, request: IncomingMessage, gone: AbortSignal, refuse: Refuse, response: ServerResponse) {
+    if (query.has("tenant") && !state.repositories[query.get("tenant")!]) return refuse(404, "not_found", "not found");
+    const last = request.headers["last-event-id"] as string | undefined;
+    let at = last ? (last === position() ? change : 0) : change;
+    let begun = false;
+    return stream(response, gone, async (emit) => {
+      if (!begun) await emit("status", { state: "live" });
+      begun = true;
+      const of = at === 0 ? TOPICS : TOPICS.filter((topic) => (touched.get(topic) ?? 0) > at);
+      at = change;
+      if (of.length) await emit("changed", { of }, position());
+      return false;
+    });
+  }
+
   function tenant(slug: string, what: string, name: string, last: string, query: URLSearchParams, send: Send, refuse: Refuse, response: ServerResponse) {
     const repos = state.repositories[slug];
     if (!repos) return refuse(404, "not_found", "not found");
@@ -110,8 +147,9 @@ export function fakeController(): Fake {
     if (!name) {
       const from = query.has("after") ? repos.findIndex((repo) => repo.id === query.get("after")) + 1 : 0;
       // Two to a page, so that every list here takes more than one.
-      const page = repos.slice(from, from + 2);
-      return send(200, { repos: page, next: page.length === 2 ? page[1]!.id : null });
+      const size = repos.length > 10 ? 50 : 2;
+      const page = repos.slice(from, from + size);
+      return send(200, { repos: page, next: page.length === size ? page.at(-1)!.id : null });
     }
     if (last !== "runs" || !repos.some((repo) => repo.name === name)) return refuse(404, "not_found", "not found");
     const [ref, pr, sha] = [query.get("ref"), query.get("pr"), query.get("sha")];
@@ -133,18 +171,26 @@ export function fakeController(): Fake {
       if (!may(tenant, name)) return refuse(404, "not_found", "not found");
     }
     if (wanted && !RUN_STATES.includes(wanted)) return refuse(400, "invalid_request", "unknown state");
+    const own = query.get("mine") === "1";
+    const one = query.get("tenant");
+    if (one && !mine[one]) return refuse(404, "not_found", "not found");
+    if (own && branch) return refuse(400, "invalid_request", "mine does not combine with branch");
     runs(query, send, refuse, (each) =>
       may(each.repository.tenant, each.repository.name) &&
+      (!one || each.repository.tenant === one) &&
       (!repository || `${each.repository.tenant}/${each.repository.name}` === repository) &&
       (!wanted || each.state === wanted) &&
+      (!own || each.author === "Dana Okafor" || each.actor?.user_id === state.me.user) &&
       (!branch || each.ref === (branch.startsWith("refs/") ? branch : `refs/heads/${branch}`)),
     );
   }
 
   /** A page of runs, newest first. The cursor holds the last one's time and id, as the real one does. */
-  function runs(query: URLSearchParams, send: Send, refuse: Refuse, wanted: (run: Run) => boolean) {
+  function runs(query: URLSearchParams, send: Send, refuse: Refuse, wanted: (run: HeldRun) => boolean) {
     const after = query.get("after")?.match(/^(\d+)\.(run_[\w-]+)$/);
     if (query.has("after") && !after) return refuse(400, "invalid_cursor", "malformed cursor");
+    const include = query.get("include")?.split(",") ?? [];
+    if (include.some((part) => part !== "jobs" && part !== "failure")) return refuse(400, "invalid_request", "include takes jobs and failure");
     const found = [...state.runs.values()]
       .map(({ run }) => run)
       .filter((each) => wanted(each) && (!after || each.created_ms < Number(after[1]) || (each.created_ms === Number(after[1]) && each.id < after[2]!)))
@@ -153,7 +199,7 @@ export function fakeController(): Fake {
     const shown = found.slice(0, Math.min(Number(query.get("limit") ?? 100), 20));
     const last = shown.at(-1);
     send(200, {
-      runs: shown.map(({ id, repository, sha, ref, pr, subject, author, created_ms, state, trigger }): RunSummary => ({ id, repository, sha, ref, pr, subject, author, created_ms, state, trigger })),
+      runs: shown.map((run) => row(state, run, include)),
       next: found.length > shown.length ? `${last!.created_ms}.${last!.id}` : null,
     });
   }
@@ -191,16 +237,16 @@ export function fakeController(): Fake {
     const { method } = request;
     const finished = () => OUTCOMES.includes(held.run.state);
     const version = () => held.version.toString(16).padStart(16, "0");
-    if (!what) return send(200, held.run);
+    if (!what) return send(200, whole(state, books, held.run));
     // The interface asks for this once and then follows the events, so it never waits here.
-    if (what === "wait") return send(200, { version: version(), changed: true, finished: finished(), run: held.run });
+    if (what === "wait") return send(200, { version: version(), changed: true, finished: finished(), run: whole(state, books, held.run) });
     if (what === "events") {
       let sent = resumed(request, query, "since");
       let begun = false;
       return stream(response, gone, async (emit) => {
         if (!begun) await emit("status", { state: "live" });
         begun = true;
-        const event = { version: version(), finished: finished(), run: held.run };
+        const event = { version: version(), finished: finished(), run: whole(state, books, held.run) };
         if (!event.finished && event.version === sent) return false;
         sent = event.version;
         await emit(event.finished ? "finished" : "run", event, event.version);
@@ -238,6 +284,8 @@ export function fakeController(): Fake {
         const attempt = found.attempt!.replace(/.{4}$/, String(++found.fence).padStart(4, "0"));
         Object.assign(found, { state: "running", terminal: false, attempt, log_state: "pending", failure_class: null });
         found.timestamps = { queued_ms: now, leased_ms: now, preparing_ms: now, running_ms: now, finalizing_ms: null, terminal_ms: null };
+        // A finished run begins a new round.
+        if (OUTCOMES.includes(run.state)) run.queued_ms = now;
         run.state = "active";
       }
       bump(runId);
@@ -300,7 +348,7 @@ export function fakeController(): Fake {
 
   function bump(id: string) {
     state.runs.get(id)!.version++;
-    wake();
+    touch();
   }
 
   /** Breaks every open stream, as a restarted proxy or a lost network does. */
@@ -312,16 +360,28 @@ export function fakeController(): Fake {
     if (what === "reset") {
       state = world();
       books = office();
+      if (ugly) uglify(state, books, ugly);
       breaks = [];
+      slows = [];
       seen = [];
+      touch();
       cut();
-    } else if (what === "cut") cut();
+    } else if (what === "ugly") {
+      uglify(state, books, input);
+      touch();
+    } else if (what === "usual") {
+      // Its usual time, and the tenth on top that is still no news, end so many milliseconds from now.
+      const { run } = state.runs.get(input.run)!;
+      state.usual.set(run.id, { run: (Date.now() + input.passed_in_ms - (run.queued_ms ?? run.created_ms)) / 1.1, jobs: {} });
+    } else if (what === "change") touch(...(input.of ?? []));
+    else if (what === "cut") cut();
     else if (what === "stop") {
       // As a controller that shuts down says goodbye.
       for (const { response, emit } of streams) void emit("status", { state: "stopping" }).then(() => response.end());
     } else if (what === "revoke") {
       for (const { response, emit } of streams) void emit("refused", refusal("not_found", "not found")).then(() => response.end());
-    } else if (what === "break") breaks.push({ times: 1, status: 500, ...input });
+    } else if (what === "slow") slows.push(input);
+    else if (what === "break") breaks.push({ times: 1, status: 500, ...input });
     else if (what === "mend") breaks = [];
     else if (what === "session") {
       Object.assign(state, input);
@@ -329,12 +389,25 @@ export function fakeController(): Fake {
     }
     else if (what === "me") Object.assign(state.me, input);
     else if (what === "account") Object.assign(state.account, input);
-    else if (what === "seen") return send(200, seen);
-    else if (what === "office") arrange(state, books, input);
+    else if (what === "calm") {
+      // Nothing failed, everything has a machine, and nothing runs.
+      for (const [id, { run }] of state.runs) if (run.state !== "passed") state.runs.delete(id);
+      books.queue = Object.fromEntries(Object.keys(books.queue).map((slug) => [slug, { jobs: [], total: 0, paused: null }]));
+      books.workers = books.workers.filter((worker) => worker.connected);
+      touch();
+    } else if (what === "seen") return send(200, seen);
+    else if (what === "office") {
+      arrange(state, books, input);
+      touch();
+    }
     else if (what === "changes") return send(200, books.changes);
     else if (what === "empty") {
       state.runs.clear();
-      if (input.repositories) state.repositories = Object.fromEntries(Object.keys(state.repositories).map((slug) => [slug, []]));
+      // The repositories and the number of workers that stay.
+      if (input.repositories) state.repositories = Object.fromEntries(Object.entries(state.repositories).map(([slug, names]) => [slug, names.filter(({ name }) => input.repositories.includes(name))]));
+      if (input.workers !== undefined) books.workers = books.workers.slice(0, input.workers);
+      books.queue = Object.fromEntries(Object.keys(books.queue).map((slug) => [slug, { jobs: [], total: 0, paused: null }]));
+      touch();
     } else if (what === "log") {
       const log = (state.logs.get(input.attempt) as GrowingLog | undefined) ?? new GrowingLog();
       state.logs.set(input.attempt, log);

@@ -50,6 +50,22 @@ fn require_consent_proof(conn: &Connection, authority: Authority, scopes: Scopes
     }
 }
 
+/// The organization a consent is limited to. A session confined to one gives no application more than that one, whatever
+/// the form left open or asked for.
+fn consent_tenant(
+    authority: Authority,
+    asked: Option<TenantId>,
+    scopes: Scopes,
+) -> Result<Option<TenantId>> {
+    let Some(own) = authority.principal().and_then(|p| p.tenant) else {
+        return Ok(asked);
+    };
+    if asked.is_some_and(|tenant| tenant != own) || scopes.contains(Scopes::PLATFORM_ADMIN) {
+        return Err(Error::Forbidden);
+    }
+    Ok(Some(own))
+}
+
 pub mod reason {
     pub const LOGOUT: u8 = 1;
     pub const REFRESH_REPLAY: u8 = 2;
@@ -1181,18 +1197,26 @@ pub fn revoke_grant(
     grant: GrantId,
     now: UnixMillis,
 ) -> Result<()> {
-    let (owner, service_tenant) = tx
+    let within = authority.principal().and_then(|p| p.tenant);
+    let (owner, service_tenant, visible) = tx
         .prepare_cached(
-            "SELECT g.user_id, u.service_tenant_id FROM oauth_grants g
+            "SELECT g.user_id, u.service_tenant_id, ?2 IS NULL OR g.tenant_id IS ?2 FROM oauth_grants g
              JOIN users u ON u.id = g.user_id WHERE g.id = ?1",
         )?
-        .query_row([grant.as_bytes()], |r| {
-            Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, Option<[u8; 16]>>(1)?))
-        })
+        .query_row(
+            params![grant.as_bytes(), within.as_ref().map(TenantId::as_bytes)],
+            |r| {
+                Ok((
+                    r.get::<_, [u8; 16]>(0)?,
+                    r.get::<_, Option<[u8; 16]>>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            },
+        )
         .optional()?
         .ok_or(Error::NotFound)?;
     let owner = user_of(owner)?;
-    if authority.actor() != Some(owner) && authority.require_platform(tx).is_err() {
+    if !(authority.actor() == Some(owner) && visible) && authority.require_platform(tx).is_err() {
         let tenant_admin = match (authority.principal(), tenant_of(service_tenant)?) {
             (Some(principal), Some(tenant)) => {
                 crate::auth::require_tenant_admin(tx, principal, tenant).is_ok()
@@ -1352,10 +1376,13 @@ pub fn grants(
             .map_err(|_| Error::NotFound)?;
     }
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {GRANT_COLUMNS} FROM oauth_grants WHERE user_id = ?1
+        "SELECT {GRANT_COLUMNS} FROM oauth_grants
+         WHERE user_id = ?1 AND (?3 IS NULL OR tenant_id = ?3)
          ORDER BY created_ms DESC, id LIMIT ?2"
     ))?;
-    let rows = stmt.query_map(params![user.as_bytes(), limit], raw_grant)?;
+    let within = authority.principal().and_then(|p| p.tenant);
+    let within = within.as_ref().map(TenantId::as_bytes);
+    let rows = stmt.query_map(params![user.as_bytes(), limit, within], raw_grant)?;
     rows.map(|row| grant_record(row?)).collect()
 }
 

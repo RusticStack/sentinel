@@ -3,6 +3,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt::Write as _,
     io::{self, BufRead, BufReader, Cursor, Read, Write},
+    mem::DropGuard,
     net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, Condvar, Mutex,
@@ -871,6 +872,14 @@ impl Request<'_> {
         let held = permit.is_some();
         self.handler.set(permit);
         held
+    }
+
+    /// Gives the handler permit back until the guard is dropped, for a wait on GitHub.
+    pub(crate) fn away(&self) -> DropGuard<(), impl FnOnce(())> {
+        self.yield_handler();
+        DropGuard::new((), |()| {
+            self.resume_handler();
+        })
     }
 
     /// The body of a request whose sender already presented a credential, appended to `bytes`. What is still on

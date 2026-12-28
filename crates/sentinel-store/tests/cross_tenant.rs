@@ -383,6 +383,7 @@ fn unbound_installations_and_pending_accounts_hold_nothing_anywhere() {
     let pending = match registration::register(
         &w.store,
         Applicant::External {
+            tenant: None,
             display_name: "Applicant",
             provider: "github",
             subject: "777",
@@ -396,7 +397,7 @@ fn unbound_installations_and_pending_accounts_hold_nothing_anywhere() {
         other => panic!("{other:?}"),
     };
     assert!(matches!(
-        sign_in::complete(&w.store, "github", "777", Policy::default(), T).unwrap(),
+        sign_in::complete(&w.store, "github", "777", None, Policy::default(), T).unwrap(),
         sign_in::Outcome::NoAccount
     ));
     let refused = w.store.writer().write({
@@ -413,11 +414,23 @@ fn unbound_installations_and_pending_accounts_hold_nothing_anywhere() {
     let installation = w
         .store
         .writer()
-        .write(move |tx| registration::record_installation(tx, "github", "31337", "acme-org", T))
+        .write(move |tx| {
+            registration::record_installation(
+                tx,
+                sentinel_store::github_app::stand_in(tx)?,
+                "31337",
+                "acme-org",
+                T,
+            )
+        })
         .unwrap();
     assert_eq!(
         w.store
-            .read(|c| registration::installation_tenant(c, "github", "31337"))
+            .read(|c| registration::installation_tenant(
+                c,
+                sentinel_store::github_app::stand_in_id(),
+                "31337"
+            ))
             .unwrap(),
         None
     );
@@ -650,34 +663,34 @@ fn slugs_and_names_resolve_only_for_members() {
         ));
         assert!(matches!(
             w.store
-                .read(|c| auth::narrowing_by_name(c, w.sam, slug, None)),
+                .read(|c| auth::narrowing_by_name(c, principal(w.sam), slug, None)),
             Err(Error::NotFound)
         ));
     }
     assert!(matches!(
         w.store
-            .read(|c| auth::narrowing_by_name(c, w.sam, "acme", Some("app"))),
+            .read(|c| auth::narrowing_by_name(c, principal(w.sam), "acme", Some("app"))),
         Err(Error::NotFound)
     ));
     assert_eq!(
         w.store
-            .read(|c| auth::narrowing_by_name(c, w.sam, "globex", Some("app")))
+            .read(|c| auth::narrowing_by_name(c, principal(w.sam), "globex", Some("app")))
             .unwrap(),
         (w.globex, Some(w.globex_repo))
     );
     assert!(matches!(
         w.store
-            .read(|c| auth::narrowing_by_name(c, w.sam, "globex", Some("missing"))),
+            .read(|c| auth::narrowing_by_name(c, principal(w.sam), "globex", Some("missing"))),
         Err(Error::NotFound)
     ));
     assert!(
         w.store
-            .read(|c| auth::narrowing_by_name(c, w.dev, "globex", None))
+            .read(|c| auth::narrowing_by_name(c, principal(w.dev), "globex", None))
             .is_ok()
     );
     assert!(matches!(
         w.store
-            .read(|c| auth::narrowing_by_name(c, w.dev, "globex", Some("app"))),
+            .read(|c| auth::narrowing_by_name(c, principal(w.dev), "globex", Some("app"))),
         Err(Error::NotFound)
     ));
     let narrowed = Principal::new(w.dev, P::ALL, Some(w.acme), None);

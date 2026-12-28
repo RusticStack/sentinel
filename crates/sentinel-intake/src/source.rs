@@ -1,10 +1,8 @@
 //! A binding that authorizes nothing is a typed Unusable answer, never a store error, so one item cannot stall a lane.
 
-use std::sync::Arc;
-
 use sentinel_auth::sealed::Key;
 use sentinel_core::{RepoId, TenantId, UnixMillis};
-use sentinel_github::app::App;
+use sentinel_github::apps::Apps;
 use sentinel_protocol::source::{Access, Credential};
 use sentinel_store::{
     Error as StoreError, Store,
@@ -112,7 +110,7 @@ fn store_refusal(error: StoreError) -> Error {
 pub fn issue(
     store: &Store,
     key: Option<&Key>,
-    app: Option<&Arc<App>>,
+    apps: &Apps,
     binding: &Binding,
     now: UnixMillis,
 ) -> Result<Access, Error> {
@@ -130,7 +128,9 @@ pub fn issue(
         }
         return Ok(access);
     };
-    let app = app.ok_or(Error::Refused("github_unconfigured"))?;
+    let app = apps
+        .app(forge.app)
+        .ok_or(Error::Refused("github_unconfigured"))?;
     let mut token = app
         .source_token(
             forge.installation,

@@ -1,10 +1,12 @@
 use crate::{Error, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_core::{
-    InstallationId, RepoId, RunnerPermissions, TenantId, UnixMillis, WritePermissions,
+    GithubAppId, InstallationId, RepoId, RunnerPermissions, TenantId, UnixMillis, WritePermissions,
 };
 
 pub struct Snapshot<'a> {
+    /// The App GitHub reported it to.
+    pub app: GithubAppId,
     pub external_id: u64,
     pub account_id: u64,
     pub login: &'a str,
@@ -39,7 +41,7 @@ pub fn refresh(tx: &Transaction<'_>, s: Snapshot<'_>, now: UnixMillis) -> Result
     }
     let id = crate::registration::record_installation(
         tx,
-        "github",
+        s.app,
         &s.external_id.to_string(),
         s.login,
         now,
@@ -88,6 +90,9 @@ pub fn remove(tx: &Transaction<'_>, id: InstallationId) -> Result<()> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Grant {
+    pub app: GithubAppId,
+    /// Our id of the installation, unique where GitHub's is so only within its App.
+    pub id: InstallationId,
     pub installation: u64,
     pub account: u64,
     pub repo: u64,
@@ -95,8 +100,31 @@ pub struct Grant {
 }
 
 pub fn grant(conn: &Connection, tenant: TenantId, repo: RepoId) -> Result<Grant> {
-    let (installation,account,repo,version):(String,i64,i64,i64)=conn.prepare_cached("SELECT i.external_id,i.account_id,b.forge_repo_id,i.lifecycle_version FROM source_bindings b JOIN installations i ON i.id=b.installation_id AND i.tenant_id=b.tenant_id JOIN tenants t ON t.id=b.tenant_id AND t.active=1 WHERE b.repo_id=?1 AND b.tenant_id=?2 AND b.revoked=0 AND i.suspended=0 AND i.permissions_valid=1 AND i.provider='github'")?.query_row(params![repo.as_bytes(),tenant.as_bytes()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?.ok_or(Error::NotFound)?;
+    type Row = ([u8; 16], [u8; 16], String, i64, i64, i64);
+    let (app, id, installation, account, repo, version): Row = conn
+        .prepare_cached(
+            "SELECT i.app_id, i.id, i.external_id, i.account_id, b.forge_repo_id, i.lifecycle_version
+             FROM source_bindings b
+             JOIN installations i ON i.id = b.installation_id AND i.tenant_id = b.tenant_id
+             JOIN tenants t ON t.id = b.tenant_id AND t.active = 1
+             WHERE b.repo_id = ?1 AND b.tenant_id = ?2 AND b.revoked = 0 AND i.suspended = 0
+               AND i.permissions_valid = 1",
+        )?
+        .query_row(params![repo.as_bytes(), tenant.as_bytes()], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .optional()?
+        .ok_or(Error::NotFound)?;
     Ok(Grant {
+        app: GithubAppId::from_bytes(app).map_err(|_| Error::Corrupt("github_apps.id"))?,
+        id: InstallationId::from_bytes(id).map_err(|_| Error::Corrupt("installation id"))?,
         installation: installation
             .parse()
             .map_err(|_| Error::Corrupt("installation id"))?,

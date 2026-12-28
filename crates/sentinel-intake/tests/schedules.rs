@@ -206,7 +206,7 @@ fn resolver(f: &Fixture, fetch: Arc<Pipelines>, lister: Arc<dyn Lister>) -> Reso
     Resolver::new(
         Arc::clone(&f.store),
         Some(Arc::clone(&f.key)),
-        None,
+        sentinel_github::apps::Apps::default(),
         fetch,
         lister,
         f.dir.path().join("schedule-work"),

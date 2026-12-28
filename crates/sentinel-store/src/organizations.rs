@@ -165,14 +165,14 @@ pub fn create_self_service(
     )
 }
 
-/// Whether `slug` equals the login of an account the GitHub App is installed on, bound or not, so
+/// Whether `slug` equals the login of an account the shared GitHub App is installed on, bound or not, so
 /// a self-service organization cannot squat the name of a GitHub organization before its owner
 /// installs the App. Logins compare lowercase; `installations_by_github_login` answers it.
 fn github_login_reserved(tx: &Transaction<'_>, slug: &str) -> Result<bool> {
     Ok(tx
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM installations
-             WHERE provider = 'github' AND lower(account_login) = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM installations i JOIN github_apps a ON a.id = i.app_id
+             WHERE lower(i.account_login) = ?1 AND a.tenant_id IS NULL AND a.removed_ms IS NULL)",
         )?
         .query_row([slug], |r| r.get(0))?)
 }
@@ -198,7 +198,7 @@ pub fn settings(conn: &Connection, principal: Principal, slug: &str) -> Result<S
         .prepare_cached(
             "SELECT t.slug, t.kind, t.membership_source, t.created_ms, m.role,
                     EXISTS(SELECT 1 FROM installations i
-                           WHERE i.tenant_id = t.id AND i.provider = 'github'),
+                           WHERE i.tenant_id = t.id),
                     m.synced_ms, c.attempts, NULLIF(c.next_ms, 9223372036854775807)
              FROM tenants t
              LEFT JOIN memberships m ON m.tenant_id = t.id AND m.user_id = ?2

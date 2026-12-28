@@ -25,10 +25,37 @@ export interface Member {
   active: boolean;
   source: "app" | "github";
   synced_ms: number | null;
+  /** The last day (UTC) with a browser session of the account. */
+  last_here: string | null;
+  /** Null for a service account. */
+  second_factor: boolean | null;
 }
 
 export interface Members {
   members: Member[];
+  next: string | null;
+}
+
+export type Access = "read" | "run" | "secrets";
+
+/** What an account may do in a repository: what it was given, and what that comes to with its role. */
+interface Given {
+  access: Access[];
+  may: Access[];
+  source: "app" | "github";
+}
+
+/** What one member was given, by repository. */
+export interface MemberAccess {
+  user: string;
+  role: Role;
+  repositories: (Given & { name: string })[];
+  next: string | null;
+}
+
+/** What each member was given in one repository. Administrators are among them, whatever they were given. */
+export interface RepositoryGrants {
+  grants: (Given & Pick<Member, "user" | "display_name" | "username" | "kind" | "role" | "active">)[];
   next: string | null;
 }
 
@@ -44,19 +71,6 @@ export interface Invitations {
   invitations: Invitation[];
 }
 
-export type Source =
-  | { bound: false }
-  | {
-      bound: true;
-      remote: string;
-      allowed_refs: string[];
-      pipeline_path: string;
-      trust_pinned: boolean;
-      version: number;
-      revoked: boolean;
-      github_repository_id: number | null;
-    };
-
 export interface Secret {
   id: string;
   tenant: string;
@@ -67,6 +81,10 @@ export interface Secret {
   active: boolean;
   created_ms: number;
   updated_ms: number;
+  /** Who set the version that is there now; null when that is not recorded. */
+  updated_by: string | null;
+  /** When a job last got it; null for never. */
+  last_used_ms: number | null;
 }
 
 export interface Secrets {
@@ -215,12 +233,40 @@ export interface AdmissionPolicy {
   installation_binding: "super_admin_only" | "tenant_admins";
 }
 
+/** The deployment's settings that take effect without a restart. */
+export interface PlatformSettings {
+  placement_order: "fastest" | "priority";
+  source_destinations: string[];
+  /** "example.com=acme", or a domain whose organization is named after it. */
+  auto_join: string[];
+  runners: { classes: string[]; group_id: number };
+  backup: { interval_secs: number; keep: number };
+  storage: {
+    /** 0 is no limit. */
+    quota_bytes: number;
+    /** Null follows the size of the disk, 0 is no limit. */
+    tenant_quota_bytes: number | null;
+    personal_quota_bytes: number | null;
+    soft_percent: number;
+    hard_percent: number;
+    log_retention_secs: number;
+    artifact_retention_secs: number;
+    run_artifact_bytes: number;
+  };
+}
+
+export interface Settings {
+  settings: PlatformSettings;
+  defaults: PlatformSettings;
+  /** What a quota of null means on this disk. */
+  sized: { tenant_quota_bytes: number; personal_quota_bytes: number };
+}
+
 export interface Pool {
   id: string;
   name: string;
   kind: "shared" | "dedicated";
   owner: string | null;
-  active: boolean;
   grants: string[];
   workers: number;
 }
@@ -295,9 +341,12 @@ export interface Backups {
 }
 
 export interface PlatformAudit {
-  events: { seq: number; at_ms: number; event: string; actor: string | null; subject: string | null; host_local: boolean; detail: string | null }[];
+  events: { seq: number; at_ms: number; event: string; actor: string | null; subject: string | null; /** Missing from a controller that tells only the IDs. */ actor_name?: string | null; subject_name?: string | null; host_local: boolean; detail: string | null }[];
   next: number | null;
 }
+
+/** `egress`: jobs may use the network, and the worker has the label `egress`. */
+export type JobNetwork = "none" | "egress";
 
 /** What the platform approved for a machine. Null is no ceiling. */
 export interface HostPolicy {

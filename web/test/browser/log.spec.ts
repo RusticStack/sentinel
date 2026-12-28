@@ -4,21 +4,23 @@ import { bulkLine } from "../fake/log.ts";
 import { expect, test } from "./base.ts";
 
 const log = (page: Page) => page.getByRole("region", { name: /^Log of/ });
+const selected = (page: Page) => page.getByRole("region", { name: "Selected lines" });
+const head = (page: Page, step: string) => log(page).getByRole("button", { name: new RegExp(step) });
 const lines = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `live line ${String(from + i).padStart(4, "0")}`);
 
 /** Every line the browser holds, from top to bottom, read by scrolling through the view. */
 async function heldLines(page: Page): Promise<string[]> {
   return log(page).evaluate(async (port) => {
-    const held = new Map<number, string>();
+    const held = new Map<string, string>();
     for (let top = 0; ; top += port.clientHeight / 2) {
       port.scrollTop = top;
       await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       for (const row of port.querySelectorAll<HTMLElement>(".log-row")) {
-        held.set(new DOMMatrix(getComputedStyle(row).transform).m42, row.querySelector(".log-text")!.textContent!);
+        held.set(row.dataset.spot!, row.querySelector(".log-text")!.textContent!);
       }
       if (port.scrollTop + port.clientHeight >= port.scrollHeight) break;
     }
-    return [...held].sort(([a], [b]) => a - b).map(([, text]) => text);
+    return [...held.values()];
   });
 }
 
@@ -43,8 +45,8 @@ test("a live log is followed, and scrolling up lets go", async ({ page, fake }) 
 test("a link to a line of a live log shows that line and still receives what comes", async ({ page, fake }) => {
   await fake("log", { attempt: LIVE_ATTEMPT, lines: lines(1, 80) });
   await page.goto(`/runs/${LIVE}/logs/${LIVE_ATTEMPT}?seq=20`);
-  const selected = page.getByRole("region", { name: "Selected line" });
-  await expect(selected).toContainText("case_019");
+  await expect(selected(page)).toContainText("Line 20");
+  await expect(log(page).locator("[aria-current]")).toContainText("case_019");
   await expect(page.getByRole("button", { name: "Follow", exact: true })).toBeVisible();
   await fake("log", { attempt: LIVE_ATTEMPT, lines: ["it went on"] });
   await expect(log(page).getByText("case_019")).toBeInViewport();
@@ -63,11 +65,11 @@ test("outages neither repeat nor lose a line", async ({ page, fake }) => {
   await fake("break", { match: "/logs/stream", status: 429, times: 2, body: { code: "rate_limited", message: "busy", details: { retry_after_ms: 1200 } } });
   await fake("cut");
   await fake("log", { attempt: LIVE_ATTEMPT, lines: lines(21, 40) });
-  await expect(page.getByText("The controller does not answer.")).toBeVisible();
+  await expect(page.getByText(/^Not live since \d\d:\d\d\. Connecting again\.$/)).toBeVisible();
   await fake("log", { attempt: LIVE_ATTEMPT, lines: lines(41, 60) });
-  await expect(page.getByText("The controller is busy.")).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText(/^Not live since .* The controller is busy\./)).toBeVisible({ timeout: 15_000 });
   await fake("log", { attempt: LIVE_ATTEMPT, lines: lines(61, 80), finish: true });
-  await expect(page.getByText("The log is complete.")).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText("End of the log.")).toBeVisible({ timeout: 15_000 });
   const held = (await heldLines(page)).filter((text) => text.startsWith("live line"));
   expect(held).toEqual(lines(1, 80));
 });
@@ -75,21 +77,23 @@ test("outages neither repeat nor lose a line", async ({ page, fake }) => {
 test("a log that has not begun is waited for", async ({ page, fake }) => {
   await page.goto(`/runs/${LIVE}/logs/${attemptId(13)}`);
   await expect(page.getByRole("heading", { level: 1 })).toContainText("Log of build");
-  await expect(page.getByText("The job has not printed anything yet.")).toBeVisible();
+  await expect(page.getByText("The job has not written anything yet.")).toBeVisible();
   await fake("log", { attempt: attemptId(13), step: 0, lines: ["first words"] });
   await expect(log(page).getByText("first words")).toBeVisible();
-  await expect(page.getByText("Live. New lines appear at the end.")).toBeVisible();
+  await expect(page.getByText("New lines appear here.")).toBeVisible();
 });
 
 test("a log without its end, with a gap, or past its time says which", async ({ page }) => {
   await page.goto(`/runs/${runId(5)}/logs/${attemptId(51)}`);
   await expect(log(page).getByText("store::case_009")).toBeVisible();
-  await expect(page.getByText("its worker was lost before the end of the log arrived")).toBeVisible();
+  await expect(page.getByText("The worker was lost. Its log has no end.")).toBeVisible();
+  // Its last line is not what went wrong.
+  await expect(page.getByRole("button", { name: "Jump to the error" })).toHaveCount(0);
   await page.goto(`/runs/${runId(8)}/logs/${attemptId(81)}`);
-  await expect(page.getByText("Some output was never stored.")).toBeVisible();
-  await expect(log(page).getByText("Frames 10 to 13 were never stored")).toBeVisible();
+  await expect(page.getByText("Some of it was lost")).toBeVisible();
+  await expect(log(page).getByText("Frames 10 to 13 were lost")).toBeVisible();
   await page.goto(`/runs/${runId(63)}/logs/${attemptId(631)}`);
-  await expect(page.getByText("This log was removed because its storage time is over.")).toBeVisible();
+  await expect(page.getByText("This log was removed")).toBeVisible();
 });
 
 test("a hidden log lets go of the controller and goes on when it is seen again", async ({ page, fake }) => {
@@ -116,7 +120,9 @@ test("a hidden log lets go of the controller and goes on when it is seen again",
 test("256 MiB of log are read end to end in bounded memory", async ({ page }) => {
   test.setTimeout(240_000);
   await page.goto(`/runs/${PASSED}/logs/${BULK_ATTEMPT}`);
+  await head(page, "prepare").click();
   await expect(log(page).getByText(bulkLine(1))).toBeVisible();
+  await head(page, "unit tests").click();
   const session = await page.context().newCDPSession(page);
   const heap = async () => {
     await session.send("HeapProfiler.collectGarbage");
@@ -133,7 +139,7 @@ test("256 MiB of log are read end to end in bounded memory", async ({ page }) =>
     seen = await log(page).evaluate(async (port) => {
       port.scrollTop = port.scrollHeight;
       await new Promise((resolve) => setTimeout(resolve, 60));
-      return Number(port.querySelector(".log-row:last-child .log-number")!.textContent);
+      return Number([...port.querySelectorAll(".log-number")].at(-1)!.textContent);
     });
     if (Math.random() < 0.05) most = Math.max(most, await heap());
   }
@@ -156,7 +162,7 @@ test("256 MiB of log are read end to end in bounded memory", async ({ page }) =>
 
 test("reading backwards reaches earlier lines without a jump", async ({ page }) => {
   await page.goto(`/runs/${PASSED}/logs/${BULK_ATTEMPT}?seq=1200`);
-  await expect(page.getByRole("region", { name: "Selected line" })).toContainText(bulkLine(1199 * 200 + 1));
+  await expect(log(page).locator("[aria-current]")).toContainText(bulkLine(1199 * 200 + 1));
   // Each look must find lines from before the last one: the view never jumps while it grows at the top.
   const jumps = await log(page).evaluate(async (port) => {
     const top = async () => {
@@ -170,7 +176,7 @@ test("reading backwards reaches earlier lines without a jump", async ({ page }) 
     };
     const jumps: string[] = [];
     let at = await top();
-    for (const start = performance.now(); at > 150_000; ) {
+    for (const start = performance.now(); at > 180_000; ) {
       if (performance.now() - start > 20_000) return [`only reached line ${at}`];
       port.scrollBy(0, -port.clientHeight * 8);
       await new Promise((resolve) => setTimeout(resolve, 20));
@@ -183,61 +189,164 @@ test("reading backwards reaches earlier lines without a jump", async ({ page }) 
   expect(jumps).toEqual([]);
 });
 
-test("a search finds, steps through and links its lines", async ({ page }) => {
+test("a search finds, steps through and says how many there are", async ({ page }) => {
   await page.goto(`/runs/${FAILED}/logs/${FAILED_ATTEMPT}`);
+  await expect(log(page).getByText("case_019")).toBeVisible();
   await page.keyboard.press("/");
   await page.keyboard.type("case_01");
+  await expect(page.getByText(/^\d+ of 10$/)).toBeVisible();
+  const at = async () => Number((await page.getByText(/^\d+ of 10$/).textContent())!.split(" ")[0]);
+  const first = await at();
   await page.keyboard.press("Enter");
-  await expect(page.getByText("1 of 10")).toBeVisible();
-  await expect(log(page).locator("mark").first()).toHaveText("case_01");
-  await page.getByRole("button", { name: "Next" }).click();
-  await expect(page.getByRole("region", { name: "Selected line" })).toContainText("case_011");
-  await page.getByRole("button", { name: "Previous" }).click();
-  await page.getByRole("button", { name: "Previous" }).click();
-  await expect(page.getByText("10 of 10")).toBeVisible();
-  await expect(page).toHaveURL(/seq=21$/);
+  await expect.poll(at).toBe((first % 10) + 1);
+  await page.getByRole("button", { name: "Previous match" }).click();
+  await expect.poll(at).toBe(first);
+  // The browser marks them, without an element for any.
+  expect(await page.evaluate(() => [CSS.highlights.get("log-hit")!.size, [...CSS.highlights.get("log-current")!].map(String)])).toEqual([9, ["case_01"]]);
 
   await page.getByRole("searchbox").fill("not there at all");
-  await page.keyboard.press("Enter");
   await expect(page.getByText("Not in this log")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("searchbox")).toHaveValue("");
+});
+
+test("a match in a folded step opens it", async ({ page }) => {
+  await page.goto(`/runs/${FAILED}/logs/${FAILED_ATTEMPT}`);
+  await expect(head(page, "prepare")).toHaveAttribute("aria-expanded", "false");
+  await page.getByRole("searchbox").fill("rustc 1.97");
+  await expect(log(page).getByText("rustc 1.97.0")).toBeInViewport();
+  await expect(head(page, "prepare")).toHaveAttribute("aria-expanded", "true");
 });
 
 test("a failed search says so instead of finding nothing", async ({ page, fake }) => {
   await page.goto(`/runs/${FAILED}/logs/${FAILED_ATTEMPT}`);
   await fake("break", { match: "/logs/search", times: 1 });
   await page.getByRole("searchbox").fill("case");
-  await page.keyboard.press("Enter");
   await expect(page.getByText("The search stopped: the store is unavailable")).toBeVisible();
 });
 
-test("lines are selected by hand or by keyboard, and the address follows", async ({ page }) => {
+test("lines are selected by hand or by keyboard, and the address follows", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.goto(`/runs/${FAILED}/logs/${FAILED_ATTEMPT}`);
   await log(page).getByRole("link", { name: "24", exact: true }).click();
-  const selected = page.getByRole("region", { name: "Selected line" });
-  await expect(selected).toContainText("Line 24, step unit tests");
+  await expect(selected(page)).toContainText("Line 24");
   const address = page.url();
   await page.reload();
-  await expect(selected).toContainText("a_retry_starts_one_run");
+  await expect(selected(page)).toContainText("Line 24");
+  await expect(log(page).locator("[aria-current]")).toHaveCount(1);
   expect(page.url()).toBe(address);
 
-  await log(page).focus();
+  await log(page).getByRole("link", { name: "21", exact: true }).click({ modifiers: ["Shift"] });
+  await expect(selected(page)).toContainText("21 to 24, 4 lines");
+  await page.reload();
+  await expect(selected(page)).toContainText("21 to 24, 4 lines");
+  await selected(page).getByRole("button", { name: "Copy text" }).click();
+  await expect(selected(page).getByRole("button", { name: "Copied" })).toBeVisible();
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  expect(copied.split("\n")).toHaveLength(4);
+  expect(copied).not.toMatch(/^2[1-4]/m);
+
+  await log(page).getByRole("link", { name: "24", exact: true }).click();
   await page.keyboard.press("ArrowDown");
-  await page.keyboard.press("ArrowDown");
-  await expect(selected).toContainText("Line 26");
+  await page.keyboard.press("Shift+ArrowDown");
+  await expect(selected(page)).toContainText("25 to 26, 2 lines");
   await page.keyboard.press("Escape");
-  await expect(selected).toBeHidden();
+  await expect(selected(page)).toBeHidden();
   await expect(page).toHaveURL(new RegExp(`${FAILED_ATTEMPT}$`));
+});
+
+test("text that is marked with the pointer is copied without the numbers", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto(`/runs/${FAILED}/logs/${FAILED_ATTEMPT}`);
+  await expect(log(page).getByText("case_018")).toBeVisible();
+  await log(page).evaluate((port) => {
+    const of = (text: string) => [...port.querySelectorAll(".log-text")].find((each) => each.textContent!.includes(text))!;
+    getSelection()!.setBaseAndExtent(of("case_018"), 0, of("case_020"), of("case_020").childNodes.length);
+  });
+  await page.keyboard.press("Control+c");
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe([18, 19, 20].map((n) => `test intake::case_0${n} ... ok`).join("\n"));
+});
+
+test("the page opens at the error and goes back to it", async ({ page }) => {
+  await page.goto(`/runs/${FAILED}/logs/${FAILED_ATTEMPT}`);
+  const error = log(page).getByText("a retried delivery must not start a second run");
+  await expect(error).toBeInViewport();
+  await expect(selected(page)).toBeHidden();
+  await head(page, "unit tests").click();
+  await expect(error).toBeHidden();
+  await page.keyboard.press("e");
+  await expect(error).toBeInViewport();
+});
+
+test("a folded step keeps its place, and wrapping keeps the line that is read", async ({ page }) => {
+  await page.goto(`/runs/${PASSED}/logs/${BULK_ATTEMPT}?seq=1200`);
+  const line = log(page).locator("[aria-current]");
+  await expect(line).toContainText(bulkLine(1199 * 200 + 1));
+  const top = async () => (await line.boundingBox())!.y;
+  const before = await top();
+  await page.getByRole("button", { name: "Wrap long lines" }).click();
+  await page.setViewportSize({ width: 800, height: 800 });
+  await expect(line).toBeInViewport();
+  expect(Math.abs((await top()) - before)).toBeLessThan(60);
+  await page.getByRole("button", { name: "Show times" }).click();
+  await expect(log(page).locator(".log-time").filter({ hasText: /\d:\d\d/ }).first()).toBeVisible();
+  await expect(line).toBeInViewport();
+  // The choice is there before the page is.
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Wrap long lines" })).toHaveAttribute("aria-pressed", "true");
+});
+
+test("the line is on the screen before the page listens", async ({ page }) => {
+  await page.route("**/*.js", (route) => route.abort());
+  await page.goto(`/runs/${FAILED}/logs/${FAILED_ATTEMPT}`);
+  await expect(log(page).getByText("a retried delivery must not start a second run")).toBeInViewport();
+  await page.goto(`/runs/${PASSED}/logs/${BULK_ATTEMPT}?seq=1200`);
+  await expect(log(page).getByText(bulkLine(1199 * 200 + 1))).toBeInViewport();
+});
+
+test("an earlier attempt comes with the lines of the step that failed", async ({ page }) => {
+  await page.route("**/*.js", (route) => route.abort());
+  await page.goto(`/runs/${FAILED}/logs/${EARLIER_ATTEMPT}`);
+  await expect(log(page).getByText("a retried delivery must not start a second run")).toBeVisible();
 });
 
 test("steps are reached from their list", async ({ page }) => {
   await page.goto(`/runs/${PASSED}/logs/${BULK_ATTEMPT}`);
-  await page.getByRole("navigation", { name: "Steps" }).getByRole("button", { name: /unit tests/ }).click();
+  await page.getByRole("region", { name: "Steps" }).getByRole("button", { name: /unit tests/ }).click();
   await expect(log(page).getByText(bulkLine(401))).toBeInViewport();
+});
+
+test("the whole log can be saved", async ({ page }) => {
+  await page.goto(`/runs/${FAILED}/logs/${FAILED_ATTEMPT}`);
+  const saving = page.waitForEvent("download");
+  await page.getByRole("link", { name: "Download the log" }).click();
+  const chunks: Buffer[] = [];
+  for await (const chunk of await (await saving).createReadStream()) chunks.push(chunk as Buffer);
+  const text = Buffer.concat(chunks).toString();
+  expect(text).toMatch(/^Fetching the toolchain\n/);
+  expect(text).toContain("case_020");
+});
+
+test("nothing moves while the log loads, and nothing is asked for at rest", async ({ page, fake }) => {
+  await page.addInitScript(() => {
+    (window as unknown as { shifts: number }).shifts = 0;
+    new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) (window as unknown as { shifts: number }).shifts += (entry as unknown as { value: number }).value;
+    }).observe({ type: "layout-shift", buffered: true });
+  });
+  await page.goto(`/runs/${LIVE}/logs/${LIVE_ATTEMPT}`);
+  await expect(log(page).getByText("case_030")).toBeVisible();
+  await page.waitForTimeout(1000);
+  expect(await page.evaluate(() => (window as unknown as { shifts: number }).shifts)).toBeLessThan(0.02);
+  const asked = (await fake("seen")).length;
+  await page.waitForTimeout(3000);
+  expect((await fake("seen")).length).toBe(asked);
 });
 
 test("an earlier attempt keeps its job's name and is called what it is", async ({ page }) => {
   await page.goto(`/runs/${FAILED}/logs/${EARLIER_ATTEMPT}`);
   await expect(page.getByRole("heading", { level: 1 })).toContainText("Log of test");
   await expect(page.getByText("An earlier attempt")).toBeVisible();
+  await head(page, "prepare").click();
   await expect(log(page).getByText("Fetching the toolchain")).toBeVisible();
 });

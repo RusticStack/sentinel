@@ -253,6 +253,7 @@ fn an_invitation_can_bind_a_tenant_role_and_a_verified_identity() {
     let wrong = registration::register(
         &f.store,
         Applicant::External {
+            tenant: None,
             display_name: "Impostor",
             provider: "github",
             subject: "9999",
@@ -270,6 +271,7 @@ fn an_invitation_can_bind_a_tenant_role_and_a_verified_identity() {
         registration::register(
             &f.store,
             Applicant::External {
+                tenant: None,
                 display_name: "The Octocat",
                 provider: "github",
                 subject: "4242",
@@ -292,7 +294,7 @@ fn an_invitation_can_bind_a_tenant_role_and_a_verified_identity() {
         .unwrap();
     assert_eq!(role, Role::Operator as i64);
     assert!(matches!(
-        sign_in::complete(&f.store, "github", "4242", Policy::default(), at(12)).unwrap(),
+        sign_in::complete(&f.store, "github", "4242", None, Policy::default(), at(12)).unwrap(),
         sign_in::Outcome::SignedIn(_)
     ));
 }
@@ -430,9 +432,9 @@ fn closing_registration_refuses_everyone_new_and_locks_nobody_out() {
         principal: session.principal(),
         stepped_up: true,
     };
-    sign_in::link(&f.store, stepped, "github", "4242", at(33)).unwrap();
+    sign_in::link(&f.store, stepped, "github", "4242", None, at(33)).unwrap();
     assert!(matches!(
-        sign_in::complete(&f.store, "github", "4242", Policy::default(), at(34)).unwrap(),
+        sign_in::complete(&f.store, "github", "4242", None, Policy::default(), at(34)).unwrap(),
         sign_in::Outcome::SignedIn(_)
     ));
 }
@@ -635,24 +637,47 @@ fn an_installation_is_known_but_inactive_until_an_authorized_binding_exists() {
     let installation = f
         .store
         .writer()
-        .write(move |tx| registration::record_installation(tx, "github", "12345", "acme", at(20)))
+        .write(move |tx| {
+            registration::record_installation(
+                tx,
+                sentinel_store::github_app::stand_in(tx)?,
+                "12345",
+                "acme",
+                at(20),
+            )
+        })
         .unwrap();
 
     assert_eq!(
         f.store
-            .read(|conn| registration::installation_tenant(conn, "github", "12345"))
+            .read(|conn| registration::installation_tenant(
+                conn,
+                sentinel_store::github_app::stand_in_id(),
+                "12345"
+            ))
             .unwrap(),
         None
     );
     let again = f
         .store
         .writer()
-        .write(move |tx| registration::record_installation(tx, "github", "12345", "acme", at(21)))
+        .write(move |tx| {
+            registration::record_installation(
+                tx,
+                sentinel_store::github_app::stand_in(tx)?,
+                "12345",
+                "acme",
+                at(21),
+            )
+        })
         .unwrap();
     assert_eq!(again, installation);
     assert!(matches!(
-        f.store
-            .read(|conn| registration::installation_tenant(conn, "github", "99999")),
+        f.store.read(|conn| registration::installation_tenant(
+            conn,
+            sentinel_store::github_app::stand_in_id(),
+            "99999"
+        )),
         Err(Error::NotFound)
     ));
 
@@ -662,7 +687,11 @@ fn an_installation_is_known_but_inactive_until_an_authorized_binding_exists() {
         .unwrap();
     assert_eq!(
         f.store
-            .read(|conn| registration::installation_tenant(conn, "github", "12345"))
+            .read(|conn| registration::installation_tenant(
+                conn,
+                sentinel_store::github_app::stand_in_id(),
+                "12345"
+            ))
             .unwrap(),
         Some(f.tenant)
     );
@@ -692,7 +721,11 @@ fn an_installation_is_known_but_inactive_until_an_authorized_binding_exists() {
         .unwrap();
     assert_eq!(
         f.store
-            .read(|conn| registration::installation_tenant(conn, "github", "12345"))
+            .read(|conn| registration::installation_tenant(
+                conn,
+                sentinel_store::github_app::stand_in_id(),
+                "12345"
+            ))
             .unwrap(),
         None
     );
@@ -723,7 +756,15 @@ fn binding_requires_administering_that_tenant_and_the_policy_to_allow_it() {
     let installation = f
         .store
         .writer()
-        .write(move |tx| registration::record_installation(tx, "github", "12345", "acme", at(20)))
+        .write(move |tx| {
+            registration::record_installation(
+                tx,
+                sentinel_store::github_app::stand_in(tx)?,
+                "12345",
+                "acme",
+                at(20),
+            )
+        })
         .unwrap();
 
     let refused = f.store.writer().write(move |tx| {
@@ -1021,7 +1062,7 @@ fn a_host_local_invitation_is_not_a_way_for_a_platform_administrator_to_join_a_t
     let f = fixture();
     let invitation = host_local_invitation(&f, Role::TenantAdmin);
     let outcome =
-        registration::accept_invitation(&f.store, f.root, &invitation.secret, None, at(20))
+        registration::accept_invitation(&f.store, f.root, None, &invitation.secret, None, at(20))
             .unwrap();
     assert_eq!(outcome, registration::Accepted::Unusable);
     assert_eq!(memberships_of(&f, f.root), 0);
@@ -1033,7 +1074,8 @@ fn a_host_local_invitation_is_not_a_way_for_a_platform_administrator_to_join_a_t
     // The invitation is still there for the person it was issued for.
     let dev = admitted(f.apply_local("dev", Some(&f.invite(Terms::default()).secret)));
     let outcome =
-        registration::accept_invitation(&f.store, dev, &invitation.secret, None, at(21)).unwrap();
+        registration::accept_invitation(&f.store, dev, None, &invitation.secret, None, at(21))
+            .unwrap();
     assert_eq!(outcome, registration::Accepted::Joined(f.tenant));
     assert_eq!(memberships_of(&f, dev), 1);
 }
@@ -1049,7 +1091,7 @@ fn an_invitation_issued_through_a_credential_still_admits_a_platform_administrat
         ..Terms::default()
     });
     let outcome =
-        registration::accept_invitation(&f.store, f.root, &invitation.secret, None, at(20))
+        registration::accept_invitation(&f.store, f.root, None, &invitation.secret, None, at(20))
             .unwrap();
     assert_eq!(outcome, registration::Accepted::Joined(f.tenant));
 }
@@ -1090,7 +1132,8 @@ fn redeeming_an_invitation_moves_the_tenants_authorization_epoch() {
         ..Terms::default()
     });
     assert_eq!(
-        registration::accept_invitation(&f.store, member, &spare.secret, None, at(30)).unwrap(),
+        registration::accept_invitation(&f.store, member, None, &spare.secret, None, at(30))
+            .unwrap(),
         registration::Accepted::AlreadyMember
     );
     assert_eq!(epoch(), joined);

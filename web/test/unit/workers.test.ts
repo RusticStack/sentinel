@@ -14,6 +14,19 @@ test("a worker that two organizations share is one machine", () => {
   assert.deepEqual(machines.map(standingOf), ["offline", "ready", "draining"]);
 });
 
+test("each organization's own jobs on a worker are added up, and a platform administrator's answers are whole already", () => {
+  const answer = (cores: number, jobs: number, of: number, kind?: "shared") => ({
+    pools: [{ id: "pool_1", name: "default", kind, workers: [{ ...workers[0]!, held_attempts: jobs, held: { cpu_millis: cores * 1000, memory_bytes: cores * GIB }, capacity: { cpu_millis: of * 1000, memory_bytes: of * GIB } }] }],
+  });
+  const [own] = merge([answer(3, 1, 16), answer(5, 2, 16)], null, null);
+  assert.deepEqual([own!.work!.held_attempts, loadOf(own!).cpu, loadOf(own!).memory], [3, [8000, 16_000], [8 * GIB, 16 * GIB]]);
+  assert.equal(own!.work!.free, undefined);
+  // Two shares of a machine, both full, are not twice as much as there is.
+  assert.deepEqual(loadOf(merge([answer(4, 1, 4), answer(4, 1, 4)], null, null)[0]!).cpu, [8000, 8000]);
+  const [whole] = merge([answer(12, 3, 16, "shared"), answer(12, 3, 16, "shared")], null, null);
+  assert.deepEqual([whole!.work!.held_attempts, loadOf(whole!).cpu], [3, [12_000, 16_000]]);
+});
+
 test("the platform sees every machine, and says so where it cannot see the work", () => {
   const machines = merge([seenBy("default")], { workers: hosts, upgrade_command: "" }, { pools });
   const spare = machines.find(({ name }) => name === "spare-1")!;

@@ -71,7 +71,6 @@ fn fixture() -> Fixture {
     });
     fs::write(data.join("controller.crt"), b"certificate").unwrap();
     fs::write(data.join("controller.key"), b"private").unwrap();
-    fs::write(data.join("github-sign-in.json"), b"{}").unwrap();
     Fixture {
         dir,
         data,
@@ -308,7 +307,6 @@ fn an_online_backup_verifies_and_restores_byte_for_byte_with_its_key() {
     assert_eq!((restored.objects, restored.manifests), (1, 1));
     assert!(restored.config_files.contains(&"controller.crt".to_owned()));
     assert_eq!(fs::read(fresh.join("controller.key")).unwrap(), b"private");
-    assert_eq!(fs::read(fresh.join("github-sign-in.json")).unwrap(), b"{}");
 
     let store = Store::open(fresh.join("metadata.sqlite"), Durability::Normal).unwrap();
     let objects = Objects::open(&fresh).unwrap();

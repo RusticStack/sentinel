@@ -64,9 +64,11 @@ fn organization(
                 NamespaceKind::Organization,
                 at(1),
             )?;
+            sentinel_store::github_app::stand_in(tx)?;
             let installation = sources_forge::refresh(
                 tx,
                 Snapshot {
+                    app: sentinel_store::github_app::stand_in_id(),
                     external_id: external,
                     account_id: account,
                     login: slug,
@@ -170,7 +172,7 @@ impl Fixture {
             .write(move |tx| {
                 provisioning::insert_human(tx, user, name, false, at(1))?;
                 if let Some(subject) = github {
-                    provisioning::link_verified_identity(tx, user, "github", subject, at(1))?;
+                    provisioning::link_verified_identity(tx, user, "github", subject, None, at(1))?;
                 }
                 Ok(())
             })
@@ -830,7 +832,7 @@ fn an_answer_about_a_different_github_account_is_discarded() {
                 "DELETE FROM external_identities WHERE user_id = ?1",
                 [frank.as_bytes()],
             )?;
-            provisioning::link_verified_identity(tx, frank, "github", "8008", at(31))
+            provisioning::link_verified_identity(tx, frank, "github", "8008", None, at(31))
         })
         .unwrap();
     let outcome = f
@@ -872,7 +874,16 @@ fn an_observation_older_than_a_signed_event_is_superseded_and_writes_nothing() {
     };
     f.store
         .writer()
-        .write(move |tx| github_events::accept(tx, "delivery-s", &[9u8; 32], &removal, at(40)))
+        .write(move |tx| {
+            github_events::accept(
+                tx,
+                sentinel_store::github_app::stand_in_id(),
+                "delivery-s",
+                &[9u8; 32],
+                &removal,
+                at(40),
+            )
+        })
         .unwrap();
     assert_eq!(f.membership(nora), None);
 
@@ -1182,7 +1193,16 @@ fn a_signed_removal_revokes_at_once_and_a_replay_is_a_recorded_no_op() {
         .writer()
         .write({
             let removal = removal.clone();
-            move |tx| github_events::accept(tx, "delivery-1", &digest, &removal, at(50))
+            move |tx| {
+                github_events::accept(
+                    tx,
+                    sentinel_store::github_app::stand_in_id(),
+                    "delivery-1",
+                    &digest,
+                    &removal,
+                    at(50),
+                )
+            }
         })
         .unwrap();
     assert_eq!(first, ("member_removed".to_owned(), false));
@@ -1207,15 +1227,30 @@ fn a_signed_removal_revokes_at_once_and_a_replay_is_a_recorded_no_op() {
         .writer()
         .write({
             let removal = removal.clone();
-            move |tx| github_events::accept(tx, "delivery-1", &digest, &removal, at(70))
+            move |tx| {
+                github_events::accept(
+                    tx,
+                    sentinel_store::github_app::stand_in_id(),
+                    "delivery-1",
+                    &digest,
+                    &removal,
+                    at(70),
+                )
+            }
         })
         .unwrap();
     assert_eq!(replay, ("member_removed".to_owned(), true));
     assert!(f.can_see_tenant(ivy), "a replay must not revoke again");
-    let tampered = f
-        .store
-        .writer()
-        .write(move |tx| github_events::accept(tx, "delivery-1", &[8u8; 32], &removal, at(71)));
+    let tampered = f.store.writer().write(move |tx| {
+        github_events::accept(
+            tx,
+            sentinel_store::github_app::stand_in_id(),
+            "delivery-1",
+            &[8u8; 32],
+            &removal,
+            at(71),
+        )
+    });
     assert!(matches!(tampered, Err(Error::Conflict)));
 }
 
@@ -1238,7 +1273,16 @@ fn membership_events_of_another_installation_or_an_unbacked_tenant_touch_nothing
         .writer()
         .write({
             let event = event.clone();
-            move |tx| github_events::accept(tx, "d-unbacked", &[1u8; 32], &event, at(50))
+            move |tx| {
+                github_events::accept(
+                    tx,
+                    sentinel_store::github_app::stand_in_id(),
+                    "d-unbacked",
+                    &[1u8; 32],
+                    &event,
+                    at(50),
+                )
+            }
         })
         .unwrap();
     assert_eq!(outcome.0, "not_github_backed");
@@ -1255,7 +1299,16 @@ fn membership_events_of_another_installation_or_an_unbacked_tenant_touch_nothing
     let outcome = f
         .store
         .writer()
-        .write(move |tx| github_events::accept(tx, "d-foreign", &[2u8; 32], &foreign, at(60)))
+        .write(move |tx| {
+            github_events::accept(
+                tx,
+                sentinel_store::github_app::stand_in_id(),
+                "d-foreign",
+                &[2u8; 32],
+                &foreign,
+                at(60),
+            )
+        })
         .unwrap();
     assert_eq!(outcome.0, "not_github_backed");
     assert!(f.membership(jack).is_some());
@@ -1684,7 +1737,7 @@ fn a_platform_administrator_is_derived_as_a_member_only_when_github_confirms_the
     f.store
         .writer()
         .write(move |tx| {
-            provisioning::link_verified_identity(tx, root, "github", "9009", at(1))?;
+            provisioning::link_verified_identity(tx, root, "github", "9009", None, at(1))?;
             github_members::hint(tx, tenant, Some(9009), at(20))
         })
         .unwrap();

@@ -4,7 +4,10 @@ use std::{
 };
 
 use sentinel_auth::{cookie, oauth as forms, secret::Digest};
-use sentinel_core::{RepoId, TenantId, UnixMillis, UserId, auth::Scopes};
+use sentinel_core::{
+    RepoId, TenantId, UnixMillis, UserId,
+    auth::{Principal, Scopes},
+};
 use sentinel_protocol::{error::ErrorCode, limits::MAX_OAUTH_FORM_BYTES};
 use sentinel_store::{
     Error as StoreError, auth as authz, local_auth,
@@ -92,8 +95,8 @@ pub(crate) fn page(state: &State, request: &mut Request, method: &str, query: &s
         };
         let github = state
             .github
-            .get()
-            .map(|g| (g.start_url.as_str(), here.as_str()));
+            .shared_start()
+            .map(|start| (start, here.as_str()));
         return Ok(html::sign_in_page(
             &state.oauth.login_url,
             github,
@@ -313,7 +316,7 @@ fn submit(state: &State, request: &mut Request, who: &Identity, csrf: &Digest) -
     let decision = match form.get("action") {
         Some("deny") => Decision::Deny,
         Some("approve") => {
-            let (tenant, repo) = match narrowing(state, who.user, &form) {
+            let (tenant, repo) = match narrowing(state, who.principal, &form) {
                 Ok(narrowing) => narrowing,
                 Err(Narrowing::Refused) => {
                     // One answer for what is missing and what is not visible, and it counts as a guess: the form must
@@ -385,7 +388,7 @@ enum Narrowing {
 
 fn narrowing(
     state: &State,
-    user: UserId,
+    principal: Principal,
     form: &Form,
 ) -> Result<(Option<TenantId>, Option<RepoId>), Narrowing> {
     let (slug, name) = (form.get("tenant"), form.get("repo"));
@@ -401,7 +404,7 @@ fn narrowing(
     };
     match state
         .store
-        .read(|c| authz::narrowing_by_name(c, user, slug, name))
+        .read(|c| authz::narrowing_by_name(c, principal, slug, name))
     {
         Ok((tenant, repo)) => Ok((Some(tenant), repo)),
         Err(StoreError::NotFound) => Err(Narrowing::Refused),

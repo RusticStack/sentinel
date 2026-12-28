@@ -240,10 +240,8 @@ fn the_vertical_slice_survives_cancel_network_loss_and_controller_restart() {
         controller: controller.as_ref().unwrap().handle(),
         secret_key: None,
         sessions: local_auth::Policy::default(),
-        github_webhook_secret: None,
         intake: None,
         public_url: None,
-        github_sign_in: None,
         trusted_proxies: sentinel_api::TrustedProxy::loopback(),
     })
     .unwrap();

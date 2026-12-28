@@ -4,7 +4,7 @@
 # Served by a Sentinel controller, the same to everyone; it holds no secret. It downloads the controller's own
 # worker release, checks it against the digest below, and hands over to the installer inside it. Run it as root:
 #
-#   sh install.sh install [--name NAME] [--with-packages] < file-with-the-enrollment-secret
+#   sh install.sh install [--name NAME] [--job-network none|egress] [--with-packages] < file-with-the-enrollment-secret
 #   sh install.sh upgrade
 #   sh install.sh uninstall [--keep-data]
 #
@@ -46,7 +46,7 @@ main() {
     case ${1:-} in
         install | upgrade | uninstall) ;;
         *)
-            echo "usage: sh $0 install [--name NAME] [--with-packages] | upgrade | uninstall [--keep-data]" >&2
+            echo "usage: sh $0 install [--name NAME] [--job-network none|egress] [--with-packages] | upgrade | uninstall [--keep-data]" >&2
             exit 2
             ;;
     esac

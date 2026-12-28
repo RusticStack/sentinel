@@ -5,7 +5,7 @@ import { Link } from "./link";
 /** The frame of a page: where it is, what it is called, and what can be done to it as a whole. */
 export function Page({ title, trail = [], action, children }: { title: ReactNode; /** The pages above this one. */ trail?: { label: string; href: Route }[]; action?: ReactNode; children: ReactNode }) {
   return (
-    <main id="main" className="mx-auto max-w-page px-4 py-6 lg:px-6">
+    <div className="mx-auto max-w-page px-4 py-6 lg:px-6">
       {trail.length ? (
         <nav aria-label="Breadcrumb" className="mb-1 text-small text-quiet">
           {trail.map(({ label, href }) => (
@@ -23,7 +23,7 @@ export function Page({ title, trail = [], action, children }: { title: ReactNode
         {action}
       </div>
       {children}
-    </main>
+    </div>
   );
 }
 

@@ -99,10 +99,8 @@ pub fn deployment_under(path: Option<&str>) -> Deployment {
         controller: controller.handle(),
         secret_key: None,
         sessions: local_auth::Policy::default(),
-        github_webhook_secret: None,
         intake: None,
         public_url: public_url.clone(),
-        github_sign_in: None,
         trusted_proxies: sentinel_api::TrustedProxy::loopback(),
     };
     let server =

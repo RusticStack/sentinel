@@ -131,7 +131,14 @@ fn an_operator_releases_an_installation_so_another_tenant_can_bind_it() {
                     now,
                 )?;
             }
-            let id = registration::record_installation(tx, "github", "12345", "octo-org", now)?;
+            sentinel_store::github_app::stand_in(tx)?;
+            let id = registration::record_installation(
+                tx,
+                sentinel_store::github_app::stand_in_id(),
+                "12345",
+                "octo-org",
+                now,
+            )?;
             registration::bind_installation_trusted(tx, id, first, now)?;
             Ok(id)
         })

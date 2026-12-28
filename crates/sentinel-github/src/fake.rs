@@ -79,16 +79,22 @@ struct Pending {
 #[derive(Default)]
 struct Inner {
     browser: Option<Account>,
-    codes: HashMap<String, (Account, String)>,
+    /// By code: who signed in, the redirect address, and the OAuth client it was given to where a browser asked.
+    codes: HashMap<String, (Account, String, Option<String>)>,
+    /// The client secret of each App made through the web pages or named by a test. Any other client has the fake's own.
+    clients: HashMap<String, String>,
     tokens: HashMap<String, Account>,
     received: Vec<String>,
     /// App manifest codes and the conversion each returns once.
     manifests: HashMap<String, String>,
-    /// `GET /app/installations/{id}` bodies, answered to any App JWT.
+    /// `GET /app/installations/{id}` bodies. One that names its `app_id` answers that App alone and is a 404 to
+    /// every other, as on GitHub.
     installations: HashMap<u64, String>,
     users: HashMap<u64, String>,
     memberships: HashMap<(String, String), String>,
     app: Option<String>,
+    /// `GET /app` by App, for tests with several; any other gets `app`.
+    apps: HashMap<u64, String>,
     /// Sequence for authorization codes.
     serial: u64,
     blueprint: Option<Blueprint>,
@@ -190,7 +196,7 @@ impl FakeGithub {
         let code = format!("ghcode{:016x}", rand_u64());
         self.lock()
             .codes
-            .insert(code.clone(), (account, redirect_uri.to_owned()));
+            .insert(code.clone(), (account, redirect_uri.to_owned(), None));
         code
     }
 
@@ -227,6 +233,15 @@ impl FakeGithub {
 
     pub fn set_app(&self, body: &str) {
         self.lock().app = Some(body.to_owned());
+    }
+
+    /// One of several Apps: what `GET /app` answers to its key, and the secret of its OAuth client.
+    pub fn add_app(&self, id: u64, body: &str, client_id: &str, client_secret: &str) {
+        let mut state = self.lock();
+        state.apps.insert(id, body.to_owned());
+        state
+            .clients
+            .insert(client_id.to_owned(), client_secret.to_owned());
     }
 
     /// The App the web pages create when a posted manifest is confirmed.
@@ -370,6 +385,22 @@ fn encode(value: &str) -> String {
 
 type Answer = (u16, Option<String>, String);
 
+/// The App an App JWT names as its issuer.
+fn issuer(jwt: &str) -> Option<u64> {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let claims = URL_SAFE_NO_PAD.decode(jwt.split('.').nth(1)?).ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&claims).ok()?;
+    claims["iss"].as_str()?.parse().ok()
+}
+
+/// The installation, when it is of the App that asks.
+fn own_installation(state: &Inner, id: &str, app: Option<u64>) -> Option<serde_json::Value> {
+    let body = state.installations.get(&id.parse().ok()?)?;
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
+    let owner = body["app_id"].as_u64();
+    (owner.is_none() || owner == app).then_some(body)
+}
+
 fn not_found() -> Answer {
     (404, None, r#"{"message":"Not Found"}"#.to_owned())
 }
@@ -392,6 +423,7 @@ fn app_route(
     let jwt = authorization
         .as_deref()
         .is_some_and(|t| t.starts_with("ey"));
+    let app = authorization.as_deref().and_then(issuer);
     Some(match parts.as_slice() {
         ["app-manifests", code, "conversions"] if post => {
             if authorization.is_some() {
@@ -402,39 +434,26 @@ fn app_route(
                 None => not_found(),
             }
         }
-        ["app"] if get && jwt => match &state.app {
+        ["app"] if get && jwt => match app
+            .and_then(|id| state.apps.get(&id))
+            .or(state.app.as_ref())
+        {
             Some(app) => (200, None, app.clone()),
             None => not_found(),
         },
-        ["app", "installations", id] if get && jwt => {
-            match id
-                .parse()
-                .ok()
-                .and_then(|id: u64| state.installations.get(&id))
-            {
-                Some(found) => (200, None, found.clone()),
-                None => not_found(),
-            }
-        }
+        ["app", "installations", id] if get && jwt => match own_installation(state, id, app) {
+            Some(found) => (200, None, found.to_string()),
+            None => not_found(),
+        },
         ["app", "installations", id, "access_tokens"] if post && jwt => {
-            let known = id
-                .parse()
-                .ok()
-                .is_some_and(|id: u64| state.installations.contains_key(&id));
-            if !known {
+            let Some(installation) = own_installation(state, id, app) else {
                 return Some(not_found());
-            }
+            };
             let asked: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
             let expires = (time::OffsetDateTime::now_utc() + time::Duration::hours(1))
                 .format(&time::format_description::well_known::Rfc3339)
                 .expect("format expiry");
             let token = format!("ghs_{:016x}{:016x}", rand_u64(), rand_u64());
-            let installation: serde_json::Value = id
-                .parse()
-                .ok()
-                .and_then(|id: u64| state.installations.get(&id))
-                .and_then(|body| serde_json::from_str(body).ok())
-                .unwrap_or_default();
             let mut permissions = asked["permissions"].clone();
             let level = |access: Option<&str>| match access {
                 Some("admin") => 3,
@@ -767,6 +786,16 @@ fn confirm_create(state: &mut Inner, body: &str, port: u16) -> Reply {
     let setup = setup.to_owned();
     state.setup_url = Some(setup);
     state.asked = pending.manifest["default_permissions"].clone();
+    let mut described: serde_json::Value = serde_json::from_str(&conversion).unwrap_or_default();
+    if let Some(described) = described.as_object_mut() {
+        for secret in ["client_secret", "webhook_secret", "pem"] {
+            described.remove(secret);
+        }
+    }
+    state.apps.insert(blueprint.id, described.to_string());
+    state
+        .clients
+        .insert(blueprint.client_id.clone(), blueprint.client_secret.clone());
     state.manifests.insert(code, conversion);
     Reply::redirect(location)
 }
@@ -921,9 +950,10 @@ fn serve(
             Some(account) => {
                 let code = format!("ghcode{:08x}{:016x}", state.serial, rand_u64());
                 state.serial += 1;
-                state
-                    .codes
-                    .insert(code.clone(), (account, redirect.clone()));
+                state.codes.insert(
+                    code.clone(),
+                    (account, redirect.clone(), q.get("client_id").cloned()),
+                );
                 format!("{redirect}?code={}&state={}", encode(&code), encode(&st))
             }
             None => format!("{redirect}?error=access_denied&state={}", encode(&st)),
@@ -933,9 +963,15 @@ fn serve(
         let form = params(&body);
         let code = form.get("code").cloned().unwrap_or_default();
         let redirect = form.get("redirect_uri").cloned().unwrap_or_default();
+        let client = form.get("client_id").cloned().unwrap_or_default();
+        let secret = state.clients.get(&client).map_or(secret, String::as_str);
         let secret_ok = form.get("client_secret").map(String::as_str) == Some(secret);
         let json = match state.codes.remove(&code) {
-            Some((account, bound)) if secret_ok && bound == redirect => {
+            Some((account, bound, given))
+                if secret_ok
+                    && bound == redirect
+                    && given.as_ref().is_none_or(|given| *given == client) =>
+            {
                 let token = format!("gho_{:016x}{:016x}", rand_u64(), rand_u64());
                 state.tokens.insert(token.clone(), account);
                 format!(r#"{{"access_token":"{token}","token_type":"bearer","scope":""}}"#)

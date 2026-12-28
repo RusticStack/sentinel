@@ -359,18 +359,21 @@ until [ -s "$dir/netns.pid" ]; do
 	fi
 	sleep 0.005
 done
+# AppArmor and SELinux let the pasta of a distribution write to the runtime directory and not to the VM's.
+pid=$XDG_RUNTIME_DIR/sentinel-pasta.$$
 if ! pasta --quiet --config-net --ipv4-only --no-map-gw --no-dhcp --no-ndp --no-ra --no-dhcpv6 \
-	-t none -u none -T none -U none --dns-forward 192.0.2.53 --pid "$dir/pasta.pid" "$(cat "$dir/netns.pid")"; then
+	-t none -u none -T none -U none --dns-forward 192.0.2.53 --pid "$pid" "$(cat "$dir/netns.pid")"; then
 	echo "sentinel: pasta could not attach to the VM's network namespace" >&2
 	kill "$inner" 2>/dev/null
 	wait "$inner"
+	rm -f "$pid"
 	exit 1
 fi
+pasta=$(cat "$pid")
+rm -f "$pid"
 wait "$inner"
 rc=$?
-if [ -s "$dir/pasta.pid" ]; then
-	kill "$(cat "$dir/pasta.pid")" 2>/dev/null
-fi
+kill "$pasta" 2>/dev/null
 exit "$rc"
 "#;
 
