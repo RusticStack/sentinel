@@ -42,6 +42,9 @@ pub fn run(command: WorkerHostCommand) -> Result<()> {
     match command {
         WorkerHostCommand::Enroll(_) => unreachable!("handled above"),
         WorkerHostCommand::Install(args) => install::install(&layout, &mut host, &args),
+        WorkerHostCommand::JobNetwork(args) => {
+            install::set_job_network(&layout, &mut host, args.network, args.with_packages)
+        }
         WorkerHostCommand::Upgrade(args) => install::upgrade(&layout, &mut host, &args),
         WorkerHostCommand::Rollback => release::rollback(&layout, &mut host, &install::Worker),
         WorkerHostCommand::Uninstall(args) => {

@@ -257,14 +257,8 @@ fn deployment() -> Deployment {
         controller: controller.handle(),
         secret_key: Some(key),
         sessions: local_auth::Policy::default(),
-        github_webhook_secret: None,
         intake: None,
         public_url: None,
-        github_sign_in: Some(sentinel_api::GithubSignIn {
-            client_id: "Iv1.0123456789abcdef".into(),
-            client_secret: "not-a-real-secret".into(),
-            endpoints: sentinel_github::oauth::Endpoints::github(),
-        }),
         trusted_proxies: sentinel_api::TrustedProxy::loopback(),
     })
     .unwrap();

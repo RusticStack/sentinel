@@ -1,39 +1,20 @@
 "use client";
-import { useRouter } from "next/navigation";
-import { slugProblem } from "@/lib/fields";
-import { organizationHref } from "@/lib/places";
-import { Button } from "@/ui/button";
-import { Field } from "@/ui/field";
-import { type Problems, useForm } from "@/ui/form";
-import { Form } from "@/ui/form-parts";
-import { useChange, why } from "@/ui/use-change";
+import { type ComponentProps, lazy, Suspense, useState } from "react";
+import { Button } from "@/components/ui/button";
 
-/** Created by an administrator of the platform for somebody else, so it starts without members. */
-export function CreateOrganization() {
-  const router = useRouter();
-  const { busy, send } = useChange();
-  const { form, problems } = useForm(submit);
+const load = () => import("./create-dialog");
+const CreateDialog = lazy(load);
 
-  async function submit(values: Record<string, string>): Promise<Problems | void> {
-    const slug = (values.slug ?? "").trim();
-    const wrong = slugProblem(slug);
-    if (wrong) return { slug: wrong };
-    const result = await send("create", "/api/v1/admin/tenants", { body: { slug } }, `${slug} is created.`);
-    if (result.ok) return router.push(organizationHref(slug, "members"));
-    const { error } = result;
-    if (error.status === 409) return { slug: "This name is taken." };
-    if (error.status === 400) return { slug: "This name is reserved or not allowed." };
-    return { form: why(error) };
-  }
-
+export function CreateOrganization({ size }: Pick<ComponentProps<typeof Button>, "size">) {
+  const [open, setOpen] = useState(false);
   return (
-    <Form {...form} label="Create an organization" error={problems.form}>
-      <Field label="Name" hint="2 to 63 lowercase letters, digits and hyphens. It is part of addresses and cannot be changed." error={problems.slug} className="max-w-sm">
-        {(wiring) => <input {...wiring} name="slug" autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={63} className="field" />}
-      </Field>
-      <Button type="submit" busy={busy === "create"}>
-        {busy === "create" ? "Creating…" : "Create organization"}
+    <>
+      <Button variant="primary" size={size} aria-haspopup="dialog" onPointerEnter={load} onFocus={load} onClick={() => setOpen(true)}>
+        <span>
+          Create<span className={size === "sm" ? "max-sm:sr-only" : ""}> an organization</span>
+        </span>
       </Button>
-    </Form>
+      <Suspense fallback={null}>{open ? <CreateDialog onClose={() => setOpen(false)} /> : null}</Suspense>
+    </>
   );
 }

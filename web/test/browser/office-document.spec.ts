@@ -16,8 +16,8 @@ const PAGES = [
   "/history/search?repo=acme/app&q=panicked",
   "/history/flaky?repo=acme/app",
   "/organizations",
-  ...["", "/members", "/invitations", "/repositories", "/repositories/app", "/secrets", "/secrets?repo=app", "/service-accounts", `/service-accounts/${BOT}`, "/storage", "/storage?edit=app", "/runner", "/sync", "/activity"].map((section) => `/organizations/acme${section}`),
-  ...["", "/applications", "/registration", "/pools", "/storage", "/audit"].map((section) => `/platform${section}`),
+  ...["", "/members", "/invitations", "/repositories", "/add-repositories", "/add-repositories/git", "/repositories/app", "/repositories/infrastructure", "/repositories/storefront-web", "/secrets", "/secrets?repo=app", "/service-accounts", `/service-accounts/${BOT}`, "/storage", "/storage?edit=app", "/runner", "/runner?repo=app", "/activity"].map((section) => `/organizations/acme${section}`),
+  ...["", "/applications", "/registration", "/pools", "/storage", "/servers", "/audit"].map((section) => `/platform${section}`),
 ];
 
 const RULES = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"];
@@ -39,6 +39,8 @@ for (const theme of ["light", "dark"] as const) {
       for (const width of [360, 768, 1440]) {
         await page.setViewportSize({ width, height: 900 });
         await page.goto(address);
+        // A page without its heading is still being sent.
+        await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
         await page.waitForTimeout(150);
         found.push(...(await judge(page, `${address} at ${width}`)));
       }
@@ -47,21 +49,33 @@ for (const theme of ["light", "dark"] as const) {
   });
 }
 
+const DIALOG = "dialog[open], [role=dialog], [role=alertdialog]";
+
 test("so do their dialogs", async ({ page, fake }) => {
   await fake("office", { admin: true, platform: true, proven: false });
   const found: string[] = [];
-  for (const [address, opener] of [
-    [`/workers/${REMOTE_WORKER}`, "Remove build-1"],
-    ["/organizations/acme/members", "Remove rui"],
-    ["/organizations/acme/secrets", "Repositories that may use NPM_TOKEN"],
-    ["/platform/registration", "Save policy"],
-  ] as const) {
+  for (const [address, opener, entry] of [
+    [`/workers/${REMOTE_WORKER}`, "Actions for build-1", "Remove"],
+    ["/organizations/acme/members", "Add people"],
+    ["/organizations/acme/repositories/app", "Set access"],
+    ["/organizations/acme/repositories/storefront-web", "Change"],
+    ["/organizations/acme/members", "More about Rui Tavares", "Remove from acme"],
+    ["/organizations/acme/secrets", "More about NPM_TOKEN", "Repositories that may use it"],
+    ["/organizations/acme/secrets?repo=app", "Add a secret"],
+    [`/organizations/acme/service-accounts/${BOT}`, "Issue a token"],
+    ["/platform", "Create an organization"],
+    ["/platform", "More about northwind", "Suspend"],
+    ["/platform/pools", "Create a pool"],
+    ["/platform/pools", "Change who may use default"],
+    ["/platform/registration", "Remove example.test"],
+  ] as [string, string, string?][]) {
     await page.setViewportSize({ width: 360, height: 740 });
     await page.goto(address);
     await page.getByRole("button", { name: opener }).click();
-    await expect(page.locator("dialog[open]")).toBeVisible();
+    if (entry) await page.getByRole("menuitem", { name: entry }).click();
+    await expect(page.locator(DIALOG)).toBeVisible();
     await page.waitForTimeout(300);
-    found.push(...(await judge(page, opener, "dialog[open]")));
+    found.push(...(await judge(page, opener, DIALOG)));
   }
   expect(found).toEqual([]);
 });
@@ -89,15 +103,12 @@ test("a form works with the keyboard alone at 360 pixels", async ({ page, fake }
   await fake("office", { admin: true });
   await page.setViewportSize({ width: 360, height: 740 });
   await page.goto("/organizations/acme/members");
-  await page.getByText("Section:").focus();
-  await page.keyboard.press("Enter");
-  await expect(page.getByRole("link", { name: "Service accounts" })).toBeVisible();
   await page.getByRole("link", { name: "Service accounts" }).focus();
   await page.keyboard.press("Enter");
-  await expect(page.getByRole("heading", { name: "Create a service account" })).toBeVisible();
-  // The list of sections is folded again.
-  await expect(page.getByRole("link", { name: "Invitations" })).toBeHidden();
-  await page.getByLabel("Name").focus();
+  await expect(page.getByRole("heading", { name: "Service accounts" })).toBeVisible();
+  await page.getByRole("button", { name: "Create account" }).focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByLabel("Name", { exact: true })).toBeFocused();
   await page.keyboard.type("night-bot");
   await page.keyboard.press("Tab");
   await page.keyboard.press("ArrowUp");

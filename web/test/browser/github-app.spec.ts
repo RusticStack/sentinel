@@ -15,8 +15,8 @@ test("an administrator creates the App on GitHub and finishes it here", async ({
   });
   // Reached by a link: the policy that lets the form out is then the one of the first page.
   await page.goto("/");
-  await page.getByRole("button", { name: "dana" }).click();
-  await page.getByRole("link", { name: "GitHub App" }).click();
+  await page.getByRole("button", { name: "dana account menu" }).click();
+  await page.getByRole("menuitem", { name: "GitHub App" }).click();
   await page.getByRole("button", { name: "Create on GitHub" }).click();
   await expect(page.getByLabel("Organization on GitHub")).toBeFocused();
   await page.getByLabel("Organization on GitHub").fill("acme-inc");
@@ -29,8 +29,9 @@ test("an administrator creates the App on GitHub and finishes it here", async ({
   await page.goto(`/setup/github/created?code=abc&state=${GITHUB_STATE}`);
   await expect(page.getByRole("heading", { name: "Acme CI 7f3a is ready" })).toBeFocused();
   await expect(page).toHaveURL(/\/setup\/github\/created$/);
-  await page.getByRole("link", { name: "Connect an organization" }).click();
-  await expect(page.getByRole("heading", { name: "The App of this deployment" })).toBeVisible();
+  await page.getByRole("link", { name: "Install it" }).click();
+  await expect(page.getByRole("heading", { name: "Install it on your organization" })).toBeVisible();
+  await expect(page.getByRole("region", { name: "The App" })).toContainText("https://ci.example.test/api/v1/hooks/github");
 });
 
 test("the App is not created twice, and a used answer is refused", async ({ page, fake }) => {
@@ -56,8 +57,22 @@ test("an organization is connected, once GitHub knows the person", async ({ page
   await fake("account", { security: linked });
   await page.goto(back);
   await expect(page.getByRole("heading", { name: "acme-inc is connected" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Choose repositories" })).toHaveAttribute("href", "/organizations/acme/add-repositories");
   await page.goto("/setup/github/installed?setup_action=request");
   await expect(page.getByRole("heading", { name: "Waiting for an owner on GitHub" })).toBeVisible();
+});
+
+test("a connected organization leads to its repositories, and one that GitHub holds back says so", async ({ page, fake }) => {
+  await fake("office", { admin: true });
+  await fake("account", { app: APP });
+  await page.goto("/setup/github");
+  const acme = page.getByRole("listitem").filter({ hasText: "acme on GitHub" });
+  await expect(page.getByRole("button", { name: "Install on GitHub for dana" })).toBeVisible();
+  await expect(acme).toContainText("2 repositories added");
+  await expect(acme.getByRole("link", { name: "Add repositories to acme" })).toHaveAttribute("href", "/organizations/acme/add-repositories");
+  await fake("break", { match: "/github/installations", times: 2 });
+  await page.reload();
+  await expect(page.getByText("Its connections could not be read")).toHaveCount(2);
 });
 
 test("the visit from github.com is started again from here, where the session cookie is sent", async ({ request }) => {
@@ -82,7 +97,7 @@ test("what is missing is said, and what cannot be read is not called missing", a
   await fake("me", { super_admin: true });
   await fake("account", { app: { ...MAY_CREATE, can_create: false, create_refusal: "no_master_key", webhook_reachable: false, reason: "not_https" } });
   await page.reload();
-  await expect(page.getByText("sentinel admin key create")).toBeVisible();
+  await expect(page.getByText("The controller has no master key")).toBeVisible();
   await expect(page.getByText("GitHub cannot reach this controller")).toBeVisible();
   await fake("break", { match: "/github/app", times: 1 });
   await page.reload();

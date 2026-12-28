@@ -1,43 +1,54 @@
 "use client";
+import { useState } from "react";
 import type { AdmissionPolicy } from "@/api/administration";
-import { Button } from "@/ui/button";
-import { type Problems, useForm } from "@/ui/form";
-import { Choices, Form } from "@/ui/form-parts";
-import { useChange, why } from "@/ui/use-change";
+import { SaveBar } from "@/components/form/save-bar";
+import { useChange, why } from "@/components/form/use-change";
+import { useForm } from "@/components/form/use-form";
+import { ChoiceRow } from "./choice-row";
 
 export function PolicyForm({ policy }: { policy: AdmissionPolicy }) {
   const { busy, send } = useChange();
-  const { form, problems } = useForm(submit);
-
-  async function submit(body: Record<string, string>): Promise<Problems | void> {
-    const result = await send("policy", "/api/v1/admin/policy", { method: "PUT", body }, "The policy is saved.");
+  const [now, setNow] = useState(policy);
+  const { form, problems, setProblems } = useForm(async () => {
+    const result = await send("policy", "/api/v1/admin/policy", { method: "PUT", body: now }, "The policy is saved.");
     if (!result.ok) return { form: why(result.error) };
-  }
-
+  });
+  const changed = (Object.keys(policy) as (keyof AdmissionPolicy)[]).some((key) => now[key] !== policy[key]);
+  const set = (key: keyof AdmissionPolicy) => (value: string) => setNow({ ...now, [key]: value } as AdmissionPolicy);
   return (
-    <Form {...form} label="Registration policy" error={problems.form}>
-      <Choices
-        legend="Who can get an account"
+    <form {...form} aria-label="Registration policy">
+      <ChoiceRow
+        label="Who can get an account"
         name="registration"
-        chosen={policy.registration}
+        chosen={now.registration}
+        onChoose={set("registration")}
         options={[
           { value: "closed", label: "Nobody new" },
           { value: "invite_only", label: "People with an invitation" },
           { value: "approval_required", label: "Anybody may apply", hint: "They can sign in once an administrator of the platform approves them." },
         ]}
       />
-      <Choices
-        legend="Who can connect a GitHub App installation to an organization"
+      <ChoiceRow
+        label="Who can connect an organization to GitHub"
         name="installation_binding"
-        chosen={policy.installation_binding}
+        chosen={now.installation_binding}
+        onChoose={set("installation_binding")}
         options={[
           { value: "super_admin_only", label: "Administrators of the platform" },
           { value: "tenant_admins", label: "Administrators of that organization" },
         ]}
       />
-      <Button type="submit" look="primary" busy={busy === "policy"}>
-        {busy === "policy" ? "Saving…" : "Save policy"}
-      </Button>
-    </Form>
+      <SaveBar
+        action="Save policy"
+        changed={changed}
+        busy={busy === "policy"}
+        effect={now.registration === "closed" && policy.registration !== "closed" ? "Open invitations bring nobody in for as long as this holds. Accounts that exist stay." : undefined}
+        problem={problems.form}
+        onDiscard={() => {
+          setNow(policy);
+          setProblems({});
+        }}
+      />
+    </form>
   );
 }

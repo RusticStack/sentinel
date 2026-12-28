@@ -17,8 +17,8 @@ use std::{
 };
 
 use sentinel_core::{
-    ArtifactId, AttemptId, Event, FailureClass, Fence, JobId, PoolId, RepoId, RunId, TenantId,
-    UnixMillis, UserId, WorkerId,
+    ArtifactId, AttemptId, Event, FailureClass, Fence, GithubAppId, InstallationId, JobId, PoolId,
+    RepoId, RunId, TenantId, UnixMillis, UserId, WorkerId,
     auth::{Namespace, Permissions as P, Principal, Role},
 };
 use sentinel_link::{
@@ -35,7 +35,7 @@ use sentinel_protocol::{
 use sentinel_store::{
     Durability, Store, artifacts,
     auth::{self, Authority, NamespaceKind},
-    checks, dispatch, email, local_auth,
+    checks, dispatch, email, github_app, local_auth,
     logs::LogStore,
     objects::{Digest, Entry, Expect, Kind, Objects},
     registration::{self, Admission, Applicant, DeploymentPolicy, Terms},
@@ -60,10 +60,20 @@ const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const PUBLIC_URL: &str = "https://ci.example.test";
 
 /// What may differ, and why it cannot be otherwise. An entry that nothing needs any more fails the test.
-const PERMITTED: &[(&str, &str)] = &[(
-    "bea PUT /api/v1/tenants/{}/members/{} by A's identifier",
-    "whoever holds an account's random identifier was given it",
-)];
+const PERMITTED: &[(&str, &str)] = &[
+    (
+        "bea PUT /api/v1/tenants/{}/members/{} by A's identifier",
+        "whoever holds an account's random identifier was given it",
+    ),
+    (
+        "nobody GET /api/v1/sign-in for A",
+        "its members have to find the way to GitHub before they are signed in, by the name alone",
+    ),
+    (
+        "nobody GET /auth/github/start for A",
+        "the same way, one step on",
+    ),
+];
 
 /// Streams do not end, so they are read by a test of their own.
 const STREAMS: &[&str] = &[
@@ -106,6 +116,12 @@ struct Caller {
 struct World {
     dir: tempfile::TempDir,
     store: Arc<Store>,
+    key: Arc<sentinel_auth::sealed::Key>,
+    /// The GitHub Apps in force.
+    apps: sentinel_github::apps::Apps,
+    /// A's App and its installation, or what somebody might guess.
+    foreign_app: GithubAppId,
+    foreign_installation: InstallationId,
     logs: Arc<LogStore>,
     objects: Arc<Objects>,
     controller: Controller,
@@ -252,20 +268,26 @@ impl World {
             "127.0.0.1:0".parse().unwrap(),
         )
         .unwrap();
-        let server = sentinel_api::Server::start(sentinel_api::Config {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            store: Arc::clone(&store),
-            logs: Arc::clone(&logs),
-            objects: Arc::clone(&objects),
-            controller: controller.handle(),
-            secret_key: Some(key),
-            sessions: local_auth::Policy::default(),
-            github_webhook_secret: None,
-            intake: None,
-            public_url: None,
-            github_sign_in: None,
-            trusted_proxies: sentinel_api::TrustedProxy::loopback(),
-        })
+        let github = sentinel_api::GithubAppSetup::default();
+        let apps = github.apps.clone();
+        let server = sentinel_api::Server::start_with(
+            sentinel_api::Config {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                store: Arc::clone(&store),
+                logs: Arc::clone(&logs),
+                objects: Arc::clone(&objects),
+                controller: controller.handle(),
+                secret_key: Some(Arc::clone(&key)),
+                sessions: local_auth::Policy::default(),
+                intake: None,
+                public_url: None,
+                trusted_proxies: sentinel_api::TrustedProxy::loopback(),
+            },
+            sentinel_api::Options {
+                github_app: github,
+                ..Default::default()
+            },
+        )
         .unwrap();
         let identity = Identity::generate("machine").unwrap();
         sentinel_link::testing::enroll(&store, &enrollment, worker, &identity).unwrap();
@@ -317,6 +339,10 @@ impl World {
             worker,
             stop,
             names: BTreeMap::new(),
+            key,
+            apps,
+            foreign_app: GithubAppId::new(),
+            foreign_installation: InstallationId::new(),
             callers: Vec::new(),
             own: unknown(),
             foreign: unknown(),
@@ -491,6 +517,10 @@ impl World {
         );
         let (artifact, digest) = self.artifact(tenant, live.0, live.1[0], attempt);
         self.name("report", &digest);
+        let (app, installation) = self.github(tenant, org);
+        if org.slug == A.slug {
+            (self.foreign_app, self.foreign_installation) = (app, installation);
+        }
         // A machine and bytes that only this organization has.
         let (digest, pool, worker) = if org.slug == A.slug {
             let (pool, worker) = self.own_machine(tenant);
@@ -692,6 +722,56 @@ impl World {
             )
         });
         (artifact, digest)
+    }
+
+    /// The organization's own GitHub App, in force and installed on its account.
+    fn github(&mut self, tenant: TenantId, org: &Org) -> (GithubAppId, InstallationId) {
+        let (app, number) = (GithubAppId::new(), u64::from(org.cpu));
+        self.name(&format!("{} App", org.slug), app);
+        let public = github_app::Public {
+            web_url: "https://github.com".into(),
+            // Nothing listens there: no test may reach GitHub.
+            api_url: "https://127.0.0.1:9".into(),
+            app_id: number,
+            slug: format!("{}-ci", org.slug),
+            name: format!("{} CI", org.slug),
+            owner: org.slug.into(),
+            owner_id: number,
+            html_url: format!("https://github.com/apps/{}-ci", org.slug),
+            client_id: Some(format!("Iv1.{}", org.slug)),
+        };
+        let (secret, hook) = (Some("client secret"), Some("hook secret"));
+        let sealed = github_app::seal(&self.key, app, number, "no key", secret, hook);
+        let (root, slug, now) = (self.admin(self.root), org.slug, UnixMillis::now());
+        self.write(move |tx| {
+            github_app::store(tx, app, Some(tenant), &public, &sealed, None, now)?;
+            let seen = github_app::Observed {
+                external_id: number,
+                account_id: number,
+                login: slug,
+                personal: false,
+                suspended: false,
+                permissions_valid: true,
+                runner: sentinel_core::RunnerPermissions::ALL,
+                write: sentinel_core::WritePermissions::ALL,
+            };
+            github_app::bind(tx, root, app, tenant, &seen, now).map(|_| ())
+        });
+        let (facts, installation) = self
+            .store
+            .read(|c| {
+                let id: [u8; 16] = c.query_row(
+                    "SELECT id FROM installations WHERE app_id = ?1",
+                    [app.as_bytes()],
+                    |r| r.get(0),
+                )?;
+                let facts = github_app::owned(c, Some(tenant))?.expect("an App");
+                Ok((facts, InstallationId::from_bytes(id).unwrap()))
+            })
+            .unwrap();
+        self.name(&format!("{} installation", org.slug), installation);
+        sentinel_api::put_in_force(&self.store, &self.key, &self.apps, facts).unwrap();
+        (app, installation)
     }
 
     /// A browser session that has just proved itself again.
@@ -1371,6 +1451,39 @@ fn guesses(pair: &mut Pair) {
             world.plain(&world.ask(&world.callers[0], method, &path, &body))
         });
     }
+    for (what, path) in [
+        ("GET /api/v1/sign-in for A", "/api/v1/sign-in"),
+        ("GET /auth/github/start for A", "/auth/github/start"),
+    ] {
+        pair.compare(&format!("nobody {what}"), |world| {
+            let path = format!("{path}?organization={}", A.slug);
+            world.plain(&world.ask(&world.callers[3], "GET", &path, &Body::None))
+        });
+    }
+    pair.compare("nobody POST to the webhook of A's App", |world| {
+        let path = format!("/api/v1/hooks/github/{}", world.foreign_app);
+        world.plain(&world.ask(&world.callers[3], "POST", &path, &Body::Json(json!({}))))
+    });
+    for method in ["PUT", "DELETE"] {
+        pair.compare(&format!("bea {method} A's installation"), |world| {
+            let path = format!(
+                "/api/v1/tenants/{}/github/installations/{}",
+                world.own.org, world.foreign_installation
+            );
+            let body = match method {
+                "PUT" => json!({ "follow": true }),
+                _ => json!({}),
+            };
+            world.plain(&world.ask(&world.callers[0], method, &path, &Body::Json(body)))
+        });
+    }
+    pair.compare("bea GET the repositories of A's installation", |world| {
+        let path = format!(
+            "/api/v1/tenants/{}/github/repositories?installation={}",
+            world.own.org, world.foreign_installation
+        );
+        world.plain(&world.ask(&world.callers[0], "GET", &path, &Body::None))
+    });
     pair.compare("bea PUT a member by A's user name", |world| {
         let (path, body) = members(world, A.reader);
         world.plain(&world.ask(&world.callers[0], "PUT", &path, &body))

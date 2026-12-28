@@ -3,26 +3,29 @@
  * for a page as served, compressed like a proxy would (gzip -9), and leaves out the `nomodule` file for browsers
  * that cannot run the rest.
  */
-import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
+import { serving } from "../test/serving.ts";
 
-const LIMIT = 178_823;
+/** Script in bytes on the wire. Each limit is the largest page it is for, and one percent. */
+const LIMIT = 178_600;
+const SIGNED_OUT = 162_900;
+/** The pages that stay open all day, in a world of ordinary size. They are held to a size of document too. */
+/** @type {Record<string, number>} */
+const LIMITS = { overview: 181_300, queue: 175 * 1024, workers: 175 * 1024, worker: 175 * 1024, runs: 200 * 1024, "run page": 200 * 1024, "log page": 200 * 1024 };
+const SETUP = 171_200;
+const DOCUMENT = { bytes: 60 * 1024, elements: 1_500 };
 const web = path.join(import.meta.dirname, "..");
-const origin = "http://127.0.0.1:4390";
-
-const server = spawn(process.execPath, [path.join(web, "test/serve.ts")], {
-  stdio: ["ignore", "ignore", "inherit"],
-  env: { ...process.env, PORT: "4390", SENTINEL_API: "" },
-});
+const { origin, stop } = await serving(4390, { SENTINEL_API: "" });
+/** @param {RequestInit} [init] */
+const ask = (/** @type {string} */ address, init) => fetch(origin + address, { signal: AbortSignal.timeout(30_000), ...init });
 try {
-  while (!(await fetch(`${origin}/healthz`).then((r) => r.ok, () => false))) await new Promise((r) => setTimeout(r, 200));
-  const cookie = "__Host-sentinel_session=fake";
+  const cookie = "__Host-sentinel_session=fake; sentinel-scope=*";
   const run = "run_019b4c7e-0002-7000-8000-000000015838";
   const attempt = "att_019b4c7e-0022-7000-8000-000000174218";
   // Everything that a platform administrator who also administers the organization is sent.
-  await fetch(`${origin}/__fake/office`, { method: "POST", body: JSON.stringify({ admin: true, platform: true }) });
+  await ask(`/__fake/office`, { method: "POST", body: JSON.stringify({ admin: true, platform: true }) });
   const org = "/organizations/acme";
   const office = {
     queue: "/queue",
@@ -34,16 +37,16 @@ try {
     "log search": "/history/search?repo=acme/app&q=panicked",
     "flaky tests": "/history/flaky?repo=acme/app",
     organizations: "/organizations",
-    ...Object.fromEntries(["", "/members", "/invitations", "/repositories", "/repositories/app", "/secrets?repo=app", "/service-accounts", "/service-accounts/usr_019b4c7e-0007-4000-8000-000000043057", "/storage", "/runner", "/sync", "/activity"].map((section) => [`organization${section.replace(/usr_.*/, "one")}`, org + section])),
-    ...Object.fromEntries(["", "/applications", "/registration", "/pools", "/storage", "/audit"].map((section) => [`platform${section}`, `/platform${section}`])),
+    ...Object.fromEntries(["", "/members", "/invitations", "/repositories", "/add-repositories", "/add-repositories/git", "/repositories/app", "/repositories/infrastructure", "/secrets?repo=app", "/service-accounts", "/service-accounts/usr_019b4c7e-0007-4000-8000-000000043057", "/storage", "/runner", "/runner?repo=app", "/activity"].map((section) => [`organization${section.replace(/usr_.*/, "one")}`, org + section])),
+    ...Object.fromEntries(["", "/applications", "/registration", "/pools", "/servers", "/storage", "/audit"].map((section) => [`platform${section}`, `/platform${section}`])),
   };
-  const pages = { "run page": `/runs/${run}`, "log page": `/runs/${run}/logs/${attempt}`, "run feed": "/", "sign-in": "/login", "sign-up": "/register", "confirm address": "/verify-email", invitation: "/invitations/accept", account: "/account", "GitHub App": "/setup/github", "from GitHub": "/setup/github/created", ...office, setup: "/setup" };
+  const pages = { "run page": `/runs/${run}`, "log page": `/runs/${run}/logs/${attempt}`, overview: "/", runs: "/runs", "sign-in": "/login", "sign-up": "/register", "confirm address": "/verify-email", invitation: "/invitations/accept", account: "/account", "GitHub App": "/setup/github", "from GitHub": "/setup/github/created", ...office, setup: "/setup" };
   const signedOut = ["sign-in", "sign-up", "confirm address", "invitation", "setup"];
   let over = false;
   for (const [name, address] of Object.entries(pages)) {
     // Setup is the last page here: while it is open, sign-in leads to it.
-    if (name === "setup") await fetch(`${origin}/__fake/account`, { method: "POST", body: JSON.stringify({ setup: { open: true, mail_configured: true } }) });
-    const response = await fetch(origin + address, { headers: signedOut.includes(name) ? {} : { cookie } });
+    if (name === "setup") await ask(`/__fake/account`, { method: "POST", body: JSON.stringify({ setup: { open: true, mail_configured: true } }) });
+    const response = await ask(address, { headers: signedOut.includes(name) ? {} : { cookie } });
     if (!response.ok) throw new Error(`${name}: status ${response.status}`);
     const html = await response.text();
     const files = new Set();
@@ -57,13 +60,16 @@ try {
       if (process.argv.includes("--files")) console.log(`  ${size} ${file}`);
       bytes += size;
     }
-    console.log(`${name}: ${bytes} bytes in ${files.size} files`);
-    over ||= bytes > LIMIT;
+    const sent = gzipSync(html, { level: 9 }).length;
+    // What stands in scripts is text until it is drawn.
+    const elements = html.replace(/<script[^>]*>[^]*?<\/script>/g, "").match(/<[a-z]/g)?.length ?? 0;
+    console.log(`${name}: ${bytes} bytes in ${files.size} files, document ${sent} bytes, ${elements} elements`);
+    over ||= bytes > (LIMITS[name] ?? (name === "setup" ? SETUP : signedOut.includes(name) ? SIGNED_OUT : LIMIT)) || (name in LIMITS && (sent > DOCUMENT.bytes || elements > DOCUMENT.elements));
   }
   if (over) {
-    console.error(`over the limit of ${LIMIT} bytes`);
+    console.error("over a limit");
     process.exitCode = 1;
   }
 } finally {
-  server.kill();
+  stop();
 }

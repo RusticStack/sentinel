@@ -87,9 +87,11 @@ fn fixture() -> Fixture {
                 now,
             )?;
             auth::create_repo(tx, root, tenant, repo, "widget", now)?;
+            sentinel_store::github_app::stand_in(tx)?;
             let installation = sources_forge::refresh(
                 tx,
                 sources_forge::Snapshot {
+                    app: sentinel_store::github_app::stand_in_id(),
                     external_id: INSTALLATION,
                     account_id: 73,
                     login: "account",
@@ -140,7 +142,7 @@ fn fixture() -> Fixture {
     let resolver = Resolver::new(
         Arc::clone(&store),
         Some(key),
-        None,
+        sentinel_github::apps::Apps::default(),
         Arc::new(NoFetch),
         Arc::new(sentinel_intake::GitLister),
         dir.path().join("work"),
@@ -210,7 +212,7 @@ impl Fixture {
         }
         ingest::github(
             &self.store,
-            SECRET,
+            (sentinel_store::github_app::stand_in_id(), SECRET),
             event,
             Some(delivery),
             Some(&signature),
@@ -553,9 +555,11 @@ fn a_withdrawn_permission_or_a_removed_app_refuses_the_next_queued_job() {
     f.store
         .writer()
         .write(move |tx| {
+            sentinel_store::github_app::stand_in(tx)?;
             sources_forge::refresh(
                 tx,
                 sources_forge::Snapshot {
+                    app: sentinel_store::github_app::stand_in_id(),
                     external_id: INSTALLATION,
                     account_id: 73,
                     login: "account",
@@ -672,7 +676,7 @@ fn no_credential_or_registration_text_reaches_a_row_an_answer_or_the_database() 
             assert_eq!(
                 ingest::github(
                     &f.store,
-                    SECRET,
+                    (sentinel_store::github_app::stand_in_id(), SECRET),
                     "workflow_job",
                     Some("job-canary-3"),
                     Some("sha256=00"),

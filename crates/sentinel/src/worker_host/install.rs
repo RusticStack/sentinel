@@ -4,7 +4,7 @@ use std::{
     fs,
     io::{Read, Write},
     mem::DropGuard,
-    os::unix::fs::{DirBuilderExt, chown},
+    os::unix::fs::{DirBuilderExt, MetadataExt, chown},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -17,9 +17,9 @@ use super::{
     preflight,
 };
 use crate::{
-    cli::{InstallArgs, UpgradeArgs},
+    cli::{InstallArgs, JobNetwork, UpgradeArgs},
     host::{
-        self, Account, Failure, Host, Layout, Result, State, at, directory, go_on, must,
+        self, Account, Failure, Host, Layout, Result, State, at, directory, go_on, must, packages,
         release::{self, Service, Shown, VERSION},
         remove, replace, say,
     },
@@ -45,10 +45,18 @@ const READY_WAIT: u32 = 90;
 const MAX_ARCHIVE_BYTES: u64 = 512 << 20;
 
 pub fn install(layout: &Layout, host: &mut dyn Host, args: &InstallArgs) -> Result<()> {
+    // The machine's owner may change their mind with the same command; its secret stays unspent.
+    if let Some(wanted) = args.job_network
+        && State::load(layout)?.is_some_and(|state| state.get(State::COMPLETE).is_some())
+        && job_network(&configuration(layout)?)? != wanted
+    {
+        return set_job_network(layout, host, wanted, args.with_packages);
+    }
+    let network = args.job_network.unwrap_or_default();
     let secret = read_secret()?;
     let controller = Controller::new(&args.controller_url)?;
     let name = worker_name(args.name.as_deref())?;
-    let machine = preflight::check(layout, host, args.with_packages)?;
+    let machine = preflight::check(layout, host, network, args.with_packages)?;
     controller.inspect(&secret)?.reach()?;
     go_on(host)?;
 
@@ -76,7 +84,7 @@ pub fn install(layout: &Layout, host: &mut dyn Host, args: &InstallArgs) -> Resu
         directory(&layout.data.join("tmp"), 0o700)?;
         let worker = enrolled.insert(controller.redeem(&secret, &layout.data, &name)?);
         say("enrolled", worker.summary());
-        configure(layout, account, worker, microvm.is_some())?;
+        configure(layout, account, worker, network, microvm.is_some())?;
         release::write_units(layout, &[(SERVICE, unit(account.uid))])?;
         release::point(layout, "current", &release)?;
         release::command(layout, "sentinel")?;
@@ -101,6 +109,7 @@ pub fn install(layout: &Layout, host: &mut dyn Host, args: &InstallArgs) -> Resu
                 format_args!("{name} is ready for jobs ({runtime})"),
             );
             say("remove", "sudo sentinel-worker uninstall");
+            tell(network);
             Ok(())
         }
         Readiness::Dead(why) => Err(undo(
@@ -189,9 +198,15 @@ fn first_free(text: &str) -> u64 {
 
 /// Writes the configuration, readable to the account and writable to root alone, and gives the account its data. The
 /// directory goes last: until then only root can put anything in it.
-fn configure(layout: &Layout, account: Account, worker: &Enrolled, microvm: bool) -> Result<()> {
+fn configure(
+    layout: &Layout,
+    account: Account,
+    worker: &Enrolled,
+    network: JobNetwork,
+    microvm: bool,
+) -> Result<()> {
     let microvm = microvm.then(|| layout.prefix.join("current/microvm"));
-    let text = worker.config(&layout.data, microvm.as_ref())?;
+    let text = worker.config(&layout.data, network, microvm.as_ref())?;
     directory(&layout.conf, 0o750)?;
     let config = super::config(layout);
     replace(&config, text.as_bytes(), 0o640)?;
@@ -207,6 +222,138 @@ fn configure(layout: &Layout, account: Account, worker: &Enrolled, microvm: bool
     for path in &owned {
         chown(path, Some(account.uid), Some(account.gid)).map_err(at("hand over", path))?;
     }
+    Ok(())
+}
+
+/// Says what the jobs of this worker can reach, and how to change it.
+fn tell(network: JobNetwork) {
+    say(
+        "network",
+        match network {
+            JobNetwork::None => {
+                "Jobs on this worker have no network. To allow it: sudo sentinel-worker job-network egress --with-packages"
+            }
+            JobNetwork::Egress => {
+                "Jobs on this worker can use the network. To take it away: sudo sentinel-worker job-network none"
+            }
+        },
+    );
+}
+
+fn configuration(layout: &Layout) -> Result<String> {
+    let path = super::config(layout);
+    fs::read_to_string(&path).map_err(at("read", &path))
+}
+
+/// What a configuration says about the network of jobs.
+fn job_network(text: &str) -> Result<JobNetwork> {
+    let table: toml::Table = toml::from_str(text)
+        .map_err(|_| Failure::refused("the worker's configuration is not valid TOML"))?;
+    Ok(match table.get("job_network").and_then(|v| v.as_str()) {
+        Some("egress") => JobNetwork::Egress,
+        _ => JobNetwork::None,
+    })
+}
+
+/// `text` with another `job_network` and everything else as its owner wrote it.
+fn with_job_network(text: &str, network: JobNetwork) -> String {
+    let line = &*format!("job_network = \"{}\"", network.as_str());
+    let is_key = |line: &str| {
+        line.split_once('=')
+            .is_some_and(|(key, _)| key.trim() == "job_network")
+    };
+    let mut lines: Vec<&str> = text.lines().collect();
+    // A key after the first table would be that table's.
+    let top = lines
+        .iter()
+        .position(|line| line.trim_start().starts_with('['))
+        .unwrap_or(lines.len());
+    match lines[..top].iter().position(|line| is_key(line)) {
+        Some(at) => lines[at] = line,
+        None => lines.insert(top, line),
+    }
+    lines.join("\n") + "\n"
+}
+
+/// Changes what jobs can reach and restarts the worker, or leaves everything as it was.
+pub fn set_job_network(
+    layout: &Layout,
+    host: &mut dyn Host,
+    wanted: JobNetwork,
+    with_packages: bool,
+) -> Result<()> {
+    let mut state = release::installed(layout)?;
+    let release = layout.linked("current").ok_or_else(|| {
+        Failure::failed("the installed release is missing; uninstall and install again")
+    })?;
+    let path = super::config(layout);
+    let text = configuration(layout)?;
+    let now = job_network(&text)?;
+    if now == wanted {
+        tell(now);
+        return Ok(());
+    }
+    let changed = with_job_network(&text, wanted);
+    if job_network(&changed).ok() != Some(wanted) {
+        return Err(Failure::refused(format!(
+            "set job_network = \"{}\" in {} yourself and restart {SERVICE}",
+            wanted.as_str(),
+            path.display()
+        )));
+    }
+    if wanted == JobNetwork::Egress {
+        let lacks = preflight::network_lacks(layout);
+        let mut installed = packages::provide(layout, host, lacks, with_packages)?;
+        if !installed.is_empty() {
+            let before = state.get(State::PACKAGES).unwrap_or("").to_owned();
+            installed.splice(..0, before.split_whitespace());
+            state.set(layout, State::PACKAGES, &installed.join(" "))?;
+        }
+    }
+    let group = fs::metadata(&path).map_err(at("read", &path))?.gid();
+    let put = |text: &str| {
+        replace(&path, text.as_bytes(), 0o640)?;
+        chown(&path, None, Some(group)).map_err(at("hand over", &path))
+    };
+    let mut stopped = false;
+    let restarted = put(&changed)
+        .and_then(|()| Worker.accepts(layout, host, &release))
+        .and_then(|()| {
+            stopped = true;
+            release::stop(layout, host)
+        })
+        .and_then(|()| Worker.start(layout, host));
+    if let Err(failure) = restarted {
+        let mut back = put(&text);
+        if stopped {
+            back = back
+                .and_then(|()| release::stop(layout, host))
+                .and_then(|()| Worker.start(layout, host));
+        }
+        let also = back.err().map(|f| {
+            format!(
+                ". Neither does it with \"{}\" again: {}",
+                now.as_str(),
+                f.message
+            )
+        });
+        return Err(Failure::failed(format!(
+            "the worker does not run with job_network \"{}\", so it is \"{}\" as before: {}{}",
+            wanted.as_str(),
+            now.as_str(),
+            failure.message,
+            also.unwrap_or_default()
+        )));
+    }
+    say(
+        "changed",
+        format_args!(
+            "job_network from \"{}\" to \"{}\", and restarted the worker",
+            now.as_str(),
+            wanted.as_str()
+        ),
+    );
+    tell(wanted);
     Ok(())
 }
 
@@ -400,7 +547,7 @@ fn stage() -> Result<DropGuard<PathBuf, impl FnOnce(PathBuf)>> {
 fn download(archive: &Archive, to: &Path) -> Result<()> {
     let failed = |why: String| Failure::failed(format!("cannot download {}: {why}", archive.url));
     let agent = ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
+        sentinel::client::agent_config()
             .max_redirects(3)
             .timeout_connect(Some(Duration::from_secs(20)))
             .timeout_global(Some(Duration::from_secs(1800)))
@@ -553,6 +700,62 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[test]
+    fn the_network_of_jobs_changes_in_the_owners_configuration_and_back_when_the_worker_cannot_run()
+    {
+        const OWNERS: &str = "# mine\ndata_dir = \"/x\"\n  job_network='none' # for now\n\n[microvm]\njob_network = \"not this\"\n";
+        let (_dir, layout, _) = machine();
+        let config = crate::worker_host::config(&layout);
+        let network = |text: &str| job_network(text).map_err(|f| f.message).unwrap();
+        fs::write(&config, OWNERS).unwrap();
+        for tool in ["ip", "nft", "pasta"] {
+            let path = layout.root.join("usr/bin").join(tool);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let set = |host: &mut Fake, wanted| set_job_network(&layout, host, wanted, false);
+
+        let mut host = up();
+        set(&mut host, JobNetwork::Egress)
+            .map_err(|f| f.message)
+            .unwrap();
+        let text = fs::read_to_string(&config).unwrap();
+        assert_eq!(
+            text,
+            OWNERS.replace("  job_network='none' # for now", "job_network = \"egress\"")
+        );
+        assert!(host.did("systemctl stop") && host.did("systemctl start"));
+
+        let mut host = up();
+        set(&mut host, JobNetwork::Egress)
+            .map_err(|f| f.message)
+            .unwrap();
+        assert!(host.ran.is_empty(), "{:?}", host.ran);
+
+        // The release refuses the configuration: the running worker is not touched.
+        let mut host = up().answer("runuser", false, "runner mode needs the network");
+        assert_eq!(set(&mut host, JobNetwork::None).unwrap_err().code, 1);
+        assert_eq!(fs::read_to_string(&config).unwrap(), text);
+        assert!(!host.did("systemctl stop"));
+
+        let mut host = Fake::default()
+            .answer("journalctl", true, "the reason\n")
+            .answer(SHOW, true, "ActiveState=failed\nStatusText=\nNRestarts=0\n");
+        assert_eq!(set(&mut host, JobNetwork::None).unwrap_err().code, 1);
+        assert_eq!(fs::read_to_string(&config).unwrap(), text);
+
+        let bare = "data_dir = \"/x\"\n[microvm]\nkernel = \"k\"\n";
+        assert_eq!(network(bare), JobNetwork::None);
+        assert_eq!(
+            network(&with_job_network(bare, JobNetwork::Egress)),
+            JobNetwork::Egress
+        );
+        assert_eq!(
+            network(&with_job_network("", JobNetwork::Egress)),
+            JobNetwork::Egress
+        );
     }
 
     #[test]

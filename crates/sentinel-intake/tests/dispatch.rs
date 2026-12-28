@@ -289,9 +289,11 @@ fn fixture() -> Fixture {
                     &sealing,
                     UnixMillis::now(),
                 )?;
+                sentinel_store::github_app::stand_in(tx)?;
                 let installation = sources_forge::refresh(
                     tx,
                     sources_forge::Snapshot {
+                        app: sentinel_store::github_app::stand_in_id(),
                         external_id: 42,
                         account_id: 73,
                         login: "account",
@@ -342,7 +344,7 @@ fn fixture() -> Fixture {
     let resolver = Resolver::new(
         Arc::clone(&store),
         Some(Arc::clone(&key)),
-        None,
+        sentinel_github::apps::Apps::default(),
         Arc::new(sentinel_intake::resolve::GitFetch),
         Arc::new(sentinel_intake::GitLister),
         dir.path().join("work"),
@@ -1039,7 +1041,7 @@ fn a_private_image_is_resolved_with_the_job_s_credential_for_an_authenticated_ev
     let resolver = Resolver::new(
         Arc::clone(&f.store),
         Some(Arc::clone(&f.key)),
-        None,
+        sentinel_github::apps::Apps::default(),
         Arc::new(Text(
             "schema: 1\non: [push]\njobs:\n  build:\n    image: ghcr.io/acme/ci:1\n    secrets: [REGISTRY]\n    registry_auth: REGISTRY\n    steps: [{ id: s, run: 'true' }]\n",
         )),
@@ -1417,7 +1419,7 @@ fn app_resolver(f: &Fixture, name: &str, fetch: Arc<dyn Fetch>) -> (Resolver, Gi
     let resolver = Resolver::new(
         Arc::clone(&f.store),
         None,
-        Some(app),
+        sentinel_github::apps::Apps::only(sentinel_store::github_app::stand_in_id(), app),
         fetch,
         Arc::new(sentinel_intake::GitLister),
         f.dir.path().join(format!("work-{name}")),
@@ -1939,7 +1941,7 @@ fn a_polled_ref_observation_becomes_a_real_dispatch() {
     let poller = sentinel_intake::Poll::start(
         Arc::clone(&f.store),
         Some(Arc::clone(&f.key)),
-        None,
+        sentinel_github::apps::Apps::default(),
         Arc::new(sentinel_intake::GitLister),
         work,
         sentinel_intake::poll::Config {

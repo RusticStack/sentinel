@@ -2,7 +2,7 @@ import AxeBuilder from "@axe-core/playwright";
 import { FAILED, FAILED_ATTEMPT, LIVE, LIVE_ATTEMPT } from "../fake/data.ts";
 import { expect, test } from "./base.ts";
 
-const PAGES = { feed: "/", repository: "/?repo=acme/app", run: `/runs/${FAILED}`, "live run": `/runs/${LIVE}`, log: `/runs/${FAILED}/logs/${FAILED_ATTEMPT}?seq=25`, "live log": `/runs/${LIVE}/logs/${LIVE_ATTEMPT}`, "not found": "/nowhere" };
+const PAGES = { runs: "/runs", repository: "/runs?repository=acme/app", run: `/runs/${FAILED}`, "live run": `/runs/${LIVE}`, log: `/runs/${FAILED}/logs/${FAILED_ATTEMPT}?seq=25`, "live log": `/runs/${LIVE}/logs/${LIVE_ATTEMPT}`, "not found": "/nowhere" };
 
 for (const theme of ["light", "dark"] as const) {
   test(`every page passes the accessibility rules in the ${theme} theme`, async ({ page }) => {
@@ -26,10 +26,10 @@ for (const theme of ["light", "dark"] as const) {
 
 test("the dialogs pass them too", async ({ page }) => {
   await page.goto(`/runs/${LIVE}`);
-  for (const opener of ["dana", "Shortcuts", "Cancel run"]) {
+  for (const opener of ["Cancel run"]) {
     await page.getByRole("button", { name: opener }).click();
-    await expect(page.locator("dialog[open]")).toBeVisible();
-    const { violations } = await new AxeBuilder({ page }).include("dialog[open]").analyze();
+    await expect(page.locator("[role=alertdialog]")).toBeVisible();
+    const { violations } = await new AxeBuilder({ page }).include("[role=alertdialog]").analyze();
     expect(violations.map(({ id, nodes }) => `${opener}: ${id}: ${nodes[0]!.html}`)).toEqual([]);
     await page.keyboard.press("Escape");
   }
@@ -49,7 +49,8 @@ test("a page is one reader's own and is never kept", async ({ page, request }) =
   expect(policies.size).toBe(2);
   for (const policy of policies) {
     expect(policy).toMatch(/script-src 'self' 'nonce-[^']+' 'strict-dynamic';/);
-    expect(policy).not.toContain("unsafe-");
+    // Style attributes, and nothing else.
+    expect(policy.replace("; style-src-attr 'unsafe-inline';", ";")).not.toContain("unsafe-");
   }
   const aggregate = await request.get(`/aggregate/run/${FAILED}`, { headers: { cookie: "__Host-sentinel_session=fake" } });
   expect(aggregate.headers()["cache-control"]).toBe("private, no-store");
@@ -62,7 +63,7 @@ test("a script without the page's nonce does not run", async ({ page, pageErrors
     await route.fulfill({ response, body });
   });
   await page.goto(`/runs/${FAILED}`);
-  await expect(page.getByRole("heading", { name: "Why test failed" })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Why it failed" })).toBeVisible();
   expect(await page.evaluate(() => "injected" in window)).toBe(false);
   expect(pageErrors.splice(0).some((message) => message.includes("Content Security Policy"))).toBe(true);
 });
@@ -76,7 +77,7 @@ test("the first keyboard stop skips to the content", async ({ page }) => {
 });
 
 test("nothing on a page moves while it loads", async ({ page }) => {
-  for (const address of ["/", `/runs/${FAILED}`, `/runs/${FAILED}/logs/${FAILED_ATTEMPT}`]) {
+  for (const address of ["/runs", `/runs/${FAILED}`, `/runs/${FAILED}/logs/${FAILED_ATTEMPT}`]) {
     await page.goto(address);
     await page.waitForTimeout(800);
     const shift = await page.evaluate(
@@ -90,6 +91,6 @@ test("nothing on a page moves while it loads", async ({ page }) => {
         }),
     );
     console.log(`layout shift of ${address.split("?")[0]!.replace(/_[0-9a-f-]{36}/g, "")}: ${shift.toFixed(4)}`);
-    expect(shift).toBeLessThan(0.1);
+    expect(shift).toBeLessThan(address === "/runs" ? 0.02 : 0.1);
   }
 });

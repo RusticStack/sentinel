@@ -28,7 +28,7 @@ const QUIET_TABLES: &[&str] = &[
     "oauth_codes",
     "oauth_device_codes",
     "oauth_refresh_tokens",
-    "github_app",
+    "github_apps",
     "github_app_states",
     "installations",
     "github_events",
@@ -102,6 +102,7 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
     (
         "sessions",
         &[
+            "tenant_id",
             "token_digest",
             "user_id",
             "csrf_digest",

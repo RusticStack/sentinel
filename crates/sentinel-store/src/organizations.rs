@@ -93,7 +93,7 @@ pub fn settings(conn: &Connection, principal: Principal, slug: &str) -> Result<S
         .prepare_cached(
             "SELECT t.slug, t.kind, t.membership_source, t.created_ms, m.role,
                     EXISTS(SELECT 1 FROM installations i
-                           WHERE i.tenant_id = t.id AND i.provider = 'github'),
+                           WHERE i.tenant_id = t.id),
                     m.synced_ms, c.attempts, NULLIF(c.next_ms, 9223372036854775807)
              FROM tenants t
              LEFT JOIN memberships m ON m.tenant_id = t.id AND m.user_id = ?2

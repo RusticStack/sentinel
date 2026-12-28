@@ -562,7 +562,7 @@ fn a_github_backed_organization_cannot_be_invited_into_by_email() {
         .write(move |tx| {
             let installation = registration::record_installation(
                 tx,
-                "github",
+                sentinel_store::github_app::stand_in(tx)?,
                 "8675309",
                 "beta-org",
                 UnixMillis::now(),

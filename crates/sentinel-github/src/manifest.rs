@@ -1,12 +1,13 @@
 //! GitHub's App manifest flow: the manifest Sentinel asks GitHub to register, and the one-time
 //! conversion of the code GitHub hands back into the App's identity and credentials.
 //!
-//! The App carries what the controller needs day to day, runner mode's permissions included, so a
-//! deployment stays one App, one click and one binding. Runner mode's two are verified only for a
+//! The App carries what the controller needs day to day, runner mode's permissions included, so an
+//! organization stays one App, one click and one binding. Runner mode's two are verified only for a
 //! tenant that turns it on.
 
 use std::{fmt, net::IpAddr};
 
+use sentinel_core::GithubAppId;
 use serde_json::{Value, json};
 
 use crate::{
@@ -53,8 +54,11 @@ pub const EVENTS: [&str; 10] = [
     "workflow_job",
 ];
 
-/// The controller's GitHub webhook route, relative to `public_url`.
-pub const WEBHOOK_PATH: &str = "/api/v1/hooks/github";
+/// Where an App's webhooks go, relative to `public_url`: every App has an address of its own, so a delivery is checked
+/// against exactly one secret.
+pub fn webhook_path(app: GithubAppId) -> String {
+    format!("/api/v1/hooks/github/{app}")
+}
 /// The sentinel-web pages GitHub sends the browser back to.
 pub const CREATED_PATH: &str = "/setup/github/created";
 pub const INSTALLED_PATH: &str = "/setup/github/installed";
@@ -150,7 +154,7 @@ fn classify_ip(ip: IpAddr) -> std::result::Result<(), Unreachable> {
     }
 }
 
-/// Whether GitHub, on the internet, can deliver to `{public_url}/api/v1/hooks/github`. Judged
+/// Whether GitHub, on the internet, can deliver webhooks to `public_url`. Judged
 /// from the URL alone: it never resolves a name, so a public name that points at a private
 /// address is not caught here (GitHub's delivery log shows that one).
 pub fn reachability(public_url: Option<&str>) -> std::result::Result<(), Unreachable> {
@@ -211,6 +215,7 @@ pub fn name_for(instance: Option<&str>, suffix: &str) -> String {
 }
 
 pub struct Request<'a> {
+    pub app: GithubAppId,
     pub name: &'a str,
     pub public_url: &'a str,
     /// Only a webhook GitHub can reach is active, and only an active one subscribes to events.
@@ -230,7 +235,7 @@ pub fn manifest(request: &Request<'_>) -> String {
         "url": base,
         "description": "Sentinel CI",
         "hook_attributes": {
-            "url": format!("{base}{WEBHOOK_PATH}"),
+            "url": format!("{base}{}", webhook_path(request.app)),
             "active": request.hook_active,
         },
         "redirect_url": format!("{base}{CREATED_PATH}"),
@@ -385,11 +390,6 @@ fn parse_conversion(object: &mut serde_json::Map<String, Value>) -> Result<Conve
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
     ))?;
-    let owner_id = object
-        .get("owner")
-        .and_then(|o| o["id"].as_u64())
-        .filter(|id| *id > 0)
-        .ok_or(Error::Response("app owner"))?;
     let client_id = object
         .get("client_id")
         .and_then(Value::as_str)
@@ -405,7 +405,7 @@ fn parse_conversion(object: &mut serde_json::Map<String, Value>) -> Result<Conve
         slug: described.slug,
         name: described.name,
         owner: described.owner,
-        owner_id,
+        owner_id: described.owner_id,
         html_url: described.html_url,
         client_id,
         client_secret,
@@ -469,7 +469,9 @@ mod tests {
 
     #[test]
     fn the_manifest_asks_for_exactly_the_permissions_in_use() {
+        let app = GithubAppId::new();
         let text = manifest(&Request {
+            app,
             name: "Acme 1a2b3c",
             public_url: "https://ci.example.com",
             hook_active: true,
@@ -478,7 +480,7 @@ mod tests {
         let v: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(
             v["hook_attributes"],
-            json!({"url":"https://ci.example.com/api/v1/hooks/github","active":true})
+            json!({"url": format!("https://ci.example.com/api/v1/hooks/github/{app}"),"active":true})
         );
         assert_eq!(
             v["redirect_url"],
@@ -502,6 +504,7 @@ mod tests {
         );
         assert_eq!(v["default_events"].as_array().unwrap().len(), EVENTS.len());
         let inactive: Value = serde_json::from_str(&manifest(&Request {
+            app,
             name: "x",
             public_url: "https://ci.example.com",
             hook_active: false,

@@ -220,8 +220,14 @@ impl Fixture {
         self.store
             .writer()
             .write(move |tx| {
-                let installation =
-                    registration::record_installation(tx, "github", "424242", "alpha", at(4))?;
+                sentinel_store::github_app::stand_in(tx)?;
+                let installation = registration::record_installation(
+                    tx,
+                    sentinel_store::github_app::stand_in_id(),
+                    "424242",
+                    "alpha",
+                    at(4),
+                )?;
                 registration::bind_installation_trusted(tx, installation, tenant, at(5))
             })
             .unwrap();

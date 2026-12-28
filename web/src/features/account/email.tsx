@@ -1,96 +1,117 @@
 "use client";
-import { useRouter } from "next/navigation";
 import { useState } from "react";
-import { explain, post } from "@/api/browser";
-import type { Fault, Loaded } from "@/api/loaded";
+import type { Fault } from "@/api/loaded";
 import type { Accepted, Delivery } from "@/api/types";
+import { BusyButton } from "@/components/form/busy-button";
+import { Field } from "@/components/form/field";
+import { FormProblem } from "@/components/form/form-problem";
+import { useChange, why } from "@/components/form/use-change";
+import { useForm } from "@/components/form/use-form";
+import { Alert } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { emailProblem } from "@/lib/fields";
 import { tooMany } from "@/lib/format";
-import { Button } from "@/ui/button";
-import { Callout } from "@/ui/callout";
-import { Field } from "@/ui/field";
-import { FormProblem, useForm } from "@/ui/form";
-import { withStepUp } from "@/ui/step-up";
+import { FORM, Standing } from "./setting";
+import { useUnfold } from "./use-unfold";
 
-const refusal = (fault: Fault) => (fault.status === 429 ? tooMany(fault) : explain(fault));
+const refusal = (fault: Fault) => (fault.status === 429 ? tooMany(fault) : why(fault));
 
 export function EmailAddress({ email, confirmed }: { email: string | null; confirmed: boolean }) {
-  const router = useRouter();
+  const { busy, send } = useChange();
+  const { open, place, turn } = useUnfold();
   const [sent, setSent] = useState<{ to: string; by: Delivery } | null>(null);
-  const [resending, setResending] = useState(false);
+  const [refused, setRefused] = useState<string | null>(null);
 
-  function take(result: Loaded<Accepted>, to: string) {
-    if (!result.ok) return;
-    setSent({ to, by: result.value.verification });
-    router.refresh();
-  }
-
-  const change = useForm(async ({ email: wanted = "" }) => {
+  const { form, problems, setProblems } = useForm(async ({ email: wanted = "" }) => {
     const to = wanted.trim();
     const problem = emailProblem(to) ?? (confirmed && to.toLowerCase() === email ? "This is your address already." : null);
     if (problem) return { email: problem };
     setSent(null);
-    const result = await withStepUp(() => post<Accepted>("/api/v1/me/email", { email: to }));
-    take(result, to);
-    if (result.ok) return change.form.ref.current?.reset();
-    return result.error.code === "invalid_request" ? { email: "The controller does not accept this address. Check it for typing mistakes." } : { form: refusal(result.error) };
+    setRefused(null);
+    const result = await send<Accepted>("change", "/api/v1/me/email", { body: { email: to } });
+    if (!result.ok) return result.error.code === "invalid_request" ? { email: "The controller does not accept this address. Check it for typing mistakes." } : { form: refusal(result.error) };
+    setSent({ to, by: result.value.verification });
+    turn(false);
   });
 
   async function resend() {
-    setResending(true);
     setSent(null);
-    const result = await post<Accepted>("/api/v1/me/email/resend");
-    setResending(false);
-    take(result, email!);
-    change.setProblems(result.ok ? {} : { form: result.error.status === 409 ? "No address is waiting for confirmation any more. Reload the page." : refusal(result.error) });
+    setRefused(null);
+    const result = await send<Accepted>("resend", "/api/v1/me/email/resend", { body: {} });
+    if (result.ok) setSent({ to: email!, by: result.value.verification });
+    else setRefused(result.error.status === 409 ? "No address is waiting for confirmation any more. Reload the page." : refusal(result.error));
   }
 
   return (
-    <>
-      {email ? (
-        <p>
-          <strong className="break-words">{email}</strong>, {confirmed ? "confirmed" : <span className="text-warn">not confirmed</span>}
-        </p>
-      ) : (
-        <p>Your account has no address.</p>
-      )}
-      {email && !confirmed ? (
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-          <p className="min-w-0 flex-1 basis-64 text-quiet">Open the link that was sent to it. Until then you cannot sign in with it.</p>
-          <Button busy={resending} onClick={resend}>
-            {resending ? "Sending…" : "Send the link again"}
-          </Button>
-        </div>
-      ) : null}
-      <form {...change.form} className="space-y-3">
-        <Field
-          label={email ? "New address" : "Address"}
-          error={change.problems.email}
-          hint={confirmed ? "The current one stays in use until you open the link sent to the new one." : null}
+    <div ref={place} className="flex flex-col gap-3">
+      <Standing
+        action={
+          open ? null : (
+            <Button size="sm" onClick={() => turn(true)}>
+              {email ? "Change address" : "Add an address"}
+            </Button>
+          )
+        }
+      >
+        {email ? (
+          <>
+            {email}
+            {confirmed ? null : <span className="text-warn">, not confirmed</span>}
+          </>
+        ) : (
+          <span className="text-muted-foreground">None. With one you can sign in by it, and organizations can invite you.</span>
+        )}
+      </Standing>
+      {email && !confirmed && !open ? (
+        <Standing
+          action={
+            <BusyButton size="sm" busy={busy === "resend"} onClick={resend}>
+              {busy === "resend" ? "Sending…" : "Send the link again"}
+            </BusyButton>
+          }
         >
-          {(wiring) => <input {...wiring} name="email" type="email" autoComplete="email" autoCapitalize="none" spellCheck={false} className="field" />}
-        </Field>
-        <FormProblem>{change.problems.form}</FormProblem>
-        <Button type="submit" busy={change.busy}>
-          {change.busy ? "Sending…" : email ? "Change address" : "Add address"}
-        </Button>
-      </form>
-      <div role="status" className="empty:hidden">
+          <span className="text-muted-foreground">Open the link that was sent to it. Until then you cannot sign in with it.</span>
+        </Standing>
+      ) : null}
+      <FormProblem>{refused}</FormProblem>
+      {open ? (
+        <form {...form} aria-label="Change address" className={FORM}>
+          <Field label={email ? "New address" : "Address"} error={problems.email} hint={confirmed ? "The current one stays in use until you open the link sent to the new one." : null}>
+            {(wiring) => <Input {...wiring} name="email" type="email" autoComplete="email" autoCapitalize="none" spellCheck={false} />}
+          </Field>
+          <FormProblem>{problems.form}</FormProblem>
+          <div className="flex flex-wrap gap-2">
+            <BusyButton type="submit" variant="primary" busy={busy === "change"}>
+              {busy === "change" ? "Sending…" : "Send the link"}
+            </BusyButton>
+            <Button
+              onClick={() => {
+                setProblems({});
+                turn(false);
+              }}
+            >
+              Cancel
+            </Button>
+          </div>
+        </form>
+      ) : null}
+      <div role="status" className="max-w-[72ch] empty:hidden">
         {sent ? (
-          <Callout>
+          <Alert>
             {sent.by === "email" ? (
               <p>
-                If <strong className="break-words">{sent.to}</strong> can be used here, a link is on its way to it. Open it within 24 hours.
+                If <strong className="font-medium break-words">{sent.to}</strong> can be used here, a link is on its way to it. Open it within 24 hours.
               </p>
             ) : (
               <p>
-                This deployment sends no email. Ask an administrator for the link to <strong className="break-words">{sent.to}</strong>. They make it on
-                the controller's host with <code className="font-mono text-small">sentinel admin account email-link</code>.
+                No email is sent from here. Ask an administrator for the link to <strong className="font-medium break-words">{sent.to}</strong>. They make it on the controller's machine with{" "}
+                <code className="font-mono text-xs">sentinel admin account email-link</code>.
               </p>
             )}
-          </Callout>
+          </Alert>
         ) : null}
       </div>
-    </>
+    </div>
   );
 }

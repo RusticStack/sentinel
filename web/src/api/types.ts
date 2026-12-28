@@ -40,6 +40,8 @@ export interface Me {
   mfa: boolean;
   /** What a browser session must send with every change. Absent for other credentials and for older sessions. */
   csrf?: string;
+  /** Where in the controller's changes this answer stands: what follows it is new to a page that reads this first. */
+  changes?: string;
 }
 
 export interface Tenant {
@@ -88,8 +90,52 @@ export interface Place {
   name: string;
 }
 
+/**
+ * A job in a list of runs: name, state, and when it could start, got a worker, began its first step and ended, in
+ * milliseconds since the run's `queued_ms`. Null: that has not happened, or it was in an earlier round.
+ */
+export type JobShape = [name: string, state: JobState, ready: number | null, start: number | null, work: number | null, end: number | null];
+
+/** The reason an attempt failed, as far as its output says. */
+export interface FailureReason {
+  attempt: AttemptId;
+  /** `output`: no report was recognised, and only the step and its place in the log are known. */
+  kind: "values" | "message" | "output";
+  /** Null when the worker or the setup failed instead of a step. */
+  step: { index: number; id: string; outcome: StepOutcome; exit_code: number | null; signal: number | null } | null;
+  message: string | null;
+  test: string | null;
+  /** Relative to the repository. */
+  path: string | null;
+  line: number | null;
+  /** With the labels the tool printed. */
+  values: { label: string; value: string }[];
+  /** The frame and the line, from 1 in the whole log, that state the error. Null when no line does. */
+  log_seq: number | null;
+  log_line: number | null;
+  /** Where the output of the step stopped. */
+  end_line: number | null;
+  /** What to write to give the job the network, when it seems to have failed for want of it. Shown beside the failure. */
+  no_network: string | null;
+  /** Equal for equal failures within one answer. */
+  group: string;
+}
+
+/** What a list and a run's own page know about its time. All of it is about the last round of a run that ran again. */
+export interface RunTimes {
+  /** When it was last put to work. How long it took is `finished_ms - queued_ms`. */
+  queued_ms: number;
+  /** When its first job got a worker. */
+  started_ms: number | null;
+  finished_ms: number | null;
+  /** The median of comparable runs that passed; null below three of them. */
+  usual_ms: number | null;
+  /** The pull request's own branch; `ref` is the one it goes into. */
+  head_ref: string | null;
+}
+
 /** One row of a run list. */
-export interface RunSummary {
+export interface RunSummary extends RunTimes {
   id: RunId;
   repository: Place;
   sha: string;
@@ -101,6 +147,11 @@ export interface RunSummary {
   created_ms: number;
   state: RunState;
   trigger: string | null;
+  pipeline: string | null;
+  /** With `include=jobs`. */
+  jobs?: JobShape[];
+  /** With `include=failure`: of the first job that failed. */
+  failure?: (FailureReason & { job: { id: JobId; name: string }; failed_jobs: number }) | null;
 }
 
 export interface RunPage {
@@ -132,9 +183,16 @@ export interface Job {
   outputs: Record<string, string>;
   lock_wait: string | null;
   timestamps: JobTimes;
+  /** Of the newest attempt. */
+  worker: { id: string; name: string } | null;
+  /** From getting a worker to its end, over the runs that `usual_ms` of the run is about. */
+  usual_ms: number | null;
+  failure: FailureReason | null;
+  /** It failed, and its log is still being read: ask again in a second. */
+  failure_pending: boolean;
 }
 
-export interface Run {
+export interface Run extends RunTimes {
   id: RunId;
   /** The ids; `repository` has the names. */
   tenant: string;
@@ -306,6 +364,8 @@ export interface Failure {
   truncated: boolean;
   omitted_diagnostics: number;
   log_complete: boolean;
+  /** As in `FailureReason`. */
+  no_network: string | null;
   [field: string]: unknown;
 }
 
@@ -353,6 +413,68 @@ export interface CompleteEvent {
 /** What both streams say about themselves. */
 export interface StatusEvent {
   state: "live" | "waiting" | "overdue" | "stopping";
+}
+
+/** A log's lines, bytes and time at some of its frames. */
+export interface LogOutline {
+  attempt: AttemptId;
+  complete: boolean;
+  lines: number;
+  bytes: number;
+  /** Up to and with frame `seq`: whole lines, bytes, when they were stored, and the step. */
+  points: [seq: number, line: number, bytes: number, at_ms: number, step: number][];
+  expired_ms?: number;
+}
+
+/** Lines of a file at the commit of an attempt. Only the place that the attempt's failure names is answered. */
+export interface SourceExcerpt {
+  attempt: AttemptId;
+  sha: string;
+  path: string;
+  line: number;
+  first_line: number;
+  lines: string[];
+  total_lines: number;
+}
+
+/** What became of `POST /runs/{id}/rerun`. */
+export interface Rerun {
+  run: RunId;
+  jobs: { id: JobId; state: JobState }[];
+}
+
+/** Runs by when they were created and their state now. A state without runs is missing. */
+export interface RunHistogram {
+  since_ms: number;
+  until_ms: number;
+  bucket_ms: number;
+  buckets: Partial<Record<RunState, number>>[];
+}
+
+/** How a repository's default branch does. */
+export interface RepositorySummary {
+  id: string;
+  repository: Place;
+  /** Null until GitHub has named it; the row is then about every run of the repository. */
+  branch: string | null;
+  /** The pipeline that `usual_ms`, `days` and `change_ms` are about. */
+  pipeline: string | null;
+  /** Of the newest commit with a verdict; null when none has one. */
+  state: Outcome | null;
+  last_run_ms: number | null;
+  usual_ms: number | null;
+  /** The last 60 finished runs, oldest first. */
+  results: [state: Outcome, ms: number | null][];
+  /** The last 14 whole UTC days on which a run finished, oldest first. */
+  days: { day_ms: number; median_ms: number | null; passed: number; failed: number }[];
+  change_ms: number | null;
+}
+
+export interface RepositoriesSummary {
+  /** The newest run first. */
+  repositories: RepositorySummary[];
+  /** Every repository the reader may read, of which these are some. */
+  total: number;
 }
 
 export interface LogMatches {

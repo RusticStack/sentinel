@@ -164,7 +164,8 @@ pub const ACCESS: &[(Who, &[&str])] = &[
             "GET /dl/{}",
             "GET /api/v1/health",
             "GET /api/v1/ready",
-            "POST /api/v1/hooks/github",
+            "POST /api/v1/hooks/github/{}",
+            "GET /api/v1/sign-in",
             "POST /api/v1/intake/{}",
             "GET /api/v1/worker/install.sh",
             "GET /api/v1/worker/release",
@@ -206,7 +207,7 @@ pub const ACCESS: &[(Who, &[&str])] = &[
             "GET /api/v1/events",
             "GET /api/v1/runs/histogram",
             "GET /api/v1/repositories/summary",
-            "GET /api/v1/github/app",
+            "POST /api/v1/github/app/conversion",
             "POST /api/v1/github/app/installation",
         ],
     ),
@@ -218,6 +219,7 @@ pub const ACCESS: &[(Who, &[&str])] = &[
             "GET /api/v1/queue",
             "GET /api/v1/tenants/{}/settings",
             "GET /api/v1/tenants/{}/sync",
+            "GET /api/v1/tenants/{}/github/app",
             "GET /api/v1/tenants/{}/runner-mode",
             "GET /api/v1/tenants/{}/repos",
             "GET /api/v1/tenants/{}/repos/{}/source",
@@ -317,6 +319,8 @@ pub const ACCESS: &[(Who, &[&str])] = &[
             "POST /api/v1/tenants/{}/repos/{}/pipeline/pull-request",
             "POST /api/v1/tenants/{}/repos/{}/workflows/pull-request",
             "DELETE /api/v1/tenants/{}/github/installations/{}",
+            "POST /api/v1/tenants/{}/github/app/manifest",
+            "DELETE /api/v1/tenants/{}/github/app",
             "PUT /api/v1/tenants/{}/membership-source",
             "POST /api/v1/tenants/{}/service-accounts",
             "PUT /api/v1/tenants/{}/service-accounts/{}/repos/{}",
@@ -356,7 +360,8 @@ pub const ACCESS: &[(Who, &[&str])] = &[
             "GET /api/v1/admin/worker-enrollments",
             "GET /api/v1/admin/worker-enrollments/{}",
             "DELETE /api/v1/admin/worker-enrollments/{}",
-            "POST /api/v1/github/app/conversion",
+            "GET /api/v1/github/apps",
+            "GET /api/v1/github/app",
         ],
     ),
     (
@@ -370,6 +375,7 @@ pub const ACCESS: &[(Who, &[&str])] = &[
             "POST /api/v1/admin/workers/{}/uninstall",
             "POST /api/v1/admin/worker-enrollments",
             "POST /api/v1/github/app/manifest",
+            "DELETE /api/v1/github/app",
         ],
     ),
 ];
@@ -378,6 +384,7 @@ pub const ACCESS: &[(Who, &[&str])] = &[
 pub const NOT_CONFIGURED: &[&str] = &[
     "POST /api/v1/admin/worker-enrollments",
     "POST /api/v1/github/app/manifest",
+    "POST /api/v1/tenants/{}/github/app/manifest",
     "POST /api/v1/tenants/{}/repos/{}/workflows/pull-request",
 ];
 
@@ -408,6 +415,7 @@ pub fn filled(route: &str, t: &Target) -> String {
             ("{}", Some("secrets" | "secret-bindings")) => "TOKEN".into(),
             ("{}", Some("versions")) => "1".into(),
             ("{}", Some("invitations")) => sentinel_core::InvitationId::new().to_string(),
+            ("{}", Some("github")) => sentinel_core::GithubAppId::new().to_string(),
             ("{}", Some("installations")) => sentinel_core::InstallationId::new().to_string(),
             ("{}", Some("worker-enrollments")) => sentinel_core::TokenId::new().to_string(),
             ("{}", before) => panic!("{route}: what is the parameter after {before:?}?"),
@@ -481,7 +489,9 @@ pub fn accepted_body(route: &str) -> Body {
         "/admin/worker-enrollments" => {
             json!({ "pool": PoolId::new().to_string() })
         }
-        "/github/app/manifest" => json!({ "owner": { "kind": "user" } }),
+        "/github/app/manifest" | "/tenants/{}/github/app/manifest" => {
+            json!({ "owner": { "kind": "user" } })
+        }
         _ => json!({}),
     };
     Body::Json(body)

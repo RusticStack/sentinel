@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use sentinel_auth::sealed::{Key, key_id, secret_context};
-use sentinel_core::{MailId, RepoId, TenantId, UserId};
+use sentinel_core::{GithubAppId, MailId, RepoId, TenantId, UserId};
 
 use crate::{Error, Result, Store};
 
@@ -18,7 +18,7 @@ pub const BATCH: u32 = 256;
 pub fn sealed_rows_exist(conn: &Connection) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM secret_versions WHERE revoked=0) OR EXISTS(SELECT 1 FROM mfa_totp)
-             OR EXISTS(SELECT 1 FROM source_bindings WHERE credential!=x'') OR EXISTS(SELECT 1 FROM github_app)",
+             OR EXISTS(SELECT 1 FROM source_bindings WHERE credential!=x'') OR EXISTS(SELECT 1 FROM github_apps WHERE removed_ms IS NULL)",
         [],
         |r| r.get(0),
     )?)
@@ -30,9 +30,9 @@ pub fn key_ids(conn: &Connection) -> Result<std::collections::BTreeSet<u32>> {
         "SELECT sealed FROM secret_versions WHERE revoked=0",
         "SELECT sealed_seed FROM mfa_totp",
         "SELECT credential FROM source_bindings WHERE credential!=x''",
-        "SELECT sealed_key FROM github_app",
-        "SELECT sealed_client_secret FROM github_app",
-        "SELECT sealed_webhook_secret FROM github_app",
+        "SELECT sealed_key FROM github_apps",
+        "SELECT sealed_client_secret FROM github_apps",
+        "SELECT sealed_webhook_secret FROM github_apps",
         "SELECT body FROM mail_outbox WHERE state = 0",
     ] {
         let mut stmt = conn.prepare(sql)?;
@@ -51,7 +51,11 @@ pub fn key_ids(conn: &Connection) -> Result<std::collections::BTreeSet<u32>> {
 }
 
 /// Opens the newest value of each table. An old one would also open with a key file from before the last rotation.
+///
+/// A GitHub App that does not open stops only its organization, so it says the key is the wrong one only when nothing
+/// else opens either.
 pub fn verify_key(conn: &Connection, key: &Key) -> Result<()> {
+    let mut proven = false;
     let secret: Option<Row> = conn
         .query_row(
             "SELECT v.secret_id,v.version,v.sealed,s.tenant_id,s.scope_repo_id,s.name
@@ -63,6 +67,7 @@ pub fn verify_key(conn: &Connection, key: &Key) -> Result<()> {
         .optional()?;
     if let Some(row) = secret {
         opens(key, &secret_row_context(&row)?, &row.2, "secret_versions")?;
+        proven = true;
     }
     let seed: Option<([u8; 16], Vec<u8>)> = conn
         .query_row(
@@ -74,6 +79,7 @@ pub fn verify_key(conn: &Connection, key: &Key) -> Result<()> {
     if let Some((user, sealed)) = seed {
         let user = UserId::from_bytes(user).map_err(|_| Error::Corrupt("mfa_totp.user_id"))?;
         opens(key, &crate::mfa::context(user), &sealed, "mfa_totp")?;
+        proven = true;
     }
     let source: Option<SourceRow> = conn
         .query_row(
@@ -86,24 +92,27 @@ pub fn verify_key(conn: &Connection, key: &Key) -> Result<()> {
     if let Some(row) = source {
         let context = source_context(row.0, row.1, row.2)?;
         opens(key, &context, &row.3, "source_bindings")?;
+        proven = true;
     }
-    if let Some(row) = github_app_row(conn)? {
-        for (column, sealed) in row.columns() {
-            opens(
-                key,
-                &crate::github_app::context(column, row.app_id),
-                sealed,
-                "github_app",
-            )?;
-        }
+    let apps = github_app_rows(conn)?;
+    let opened = apps.iter().any(|app| {
+        app.columns().any(|(column, sealed)| {
+            let context = crate::github_app::context(column, app.id, app.app_id);
+            opens(key, &context, sealed, "github_apps").is_ok()
+        })
+    });
+    if proven || opened || apps.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::Corrupt("github_apps"))
     }
-    Ok(())
 }
 
 struct GithubAppRow {
+    id: GithubAppId,
     app_id: u64,
     key: Vec<u8>,
-    client_secret: Vec<u8>,
+    client_secret: Option<Vec<u8>>,
     webhook_secret: Option<Vec<u8>>,
 }
 
@@ -112,7 +121,7 @@ impl GithubAppRow {
         use crate::github_app::{CLIENT_SECRET_COLUMN, KEY_COLUMN, WEBHOOK_SECRET_COLUMN};
         [
             (KEY_COLUMN, Some(self.key.as_slice())),
-            (CLIENT_SECRET_COLUMN, Some(self.client_secret.as_slice())),
+            (CLIENT_SECRET_COLUMN, self.client_secret.as_deref()),
             (WEBHOOK_SECRET_COLUMN, self.webhook_secret.as_deref()),
         ]
         .into_iter()
@@ -120,53 +129,57 @@ impl GithubAppRow {
     }
 }
 
-fn github_app_row(conn: &Connection) -> Result<Option<GithubAppRow>> {
-    Ok(conn
-        .query_row(
-            "SELECT app_id, sealed_key, sealed_client_secret, sealed_webhook_secret
-             FROM github_app WHERE id = 1",
-            [],
-            |r| {
-                Ok(GithubAppRow {
-                    app_id: r.get::<_, i64>(0)? as u64,
-                    key: r.get(1)?,
-                    client_secret: r.get(2)?,
-                    webhook_secret: r.get(3)?,
-                })
-            },
-        )
-        .optional()?)
+fn github_app_rows(conn: &Connection) -> Result<Vec<GithubAppRow>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, app_id, sealed_key, sealed_client_secret, sealed_webhook_secret
+         FROM github_apps WHERE removed_ms IS NULL ORDER BY id",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        out.push(GithubAppRow {
+            id: GithubAppId::from_bytes(r.get(0)?).map_err(|_| Error::Corrupt("github_apps.id"))?,
+            app_id: r.get::<_, i64>(1)? as u64,
+            key: r.get(2)?,
+            client_secret: r.get(3)?,
+            webhook_secret: r.get(4)?,
+        });
+    }
+    Ok(out)
 }
 
-/// The App's three sealed values move to the active key in one statement; the row is unique.
-fn reseal_github_app(tx: &rusqlite::Transaction<'_>, key: &Key) -> Result<Progress> {
+/// There are as many Apps as organizations at most, so they move in one transaction.
+fn reseal_github_apps(tx: &rusqlite::Transaction<'_>, key: &Key) -> Result<Progress> {
+    use crate::github_app::{CLIENT_SECRET_COLUMN, KEY_COLUMN, WEBHOOK_SECRET_COLUMN};
     let mut step = Progress::default();
-    let Some(row) = github_app_row(tx)? else {
-        return Ok(step);
-    };
-    let mut fresh: [Option<Vec<u8>>; 3] = [None, None, None];
-    for (slot, (column, sealed)) in fresh.iter_mut().zip(row.columns()) {
-        step.examined += 1;
-        if current(key, sealed) {
-            continue;
+    for row in github_app_rows(tx)? {
+        let mut fresh: [Option<Vec<u8>>; 3] = [None, None, None];
+        for (column, sealed) in row.columns() {
+            step.examined += 1;
+            let slot = match column {
+                KEY_COLUMN => 0,
+                CLIENT_SECRET_COLUMN => 1,
+                WEBHOOK_SECRET_COLUMN => 2,
+                _ => unreachable!("a column the row names"),
+            };
+            let context = crate::github_app::context(column, row.id, row.app_id);
+            match key.reseal(&context, sealed) {
+                Ok(moved) => fresh[slot] = moved,
+                Err(_) => crate::skipped::note_blob("github_apps", row.id.as_bytes()),
+            }
         }
-        *slot = key
-            .reseal(&crate::github_app::context(column, row.app_id), sealed)
-            .map_err(|_| Error::Corrupt("github_app"))?;
-    }
-    let [new_key, new_client, new_hook] = fresh;
-    step.resealed = [&new_key, &new_client, &new_hook]
-        .iter()
-        .filter(|v| v.is_some())
-        .count() as u64;
-    if step.resealed > 0 {
-        tx.execute(
-            "UPDATE github_app SET sealed_key = COALESCE(?1, sealed_key),
-                 sealed_client_secret = COALESCE(?2, sealed_client_secret),
-                 sealed_webhook_secret = COALESCE(?3, sealed_webhook_secret)
-             WHERE id = 1",
-            params![new_key, new_client, new_hook],
-        )?;
+        let moved = fresh.iter().flatten().count() as u64;
+        if moved > 0 {
+            let [new_key, new_client, new_hook] = fresh;
+            tx.execute(
+                "UPDATE github_apps SET sealed_key = COALESCE(?2, sealed_key),
+                     sealed_client_secret = COALESCE(?3, sealed_client_secret),
+                     sealed_webhook_secret = COALESCE(?4, sealed_webhook_secret)
+                 WHERE id = ?1",
+                params![row.id.as_bytes(), new_key, new_client, new_hook],
+            )?;
+        }
+        step.resealed += moved;
     }
     Ok(step)
 }
@@ -196,11 +209,10 @@ pub fn stale(conn: &Connection, key: &Key) -> Result<u64> {
         "SELECT count(*) FROM source_bindings
          WHERE credential!=x'' AND substr(credential,2,4)!=?1",
     )? + count(
-        "SELECT COALESCE((SELECT
-                (substr(sealed_key,2,4)!=?1)
-              + (substr(sealed_client_secret,2,4)!=?1)
-              + COALESCE(substr(sealed_webhook_secret,2,4)!=?1, 0)
-             FROM github_app WHERE id = 1), 0)",
+        "SELECT COALESCE(SUM((substr(sealed_key,2,4)!=?1)
+              + COALESCE(substr(sealed_client_secret,2,4)!=?1, 0)
+              + COALESCE(substr(sealed_webhook_secret,2,4)!=?1, 0)), 0)
+         FROM github_apps WHERE removed_ms IS NULL",
     )? + count(
         "SELECT count(*) FROM mail_outbox
          WHERE state = 0 AND (substr(body,2,4)!=?1)",
@@ -214,7 +226,8 @@ pub struct Progress {
 }
 
 /// Resumable: rows already on the active key are skipped without decrypting.
-/// A row that does not open stops the run, since retiring its key would lose it.
+/// A row that does not open stops the run, since retiring its key would lose it. A GitHub App that does not is passed
+/// over: its values are lost already, and [`stale`] keeps counting them until the App is replaced or removed.
 pub fn reseal_all(store: &Store, key: Arc<Key>) -> Result<Progress> {
     let mut progress = Progress::default();
     in_batches(
@@ -229,7 +242,7 @@ pub fn reseal_all(store: &Store, key: Arc<Key>) -> Result<Progress> {
     in_batches(store, &key, [0u8; 16], reseal_mail, &mut progress)?;
     let step = store
         .writer()
-        .write(move |tx| reseal_github_app(tx, &key))?;
+        .write(move |tx| reseal_github_apps(tx, &key))?;
     progress.examined += step.examined;
     progress.resealed += step.resealed;
     Ok(progress)
@@ -282,7 +295,7 @@ fn source_context(repo: [u8; 16], tenant: [u8; 16], version: i64) -> Result<[u8;
 }
 
 fn current(key: &Key, sealed: &[u8]) -> bool {
-    sealed.first() == Some(&2) && key_id(sealed) == Some(key.active_id())
+    key_id(sealed) == Some(key.active_id())
 }
 
 type Step<C> = (Progress, Option<C>);

@@ -41,6 +41,7 @@ rusqlite.workspace = true
 sentinel-link = { path = "../sentinel-link", features = ["testing"] }
 sentinel-github = { path = "../sentinel-github", features = ["fake"] }
 sentinel-mail = { path = "../sentinel-mail", features = ["test-endpoint"] }
+sentinel-store = { path = "../sentinel-store", features = ["test-support"] }
 tempfile.workspace = true
 tracing-subscriber.workspace = true
 

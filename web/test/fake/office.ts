@@ -3,31 +3,42 @@
  * platform: what it holds, and the routes that read and change it.
  */
 import type {
+  Access,
   AdmissionPolicy,
   Applications,
   Backups,
   Enrollment,
   Host,
   Invitation,
+  JobNetwork,
   Member,
+  MemberAccess,
+  Organization,
   OrganizationAudit,
   PlatformAudit,
+  PlatformSettings,
   PlatformStorage,
   PlatformTenant,
   Pool,
+  RepositoryGrants,
+  Role,
   RunnerMode,
   Secret,
   SecretBinding,
-  Source,
+  Settings,
   Storage,
   StorageClasses,
   StorageLimits,
   StoragePolicy,
   WorkerSetup,
 } from "../../src/api/administration.ts";
+import { workflowRoute, workflows } from "./workflows.ts";
+import { createFrom, installationRoute, type Reply, sourceRoute, type Sources, sources } from "./sources.ts";
+import type { Workflows } from "../../src/api/sources.ts";
 import type { Grant } from "../../src/api/types.ts";
-import type { Comparison, Durations, FlakyTests, JobDurations, QueuedJob, RepositoryMatch, RepositorySync, Sample, Worker } from "../../src/api/work.ts";
+import type { Comparison, Durations, FlakyTests, JobDurations, QueuedJob, RepositoryMatch, RepositorySync, Sample, Sync, Worker, WorkerJob } from "../../src/api/work.ts";
 import { attemptId, FAILED, FAILED_ATTEMPT, LIVE, PASSED, runId, type World } from "./data.ts";
+import { ownPart } from "./reads.ts";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -36,6 +47,7 @@ const id = (prefix: string, n: number) => `${prefix}_019b4c7e-${String(n).padSta
 
 export const REMOTE_WORKER = id("wrk", 1);
 export const DRAINING_WORKER = id("wrk", 2);
+export const ARM_WORKER = id("wrk", 3);
 export const HIDDEN_WORKER = id("wrk", 4);
 export const BOT = id("usr", 7);
 export const NEWCOMER = id("usr", 42);
@@ -51,25 +63,38 @@ export interface Office {
   invitations: Invitation[];
   /** What the controller does with an invitation: send it, or give out its link. */
   mail: boolean;
-  settings: Record<string, object>;
-  sources: Record<string, Source>;
+  /** Of addresses whose people join acme by themselves. */
+  domains: string[];
+  settings: Record<string, Omit<Organization, "role">>;
+  sources: Sources;
   secrets: Record<string, Secret[]>;
   allowed: Record<string, string[]>;
   bindings: SecretBinding[];
   grants: Record<string, Grant[]>;
+  /** What was given in each repository. */
+  given: Record<string, { user: string; access: Access[] }[]>;
   storage: Storage;
   runner: RunnerMode;
+  /** Of every repository of GitHub alike. */
+  workflows: Workflows;
   sync: RepositorySync[];
+  refusals: NonNullable<Sync["refusals"]>;
   activity: OrganizationAudit["events"];
   tenants: PlatformTenant[];
   applications: Applications["pending"];
   policy: AdmissionPolicy;
+  /** Its Git servers are those of `sources`. */
+  deployment: PlatformSettings;
   platformStorage: PlatformStorage;
   backups: Backups;
   audit: PlatformAudit["events"];
   durations: Durations;
   flaky: FlakyTests;
   matches: RepositoryMatch[];
+  /** What the newest enrollment says about the network of jobs. */
+  network: JobNetwork;
+  /** What a worker ran, where a test says so. */
+  ran: Record<string, WorkerJob[]>;
   /** Bodies of changes in the order they came, for tests to look at. */
   changes: { method: string; path: string; body: unknown; headers: Record<string, string | undefined> }[];
 }
@@ -95,6 +120,8 @@ export function office(now = Date.now()): Office {
     active: true,
     source: "app",
     synced_ms: null,
+    last_here: extra.kind === "service" ? null : new Date(now - n * DAY).toISOString().slice(0, 10),
+    second_factor: extra.kind === "service" ? null : n < 3,
     ...extra,
   });
   const secret = (n: number, name: string, repo: string | null, version = 1, active = true): Secret => ({
@@ -106,8 +133,10 @@ export function office(now = Date.now()): Office {
     active,
     created_ms: now - 90 * DAY,
     updated_ms: now - n * 9 * DAY,
+    updated_by: n % 2 ? "Dana Okafor" : "Rui Tavares",
+    last_used_ms: active ? now - n * 5 * 3_600_000 : null,
   });
-  const waits = (n: number, run: string, repo: string, seconds: number, reason: QueuedJob["reason"]): QueuedJob => ({ job: id("job", n), run, repo, age_ms: seconds * 1000, reason });
+  const waits = (n: number, name: string, run: string, repo: string, seconds: number, reason: QueuedJob["reason"]): QueuedJob => ({ job: id("job", n), name, run, repo, age_ms: seconds * 1000, reason });
   const worker = (n: number, name: string, pool: string, cpu: [number, number], memory: [number, number], extra: Partial<Worker> = {}): Worker & { pool: string } => ({
     id: id("wrk", n),
     name,
@@ -210,12 +239,12 @@ export function office(now = Date.now()): Office {
     queue: {
       acme: {
         jobs: [
-          waits(1, runId(4), "repo_web", 1860, { code: "no_matching_worker", cpu_short: 16_000, memory_short: 0 }),
-          waits(2, runId(4), "repo_web", 1860, { code: "dependency" }),
-          waits(3, runId(4), "repo_web", 1858, { code: "dependency" }),
-          waits(4, LIVE, "repo_app", 95, { code: "capacity" }),
-          waits(5, LIVE, "repo_app", 95, { code: "dependency" }),
-          waits(6, runId(5), "repo_infra", 41, { code: "resource_lock", resource: "staging-database" }),
+          waits(1, "lint", runId(4), "repo_web", 50, { code: "no_matching_worker", cpu_millis: 32_000, memory_bytes: 16 * GIB, cpu_short: 16_000, memory_short: 0, closest: { id: id("wrk", 1), name: "build-1", cpu_millis: 16_000, memory_bytes: 64 * GIB }, text: "no worker is large enough for 32 cores and 16 GiB of memory; the closest, build-1, has 16 cores and 64 GiB" }),
+          waits(2, "test", runId(4), "repo_web", 50, { code: "dependency", text: "other jobs of the run have to end first" }),
+          waits(3, "end-to-end", runId(4), "repo_web", 50, { code: "dependency", text: "other jobs of the run have to end first" }),
+          waits(4, "build", LIVE, "repo_app", 95, { code: "capacity", text: "the workers that could run it are busy" }),
+          waits(5, "deploy-to-staging-environment", LIVE, "repo_app", 95, { code: "dependency", text: "other jobs of the run have to end first" }),
+          waits(6, "apply", runId(12), "repo_infra", 41, { code: "resource_lock", resource: "staging-database", text: "another job is using staging-database" }),
         ],
         total: 6,
         paused: null,
@@ -223,9 +252,9 @@ export function office(now = Date.now()): Office {
       dana: { jobs: [], total: 0, paused: null },
     },
     pools: [
-      { id: "pool_shared", name: "default", kind: "shared", owner: null, active: true, grants: ["acme", "dana"], workers: 2 },
-      { id: "pool_acme", name: "acme-arm", kind: "dedicated", owner: "acme", active: true, grants: [], workers: 1 },
-      { id: "pool_spare", name: "spare", kind: "shared", owner: null, active: true, grants: [], workers: 1 },
+      { id: "pool_shared", name: "default", kind: "shared", owner: null, grants: ["acme", "dana"], shares: {}, workers: 2 },
+      { id: "pool_acme", name: "acme-arm", kind: "dedicated", owner: "acme", grants: [], shares: {}, workers: 1 },
+      { id: "pool_spare", name: "spare", kind: "shared", owner: null, grants: [], shares: {}, workers: 1 },
     ],
     workers,
     hosts: [
@@ -250,14 +279,12 @@ export function office(now = Date.now()): Office {
       { id: id("inv", 3), email: "typo@example.test", role: "reader", expires_ms: now - 30 * DAY, state: "expired" },
     ],
     mail: false,
+    domains: [],
     settings: {
       acme: { slug: "acme", kind: "organization", membership: "app", github_installation: false, created_ms: now - 200 * DAY },
       dana: { slug: "dana", kind: "personal", membership: "app", github_installation: false, created_ms: now - 190 * DAY },
     },
-    sources: {
-      app: { bound: true, remote: "https://github.com/acme/app.git", allowed_refs: ["refs/heads/*", "refs/tags/v*"], pipeline_path: ".sentinel.yml", trust_pinned: true, version: 3, revoked: false, github_repository_id: 41_002 },
-      "storefront-web": { bound: true, remote: "ssh://git@git.example.test/acme/storefront-web.git", allowed_refs: ["refs/heads/main"], pipeline_path: ".sentinel.yml", trust_pinned: true, version: 1, revoked: true, github_repository_id: null },
-    },
+    sources: sources(now),
     secrets: {
       "": [secret(1, "NPM_TOKEN", null, 4), secret(2, "REGISTRY_LOGIN", null)],
       app: [secret(3, "DEPLOY_KEY", "repo_app", 2), secret(4, "OLD_TOKEN", "repo_app", 6, false)],
@@ -270,6 +297,7 @@ export function office(now = Date.now()): Office {
         { id: id("grt", 2), user: BOT, client_id: "service", kind: "service", scope: "runs:read", tenant: "ten_1", repo: null, name: "old laptop", created_ms: now - 80 * DAY, expires_ms: now + 3 * DAY, last_used_ms: null, revoked: true },
       ],
     },
+    given: { app: [{ user: BOT, access: ["read", "run"] }] },
     storage: {
       usage: { object_bytes: 61.4 * GIB, log_bytes: 9.2 * GIB },
       classes,
@@ -289,12 +317,14 @@ export function office(now = Date.now()): Office {
         { id: "repo_infra", name: "infrastructure", usage: { artifact_bytes: 0, log_bytes: 0.2 * GIB }, policy: NOTHING_SET, effective: limits() },
       ],
     },
-    runner: { enabled: false, classes: ["sentinel-2x", "sentinel-8x"], missing: [] },
+    runner: { enabled: false, classes: ["sentinel-4vcpu-ubuntu-2404", "sentinel-8vcpu-ubuntu-2404-arm"], missing: [] },
+    workflows: workflows(),
     sync: [
       { id: "repo_app", name: "app", pending: 0, oldest_pending_ms: null, refused: 0, last_refused_ms: null, last_published_ms: now - 26 * 60_000, open_deliveries: 0, oldest_delivery_ms: null },
       { id: "repo_web", name: "storefront-web", pending: 3, oldest_pending_ms: now - 9 * 60_000, refused: 1, last_refused_ms: now - 2 * HOUR, last_published_ms: now - HOUR, open_deliveries: 1, oldest_delivery_ms: now - 4000 },
       { id: "repo_infra", name: "infrastructure", pending: 0, oldest_pending_ms: null, refused: 0, last_refused_ms: null, last_published_ms: null, open_deliveries: 0, oldest_delivery_ms: null },
     ],
+    refusals: [{ repository: { id: "repo_web", name: "storefront-web" }, run: FAILED, job: id("job", 22), check: "sentinel / test", reason: "Resource not accessible by integration", at_ms: now - 2 * HOUR }],
     activity: Array.from({ length: 60 }, (_, i) => ({
       seq: 60 - i,
       at_ms: now - i * 7 * HOUR,
@@ -316,6 +346,12 @@ export function office(now = Date.now()): Office {
       { user: id("usr", 52), display_name: "Somebody Unknown", email: "ceo@example.test", email_verified: false, applied_ms: now - 3 * HOUR },
     ],
     policy: { registration: "invite_only", installation_binding: "super_admin_only" },
+    deployment: {
+      ...DEFAULTS,
+      auto_join: ["example.test=acme", "partner.example"],
+      runners: { classes: ["sentinel-4vcpu-ubuntu-2404", "sentinel-8vcpu-ubuntu-2404-arm"], group_id: 1 },
+      backup: { interval_secs: 21_600, keep: 14 },
+    },
     platformStorage: {
       filesystem_bytes: 1800 * GIB,
       free_bytes: 1210 * GIB,
@@ -378,6 +414,8 @@ export function office(now = Date.now()): Office {
       stream: i === 3 ? ("stderr" as const) : ("stdout" as const),
       text: i === 3 ? "thread 'delivery::tests::a_retry_starts_one_run' panicked at crates/intake/src/delivery.rs:214:9:" : `test delivery::tests::a_retry_starts_one_run ... panicked (case ${i})`,
     })),
+    network: "none",
+    ran: {},
     changes: [],
   };
 }
@@ -385,7 +423,20 @@ export function office(now = Date.now()): Office {
 type Send = (status: number, body: unknown) => void;
 type Refuse = (status: number, code: string, message: string, details?: object) => void;
 
-interface Asked {
+/** What was given, and what it comes to: a reader only reads, and an administrator needs nothing given. */
+function comesTo(access: Access[], role: Role) {
+  const may: Access[] = role === "admin" ? ["read", "run", "secrets"] : role === "reader" ? access.filter((each) => each === "read") : access;
+  return { access, may, source: "app" as const };
+}
+
+function grantsOf(members: Member[], given: { user: string; access: Access[] }[]): RepositoryGrants["grants"] {
+  return members.flatMap(({ user, display_name, username, kind, role, active }) => {
+    const access = given.find((each) => each.user === user)?.access ?? [];
+    return access.length || role === "admin" ? [{ user, display_name, username, kind, role, active, ...comesTo(access, role) }] : [];
+  });
+}
+
+export interface Asked {
   method: string;
   parts: string[];
   query: URLSearchParams;
@@ -396,7 +447,7 @@ interface Asked {
 }
 
 /** Changes the controller makes only for somebody who proved again that it is them. */
-const PRIVILEGED = [/\/service-accounts/, /worker-enrollments/, /\/admin\/workers\//, /\/(suspend|reactivate)$/, /\/admin\/policy$/];
+const PRIVILEGED = [/\/service-accounts/, /worker-enrollments/, /\/admin\/workers\//, /\/(suspend|reactivate)$/, /\/admin\/(policy|settings)$/, /\/github\/installations\//, /\/source(\/hook-token)?$/, /\/(pipeline|workflows)\/pull-request$/];
 
 /** Answers a request about this part, or says that it is not for it. */
 export function handle(state: World, it: Office, { method, parts, query, body, headers, send, refuse }: Asked): boolean {
@@ -409,19 +460,33 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
   const ok = (value: unknown = { ok: true }, status = 200) => (send(status, value), true);
   const invalid = (message: string) => (refuse(400, "invalid_request", message), true);
 
+  const answer = ({ status, body: said }: Reply) => (send(status, said), true);
+
   const change = method !== "GET";
   if (change) it.changes.push({ method, path, body, headers: { "if-match": headers["if-match"], "idempotency-key": headers["idempotency-key"] } });
-  const needsProof = change && (PRIVILEGED.some((each) => each.test(path)) || body?.role === "admin" || (area === "tenants" && state.me.super_admin && roleIn(a) !== "admin" && ["members", "invitations"].includes(b)));
+  const needsProof = change && ((PRIVILEGED.some((each) => each.test(path)) && !(b === "github" && method === "PUT") && !(d === "source" && !e && method === "DELETE")) || (b === "repos" && !c && Boolean(body?.source)) || body?.role === "admin" || (area === "tenants" && state.me.super_admin && roleIn(a) !== "admin" && ["members", "invitations", "membership-source"].includes(b)));
 
   if (area === "queue" || (area === "workers" && !a)) {
     const slug = query.get("tenant")!;
     if (!roleIn(slug)) return missing();
     if (area === "queue") {
       const { jobs, total, paused } = it.queue[slug]!;
-      return ok({ jobs, total, truncated: total > jobs.length, placement_paused: paused });
+      // To a member these would tell of other organizations.
+      const vague = new Set(["capacity", "fairness_hold", "locality_wait", "storage", "ready"]);
+      const told = state.me.super_admin ? jobs : jobs.map((job) => (vague.has(job.reason.code) ? { ...job, reason: { code: "free_worker", text: "waiting for a free worker" } } : job));
+      return ok({ jobs: told, total, truncated: total > jobs.length, placement_paused: paused });
     }
     const pools = it.pools.filter((pool) => pool.owner === slug || pool.grants.includes(slug));
-    return ok({ pools: pools.map(({ id, name, active, kind }) => ({ id, name, active, kind, workers: it.workers.filter(({ pool }) => pool === id).map(({ pool: _, ...worker }) => worker) })) });
+    const all = state.me.super_admin;
+    return ok({
+      pools: pools.map(({ id, name, kind }) => ({
+        ...{ id, name, ...(all ? { kind } : {}) },
+        workers: it.workers.filter(({ pool }) => pool === id).map((each) => {
+          const { pool: _, ...worker } = each;
+          return all ? worker : ownPart(state, it, each, slug);
+        }),
+      })),
+    });
   }
   if (area === "workers" && (b === "drain" || b === "undrain")) {
     if (!state.me.super_admin) return denied();
@@ -453,8 +518,8 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
   return organization();
 
   function organization(): boolean {
-    if (b === "settings") return ok({ ...settings, role: roleIn(a), ...(admin ? { auto_join: { applies: false, domains: [] } } : null) });
-    if (b === "sync") return ok({ now_ms: now, since_ms: now - DAY, repos: a === "acme" ? it.sync : [], next: null });
+    if (b === "settings") return ok({ ...settings, role: roleIn(a), ...(admin ? { auto_join: { applies: it.domains.length > 0, domains: it.domains } } : null) });
+    if (b === "sync") return ok({ now_ms: now, since_ms: now - DAY, repos: a === "acme" ? it.sync : [], refusals: a === "acme" ? it.refusals : [], next: null });
     if (b === "runner-mode") {
       if (!change) return ok(it.runner);
       if (!admin) return denied();
@@ -463,11 +528,22 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       return ok({ enabled: body.enabled, refused: body.enabled ? ["https://github.com/acme/handbook"] : [] });
     }
     if (b === "repos") return repository();
+    if (b === "github" && c !== "installation-url") return !admin ? denied() : a !== "acme" ? ok({ installations: [], repositories: [], truncated: false }) : answer(installationRoute(it.sources, state.repositories[a]!, method, c, d, query, body));
     if (b === "secrets" || b === "secret-bindings") return secrets();
     if (!admin) return denied();
     if (b === "storage") return ok(it.storage);
     if (b === "audit") return page(it.activity);
+    if (b === "members" && d === "access") {
+      const { user, role } = it.members[a]!.find(({ user }) => user === (c === "me" ? state.me.user : c)) ?? { user: c, role: "reader" as const };
+      const repositories = Object.entries(it.given).flatMap(([name, grants]) => grants.filter((each) => each.user === user).map(({ access }) => ({ name, ...comesTo(access, role) })));
+      return ok({ user, role, repositories, next: null } satisfies MemberAccess);
+    }
     if (b === "members") return members();
+    if (b === "membership-source") {
+      if (body.source === "github" && !settings!.github_installation) return refuse(409, "conflict", "bind an installation of a GitHub organization to the tenant first"), true;
+      settings!.membership = body.source;
+      return ok({ source: body.source });
+    }
     if (b === "invitations") {
       if (method === "GET") return ok({ invitations: it.invitations });
       if (method === "DELETE") {
@@ -482,11 +558,11 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (b === "service-accounts") {
       if (!c) {
         const user = id("usr", 70 + it.members[a]!.length);
-        it.members[a]!.push({ user, display_name: body.name, username: null, kind: "service", role: body.role, active: true, source: "app", synced_ms: null });
+        it.members[a]!.push({ user, display_name: body.name, username: null, kind: "service", role: body.role, active: true, source: "app", synced_ms: null, last_here: null, second_factor: null });
         return ok({ user, name: body.name, role: body.role }, 201);
       }
       if (!it.members[a]!.some(({ user, kind }) => user === c && kind === "service")) return missing();
-      if (d === "repos") return ok({ user: c, repo: e, access: body.access });
+      if (d === "repos") return give(e!, c);
       const grants = (it.grants[c] ??= []);
       if (method === "GET") return ok({ grants });
       const grant: Grant = { id: id("grt", 50 + grants.length), user: c, client_id: "service", kind: "service", scope: body.scope, tenant: "ten_1", repo: body.repo ? `repo_${body.repo}` : null, name: body.name, created_ms: now, expires_ms: now + body.expires_in_ms, last_used_ms: null, revoked: false };
@@ -494,6 +570,11 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       return ok({ grant: grant.id, refresh_token: `sntl_rt_${"7c".repeat(32)}`, expires_ms: grant.expires_ms, scope: body.scope }, 201);
     }
     return missing();
+  }
+
+  function give(repo: string, user: string): boolean {
+    it.given[repo] = [...(it.given[repo] ?? []).filter((each) => each.user !== user), { user, access: body.access }];
+    return ok({ user, repo, access: body.access });
   }
 
   function members(): boolean {
@@ -508,7 +589,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     const admins = list.filter(({ role }) => role === "admin");
     if (found && admins.length === 1 && admins[0] === found && body.role !== "admin") return refuse(409, "conflict", "the tenant's last administrator keeps the admin role"), true;
     if (found) found.role = body.role;
-    else if (c === NEWCOMER) list.push({ user: c, display_name: "New Person", username: null, kind: "person", role: body.role, active: true, source: "app", synced_ms: null });
+    else if (c === NEWCOMER) list.push({ user: c, display_name: "New Person", username: null, kind: "person", role: body.role, active: true, source: "app", synced_ms: null, last_here: null, second_factor: false });
     else return missing();
     return ok({ user: c, role: body.role });
   }
@@ -518,12 +599,17 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (!c) {
       if (!admin) return denied();
       if (repos.some(({ name }) => name === body.name)) return refuse(409, "conflict", "repository name already taken"), true;
+      const refused = body.source ? createFrom(it.sources, body.name, body.source) : null;
+      if (refused) return answer(refused);
       repos.push({ id: `repo_${body.name}`, name: body.name });
       return ok({ id: `repo_${body.name}`, name: body.name }, 201);
     }
     if (!repos.some(({ name }) => name === c)) return missing();
-    if (d === "source") return ok(it.sources[c] ?? { bound: false });
-    if (d === "grants") return admin ? ok({ user: e, access: body.access }) : missing();
+    if (d === "workflows") return admin ? answer(workflowRoute({ ...it.workflows, runner_mode: it.runner.enabled }, c, e, body)) : denied();
+    const reply = sourceRoute(it.sources, c, method, d, e, body, admin);
+    if (reply) return answer(reply);
+    if (d === "grants" && method === "GET") return admin ? ok({ grants: grantsOf(it.members[a]!, it.given[c] ?? []), next: null } satisfies RepositoryGrants) : missing();
+    if (d === "grants") return admin ? give(c, e!) : missing();
     if (d === "storage") {
       const repo = it.storage.repos.find(({ name }) => name === c)!;
       if (body.quota_bytes === 0) return invalid("invalid quota");
@@ -591,8 +677,8 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (!headers["idempotency-key"]) return invalid("Idempotency-Key is required");
     if (expected !== (known?.active ? known.version : 0)) return refuse(409, "conflict", "not allowed from the current state"), true;
     if (method === "DELETE") known!.active = false;
-    else if (known) Object.assign(known, { active: true, version: known.version + 1, updated_ms: now });
-    else list.push({ id: id("sec", 20 + list.length), tenant: "ten_1", repo: repo || null, name: c, version: 1, active: true, created_ms: now, updated_ms: now });
+    else if (known) Object.assign(known, { active: true, version: known.version + 1, updated_ms: now, updated_by: "Dana Okafor" });
+    else list.push({ id: id("sec", 20 + list.length), tenant: "ten_1", repo: repo || null, name: c, version: 1, active: true, created_ms: now, updated_ms: now, updated_by: "Dana Okafor", last_used_ms: null });
     return ok({ tenant: "ten_1", secret: list.find(({ name }) => name === c) });
   }
 
@@ -622,6 +708,18 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       it.applications = it.applications.filter(({ user }) => user !== b);
       return ok({ user: b, approved: c === "approve" });
     }
+    if (a === "settings") {
+      const shown = (): Settings => ({ settings: { ...it.deployment, source_destinations: it.sources.destinations }, defaults: DEFAULTS, sized: { tenant_quota_bytes: 50 * GIB, personal_quota_bytes: 10 * GIB } });
+      if (!change) return ok(shown());
+      const next = merged(shown().settings, body, DEFAULTS) as PlatformSettings;
+      const { storage } = next;
+      if (storage.soft_percent > storage.hard_percent) return invalid("invalid storage.soft_percent: it must not be above hard_percent");
+      if (next.auto_join.some((entry) => entry.endsWith("=dana"))) return invalid("a personal space takes no members");
+      if (new Set(next.auto_join.map((entry) => entry.split("=")[0])).size < next.auto_join.length) return invalid("domain listed earlier");
+      it.deployment = next;
+      it.sources.destinations = next.source_destinations;
+      return ok(shown());
+    }
     if (a === "policy") return change ? ok((it.policy = body)) : ok(it.policy);
     if (a === "storage") return ok(it.platformStorage);
     if (a === "backups") {
@@ -633,7 +731,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       if (!b && !change) return ok({ pools: it.pools });
       if (!b) {
         if (it.pools.some(({ name }) => name === body.name)) return refuse(409, "conflict", "pool name already taken"), true;
-        it.pools.push({ id: `pool_${body.name}`, name: body.name, kind: body.kind, owner: body.tenant ?? null, active: true, grants: [], workers: 0 });
+        it.pools.push({ id: `pool_${body.name}`, name: body.name, kind: body.kind, owner: body.tenant ?? null, grants: [], shares: {}, workers: 0 });
         return ok({ id: `pool_${body.name}`, name: body.name }, 201);
       }
       const pool = it.pools.find((each) => each.id === b)!;
@@ -656,11 +754,13 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (a === "worker-enrollments") {
       if (!b && !change) return ok({ enrollments: it.enrollments, next_before: null });
       if (!b) {
+        if (!["none", "egress"].includes(body.job_network)) return invalid("job_network must be none or egress");
+        it.network = body.job_network;
         const issued: Enrollment = { id: id("tok", 1 + it.enrollments.length), pool: body.pool, state: "waiting", created_ms: now, expires_ms: now + body.lifetime_ms, host: { cpu_millis: body.cpu_millis, memory_bytes: body.memory_bytes, disk_bytes: body.disk_bytes, priority: body.priority }, worker: null };
         it.enrollments.unshift(issued);
         const secret = `sntl_${"9d".repeat(32)}`;
         const script = { url: "https://ci.example.test/api/v1/worker/install.sh", sha256: "4f".repeat(32) };
-        const command = `f=$(mktemp) && curl -fsSL ${script.url} -o "$f" \\\n  && echo "${script.sha256}  $f" | sha256sum -c --quiet - \\\n  && $(command -v sudo) sh "$f" install${body.name ? ` --name ${body.name}` : ""} <<'EOF'\n${secret}\nEOF\n`;
+        const command = `f=$(mktemp) && curl -fsSL ${script.url} -o "$f" \\\n  && echo "${script.sha256}  $f" | sha256sum -c --quiet - \\\n  && $(command -v sudo) sh "$f" install${body.name ? ` --name ${body.name}` : ""} --job-network ${body.job_network} --with-packages <<'EOF'\n${secret}\nEOF\n`;
         return ok({ id: issued.id, pool: issued.pool, expires_ms: issued.expires_ms, host: issued.host, command, secret, script }, 201);
       }
       const enrollment = it.enrollments.find((each) => each.id === b);
@@ -682,6 +782,22 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
   }
 }
 
+const DEFAULTS: PlatformSettings = {
+  placement_order: "fastest",
+  source_destinations: [],
+  auto_join: [],
+  runners: { classes: [], group_id: 1 },
+  backup: { interval_secs: 3000, keep: 24 },
+  storage: { quota_bytes: 0, tenant_quota_bytes: null, personal_quota_bytes: null, soft_percent: 80, hard_percent: 100, log_retention_secs: 14 * 86_400, artifact_retention_secs: 90 * 86_400, run_artifact_bytes: 16 * GIB },
+};
+
+/** RFC 7396, where null takes a member back to its default. */
+function merged(into: any, patch: any, defaults: any): any {
+  const out = { ...into };
+  for (const [name, value] of Object.entries(patch)) out[name] = value === null ? defaults[name] : typeof value === "object" && !Array.isArray(value) ? merged(into[name], value, defaults[name]) : value;
+  return out;
+}
+
 const ms = (secs: number | null | undefined) => (secs === null || secs === undefined ? null : secs * 1000);
 const policyOf = (body: any): StoragePolicy => ({
   quota_bytes: body.quota_bytes ?? null,
@@ -701,8 +817,10 @@ interface Arrangement {
   outside?: boolean;
   /** Every reason a job can wait for and every state a worker can be in. */
   everything?: boolean;
-  /** Moves the newest enrollment on. */
-  enroll?: Enrollment["state"];
+  /** Moves the newest enrollment on. `unfit`: it is connected, but its sandbox does not work. */
+  enroll?: Enrollment["state"] | "unfit";
+  /** The machine of the newest enrollment got its first job, which runs or has passed. */
+  first?: "running" | "passed";
   set?: Partial<Office>;
 }
 
@@ -719,39 +837,50 @@ export function arrange(state: World, it: Office, input: Arrangement) {
   if (input.outside) state.tenants = state.tenants.filter(({ slug }) => slug !== "acme");
   if (input.everything) everything(it);
   if (input.set) Object.assign(it, input.set);
+  if (input.first) {
+    const from_ms = Date.now() - 41_000;
+    it.ran[id("wrk", 9)] = [{ attempt: attemptId(1), job: id("job", 1), name: "build", run: LIVE, repository: { tenant: "acme", name: "app" }, state: input.first, cpu_millis: 4000, memory_bytes: 8 * GIB, from_ms, to_ms: input.first === "passed" ? from_ms + 38_000 : null }];
+  }
   if (input.enroll) {
     const enrollment = it.enrollments[0]!;
-    enrollment.state = input.enroll;
-    if (input.enroll === "enrolled" || input.enroll === "connected") {
+    enrollment.state = input.enroll === "unfit" ? "connected" : input.enroll;
+    if (["enrolled", "connected", "unfit"].includes(input.enroll)) {
       if (!enrollment.worker) {
         enrollment.worker = id("wrk", 9);
         it.hosts.push({ ...structuredClone(it.hosts[0]!), id: enrollment.worker, name: "build-9", pool: enrollment.pool });
       }
-      it.hosts.at(-1)!.connected = it.hosts.at(-1)!.ready = input.enroll === "connected";
+      const host = it.hosts.at(-1)!;
+      host.connected = input.enroll !== "enrolled";
+      host.ready = input.enroll === "connected";
+      Object.assign(host.host, { reserved: { cpu_millis: 0, memory_bytes: 0, disk_bytes: 0 } });
+      it.ran[host.id] ??= [];
+      const nothing = { cpu_millis: 0, memory_bytes: 0, disk_bytes: 0 };
+      if (host.connected && !it.workers.some((worker) => worker.id === host.id)) it.workers.push({ ...structuredClone(it.workers[0]!), id: host.id, name: host.name, pool: host.pool, labels: it.network === "egress" ? ["egress"] : [], held_attempts: 0, held: nothing, free: it.workers[0]!.capacity! });
     }
   }
 }
 
 function everything(it: Office, now = Date.now()) {
   const reasons: QueuedJob["reason"][] = [
-    { code: "no_matching_worker", cpu_short: 16_000, memory_short: 32 * GIB },
-    { code: "disk_short", disk_short: 80 * GIB },
-    { code: "worker_offline" },
-    { code: "arch_mismatch" },
-    { code: "label_missing" },
-    { code: "runtime_missing", os: "linux", isolation: "microvm" },
-    { code: "policy", detail: "unapproved image" },
-    { code: "resource_lock", resource: "staging-database" },
-    { code: "storage", detail: "disk_below_watermark" },
-    { code: "dependency" },
-    { code: "capacity" },
-    { code: "drain" },
-    { code: "concurrency_limit" },
-    { code: "fairness_hold" },
-    { code: "locality_wait" },
-    { code: "ready" },
+    { code: "no_matching_worker", cpu_millis: 32_000, memory_bytes: 96 * GIB, cpu_short: 16_000, memory_short: 32 * GIB, closest: { id: id("wrk", 1), name: "build-1", cpu_millis: 16_000, memory_bytes: 64 * GIB }, text: "no worker is large enough for 32 cores and 96 GiB of memory; the closest, build-1, has 16 cores and 64 GiB" },
+    { code: "disk_short", disk_bytes: 200 * GIB, disk_short: 80 * GIB, closest: { id: id("wrk", 1), name: "build-1", disk_bytes: 120 * GIB }, text: "no worker has 200 GiB of scratch disk; the closest, build-1, has 120 GiB" },
+    { code: "worker_offline", workers: [{ id: id("wrk", 3), name: "arm-1" }], more: 0, text: "the workers that could run it are offline: arm-1" },
+    { code: "arch_mismatch", arch: "riscv64", have: ["aarch64", "x86_64"], text: "no worker is riscv64; the workers are amd64 and arm64" },
+    { code: "label_missing", arch: null, labels: ["egress", "gpu"], nowhere: ["gpu"], closest: { id: id("wrk", 1), name: "build-1", lacks: ["egress", "gpu"] }, text: "no worker has the label gpu" },
+    { code: "runtime_missing", os: "linux", isolation: "microvm", have: [{ os: "linux", isolation: ["container"] }], text: "no worker runs Linux in a microVM; there is Linux in a container" },
+    { code: "no_worker", pools: 1, text: "its organization has no worker" },
+    { code: "policy", detail: "image unresolved", text: "its image is being looked up" },
+    { code: "resource_lock", resource: "staging-database", text: "another job is using staging-database" },
+    { code: "storage", detail: "disk_below_watermark", text: "the controller is short of disk space" },
+    { code: "dependency", text: "other jobs of the run have to end first" },
+    { code: "capacity", text: "the workers that could run it are busy" },
+    { code: "drain", workers: [{ id: id("wrk", 1), name: "build-1" }], more: 0, text: "the workers that could run it are draining: build-1" },
+    { code: "concurrency_limit", text: "its concurrency group is full" },
+    { code: "fairness_hold", text: "other work goes first, so that everybody gets a share" },
+    { code: "locality_wait", text: "a worker that holds its caches is about to be free" },
+    { code: "ready", text: "it starts next" },
   ];
-  const jobs = reasons.map((reason, i): QueuedJob => ({ job: id("job", 100 + i), run: runId(i < 9 ? 4 : 1), repo: i < 9 ? "repo_web" : "repo_app", age_ms: (reasons.length - i) * 61_000, reason }));
+  const jobs = reasons.map((reason, i): QueuedJob => ({ job: id("job", 100 + i), name: `job-${i + 1}`, run: runId(i < 10 ? 4 : 1), repo: i < 10 ? "repo_web" : "repo_app", age_ms: (reasons.length - i) * 61_000, reason }));
   it.queue.acme = { jobs, total: 340, paused: "disk_below_watermark" };
 
   const [worker, host] = [it.workers[0]!, it.hosts[0]!];

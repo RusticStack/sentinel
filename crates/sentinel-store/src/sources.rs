@@ -56,7 +56,7 @@ pub fn bind(
         {
             return Err(Error::InvalidInput("forge association"));
         }
-        let allowed: bool = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM installations WHERE id=?1 AND tenant_id=?2 AND provider='github' AND suspended=0 AND permissions_valid=1 AND account_id IS NOT NULL)")?.query_row(params![installation.as_bytes(),tenant.as_bytes()], |r|r.get(0))?;
+        let allowed: bool = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM installations WHERE id=?1 AND tenant_id=?2 AND suspended=0 AND permissions_valid=1 AND account_id IS NOT NULL)")?.query_row(params![installation.as_bytes(),tenant.as_bytes()], |r|r.get(0))?;
         if !allowed {
             return Err(Error::NotFound);
         }

@@ -3,7 +3,7 @@
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_auth::secret::Secret;
-use sentinel_core::{DeliveryId, RepoId, TenantId, UnixMillis, UserId};
+use sentinel_core::{DeliveryId, GithubAppId, RepoId, TenantId, UnixMillis, UserId};
 
 use crate::registration::Authority;
 use crate::{Error, Result, sources, sweep};
@@ -753,8 +753,10 @@ pub fn token_issued(conn: &Connection, repo: RepoId) -> Result<Option<UnixMillis
         .map(UnixMillis))
 }
 
+/// `app` is the App whose secret the webhook was verified with.
 pub fn github_target(
     conn: &Connection,
+    app: GithubAppId,
     installation_external_id: &str,
     forge_repo_id: i64,
 ) -> Result<(TenantId, RepoId)> {
@@ -762,14 +764,15 @@ pub fn github_target(
         .prepare_cached(
             "SELECT b.tenant_id, b.repo_id FROM source_bindings b
              JOIN installations i ON i.id = b.installation_id
-                AND i.tenant_id = b.tenant_id AND i.provider = 'github'
+                AND i.tenant_id = b.tenant_id AND i.app_id = ?3
                 AND i.external_id = ?1 AND i.suspended = 0
              JOIN tenants t ON t.id = b.tenant_id AND t.active = 1
              WHERE b.forge_repo_id = ?2 AND b.revoked = 0",
         )?
-        .query_row(params![installation_external_id, forge_repo_id], |r| {
-            Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, [u8; 16]>(1)?))
-        })
+        .query_row(
+            params![installation_external_id, forge_repo_id, app.as_bytes()],
+            |r| Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, [u8; 16]>(1)?)),
+        )
         .optional()?;
     let Some((tenant, repo)) = row else {
         return Err(Error::NotFound);

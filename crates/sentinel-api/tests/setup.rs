@@ -60,10 +60,8 @@ fn fresh_with(mail: Option<Arc<sentinel_mail::Resend>>) -> Fresh {
             controller: controller.handle(),
             secret_key: None,
             sessions: Policy::default(),
-            github_webhook_secret: None,
             intake: None,
             public_url: None,
-            github_sign_in: None,
             trusted_proxies: sentinel_api::TrustedProxy::loopback(),
         },
         sentinel_api::Options {

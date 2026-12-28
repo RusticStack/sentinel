@@ -125,9 +125,11 @@ fn deployment(runner: RunnerPermissions) -> Deployment {
                 "widget",
                 now,
             )?;
+            sentinel_store::github_app::stand_in(tx)?;
             let installation = sources_forge::refresh(
                 tx,
                 sources_forge::Snapshot {
+                    app: sentinel_store::github_app::stand_in_id(),
                     external_id: 42,
                     account_id: 73,
                     login: "account",
@@ -218,15 +220,16 @@ fn deployment(runner: RunnerPermissions) -> Deployment {
                 sentinel_auth::sealed::Key::load(&key_path).unwrap(),
             )),
             sessions: local_auth::Policy::default(),
-            github_webhook_secret: None,
             intake: None,
             public_url: None,
-            github_sign_in: None,
             trusted_proxies: sentinel_api::TrustedProxy::loopback(),
         },
         sentinel_api::Options {
             github_app: sentinel_api::GithubAppSetup {
-                current: Some(Arc::new(app)).into(),
+                apps: sentinel_github::apps::Apps::only(
+                    sentinel_store::github_app::stand_in_id(),
+                    Arc::new(app),
+                ),
                 ..sentinel_api::GithubAppSetup::default()
             },
             ..sentinel_api::Options::default()
@@ -327,9 +330,11 @@ fn the_switch_reports_what_the_deployment_serves_and_what_is_missing() {
     d.store
         .writer()
         .write(move |tx| {
+            sentinel_store::github_app::stand_in(tx)?;
             sources_forge::refresh(
                 tx,
                 sources_forge::Snapshot {
+                    app: sentinel_store::github_app::stand_in_id(),
                     external_id: 42,
                     account_id: 73,
                     login: "account",

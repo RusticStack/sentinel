@@ -506,6 +506,7 @@ fn hook_secrets_are_digest_only_rotatable_and_revocable() {
 fn github_targets_resolve_only_through_a_bound_installation() {
     let mut f = fixture();
     let snapshot = |expected, suspended| sources_forge::Snapshot {
+        app: sentinel_store::github_app::stand_in_id(),
         external_id: 42,
         account_id: 73,
         login: "account",
@@ -517,10 +518,11 @@ fn github_targets_resolve_only_through_a_bound_installation() {
         expected,
     };
     let tx = f.conn.transaction().unwrap();
+    sentinel_store::github_app::stand_in(&tx).unwrap();
     let installation = sources_forge::refresh(&tx, snapshot(0, false), NOW).unwrap();
     tx.commit().unwrap();
     assert!(matches!(
-        intake::github_target(&f.conn, "42", 91),
+        intake::github_target(&f.conn, sentinel_store::github_app::stand_in_id(), "42", 91),
         Err(Error::NotFound)
     ));
     let tx = f.conn.transaction().unwrap();
@@ -544,25 +546,28 @@ fn github_targets_resolve_only_through_a_bound_installation() {
     .unwrap();
     tx.commit().unwrap();
     assert_eq!(
-        intake::github_target(&f.conn, "42", 91).unwrap(),
+        intake::github_target(&f.conn, sentinel_store::github_app::stand_in_id(), "42", 91)
+            .unwrap(),
         (f.tenant, f.repo)
     );
     assert!(matches!(
-        intake::github_target(&f.conn, "42", 92),
+        intake::github_target(&f.conn, sentinel_store::github_app::stand_in_id(), "42", 92),
         Err(Error::NotFound)
     ));
     assert!(matches!(
-        intake::github_target(&f.conn, "43", 91),
+        intake::github_target(&f.conn, sentinel_store::github_app::stand_in_id(), "43", 91),
         Err(Error::NotFound)
     ));
     let tx = f.conn.transaction().unwrap();
+    sentinel_store::github_app::stand_in(&tx).unwrap();
     sources_forge::refresh(&tx, snapshot(1, true), NOW).unwrap();
     tx.commit().unwrap();
     assert!(matches!(
-        intake::github_target(&f.conn, "42", 91),
+        intake::github_target(&f.conn, sentinel_store::github_app::stand_in_id(), "42", 91),
         Err(Error::NotFound)
     ));
     let tx = f.conn.transaction().unwrap();
+    sentinel_store::github_app::stand_in(&tx).unwrap();
     sources_forge::refresh(&tx, snapshot(2, false), NOW).unwrap();
     sources::revoke(
         &tx,
@@ -575,10 +580,11 @@ fn github_targets_resolve_only_through_a_bound_installation() {
     .unwrap();
     tx.commit().unwrap();
     assert!(matches!(
-        intake::github_target(&f.conn, "42", 91),
+        intake::github_target(&f.conn, sentinel_store::github_app::stand_in_id(), "42", 91),
         Err(Error::NotFound)
     ));
     let tx = f.conn.transaction().unwrap();
+    sentinel_store::github_app::stand_in(&tx).unwrap();
     sources_forge::refresh(&tx, snapshot(3, false), NOW).unwrap();
     sources::bind(
         &tx,
@@ -604,7 +610,7 @@ fn github_targets_resolve_only_through_a_bound_installation() {
         )
         .unwrap();
     assert!(matches!(
-        intake::github_target(&f.conn, "42", 91),
+        intake::github_target(&f.conn, sentinel_store::github_app::stand_in_id(), "42", 91),
         Err(Error::NotFound)
     ));
 }

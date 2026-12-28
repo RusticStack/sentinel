@@ -34,9 +34,10 @@ It listens nowhere else. The address may appear after the server started, for ex
 
 ## Add a machine
 
-It needs Linux on x86_64 or arm64 with systemd and cgroup v2, root for the installation, and Podman 4 or newer with `newuidmap` and a D-Bus user session. The installer checks all of it before it changes anything and prints the package command for what is missing. Keep Podman current through your distribution: jobs choose their images, and its 2026 releases (5.8.11 and 6.1.3 onwards) fix ways a hostile image could reach past its container.
+It needs Linux on x86_64 or arm64 with systemd and cgroup v2, root for the installation, Git, an SSH client, and Podman 4.9 or newer with `newuidmap` and a D-Bus user session. The installer checks all of it before it changes anything and prints the package command for what is missing. Keep Podman current through your distribution: jobs choose their images, and its 2026 releases (5.8.11 and 6.1.3 onwards) fix ways a hostile image could reach past its container.
 
-1. On the Workers page choose **Add worker**, a pool and a name. Limits (CPU, memory, disk) and a priority are optional.
+1. On the Workers page choose **Add a worker**, a pool and a name. Limits (CPU, memory, disk) and a priority are optional.
+   The network of jobs is a choice of its own: see [below](#network-of-jobs).
 2. Paste the command on the machine. It downloads a script from your controller, checks it, and runs it with `sudo`.
 3. The page shows the machine as soon as it is connected.
 
@@ -49,7 +50,7 @@ started   sentinel-worker.service
 connected build-1 is ready for jobs (microVM and container isolation)
 ```
 
-The secret in the command works once and expires after an hour, so it may stay in the shell history. It is sent to `public_url` over HTTPS and appears in no URL, process argument, file or log. If you would rather not paste it, save it to a file and run the script yourself: `sudo sh install.sh install --name build-1 < secret-file`. `--with-packages` lets the installer install what is missing; it never replaces an installed package, such as Docker's.
+The secret in the command works once and expires after an hour, so it may stay in the shell history. It is sent to `public_url` over HTTPS and appears in no URL, process argument, file or log. If you would rather not paste it, save it to a file and run the script yourself: `sudo sh install.sh install --name build-1 < secret-file`. The command ends in `--with-packages`, which lets the installer install what is missing; it never replaces an installed package, such as Docker's. Without that option it names what is missing and changes nothing. If your controller's certificate comes from an authority of your own, the machine has to trust that authority first.
 
 A new cloud machine can join on its first boot: use the same command as its user data. Without the page, `sentinel admin worker enroll --pool NAME` on the controller prints a secret, and `https://ci.example.com/api/v1/worker/install.sh` is the script.
 
@@ -67,6 +68,18 @@ A new cloud machine can join on its first boot: use the same command as its user
 
 Until the machine is enrolled a failure costs nothing: the same command works again. After that, the message names the worker to remove on the page.
 
+## Network of jobs
+
+Jobs have no network unless you allow it, and a pipeline that needs one asks for the label `egress` and waits until a worker has it. Allow it for code you trust: such a job reaches the internet and the networks of the machine ([jobs](jobs.md#network)).
+
+The command from the page carries the choice as `--job-network egress`, which whoever runs it as root can read and change. Without it there is none. The controller cannot change it later; the machine's owner can, at any time:
+
+```sh
+sudo sentinel-worker job-network egress --with-packages   # or none
+```
+
+This restarts the worker, as an upgrade does, and jobs that run at that moment are handed back. If it then cannot run jobs, the old setting comes back. `egress` needs `ip`, `nft` and `pasta`; with `--with-packages` they are installed if they are missing. The same install command with another value also works on a machine that is a worker already.
+
 ## What is on the machine
 
 | Path | Contents |
@@ -78,7 +91,7 @@ Until the machine is enrolled a failure costs nothing: the same command works ag
 
 It runs as the account `sentinel-worker`, which has no login, its own range of subordinate ids and, on a machine with `/dev/kvm`, that group. Firewalls, sysctls, Docker, sshd and other services are not touched.
 
-`systemctl status sentinel-worker` shows where it stands: `connected to ...`, `retrying ...` with the reason, or `cannot run jobs: ...`. A worker that loses its controller keeps trying, at most 30 seconds apart. One that was removed on the controller stops for good with status 3.
+`systemctl status sentinel-worker` shows where it stands: `connected to ...`, `retrying ...` with the reason, or `cannot run jobs: ...`. A worker that loses its controller keeps trying, in the end about every 30 seconds. One that was removed on the controller stops for good with status 3.
 
 ## Limits and priority
 

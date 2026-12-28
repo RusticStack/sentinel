@@ -303,7 +303,7 @@ fn report(layout: &Layout, site: &Site, caddy: bool) -> Result<()> {
     say(
         "backup",
         format_args!(
-            "none yet: name a directory on another disk in {} (docs/backup.md)",
+            "none yet: name a directory on another disk in {} (docs/operate.md)",
             config(layout).display()
         ),
     );

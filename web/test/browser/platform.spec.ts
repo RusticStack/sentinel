@@ -4,40 +4,46 @@ test.beforeEach(({ fake }) => fake("office", { admin: true, platform: true }));
 
 test("an organization is suspended with a warning and reactivated", async ({ page }) => {
   await page.goto("/platform");
-  await expect(page.getByRole("row", { name: /northwind/ })).toContainText("91 GiB of 100 GiB (the usual quota): nearly full");
+  const row = page.getByRole("row", { name: /northwind/ });
+  await expect(row).toContainText("91 GiB of 100 GiB, nearly full");
   await expect(page.getByRole("row", { name: /research/ })).toContainText("no limit");
-  await page.getByRole("button", { name: "Suspend northwind" }).click();
-  const dialog = page.getByRole("dialog", { name: "Suspend northwind?" });
+  await row.getByRole("button", { name: "More about northwind" }).click();
+  await page.getByRole("menuitem", { name: "Suspend" }).click();
+  const dialog = page.getByRole("alertdialog", { name: "Suspend northwind?" });
   await expect(dialog).toContainText("Its tokens and open invitations are revoked for good");
   await dialog.getByRole("button", { name: "Suspend" }).click();
   await expect(page.getByText("northwind is suspended: 2 jobs stopped, 3 tokens revoked.")).toBeVisible();
-  await page.getByRole("button", { name: "Reactivate northwind" }).click();
-  await expect(page.getByRole("button", { name: "Suspend northwind" })).toBeVisible();
+  await row.getByRole("button", { name: "More about northwind" }).click();
+  await page.getByRole("menuitem", { name: "Reactivate" }).click();
+  await expect(page.getByText("northwind is active again.")).toBeVisible();
 });
 
 test("a new organization leads to its members", async ({ page }) => {
   await page.goto("/platform");
-  await page.getByLabel("Name").fill("acme");
-  await page.getByRole("button", { name: "Create organization" }).click();
-  await expect(page.getByLabel("Name")).toHaveAccessibleDescription(/This name is taken/);
-  await page.getByLabel("Name").fill("contoso");
-  await page.getByRole("button", { name: "Create organization" }).click();
+  await page.getByRole("button", { name: "Create an organization" }).click();
+  const dialog = page.getByRole("dialog");
+  const create = dialog.getByRole("button", { name: "Create organization" });
+  await dialog.getByLabel("Name").fill("acme");
+  await create.click();
+  await expect(dialog.getByLabel("Name")).toHaveAccessibleDescription(/This name is taken/);
+  await dialog.getByLabel("Name").fill("contoso");
+  await create.click();
   await expect(page).toHaveURL(/\/organizations\/contoso\/members$/);
   await expect(page.getByLabel("Your reason")).toBeVisible();
 });
 
 test("an organization can have no limit, which is not the platform's", async ({ page, fake }) => {
   await page.goto("/organizations/acme/storage");
-  await page.getByRole("radio", { name: /^As much as the disk holds/ }).check();
-  await page.getByLabel("Warn at, % of the quota").fill("90");
+  await page.getByLabel("Most it may store", { exact: true }).selectOption({ label: "No limit" });
+  await page.getByLabel("Warn at", { exact: true }).fill("90");
   await page.getByRole("button", { name: "Save limits" }).click();
-  await expect(page.getByLabel("Warn at, % of the quota")).toHaveAccessibleDescription(/The most is 80/);
-  await page.getByLabel("Warn at, % of the quota").fill("");
+  await expect(page.getByLabel("Warn at", { exact: true })).toHaveAccessibleDescription(/The most is 80/);
+  await page.getByLabel("Warn at", { exact: true }).fill("");
   await page.getByRole("button", { name: "Save limits" }).click();
   await expect(page.getByText("The limits of acme are saved.")).toBeVisible();
   expect((await fake("changes"))[0].body).toEqual({ quota_bytes: 0, log_retention_secs: null, artifact_retention_secs: null, soft_percent: null, hard_percent: null });
   await page.reload();
-  await expect(page.getByRole("radio", { name: /^As much as the disk holds/ })).toBeChecked();
+  await expect(page.getByLabel("Most it may store", { exact: true })).toHaveValue("none");
 });
 
 test("applications are approved at once and rejected after a warning", async ({ page }) => {
@@ -46,10 +52,29 @@ test("applications are approved at once and rejected after a warning", async ({ 
   await page.getByRole("button", { name: "Approve Ines Carvalho" }).click();
   await expect(page.getByText("Ines Carvalho can sign in now.")).toBeVisible();
   await page.getByRole("button", { name: "Reject Somebody Unknown" }).click();
-  const dialog = page.getByRole("dialog");
+  const dialog = page.getByRole("alertdialog");
   await expect(dialog).toContainText("This is final.");
   await dialog.getByRole("button", { name: "Reject" }).click();
-  await expect(page.getByText("Nobody is waiting.")).toBeVisible();
+  await expect(page.getByText("Nobody is waiting")).toBeVisible();
+});
+
+test("an email domain joins an organization, and is taken away again", async ({ page, fake }) => {
+  await page.goto("/platform/registration");
+  const list = page.getByRole("list", { name: "Email domains" });
+  await expect(list.getByRole("listitem")).toHaveCount(2);
+  const form = page.getByRole("form", { name: "Add an email domain" });
+  await form.getByLabel("Email domain").fill("@new.example");
+  await form.getByRole("button", { name: "Add" }).click();
+  await expect(form.getByLabel("Email domain")).toHaveAccessibleDescription(/only the part after the @/);
+  await form.getByLabel("Email domain").fill("new.example");
+  await form.getByLabel("Organization").fill("research");
+  await form.getByRole("button", { name: "Add" }).click();
+  await expect(list.getByRole("listitem")).toHaveCount(3);
+  expect((await fake("changes")).at(-1).body).toEqual({ auto_join: ["example.test=acme", "partner.example", "new.example=research"] });
+  await list.getByRole("button", { name: "Remove example.test" }).click();
+  await page.getByRole("alertdialog", { name: "Remove example.test?" }).getByRole("button", { name: "Remove" }).click();
+  await expect(list.getByRole("listitem")).toHaveCount(2);
+  expect((await fake("changes")).at(-1).body).toEqual({ auto_join: ["partner.example", "new.example=research"] });
 });
 
 test("the registration policy is saved after a proof", async ({ page, fake }) => {
@@ -69,34 +94,86 @@ test("the registration policy is saved after a proof", async ({ page, fake }) =>
   await expect(page.getByRole("radio", { name: /^Anybody may apply/ })).toBeChecked();
 });
 
-test("a pool is created, given to an organization and withdrawn", async ({ page }) => {
+test("a pool is created, given to an organization and withdrawn", async ({ page, fake }) => {
   await page.goto("/platform/pools");
-  await page.getByLabel("Name", { exact: true }).fill("default");
-  await page.getByRole("button", { name: "Create pool" }).click();
-  await expect(page.getByLabel("Name", { exact: true })).toHaveAccessibleDescription(/There is a pool with this name already/);
-  await page.getByLabel("Name", { exact: true }).fill("gpu");
-  await page.getByRole("button", { name: "Create pool" }).click();
+  await page.getByRole("button", { name: "Create a pool" }).click();
+  const creating = page.getByRole("dialog", { name: "Create a pool" });
+  const name = creating.getByLabel("Name", { exact: true });
+  await name.fill("default");
+  await creating.getByRole("button", { name: "Create pool" }).click();
+  await expect(name).toHaveAccessibleDescription(/There is a pool with this name already/);
+  await name.fill("gpu");
+  await creating.getByRole("button", { name: "Create pool" }).click();
   const row = page.getByRole("row", { name: /^gpu/ });
   await expect(row).toContainText("Nobody yet");
-  await row.getByLabel("Let an organization use it").fill("nowhere");
-  await row.getByRole("button", { name: "Allow" }).click();
-  await expect(row.getByLabel("Let an organization use it")).toHaveAccessibleDescription(/There is no active organization with this name/);
-  await row.getByLabel("Let an organization use it").fill("northwind");
-  await row.getByRole("button", { name: "Allow" }).click();
-  await row.getByRole("button", { name: "Withdraw gpu from northwind" }).click();
-  await page.getByRole("dialog").getByRole("button", { name: "Withdraw" }).click();
-  await expect(row).toContainText("Nobody yet");
+  await row.getByRole("button", { name: "Change who may use gpu" }).click();
+  const dialog = page.getByRole("dialog", { name: "Who may use gpu" });
+  await dialog.getByRole("button", { name: "Allow" }).click();
+  await expect(dialog.getByLabel("Let another one use it")).toHaveAccessibleDescription(/Choose an organization/);
+  await dialog.getByLabel("Let another one use it").selectOption("northwind");
+  await dialog.getByRole("button", { name: "Allow" }).click();
+  await dialog.getByRole("button", { name: "Withdraw gpu from northwind" }).click();
+  await expect(dialog.getByText("Nobody yet")).toBeVisible();
+  await dialog.getByRole("button", { name: "Close" }).last().click();
+
+  await page.getByRole("radio", { name: /highest priority/ }).check();
+  await page.getByRole("button", { name: "Save placement" }).click();
+  await expect(page.getByText("Saved. The next job is placed this way.")).toBeVisible();
+  expect((await fake("changes")).at(-1).body).toEqual({ placement_order: "priority" });
+});
+
+test("only what was changed of the limits is sent, after saying what goes", async ({ page, fake }) => {
+  await page.goto("/platform/storage");
+  const form = page.getByRole("form", { name: "Limits for everybody" });
+  await form.getByLabel("Keep logs for").fill("3");
+  await expect(form.getByText("Logs older than 3 days are deleted for good within minutes")).toBeVisible();
+  await form.getByLabel("Refuse artifacts at").fill("70");
+  await form.getByRole("button", { name: "Save limits" }).click();
+  await expect(form.getByLabel("Warn at")).toHaveAccessibleDescription(/Warn before new artifacts are refused/);
+  await form.getByLabel("Refuse artifacts at").fill("");
+  await form.getByLabel("Each personal space", { exact: true }).selectOption({ label: "No limit" });
+  await form.getByRole("button", { name: "Save limits" }).click();
+  await expect(page.getByText("Saved. It holds from now on.")).toBeVisible();
+  expect((await fake("changes")).at(-1).body).toEqual({ storage: { personal_quota_bytes: 0, log_retention_secs: 259_200 } });
+  await expect(form.getByRole("button", { name: "Save limits" })).toBeDisabled();
+  await form.getByLabel("Keep logs for").fill("");
+  await form.getByRole("button", { name: "Save limits" }).click();
+  await expect(form.getByRole("button", { name: "Save limits" })).toBeDisabled();
+  expect((await fake("changes")).at(-1).body).toEqual({ storage: { log_retention_secs: null } });
+});
+
+test("Git servers and runner labels are added and removed one by one", async ({ page, fake }) => {
+  await page.goto("/platform/servers");
+  const servers = page.getByRole("list", { name: "Git servers" });
+  await expect(servers).toBeVisible();
+  const before = await servers.getByRole("listitem").count();
+  const field = page.getByLabel("Add a server");
+  const add = page.getByRole("form", { name: "Add a Git server" }).getByRole("button", { name: "Add" });
+  await field.fill("https://code.example.test/team/app");
+  await add.click();
+  await expect(field).toHaveAccessibleDescription(/Leave out what comes after the server's name/);
+  await field.fill("https://code.example.test");
+  await add.click();
+  await expect(servers.getByRole("listitem")).toHaveCount(before + 1);
+  await servers.getByRole("button", { name: "Remove https://code.example.test" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Remove" }).click();
+  await expect(servers.getByRole("listitem")).toHaveCount(before);
+
+  await page.getByLabel("Cores").selectOption("16");
+  await page.getByRole("button", { name: "Offer it" }).click();
+  await expect(page.getByRole("list", { name: "Runner labels" })).toContainText("sentinel-16vcpu-ubuntu-2404");
+  expect((await fake("changes")).at(-1).body.runners.classes.at(-1)).toBe("sentinel-16vcpu-ubuntu-2404");
 });
 
 test("storage, backups and the audit", async ({ page, fake }) => {
   await page.goto("/platform/storage");
-  await expect(page.getByText("1.2 TiB free of 1.8 TiB")).toBeVisible();
+  await expect(page.getByRole("meter", { name: "Disk of the controller" })).toHaveAttribute("aria-valuetext", /of 1\.8 TiB used$/);
   await page.getByRole("button", { name: "Back up now" }).click();
   await expect(page.getByText("The backup has started.")).toBeVisible();
   await expect(page.getByRole("button", { name: "Backing up…" })).toBeVisible();
   await page.goto("/platform/audit");
   await expect(page.getByRole("row")).toHaveCount(51);
-  await expect(page.getByRole("row", { name: /Platform override/ }).first()).toContainText("covering for the administrator on leave");
+  await expect(page.getByRole("row", { name: /Acted as platform administrator/ }).first()).toContainText("covering for the administrator on leave");
   for (const [section, match, what] of [
     ["", "/admin/tenants", "the organizations"],
     ["/applications", "/registrations", "the applications"],
@@ -104,11 +181,13 @@ test("storage, backups and the audit", async ({ page, fake }) => {
     ["/pools", "/admin/pools", "the pools"],
     ["/storage", "/admin/storage", "the controller's disk"],
     ["/storage", "/admin/backups", "the backups"],
+    ["/storage", "/admin/settings", "the limits"],
+    ["/servers", "/admin/settings", "the settings"],
     ["/audit", "/admin/audit", "the audit"],
   ] as const) {
     await fake("mend");
     await fake("break", { match, times: 9 });
     await page.goto(`/platform${section}`);
-    await expect(page.getByText(`Could not read ${what}.`)).toBeVisible();
+    await expect(page.locator("#main").getByText(`Could not read ${what}.`)).toBeVisible();
   }
 });

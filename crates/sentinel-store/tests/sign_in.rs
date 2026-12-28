@@ -59,7 +59,15 @@ fn signed_in(outcome: Outcome) -> local_auth::Issued {
 #[test]
 fn sign_in_state_is_single_use_expiring_and_bound_to_its_provider() {
     let (_dir, store) = store();
-    let state = sign_in::begin(&store, GITHUB, Some("/runs"), at(1_000), 60_000).unwrap();
+    let state = sign_in::begin(
+        &store,
+        GITHUB,
+        sentinel_store::github_app::stand_in_id(),
+        Some("/runs"),
+        at(1_000),
+        60_000,
+    )
+    .unwrap();
 
     assert!(matches!(
         sign_in::consume(&store, GITHUB, &Secret::generate(), at(1_100)),
@@ -72,7 +80,10 @@ fn sign_in_state_is_single_use_expiring_and_bound_to_its_provider() {
 
     assert_eq!(
         sign_in::consume(&store, GITHUB, &state, at(1_100)).unwrap(),
-        Some("/runs".into())
+        (
+            sentinel_store::github_app::stand_in_id(),
+            Some("/runs".into())
+        )
     );
     assert!(matches!(
         sign_in::consume(&store, GITHUB, &state, at(1_200)),
@@ -84,7 +95,15 @@ fn sign_in_state_is_single_use_expiring_and_bound_to_its_provider() {
     });
     assert!(matches!(revive, Err(Error::Sqlite(_))));
 
-    let expiring = sign_in::begin(&store, GITHUB, None, at(2_000), 1_000).unwrap();
+    let expiring = sign_in::begin(
+        &store,
+        GITHUB,
+        sentinel_store::github_app::stand_in_id(),
+        None,
+        at(2_000),
+        1_000,
+    )
+    .unwrap();
     assert!(matches!(
         sign_in::consume(&store, GITHUB, &expiring, at(3_000)),
         Err(Error::NotFound)
@@ -103,7 +122,14 @@ fn a_sign_in_destination_must_be_a_same_site_path() {
     ] {
         assert!(
             matches!(
-                sign_in::begin(&store, GITHUB, Some(target), at(1_000), 60_000),
+                sign_in::begin(
+                    &store,
+                    GITHUB,
+                    sentinel_store::github_app::stand_in_id(),
+                    Some(target),
+                    at(1_000),
+                    60_000
+                ),
                 Err(Error::InvalidInput("redirect target"))
             ),
             "{target} accepted"
@@ -111,14 +137,32 @@ fn a_sign_in_destination_must_be_a_same_site_path() {
     }
     // An OAuth page's whole query fits; past the bound the API and the database both refuse.
     let long = format!("/oauth/authorize?{}", "a".repeat(2048 - 17));
-    let state = sign_in::begin(&store, GITHUB, Some(&long), at(1_000), 60_000).unwrap();
+    let state = sign_in::begin(
+        &store,
+        GITHUB,
+        sentinel_store::github_app::stand_in_id(),
+        Some(&long),
+        at(1_000),
+        60_000,
+    )
+    .unwrap();
     assert_eq!(
         sign_in::consume(&store, GITHUB, &state, at(1_100)).unwrap(),
-        Some(long.clone())
+        (
+            sentinel_store::github_app::stand_in_id(),
+            Some(long.clone())
+        )
     );
     let over = format!("{long}a");
     assert!(matches!(
-        sign_in::begin(&store, GITHUB, Some(&over), at(1_000), 60_000),
+        sign_in::begin(
+            &store,
+            GITHUB,
+            sentinel_store::github_app::stand_in_id(),
+            Some(&over),
+            at(1_000),
+            60_000
+        ),
         Err(Error::InvalidInput("redirect target"))
     ));
     let raw = store.writer().write(move |tx| {
@@ -133,18 +177,57 @@ fn a_sign_in_destination_must_be_a_same_site_path() {
         raw.is_err(),
         "the database accepted an oversized destination"
     );
-    let state = sign_in::begin(&store, GITHUB, Some("/runs/run_1"), at(1_000), 60_000).unwrap();
+    let state = sign_in::begin(
+        &store,
+        GITHUB,
+        sentinel_store::github_app::stand_in_id(),
+        Some("/runs/run_1"),
+        at(1_000),
+        60_000,
+    )
+    .unwrap();
     assert_eq!(
         sign_in::consume(&store, GITHUB, &state, at(1_100)).unwrap(),
-        Some("/runs/run_1".into())
+        (
+            sentinel_store::github_app::stand_in_id(),
+            Some("/runs/run_1".into())
+        )
     );
-    let state = sign_in::begin(&store, GITHUB, None, at(1_200), 60_000).unwrap();
+    let state = sign_in::begin(
+        &store,
+        GITHUB,
+        sentinel_store::github_app::stand_in_id(),
+        None,
+        at(1_200),
+        60_000,
+    )
+    .unwrap();
     assert_eq!(
         sign_in::consume(&store, GITHUB, &state, at(1_300)).unwrap(),
-        None
+        (sentinel_store::github_app::stand_in_id(), None)
     );
-    assert!(sign_in::begin(&store, GITHUB, None, at(1_400), 0).is_err());
-    assert!(sign_in::begin(&store, GITHUB, None, at(1_400), sign_in::STATE_TTL_MS + 1).is_err());
+    assert!(
+        sign_in::begin(
+            &store,
+            GITHUB,
+            sentinel_store::github_app::stand_in_id(),
+            None,
+            at(1_400),
+            0
+        )
+        .is_err()
+    );
+    assert!(
+        sign_in::begin(
+            &store,
+            GITHUB,
+            sentinel_store::github_app::stand_in_id(),
+            None,
+            at(1_400),
+            sign_in::STATE_TTL_MS + 1
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -153,7 +236,7 @@ fn a_verified_identity_signs_in_only_after_it_has_been_linked() {
     let (user, session) = admitted(&store);
 
     assert!(matches!(
-        sign_in::complete(&store, GITHUB, SUBJECT, Policy::default(), at(10)).unwrap(),
+        sign_in::complete(&store, GITHUB, SUBJECT, None, Policy::default(), at(10)).unwrap(),
         Outcome::NoAccount
     ));
     let accounts: i64 = store
@@ -164,9 +247,10 @@ fn a_verified_identity_signs_in_only_after_it_has_been_linked() {
         .unwrap();
     assert_eq!(accounts, 1);
 
-    sign_in::link(&store, stepped(&session), GITHUB, SUBJECT, at(20)).unwrap();
-    let issued =
-        signed_in(sign_in::complete(&store, GITHUB, SUBJECT, Policy::default(), at(30)).unwrap());
+    sign_in::link(&store, stepped(&session), GITHUB, SUBJECT, None, at(20)).unwrap();
+    let issued = signed_in(
+        sign_in::complete(&store, GITHUB, SUBJECT, None, Policy::default(), at(30)).unwrap(),
+    );
     assert_eq!(issued.user, user);
 
     let federated = store
@@ -186,18 +270,19 @@ fn a_verified_identity_signs_in_only_after_it_has_been_linked() {
 fn identity_is_the_immutable_subject_not_the_renameable_login() {
     let (_dir, store) = store();
     let (user, session) = admitted(&store);
-    sign_in::link(&store, stepped(&session), GITHUB, SUBJECT, at(20)).unwrap();
+    sign_in::link(&store, stepped(&session), GITHUB, SUBJECT, None, at(20)).unwrap();
 
     assert!(matches!(
-        sign_in::complete(&store, GITHUB, "9999", Policy::default(), at(30)).unwrap(),
+        sign_in::complete(&store, GITHUB, "9999", None, Policy::default(), at(30)).unwrap(),
         Outcome::NoAccount
     ));
     assert!(matches!(
-        sign_in::complete(&store, "gitlab", SUBJECT, Policy::default(), at(30)).unwrap(),
+        sign_in::complete(&store, "gitlab", SUBJECT, None, Policy::default(), at(30)).unwrap(),
         Outcome::NoAccount
     ));
-    let issued =
-        signed_in(sign_in::complete(&store, GITHUB, SUBJECT, Policy::default(), at(40)).unwrap());
+    let issued = signed_in(
+        sign_in::complete(&store, GITHUB, SUBJECT, None, Policy::default(), at(40)).unwrap(),
+    );
     assert_eq!(issued.user, user);
 }
 
@@ -205,7 +290,7 @@ fn identity_is_the_immutable_subject_not_the_renameable_login() {
 fn an_identity_belongs_to_one_account_and_is_never_silently_moved() {
     let (_dir, store) = store();
     let (_root, session) = admitted(&store);
-    sign_in::link(&store, stepped(&session), GITHUB, SUBJECT, at(20)).unwrap();
+    sign_in::link(&store, stepped(&session), GITHUB, SUBJECT, None, at(20)).unwrap();
 
     let other = UserId::new();
     store
@@ -221,15 +306,24 @@ fn an_identity_belongs_to_one_account_and_is_never_silently_moved() {
         .unwrap();
 
     assert!(matches!(
-        sign_in::link(&store, stepped(&other_session), GITHUB, SUBJECT, at(24)),
+        sign_in::link(
+            &store,
+            stepped(&other_session),
+            GITHUB,
+            SUBJECT,
+            None,
+            at(24)
+        ),
         Err(Error::Conflict)
     ));
     assert_eq!(
-        signed_in(sign_in::complete(&store, GITHUB, SUBJECT, Policy::default(), at(25)).unwrap())
-            .user,
+        signed_in(
+            sign_in::complete(&store, GITHUB, SUBJECT, None, Policy::default(), at(25)).unwrap()
+        )
+        .user,
         session.user
     );
-    assert!(sign_in::link(&store, stepped(&session), GITHUB, SUBJECT, at(26)).is_err());
+    assert!(sign_in::link(&store, stepped(&session), GITHUB, SUBJECT, None, at(26)).is_err());
 }
 
 #[test]
@@ -271,6 +365,7 @@ fn linking_judges_step_up_from_the_session_row_inside_the_linking_transaction() 
         authority(&session),
         GITHUB,
         SUBJECT,
+        None,
         UnixMillis::now(),
     )
     .unwrap();
@@ -283,12 +378,21 @@ fn linking_judges_step_up_from_the_session_row_inside_the_linking_transaction() 
             authority(&session),
             GITHUB,
             "5150",
+            None,
             UnixMillis::now()
         ),
         Err(Error::StepUpRequired)
     ));
     assert!(matches!(
-        sign_in::complete(&store, GITHUB, "5150", Policy::default(), UnixMillis::now()).unwrap(),
+        sign_in::complete(
+            &store,
+            GITHUB,
+            "5150",
+            None,
+            Policy::default(),
+            UnixMillis::now()
+        )
+        .unwrap(),
         Outcome::NoAccount
     ));
 }
@@ -309,7 +413,15 @@ fn a_suspended_account_cannot_sign_in_through_its_provider() {
     let member_session = store
         .read(|conn| local_auth::authenticate(conn, &member_session.session, at(22)))
         .unwrap();
-    sign_in::link(&store, stepped(&member_session), GITHUB, SUBJECT, at(23)).unwrap();
+    sign_in::link(
+        &store,
+        stepped(&member_session),
+        GITHUB,
+        SUBJECT,
+        None,
+        at(23),
+    )
+    .unwrap();
 
     let admin = Principal::new(root, P::ALL, None, None);
     store
@@ -328,7 +440,7 @@ fn a_suspended_account_cannot_sign_in_through_its_provider() {
         })
         .unwrap();
     assert!(matches!(
-        sign_in::complete(&store, GITHUB, SUBJECT, Policy::default(), at(25)).unwrap(),
+        sign_in::complete(&store, GITHUB, SUBJECT, None, Policy::default(), at(25)).unwrap(),
         Outcome::NoAccount
     ));
     let _ = session;
@@ -338,7 +450,7 @@ fn a_suspended_account_cannot_sign_in_through_its_provider() {
 fn linking_and_unlinking_are_audited_and_authorized() {
     let (_dir, store) = store();
     let (root, session) = admitted(&store);
-    sign_in::link(&store, stepped(&session), GITHUB, SUBJECT, at(20)).unwrap();
+    sign_in::link(&store, stepped(&session), GITHUB, SUBJECT, None, at(20)).unwrap();
 
     let identities = store
         .read(|conn| sign_in::identities(conn, Authority::credential(session.principal()), root))
@@ -359,10 +471,10 @@ fn linking_and_unlinking_are_audited_and_authorized() {
     ));
     sign_in::unlink_host_local(&store, root, GITHUB, at(23)).unwrap();
     assert!(matches!(
-        sign_in::complete(&store, GITHUB, SUBJECT, Policy::default(), at(24)).unwrap(),
+        sign_in::complete(&store, GITHUB, SUBJECT, None, Policy::default(), at(24)).unwrap(),
         Outcome::NoAccount
     ));
-    sign_in::link(&store, stepped(&session), GITHUB, SUBJECT, at(25)).unwrap();
+    sign_in::link(&store, stepped(&session), GITHUB, SUBJECT, None, at(25)).unwrap();
     sign_in::unlink_host_local(&store, root, GITHUB, at(26)).unwrap();
     assert!(matches!(
         sign_in::unlink_host_local(&store, root, GITHUB, at(27)),
@@ -404,9 +516,9 @@ fn linking_and_unlinking_are_audited_and_authorized() {
 fn a_federated_sign_in_is_recorded_whether_or_not_it_resolves() {
     let (_dir, store) = store();
     let (_root, session) = admitted(&store);
-    sign_in::complete(&store, GITHUB, "1", Policy::default(), at(10)).unwrap();
-    sign_in::link(&store, stepped(&session), GITHUB, SUBJECT, at(20)).unwrap();
-    sign_in::complete(&store, GITHUB, SUBJECT, Policy::default(), at(30)).unwrap();
+    sign_in::complete(&store, GITHUB, "1", None, Policy::default(), at(10)).unwrap();
+    sign_in::link(&store, stepped(&session), GITHUB, SUBJECT, None, at(20)).unwrap();
+    sign_in::complete(&store, GITHUB, SUBJECT, None, Policy::default(), at(30)).unwrap();
 
     let audit = store
         .read(|conn| local_auth::recent_audit(conn, 100))
@@ -427,10 +539,34 @@ fn a_federated_sign_in_is_recorded_whether_or_not_it_resolves() {
 #[test]
 fn spent_and_expired_sign_in_attempts_are_purged() {
     let (_dir, store) = store();
-    let spent = sign_in::begin(&store, GITHUB, None, at(0), 60_000).unwrap();
+    let spent = sign_in::begin(
+        &store,
+        GITHUB,
+        sentinel_store::github_app::stand_in_id(),
+        None,
+        at(0),
+        60_000,
+    )
+    .unwrap();
     sign_in::consume(&store, GITHUB, &spent, at(1)).unwrap();
-    sign_in::begin(&store, GITHUB, None, at(0), 100).unwrap();
-    let live = sign_in::begin(&store, GITHUB, None, at(0), 60_000).unwrap();
+    sign_in::begin(
+        &store,
+        GITHUB,
+        sentinel_store::github_app::stand_in_id(),
+        None,
+        at(0),
+        100,
+    )
+    .unwrap();
+    let live = sign_in::begin(
+        &store,
+        GITHUB,
+        sentinel_store::github_app::stand_in_id(),
+        None,
+        at(0),
+        60_000,
+    )
+    .unwrap();
 
     assert_eq!(sign_in::purge_expired(&store, at(1_000), 1).unwrap(), 1);
     assert_eq!(sign_in::purge_expired(&store, at(1_000), 10).unwrap(), 1);

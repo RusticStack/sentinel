@@ -1,21 +1,24 @@
 "use client";
 import { useState } from "react";
-import { explain, post } from "@/api/browser";
+import { post } from "@/api/browser";
+import { BusyButton } from "@/components/form/busy-button";
+import { FormProblem } from "@/components/form/form-problem";
+import { withStepUp } from "@/components/form/step-up";
+import { why } from "@/components/form/use-change";
+import { useForm } from "@/components/form/use-form";
+import { Ago } from "@/components/time/elapsed";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { tooMany } from "@/lib/format";
 import { isGithubUrl } from "@/lib/github-app";
 import { returnCookie } from "@/lib/path";
-import { Button } from "@/ui/button";
-import { Callout } from "@/ui/callout";
-import { FormProblem, useForm } from "@/ui/form";
-import { withStepUp } from "@/ui/step-up";
-import { Ago } from "@/ui/time";
+import { Standing } from "./setting";
 
 /** `returned`: the person comes back from GitHub. What the controller lists says whether it worked. */
-export function GithubLink({ linked, offered, returned }: { linked: number | null; offered: boolean; returned: boolean }) {
+export function GithubLink({ linked, returned }: { linked: number | null; returned: boolean }) {
   const [leaving, setLeaving] = useState(false);
   const { form, busy, problems } = useForm(async () => {
     const result = await withStepUp(() => post<{ authorize_url: string }>("/api/v1/identities/github/link"));
-    if (!result.ok) return { form: result.error.status === 429 ? tooMany(result.error) : explain(result.error) };
+    if (!result.ok) return { form: result.error.status === 429 ? tooMany(result.error) : why(result.error) };
     if (!isGithubUrl(result.value.authorize_url)) return { form: "The controller gave an address that is not GitHub's." };
     setLeaving(true);
     document.cookie = returnCookie("/account?github=linked", location.protocol === "https:");
@@ -25,32 +28,35 @@ export function GithubLink({ linked, offered, returned }: { linked: number | nul
     return (
       <>
         {returned ? (
-          <Callout tone="pass" role="status">
-            <p>Your GitHub account is linked. You can sign in with it now.</p>
-          </Callout>
+          <Alert variant="pass" role="status">
+            Your GitHub account is linked. You can sign in with it now.
+          </Alert>
         ) : null}
-        <p>
-          Linked <Ago ms={linked} />.
-        </p>
-        <p className="text-small text-quiet">
-          An operator can unlink it on the controller's host with <code className="font-mono">sentinel admin identity unlink</code>.
-        </p>
+        <Standing>
+          Linked <Ago ms={linked} />. <span className="text-muted-foreground">An administrator of the platform can unlink it on the controller's machine with </span>
+          <code className="font-mono text-xs">sentinel admin identity unlink</code>.
+        </Standing>
       </>
     );
   }
-  if (!offered) return <p>This deployment does not offer GitHub sign-in.</p>;
   return (
-    <form {...form} className="space-y-4">
+    <form {...form} className="flex flex-col gap-3">
       {returned ? (
-        <Callout tone="warn" role="status" title="Your GitHub account was not linked">
-          <p>You may have canceled on GitHub, taken more than ten minutes, or used a GitHub account that already belongs to another Sentinel account.</p>
-        </Callout>
+        <Alert variant="warn" role="status">
+          <AlertTitle>Your GitHub account was not linked</AlertTitle>
+          <AlertDescription>You may have canceled on GitHub, taken more than ten minutes, or used a GitHub account that cannot be linked here.</AlertDescription>
+        </Alert>
       ) : null}
-      <p>No GitHub account is linked. You confirm that it is you, approve on GitHub and come back here.</p>
+      <Standing
+        action={
+          <BusyButton type="submit" size="sm" busy={busy || leaving}>
+            {busy || leaving ? "Going to GitHub…" : "Link a GitHub account"}
+          </BusyButton>
+        }
+      >
+        <span className="text-muted-foreground">Not linked. You confirm that it is you, approve on GitHub and come back here.</span>
+      </Standing>
       <FormProblem>{problems.form}</FormProblem>
-      <Button type="submit" busy={busy || leaving}>
-        {busy || leaving ? "Going to GitHub…" : "Link a GitHub account"}
-      </Button>
     </form>
   );
 }

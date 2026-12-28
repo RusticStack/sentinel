@@ -5,7 +5,10 @@ use sentinel_core::{
     RepoId, TenantId, UnixMillis, UserId,
     auth::{Namespace, Permissions as P, Principal, Role},
 };
-use sentinel_github::fake::{Account, FakeGithub};
+use sentinel_github::{
+    apps::{Apps, Registered, SignIn},
+    fake::{Account, FakeGithub},
+};
 use sentinel_link::{controller::Controller, identity::Identity};
 use sentinel_protocol::oauth::CLI_CLIENT_ID;
 use sentinel_store::{
@@ -63,24 +66,45 @@ fn serve(
     github: &FakeGithub,
     configured: bool,
 ) -> sentinel_api::Server {
-    sentinel_api::Server::start(sentinel_api::Config {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        store: Arc::clone(store),
-        logs: Arc::clone(logs),
-        objects: Arc::clone(objects),
-        controller: controller.handle(),
-        secret_key: Some(Arc::clone(key)),
-        sessions: local_auth::Policy::default(),
-        github_webhook_secret: None,
-        intake: None,
-        public_url: None,
-        github_sign_in: configured.then(|| sentinel_api::GithubSignIn {
-            client_id: "Iv1.fake0123456789".into(),
-            client_secret: SECRET.into(),
-            endpoints: github.endpoints(),
-        }),
-        trusted_proxies: sentinel_api::TrustedProxy::loopback(),
-    })
+    let apps = Apps::default();
+    if configured {
+        store
+            .writer()
+            .write(|tx| sentinel_store::github_app::stand_in(tx).map(drop))
+            .unwrap();
+        apps.put(Registered {
+            id: sentinel_store::github_app::stand_in_id(),
+            tenant: None,
+            app: None,
+            webhook_secret: None,
+            sign_in: Some(SignIn {
+                client_id: "Iv1.fake0123456789".into(),
+                client_secret: SECRET.into(),
+                endpoints: github.endpoints(),
+            }),
+        });
+    }
+    sentinel_api::Server::start_with(
+        sentinel_api::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            store: Arc::clone(store),
+            logs: Arc::clone(logs),
+            objects: Arc::clone(objects),
+            controller: controller.handle(),
+            secret_key: Some(Arc::clone(key)),
+            sessions: local_auth::Policy::default(),
+            intake: None,
+            public_url: None,
+            trusted_proxies: sentinel_api::TrustedProxy::loopback(),
+        },
+        sentinel_api::Options {
+            github_app: sentinel_api::GithubAppSetup {
+                apps,
+                ..sentinel_api::GithubAppSetup::default()
+            },
+            ..sentinel_api::Options::default()
+        },
+    )
     .unwrap()
 }
 
@@ -150,6 +174,7 @@ fn deployment(configured: bool) -> (Deployment, UserId) {
     let octo = match registration::register(
         &store,
         Applicant::External {
+            tenant: None,
             display_name: "Octo",
             provider: "github",
             subject: &OCTO.to_string(),
@@ -831,6 +856,7 @@ fn pending_and_merely_matching_accounts_get_no_session_and_no_link() {
     let pending = match registration::register(
         &d.store,
         Applicant::External {
+            tenant: None,
             display_name: "Pending",
             provider: "github",
             subject: "5151",
@@ -1456,7 +1482,7 @@ fn the_start_route_is_limited_per_client() {
 }
 
 #[test]
-fn without_github_configured_no_page_offers_it_and_the_routes_do_not_exist() {
+fn without_a_shared_app_no_page_offers_github_and_nothing_starts() {
     let (d, _) = deployment(false);
     let mut browser = Browser::new(&d);
     let query = authorize_query(&pkce::challenge(&pkce::verifier()));
@@ -1471,13 +1497,13 @@ fn without_github_configured_no_page_offers_it_and_the_routes_do_not_exist() {
         "{}",
         health.text
     );
-    for path in [
-        "/auth/github/start?return_to=%2F",
-        "/auth/github/callback?code=a&state=b",
+    for (path, status) in [
+        ("/auth/github/start?return_to=%2F", 404),
+        ("/auth/github/callback?code=a&state=b", 400),
     ] {
         assert_eq!(
             browser.get(&format!("{}{path}", d.base)).status,
-            404,
+            status,
             "{path}"
         );
     }

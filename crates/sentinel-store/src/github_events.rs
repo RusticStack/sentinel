@@ -1,7 +1,7 @@
 //! Receipt, revocation and rerequest commit together; network refreshes never run on the writer.
 use crate::{Error, Result, checks, forge_repos, intake, runs, sources_forge};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use sentinel_core::{InstallationId, JobState, RepoId, RunId, TenantId, UnixMillis};
+use sentinel_core::{GithubAppId, InstallationId, JobState, RepoId, RunId, TenantId, UnixMillis};
 
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -38,8 +38,10 @@ pub enum Event {
     },
 }
 
+/// `app` is the App whose secret the delivery was verified with: it can name nothing but that App's installations.
 pub fn accept(
     tx: &Transaction<'_>,
+    app: GithubAppId,
     delivery: &str,
     digest: &[u8; 32],
     event: &Event,
@@ -49,8 +51,10 @@ pub fn accept(
         return Err(Error::InvalidInput("delivery"));
     }
     let old: Option<(Vec<u8>, String)> = tx
-        .prepare_cached("SELECT digest,outcome FROM github_events WHERE delivery=?1")?
-        .query_row([delivery], |r| Ok((r.get(0)?, r.get(1)?)))
+        .prepare_cached("SELECT digest,outcome FROM github_events WHERE app_id=?1 AND delivery=?2")?
+        .query_row(params![app.as_bytes(), delivery], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .optional()?;
     if let Some((old, outcome)) = old {
         return if old == digest {
@@ -68,8 +72,10 @@ pub fn accept(
         | Event::Members { installation, .. } => *installation,
     };
     let installed: Option<[u8; 16]> = tx
-        .prepare_cached("SELECT id FROM installations WHERE provider='github' AND external_id=?1")?
-        .query_row([installation.to_string()], |r| r.get(0))
+        .prepare_cached("SELECT id FROM installations WHERE app_id=?1 AND external_id=?2")?
+        .query_row(params![app.as_bytes(), installation.to_string()], |r| {
+            r.get(0)
+        })
         .optional()?;
     let outcome = if let Some(id) = installed {
         let id = InstallationId::from_bytes(id).map_err(|_| Error::Corrupt("installation"))?;
@@ -82,6 +88,7 @@ pub fn accept(
                 ..
             } => rerequest(
                 tx,
+                app,
                 installation,
                 *repository,
                 head,
@@ -125,10 +132,8 @@ pub fn accept(
     } else {
         "unbound_installation".into()
     };
-    tx.prepare_cached(
-        "INSERT INTO github_events(delivery,digest,outcome,created_ms) VALUES(?1,?2,?3,?4)",
-    )?
-    .execute(params![delivery, digest, outcome, now.0])?;
+    tx.prepare_cached("INSERT INTO github_events(delivery,digest,outcome,created_ms,app_id) VALUES(?1,?2,?3,?4,?5)")?.execute(params![delivery, digest, outcome, now.0, app.as_bytes()],
+    )?;
     Ok((outcome, false))
 }
 
@@ -206,8 +211,8 @@ pub fn purge_receipts(
     let before = before.0.min(now.0.saturating_sub(MIN_RECEIPT_RETENTION_MS));
     Ok(tx
         .prepare_cached(
-            "DELETE FROM github_events WHERE delivery IN (
-            SELECT delivery FROM github_events WHERE created_ms <= ?1
+            "DELETE FROM github_events WHERE (app_id, delivery) IN (
+            SELECT app_id, delivery FROM github_events WHERE created_ms <= ?1
             ORDER BY created_ms LIMIT ?2)",
         )?
         .execute(params![before, limit])?)
@@ -230,8 +235,10 @@ pub const RERUN_STALE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM run_provenance p
        AND newer.trigger = p.trigger AND newer.ref_name IS p.ref_name AND newer.pr_number IS p.pr_number
      WHERE p.run_id = ?1)";
 
+#[expect(clippy::too_many_arguments, reason = "the fields of one event")]
 fn rerequest(
     tx: &Transaction<'_>,
+    app: GithubAppId,
     installation: u64,
     repository: u64,
     head: &str,
@@ -240,7 +247,8 @@ fn rerequest(
     now: UnixMillis,
 ) -> Result<String> {
     let repository = i64::try_from(repository).map_err(|_| Error::InvalidInput("repository"))?;
-    let (tenant, repo) = match intake::github_target(tx, &installation.to_string(), repository) {
+    let (tenant, repo) = match intake::github_target(tx, app, &installation.to_string(), repository)
+    {
         Ok(target) => target,
         Err(Error::NotFound) => return Ok("unbound_repository".into()),
         Err(e) => return Err(e),
@@ -345,7 +353,7 @@ pub fn schedule(tx: &Transaction<'_>, id: InstallationId, now: UnixMillis) -> Re
     Ok(())
 }
 pub fn seed(tx: &Transaction<'_>, now: UnixMillis) -> Result<()> {
-    tx.prepare_cached("INSERT OR IGNORE INTO github_refresh(id,next_ms) SELECT id,?1 FROM installations WHERE provider='github'")?.execute([now.0])?;
+    tx.prepare_cached("INSERT OR IGNORE INTO github_refresh(id,next_ms) SELECT i.id,?1 FROM installations i JOIN github_apps a ON a.id=i.app_id AND a.removed_ms IS NULL")?.execute([now.0])?;
     Ok(())
 }
 #[derive(Clone, Copy, Debug)]
@@ -403,14 +411,21 @@ fn after(
 }
 
 pub struct InstallTarget {
+    pub app: GithubAppId,
     pub external: u64,
     pub expected: u64,
 }
 
 pub fn install_target(conn: &Connection, id: &[u8; 16]) -> Result<Option<InstallTarget>> {
-    let row:Option<(String,i64)>=conn.prepare_cached("SELECT external_id,lifecycle_version FROM installations WHERE id=?1 AND provider='github'")?.query_row([id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    row.map(|(external, version)| {
+    let row: Option<([u8; 16], String, i64)> = conn
+        .prepare_cached(
+            "SELECT app_id, external_id, lifecycle_version FROM installations WHERE id = ?1",
+        )?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    row.map(|(app, external, version)| {
         Ok(InstallTarget {
+            app: GithubAppId::from_bytes(app).map_err(|_| Error::Corrupt("github_apps.id"))?,
             external: external
                 .parse()
                 .map_err(|_| Error::Corrupt("installation id"))?,

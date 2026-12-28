@@ -231,9 +231,10 @@ pub fn identity(host: &Host, args: &IdentityArgs, now: UnixMillis) -> Result<(),
             for identity in identities {
                 out!(
                     host,
-                    "{} subject={} linked={}",
+                    "{} subject={} organization={} linked={}",
                     identity.provider,
                     identity.subject,
+                    identity.organization.as_deref().unwrap_or("-"),
                     identity.linked.0
                 );
             }
