@@ -12,6 +12,9 @@ import { clock, duration, shortSha } from "@/lib/format";
 import { isFailure, isLive, lookOf } from "@/lib/states";
 import { cn } from "@/lib/utils";
 
+/** Until the font has come another one stands in: at the same width the line wraps where it will. */
+const MONO = "font-mono [font-size-adjust:ch-width_0.6]";
+
 /** The head of a run: what it is, how it stands and how long it took. */
 export function RunHeader({ run, pipeline, finished, notice }: { run: Run; /** Null until it is read. */ pipeline: Pipeline | null; finished: boolean; /** Takes the place of the sentence, which may no longer be true. */ notice?: ReactNode }) {
   const took = tookOf(run);
@@ -132,8 +135,8 @@ function Running({ run, pipeline }: { run: Run; pipeline: Pipeline | null }) {
 function Change({ run }: { run: Run }) {
   const branch = branchOf(run);
   const parts: [string, ReactNode][] = [];
-  if (branch) parts.push(["branch", <span className="font-mono [overflow-wrap:anywhere]">{branch}</span>]);
-  parts.push(["commit", <span title={run.sha} className="font-mono">{shortSha(run.sha)}</span>]);
+  if (branch) parts.push(["branch", <span className={cn(MONO, "[overflow-wrap:anywhere]")}>{branch}</span>]);
+  parts.push(["commit", <span title={run.sha} className={MONO}>{shortSha(run.sha)}</span>]);
   if (run.author) parts.push(["author", run.author]);
   const trigger = triggerOf(run);
   if (trigger) parts.push(["trigger", run.actor?.display_name ? `${trigger}, started by ${run.actor.display_name}` : trigger]);
