@@ -23,6 +23,9 @@ use sentinel_store::{
 };
 use serde_json::{Value, json};
 
+#[path = "support/cold.rs"]
+mod cold;
+
 pub const PASSWORD: &str = "correct horse battery staple";
 
 pub struct Deployment {
@@ -426,6 +429,7 @@ fn a_device_gets_administrative_scopes_only_with_a_fresh_proof() {
     let display = reply.body["user_code"].as_str().unwrap();
     let user_code = forms::normalize_user_code(display).unwrap();
     let cookie = sign_in(&d);
+    cold::forget_proof(&d.store, &cookie);
     let (page, token) = approval_page(&d, &cookie, &user_code);
     assert!(html(&page).contains("name=\"proof\""));
     let form = format!(

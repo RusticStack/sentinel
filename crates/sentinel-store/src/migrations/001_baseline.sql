@@ -157,6 +157,10 @@ CREATE TABLE sessions(
     id BLOB NOT NULL CHECK(length(id) = 16),
     stepped_up_ms INTEGER,
     step_up_failures INTEGER NOT NULL DEFAULT 0 CHECK(step_up_failures >= 0),
+    -- When it was last extended, which is at most a few minutes behind its last use, and from where.
+    seen_ms INTEGER NOT NULL,
+    address TEXT CHECK(length(address) <= 45),
+    agent TEXT CHECK(length(agent) BETWEEN 1 AND 64),
     -- The one organization a session reaches that was opened through that organization's own GitHub App.
     tenant_id BLOB REFERENCES tenants(id)
 ) WITHOUT ROWID;

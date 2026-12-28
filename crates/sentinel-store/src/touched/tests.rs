@@ -112,6 +112,9 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
             "id",
             "stepped_up_ms",
             "step_up_failures",
+            "seen_ms",
+            "address",
+            "agent",
         ],
     ),
     (

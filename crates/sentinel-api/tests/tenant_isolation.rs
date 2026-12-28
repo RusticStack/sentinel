@@ -32,6 +32,8 @@ use serde_json::{Value, json};
 
 #[path = "support/access.rs"]
 mod access;
+#[path = "support/cold.rs"]
+mod cold;
 #[path = "support/served.rs"]
 mod served;
 
@@ -1340,6 +1342,9 @@ fn every_route_has_an_access_rule_and_keeps_it() {
     let member = session(&d, "reader");
     let owner = session(&d, d.owner.username);
     let root = session_with(&d, "root", "an operator password, long enough");
+    for (cookie, _) in [&outsider, &member, &owner, &root] {
+        cold::forget_proof(&d.store, cookie);
+    }
     let ask = |route: &str, t: &Target, who: Option<&(String, String)>| {
         let (method, _) = route.split_once(' ').unwrap();
         let expected = if route.ends_with("/import") {

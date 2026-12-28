@@ -172,7 +172,7 @@ impl World {
             GITHUB,
             user,
             Some(tenant),
-            None,
+            sign_in::Browser::default(),
             policy,
             at(now),
         )

@@ -60,11 +60,12 @@ While `GET /setup` says that setup is open, sign-in leads to the wizard: the [se
 
 ### Live updates
 
-`src/api/live.ts` is the only module that knows how updates arrive. It offers two async generators, the versions of a run and the stretches of a log, over the controller's [event streams](api.md#follow-a-run). Asking for the next value is what reads on, so a slow reader slows the source down. The run version and the frame number are the resume tokens: a reconnect repeats and loses nothing.
+`src/api/live.ts` is the only module that knows how updates arrive. It offers three async generators, the changes in the lists, the versions of a run and the stretches of a log, over the controller's [event streams](api.md#follow-a-run). Asking for the next value is what reads on, so a slow reader slows the source down. The run version and the frame number are the resume tokens: a reconnect repeats and loses nothing.
 
+- **The changes in the lists** (`changes`) come over one connection for all visible tabs of a browser that show the same organization, because without HTTP/2 a browser has six for all of them. A Web Lock says which tab holds it, a `BroadcastChannel` passes on what it hears, and when that tab closes or is hidden the next one goes on from the last event. The streams of a run and of a log belong to their tab.
 - **A cut** is mended without a word. When the controller does not answer or asks to wait, the page says so and goes on trying, at most 15 s apart. 40 s without a sign of life count as a cut.
 - **A refusal**, before or during a stream, ends it: the page says why and asks for nothing more.
-- **A log in a hidden tab** lets go of its connection after 5 s and goes on from the same frame when it is seen. A run keeps its stream, because the tab's title shows its state.
+- **A hidden tab** lets go of its connections after 5 s and goes on where it was when it is seen.
 
 ### The log
 
@@ -157,5 +158,5 @@ The parts in `web/src/components/ui` come from shadcn/ui and are ours since: a b
 
 - The queue names runs, not jobs: the controller's queue does not carry job names.
 - A worker that none of a platform administrator's own organizations may use shows no jobs, labels or drain state, for the same reason.
-- The account page can list the browsers somebody is signed in with only once the controller answers `GET /me/sessions`; until then it says that it cannot. The display name cannot be changed.
+- The display name cannot be changed.
 - The sign-up page learns that sign-up is closed only when the form is sent.

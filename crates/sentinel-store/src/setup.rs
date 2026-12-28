@@ -49,6 +49,7 @@ pub struct Setup<'a> {
     pub base_url: Option<&'a str>,
     pub personal_namespace: Option<&'a str>,
     pub organization: Option<&'a str>,
+    pub client: local_auth::Client,
 }
 
 pub fn verify(store: &Store, token: &Secret, now: UnixMillis) -> Result<()> {
@@ -176,6 +177,7 @@ pub fn complete(
     let base_url = setup.base_url.map(str::to_owned);
     let personal = setup.personal_namespace.map(str::to_owned);
     let organization = setup.organization.map(str::to_owned);
+    let client = setup.client.clone();
     let registration = setup.registration;
     store.writer().write(move |tx| {
         if judge(tx, &presented, now)? != Verdict::Good {
@@ -278,7 +280,7 @@ pub fn complete(
             }
             None => None,
         };
-        let issued = local_auth::issue_session(tx, user, sessions, now)?;
+        let issued = local_auth::begin_session(tx, user, &client, None, true, sessions, now)?;
         Ok(Completed {
             user,
             issued,

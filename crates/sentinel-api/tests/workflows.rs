@@ -20,6 +20,9 @@ use sentinel_store::{
 };
 use serde_json::{Value, json};
 
+#[path = "support/cold.rs"]
+mod cold;
+
 const PASSWORD: &str = "correct horse battery staple";
 const INSTALLATION: u64 = 42;
 const ACCOUNT: u64 = 73;
@@ -569,6 +572,7 @@ fn only_an_administrator_who_just_proved_it_opens_the_pull_request() {
         (403, &json!(true))
     );
     let session = Session::start(&d);
+    cold::forget_proof(&d.store, &session.0);
     let (status, cold) = open(&d, &session, &body);
     assert_eq!((status, &cold["details"]["step_up"]), (403, &json!(true)));
     let no_csrf = [("cookie", session.0.as_str())];
