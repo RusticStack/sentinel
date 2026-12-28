@@ -5,9 +5,9 @@ use std::process::Command;
 fn every_bench_still_runs() {
     let dir = std::env::temp_dir();
     let names: &[&str] = if cfg!(target_os = "linux") {
-        &["store", "logs", "cache", "fleet"]
+        &["store", "logs", "cache", "fleet", "shares"]
     } else {
-        &["store", "logs", "fleet"]
+        &["store", "logs", "fleet", "shares"]
     };
     for name in names {
         let out = Command::new(env!("CARGO_BIN_EXE_sentinel-bench"))

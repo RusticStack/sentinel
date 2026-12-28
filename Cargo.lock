@@ -1202,6 +1202,7 @@ dependencies = [
  "form_urlencoded",
  "libc",
  "memchr",
+ "rusqlite",
  "rustix",
  "sentinel-auth",
  "sentinel-core",

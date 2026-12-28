@@ -63,7 +63,14 @@ struct Fleet {
     tenants: Vec<TenantId>,
 }
 
-fn fleet(dir: &Path, fleet: usize, queued_runs: usize) -> Result<Fleet, String> {
+/// A quarter of a machine, with `shared`: each tenant has its own.
+const SHARE: dispatch::Capacity = dispatch::Capacity {
+    cpu_millis: 2_000,
+    memory_bytes: 4 << 30,
+    disk_bytes: 16 << 30,
+};
+
+fn fleet(dir: &Path, fleet: usize, queued_runs: usize, shared: bool) -> Result<Fleet, String> {
     let store =
         Store::open(dir.join("metadata.sqlite"), Durability::Normal).map_err(err("open"))?;
     let (root, pool) = (UserId::new(), PoolId::new());
@@ -93,7 +100,8 @@ fn fleet(dir: &Path, fleet: usize, queued_runs: usize) -> Result<Fleet, String> 
                     NamespaceKind::Organization,
                     NOW,
                 )?;
-                tenancy::grant_pool(tx, Authority::HostLocal, pool, *tenant, NOW)?;
+                let share = shared.then_some(SHARE);
+                tenancy::grant_pool_share(tx, Authority::HostLocal, pool, *tenant, share, NOW)?;
                 for r in 0..REPOS {
                     let repo = RepoId::new();
                     jobs::insert_repo(tx, *tenant, repo, &format!("r{r}"), NOW)?;
@@ -193,9 +201,18 @@ fn pull_request(tenant: TenantId, repo: RepoId) -> Provenance {
 }
 
 pub fn run(dir: &Path, quick: bool) -> Result<serde_json::Value, String> {
+    drain(dir, quick, false)
+}
+
+/// The same burst when every tenant has a share: what the busy one waits for although the others leave room.
+pub fn run_shared(dir: &Path, quick: bool) -> Result<serde_json::Value, String> {
+    drain(dir, quick, true)
+}
+
+fn drain(dir: &Path, quick: bool, shared: bool) -> Result<serde_json::Value, String> {
     let (workers, queued_runs) = if quick { (10, 4) } else { (100, 200) };
     let total = queued_runs * JOBS_PER_RUN;
-    let f = fleet(dir, workers, queued_runs)?;
+    let f = fleet(dir, workers, queued_runs, shared)?;
     let pool = f.pool;
     let mut placed = HashSet::with_capacity(total);
     let mut first_wave: HashMap<TenantId, usize> = HashMap::new();

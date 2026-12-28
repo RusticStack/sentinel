@@ -13,7 +13,7 @@ import { standing } from "@/server/organizations";
 export const metadata: Metadata = { title: "Invitations" };
 
 const WITHOUT = {
-  personal: "A personal space has no other members. To work with others, create an organization.",
+  personal: "A personal space has no other members. To work with others, ask a platform administrator for an organization.",
   github: "GitHub decides who is a member. Invite the person to the organization there.",
   installed: "GitHub is connected, so nobody is invited by email. The person signs in once, then gives you their user ID for Add people.",
 };

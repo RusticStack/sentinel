@@ -232,6 +232,18 @@ pub(crate) fn render(state: &State) -> String {
         "Event streams open right now.",
         state.streams.held(),
     );
+    out.family(
+        "sentinel_http_waiting_refused_total",
+        "counter",
+        "Event streams and long polls refused, by the limit that was reached.",
+    );
+    for (refusal, limit) in crate::SeatRefusal::LIMITS {
+        out.value(
+            "sentinel_http_waiting_refused_total",
+            &format!("limit=\"{limit}\""),
+            state.streams.refused(refusal) + state.subscribers.refused(refusal),
+        );
+    }
 
     let queue = state.store.read(|c| {
         let count = |sql: &str| -> sentinel_store::Result<i64> {

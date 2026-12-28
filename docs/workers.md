@@ -103,7 +103,7 @@ A lower limit never stops running work: the machine gets nothing new until what 
 
 When a job is lost on a worker and then starts on another one, the fault was the worker's. After three such jobs in a row, with none of its own that started in between, it is held off: it gets no job for a minute, then one at a time. As soon as the steps of one start, it works as before. Each further loss holds it off longer, up to ten minutes. The worker list says so (`held_off_until_ms`), and so do the jobs that wait for it and the metric `sentinel_workers{state="held_off"}`. Look at the worker's journal for the cause. `workers undrain` gives it jobs again at once.
 
-On a shared pool the losses have to be of different organizations, so that none can have a worker held off alone.
+On a shared pool the losses have to be of different organizations, so that none can have a worker held off alone. Only platform administrators see that a worker of such a pool is held off; to anybody else its jobs wait for a free worker, because the losses may be [another organization's](tenancy.md).
 
 ## Upgrade
 

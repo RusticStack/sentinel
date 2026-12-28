@@ -229,7 +229,6 @@ export interface Applications {
 
 export interface AdmissionPolicy {
   registration: "closed" | "invite_only" | "approval_required";
-  tenant_creation: "super_admin_only" | "approved_users";
   installation_binding: "super_admin_only" | "tenant_admins";
 }
 
@@ -268,6 +267,8 @@ export interface Pool {
   kind: "shared" | "dedicated";
   owner: string | null;
   grants: string[];
+  /** What of every worker is one organization's alone, by its name. */
+  shares: Record<string, { cpu_millis: number; memory_bytes: number; disk_bytes: number }>;
   workers: number;
 }
 
