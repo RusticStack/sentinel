@@ -10,6 +10,7 @@ use sentinel_protocol::negotiate::{Arch, Capabilities, Negotiated, ProtocolVersi
 use sentinel_protocol::summary::{AttemptSummary, StepOutcome, StepRecord};
 use sentinel_store::{
     Durability, Error, Store,
+    artifacts::{self, State},
     auth::{self, Authority, NamespaceKind, provisioning},
     dispatch::{self, Capacity, Machine, Machines, WaitReason},
     provenance::{self, Provenance},
@@ -2012,6 +2013,119 @@ jobs:
     };
     assert_eq!(context.needs, vec![("build".to_owned(), Outcome::Passed)]);
     assert!(context.outputs.is_empty(), "{:?}", context.outputs);
+}
+
+/// `deploy` takes `dist` from `build`, which may do without publishing it.
+struct Handoff<'a> {
+    f: &'a Fixture,
+    worker: WorkerId,
+    run: RunId,
+    build: JobId,
+    deploy: JobId,
+}
+
+impl<'a> Handoff<'a> {
+    fn start(f: &'a Fixture, worker: WorkerId) -> Self {
+        let (run, ids) = run(
+            f,
+            "schema: 1
+on: [push]
+jobs:
+  build:
+    image: alpine:3
+    steps: [{ id: s, run: 'true' }]
+    artifacts: [{ name: dist, paths: [out/**], retain: 1d }]
+  deploy:
+    image: alpine:3
+    needs: [build]
+    handoff: [{ from: build, artifact: dist, into: dist }]
+    steps: [{ id: s, run: 'true' }]
+",
+            at(2_000),
+        );
+        Handoff {
+            f,
+            worker,
+            run,
+            build: ids[0],
+            deploy: ids[1],
+        }
+    }
+
+    /// `build` passes, having published `version` of the artifact or none.
+    fn pass(&self, now: i64, artifact: State, version: u64) {
+        let offer = hold(self.f, self.worker, at(now));
+        assert_eq!(offer.job, self.build);
+        let (attempt, fence) = (offer.attempt, offer.fence);
+        let (tenant, run, build, w) = (self.f.tenant, self.run, self.build, self.worker);
+        self.f
+            .store
+            .writer()
+            .write(move |tx| {
+                for event in [Event::StepsStarted, Event::FinalizationStarted] {
+                    dispatch::report(tx, w, attempt, fence, event, None, at(now + 1), None)?;
+                }
+                let version = (artifact == State::Captured).then_some(version);
+                let (keep, now) = (at(1 << 40), at(now + 2));
+                artifacts::record(
+                    tx, tenant, run, build, attempt, "dist", artifact, version, 1, 1, keep, now,
+                )?;
+                dispatch::report(tx, w, attempt, fence, Event::Passed, None, now, None)
+            })
+            .unwrap();
+    }
+
+    fn rerun(&self, now: i64) {
+        let (tenant, build, deploy) = (self.f.tenant, self.build, self.deploy);
+        self.f
+            .store
+            .writer()
+            .write(move |tx| {
+                runs::rerun_job(tx, tenant, build, at(now))?;
+                // Ready behind the first pass, the dependent would be placed before the rerun.
+                tx.execute(
+                    "UPDATE jobs SET created_seq = 99, queued_ms = ?2 WHERE id = ?1",
+                    rusqlite::params![deploy.as_bytes(), now + 500],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// The version `deploy` is given.
+    fn handed(&self, now: i64) -> Result<u64, Error> {
+        let offer = hold(self.f, self.worker, at(now));
+        assert_eq!(offer.job, self.deploy);
+        self.f.store.read(|c| {
+            dispatch::handoff_source(c, self.worker, offer.attempt, "build", "dist", at(now))
+                .map(|source| source.version)
+        })
+    }
+}
+
+#[test]
+fn a_rerun_that_publishes_no_artifact_does_not_hand_off_the_earlier_attempts() {
+    let f = fixture();
+    let w = worker(&f, f.pool, ROOMY);
+    let handoff = Handoff::start(&f, w);
+    handoff.pass(2_100, State::Captured, 1);
+    handoff.rerun(3_000);
+    handoff.pass(3_100, State::Absent, 0);
+    assert!(
+        matches!(handoff.handed(3_600), Err(Error::NotFound)),
+        "the attempt that passed published nothing"
+    );
+}
+
+#[test]
+fn a_rerun_hands_off_what_it_published_itself() {
+    let f = fixture();
+    let w = worker(&f, f.pool, ROOMY);
+    let handoff = Handoff::start(&f, w);
+    handoff.pass(2_100, State::Captured, 1);
+    handoff.rerun(3_000);
+    handoff.pass(3_100, State::Captured, 2);
+    assert_eq!(handoff.handed(3_600).unwrap(), 2);
 }
 
 #[test]
