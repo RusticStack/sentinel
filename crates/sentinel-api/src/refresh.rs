@@ -18,13 +18,12 @@ const MAX_QUEUED: usize = 64;
 /// Users remembered as recently filed, so one member refreshing a page files one check per gap.
 const MAX_RECENT: usize = 1024;
 const GAP: Duration = Duration::from_millis(github_members::MIN_ON_DEMAND_GAP_MS as u64);
-/// How often an idle thread looks for the end of its owner.
-const IDLE: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct Inner {
     queued: Vec<UserId>,
     recent: HashMap<UserId, Instant>,
+    closed: bool,
 }
 
 #[derive(Default)]
@@ -76,20 +75,26 @@ impl Refresh {
     }
 }
 
-fn run(shared: &Arc<Shared>, store: &Weak<Store>) {
+impl Drop for Refresh {
+    fn drop(&mut self) {
+        self.shared
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .closed = true;
+        self.shared.wake.notify_one();
+    }
+}
+
+fn run(shared: &Shared, store: &Weak<Store>) {
     loop {
         let batch = {
             let mut inner = shared.inner.lock().unwrap_or_else(|p| p.into_inner());
             while inner.queued.is_empty() {
-                // The owner dropped its half: nothing can file a request any more.
-                if Arc::strong_count(shared) == 1 {
+                if inner.closed {
                     return;
                 }
-                inner = shared
-                    .wake
-                    .wait_timeout(inner, IDLE)
-                    .unwrap_or_else(|p| p.into_inner())
-                    .0;
+                inner = shared.wake.wait(inner).unwrap_or_else(|p| p.into_inner());
             }
             std::mem::take(&mut inner.queued)
         };

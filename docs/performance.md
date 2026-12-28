@@ -6,7 +6,7 @@ A record is one line of JSON in [`bench/records/`](../bench/records). It names t
 
 ## Current numbers
 
-All of these were taken on 2026-12-25 on `kvm-host` (AMD Ryzen 9 7900, 24 threads, 125 GiB, ext4, Podman 5.7.0) at commit `8267fbe5`, with the host's verification lock held and CPU pressure under 2 % at the start of each sample. The host also runs production services, and everything measured ran at idle CPU and I/O priority beside them, so a busy moment there is in the tails.
+Except where a section says otherwise, these were taken on 2026-12-25 on `kvm-host` (AMD Ryzen 9 7900, 24 threads, 125 GiB, ext4, Podman 5.7.0) at commit `8267fbe5`, with the host's verification lock held and CPU pressure under 2 % at the start of each sample. The host also runs production services, and everything measured ran at idle CPU and I/O priority beside them, so a busy moment there is in the tails.
 
 ### Release gates
 
@@ -64,25 +64,43 @@ One `fdatasync` takes 9 ms on this host's disk (below), which is most of every s
 
 ### Micro benches
 
-From [`micro.jsonl`](../bench/records/micro.jsonl).
+From [`micro.jsonl`](../bench/records/micro.jsonl), taken on 2026-12-27 at commit `04f461dc`.
 
 | Bench | What | p50 | p95 |
 |---|---|---|---|
-| `store` | one job's writes from run to outcome with the passes beside it, commits left out | 0.80 ms | 1.27 ms |
-| | the reads of that job by the passes, the link and the interface | 0.34 ms | 0.40 ms |
-| | a worker's free capacity beside 1,000 attempts | 3.8 µs | 3.9 µs |
-| | the same beside 100,000 attempts | 3.9 µs | 4.0 µs |
-| | one batch of 512 when a retention change is applied to 100,000 attempts | 11.2 ms | 12.5 ms |
-| `logs` | sync of a log segment | 8.8 ms | 9.4 ms |
-| | cost of a 256-byte frame acknowledged alone | 8.9 ms | 9.1 ms |
+| `store` | one job's writes from run to outcome with the passes beside it, commits left out | 1.40 ms | 1.62 ms |
+| | the reads of that job by the passes, the link and the interface | 0.26 ms | 0.28 ms |
+| | a worker's free capacity beside 1,000 attempts | 3.3 µs | 3.3 µs |
+| | the same beside 100,000 attempts | 3.3 µs | 3.5 µs |
+| | one batch of 512 when a retention change is applied to 100,000 attempts | 10.8 ms | 11.3 ms |
+| `logs` | sync of a log segment | 9.2 ms | 9.8 ms |
+| | cost of a 256-byte frame acknowledged alone | 9.2 ms | 9.4 ms |
 | | the same in a burst of 64 | 0.15 ms | 0.15 ms |
-| `cache` | restore of 20,008 files, 875 MB, by copying | 873 ms | 888 ms |
-| | publishing it for the first time | 1,049 ms | 1,099 ms |
-| | publishing it again unchanged | 341 ms | 361 ms |
-| | publishing it again with one file in a hundred rewritten | 815 ms | 827 ms |
-| `fleet` | one placement, 10,000 queued jobs and 100 workers | 0.20 ms | 0.48 ms |
+| `cache` | restore of 20,008 files, 875 MB, by copying | 862 ms | 886 ms |
+| | publishing it for the first time | 1,040 ms | 1,097 ms |
+| | publishing it again unchanged | 317 ms | 351 ms |
+| | publishing it again with one file in a hundred rewritten | 817 ms | 851 ms |
+| `fleet` | one placement, 10,000 queued jobs and 100 workers | 0.08 ms | 0.12 ms |
 
-The whole burst was placed in 4.6 s over seven waves.
+The whole burst was placed in 3.4 s over seven waves.
+
+The time of the writes depends on the state of the host, and only runs of one session compare. The record of commit `8267fbe5` said 0.80 ms. A new build of that commit took 1.33 to 1.35 ms in one session and 1.09 ms in another, so 0.80 ms was not reproduced; the cause is not known. Its reads came out as recorded, which rules out a slower processor. In the same session as the 1.33 ms, the current commit took 1.41 to 1.46 ms: 64 statements a job instead of 56.
+
+### At rest, and per running job
+
+From [`rest.jsonl`](../bench/records/rest.jsonl), taken on 2026-12-28 on `reference-host` (AMD EPYC 9645, 12 threads, 30 GiB) at commit `65c88b43`: a controller and one worker, watched for a minute each with no job, one job and four jobs that only sleep.
+
+| | No job | One job | Four jobs |
+|---|---|---|---|
+| Controller: resident memory, of it its own | 18.6 MiB, 6.1 | 23.2 MiB, 7.9 | 23.8 MiB, 8.5 |
+| Controller: wake-ups per second | 4.2 | 6.0 | 5.8 |
+| Controller: CPU time per minute | 30 ms | 40 ms | 40 ms |
+| Worker: resident memory, of it its own | 10.1 MiB, 1.5 | 12.1 MiB, 1.8 | 12.7 MiB, 2.4 |
+| Worker: wake-ups per second | 1.4 | 3.4 | 9.4 |
+| Worker: CPU time per minute | under 10 ms | 70 ms | 220 ms |
+| The `podman exec` clients of the running steps | none | 40.6 MiB | 69.8 MiB |
+
+What is not a process's own memory is mostly pages of the executable, which the kernel can drop and read again. A job costs the worker little; the memory goes to the Podman client that stays for as long as a step runs. The containers' monitors are not counted.
 
 ### Verdicts under faults
 
@@ -99,6 +117,7 @@ B=target/release
 
 python3 bench/latency.py --binary $B/sentinel
 python3 bench/micro.py --binary $B/sentinel-bench
+python3 bench/rest.py --binary $B/sentinel
 python3 bench/pilot.py cli --clone "$FORK_URL" --binary $B/sentinel       # also ripgrep, gson
 python3 bench/gates.py g1
 ```
@@ -136,5 +155,5 @@ The `ssh` command must open a shell without a prompt, as an account with rootles
 - G2 with a current GitHub series, G3 on three machines, G4.
 - The pilot lanes cold and after a small edit, and in microVMs instead of containers.
 - A cache volume that can clone files (XFS, btrfs), where restore and publish would not copy.
-- `reference-host` and `arm64-host`; every number above is one host's.
-- Idle memory and CPU, sign-in and token checks, backup and restore times, microVM start, transfer between workers and the controller, and anything on Blacksmith.
+- `arm64-host`, and on `reference-host` anything but the use at rest.
+- Memory and CPU with many workers or a large store, sign-in and token checks, backup and restore times, microVM start, transfer between workers and the controller, and anything on Blacksmith.
