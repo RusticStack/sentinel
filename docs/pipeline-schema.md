@@ -223,7 +223,7 @@ artifacts:
     class: standard
 ```
 
-`when: step:ID` publishes as soon as that step passes, while later steps run. A `required` artifact that is missing or cannot be published fails the job; an optional one never does. `class` is one of the deployment's [retention classes](operate.md#storage), which can shorten `retain`. An artifact is not published when one of its file names holds a backslash, a colon or a control character.
+`when: step:ID` publishes as soon as that step passes, while later steps run. A `required` artifact that is missing fails the job with `artifact_missing`, one that cannot be stored ends it as `infra_failed`; an optional one never does either. `class` is one of the deployment's [retention classes](operate.md#storage), which can shorten `retain`. An artifact is not published when one of its file names holds a backslash, a colon or a control character.
 
 ### Artifact handoff
 

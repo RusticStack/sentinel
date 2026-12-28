@@ -89,6 +89,7 @@ pub const fn decode_failure(code: i64) -> Option<FailureClass> {
         10 => FailureClass::Publication,
         11 => FailureClass::Runtime,
         12 => FailureClass::ResourceLock,
+        13 => FailureClass::ArtifactMissing,
         _ => return None,
     })
 }

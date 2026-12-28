@@ -1053,9 +1053,8 @@ impl Container {
         let timeout = Duration::from_secs(step.timeout_secs.max(1));
         match process::run_with(cmd, deadline(timeout), "step", sink) {
             Ok(mut output) => Ok(Exit {
-                // Podman reports a signal as 128 + n, so a step that exits with such a code itself reads as signaled.
-                signal: output.code.filter(|c| *c > 128).map(|c| c - 128),
-                code: output.code.filter(|c| *c <= 128),
+                signal: signal_of(output.code),
+                code: output.code.filter(|_| signal_of(output.code).is_none()),
                 timed_out: false,
                 stdout: std::mem::take(&mut output.stdout),
                 stderr: std::mem::take(&mut output.stderr),
@@ -1250,6 +1249,12 @@ impl Container {
     }
 }
 
+/// The signal behind an exit code. Podman reports signal n as 128 + n, so a step that exits with the code of one reads as
+/// signaled; the codes above the last signal, 64, can only be the step's own.
+fn signal_of(code: Option<i32>) -> Option<i32> {
+    code.map(|code| code - 128).filter(|n| (1..=64).contains(n))
+}
+
 fn freeze(cgroup: &Path, on: bool, until: Instant) -> bool {
     if std::fs::write(cgroup.join("cgroup.freeze"), if on { "1" } else { "0" }).is_err() {
         return false;
@@ -1337,6 +1342,17 @@ pub fn remove_named(name: &str, store: &Store) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_exit_code_that_no_signal_explains_is_the_steps_own() {
+        for code in [0, 1, 125, 126, 127, 128, 193, 200, 254, 255] {
+            assert_eq!(signal_of(Some(code)), None, "{code}");
+        }
+        assert_eq!(signal_of(Some(129)), Some(1));
+        assert_eq!(signal_of(Some(137)), Some(9));
+        assert_eq!(signal_of(Some(192)), Some(64));
+        assert_eq!(signal_of(None), None);
+    }
 
     #[test]
     fn killed_processes_get_time_to_end_and_a_cgroup_that_is_gone_holds_none() {

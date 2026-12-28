@@ -52,6 +52,8 @@ pub enum FailureClass {
     /// The container runtime could not run the step, as opposed to the command failing.
     Runtime = 11,
     ResourceLock = 12,
+    /// The commands passed, but not every required artifact is there: the job did not make it.
+    ArtifactMissing = 13,
 }
 
 impl FailureClass {
@@ -70,12 +72,16 @@ impl FailureClass {
             Self::Publication => "publication",
             Self::Runtime => "runtime",
             Self::ResourceLock => "resource_lock",
+            Self::ArtifactMissing => "artifact_missing",
         }
     }
 
     pub const fn outcome(self) -> Outcome {
         match self {
-            Self::CommandFailed | Self::CommandSignaled | Self::OutOfMemory => Outcome::Failed,
+            Self::CommandFailed
+            | Self::CommandSignaled
+            | Self::OutOfMemory
+            | Self::ArtifactMissing => Outcome::Failed,
             Self::ExecutionTimeout | Self::QueueTimeout | Self::ResourceLock => Outcome::TimedOut,
             Self::Canceled => Outcome::Canceled,
             Self::Preparation
@@ -549,6 +555,7 @@ mod tests {
         assert_eq!(FailureClass::QueueTimeout.outcome(), Outcome::TimedOut);
         assert_eq!(FailureClass::Canceled.outcome(), Outcome::Canceled);
         assert_eq!(FailureClass::Publication.outcome(), Outcome::InfraFailed);
+        assert_eq!(FailureClass::ArtifactMissing.outcome(), Outcome::Failed);
         assert_eq!(FailureClass::Runtime.outcome(), Outcome::InfraFailed);
         assert_eq!(FailureClass::ResourceLock.outcome(), Outcome::TimedOut);
     }

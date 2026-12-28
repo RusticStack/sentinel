@@ -113,8 +113,8 @@ def g3(a):
     say(f"seed {a.seed}: {sum(len(r.want) for r in runs)} jobs in {len(runs)} runs")
     # Every run starts from nothing, so a verdict can only come from this run.
     fresh = f"g3-{int(time.time())}"
-    # Two dozen half-CPU jobs at once. Workers on one host share what it has, whatever each of them states.
-    size = {"cpu_millis": 12_000, "memory_bytes": 16 << 30}
+    # Eight half-CPU jobs each, so that no worker can take them all.
+    size = {"cpu_millis": 4_000, "memory_bytes": 8 << 30}
     if a.fleet:
         fleet = json.load(open(a.fleet))
         workers = [Worker(w["name"], {**size, **w.get("config", {})}, ssh=w["ssh"], binary=w["binary"], root=f"{w['root']}/{fresh}") for w in fleet]
@@ -127,10 +127,12 @@ def g3(a):
         workers = [Worker(f"w{i + 1}", {**size, "disk_bytes": 64 << 30}, group=f"{unit}/w{i + 1}") for i in range(a.workers)]
         for worker in workers:
             divide(worker.group)
+    for i, worker in enumerate(workers):
+        worker.config["labels"] = [f"bench-{i}"]
     d = Deployment(os.path.join(a.root, fresh), a.binary, workers)
     d.faults = []
     d.seed()
-    d.publish({"main": verdicts.pipeline(runs[0].pieces)})
+    d.publish({"main": verdicts.pipeline(runs[0].pieces, a.arch, len(workers))})
     with d:
         faults = verdicts.Faults(d, a.fault_every, a.seed)
         if a.fault_every:

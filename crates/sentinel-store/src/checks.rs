@@ -271,6 +271,9 @@ fn job_content(
                 (O::Failed, "out_of_memory") => {
                     ("Failed", "the container ran out of memory".to_owned())
                 }
+                (O::Failed, "artifact_missing") => {
+                    ("Failed", "a required artifact is missing".to_owned())
+                }
                 (O::Failed, _) => ("Failed", "failed".to_owned()),
                 (O::InfraFailed, _) => (
                     "Infrastructure failure",

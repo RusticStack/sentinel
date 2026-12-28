@@ -14,8 +14,11 @@ import sys
 import threading
 import time
 import urllib.error
+import uuid
 from collections import Counter
 from dataclasses import dataclass, field
+
+from deploy import key
 
 IMAGE = "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
 RESOURCES = {"cpu": "0.5", "memory": "128MiB", "disk": "1GiB"}
@@ -70,7 +73,7 @@ def blake3(data):
 # What a job must leave.
 
 class Line(str):
-    """A log line given as a pattern."""
+    """A pattern for a line of the error output. That comes through a pipe of its own, so it can be anywhere among the others."""
 
 
 class Maybe(Line):
@@ -89,6 +92,7 @@ class Want:
     caches: dict = field(default_factory=dict)  # name: the outcomes that may be reported
     served: bool = False
     trait: str = ""  # counted, so that a run that never met it does not pass
+    least: int = 0  # the attempts it takes to leave this
 
 
 @dataclass
@@ -99,6 +103,8 @@ class Job:
     needs: tuple = ()
     when: str = "success"  # or failure, always, never: when it runs
     lock: str = ""
+    repeatable: bool = False  # it may run again by itself when its worker was lost in the middle
+    worker: int = None  # the only one that may run it, so that each of them always holds work
 
 
 @dataclass
@@ -176,7 +182,7 @@ def exit_code(rng, p):
     bodies = [seconds(rng, 3) for _ in range(n)]
     said = []
     if rng.random() < 0.3:  # what a container runtime says when it could not run a command
-        said, bodies[at] = ["Error: it broke"], "echo 'Error: it broke' >&2"
+        said, bodies[at] = [Line("Error: it broke")], "echo 'Error: it broke' >&2"
     bodies[at] += f"\nexit {code}"
     return Piece({p: job("exit code", p, bodies, [said if i == at else [] for i in range(n)], failing(at, code))})
 
@@ -229,10 +235,10 @@ def matrix(rng, p):
     jobs = {}
     for a in letters:
         for b in digits:
-            jobs[f"{p} ({b}, {a})"] = job("matrix", f"{p}-{a}{b}", ["sleep 1", "true"], end=failing(1, code) if (a, b) == bad else None)
+            jobs[f"{p} ({a}, {b})"] = job("matrix", f"{p}-{a}{b}", ["sleep 1", "true"], end=failing(1, code) if (a, b) == bad else None)
     first = next(iter(jobs.values()))
     for one in jobs.values():
-        one.spec = None
+        one.spec = None  # one declaration makes them all
     first.spec = {p: template}
     jobs[f"{p}-all"] = job("matrix", f"{p}-all", ["true"])
     jobs[f"{p}-all"].spec["needs"], jobs[f"{p}-all"].needs = [p], tuple(k for k in jobs if k != f"{p}-all")
@@ -244,7 +250,7 @@ def service(rng, p):
     start = f"mkdir www; echo {word} > www/index.html; httpd -p 127.0.0.1:8080 -h www"
     ask = "wget -q -O - http://127.0.0.1:8080/index.html"
     if dies:
-        return Piece({p: job("service", p, [start, "killall httpd; sleep 1", ask], [[], [], [Line("wget: .*refused.*")]], failing(2, 1))})
+        return Piece({p: job("service", p, [start, "killall httpd; sleep 1", ask], [[], [], [Line("wget: .*refused")]], failing(2, 1))})
     return Piece({p: job("service", p, [start, seconds(rng, 5), ask], [[], [], [word]])})
 
 
@@ -266,7 +272,7 @@ def artifacts(rng, p):
     reader = job("artifact", f"{p}-reader", ["sha256sum < in/dist/a.txt"], [[hashlib.sha256(a).hexdigest() + "  -"]], needs=[p],
                  handoff=[{"from": p, "artifact": f"{p}-success", "into": "in"}])
     lost = job("artifact", f"{p}-lost", ["true"], artifacts=[{"name": f"{p}-lost", "paths": ["nowhere/*"], "required": True}])
-    lost.wants[0].state, lost.wants[0].failure = "failed", "command_failed"
+    lost.wants[0].state, lost.wants[0].failure = "failed", "artifact_missing"
     lost.wants[0].artifacts = {f"{p}-lost": None}
     return Piece({p: maker, f"{p}-reader": reader, f"{p}-lost": lost})
 
@@ -283,8 +289,7 @@ def outputs(rng, p):
 def finalizer(rng, p):
     code, last = rng.choice([0, 5]), rng.choice(["true", "exit 9"])
     one = job("finalizer", p, [f"exit {code}" if code else "true"], end=failing(0, code) if code else None,
-              finalize={"run": f"echo final {p}\n{last}", "timeout": "20s"})
-    one.wants[0].log.append(f"final {p}")
+              finalize={"run": f"echo never in the log\n{last}", "timeout": "20s"})
     return Piece({p: one})
 
 
@@ -406,18 +411,17 @@ def cancel_during(rng, p):
 
 def cancel_late(rng, p):
     """Canceled after its last step, while its finalizer runs: passed and canceled are both right, half of either is not."""
-    one = job("cancel", p, ["sleep 1", "true"], finalize={"run": f"echo final {p}; sleep 6; echo finished {p}", "timeout": "30s"})
-    one.wants[0].log += [f"final {p}", f"finished {p}"]
+    one = job("cancel", p, ["sleep 1", "true"], finalize={"run": "sleep 6", "timeout": "30s"})
     full = one.wants[0]
 
     def act(d, run):
         def ended():
             attempt = run.job(p).get("attempt")
-            return attempt and f"final {p}" in log_of(d, attempt)
+            return attempt and f"end {p} 1" in log_of(d, attempt)
         if not (yield from until(run, ended)):
             return
         run.said[p] = post(d, f"/jobs/{run.job(p)['id']}/cancel")
-        one.wants = [full, Want("canceled", "canceled", full.steps, full.log + ["never"], whole=False, trait="canceled late")]
+        one.wants = [full, Want("canceled", "canceled", full.steps, full.log, trait="canceled late")]
     return Piece({p: one}, act)
 
 
@@ -456,7 +460,8 @@ def rerun(rng, p):
     declared = {"name": p, "class": "downloads", "key": f"{p}-{rng.randrange(10 ** 9)}-x", "paths": ["/cache/flaky"]}
     body = "if [ -e /cache/flaky/seen ]; then echo again; else touch /cache/flaky/seen; echo first; exit 8; fi"
     one = job("rerun", flaky, [body], [["first"]], failing(0, 8), cache=[declared])
-    again = job("rerun", flaky, [body], [["again"]], want={"trait": "passed on a rerun"}).wants[0]
+    # Possible before the rerun too: its worker was lost after the first attempt had failed and before it could say so.
+    one.wants.append(job("rerun", flaky, [body], [["again"]], want={"trait": "passed on a rerun", "least": 2}).wants[0])
     jobs = {flaky: one, behind: job("rerun", behind, ["true"], needs=[flaky]), bad: job("rerun", bad, ["exit 2"], end=failing(0, 2))}
     whole = rng.random() < 0.5
 
@@ -464,13 +469,13 @@ def rerun(rng, p):
         yield from until(run, lambda: run.finished)
         run.judge(d, "before a rerun")
         ids = [run.job(flaky)["id"], run.job(bad)["id"]]
-        if whole:
+        if whole and run.job(flaky)["state"] != "passed":
             post(d, f"/runs/{run.id}/rerun", {"jobs": "failed"})
         else:
             for one_id in ids:
                 post(d, f"/jobs/{one_id}/rerun")
         old = {j["id"]: j.get("attempt") for j in run.jobs}
-        one.wants.append(again)
+        run.asked |= set(ids)
         run.finished = False
         yield
         yield from until(run, lambda: run.finished and all(run.by_id(i).get("attempt") != old[i] for i in ids))
@@ -526,17 +531,22 @@ def deal(seed, jobs):
                 break
     if open_:
         runs.append([x for x, _ in open_])
+    for one in (one for pieces in runs for piece in pieces for one in piece.jobs.values()):
+        one.repeatable = rng.random() < 0.5
+        if one.kind not in ("cache", "reuse", "matrix", "rerun"):  # those look for what an earlier job left, wherever it ran
+            one.worker = rng.choice([None, 0, 1, 2])
     return runs, [rng.choice(INPUTS) for _ in runs]
 
 
-def pipeline(pieces, arch="amd64"):
+def pipeline(pieces, arch, workers):
     jobs = {}
     for piece in pieces:
         for name, one in piece.jobs.items():
             if one.spec is None:
                 continue
             for key, spec in (one.spec.items() if len(one.spec) == 1 else [(name, one.spec)]):
-                jobs[key] = {**spec, "runs_on": {"isolation": "container", "arch": arch}}
+                where = {} if one.worker is None else {"labels": [f"bench-{one.worker % workers}"]}
+                jobs[key] = {**spec, "repeatable": one.repeatable, "runs_on": {"isolation": "container", "arch": arch, **where}}
     return json.dumps({"schema": 1, "on": ["push"], "jobs": jobs, **pieces[0].pipeline}, indent=1)
 
 
@@ -544,20 +554,19 @@ def pipeline(pieces, arch="amd64"):
 
 def fits(lines, want, facts):
     """None if the log is the wanted one, else where they part."""
-    at = 0
-    for i, pattern in enumerate(want.log):
-        text = pattern
-        if "{" in text and not isinstance(text, Line):
-            for key, value in facts.items():
-                text = text.replace("{" + key + "}", value)
+    at, lines = 0, list(lines)
+    for pattern in (p for p in want.log if isinstance(p, Line)):
+        found = next((i for i, line in enumerate(lines) if re.fullmatch(pattern, line)), None)
+        if found is not None:
+            del lines[found]
+        elif not isinstance(pattern, Maybe):
+            return f"no line is {pattern!r}"
+    for text in (p for p in want.log if not isinstance(p, Line)):
+        if "{" in text:
+            for name, value in facts.items():
+                text = text.replace("{" + name + "}", value)
         line = lines[at] if at < len(lines) else None
-        if isinstance(pattern, Line):
-            hit = line is not None and re.fullmatch(pattern, line)
-            if not hit and isinstance(pattern, Maybe):
-                continue
-        else:
-            hit = line == text
-        if not hit:
+        if line != text:
             if line is None and not want.whole:
                 return None
             return f"line {at + 1} is {line!r:.120}, not {text!r:.120}"
@@ -579,6 +588,8 @@ def differs(want, seen, facts):
         return f"its failure class is {seen['failure']}, not {want.failure}"
     if bool(seen["served"]) != want.served:
         return "its result was served" if seen["served"] else "its result was not served"
+    if seen["attempts"] < want.least:
+        return f"it left the traces of attempt {want.least} in its first"
     if want.steps is not None and step_pairs(seen["steps"]) != want.steps:
         return f"its steps are {step_pairs(seen['steps'])}, not {want.steps}"
     if want.log is not None and (why := fits(seen["log"], want, facts)):
@@ -630,11 +641,8 @@ def judge(one, jobs, states, seen, facts, faults, worker):
         ok = seen["state"] == "skipped" and not seen["attempt"]
         return ("right", "", "") if ok else ("wrong", f"it ended {seen['state']}, not skipped", "")
     if seen["state"] == "infra_failed":
-        begin, end = seen["begin_ms"], seen["end_ms"]
-        for f in faults:
-            # A restart of the controller and a cut shorter than the lease lose nothing.
-            if f.get("loses") and f["worker"] == worker and f["from_ms"] <= end and f["to_ms"] >= begin:
-                return "infra", f["kind"], ""
+        if fault := lost_to(faults, worker, seen["begin_ms"], seen["end_ms"]):
+            return "infra", fault, ""
         return "wrong", f"it ended infra_failed ({seen['failure']}: {seen['detail']}) with no fault on its worker to explain it", ""
     whys = []
     for want in one.wants:
@@ -651,7 +659,7 @@ class Run:
         self.nonce = f"g3-{seed}-{n}"
         self.want = {name: one for piece in pieces for name, one in piece.jobs.items()}
         self.id, self.jobs, self.body, self.finished, self.done = None, [], {}, False, False
-        self.said, self.verdicts, self.acts, self.missing = {}, [], [], []
+        self.said, self.verdicts, self.acts, self.asked = {}, [], [], set()
 
     def begin(self, d, run_id):
         self.id = run_id
@@ -692,6 +700,7 @@ class Run:
         steps = patiently(lambda: d.get(f"/attempts/{attempt}/steps")) if attempt else {}
         text = log_of(d, attempt) if attempt else ""
         return {"state": j["state"], "failure": j.get("failure_class"), "attempt": attempt, "log_state": j.get("log_state"),
+                "attempts": d.query("SELECT count(*) FROM attempts WHERE job_id = ? AND acked_ms IS NOT NULL", key(j["id"]))[0][0],
                 "steps": steps.get("steps") or [], "served": steps.get("reuse"), "detail": steps.get("detail"),
                 "outputs": j.get("outputs") or {}, "log": text.split("\n")[:-1] if text.endswith("\n") else text.split("\n") if text else [],
                 "artifacts": {a["name"]: a["files"] for a in published if a["job"] == j["id"] and a["attempt"] == attempt and a["files"]},
@@ -822,7 +831,7 @@ def drive(d, runs, at_once, patience, arch):
             if after and not (before.finished or before.job(after)["state"] == "running"):
                 break
             waiting.pop(0)
-            files = {".sentinel.yml": pipeline(run.pieces, arch), "nonce": run.nonce + "\n", "input": run.input}
+            files = {".sentinel.yml": pipeline(run.pieces, arch, len(d.workers)), "nonce": run.nonce + "\n", "input": run.input}
             old, new = d.push("main", files=files)
             # The same delivery id every time, as a forge resends one that got no answer: it must make one run.
             delivery = patiently(lambda: d.deliver("main", old, new, delivery=f"{run.nonce}-{new}"))  # noqa: B023
@@ -859,6 +868,7 @@ def across(d, runs):
     for (_, end, n, name), (begin, _, m, other) in zip(held, held[1:]):
         if begin < end:
             problems.append(f"{other} of run {m} had the lock {end - begin} ms before {name} of run {n} gave it back")
+    problems += again(d, runs)
     listed, after = 0, ""
     while after is not None:
         page = patiently(lambda: d.get(f"/tenants/bench/repos/bench/runs?limit=200{after and '&after=' + after}"))  # noqa: B023
@@ -866,6 +876,36 @@ def across(d, runs):
     if listed != sum(1 for r in runs if r.id):
         problems.append(f"{listed} runs came of {sum(1 for r in runs if r.id)} pushes")
     return problems
+
+
+def again(d, runs):
+    """Every attempt that was not the last of its job: a rerun somebody asked for, or one lost to a fault on its worker. Only a job
+    that may be repeated runs again once its steps could have started."""
+    problems = []
+    rows = d.query("SELECT a.job_id, a.id, w.name, a.acked_ms, a.released_ms, a.failure_class FROM attempts a JOIN workers w ON w.id = a.worker_id "
+                   "JOIN jobs j ON j.id = a.job_id WHERE a.fence < j.fence AND a.acked_ms IS NOT NULL")
+    jobs = {key(j["id"]): (r, j) for r in runs for j in r.jobs}
+    for job_id, attempt, worker, begin, end, failure in rows:
+        run, j = jobs[job_id]
+        where = f"{j['name']} of run {run.n}"
+        if CLASSES[failure] in ("preparation", "lease_expired", "worker_lost", "reconciled"):
+            if not lost_to(d.faults, worker, begin, end):
+                problems.append(f"{where} lost an attempt on {worker} ({CLASSES[failure]}) with no fault there to explain it")
+            text = log_of(d, f"att_{uuid.UUID(bytes=attempt)}")
+            if not run.want[j["name"]].repeatable and "begin " in text:
+                problems.append(f"{where} may not be repeated and ran again after its steps had begun")
+        elif j["id"] not in run.asked:
+            problems.append(f"{where} ran again after an attempt that ended {CLASSES[failure]}")
+    return problems
+
+
+CLASSES = dict(enumerate(("command_failed", "command_signaled", "out_of_memory", "execution_timeout", "queue_timeout", "canceled", "preparation",
+                          "lease_expired", "worker_lost", "reconciled", "publication", "runtime", "resource_lock", "artifact_missing"))) | {None: "passed"}
+
+
+def lost_to(faults, worker, begin, end):
+    """The fault that explains why a worker lost an attempt. A restart of the controller and a cut shorter than the lease lose nothing."""
+    return next((f["kind"] for f in faults if f["loses"] and f["worker"] == worker and f["from_ms"] <= end and f["to_ms"] >= begin), None)
 
 
 def table(runs):

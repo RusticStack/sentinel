@@ -353,6 +353,7 @@ impl WireEvent {
                 6 => FailureClass::Preparation,
                 10 => FailureClass::Publication,
                 11 => FailureClass::Runtime,
+                13 => FailureClass::ArtifactMissing,
                 _ => return Err(Error::Protocol("failure class")),
             }),
         })

@@ -1,6 +1,6 @@
 use std::{io::Read, path::Path, time::Duration};
 
-use sentinel_core::AttemptId;
+use sentinel_core::{AttemptId, FailureClass};
 use sentinel_link::session::{ArtifactCode, Offered};
 use sentinel_pipeline::schema::{Artifact, ArtifactWhen};
 use sentinel_protocol::limits::{
@@ -78,15 +78,27 @@ pub fn due(decl: &Artifact, passed: bool) -> bool {
     }
 }
 
-/// The verdict text a required declaration that did not publish is reported with.
-pub fn required_missing(decl: &Artifact, outcome: Outcome) -> String {
-    match outcome {
+/// What a job is reported with when a required declaration did not publish.
+pub type Missing = (FailureClass, String);
+
+/// The job failed when it made no such file; everything else that kept one from being stored is not its doing.
+pub fn required_missing(decl: &Artifact, outcome: Outcome) -> Missing {
+    let class = match outcome {
+        Outcome::Absent => FailureClass::ArtifactMissing,
+        _ => FailureClass::Publication,
+    };
+    let why = match outcome {
+        Outcome::Absent => format!(
+            "required artifact `{}` was not published: no file matches its paths",
+            decl.name
+        ),
         Outcome::QuotaExceeded => format!(
             "required artifact `{}` was refused at the tenant's storage limit; its record names the bytes stored, the threshold and the largest classes",
             decl.name
         ),
         _ => format!("required artifact `{}` was not published", decl.name),
-    }
+    };
+    (class, why)
 }
 
 /// One attempt's step-triggered publications. At most one uploads at a time — the controller admits one
@@ -97,7 +109,7 @@ pub struct StepPublications {
     running: Option<std::thread::JoinHandle<(Outcome, Artifact)>>,
     /// The declarations whose step reached its end, by declaration index.
     started: u16,
-    failure: Option<String>,
+    failure: Option<Missing>,
 }
 
 impl StepPublications {
@@ -148,7 +160,7 @@ impl StepPublications {
         declared: &[Artifact],
         steps: &[sentinel_pipeline::schema::Step],
         passed: bool,
-    ) -> Option<String> {
+    ) -> Option<Missing> {
         self.join();
         if passed {
             for (index, decl) in declared.iter().enumerate() {
@@ -158,9 +170,12 @@ impl StepPublications {
                 if self.started & (1 << index) == 0 && decl.required {
                     let id = steps.get(usize::from(step)).map_or("", |s| s.id.as_str());
                     self.failure.get_or_insert_with(|| {
-                        format!(
-                            "required artifact `{}` was not published: step `{id}` did not complete",
-                            decl.name
+                        (
+                            FailureClass::ArtifactMissing,
+                            format!(
+                                "required artifact `{}` was not published: step `{id}` did not complete",
+                                decl.name
+                            ),
                         )
                     });
                 }

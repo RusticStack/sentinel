@@ -726,7 +726,7 @@ pub fn run(
                     FailureClass::Publication,
                     "log frames were not acknowledged in time".into(),
                 ),
-                (Verdict::Passed, _, Some(why)) => Verdict::Failed(FailureClass::Publication, why),
+                (Verdict::Passed, _, Some((class, why))) => Verdict::Failed(class, why),
                 (Verdict::Passed, _, None) if running => Verdict::Failed(
                     FailureClass::Runtime,
                     "the job's processes could not be stopped".into(),
@@ -1899,7 +1899,7 @@ pub fn capture_artifacts(
     declared: &[sentinel_pipeline::schema::Artifact],
     passed: bool,
     sink: &dyn artifacts::Sink,
-) -> Option<String> {
+) -> Option<artifacts::Missing> {
     settle_artifacts(declared, passed, |decl| {
         artifacts::capture(workspace, decl, sink, attempt)
     })
@@ -1911,7 +1911,7 @@ fn settle_artifacts(
     declared: &[sentinel_pipeline::schema::Artifact],
     passed: bool,
     settle: impl Fn(&sentinel_pipeline::schema::Artifact) -> artifacts::Outcome,
-) -> Option<String> {
+) -> Option<artifacts::Missing> {
     let mut failed = None;
     for decl in declared {
         if !artifacts::due(decl, passed) {
