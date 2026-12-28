@@ -1,6 +1,6 @@
 //! A run as the API states it, written straight from the store's view: the page people keep open builds no JSON tree.
 use sentinel_core::{
-    AttemptId, JobId, JobState, RepoId, RunId, TenantId, UnixMillis, UserId, WorkerId,
+    AttemptId, FailureClass, JobId, JobState, RepoId, RunId, TenantId, UnixMillis, UserId, WorkerId,
 };
 use sentinel_store::status::{JobStatus, RunStatus};
 use serde::{Serialize, Serializer};
@@ -69,6 +69,7 @@ fn job_json(job: &JobStatus, logs: bool) -> Job<'_> {
             .map(|(id, name)| Worker { id: Id(*id), name }),
         usual_ms: job.usual_ms,
         failure_pending: job.failure_pending,
+        lost: Losses(&job.lost),
         failure: logs.then(|| {
             job.failure
                 .as_deref()
@@ -105,6 +106,24 @@ impl Serialize for Outputs<'_> {
     fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
         to.collect_map(self.0.iter().map(|(name, value)| (name, value)))
     }
+}
+
+/// The attempts of a job that ended through no fault of its own and were made again.
+struct Losses<'a>(&'a [(AttemptId, FailureClass)]);
+
+impl Serialize for Losses<'_> {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        to.collect_seq(self.0.iter().map(|(attempt, class)| Lost {
+            attempt: Id(*attempt),
+            failure_class: class.as_str(),
+        }))
+    }
+}
+
+#[derive(Serialize)]
+struct Lost {
+    attempt: Id<AttemptId>,
+    failure_class: &'static str,
 }
 
 #[derive(Serialize)]
@@ -164,6 +183,7 @@ struct Job<'a> {
     worker: Option<Worker<'a>>,
     usual_ms: Option<i64>,
     failure_pending: bool,
+    lost: Losses<'a>,
     /// Absent for a reader who may not see logs, null where there is none.
     #[serde(skip_serializing_if = "Option::is_none")]
     failure: Option<Option<Value>>,

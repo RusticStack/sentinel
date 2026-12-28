@@ -198,6 +198,13 @@ enum Deferred {
         event: Event,
         summary: Option<Arc<Vec<u8>>>,
     },
+    Verdict {
+        event: Event,
+        summary: Option<Arc<Vec<u8>>>,
+    },
+    Settled {
+        settlement: Option<Arc<Vec<u8>>>,
+    },
 }
 
 impl Deferred {
@@ -209,6 +216,8 @@ impl Deferred {
             (Deferred::Report { event: mine, .. }, Deferred::Report { event: theirs, .. }) => {
                 mine == theirs
             }
+            (Deferred::Verdict { .. }, Deferred::Verdict { .. })
+            | (Deferred::Settled { .. }, Deferred::Settled { .. }) => true,
             _ => false,
         }
     }
@@ -2003,14 +2012,43 @@ impl Inner {
                         UnixMillis::steady(),
                         None,
                     )?;
-                    if ended && state.is_terminal() {
+                    if ended {
                         dispatch::log_ended(tx, attempt)?;
                     }
                     Ok(state)
                 })?;
                 self.stats.reports.fetch_add(1, Ordering::Relaxed);
-                if state.is_terminal() {
+                // A job that runs again is back in the queue.
+                if state.is_terminal() || state == sentinel_core::JobState::Queued {
                     self.released(worker, attempt);
+                    self.wake();
+                }
+            }
+            Deferred::Verdict { event, summary } => {
+                let (event, summary) = (*event, summary.clone());
+                let ended = self.log_has_end(worker, attempt);
+                self.write_store(move |tx| {
+                    let now = UnixMillis::steady();
+                    let summary = summary.as_deref().map(Vec::as_slice);
+                    dispatch::verdict(tx, worker, attempt, fence, event, summary, now)?;
+                    if ended {
+                        dispatch::log_ended(tx, attempt)?;
+                    }
+                    Ok(())
+                })?;
+                self.stats.reports.fetch_add(1, Ordering::Relaxed);
+                self.released(worker, attempt);
+                // For the jobs that waited for this one; the capacity comes with `Settled`.
+                self.wake();
+            }
+            Deferred::Settled { settlement } => {
+                let settlement = settlement.clone();
+                let freed = self.write_store(move |tx| {
+                    let settlement = settlement.as_deref().map(Vec::as_slice);
+                    let now = UnixMillis::steady();
+                    dispatch::settled(tx, worker, attempt, fence, settlement, now)
+                })?;
+                if freed {
                     self.wake();
                 }
             }
@@ -2019,7 +2057,7 @@ impl Inner {
     }
 
     fn stale(&self, m: &DeferredMessage, retried: bool) {
-        if matches!(m.what, Deferred::Report { .. }) {
+        if matches!(m.what, Deferred::Report { .. } | Deferred::Verdict { .. }) {
             self.stats.stale_reports.fetch_add(1, Ordering::Relaxed);
             if retried {
                 self.released(m.worker, m.attempt);
@@ -2329,17 +2367,7 @@ impl Inner {
             let bytes = summary
                 .encode()
                 .map_err(|_| sentinel_store::Error::InvalidInput("attempt summary"))?;
-            dispatch::report(
-                tx,
-                worker,
-                attempt,
-                refusal.fence,
-                Event::Failed(sentinel_core::FailureClass::Preparation),
-                Some(&bytes),
-                now,
-                None,
-            )
-            .map(Some)
+            dispatch::refuse(tx, worker, attempt, refusal.fence, &bytes, now).map(Some)
         });
         if let Ok(Some(state)) = settled {
             self.stats.reports.fetch_add(1, Ordering::Relaxed);
@@ -2524,7 +2552,14 @@ impl SessionHandler for Inner {
             let last = p.seen_recorded_ms.load(Ordering::Relaxed);
             wall.0.saturating_sub(last) >= workers::SEEN_RECORD_INTERVAL_MS
         });
-        if held.is_empty() && !record_seen {
+        // A worker names an attempt until it is done with it. One read of its own index entries; a read that fails is
+        // left to the next beat.
+        let mut unnamed = self
+            .store
+            .read(|c| dispatch::settling(c, worker))
+            .unwrap_or_default();
+        unnamed.retain(|attempt| !held.contains(attempt));
+        if held.is_empty() && unnamed.is_empty() && !record_seen {
             return Ok(Beat {
                 lease_until: UnixMillis(now.0 + dispatch::DEFAULT_LEASE_MS),
                 stop: Vec::new(),
@@ -2533,12 +2568,17 @@ impl SessionHandler for Inner {
         }
         let held = held.to_vec();
         let wanted = held.clone();
-        let (lease_until, mut stop) = self.write(move |tx| {
+        let ((lease_until, mut stop), freed) = self.write(move |tx| {
             if record_seen {
                 workers::seen(tx, worker, wall)?;
             }
-            dispatch::renew(tx, worker, &held, dispatch::DEFAULT_LEASE_MS, now)
+            let freed = dispatch::free_unnamed(tx, &unnamed, now)?;
+            let beat = dispatch::renew(tx, worker, &held, dispatch::DEFAULT_LEASE_MS, now)?;
+            Ok((beat, freed))
         })?;
+        if freed > 0 {
+            self.wake();
+        }
         let deferred = self.deferred_attempts();
         shield_stop(&mut stop, &deferred);
         if record_seen && let Some(peer) = peer {
@@ -2581,11 +2621,35 @@ impl SessionHandler for Inner {
         );
     }
 
+    fn verdict(
+        &self,
+        worker: WorkerId,
+        attempt: AttemptId,
+        fence: Fence,
+        event: Event,
+        summary: Option<Vec<u8>>,
+    ) {
+        let summary = summary.map(Arc::new);
+        let what = Deferred::Verdict { event, summary };
+        self.receive(worker, attempt, fence, what);
+    }
+
+    fn settled(
+        &self,
+        worker: WorkerId,
+        attempt: AttemptId,
+        fence: Fence,
+        settlement: Option<Vec<u8>>,
+    ) {
+        let settlement = settlement.map(Arc::new);
+        self.receive(worker, attempt, fence, Deferred::Settled { settlement });
+    }
+
     fn abandoned(&self, worker: WorkerId, attempt: AttemptId, fence: Fence) {
         let ended = self.log_has_end(worker, attempt);
         let settled = self.write(move |tx| {
             let state = dispatch::abandon(tx, worker, attempt, fence, UnixMillis::steady(), None)?;
-            if ended && state.is_terminal() {
+            if ended {
                 dispatch::log_ended(tx, attempt)?;
             }
             Ok(state)

@@ -26,8 +26,13 @@ export interface AccountWorld {
   verification: { password: string; joins: boolean } | null;
   invitation: "joined" | "already_member" | "verification_sent" | "redeemed" | null;
   /** What GitHub sign-in finds. */
-  github: "linked" | "nobody";
+  github: "linked" | "nobody" | "nowhere";
+  /** The shared App, as a platform administrator sees it. */
   app: GithubApp;
+  /** The Apps that organizations have for themselves. */
+  own: Record<string, GithubApp>;
+  /** The organization whose App is being registered; null for the shared one. */
+  creating: string | null;
 }
 
 const DAY = 86_400_000;
@@ -49,7 +54,7 @@ export function accountWorld(now: number): AccountWorld {
     ...extra,
   });
   return {
-    security: { password: true, mfa: { enrolled: false, pending: false, recovery_codes_remaining: 0 }, identities: [], github_link: true },
+    security: { password: true, mfa: { enrolled: false, pending: false, recovery_codes_remaining: 0 }, identities: [], github_links: [{ organization: null }], organization: null },
     grants: [
       grant(1, "sentinel-cli", "runs:read runs:write logs:read artifacts:read cache:read"),
       grant(2, "https://assistant.example/oauth/client.json", "runs:read logs:read", { tenant: "tnt_1", last_used_ms: null }),
@@ -66,25 +71,14 @@ export function accountWorld(now: number): AccountWorld {
     verification: { password: PASSWORD, joins: false },
     invitation: "joined",
     github: "linked",
-    app: {
-      configured: false,
-      source: null,
-      app: null,
-      public_url: null,
-      webhook_url: null,
-      webhook_reachable: true,
-      reason: null,
-      can_create: false,
-      create_refusal: null,
-      install_url: null,
-    },
+    app: NO_APP,
+    own: {},
+    creating: null,
   };
 }
 
 export const APP: GithubApp = {
-  configured: true,
-  source: "manifest",
-  app: { id: 4242, slug: "acme-ci-7f3a", name: "Acme CI 7f3a", html_url: "https://github.com/apps/acme-ci-7f3a", owner: "acme" },
+  app: { id: "gha_019b4c7e-0001-7000-8000-000000000001", github_id: 4242, slug: "acme-ci-7f3a", name: "Acme CI 7f3a", html_url: "https://github.com/apps/acme-ci-7f3a", owner: "acme", shared: true, usable: true },
   public_url: "https://ci.example.test",
   webhook_url: "https://ci.example.test/api/v1/hooks/github",
   webhook_reachable: true,
@@ -93,6 +87,18 @@ export const APP: GithubApp = {
   create_refusal: "configured",
   install_url: "https://github.com/apps/acme-ci-7f3a/installations/new",
 };
+
+export const NO_APP: GithubApp = { ...APP, app: null, webhook_url: null, can_create: true, create_refusal: null, install_url: null };
+
+/** The same App, registered by an organization for itself. */
+export const OWN: GithubApp = { ...APP, app: { ...APP.app!, shared: false } };
+
+/** What an organization's page is told: its own App, or the shared one without the address of its events. */
+function appOf({ account, tenants, me }: World, slug: string): GithubApp {
+  const admin = me.super_admin || tenants.find((tenant) => tenant.slug === slug)?.role === "admin";
+  const { webhook_url, can_create, create_refusal, ...app } = account.own[slug] ?? { ...account.app, webhook_url: null, can_create: account.app.app !== null || account.app.can_create, create_refusal: account.app.app ? null : account.app.create_refusal };
+  return admin ? { ...app, webhook_url, can_create, create_refusal } : { ...app, public_url: null, webhook_url: null, can_create: false, create_refusal: "forbidden" };
+}
 
 export interface Answer {
   status: number;
@@ -147,6 +153,11 @@ export function publicRoute(state: World, key: string, url: URL, input: any, sig
       state.me.email_verified = true;
       return answer(200, { verified: true, joined: link.joins });
     }
+    case "GET /api/v1/sign-in": {
+      const slug = url.searchParams.get("organization");
+      if (!slug) return answer(200, { github: account.github === "nowhere" ? null : "/auth/github/start" });
+      return answer(200, { github: account.own[slug] ? `/auth/github/start?organization=${slug}` : null });
+    }
     case "GET /auth/github/start":
       return page(200, `<p><a href="/auth/github/finish">Approve</a></p>`);
     case "GET /auth/github/finish":
@@ -162,6 +173,15 @@ export function publicRoute(state: World, key: string, url: URL, input: any, sig
 /** What the signed-in person may ask for; null when it is not about the account. */
 export function accountRoute(state: World, key: string, input: any): Answer | null {
   const { account, me } = state;
+  const manifest = (slug: string | null, { owner, public: open = slug === null }: { owner: { kind: string; login?: string }; public?: boolean }) => {
+    account.creating = slug;
+    return answer(200, {
+      action_url: `https://github.com/${owner.kind === "user" ? "" : `organizations/${owner.login}/`}settings/apps/new?state=${GITHUB_STATE}`,
+      manifest: JSON.stringify({ name: "Acme CI 7f3a", public: open }),
+      state: GITHUB_STATE,
+      expires_ms: Date.now() + 600_000,
+    });
+  };
   const { mfa } = account.security;
   const cold = () => (me.stepped_up ? null : refuse(403, "forbidden", "step-up required", { step_up: true }));
   const accepted = () => answer(202, { status: "accepted", verification: account.delivery });
@@ -171,7 +191,8 @@ export function accountRoute(state: World, key: string, input: any): Answer | nu
     case "GET /api/v1/grants":
       return answer(200, { grants: account.grants });
     case "GET /api/v1/me/sessions":
-      return answer(200, { sessions: account.sessions });
+      // The browser that asks is always among them.
+      return account.sessions.some(({ current }) => current) ? answer(200, { sessions: account.sessions }) : refuse(500, "internal", "the fake was given no session for this browser");
     case "POST /api/v1/step-up": {
       const right = input.method === "password" ? !mfa.enrolled && input.code === PASSWORD : input.method === "totp" ? input.code === CODE : input.code === CODES[0];
       if (!right) return refuse(403, "forbidden", "step-up refused", { step_up: true });
@@ -214,20 +235,23 @@ export function accountRoute(state: World, key: string, input: any): Answer | nu
       return status === "verification_sent" ? answer(202, { status, verification: account.delivery }) : answer(200, { status });
     }
     case "GET /api/v1/github/app":
-      return answer(200, account.app);
+      return me.super_admin ? answer(200, account.app) : refuse(403, "forbidden", "not permitted");
+    case "DELETE /api/v1/github/app": {
+      if (cold()) return cold();
+      const { app } = account.app;
+      account.app = NO_APP;
+      return answer(200, { removed: app !== null, html_url: app?.html_url ?? null });
+    }
     case "POST /api/v1/github/app/manifest":
-      return (
-        cold() ??
-        answer(200, {
-          action_url: input.owner.kind === "user" ? `https://github.com/settings/apps/new?state=${GITHUB_STATE}` : `https://github.com/organizations/${input.owner.login}/settings/apps/new?state=${GITHUB_STATE}`,
-          manifest: JSON.stringify({ name: "Acme CI 7f3a", public: input.public }),
-          state: GITHUB_STATE,
-          expires_ms: Date.now() + 600_000,
-        })
-      );
+      return cold() ?? manifest(null, input);
     case "POST /api/v1/github/app/conversion":
       if (input.state !== GITHUB_STATE) return refuse(404, "not_found", "this GitHub setup link is not valid any more");
-      account.app = structuredClone(APP);
+      if (account.creating) {
+        account.own[account.creating] = OWN;
+        account.creating = null;
+        return answer(200, { app: OWN.app, install_url: `${OWN.install_url}?state=${GITHUB_STATE}` });
+      }
+      account.app = APP;
       return answer(200, { app: APP.app, install_url: APP.install_url });
     case "POST /api/v1/github/app/installation":
       if (input.state !== GITHUB_STATE) return refuse(404, "not_found", "this GitHub setup link is not valid any more");
@@ -249,6 +273,18 @@ export function accountRoute(state: World, key: string, input: any): Answer | nu
     if (!grant) return null;
     grant.revoked = true;
     return answer(200, { grant: grant.id, revoked: true });
+  }
+  const [, verb, slug = "", rest] = key.match(/^(\w+) \/api\/v1\/tenants\/([^/]+)\/github\/app(\/manifest)?$/) ?? [];
+  if (verb) {
+    const role = state.tenants.find((tenant) => tenant.slug === slug)?.role;
+    if (!role && !me.super_admin) return refuse(404, "not_found", "not found");
+    if (verb === "GET") return answer(200, appOf(state, slug));
+    if (role !== "admin" && !me.super_admin) return refuse(403, "forbidden", "not permitted");
+    if (cold()) return cold();
+    if (rest) return manifest(slug, input);
+    const { app } = account.own[slug] ?? NO_APP;
+    delete account.own[slug];
+    return answer(200, { removed: app !== null, html_url: app?.html_url ?? null });
   }
   const install = key.match(/^POST \/api\/v1\/tenants\/([^/]+)\/github\/installation-url$/)?.[1];
   if (install) return answer(200, { install_url: `https://github.com/apps/acme-ci-7f3a/installations/new?state=${GITHUB_STATE}`, expires_ms: Date.now() + 600_000 });

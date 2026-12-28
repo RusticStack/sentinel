@@ -38,6 +38,9 @@ pub struct JobStatus {
     pub failure: Option<String>,
     /// The job failed and its log has not been read yet.
     pub failure_pending: bool,
+    /// The attempts lost to infrastructure faults that the job was run again after, newest first; empty again once
+    /// somebody reruns it.
+    pub lost: Vec<(AttemptId, FailureClass)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +80,7 @@ pub struct RunStatus {
 pub struct AttemptJobStatus {
     pub current: bool,
     pub state: Option<JobState>,
+    /// The attempt's own, whatever became of the job since.
     pub failure_class: Option<FailureClass>,
 }
 
@@ -88,7 +92,7 @@ pub fn attempt_job_status(
 ) -> Result<AttemptJobStatus> {
     let (attempt_fence, job_fence, state, failure, leased): (i64, i64, i64, Option<i64>, bool) =
         conn.prepare_cached(
-            "SELECT a.fence, j.fence, j.state_code, j.failure_class, j.leased_ms IS NOT NULL
+            "SELECT a.fence, j.fence, j.state_code, a.failure_class, j.leased_ms IS NOT NULL
              FROM attempts a JOIN jobs j ON j.id = a.job_id
              WHERE a.id = ?1 AND a.tenant_id = ?2",
         )?
@@ -111,14 +115,35 @@ pub fn attempt_job_status(
         state: current
             .then(|| decode_state(state).ok_or(Error::Corrupt("state_code")))
             .transpose()?,
-        failure_class: if current {
-            failure
-                .map(|value| decode_failure(value).ok_or(Error::Corrupt("failure_class")))
-                .transpose()?
-        } else {
-            None
-        },
+        failure_class: failure
+            .map(|value| decode_failure(value).ok_or(Error::Corrupt("failure_class")))
+            .transpose()?,
     })
+}
+
+fn lost_attempts(
+    conn: &Connection,
+    job: [u8; 16],
+    reruns: i64,
+) -> Result<Vec<(AttemptId, FailureClass)>> {
+    // Every lost attempt has been followed by another or by a place in the queue; the one that ended the job has not.
+    let mut stmt = conn.prepare_cached(
+        "SELECT a.id, a.failure_class FROM attempts a JOIN jobs j ON j.id = a.job_id
+         WHERE a.job_id = ?1 AND a.failure_class IS NOT NULL AND (a.fence < j.fence OR j.state_code = ?3)
+         ORDER BY a.fence DESC LIMIT ?2",
+    )?;
+    let queued = crate::codec::encode_state(JobState::Queued);
+    let rows = stmt.query_map(params![job, reruns, queued], |r| {
+        Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, i64>(1)?))
+    })?;
+    rows.map(|row| {
+        let (id, class) = row?;
+        Ok((
+            AttemptId::from_bytes(id).map_err(|_| Error::Corrupt("attempt_id"))?,
+            decode_failure(class).ok_or(Error::Corrupt("failure_class"))?,
+        ))
+    })
+    .collect()
 }
 
 pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus> {
@@ -165,7 +190,8 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
                     (SELECT f.body FROM attempt_failures f WHERE f.run_id = j.run_id AND f.attempt_id = a.id) END,
                 j.state_code IN (19, 20, 21)
                     AND EXISTS(SELECT 1 FROM test_outcome_queue q WHERE q.attempt_id = a.id),
-                CASE j.state_code WHEN 17 THEN j.skip END
+                CASE j.state_code WHEN 17 THEN j.skip END,
+                j.lost_reruns
          FROM jobs j
          LEFT JOIN attempts a ON a.id = (
             SELECT a2.id FROM attempts a2 WHERE a2.job_id = j.id ORDER BY a2.fence DESC LIMIT 1)
@@ -202,6 +228,7 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
                 r.get::<_, Option<String>>(19)?,
                 r.get::<_, bool>(20)?,
                 r.get::<_, Option<i64>>(21)?,
+                r.get::<_, i64>(22)?,
             ),
         ))
     })?;
@@ -219,8 +246,13 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
             log_state,
             outputs,
             lock_wait,
-            (worker, worker_name, usual_ms, failure, failure_pending, skip),
+            (worker, worker_name, usual_ms, failure, failure_pending, skip, lost_reruns),
         ) = row?;
+        let lost = if lost_reruns > 0 {
+            lost_attempts(conn, id, lost_reruns)?
+        } else {
+            Vec::new()
+        };
         jobs.push(JobStatus {
             id: JobId::from_bytes(id).map_err(|_| Error::Corrupt("job_id"))?,
             name,
@@ -253,6 +285,7 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
             usual_ms,
             failure,
             failure_pending,
+            lost,
         });
     }
     let state = aggregate(jobs.iter().map(|j| j.state));

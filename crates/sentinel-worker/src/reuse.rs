@@ -169,6 +169,7 @@ pub fn prepare(
         backend: sentinel_cache::clone::detect(&cache_root),
         checkout_began: std::time::SystemTime::now(),
         compiled: &[],
+        overlay: None,
     };
     let started = std::time::Instant::now();
     let attached = restore::restore(

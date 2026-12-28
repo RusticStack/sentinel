@@ -149,6 +149,7 @@ fn env<'a>(root: &'a Path, ws: &'a Path) -> Context<'a> {
         // Each attempt here checks out well after the one before it sealed; sharing its clock tick is a miss.
         checkout_began: std::time::SystemTime::now() + Duration::from_secs(1),
         compiled: &[],
+        overlay: None,
     }
 }
 

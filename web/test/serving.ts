@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import path from "node:path";
 
 const web = path.join(import.meta.dirname, "..");
@@ -24,4 +26,12 @@ export async function serving(port: number, env: Record<string, string> = {}): P
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   return { origin, stop: () => server.stdin.end() };
+}
+
+export async function freePort(): Promise<number> {
+  const probe = createServer();
+  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const { port } = probe.address() as AddressInfo;
+  await new Promise((resolve) => probe.close(resolve));
+  return port;
 }

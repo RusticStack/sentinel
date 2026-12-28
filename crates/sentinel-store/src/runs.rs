@@ -53,7 +53,7 @@ pub fn create_run_without(
     let mut mark_index = tx.prepare_cached(
         "UPDATE jobs SET spec_index = ?1, cpu_millis = ?3, memory_bytes = ?4, timeout_ms = ?5,
                 disk_bytes = ?6, arch = ?7, labels = ?8, concurrency_group = ?9,
-                runtime = ?10, locks = ?11, skip = ?12
+                runtime = ?10, locks = ?11, skip = ?12, repeatable = ?13
          WHERE id = ?2",
     )?;
     let mut insert_lock = tx.prepare_cached(
@@ -88,6 +88,7 @@ pub fn create_run_without(
             dispatch::job_runtime(&job.spec.runs_on),
             job.spec.locks.len() as i64,
             left_out.then_some(SkipReason::Paths.code()),
+            job.spec.repeatable,
         ])?;
         // The resources outlive this transaction only as rows: the placement statement and the bound
         // sweep read them, never the spec.
@@ -720,7 +721,7 @@ pub(crate) fn reset_terminal_job(
             "UPDATE jobs SET state_code = ?1, failure_class = NULL, lock_wait = NULL,
                  outputs = NULL, queued_ms = ?2, leased_ms = NULL, preparing_ms = NULL,
                  running_ms = NULL, finalizing_ms = NULL, terminal_ms = NULL, cancel_requested = ?3,
-                 skip = NULL
+                 skip = NULL, lost_reruns = 0, lost_worker = NULL
              WHERE id = ?4 AND tenant_id = ?5 AND state_code = ?6 AND fence = ?7
                AND cancel_requested = ?8",
         )?

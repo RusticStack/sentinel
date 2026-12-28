@@ -22,7 +22,6 @@ CREATE TABLE users(
     email_verified_ms INTEGER,
     auto_join_gen INTEGER NOT NULL DEFAULT 0,
     -- The last day, in days since 1970 in UTC, on which a browser session of the account began or was extended.
-    last_here_day INTEGER,
     CHECK((kind = 0 AND service_tenant_id IS NULL) OR (kind = 1 AND service_tenant_id IS NOT NULL AND super_admin = 0))
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX users_verified_email ON users(email) WHERE email_verified_ms IS NOT NULL;
@@ -259,7 +258,12 @@ CREATE TABLE auth_audit(
     actor_user_id BLOB REFERENCES users(id),
     subject_user_id BLOB REFERENCES users(id),
     host_local INTEGER NOT NULL CHECK(host_local IN (0, 1)),
-    detail TEXT CHECK(detail IS NULL OR length(detail) <= 128)
+    detail TEXT CHECK(detail IS NULL OR length(detail) <= 128),
+    -- What an event that concerns no account is about: 0 an organization, 1 a pool, 2 a worker.
+    about_kind INTEGER CHECK(about_kind IN (0, 1, 2)),
+    about_id BLOB CHECK(length(about_id) = 16),
+    CHECK((about_kind IS NULL) = (about_id IS NULL)),
+    CHECK(about_id IS NULL OR subject_user_id IS NULL)
 );
 CREATE INDEX audit_by_time ON auth_audit(at_ms);
 CREATE TRIGGER audit_immutable BEFORE UPDATE ON auth_audit BEGIN
@@ -288,12 +292,10 @@ CREATE TABLE tenants(
     active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0, 1)),
     authz_epoch INTEGER NOT NULL DEFAULT 0 CHECK(authz_epoch >= 0),
     membership_source INTEGER NOT NULL DEFAULT 0 CHECK(membership_source IN (0, 1)),
-    created_by BLOB REFERENCES users(id),
     runner_mode INTEGER NOT NULL DEFAULT 0 CHECK(runner_mode IN (0, 1))
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX personal_namespace_owner ON tenants(owner_user_id) WHERE kind = 1;
 CREATE INDEX tenants_github_backed ON tenants(id) WHERE membership_source = 1;
-CREATE INDEX tenants_by_creator ON tenants(created_by, created_ms) WHERE created_by IS NOT NULL;
 CREATE TRIGGER namespace_insert BEFORE INSERT ON tenants BEGIN
     SELECT RAISE(ABORT, 'invalid namespace') WHERE
         length(NEW.slug) NOT BETWEEN 1 AND 63 OR NEW.slug GLOB '*[^a-z0-9-]*' OR
@@ -319,6 +321,9 @@ CREATE TABLE memberships(
     user_id BLOB NOT NULL REFERENCES users(id),
     role INTEGER NOT NULL CHECK(role IN (1, 2, 3)),
     synced_ms INTEGER,
+    -- The last day (UTC, counted from 1970) the member looked at this organization. A day for the whole account would
+    -- tell its administrators of visits to others.
+    last_here_day INTEGER,
     PRIMARY KEY(tenant_id, user_id)
 ) WITHOUT ROWID;
 CREATE INDEX memberships_by_user ON memberships(user_id, tenant_id);
@@ -468,15 +473,13 @@ END;
 CREATE TABLE deployment_policy(
     id INTEGER PRIMARY KEY CHECK(id = 1),
     registration INTEGER NOT NULL CHECK(registration IN (0, 1, 2)),
-    tenant_creation INTEGER NOT NULL CHECK(tenant_creation IN (0, 1)),
     installation_binding INTEGER NOT NULL CHECK(installation_binding IN (0, 1)),
     updated_ms INTEGER NOT NULL,
     updated_by BLOB REFERENCES users(id),
     oauth_client_registration INTEGER NOT NULL DEFAULT 1 CHECK(oauth_client_registration IN (0, 1, 2))
 );
--- New accounts need an invitation, only a super admin creates organizations, and a tenant's administrator may bind a
--- GitHub installation to it.
-INSERT INTO deployment_policy(id, registration, tenant_creation, installation_binding, updated_ms) VALUES (1, 1, 0, 1, 0);
+-- New accounts need an invitation, and a tenant's administrator may bind a GitHub installation to it.
+INSERT INTO deployment_policy(id, registration, installation_binding, updated_ms) VALUES (1, 1, 1, 0);
 CREATE TRIGGER policy_single_row BEFORE INSERT ON deployment_policy BEGIN
     SELECT RAISE(ABORT, 'deployment policy is a single row');
 END;
@@ -879,7 +882,6 @@ CREATE TABLE installations(
     UNIQUE(app_id, external_id)
 ) WITHOUT ROWID;
 CREATE INDEX installations_by_tenant ON installations(tenant_id) WHERE tenant_id IS NOT NULL;
-CREATE INDEX installations_by_github_login ON installations(lower(account_login));
 CREATE TRIGGER installation_update BEFORE UPDATE ON installations BEGIN
     SELECT RAISE(ABORT, 'installation identity is immutable') WHERE
         NEW.id != OLD.id OR NEW.app_id != OLD.app_id OR
@@ -1323,7 +1325,9 @@ END;
 -- What placement reads is copied here from the spec when the run is created, so the queue never decodes one. state_code 0
 -- blocked, 1 queued, 2 leased, 3 preparing, 4 running, 5 finalizing, then 16 passed, 17 skipped, 18 canceled, 19 timed
 -- out, 20 failed, 21 failed by the infrastructure. The image columns are written once: every attempt runs the
--- same bytes. runtime holds the capability bits the job asks for.
+-- same bytes. runtime holds the capability bits the job asks for. repeatable says the pipeline allows its steps to run
+-- twice, lost_reruns how often it ran again after an infrastructure fault since it was last put to work, lost_worker which
+-- worker lost it.
 CREATE TABLE jobs(
     id BLOB PRIMARY KEY NOT NULL CHECK(length(id) = 16),
     tenant_id BLOB NOT NULL REFERENCES tenants(id),
@@ -1361,6 +1365,9 @@ CREATE TABLE jobs(
     usual_ms INTEGER CHECK(usual_ms IS NULL OR usual_ms >= 0),
     -- Why it is skipped, as `runs::SkipReason`. 1 stands from the start for a job the change does not concern.
     skip INTEGER CHECK(skip IS NULL OR skip BETWEEN 1 AND 4),
+    repeatable INTEGER NOT NULL DEFAULT 0 CHECK(repeatable IN (0, 1)),
+    lost_reruns INTEGER NOT NULL DEFAULT 0 CHECK(lost_reruns >= 0),
+    lost_worker BLOB CHECK(lost_worker IS NULL OR length(lost_worker) = 16),
     UNIQUE(run_id, name)
 ) WITHOUT ROWID;
 CREATE INDEX jobs_by_run ON jobs(run_id);
@@ -1436,7 +1443,8 @@ CREATE TABLE resource_locks(
     PRIMARY KEY(tenant_id, name)
 ) WITHOUT ROWID;
 
--- The attempt is the reservation: until released_ms is set it holds its share of the worker. log_state 0 pending,
+-- An attempt is over at released_ms: nothing more is accepted from it. The attempt is also the reservation, and the
+-- machine may still be putting away what it left, so it holds its share of the worker until freed_ms. log_state 0 pending,
 -- 1 incomplete, 2 complete.
 CREATE TABLE attempts(
     id BLOB PRIMARY KEY NOT NULL CHECK(length(id) = 16),
@@ -1450,6 +1458,8 @@ CREATE TABLE attempts(
     offered_ms INTEGER NOT NULL DEFAULT 0,
     acked_ms INTEGER,
     released_ms INTEGER,
+    freed_ms INTEGER,
+    failure_class INTEGER,
     summary BLOB CHECK(summary IS NULL OR length(summary) <= 32768),
     log_state INTEGER NOT NULL DEFAULT 0 CHECK(log_state IN (0, 1, 2)),
     disk_bytes INTEGER NOT NULL DEFAULT 0 CHECK(disk_bytes >= 0),
@@ -1460,12 +1470,12 @@ CREATE TABLE attempts(
     UNIQUE(job_id, fence)
 ) WITHOUT ROWID;
 CREATE INDEX attempts_pending_ack ON attempts(offered_ms) WHERE acked_ms IS NULL AND released_ms IS NULL;
-CREATE INDEX attempts_held_by_lease ON attempts(lease_until_ms) WHERE released_ms IS NULL;
+CREATE INDEX attempts_held_by_lease ON attempts(lease_until_ms) WHERE freed_ms IS NULL;
 CREATE INDEX attempts_held_by_worker ON attempts(worker_id, cpu_millis, memory_bytes, disk_bytes)
-    WHERE released_ms IS NULL;
+    WHERE freed_ms IS NULL;
 -- What a worker ran in a stretch of time.
 CREATE INDEX attempts_released_by_worker ON attempts(worker_id, released_ms) WHERE released_ms IS NOT NULL;
-CREATE INDEX attempts_held_by_repo ON attempts(tenant_id, repo_id, cpu_millis) WHERE released_ms IS NULL;
+CREATE INDEX attempts_held_by_repo ON attempts(tenant_id, repo_id, cpu_millis) WHERE freed_ms IS NULL;
 CREATE INDEX attempts_log_unstamped ON attempts(released_ms)
     WHERE released_ms IS NOT NULL AND log_expires_ms IS NULL;
 CREATE INDEX attempts_log_expiry ON attempts(log_expires_ms)
@@ -1496,8 +1506,11 @@ CREATE TRIGGER attempt_update BEFORE UPDATE ON attempts BEGIN
         NEW.offered_ms != OLD.offered_ms OR
         (OLD.acked_ms IS NOT NULL AND NEW.acked_ms IS NOT OLD.acked_ms) OR
         (OLD.released_ms IS NOT NULL AND NEW.released_ms IS NOT OLD.released_ms) OR
-        (OLD.released_ms IS NOT NULL AND NEW.lease_until_ms != OLD.lease_until_ms) OR
-        (OLD.summary IS NOT NULL AND NEW.summary IS NOT OLD.summary) OR
+        (OLD.freed_ms IS NOT NULL AND NEW.freed_ms IS NOT OLD.freed_ms) OR
+        (OLD.released_ms IS NOT NULL AND NEW.failure_class IS NOT OLD.failure_class) OR
+        (NEW.freed_ms IS NOT NULL AND NEW.released_ms IS NULL) OR
+        (OLD.freed_ms IS NOT NULL AND NEW.lease_until_ms != OLD.lease_until_ms) OR
+        (OLD.summary IS NOT NULL AND OLD.freed_ms IS NOT NULL AND NEW.summary IS NOT OLD.summary) OR
         NEW.log_state < OLD.log_state OR
         (OLD.log_expired_ms IS NOT NULL AND NEW.log_expired_ms IS NOT OLD.log_expired_ms);
 END;
@@ -1522,9 +1535,10 @@ END;
 
 -- action 1 cancels a run, 2 cancels a job, 3 reruns a job. via 0 the host, 1 an API token, 2 a session, 3 an OAuth grant.
 CREATE TABLE operation_audit(
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    at_ms INTEGER NOT NULL,
+    -- Counted per organization: a number they all shared would tell each how much the others do.
     tenant_id BLOB NOT NULL REFERENCES tenants(id),
+    seq INTEGER NOT NULL CHECK(seq > 0),
+    at_ms INTEGER NOT NULL,
     action INTEGER NOT NULL CHECK(action IN (1, 2, 3)),
     target BLOB NOT NULL CHECK(length(target) = 16),
     actor_user_id BLOB CHECK(actor_user_id IS NULL OR length(actor_user_id) = 16),
@@ -1532,9 +1546,9 @@ CREATE TABLE operation_audit(
     grant_id BLOB CHECK(grant_id IS NULL OR length(grant_id) = 16),
     client_id TEXT CHECK(client_id IS NULL OR length(client_id) BETWEEN 1 AND 64),
     CHECK((via = 3) = (grant_id IS NOT NULL)),
-    CHECK((via = 0) = (actor_user_id IS NULL))
-);
-CREATE INDEX operation_audit_by_tenant ON operation_audit(tenant_id, seq);
+    CHECK((via = 0) = (actor_user_id IS NULL)),
+    PRIMARY KEY(tenant_id, seq)
+) WITHOUT ROWID;
 CREATE TRIGGER operation_audit_immutable BEFORE UPDATE ON operation_audit BEGIN
     SELECT RAISE(ABORT, 'audit records are append-only');
 END;
@@ -1687,7 +1701,13 @@ CREATE TABLE pool_grants(
     tenant_id BLOB NOT NULL REFERENCES tenants(id),
     granted_by BLOB REFERENCES users(id),
     granted_ms INTEGER NOT NULL,
-    PRIMARY KEY(pool_id, tenant_id)
+    -- What of each worker of the pool the organization has for itself. Without it, it competes for all of them.
+    share_cpu_millis INTEGER CHECK(share_cpu_millis > 0),
+    share_memory_bytes INTEGER CHECK(share_memory_bytes > 0),
+    share_disk_bytes INTEGER CHECK(share_disk_bytes > 0),
+    PRIMARY KEY(pool_id, tenant_id),
+    CHECK((share_cpu_millis IS NULL) = (share_memory_bytes IS NULL)
+      AND (share_cpu_millis IS NULL) = (share_disk_bytes IS NULL))
 ) WITHOUT ROWID;
 CREATE INDEX pool_grants_by_tenant ON pool_grants(tenant_id);
 CREATE TRIGGER pool_grant_insert BEFORE INSERT ON pool_grants BEGIN
@@ -1740,7 +1760,9 @@ CREATE INDEX worker_enrollment_refusals_unsummarized ON worker_enrollment_refusa
     WHERE suppressed > 0 AND summarized = 0;
 
 -- The certificate is made on the worker; only its fingerprint is known here. cpu_millis, memory_bytes and disk_bytes are
--- what placement may use: the reported size under the ceilings of the enrollment.
+-- what placement may use: the reported size under the ceilings of the enrollment. faults counts the jobs in a row that the
+-- worker lost and another one ran, fault_ms and fault_tenant say when the last was lost and whose it was, and
+-- held_off_until_ms is set while the worker has to prove itself.
 CREATE TABLE workers(
     id BLOB PRIMARY KEY NOT NULL CHECK(length(id) = 16),
     pool_id BLOB NOT NULL REFERENCES pools(id),
@@ -1769,7 +1791,11 @@ CREATE TABLE workers(
     uninstall_ms INTEGER,
     reported_cpu_millis INTEGER NOT NULL DEFAULT 0 CHECK(reported_cpu_millis >= 0),
     reported_memory_bytes INTEGER NOT NULL DEFAULT 0 CHECK(reported_memory_bytes >= 0),
-    reported_disk_bytes INTEGER NOT NULL DEFAULT 0 CHECK(reported_disk_bytes >= 0)
+    reported_disk_bytes INTEGER NOT NULL DEFAULT 0 CHECK(reported_disk_bytes >= 0),
+    faults INTEGER NOT NULL DEFAULT 0 CHECK(faults >= 0),
+    fault_ms INTEGER,
+    fault_tenant BLOB CHECK(fault_tenant IS NULL OR length(fault_tenant) = 16),
+    held_off_until_ms INTEGER
 ) WITHOUT ROWID;
 CREATE INDEX workers_by_pool ON workers(pool_id) WHERE revoked_ms IS NULL;
 CREATE INDEX workers_host ON workers(host_id) WHERE host_id IS NOT NULL;

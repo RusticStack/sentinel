@@ -229,7 +229,6 @@ export interface Applications {
 
 export interface AdmissionPolicy {
   registration: "closed" | "invite_only" | "approval_required";
-  tenant_creation: "super_admin_only" | "approved_users";
   installation_binding: "super_admin_only" | "tenant_admins";
 }
 
@@ -268,6 +267,8 @@ export interface Pool {
   kind: "shared" | "dedicated";
   owner: string | null;
   grants: string[];
+  /** What of every worker is one organization's alone, by its name. */
+  shares: Record<string, { cpu_millis: number; memory_bytes: number; disk_bytes: number }>;
   workers: number;
 }
 
@@ -341,7 +342,7 @@ export interface Backups {
 }
 
 export interface PlatformAudit {
-  events: { seq: number; at_ms: number; event: string; actor: string | null; subject: string | null; /** Missing from a controller that tells only the IDs. */ actor_name?: string | null; subject_name?: string | null; host_local: boolean; detail: string | null }[];
+  events: { seq: number; at_ms: number; event: string; actor: string | null; /** Names are null once what they name is gone. */ actor_name: string | null; /** An account, an organization, a pool or a worker. */ subject: string | null; subject_name: string | null; host_local: boolean; detail: string | null }[];
   next: number | null;
 }
 
