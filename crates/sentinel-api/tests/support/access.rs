@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 //! Every route of the API, who may call it, and how to ask for it: shared by the tests that try each of them.
 
-use sentinel_core::{ArtifactId, AttemptId, JobId, PoolId, RunId, UploadId, UserId, WorkerId};
+use sentinel_core::{ArtifactId, AttemptId, JobId, PoolId, RepoId, RunId, UploadId, UserId, WorkerId};
 use serde_json::{Value, json};
 
 pub const PIPELINE: &str = "schema: 1
@@ -122,7 +122,7 @@ impl Target {
             user: UserId::new().to_string(),
             worker: WorkerId::new().to_string(),
             pool: PoolId::new().to_string(),
-            repo_id: sentinel_core::RepoId::new().to_string(),
+            repo_id: RepoId::new().to_string(),
         }
     }
 }
@@ -424,6 +424,7 @@ pub fn filled(route: &str, t: &Target) -> String {
             ("{}", Some("versions")) => "1".into(),
             ("{}", Some("invitations")) => sentinel_core::InvitationId::new().to_string(),
             ("{}", Some("github")) => sentinel_core::GithubAppId::new().to_string(),
+            ("{}", Some("sessions")) => sentinel_core::SessionId::new().to_string(),
             ("{}", Some("installations")) => sentinel_core::InstallationId::new().to_string(),
             ("{}", Some("worker-enrollments")) => sentinel_core::TokenId::new().to_string(),
             ("{}", before) => panic!("{route}: what is the parameter after {before:?}?"),
