@@ -506,6 +506,9 @@ impl World {
             attempt,
             "error: it does not compile\n",
         );
+        self.logs
+            .finish(failed.0, failed.1[0], attempt, 1, &[])
+            .unwrap();
         self.fail(attempt, fence);
         let live = self.run(tenant, repo, admin, org.cpu);
         let (attempt, _) = self.placed(tenant, live.1[0]);
@@ -1695,6 +1698,13 @@ fn what_another_organization_does_is_heard_by_nobody_else() {
         thread::sleep(Duration::from_millis(2_500));
         heard(open)
     };
+    // Why its first job failed is worked out in the background, and is B's own news.
+    eventually("the reasons of the failures", || {
+        let known = |c: &sentinel_store::Connection| -> sentinel_store::Result<i64> {
+            Ok(c.query_row("SELECT COUNT(*) FROM attempt_failures", [], |r| r.get(0))?)
+        };
+        world.store.read(known).unwrap().ge(&2).then_some(())
+    });
     quiet(&open);
 
     let slug = A.slug;
