@@ -575,7 +575,7 @@ macro_rules! worker_jobs {
 }
 pub(crate) const WORKER_HOLDS_SQL: &str = worker_jobs!(
     "attempts_held_by_worker",
-    "a.released_ms IS NULL AND ?6 IS NOT NULL"
+    "a.freed_ms IS NULL AND a.released_ms IS NULL AND ?6 IS NOT NULL"
 );
 pub(crate) const WORKER_RAN_SQL: &str = worker_jobs!(
     "attempts_released_by_worker",
@@ -586,7 +586,8 @@ pub(crate) const WORKER_OTHERS_SQL: &str = concat!(
     repo_query!("r.id", ""),
     ")
      SELECT COUNT(*), COALESCE(SUM(a.cpu_millis), 0) FROM attempts a INDEXED BY attempts_held_by_worker
-     WHERE a.worker_id = ?5 AND a.released_ms IS NULL AND a.repo_id NOT IN (SELECT repo_id FROM visible)"
+     WHERE a.worker_id = ?5 AND a.freed_ms IS NULL AND a.released_ms IS NULL
+       AND a.repo_id NOT IN (SELECT repo_id FROM visible)"
 );
 
 /// What a worker ran since `since`. The worker is one of a pool some organization of the reader may use, or the reader
@@ -691,6 +692,8 @@ pub struct WorkerLoad {
     pub held: Capacity,
     pub labels: Vec<String>,
     pub draining_since: Option<i64>,
+    /// Until when it gets no job because it lost several in a row; past it, it gets one at a time until one starts.
+    pub held_off_until: Option<i64>,
     pub cache_bytes: Option<u64>,
     pub host_workers: Option<u64>,
 }
@@ -701,7 +704,8 @@ pub fn worker_load(conn: &Connection, worker: WorkerId) -> Result<WorkerLoad> {
             "SELECT cpu_millis, memory_bytes, disk_bytes, labels, drain_ms, cache_bytes,
                 CASE WHEN host_id IS NULL THEN NULL
                      ELSE (SELECT COUNT(*) FROM workers h
-                           WHERE h.host_id = w.host_id AND h.revoked_ms IS NULL) END
+                           WHERE h.host_id = w.host_id AND h.revoked_ms IS NULL) END,
+                held_off_until_ms
              FROM workers w WHERE id = ?1 AND revoked_ms IS NULL",
         )?
         .query_row([worker.as_bytes()], |r| {
@@ -713,6 +717,7 @@ pub fn worker_load(conn: &Connection, worker: WorkerId) -> Result<WorkerLoad> {
                 r.get::<_, Option<i64>>(4)?,
                 r.get::<_, i64>(5)?,
                 r.get::<_, Option<i64>>(6)?,
+                r.get::<_, Option<i64>>(7)?,
             ))
         })
         .optional()?
@@ -721,7 +726,7 @@ pub fn worker_load(conn: &Connection, worker: WorkerId) -> Result<WorkerLoad> {
         .prepare_cached(
             "SELECT COUNT(*), COALESCE(SUM(cpu_millis), 0), COALESCE(SUM(memory_bytes), 0),
                 COALESCE(SUM(disk_bytes), 0)
-             FROM attempts WHERE worker_id = ?1 AND released_ms IS NULL",
+             FROM attempts WHERE worker_id = ?1 AND freed_ms IS NULL",
         )?
         .query_row([worker.as_bytes()], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -747,6 +752,7 @@ pub fn worker_load(conn: &Connection, worker: WorkerId) -> Result<WorkerLoad> {
         },
         labels,
         draining_since: row.4,
+        held_off_until: row.7,
         // 0 is the column's "never reported", not an empty cache.
         cache_bytes: u64::try_from(row.5).ok().filter(|b| *b > 0),
         host_workers: row.6.and_then(|n| u64::try_from(n).ok()),

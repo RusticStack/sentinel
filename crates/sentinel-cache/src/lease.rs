@@ -160,6 +160,13 @@ impl Lease {
     }
 }
 
+fn registered(file: &Path) -> bool {
+    held()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains_key(file)
+}
+
 /// Deregistered before the file is removed, so the keeper never rewrites a released lease.
 fn forget(file: &Path) {
     held()
@@ -266,7 +273,9 @@ pub fn sweep(entry: &Path) -> Result<Leases, LeaseError> {
         if !path.is_file() {
             continue;
         }
-        if live(&path, now) {
+        // A lease this process holds pins whatever the clock says: a job may be reading the generation through a
+        // mount, and a machine that slept wakes up past every expiry.
+        if registered(&path) || live(&path, now) {
             found.active += 1;
         } else {
             match fs::remove_file(&path) {
@@ -343,8 +352,9 @@ mod tests {
     fn an_expired_marker_sweeps_and_a_fresh_one_stays() {
         let dir = tempfile::tempdir().unwrap();
         let entry = dir.path();
-        let _pin = Lease::acquire(entry, "attempt-1", Duration::ZERO).unwrap();
-        std::thread::sleep(Duration::from_millis(2));
+        fs::create_dir_all(entry.join(LEASE_NAME)).unwrap();
+        // Another process's, long gone.
+        fs::write(entry.join(LEASE_NAME).join("l1"), "1 attempt-1").unwrap();
         assert_eq!(
             sweep(entry).unwrap(),
             Leases {
@@ -352,6 +362,16 @@ mod tests {
                 expired: 1
             }
         );
+    }
+
+    #[test]
+    fn a_held_lease_pins_past_its_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let lease = Lease::acquire(dir.path(), "attempt-1", Duration::ZERO).unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(!live(lease.path(), unix_ms()));
+        assert_eq!(sweep(dir.path()).unwrap().active, 1);
+        assert!(lease.path().exists());
     }
 
     #[test]

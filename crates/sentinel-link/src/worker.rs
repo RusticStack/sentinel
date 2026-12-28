@@ -155,7 +155,7 @@ pub fn session(
     });
     let dialer = link.bulk_dialer();
     let bulk = dialer.open().ok();
-    let bulk_close = bulk.as_ref().map(|bulk| bulk.sender());
+    let closer = dialer.clone();
     let stop_bulk = Arc::new(AtomicBool::new(false));
     let outcome = std::thread::scope(|scope| {
         if let Some(bulk) = bulk {
@@ -166,9 +166,7 @@ pub fn session(
         }
         let outcome = link.run(executor, || handle.stopped() || executor.ready() != ready);
         stop_bulk.store(true, Ordering::Release);
-        if let Some(closer) = bulk_close {
-            closer.close();
-        }
+        closer.close();
         outcome
     });
     handle.link.lock().unwrap_or_else(|p| p.into_inner()).take();

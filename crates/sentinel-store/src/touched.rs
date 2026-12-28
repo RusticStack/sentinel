@@ -128,7 +128,7 @@ const RULES: &[Rule] = &[
     ),
     rule("attempts", On::Insert, HELD),
     rule("attempts", On::Delete, HELD),
-    rule("attempts", On::Update(&["released_ms"]), HELD),
+    rule("attempts", On::Update(&["released_ms", "freed_ms"]), HELD),
     rule("runner_leases", On::Insert, LEASED),
     rule(
         "runner_leases",
@@ -158,6 +158,7 @@ const RULES: &[Rule] = &[
             "labels",
             "host_id",
             "drain_ms",
+            "held_off_until_ms",
             "uninstall_ms",
             "priority",
             "cpu_ceiling_millis",
