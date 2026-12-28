@@ -119,6 +119,25 @@ class Link:
             self._drop(pair)
 
 
+def delegated_group():
+    """The cgroup this process may divide: its unit's, when systemd delegated it and put this process below it
+    (Delegate=yes, DelegateSubgroup=...), as scripts/verify/on-host.sh does. None otherwise."""
+    with open("/proc/self/cgroup") as f:
+        path = os.path.dirname("/sys/fs/cgroup" + f.read().strip().removeprefix("0::"))
+    if not os.access(os.path.join(path, "cgroup.subtree_control"), os.W_OK):
+        return None
+    with open(os.path.join(path, "cgroup.procs")) as f:
+        return None if f.read() else path
+
+
+def divide(path):
+    """Lets the groups below this one have limits of their own."""
+    os.makedirs(path, exist_ok=True)
+    for controller in ("cpu", "memory", "pids"):
+        with open(os.path.join(path, "cgroup.subtree_control"), "w") as f:
+            f.write(f"+{controller}")
+
+
 @dataclass
 class Worker:
     name: str
@@ -127,6 +146,7 @@ class Worker:
     ssh: list = field(default_factory=list)
     binary: str = ""  # on that machine; default the deployment's
     root: str = ""
+    group: str = ""  # a cgroup of its own, for a worker on this machine: the worker in one below it, its containers beside that
     enrolled: bool = False
     link: Link = None
     process: subprocess.Popen = None
@@ -154,7 +174,8 @@ class Worker:
     def start(self, git_port):
         root = shlex.quote(self.root)
         pin = f"taskset -c {shlex.quote(self.cpus)} " if self.cpus else ""
-        script = (f"cd {root} && echo $$ > pid && exec {pin}{shlex.quote(self.binary)} worker --config worker.toml "
+        join = f"mkdir -p {self.group}/worker && echo $$ > {self.group}/worker/cgroup.procs && " if self.group else ""
+        script = (f"{join}cd {root} && echo $$ > pid && exec {pin}{shlex.quote(self.binary)} worker --config worker.toml "
                   f"--data-dir {root}/data --log-format json >> log 2>&1 < /dev/null")
         argv = self._remote(script, (self.link.port, git_port)) if self.ssh else ["sh", "-c", script]
         self.process = subprocess.Popen(argv, start_new_session=True)
@@ -166,6 +187,12 @@ class Worker:
             self.process.wait(60)
         except subprocess.TimeoutExpired:
             raise SystemExit(f"worker {self.name} outlived SIG{name}")
+
+    def kill_group(self, containers):
+        """Kills the worker with every Podman process it started, and with containers what runs in those too."""
+        with open(os.path.join(self.group, "" if containers else "worker", "cgroup.kill"), "w") as f:
+            f.write("1")
+        self.process.wait(60)
 
     def events(self, name):
         return int(self.shell(f"grep -c '\"event\":\"{name}\"' {shlex.quote(self.root)}/log || true").strip() or 0)
@@ -227,13 +254,18 @@ class Deployment:
         run(["git", "-C", self.work, "push", "-q", self.bare + ".new", *branches])
         os.rename(self.bare + ".new", self.bare)
 
-    def push(self, branch, edit=None):
-        """A commit on `branch` (empty, or with `edit` = (file, text) appended); returns (old, new)."""
+    def push(self, branch, edit=None, files=None):
+        """A commit on `branch` (empty, or with `edit` = (file, text) appended and `files` = {file: text} written); returns (old, new)."""
         run(["git", "-C", self.work, "checkout", "-q", branch])
         old = run(["git", "-C", self.work, "rev-parse", "HEAD"])
         if edit:
             with open(os.path.join(self.work, edit[0]), "a") as f:
                 f.write(edit[1])
+        for name, text in (files or {}).items():
+            with open(os.path.join(self.work, name), "w") as f:
+                f.write(text)
+        if files:
+            run(["git", "-C", self.work, "add", "-f", *files])
         run([*GIT, "-C", self.work, "commit", "-q", "-a", "--allow-empty", "-m", "bench"])
         run(["git", "-C", self.work, "push", "-q", self.bare, branch])
         return old, run(["git", "-C", self.work, "rev-parse", "HEAD"])
