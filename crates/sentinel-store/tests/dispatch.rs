@@ -2665,7 +2665,7 @@ fn a_worker_that_loses_jobs_others_run_is_held_off_until_one_starts_there() {
     assert_eq!(held_off(&f, sound), None);
 
     let (_, first) = run(&f, ONE, at(now));
-    run(&f, ONE, at(now));
+    run(&f, ONE, at(now + 1));
     assert_eq!(place(&f, broken, f.pool, at(until - 1)), None);
     // Its time is over: one job, and no second beside it.
     let trial = hold(&f, broken, at(until));
