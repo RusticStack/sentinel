@@ -59,8 +59,8 @@ test("a fresh deployment is set up from sign-in to a protected account", async (
   await page.getByRole("button", { name: "I have stored them" }).click();
   await expect(h1(page)).toHaveText("Sentinel is ready");
   await page.getByRole("link", { name: "Connect GitHub" }).click();
-  await expect(page).toHaveURL(/\/setup\/github$/);
-  await expect(h1(page)).toHaveText(/GitHub App/);
+  await expect(page).toHaveURL(/\/organizations\/\w+\/github$/);
+  await expect(h1(page)).toHaveText("GitHub");
 });
 
 test("a reload keeps the answers and neither the token nor the password", async ({ page }) => {

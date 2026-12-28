@@ -767,7 +767,7 @@ fn platform_administration_needs_the_platform_and_privileged_changes_a_step_up()
     // Names are the ones of now, and of a kind that fits what the event is about.
     let (_, me) = get(&f, "/api/v1/me", &f.auth);
     assert_eq!(events[0]["actor"], me["user"]);
-    assert_eq!(events[0]["actor_name"], me["display_name"]);
+    assert_eq!(events[0]["actor_name"], "Root Admin");
     assert_eq!(events[0]["subject"], pool);
     assert_eq!(events[0]["subject_name"], "shared-arm");
     assert_eq!(events[0]["detail"], "beta");

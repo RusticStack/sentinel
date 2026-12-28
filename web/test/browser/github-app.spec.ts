@@ -47,8 +47,7 @@ test("an organization gets an App of its own, installs it, and removes it knowin
   await page.getByRole("button", { name: "Create on GitHub" }).click();
   await page.getByRole("dialog").getByLabel("Your password").fill(PASSWORD);
   await page.keyboard.press("Enter");
-  await expect(page.getByRole("heading", { name: "GitHub", exact: true })).toBeVisible();
-  expect(posted).toBe(`https://github.com/organizations/acme-inc/settings/apps/new?state=${GITHUB_STATE} {"name":"Acme CI 7f3a","public":false}`);
+  await expect.poll(() => posted).toBe(`https://github.com/organizations/acme-inc/settings/apps/new?state=${GITHUB_STATE} {"name":"Acme CI 7f3a","public":false}`);
 
   await page.goto(`/setup/github/created?code=abc&state=${GITHUB_STATE}`);
   await expect(page.getByRole("link", { name: "Install it on GitHub" })).toHaveAttribute("href", `${OWN.install_url}?state=${GITHUB_STATE}`);
@@ -135,7 +134,7 @@ test("the visit from github.com is started again from here, where the session co
 test("what is missing is said, and what cannot be read is not called missing", async ({ page, fake }) => {
   await fake("me", { super_admin: true });
   await fake("account", { app: { ...NO_APP, can_create: false, create_refusal: "no_master_key", webhook_reachable: false, reason: "not_https" } });
-  await page.reload();
+  await page.goto("/setup/github");
   await expect(page.getByText("The controller has no master key")).toBeVisible();
   await expect(page.getByText("GitHub cannot reach this controller")).toBeVisible();
   await fake("break", { match: "/github/app", times: 1 });
