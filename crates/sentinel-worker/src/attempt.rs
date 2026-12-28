@@ -16,7 +16,7 @@ use std::{
 use sentinel_cache::Beside;
 use sentinel_core::{AttemptId, Event, FailureClass, Fence, WorkerId};
 use sentinel_link::session::JobContext;
-use sentinel_pipeline::{RunSpec, compile::CompiledJob, expr::EvalError};
+use sentinel_pipeline::{RunSpec, compile::CompiledJob, expr::EvalError, run::render_variables};
 use sentinel_protocol::{
     cache::Class,
     logs::Stream,
@@ -225,10 +225,11 @@ fn take_handoffs(job: &Job, report: &dyn Report, workspace: &Path, cancel: &Canc
     Ok(())
 }
 
-/// Whether the attempt needs an output directory: a step of its job declares an output, the job re-exports one, or
-/// a job it needs published outputs for it to read.
+/// Whether the attempt needs an output directory: a step of its job declares an output, the job re-exports one, a job
+/// it needs published outputs for it to read, or a variable takes its value from the run.
 fn declares_outputs(compiled: &CompiledJob, reads_dependencies: bool) -> bool {
     reads_dependencies
+        || compiled.spec.reads_run_values()
         || !compiled.spec.outputs.is_empty()
         || compiled
             .spec
@@ -1283,11 +1284,16 @@ fn execute(
 ) -> Verdict {
     // What every later step is given, by environment variable: the outputs of the jobs this one needs, then those
     // of its own steps as they pass.
-    let mut exported: Vec<(String, String)> = job
+    let mut exported: Vec<(String, Option<String>)> = job
         .context
         .outputs
         .iter()
-        .map(|(from, name, value)| (crate::outputs::env_name(Some(from), name), value.clone()))
+        .map(|(from, name, value)| {
+            (
+                crate::outputs::env_name(Some(from), name),
+                Some(value.clone()),
+            )
+        })
         .collect();
     // What this job's own steps wrote, by the name they declared.
     let mut own: Vec<(String, String)> = Vec::new();
@@ -1408,10 +1414,20 @@ fn execute(
             ));
             continue;
         };
+        // Rendered for every step, as a condition is: the text must be this step's own, whatever ran before it.
+        let mut sourced = match render_variables(&command.values, &context) {
+            Ok(values) => values,
+            Err(e) => {
+                summary.steps.push(record);
+                failure = Some((FailureClass::Preparation, format!("step {index} {e}")));
+                continue;
+            }
+        };
+        sourced.extend_from_slice(&exported);
         // The values the step reads and the file it writes are put in place before it starts, so a step never sees
         // what a step that has not run wrote.
         if let Some(exchange) = exchange
-            && let Err(e) = exchange.prepare(container, &exported)
+            && let Err(e) = exchange.prepare(container, &sourced)
         {
             summary.steps.push(record);
             failure = Some((
@@ -1470,7 +1486,7 @@ fn execute(
             }
         };
         let secret_env = step_secrets.as_ref().is_some_and(|s| s.env_file.is_some());
-        let values = exchange.is_some() && !exported.is_empty();
+        let values = exchange.is_some() && !sourced.is_empty();
         if secret_env || values {
             command.argv = wrap_with_env(
                 std::mem::take(&mut command.argv),
@@ -1623,7 +1639,7 @@ fn execute(
                             ));
                             break;
                         }
-                        exported.push((crate::outputs::env_name(None, &name), value.clone()));
+                        exported.push((crate::outputs::env_name(None, &name), Some(value.clone())));
                         own.push((name, value));
                     }
                 }
@@ -1681,7 +1697,17 @@ fn execute(
         .collect();
     summary.finalizer = finalize_step(
         job,
-        |command| container.exec(command, &extra),
+        |command| {
+            let values = render_variables(&command.values, &context)
+                .map_err(|e| Error::Preparation(e.to_string()))?;
+            if let Some(exchange) = exchange
+                && !values.is_empty()
+            {
+                exchange.prepare(container, &values)?;
+                command.argv = wrap_with_env(std::mem::take(&mut command.argv), None, true);
+            }
+            container.exec(command, &extra)
+        },
         cancel,
         job_deadline,
     );
@@ -1696,7 +1722,7 @@ fn execute(
 /// the job's cancellation ends on the worker's own authoritative path and nothing here can extend it.
 fn finalize_step(
     job: &Job,
-    run: impl FnOnce(&sentinel_pipeline::run::StepCommand) -> Result<podman::Exit>,
+    run: impl FnOnce(&mut sentinel_pipeline::run::StepCommand) -> Result<podman::Exit>,
     cancel: &Cancel,
     job_deadline: Instant,
 ) -> Option<sentinel_protocol::summary::FinalizerRecord> {
@@ -1728,7 +1754,7 @@ fn finalize_step(
         .min(remaining.as_secs().max(1))
         .min(sentinel_pipeline::schema::MAX_FINALIZE_SECS);
     let started = Instant::now();
-    let exit = run(&command);
+    let exit = run(&mut command);
     let duration_ns = ns(started);
     Some(match exit {
         Err(error) => record(
@@ -2178,7 +2204,7 @@ mod tests {
     use std::{fs, sync::Mutex};
 
     use sentinel_core::{JobId, RepoId, RunId};
-    use sentinel_link::session::EventContext;
+    use sentinel_pipeline::EventValues;
     use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
     use sentinel_protocol::cache::Trust;
 
@@ -2403,12 +2429,11 @@ mod tests {
                 job: JobId::new(),
                 job_name: "main".into(),
                 sha: "a".repeat(40),
-                event: EventContext {
+                event: EventValues {
                     name: "push".into(),
                     ref_name: "main".into(),
-                    base_ref: None,
-                    pr_number: None,
                     key: "k".into(),
+                    ..Default::default()
                 },
                 cancelled: false,
                 needs: Vec::new(),

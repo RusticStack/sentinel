@@ -118,21 +118,27 @@ Name an image as in Docker: `rust:1` is `docker.io/library/rust:1`, and no tag m
 
 `sh` runs as `/bin/sh -e -c`, so the first failing command fails the step. `bash` runs as `bash -e -o pipefail -c` and has to be in the image. Exit status 0 passes. After a failed step no further step runs, whatever its `if`; use [`finalize`](#bounded-finalizers) or another job to clean up.
 
-A step's `env` overrides the job's. Sentinel's own `SENTINEL_*` variables cannot be overridden. The root file system is read-only; the workspace, `/tmp` and cache paths are writable.
+A step's `env` overrides the job's. Sentinel's own `SENTINEL_*` variables cannot be overridden. [Variables](#variables) lists them and shows how a step gets the branch, the tag or an input. The root file system is read-only; the workspace, `/tmp` and cache paths are writable.
 
 Before and after a step that uses secrets, every process that earlier steps left running is stopped.
 
 ## Expressions
 
-`if` takes an expression, with or without `${{ }}`. `concurrency.group` and a cache `key` are text with `${{ }}` in it. In `run`, `env` and `image` only `${{ matrix.NAME }}` is replaced.
+`if` takes an expression, with or without `${{ }}`. `concurrency.group`, a cache `key` and the values in `env` are text with `${{ }}` in it. In `run` and `image` only `${{ matrix.NAME }}` is replaced.
 
 | Value | Meaning |
 |---|---|
 | `event.name` | `push`, `tag`, `pull_request`, `merge_group`, `manual` or `schedule` |
 | `event.sha` | The commit that is built; for a pull request, its merge into the base branch |
 | `event.ref` | The full ref: `refs/heads/main`, `refs/tags/v1`, `refs/pull/7/merge` |
+| `event.branch` | The branch whose own commit is built (`main`): a push, a manual run or a schedule, else `null` |
+| `event.tag` | The tag that is built (`v1`), else `null` |
 | `event.base_ref` | The base branch of a pull request or merge group (`main`), else `null` |
+| `event.head_ref` | The branch a pull request wants to merge, else `null` |
 | `event.pr_number` | The number of the pull request, else `null` |
+| `event.base_sha` | The commit of the base branch that GitHub named for a pull request or merge group, else `null` |
+| `event.previous_sha` | The commit the pushed branch had before; `null` for a new branch and for every other event |
+| `event.actor` | The display name of the account that started a manual run, else `null`. Accounts choose it themselves: show it, do not decide by it |
 | `event.key` | A short name for the event's stream: the branch, the tag, `pr-7`, `manual` |
 | `repo.id`, `repo.name`, `run.id`, `job.id`, `job.name` | |
 | `needs.JOB.result` | How a job in `needs` ended |
@@ -140,7 +146,7 @@ Before and after a step that uses secrets, every process that earlier steps left
 
 Operators are `==`, `!=`, `!`, `&&`, `||` and parentheses. Text is in single quotes. Functions are `success()`, `failure()`, `always()`, `cancelled()`, `contains(a, b)`, `starts_with(a, b)`, `ends_with(a, b)` and `hash_files('pattern', ...)`. A misspelled name, a comparison that can never be true and a condition that is not a boolean are errors when the file is compiled.
 
-`hash_files` hashes the matching files of the checkout ([details](hash-files.md)). It works in step conditions and cache keys, not in a job's `if` or in `concurrency`. No match is an error. `null` in text is an error too.
+`hash_files` hashes the matching files of the checkout ([details](hash-files.md)). It works in step conditions and cache keys, not in a job's `if` or in `concurrency`. No match is an error. `null` in text is an error too, except as the whole value of a [variable](#variables).
 
 ### When a job runs
 
@@ -159,6 +165,36 @@ cleanup: {needs: [test], if: always()}
 ```
 
 Otherwise it is skipped. Nothing new starts in a cancelled run, `always()` included.
+
+## Variables
+
+Every step has these, and `CI=true`:
+
+| Variable | Holds |
+|---|---|
+| `SENTINEL_SHA` | The commit that is built |
+| `SENTINEL_RUN`, `SENTINEL_JOB`, `SENTINEL_ATTEMPT` | The ids of the run, the job and this attempt |
+| `SENTINEL_WORKSPACE` | The directory of the checkout |
+| `SENTINEL_OUTPUT` | The file for [declared outputs](#declared-outputs), in jobs that use them |
+
+Everything else about the event, and the inputs of a manual run, a job asks for by name in `env`:
+
+```yaml
+release:
+  env:
+    TAG: "${{ event.tag }}"
+    TARGET: "${{ inputs.target }}"
+  steps:
+    - {id: publish, run: './publish.sh "$TAG" "$TARGET"'}
+```
+
+- **Only what a job names is set.** A [task result](#task-results) is found again only under the same values. If every step had all of them, each commit would make every result useless; if they were set without counting, a result made for one tag could be served for another.
+- **`run` takes no such values.** Branch names and inputs are text that others choose, and in a script they could run as commands. In a variable they stay text. Write `"$TAG"` with the quotes.
+- **A value that does not exist leaves the variable unset**, also when the job or the image sets one of that name. `${TAG:-none}` gives it a default. Such a value has to stand alone: `"v${{ event.tag }}"` is an error when the file is compiled.
+- A value may use everything in the table above, the operators and the text functions, but not `success()`, `failure()`, `always()`, `cancelled()` or `hash_files`. It has at most 4 KiB.
+- `SENTINEL_*`, `CI`, `PATH`, `HOME`, `ENV`, `IFS`, `PS4`, `SHELLOPTS`, `BASHOPTS`, `BASH_*`, `LD_*`, `UID`, `EUID` and `PPID` take no value from the run, because they decide what the shell does before your command starts.
+
+Files in a [cache](#caches) are found by the `key` you write. If they depend on such a value, put it into the key as well.
 
 ## Concurrency
 
@@ -262,7 +298,7 @@ reuse:
   paths: [target/release]                              # 1 to 8 directories that are the result
 ```
 
-**List every file the job reads.** The result is found again by those files, the commands, the environment, the image and the rest of the job's declaration. A file you forget can change without the job running again. A pattern that matches nothing turns reuse off for that run.
+**List every file the job reads.** The result is found again by those files, the commands, the environment with the [values it takes from the run](#variables), the image and the rest of the job's declaration. A file you forget can change without the job running again. A pattern that matches nothing turns reuse off for that run.
 
 It cannot be combined with `secrets`, any `if`, `outputs`, `handoff`, `finalize`, `checkout.repositories` or an artifact with `when: step:ID`. A rerun, and a manual run with `fresh: true`, always executes. More is in [cache](cache.md#reuse-the-result-of-a-whole-job).
 
@@ -311,7 +347,7 @@ inputs:                             # at most 16; names [a-z][a-z0-9_]*, at most
   profile: {type: choice, values: [debug, release], default: debug}
 ```
 
-Read them as `inputs.NAME` in `concurrency.group`, `if` and cache keys. A value outside its bounds is refused before the run exists. An input without a default is required, which is only allowed when `manual` is the pipeline's only event.
+Read them as `inputs.NAME` in `env`, `if`, cache keys and `concurrency.group`. A value outside its bounds is refused before the run exists. An input without a default is required, which is only allowed when `manual` is the pipeline's only event.
 
 ## Reruns
 
@@ -324,4 +360,4 @@ A rerun repeats jobs of the same run: the same commit, pipeline, images, inputs 
 | `sentinel pipeline validate FILE` | Prints nothing and exits 0, or prints where and why it does not compile and exits 1 |
 | `sentinel pipeline explain FILE [--json]` | Shows the jobs in order with everything that applies to them, the secrets and registries they need, and which expressions are only known at run time |
 
-Not in the schema: service containers (start the service in a step and use `localhost`), calling a pipeline of another repository (check that repository out and run its scripts), and OIDC tokens for cloud providers (use a secret).
+Not in the schema: service containers (a step can start a server in the background and the later steps reach it at `localhost`, but in a container a server that has to change its user, such as PostgreSQL started as root, does not start), calling a pipeline of another repository (check that repository out and run its scripts), and OIDC tokens for cloud providers (use a secret).

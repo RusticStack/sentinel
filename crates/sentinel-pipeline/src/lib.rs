@@ -2,6 +2,7 @@
 
 pub mod compile;
 pub mod cron;
+pub mod event;
 pub mod explain;
 pub mod expr;
 pub(crate) mod glob;
@@ -20,6 +21,7 @@ use std::fmt;
 
 pub use compile::{CompileError, CompiledJob, CompiledPipeline, job_check_name};
 pub use cron::Cron;
+pub use event::EventValues;
 pub use explain::Explanation;
 pub use expr::{Context, Expr, Phase, Template, Value};
 pub use hash_files::hash_files;

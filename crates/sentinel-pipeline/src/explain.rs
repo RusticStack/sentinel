@@ -254,6 +254,18 @@ impl Explanation {
             if let Some(c) = &s.condition {
                 note_expr(&mut unresolved, format!("jobs.{}.if", j.name), c);
             }
+            let mut note_env = |path: String, env: &[(String, Template)]| {
+                for (name, value) in env {
+                    note_template(&mut unresolved, format!("{path}.env.{name}"), value);
+                }
+            };
+            note_env(format!("jobs.{}", j.name), &s.env);
+            for st in &s.steps {
+                note_env(format!("jobs.{}.steps.{}", j.name, st.id), &st.env);
+            }
+            if let Some(finalize) = &s.finalize {
+                note_env(format!("jobs.{}.finalize", j.name), &finalize.env);
+            }
             let steps = s
                 .steps
                 .iter()

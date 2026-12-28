@@ -3,6 +3,7 @@ use sentinel_core::{
     Actor, Event, JobControl, JobId, JobState, RepoId, RunId, TenantId, UnixMillis,
 };
 use sentinel_pipeline::{
+    EventValues,
     expr::{Context, DependencySummary, HashFilesError, Lookup, Phase, Value},
     run::RunSpec,
 };
@@ -10,8 +11,7 @@ use sentinel_pipeline::{
 use crate::{
     Error, Result,
     codec::{TERMINAL_BASE, decode_state, encode_state},
-    dispatch, jobs,
-    provenance::{self, EventFacts},
+    dispatch, jobs, provenance,
 };
 
 pub const DEFAULT_PRIORITY: u8 = 5;
@@ -133,7 +133,7 @@ struct RunContext<'a> {
     repo_name: String,
     run: RunId,
     sha: String,
-    event: Option<EventFacts>,
+    event: Option<EventValues>,
     inputs: &'a [(String, sentinel_pipeline::InputValue)],
 }
 
@@ -146,23 +146,11 @@ impl Context for RunContext<'_> {
         let key: Vec<&str> = path.iter().map(String::as_str).collect();
         match key.as_slice() {
             ["event", "sha"] => Lookup::Value(Value::Str(self.sha.clone())),
-            ["event", _] => match &self.event {
-                None => Lookup::Unresolved,
-                Some(event) => Lookup::Value(match key[1] {
-                    "name" => Value::Str(event.name.clone()),
-                    "ref" => Value::Str(event.ref_name.clone()),
-                    "key" => Value::Str(event.key.clone()),
-                    "base_ref" => match &event.base_ref {
-                        Some(base) => Value::Str(base.clone()),
-                        None => Value::Null,
-                    },
-                    "pr_number" => match event.pr_number {
-                        Some(number) => Value::Int(number as i64),
-                        None => Value::Null,
-                    },
-                    _ => return Lookup::Unresolved,
-                }),
-            },
+            ["event", field] => self
+                .event
+                .as_ref()
+                .and_then(|event| event.lookup(field, &self.sha))
+                .map_or(Lookup::Unresolved, Lookup::Value),
             ["repo", "id"] => Lookup::Value(Value::Str(self.repo.to_string())),
             ["repo", "name"] => Lookup::Value(Value::Str(self.repo_name.clone())),
             ["run", "id"] => Lookup::Value(Value::Str(self.run.to_string())),
@@ -193,7 +181,7 @@ fn render_group(
     repo: RepoId,
     run: RunId,
     spec: &RunSpec,
-    event: Option<EventFacts>,
+    event: Option<EventValues>,
 ) -> Result<Option<String>> {
     let Some(concurrency) = spec.pipeline.concurrency.as_ref() else {
         return Ok(None);

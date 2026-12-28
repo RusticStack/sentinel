@@ -2146,7 +2146,7 @@ pub struct JobContext {
     pub job: JobId,
     pub job_name: String,
     pub sha: String,
-    pub event: crate::provenance::EventFacts,
+    pub event: sentinel_pipeline::EventValues,
     pub trust: sentinel_protocol::cache::Trust,
     pub cancelled: bool,
     pub needs: Vec<(String, Outcome)>,
@@ -2623,7 +2623,7 @@ struct RunFacts {
     repo: RepoId,
     repo_name: String,
     cancelled: bool,
-    event: crate::provenance::EventFacts,
+    event: sentinel_pipeline::EventValues,
 }
 
 fn run_facts(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunFacts> {
@@ -2665,19 +2665,10 @@ impl Context for ScheduleContext<'_> {
 
     fn lookup(&self, path: &[String]) -> Lookup {
         let key: Vec<&str> = path.iter().map(String::as_str).collect();
-        let event = &self.facts.event;
         Lookup::Value(match key.as_slice() {
-            ["event", "sha"] => Value::Str(self.sha.to_owned()),
-            ["event", "name"] => Value::Str(event.name.clone()),
-            ["event", "ref"] => Value::Str(event.ref_name.clone()),
-            ["event", "key"] => Value::Str(event.key.clone()),
-            ["event", "base_ref"] => match &event.base_ref {
-                Some(base) => Value::Str(base.clone()),
-                None => Value::Null,
-            },
-            ["event", "pr_number"] => match event.pr_number {
-                Some(number) => Value::Int(number as i64),
-                None => Value::Null,
+            ["event", field] => match self.facts.event.lookup(field, self.sha) {
+                Some(value) => value,
+                None => return Lookup::Unresolved,
             },
             ["repo", "id"] => Value::Str(self.facts.repo.to_string()),
             ["repo", "name"] => Value::Str(self.facts.repo_name.clone()),

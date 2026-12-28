@@ -1024,7 +1024,9 @@ fn a_ready_delivery_dispatches_one_immutable_run_with_its_provenance() {
     assert_eq!(facts.name, "push");
     assert_eq!(facts.ref_name, REF);
     assert_eq!(facts.key, "main");
-    assert!(facts.base_ref.is_none() && facts.pr_number.is_none());
+    assert_eq!(facts.branch.as_deref(), Some("main"));
+    assert_eq!(facts.previous_sha.as_deref(), Some(SHA_A));
+    assert!(facts.base_ref.is_none() && facts.pr_number.is_none() && facts.actor.is_none());
     let orphan = RunId::new();
     f.conn
         .execute(
@@ -1126,6 +1128,11 @@ fn the_duplicate_and_reordered_policy_compares_within_one_stream() {
     assert_eq!(facts.base_ref.as_deref(), Some("main"));
     assert_eq!(facts.pr_number, Some(7));
     assert_eq!(facts.key, "pr-7");
+    assert!(facts.head_ref.is_some() && facts.base_sha.is_some());
+    assert!(
+        facts.branch.is_none(),
+        "the base branch is not what is built"
+    );
     let recorded = provenance::of_run(&f.conn, run).unwrap().unwrap();
     assert_eq!(recorded.head_sha.as_deref(), Some(SHA_A));
     assert_eq!(recorded.base_sha.as_deref(), Some(SHA_B));

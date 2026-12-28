@@ -19,8 +19,8 @@ use std::{
 };
 
 use sentinel_core::{AttemptId, Event, FailureClass, Fence, JobId, RepoId, RunId, WorkerId};
-use sentinel_link::session::{ArtifactCode, EventContext, JobContext};
-use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
+use sentinel_link::session::{ArtifactCode, JobContext};
+use sentinel_pipeline::{EventValues, PinnedSource, RunSpec, compile_str};
 use sentinel_protocol::{
     cache::Trust,
     summary::{AttemptSummary, StepOutcome},
@@ -164,12 +164,12 @@ fn run(temp: &Path, yaml: &str, digest: &str, images: Option<Images>) -> Ran {
             job: JobId::new(),
             job_name: "build".into(),
             sha,
-            event: EventContext {
-                name: "push".into(),
-                ref_name: "refs/heads/main".into(),
-                base_ref: None,
-                pr_number: None,
-                key: "results".into(),
+            event: EventValues {
+                name: "pull_request".into(),
+                ref_name: "refs/pull/7/merge".into(),
+                key: "pr-7".into(),
+                head_ref: Some(HOSTILE_BRANCH.into()),
+                ..Default::default()
             },
             cancelled: false,
             needs: Vec::new(),
@@ -243,6 +243,36 @@ fn a_later_step_and_the_job_see_what_a_step_declared() {
         ran.summary.outputs,
         [("release-tag".to_owned(), "1.4.0 it's".to_owned())]
     );
+}
+
+/// A branch name Git accepts and a shell would run.
+const HOSTILE_BRANCH: &str = "x';touch${IFS}/workspace/ran;'$(id)`id`";
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn a_value_of_the_event_reaches_the_steps_and_the_finalizer_as_text() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        &format!(
+            r#"    env: {{HEAD: '${{{{ event.head_ref }}}}', TAG: stated}}
+    outputs: [head]
+    steps:
+      - {{id: read, run: 'echo "head=$HEAD" > "$SENTINEL_OUTPUT"', outputs: [head]}}
+      - {{id: unset, run: 'test "$TAG" = stated && test -z "${{HOSTNAME+x}}"', env: {{HOSTNAME: '${{{{ event.tag }}}}'}}}}
+      - {{id: absent, run: 'test -z "${{TAG+x}}" && test ! -e ran', env: {{TAG: '${{{{ event.tag }}}}'}}}}
+    finalize: {{run: 'test "${{#HEAD}}" = {}'}}
+"#,
+            HOSTILE_BRANCH.len()
+        ),
+    );
+    assert_eq!(ran.verdict, Verdict::Passed, "{:?}", ran.summary);
+    assert_eq!(
+        ran.summary.outputs,
+        [("head".to_owned(), HOSTILE_BRANCH.to_owned())]
+    );
+    assert_eq!(ran.summary.finalizer.unwrap().outcome, StepOutcome::Passed);
 }
 
 #[test]

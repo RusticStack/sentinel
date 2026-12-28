@@ -43,6 +43,7 @@ use sentinel_core::{
     AttemptId, Event, FailureClass, Fence, JobId, Outcome, RepoId, RunId, RunnerLeaseId, TenantId,
     UnixMillis, WorkerId,
 };
+use sentinel_pipeline::EventValues;
 use sentinel_protocol::{
     bytes::Borrowed,
     cache::Trust,
@@ -642,20 +643,7 @@ pub struct WireContext {
     /// The run asked for fresh execution of every reusable task.
     pub reuse_fresh: bool,
     pub needs: Vec<(String, u8)>,
-    pub event: String,
-    pub event_ref: String,
-    pub base_ref: Option<String>,
-    pub pr_number: Option<u64>,
-    pub event_key: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EventContext {
-    pub name: String,
-    pub ref_name: String,
-    pub base_ref: Option<String>,
-    pub pr_number: Option<u64>,
-    pub key: String,
+    pub event: EventValues,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -672,7 +660,7 @@ pub struct JobContext {
     pub job: JobId,
     pub job_name: String,
     pub sha: String,
-    pub event: EventContext,
+    pub event: EventValues,
     pub cancelled: bool,
     pub needs: Vec<(String, Outcome)>,
     pub tenant: TenantId,
@@ -773,11 +761,7 @@ impl JobContext {
                 .iter()
                 .map(|(name, outcome)| (name.clone(), outcome_code(*outcome)))
                 .collect(),
-            event: self.event.name.clone(),
-            event_ref: self.event.ref_name.clone(),
-            base_ref: self.event.base_ref.clone(),
-            pr_number: self.event.pr_number,
-            event_key: self.event.key.clone(),
+            event: self.event.clone(),
         }
     }
 
@@ -794,13 +778,7 @@ impl JobContext {
                 job: JobId::from_bytes(wire.job).map_err(|_| Error::Protocol("id"))?,
                 job_name: wire.job_name,
                 sha: wire.sha,
-                event: EventContext {
-                    name: wire.event,
-                    ref_name: wire.event_ref,
-                    base_ref: wire.base_ref,
-                    pr_number: wire.pr_number,
-                    key: wire.event_key,
-                },
+                event: wire.event,
                 cancelled: wire.cancelled,
                 needs: decode_needs(wire.needs)?,
                 tenant: TenantId::from_bytes(wire.tenant).map_err(|_| Error::Protocol("id"))?,
@@ -4974,12 +4952,14 @@ mod tests {
             job: JobId::new(),
             job_name: "test".to_string(),
             sha: "0".repeat(40),
-            event: EventContext {
-                name: "push".to_string(),
-                ref_name: "refs/heads/main".to_string(),
-                base_ref: None,
-                pr_number: None,
-                key: "main".to_string(),
+            event: EventValues {
+                name: "pull_request".to_string(),
+                ref_name: "refs/pull/7/merge".to_string(),
+                key: "pr-7".to_string(),
+                pr_number: Some(7),
+                head_ref: Some("topic".to_string()),
+                base_sha: Some("1".repeat(40)),
+                ..EventValues::default()
             },
             cancelled: false,
             needs: vec![("build".to_string(), Outcome::Passed)],
