@@ -16,6 +16,7 @@ import { EllipsisIcon, TriangleAlertIcon } from "@/components/ui/icons";
 import { Link } from "@/components/ui/link";
 import { MenuButton } from "@/components/ui/menu-button";
 import { cores } from "@/lib/amounts";
+import { useNow } from "@/lib/clock";
 import { bytes, count, duration } from "@/lib/format";
 import { workersHref } from "@/lib/places";
 import { runHref } from "@/lib/routes";
@@ -50,14 +51,15 @@ export function WorkerView({ id, ...props }: FleetProps & { id: string }) {
   const jobs = ran.jobs[id];
   const all = (loadOf(machine).cpu?.[1] ?? 0) / 1000;
   const trouble = troubleOf(id, ran);
+  const stopped = Boolean(work?.draining || work?.held_off_until_ms);
   return (
     <div className="flex flex-1 flex-col" data-stale={following.since || following.ended ? "" : undefined}>
       <TopBar trail={TRAIL} page={name}>
         {host ? (
           <>
             {work && standing !== "removing" ? (
-              <BusyButton size="sm" busy={busy === id} onClick={() => drain(machine)}>
-                {work.draining ? "Take jobs again" : "Drain"}
+              <BusyButton size="sm" busy={busy === id} onClick={() => drain(machine, !stopped)}>
+                {stopped ? "Take jobs again" : "Drain"}
               </BusyButton>
             ) : null}
             {standing === "removing" ? null : (
@@ -96,7 +98,7 @@ export function WorkerView({ id, ...props }: FleetProps & { id: string }) {
           <Problem fault={fault} what={what} onRetry={reread} />
         </div>
       ))}
-      <Notes host={host} upgrade={fleet.upgrade} trouble={trouble} offline={standing === "offline"} />
+      <Notes host={host} upgrade={fleet.upgrade} trouble={trouble} offline={standing === "offline"} heldOff={standing === "held-off" ? work!.held_off_until_ms! : null} />
       <WithRail rail={<Rail of={machine} />}>
         {jobs ? (
           <Section title="Last 30 minutes" aside={host && jobs.others.jobs ? `${count(jobs.others.jobs, "job")} of other organizations ${jobs.others.jobs === 1 ? "is" : "are"} not shown` : null}>
@@ -165,7 +167,14 @@ function Note({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
-function Notes({ host, upgrade, trouble, offline }: { host: Host | null; upgrade: string | null; trouble: string | null; offline: boolean }) {
+/** What it still gets while it is held off. */
+function Rest({ until }: { until: number }) {
+  const left = until - useNow();
+  const one = "one job at a time until the steps of one start.";
+  return <span suppressHydrationWarning>{left > 0 ? `It gets no job for another ${duration(Math.max(1000, Math.ceil(left / 1000) * 1000)).replace(".0", "")}, and then ${one}` : `It gets ${one}`}</span>;
+}
+
+function Notes({ host, upgrade, trouble, offline, heldOff }: { host: Host | null; upgrade: string | null; trouble: string | null; offline: boolean; /** Until when. */ heldOff: number | null }) {
   const over = host?.host.over_cap;
   const removing = Boolean(host?.uninstall_requested_ms);
   const excess = over ? [over.cpu_millis > 0 && cores(over.cpu_millis), over.memory_bytes > 0 && `${bytes(over.memory_bytes)} of memory`, over.disk_bytes > 0 && `${bytes(over.disk_bytes)} of disk`].filter(Boolean).join(" and ") : "";
@@ -193,6 +202,18 @@ function Notes({ host, upgrade, trouble, offline }: { host: Host | null; upgrade
         <Note title="Its version is not the controller's">
           Run this on the machine:
           <Command text={upgrade} />
+        </Note>
+      ) : null}
+      {heldOff ? (
+        <Note title="It lost several jobs in a row">
+          Other workers then ran them, so the fault is likely here. <Rest until={heldOff} />
+          {host ? (
+            <>
+              {" "}
+              Take jobs again ends this at once. On the machine, this says what went wrong:
+              <Command text="journalctl -u sentinel-worker -n 100" />
+            </>
+          ) : null}
         </Note>
       ) : null}
       {over?.over ? <Note title="It holds more than its limits allow">The jobs that run are {excess} over. They go on, and nothing new starts here until it fits.</Note> : null}

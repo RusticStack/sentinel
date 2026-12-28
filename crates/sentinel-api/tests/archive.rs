@@ -1125,7 +1125,9 @@ fn a_four_gib_archive_is_served_with_controller_rss_growth_under_64_mib() {
     if std::env::var_os("SENTINEL_ARCHIVE_SERVE").is_some() {
         serve_four_gib();
     }
-    let scratch = tempfile::tempdir().unwrap();
+    // On a disk: the archive is larger than a temporary directory in memory may be.
+    let disk = std::env::var_os("SENTINEL_TEST_DISK").map_or_else(std::env::temp_dir, Into::into);
+    let scratch = tempfile::tempdir_in(disk).unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",

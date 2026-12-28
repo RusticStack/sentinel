@@ -111,7 +111,7 @@ test("the cores in use are the reader's own, except for a platform administrator
   await fake("office", { admin: true, platform: true });
   await page.reload();
   await expect(bar.getByText("Cores busy")).toBeVisible();
-  await expect(page.getByRole("region", { name: "Workers" })).toContainText(/\d+ of \d+ cores busy/);
+  await expect(page.getByRole("region", { name: "Workers" })).toContainText(/\d+ of \d+ cores are busy/);
 });
 
 test("Ctrl K jumps to runs, places and what the controller finds", async ({ page, fake }) => {

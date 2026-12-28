@@ -31,7 +31,7 @@ export function useFleet({ initial, about, all, at }: FleetProps, only?: string)
 
   async function readFleet(): Promise<Fault | null> {
     const [work, hosts, known] = await Promise.all([
-      about.slugs.length ? get<Work>(workPath(FLEET_PARTS, about)) : null,
+      about.slugs.length || all ? get<Work>(workPath(FLEET_PARTS, about)) : null,
       all ? get<Hosts>("/api/v1/admin/workers") : null,
       all ? (pools.current ?? get<Pools>("/api/v1/admin/pools")) : null,
     ]);

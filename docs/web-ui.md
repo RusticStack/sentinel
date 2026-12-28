@@ -27,7 +27,9 @@ No upload, stream or change passes through Next.js, so its limits on bodies and 
 | `/runs/{run}` | State, origin, why jobs failed, all jobs on one time axis, artifacts with file previews, caches; canceling and running again |
 | `/runs/{run}/logs/{attempt}` | The log of any attempt; `?seq=N&row=K` names line K of frame N |
 | `/queue` | The waiting jobs of the reader's organizations by run, each with why it waits, and whether waiting will end it |
-| `/history`, `/history/compare`, `/history/flaky`, `/history/search` | A repository's job durations by phase, two attempts side by side, its [flaky tests](flaky-tests.md), and a text search over the logs of its newest runs |
+| `/history` | Which repositories got slower; of one, since which run, in which job and phase; `/history/compare` sets two attempts side by side |
+| `/history/failures`, `/history/waits` | What fails most often and since which commit; how long jobs waited for a worker |
+| `/history/flaky`, `/history/search` | A repository's [flaky tests](flaky-tests.md), and a text search over the logs of its newest runs |
 | `/workers`, `/workers/{worker}` | Every worker the reader's organizations may use: state, load, version; for a platform administrator all of them, with isolation, limits, draining and removal |
 | `/workers/add` | One command that adds a machine, and its progress until the worker is connected |
 | `/organizations`, `/organizations/{name}` | The reader's organizations; for one: overview, repositories with their source and access, GitHub sync, its [GitHub App](github-app.md), members, invitations, service accounts, secrets, storage and its limits, runners for GitHub Actions, activity |
@@ -67,6 +69,14 @@ While `GET /setup` says that setup is open, sign-in leads to the wizard: the [se
 ### The log
 
 The browser holds one contiguous window of the log, at most 100,000 lines or 16 Mi characters, and draws only the rows on screen. It grows at the end the reader approaches and gives up lines at the other. Lines are numbered by the newlines before them in the whole log, whichever stream wrote them, so a number is right after a jump into the middle too; two streams that write into one line share its number.
+
+### History
+
+The pages count the runs that the controller lists, at most 500 (`src/features/history/measure.ts`); nothing is stored for them.
+
+- **Slower.** A length changed where cutting the row of runs in two leaves the least spread on both sides, with at least eight runs on each and medians that differ by at least a tenth and ten seconds. Only runs and jobs that passed are measured.
+- **Failures** are equal when the controller says so (`failure.group`) and the same job failed first.
+- **A wait** begins when the jobs before it have ended.
 
 ### Changes
 
