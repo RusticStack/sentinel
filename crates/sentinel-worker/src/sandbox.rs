@@ -74,6 +74,15 @@ impl Sandbox {
         matches!(self, Sandbox::Vm(_)) && *caches != Caches::default()
     }
 
+    /// Hands `each` what the job wrote in its copy of the workspace, as [`microvm::Vm::touched_sources`] does; `None` for a
+    /// container, which has the workspace itself.
+    pub fn touched_sources(&self, each: &mut dyn FnMut(&[u8])) -> Option<Result<()>> {
+        match self {
+            Sandbox::Container(_) => None,
+            Sandbox::Vm(vm) => Some(vm.touched_sources(each)),
+        }
+    }
+
     /// Copies `caches` to the host, which can take minutes. After an error none of them is whole.
     pub fn bring_caches(
         &self,
