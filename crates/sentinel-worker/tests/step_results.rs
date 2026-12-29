@@ -24,11 +24,12 @@ use sentinel_link::session::{ArtifactCode, JobContext};
 use sentinel_pipeline::{EventValues, PinnedSource, RunSpec, compile_str};
 use sentinel_protocol::{
     cache::Trust,
+    logs::Stream,
     summary::{AttemptSummary, StepOutcome},
 };
 use sentinel_worker::{
     artifacts::Sink,
-    attempt::{self, Job, NoOutput, Report, Verdict},
+    attempt::{self, Job, Output, Report, Verdict},
     images::Images,
 };
 
@@ -125,7 +126,23 @@ fn yaml(image: &str, job: &str) -> String {
     )
 }
 
+/// The end of what the attempt wrote to its log.
+#[derive(Default)]
+struct Log(Mutex<Vec<u8>>);
+impl Output for Log {
+    fn write(&self, _: u32, _: Stream, bytes: &[u8]) {
+        let mut kept = self.0.lock().unwrap();
+        kept.extend_from_slice(bytes);
+        let over = kept.len().saturating_sub(64 << 10);
+        kept.drain(..over);
+    }
+    fn complete(&self) -> bool {
+        true
+    }
+}
+
 struct Ran {
+    log: String,
     verdict: Verdict,
     summary: AttemptSummary,
     sink: Arc<Published>,
@@ -204,19 +221,14 @@ fn run_with(
     };
     prepare(&mut job);
     let sink = Arc::new(Published::default());
+    let log = Arc::new(Log::default());
+    let written = Arc::clone(&log);
     let (tx, rx) = mpsc::channel();
     let (dir, publish) = (worker_dir.clone(), Arc::clone(&sink) as Arc<dyn Sink>);
     let (attempt, store) = (job.attempt, job.store.clone());
     thread::spawn(move || {
         let cancel = Arc::new(AtomicBool::new(false));
-        let ended = attempt::run(
-            &dir,
-            &mut job,
-            &Silent,
-            Arc::new(NoOutput),
-            publish,
-            &cancel,
-        );
+        let ended = attempt::run(&dir, &mut job, &Silent, written, publish, &cancel);
         let _ = tx.send(ended);
     });
     let Ok((verdict, summary)) = rx.recv_timeout(STUCK) else {
@@ -230,6 +242,7 @@ fn run_with(
         "the attempt left a directory behind"
     );
     Ran {
+        log: String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned(),
         verdict,
         summary,
         sink,
@@ -876,10 +889,20 @@ fn a_kill_for_memory_that_a_step_survived_is_reported_and_belongs_to_that_step()
         ran.failure(),
         (FailureClass::CommandFailed, "step 1 exited with 3")
     );
+    // Some kernels kill more than the one.
     let detail = &ran.summary.detail;
     assert!(
-        detail.contains("killed a process of step 0 for memory"),
+        detail.contains("the kernel killed ") && detail.contains(" of step 0 for memory"),
         "{detail}"
+    );
+    let told = |line: &str| {
+        line.starts_with("--- the kernel killed ") && line.ends_with(" for lack of memory")
+    };
+    assert_eq!(
+        ran.log.lines().filter(|line| told(line)).count(),
+        1,
+        "{}",
+        ran.log
     );
 }
 
