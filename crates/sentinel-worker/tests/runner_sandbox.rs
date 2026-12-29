@@ -127,7 +127,7 @@ fn inspect(name: &str, format: &str) -> String {
         .args(["inspect", "--format", format, "--", name])
         .output()
         .expect("podman inspect runs");
-    String::from_utf8_lossy(&output.stdout).into_owned()
+    String::from_utf8_lossy_owned(output.stdout)
 }
 
 /// Whether any file below `dir` holds `needle`: the whole lease directory is one sink, and a file the
