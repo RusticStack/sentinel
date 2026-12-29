@@ -541,3 +541,50 @@ jobs:
     println!("{ended}");
     assert_eq!(ended.outcome, Outcome::Passed);
 }
+
+#[test]
+#[ignore = "needs a KVM host with internet and a Windows (SENTINEL_WINDOWS_DISK)"]
+fn windows_machines_start_from_the_snapshot_of_the_first_as_new_ones() {
+    const RESTORED: usize = 10;
+    let place = Place::new(podman::Network::Egress(Default::default()));
+    let mut ids = Vec::new();
+    for n in 0..=RESTORED {
+        let before = UnixMillis::now().0;
+        let (run, jobs) = place.start(
+            r#"schema: 1
+on: [push]
+jobs:
+  fresh:
+    runs_on: {os: windows}
+    resources: {cpu: 4, memory: 4GiB}
+    steps:
+      - id: look
+        run: |
+          "clock $([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"
+          "id $([Guid]::NewGuid())"
+          if (Test-Path C:\Users\Public\left) { 'a file of another job'; exit 1 }
+          Set-Content C:\Users\Public\left x
+          $client = [Net.Sockets.TcpClient]::new()
+          if (!$client.ConnectAsync('github.com', 443).Wait(10000)) { 'no network'; exit 1 }
+"#,
+        );
+        // The first writes the memory of a whole machine.
+        let ended = place.ended(run, jobs[0].1, Duration::from_secs(900));
+        let after = UnixMillis::now().0;
+        println!("===== {n}, {:.1} s: {ended}", (after - before) as f64 / 1e3);
+        assert_eq!(ended.outcome, Outcome::Passed);
+        assert_eq!(ended.summary.detail, "", "a cold start says so");
+        let said = |what: &str| {
+            let line = ended.stdout.lines().find_map(|l| l.strip_prefix(what));
+            line.unwrap().trim().to_owned()
+        };
+        let clock: i64 = said("clock ").parse().unwrap();
+        assert!(
+            (before - 1000..=after + 1000).contains(&clock),
+            "{clock} is not between {before} and {after}"
+        );
+        let id = said("id ");
+        assert!(!ids.contains(&id), "two machines made the same {id}");
+        ids.push(id);
+    }
+}
