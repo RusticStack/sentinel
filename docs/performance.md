@@ -23,16 +23,17 @@ Blacksmith is a comparison to publish when access exists, never a gate.
 
 ### Verdicts under faults
 
-G3 starts a controller and three workers with rootless Podman, pushes pipelines made from a seed, and compares what Sentinel recorded of every job with what the job was built to do: its state and failure class, the outcome and exit code of each step, its log, outputs and the digests of its artifacts. A few seconds after one fault the next begins. A job lost to a fault may end as `infra_failed`, and only when a fault on its worker at that time explains it.
+G3 starts a controller and three workers, pushes pipelines made from a seed, and compares what Sentinel recorded of every job with what the job was built to do: its state and failure class, the outcome and exit code of each step, its log, outputs and the digests of its artifacts. A few seconds after one fault the next begins. A job lost to a fault may end as `infra_failed`, and only when a fault on its worker at that time explains it.
 
-| Seed | Host | Jobs | Faults | As built | Lost to a fault | Wrong |
-|---|---|---|---|---|---|---|
-| 3 | `kvm-host` | all kinds | 31 | 497 | 24 | 0 |
-| 2 | `reference-host` | all kinds | 13 | 511 | 10 | 0 |
-| 14 | `kvm-host` | the same few caches, with inputs that change | 37 | 477 | 23 | 0 |
+| Seed | Host | Isolation | Jobs | Faults | As built | Lost to a fault | Wrong |
+|---|---|---|---|---|---|---|---|
+| 3 | `kvm-host` | container | all kinds but `services:` | 31 | 497 | 24 | 0 |
+| 2 | `reference-host` | container | all kinds but `services:` | 13 | 511 | 10 | 0 |
+| 21 | `reference-host` | container | all kinds | 22 | 511 | 11 | 0 |
+| 14 | `kvm-host` | container | the same few caches, with inputs that change | 37 | 477 | 23 | 0 |
 
 - **Faults:** the worker killed alone, with its Podman processes, and with its containers too; its link silent or refused, for 8 seconds and for longer than its lease; the controller killed and restarted.
-- **All kinds:** steps that pass, fail, run out of time or memory, die of a signal, may fail, run after a failure, or leave a process behind; cancels before, during and after a job; a container that is removed or whose first process is killed from outside; needs, matrices, reruns, services, large logs, artifacts, outputs, locks, concurrency groups, caches and reused results.
+- **All kinds:** steps that pass, fail, run out of time or memory, die of a signal, may fail, run after a failure, or leave a process behind; cancels before, during and after a job; a container that is removed or whose first process is killed from outside; needs, matrices, reruns, `services:` that serve, end or never get ready, large logs, artifacts, outputs, locks, concurrency groups, caches and reused results.
 - **Caches:** overlapping pushes change the input of the same caches, and the build in them compares times in whole seconds. A result that hides a change counts as wrong.
 
 The records are in [`gates.jsonl`](../bench/records/gates.jsonl), taken on 2026-12-29 on hosts that did other work at the time.

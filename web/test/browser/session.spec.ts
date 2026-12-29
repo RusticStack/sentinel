@@ -1,3 +1,4 @@
+import { INVITATION } from "../fake/account.ts";
 import { FAILED, LIVE } from "../fake/data.ts";
 import { expect, test } from "./base.ts";
 
@@ -72,7 +73,24 @@ test("signing out leaves no organization's name in the browser", async ({ page, 
   await page.getByRole("button", { name: "dana account menu" }).click();
   await page.getByRole("menuitem", { name: "Sign out" }).click();
   await expect(page).toHaveURL(/\/login/);
-  expect(JSON.stringify(await context.storageState())).not.toContain("acme");
+  await expect.poll(async () => JSON.stringify(await context.storageState())).not.toContain("acme");
+});
+
+test("a session that ended leaves no organization's name in the browser", async ({ page, context, baseURL, fake }) => {
+  await context.addCookies([{ name: "sentinel-scope", value: "acme", url: baseURL! }]);
+  await page.goto("/runs");
+  await fake("session", { signedIn: false });
+  await page.goto("/runs");
+  await expect(page).toHaveURL(/\/login/);
+  await expect.poll(async () => JSON.stringify(await context.storageState())).not.toContain("acme");
+});
+
+test("changing the account for an invitation leaves no organization's name in the browser", async ({ page, context, baseURL }) => {
+  await context.addCookies([{ name: "sentinel-scope", value: "acme", url: baseURL! }]);
+  await page.goto(`/invitations/accept#token=${INVITATION}`);
+  await page.getByRole("button", { name: "Use another account" }).click();
+  await expect(page.getByText("Create an account with the address")).toBeVisible();
+  await expect.poll(async () => JSON.stringify(await context.storageState())).not.toContain("acme");
 });
 
 test("an organization's sign-in address offers its own App, and a name looks like nothing", async ({ page, context, fake }) => {
