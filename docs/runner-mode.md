@@ -73,6 +73,7 @@ GitHub gives a job to any runner with a fitting label, so use the Sentinel label
 | `runner_permissions` | The App lacks a permission |
 | Waits although a worker is free | No connected worker has the label, or it declines: look for `runner_image_unusable`, `runner_microvm_unavailable` or `offer_refused_low_disk` in its log |
 | Waits, and other runners or jobs of its repository or organization are at work | They hold as much of the workers [as they may](tenancy.md#what-one-repository-may-hold) |
+| Waits up to some minutes, and jobs of pipelines wait as well | Room is kept for [a job that has waited longer](workers.md#which-job-goes-first) |
 | GitHub refuses the runner | Its version is more than 30 days behind GitHub's; use a newer image |
 
 A runner that gets no job within two minutes is removed. A job may run for at most 6.5 hours. When a worker loses its connection, its jobs go on; when it restarts, its running jobs fail at GitHub.

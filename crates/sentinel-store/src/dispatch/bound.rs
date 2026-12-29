@@ -5,9 +5,12 @@
 //! that is larger than the bound runs when its repository holds nothing on the machine.
 
 use rusqlite::{Connection, params};
-use sentinel_core::{RepoId, TenantId, UnixMillis, WorkerId};
+use sentinel_core::{TenantId, UnixMillis, WorkerId};
 
-use super::capacity::{Capacity, WorkerFacts, held_by_tenant, worker_facts};
+use super::{
+    capacity::{Capacity, WorkerFacts, held_by_tenant, worker_facts},
+    placing::{OlderJobs, Runner},
+};
 use crate::Result;
 
 /// How long after its last run a repository counts as one that needs a place. Where there is no other, the bound would
@@ -109,13 +112,14 @@ pub(super) const OTHERS_LATELY_SQL: &str = "SELECT EXISTS(
            OR (SELECT q.queued_ms FROM runner_jobs q WHERE q.tenant_id = ?1 AND q.repo_id = r.id
                ORDER BY q.job_id DESC LIMIT 1) >= ?3))";
 
-/// Whether the bounds let a GitHub runner start on the worker, or in the organization's share of it.
+/// Whether the bounds let a GitHub runner start on the worker, or in the organization's share of it, and it leaves the room
+/// that is kept for older jobs.
 pub(crate) fn admits_runner(
     conn: &Connection,
     worker: WorkerId,
     share: Option<Capacity>,
-    (tenant, repo): (TenantId, RepoId),
-    need: Capacity,
+    runner: &Runner,
+    older: &mut OlderJobs,
     now: UnixMillis,
 ) -> Result<bool> {
     let Some((_, facts)) = worker_facts(conn, worker)? else {
@@ -124,9 +128,12 @@ pub(crate) fn admits_runner(
     let size = facts.size().within(share);
     let mut bounds = Bounds::new(worker, &facts, size, share.is_some(), now);
     Ok(bounds
-        .repository(conn, tenant, repo.as_bytes())?
-        .admits(need)
-        && bounds.organization(conn, tenant)?.admits(need))
+        .repository(conn, runner.tenant, runner.repo.as_bytes())?
+        .admits(runner.need)
+        && bounds
+            .organization(conn, runner.tenant)?
+            .admits(runner.need)
+        && older.left_room_by(conn, runner, share.is_some(), &mut bounds)?)
 }
 
 impl<'a> Bounds<'a> {

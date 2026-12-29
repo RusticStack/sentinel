@@ -43,6 +43,7 @@ pub use placing::{
     HELD_COUNT_SQL, LARGE_JOB_CPU, LOCALITY_WAIT_MS, Offer, PATIENCE_MS, PR_RESERVE_DIVISOR,
     any_in_motion, any_ready, disk_wanted, place, place_in_fleet,
 };
+pub(crate) use placing::{OlderJobs, Runner};
 pub use prefetch::{
     MAX_PREFETCH_HINTS, PREFETCH_FANOUT, PREFETCH_SCAN, prefetch_hints, prefetch_name,
 };
@@ -81,7 +82,8 @@ mod tests {
         placing::{
             ANY_HELD_SQL, ANY_QUEUED_SQL, CANDIDATES_SQL, DISK_WANTED_SQL, LARGE_WAITING_SQL,
             OVERDUE_SQL, PAGE, PR_CANDIDATES_SQL, PR_WAITING_SQL, READY_REPOS_SQL,
-            READY_TENANTS_SQL, REPO_HELD_SQL, REPO_PR_WAITING_SQL, TENANT_HELD_SQL,
+            READY_TENANTS_SQL, REPO_HELD_SQL, REPO_PR_WAITING_SQL, RUNNERS_HELD_SQL,
+            TENANT_HELD_SQL,
         },
         prefetch::PREFETCH_HEAD_SQL,
         queue::{
@@ -134,6 +136,7 @@ mod tests {
         ("held count", HELD_COUNT_SQL, "attempts_held_by_"),
         ("tenant held", TENANT_HELD_SQL, "attempts_held_by_repo"),
         ("repository held", REPO_HELD_SQL, "attempts_held_by_repo"),
+        ("runners held", RUNNERS_HELD_SQL, "runner_leases_"),
         (
             "free capacity",
             FREE_CAPACITY_SQL,

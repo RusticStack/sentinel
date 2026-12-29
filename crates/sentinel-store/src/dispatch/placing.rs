@@ -12,7 +12,7 @@ use std::{
 
 use rusqlite::{Connection, OptionalExtension, Transaction, named_params, params};
 use sentinel_core::{
-    AttemptId, Fence, JobId, JobState, PoolId, RunId, TenantId, UnixMillis, WorkerId,
+    AttemptId, Fence, JobId, JobState, PoolId, RepoId, RunId, TenantId, UnixMillis, WorkerId,
 };
 
 use super::{
@@ -780,6 +780,140 @@ fn waiting_fairness(
         },
         overdue,
     })
+}
+
+/// A GitHub runner that is to start on a worker.
+pub(crate) struct Runner {
+    pub(crate) tenant: TenantId,
+    pub(crate) repo: RepoId,
+    pub(crate) need: Capacity,
+    /// When the job at GitHub it is for was queued.
+    pub(crate) queued_ms: i64,
+    /// What is free for it, in its organization's share where it has one.
+    pub(crate) free: Capacity,
+}
+
+/// The overdue jobs that room is kept for on one worker, for all runners that one pass looks at: with their shares by
+/// organization, else together.
+#[derive(Default)]
+pub(crate) struct OlderJobs(Vec<(Option<TenantId>, Vec<Older>)>);
+
+struct Older {
+    tenant: TenantId,
+    repo: [u8; 16],
+    path: Path,
+    /// Its bounds would let it start now.
+    admitted: bool,
+}
+
+pub(super) const RUNNERS_HELD_SQL: &str = "SELECT COALESCE(SUM(cpu_millis), 0) FROM runner_leases
+     WHERE tenant_id = ?1 AND released_ms IS NULL";
+
+/// All the cores an organization holds. Its place in the order of the jobs counts those of its jobs alone.
+fn cores_held(conn: &Connection, tenant: TenantId) -> Result<i64> {
+    let mut held = 0i64;
+    for sql in [TENANT_HELD_SQL, RUNNERS_HELD_SQL] {
+        held += conn
+            .prepare_cached(sql)?
+            .query_row([tenant.as_bytes()], |r| r.get::<_, i64>(0))?;
+    }
+    Ok(held)
+}
+
+fn older_jobs(
+    conn: &Connection,
+    own: Option<TenantId>,
+    bounds: &mut Bounds<'_>,
+) -> Result<Vec<Older>> {
+    let fairness = Fairness {
+        large: None,
+        pr_reserve: 0,
+        overdue: bounds.now.0.saturating_sub(PATIENCE_MS),
+    };
+    let mut tenants = ready_tenants(conn, bounds.facts.pool)?;
+    if let Some(own) = own {
+        tenants.retain(|t| t.id == own);
+    }
+    let mut out = Vec::new();
+    for stream in streams(conn, &tenants)? {
+        if stream.key.queued > fairness.overdue {
+            continue;
+        }
+        let Some(path) = overdue(conn, &fairness, &stream, bounds)? else {
+            continue;
+        };
+        out.push(Older {
+            tenant: stream.tenant,
+            repo: stream.repo,
+            admitted: bounds
+                .repository(conn, stream.tenant, &stream.repo)?
+                .admits(path.need)
+                && bounds.organization(conn, stream.tenant)?.admits(path.need),
+            path,
+        });
+    }
+    Ok(out)
+}
+
+impl OlderJobs {
+    /// Whether a runner leaves the room that is kept for older jobs, by the rule jobs have: that of its repository and of
+    /// its organization within their bounds, and on the machine that of its organization and of those that hold no more
+    /// than it. Without this the runners of a busy organization would keep a large job out for ever.
+    pub(super) fn left_room_by(
+        &mut self,
+        conn: &Connection,
+        runner: &Runner,
+        share: bool,
+        bounds: &mut Bounds<'_>,
+    ) -> Result<bool> {
+        let own = share.then_some(runner.tenant);
+        let at = match self.0.iter().position(|(of, _)| *of == own) {
+            Some(at) => at,
+            None => {
+                self.0.push((own, older_jobs(conn, own, bounds)?));
+                self.0.len() - 1
+            }
+        };
+        let mut held = None;
+        let (mut repository, mut organization, mut machine) = (None, None, None);
+        for job in &self.0[at].1 {
+            if job.tenant == runner.tenant {
+                organization = older(organization, job.path);
+                if job.repo == *runner.repo.as_bytes() {
+                    repository = Some(job.path);
+                }
+            } else if job.admitted {
+                let held = match held {
+                    Some(held) => held,
+                    None => *held.insert(cores_held(conn, runner.tenant)?),
+                };
+                if cores_held(conn, job.tenant)? > held {
+                    continue;
+                }
+            }
+            if job.admitted {
+                machine = older(machine, job.path);
+            }
+        }
+        let now = bounds.now;
+        let fits = |oldest: Option<Path>, room: Capacity| {
+            kept(oldest, now).is_none_or(|path| {
+                runner.queued_ms < path.since || {
+                    let left = room.without(path.need);
+                    runner.need.within(Some(left)) == runner.need
+                }
+            })
+        };
+        let of_repository = bounds.repository(conn, runner.tenant, runner.repo.as_bytes())?;
+        let of_organization = bounds.organization(conn, runner.tenant)?.left();
+        Ok(fits(repository, of_repository.left())
+            && fits(organization, of_organization)
+            && fits(machine, runner.free))
+    }
+}
+
+fn older(one: Option<Path>, other: Path) -> Option<Path> {
+    Some(one.filter(|one| one.since <= other.since).unwrap_or(other))
 }
 
 /// What an organization's jobs have to leave on a worker, for explaining a wait.

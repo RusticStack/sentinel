@@ -75,6 +75,15 @@ const DEMAND_SQL: &str = "SELECT q.tenant_id, q.repo_id, q.class, g.share_cpu_mi
               MIN(q.queued_ms), q.tenant_id, q.repo_id, q.class
      LIMIT ?2";
 
+/// When the job was queued that one more runner of a repository and class is for: the runners that wait take the ones
+/// before it.
+const NEXT_SQL: &str = "SELECT q.queued_ms FROM runner_jobs q
+     WHERE q.tenant_id = ?1 AND q.repo_id = ?2 AND q.class = ?3 AND q.state_code = 0
+     ORDER BY q.queued_ms, q.job_id
+     LIMIT 1 OFFSET (SELECT COUNT(*) FROM runner_leases l
+                     WHERE l.tenant_id = ?1 AND l.repo_id = ?2 AND l.class = ?3 AND l.released_ms IS NULL
+                       AND l.reason IS NULL AND l.job_id IS NULL)";
+
 /// Whether any job is queued at all: one probe of the partial index, so an idle deployment's pass writes nothing.
 pub fn demand(conn: &Connection) -> Result<bool> {
     Ok(conn
@@ -111,6 +120,7 @@ pub fn place(
     let in_microvm = Capabilities(capabilities as u64).contains(Capabilities::MICROVM_RUNNERS);
     let free = dispatch::free_capacity(tx, worker)?;
     let mut found = None;
+    let mut older = dispatch::OlderJobs::default();
     {
         let mut stmt = tx.prepare_cached(DEMAND_SQL)?;
         let mut rows = stmt.query(params![pool, MAX_CANDIDATES as i64])?;
@@ -131,8 +141,9 @@ pub fn place(
             let tenant =
                 TenantId::from_bytes(row.get(0)?).map_err(|_| Error::Corrupt("tenant_id"))?;
             let share = dispatch::share_of(row.get(3)?, row.get(4)?, row.get(5)?);
+            let mut room = free;
             if let Some(share) = share {
-                let room = dispatch::room_in_share(tx, worker, tenant, size, free, share)?;
+                room = dispatch::room_in_share(tx, worker, tenant, size, free, share)?;
                 if cpu > room.cpu_millis || reserved > room.memory_bytes {
                     continue;
                 }
@@ -151,7 +162,18 @@ pub fn place(
                 memory_bytes: reserved,
                 disk_bytes: 0,
             };
-            if !dispatch::admits_runner(tx, worker, share, (tenant, repo), need, now)? {
+            let runner = dispatch::Runner {
+                tenant,
+                repo,
+                need,
+                queued_ms: tx
+                    .prepare_cached(NEXT_SQL)?
+                    .query_row(params![tenant.as_bytes(), repo.as_bytes(), label], |r| {
+                        r.get(0)
+                    })?,
+                free: room,
+            };
+            if !dispatch::admits_runner(tx, worker, share, &runner, &mut older, now)? {
                 continue;
             }
             let placed = Placed {
