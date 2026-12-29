@@ -980,7 +980,9 @@ impl Container {
             }
             cmd.arg("--volume").arg(mount.volume());
         }
-        cmd.arg("--").arg(&*store.image(image)).args(container_args());
+        cmd.arg("--")
+            .arg(&*store.image(image))
+            .args(container_args());
         let mut cmd = with_overlays(cmd, mounts);
         let mut agent = step_agent::attach(&mut cmd)?;
         // In a canceled or timed-out call, and in one that failed, Podman may have come as far as making the container.
@@ -1051,7 +1053,10 @@ impl Container {
             // The count goes with the cgroup, which is there for a moment longer than the first process. Podman 4.9 with
             // crun never says that memory was the reason.
             End::Lost => {
-                if self.count_kills().is_ok_and(|kills| kills > self.kills.load(Ordering::Relaxed)) {
+                if self
+                    .count_kills()
+                    .is_ok_and(|kills| kills > self.kills.load(Ordering::Relaxed))
+                {
                     self.kills.store(u64::MAX, Ordering::Relaxed);
                 }
             }
@@ -1095,7 +1100,9 @@ impl Container {
             return Ok(known);
         }
         let kills = match self.count_kills() {
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound && self.ended_by_oom() => {
+            Err(Error::Io(ref e))
+                if e.kind() == std::io::ErrorKind::NotFound && self.ended_by_oom() =>
+            {
                 u64::MAX
             }
             counted => counted?,
