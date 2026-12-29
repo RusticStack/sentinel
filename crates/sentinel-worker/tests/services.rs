@@ -35,7 +35,7 @@ const REDIS_8: &str = "docker.io/library/redis@sha256:1a83f8503a70bf0197c8a1dbf9
 /// Without an entry point.
 const BUSYBOX: &str = "docker.io/library/busybox@sha256:60b3536cdae28c42a469bc8291dbedbf721fee7507b4ddb0f6e1b8a79e88e339";
 /// Both write beside the volumes of their image: the one its database, which has none, the other its configuration.
-const MEILISEARCH: &str = "docker.io/getmeili/meilisearch@sha256:f1bb81f1a6289a7d46be936666d330de67302787f15200796beda3a0e7d8373e";
+const MEILISEARCH: &str = "docker.io/getmeili/meilisearch@sha256:b157ba34b1b66bd0a9bfe88a67b50bcd75048a33eea23d5b3a421b42de9fcc64";
 const COUCHDB: &str = "docker.io/library/couchdb@sha256:5f8a06dd9abc87a90bebd86aee882d402314d68ebc3149b916f82677d63ade8e";
 
 fn require() {
