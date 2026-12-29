@@ -697,7 +697,7 @@ fn parallel_writers_are_serialized_and_never_double_promote() {
     let d = decl(&["view"]);
     let entry = entry_of(&root, &scope, KEY);
 
-    let held = WriteLock::acquire(&entry, "held-writer").unwrap().unwrap();
+    let held = WriteLock::acquire(&entry).unwrap().unwrap();
     for _ in 0..2 {
         let a = attached(scope.clone(), &d, vec![target(view.clone())]);
         assert_eq!(
@@ -952,15 +952,13 @@ fn a_live_writer_keeps_its_entry_through_eviction_and_a_busy_loser_leaves_it_alo
         panic!("setup publish must seal")
     };
 
-    let writer = WriteLock::acquire(&entry, "other-process")
-        .unwrap()
-        .unwrap();
+    let writer = WriteLock::acquire(&entry).unwrap().unwrap();
     assert_eq!(
         commit(&root, &a, 2_000).unwrap(),
         Published::Skipped(SkipReason::Busy)
     );
     assert!(
-        lease::writing_lock_live(&entry, now_ms()),
+        lease::writing_lock_live(&entry),
         "the loser must not have removed the holder's marker"
     );
     let stats = gc::sweep(&root, 1, gc::DEFAULT_PASS_WORK);

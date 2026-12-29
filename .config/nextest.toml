@@ -54,5 +54,5 @@ slow-timeout = { period = "60s", terminate-after = 30 }
 max-threads = 4
 
 [[profile.default.overrides]]
-filter = "package(sentinel-worker) and (binary(compiler_cache) or binary(end_to_end) or binary(executor_faults) or binary(exposed) or binary(handoff) or binary(k09) or binary(overlay_cache) or binary(podman) or binary(prefetch) or binary(registry_silence) or binary(reuse_run) or binary(runner_sandbox) or binary(secret_isolation) or binary(services) or binary(settling) or binary(slice) or binary(step_results) or binary(warm_build) or test(=executor::tests::a_panicking_attempt_is_torn_down_and_reported) or test(=executor::tests::a_shutdown_ends_the_running_attempt_without_reporting_it))"
+filter = "package(sentinel-worker) and (binary(cache_handover) or binary(compiler_cache) or binary(end_to_end) or binary(executor_faults) or binary(exposed) or binary(handoff) or binary(k09) or binary(overlay_cache) or binary(podman) or binary(prefetch) or binary(registry_silence) or binary(reuse_run) or binary(runner_sandbox) or binary(secret_isolation) or binary(services) or binary(settling) or binary(slice) or binary(step_results) or binary(warm_build) or test(=executor::tests::a_panicking_attempt_is_torn_down_and_reported) or test(=executor::tests::a_shutdown_ends_the_running_attempt_without_reporting_it))"
 test-group = "containers"
