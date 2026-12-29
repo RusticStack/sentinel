@@ -113,8 +113,9 @@ const ORPHAN_AGE: Duration = Duration::from_secs(3600);
 const SYSTEMCTL: &str = "systemctl";
 /// How long a launcher has to get its VM into the scope, once somebody waits for it to remove the VM.
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
-/// Firecracker's `PUT /snapshot/create` writes the guest's whole memory.
-const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(120);
+/// Saving a machine writes the guest's whole memory: 8 GiB ([`snapshot::MAX_MEMORY_MIB`]) to a disk that takes 30 MB/s. A
+/// cancel ends the wait, and other jobs of the shape boot cold meanwhile.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long the restored VMM has to bring up its API socket and load a snapshot.
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
 
