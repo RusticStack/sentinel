@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { type ReactNode, Suspense } from "react";
+import type { ReactNode } from "react";
 import type { Backups, PlatformStorage } from "@/api/administration";
 import { WithRail } from "@/components/page/layouts";
 import { Load, sentence } from "@/components/page/load";
@@ -15,13 +15,14 @@ import { BACKUP_ROWS, STORAGE_ROWS } from "@/features/platform/settings";
 import { bytes, count, duration } from "@/lib/format";
 import { read, required } from "@/server/controller";
 import { settingsOf } from "@/server/settings";
+import { Soon } from "@/server/soon";
 
 export const metadata: Metadata = { title: "Storage and backups" };
 
 export default function PlatformStoragePage() {
   return (
     <PlatformPage section="storage" title="Storage and backups" skeleton={<TableSkeleton label="Reading the disk and the backups" rows={8} columns={2} />}>
-      <Everything />
+      {() => Everything()}
     </PlatformPage>
   );
 }
@@ -49,9 +50,7 @@ async function Everything() {
           ) : null
         }
       >
-        <Suspense fallback={<TableSkeleton label="Reading the backups" rows={4} columns={4} />}>
-          <BackupList />
-        </Suspense>
+        <Soon fallback={<TableSkeleton label="Reading the backups" rows={4} columns={4} />}>{() => BackupList()}</Soon>
         <Section title="Limits for everybody" className="border-t">
           <Load of={settings} what="the limits">
             {(of) => <AmountsForm label="Limits for everybody" action="Save limits" rows={STORAGE_ROWS} of={of} />}

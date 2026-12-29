@@ -13,7 +13,7 @@ export const metadata: Metadata = { title: "Servers and runners" };
 export default function ServersPage() {
   return (
     <PlatformPage section="servers" title="Servers and runners" facts="Where code may come from, and what jobs of GitHub Actions may ask for." skeleton={<TableSkeleton label="Reading the settings" rows={6} columns={2} />}>
-      <Lists />
+      {() => Lists()}
     </PlatformPage>
   );
 }

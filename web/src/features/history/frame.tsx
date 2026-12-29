@@ -1,6 +1,6 @@
 import Form from "next/form";
 import type { Route } from "next";
-import { type ReactNode, Suspense } from "react";
+import type { ReactNode } from "react";
 import { PageHead } from "@/components/page/page-head";
 import { SectionLinks } from "@/components/page/section-links";
 import { TopBar } from "@/components/shell/top-bar";
@@ -13,19 +13,20 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { count } from "@/lib/format";
 import { durationsHref, failuresHref, flakyHref, searchLogsHref, waitsHref } from "@/lib/places";
 import { repositoryNames } from "@/server/history";
+import { type Contents, Soon } from "@/server/soon";
 
 const VIEWS = { speed: ["Speed", durationsHref], failures: ["Failures", failuresHref], flaky: ["Flaky tests", flakyHref], waits: ["Waiting", waitsHref], search: ["Log search", searchLogsHref] } as const;
 
 /** One question on each page. The repository stays the same when the reader goes from one to the next. */
-export function HistoryFrame({ view, repo, reading, children }: { view: keyof typeof VIEWS; repo: string | null; /** What is read meanwhile: "Reading the runs". */ reading: string; children: ReactNode }) {
+export function HistoryFrame({ view, repo, reading, children }: { view: keyof typeof VIEWS; repo: string | null; /** What is read meanwhile: "Reading the runs". */ reading: string; children: Contents }) {
   const sections = Object.values(VIEWS).map(([label, href]) => ({ label, href: href({ repo }) }));
   return (
     <>
       <TopBar page="History" />
       <SectionLinks label="History" sections={sections} current={VIEWS[view][1]({ repo })} />
-      <Suspense key={repo} fallback={<HistorySkeleton label={reading} />}>
+      <Soon key={repo} fallback={<HistorySkeleton label={reading} />}>
         {children}
-      </Suspense>
+      </Soon>
     </>
   );
 }

@@ -24,7 +24,7 @@ export default async function RepositoriesPage({ params }: PageProps<"/organizat
       slug={slug}
       section="repositories"
       title="Repositories"
-      facts={<RepositoryFacts slug={slug} admin={admin} />}
+      facts={() => RepositoryFacts({ slug, admin })}
       actions={
         admin ? (
           <Link href={addRepositoriesHref(slug)} className={buttonVariants({ variant: "primary", size: "sm" })}>
@@ -34,7 +34,7 @@ export default async function RepositoriesPage({ params }: PageProps<"/organizat
       }
       skeleton={<TableSkeleton label="Reading the repositories" rows={8} columns={4} />}
     >
-      <RepositoryList slug={slug} admin={admin} />
+      {() => RepositoryList({ slug, admin })}
     </OrganizationPage>
   );
 }

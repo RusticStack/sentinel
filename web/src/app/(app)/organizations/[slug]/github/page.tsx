@@ -21,7 +21,7 @@ export default async function OrganizationGithubPage({ params }: PageProps<"/org
   const { slug } = await params;
   return (
     <OrganizationPage slug={slug} section="github" title="GitHub" facts="The App through which pushes and pull requests start runs, and results appear on commits." skeleton={<TableSkeleton label="Reading the GitHub App" rows={4} columns={2} />}>
-      <Github slug={slug} />
+      {() => Github({ slug })}
     </OrganizationPage>
   );
 }

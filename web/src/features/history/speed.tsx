@@ -25,6 +25,8 @@ import { Filters, WindowSelect } from "./frame";
 import { causeOf, type JobSpeed, medianOf, passedOf, pipelinesOf, type Point, speedOf, type Turn, turnOf, withinOf } from "./measure";
 import { changeOf, nanos, PHASES } from "./phases";
 import { dateOf, speedSentence, turnedWords } from "./words";
+import { TableSkeleton } from "@/components/table/skeleton";
+import { Soon } from "@/server/soon";
 
 export const WINDOWS = ["50", "100", "200", "500"];
 const MOST_JOBS = 40;
@@ -100,7 +102,7 @@ export async function Speed({ where, runs, job, pipeline, inside }: Asked) {
       />
       {filters}
       <RunBars points={points} turn={turn} label={`${count(points.length, "run")} one after the other. ${label}.`} />
-      {job ? <Attempts where={where} runs={runs} job={job} turn={turn} passed={new Set(points.map(({ run }) => run.id))} /> : <Jobs jobs={jobs} query={query} all={all} />}
+      {job ? <Soon fallback={<TableSkeleton label="Reading the attempts" rows={6} />}>{() => Attempts({ where, runs, job, turn, passed: new Set(points.map(({ run }) => run.id)) })}</Soon> : <Jobs jobs={jobs} query={query} all={all} />}
     </>
   );
 }

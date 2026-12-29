@@ -40,7 +40,7 @@ export default async function RepositoriesPage({ searchParams }: PageProps<"/rep
           </Link>
         ) : null}
       </TopBar>
-      <Soon fallback={<TableSkeleton label="Reading the repositories" rows={8} />}>{every()}</Soon>
+      <Soon fallback={<TableSkeleton label="Reading the repositories" rows={8} />}>{() => every()}</Soon>
     </>
   );
 }

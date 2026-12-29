@@ -40,7 +40,7 @@ export default async function RepositoryLayout({ children, params }: LayoutProps
         facts={
           <span className="flex flex-wrap items-center gap-x-4 gap-y-1">
             <BranchStanding key={id} initial={found.value} at={at} path={repositorySummaryPath(id)} />
-            <Soon fallback={null}>{origin(tenant, name)}</Soon>
+            <Soon fallback={null}>{() => origin(tenant, name)}</Soon>
           </span>
         }
       />

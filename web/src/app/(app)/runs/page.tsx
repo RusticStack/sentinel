@@ -13,7 +13,7 @@ export default async function RunsPage({ searchParams }: PageProps<"/runs">) {
   return (
     <>
       <TopBar page="Runs" heading />
-      <Soon fallback={<RunsSkeleton />}>{runs({ filter, page: runsHref() })}</Soon>
+      <Soon fallback={<RunsSkeleton />}>{() => runs({ filter, page: runsHref() })}</Soon>
     </>
   );
 }

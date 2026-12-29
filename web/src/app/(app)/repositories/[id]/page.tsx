@@ -11,5 +11,5 @@ export default async function RepositoryRunsPage({ params, searchParams }: PageP
   // The frame has said so.
   if (!found.ok) return null;
   const { tenant, name } = found.value.repository;
-  return <Soon fallback={<RunsSkeleton />}>{runs({ filter: { ...parseRunsFilter(raw), repository: `${tenant}/${name}` }, page: repositoryHref(id) })}</Soon>;
+  return <Soon fallback={<RunsSkeleton />}>{() => runs({ filter: { ...parseRunsFilter(raw), repository: `${tenant}/${name}` }, page: repositoryHref(id) })}</Soon>;
 }
