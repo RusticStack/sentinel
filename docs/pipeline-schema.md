@@ -324,7 +324,7 @@ The job holds its locks from the moment it goes to a worker until its attempt en
 
 A job that Sentinel lost, because a worker died, its disk was full or a registry did not answer, runs again by itself at most twice, if that is safe:
 
-- If its worker reports that preparation failed, no step has run. It always runs again.
+- If its worker reports that preparation failed, no step has run. It always runs again. That includes an image pull whose registry sends nothing for 60 seconds, and one that takes longer than 15 minutes.
 - If its worker is gone, because it was killed, restarted or cut off, nobody knows how far the steps came. The job runs again only with `repeatable: true`. Say so for a build or a test, not for a job that deploys, publishes or notifies: its steps could do that twice.
 
 It rests for 3 seconds before the first rerun and 12 before the second, and the worker that lost it last leaves it to others for 10 seconds more. A failed step, a timeout, a cancelled job and a job that is refused its secrets never run again by themselves, and neither does a job whose worker is still there and reports a fault after the first step began, because a step can bring that about. On GitHub the checks stay in progress in between, with the title "Running again". Each lost attempt keeps its log and is listed in `earlier` on the job ([API](api.md#a-run)).
