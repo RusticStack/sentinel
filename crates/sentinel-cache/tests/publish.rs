@@ -252,7 +252,7 @@ fn a_live_writer_lock_makes_a_commit_busy() {
     let a = attached(scope, vec![target(view)]);
     let entry = entry_of(&root, &a);
 
-    let held = WriteLock::acquire(&entry, "other-writer").unwrap().unwrap();
+    let held = WriteLock::acquire(&entry).unwrap().unwrap();
     let out = commit(&root, &a, 1_000).unwrap();
     assert_eq!(out, Published::Skipped(SkipReason::Busy));
     assert!(current_gen(&entry).is_none());
@@ -263,7 +263,7 @@ fn a_live_writer_lock_makes_a_commit_busy() {
 }
 
 #[test]
-fn a_stale_writer_lock_is_reaped_in_place() {
+fn a_writer_that_died_a_moment_ago_keeps_nobody_out_and_leaves_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");
     let view = tmp.path().join("view");
@@ -273,14 +273,19 @@ fn a_stale_writer_lock_is_reaped_in_place() {
     let entry = entry_of(&root, &a);
 
     let writing = entry.join(scope::WRITING_NAME);
-    fs::create_dir_all(&writing).unwrap();
+    let dead = writing.join("gen-1-00000001");
+    fs::create_dir_all(dead.join("payload")).unwrap();
+    fs::write(writing.join("transfer"), b"goes on").unwrap();
+    // As writers of before named their end, half an hour ahead.
+    let ahead = UnixMillis::now().0 + 30 * 60 * 1000;
     fs::write(
         writing.join(sentinel_cache::lease::WRITE_LOCK_NAME),
-        b"1 dead",
+        format!("{ahead} dead"),
     )
     .unwrap();
     let out = commit(&root, &a, 1_000).unwrap();
     assert_matches!(out, Published::Sealed { .. });
+    assert!(!dead.exists() && writing.join("transfer").exists());
 }
 
 #[test]

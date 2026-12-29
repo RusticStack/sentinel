@@ -256,9 +256,9 @@ pub fn parse_pull_request(body: &[u8]) -> Result<PullRequest> {
     })
 }
 
-/// A merge-queue group: the commits GitHub merged into its own queue branch. The
-/// queue branch names the group — GitHub builds it for the base commit it merged
-/// onto — so the pair identifies it for a redelivery.
+/// A merge-queue group: the commits GitHub merged into its own queue branch. The branch
+/// and its head commit identify the group; the branch and the base do not, because a pull
+/// request queued again on the same base gets the same branch name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MergeGroup {
     pub installation: u64,
