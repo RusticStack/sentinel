@@ -73,12 +73,15 @@ pub struct Job {
     pub reuse_fresh: bool,
     pub cache_budget_bytes: u64,
     pub mirrors: Option<checkout::Mirrors>,
-    pub prepare_hold: std::time::Duration,
+    pub prepare_hold: Option<Hold>,
     pub network: podman::Network,
     pub runtime: Runtime,
     /// The image store the attempt runs in, decided once by the executor ([`store_for`]).
     pub store: podman::Store,
 }
+
+/// Keeps a job between its checkout and its caches for as long as it answers true to the time waited so far.
+pub type Hold = Arc<dyn Fn(std::time::Duration) -> bool + Send + Sync>;
 
 /// What a worker runs jobs on: its default executor and, where microVMs can run, their setup.
 #[derive(Clone, Debug, Default)]
@@ -1071,9 +1074,9 @@ fn prepare(
             })
             .map_err(|_| Error::Preparation("checkout thread could not start".into()))?;
         let mut co = Some(spawned);
-        if !job.prepare_hold.is_zero() {
-            let until = Instant::now() + job.prepare_hold;
-            while Instant::now() < until && !cancel.load(Ordering::Acquire) {
+        if let Some(hold) = &job.prepare_hold {
+            let since = Instant::now();
+            while hold(since.elapsed()) && !cancel.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
@@ -2744,7 +2747,7 @@ mod tests {
             reuse_fresh: false,
             cache_budget_bytes: sentinel_cache::gc::DEFAULT_BUDGET_BYTES,
             mirrors: None,
-            prepare_hold: Duration::ZERO,
+            prepare_hold: None,
             network: podman::Network::None,
             runtime: Default::default(),
             secret_bundle: sentinel_protocol::secrets::DeliveryBundle::empty(),

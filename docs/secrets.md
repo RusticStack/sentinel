@@ -48,7 +48,7 @@ jobs:
           CLIENT_CERT: tls/client.pem       # /run/sentinel-secrets/tls/client.pem
 ```
 
-- Only the step that names a secret gets it. Before and after such a step every other process of the job is ended, so a service started in an earlier step does not survive it.
+- Only the step that names a secret gets it. Before and after such a step every other process of the job is ended, so a service started in an earlier step does not survive it. That is no wall between the steps of one job: an earlier step can change the files a later one runs, and in a microVM, where steps are root, the whole system. If you do not trust what runs before, such as the install scripts of packages, use the secret in a job of its own.
 - `registry_auth` takes a registry login file that holds nothing but `{"auths": {...}}`. The job never sees it. The image is stored for your organization alone, and access is asked of the registry at every pull.
 - The binding for a step wins over the one for its job, and that over the repository's. If a repository and its organization both have a secret of the bound name, delivery fails until the binding says which: `--override-tenant` for the repository's.
 - Every attempt, a rerun included, gets the version that is current when it starts.

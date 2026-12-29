@@ -1,5 +1,5 @@
 "use client";
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { Finding, Opened } from "@/api/aggregate";
 import { get } from "@/api/browser";
 import { logChunks } from "@/api/live";
@@ -15,7 +15,6 @@ import type { MenuEntry } from "@/components/ui/menu-button";
 import type { LogStep } from "@/features/logs/document";
 import { type LogLook, LogStore, type Spot } from "@/features/logs/store";
 import { useSearch } from "@/features/logs/use-search";
-import type { Line } from "@/features/logs/window";
 import { clock, count } from "@/lib/format";
 import { jobHref, logTextHref } from "@/lib/routes";
 import { stateLabel } from "@/lib/states";
@@ -106,7 +105,6 @@ export function LogPane({ run, job, attempt, opened, reason, look, search: text,
     else if (lines[0] && lines[1]) history.replaceState(null, "", jobHref(run, job.id, { attempt, lines: [lines[0], lines[1]] }));
   }, [store, chosen, run, job.id, attempt]);
 
-  const hrefOf = useCallback((line: Line) => jobHref(run, job.id, { attempt, lines: [line.number, line.number] }), [run, job.id, attempt]);
   const running = live ? (store.doc.sections.findLast(({ tail }) => tail)?.step ?? store.points.at(-1)?.[4] ?? null) : null;
   const leased = job.attempt === attempt ? job.timestamps.leased_ms : null;
   const since = Math.min(leased ?? Number.POSITIVE_INFINITY, store.points[0]?.[3] ?? Number.POSITIVE_INFINITY);
@@ -170,7 +168,6 @@ export function LogPane({ run, job, attempt, opened, reason, look, search: text,
           times={times}
           since={Number.isFinite(since) ? since : null}
           needle={search.found?.needle ?? ""}
-          hrefOf={hrefOf}
           foot={<Foot store={store} live={live} empty={empty} />}
         />
         <LogMap store={store} since={Number.isFinite(since) ? since : 0} errors={errors} matches={matches} />
@@ -202,7 +199,7 @@ async function linesOf(hash: string, attempt: AttemptId): Promise<{ from: Spot; 
 
 /** A step's own mark. While nothing has been reported about it, only that it runs is known. */
 const StepMark = ({ step, running }: { step: LogStep; running: boolean }) => (
-  <span className="flex w-3 shrink-0 justify-center">{step.outcome || running ? <StateGlyph state={step.outcome ?? "running"} size={12} label={step.outcome ? stateLabel(step.outcome) : "Running"} /> : <span className="size-1 rounded-full bg-trace" />}</span>
+  <span className="flex w-3 shrink-0 justify-center">{step.outcome || running ? <StateGlyph state={step.outcome ?? "running"} size={12} label={step.outcome ? stateLabel(step.outcome, step.allowed) : "Running"} /> : <span className="size-1 rounded-full bg-trace" />}</span>
 );
 
 /** Under the last line: whether there is more to come. */

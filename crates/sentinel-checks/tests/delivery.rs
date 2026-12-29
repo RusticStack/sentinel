@@ -981,7 +981,15 @@ fn a_rerun_creates_fresh_check_runs_because_completed_ones_are_immutable() {
     let tenant = f.tenant;
     f.store
         .writer()
-        .write(move |tx| runs::rerun_job(tx, tenant, build, UnixMillis::now()))
+        .write(move |tx| {
+            runs::rerun_job(
+                tx,
+                tenant,
+                build,
+                sentinel_core::UserId::new(),
+                UnixMillis::now(),
+            )
+        })
         .unwrap();
     let records = f.stub.wait("the rerun's fresh creates", |records| {
         posts(records, "/check-runs").len() == 4
@@ -1022,7 +1030,15 @@ fn a_run_that_may_have_been_sent_completed_is_never_updated_by_a_newer_generatio
         let rerun = move || {
             store
                 .writer()
-                .write(move |tx| runs::rerun_job(tx, tenant, build, UnixMillis::now()))
+                .write(move |tx| {
+                    runs::rerun_job(
+                        tx,
+                        tenant,
+                        build,
+                        sentinel_core::UserId::new(),
+                        UnixMillis::now(),
+                    )
+                })
                 .unwrap();
         };
         f.stub.data.lock().unwrap().on_completed = Some((Box::new(rerun), answer_lost));

@@ -49,6 +49,7 @@ const QUIET_TABLES: &[&str] = &[
     "run_specs",
     "run_sources",
     "job_locks",
+    "job_reruns",
     "resource_locks",
     "idempotency_keys",
     "operation_audit",

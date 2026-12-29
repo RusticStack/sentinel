@@ -127,11 +127,11 @@ mod tests {
 
     #[test]
     fn failure_codes_round_trip() {
-        for code in 0..=12 {
+        for code in 0..=13 {
             let class = decode_failure(code).unwrap();
             assert_eq!(encode_failure(class), code);
         }
-        assert_eq!(decode_failure(13), None);
+        assert_eq!(decode_failure(14), None);
     }
 
     #[test]

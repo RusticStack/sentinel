@@ -75,6 +75,8 @@ const JAIL_CONFIG: &str = "/vm.json";
 const JAIL_SNAPSHOT: &str = "/snap";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(60);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bytes a guest has to stream for a second more of the worker's patience. A disk it can use streams many times that.
+const LEAST_STREAM_RATE: u64 = 256 << 10;
 const IMAGE_BUILD_TIMEOUT: Duration = Duration::from_secs(900);
 /// Memory the VMM process needs beyond the guest's RAM, in the scope's cap.
 const VMM_OVERHEAD: u64 = 256 << 20;
@@ -881,6 +883,8 @@ fn connect(socket: &Path, deadline: Instant, alive: &mut dyn FnMut() -> bool) ->
                 other => return Err(io::Error::other(format!("agent answered {other:?}"))),
             }
             stream.set_read_timeout(None)?;
+            // A guest that reads nothing more would otherwise hold a request, and the job's place, for good.
+            stream.set_write_timeout(Some(CONTROL_TIMEOUT))?;
             let (tx, rx) = mpsc::sync_channel(REPLY_FRAMES);
             let mut reader = BufReader::with_capacity(agent::CHUNK, stream.try_clone()?);
             thread::Builder::new()
@@ -927,7 +931,11 @@ impl Client {
             .writer
             .lock()
             .map_err(|_| Error::Runtime("agent writer".into()))?;
-        agent::write(&mut *w, request).map_err(Error::Io)
+        agent::write(&mut *w, request).map_err(|error| {
+            // Part of a frame may be out, and nothing can follow it.
+            let _ = w.shutdown(std::net::Shutdown::Both);
+            Error::Io(error)
+        })
     }
 
     /// The next reply that is not output of an earlier command (late output after its `Exited` is dropped).
@@ -1068,6 +1076,7 @@ impl Client {
             replies: &replies,
             buf: Vec::new(),
             pos: 0,
+            patience: CONTROL_TIMEOUT,
             ended: false,
             failed: None,
         };
@@ -1148,6 +1157,9 @@ struct DataIn<'a> {
     replies: &'a mpsc::Receiver<Reply>,
     buf: Vec<u8>,
     pos: usize,
+    /// How long the guest may still keep the worker waiting. Only bytes earn more of it: one that sends a little now
+    /// and then would hold the job's place for days.
+    patience: Duration,
     ended: bool,
     failed: Option<String>,
 }
@@ -1157,13 +1169,18 @@ impl Read for DataIn<'_> {
         if self.pos < self.buf.len() {
             return Ok(self.copy(out));
         }
-        let deadline = Instant::now() + CONTROL_TIMEOUT;
         while self.pos == self.buf.len() {
             if self.ended {
                 return Ok(0);
             }
-            match recv_before(self.replies, deadline) {
+            let asked = Instant::now();
+            let reply = recv_before(self.replies, asked + self.patience);
+            self.patience = self.patience.saturating_sub(asked.elapsed());
+            match reply {
                 Ok(Reply::Data(bytes)) => {
+                    let earned = bytes.len() as u64 * 1000 / LEAST_STREAM_RATE;
+                    self.patience =
+                        (self.patience + Duration::from_millis(earned)).min(CONTROL_TIMEOUT);
                     self.buf = bytes;
                     self.pos = 0;
                 }
@@ -3896,6 +3913,63 @@ mod tests {
         drop(client);
         agent.join().unwrap();
         assert!(sent.load(Ordering::Relaxed) < FLOOD);
+    }
+
+    #[test]
+    fn a_guest_that_streams_a_little_now_and_then_uses_the_patience_up() {
+        const PATIENCE: Duration = Duration::from_millis(400);
+        const FRAMES: usize = 100;
+        let read = |frame: usize| {
+            let (tx, replies) = mpsc::sync_channel(REPLY_FRAMES);
+            let guest = thread::spawn(move || {
+                for _ in 0..FRAMES {
+                    if tx.send(Reply::Data(vec![0; frame])).is_err() {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                let _ = tx.send(Reply::End);
+            });
+            let mut stream = DataIn {
+                replies: &replies,
+                buf: Vec::new(),
+                pos: 0,
+                patience: PATIENCE,
+                ended: false,
+                failed: None,
+            };
+            let read = io::copy(&mut stream, &mut io::sink());
+            drop(replies);
+            guest.join().unwrap();
+            read
+        };
+        assert!(read(1).is_err());
+        assert_eq!(read(64 << 10).unwrap(), (FRAMES * (64 << 10)) as u64);
+    }
+
+    #[test]
+    fn a_guest_that_stops_reading_holds_no_request_for_good() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("a.sock");
+        let (done, wait) = mpsc::channel::<()>();
+        let agent = serve_agent(&socket, move |_stream| {
+            let _ = wait.recv();
+        });
+        let client = client_of(&socket);
+        {
+            let writer = client.writer.lock().unwrap();
+            assert_eq!(writer.write_timeout().unwrap(), Some(CONTROL_TIMEOUT));
+            writer
+                .set_write_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+        }
+        let chunk = Request::Data(vec![0; agent::CHUNK]);
+        let refused = (0..64).find(|_| client.send(&chunk).is_err());
+        assert!(refused.is_some());
+        // Not even once there is room again: the last frame is incomplete.
+        assert!(client.send(&Request::End).is_err());
+        drop(done);
+        agent.join().unwrap();
     }
 
     #[test]

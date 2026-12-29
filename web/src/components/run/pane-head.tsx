@@ -11,13 +11,13 @@ import { columnMenu, JobGlyph } from "./job-column";
 export const Choose = createContext<(href: Route) => void>(() => {});
 
 /** What the right side of a run shows. Its name opens the menu of the others where there is no column beside it. */
-export function PaneHead({ run, job, children }: { run: Run; /** Null: the summary. */ job: Job | null; children?: ReactNode }) {
+export function PaneHead({ run, job, mark, action, children }: { run: Run; /** Null: the summary. */ job: Job | null; /** In place of the job's own. */ mark?: ReactNode; /** At the end of the row. */ action?: ReactNode; children?: ReactNode }) {
   const choose = useContext(Choose);
   const name = job?.name ?? "Summary";
   return (
     <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-x-3 border-b px-(--gutter) py-1">
       <h2 className="flex min-w-0 items-center gap-2 font-medium">
-        {job ? <JobGlyph job={job} /> : null}
+        {mark ?? (job ? <JobGlyph job={job} /> : null)}
         <span className="min-w-0 truncate max-md:hidden" title={name}>
           {name}
         </span>
@@ -26,7 +26,8 @@ export function PaneHead({ run, job, children }: { run: Run; /** Null: the summa
           <ChevronDownIcon className="size-3.5 shrink-0 text-faint" />
         </MenuButton>
       </h2>
-      {children ? <p className="text-xs text-muted-foreground">{children}</p> : null}
+      {children ? <div className="flex min-w-0 flex-wrap items-center gap-x-3 text-xs text-muted-foreground">{children}</div> : null}
+      {action ? <div className="ml-auto">{action}</div> : null}
     </div>
   );
 }

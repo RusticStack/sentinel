@@ -2,7 +2,7 @@
 import { type ClipboardEvent, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref, useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { StateGlyph } from "@/components/state";
 import { ChevronRightIcon } from "@/components/ui/icons";
-import { HEAD, type LogStep, ROW, type Section } from "@/features/logs/document";
+import { HEAD, LEAD, type LogStep, ROW, type Section, SPARE } from "@/features/logs/document";
 import { linesOf, storedAt } from "@/features/logs/outline";
 import { compare, FOOT, isOutput, type LogStore, type Spot } from "@/features/logs/store";
 import type { Line } from "@/features/logs/window";
@@ -24,7 +24,6 @@ export interface LogViewProps {
   /** What times are counted from. */
   since: number | null;
   needle: string;
-  hrefOf: (line: Line) => string;
   foot: ReactNode;
   /** The line it opens at. */
   opens: Spot | null;
@@ -36,7 +35,7 @@ export interface LogViewProps {
  * Puts the port of a page that comes from the server where the store will put it, before anything is painted. Otherwise
  * other lines are seen until the page listens.
  */
-const OPENS = `(s=>{const p=s.previousElementSibling,l=p.querySelector('[data-spot="'+s.dataset.at+'"]');p.scrollTop=l?p.scrollTop+l.getBoundingClientRect().top-p.getBoundingClientRect().top-Math.max(${HEAD + ROW},p.clientHeight/3):p.scrollHeight})(document.currentScript)`;
+const OPENS = `(s=>{const p=s.previousElementSibling,l=p.querySelector('[data-spot="'+s.dataset.at+'"]');p.scrollTop=l?p.scrollTop+l.getBoundingClientRect().top-p.getBoundingClientRect().top-(${LEAD}):p.scrollHeight})(document.currentScript)`;
 const never = () => () => {};
 
 const useLayout = typeof window === "undefined" ? useEffect : useLayoutEffect;
@@ -44,7 +43,7 @@ const useLayout = typeof window === "undefined" ? useEffect : useLayoutEffect;
 const PADDING = 24;
 
 /** The lines. Only those near the screen exist, in the order they are read in, so that marking text works as anywhere. */
-export function LogView({ opens, nonce, store, label, steps, running, error, wrap, times, since, needle, hrefOf, foot, ref }: LogViewProps) {
+export function LogView({ opens, nonce, store, label, steps, running, error, wrap, times, since, needle, foot, ref }: LogViewProps) {
   const port = useRef<HTMLDivElement | null>(null);
   const probe = useRef<HTMLSpanElement>(null);
   const version = useSyncExternalStore(store.subscribe, store.version, store.version);
@@ -120,9 +119,8 @@ export function LogView({ opens, nonce, store, label, steps, running, error, wra
   }
 
   function press(event: MouseEvent) {
-    // With another key the browser opens the line's address as it does any link's.
     if (event.button || event.metaKey || event.ctrlKey || event.altKey) return;
-    const number = (event.target as Element).closest<HTMLElement>("a.log-number");
+    const number = (event.target as Element).closest<HTMLElement>(".log-number");
     if (!number) return;
     event.preventDefault();
     const [seq, row] = number.parentElement!.dataset.spot!.split(".").map(Number);
@@ -149,7 +147,7 @@ export function LogView({ opens, nonce, store, label, steps, running, error, wra
       onScroll={(event) => store.scrolled(event.currentTarget.scrollTop)}
       onKeyDown={key}
       onClick={press}
-      onMouseDown={(event) => event.shiftKey && (event.target as Element).closest("a.log-number") && event.preventDefault()}
+      onMouseDown={(event) => event.shiftKey && (event.target as Element).closest(".log-number") && event.preventDefault()}
       onCopy={copyMarked}
       style={{ "--number": `calc(${digits}ch + 1.25rem)`, "--time": "7ch" } as CSSProperties}
       className="log-port @container relative min-h-0 min-w-0 flex-1 overflow-auto overscroll-contain bg-well font-mono text-xs leading-5 text-log [font-size-adjust:ch-width_0.6] -outline-offset-2! [overflow-anchor:none]"
@@ -176,6 +174,7 @@ export function LogView({ opens, nonce, store, label, steps, running, error, wra
         <div role="status" style={{ height: FOOT }} className="sticky left-0 flex w-[100cqw] items-start gap-2 px-(--gutter) pt-3 font-sans text-xs text-muted-foreground">
           {foot}
         </div>
+        {opens ? <div aria-hidden="true" style={{ height: `${SPARE * 100}dvh` }} className="md:hidden" /> : null}
       </div>
     </div>
     {served && (opens || store.following) ? <script nonce={nonce} data-at={opens ? `${opens.seq}.${opens.row}` : ""} suppressHydrationWarning dangerouslySetInnerHTML={{ __html: OPENS }} /> : null}
@@ -193,7 +192,7 @@ export function LogView({ opens, nonce, store, label, steps, running, error, wra
         before = said || before;
       }
       const chosen = from !== null && isOutput(line) && compare(line, from) >= 0 && compare(line, to) <= 0;
-      return <LogLine key={`${line.seq}.${line.row}`} line={line} chars={line.text.length} href={hrefOf(line)} wrap={wrap} columns={doc.columns} whole={doc.isWhole(line)} selected={chosen} marked={error !== null && line.number === error} time={time} unsure={!doc.isSure(line)} onWhole={onWhole} />;
+      return <LogLine key={`${line.seq}.${line.row}`} line={line} chars={line.text.length} wrap={wrap} columns={doc.columns} whole={doc.isWhole(line)} selected={chosen} marked={error !== null && line.number === error} time={time} unsure={!doc.isSure(line)} onWhole={onWhole} />;
     });
   }
 }
@@ -220,9 +219,9 @@ function Head({ section, step, running, store }: { section: Section; step: LogSt
       className="log-head group sticky top-0 left-0 z-10 flex w-[100cqw] items-center gap-2 border-b bg-background px-(--gutter) text-left font-sans text-xs -outline-offset-2! transition-colors enabled:hover:bg-muted"
     >
       <ChevronRightIcon className={cn("-ml-1 size-3.5 shrink-0 text-faint", section.open ? "rotate-90" : "", nothing ? "invisible" : "")} />
-      <span className="flex w-3 shrink-0 justify-center">{known && state ? <StateGlyph state={state} size={12} label /> : <span className="size-1 rounded-full bg-trace" />}</span>
+      <span className="flex w-3 shrink-0 justify-center">{known && state ? <StateGlyph state={state} size={12} label={stateLabel(state, step?.allowed)} /> : <span className="size-1 rounded-full bg-trace" />}</span>
       <span className={cn("min-w-0 truncate font-medium", state && ["failed", "timed-out"].includes(lookOf(state)) ? TONE[lookOf(state)] : nothing ? "text-muted-foreground" : "text-foreground")}>{step?.id ?? `Step ${section.step + 1}`}</span>
-      {step?.outcome && !["passed", "failed", "not_run", "skipped"].includes(step.outcome) ? <span className="shrink-0 text-muted-foreground">{stateLabel(step.outcome)}</span> : null}
+      {step?.outcome && !["passed", "failed", "not_run", "skipped"].includes(step.outcome) ? <span className="shrink-0 text-muted-foreground">{stateLabel(step.outcome, step.allowed)}</span> : null}
       {step?.exit_code ? <span className="shrink-0 text-muted-foreground max-sm:hidden">exit code {step.exit_code}</span> : null}
       <span className="ml-auto shrink-0 text-faint">{said}</span>
       <span className="w-12 shrink-0 text-right text-muted-foreground">{step?.duration_ns === undefined ? "" : clock(step.duration_ns / 1e6)}</span>

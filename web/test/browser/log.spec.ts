@@ -228,7 +228,7 @@ test("a failed search says so instead of finding nothing", async ({ page, fake }
 test("lines are selected by hand or by keyboard, and the address follows", async ({ page, context }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.goto(`/runs/${FAILED}?attempt=${FAILED_ATTEMPT}`);
-  await log(page).getByRole("link", { name: "24", exact: true }).click();
+  await log(page).locator(".log-number").getByText("24", { exact: true }).click();
   await expect(selected(page)).toContainText("Line 24");
   const address = page.url();
   expect(address).toMatch(new RegExp(`/runs/${FAILED}/jobs/${jobId(22)}\\?attempt=${FAILED_ATTEMPT}#24$`));
@@ -237,7 +237,7 @@ test("lines are selected by hand or by keyboard, and the address follows", async
   await expect(log(page).locator("[aria-current]")).toHaveCount(1);
   expect(page.url()).toBe(address);
 
-  await log(page).getByRole("link", { name: "21", exact: true }).click({ modifiers: ["Shift"] });
+  await log(page).locator(".log-number").getByText("21", { exact: true }).click({ modifiers: ["Shift"] });
   await expect(selected(page)).toContainText("21 to 24, 4 lines");
   await page.reload();
   await expect(selected(page)).toContainText("21 to 24, 4 lines");
@@ -247,7 +247,7 @@ test("lines are selected by hand or by keyboard, and the address follows", async
   expect(copied.split("\n")).toHaveLength(4);
   expect(copied).not.toMatch(/^2[1-4]/m);
 
-  await log(page).getByRole("link", { name: "24", exact: true }).click();
+  await log(page).locator(".log-number").getByText("24", { exact: true }).click();
   await page.keyboard.press("ArrowDown");
   await page.keyboard.press("Shift+ArrowDown");
   await expect(selected(page)).toContainText("25 to 26, 2 lines");
@@ -350,7 +350,7 @@ test("an earlier attempt keeps its job's name and is called what it is", async (
   await page.goto(`/runs/${FAILED}?attempt=${EARLIER_ATTEMPT}`);
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Retry deliveries without starting a second run");
   await expect(log(page)).toHaveAccessibleName("Log of test");
-  await expect(page.getByText("An earlier attempt")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Attempt 1" })).toBeVisible();
   await head(page, "prepare").click();
   await expect(log(page).getByText("Fetching the toolchain")).toBeVisible();
 });

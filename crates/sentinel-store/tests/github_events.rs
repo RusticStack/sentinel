@@ -318,6 +318,16 @@ fn a_check_run_rerequest_requeues_the_terminal_run() {
     assert!(!duplicate);
     let states = states(&f, run, &jobs);
     assert_eq!(states, vec![JobState::Queued, JobState::Blocked]);
+    // How each had ended is kept for the list of its attempts, and nobody here asked for the next one.
+    let kept: i64 = f
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM job_reruns WHERE state_code >= 16 AND user_id IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, jobs.len() as i64);
     let after = checks::of_run(&f.conn, f.tenant, run).unwrap();
     assert!(
         after

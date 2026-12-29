@@ -1,8 +1,11 @@
 //! A run as the API states it, written straight from the store's view: the page people keep open builds no JSON tree.
 use sentinel_core::{
-    AttemptId, FailureClass, JobId, JobState, RepoId, RunId, TenantId, UnixMillis, UserId, WorkerId,
+    AttemptId, JobId, JobState, RepoId, RunId, TenantId, UnixMillis, UserId, WorkerId,
 };
-use sentinel_store::status::{JobStatus, RunStatus};
+use sentinel_store::{
+    provenance::RunActor,
+    status::{Earlier, JobStatus, RunStatus},
+};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 use std::fmt::Display;
@@ -33,10 +36,7 @@ pub(crate) fn run_json(view: &RunStatus, logs: bool) -> impl Serialize {
         state: super::run_state(view.state),
         trigger: view.trigger.as_deref(),
         pipeline: view.pipeline.as_deref(),
-        actor: view.actor.as_ref().map(|actor| Actor {
-            user_id: Id(actor.user),
-            display_name: actor.display_name.as_deref(),
-        }),
+        actor: named(view.actor.as_ref()),
         jobs: Jobs(&view.jobs, logs),
     }
 }
@@ -52,6 +52,9 @@ fn job_json(job: &JobStatus, logs: bool) -> Job<'_> {
         skip_reason: job.skip_reason.map(|reason| reason.as_str()),
         cancel_requested: job.cancel_requested,
         attempt: job.attempt.map(Id),
+        attempt_number: job.attempt_number,
+        started_by: named(job.started_by.as_ref()),
+        earlier: Attempts(&job.earlier),
         log_state: job.log_state.map(|state| state.as_str()),
         fence: job.fence,
         outputs: Outputs(&job.outputs),
@@ -70,13 +73,19 @@ fn job_json(job: &JobStatus, logs: bool) -> Job<'_> {
             .map(|(id, name)| Worker { id: Id(*id), name }),
         usual_ms: job.usual_ms,
         failure_pending: job.failure_pending,
-        lost: Losses(&job.lost),
         failure: logs.then(|| {
             job.failure
                 .as_deref()
                 .and_then(|body| serde_json::from_str(body).ok())
         }),
     }
+}
+
+fn named(who: Option<&RunActor>) -> Option<Actor<'_>> {
+    who.map(|who| Actor {
+        user_id: Id(who.user),
+        display_name: who.display_name.as_deref(),
+    })
 }
 
 fn ms(at: Option<UnixMillis>) -> Option<i64> {
@@ -109,22 +118,32 @@ impl Serialize for Outputs<'_> {
     }
 }
 
-/// The attempts of a job that ended through no fault of its own and were made again.
-struct Losses<'a>(&'a [(AttemptId, FailureClass)]);
+struct Attempts<'a>(&'a [Earlier]);
 
-impl Serialize for Losses<'_> {
+impl Serialize for Attempts<'_> {
     fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
-        to.collect_seq(self.0.iter().map(|(attempt, class)| Lost {
-            attempt: Id(*attempt),
-            failure_class: class.as_str(),
+        to.collect_seq(self.0.iter().map(|before| Attempt {
+            attempt: Id(before.attempt),
+            number: before.number,
+            state: before.state.as_str(),
+            failure_class: before.failure_class.map(|class| class.as_str()),
+            started_ms: before.started.0,
+            finished_ms: before.finished.0,
+            started_by: named(before.started_by.as_ref()),
         }))
     }
 }
 
 #[derive(Serialize)]
-struct Lost {
+struct Attempt<'a> {
     attempt: Id<AttemptId>,
-    failure_class: &'static str,
+    number: u64,
+    state: &'static str,
+    failure_class: Option<&'static str>,
+    started_ms: i64,
+    finished_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    started_by: Option<Actor<'a>>,
 }
 
 #[derive(Serialize)]
@@ -177,6 +196,10 @@ struct Job<'a> {
     skip_reason: Option<&'static str>,
     cancel_requested: bool,
     attempt: Option<Id<AttemptId>>,
+    attempt_number: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    started_by: Option<Actor<'a>>,
+    earlier: Attempts<'a>,
     log_state: Option<&'static str>,
     fence: u64,
     outputs: Outputs<'a>,
@@ -185,7 +208,6 @@ struct Job<'a> {
     worker: Option<Worker<'a>>,
     usual_ms: Option<i64>,
     failure_pending: bool,
-    lost: Losses<'a>,
     /// Absent for a reader who may not see logs, null where there is none.
     #[serde(skip_serializing_if = "Option::is_none")]
     failure: Option<Option<Value>>,
