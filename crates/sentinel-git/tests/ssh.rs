@@ -2,10 +2,12 @@
 //! and gets only what a ref names.
 #![cfg(unix)]
 
-use std::{assert_matches, fs, time::Duration};
+use std::{assert_matches, fs, io::Read, path::Path, time::Duration};
 
 use sentinel_core::{RepoId, UnixMillis};
-use sentinel_git::{Cause, Error, checkout_authorized_at, file_at, mirror::Mirrors};
+use sentinel_git::{
+    Cause, Error, checkout_authorized_at, fetch_limit_scope, file_at, mirror::Mirrors,
+};
 use sentinel_pipeline::PinnedSource;
 use sentinel_protocol::source::{Access, Binding, Credential};
 use support::{git, git_ok, work};
@@ -79,18 +81,38 @@ fn a_plain_ssh_server_gives_a_commit_that_is_no_tip() {
     for (name, sha, ref_name, text) in [
         ("tag", &tagged, Some(TAG), "tagged"),
         ("passed", &passed, Some(MAIN), "passed"),
-        ("no-ref", &first, None, "first"),
     ] {
         let found = read(name, sha, ref_name).unwrap();
         assert_eq!((&found.commit, &*found.bytes), (sha, text.as_bytes()));
     }
+    let refused = read("gone", &gone, Some(MAIN)).unwrap_err();
     assert_matches!(
-        read("gone", &gone, Some(MAIN)),
-        Err(Error::Remote {
+        refused,
+        Error::Remote {
+            cause: Cause::NotOnRef,
+            ..
+        }
+    );
+    assert!(refused.to_string().contains("no longer on refs/heads/main"));
+    let refused = read("ref-gone", &gone, Some("refs/heads/other")).unwrap_err();
+    assert_matches!(
+        refused,
+        Error::Remote {
+            cause: Cause::NotOnRef,
+            ..
+        }
+    );
+    // Every branch and tag is no price for one file.
+    let refused = read("no-ref", &first, None).unwrap_err();
+    assert_matches!(
+        refused,
+        Error::Remote {
             cause: Cause::Unadvertised,
             ..
-        })
+        }
     );
+    assert!(refused.to_string().contains("AcceptEnv GIT_PROTOCOL"));
+    assert_eq!(packs(&root.join("no-ref")), 0);
 
     let mirrors = Mirrors::open(&root.join("mirrors")).unwrap();
     for (name, sha, ref_name, depth, past) in [
@@ -142,6 +164,76 @@ fn a_plain_ssh_server_gives_a_commit_that_is_no_tip() {
             &["update-ref", "-d", &format!("refs/heads/{branch}")],
         );
     }
+}
+
+fn packs(work: &Path) -> u64 {
+    fs::read_dir(work.join(".git/objects/pack")).map_or(0, |entries| {
+        entries.map(|e| e.unwrap().metadata().unwrap().len()).sum()
+    })
+}
+
+#[test]
+#[ignore = "needs sshd"]
+fn a_repository_gets_no_more_of_the_disk_than_one_commit_may_take() {
+    const LIMIT: u64 = 4 << 20;
+    let (server, access) = serve();
+    let root = &*server.root;
+    let origin = root.join("origin");
+    fs::create_dir(&origin).unwrap();
+    git(&origin, &["init", "-q", "--initial-branch=main"]);
+    let commit = |text: &str, large: Option<usize>| {
+        fs::write(origin.join(".sentinel.yml"), text).unwrap();
+        match large {
+            Some(bytes) => {
+                let mut noise = vec![0; bytes];
+                fs::File::open("/dev/urandom")
+                    .unwrap()
+                    .read_exact(&mut noise)
+                    .unwrap();
+                fs::write(origin.join("large"), noise).unwrap();
+            }
+            None => drop(fs::remove_file(origin.join("large"))),
+        }
+        git(&origin, &["add", "-A"]);
+        git(&origin, &["commit", "-qm", text]);
+        git(&origin, &["rev-parse", "HEAD"])
+    };
+    commit("large", Some(8 << 20));
+    let passed = commit("passed", None);
+    let newest = commit("newest", None);
+    git(root, &["clone", "-q", "--bare", "origin", "origin.git"]);
+    let read = |name: &str, sha: &str| {
+        let dir = work(root, name);
+        let found = fetch_limit_scope(LIMIT, || {
+            file_at(
+                &dir,
+                &access.binding.remote,
+                Some(&access),
+                sha,
+                Some(MAIN),
+                ".sentinel.yml",
+                4096,
+                BUDGET,
+            )
+        });
+        (found, packs(&dir))
+    };
+    let (found, held) = read("newest", &newest);
+    assert_eq!(found.unwrap().bytes, b"newest");
+    assert!(held < 1 << 20, "{held}");
+
+    // Its file is small, and the history that has to come with it is not.
+    let (found, held) = read("passed", &passed);
+    assert_matches!(found, Err(Error::FetchLimit(LIMIT)));
+    assert!(held <= LIMIT, "{held}");
+
+    // The server leaves nothing out of the newest commit either: it does not know how.
+    let newest = commit("large again", Some(8 << 20));
+    let bare = root.join("origin.git");
+    git(&origin, &["push", "-q", bare.to_str().unwrap(), "main"]);
+    let (found, held) = read("tip", &newest);
+    assert_matches!(found, Err(Error::FetchLimit(LIMIT)));
+    assert!(held <= LIMIT, "{held}");
 }
 
 /// The workspace's own configuration stands for the server here, so that this runs without one.

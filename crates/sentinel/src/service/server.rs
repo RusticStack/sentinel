@@ -229,18 +229,20 @@ fn start(checked: Checked, link: TcpListener, api: TcpListener) -> Result<Runnin
         "workers pin this fingerprint with their enrollment"
     );
 
-    let resolver = Arc::new(
-        sentinel_intake::Resolver::new(
-            Arc::clone(&store),
-            Some(Arc::clone(&key)),
-            apps.clone(),
-            Arc::new(sentinel_intake::resolve::GitFetch),
-            Arc::new(sentinel_intake::GitLister),
-            data_dir.join("intake-work"),
-            sentinel_intake::resolve::Config::default(),
-        )
-        .map_err(|error| Error::runtime(format!("cannot prepare intake-work: {error}")))?,
-    );
+    let resolver = sentinel_intake::Resolver::new(
+        Arc::clone(&store),
+        Some(Arc::clone(&key)),
+        apps.clone(),
+        Arc::new(sentinel_intake::resolve::GitFetch),
+        Arc::new(sentinel_intake::GitLister),
+        data_dir.join("intake-work"),
+        sentinel_intake::resolve::Config::default(),
+    )
+    .map_err(|error| Error::runtime(format!("cannot prepare intake-work: {error}")))?;
+    let resolver = Arc::new(match objects.admission() {
+        Some(space) => resolver.with_space(Arc::clone(space)),
+        None => resolver,
+    });
     let intake = lanes::intake(&store, &resolver, controller.handle());
     let waker = intake.waker();
     let poll = lanes::poll(&store, &key, apps.clone(), data_dir.join("poll-work"))

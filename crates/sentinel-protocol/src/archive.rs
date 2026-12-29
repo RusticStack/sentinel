@@ -339,11 +339,11 @@ fn hide_below(path: &Path) -> io::Result<()> {
     if closed {
         fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o200))?;
     }
-    rustix::fs::lsetxattr(path, OPAQUE, b"y", rustix::fs::XattrFlags::empty())?;
+    let hidden = rustix::fs::lsetxattr(path, OPAQUE, b"y", rustix::fs::XattrFlags::empty());
     if closed {
         fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     }
-    Ok(())
+    Ok(hidden?)
 }
 
 #[cfg(not(unix))]
@@ -433,6 +433,26 @@ mod tests {
         packer.append_all(name, path).unwrap();
         packer.finish().unwrap();
         out
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_directory_that_takes_no_attribute_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        // The kernel gives user attributes to files and directories only.
+        let pipe = temp.path().join("pipe");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &pipe,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o400),
+            0,
+        )
+        .unwrap();
+        hide_below(&pipe).unwrap_err();
+        let mode = fs::symlink_metadata(&pipe).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o400);
     }
 
     fn time(path: &Path) -> SystemTime {

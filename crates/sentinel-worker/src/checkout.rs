@@ -44,6 +44,7 @@ fn map(error: sentinel_git::Error) -> Error {
         sentinel_git::Error::TooLarge(what) => {
             Error::Preparation(format!("{what} produced too much output"))
         }
+        error @ sentinel_git::Error::FetchLimit(_) => Error::Preparation(error.to_string()),
         sentinel_git::Error::UnsupportedPlatform => {
             Error::Preparation("git access requires a Unix host".into())
         }
@@ -302,7 +303,8 @@ pub fn checkout_extra(
                 cause:
                     sentinel_git::Cause::RefMissing
                     | sentinel_git::Cause::ObjectMissing
-                    | sentinel_git::Cause::Unadvertised,
+                    | sentinel_git::Cause::Unadvertised
+                    | sentinel_git::Cause::NotOnRef,
                 ..
             },
         ) if recorded => Err(Error::Preparation(format!(

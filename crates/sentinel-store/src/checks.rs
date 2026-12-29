@@ -1142,6 +1142,11 @@ fn delivery_content(
             "nobody says who made this tag, and a job could write to the repository",
         ),
         "pipeline_too_large" => ("Not run", "the pipeline file is over the size limit"),
+        "source_too_large" => (
+            "Not run",
+            "reading the commit takes more than the controller fetches",
+        ),
+        "commit_not_on_ref" => ("Not run", "the commit is no longer on its branch or tag"),
         "source_unavailable" => ("Not run", "no usable source credential exists"),
         "no_forge_association" => ("Not run", "the pull request has no forge association"),
         "pr_metadata" => ("Not run", "the pull request metadata is incomplete"),

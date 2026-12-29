@@ -79,6 +79,7 @@ A change is checked as a whole, recorded in the audit log and in force when the 
 | `storage.soft_percent`, `storage.hard_percent` | 80, 100 | Of a quota: where an organization is warned, and where its caches go and its artifacts are refused |
 | `storage.log_retention_secs`, `storage.artifact_retention_secs` | 14 and 90 days | The longest logs and artifacts are kept; 1 hour to 366 days |
 | `storage.run_artifact_bytes` | 16 GiB | Artifacts one run may store; 1 MiB to 1 TiB |
+| `storage.source_fetch_bytes` | 512 MiB | What the controller fetches of a repository to read the pipeline of one commit; 16 MiB to 64 GiB. An SSH server that does not accept `GIT_PROTOCOL` can make it fetch a whole history ([sources](sources.md#two-transports-one-authority)) |
 
 What follows from the disk is not a setting: the space held back for metadata, the size of the shared cache, and how often either is looked after ([storage](architecture.md#data)).
 

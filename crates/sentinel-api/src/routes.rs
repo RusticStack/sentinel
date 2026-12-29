@@ -1555,7 +1555,11 @@ fn committed(
     request.resume_handler();
     let found = found.map_err(|error| match error {
         Uncommitted::NoRef => refused("ref_missing", format!("the repository has no {ref_name}")),
-        Uncommitted::NotOnRef => refused(
+        Uncommitted::NotOnRef
+        | Uncommitted::Git(Git::Remote {
+            cause: Cause::NotOnRef,
+            ..
+        }) => refused(
             "commit_not_on_ref",
             format!("the commit is not among the newest ones of {ref_name}; name the ref it is on"),
         ),
@@ -1566,6 +1570,11 @@ fn committed(
         Uncommitted::Git(Git::TooLarge(_)) => {
             refused("too_large", "the pipeline file is over the size limit")
         }
+        Uncommitted::Git(error @ Git::FetchLimit(_)) => refused("too_large", error.to_string()),
+        Uncommitted::Git(Git::Io(e)) if e.kind() == std::io::ErrorKind::StorageFull => err(
+            ErrorCode::StorageFull,
+            "the controller's disk is too full to read a repository",
+        ),
         Uncommitted::Git(Git::Remote {
             cause: Cause::Auth, ..
         }) => refused(

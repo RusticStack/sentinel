@@ -150,12 +150,14 @@ A delivery is `dispatched`, `ignored` (understood, nothing to do) or `failed`. I
 | `ref_not_allowed` | The source does not allow this ref |
 | `binding_revoked`, `access_removed` | The repository was removed here, or GitHub no longer gives access to it |
 | `destination_refused` | The deployment no longer approves this Git server |
+| `commit_not_on_ref` | A force push took the commit off its branch before it was read, and the Git server gives out only what a branch or tag holds. The newer push has its own delivery |
+| `source_too_large` | Reading the commit takes more than `storage.source_fetch_bytes` ([configuration](configuration.md#settings)). On an SSH server of your own, [set `AcceptEnv GIT_PROTOCOL`](sources.md#two-transports-one-authority); otherwise raise the setting |
 | `source_unavailable` | The stored credential cannot be used: enter it again |
 | `tenant_suspended` | A platform administrator suspended the tenant |
 | `no_forge_association`, `pr_metadata` | A pull request arrived for a repository that was not added from GitHub, or without its details |
-| `resolution_attempts` | A server was unreachable too long. Push again, or start the run by hand |
+| `resolution_attempts` | A server was unreachable too long, or the controller's disk was too full for 6 hours. Push again, or start the run by hand |
 
-While a delivery is being retried its reason is the fault, for example `source_unreachable`, `github_unavailable`, `registry_unreachable` or `merge_pending`.
+While a delivery is being retried its reason is the fault, for example `source_unreachable`, `github_unavailable`, `registry_unreachable`, `merge_pending` or `storage_full`, when the controller's disk is too full to read a repository.
 
 ## Bounds and retention
 

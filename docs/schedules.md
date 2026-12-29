@@ -61,5 +61,6 @@ Every time runs at most once, also across a restart. After a downtime only the n
 | `ref_missing`, `ref_not_allowed` | The ref is gone, or the repository does not allow it |
 | `artifact_class_unknown` | The pipeline names an artifact class that does not exist |
 | `app_permission` | A job declares a permission the GitHub App does not have. The detail says how to [grant it](github-app.md#let-jobs-write) |
-| `source_unreachable`, `github_unavailable` | It was tried again every two minutes, eight times |
+| `source_too_large` | Reading the commit takes more than the controller fetches ([deliveries](intake.md)) |
+| `source_unreachable`, `github_unavailable`, `storage_full` | It was tried again every two minutes, eight times |
 | `superseded` | The next time came before this one could start |
