@@ -390,6 +390,27 @@ export interface StorageOfRepositories {
   repos: { id: string; name: string; logs: number; artifacts: number; shared_cache: number | null }[];
 }
 
+/** What became of the backups of one kind since the controller started, without those the command made. */
+export interface PastBackups {
+  last_success_ms: number | null;
+  last_backup: {
+    id: string;
+    took_ms: number;
+    metadata_bytes: number;
+    objects: number;
+    objects_copied: number;
+    object_bytes_copied: number;
+    /** Objects that were damaged or gone on the controller, so this backup lacks them. */
+    objects_corrupt: number;
+    objects_missing: number;
+    log_bytes_copied: number;
+    /** Other accounts of that machine can read the directory. */
+    target_open_to_others: boolean;
+  } | null;
+  last_failure_ms: number | null;
+  last_failure: string | null;
+}
+
 export interface Backups {
   configured: boolean;
   scheduler?: {
@@ -399,23 +420,8 @@ export interface Backups {
     running: boolean;
     stored_bytes: number | null;
     same_disk: boolean | null;
-    last_success_ms: number | null;
-    last_backup: {
-      id: string;
-      took_ms: number;
-      metadata_bytes: number;
-      objects: number;
-      objects_copied: number;
-      object_bytes_copied: number;
-      /** Objects that were damaged or gone on the controller, so this backup lacks them. */
-      objects_corrupt: number;
-      objects_missing: number;
-      log_bytes_copied: number;
-      /** Other accounts of that machine can read the directory. */
-      target_open_to_others: boolean;
-    } | null;
-    last_failure_ms: number | null;
-    last_failure: string | null;
+    schedule: PastBackups;
+    by_hand: PastBackups;
   };
   backups: {
     id: string;

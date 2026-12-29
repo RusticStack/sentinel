@@ -226,6 +226,32 @@ test("a pool is created, given to an organization and withdrawn", async ({ page,
   expect((await fake("changes")).at(-1).body).toEqual({ placement_order: "priority" });
 });
 
+test("the organization for a pool is neither typed nor chosen until it is known which", async ({ page, fake }) => {
+  await page.goto("/platform/pools");
+  await fake("slow", { match: "/admin/tenants", ms: 1500 });
+  await page.getByRole("button", { name: /^Change who may use/ }).first().click();
+  const dialog = page.getByRole("dialog", { name: /^Who may use/ });
+  await expect(dialog.getByText("Let another one use it")).toBeVisible();
+  expect(await dialog.locator("input, select").count()).toBe(0);
+  await expect(dialog.getByRole("button", { name: "Allow" })).toBeDisabled();
+  await expect(dialog.getByRole("combobox", { name: "Let another one use it" })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Allow" })).toBeEnabled();
+});
+
+test("a backup by hand that worked does not hide that the schedule's fail", async ({ page, fake }) => {
+  const HOUR = 3_600_000;
+  const past = { last_success_ms: null, last_backup: null, last_failure_ms: null, last_failure: null };
+  const scheduler = { target: "/mnt/backup/sentinel", interval_secs: 3000, keep: 24, running: false, stored_bytes: null, same_disk: false };
+  await fake("office", {
+    set: { backups: { configured: true, backups: [], scheduler: { ...scheduler, schedule: { ...past, last_failure_ms: Date.now() - 2 * HOUR, last_failure: "the disk is full" }, by_hand: { ...past, last_success_ms: Date.now() - HOUR } } } },
+  });
+  await page.goto("/platform/storage");
+  await expect(page.getByText("The schedule's last backup failed")).toBeVisible();
+  await expect(page.getByText("The disk is full.")).toBeVisible();
+  await expect(page.getByText(/None of the schedule has worked since the controller started\./)).toBeVisible();
+  await expect(page.getByText("The last backup by hand failed")).toHaveCount(0);
+});
+
 test("only what was changed of the limits is sent, after saying what goes", async ({ page, fake }) => {
   await page.goto("/platform/storage");
   const form = page.getByRole("form", { name: "Limits for everybody" });
@@ -273,6 +299,24 @@ test("Git servers and runner labels are added and removed one by one", async ({ 
   await page.getByRole("button", { name: "Offer it" }).click();
   await expect(page.getByRole("list", { name: "Runner labels" })).toContainText("sentinel-16vcpu-ubuntu-2404");
   expect((await fake("changes")).at(-1).body.runners.classes.at(-1)).toBe("sentinel-16vcpu-ubuntu-2404");
+});
+
+test("one organization after the other is opened as fast as its link appears", async ({ page }) => {
+  await page.goto("/platform/storage");
+  await expect(page.getByRole("table", { name: "Organizations by what they take" })).toBeVisible();
+  // By the page itself: a page follows the next so closely that parts of it are still on their way.
+  const missing = await page.evaluate(async () => {
+    const link = (name: string) => [...document.querySelectorAll<HTMLElement>("main a")].find((each) => each.textContent === name);
+    for (let round = 0; round < 40; round++) {
+      const name = round % 2 ? "All organizations" : "acme";
+      const end = performance.now() + 10_000;
+      while (!link(name) && performance.now() < end) await new Promise(requestAnimationFrame);
+      if (!link(name)) return `${name}, round ${round}`;
+      link(name)!.click();
+    }
+    return null;
+  });
+  expect(missing).toBeNull();
 });
 
 test("what takes the space is listed by organization, and each opens its repositories", async ({ page }) => {

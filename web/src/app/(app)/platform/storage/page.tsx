@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
-import type { Backups, PlatformStorage, StorageOfRepositories, StorageUsers } from "@/api/administration";
+import type { Backups, PastBackups, PlatformStorage, StorageOfRepositories, StorageUsers } from "@/api/administration";
 import { WithRail } from "@/components/page/layouts";
 import { Load, sentence } from "@/components/page/load";
 import { Fact, Facts, Section } from "@/components/page/section";
@@ -206,6 +206,16 @@ const columns: Column<Backup>[] = [
   { head: "Version", priority: 2, phone: "off", cell: ({ version }) => version },
 ];
 
+const Failed = ({ title, of }: { title: string; of: PastBackups }) =>
+  of.last_failure ? (
+    <Warning>
+      <p className="font-medium">{title}</p>
+      <p className="text-muted-foreground">
+        {sentence(of.last_failure)} {of.last_failure_ms ? <Ago ms={of.last_failure_ms} /> : null}
+      </p>
+    </Warning>
+  ) : null;
+
 async function BackupList() {
   const [backups, settings] = await Promise.all([read<Backups>("/api/v1/admin/backups").then(required), settingsOf()]);
   if (!backups.ok || !backups.value.configured || !backups.value.scheduler) {
@@ -225,32 +235,28 @@ async function BackupList() {
     );
   }
   const { scheduler, backups: list } = backups.value;
-  const { last_backup: last } = scheduler;
+  const { schedule, by_hand } = scheduler;
+  // What a restore would take: the newest that worked, whoever asked for it.
+  const last = ((by_hand.last_success_ms ?? 0) > (schedule.last_success_ms ?? 0) ? by_hand : schedule).last_backup;
   const keys = [...new Set(list.filter(({ key_required }) => key_required).flatMap(({ key_ids }) => key_ids))];
   const damaged = last ? last.objects_corrupt + last.objects_missing : 0;
   return (
     <Section title="Backups" aside={<BackUpNow running={scheduler.running} />}>
       <div className="flex max-w-[72ch] flex-col gap-2 px-(--gutter) pb-4 text-muted-foreground">
         <p>
-          {scheduler.last_success_ms ? (
+          {schedule.last_success_ms ? (
             <>
-              The last one that worked: <span className="text-foreground"><Ago ms={scheduler.last_success_ms} /></span>.
+              The schedule's last one that worked: <span className="text-foreground"><Ago ms={schedule.last_success_ms} /></span>.
             </>
           ) : (
-            "None has worked yet."
+            "None of the schedule has worked since the controller started."
           )}{" "}
           They go to <code className="font-mono text-xs break-all text-foreground">{scheduler.target}</code>.
         </p>
         {keys.length ? <p>To restore one you need the master key{keys.length > 1 ? `s ${keys.join(", ")}` : ` ${keys[0]}`} as well, which is not in the backup. Keep a copy somewhere else.</p> : null}
       </div>
-      {scheduler.last_failure ? (
-        <Warning>
-          <p className="font-medium">The last backup failed</p>
-          <p className="text-muted-foreground">
-            {sentence(scheduler.last_failure)} {scheduler.last_failure_ms ? <Ago ms={scheduler.last_failure_ms} /> : null}
-          </p>
-        </Warning>
-      ) : null}
+      <Failed title="The schedule's last backup failed" of={schedule} />
+      <Failed title="The last backup by hand failed" of={by_hand} />
       {damaged ? (
         <Warning>
           <p className="font-medium">The last backup lacks {count(damaged, "object")}</p>

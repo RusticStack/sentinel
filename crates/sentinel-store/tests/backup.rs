@@ -1277,7 +1277,7 @@ fn takes_a_backup_within(scheduler: &Arc<backup::Scheduler>, wait: Duration) -> 
     let deadline = std::time::Instant::now() + wait;
     let mut taken = false;
     while std::time::Instant::now() < deadline {
-        if !scheduler.status()["last_success_ms"].is_null() {
+        if !scheduler.status()["schedule"]["last_success_ms"].is_null() {
             taken = true;
             break;
         }
@@ -1334,6 +1334,39 @@ fn a_restarted_scheduler_takes_an_overdue_backup_at_once_and_waits_for_a_recent_
     let id = backup::list(&fresh.target()).unwrap().pop().unwrap();
     fs::write(fresh.target().join(id).join("backup.json"), b"not json").unwrap();
     assert!(takes_a_backup(&scheduler(&fresh)));
+}
+
+#[test]
+fn a_backup_by_hand_that_works_leaves_the_failure_of_the_schedule_in_the_status() {
+    use backup::Control;
+    let f = fixture();
+    // A file where the directory belongs: the one that is due at the start fails.
+    fs::write(f.target(), b"").unwrap();
+    let scheduler = scheduler(&f);
+    let handle = scheduler.start().unwrap();
+    let until = |kind: &str, what: &str| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let status = scheduler.status();
+            if !status[kind][what].is_null() {
+                return status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no {what} of {kind}: {status}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    until("schedule", "last_failure");
+    fs::remove_file(f.target()).unwrap();
+    assert!(scheduler.trigger());
+    let status = until("by_hand", "last_success_ms");
+    scheduler.stop();
+    handle.join().unwrap();
+    assert!(status["schedule"]["last_failure"].is_string(), "{status}");
+    assert!(status["schedule"]["last_success_ms"].is_null(), "{status}");
+    assert!(status["by_hand"]["last_failure"].is_null(), "{status}");
 }
 
 /// Makes one as the scheduler does and names it `id`, so that the next one need not wait for another second.
