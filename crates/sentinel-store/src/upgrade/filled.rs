@@ -114,6 +114,16 @@ fn fill(store: &Store, dir: &std::path::Path) {
                 pipelines: vec![None, Some("docs".into())],
             };
             pushed.keep(tx)?;
+            let followed = crate::on_github::At {
+                pull: 0,
+                closed: false,
+                head: SHA,
+                ref_name: "refs/heads/main",
+                subject: Some("Build it"),
+                author: Some("owner"),
+                at: NOW,
+            };
+            crate::on_github::follow(tx, repo, &followed)?;
             for job in runs::create_run(tx, tenant, repo, RunId::new(), &spec, NOW)? {
                 let digest = format!("sha256:{}", "a".repeat(64));
                 runs::resolve_image(tx, tenant, job, &digest, "linux/amd64")?;
@@ -249,6 +259,7 @@ fn an_upgrade_keeps_every_row_even_of_a_table_it_rebuilds() {
         "attempts",
         "approvals",
         "retention_changes",
+        "github_commits",
     ] {
         let filled = before
             .iter()
@@ -320,6 +331,62 @@ fn every_frozen_schema_upgrades_with_rows_in_it() {
         drop(open_with(&path, Durability::Normal, schema::MIGRATIONS).unwrap());
         assert_sound(&Connection::open(&path).unwrap());
     }
+}
+
+#[test]
+fn an_upgrade_follows_the_commits_that_kept_deliveries_tell_of() {
+    let at = schema::MIGRATIONS
+        .iter()
+        .position(|sql| sql.contains("CREATE TABLE github_commits"))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = path(&dir);
+    drop(open_with(&path, Durability::Normal, &schema::MIGRATIONS[..at]).unwrap());
+    let conn = Connection::open(&path).unwrap();
+    load(&conn, &std::fs::read_to_string(saved(at)).unwrap());
+    let deliver = |n: u8, event: &str, ref_name: &str, sha: &str| {
+        conn.execute(
+            "INSERT INTO webhook_deliveries(id, tenant_id, repo_id, provider, external_id, event, ref_name, old_sha,
+                new_sha, state, received_ms, authentication, subject)
+             SELECT ?1, tenant_id, id, 'github', ?2, ?3, ?4, ?5, ?5, 0, ?2, 2, 'Sign' FROM repos",
+            rusqlite::params![[n; 16], n, event, ref_name, sha],
+        )
+        .unwrap();
+    };
+    for n in 1..=25u8 {
+        deliver(n, "push", "refs/heads/main", &format!("{n:040x}"));
+    }
+    deliver(30, "push", "refs/heads/spike", &"a".repeat(40));
+    deliver(31, "push", "refs/heads/main", &"0".repeat(40));
+    for (n, number, action, head) in [
+        (40, 7, "opened", "b"),
+        (41, 7, "synchronize", "c"),
+        (42, 8, "opened", "d"),
+        (43, 8, "closed", "d"),
+    ] {
+        deliver(n, "pull_request", "refs/heads/main", &"e".repeat(40));
+        conn.execute(
+            "INSERT INTO pr_deliveries(delivery_id, tenant_id, repo_id, number, action, head_ref, head_sha,
+                head_repo_id, base_ref, base_sha)
+             SELECT ?1, tenant_id, id, ?2, ?3, 'topic', ?4, 1, 'main', ?5 FROM repos",
+            rusqlite::params![[n; 16], number, action, head.repeat(40), "f".repeat(40)],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    drop(open_with(&path, Durability::Normal, schema::MIGRATIONS).unwrap());
+    let conn = Connection::open(&path).unwrap();
+    assert_sound(&conn);
+    let followed: Vec<(i64, String)> = conn
+        .prepare("SELECT pull, head_sha FROM github_commits ORDER BY pull, at_ms")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let pushes = (6..=25).map(|n| (0, format!("{n:040x}")));
+    let expected: Vec<(i64, String)> = pushes.chain([(7, "c".repeat(40))]).collect();
+    assert_eq!(followed, expected);
 }
 
 /// The bytes of the first schema's database are those of the build before approvals.

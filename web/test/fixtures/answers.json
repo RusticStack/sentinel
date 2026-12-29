@@ -3014,5 +3014,33 @@
     "module": "sources",
     "request": "/tenants/acme/repos/{repository}/deliveries?limit=5",
     "type": "Deliveries"
+  },
+  {
+    "answer": {
+      "commits": [
+        {
+          "at_ms": 1798547453530,
+          "author": "dana",
+          "on_github": [
+            {
+              "app": "GitHub Actions",
+              "completed_ms": 1798547453530,
+              "conclusion": "success",
+              "name": "macos",
+              "started_ms": 1798547393530,
+              "status": "completed",
+              "url": "https://github.com/account/widget/actions/runs/1/job/3"
+            }
+          ],
+          "pr": 7,
+          "ref": "signing",
+          "sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "subject": "Sign the build"
+        }
+      ]
+    },
+    "module": "sources",
+    "request": "/tenants/acme/repos/{repository}/on-github",
+    "type": "OnlyOnGithub"
   }
 ]

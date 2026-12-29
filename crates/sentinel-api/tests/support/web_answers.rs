@@ -169,6 +169,11 @@ const READS: &[(&str, &str, &str)] = &[
         "Deliveries",
         "/tenants/acme/repos/{repository}/deliveries?limit=5",
     ),
+    (
+        "sources",
+        "OnlyOnGithub",
+        "/tenants/acme/repos/{repository}/on-github",
+    ),
 ];
 
 /// What a type can say of a value: its fields and their kinds, not which text or number it is.
@@ -304,6 +309,18 @@ impl World {
                         before: UnixMillis(now - 2 * 86_400_000),
                     },
                     UnixMillis(now),
+                )?;
+                tx.execute(
+                    "INSERT INTO github_commits(tenant_id, repo_id, pull, head_sha, ref_name, subject, author, at_ms)
+                     VALUES (?1, ?2, 7, ?3, 'signing', 'Sign the build', 'dana', ?4)",
+                    (tenant.as_bytes(), app.as_bytes(), "e".repeat(40), now),
+                )?;
+                tx.execute(
+                    "INSERT INTO github_checks(tenant_id, repo_id, head_sha, suite_id, name, check_id, app,
+                        status, conclusion, started_ms, completed_ms, url, seen_ms)
+                     VALUES (?1, ?2, ?3, 1, 'macos', 3, 'GitHub Actions', 'completed', 'success', ?4 - 60000, ?4,
+                        'https://github.com/account/widget/actions/runs/1/job/3', ?4)",
+                    (tenant.as_bytes(), app.as_bytes(), "e".repeat(40), now),
                 )?;
                 Ok(())
             })

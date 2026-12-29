@@ -36,7 +36,8 @@ const QUIET_TABLES: &[&str] = &[
     "github_events",
     "github_refresh",
     "github_member_checks",
-    "github_checks",
+    // One that comes is seen with its first check, and one that leaves with the next news.
+    "github_commits",
     "source_bindings",
     "source_intake_tokens",
     "source_audit",
@@ -323,6 +324,22 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
     ),
     ("attempt_failures", &["run_id", "attempt_id", "tenant_id"]),
     ("repo_days", &["repo_id", "pipeline", "day"]),
+    (
+        "github_checks",
+        &[
+            "tenant_id",
+            "repo_id",
+            "head_sha",
+            "suite_id",
+            "name",
+            "app",
+            "started_ms",
+            "completed_ms",
+            "url",
+            "seen_ms",
+            "kept",
+        ],
+    ),
     (
         "pools",
         &["id", "name", "kind", "owner_tenant_id", "created_ms"],
