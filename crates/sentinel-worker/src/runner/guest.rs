@@ -130,6 +130,7 @@ impl Plan {
             self.worker,
             self.attempt,
             self.image.as_str(),
+            None,
             self.limits,
             &work,
             &[],

@@ -1,5 +1,9 @@
 import { ARM_WORKER, DRAINING_WORKER, HIDDEN_WORKER, REMOTE_WORKER } from "../fake/office.ts";
+import type { Page } from "@playwright/test";
 import { expect, test } from "./base.ts";
+
+/** An answer to one of the questions about a machine that is added. */
+const question = (page: Page, about: "network" | "root", answer: "Yes" | "No") => page.getByRole("group", { name: about === "network" ? /use the network/ : /get root/ }).getByRole("radio", { name: new RegExp(`^${answer}`) });
 
 test("workers are listed once with their state and load, and what no worker can run stands above them", async ({ page }) => {
   await page.goto("/workers");
@@ -124,6 +128,24 @@ test.describe("as a platform administrator", () => {
     await expect(page.getByRole("row", { name: /build-1/ })).toContainText(left);
   });
 
+  test("a machine where others have root is marked, and everybody who may use it sees that", async ({ page, fake }) => {
+    await page.goto("/workers/add");
+    await question(page, "network", "No").check();
+    await expect(question(page, "root", "No")).toBeChecked();
+    await question(page, "root", "Yes").check();
+    await page.getByRole("button", { name: "Create command" }).click();
+    await expect(page.getByText("Waiting for the machine.")).toBeVisible();
+    expect((await fake("changes"))[0].body).toMatchObject({ exposed: true });
+    await page.goto(`/workers/${REMOTE_WORKER}`);
+    const root = page.getByRole("region", { name: "Other people can get root on this machine" });
+    await root.getByRole("button", { name: "Change to yes" }).click();
+    await expect(page.getByText("build-1 keeps nothing readable between jobs from now on.")).toBeVisible();
+    await expect(root.getByRole("button", { name: "Change to no" })).toBeVisible();
+    expect((await fake("changes")).at(-1)).toMatchObject({ method: "PUT", body: { exposed: true } });
+    await page.goto("/workers");
+    await expect(page.getByRole("row", { name: /build-1/ })).toContainText("Others can get root");
+  });
+
   test("a refused drain says that nothing changed", async ({ page, fake }) => {
     await page.goto(`/workers/${DRAINING_WORKER}`);
     await fake("break", { match: "/undrain", status: 429, body: { code: "rate_limited", message: "controller busy; retry" } });
@@ -176,7 +198,7 @@ test.describe("as a platform administrator", () => {
     // Both answers have a price, so there is none before somebody gives it.
     const create = page.getByRole("button", { name: "Create command" });
     await expect(create).toBeDisabled();
-    await page.getByRole("radio", { name: /^Yes/ }).check();
+    await question(page, "network", "Yes").check();
     await create.click();
     const proof = page.getByRole("dialog", { name: "Confirm that it is you" });
     await proof.getByLabel("Your password").fill("correct horse");
@@ -212,7 +234,7 @@ test.describe("as a platform administrator", () => {
   test("a machine that does not come within a minute gets help", async ({ page }) => {
     await page.clock.install();
     await page.goto("/workers/add");
-    await page.getByRole("radio", { name: /^No/ }).check();
+    await question(page, "network", "No").check();
     await page.getByRole("button", { name: "Create command" }).click();
     await expect(page.getByText("Waiting for the machine.")).toBeVisible();
     await expect(page.getByText("Nothing has come from the machine yet.")).toHaveCount(0);
@@ -223,7 +245,7 @@ test.describe("as a platform administrator", () => {
   test("an unused command can be withdrawn, and one that expired is replaced", async ({ page, fake }) => {
     await page.goto("/workers/add");
     const create = async () => {
-      await page.getByRole("radio", { name: /^No/ }).check();
+      await question(page, "network", "No").check();
       await page.getByRole("button", { name: "Create command" }).click();
       await expect(page.getByText("Waiting for the machine.")).toBeVisible();
     };
@@ -243,7 +265,7 @@ test.describe("as a platform administrator", () => {
   test("a job that waits for the network answers the question", async ({ page, fake }) => {
     await fake("office", { everything: true });
     await page.goto("/workers/add");
-    await expect(page.getByRole("radio", { name: /^Yes/ })).toBeChecked();
+    await expect(question(page, "network", "Yes")).toBeChecked();
     await expect(page.getByRole("button", { name: "Create command" })).toBeEnabled();
   });
 
@@ -253,7 +275,7 @@ test.describe("as a platform administrator", () => {
     await expect(page.getByRole("heading", { level: 1 })).toContainText("No worker is connected, so nothing can run");
     await page.getByRole("link", { name: "Add a worker" }).click();
     await expect(page.getByText("It will run the jobs of acme and dana")).toBeVisible();
-    await page.getByRole("radio", { name: /^No/ }).check();
+    await question(page, "network", "No").check();
     await page.getByRole("button", { name: "Create command" }).click();
     await expect(page.getByRole("heading", { level: 1 })).toHaveText("Run this command on the machine");
     const paths = (await fake("changes")).map(({ path }: { path: string }) => path);
@@ -262,7 +284,7 @@ test.describe("as a platform administrator", () => {
 
   test("wrong options are shown even when they are folded away", async ({ page }) => {
     await page.goto("/workers/add");
-    await page.getByRole("radio", { name: /^No/ }).check();
+    await question(page, "network", "No").check();
     await page.getByText("Limits, priority and expiry").click();
     await page.getByLabel("Priority").fill("900");
     await page.getByText("Limits, priority and expiry").click();

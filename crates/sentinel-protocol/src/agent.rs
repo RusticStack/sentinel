@@ -13,7 +13,10 @@
 use serde::{Deserialize, Serialize};
 
 /// Bumped on any change to these types; the agent states its own in [`Reply::Ready`].
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
+
+/// The word on the guest's kernel command line that says its third drive has a Docker engine, which the agent starts.
+pub const ENGINE_ARG: &str = "sentinel.engine";
 
 /// Guest paths, relative to the job root, where a step's secret files and environment file are delivered. The
 /// agent mounts a tmpfs on each at boot, so secret bytes never reach the guest's disk, and
@@ -76,6 +79,8 @@ pub enum Request {
     SignalAll {
         signal: i32,
     },
+    /// Answers `Done` once the guest's Docker engine answers, at once in a guest without one, or `Failed`.
+    Engine,
     /// Kills every process except the agent: what earlier steps left running. Answers `Done` once they are gone.
     KillStrays,
     /// Answers `OomKills` with the guest kernel's OOM-kill count.

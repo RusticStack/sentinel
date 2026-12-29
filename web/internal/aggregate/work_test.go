@@ -88,6 +88,10 @@ func TestThePagesGetThePartsTheyNameAndNoOthers(t *testing.T) {
 		if request.URL.Query().Get("tenant") != "acme" {
 			t.Errorf("%s is not narrowed", request.URL)
 		}
+		// The page counts what fails, and only this order comes with the count.
+		if strings.HasSuffix(request.URL.Path, "/summary") && request.URL.Query().Get("order") != "standing" {
+			t.Errorf("%s does not begin with what fails", request.URL)
+		}
 	}
 
 	_, some, _ := ask(t, front.URL+"/work?of=day,nonsense", nil)

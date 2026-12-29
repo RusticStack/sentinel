@@ -173,6 +173,7 @@ mod tests {
             locks: Vec::new(),
             repeatable: false,
             may_fail: false,
+            docker: false,
             secrets: Vec::new(),
             registry_auth: None,
             permissions: Vec::new(),
@@ -183,6 +184,7 @@ mod tests {
             submodules: None,
             lfs: false,
             checkouts: Vec::new(),
+            services: Vec::new(),
             reuse: Some(Reuse {
                 inputs: vec!["Cargo.lock".into()],
                 paths: vec!["target".into()],

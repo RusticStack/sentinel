@@ -378,6 +378,8 @@ interface HostSize {
 
 export interface HostView {
   approved: HostPolicy;
+  /** People other than its operator can get root on the machine, so it keeps nothing readable between jobs. */
+  exposed: boolean;
   reported: HostSize;
   effective: HostSize;
   reserved: HostSize;

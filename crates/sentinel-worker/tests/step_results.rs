@@ -195,6 +195,7 @@ fn run_with(
         reuse_fresh: false,
         cache_budget_bytes: sentinel_cache::gc::DEFAULT_BUDGET_BYTES,
         mirrors: None,
+        open: None,
         prepare_hold: None,
         network: sentinel_worker::podman::Network::None,
         runtime: isolation::runtime().unwrap_or_default(),
@@ -221,6 +222,7 @@ fn run_with(
         let _ = sentinel_worker::sandbox::remove(&worker_dir, attempt, &store);
         panic!("the attempt did not end: the worker is stuck on what the job left");
     };
+    isolation::put_away(attempt, &store);
     assert_eq!(
         fs::read_dir(worker_dir.join("workspaces")).unwrap().count(),
         0,
@@ -624,6 +626,77 @@ fn a_step_that_may_fail_may_use_up_its_own_time_but_not_the_jobs() {
 "#,
     );
     assert_eq!(ran.failure().0, FailureClass::ExecutionTimeout);
+}
+
+/// Also without a network, and also after a step whose timeout ended every process of the guest.
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn a_job_that_asks_for_docker_has_an_engine_in_every_step() {
+    isolation::require();
+    let pulled = Command::new("podman")
+        .args(["pull", "-q", sentinel_worker::microvm::ENGINE_IMAGE])
+        .status()
+        .unwrap();
+    assert!(pulled.success());
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        r#"    docker: true
+    steps:
+      - {id: image, run: 'tar -c /bin /lib /lib64 | docker import - local'}
+      - {id: use, run: 'test "$(docker run --rm local /bin/echo hi)" = hi'}
+      - {id: slow, run: 'docker run --rm local /bin/sleep 60', timeout: 3s, may_fail: true}
+      - {id: again, run: 'test -z "$(docker ps -aq)" && docker run --rm local /bin/true'}
+"#,
+    );
+    assert_eq!(ran.verdict, Verdict::AllowedFailure, "{:?}", ran.summary);
+}
+
+/// The engine answered before the first step, so a job that has none later has broken it. That is no fault of the
+/// worker's, which would run the job again, and a step without Docker does not mind.
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn a_job_that_breaks_its_docker_engine_fails_by_itself() {
+    isolation::require();
+    let pulled = Command::new("podman")
+        .args(["pull", "-q", sentinel_worker::microvm::ENGINE_IMAGE])
+        .status()
+        .unwrap();
+    assert!(pulled.success());
+    let broken = |then: &str| {
+        let temp = tempfile::tempdir().unwrap();
+        run_steps(
+            temp.path(),
+            &format!(
+                r#"    docker: true
+    steps:
+      - {{id: break, run: 'rm -rf /run/sentinel-engine/bin; kill -9 $(pidof dockerd); sleep 1'}}
+      - {{id: plain, run: 'echo fine'}}
+{then}"#
+            ),
+        )
+    };
+    let ran = broken("");
+    assert_eq!(ran.verdict, Verdict::Passed, "{:?}", ran.summary);
+    // One that hangs holds the step's request, but not for so long that the worker gives the guest up.
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        r#"    docker: true
+    steps:
+      - {id: hang, run: 'kill -STOP $(pidof dockerd)'}
+      - {id: use, run: 'docker version', timeout: 3s, may_fail: true}
+      - {id: again, run: 'docker version'}
+"#,
+    );
+    assert_eq!(ran.verdict, Verdict::AllowedFailure, "{:?}", ran.summary);
+    let ran = broken("      - {id: use, run: 'docker version'}\n");
+    assert_eq!(
+        ran.failure().0,
+        FailureClass::CommandFailed,
+        "{:?}",
+        ran.summary
+    );
 }
 
 #[test]

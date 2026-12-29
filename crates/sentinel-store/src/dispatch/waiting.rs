@@ -249,6 +249,10 @@ impl WaitReason {
                 }
                 text
             }
+            Self::RuntimeMissing { runtime, .. } if C(*runtime as u64).contains(C::DOCKER) => {
+                "no worker can give a job a Docker engine, which takes KVM on an amd64 machine"
+                    .into()
+            }
             Self::RuntimeMissing { runtime, .. } => {
                 let (os, isolation) = runtime_names(*runtime);
                 format!(

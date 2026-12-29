@@ -132,7 +132,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 | `GET /events?tenant` | signed in | Event stream of what changed in the lists, for everything you may read or one organization |
 | `GET /runs/{id}/wait?since&timeout_ms` | read | Long poll → `{version, changed, finished, run}`; without `since` it answers at once |
 | `GET /runs/{id}/pipeline` | read | The compiled pipeline it runs, `sentinel.explain/1`, with names of secrets only |
-| `GET /runs/{id}/sources` | read | The commit of every checkout of every job, and the digest of every job's image |
+| `GET /runs/{id}/sources` | read | The commit of every checkout of every job, and the digest of the image of every job and of its services (`service` has its name) |
 | `POST /runs/{id}/cancel` | run, `runs:write` | Cancel all of it |
 | `POST /jobs/{id}/cancel` | run, `runs:write` | → `terminal`, `requested` or `alreadyterminal` |
 | `POST /jobs/{id}/rerun` | run, `runs:write` | A new attempt of a finished job. Jobs after it that were skipped are decided again. `conflict` while it runs |
@@ -195,7 +195,7 @@ The secrets a job was given are blanked in every log. The bundle also blanks tex
 
 | Route | Who | |
 |---|---|---|
-| `GET /attempts/{id}/steps` | read | Outcome, exit code and duration of each step (`allowed` says how a step with the outcome `allowed_failure` ended), and how long checkout, image and container took |
+| `GET /attempts/{id}/steps` | read | Outcome, exit code and duration of each step (`allowed` says how a step with the outcome `allowed_failure` ended), how long checkout, image and container took, and in `services_ended` the [services](pipeline-schema.md#services-services) that ended before the job did |
 | `GET /attempts/{id}/summary` | read, `cache:read` | What each [cache](cache.md#see-whether-it-helps) did |
 | `GET /tenants/{slug}/repos/{name}/durations?runs&job` | read | Median and 95th percentile of each job over the newest runs (100, at most 500). With `job`, also the single values |
 | `GET /tenants/{slug}/repos/{name}/compare?base&head` | read | Two attempts of the same job side by side, and the difference |
@@ -363,7 +363,7 @@ When no machine fits, waiting does not help, and the reason says what was asked 
 | `no_worker` | There is none at all; `pools` counts the pools |
 | `arch_mismatch` | `arch`, and `have`: those there are |
 | `label_missing` | `labels` asked, `nowhere`: those no machine has, and `closest`: `{id, name, lacks}`, the machine that lacks the fewest. The label `egress` stands for the network |
-| `runtime_missing` | `os` and `isolation` asked, and `have` |
+| `runtime_missing` | `os`, `isolation` and `docker` asked, and `have` |
 | `no_matching_worker` | `cpu_millis` and `memory_bytes` asked, `closest` with its own, and `cpu_short` and `memory_short` between the two |
 | `disk_short` | `disk_bytes` asked. Platform admins also get `disk_short` and `closest` in the same way |
 
@@ -397,12 +397,13 @@ Platform admin.
 | `GET /admin/workers?pool` | Every machine with its limits, size and version |
 | `GET /admin/workers/{wrk}/policy` | Limits you set, what it reports, what it is offered |
 | `PUT /admin/workers/{wrk}/policy` | `{cpu_millis?, memory_bytes?, disk_bytes?, priority?}` replaces all of it. Step-up |
+| `PUT /admin/workers/{wrk}/exposed` | `{exposed}`: whether [other people can get root](workers.md#a-machine-where-others-have-root) on it. Step-up |
 | `POST /admin/workers/{wrk}/uninstall` | Finish its jobs, then remove it. Step-up |
 | `GET /admin/placement` | Which machine gets the next job, and why |
 | `GET /admin/worker-setup` | Whether machines can be added, and what is missing |
 | `GET /admin/worker-enrollments?pool&before&limit` | |
 | `GET /admin/worker-enrollments/{tok}` | How far one is |
-| `POST /admin/worker-enrollments` | `{pool, name?, lifetime_ms?, cpu_millis?, memory_bytes?, disk_bytes?, priority?}` → the `command` to paste, with a `secret` shown once. Step-up |
+| `POST /admin/worker-enrollments` | `{pool, name?, lifetime_ms?, cpu_millis?, memory_bytes?, disk_bytes?, priority?, exposed?}` → the `command` to paste, with a `secret` shown once. Step-up |
 | `DELETE /admin/worker-enrollments/{tok}` | Withdraw an unused one |
 
 [GitHub Apps](github-app.md#http-contract) are made in a browser:

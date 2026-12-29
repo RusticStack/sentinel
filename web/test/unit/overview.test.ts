@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Work } from "../../src/api/aggregate.ts";
-import { firstOf, isSlower, type Need, needsOf, sentenceOf } from "../../src/features/overview/needs.ts";
+import { firstOf, isSlower, type Need, needsOf, sentenceOf, unseenOf } from "../../src/features/overview/needs.ts";
 
 let clock = 0;
 const run = (id: string, state: string, branch: string, extra = {}) => ({
@@ -24,6 +24,13 @@ test("a main branch that is red is listed once, also when its run is not in hand
   const both = needsOf(work({ mine: page(red), failed: [page(red)], repositories }));
   assert.deepEqual(both.map(({ key }) => key), ["a"]);
   assert.deepEqual(needsOf(work({ repositories })).map((need) => need.kind === "failed" && need.run), [null]);
+});
+
+test("the sentence counts every branch that is red, also those whose rows are not in hand", () => {
+  const red = ["a", "b"].map((id) => repository(id, { state: "failed", repository: { tenant: "acme", name: id } }));
+  const of = work({ repositories: { ok: true, value: { repositories: red, total: 90, next: null, standing: { failing: 30, not_failing: 60, none: 0, unread: 0 } } } });
+  assert.equal(unseenOf(of), 28);
+  assert.equal(sentenceOf(needsOf(of), null, false, unseenOf(of)), "30 runs failed");
 });
 
 test("jobs that waiting will not start are one entry for their run", () => {

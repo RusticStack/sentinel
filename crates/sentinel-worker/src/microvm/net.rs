@@ -290,7 +290,8 @@ pub fn interface() -> serde_json::Value {
 /// restore, the snapshot's directory at `/snap`; the VM's own files (scratch disk, sockets, configuration) are
 /// the directory itself. Every path a snapshot saves is therefore the same in every VM and independent of where
 /// the worker's data directory is.
-/// Arguments: the VM directory, the kernel, the initramfs, the guest image, the snapshot directory (or `-`),
+/// Arguments: the VM directory, the kernel, the initramfs, the guest image, the Docker engine's image and the
+/// snapshot directory (each or `-`),
 /// then the VMM binary and its arguments.
 const NETNS_SCRIPT: &str = r#"#!/bin/sh
 set -eu
@@ -298,8 +299,9 @@ dir=$1
 kernel=$2
 initrd=$3
 image=$4
-snap=$5
-shift 5
+engine=$5
+snap=$6
+shift 6
 PATH="$PATH:/usr/sbin:/sbin"
 if [ -f "$dir/egress.nft" ]; then
 	echo "$$" > "$dir/netns.pid.tmp"
@@ -322,6 +324,10 @@ jail_file "$kernel" kernel
 jail_file "$initrd" initrd
 jail_file "$image" image.ext4
 mount -o remount,bind,ro "$dir/image.ext4" 2>/dev/null || true
+if [ "$engine" != "-" ]; then
+	jail_file "$engine" engine.ext4
+	mount -o remount,bind,ro "$dir/engine.ext4" 2>/dev/null || true
+fi
 # Plain mkdir: a VM directory removed under this script (a worker killed during the start, then recovered) must
 # stay removed, and mkdir -p would make it again.
 mkdir "$dir/dev" "$dir/dev/net"

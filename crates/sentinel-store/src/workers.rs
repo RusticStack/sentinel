@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_auth::secret::{Digest, Secret};
 use sentinel_core::{PoolId, TokenId, UnixMillis, UserId, WorkerId};
@@ -75,6 +77,7 @@ pub struct Worker {
     pub software: Option<String>,
     pub policy: HostPolicy,
     pub uninstall_requested: Option<UnixMillis>,
+    pub exposed: bool,
 }
 
 pub struct Enrollment {
@@ -91,6 +94,8 @@ pub struct EnrollmentTerms {
     pub pool: PoolId,
     pub lifetime_ms: i64,
     pub policy: HostPolicy,
+    /// Other people can get root on the machine; see [`set_exposed`].
+    pub exposed: bool,
 }
 
 pub fn issue_enrollment(
@@ -107,6 +112,7 @@ pub fn issue_enrollment(
             pool,
             lifetime_ms,
             policy: HostPolicy::default(),
+            exposed: false,
         },
         now,
     )
@@ -123,6 +129,7 @@ pub fn issue_enrollment_with(
         pool,
         lifetime_ms,
         policy,
+        exposed,
     } = terms;
     if !(1..=MAX_ENROLLMENT_MS).contains(&lifetime_ms) {
         return Err(Error::InvalidInput("enrollment lifetime"));
@@ -138,8 +145,8 @@ pub fn issue_enrollment_with(
     let secret = Secret::generate();
     let expires = UnixMillis(now.0.saturating_add(lifetime_ms));
     tx.prepare_cached("INSERT INTO worker_enrollments(token_digest, id, pool_id, created_by, created_ms, expires_ms,
-                cpu_ceiling_millis, memory_ceiling_bytes, disk_ceiling_bytes, priority)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)")?.execute(
+                cpu_ceiling_millis, memory_ceiling_bytes, disk_ceiling_bytes, priority, exposed)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)")?.execute(
         params![
             secret.digest().0,
             id.as_bytes(),
@@ -150,7 +157,8 @@ pub fn issue_enrollment_with(
             policy.cpu_millis,
             policy.memory_bytes,
             policy.disk_bytes,
-            policy.priority
+            policy.priority,
+            exposed
         ],
     )?;
     audit_about(
@@ -396,10 +404,10 @@ pub fn redeem(
         return Err(Error::InvalidInput("worker name"));
     }
     let digest = presented.digest();
-    let terms: Option<(PoolBytes, HostPolicy, Option<i64>)> = tx
+    let terms: Option<(PoolBytes, HostPolicy, Option<i64>, bool)> = tx
         .prepare_cached(
             "SELECT pool_id, cpu_ceiling_millis, memory_ceiling_bytes, disk_ceiling_bytes,
-                    priority, redeemed_ms
+                    priority, redeemed_ms, exposed
              FROM worker_enrollments
              WHERE token_digest = ?1 AND revoked_ms IS NULL
                AND (redeemed_ms IS NOT NULL OR expires_ms > ?2)",
@@ -414,12 +422,13 @@ pub fn redeem(
                     priority: r.get(4)?,
                 },
                 r.get(5)?,
+                r.get(6)?,
             ))
         })
         .optional()?;
-    let (pool, policy) = match terms {
-        Some((pool, policy, None)) => (pool, policy),
-        Some((_, _, Some(redeemed)))
+    let (pool, policy, exposed) = match terms {
+        Some((pool, policy, None, exposed)) => (pool, policy, exposed),
+        Some((_, _, Some(redeemed), _))
             if now.0.saturating_sub(redeemed) <= REPLAY_WINDOW_MS
                 && let Ok(worker) = authenticate(tx, &presentation.fingerprint)
                 && worker.id == presentation.worker
@@ -434,8 +443,8 @@ pub fn redeem(
     };
     let pool = PoolId::from_bytes(pool).map_err(|_| Error::Corrupt("pool id"))?;
     let inserted = tx.prepare_cached("INSERT INTO workers(id, pool_id, fingerprint, name, arch, capabilities, protocol, enrolled_ms,
-                cpu_ceiling_millis, memory_ceiling_bytes, disk_ceiling_bytes, priority)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)")?.execute(
+                cpu_ceiling_millis, memory_ceiling_bytes, disk_ceiling_bytes, priority, exposed)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)")?.execute(
         params![
             presentation.worker.as_bytes(),
             pool.as_bytes(),
@@ -448,7 +457,8 @@ pub fn redeem(
             policy.cpu_millis,
             policy.memory_bytes,
             policy.disk_bytes,
-            policy.priority
+            policy.priority,
+            exposed
         ],
     );
     // Leave the enrollment unspent on a conflict so the real machine can still redeem it.
@@ -480,6 +490,7 @@ pub fn redeem(
         software: None,
         policy,
         uninstall_requested: None,
+        exposed,
     }))
 }
 
@@ -616,7 +627,7 @@ pub fn record_software(tx: &Transaction<'_>, worker: WorkerId, software: &str) -
 
 const WORKER_COLUMNS: &str = "w.id, w.pool_id, w.fingerprint, w.name, w.arch, w.capabilities,
     w.protocol, w.enrolled_ms, w.last_seen_ms, w.software, w.cpu_ceiling_millis,
-    w.memory_ceiling_bytes, w.disk_ceiling_bytes, w.priority, w.uninstall_ms";
+    w.memory_ceiling_bytes, w.disk_ceiling_bytes, w.priority, w.uninstall_ms, w.exposed";
 
 // Column values as stored; `into_worker` validates them so a corrupt row is `Corrupt`, not "unknown".
 struct RawWorker {
@@ -632,6 +643,7 @@ struct RawWorker {
     software: Option<String>,
     policy: HostPolicy,
     uninstall: Option<i64>,
+    exposed: bool,
 }
 
 impl RawWorker {
@@ -654,6 +666,7 @@ impl RawWorker {
                 priority: r.get(13)?,
             },
             uninstall: r.get(14)?,
+            exposed: r.get(15)?,
         })
     }
 
@@ -678,6 +691,7 @@ impl RawWorker {
             software: self.software,
             policy: self.policy,
             uninstall_requested: self.uninstall.map(UnixMillis),
+            exposed: self.exposed,
         })
     }
 }
@@ -750,6 +764,43 @@ pub fn set_policy(
     )
 }
 
+/// Records whether people other than its operator can get root on the machine (platform administration only). An
+/// exposed worker keeps nothing readable between jobs, which costs it time on every cached one. Audited.
+pub fn set_exposed(
+    tx: &Transaction<'_>,
+    authority: Authority,
+    worker: WorkerId,
+    exposed: bool,
+) -> Result<()> {
+    authority.require_platform(tx)?;
+    let changed = tx
+        .prepare_cached("UPDATE workers SET exposed = ?2 WHERE id = ?1 AND revoked_ms IS NULL")?
+        .execute(params![worker.as_bytes(), exposed])?;
+    if changed == 0 {
+        return Err(Error::NotFound);
+    }
+    audit_about(
+        tx,
+        Event::WorkerPolicyChanged,
+        authority.actor(),
+        About::Worker(worker),
+        authority.host_local(),
+        Some(if exposed {
+            "others-have-root=yes"
+        } else {
+            "others-have-root=no"
+        }),
+    )
+}
+
+/// The live workers that are exposed, from an index of them alone.
+pub fn exposed(conn: &Connection) -> Result<HashSet<WorkerId>> {
+    conn.prepare_cached("SELECT id FROM workers WHERE exposed = 1 AND revoked_ms IS NULL")?
+        .query_map([], |r| r.get::<_, [u8; 16]>(0))?
+        .map(|row| WorkerId::from_bytes(row?).map_err(|_| Error::Corrupt("worker id")))
+        .collect()
+}
+
 fn ceiling(value: Option<i64>) -> String {
     value.map_or_else(|| "none".to_owned(), |v| v.to_string())
 }
@@ -760,6 +811,7 @@ fn ceiling(value: Option<i64>) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostView {
     pub policy: HostPolicy,
+    pub exposed: bool,
     pub reported_cpu_millis: i64,
     pub reported_memory_bytes: i64,
     pub reported_disk_bytes: i64,
@@ -815,7 +867,7 @@ pub fn host_view(conn: &Connection, authority: Authority, worker: WorkerId) -> R
     conn.prepare_cached(
         "SELECT cpu_ceiling_millis, memory_ceiling_bytes, disk_ceiling_bytes, priority,
                 reported_cpu_millis, reported_memory_bytes, reported_disk_bytes,
-                cpu_millis, memory_bytes, disk_bytes
+                cpu_millis, memory_bytes, disk_bytes, exposed
          FROM workers WHERE id = ?1 AND revoked_ms IS NULL",
     )?
     .query_row([worker.as_bytes()], |r| {
@@ -835,6 +887,7 @@ pub fn host_view(conn: &Connection, authority: Authority, worker: WorkerId) -> R
             effective_cpu_millis: r.get(7)?,
             effective_memory_bytes: r.get(8)?,
             effective_disk_bytes: r.get(9)?,
+            exposed: r.get(10)?,
         })
     })
     .optional()?
@@ -1118,6 +1171,7 @@ mod tests {
     fn view(reserved: (i64, i64, i64), effective: (i64, i64, i64)) -> HostView {
         HostView {
             policy: HostPolicy::default(),
+            exposed: false,
             reported_cpu_millis: 8_000,
             reported_memory_bytes: 8,
             reported_disk_bytes: 8,

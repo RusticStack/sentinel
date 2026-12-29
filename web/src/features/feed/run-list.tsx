@@ -120,7 +120,7 @@ export function RunList({ initial, at: serverAt, filter, page, narrow }: { initi
               </Button>
             </div>
           ) : null}
-          <div className="border-t">
+          <div className="@container border-t">
             <ul aria-label="Runs">
               {rows.map((run) => (
                 <RunRow key={run.id} run={run} wait={feed.waits[run.id]} first={serverAt} mixed={!filter.repository} calm={filter.state === "failed"} fresh={fresh.has(run.id)} />
