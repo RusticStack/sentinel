@@ -75,7 +75,8 @@ function Row({ of, mixed, shown }: { of: RepositorySummary; mixed: boolean; show
   const passed = passedOf(results);
   const slower = isSlower(of);
   return (
-    <li className="border-t last:border-b hover:bg-muted">
+    // Drawn when it comes near the window, as high as it is where the list is wide; elsewhere the browser learns the height.
+    <li className="border-t [contain-intrinsic-height:auto_2.75rem] [content-visibility:auto] last:border-b hover:bg-muted">
       <Link href={repositoryHref(of.id)} title={branch ? `${full}, ${branch}` : full} className={cn(GRID, "grid-cols-[14px_minmax(0,1fr)_auto] gap-y-1.5 py-2.5 focus-visible:outline-offset-[-2px] @xl:h-11 @xl:py-0")}>
         {state ? <StateGlyph state={state} label={stateLabel(state)} /> : <span className="mx-auto size-1 rounded-full bg-trace-dim" />}
         {/* A branch that does not fit beside the name goes to a second line, which nobody sees: a letter of it says nothing. */}

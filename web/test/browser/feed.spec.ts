@@ -1,4 +1,4 @@
-import { FAILED, runId } from "../fake/data.ts";
+import { FAILED, jobId, runId } from "../fake/data.ts";
 import { UGLY } from "../fake/ugly.ts";
 import { audit } from "./audit.ts";
 import { expect, test } from "./base.ts";
@@ -136,6 +136,20 @@ test("a search finds a number, a branch, and else says how far it looked", async
   await field.press("Enter");
   await expect(page).toHaveURL(/q=%23128/);
   await expect(page.locator(rows)).toHaveCount(2);
+
+  await expect(page.getByRole("heading", { name: "Pull request #128" })).toBeVisible();
+  // Every page calls a run by its number, so the run that has it comes first.
+  await field.fill("app#898");
+  await field.press("Enter");
+  await expect(page.getByRole("list", { name: "Run #898" }).getByRole("listitem")).toHaveCount(1);
+  await expect(page.locator(rows)).toHaveCount(1);
+  await field.fill(`http://127.0.0.1/runs/${runId(40)}/jobs/${jobId(401)}#24`);
+  await field.press("Enter");
+  await expect(page.locator(rows)).toHaveCount(1);
+  await expect(page.locator(rows)).toHaveAttribute("data-run", runId(40));
+  await field.fill("web#898");
+  await field.press("Enter");
+  await expect(page.getByText("No run matches")).toBeVisible();
 
   await page.goto("/runs?q=main&state=passed");
   await expect(page.locator(rows).first()).toContainText("main");

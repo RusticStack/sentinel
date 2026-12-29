@@ -1,6 +1,6 @@
 "use client";
 import { useRouter } from "next/navigation";
-import { lazy, Suspense, useState } from "react";
+import { type ComponentProps, useState } from "react";
 import { post } from "@/api/browser";
 import { BusyButton } from "@/components/form/busy-button";
 import { toast } from "@/components/form/messages";
@@ -8,12 +8,21 @@ import { withStepUp } from "@/components/form/step-up";
 import { why } from "@/components/form/use-change";
 import { Button } from "@/components/ui/button";
 import { count } from "@/lib/format";
+import { later } from "@/lib/later";
 import { FORM, Standing } from "./setting";
 import { useUnfold } from "./use-unfold";
 
 const load = () => import("./enroll");
-const Enroll = lazy(() => load().then((all) => ({ default: all.Enroll })));
-const RecoveryCodes = lazy(() => load().then((all) => ({ default: all.RecoveryCodes })));
+const RecoveryCodes = later(() => load().then((all) => ({ default: all.RecoveryCodes })));
+const Enroll = later(() =>
+  load().then(({ Enroll }) => ({
+    default: (props: ComponentProps<typeof Enroll>) => (
+      <div ref={focusFirst} className={FORM}>
+        <Enroll {...props} />
+      </div>
+    ),
+  })),
+);
 
 interface SecondFactorProps {
   account: string;
@@ -50,39 +59,33 @@ export function SecondFactor({ account, password, enrolled, pending, recovery_co
 
   if (codes) {
     return (
-      <Suspense fallback={null}>
-        <RecoveryCodes
-          codes={codes}
-          onDone={() => {
-            setCodes(null);
-            router.refresh();
-          }}
-        />
-      </Suspense>
+      <RecoveryCodes
+        codes={codes}
+        onDone={() => {
+          setCodes(null);
+          router.refresh();
+        }}
+      />
     );
   }
   if (!enrolled) {
     return (
       <div ref={place}>
         {open ? (
-          <Suspense fallback={null}>
-            <div ref={focusFirst} className={FORM}>
-              <Enroll
-                account={account}
-                password={password}
-                pending={pending}
-                other={
-                  <Button size="lg" onClick={() => turn(false)}>
-                    Cancel
-                  </Button>
-                }
-                onDone={() => {
-                  turn(false);
-                  router.refresh();
-                }}
-              />
-            </div>
-          </Suspense>
+          <Enroll
+            account={account}
+            password={password}
+            pending={pending}
+            other={
+              <Button size="lg" onClick={() => turn(false)}>
+                Cancel
+              </Button>
+            }
+            onDone={() => {
+              turn(false);
+              router.refresh();
+            }}
+          />
         ) : (
           <Standing
             action={
