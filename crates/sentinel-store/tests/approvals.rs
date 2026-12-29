@@ -489,6 +489,7 @@ fn an_unanswered_job_ends_by_itself_and_a_canceled_one_asks_nobody() {
     let due = UnixMillis(NOW.0 + 2 * DAY_MS);
     assert!(!approvals::any_due(&w.conn, UnixMillis(due.0 - 1)).unwrap());
     assert!(approvals::any_due(&w.conn, due).unwrap());
+    assert_eq!(approvals::next_due(&w.conn).unwrap(), Some(due));
     let swept = w.tx(|tx| approvals::sweep_due(tx, due).unwrap());
     assert_eq!((swept.done, swept.failed), (1, 0));
     assert_eq!(w.state(ids[0]), (CANCELED, Some(Standing::Expired)));

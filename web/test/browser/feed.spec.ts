@@ -81,8 +81,11 @@ test("J and K move through the list and Enter opens", async ({ page }) => {
   await page.goto("/runs");
   await ready(page);
   const links = page.locator(`${rows} a`);
-  await page.keyboard.press("j");
-  await expect(links.first()).toBeFocused();
+  // The keys are taken an instant after the rows are.
+  await expect(async () => {
+    await page.keyboard.press("j");
+    await expect(links.first()).toBeFocused({ timeout: 500 });
+  }).toPass();
   await page.keyboard.press("j");
   await expect(links.nth(1)).toBeFocused();
   await page.keyboard.press("j");

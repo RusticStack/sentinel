@@ -100,6 +100,8 @@ pub enum Cause {
     Network,
     RefMissing,
     ObjectMissing,
+    /// The remote gives out only what a ref names, and no ref names this object. A ref's history may still hold it.
+    Unadvertised,
     Other,
 }
 

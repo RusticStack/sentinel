@@ -172,21 +172,28 @@ pub fn waiting_for(
         .optional()?)
 }
 
+const OVERDUE_SQL: &str = "SELECT l.tenant_id, l.job_id, l.name FROM job_locks l
+     JOIN jobs j ON j.id = l.job_id AND j.tenant_id = l.tenant_id
+     JOIN resource_locks r ON r.tenant_id = l.tenant_id AND r.name = l.name
+     JOIN attempts a ON a.id = r.attempt_id
+     WHERE j.state_code = ?1 AND j.cancel_requested = 0 AND j.queued_ms IS NOT NULL
+       AND j.queued_ms <= ?2 - l.wait_ms AND r.job_id <> l.job_id
+       AND a.released_ms IS NULL AND a.lease_until_ms >= ?2
+     ORDER BY j.queued_ms, l.job_id, l.name LIMIT ?3";
+
+/// Whether [`sweep_waits`] would find anything, so that a pass over nothing does not write.
+pub fn any_overdue(conn: &Connection, now: UnixMillis) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(OVERDUE_SQL)?
+        .exists(params![READY, now.0, 1])?)
+}
+
 /// Fails every job that has waited out the bound it declared for a resource somebody else still holds,
 /// naming that resource on the job. The bound is measured from the moment the job became ready, as the
 /// queue timeout is, so a job cannot wait longer than its declaration however many dispatch passes run.
 pub fn sweep_waits(tx: &Transaction<'_>, now: UnixMillis) -> Result<Swept> {
     let mut due: Vec<([u8; 16], [u8; 16], String)> = {
-        let mut stmt = tx.prepare_cached(
-            "SELECT l.tenant_id, l.job_id, l.name FROM job_locks l
-             JOIN jobs j ON j.id = l.job_id AND j.tenant_id = l.tenant_id
-             JOIN resource_locks r ON r.tenant_id = l.tenant_id AND r.name = l.name
-             JOIN attempts a ON a.id = r.attempt_id
-             WHERE j.state_code = ?1 AND j.cancel_requested = 0 AND j.queued_ms IS NOT NULL
-               AND j.queued_ms <= ?2 - l.wait_ms AND r.job_id <> l.job_id
-               AND a.released_ms IS NULL AND a.lease_until_ms >= ?2
-             ORDER BY j.queued_ms, l.job_id, l.name LIMIT ?3",
-        )?;
+        let mut stmt = tx.prepare_cached(OVERDUE_SQL)?;
         stmt.query_map(params![READY, now.0, SWEEP_BATCH as i64], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?

@@ -3,7 +3,7 @@
 //! The tenant that holds the least CPU goes first, then its repository that holds the least, so a long backlog takes
 //! turns. The attempt row is the reservation: what a worker holds is the sum over its unreleased attempts.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, named_params, params};
 use sentinel_core::{
@@ -1398,6 +1398,28 @@ pub fn any_ready(conn: &Connection) -> Result<bool> {
         .query_row([], |r| r.get(0))?)
 }
 
+const DISK_WANTED_SQL: &str =
+    "SELECT disk_bytes FROM jobs WHERE state_code = 1 AND cancel_requested = 0
+     AND image_digest IS NOT NULL AND disk_bytes > 0 ORDER BY queued_ms LIMIT 1024";
+
+/// The disk that the jobs waiting longest for a worker need, each figure once.
+pub fn disk_wanted(conn: &Connection) -> Result<BTreeSet<i64>> {
+    Ok(conn
+        .prepare_cached(DISK_WANTED_SQL)?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+const ANY_HELD_SQL: &str = "SELECT 1 FROM attempts WHERE freed_ms IS NULL LIMIT 1";
+const ANY_QUEUED_SQL: &str = "SELECT 1 FROM jobs WHERE state_code = 1 LIMIT 1";
+
+/// Whether a job is queued or a worker holds an attempt. Without either no time that passes changes a job, but for the
+/// approvals that [`crate::approvals::next_due`] names.
+pub fn any_in_motion(conn: &Connection) -> Result<bool> {
+    Ok(conn.prepare_cached(ANY_HELD_SQL)?.exists([])?
+        || conn.prepare_cached(ANY_QUEUED_SQL)?.exists([])?)
+}
+
 pub fn held_by_worker(conn: &Connection) -> Result<HashMap<WorkerId, i64>> {
     let mut stmt = conn.prepare_cached(
         "SELECT worker_id, SUM(cpu_millis) FROM attempts
@@ -2390,16 +2412,23 @@ pub fn reconcile_startup(
     })
 }
 
+const QUEUED_TOO_LONG_SQL: &str =
+    "SELECT tenant_id, id FROM jobs WHERE state_code = 1 AND queued_ms <= ?1
+     ORDER BY queued_ms LIMIT ?2";
+
+/// Whether [`sweep_queue_timeouts`] would find anything, so that a pass over nothing does not write.
+pub fn any_queued_too_long(conn: &Connection, now: UnixMillis) -> Result<bool> {
+    let cutoff = now.0.saturating_sub(QUEUE_TIMEOUT_MS);
+    Ok(conn
+        .prepare_cached(QUEUED_TOO_LONG_SQL)?
+        .exists([cutoff, 1])?)
+}
+
 pub fn sweep_queue_timeouts(tx: &Transaction<'_>, now: UnixMillis) -> Result<Swept> {
     let cutoff = now.0.saturating_sub(QUEUE_TIMEOUT_MS);
     let rows: Vec<([u8; 16], [u8; 16])> = tx
-        .prepare_cached(
-            "SELECT tenant_id, id FROM jobs WHERE state_code = ?1 AND queued_ms <= ?2
-             ORDER BY queued_ms LIMIT ?3",
-        )?
-        .query_map(params![READY, cutoff, SWEEP_BATCH as i64], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?
+        .prepare_cached(QUEUED_TOO_LONG_SQL)?
+        .query_map([cutoff, SWEEP_BATCH as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<_, _>>()?;
     sweep::each(tx, rows, |(tenant, job)| {
         let tenant = TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant_id"))?;
@@ -3851,6 +3880,10 @@ mod tests {
         ("group held", GROUP_HELD_SQL, "jobs_live_group"),
         ("prefetch head", PREFETCH_HEAD_SQL, "jobs_queued_since"),
         ("last fault", LAST_FAULT_SQL, "(job_id=?"),
+        ("queued too long", QUEUED_TOO_LONG_SQL, "jobs_queued_since"),
+        ("disk wanted", DISK_WANTED_SQL, "jobs_queued_since"),
+        ("any held", ANY_HELD_SQL, "attempts_held_by_"),
+        ("any queued", ANY_QUEUED_SQL, "jobs_"),
     ];
 
     fn migrated() -> Connection {

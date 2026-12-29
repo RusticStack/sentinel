@@ -95,11 +95,13 @@ pub fn checkout_authorized(
     Err(Error::UnsupportedPlatform)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn file_at(
     _: &Path,
     _: &str,
     _: Option<&Access>,
     _: &str,
+    _: Option<&str>,
     _: &str,
     _: usize,
     _: Duration,

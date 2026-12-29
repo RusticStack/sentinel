@@ -3,8 +3,10 @@
 //! Every accepted connection passes, in this order, a limit per address, the knock and the
 //! certificate check of [`crate::tls`], and the hello. Nothing is written to a peer that fails the first two.
 //!
-//! The dispatcher wakes for new work, free capacity and cancels, and every [`RECONCILE_INTERVAL`] regardless. That pass
-//! also closes the sessions of workers that were revoked, by whatever process, and settles what they held.
+//! The dispatcher wakes for new work, free capacity and cancels. While a job is queued or held it also looks every
+//! [`RECONCILE_INTERVAL`], which is what notices leases and other times that ran out. Otherwise it rests until the store
+//! changes or an approval runs out. The same pass closes the sessions of workers that were revoked and settles what they
+//! held.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -28,7 +30,7 @@ use sentinel_protocol::limits::{MAX_ARTIFACT_BYTES, MAX_ARTIFACT_ENTRIES};
 use sentinel_protocol::logs::Frame;
 use sentinel_protocol::negotiate::{Hello, MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES, Profile};
 use sentinel_store::{
-    Store, approvals, artifacts, classes, dispatch, locks,
+    Store, Wake, approvals, artifacts, classes, dispatch, locks,
     logs::LogStore,
     objects::{self, Objects},
     retention,
@@ -49,7 +51,11 @@ use crate::{
 };
 
 pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
+/// The longest rest of a dispatcher with nothing to watch. Nothing is due then: it bounds what a mistake could cost.
+const DISPATCH_REST: Duration = Duration::from_secs(60);
 pub const PREFETCH_INTERVAL: Duration = Duration::from_millis(500);
+/// How often it is looked whether a job waits for disk that a worker did not state. No part of placing a burst.
+const DISK_ASK_INTERVAL: Duration = Duration::from_secs(5);
 const _: () = assert!(
     dispatch::MAX_PREFETCH_HINTS <= MAX_PREFETCH_IMAGES,
     "a hint must fit the wire bound"
@@ -149,6 +155,8 @@ pub struct Stats {
     pub offers: AtomicU64,
     pub acknowledged: AtomicU64,
     pub lapsed: AtomicU64,
+    /// Rounds of the dispatcher.
+    pub passes: AtomicU64,
     pub sessions_ended: AtomicU64,
     pub reports: AtomicU64,
     pub stale_reports: AtomicU64,
@@ -382,6 +390,8 @@ struct Peer {
     cache_bytes: AtomicI64,
     /// The machine identity from the worker's profile; identities sharing one are one physical host.
     host: Mutex<Option<[u8; 16]>>,
+    /// The last profile the store has, without its load.
+    stated: Mutex<Option<Profile>>,
     /// Whether the session has stated the profile placement reads; set by the `profiled` handler.
     profiled: AtomicBool,
     seen_recorded_ms: AtomicI64,
@@ -658,7 +668,7 @@ struct Inner {
     tls: tls::Server,
     fleet: Mutex<HashMap<WorkerId, Arc<Peer>>>,
     generation: AtomicU64,
-    wake: (Mutex<bool>, Condvar),
+    bell: Arc<Bell>,
     stop: AtomicBool,
     sessions: AtomicUsize,
     session_cap: usize,
@@ -669,6 +679,7 @@ struct Inner {
     revocations: Mutex<(i64, i64)>,
     warned: [AtomicI64; 2],
     prefetch_at: Mutex<Option<Instant>>,
+    disk_asked_at: Mutex<Option<Instant>>,
     cancel_hint: AtomicBool,
     deferred: Mutex<DeferredQueue>,
     next_deferred: AtomicU64,
@@ -894,6 +905,10 @@ fn other_than(top: (i64, usize, i64), index: usize) -> i64 {
 }
 
 impl Peer {
+    fn stated(&self) -> std::sync::MutexGuard<'_, Option<Profile>> {
+        self.stated.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn size(&self) -> dispatch::Capacity {
         dispatch::Capacity {
             cpu_millis: self.cpu_millis,
@@ -939,11 +954,67 @@ impl Reach {
     }
 }
 
+/// What the dispatcher waits at between two passes.
+#[derive(Default)]
+struct Bell {
+    told: Mutex<Told>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct Told {
+    rung: bool,
+    changed: bool,
+    /// The dispatcher waits longer than [`RECONCILE_INTERVAL`], so a change has to wake it.
+    resting: bool,
+}
+
+impl Bell {
+    fn told(&self) -> std::sync::MutexGuard<'_, Told> {
+        self.told.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Asks for a pass now.
+    fn ring(&self) {
+        self.told().rung = true;
+        self.cv.notify_one();
+    }
+
+    /// Asks for a pass within [`RECONCILE_INTERVAL`] of the last one.
+    fn changed(&self) {
+        let mut told = self.told();
+        told.changed = true;
+        if told.resting {
+            self.cv.notify_one();
+        }
+    }
+
+    /// Waits `rest` after `last`, or less when asked. What was asked before the wait is not lost.
+    fn wait(&self, last: Instant, rest: Duration) {
+        let mut told = self.told();
+        while !told.rung {
+            let limit = if told.changed {
+                rest.min(RECONCILE_INTERVAL)
+            } else {
+                rest
+            };
+            let left = limit.saturating_sub(last.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            told.resting = limit > RECONCILE_INTERVAL;
+            (told, _) = self
+                .cv
+                .wait_timeout(told, left)
+                .unwrap_or_else(|p| p.into_inner());
+        }
+        *told = Told::default();
+    }
+}
+
 impl Inner {
     fn wake(&self) {
-        let (flag, cv) = &self.wake;
-        *flag.lock().unwrap_or_else(|p| p.into_inner()) = true;
-        cv.notify_one();
+        self.bell.ring();
     }
 
     fn write<T: Send + 'static>(
@@ -1033,6 +1104,7 @@ impl Inner {
             load_ns: AtomicI64::new(0),
             cache_bytes: AtomicI64::new(0),
             host: Mutex::new(None),
+            stated: Mutex::new(None),
             profiled: AtomicBool::new(false),
             seen_recorded_ms: AtomicI64::new(0),
             fingerprint: session.fingerprint,
@@ -1143,7 +1215,8 @@ impl Inner {
         )
     }
 
-    fn dispatch_pass(&self) {
+    /// Returns whether every connected worker was told what it has to know.
+    fn dispatch_pass(&self) -> bool {
         if self.cancel_hint.swap(false, Ordering::AcqRel) {
             self.cancel_push_pass();
         }
@@ -1178,49 +1251,65 @@ impl Inner {
             Ok(_) => {}
             Err(e) => self.failed(false, "expire", &e),
         }
-        match self.write_store(move |tx| dispatch::sweep_queue_timeouts(tx, now)) {
-            Ok(swept) => {
-                self.stats
-                    .queue_timeouts
-                    .fetch_add(swept.done as u64, Ordering::Relaxed);
-                self.swept("queue_timeout", swept);
-            }
-            Err(e) => self.failed(false, "queue_timeout", &e),
-        }
-        match self.write_store(move |tx| locks::sweep_waits(tx, now)) {
-            Ok(swept) => {
-                self.stats
-                    .lock_timeouts
-                    .fetch_add(swept.done as u64, Ordering::Relaxed);
-                self.swept("lock_wait", swept);
-            }
-            Err(e) => self.failed(false, "lock_wait", &e),
-        }
-        match self.store.read(|c| approvals::any_due(c, now)) {
-            Ok(true) => match self.write_store(move |tx| approvals::sweep_due(tx, now)) {
-                Ok(swept) => self.swept("approval", swept),
-                Err(e) => self.failed(false, "approval", &e),
-            },
-            Ok(false) => {}
-            Err(e) => self.failed(false, "approval", &e),
-        }
+        self.sweep(
+            "queue_timeout",
+            Some(&self.stats.queue_timeouts),
+            self.store.read(|c| dispatch::any_queued_too_long(c, now)),
+            move |tx| dispatch::sweep_queue_timeouts(tx, now),
+        );
+        self.sweep(
+            "lock_wait",
+            Some(&self.stats.lock_timeouts),
+            self.store.read(|c| locks::any_overdue(c, now)),
+            move |tx| locks::sweep_waits(tx, now),
+        );
+        self.sweep(
+            "approval",
+            None,
+            self.store.read(|c| approvals::any_due(c, now)),
+            move |tx| approvals::sweep_due(tx, now),
+        );
         let deferred = self.deferred_attempts();
-        match self.write_store(move |tx| {
-            dispatch::lapse_due(tx, now, |attempt| deferred.contains(&attempt))
-        }) {
-            Ok(swept) => {
-                self.stats
-                    .lapsed
-                    .fetch_add(swept.done as u64, Ordering::Relaxed);
-                self.swept("lapse", swept);
-            }
-            Err(e) => self.failed(false, "lapse", &e),
-        }
+        self.sweep(
+            "lapse",
+            Some(&self.stats.lapsed),
+            self.store
+                .read(|c| dispatch::unacknowledged(c, now))
+                .map(|due| due.iter().any(|attempt| !deferred.contains(attempt))),
+            move |tx| dispatch::lapse_due(tx, now, |attempt| deferred.contains(&attempt)),
+        );
         self.uninstall_pass();
         self.revocation_pass(now);
-        self.exposure_pass();
+        let exposure_told = self.exposure_pass();
         self.placement_pass();
-        self.prefetch_pass();
+        self.disk_pass();
+        self.prefetch_pass() && exposure_told
+    }
+
+    /// Writes only when a read found something due.
+    fn sweep(
+        &self,
+        what: &'static str,
+        counter: Option<&AtomicU64>,
+        due: sentinel_store::Result<bool>,
+        sweep: impl FnOnce(&sentinel_store::Transaction<'_>) -> sentinel_store::Result<Swept>
+        + Send
+        + 'static,
+    ) {
+        let swept = match due {
+            Ok(false) => return,
+            Ok(true) => self.write_store(sweep),
+            Err(e) => Err(e),
+        };
+        match swept {
+            Ok(swept) => {
+                if let Some(counter) = counter {
+                    counter.fetch_add(swept.done as u64, Ordering::Relaxed);
+                }
+                self.swept(what, swept);
+            }
+            Err(e) => self.failed(false, what, &e),
+        }
     }
 
     /// One read for every connected worker; a failed read or send is left to the
@@ -1271,7 +1360,8 @@ impl Inner {
     }
 
     /// Before placement, so that a job placed after a change runs under it.
-    fn exposure_pass(&self) {
+    /// Returns whether every worker knows it.
+    fn exposure_pass(&self) -> bool {
         let peers: Vec<(WorkerId, Arc<Peer>)> = self
             .fleet
             .lock()
@@ -1280,24 +1370,72 @@ impl Inner {
             .map(|(w, p)| (*w, Arc::clone(p)))
             .collect();
         if peers.is_empty() {
-            return;
+            return true;
         }
         let marked = match self.store.read(workers::exposed) {
             Ok(marked) => marked,
-            Err(e) => return self.failed(false, "exposure", &e),
+            Err(e) => {
+                self.failed(false, "exposure", &e);
+                return false;
+            }
         };
+        let mut told = true;
         for (worker, peer) in peers {
             let mut sent = peer.exposed_sent.lock().unwrap_or_else(|p| p.into_inner());
             let exposed = marked.contains(&worker);
-            if sent.is_some_and(|told| told != exposed)
-                && session::exposed(&peer.sender, exposed).is_ok()
-            {
-                *sent = Some(exposed);
+            if sent.is_some_and(|told| told != exposed) {
+                if session::exposed(&peer.sender, exposed).is_ok() {
+                    *sent = Some(exposed);
+                } else {
+                    told = false;
+                }
+            }
+        }
+        told
+    }
+
+    /// A worker states its disk only when it moved by [`session::disk_slack`]. Where a job may wait for no more than that,
+    /// the worker is asked for the figure of now.
+    fn disk_pass(&self) {
+        let mut at = self.disk_asked_at.lock().unwrap_or_else(|p| p.into_inner());
+        if at.is_some_and(|at| at.elapsed() < DISK_ASK_INTERVAL) {
+            return;
+        }
+        let needs = match self.store.read(dispatch::disk_wanted) {
+            Ok(needs) if needs.is_empty() => return,
+            Ok(needs) => needs,
+            Err(e) => return self.failed(true, "disk", &e),
+        };
+        *at = Some(Instant::now());
+        let peers: Vec<(WorkerId, Arc<Peer>)> = self
+            .fleet
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(_, p)| p.ranked())
+            .map(|(w, p)| (*w, Arc::clone(p)))
+            .collect();
+        for (worker, peer) in peers {
+            let free = match self.store.read(|c| dispatch::free_capacity(c, worker)) {
+                Ok(free) => free.disk_bytes,
+                Err(e) if Self::benign(&e) => continue,
+                Err(e) => return self.failed(true, "disk", &e),
+            };
+            let stated = peer.disk_bytes.load(Ordering::Relaxed);
+            let slack = session::disk_slack(stated.unsigned_abs());
+            let most = free.saturating_add_unsigned(slack);
+            if stated == 0 || needs.range(free + 1..=most).next().is_none() {
+                continue;
+            }
+            // One that cannot be told now is asked the next time.
+            if let Some(exposed) = *peer.exposed_sent.lock().unwrap_or_else(|p| p.into_inner()) {
+                let _ = session::exposed(&peer.sender, exposed);
             }
         }
     }
 
-    fn prefetch_pass(&self) {
+    /// Returns whether every worker has the hints of now.
+    fn prefetch_pass(&self) -> bool {
         let peers: Vec<(WorkerId, Arc<Peer>)> = self
             .fleet
             .lock()
@@ -1307,12 +1445,12 @@ impl Inner {
             .map(|(w, p)| (*w, Arc::clone(p)))
             .collect();
         if peers.is_empty() {
-            return;
+            return true;
         }
         {
             let mut at = self.prefetch_at.lock().unwrap_or_else(|p| p.into_inner());
             if at.is_some_and(|at| at.elapsed() < PREFETCH_INTERVAL) {
-                return;
+                return false;
             }
             *at = Some(Instant::now());
         }
@@ -1322,8 +1460,12 @@ impl Inner {
             .read(move |c| dispatch::prefetch_hints(c, &workers))
         {
             Ok(hints) => hints,
-            Err(e) => return self.failed(true, "prefetch", &e),
+            Err(e) => {
+                self.failed(true, "prefetch", &e);
+                return false;
+            }
         };
+        let mut told = true;
         for ((_, images), (_, peer)) in hints.into_iter().zip(&peers) {
             // The names of other people's images are not for such a machine to hold when no job needs them.
             if *peer.exposed_sent.lock().unwrap_or_else(|p| p.into_inner()) == Some(true) {
@@ -1336,8 +1478,11 @@ impl Inner {
             if session::prefetch(&peer.sender, &images).is_ok() {
                 self.stats.prefetch_hints.fetch_add(1, Ordering::Relaxed);
                 *sent = Some(images);
+            } else {
+                told = false;
             }
         }
+        told
     }
 
     fn swept(&self, what: &'static str, swept: Swept) {
@@ -1908,22 +2053,52 @@ impl Inner {
     }
 
     fn dispatch_loop(&self) {
-        let (flag, cv) = &self.wake;
+        let bell = Arc::clone(&self.bell);
+        let wake: Arc<Wake> = Arc::new(move || bell.changed());
+        self.store.changes().watch(&wake);
+        let mut rest = RECONCILE_INTERVAL;
         loop {
-            {
-                let mut woken = flag.lock().unwrap_or_else(|p| p.into_inner());
-                if !*woken {
-                    woken = cv
-                        .wait_timeout(woken, RECONCILE_INTERVAL)
-                        .unwrap_or_else(|p| p.into_inner())
-                        .0;
-                }
-                *woken = false;
-            }
+            self.bell.wait(Instant::now(), rest);
             if self.stop.load(Ordering::Acquire) {
                 return;
             }
-            self.dispatch_pass();
+            // Before the pass, so that a commit it does not see ends the rest.
+            self.store.changes().arm();
+            let faults = self.faults();
+            let told = self.dispatch_pass();
+            self.stats.passes.fetch_add(1, Ordering::Relaxed);
+            rest = if told && self.faults() == faults {
+                self.time_to_next_pass()
+            } else {
+                RECONCILE_INTERVAL
+            };
+        }
+    }
+
+    fn faults(&self) -> u64 {
+        let stats = &self.stats;
+        stats.sweep_errors.load(Ordering::Relaxed) + stats.placement_errors.load(Ordering::Relaxed)
+    }
+
+    /// How long the dispatcher may rest while nothing changes.
+    fn time_to_next_pass(&self) -> Duration {
+        if !self.deferred_attempts().is_empty() {
+            return RECONCILE_INTERVAL;
+        }
+        let next = self.store.read(|c| {
+            Ok(if dispatch::any_in_motion(c)? {
+                None
+            } else {
+                Some(approvals::next_due(c)?)
+            })
+        });
+        match next {
+            Ok(Some(None)) => DISPATCH_REST,
+            Ok(Some(Some(due))) if due > UnixMillis::steady() => {
+                let left = due.0.saturating_sub(UnixMillis::steady().0).max(1);
+                Duration::from_millis(left.unsigned_abs()).min(DISPATCH_REST)
+            }
+            _ => RECONCILE_INTERVAL,
         }
     }
 }
@@ -2131,6 +2306,7 @@ impl Inner {
 
     fn counted(&self, kept: bool) {
         let counter = if kept {
+            self.bell.changed();
             &self.stats.deferred_worker_messages
         } else {
             &self.stats.deferred_dropped
@@ -2770,6 +2946,8 @@ impl SessionHandler for Inner {
             disk_bytes: i64::try_from(profile.disk_bytes)
                 .map_err(|_| Error::Protocol("profile disk"))?,
         };
+        let mut lasting = profile.clone();
+        lasting.availability.load_ns = 0;
         let labels = profile.labels.clone();
         let images = profile.availability.images.clone();
         let host_id = (profile.host_id != [0u8; 16]).then_some(profile.host_id);
@@ -2798,6 +2976,10 @@ impl SessionHandler for Inner {
             // instead, a round could see the committed profile in the store while a preempted session
             // thread had not yet published it here, and rank the machine as idle one of its own.
             peer.profiled.store(true, Ordering::Release);
+            // The load of a busy machine changes with every beat. It only orders the workers, and placement has it now.
+            if peer.stated().as_ref() == Some(&lasting) {
+                return Ok(());
+            }
         }
         self.write(move |tx| {
             dispatch::report_capacity(tx, worker, capacity)?;
@@ -2814,6 +2996,9 @@ impl SessionHandler for Inner {
             )
         })
         .map_err(|_| Error::Internal("profile write"))?;
+        if let Some(peer) = &peer {
+            *peer.stated() = Some(lasting);
+        }
         self.wake();
         Ok(())
     }
@@ -4240,7 +4425,7 @@ impl Controller {
             tls,
             fleet: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(1),
-            wake: (Mutex::new(false), Condvar::new()),
+            bell: Arc::default(),
             stop: AtomicBool::new(false),
             sessions: AtomicUsize::new(0),
             session_cap,
@@ -4251,6 +4436,7 @@ impl Controller {
             revocations: Mutex::new((-1, -1)),
             warned: [AtomicI64::new(i64::MIN), AtomicI64::new(i64::MIN)],
             prefetch_at: Mutex::new(None),
+            disk_asked_at: Mutex::new(None),
             cancel_hint: AtomicBool::new(false),
             deferred: Mutex::new(DeferredQueue::default()),
             next_deferred: AtomicU64::new(0),
