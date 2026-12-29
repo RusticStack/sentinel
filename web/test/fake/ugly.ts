@@ -230,6 +230,7 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
         ...{ id, repository: { tenant, name }, branch: quiet || unnamed ? null : n % 9 === 5 ? "trunk" : "main", pipeline: null },
         state: quiet || (unnamed && state === "passed") ? null : state,
         instead: unnamed ? { branch: "feature/a-branch-beside-the-others", state } : null,
+        by: quiet ? null : { run: `run_u${n}`, trigger: n % 7 === 4 ? "schedule" : n % 7 === 3 ? "manual" : "push" },
         last_run_ms: quiet ? null : now - n * 11 * MINUTE,
         usual_ms: quiet ? null : usual,
         results: quiet ? [] : Array.from({ length: n % 6 === 5 ? 4 : 60 }, (_, i) => (i === 41 ? ["canceled", length(i) / 3] : i % 23 === 5 ? ["allowed_failure", length(i)] : [bad(i) ? "failed" : "passed", i % 37 === 9 ? null : length(i)])),

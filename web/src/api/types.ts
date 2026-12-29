@@ -582,6 +582,8 @@ export interface RepositorySummary {
   state: Outcome | null;
   /** Only without a `branch`: the one that `state` is of, or else the one with the newest verdict. */
   instead: { branch: string; state: Outcome } | null;
+  /** The run that `state`, or else `instead`, is of. One started by hand decides only where no push and no schedule does. */
+  by: { run: RunId; trigger: "push" | "schedule" | "manual" } | null;
   last_run_ms: number | null;
   usual_ms: number | null;
   /** The last 60 finished runs, oldest first. */

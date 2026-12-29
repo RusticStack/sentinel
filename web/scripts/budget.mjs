@@ -14,7 +14,7 @@ const LIMIT = 178_600;
 const SIGNED_OUT = 162_900;
 /** The pages that stay open all day, in a world of ordinary size. They are held to a size of document too. */
 /** @type {Record<string, number>} */
-const LIMITS = { overview: 178_000, queue: 175 * 1024, workers: 175 * 1024, worker: 181_700, runs: 173_600, repository: 175_200, "run page": 200 * 1024, "run summary": 200 * 1024 };
+const LIMITS = { overview: 178_200, queue: 175 * 1024, workers: 175 * 1024, worker: 181_700, runs: 173_600, repository: 175_400, "run page": 200 * 1024, "run summary": 200 * 1024 };
 const SETUP = 171_200;
 /** Pages of which one part may come late: it lies below everything else, in a place as high as it will be. */
 const LATE = ["worker"];
