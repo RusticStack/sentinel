@@ -4,6 +4,7 @@
 //! of its image against the job's memory, and all of it goes with the pod.
 
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
@@ -24,6 +25,7 @@ use crate::{
     podman::{self, CONTAINER_START_TIMEOUT, Limits, Mount, Network, Store},
     process,
     quota::{Guard, Roots},
+    step_agent,
 };
 
 /// How often a wait looks at the attempt's cancellation.
@@ -454,9 +456,11 @@ impl Shared {
     fn start_pod(&self) -> Served<()> {
         let setting = &self.setting;
         let parent = cgroup_parent()?;
+        let path = with_pause_program(&setting.hosts.host.with_file_name("pause"))?;
         let created = self.podman(
             |cmd| {
-                cmd.args(["pod", "create", "--name", &self.pod])
+                cmd.env("PATH", path)
+                    .args(["pod", "create", "--name", &self.pod])
                     .args(["--infra-name", &podman::infra_name(setting.attempt)])
                     .args(podman::labels(setting.worker, setting.attempt))
                     .args(["--share", "net", "--network", setting.network.argument()])
@@ -801,6 +805,16 @@ fn confine_monitor(pidfile: &Path, pod: &Path) -> Result<()> {
     }
 }
 
+/// A `PATH` for Podman that has a program for the first process of a pod in `dir`, a new directory of the attempt. Podman takes
+/// `catatonit` from its own directories or from there, and distributions let it be installed without. Ours comes last.
+fn with_pause_program(dir: &Path) -> Result<OsString> {
+    std::fs::create_dir(dir)?;
+    std::os::unix::fs::symlink(step_agent::program(), dir.join("catatonit"))?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::env::split_paths(&path).chain([dir.to_owned()]);
+    std::env::join_paths(dirs).map_err(|e| Error::Runtime(format!("PATH: {e}")))
+}
+
 /// Where a pod's cgroup goes when Podman manages cgroups itself: beside the worker's own, where the containers of
 /// other jobs are. Without a parent it would give a rootless pod no cgroup at all.
 fn cgroup_parent() -> Result<Option<&'static str>> {
@@ -840,6 +854,23 @@ mod tests {
         assert_eq!(
             pod_cgroup(Path::new("/sys/fs/cgroup/system.slice/w.service/2fb5"), id),
             None
+        );
+    }
+
+    #[test]
+    fn podman_finds_a_program_that_holds_a_pod_after_all_of_the_machines() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = dir.path().join("pause");
+        let path = with_pause_program(&ours).unwrap();
+        let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(dirs.pop().as_ref(), Some(&ours));
+        assert_eq!(
+            dirs,
+            std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            std::fs::read_link(ours.join("catatonit")).unwrap(),
+            step_agent::program()
         );
     }
 

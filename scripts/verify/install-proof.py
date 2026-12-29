@@ -965,6 +965,9 @@ services:
         for kind in kinds:
             run = self.quick(kind, f"{reach} && echo reached", self.EGRESS)
             self.show(f"a job with the network, in a {kind}", run["state"] == "passed", self.ended(run))
+        if not self.before:
+            # Distributions only recommend it, so many machines with Podman lack it.
+            w.ok("if command -v dpkg >/dev/null; then sudo apt-get remove --yes catatonit; else sudo rpm --erase --nodeps catatonit; fi")
         self.beside_job(self.EGRESS, f"{reach} && ")
         text = w.ok("sudo sentinel-worker job-network none")
         self.show("the owner takes the network away", "from \"egress\" to \"none\"" in text and "have no network" in text, text)

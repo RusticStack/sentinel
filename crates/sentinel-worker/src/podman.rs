@@ -303,7 +303,7 @@ pub(crate) const GLOBAL: [&str; 2] = ["--log-level=error", "--events-backend=non
 /// The runtime's own warnings would otherwise land in the job's stderr frames, where they read as the job's output
 /// (a host without a systemd user session makes podman warn about its cgroup manager on every invocation). Errors
 /// still print, and the worker's own diagnostics are read from the command it ran, never from the job's stream.
-fn podman() -> Command {
+pub fn command() -> Command {
     let mut cmd = Command::new(program());
     cmd.args(GLOBAL);
     cmd.env_clear();
@@ -316,7 +316,7 @@ fn podman() -> Command {
 }
 
 pub(crate) fn podman_in(store: &Store) -> Command {
-    let mut cmd = podman();
+    let mut cmd = command();
     store.apply(&mut cmd);
     cmd
 }
@@ -329,7 +329,7 @@ pub(crate) const NAMESPACE_REMOVE_TIMEOUT: Duration = Duration::from_secs(5 * 60
 /// other in-namespace users of a job created (owned by subordinate ids on the host) belong to an id the worker
 /// controls. It gains nothing over those files and the worker's own; no ownership is changed.
 pub(crate) fn unshare_command() -> Command {
-    let mut cmd = podman();
+    let mut cmd = command();
     cmd.arg("unshare");
     cmd
 }
@@ -435,7 +435,7 @@ pub fn probe() -> Result<Runtime> {
             agent.display()
         )));
     }
-    let mut cmd = podman();
+    let mut cmd = command();
     cmd.args([
         "info",
         "--format",
@@ -488,7 +488,7 @@ pub fn mounts_overlays(dir: &Path) -> bool {
     {
         return false;
     }
-    let mut info = podman();
+    let mut info = command();
     info.args(["info", "--format", "{{json .Store.GraphOptions}}"]);
     let native =
         process::run(info, deadline(Duration::from_secs(30)), "podman info").is_ok_and(|out| {
@@ -521,7 +521,7 @@ fn try_overlay(probe: &Path) -> Result<bool> {
 }
 
 pub fn graph_root() -> Result<std::path::PathBuf> {
-    let mut cmd = podman();
+    let mut cmd = command();
     cmd.args(["info", "--format", "{{.Store.GraphRoot}}"]);
     let output = process::run(cmd, deadline(Duration::from_secs(30)), "podman info")?;
     let text = String::from_utf8_lossy(&output.stdout);
@@ -562,7 +562,7 @@ pub(crate) fn forget_removed() -> Result<()> {
 }
 
 pub fn image_bytes(image: &str) -> Option<u64> {
-    let mut cmd = podman();
+    let mut cmd = command();
     cmd.args(["image", "inspect", "--format", "{{.Size}}", "--", image]);
     let output = process::run(
         cmd,
@@ -1718,7 +1718,7 @@ mod tests {
 
     #[test]
     fn a_runtime_warning_cannot_reach_the_jobs_log() {
-        let cmd = podman();
+        let cmd = command();
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())

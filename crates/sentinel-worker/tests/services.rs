@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use sentinel_auth::storage::StorageKey;
 use sentinel_core::{AttemptId, FailureClass, Fence, JobId, RepoId, RunId, TenantId, WorkerId};
 use sentinel_link::session::JobContext;
 use sentinel_pipeline::{EventValues, PinnedSource, RunSpec, compile_str};
@@ -587,4 +588,57 @@ fn a_restarted_worker_removes_the_services_a_killed_one_left() {
     recovery::recover(root, worker).unwrap();
     assert_nothing_left(worker, root);
     assert!(began.elapsed() < Duration::from_secs(60));
+}
+
+/// What a machine without catatonit gets. Podman is told of it here, as it would find that program in a fixed place too.
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
+fn our_agent_holds_a_pod_until_it_is_told_to_end() {
+    require();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let agent = sentinel_worker::step_agent::program();
+    let conf = root.join("containers.conf");
+    fs::write(&conf, format!("[containers]\ninit_path = {agent:?}\n")).unwrap();
+    // SAFETY: nextest gives this test a process, and no other thread of it runs yet.
+    unsafe { std::env::set_var("CONTAINERS_CONF_OVERRIDE", &conf) };
+    // A new store: Podman makes the image of the first process once for each.
+    let store = Store::private(root, &StorageKey::from_bytes([9; 32])).unwrap();
+    let Store::Private { graph, run, .. } = &store else {
+        panic!("a private store");
+    };
+    let _afterwards = std::mem::DropGuard::new((), |()| {
+        let _ = podman::command()
+            .args(["unshare", "rm", "-rf", "--"])
+            .args([graph, run])
+            .status();
+    });
+    let (worker, attempt) = (WorkerId::new(), AttemptId::new());
+    let workspace = root.join("workspaces").join(attempt.to_string());
+    fs::create_dir_all(&workspace).unwrap();
+    let setting = Setting {
+        store: store.clone(),
+        ..setting(root, worker, attempt, &workspace, &[])
+    };
+    let services = Services::start(setting, Vec::new()).unwrap();
+    services.pod(&AtomicBool::new(false)).unwrap();
+    let ours = fs::read(agent).unwrap();
+    let holds = |pid: &str| {
+        fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| line.ends_with(b"\0-P\0"))
+            && fs::read(format!("/proc/{pid}/exe")).is_ok_and(|program| program == ours)
+    };
+    let pid = fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+        .find(|pid| holds(pid))
+        .expect("another program holds the pod");
+    // SAFETY: a plain signal to a process of this test's pod.
+    unsafe { libc::kill(pid.parse().unwrap(), libc::SIGTERM) };
+    let until = Instant::now() + Duration::from_secs(10);
+    while holds(&pid) {
+        assert!(Instant::now() < until, "it does not end");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    services.destroy().unwrap();
+    assert_eq!(podman::pods_in(worker, &store).unwrap(), [""; 0]);
 }
