@@ -24,7 +24,7 @@ export interface LogViewProps {
   /** What times are counted from. */
   since: number | null;
   needle: string;
-  hrefOf: (spot: Spot) => string;
+  hrefOf: (line: Line) => string;
   foot: ReactNode;
   /** The line it opens at. */
   opens: Spot | null;

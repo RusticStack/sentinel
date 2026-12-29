@@ -44,11 +44,6 @@ export function aroundSource({ first_line, line, lines }: SourceExcerpt): Excerp
   return { of: "source", first: from, marked: line, lines: cut.map((text) => text.slice(depth)), last: false };
 }
 
-/** What the marked line says, for a heading: "error: " is what the page says already. */
-export function saying({ first, marked, lines }: Excerpt): string | null {
-  return (marked !== null && lines[marked - first]?.trim().replace(/^error:\s*/i, "")) || null;
-}
-
 export function aroundLog({ frames, first_line, next_after }: LogPage, { step, log_line, end_line }: FailureReason, count: number): Excerpt | null {
   if (first_line === null) return null;
   const lines = frames.map(({ text }) => text).join("").split("\n");

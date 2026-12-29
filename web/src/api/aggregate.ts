@@ -1,6 +1,8 @@
 /** The JSON of the aggregates (`src/app/aggregate`, written in Go). Each part carries its own failure. */
+import type { LogStep } from "../features/logs/document.ts";
+import type { Given, Spot } from "../features/logs/store.ts";
 import type { Loaded } from "./loaded.ts";
-import type { Artifacts, AttemptCaches, AttemptId, AttemptSteps, JobId, Pipeline, RepositoriesSummary, RunHistogram, RunId, RunPage } from "./types.ts";
+import type { Artifacts, AttemptCaches, AttemptId, AttemptSteps, JobId, LogOutline, Pipeline, RepositoriesSummary, RunHistogram, RunId, RunPage, RunSnapshot } from "./types.ts";
 import type { FlakyTests, Queue, Workers } from "./work.ts";
 
 interface OfAttempt<T> {
@@ -10,8 +12,55 @@ interface OfAttempt<T> {
   part: Loaded<T>;
 }
 
-export interface RunDetails {
+/** An error or a warning that was recognised, and the frame it stands in. */
+export interface Finding {
+  severity: "error" | "warning";
+  message: string;
+  /** Where in the repository. */
+  place?: string;
+  seq: number;
+}
+
+/** One job with the beginning of what is read of its log. */
+export interface Opened {
+  job: JobId;
+  /** Null while no worker has taken the job. */
+  attempt: AttemptId | null;
+  /** The job has run again since. */
+  earlier: boolean;
+  steps: LogStep[];
+  points: LogOutline["points"];
+  complete: boolean;
+  /** When retention removed the log. */
+  expired: number | null;
+  given: Given | null;
+  /** The steps that are open at first. */
+  open: number[];
+  /** The line that was asked for. */
+  asked: Spot | null;
+  /** The line that states the error. */
+  error: Spot | null;
+  /** Where the log opens. Without a line that is its end while it is written, and else its beginning. */
+  goal: Spot | null;
+  findings: Finding[];
+}
+
+/** What the run page opens with. */
+export interface RunOpening {
+  snapshot: RunSnapshot;
   pipeline: Loaded<Pipeline>;
+  /** Null: the page is about the run as a whole. */
+  opened: Opened | null;
+}
+
+/** `summary` opens no job, and `job` leaves out what the page has already. Without a job or an attempt one is chosen. */
+export function openingPath(run: RunId, query: { view?: "summary" | "job"; job?: string; attempt?: string; seq?: string; row?: string }): string {
+  const given = Object.entries(query).filter((entry): entry is [string, string] => Boolean(entry[1]));
+  return `/aggregate/run/${run}${given.length ? `?${new URLSearchParams(given)}` : ""}`;
+}
+
+/** What the summary of a run shows beside the run and its plan. */
+export interface RunDetails {
   artifacts: Loaded<Artifacts>;
   /** Of the first jobs that failed, timed out or could not run. */
   steps: OfAttempt<AttemptSteps>[];
@@ -25,7 +74,7 @@ export interface RunDetails {
   flaky: Loaded<FlakyTests> | null;
 }
 
-export const runDetailsPath = (id: RunId) => `/aggregate/run/${id}`;
+export const runDetailsPath = (id: RunId) => `/aggregate/run/${id}/summary`;
 
 type OfOrganization<T> = { organization: string } & Loaded<T>;
 

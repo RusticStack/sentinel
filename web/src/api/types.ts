@@ -140,6 +140,8 @@ export interface RunTimes {
 /** One row of a run list. */
 export interface RunSummary extends RunTimes {
   id: RunId;
+  /** Counted from 1 in its repository. */
+  number: number;
   repository: Place;
   sha: string;
   ref: string | null;
@@ -199,6 +201,8 @@ export interface Job {
 
 export interface Run extends RunTimes {
   id: RunId;
+  /** Counted from 1 in its repository. */
+  number: number;
   /** The ids; `repository` has the names. */
   tenant: string;
   repo: string;

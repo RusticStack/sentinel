@@ -126,6 +126,7 @@ fn camp(
     let user = local_user(store, username);
     let (org, home) = (TenantId::new(), TenantId::new());
     let (pool, worker) = (PoolId::new(), WorkerId::new());
+    let repo_id = RepoId::new();
     let now = UnixMillis::now();
     store
         .writer()
@@ -148,7 +149,7 @@ fn camp(
                 now,
             )?;
             auth::set_membership(tx, admin, org, user, Role::TenantAdmin)?;
-            auth::create_repo(tx, admin, org, RepoId::new(), repo, now)?;
+            auth::create_repo(tx, admin, org, repo_id, repo, now)?;
             auth::create_repo(tx, admin, home, RepoId::new(), home_repo, now)?;
             tenancy::create_pool(
                 tx,
@@ -207,6 +208,7 @@ fn camp(
             user: user.to_string(),
             worker: worker.to_string(),
             pool: pool.to_string(),
+            repo_id: repo_id.to_string(),
         },
     }
 }
@@ -475,6 +477,7 @@ fn probes(t: &Target) -> Vec<Probe> {
             "/tenants/{}/repos/{}/runs",
             t.home, t.home_repo
         ))),
+        get(v1(&format!("/repositories/{}", t.repo_id))),
         get(v1(&format!("/runs/{}", t.run))),
         get(v1(&format!("/runs/{}/pipeline", t.run))),
         get(v1(&format!("/runs/{}/wait?timeout_ms=1", t.run))),

@@ -8,7 +8,7 @@ import { Link } from "@/components/ui/link";
 import { overUsual } from "@/features/runs/compare";
 import { useOverTime } from "@/lib/clock";
 import { clock, count, duration, NONE } from "@/lib/format";
-import { logHref } from "@/lib/routes";
+import { jobHref } from "@/lib/routes";
 import { isFailure, isLive, isOver, stateLabel, TONE } from "@/lib/states";
 import { cn } from "@/lib/utils";
 import { axisFor, place } from "./axis";
@@ -206,7 +206,7 @@ function JobRow({ line, row, run, axis, at, plan, lines, onRerun, onCancel }: { 
         {/* What does not fit beside the name goes to a second line that nobody sees. */}
         <span className={cn("flex h-5 min-w-0 flex-1 flex-wrap items-center gap-x-2 overflow-hidden", act ? "md:group-focus-within/row:mr-6 md:group-hover/row:mr-6" : "")}>
           {job.attempt ? (
-            <Link href={logHref(run.id, job.attempt, job.failure?.log_seq ? { seq: job.failure.log_seq } : undefined)} tabIndex={-1} title={job.name} className={cn("h-5 max-w-full underline-offset-3 hover:underline", cell ? "flex text-xs leading-5" : "truncate font-medium")}>
+            <Link href={jobHref(run.id, job.id)} tabIndex={-1} title={job.name} className={cn("h-5 max-w-full underline-offset-3 hover:underline", cell ? "flex text-xs leading-5" : "truncate font-medium")}>
               {cell ? <Cell label={label} /> : label}
             </Link>
           ) : (
@@ -363,7 +363,7 @@ function SpanRow({ line, row, span: { kind, name, from, to, outcome, parts = [] 
     <TreeGridRow row={line} className={cn("group/row relative cursor-default text-xs outline-offset-[-2px]! hover:bg-muted/70", COLUMNS, "h-6.5")}>
       <div role="rowheader" className={cn("flex h-full min-w-0 items-center pr-3", level === 3 ? "pl-[calc(var(--gutter)+3.875rem)]" : "pl-[calc(var(--gutter)+2.625rem)]")}>
         {bad && job.attempt ? (
-          <Link href={logHref(run.id, job.attempt, job.failure?.log_seq ? { seq: job.failure.log_seq } : undefined)} tabIndex={-1} title={name} className="min-w-0 truncate font-medium text-fail underline-offset-3 hover:underline">
+          <Link href={jobHref(run.id, job.id)} tabIndex={-1} title={name} className="min-w-0 truncate font-medium text-fail underline-offset-3 hover:underline">
             {name}
           </Link>
         ) : (

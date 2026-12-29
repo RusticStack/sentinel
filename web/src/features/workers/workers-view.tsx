@@ -2,6 +2,8 @@
 import { PageHead } from "@/components/page/page-head";
 import { Problem } from "@/components/page/load";
 import { type Column, DataTable } from "@/components/table/data-table";
+import { OPENS, RowLink } from "@/components/table/opens";
+import { useRowKeys } from "@/components/table/use-row-keys";
 import { TopBar } from "@/components/shell/top-bar";
 import { CoreTicks } from "@/components/time/core-ticks";
 import { Elapsed, NotLive } from "@/components/time/elapsed";
@@ -13,6 +15,7 @@ import { capital } from "@/lib/in-words";
 import { bytes, count } from "@/lib/format";
 import { groupBy } from "@/lib/group";
 import { queueHref, workerHref } from "@/lib/places";
+import { runHref } from "@/lib/routes";
 import { cn } from "@/lib/utils";
 import { useWorkerActions } from "./controls";
 import { FEW, troubleOf } from "./fleet";
@@ -44,6 +47,7 @@ export function WorkersView(props: FleetProps) {
   const { fleet, ran, read, following, reread } = useFleet(props);
   const { machines, stuck, failed, empty, upgrade } = fleet;
   const { busy, entriesOf, dialog } = useWorkerActions(reread);
+  const list = useRowKeys("worker");
   const none = !machines.length && !failed.length;
   const few = machines.length <= FEW;
   const largest = Math.max(1, ...machines.map((machine) => (loadOf(machine).cpu?.[1] ?? 0) / 1000));
@@ -54,11 +58,11 @@ export function WorkersView(props: FleetProps) {
       head: "Worker",
       width: "w-[26%]",
       cell: ({ id, name }) => (
-        <Link href={workerHref(id)} title={name} aria-label={name} className="flex min-w-0 hover:underline">
+        <RowLink href={workerHref(id)} title={name} aria-label={name} className="flex min-w-0">
           {/* Names of machines differ at their end. */}
           <span className="truncate">{name.slice(0, -TAIL)}</span>
           <span className="whitespace-nowrap">{name.slice(-TAIL)}</span>
-        </Link>
+        </RowLink>
       ),
     },
     { head: "Cores in use", width: few ? "w-64 max-lg:w-48" : "w-52 max-lg:w-44", cell: (machine) => <Cores of={machine} largest={largest} /> },
@@ -130,7 +134,7 @@ export function WorkersView(props: FleetProps) {
   ];
 
   return (
-    <div data-stale={following.since || following.ended ? "" : undefined}>
+    <div ref={list} data-stale={following.since || following.ended ? "" : undefined}>
       <WorkersBar add={props.all && !none} />
       <PageHead
         title={failed.length && !machines.length ? "The workers could not be read" : capital(sentenceOf(fleet.count, machines, stuck.length, props.all))}
@@ -170,13 +174,13 @@ export function WorkersView(props: FleetProps) {
       {stuck.length ? (
         <ul aria-label="Jobs that no worker can run" className="border-t">
           {stuck.slice(0, MOST_STUCK).map((each) => (
-            <li key={each.job + each.run} className="flex items-start gap-2.5 bg-warn-tint px-(--gutter) py-2.5 not-first:border-t">
+            <li key={each.job + each.run} className={cn("flex items-start gap-2.5 bg-warn-tint px-(--gutter) py-2.5 not-first:border-t", OPENS)}>
               <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-warn" />
               <div className="min-w-0 flex-1">
-                <Link href={queueHref({ run: each.run })} className="font-medium hover:underline">
+                <RowLink href={runHref(each.run)} className="font-medium hover:underline">
                   {each.job}
                   {each.place ? <span className="font-normal text-muted-foreground"> in {each.place}</span> : null}
-                </Link>
+                </RowLink>
                 <p className="text-muted-foreground">{capital(each.text)}</p>
               </div>
               <Elapsed since={each.since_ms} className="shrink-0 text-muted-foreground" />
@@ -196,6 +200,7 @@ export function WorkersView(props: FleetProps) {
           label="Workers"
           columns={columns}
           rowKey={({ id }) => id}
+          opens={({ id }) => workerHref(id)}
           mark={(machine) => <MachineMark of={machine} />}
           groups={
             few || pools.size < 2

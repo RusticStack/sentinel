@@ -18,8 +18,10 @@ const PAGES = [
   `/history/compare?repo=acme/app&base=${attemptId(31)}&head=${FAILED_ATTEMPT}`,
   "/history/search?repo=acme/app&q=panicked",
   "/history/flaky?repo=acme/app",
+  "/repositories",
+  ...["app", "app&tab=insights", "app&tab=settings", "infrastructure&tab=settings", "storefront-web&tab=settings"].map((page) => `/repositories?open=acme/${page}`),
   "/organizations",
-  ...["", "/members", "/invitations", "/repositories", "/add-repositories", "/add-repositories/git", "/repositories/app", "/repositories/infrastructure", "/repositories/storefront-web", "/secrets", "/secrets?repo=app", "/service-accounts", `/service-accounts/${BOT}`, "/storage", "/storage?edit=app", "/runner", "/runner?repo=app", "/activity"].map((section) => `/organizations/acme${section}`),
+  ...["", "/members", "/invitations", "/repositories", "/add-repositories", "/add-repositories/git", "/secrets", "/secrets?repo=app", "/service-accounts", `/service-accounts/${BOT}`, "/storage", "/storage?edit=app", "/runner", "/runner?repo=app", "/activity"].map((section) => `/organizations/acme${section}`),
   ...["", "/applications", "/registration", "/pools", "/storage", "/servers", "/audit"].map((section) => `/platform${section}`),
 ];
 
@@ -55,13 +57,15 @@ for (const theme of ["light", "dark"] as const) {
 const DIALOG = "dialog[open], [role=dialog], [role=alertdialog]";
 
 test("so do their dialogs", async ({ page, fake }) => {
+  // Thirteen pages one after another.
+  test.setTimeout(90_000);
   await fake("office", { admin: true, platform: true, proven: false });
   const found: string[] = [];
   for (const [address, opener, entry] of [
     [`/workers/${REMOTE_WORKER}`, "Actions for build-1", "Remove"],
     ["/organizations/acme/members", "Add people"],
-    ["/organizations/acme/repositories/app", "Set access"],
-    ["/organizations/acme/repositories/storefront-web", "Change"],
+    ["/repositories?open=acme/app&tab=settings", "Set access"],
+    ["/repositories?open=acme/storefront-web&tab=settings", "Change"],
     ["/organizations/acme/members", "More about Rui Tavares", "Remove from acme"],
     ["/organizations/acme/secrets", "More about NPM_TOKEN", "Repositories that may use it"],
     ["/organizations/acme/secrets?repo=app", "Add a secret"],

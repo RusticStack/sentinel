@@ -1,6 +1,6 @@
 import type { Work } from "@/api/aggregate.ts";
 import type { RunSummary } from "@/api/types.ts";
-import type { QueuedJob } from "@/api/work.ts";
+import type { QueuedJob, WaitReason } from "@/api/work.ts";
 import { capital, inWords } from "../../lib/in-words.ts";
 import { isStuck } from "./stuck.ts";
 
@@ -38,4 +38,40 @@ export function sentenceOf(total: number, waiting: Waiting[], unread = false): s
   // The answer is cut at its oldest jobs, so there may be more of these.
   const least = !unread && waiting.reduce((sum, { jobs }) => sum + jobs.length, 0) < total ? "at least " : "";
   return `${unread ? `At least ${inWords(total)}` : capital(inWords(total))} ${total === 1 ? "job waits" : "jobs wait"}${stuck ? `, ${least}${inWords(stuck)} ${stuck === 1 ? "needs" : "need"} somebody` : ""}`;
+}
+
+/** The jobs that wait for the same, in the order of `jobs`. */
+export function reasonsOf(jobs: Waiting["jobs"]): { reason: WaitReason; stuck: boolean; names: string[] }[] {
+  const by = new Map<string, { reason: WaitReason; stuck: boolean; names: string[] }>();
+  for (const { name, reason, stuck } of jobs) {
+    const same = by.get(reason.text);
+    if (same) same.names.push(name);
+    else by.set(reason.text, { reason, stuck, names: [name] });
+  }
+  return [...by.values()];
+}
+
+const IN_NAME = /[\p{L}\p{N}_.-]/u;
+/**
+ * The words of a reason, cut at the workers it names. The names stand at its end, where a label of the same name does
+ * not. The worker that comes nearest is added where the words leave it out.
+ */
+export function wordsOf({ text, closest, workers = [] }: WaitReason): { text: string; worker?: string }[] {
+  const found: { at: number; name: string; id: string }[] = [];
+  for (const { id, name } of closest ? [closest, ...workers] : workers) {
+    if (!name) continue;
+    let at = text.lastIndexOf(name);
+    while (at > 0 && (IN_NAME.test(text[at - 1]!) || IN_NAME.test(text[at + name.length] ?? " "))) at = text.lastIndexOf(name, at - 1);
+    if (at > 0) found.push({ at, name, id });
+  }
+  const words: { text: string; worker?: string }[] = [];
+  let end = 0;
+  for (const { at, name, id } of found.sort((a, b) => a.at - b.at)) {
+    if (at < end) continue;
+    words.push({ text: text.slice(end, at) }, { text: name, worker: id });
+    end = at + name.length;
+  }
+  words.push({ text: text.slice(end) });
+  if (closest?.name && !found.some(({ id }) => id === closest.id)) words.push({ text: "; the closest is " }, { text: closest.name, worker: closest.id });
+  return words.filter((part) => part.text);
 }

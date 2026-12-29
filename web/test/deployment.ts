@@ -281,23 +281,23 @@ public_url = "${origin}"
     const why = page.getByRole("region", { name: "Why it failed" });
     await expect(why.getByRole("heading", { name: /a half cent is the customer's/ })).toBeVisible();
     await expect(why.getByText("src/total.rs:9").first()).toBeVisible();
-    await expect(why.getByRole("region", { name: "Source around the failure" }).locator("[aria-current]")).toContainText("assert_eq!(super::total(1999.5)");
-    await picture("run-failed");
-    await why.getByRole("link", { name: /^Open log at line/ }).click();
     await expect(page.getByRole("region", { name: /^Log of/ }).getByText(/panicked at src\/total\.rs:9:9/)).toBeInViewport();
-    await picture("log-failed");
+    await picture("run-failed");
+    await page.getByRole("link", { name: "Summary" }).click();
+    await expect(page.getByRole("treegrid")).toBeVisible();
+    await picture("run-summary");
   });
 
   await step("a live log is followed, and its run is canceled from its page", async () => {
     push("soak", "Run until somebody stops it", { ".sentinel.yml": ENDLESS });
     const { id } = await newest("soak");
-    await page.goto(`/runs/${id}`);
+    await page.goto(`/runs/${id}/summary`);
     await expect(page.getByRole("treegrid").getByRole("row", { name: /^Running soak/ })).toBeVisible({ timeout: 60_000 });
     const attempt = ((await json(context, `/api/v1/runs/${id}`)) as { jobs: { attempt: string }[] }).jobs[0]!.attempt;
     // A browser of its own: one opens six connections to a server without HTTP/2, and each tab in view holds up to four.
     const other = await browser.newContext({ baseURL: origin, storageState: await context.storageState() });
     const log = await other.newPage();
-    await log.goto(`/runs/${id}/logs/${attempt}`);
+    await log.goto(`/runs/${id}?attempt=${attempt}`);
     const rounds = log.getByRole("region", { name: /^Log of/ });
     await expect(rounds.getByText("round 3", { exact: true })).toBeVisible({ timeout: 30_000 });
     await expect(rounds.getByText("round 8", { exact: true })).toBeVisible({ timeout: 30_000 });
@@ -328,7 +328,7 @@ public_url = "${origin}"
     await page.goto("/organizations/acme/members");
     await expect(page.locator("main").getByText(/admin/i).first()).toBeVisible();
     await picture("members");
-    await page.goto("/organizations/acme/repositories/ledger");
+    await page.goto("/repositories?open=acme/ledger&tab=settings");
     await expect(page.getByRole("row", { name: /render/ })).toBeVisible();
     await picture("repository");
     for (const address of ["/workers", "/history?repo=acme/ledger", "/history/flaky?repo=acme/ledger", "/history/search?repo=acme/ledger&q=round", ...["", "/invitations", "/repositories", "/secrets", "/service-accounts", "/storage", "/runner", "/activity"].map((each) => "/organizations/acme" + each), ...["", "/applications", "/registration", "/pools", "/storage", "/audit"].map((each) => "/platform" + each), "/account", "/setup/github"]) {
@@ -428,8 +428,7 @@ async function contract() {
   await judge([
     ...(await Promise.all(reads.map(async ([module, type, where]): Promise<Answer> => [module, type, await json(context, `/api/v1${where}`)]))),
     ["aggregate", "Work", await json(context, `/aggregate/work?of=${parts}&org=acme&admin=acme`)],
-    ["aggregate", "RunDetails", await json(context, `/aggregate/run/${good.id}`)],
-    ["aggregate", "RunDetails", await json(context, `/aggregate/run/${bad.id}`)],
+    ...(await Promise.all([good.id, bad.id].flatMap((id) => [["RunOpening", `/aggregate/run/${id}`], ["RunDetails", `/aggregate/run/${id}/summary`]] as const).map(async ([type, at]): Promise<Answer> => ["aggregate", type, await json(context, at)]))),
     ...(await events(context, origin, `/runs/${bad.id}/events`, "finished")).map(([name, data]): Answer => ["types", { status: "StatusEvent", run: "RunEvent", finished: "RunEvent" }[name]!, JSON.parse(data)]),
   ]);
 }

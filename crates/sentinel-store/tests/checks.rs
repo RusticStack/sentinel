@@ -1394,8 +1394,8 @@ fn a_job_that_runs_again_after_a_fault_keeps_its_checks_in_progress() {
     );
 }
 
-/// GitHub counts a neutral check as good enough for a required one, and shows it as neither passed nor failed:
-/// <https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/about-status-checks>.
+/// "Required status checks must have a successful, skipped, or neutral status":
+/// <https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches>.
 #[test]
 fn a_failure_that_is_allowed_is_neutral_on_github_and_says_what_happened() {
     let mut f = fixture();

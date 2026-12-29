@@ -9,6 +9,7 @@ import { Fact, Facts, Section } from "@/components/page/section";
 import { BusyButton } from "@/components/form/busy-button";
 import { TopBar } from "@/components/shell/top-bar";
 import { StateGlyph } from "@/components/state";
+import { OPENS, RowLink } from "@/components/table/opens";
 import { CoreTicks } from "@/components/time/core-ticks";
 import { Ago, Elapsed, NotLive } from "@/components/time/elapsed";
 import { buttonVariants } from "@/components/ui/button";
@@ -140,12 +141,12 @@ function Jobs({ ran }: { ran: WorkerJobs }) {
 
 function Row({ of: { name, repository, run, state, cpu_millis, from_ms, to_ms } }: { of: WorkerJob }) {
   return (
-    <li className="grid grid-cols-[14px_minmax(0,1fr)_auto] items-center gap-x-3 px-(--gutter) py-2 not-first:border-t hover:bg-muted sm:grid-cols-[14px_minmax(0,1fr)_5rem_5rem_6rem]">
+    <li className={`grid grid-cols-[14px_minmax(0,1fr)_auto] items-center gap-x-3 px-(--gutter) py-2 not-first:border-t hover:bg-muted sm:grid-cols-[14px_minmax(0,1fr)_5rem_5rem_6rem] ${OPENS}`}>
       {state === null ? <span title="It has run again since" className="text-center text-faint">·</span> : <StateGlyph state={state} label />}
       <span className="min-w-0 truncate">
-        <Link href={runHref(run)} className="font-medium hover:underline">
+        <RowLink href={runHref(run)} className="font-medium">
           {name}
-        </Link>
+        </RowLink>
         <span className="text-muted-foreground"> in {repository.tenant}/{repository.name}</span>
       </span>
       <span className="text-right text-muted-foreground max-sm:hidden">{cores(cpu_millis)}</span>

@@ -108,6 +108,8 @@ export function run(n: number, repo: string, state: RunState, created: number, o
   const repository = PLACES[repo]!;
   return {
     id: runId(n),
+    // Counted up, and the higher `n`, the older.
+    number: 900 - n,
     tenant: repository.tenant === "acme" ? "ten_1" : "ten_2",
     repo,
     repository,

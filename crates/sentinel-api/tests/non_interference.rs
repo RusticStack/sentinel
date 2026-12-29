@@ -558,6 +558,7 @@ impl World {
             user: shared.to_string(),
             worker: worker.to_string(),
             pool: pool.to_string(),
+            repo_id: repo.to_string(),
         }
     }
 
