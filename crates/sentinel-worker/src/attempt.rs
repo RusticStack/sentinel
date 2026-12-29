@@ -1104,6 +1104,7 @@ fn prepare(
             disk_bytes: resources.disk_bytes,
             lifetime_secs: timeout_secs
                 .max(1)
+                .saturating_add(sentinel_pipeline::schema::AFTER_FAILURE_SECS)
                 .saturating_add(podman::KEEPALIVE_SLACK_SECS),
         };
         let sandbox = match isolation {
@@ -1395,7 +1396,6 @@ fn execute(
         ));
     }
     let compiled = &job.spec.pipeline.jobs[job.job_index].spec;
-    let job_deadline = Instant::now() + Duration::from_secs(compiled.timeout_secs.max(1));
     // A VM works on its own copy of the workspace: before `hash_files` reads one, bring back what the steps
     // that already ran changed there. Nothing ran before the first step, and a container shares the directory.
     let ran = AtomicBool::new(false);
@@ -1406,9 +1406,12 @@ fn execute(
             Ok(())
         }
     };
-    let context = WorkerContext::new(&job.context, &job.spec, workspace).with_refresh(&refresh);
+    let failed = std::cell::Cell::new(false);
+    let context = WorkerContext::new(&job.context, &job.spec, workspace)
+        .with_refresh(&refresh)
+        .with_steps(&failed);
     let mut oom_seen = container.oom_kills().unwrap_or(0);
-    let mut failure: Option<(FailureClass, String)> = None;
+    let mut course = Course::new(Duration::from_secs(compiled.timeout_secs.max(1)));
     // A container's workspace has no kernel quota: the guard measures it and stops the container once it passes
     // the declared disk. A microVM's scratch disk is the bound there.
     let guard = container.guard_storage_with(
@@ -1439,7 +1442,14 @@ fn execute(
             outcome: StepOutcome::NotRun,
             duration_ns: None,
         };
-        if failure.is_some() {
+        // Only a condition that asks how the steps before went lets a step run after a failure.
+        if course.over
+            || (course.failure.is_some()
+                && !step
+                    .condition
+                    .as_ref()
+                    .is_some_and(sentinel_pipeline::expr::Expr::uses_status_function))
+        {
             summary.steps.push(record);
             continue;
         }
@@ -1449,7 +1459,7 @@ fn execute(
         }
         if cancel.load(Ordering::Acquire) {
             summary.steps.push(record);
-            failure = Some((
+            course.end((
                 FailureClass::Canceled,
                 format!("canceled before step {index}"),
             ));
@@ -1457,10 +1467,11 @@ fn execute(
         }
         if let Some(over) = over_disk(index) {
             summary.steps.push(record);
-            failure = Some(over);
+            course.end(over);
             continue;
         }
         if let Some(condition) = &step.condition {
+            failed.set(course.failure.is_some());
             match condition.eval(&context).map(|v| v.as_condition()) {
                 Ok(Some(true)) => {}
                 Ok(Some(false)) => {
@@ -1470,7 +1481,7 @@ fn execute(
                 }
                 Ok(None) => {
                     summary.steps.push(record);
-                    failure = Some((
+                    course.fail((
                         FailureClass::Preparation,
                         format!("step {index} `if` did not evaluate to a boolean"),
                     ));
@@ -1478,7 +1489,7 @@ fn execute(
                 }
                 Err(e) => {
                     summary.steps.push(record);
-                    failure = Some((
+                    course.fail((
                         FailureClass::Preparation,
                         format!("step {index} `if`: {}", describe(&e)),
                     ));
@@ -1488,7 +1499,7 @@ fn execute(
         }
         let Some(mut command) = job.spec.step_command(job.job_index, index) else {
             summary.steps.push(record);
-            failure = Some((
+            course.fail((
                 FailureClass::Preparation,
                 format!("step {index} outside the spec"),
             ));
@@ -1500,13 +1511,13 @@ fn execute(
             && let Err(e) = exchange.prepare(container, &exported)
         {
             summary.steps.push(record);
-            failure = Some((
+            course.fail((
                 FailureClass::Preparation,
                 format!("step {index} output directory: {e}"),
             ));
             continue;
         }
-        let remaining = job_deadline.saturating_duration_since(Instant::now());
+        let remaining = course.remaining();
         command.timeout_secs = command.timeout_secs.min(remaining.as_secs().max(1));
         let started = Instant::now();
         let secret_step = !command.secrets.is_empty() || !command.secret_files.is_empty();
@@ -1515,7 +1526,7 @@ fn execute(
         } else {
             let Some(directory) = secret_directory else {
                 summary.steps.push(record);
-                failure = Some((
+                course.fail((
                     FailureClass::Preparation,
                     format!("step {index} secret directory is unavailable"),
                 ));
@@ -1525,7 +1536,7 @@ fn execute(
             if let Err(e) = container.clear_strays() {
                 record.outcome = StepOutcome::Runtime;
                 summary.steps.push(record);
-                failure = Some((FailureClass::Runtime, format!("step {index}: {e}")));
+                course.fail((FailureClass::Runtime, format!("step {index}: {e}")));
                 continue;
             }
             match materialize_step_secrets(directory, &job.secret_bundle, index) {
@@ -1538,7 +1549,7 @@ fn execute(
                     Err(_) => {
                         let _ = container.retract_secrets();
                         summary.steps.push(record);
-                        failure = Some((
+                        course.fail((
                             FailureClass::Preparation,
                             format!("step {index} secret delivery failed"),
                         ));
@@ -1547,7 +1558,7 @@ fn execute(
                 },
                 Err(_) => {
                     summary.steps.push(record);
-                    failure = Some((
+                    course.fail((
                         FailureClass::Preparation,
                         format!("step {index} secret delivery failed"),
                     ));
@@ -1597,12 +1608,12 @@ fn execute(
                 {
                     record.outcome = StepOutcome::Failed { code: -1 };
                     summary.steps.push(record);
-                    failure = Some(over);
+                    course.end(over);
                     continue;
                 }
                 record.outcome = StepOutcome::Runtime;
                 summary.steps.push(record);
-                failure = Some((FailureClass::Runtime, format!("step {index}: {e}")));
+                course.end((FailureClass::Runtime, format!("step {index}: {e}")));
                 continue;
             }
         };
@@ -1728,7 +1739,9 @@ fn execute(
         }
         record.outcome = outcome;
         summary.steps.push(record);
-        failure = why;
+        if let Some(why) = why {
+            course.fail(why);
+        }
         if outcome == StepOutcome::Passed
             && !cancel.load(Ordering::Acquire)
             && let Ok(step) = u8::try_from(index)
@@ -1769,11 +1782,48 @@ fn execute(
         job,
         |command| container.exec(command, &extra),
         cancel,
-        job_deadline,
+        course.deadline,
     );
-    match failure {
+    match course.failure {
         None => Verdict::Passed,
         Some((class, why)) => Verdict::Failed(class, why),
+    }
+}
+
+/// How the steps of a job went so far. The first failure is the job's: what a later step does never replaces it.
+struct Course {
+    failure: Option<(FailureClass, String)>,
+    /// No step can run any more, whatever its condition says.
+    over: bool,
+    deadline: Instant,
+}
+
+impl Course {
+    fn new(timeout: Duration) -> Course {
+        Course {
+            failure: None,
+            over: false,
+            deadline: Instant::now() + timeout,
+        }
+    }
+
+    /// The steps that run after a failure get time also when the job has none left.
+    fn fail(&mut self, why: (FailureClass, String)) {
+        if self.failure.is_none() {
+            self.failure = Some(why);
+            let after = Duration::from_secs(sentinel_pipeline::schema::AFTER_FAILURE_SECS);
+            self.deadline = self.deadline.max(Instant::now() + after);
+        }
+    }
+
+    /// A failure that also took the sandbox, or a cancellation.
+    fn end(&mut self, why: (FailureClass, String)) {
+        self.failure.get_or_insert(why);
+        self.over = true;
+    }
+
+    fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
     }
 }
 

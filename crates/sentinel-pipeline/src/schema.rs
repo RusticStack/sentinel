@@ -61,6 +61,8 @@ pub const MAX_OUTPUT_NAME_BYTES: usize = MAX_ID_BYTES;
 pub const MAX_OUTPUT_BYTES: usize = 1024;
 /// The artifacts one job may take from the jobs it needs.
 pub const MAX_HANDOFF: usize = 8;
+/// What the steps that run after a failure get together, when less of the job's own time is left.
+pub const AFTER_FAILURE_SECS: u64 = 10 * 60;
 /// A finalizer's own bound, independent of the job's timeout.
 pub const MAX_FINALIZE_SECS: u64 = 5 * 60;
 pub const DEFAULT_FINALIZE_SECS: u64 = 60;
@@ -882,6 +884,15 @@ fn condition(path: &str, node: &Node, inputs: &Inputs, matrix: &[MatrixAxis]) ->
             SchemaErrorKind::Invalid(format!("invalid expression {e}")),
         )
     })?;
+    if matches!(e, Expr::Call(crate::expr::Func::Cancelled, _)) {
+        return Err(err(
+            path,
+            SchemaErrorKind::Invalid(
+                "is never true: nothing starts in a cancelled run. A running step gets a TERM and 30 seconds to clean up"
+                    .into(),
+            ),
+        ));
+    }
     // Type errors are rejected here, so a condition can never fail with a type error at run time.
     e.check_condition_with(inputs, matrix)
         .map_err(|m| err(path, SchemaErrorKind::Invalid(m)))?;

@@ -377,6 +377,74 @@ fn a_step_of_an_image_with_its_own_user_writes_its_outputs() {
     assert_eq!(ran.verdict, Verdict::Passed, "{:?}", ran.summary);
 }
 
+fn outcomes(ran: &Ran) -> Vec<StepOutcome> {
+    ran.summary.steps.iter().map(|s| s.outcome).collect()
+}
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn steps_after_a_failure_run_when_their_condition_asks_for_it_and_never_undo_it() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        r#"    steps:
+      - {id: early, run: 'exit 9', if: failure()}
+      - {id: breaks, run: 'exit 3'}
+      - {id: plain, run: 'exit 9'}
+      - {id: stated, run: 'exit 9', if: "event.name == 'push'"}
+      - {id: good, run: 'exit 9', if: success()}
+      - {id: bad, run: 'true', if: failure()}
+      - {id: also-breaks, run: 'exit 4', if: always()}
+      - {id: last, run: 'true', if: "always() && !cancelled()"}
+"#,
+    );
+    let (class, why) = ran.failure();
+    assert_eq!(class, FailureClass::CommandFailed);
+    assert!(
+        why.contains("step 1"),
+        "the first failure is the job's: {why}"
+    );
+    assert_eq!(
+        outcomes(&ran),
+        [
+            StepOutcome::Skipped,
+            StepOutcome::Failed { code: 3 },
+            StepOutcome::NotRun,
+            StepOutcome::NotRun,
+            StepOutcome::Skipped,
+            StepOutcome::Passed,
+            StepOutcome::Failed { code: 4 },
+            StepOutcome::Passed,
+        ]
+    );
+}
+
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn a_step_runs_after_the_job_ran_out_of_time_within_its_own_limit() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        r#"    timeout: 10s
+    steps:
+      - {id: slow, run: 'sleep 60'}
+      - {id: collect, run: 'sleep 2', if: always()}
+      - {id: hangs, run: 'sleep 60', if: always(), timeout: 3s}
+"#,
+    );
+    assert_eq!(ran.failure().0, FailureClass::ExecutionTimeout);
+    assert_eq!(
+        outcomes(&ran),
+        [
+            StepOutcome::TimedOut,
+            StepOutcome::Passed,
+            StepOutcome::TimedOut
+        ]
+    );
+}
+
 /// A step that ran out of time is when a report matters most: what it wrote is published, not the checkout's copy.
 #[test]
 #[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]

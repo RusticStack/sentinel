@@ -45,7 +45,9 @@ pub const MAX_HELD_ATTEMPTS: usize = MAX_LIST_ITEMS;
 /// Also ends a job no worker can run: a worker that fits may enroll later, so it is not refused when it is created.
 pub const QUEUE_TIMEOUT_MS: i64 = 6 * 60 * 60 * 1000;
 /// After the job's own timeout, for a worker that keeps renewing without enforcing it: a failure of the infrastructure.
-pub const EXECUTION_GRACE_MS: i64 = 10 * 60 * 1000;
+/// The steps that run after a failure may take their own time beyond that timeout.
+pub const EXECUTION_GRACE_MS: i64 =
+    (10 * 60 + sentinel_pipeline::schema::AFTER_FAILURE_SECS as i64) * 1000;
 const SWEEP_BATCH: usize = 256;
 
 /// In thousandths of a core. A waiting job of at least this size reserves a path: a worker that could run it takes no

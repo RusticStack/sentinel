@@ -117,7 +117,7 @@ Name an image as in Docker: `rust:1` is `docker.io/library/rust:1`, and no tag m
 
 ## Steps and shells
 
-`sh` runs the text with `/bin/sh -e`, so the first failing command fails the step. `bash` runs it with `bash -e -o pipefail` and has to be in the image. What `$0` holds is not defined. Exit status 0 passes. After a failed step no further step runs, whatever its `if`; use [`finalize`](#bounded-finalizers) or another job to clean up.
+`sh` runs the text with `/bin/sh -e`, so the first failing command fails the step. `bash` runs it with `bash -e -o pipefail` and has to be in the image. What `$0` holds is not defined. Exit status 0 passes. After a failed step only the steps run whose [`if` asks for it](#when-a-step-runs).
 
 A step's `env` overrides the job's. Sentinel's own `SENTINEL_*` variables cannot be overridden. The root file system is read-only; the workspace, `/tmp` and cache paths are writable.
 
@@ -145,8 +145,6 @@ Operators are `==`, `!=`, `!`, `&&`, `||` and parentheses. Text is in single quo
 
 ### When a job runs
 
-In a step, `success()` and `failure()` also speak of the jobs in `needs`, not of earlier steps.
-
 | Condition | The job runs when |
 |---|---|
 | None | Every job in `needs` passed, or was skipped by its own `if` |
@@ -159,7 +157,27 @@ notify:  {needs: [test], if: failure()}
 cleanup: {needs: [test], if: always()}
 ```
 
-Otherwise it is skipped. Nothing new starts in a cancelled run, `always()` included.
+Otherwise it is skipped. Nothing new starts in a cancelled run, `always()` included, so `cancelled()` alone is an error.
+
+### When a step runs
+
+In a step's `if`, `success()` and `failure()` speak of the steps before it in the same job.
+
+| Condition | The step runs when |
+|---|---|
+| None, or one without a status function | No step before it failed, and the condition is true |
+| With `success()`, `failure()` or `always()` | The condition is true, also after a failed step |
+
+```yaml
+steps:
+  - {id: test, run: ./test}
+  - {id: logs, run: ./collect-logs, if: failure(), timeout: 1m}
+  - {id: down, run: ./stop-services, if: always()}
+```
+
+- The job keeps the first failure. A step that passes afterwards does not turn it green, and one that fails does not replace the reason.
+- Such steps also run after a step or the job ran out of time. After the first failure the remaining steps together have what is left of the job's `timeout`, and at least 10 minutes; each also keeps its own `timeout`.
+- They do not run after a cancellation, when the job used more disk than it declared, or when its container or microVM is gone.
 
 ## Concurrency
 
