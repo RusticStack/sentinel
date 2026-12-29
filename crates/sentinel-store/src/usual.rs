@@ -28,7 +28,7 @@ pub(crate) fn median(lengths: &mut [i64]) -> Option<i64> {
 pub(crate) const COMPARED_SQL: &str =
     "SELECT id, finished_ms - created_ms FROM runs INDEXED BY runs_usual
     WHERE tenant_id = ?1 AND repo_id = ?2 AND trigger = ?3 AND pipeline IS ?4
-      AND state = 16 AND rerun_ms IS NULL AND reuse_fresh = 0
+      AND state IN (16, 18) AND rerun_ms IS NULL AND reuse_fresh = 0
     ORDER BY finished_ms DESC LIMIT ?5";
 
 /// Records what started the run, and the median of the newest passed runs of the same repository, pipeline and trigger.

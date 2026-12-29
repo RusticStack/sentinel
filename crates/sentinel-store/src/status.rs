@@ -191,9 +191,9 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
         "SELECT j.id, j.name, j.state_code, j.failure_class, j.cancel_requested, j.fence,
                 j.queued_ms, j.leased_ms, j.preparing_ms, j.running_ms, j.finalizing_ms, j.terminal_ms,
                 a.id, a.log_state, j.outputs, j.lock_wait, a.worker_id, w.name, j.usual_ms,
-                CASE WHEN j.state_code IN (19, 20, 21) THEN
+                CASE WHEN j.state_code IN (18, 20, 21, 22) THEN
                     (SELECT f.body FROM attempt_failures f WHERE f.run_id = j.run_id AND f.attempt_id = a.id) END,
-                j.state_code IN (19, 20, 21)
+                j.state_code IN (18, 20, 21, 22)
                     AND EXISTS(SELECT 1 FROM test_outcome_queue q WHERE q.attempt_id = a.id),
                 CASE j.state_code WHEN 17 THEN j.skip END,
                 j.lost_reruns
@@ -371,7 +371,7 @@ fn fnv(mut hash: u64, bytes: &[u8]) -> u64 {
 pub const VERSION_JOBS_SQL: &str = "SELECT j.id, j.state_code, j.fence, j.cancel_requested,
         (SELECT a.log_state FROM attempts a WHERE a.job_id = j.id
          ORDER BY a.fence DESC LIMIT 1),
-        CASE WHEN j.state_code IN (19, 20, 21) THEN EXISTS(
+        CASE WHEN j.state_code IN (18, 20, 21, 22) THEN EXISTS(
             SELECT 1 FROM attempts a JOIN attempt_failures f ON f.run_id = j.run_id AND f.attempt_id = a.id
             WHERE a.job_id = j.id AND a.fence = j.fence) ELSE 0 END
      FROM jobs j WHERE j.run_id = ?1 AND j.tenant_id = ?2 ORDER BY j.id";

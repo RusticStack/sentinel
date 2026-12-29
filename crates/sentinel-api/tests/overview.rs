@@ -295,6 +295,7 @@ impl World {
                 index: 0,
                 id: "unit".into(),
                 outcome,
+                allowed: false,
                 duration_ns: Some(1),
             }],
             network,
@@ -577,6 +578,64 @@ fn a_failure_nobody_recognises_gives_the_step_and_where_its_output_ends() {
         (&json["test"], &json["path"]),
         (&json!("TestA"), &json!("a_test.go"))
     );
+}
+
+#[test]
+fn an_allowed_failure_has_a_state_of_its_own_and_still_says_what_failed() {
+    let w = World::new();
+    let (run, ids) = w.run(w.f.app, &["test"]);
+    let attempt = w.lease(run, ids[0]);
+    let written = w.write(&attempt, &[(Stream::Stderr, b"sh: 1: lint: not found\n")]);
+    w.f.logs
+        .finish(run, attempt.job, attempt.id, written, &[])
+        .unwrap();
+    let step = |index, id: &str, outcome, allowed| StepRecord {
+        index,
+        id: id.into(),
+        outcome,
+        allowed,
+        duration_ns: Some(1),
+    };
+    let summary = AttemptSummary {
+        steps: vec![
+            step(0, "lint", StepOutcome::Failed { code: 127 }, true),
+            step(1, "unit", StepOutcome::Passed, false),
+        ],
+        ..AttemptSummary::default()
+    }
+    .encode()
+    .unwrap();
+    let (worker, id, fence) = (w.f.worker, attempt.id, attempt.fence);
+    w.f.store
+        .writer()
+        .write(move |tx| {
+            let now = UnixMillis::steady();
+            let done = Event::FinalizationStarted;
+            dispatch::report(tx, worker, id, fence, done, None, now, None)?;
+            let event = Event::AllowedFailure;
+            dispatch::report(tx, worker, id, fence, event, Some(&summary), now, None)
+        })
+        .unwrap();
+    let view = w.explained(run);
+    let job = &view["jobs"][0];
+    assert_eq!(job["state"], "allowed_failure");
+    assert_eq!(
+        job["failure_class"],
+        Value::Null,
+        "the job itself did not fail"
+    );
+    assert_eq!(job["failure"]["step"]["id"], "lint");
+    let steps = w.read(&format!("/attempts/{id}/steps"));
+    assert_eq!(steps["steps"][0]["outcome"], "allowed_failure");
+    assert_eq!(steps["steps"][0]["allowed"], "failed");
+    assert_eq!(steps["steps"][0]["exit_code"], 127);
+    assert_eq!(steps["steps"][1]["outcome"], "passed");
+    let list = w.read("/runs?state=allowed_failure&include=failure");
+    assert_eq!(list["runs"][0]["state"], "allowed_failure");
+    assert_eq!(list["runs"][0]["failure"]["step"]["id"], "lint");
+    let passed = w.read("/runs?state=passed");
+    let mut listed = passed["runs"].as_array().unwrap().iter();
+    assert!(listed.all(|other| other["id"] != run.to_string()));
 }
 
 #[test]

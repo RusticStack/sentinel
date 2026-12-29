@@ -40,7 +40,7 @@ Without network, bring dependencies along: in the image, in the repository, or a
 
 ## How a step ends
 
-Exit code 0 passes. Every other one fails the job, and the steps after it are left out, whatever their `if` says. To clean up or report after a failure, use `finalize` or another job with `if: failure()` or `if: always()` ([when a job runs](pipeline-schema.md#when-a-job-runs)).
+Exit code 0 passes. Every other one fails the job, and the steps after it are left out unless their `if` says `failure()` or `always()` ([when a step runs](pipeline-schema.md#when-a-step-runs)). A step with `may_fail: true` fails [without failing the job](pipeline-schema.md#allowed-failures).
 
 | You see | Meaning |
 |---|---|
