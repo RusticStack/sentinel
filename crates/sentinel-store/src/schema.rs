@@ -52,3 +52,64 @@ fn objects(conn: &Connection) -> Result<Vec<(String, String)>> {
     let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// The BLAKE3 hash of each entry of [`MIGRATIONS`] that a database somewhere was made with. Empty, nothing is held to
+    /// it. From the first installation whose data has to stay it has a hash for every entry, and none of them changes
+    /// again. To freeze a schema, add what the test prints and run the ignored test `write_a_filled_database`, which keeps
+    /// a filled database of it.
+    pub(crate) const FROZEN: &[&str] = &[];
+
+    fn hashes(migrations: &[&str]) -> Vec<String> {
+        let hash = |sql: &&str| blake3::hash(sql.as_bytes()).to_hex().to_string();
+        migrations.iter().map(hash).collect()
+    }
+
+    /// What is wrong with `migrations` where `frozen` holds.
+    fn unfrozen(migrations: &[&str], frozen: &[&str]) -> Option<String> {
+        let now = hashes(migrations);
+        if frozen.is_empty() || now == frozen {
+            return None;
+        }
+        let edited = now.iter().zip(frozen).position(|(now, then)| now != then);
+        Some(match edited {
+            Some(at) => format!(
+                "migration {} is not what installed databases were made with: take the change back and append a migration",
+                at + 1
+            ),
+            None => format!("FROZEN has to name every migration: {now:?}"),
+        })
+    }
+
+    #[test]
+    fn no_migration_that_made_a_database_changes() {
+        if let Some(wrong) = unfrozen(MIGRATIONS, FROZEN) {
+            panic!("{wrong}");
+        }
+        println!("{:?}", hashes(MIGRATIONS));
+    }
+
+    #[test]
+    fn a_changed_a_missing_and_an_unlisted_migration_are_noticed() {
+        let release = ["CREATE TABLE a(id INTEGER);", "CREATE TABLE b(id INTEGER);"];
+        let known = hashes(&release);
+        let frozen: Vec<&str> = known.iter().map(String::as_str).collect();
+        assert_eq!(unfrozen(&release, &frozen), None);
+        assert_eq!(
+            unfrozen(&["CREATE TABLE c(id INTEGER);"], &[]),
+            None,
+            "switched off"
+        );
+        let edited = [release[0], "CREATE TABLE b(id INTEGER, more TEXT);"];
+        assert!(unfrozen(&edited, &frozen).unwrap().contains("migration 2"));
+        assert!(unfrozen(&release[..1], &frozen).is_some());
+        assert!(
+            unfrozen(&release, &frozen[..1])
+                .unwrap()
+                .contains(&known[1])
+        );
+    }
+}

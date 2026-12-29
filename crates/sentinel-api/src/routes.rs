@@ -1693,10 +1693,14 @@ fn resolve_tags(
                     format!("pipeline: jobs.{}.image: {why}", job.name),
                 ));
             }
-            Err(Image::Unavailable(why)) => {
+            Err(Image::Unavailable { why, pause }) => {
+                let again = match pause.as_secs().div_ceil(60) {
+                    0 | 1 => "shortly".to_owned(),
+                    minutes => format!("in {minutes} minutes"),
+                };
                 return Err(err(
                     ErrorCode::UpstreamFailed,
-                    format!("jobs.{}.image: {why}; retry shortly", job.name),
+                    format!("jobs.{}.image: {why}; retry {again}", job.name),
                 ));
             }
         }

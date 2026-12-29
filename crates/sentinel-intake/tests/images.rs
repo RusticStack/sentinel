@@ -48,6 +48,48 @@ fn a_tag_is_asked_for_once_and_its_answer_stands_for_a_while() {
 }
 
 #[test]
+fn a_registry_that_limits_requests_is_left_alone_as_long_as_it_says() {
+    let registry = Registry::start();
+    registry.tag("library/rust:1", &digest('a'));
+    registry.tag("library/node:1", &digest('b'));
+    let images = Images::of_origin(&registry.origin);
+    registry.limited("retry-after: 600\r\n");
+    let pause = |image: &str| match images.digest(&wanted(image)) {
+        Err(Error::Unavailable { why, pause }) => {
+            assert!(
+                why.contains("registry-1.docker.io limits how often"),
+                "{why}"
+            );
+            pause.as_secs()
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(pause("rust:1"), 600);
+    assert_eq!(registry.requests().len(), 1);
+    registry.down(None);
+    // The limit is the address's, whatever the image is.
+    assert!((590..=600).contains(&pause("node:1")));
+    assert!(registry.requests().is_empty(), "it was asked again");
+    // An account has a limit of its own.
+    let mut signed_in = wanted("node:1");
+    signed_in.auth = Some(br#"{"auths":{"docker.io":{"auth":"dTpw"}}}"#.to_vec());
+    assert_eq!(images.digest(&signed_in), Ok(digest('b')));
+}
+
+#[test]
+fn many_jobs_that_want_one_tag_at_once_ask_for_it_once() {
+    let registry = Registry::start();
+    registry.tag("library/rust:1", &digest('a'));
+    let images = Images::of_origin(&registry.origin);
+    std::thread::scope(|scope| {
+        for _ in 0..20 {
+            scope.spawn(|| assert_eq!(images.digest(&wanted("rust:1")), Ok(digest('a'))));
+        }
+    });
+    assert_eq!(registry.requests().len(), 3, "asked, signed in, asked");
+}
+
+#[test]
 fn an_absent_tag_is_a_refusal_and_a_silent_registry_is_not() {
     let registry = Registry::start();
     registry.tag("acme/ci:v1", &digest('a'));
@@ -64,14 +106,14 @@ fn an_absent_tag_is_a_refusal_and_a_silent_registry_is_not() {
         registry.down(Some(status));
         assert_matches!(
             images.digest(&wanted("ghcr.io/acme/ci:v1")),
-            Err(Error::Unavailable(_)),
+            Err(Error::Unavailable { .. }),
             "{status}"
         );
     }
     let nobody = Images::of_origin("http://127.0.0.1:9");
     assert_matches!(
         nobody.digest(&wanted("ghcr.io/acme/ci")),
-        Err(Error::Unavailable(_))
+        Err(Error::Unavailable { .. })
     );
 }
 

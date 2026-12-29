@@ -212,7 +212,11 @@ impl<N: Fn(&Batch)> Intake<N> {
             let exhausted = intake::Resolution::Failed("resolution_attempts");
             intake::defer(tx, &parked, UnixMillis::now(), exhausted)
         }) {
-            Ok(intake::Retry::Scheduled { .. }) => Ok(Outcome::Retried { reason, detail }),
+            Ok(intake::Retry::Scheduled { .. }) => Ok(Outcome::Retried {
+                reason,
+                detail,
+                pause: None,
+            }),
             Ok(intake::Retry::Exhausted) => Ok(Outcome::Failed {
                 reason: "resolution_attempts",
                 detail,

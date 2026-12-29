@@ -171,7 +171,15 @@ pub fn scope_name(root: &Path, attempt: AttemptId) -> String {
 }
 
 fn systemctl_user(program: &OsStr, args: &[&str]) -> io::Result<std::process::Output> {
-    Command::new(program).arg("--user").args(args).output()
+    systemd_user(program).args(args).output()
+}
+
+/// A tool of systemd's, for the account's own manager. Each of them reports its exit to a notify socket it finds, and
+/// systemd complains in the worker's journal about every message that is not the worker's.
+fn systemd_user(program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command.env_remove("NOTIFY_SOCKET").arg("--user");
+    command
 }
 
 // ---------------------------------------------------------------- initramfs
@@ -1409,9 +1417,9 @@ impl Plan<'_> {
         // that, this worker leaves a process no scope names yet ([`stop_vm`]).
         let launching = fs::File::open(net::launch_script(dir))?;
         launching.lock_shared()?;
-        let mut command = Command::new("systemd-run");
+        let mut command = systemd_user("systemd-run");
         command
-            .args(["--user", "--scope", "--quiet", "--collect", "--unit"])
+            .args(["--scope", "--quiet", "--collect", "--unit"])
             .arg(unit)
             .arg(format!("-pCPUQuota={}%", (limits.cpu_millis / 10).max(1)))
             .arg(format!(
@@ -2764,6 +2772,15 @@ fn reconcile_with(systemctl: &OsStr, root: &Path) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_of_systemd_s_does_not_speak_for_the_worker() {
+        let command = systemd_user("systemctl");
+        let removed = command
+            .get_envs()
+            .any(|(name, value)| name == "NOTIFY_SOCKET" && value.is_none());
+        assert!(removed, "{command:?}");
+    }
 
     #[test]
     fn a_start_mode_is_spelled_one_way_in_logs() {

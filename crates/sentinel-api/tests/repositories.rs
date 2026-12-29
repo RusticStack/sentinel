@@ -636,6 +636,7 @@ fn a_compile_error_is_read_with_its_line_in_the_interface() {
         "{row}"
     );
     assert_eq!(row["subject"], "Add CI");
+    assert_eq!(row["next_attempt_ms"], Value::Null);
 
     let propose = format!("{TENANT}/repos/widget/pipeline/pull-request");
     d.step_up(&who);
