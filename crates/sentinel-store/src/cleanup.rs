@@ -1,8 +1,9 @@
 //! Logs and artifacts that somebody has deleted before their time was over.
 //!
 //! A request is written down with its date and nothing else: what it takes is looked for when it is carried out, by the
-//! storage pass, a batch at a time. It never takes anything of a run that has not ended, a pinned artifact, or a log of a run
-//! that has one. Each batch is judged again in the transaction that deletes it, so a run that was started again or an
+//! storage pass, a batch at a time. It never takes anything of a run that has not ended or that ended after the date, a
+//! pinned artifact, or a log of a run that has one. By its end and not only by the age of what it left: a run that was
+//! started again, or was still going when the preview counted, was not in what somebody agreed to. Each batch is judged again in the transaction that deletes it, so a run that was started again or an
 //! artifact pinned meanwhile keeps what it has.
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -73,6 +74,16 @@ const PINNED_RUN: &str =
     "EXISTS(SELECT 1 FROM artifacts p WHERE p.tenant_id = r.tenant_id AND p.run_id = r.id
         AND p.pinned_ms IS NOT NULL)";
 
+/// Whether the run `r` had ended, for the last time, before the date. One without an end never had a job that did anything.
+macro_rules! ended_before {
+    ($date:literal) => {
+        concat!(
+            "r.state >= 16 AND COALESCE(r.finished_ms, r.created_ms) < ",
+            $date
+        )
+    };
+}
+
 /// Every statement here that reads what grows with the use, for the test that none walks a whole table.
 pub fn statements() -> [(&'static str, String); 4] {
     [
@@ -83,6 +94,7 @@ pub fn statements() -> [(&'static str, String); 4] {
     ]
 }
 
+/// A log's own row says whose it is, which spares those of other repositories the way to their run. NULL is asked there.
 fn preview_sql(kind: Kind) -> String {
     match kind {
         Kind::Logs => format!(
@@ -91,18 +103,20 @@ fn preview_sql(kind: Kind) -> String {
              FROM attempts a INDEXED BY attempts_log_reapply
              JOIN jobs j ON j.id = a.job_id JOIN runs r ON r.id = j.run_id JOIN repos o ON o.id = r.repo_id
              WHERE a.tenant_id = ?1 AND a.log_expires_ms IS NOT NULL AND a.log_expired_ms IS NULL
-               AND a.log_bytes > 0 AND a.released_ms < ?2 AND r.state >= 16
-               AND (?3 IS NULL OR r.repo_id = ?3)
-             GROUP BY 1, 3"
+               AND a.log_bytes > 0 AND a.released_ms < ?2 AND {}
+               AND (?3 IS NULL OR r.repo_id = ?3) AND (?3 IS NULL OR a.repo_id IS NULL OR a.repo_id = ?3)
+             GROUP BY 1, 3",
+            ended_before!("?2")
         ),
         Kind::Artifacts => format!(
             "SELECT r.repo_id, o.name, a.pinned_ms IS NOT NULL AS stays, COUNT(*), SUM(a.bytes),
                 COUNT(DISTINCT r.id), MIN(a.created_ms), MAX(a.created_ms)
              FROM artifacts a INDEXED BY artifacts_reapply
              JOIN runs r ON r.id = a.run_id JOIN repos o ON o.id = r.repo_id
-             WHERE a.tenant_id = ?1 AND a.state_code = 0 AND a.created_ms < ?2 AND r.state >= 16
+             WHERE a.tenant_id = ?1 AND a.state_code = 0 AND a.created_ms < ?2 AND {}
                AND a.name != '{}' AND (?3 IS NULL OR r.repo_id = ?3)
              GROUP BY 1, 3",
+            ended_before!("?2"),
             step_summary::ARTIFACT
         ),
     }
@@ -363,12 +377,15 @@ pub fn recent(conn: &Connection, tenant: TenantId, limit: u32) -> Result<Vec<Cle
     Ok(out)
 }
 
-/// The requests to work on now, the oldest first.
+/// The requests to work on now: the oldest of every organization, then the second of each, so that none waits for all that
+/// another asked for.
 pub fn due(conn: &Connection, now: UnixMillis, limit: u32) -> Result<Vec<(CleanupId, Scope)>> {
     type Found = ([u8; 16], [u8; 16], Option<[u8; 16]>, i64, i64);
     let mut stmt = conn.prepare_cached(
-        "SELECT id, tenant_id, repo_id, kind, before_ms FROM storage_cleanups INDEXED BY storage_cleanups_open
-         WHERE state = 0 AND starts_ms <= ?1 ORDER BY starts_ms LIMIT ?2",
+        "SELECT id, tenant_id, repo_id, kind, before_ms FROM (
+            SELECT *, ROW_NUMBER() OVER(PARTITION BY tenant_id ORDER BY starts_ms, id) AS turn
+            FROM storage_cleanups INDEXED BY storage_cleanups_open WHERE state = 0 AND starts_ms <= ?1)
+         ORDER BY turn, starts_ms LIMIT ?2",
     )?;
     let rows = stmt.query_map(params![now.0, limit], |r| {
         Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
@@ -398,19 +415,28 @@ pub fn due(conn: &Connection, now: UnixMillis, limit: u32) -> Result<Vec<(Cleanu
     Ok(out)
 }
 
-const LOGS: &str = "SELECT a.id, r.id, j.id, a.log_bytes
+const LOGS: &str = concat!(
+    "SELECT a.id, r.id, j.id, a.log_bytes
          FROM attempts a INDEXED BY attempts_log_reapply
          JOIN jobs j ON j.id = a.job_id JOIN runs r ON r.id = j.run_id
          WHERE a.tenant_id = ?1 AND a.id > ?2 AND a.log_expires_ms IS NOT NULL AND a.log_expired_ms IS NULL
-           AND a.log_bytes > 0 AND a.released_ms < ?3 AND r.state >= 16 AND (?4 IS NULL OR r.repo_id = ?4)
+           AND a.log_bytes > 0 AND a.released_ms < ?3 AND ",
+    ended_before!("?3"),
+    " AND (?4 IS NULL OR r.repo_id = ?4)
+           AND (?4 IS NULL OR a.repo_id IS NULL OR a.repo_id = ?4)
            AND NOT EXISTS(SELECT 1 FROM artifacts p WHERE p.tenant_id = r.tenant_id AND p.run_id = r.id
              AND p.pinned_ms IS NOT NULL)
-         ORDER BY a.id LIMIT ?5";
-const ARTIFACTS: &str = "SELECT a.id, a.bytes
+         ORDER BY a.id LIMIT ?5"
+);
+const ARTIFACTS: &str = concat!(
+    "SELECT a.id, a.bytes
          FROM artifacts a INDEXED BY artifacts_reapply JOIN runs r ON r.id = a.run_id
          WHERE a.tenant_id = ?1 AND a.id > ?2 AND a.state_code = 0 AND a.pinned_ms IS NULL AND a.created_ms < ?3
-           AND r.state >= 16 AND (?4 IS NULL OR r.repo_id = ?4) AND a.name != ?6
-         ORDER BY a.id LIMIT ?5";
+           AND ",
+    ended_before!("?3"),
+    " AND (?4 IS NULL OR r.repo_id = ?4) AND a.name != ?6
+         ORDER BY a.id LIMIT ?5"
+);
 
 /// What one batch is to delete, read before the transaction that does it.
 pub struct Batch {
@@ -507,14 +533,15 @@ pub fn take(
     let mut out = Taken::default();
     for (log, bytes) in &batch.logs {
         let gone = tx
-            .prepare_cached(
+            .prepare_cached(concat!(
                 "UPDATE attempts SET log_expired_ms = ?2, log_bytes = 0, log_cleanup = ?3
                  WHERE id = ?1 AND log_expired_ms IS NULL AND released_ms < ?4
                    AND EXISTS(SELECT 1 FROM jobs j JOIN runs r ON r.id = j.run_id
-                     WHERE j.id = attempts.job_id AND r.state >= 16
-                       AND NOT EXISTS(SELECT 1 FROM artifacts p WHERE p.tenant_id = r.tenant_id AND p.run_id = r.id
+                     WHERE j.id = attempts.job_id AND ",
+                ended_before!("?4"),
+                " AND NOT EXISTS(SELECT 1 FROM artifacts p WHERE p.tenant_id = r.tenant_id AND p.run_id = r.id
                          AND p.pinned_ms IS NOT NULL))",
-            )?
+            ))?
             .execute(params![log.attempt.as_bytes().as_slice(), now.0, request, before])?;
         if gone == 1 {
             out.logs.push(*log);
@@ -524,14 +551,26 @@ pub fn take(
     for (artifact, bytes) in &batch.artifacts {
         let due = artifacts::due(
             tx,
-            "id = ?1 AND pinned_ms IS NULL AND created_ms < ?2
-             AND EXISTS(SELECT 1 FROM runs r WHERE r.id = artifacts.run_id AND r.state >= 16)",
+            concat!(
+                "id = ?1 AND pinned_ms IS NULL AND created_ms < ?2
+             AND EXISTS(SELECT 1 FROM runs r WHERE r.id = artifacts.run_id AND ",
+                ended_before!("?2"),
+                ")"
+            ),
             params![artifact.as_slice(), before],
         )?;
-        if !due.is_empty() {
-            out.artifacts += 1;
-            out.bytes += bytes;
-            out.doomed.extend(artifacts::remove(tx, objects, due)?);
+        if due.is_empty() {
+            continue;
+        }
+        match artifacts::remove(tx, objects, due) {
+            Ok(doomed) => {
+                out.artifacts += 1;
+                out.bytes += bytes;
+                out.doomed.extend(doomed);
+            }
+            // It is refused before anything of it is written, and must not keep what is behind it from going.
+            Err(Error::Corrupt(_)) => skipped::note_blob("artifacts", artifact),
+            Err(e) => return Err(e),
         }
     }
     tx.prepare_cached(

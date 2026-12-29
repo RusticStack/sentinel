@@ -135,7 +135,7 @@ sudo sentinel admin storage clean --tenant acme --kind logs --older-than 30d --c
 sudo sentinel admin storage call-off --tenant acme ID
 ```
 
-Runs, their results and what steps wrote about themselves stay. So does anything of a run that has not ended, a pinned artifact, and the log of a run that has one. The run says when its log was deleted and by whom, and the audit has the request.
+Runs, their results and what steps wrote about themselves stay. So does anything of a run that has not ended, or that was started again and ended within those days, a pinned artifact, and the log of a run that has one. The run says when its log was deleted and by whom, and the audit has the request.
 
 The database grows with every run and never shrinks. Watch `sentinel_storage_metadata_bytes`: each backup copies it whole, and the reserve grows with it.
 
