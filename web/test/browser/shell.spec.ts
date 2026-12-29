@@ -1,10 +1,7 @@
 import AxeBuilder from "@axe-core/playwright";
 import { FAILED } from "../fake/data.ts";
-import { expect, test } from "./base.ts";
+import { expect, listening, test } from "./base.ts";
 
-type Page = import("@playwright/test").Page;
-/** The keys are listened to once the page's script runs. */
-const listening = (page: Page) => page.waitForFunction(() => Object.keys(document.querySelector('[aria-keyshortcuts="["]') ?? {}).some((key) => key.startsWith("__react")));
 
 test("the sidebar leads to the runs of a repository, and counts only what somebody has to do", async ({ page }) => {
   await page.goto("/runs");

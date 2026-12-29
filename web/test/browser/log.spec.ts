@@ -1,7 +1,7 @@
 import type { Page } from "@playwright/test";
 import { attemptId, BULK_ATTEMPT, EARLIER_ATTEMPT, FAILED, FAILED_ATTEMPT, jobId, LIVE, LIVE_ATTEMPT, PASSED, runId } from "../fake/data.ts";
 import { bulkLine } from "../fake/log.ts";
-import { expect, test } from "./base.ts";
+import { expect, listening, test } from "./base.ts";
 
 const log = (page: Page) => page.getByRole("region", { name: /^Log of/ });
 const selected = (page: Page) => page.getByRole("region", { name: "Selected lines" });
@@ -194,6 +194,7 @@ test("reading backwards reaches earlier lines without a jump", async ({ page }) 
 test("a search finds, steps through and says how many there are", async ({ page }) => {
   await page.goto(`/runs/${FAILED}?attempt=${FAILED_ATTEMPT}`);
   await expect(log(page).getByText("case_019")).toBeVisible();
+  await listening(page);
   await page.keyboard.press("/");
   await page.keyboard.type("case_01");
   await expect(page.getByText(/^\d+ of 10$/)).toBeVisible();
