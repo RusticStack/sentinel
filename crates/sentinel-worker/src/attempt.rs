@@ -48,7 +48,7 @@ use crate::{
     recovery,
     sandbox::Sandbox,
     seals::Seals,
-    services::Services,
+    services::{Services, State},
     sources::Checkout,
     workspace::Workspace,
 };
@@ -2028,14 +2028,32 @@ fn execute(
         }
     }
     if let Some(services) = services
-        && course.failure.is_some()
         && !cancel.load(Ordering::Acquire)
     {
-        // Below what the step that failed the job said last: a failure often has its reason there.
-        let failed = |record: &&StepRecord| record.outcome.is_failure() && !record.allowed;
-        let step = (summary.steps.iter().find(failed)).map_or(0, |record| record.index);
-        services.logs(|bytes| output.write(step, Stream::Stderr, bytes));
-        output.step_done(step);
+        let states = services.states();
+        summary.services_ended = states
+            .iter()
+            .filter(|(_, state)| state.ended())
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+        let shown = |state: &State| course.failure.is_some() || state.ended();
+        if states.iter().any(|(_, state)| shown(state)) {
+            // Below what the step that failed the job said last: a failure often has its reason there.
+            let failed = |record: &&StepRecord| record.outcome.is_failure() && !record.allowed;
+            let ran = |record: &&StepRecord| {
+                !matches!(record.outcome, StepOutcome::NotRun | StepOutcome::Skipped)
+            };
+            let steps = &summary.steps;
+            let step = steps
+                .iter()
+                .find(failed)
+                .or_else(|| steps.iter().rfind(ran));
+            let step = step.map_or(0, |record| record.index);
+            services.logs(&states, shown, |bytes| {
+                output.write(step, Stream::Stderr, bytes)
+            });
+            output.step_done(step);
+        }
     }
     if let Some(g) = &guard
         && (g.unreadable() || g.timed_out())

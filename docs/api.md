@@ -194,7 +194,7 @@ The secrets a job was given are blanked in every log. The bundle also blanks tex
 
 | Route | Who | |
 |---|---|---|
-| `GET /attempts/{id}/steps` | read | Outcome, exit code and duration of each step (`allowed` says how a step with the outcome `allowed_failure` ended), and how long checkout, image and container took |
+| `GET /attempts/{id}/steps` | read | Outcome, exit code and duration of each step (`allowed` says how a step with the outcome `allowed_failure` ended), how long checkout, image and container took, and in `services_ended` the [services](pipeline-schema.md#services-services) that ended before the job did |
 | `GET /attempts/{id}/summary` | read, `cache:read` | What each [cache](cache.md#see-whether-it-helps) did |
 | `GET /tenants/{slug}/repos/{name}/durations?runs&job` | read | Median and 95th percentile of each job over the newest runs (100, at most 500). With `job`, also the single values |
 | `GET /tenants/{slug}/repos/{name}/compare?base&head` | read | Two attempts of the same job side by side, and the difference |

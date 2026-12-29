@@ -153,7 +153,7 @@ The job reaches each service by its name, on the port the server listens on, als
 - **Data.** The file system of a service is read-only except for `/tmp`, `/run` and the volumes its image declares. These are kept in memory, count against `memory` and are gone when the job ends.
 - **Ports.** All containers of a job share one network, so two services cannot listen on the same port. Give the second another one, for PostgreSQL with `PGPORT`.
 - **Rights.** A service gets what it needs to prepare its data directory and then become another user, and nothing more.
-- **Failure.** When a job fails, the last 50 lines of each service's log stand under the step that failed. A service that ends or is not ready in time fails the job before its first step.
+- **Failure.** When a job fails, the last 50 lines of each service's log stand under the step that failed. A service that ends before it is ready, or is not ready in time, fails the job before its first step. One that ends later does not fail the job by itself; a step that needs it does. Its log is shown also when the job passes.
 - **Values.** `env` is plain text in the file, in which only `${{ matrix.NAME }}` is replaced. A service cannot have secrets, so use made-up passwords.
 - A job with services runs in a container, whatever the worker's default is. `isolation: microvm` is refused, and so is `reuse`.
 
@@ -163,7 +163,7 @@ The job reaches each service by its name, on the port the server listens on, als
 
 A step's `env` overrides the job's. Sentinel's own `SENTINEL_*` variables cannot be overridden. [Variables](#variables) lists them and shows how a step gets the branch, the tag or an input. The root file system is read-only; the workspace, `/tmp` and cache paths are writable.
 
-Before and after a step that uses secrets, every process that earlier steps left running is stopped.
+Before and after a step that uses secrets, every process that earlier steps left running is stopped. The job's [services](#services-services) keep running.
 
 ## GitHub token (`permissions:`)
 

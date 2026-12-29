@@ -1285,12 +1285,13 @@
   },
   {
     "answer": {
-      "attempt": "att_415fcab7-225f-485c-9607-3bb8d2650d60",
+      "attempt": "att_1a48cf68-8348-4f59-af5a-68261021e2aa",
       "detail": "step unit exited 1",
       "guest_image": null,
       "image_present": null,
       "present": true,
       "reuse": null,
+      "services_ended": [],
       "steps": [
         {
           "duration_ns": 90000000,

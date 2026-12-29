@@ -13,6 +13,7 @@ use std::{
 };
 
 use sentinel_core::{AttemptId, WorkerId};
+use sentinel_pipeline::schema::{AFTER_FAILURE_SECS, MAX_FINALIZE_SECS};
 use sentinel_protocol::agent::HOST_NAME;
 
 use crate::{
@@ -27,8 +28,8 @@ use crate::{
 const POLL: Duration = Duration::from_millis(50);
 /// The lines of a service's log that a failed job shows.
 const LOG_LINES: &str = "50";
-/// How much longer than its job a service may last whose worker does not come back to remove it.
-const SLACK_SECS: u64 = 5 * 60;
+/// How long a service may wait for the job's own checkout, images and caches before the first step.
+const PREPARATION_SECS: u64 = 60 * 60;
 /// Where a service finds the script that waits for it to be ready.
 const READY_MOUNT: &str = "/.sentinel-ready";
 /// What one service keeps of its log on the worker's disk.
@@ -64,7 +65,7 @@ pub struct Setting {
 }
 
 #[derive(Default)]
-struct State {
+struct Progress {
     /// The pod runs, so a container can join it.
     pod: bool,
     pulling: usize,
@@ -76,7 +77,7 @@ struct State {
 struct Shared {
     setting: Setting,
     pod: String,
-    state: Mutex<State>,
+    state: Mutex<Progress>,
     changed: Condvar,
     /// Ends what is still being pulled or started.
     stop: Cancel,
@@ -87,6 +88,12 @@ pub struct Services {
     wanted: Vec<Wanted>,
     threads: Vec<JoinHandle<()>>,
     removed: bool,
+}
+
+/// How long a service lasts whose worker does not come back to remove it: past everything the job may still do. Its
+/// time starts before the job's, whose `timeout_secs` count from the first step.
+fn lifetime_secs(timeout_secs: u64) -> u64 {
+    PREPARATION_SECS + timeout_secs + AFTER_FAILURE_SECS + MAX_FINALIZE_SECS
 }
 
 /// The `/etc/hosts` of a job with these services, written beside its workspace.
@@ -147,10 +154,10 @@ impl Services {
         let shared = Arc::new(Shared {
             pod: podman::pod_name(setting.attempt),
             setting,
-            state: Mutex::new(State {
+            state: Mutex::new(Progress {
                 pulling: wanted.len(),
                 starting: wanted.len() + 1,
-                ..State::default()
+                ..Progress::default()
             }),
             changed: Condvar::new(),
             stop: Arc::new(AtomicBool::new(false)),
@@ -203,12 +210,30 @@ impl Services {
         ))
     }
 
-    /// The end of each service's log, for the job's.
-    pub fn logs(&self, mut write: impl FnMut(&[u8])) {
-        for (index, service) in self.wanted.iter().enumerate() {
+    /// What became of each service, by its name.
+    pub fn states(&self) -> Vec<(&str, State)> {
+        let attempt = self.shared.setting.attempt;
+        let containers: Vec<String> = (0..self.wanted.len())
+            .map(|index| podman::service_name(attempt, index))
+            .collect();
+        let states = self.shared.inspect(&containers);
+        let names = self.wanted.iter().map(|service| service.name.as_str());
+        names.zip(states).collect()
+    }
+
+    /// The end of the log of each service that is `shown`, for the job's.
+    pub fn logs(
+        &self,
+        states: &[(&str, State)],
+        shown: impl Fn(&State) -> bool,
+        mut write: impl FnMut(&[u8]),
+    ) {
+        for (index, (name, state)) in states.iter().enumerate() {
+            if !shown(state) {
+                continue;
+            }
             let container = podman::service_name(self.shared.setting.attempt, index);
-            let state = self.shared.inspect(&container);
-            write(format!("--- service {}: {state}\n", service.name).as_bytes());
+            write(format!("--- service {name}: {state}\n").as_bytes());
             let mut cmd = podman::podman_in(&self.shared.setting.store);
             cmd.args(["logs", "--tail", LOG_LINES, "--", &container]);
             let deadline = Instant::now() + CONTAINER_START_TIMEOUT;
@@ -278,16 +303,16 @@ impl Shared {
         Ok(thread)
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
+    fn state(&self) -> MutexGuard<'_, Progress> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn update(&self, change: impl FnOnce(&mut State)) {
+    fn update(&self, change: impl FnOnce(&mut Progress)) {
         change(&mut self.state());
         self.changed.notify_all();
     }
 
-    fn wait(&self, cancel: &AtomicBool, reached: impl Fn(&State) -> bool) -> Result<()> {
+    fn wait(&self, cancel: &AtomicBool, reached: impl Fn(&Progress) -> bool) -> Result<()> {
         let mut state = self.state();
         loop {
             if let Some(why) = &state.failed {
@@ -408,7 +433,7 @@ impl Shared {
                     .args(["--ulimit", "core=0:0"])
                     .args(["--log-driver", "k8s-file", "--log-opt", LOG_BYTES])
                     .arg("--timeout")
-                    .arg((setting.limits.lifetime_secs + SLACK_SECS).to_string())
+                    .arg(lifetime_secs(setting.limits.lifetime_secs).to_string())
                     .args(["--pull", "never"])
                     .arg("--volume")
                     .arg(setting.hosts.volume());
@@ -451,8 +476,8 @@ impl Shared {
             Err(error) => Err(error),
             // The check only ends by itself when it succeeds: the container ended, or it has no shell.
             Ok(output) => {
-                let state = self.inspect(container);
-                Err(Error::Runtime(if state.starts_with("ended") {
+                let state = &self.inspect(&[container.to_owned()])[0];
+                Err(Error::Runtime(if state.ended() {
                     format!("{state} before it was ready")
                 } else {
                     format!("its health check cannot run: {}", output.stderr_excerpt())
@@ -461,30 +486,71 @@ impl Shared {
         }
     }
 
-    /// What became of a container, in words.
-    fn inspect(&self, container: &str) -> String {
+    /// What became of these containers, in one call.
+    fn inspect(&self, containers: &[String]) -> Vec<State> {
         let mut cmd = podman::podman_in(&self.setting.store);
         cmd.args([
             "inspect",
             "--format",
-            "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}",
+            "{{.Name}} {{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}",
             "--",
-            container,
-        ]);
+        ])
+        .args(containers);
         let deadline = Instant::now() + CONTAINER_START_TIMEOUT;
+        // It fails when one of them does not exist, and still answers for the others.
         let output = match process::run(cmd, deadline, "podman inspect") {
-            Ok(output) if output.success() => output,
-            Ok(_) => return "never started".to_owned(),
-            Err(error) => return format!("in an unknown state ({error})"),
+            Ok(output) => output,
+            Err(error) => {
+                let unknown = format!("in an unknown state ({error})");
+                return vec![State::Other(unknown); containers.len()];
+            }
         };
         let text = String::from_utf8_lossy(&output.stdout);
+        let state = |container: &String| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(container.as_str())?.strip_prefix(' '))
+                .map_or_else(|| State::Other("never started".into()), State::parse)
+        };
+        containers.iter().map(state).collect()
+    }
+}
+
+/// What became of a service.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum State {
+    Ended { code: String, out_of_memory: bool },
+    Other(String),
+}
+
+impl State {
+    /// From Podman's status, exit code and whether the kernel killed it for memory.
+    fn parse(text: &str) -> State {
         let mut fields = text.split_whitespace();
-        let mut next = || fields.next().unwrap_or_default();
+        let mut next = || fields.next().unwrap_or_default().to_owned();
         let (status, code, oom) = (next(), next(), next());
-        match status {
-            "exited" | "stopped" if oom == "true" => "ended for want of memory".to_owned(),
-            "exited" | "stopped" => format!("ended with {code}"),
-            other => other.to_owned(),
+        match status.as_str() {
+            "exited" | "stopped" => State::Ended {
+                code,
+                out_of_memory: oom == "true",
+            },
+            _ => State::Other(status),
+        }
+    }
+
+    pub fn ended(&self) -> bool {
+        matches!(self, State::Ended { .. })
+    }
+}
+
+impl std::fmt::Display for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            State::Ended {
+                out_of_memory: true,
+                ..
+            } => f.write_str("ended for want of memory"),
+            State::Ended { code, .. } => write!(f, "ended with {code}"),
+            State::Other(state) => f.write_str(state),
         }
     }
 }
@@ -569,6 +635,14 @@ mod tests {
             pod_cgroup(Path::new("/sys/fs/cgroup/system.slice/w.service/2fb5"), id),
             None
         );
+    }
+
+    #[test]
+    fn a_service_outlasts_everything_its_job_may_still_run() {
+        let job = 6 * 60 * 60;
+        // The first step waits for the images too, and what runs after a failure has time beyond the job's own.
+        let preparation = podman::IMAGE_PULL_TIMEOUT.as_secs();
+        assert!(lifetime_secs(job) > preparation + job + AFTER_FAILURE_SECS + MAX_FINALIZE_SECS);
     }
 
     #[test]

@@ -199,6 +199,7 @@ fn a_job_reaches_its_services_by_name_with_and_without_a_network() {
             ran.log
         );
         assert!(!ran.log.contains("--- service"), "{}", ran.log);
+        assert_eq!(ran.summary.services_ended, [""; 0]);
         let ms = |ns: Option<u64>| ns.unwrap() / 1_000_000;
         println!(
             "{network:?}: image {} ms, container {} ms, then services {} ms",
@@ -261,6 +262,34 @@ fn a_service_that_does_not_come_up_fails_the_job_with_its_log() {
     );
     assert_eq!(deaf.summary.steps[0].outcome, StepOutcome::NotRun);
     assert_eq!(deaf.summary.services_ns, None);
+}
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
+fn a_service_that_ends_beside_the_steps_is_named_with_its_log_and_does_not_fail_the_job() {
+    require();
+    let ran = run(
+        REDIS,
+        Network::None,
+        &format!(
+            "    resources: {{cpu: 1, memory: 256MiB}}
+    services:
+      cache:
+        image: {REDIS}
+        ready: redis-cli ping
+    steps:
+      - id: end
+        run: redis-cli -h cache shutdown nosave || true; sleep 1
+"
+        ),
+    );
+    assert_eq!(ran.verdict, Verdict::Passed, "{}", ran.log);
+    assert_eq!(ran.summary.services_ended, ["cache"]);
+    assert!(
+        ran.log.contains("--- service cache: ended with 0"),
+        "{}",
+        ran.log
+    );
 }
 
 #[test]

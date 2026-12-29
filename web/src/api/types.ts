@@ -360,6 +360,8 @@ export type AttemptSteps =
       timings_ns: Record<string, number>;
       image_present: boolean | null;
       guest_image: unknown;
+      /** The services that had ended by themselves before the job did, by name. */
+      services_ended: string[];
       reuse: unknown;
       steps: StepRecord[];
       detail: string | null;
