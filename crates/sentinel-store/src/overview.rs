@@ -158,7 +158,10 @@ pub fn summary(
             .filter(|run| {
                 run.first
                     && Some(&run.pipeline) == pipeline.as_ref()
-                    && run.state == RunState::Terminal(Outcome::Passed)
+                    && matches!(
+                        run.state,
+                        RunState::Terminal(Outcome::Passed | Outcome::AllowedFailure)
+                    )
             })
             .filter_map(|run| run.length)
             .take(usual::SAMPLES)
@@ -268,7 +271,7 @@ fn standing(runs: &[Newest]) -> Option<RunState> {
             pipelines.push(&run.pipeline);
         }
         match worst {
-            Some(Outcome::Passed) if live => {}
+            Some(Outcome::Passed | Outcome::AllowedFailure) if live => {}
             Some(outcome) => return Some(RunState::Terminal(outcome)),
             None => {}
         }
@@ -278,9 +281,10 @@ fn standing(runs: &[Newest]) -> Option<RunState> {
 
 const fn severity(outcome: Outcome) -> u8 {
     match outcome {
-        Outcome::Failed => 3,
-        Outcome::TimedOut => 2,
-        Outcome::InfraFailed => 1,
+        Outcome::Failed => 4,
+        Outcome::TimedOut => 3,
+        Outcome::InfraFailed => 2,
+        Outcome::AllowedFailure => 1,
         Outcome::Passed | Outcome::Canceled | Outcome::Skipped => 0,
     }
 }

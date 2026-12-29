@@ -251,6 +251,7 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
             "repeatable",
             "lost_reruns",
             "lost_worker",
+            "may_fail",
         ],
     ),
     (

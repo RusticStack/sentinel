@@ -135,16 +135,7 @@ pub(super) fn attempt_failure(
     let summary = summary.unwrap_or_default();
     // Job status describes only the attempt that still owns the job; older attempts must not inherit it.
     let current_attempt = attempt_status.current;
-    let step = summary.steps.iter().find(|record| {
-        matches!(
-            record.outcome,
-            StepOutcome::Failed { .. }
-                | StepOutcome::Signaled { .. }
-                | StepOutcome::OutOfMemory
-                | StepOutcome::TimedOut
-                | StepOutcome::Runtime
-        )
-    });
+    let step = summary.failed_step(attempt_status.failure_class.is_some());
 
     let explicit_after = query_param(query, "after")
         .map(|value| {
@@ -417,7 +408,7 @@ pub(super) fn attempt_failure(
                 _ => None,
             },
         })),
-        "no_network": no_network::of(&summary, &log_view.frames),
+        "no_network": no_network::of(&summary, step, &log_view.frames),
         "timings_ns": {
             "checkout": summary.checkout_ns,
             "image_pull": summary.image_pull_ns,
