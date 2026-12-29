@@ -315,6 +315,9 @@ struct Collect {
 }
 
 impl Sink for Collect {
+    fn canceled(&self) -> bool {
+        false
+    }
     fn plan(&mut self, grant: &Grant) -> Result<(), Refusal> {
         self.grant = Some(*grant);
         Ok(())
@@ -612,6 +615,99 @@ fn what_another_machine_will_miss_is_copied_before_it_asks() {
         )
         .unwrap();
     assert_eq!(got.bytes, stream);
+}
+
+/// A disk that stands still for a moment and then takes everything.
+struct Stalling<'a> {
+    bytes: Vec<u8>,
+    stall: &'a dyn Fn(),
+}
+
+impl Sink for Stalling<'_> {
+    fn canceled(&self) -> bool {
+        false
+    }
+    fn plan(&mut self, _: &Grant) -> Result<(), Refusal> {
+        Ok(())
+    }
+    fn chunk(&mut self, chunk: &Chunk) -> Result<(), Refusal> {
+        if self.bytes.is_empty() {
+            (self.stall)();
+        }
+        self.bytes.extend_from_slice(&chunk.bytes);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_disk_slower_than_the_line_slows_a_fetch_and_does_not_end_it() {
+    let d = deployment();
+    let stream: Vec<u8> = (0..12u32 << 20).map(|i| (i % 251) as u8).collect();
+    another_worker_asks(&d, &upload(&d, AttemptId::new(), &stream));
+    let (holder, offers) = Holder::new();
+    let _worker = WorkerProcess::start(&d, WorkerId::new(), Arc::clone(&holder));
+    let attempt = next_attempt(&d, &offers).attempt;
+    let reporter = holder.reporter();
+    let remote = reporter.remote_cache().unwrap();
+    let cache = upload(&d, attempt, &stream);
+    let soon = || Instant::now() + Duration::from_secs(20);
+    remote
+        .offer(&cache, soon(), &mut Cursor::new(&stream))
+        .unwrap();
+    let mut slow = Stalling {
+        bytes: Vec::new(),
+        stall: &|| {
+            thread::sleep(Duration::from_secs(1));
+            reporter
+                .log(
+                    attempt,
+                    &sentinel_protocol::logs::Frame {
+                        seq: 1,
+                        step: 0,
+                        stream: sentinel_protocol::logs::Stream::Stdout,
+                        bytes: b"still here\n".to_vec(),
+                    },
+                )
+                .unwrap();
+            eventually("the log line stored", || {
+                holder.logged.load(std::sync::atomic::Ordering::Acquire)
+            });
+        },
+    };
+    remote
+        .fetch(&need(&cache, attempt), soon(), &mut slow)
+        .unwrap();
+    assert!(slow.bytes == stream);
+}
+
+#[test]
+fn a_worker_that_gives_no_credit_is_sent_the_whole_cache() {
+    let d = deployment();
+    // More pieces than the window, and few enough that they wait in the worker's queue and the socket.
+    let stream = vec![7u8; 70 * sentinel_protocol::limits::MAX_CACHE_CHUNK_BYTES];
+    another_worker_asks(&d, &upload(&d, AttemptId::new(), &stream));
+    let (holder, offers) = Holder::new();
+    let _worker = WorkerProcess::start_with(
+        &d,
+        WorkerId::new(),
+        Arc::clone(&holder),
+        ProtocolVersion(sentinel_protocol::negotiate::FETCH_CREDIT.0 - 1),
+    );
+    let attempt = next_attempt(&d, &offers).attempt;
+    let remote = holder.reporter().remote_cache().unwrap();
+    let cache = upload(&d, attempt, &stream);
+    let soon = || Instant::now() + Duration::from_secs(20);
+    remote
+        .offer(&cache, soon(), &mut Cursor::new(&stream))
+        .unwrap();
+    let mut quick = Stalling {
+        bytes: Vec::new(),
+        stall: &|| {},
+    };
+    remote
+        .fetch(&need(&cache, attempt), soon(), &mut quick)
+        .unwrap();
+    assert!(quick.bytes == stream);
 }
 
 #[test]

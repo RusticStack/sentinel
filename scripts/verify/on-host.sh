@@ -135,8 +135,8 @@ if [ $end = 2 ]; then
   exit
 fi
 
-# The disk of a WSL distribution is a file that only grows, on the drive it was installed on, and the swap file is in TEMP. A
-# drive that runs full takes Windows with it.
+# The disk of a WSL distribution is a file that only grows, on the drive it was installed on, and the swap file is in the
+# account's own Temp, whatever TEMP says. A drive that runs full takes Windows with it.
 room=
 case $dest in wsl:*)
   disk=$(MSYS_NO_PATHCONV=1 reg.exe query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss' /s | tr -d '\r' | awk -v wanted="${dest#wsl:}" '
@@ -146,9 +146,12 @@ case $dest in wsl:*)
     sub(/^ *BasePath +REG_SZ +/, "") { path = $0 }
     END { found() }')
   [ -n "$disk" ] || { echo "WSL has no distribution ${dest#wsl:}" >&2; exit 2; }
-  for place in "$TEMP" "${disk#'\\?\'}"; do
+  # What the swap file has taken already, it does not take again.
+  swap=$(find "$(cygpath -u "$LOCALAPPDATA\\Temp")" -maxdepth 2 -name swap.vhdx -printf '%s\n' 2>/dev/null | sort -n | tail -n 1) || true
+  for place in "$LOCALAPPDATA\\Temp" "${disk#'\\?\'}"; do
     room=$(df -BG --output=avail "$(cygpath -u "$place")" | tail -n 1 | tr -dc 0-9)
-    [ "$room" -ge 15 ] || { echo "nothing was started: ${room} GB are free on the drive of $place, and a run in WSL needs 15" >&2; exit 75; }
+    [ $((room + ${swap:-0} / 1073741824)) -ge 15 ] || { echo "nothing was started: ${room} GB are free on the drive of $place, and a run in WSL needs 15" >&2; exit 75; }
+    swap=
   done
   ;;
 esac

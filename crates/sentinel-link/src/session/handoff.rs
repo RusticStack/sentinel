@@ -40,8 +40,8 @@ const MAX_HANDOFF_STREAMS: usize = 8;
 /// How long a stream waits for its worker to make room before the thread is given to another.
 const HANDOFF_STALL: Duration = Duration::from_secs(60);
 
-/// The room one handoff's worker has left.
-struct Flow {
+/// The room a worker has left for what is streamed to it.
+pub(super) struct Flow {
     credit: Mutex<Credit>,
     granted: Condvar,
 }
@@ -52,11 +52,22 @@ struct Credit {
 }
 
 impl Flow {
+    pub(super) fn new(frames: u32) -> Self {
+        Self {
+            credit: Mutex::new(Credit {
+                frames,
+                ended: false,
+            }),
+            granted: Condvar::new(),
+        }
+    }
+
     fn credit(&self) -> MutexGuard<'_, Credit> {
         self.credit.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn grant(&self, frames: u32) {
+    /// None ends the stream.
+    pub(super) fn grant(&self, frames: u32) {
         let mut credit = self.credit();
         credit.frames = credit.frames.saturating_add(frames);
         credit.ended |= frames == 0;
@@ -64,7 +75,7 @@ impl Flow {
     }
 
     /// Waits for room for one frame; `false` when the stream is over.
-    fn take(&self) -> bool {
+    pub(super) fn take(&self) -> bool {
         let (mut credit, _) = self
             .granted
             .wait_timeout_while(self.credit(), HANDOFF_STALL, |credit| {
@@ -110,13 +121,7 @@ impl Handoffs {
     }
 
     pub(super) fn start(&mut self, attempt: AttemptId, plan: PlannedHandoff) -> Result<()> {
-        let flow = Arc::new(Flow {
-            credit: Mutex::new(Credit {
-                frames: HANDOFF_WINDOW,
-                ended: false,
-            }),
-            granted: Condvar::new(),
-        });
+        let flow = Arc::new(Flow::new(HANDOFF_WINDOW));
         self.live.retain(|_, flow| Arc::strong_count(flow) > 1);
         // An attempt takes one handoff at a time: asking for the next ends whatever is left of the last.
         if let Some(last) = self.live.insert(attempt, Arc::clone(&flow)) {
