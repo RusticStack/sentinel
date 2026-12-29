@@ -316,6 +316,7 @@ fn known_tool(name: &str) -> bool {
             | "wait_run"
             | "get_failure"
             | "get_logs"
+            | "get_summaries"
             | "explain_queue"
             | "get_pipeline"
             | "validate_pipeline"

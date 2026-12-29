@@ -179,10 +179,38 @@ pub fn read_file(stream: impl Read, max: usize) -> io::Result<Single> {
     {
         next = entries.next();
     }
-    let Some(entry) = next else {
-        return Ok(Single::Missing);
-    };
-    let entry = entry?;
+    match next {
+        Some(entry) => single(entry?, max),
+        None => Ok(Single::Missing),
+    }
+}
+
+/// Reads the archive's entries into memory by name, at most `max` bytes of each and `count` of them, under the same
+/// rules as [`read_file`].
+pub fn read_files(
+    stream: impl Read,
+    max: usize,
+    count: usize,
+) -> io::Result<Vec<(String, Single)>> {
+    let mut archive = tar::Archive::new(stream);
+    let mut files = Vec::new();
+    for entry in archive.entries()?.raw(true) {
+        let entry = entry?;
+        if entry.header().entry_type() == tar::EntryType::XHeader
+            && entry.size() <= TIME_RECORD_BYTES / 2
+        {
+            continue;
+        }
+        if files.len() == count {
+            break;
+        }
+        let name = String::from_utf8_lossy_owned(entry.path_bytes().into_owned());
+        files.push((name, single(entry, max)?));
+    }
+    Ok(files)
+}
+
+fn single(entry: tar::Entry<'_, impl Read>, max: usize) -> io::Result<Single> {
     if entry.header().entry_type() != tar::EntryType::Regular {
         return Ok(Single::NotAFile);
     }
@@ -328,6 +356,31 @@ mod tests {
         let mut cut = entry(regular, 9, &b"version=1"[..]);
         cut.truncate(515);
         assert!(read(cut).is_err());
+    }
+
+    #[test]
+    fn several_small_files_are_read_by_name_and_each_is_judged_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("0.md"), b"# built").unwrap();
+        fs::write(temp.path().join("1.md"), [b'x'; 65]).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", temp.path().join("2.md")).unwrap();
+        let mut packer = Packer::new(Vec::new());
+        for name in ["0.md", "1.md", "2.md"] {
+            packer
+                .append_all(Path::new(name), &temp.path().join(name))
+                .unwrap();
+        }
+        let stream = packer.finish().unwrap();
+        let read = |count| read_files(stream.as_slice(), 64, count).unwrap();
+        assert_eq!(
+            read(8),
+            [
+                ("0.md".to_owned(), Single::File(b"# built".to_vec())),
+                ("1.md".to_owned(), Single::TooLarge),
+                ("2.md".to_owned(), Single::NotAFile),
+            ]
+        );
+        assert_eq!(read(1).len(), 1);
     }
 
     #[test]

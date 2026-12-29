@@ -23,5 +23,10 @@ pub fn create(tag: &str) -> PathBuf {
     let dir = base.join(format!("{prefix}{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir(&dir).unwrap();
+    if std::env::var_os("SENTINEL_AGENT").is_none() {
+        // SAFETY: set once, before any test of the binary starts a helper or asks for it. The worker takes no work
+        // without its agent, which no shim starts.
+        unsafe { std::env::set_var("SENTINEL_AGENT", "/bin/sh") };
+    }
     dir
 }

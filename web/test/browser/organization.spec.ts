@@ -131,8 +131,12 @@ test.describe("as an administrator", () => {
     await expect(field).toHaveAccessibleDescription(/No active account has this ID/);
     await field.fill(NEWCOMER);
     await add.click();
-    await expect(page.getByRole("row", { name: /New Person/ })).toBeVisible();
+    // They see nothing before they are given a repository, so that is the next question.
     await expect(adding).toBeHidden();
+    const giving = page.getByRole("dialog", { name: "Repositories of the new member" });
+    await expect(giving.getByRole("button", { name: "Save" })).toBeDisabled();
+    await giving.getByRole("button", { name: "Cancel" }).click();
+    await expect(page.getByRole("row", { name: /New Person/ })).toBeVisible();
 
     const more = page.getByRole("button", { name: "More about New Person" });
     await more.click();
@@ -156,7 +160,7 @@ test.describe("as an administrator", () => {
     await expect(page.getByRole("row", { name: /Tomás Rivera/ })).toContainText("GitHub, not confirmed yet");
     await expect(page.getByRole("button", { name: /role of/ })).toHaveCount(0);
     await page.getByRole("button", { name: "More about Priya Raman" }).click();
-    await expect(page.getByRole("menuitem")).toHaveText(["Copy user ID"]);
+    await expect(page.getByRole("menuitem")).toHaveText(["Repositories they see", "Copy user ID"]);
   });
 
   test("many members are found by typing, and drawn a hundred at a time", async ({ page, fake }) => {
@@ -368,6 +372,46 @@ test.describe("as an administrator", () => {
     await expect(app).toBeChecked();
     await dialog.getByRole("button", { name: "Close" }).last().click();
     await expect(page.getByRole("row", { name: /REGISTRY_LOGIN/ })).toContainText("app");
+  });
+
+  test("a secret is given to every repository at once, and says how far it came", async ({ page, fake }) => {
+    await fake("ninety");
+    await page.goto(org("/secrets"));
+    await page.getByRole("button", { name: "More about REGISTRY_LOGIN" }).click();
+    await page.getByRole("menuitem", { name: "Repositories that may use it" }).click();
+    const dialog = page.getByRole("dialog", { name: "Repositories that may use REGISTRY_LOGIN" });
+    await dialog.getByLabel("Find a repository").fill("sdk-");
+    await dialog.getByRole("button", { name: "Allow these 3" }).click();
+    await expect(dialog.getByText("3 of 41 may use it.")).toBeVisible();
+    // Allowed alone would be nothing: a job gets it only when it is given as well.
+    const made = (await fake("changes")).map(({ path }: { path: string }) => path.replace(/\?.*/, ""));
+    expect(made.filter((path: string) => path.endsWith("/secret-bindings/REGISTRY_LOGIN"))).toHaveLength(3);
+    await dialog.getByLabel("Find a repository").fill("");
+    await fake("break", { match: "repo=api-schemas", status: 500, times: 9 });
+    await dialog.getByRole("button", { name: "Allow the other 38" }).click();
+    await expect(dialog.getByRole("alert")).toContainText(/of 38 may use it now, the rest not\./);
+  });
+
+  test("somebody is given many repositories at once, and what they have stays as it is", async ({ page, fake }) => {
+    await fake("ninety");
+    const { office } = await import("../fake/office.ts");
+    const { user } = office().members.acme!.find(({ display_name }) => display_name === "Rui Tavares")!;
+    await fake("office", { set: { given: { catalog: [{ user, access: ["read", "secrets"] }], claims: [{ user, access: ["read"] }] } } });
+    await page.goto("/organizations/northwind/members");
+    await page.getByRole("button", { name: "More about Rui Tavares" }).click();
+    await page.getByRole("menuitem", { name: "Repositories they see" }).click();
+    const dialog = page.getByRole("dialog", { name: "Repositories of Rui Tavares" });
+    await expect(dialog.getByRole("checkbox", { name: /^catalog/ })).toBeChecked();
+    await dialog.getByRole("checkbox", { name: "All 30" }).check();
+    await dialog.getByRole("checkbox", { name: /^claims/ }).uncheck();
+    await expect(dialog).toContainText("Rui Tavares loses claims");
+    await dialog.getByRole("radio", { name: /^Read Sees/ }).check();
+    await dialog.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByText("Rui Tavares sees 29 repositories.")).toBeVisible();
+    const changes: { path: string; body: { access: string[] } }[] = await fake("changes");
+    expect(changes).toHaveLength(29);
+    expect(changes.some(({ path }) => path.includes("/catalog/"))).toBe(false);
+    expect(changes.filter(({ body }) => !body.access.length).map(({ path }) => path.split("/")[4])).toEqual(["claims"]);
   });
 
   test("a service account gets a token that is shown once, and loses it", async ({ page }) => {

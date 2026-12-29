@@ -764,6 +764,13 @@ fn platform_administration_needs_the_platform_and_privileged_changes_a_step_up()
     let listed = pools["pools"].as_array().unwrap();
     let shared = listed.iter().find(|p| p["name"] == "shared-arm").unwrap();
     assert_eq!(shared["shares"], json!({ "beta": share }));
+    let all = format!("/api/v1/admin/pools/{pool}/shares");
+    let none = json!({ "shares": {} });
+    assert_eq!(send(&f, "PUT", &all, none, &f.auth).0, 200);
+    let stranger = json!({ "shares": { "acme": share.clone() } });
+    assert_eq!(send(&f, "PUT", &all, stranger, &f.auth).0, 400);
+    let divided = json!({ "shares": { "beta": share.clone() } });
+    assert_eq!(send(&f, "PUT", &all, divided, &f.auth).0, 200);
     assert_eq!(
         send(
             &f,

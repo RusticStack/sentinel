@@ -1,12 +1,16 @@
 //! The GitHub tokens of jobs: who may have one, and the ones that are out, so that each ends with its job.
 //!
-//! A run gets a token under the rule for secrets ([`crate::provenance::may_receive_secrets`]). One that can write also
-//! needs a ref that the repository's administrators allow. A pull request from another repository never becomes a run, so
-//! the code of a run is always code that somebody with write access put into the repository.
+//! A run gets a token when its commit and its pipeline came from the repository, not from whoever started it. One that can
+//! write also needs the Git server's word for that ([`Word::Server`]), a ref that the repository's administrators allow,
+//! and for a manual run somebody who may publish. A pull request from another repository never becomes a run, so the code
+//! of a run is always code that somebody with write access put into the repository.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_auth::sealed::Key;
-use sentinel_core::{AttemptId, GithubAppId, RepoId, RunId, TenantId, UnixMillis, WorkerId};
+use sentinel_core::{
+    AttemptId, GithubAppId, RepoId, RunId, TenantId, UnixMillis, WorkerId,
+    auth::{Permissions, Principal},
+};
 use sentinel_pipeline::permissions::{Access, Permission};
 use sentinel_protocol::{
     secrets::SecretBytes,
@@ -15,14 +19,19 @@ use sentinel_protocol::{
 
 use crate::{
     Error, Result,
-    auth::Authority,
-    dispatch, provenance, sources,
+    auth::{self, Authority},
+    dispatch,
+    provenance::{self, Word},
+    sources,
     sources_forge::{self, Grant},
 };
 
 pub const MAX_WRITE_REFS: usize = 32;
 /// What every pull request's run has as its ref begins like this.
 pub const PULL_REQUESTS: &str = "refs/pull/*";
+/// Why a run whose code is not the repository's gets neither secrets nor a token.
+pub(crate) const SENT_ALONG: &str = "withheld from a run whose pipeline was sent along with it; start the run without one, \
+    and it takes the file of the commit";
 /// How long a token waits for its next try when GitHub does not answer.
 const RETRY_MS: i64 = 30_000;
 
@@ -102,38 +111,92 @@ pub fn set_write_refs(
 }
 
 /// Why a run gets no token with these permissions, in words for its author.
+///
+/// Rights are read as they are now, so a person who lost them starts nothing more with a run they once made.
 pub fn withheld(
     conn: &Connection,
     run: RunId,
     repo: RepoId,
     permissions: &[Permission],
 ) -> Result<Option<String>> {
-    if !provenance::may_receive_secrets(conn, run)? {
-        return Ok(Some(
-            "permissions: no token for a run without a verified webhook delivery".into(),
-        ));
+    let basis = provenance::basis(conn, run)?;
+    let reference = provenance::event_facts(conn, run)?.ref_name;
+    let starter = basis.manual.then(|| {
+        basis
+            .actor
+            .map(|user| Principal::new(user, Permissions::ALL, None, None))
+    });
+    refusal(conn, repo, basis.word, &reference, starter, permissions)
+}
+
+/// The same for a manual run that is about to be made from the file of a commit on `reference`.
+pub fn withheld_from(
+    conn: &Connection,
+    starter: Principal,
+    repo: RepoId,
+    reference: &str,
+    permissions: &[Permission],
+) -> Result<Option<String>> {
+    refusal(
+        conn,
+        repo,
+        Word::Server,
+        reference,
+        Some(Some(starter)),
+        permissions,
+    )
+}
+
+/// `starter` is there for a manual run: who started it, where that is known.
+fn refusal(
+    conn: &Connection,
+    repo: RepoId,
+    word: Word,
+    reference: &str,
+    starter: Option<Option<Principal>>,
+    permissions: &[Permission],
+) -> Result<Option<String>> {
+    if !word.of_repository() {
+        return Ok(Some(format!("permissions: {SENT_ALONG}")));
     }
     let Some(write) = permissions.iter().find(|p| p.access == Access::Write) else {
         return Ok(None);
     };
-    let reference = provenance::event_facts(conn, run)?.ref_name;
-    let allowed = write_refs(conn, repo)?;
-    if !provenance::signed(conn, run)? {
+    if word == Word::HookSecret {
         return Ok(Some(format!(
-            "permissions: {write} needs an event that GitHub itself signed"
+            "permissions: {write} is not given on the word of the hook secret alone; connect the repository through a \
+             GitHub App, look for pushes, or start the run by hand"
         )));
     }
-    if allowed.allow(&reference) {
-        return Ok(None);
+    let allowed = write_refs(conn, repo)?;
+    if !allowed.allow(reference) {
+        return Ok(Some(format!(
+            "permissions: {write} is not given to a run of {reference}; the repository allows it for {}",
+            if allowed.refs.is_empty() {
+                "no ref".to_owned()
+            } else {
+                allowed.refs.join(", ")
+            }
+        )));
     }
-    Ok(Some(format!(
-        "permissions: {write} is not given to a run of {reference}; the repository allows it for {}",
-        if allowed.refs.is_empty() {
-            "no ref".to_owned()
-        } else {
-            allowed.refs.join(", ")
-        }
-    )))
+    let Some(starter) = starter else {
+        return Ok(None);
+    };
+    let publishes = Permissions::RUN.union(Permissions::PUBLISH);
+    let may = match starter {
+        Some(starter) => match auth::require_repo(conn, starter, repo, publishes) {
+            Ok(_) => true,
+            Err(Error::NotFound) => false,
+            Err(error) => return Err(error),
+        },
+        None => false,
+    };
+    Ok((!may).then(|| {
+        format!(
+            "permissions: {write} is not given to a run started by this account; an administrator of the organization \
+             gives it `publish` in the repository's access, or somebody with write access on GitHub starts the run"
+        )
+    }))
 }
 
 /// A token the controller is to ask GitHub for.

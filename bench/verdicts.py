@@ -22,7 +22,7 @@ from deploy import key
 
 IMAGE = "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
 RESOURCES = {"cpu": "0.5", "memory": "128MiB", "disk": "1GiB"}
-TERMINAL = ("passed", "skipped", "canceled", "timed_out", "failed", "infra_failed")  # the worst one is the run's
+TERMINAL = ("passed", "skipped", "allowed_failure", "canceled", "timed_out", "failed", "infra_failed")  # the worst one is the run's
 LEASE_S = 30
 SIGNALS = {"HUP": 1, "ABRT": 6, "KILL": 9, "SEGV": 11, "TERM": 15}
 INPUTS = [f"input {i}\n" for i in range(4)]  # few, so that caches meet the same one again, and an older one after a newer
@@ -155,9 +155,6 @@ def job(kind, name, bodies, printed=None, end=None, needs=(), when="success", wa
 
 
 def failing(step, code):
-    # Podman tells a signal n as 128 + n, and so does a shell whose child died of one: 129 to 192 mean that.
-    if 128 < code <= 192:
-        return (step, "signaled", code - 128, "failed", "command_signaled")
     return (step, "failed", code, "failed", "command_failed")
 
 
@@ -189,10 +186,11 @@ def exit_code(rng, p):
 
 def signal_death(rng, p):
     name, number = rng.choice(list(SIGNALS.items()))
-    how = rng.choice([f"kill -{name} $$", f"sh -c 'kill -{name} $$'"])
     noise = [Maybe(r"(Hangup|Aborted|Killed|Segmentation fault|Terminated)( \(core dumped\))?")]
-    return Piece({p: job("signal", p, [seconds(rng, 3), how, "sleep 1"], [[], noise, []],
-                         (1, "signaled", number, "failed", "command_signaled"))})
+    # The step itself, or a command in it: then its shell ends, with 128 and the number of the signal.
+    how, end = rng.choice([(f"kill -{name} $$", (1, "signaled", number, "failed", "command_signaled")),
+                           (f"sh -c 'kill -{name} $$'", failing(1, 128 + number))])
+    return Piece({p: job("signal", p, [seconds(rng, 3), how, "sleep 1"], [[], noise, []], end)})
 
 
 def out_of_memory(rng, p):
@@ -223,6 +221,35 @@ def dependencies(rng, p):
             n["failure"]: one("failure", ["root"], "failure"), n["always"]: one("always", ["root"], "always"),
             n["never"]: one("never", [], "never"), n["past"]: one("past", ["never"])}
     return Piece(jobs)
+
+
+def allowed(rng, p):
+    """A failure that may be: of a step, after which its job goes on, or of a job. Neither ever shows as passed."""
+    code = rng.choice([1, 137, 255])
+    step, whole = f"{p}-step", f"{p}-job"
+    one = job("allowed", step, [seconds(rng, 3), (f"exit {code}", {"may_fail": True}), "true"])
+    one.wants[0] = Want("allowed_failure", None, [("passed", None), ("allowed_failure", code), ("passed", None)],
+                        [line for line in one.wants[0].log if line != f"end {step} 1"])
+    other = job("allowed", whole, ["true", f"exit {code}", "true"], end=failing(1, code), may_fail=True)
+    other.wants[0].state = "allowed_failure"
+    needs = [step, whole]
+    return Piece({step: one, whole: other, f"{p}-behind": job("allowed", f"{p}-behind", ["true"], needs=needs),
+                  f"{p}-failure": job("allowed", f"{p}-failure", ["true"], needs=needs, when="failure")})
+
+
+def step_flow(rng, p):
+    """Steps that run because one before them failed. The job keeps the first failure, whatever they do."""
+    code, last = rng.randint(1, 120), rng.choice([0, 9])
+    bodies = ["true", f"exit {code}", "true", ("true", {"if": "failure()"}), ("true", {"if": "success()"}),
+              (f"exit {last}" if last else "true", {"if": "always()"})]
+    one = job("step flow", p, bodies)
+    said = [begins(p, 0), f"end {p} 0", begins(p, 1), begins(p, 3), f"end {p} 3", begins(p, 5)] + ([] if last else [f"end {p} 5"])
+    one.wants[0] = Want("failed", "command_failed", [("passed", None), ("failed", code), ("not_run", None), ("passed", None), ("skipped", None),
+                                                     ("failed", last) if last else ("passed", None)], said)
+    good = job("step flow", f"{p}-good", ["true", ("true", {"if": "failure()"}), ("true", {"if": "always()"})])
+    good.wants[0].steps[1] = ("skipped", None)
+    good.wants[0].log = [line for line in good.wants[0].log if f" {p}-good 1" not in line]
+    return Piece({p: one, f"{p}-good": good})
 
 
 def matrix(rng, p):
@@ -507,7 +534,7 @@ def group(rng, p):
 
 
 MIX_OF = [  # (piece, how often in a hundred)
-    (passes, 7), (long_pass, 5), (exit_code, 14), (signal_death, 6), (out_of_memory, 5), (time_out, 5), (dependencies, 4), (matrix, 4), (service, 5),
+    (passes, 7), (long_pass, 5), (exit_code, 14), (signal_death, 6), (out_of_memory, 5), (time_out, 5), (dependencies, 4), (allowed, 4), (step_flow, 4), (matrix, 4), (service, 5),
     (large_log, 4), (artifacts, 4), (outputs, 3), (finalizer, 3), (locked, 3), (cached_exact, 5), (cached_make, 6), (reused, 6),
     (cancel_before, 3), (cancel_during, 4), (cancel_late, 3), (cancel_after, 2), (cancel_run, 2), (rerun, 3), (group, 4)]
 CACHES = [(cached_exact, 3), (cached_make, 3)]  # runs beside each other that change the input of the same caches
@@ -588,7 +615,7 @@ def fits(lines, want, facts):
 
 
 def step_pairs(steps):
-    return [(s["outcome"], s.get("exit_code", s.get("signal"))) for s in steps]
+    return [("allowed_failure" if s.get("allowed") else s["outcome"], s.get("exit_code", s.get("signal"))) for s in steps]
 
 
 def differs(want, seen, facts):
@@ -643,7 +670,7 @@ def runs_behind(one, jobs, states):
         return any(e in ("failed", "timed_out", "infra_failed") for e in ends)
     if one.when == "always":
         return "canceled" not in ends
-    return all(e == "passed" or e == "skipped" and jobs[n].when == "never" for n, e in zip(one.needs, ends))
+    return all(e in ("passed", "allowed_failure") or e == "skipped" and jobs[n].when == "never" for n, e in zip(one.needs, ends))
 
 
 def judge(one, jobs, states, seen, facts, faults, worker):
@@ -651,10 +678,11 @@ def judge(one, jobs, states, seen, facts, faults, worker):
     if not runs_behind(one, jobs, states):
         ok = seen["state"] == "skipped" and not seen["attempt"]
         return ("right", "", "") if ok else ("wrong", f"it ended {seen['state']}, not skipped", "")
-    if seen["state"] == "infra_failed":
+    allowed = one.spec and one.spec.get("may_fail") and seen["state"] == "allowed_failure" and seen["failure"] in LOST
+    if seen["state"] == "infra_failed" or allowed:
         if fault := lost_to(faults, worker, seen["begin_ms"], seen["end_ms"]):
             return "infra", fault, ""
-        return "wrong", f"it ended infra_failed ({seen['failure']}: {seen['detail']}) with no fault on its worker to explain it", ""
+        return "wrong", f"it ended {seen['state']} ({seen['failure']}: {seen['detail']}) with no fault on its worker to explain it", ""
     whys = []
     for want in one.wants:
         why = differs(want, seen, facts)
@@ -903,7 +931,7 @@ def again(d, runs):
     for job_id, attempt, worker, begin, end, failure in rows:
         run, j = jobs[job_id]
         where = f"{j['name']} of run {run.n}"
-        if CLASSES[failure] in ("preparation", "lease_expired", "worker_lost", "reconciled"):
+        if CLASSES[failure] in LOST:
             if not lost_to(d.faults, worker, begin, end):
                 problems.append(f"{where} lost an attempt on {worker} ({CLASSES[failure]}) with no fault there to explain it")
             text = log_of(d, f"att_{uuid.UUID(bytes=attempt)}")
@@ -916,6 +944,9 @@ def again(d, runs):
 
 CLASSES = dict(enumerate(("command_failed", "command_signaled", "out_of_memory", "execution_timeout", "queue_timeout", "canceled", "preparation",
                           "lease_expired", "worker_lost", "reconciled", "publication", "runtime", "resource_lock", "artifact_missing"))) | {None: "passed"}
+
+
+LOST = ("preparation", "lease_expired", "worker_lost", "reconciled")
 
 
 def lost_to(faults, worker, begin, end):

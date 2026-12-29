@@ -317,6 +317,114 @@ fn a_matrix_past_its_bound_is_refused_and_never_truncated() {
     assert!(refused.contains("more than 4 entries"), "{refused}");
 }
 
+fn with_matrix(matrix: &str) -> String {
+    format!(
+        "schema: 1\non: [push]\njobs:\n  build:\n    matrix: {matrix}\n    image: busybox\n    steps: [{{id: s, run: \"echo ${{{{ matrix.os }}}}\"}}]\n"
+    )
+}
+
+/// An excluded combination is gone, whatever the entry leaves unsaid, and an included one is one more job.
+#[test]
+fn a_matrix_leaves_out_and_adds_whole_combinations() {
+    let p = compile(&with_matrix(
+        "{os: [linux, macos], jdk: [17, 21, 25], exclude: [{os: macos, jdk: 17}, {jdk: 25}], include: [{jdk: 26, os: linux}]}",
+    ));
+    assert_eq!(
+        names(&p),
+        [
+            "build (linux, 17)",
+            "build (linux, 21)",
+            "build (linux, 26)",
+            "build (macos, 21)"
+        ]
+    );
+    let added = p.jobs.iter().find(|j| j.name.contains("26")).unwrap();
+    assert_eq!(added.spec.steps[0].run, "echo linux");
+}
+
+/// Without axes the entries are the whole matrix, for combinations no product describes.
+#[test]
+fn a_matrix_may_be_nothing_but_its_included_combinations() {
+    let p = compile(&with_matrix(
+        "{include: [{os: linux, target: x86_64-unknown-linux-musl}, {target: aarch64-apple-darwin, os: macos}]}",
+    ));
+    assert_eq!(
+        names(&p),
+        [
+            "build (linux, x86_64-unknown-linux-musl)",
+            "build (macos, aarch64-apple-darwin)"
+        ]
+    );
+}
+
+/// Every entry that would do something else than it says is refused.
+#[test]
+fn an_entry_that_would_be_misread_is_refused() {
+    for (matrix, said) in [
+        // Text is not a number.
+        (
+            "{os: [a, b], jdk: [17, 21], exclude: [{jdk: '17'}]}",
+            "matrix.exclude[0]",
+        ),
+        ("{os: [a, b], exclude: [{os: c}]}", "matches no combination"),
+        ("{os: [a, b], exclude: [{jdk: 17}]}", "names no axis"),
+        (
+            "{os: [a, b], exclude: [{os: a}, {os: b}]}",
+            "leaves no combination",
+        ),
+        ("{os: [a, b], exclude: [{}]}", "matrix.exclude[0]"),
+        ("{exclude: [{os: a}]}", "names no axis"),
+        // Would these add a value to a combination, or add a combination? Neither is guessed.
+        (
+            "{os: [a, b], jdk: [17], include: [{os: a, fast: true}]}",
+            "one more combination",
+        ),
+        (
+            "{os: [a, b], jdk: [17], include: [{os: a}]}",
+            "for each of os, jdk",
+        ),
+        (
+            "{include: [{os: a, jdk: 17}, {os: b}]}",
+            "for each of os, jdk",
+        ),
+        (
+            "{os: [a, b], include: [{os: a}]}",
+            "are both called `build (a)`",
+        ),
+    ] {
+        let refused = error(&with_matrix(matrix));
+        assert!(refused.contains(said), "{matrix}: {refused}");
+    }
+}
+
+/// The bound counts the jobs there will be, and the axes may be larger before `exclude`, but not without end.
+#[test]
+fn excluded_combinations_do_not_count_and_included_ones_do() {
+    let p = compile(&with_matrix(
+        "{os: [1, 2, 3, 4, 5, 6, 7], b: [1, 2, 3, 4, 5], exclude: [{os: 1}]}",
+    ));
+    assert_eq!(p.jobs.len(), 30);
+    let refused = error(&with_matrix(
+        "{os: [1, 2, 3, 4, 5, 6, 7], b: [1, 2, 3, 4, 5], exclude: [{os: 1, b: 1}]}",
+    ));
+    assert!(
+        refused.contains("34 combinations exceeds the bound of 32"),
+        "{refused}"
+    );
+    let refused = error(&with_matrix(
+        "{os: [1, 2, 3, 4, 5, 6, 7, 8], b: [1, 2, 3, 4], include: [{os: 9, b: 1}]}",
+    ));
+    assert!(
+        refused.contains("33 combinations exceeds the bound of 32"),
+        "{refused}"
+    );
+    let wide = "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]";
+    let refused = error(&with_matrix(&format!(
+        "{{os: {wide}, b: {wide}, c: {wide}, exclude: [{{os: 1}}]}}"
+    )));
+    assert!(refused.contains("exceeds the bound of 256"), "{refused}");
+}
+
 /// Expansion is bounded by the document's own job budget too, so a set of matrices cannot build a run
 /// larger than one hand-written document could.
 #[test]

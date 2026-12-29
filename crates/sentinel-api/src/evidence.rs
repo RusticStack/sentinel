@@ -6,7 +6,7 @@
 //! unredacted byte enters either answer.
 
 use memchr::{memchr, memmem, memrchr};
-use sentinel_core::{AttemptId, JobId, RunId};
+use sentinel_core::{AttemptId, JobId, Outcome, RunId};
 use sentinel_protocol::{
     diagnostics::{
         self as diag, CollectionSource, Diagnostic, DiagnosticReport, EvidenceFreshness,
@@ -14,7 +14,7 @@ use sentinel_protocol::{
         ReportFormat, StepReference,
     },
     logs::{Frame, Stream},
-    summary::StepOutcome,
+    summary::{StepOutcome, StepRecord},
 };
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::Value;
@@ -347,6 +347,15 @@ pub(crate) fn bounded_log_suffix(bytes: &[u8], budget: usize) -> (String, bool) 
     let shown = diag::display_text(&decoded);
     let start = shown.ceil_char_boundary(shown.len().saturating_sub(budget));
     (shown[start..].to_owned(), start > 0)
+}
+
+/// How a step stands in its job. A failure that is allowed is neither one that counts nor a pass.
+pub(crate) fn step_state(record: &StepRecord) -> &'static str {
+    if record.allowed {
+        Outcome::AllowedFailure.as_str()
+    } else {
+        step_outcome_name(record.outcome)
+    }
 }
 
 pub(crate) fn step_outcome_name(outcome: StepOutcome) -> &'static str {

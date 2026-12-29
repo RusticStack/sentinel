@@ -41,6 +41,13 @@ pub struct About {
 pub const MAX_SUBJECT_CHARS: usize = 256;
 pub const MAX_AUTHOR_CHARS: usize = 128;
 
+/// The App whose bot an account is.
+pub(crate) fn app_of(account: &Value) -> Option<String> {
+    let bot = (account["type"] == "Bot").then(|| account["login"].as_str())??;
+    let slug = bot.strip_suffix("[bot]")?;
+    crate::app::valid_slug(slug).then(|| slug.to_owned())
+}
+
 impl About {
     fn commit(commit: Option<&Value>) -> About {
         let author = commit.and_then(|c| c.get("author"));
@@ -54,11 +61,7 @@ impl About {
     /// What every event's payload carries beside its subject.
     fn of(mut self, payload: &serde_json::Map<String, Value>) -> About {
         let sender = payload.get("sender");
-        self.sender_app = sender
-            .filter(|sender| sender["type"] == "Bot")
-            .and_then(|sender| sender["login"].as_str()?.strip_suffix("[bot]"))
-            .filter(|slug| crate::app::valid_slug(slug))
-            .map(str::to_owned);
+        self.sender_app = sender.and_then(app_of);
         self.sender = sender
             .and_then(|v| v.get("id"))
             .and_then(Value::as_u64)

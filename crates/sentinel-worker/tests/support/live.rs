@@ -265,7 +265,7 @@ impl Live {
         self.enqueue_with(yaml, digest, None)
     }
 
-    /// A push run from a signature-verified delivery: secrets reach only such runs, so a test of their delivery needs this provenance.
+    /// A push run: secrets reach only a run with the repository's own pipeline, so a test of their delivery needs this provenance.
     pub fn enqueue_push(&self, yaml: &str) -> (RunId, Vec<JobId>) {
         self.enqueue_with(yaml, DIGEST, Some("push"))
     }
@@ -293,7 +293,7 @@ impl Live {
                     runs::resolve_image(tx, tenant, *job, &digest, "linux/amd64")?;
                 }
                 if let Some(trigger) = trigger {
-                    // The secret gate reads a signature-verified delivery, not the trigger text.
+                    // The secret gate reads the delivery, not the trigger text.
                     let delivery = DeliveryId::new();
                     tx.execute(
                         "INSERT INTO webhook_deliveries(id, tenant_id, repo_id, provider,

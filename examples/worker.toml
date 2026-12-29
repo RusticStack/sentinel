@@ -24,4 +24,3 @@ controller_fingerprint = "000000000000000000000000000000000000000000000000000000
 # [microvm]
 # firecracker = "/opt/sentinel-worker/current/microvm/firecracker"
 # kernel = "/opt/sentinel-worker/current/microvm/vmlinux"
-# agent = "/opt/sentinel-worker/current/microvm/sentinel-agent"

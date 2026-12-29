@@ -41,6 +41,8 @@ pub const MAX_LOCK_NAME_BYTES: usize = 128;
 pub const MAX_AXES: usize = 4;
 pub const MAX_AXIS_VALUES: usize = 16;
 pub const MAX_CELLS_PER_JOB: usize = 32;
+/// What the axes may multiply to before `exclude` takes combinations away.
+pub const MAX_COMBINATIONS: usize = 256;
 /// One declared matrix value, before it renders into a job name, check name or container image.
 pub const MAX_MATRIX_VALUE_BYTES: usize = 64;
 pub const MAX_REUSE_INPUTS: usize = 16;
@@ -61,6 +63,8 @@ pub const MAX_OUTPUT_NAME_BYTES: usize = MAX_ID_BYTES;
 pub const MAX_OUTPUT_BYTES: usize = 1024;
 /// The artifacts one job may take from the jobs it needs.
 pub const MAX_HANDOFF: usize = 8;
+/// What the steps that run after a failure get together, when less of the job's own time is left.
+pub const AFTER_FAILURE_SECS: u64 = 10 * 60;
 /// A finalizer's own bound, independent of the job's timeout.
 pub const MAX_FINALIZE_SECS: u64 = 5 * 60;
 pub const DEFAULT_FINALIZE_SECS: u64 = 60;
@@ -87,9 +91,39 @@ pub struct Pipeline {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeclaredJob {
     pub job: Job,
-    /// Empty means the job is one job. Otherwise the pipeline expands it into one job per combination
-    /// of the axes, and `matrix.<axis>` inside the job reads the combination's value.
-    pub matrix: Vec<MatrixAxis>,
+    /// Empty means the job is one job. Otherwise the pipeline expands it into one job per combination,
+    /// and `matrix.<axis>` inside the job reads the combination's value.
+    pub matrix: Matrix,
+}
+
+/// The combinations a job runs over: every one of the axes' values, without those `exclude` matches, and then one
+/// for each entry of `include`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Matrix {
+    /// Every name `matrix.<name>` reads. Without axes of its own a matrix has those its `include` names, and no
+    /// values here.
+    pub axes: Vec<MatrixAxis>,
+    /// Whole combinations, in the order of the axes.
+    pub include: Vec<Vec<Value>>,
+    /// Each takes away the combinations that have all of these values.
+    pub exclude: Vec<Vec<(String, Value)>>,
+}
+
+impl Matrix {
+    pub fn is_empty(&self) -> bool {
+        self.axes.is_empty()
+    }
+
+    /// The axes with every value they take anywhere, which is what an expression is checked against.
+    fn values(&self) -> Vec<MatrixAxis> {
+        let mut axes = self.axes.clone();
+        for combination in &self.include {
+            for (axis, value) in axes.iter_mut().zip(combination) {
+                axis.values.push(value.clone());
+            }
+        }
+        axes
+    }
 }
 
 /// One axis of a job's matrix: the name `matrix.<name>` reads, and the values it takes, in the order
@@ -156,6 +190,9 @@ pub struct Job {
     /// only the store reads it.
     #[serde(skip)]
     pub repeatable: bool,
+    /// A failure of the job does not fail the run. Kept as `locks` are: only the store reads it.
+    #[serde(skip)]
+    pub may_fail: bool,
     /// Values never appear in YAML; the worker injects a secret only if the repository was granted it.
     pub secrets: Vec<String>,
     /// Never exposed to a step: it authorizes only this job's image pull.
@@ -169,6 +206,10 @@ pub struct Job {
     pub finalize: Option<Finalize>,
     /// How much history of the run's own repository the job's checkout needs.
     pub history: History,
+    /// The run's own checkout includes its submodules.
+    pub submodules: Option<Submodules>,
+    /// Files the repository keeps in Git LFS have their content.
+    pub lfs: bool,
     /// Additional repositories fetched into the workspace beside the run's own checkout.
     pub checkouts: Vec<Checkout>,
     /// Opt-in task-result reuse. Absent, the job always executes.
@@ -231,7 +272,20 @@ pub struct Checkout {
     pub history: History,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Submodules {
+    /// Repositories of the run's tenant whose own access fetches the submodules at their addresses. Every other
+    /// submodule is fetched without a credential.
+    pub private: Vec<String>,
+}
+
 impl Job {
+    /// The repositories of the run's tenant the job reads besides its own, with every one it checks out first.
+    pub fn repositories(&self) -> impl Iterator<Item = &String> {
+        let private = self.submodules.iter().flat_map(|s| &s.private);
+        self.checkouts.iter().map(|c| &c.repo).chain(private)
+    }
+
     /// Every variable the job declares, for itself, for a step and for its finalizer.
     pub fn declared_env(&self) -> impl Iterator<Item = &(String, Template)> {
         self.env
@@ -331,6 +385,8 @@ pub struct Step {
     pub secret_files: Vec<SecretFile>,
     pub workdir: Option<String>,
     pub timeout_secs: Option<u64>,
+    /// When the step fails the job goes on, and ends as an allowed failure instead of passed.
+    pub may_fail: bool,
     /// Names this step writes into its output file; each value is bounded and plain text.
     pub outputs: Vec<String>,
 }
@@ -388,6 +444,20 @@ pub struct Artifact {
     pub required: bool,
     /// The deployment's retention class, by name; `None` takes the deployment's default class.
     pub class: Option<String>,
+}
+
+impl Artifact {
+    /// What every job may publish without declaring it: the summaries its steps wrote.
+    pub fn step_summaries() -> Self {
+        Self {
+            name: sentinel_protocol::step_summary::ARTIFACT.to_owned(),
+            paths: vec!["*.md".to_owned()],
+            when: ArtifactWhen::Always,
+            retain_secs: sentinel_protocol::step_summary::RETAIN_SECS,
+            required: false,
+            class: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -873,6 +943,15 @@ fn condition(path: &str, node: &Node, inputs: &Inputs, matrix: &[MatrixAxis]) ->
             SchemaErrorKind::Invalid(format!("invalid expression {e}")),
         )
     })?;
+    if matches!(e, Expr::Call(crate::expr::Func::Cancelled, _)) {
+        return Err(err(
+            path,
+            SchemaErrorKind::Invalid(
+                "is never true: nothing starts in a cancelled run. A running step gets a TERM and 30 seconds to clean up"
+                    .into(),
+            ),
+        ));
+    }
     // Type errors are rejected here, so a condition can never fail with a type error at run time.
     e.check_condition_with(inputs, matrix)
         .map_err(|m| err(path, SchemaErrorKind::Invalid(m)))?;
@@ -1133,8 +1212,13 @@ fn step(path: &str, node: &Node, inputs: &Inputs, matrix: &[MatrixAxis]) -> Resu
         None => Vec::new(),
         Some(n) => output_names(&map.child("outputs"), n, MAX_STEP_OUTPUTS)?,
     };
+    let may_fail = match map.take("may_fail") {
+        None => false,
+        Some(n) => expect_bool(&map.child("may_fail"), n)?,
+    };
     map.finish()?;
     Ok(Step {
+        may_fail,
         id,
         run,
         condition,
@@ -1521,11 +1605,13 @@ fn artifact(path: &str, node: &Node, steps: &[Step]) -> Result<Artifact> {
 ///   history: full
 ///   repositories:
 ///     - {repo: tools, path: vendor/tools, ref: refs/heads/main, history: {depth: 50}}
+///   submodules: {private: [engine]}     # or true
+///   lfs: true
 /// ```
 ///
 /// The run's own repository is the implicit primary checkout at the workspace root; `history` states
 /// how much of it the job needs. The primary has no remote or revision here: the run pins those.
-fn checkout(path: &str, node: &Node) -> Result<(History, Vec<Checkout>)> {
+fn checkout(path: &str, node: &Node) -> Result<Sources> {
     let mut map = Map::new(path, node)?;
     let history = match map.take("history") {
         None => History::Shallow,
@@ -1541,6 +1627,14 @@ fn checkout(path: &str, node: &Node) -> Result<(History, Vec<Checkout>)> {
                 .map(|(i, n)| repository(&format!("{child}[{i}]"), n))
                 .collect::<Result<Vec<_>>>()?
         }
+    };
+    let submodules = match map.take("submodules") {
+        None => None,
+        Some(n) => submodules(&map.child("submodules"), n, MAX_CHECKOUTS - checkouts.len())?,
+    };
+    let lfs = match map.take("lfs") {
+        None => false,
+        Some(n) => expect_bool(&map.child("lfs"), n)?,
     };
     map.finish()?;
     for (i, extra) in checkouts.iter().enumerate() {
@@ -1572,7 +1666,43 @@ fn checkout(path: &str, node: &Node) -> Result<(History, Vec<Checkout>)> {
             }
         }
     }
-    Ok((history, checkouts))
+    Ok(Sources {
+        history,
+        checkouts,
+        submodules,
+        lfs,
+    })
+}
+
+#[derive(Default)]
+struct Sources {
+    history: History,
+    checkouts: Vec<Checkout>,
+    submodules: Option<Submodules>,
+    lfs: bool,
+}
+
+/// `left` is how many repositories the job may still name.
+fn submodules(path: &str, node: &Node, left: usize) -> Result<Option<Submodules>> {
+    if matches!(node, Node::Bool(_)) {
+        return Ok(expect_bool(path, node)?.then(Submodules::default));
+    }
+    let mut map = Map::new(path, node)?;
+    let child = map.child("private");
+    let private = map
+        .take("private")
+        .ok_or_else(|| err(&child, SchemaErrorKind::Missing))
+        .and_then(|n| string_list(&child, n, left, MAX_REPO_NAME_BYTES))?;
+    map.finish()?;
+    for (i, name) in private.iter().enumerate() {
+        if name.is_empty() || name.bytes().any(|b| b < 32 || b == 127) {
+            return Err(err(
+                &format!("{child}[{i}]"),
+                SchemaErrorKind::Invalid("must name a repository of the run's tenant".into()),
+            ));
+        }
+    }
+    Ok(Some(Submodules { private }))
 }
 
 const GIT_DIR: &str = ".git";
@@ -1763,79 +1893,170 @@ pub fn valid_image(s: &str) -> bool {
         && !s.contains("..")
 }
 
-/// A job's matrix: one entry per axis, each naming the values `matrix.<axis>` takes.
-fn matrix(path: &str, node: &Node) -> Result<Vec<MatrixAxis>> {
+/// A job's matrix: one entry per axis, each naming the values `matrix.<axis>` takes, and the combinations to add
+/// and to leave out.
+fn matrix(path: &str, node: &Node) -> Result<Matrix> {
     let mut map = Map::new(path, node)?;
     if map.entries.is_empty() {
         return Err(err(path, SchemaErrorKind::Empty));
     }
-    if map.entries.len() > MAX_AXES {
-        return Err(err(path, SchemaErrorKind::TooMany { limit: MAX_AXES }));
-    }
-    let mut out = Vec::with_capacity(map.entries.len());
+    let include = map.take("include");
+    let exclude = map.take("exclude");
+    let mut axes = Vec::new();
     for (name, node) in map.entries {
-        let axis = format!("{path}.{name}");
-        if !valid_id(name) {
-            return Err(err(
-                &axis,
-                SchemaErrorKind::Invalid(
-                    "matrix axis names must match [a-z0-9][a-z0-9_-]* and be at most 64 bytes"
-                        .into(),
-                ),
-            ));
+        if name == "include" || name == "exclude" {
+            continue;
         }
+        let axis = format!("{path}.{name}");
+        axis_name(&axis, name)?;
         let items = expect_seq(&axis, node, MAX_AXIS_VALUES)?;
         let mut values = Vec::with_capacity(items.len());
         for (i, item) in items.iter().enumerate() {
-            let at = format!("{axis}[{i}]");
-            let value = match item {
-                // A value renders into a job name and a check name, so it stays on one line.
-                Node::Str(s) if s.is_empty() || s.len() > MAX_MATRIX_VALUE_BYTES => {
-                    return Err(err(
-                        &at,
-                        SchemaErrorKind::Invalid(format!(
-                            "a matrix value is 1 to {MAX_MATRIX_VALUE_BYTES} bytes on one line"
-                        )),
-                    ));
-                }
-                Node::Str(s) if s.contains(['\n', '\r', '\t']) => {
-                    return Err(err(
-                        &at,
-                        SchemaErrorKind::Invalid(format!(
-                            "a matrix value is 1 to {MAX_MATRIX_VALUE_BYTES} bytes on one line"
-                        )),
-                    ));
-                }
-                Node::Str(s) => Value::Str(s.clone()),
-                Node::Int(i) => Value::Int(*i),
-                Node::Bool(b) => Value::Bool(*b),
-                other => {
-                    return Err(err(
-                        &at,
-                        SchemaErrorKind::WrongType {
-                            expected: "string, integer or boolean",
-                            found: other.kind(),
-                        },
-                    ));
-                }
-            };
-            values.push(value);
+            values.push(matrix_value(&format!("{axis}[{i}]"), item)?);
         }
         map.take(name);
-        out.push(MatrixAxis {
+        axes.push(MatrixAxis {
             name: name.clone(),
             values,
         });
     }
-    Ok(out)
+    let combinations = |child: &str, node: &Node| -> Result<Vec<Vec<(String, Value)>>> {
+        expect_seq(child, node, MAX_CELLS_PER_JOB)?
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let at = format!("{child}[{i}]");
+                let entry = Map::new(&at, n)?;
+                if entry.entries.is_empty() {
+                    return Err(err(&at, SchemaErrorKind::Empty));
+                }
+                entry
+                    .entries
+                    .iter()
+                    .map(|(name, value)| {
+                        let at = format!("{at}.{name}");
+                        axis_name(&at, name)?;
+                        Ok((name.clone(), matrix_value(&at, value)?))
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let exclude_path = format!("{path}.exclude");
+    let exclude = match exclude {
+        None => Vec::new(),
+        Some(n) => combinations(&exclude_path, n)?,
+    };
+    for (i, entry) in exclude.iter().enumerate() {
+        if let Some((name, _)) = entry
+            .iter()
+            .find(|(name, _)| !axes.iter().any(|axis| axis.name == *name))
+        {
+            return Err(err(
+                &format!("{exclude_path}[{i}].{name}"),
+                SchemaErrorKind::Invalid("names no axis of this matrix".into()),
+            ));
+        }
+    }
+    let include_path = format!("{path}.include");
+    let entries = match include {
+        None => Vec::new(),
+        Some(n) => combinations(&include_path, n)?,
+    };
+    if axes.is_empty()
+        && let Some(first) = entries.first()
+    {
+        axes = first
+            .iter()
+            .map(|(name, _)| MatrixAxis {
+                name: name.clone(),
+                values: Vec::new(),
+            })
+            .collect();
+    }
+    if axes.len() > MAX_AXES {
+        return Err(err(path, SchemaErrorKind::TooMany { limit: MAX_AXES }));
+    }
+    let mut include = Vec::with_capacity(entries.len());
+    for (i, entry) in entries.into_iter().enumerate() {
+        let whole = entry.len() == axes.len();
+        let row: Option<Vec<Value>> = axes
+            .iter()
+            .map(|axis| {
+                entry
+                    .iter()
+                    .find(|(name, _)| *name == axis.name)
+                    .map(|(_, value)| value.clone())
+            })
+            .collect();
+        match row {
+            Some(row) if whole => include.push(row),
+            _ => {
+                let names: Vec<&str> = axes.iter().map(|axis| axis.name.as_str()).collect();
+                return Err(err(
+                    &format!("{include_path}[{i}]"),
+                    SchemaErrorKind::Invalid(format!(
+                        "is one more combination, so it states a value for each of {} and nothing else",
+                        names.join(", ")
+                    )),
+                ));
+            }
+        }
+    }
+    Ok(Matrix {
+        axes,
+        include,
+        exclude,
+    })
+}
+
+fn axis_name(at: &str, name: &str) -> Result<()> {
+    if valid_id(name) {
+        return Ok(());
+    }
+    Err(err(
+        at,
+        SchemaErrorKind::Invalid(
+            "matrix axis names must match [a-z0-9][a-z0-9_-]* and be at most 64 bytes".into(),
+        ),
+    ))
+}
+
+/// It renders into a job name and a check name, so it stays on one line.
+fn matrix_value(at: &str, node: &Node) -> Result<Value> {
+    match node {
+        Node::Str(s)
+            if s.is_empty()
+                || s.len() > MAX_MATRIX_VALUE_BYTES
+                || s.contains(['\n', '\r', '\t']) =>
+        {
+            Err(err(
+                at,
+                SchemaErrorKind::Invalid(format!(
+                    "a matrix value is 1 to {MAX_MATRIX_VALUE_BYTES} bytes on one line"
+                )),
+            ))
+        }
+        Node::Str(s) => Ok(Value::Str(s.clone())),
+        Node::Int(i) => Ok(Value::Int(*i)),
+        Node::Bool(b) => Ok(Value::Bool(*b)),
+        other => Err(err(
+            at,
+            SchemaErrorKind::WrongType {
+                expected: "string, integer or boolean",
+                found: other.kind(),
+            },
+        )),
+    }
 }
 
 fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Result<DeclaredJob> {
     let mut map = Map::new(path, node)?;
     let matrix = match map.take("matrix") {
-        None => Vec::new(),
+        None => Matrix::default(),
         Some(n) => matrix(&map.child("matrix"), n)?,
     };
+    let axes = matrix.values();
     let image_path = map.child("image");
     let image = map
         .take("image")
@@ -1868,7 +2089,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
         }
     };
     let condition = match map.take("if") {
-        Some(n) => Some(condition(&map.child("if"), n, inputs, &matrix)?),
+        Some(n) => Some(condition(&map.child("if"), n, inputs, &axes)?),
         None => None,
     };
     let paths = paths(&mut map)?;
@@ -1882,15 +2103,20 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
         Some(n) => timeout(&map.child("timeout"), n)?,
     };
     let env = match map.take("env") {
-        Some(n) => env(&map.child("env"), n, inputs, &matrix)?,
+        Some(n) => env(&map.child("env"), n, inputs, &axes)?,
         None => Vec::new(),
     };
     let workdir = match map.take("workdir") {
         Some(n) => Some(relative_path(&map.child("workdir"), n)?),
         None => None,
     };
-    let (history, checkouts) = match map.take("checkout") {
-        None => (History::Shallow, Vec::new()),
+    let Sources {
+        history,
+        checkouts,
+        submodules,
+        lfs,
+    } = match map.take("checkout") {
+        None => Sources::default(),
         Some(n) => checkout(&map.child("checkout"), n)?,
     };
     let steps_path = map.child("steps");
@@ -1900,7 +2126,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
         .and_then(|n| expect_seq(&steps_path, n, MAX_STEPS_PER_JOB))?
         .iter()
         .enumerate()
-        .map(|(i, n)| step(&format!("{steps_path}[{i}]"), n, inputs, &matrix))
+        .map(|(i, n)| step(&format!("{steps_path}[{i}]"), n, inputs, &axes))
         .collect::<Result<Vec<_>>>()?;
     let cache = match map.take("cache") {
         None => Vec::new(),
@@ -1924,6 +2150,10 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
     let repeatable = match map.take("repeatable") {
         None => false,
         Some(n) => expect_bool(&map.child("repeatable"), n)?,
+    };
+    let may_fail = match map.take("may_fail") {
+        None => false,
+        Some(n) => expect_bool(&map.child("may_fail"), n)?,
     };
     let registry_auth = match map.take("registry_auth") {
         None => None,
@@ -2064,7 +2294,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
     };
     let finalize = match map.take("finalize") {
         None => None,
-        Some(n) => Some(finalize(&map.child("finalize"), n, inputs, &matrix)?),
+        Some(n) => Some(finalize(&map.child("finalize"), n, inputs, &axes)?),
     };
     let handoff = match map.take("handoff") {
         None => Vec::new(),
@@ -2082,6 +2312,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
                     outputs: &outputs,
                     handoff: &handoff,
                     checkouts: &checkouts,
+                    submodules: submodules.is_some(),
                     finalize: &finalize,
                     steps: &steps,
                     artifacts: &artifacts,
@@ -2109,6 +2340,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
             artifacts,
             locks,
             repeatable,
+            may_fail,
             secrets,
             registry_auth,
             permissions,
@@ -2116,6 +2348,8 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
             handoff,
             finalize,
             history,
+            submodules,
+            lfs,
             checkouts,
             reuse,
         },
@@ -2138,6 +2372,7 @@ struct Shapes<'a> {
     outputs: &'a [String],
     handoff: &'a [Handoff],
     checkouts: &'a [Checkout],
+    submodules: bool,
     finalize: &'a Option<Finalize>,
     steps: &'a [Step],
     artifacts: &'a [Artifact],
@@ -2226,6 +2461,16 @@ fn reuse(path: &str, node: &Node, shapes: &Shapes<'_>) -> Result<Reuse> {
             )),
         ));
     }
+    // A result is reused as passed, so nothing of the job that made it may have failed.
+    if let Some(step) = shapes.steps.iter().find(|step| step.may_fail) {
+        return Err(err(
+            path,
+            SchemaErrorKind::Invalid(format!(
+                "a job that opts into reuse cannot have a step that may fail, found `{}`",
+                step.id
+            )),
+        ));
+    }
     // A step-triggered artifact publishes as its step completes, and a served result has no such completion.
     if shapes
         .artifacts
@@ -2269,6 +2514,15 @@ fn reuse(path: &str, node: &Node, shapes: &Shapes<'_>) -> Result<Reuse> {
                 "a job that opts into reuse cannot check out another repository, found one at `{}`; the commit it brings is not in the key",
                 extra.path
             )),
+        ));
+    }
+    if shapes.submodules {
+        return Err(err(
+            path,
+            SchemaErrorKind::Invalid(
+                "a job that opts into reuse cannot check out submodules: the commits they are at are not in the key"
+                    .into(),
+            ),
         ));
     }
     // A finalizer runs once the steps have ended, and a served job runs none of them.
@@ -2755,6 +3009,28 @@ mod tests {
                 matches!(&error, crate::Error::Schema(e) if e.path.contains("path")),
                 "{path}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn a_checkout_can_have_submodules_and_files_from_git_lfs() {
+        let spec = |text: &str| job_with(text).map(|p| p.jobs[0].spec.clone());
+        let plain = spec("checkout: {submodules: false}").unwrap();
+        assert_eq!((plain.submodules, plain.lfs), (None, false));
+        let all = spec("checkout: {submodules: true, lfs: true}").unwrap();
+        assert_eq!(all.submodules, Some(Submodules::default()));
+        assert!(all.lfs);
+        let named = spec("checkout: {submodules: {private: [engine]}, repositories: [{repo: shared, path: x, ref: refs/heads/main}]}").unwrap();
+        assert!(named.repositories().eq(["shared", "engine"]));
+        for bad in [
+            "checkout: {submodules: recursive}",
+            "checkout: {submodules: {}}",
+            "checkout: {submodules: {private: ['']}}",
+            "checkout: {submodules: {private: [a, b, c, d, e, f, g, h, i]}}",
+            "checkout: {lfs: 1}",
+            "checkout: {submodules: true}\n    reuse: {inputs: [Cargo.lock], paths: [dist]}",
+        ] {
+            assert!(spec(bad).is_err(), "{bad}");
         }
     }
 

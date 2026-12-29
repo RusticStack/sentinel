@@ -7,9 +7,9 @@ For whoever builds a release, and for whoever wants to check one. There has been
 | Archive | Contents |
 |---|---|
 | `sentinel-VERSION-ARCH-linux-server.tar.gz` | the controller, which [installs itself](deployment.md#install-the-controller); in `web/` the web interface with the Node that runs it; its service files and examples; and in `workers/` the worker packages it hands to machines that join |
-| `sentinel-VERSION-ARCH-linux-worker.tar.gz` | the worker and its service file; on x86_64 also `microvm/` |
+| `sentinel-VERSION-ARCH-linux-worker.tar.gz` | the worker, the static first process of its sandboxes and its service file; on x86_64 also `microvm/` |
 | `sentinel-VERSION-ARCH-linux-cli.tar.gz` | the command line alone |
-| `sentinel-agent-VERSION-ARCH-linux-musl.tar.gz` | the static first process of a microVM guest |
+| `sentinel-agent-VERSION-ARCH-linux-musl.tar.gz` | the static first process of every sandbox |
 | `sentinel-VERSION-x86_64-windows-cli.zip` | the command line for Windows |
 | `SHA256SUMS`, `release-manifest.json` | the digests, for people and for programs |
 
@@ -24,7 +24,7 @@ rustup target add "$(uname -m)-unknown-linux-musl"
 scripts/release/package.sh build --out dist
 ```
 
-On x86_64 this needs the [microVM assets](#microvm-assets) first, and on both the pinned Node, which the same `fetch-assets` downloads. The web interface is built with pnpm and Go. For a test build, `--allow-dirty`, `--skip-agent`, `--skip-microvm` and `--skip-web` leave requirements out; `sentinel server install` refuses a package without the web interface. On Windows:
+On x86_64 this needs the [microVM assets](#microvm-assets) first, and on both the pinned Node, which the same `fetch-assets` downloads. The web interface is built with pnpm and Go. For a test build, `--allow-dirty`, `--skip-microvm` and `--skip-web` leave requirements out; `sentinel server install` refuses a package without the web interface. On Windows:
 
 ```powershell
 scripts\release\package.ps1 -Out dist
@@ -100,7 +100,6 @@ The x86_64 worker package carries in `microvm/` what Firecracker needs. The inst
 |---|---|
 | `firecracker`, unchanged from its project | `firecracker` |
 | `vmlinux`, the guest's kernel | `kernel` |
-| `sentinel-agent`, the guest's first process | `agent` |
 
 The arm64 package has none: the guest kernel is configured for x86_64 only. `sentinel worker --check` says `microvm=ready` or names everything that is missing.
 

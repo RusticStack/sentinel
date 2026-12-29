@@ -82,7 +82,7 @@ def packages(out: Path, microvm: bool):
         sh("scripts/release/package.sh", "fetch-assets", *assets, cwd=ROOT)
     build = ["scripts/release/package.sh", "build", *assets]
     if not microvm:
-        build += ["--skip-microvm", "--skip-agent"]
+        build += ["--skip-microvm"]
     sh(*build, "--out", out / "one", cwd=ROOT)
     source = out / "source"
     shutil.rmtree(source, ignore_errors=True)

@@ -8,7 +8,7 @@ Every event is stored before it is acknowledged. Sentinel then reads the pipelin
 |---|---|---|---|
 | [GitHub App](github-app.md) | Signed webhook | yes | yes |
 | [Git hook](#the-git-hook) on your own server | `POST /api/v1/intake/{repo}` with the repository's hook secret | no | yes |
-| [Polling](#ref-polling) | Sentinel asks the server | no | no |
+| [Polling](#ref-polling) | Sentinel asks the server | no | yes |
 
 An event delivered twice makes one run. Deleting a branch or tag starts nothing.
 
@@ -79,7 +79,6 @@ Where no hook can be installed, Sentinel can ask the Git server which branches a
 
 - The first look only records where everything stands. After that, each new, moved or deleted ref is an event like any other.
 - A push that is overtaken by another before the next look is never seen.
-- Runs from polling get no secrets, because nobody proved who pushed.
 - A server that lists more than 4,096 refs is refused.
 - After a failure the interval doubles, up to 15 minutes, until a look succeeds. The repository's source shows the last error.
 
@@ -101,6 +100,8 @@ GitHub sends a webhook for what a job does with its [GitHub token](pipeline-sche
 
 With the default refs this means: a commit or tag that a job pushes to the default branch runs nothing, and a pull request that a job opens is tested. Publish from the job that makes the tag, not from a pipeline that waits for it. The rule goes by the App's bot account, so it holds for all tokens of the App and for nobody else's.
 
+A push that [polling](#ref-polling) found names no author. If one of its jobs has `contents: write` on such a ref, Sentinel asks GitHub who pushed. For tags GitHub does not say, so the pipeline is refused as `pusher_unknown`.
+
 ### Why did nothing run?
 
 A delivery is `dispatched`, `ignored` (understood, nothing to do) or `failed`. Its `detail` has the words for the author, such as the compile error with its line.
@@ -114,6 +115,7 @@ A delivery is `dispatched`, `ignored` (understood, nothing to do) or `failed`. I
 | `artifact_class_unknown` | The pipeline names an artifact class the deployment does not have |
 | `app_permission` | A job declares a permission the GitHub App does not have; the detail says how to [grant it](github-app.md#let-jobs-write) |
 | `own_token` | A job did this with its token ([loops](#what-a-job-does-with-its-token)) |
+| `pusher_unknown` | Polling found a tag, and a job has `contents: write`. Let GitHub send its events to the controller, or start the run by hand |
 | `fork_pr`, `merge_unavailable` | See [pull requests](#pull-requests) |
 | `duplicate`, `superseded` | This push, or a newer one that contains it, already ran |
 | `merge_group_duplicate`, `merge_group_merged`, `merge_group_destroyed` | The group already has a run, or is gone |

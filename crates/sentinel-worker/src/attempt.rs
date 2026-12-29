@@ -22,6 +22,7 @@ use sentinel_protocol::{
     cache::Class,
     logs::Stream,
     negotiate::Arch,
+    step_summary,
     summary::{
         AttemptSummary, CacheRecord, MAX_CACHE_RECORDS, Settlement, StepOutcome, StepRecord,
     },
@@ -30,6 +31,9 @@ use sentinel_protocol::{
 #[path = "attempt/output_exchange.rs"]
 mod output_exchange;
 use output_exchange::{OutputDirectory, OutputExchange};
+#[path = "attempt/step_summaries.rs"]
+mod step_summaries;
+use step_summaries::SummaryDirectory;
 
 use crate::{
     Error, Result, artifacts,
@@ -314,8 +318,21 @@ pub(crate) fn push_export(out: &mut Vec<u8>, name: &str, value: &[u8]) {
     out.extend_from_slice(b"export ");
     out.extend_from_slice(name.as_bytes());
     out.push(b'=');
-    crate::step_files::push_quoted(out, value);
+    push_quoted(out, value);
     out.push(b'\n');
+}
+
+/// One shell word, whatever the bytes are.
+fn push_quoted(out: &mut Vec<u8>, value: &[u8]) {
+    out.push(b'\'');
+    for &byte in value {
+        if byte == b'\'' {
+            out.extend_from_slice(b"'\\''");
+        } else {
+            out.push(byte);
+        }
+    }
+    out.push(b'\'');
 }
 
 pub(crate) fn write_export(file: &mut std::fs::File, name: &str, value: &[u8]) -> Result<()> {
@@ -558,7 +575,16 @@ impl Output for NoOutput {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Passed,
+    /// Every step ended, and one failed that may.
+    AllowedFailure,
     Failed(FailureClass, String),
+}
+
+impl Verdict {
+    /// Whether the job came to its end, so that what it made is its result.
+    fn completed(&self) -> bool {
+        !matches!(self, Verdict::Failed(..))
+    }
 }
 
 pub type Cancel = Arc<AtomicBool>;
@@ -617,6 +643,7 @@ pub fn run(
             report.event(job.attempt, job.fence, Event::StepsStarted);
             let started = Instant::now();
             let mut publications = artifacts::StepPublications::default();
+            let mut written = Vec::new();
             let (verdict, mut remains) = match prepared {
                 // A served result runs nothing: no step, no container, no cache restore. The declared trees
                 // are already in the workspace, so finalization publishes artifacts from them.
@@ -645,11 +672,27 @@ pub fn run(
                         cancel,
                         &mut summary,
                     );
+                    // A canceled attempt's microVM may be gone; a container's files are still here.
+                    if executed.summaries.is_some() || !cancel.load(Ordering::Acquire) {
+                        match step_summaries::collect(
+                            &executed.sandbox,
+                            executed.summaries.as_ref(),
+                            &summary.steps,
+                            &*output,
+                        ) {
+                            Ok(texts) => written = texts,
+                            Err(e) => add_note(
+                                &mut summary.detail,
+                                &format!("reading the summaries of the steps: {e}"),
+                            ),
+                        }
+                    }
                     let PreparedExecution {
                         workspace,
                         sandbox,
                         secret_directory,
                         outputs: _,
+                        summaries: _,
                         checkout,
                     } = *executed;
                     drop(secret_directory);
@@ -680,7 +723,7 @@ pub fn run(
             let step_failure = publications.settle(
                 declared,
                 &job.spec.pipeline.jobs[job.job_index].spec.steps,
-                matches!(verdict, Verdict::Passed),
+                verdict.completed(),
             );
             if let Some(sandbox) = &remains.sandbox {
                 let paths: Vec<String> = declared
@@ -716,7 +759,7 @@ pub fn run(
             }
             // Both run: a step-triggered publication that failed says nothing about the declarations the verdict
             // decides, and they publish here whether or not it did.
-            let passed = matches!(verdict, Verdict::Passed);
+            let passed = verdict.completed();
             let captured = if remains.synced {
                 capture_artifacts(job.attempt, workspace, declared, passed, &*sink)
             } else {
@@ -724,18 +767,30 @@ pub fn run(
                     artifacts::withhold(decl, &*sink, job.attempt)
                 })
             };
+            if !written.is_empty()
+                && !matches!(
+                    step_summaries::publish(workspace, &written, &*sink, job.attempt),
+                    Ok(artifacts::Outcome::Published)
+                )
+            {
+                add_note(
+                    &mut summary.detail,
+                    "the summaries of the steps could not be stored",
+                );
+            }
             let published = output.complete();
             if published {
                 recovery::mark_ended(root, job.attempt);
             }
             summary.finalize_ns = ns(started);
             let verdict = match (verdict, published, step_failure.or(captured)) {
-                (Verdict::Passed, false, _) => Verdict::Failed(
+                (verdict @ Verdict::Failed(..), _, _) => verdict,
+                (_, false, _) => Verdict::Failed(
                     FailureClass::Publication,
                     "log frames were not acknowledged in time".into(),
                 ),
-                (Verdict::Passed, _, Some((class, why))) => Verdict::Failed(class, why),
-                (Verdict::Passed, _, None) if running => Verdict::Failed(
+                (_, _, Some((class, why))) => Verdict::Failed(class, why),
+                (_, _, None) if running => Verdict::Failed(
                     FailureClass::Runtime,
                     "the job's processes could not be stopped".into(),
                 ),
@@ -759,6 +814,7 @@ pub fn run(
     }
     let event = match &verdict {
         Verdict::Passed => Event::Passed,
+        Verdict::AllowedFailure => Event::AllowedFailure,
         Verdict::Failed(class, why) => {
             summary.detail = failure_detail(why, &summary.detail);
             Event::Failed(*class)
@@ -863,6 +919,7 @@ fn prepare(
     // delivered by the index it sent.
     let declared_checkouts = compiled.spec.checkouts.clone();
     let history = compiled.spec.history;
+    let (with_submodules, lfs) = (compiled.spec.submodules.is_some(), compiled.spec.lfs);
     let resources = compiled.spec.resources;
     let timeout_secs = compiled.spec.timeout_secs;
     let stated_isolation = compiled.spec.runs_on.isolation;
@@ -882,7 +939,8 @@ fn prepare(
     let has_token = !compiled.spec.permissions.is_empty();
     let mut served: Option<sentinel_protocol::summary::ReuseRecord> = None;
     let mut checkout: Option<Checkout> = None;
-    let outcome: Result<Option<(Sandbox, Option<OutputExchange>)>> = (|| {
+    type Started = (Sandbox, Option<OutputExchange>, Option<SummaryDirectory>);
+    let outcome: Result<Option<Started>> = (|| {
         // Everything that can fail on a plain error happens before the checkout thread exists: a return after
         // the spawn would destroy the workspace under a git process still writing into it.
         let registry_auth = job.secret_bundle.targets.iter().find(|target| {
@@ -933,6 +991,7 @@ fn prepare(
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .push(lease.clone());
+                    let canceled = Arc::clone(&cancel);
                     sentinel_git::cancel_scope(cancel, || {
                         let started = Instant::now();
                         // One deadline covers the run's own checkout and every additional one, so a job can
@@ -952,7 +1011,20 @@ fn prepare(
                         if has_token {
                             crate::job_token::name_origin(&path, &source.repo)?;
                         }
-                        for extra in &extras {
+                        if lfs {
+                            let store = mirrors.as_ref().and_then(|mirrors| mirrors.lfs(&repo));
+                            checkout::lfs(
+                                &path,
+                                &source.repo,
+                                access.as_ref(),
+                                store.as_deref(),
+                                &canceled,
+                                deadline,
+                            )?;
+                        }
+                        // The accesses of private submodules follow those of the declared checkouts.
+                        let (extras, private) = extras.split_at(declared.len().min(extras.len()));
+                        for extra in extras {
                             let index = extra.index as usize;
                             // The controller numbers its frames from 1: 0 is the run's own checkout.
                             let declaration = index
@@ -965,7 +1037,7 @@ fn prepare(
                                 crate::workspace::checkout_dir(&path, &declaration.path)?;
                             let extra_source = sentinel_pipeline::PinnedSource::new(
                                 &extra.access.binding.remote,
-                                &extra.revision,
+                                extra.revision.as_deref().unwrap_or_default(),
                                 Some(&declaration.ref_name),
                             )
                             .map_err(|_| Error::Preparation("checkout revision".into()))?;
@@ -980,6 +1052,17 @@ fn prepare(
                                 extra.recorded,
                                 &format!("{lease}-{index}"),
                                 deadline.saturating_duration_since(Instant::now()),
+                            )?;
+                        }
+                        if with_submodules {
+                            checkout::submodules(
+                                &path,
+                                &source.repo,
+                                private,
+                                mirrors.as_ref(),
+                                &lease,
+                                &canceled,
+                                deadline,
                             )?;
                         }
                         Ok((outcome, ns(started)))
@@ -1111,7 +1194,11 @@ fn prepare(
             }
             Isolation::Microvm => Some(OutputExchange::Guest),
         };
+        let mut summaries = None;
         if matches!(isolation, Isolation::Container) {
+            let (directory, mount) = SummaryDirectory::create(workspace.path())?;
+            mounts.push(mount);
+            summaries = Some(directory);
             // The job's `/tmp` lives on the workspace disk, under the same disk budget, not in memory.
             mounts.push(podman::Mount {
                 host: workspace.create_tmp()?,
@@ -1127,9 +1214,7 @@ fn prepare(
             memory_bytes: resources.memory_bytes,
             pids: DEFAULT_PIDS_LIMIT,
             disk_bytes: resources.disk_bytes,
-            lifetime_secs: timeout_secs
-                .max(1)
-                .saturating_add(podman::KEEPALIVE_SLACK_SECS),
+            lifetime_secs: timeout_secs.max(1),
         };
         let sandbox = match isolation {
             Isolation::Container => Sandbox::Container(Container::start_canceled(
@@ -1167,16 +1252,19 @@ fn prepare(
             }
         };
         summary.container_start_ns = ns(started);
-        Ok(Some((sandbox, outputs)))
+        Ok(Some((sandbox, outputs, summaries)))
     })();
     match outcome {
-        Ok(Some((sandbox, outputs))) => Ok(Prepared::Executed(Box::new(PreparedExecution {
-            workspace,
-            sandbox,
-            secret_directory,
-            outputs,
-            checkout,
-        }))),
+        Ok(Some((sandbox, outputs, summaries))) => {
+            Ok(Prepared::Executed(Box::new(PreparedExecution {
+                workspace,
+                sandbox,
+                secret_directory,
+                outputs,
+                summaries,
+                checkout,
+            })))
+        }
         Ok(None) => match served {
             Some(record) => Ok(Prepared::Served { workspace, record }),
             None => {
@@ -1384,30 +1472,6 @@ fn renew_sources(
         .map_err(|e| Error::Preparation(format!("file times: {e}")))
 }
 
-/// Whether the runtime failed and not the command. Podman answers 125 to 127 for that, or 255 when the OCI runtime failed
-/// with a code of its own, and its last line begins with `Error:`. A command can end the same way, so one that has printed
-/// anything has run, unless the line is one of Podman's own.
-fn runtime_failure(exit: &podman::Exit) -> bool {
-    const OWN: [&str; 6] = [
-        "OCI runtime ",
-        "OCI permission ",
-        "crun: ",
-        "runc: ",
-        "no container with ",
-        "can only create exec sessions ",
-    ];
-    if !matches!(exit.code, Some(125..=127 | 255)) {
-        return false;
-    }
-    let text = String::from_utf8_lossy(&exit.stderr);
-    let mut lines = text.lines().rev().filter(|l| !l.trim().is_empty());
-    let Some(error) = lines.next().and_then(|last| last.strip_prefix("Error: ")) else {
-        return false;
-    };
-    OWN.iter().any(|own| error.starts_with(own))
-        || exit.code != Some(255) && exit.stdout.is_empty() && lines.next().is_none()
-}
-
 #[allow(clippy::too_many_arguments)]
 fn execute(
     job: &Job,
@@ -1454,8 +1518,9 @@ fn execute(
             format!("{}/{}", crate::outputs::MOUNT, crate::outputs::FILE),
         ));
     }
+    // The last one, because every step gets its own value and the finalizer none.
+    extra.push((step_summary::FILE_VAR.to_owned(), String::new()));
     let compiled = &job.spec.pipeline.jobs[job.job_index].spec;
-    let job_deadline = Instant::now() + Duration::from_secs(compiled.timeout_secs.max(1));
     let token = match JobToken::of(&job.spec.source.repo, &compiled.permissions) {
         Ok(token) => token,
         Err(error) => return Verdict::Failed(FailureClass::Preparation, error.to_string()),
@@ -1470,17 +1535,18 @@ fn execute(
             Ok(())
         }
     };
-    let context = WorkerContext::new(&job.context, &job.spec, workspace).with_refresh(&refresh);
+    let failed = std::cell::Cell::new(false);
+    let context = WorkerContext::new(&job.context, &job.spec, workspace)
+        .with_refresh(&refresh)
+        .with_steps(&failed);
     let mut oom_seen = container.oom_kills().unwrap_or(0);
-    let mut failure: Option<(FailureClass, String)> = None;
+    let mut course = Course::new(Duration::from_secs(compiled.timeout_secs.max(1)));
     // A container's workspace has no kernel quota: the guard measures it and stops the container once it passes
     // the declared disk. A microVM's scratch disk is the bound there.
     let guard = container.guard_storage_with(
         workspace,
         compiled.resources.disk_bytes,
-        exchange
-            .and_then(OutputExchange::host)
-            .map(OutputDirectory::steps_dir),
+        Some(crate::workspace::outputs_beside(workspace)),
     );
     let over_disk = |index: usize| {
         guard.as_ref().and_then(|g| {
@@ -1501,9 +1567,17 @@ fn execute(
             index: index as u32,
             id: step.id.clone(),
             outcome: StepOutcome::NotRun,
+            allowed: false,
             duration_ns: None,
         };
-        if failure.is_some() {
+        // Only a condition that asks how the steps before went lets a step run after a failure.
+        if course.over
+            || (course.failure.is_some()
+                && !step
+                    .condition
+                    .as_ref()
+                    .is_some_and(sentinel_pipeline::expr::Expr::uses_status_function))
+        {
             summary.steps.push(record);
             continue;
         }
@@ -1513,7 +1587,7 @@ fn execute(
         }
         if cancel.load(Ordering::Acquire) {
             summary.steps.push(record);
-            failure = Some((
+            course.end((
                 FailureClass::Canceled,
                 format!("canceled before step {index}"),
             ));
@@ -1521,10 +1595,11 @@ fn execute(
         }
         if let Some(over) = over_disk(index) {
             summary.steps.push(record);
-            failure = Some(over);
+            course.end(over);
             continue;
         }
         if let Some(condition) = &step.condition {
+            failed.set(course.failure.is_some());
             match condition.eval(&context).map(|v| v.as_condition()) {
                 Ok(Some(true)) => {}
                 Ok(Some(false)) => {
@@ -1534,7 +1609,7 @@ fn execute(
                 }
                 Ok(None) => {
                     summary.steps.push(record);
-                    failure = Some((
+                    course.fail((
                         FailureClass::Preparation,
                         format!("step {index} `if` did not evaluate to a boolean"),
                     ));
@@ -1542,7 +1617,7 @@ fn execute(
                 }
                 Err(e) => {
                     summary.steps.push(record);
-                    failure = Some((
+                    course.fail((
                         FailureClass::Preparation,
                         format!("step {index} `if`: {}", describe(&e)),
                     ));
@@ -1552,7 +1627,7 @@ fn execute(
         }
         let Some(mut command) = job.spec.step_command(job.job_index, index) else {
             summary.steps.push(record);
-            failure = Some((
+            course.fail((
                 FailureClass::Preparation,
                 format!("step {index} outside the spec"),
             ));
@@ -1563,7 +1638,7 @@ fn execute(
             Ok(values) => values,
             Err(e) => {
                 summary.steps.push(record);
-                failure = Some((FailureClass::Preparation, format!("step {index} {e}")));
+                course.fail((FailureClass::Preparation, format!("step {index} {e}")));
                 continue;
             }
         };
@@ -1574,14 +1649,16 @@ fn execute(
             && let Err(e) = exchange.prepare(container, &sourced)
         {
             summary.steps.push(record);
-            failure = Some((
+            course.fail((
                 FailureClass::Preparation,
                 format!("step {index} output directory: {e}"),
             ));
             continue;
         }
-        let remaining = job_deadline.saturating_duration_since(Instant::now());
-        command.timeout_secs = command.timeout_secs.min(remaining.as_secs().max(1));
+        let remaining = course.remaining().as_secs().max(1);
+        // Then a timeout is the job's and not the step's own.
+        let last = remaining < command.timeout_secs;
+        command.timeout_secs = command.timeout_secs.min(remaining);
         let started = Instant::now();
         let secret_step = !command.secrets.is_empty() || !command.secret_files.is_empty();
         let step_secrets = if !secret_step && token.is_none() {
@@ -1589,7 +1666,7 @@ fn execute(
         } else {
             let Some(directory) = secret_directory else {
                 summary.steps.push(record);
-                failure = Some((
+                course.fail((
                     FailureClass::Preparation,
                     format!("step {index} secret directory is unavailable"),
                 ));
@@ -1600,7 +1677,7 @@ fn execute(
             if secret_step && let Err(e) = container.clear_strays() {
                 record.outcome = StepOutcome::Runtime;
                 summary.steps.push(record);
-                failure = Some((FailureClass::Runtime, format!("step {index}: {e}")));
+                course.fail((FailureClass::Runtime, format!("step {index}: {e}")));
                 continue;
             }
             match materialize_step_secrets(directory, &job.secret_bundle, index, token.as_ref()) {
@@ -1613,7 +1690,7 @@ fn execute(
                     Err(_) => {
                         let _ = container.retract_secrets();
                         summary.steps.push(record);
-                        failure = Some((
+                        course.fail((
                             FailureClass::Preparation,
                             format!("step {index} secret delivery failed"),
                         ));
@@ -1622,7 +1699,7 @@ fn execute(
                 },
                 Err(_) => {
                     summary.steps.push(record);
-                    failure = Some((
+                    course.fail((
                         FailureClass::Preparation,
                         format!("step {index} secret delivery failed"),
                     ));
@@ -1644,6 +1721,9 @@ fn execute(
             let step_index = index as u32;
             Arc::new(move |stream, bytes: &[u8]| output.write(step_index, stream, bytes))
         };
+        if let Some((_, file)) = extra.last_mut() {
+            *file = format!("{}/{}", step_summary::MOUNT, step_summary::file(index));
+        }
         let exec = container.exec_streaming(&command, &extra, Some(output_sink));
         ran.store(true, Ordering::Release);
         let cleared = if secret_step
@@ -1666,18 +1746,23 @@ fn execute(
             Ok(exit) => exit,
             Err(e) => {
                 record.duration_ns = ns(started);
+                // A cancel takes the sandbox away under a step that does not stop when asked to.
+                if cancel.load(Ordering::Acquire) {
+                    record.outcome = StepOutcome::Signaled { signal: 0 };
+                    summary.steps.push(record);
+                    course.end((FailureClass::Canceled, format!("step {index} canceled")));
+                    continue;
+                }
                 // The guard removed the container under the running step: that is the disk limit, not a fault.
-                if !cancel.load(Ordering::Acquire)
-                    && let Some(over) = over_disk(index)
-                {
+                if let Some(over) = over_disk(index) {
                     record.outcome = StepOutcome::Failed { code: -1 };
                     summary.steps.push(record);
-                    failure = Some(over);
+                    course.end(over);
                     continue;
                 }
                 record.outcome = StepOutcome::Runtime;
                 summary.steps.push(record);
-                failure = Some((FailureClass::Runtime, format!("step {index}: {e}")));
+                course.end((FailureClass::Runtime, format!("step {index}: {e}")));
                 continue;
             }
         };
@@ -1709,14 +1794,6 @@ fn execute(
                 Some((
                     FailureClass::ExecutionTimeout,
                     format!("step {index} exceeded {} s", command.timeout_secs),
-                )),
-            )
-        } else if !oom && runtime_failure(&exit) {
-            (
-                StepOutcome::Runtime,
-                Some((
-                    FailureClass::Runtime,
-                    format!("step {index}: {}", output.excerpt(&exit.stderr)),
                 )),
             )
         } else if exit.signal.is_some() || exit.code != Some(0) {
@@ -1802,8 +1879,24 @@ fn execute(
             }
         }
         record.outcome = outcome;
+        // Only what the step itself did is allowed: not a cancel, a fault of the machine, or a limit of the job.
+        record.allowed = step.may_fail
+            && match why {
+                Some((FailureClass::ExecutionTimeout, _)) => !last,
+                Some((
+                    FailureClass::CommandFailed
+                    | FailureClass::CommandSignaled
+                    | FailureClass::OutOfMemory,
+                    _,
+                )) => over_disk(index).is_none(),
+                _ => false,
+            };
+        if record.allowed {
+            course.allowed = true;
+        } else if let Some(why) = why {
+            course.fail(why);
+        }
         summary.steps.push(record);
-        failure = why;
         if outcome == StepOutcome::Passed
             && !cancel.load(Ordering::Acquire)
             && let Ok(step) = u8::try_from(index)
@@ -1840,6 +1933,7 @@ fn execute(
                 .map(|(_, value)| (name.clone(), value.clone()))
         })
         .collect();
+    extra.pop();
     summary.finalizer = finalize_step(
         job,
         |command| {
@@ -1854,11 +1948,52 @@ fn execute(
             container.exec(command, &extra)
         },
         cancel,
-        job_deadline,
+        course.deadline,
     );
-    match failure {
+    match course.failure {
+        None if course.allowed => Verdict::AllowedFailure,
         None => Verdict::Passed,
         Some((class, why)) => Verdict::Failed(class, why),
+    }
+}
+
+/// How the steps of a job went so far. The first failure is the job's: what a later step does never replaces it.
+struct Course {
+    failure: Option<(FailureClass, String)>,
+    /// A step failed that may.
+    allowed: bool,
+    /// No step can run any more, whatever its condition says.
+    over: bool,
+    deadline: Instant,
+}
+
+impl Course {
+    fn new(timeout: Duration) -> Course {
+        Course {
+            failure: None,
+            allowed: false,
+            over: false,
+            deadline: Instant::now() + timeout,
+        }
+    }
+
+    /// The steps that run after a failure get time also when the job has none left.
+    fn fail(&mut self, why: (FailureClass, String)) {
+        if self.failure.is_none() {
+            self.failure = Some(why);
+            let after = Duration::from_secs(sentinel_pipeline::schema::AFTER_FAILURE_SECS);
+            self.deadline = self.deadline.max(Instant::now() + after);
+        }
+    }
+
+    /// A failure that also took the sandbox, or a cancellation.
+    fn end(&mut self, why: (FailureClass, String)) {
+        self.failure.get_or_insert(why);
+        self.over = true;
+    }
+
+    fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
     }
 }
 
@@ -2042,6 +2177,8 @@ fn describe(error: &EvalError) -> String {
 fn cache_worthy(verdict: &Verdict, class: Class) -> bool {
     match verdict {
         Verdict::Passed => true,
+        // The step that failed may be the one that fills the cache.
+        Verdict::AllowedFailure => matches!(class, Class::Downloads | Class::Compiler),
         Verdict::Failed(failure, _) => {
             matches!(class, Class::Downloads | Class::Compiler)
                 && matches!(
@@ -2200,6 +2337,8 @@ struct PreparedExecution {
     sandbox: Sandbox,
     secret_directory: Option<SecretDirectory>,
     outputs: Option<OutputExchange>,
+    /// Absent for a microVM.
+    summaries: Option<SummaryDirectory>,
     /// Kept when the job declares a compiler cache and builds in this very checkout.
     checkout: Option<Checkout>,
 }
@@ -2365,36 +2504,6 @@ mod tests {
     use sentinel_protocol::cache::Trust;
 
     use super::*;
-
-    #[test]
-    fn a_step_that_the_runtime_could_not_start_did_not_fail_by_itself() {
-        let ended = |code, stdout: &str, stderr: &str| {
-            runtime_failure(&podman::Exit {
-                code: Some(code),
-                signal: None,
-                timed_out: false,
-                stdout: stdout.into(),
-                stderr: stderr.into(),
-            })
-        };
-        let failed = |code, stderr| ended(code, "", stderr);
-        // Recorded with Podman 5.7.0 and runc 1.5.1.
-        let killed = "Error: OCI runtime error: runc: exec failed: unable to start container process: error copying \
-            bootstrap data to pipe: write init-p: broken pipe\n";
-        assert!(failed(255, killed));
-        assert!(failed(
-            126,
-            "Error: crun: open executable: Permission denied\n"
-        ));
-        assert!(!failed(255, "Error: it broke\n"));
-        assert!(!failed(255, ""));
-        assert!(!failed(1, killed));
-        assert!(failed(125, "Error: database is locked\n"));
-        // What a command that ran prints is its own, unless Podman lost it on the way.
-        assert!(!ended(125, "compiling\n", "Error: it broke\n"));
-        assert!(!failed(127, "a warning\nError: it broke\n"));
-        assert!(ended(255, "compiling\n", killed));
-    }
 
     #[test]
     fn delivered_env_and_files_live_outside_workspace_and_are_removed_after_step() {

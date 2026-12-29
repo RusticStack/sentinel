@@ -6,7 +6,7 @@ import { toast } from "@/components/form/messages";
 import { type Column, DataTable } from "@/components/table/data-table";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Empty } from "@/components/ui/empty";
-import { ChevronDownIcon, CopyIcon, EllipsisIcon, KeyRoundIcon, LogOutIcon, SearchIcon, SquareTerminalIcon, Trash2Icon, UserIcon } from "@/components/ui/icons";
+import { ChevronDownIcon, CopyIcon, EllipsisIcon, FolderGit2Icon, KeyRoundIcon, LogOutIcon, SearchIcon, SquareTerminalIcon, Trash2Icon, UserIcon } from "@/components/ui/icons";
 import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { Link } from "@/components/ui/link";
 import { MenuButton, type MenuEntry } from "@/components/ui/menu-button";
@@ -18,6 +18,7 @@ import { ReasonQuestion, useAccessChange } from "./reason";
 import { memberName, memberPath, ROLES, roleName } from "./words";
 
 const Confirm = lazy(() => import("@/components/form/confirm"));
+const GiveRepositories = lazy(() => import("./give-repositories"));
 
 const NOW: Record<Role, string> = { reader: "a reader", operator: "an operator", admin: "an administrator" };
 const RANK: Record<Role, number> = { admin: 0, operator: 1, reader: 2 };
@@ -37,6 +38,7 @@ interface MemberTableProps {
 export function MemberTable({ slug, members, me, q }: MemberTableProps) {
   const { busy, send, press } = useAccessChange();
   const [asking, setAsking] = useState<{ member: Member; role: Role | null } | null>(null);
+  const [giving, setGiving] = useState<Member | null>(null);
   const [text, setText] = useState(q);
   const [drawn, setDrawn] = useState(PAGE);
   const wanted = useDeferredValue(text.trim().toLowerCase());
@@ -234,6 +236,7 @@ export function MemberTable({ slug, members, me, q }: MemberTableProps) {
             <Removal slug={slug} member={asking.member} own={asking.member.user === me} onClose={() => setAsking(null)} send={send} />
           )
         ) : null}
+        {giving ? <GiveRepositories slug={slug} user={giving.user} name={memberName(giving)} role={giving.role} onClose={() => setGiving(null)} /> : null}
       </Suspense>
     </>
   );
@@ -242,6 +245,8 @@ export function MemberTable({ slug, members, me, q }: MemberTableProps) {
     const own = member.user === me;
     return [
       ...(member.kind === "service" ? [{ label: "Access and grants", icon: <KeyRoundIcon className="size-4 text-muted-foreground" />, href: serviceAccountHref(slug, member.user) } as const] : []),
+      // An administrator has them all, and a service account a page of its own.
+      ...(member.role === "admin" || !member.active || member.kind === "service" ? [] : [{ label: "Repositories they see", icon: <FolderGit2Icon className="size-4 text-muted-foreground" />, onSelect: () => setGiving(member) }]),
       {
         label: "Copy user ID",
         icon: <CopyIcon className="size-4 text-muted-foreground" />,

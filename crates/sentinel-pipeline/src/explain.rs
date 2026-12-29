@@ -67,6 +67,8 @@ pub struct JobExplanation {
     pub locks: Vec<LockExplanation>,
     /// The steps may run again after an infrastructure fault.
     pub repeatable: bool,
+    /// A failure of the job does not fail the run.
+    pub may_fail: bool,
     pub secrets: Vec<String>,
     /// What the job's GitHub token may do, each as scope and access; empty when it gets none.
     pub permissions: Vec<(&'static str, &'static str)>,
@@ -78,6 +80,9 @@ pub struct JobExplanation {
     /// The run's own checkout: how much history it needs, and what is fetched beside it.
     pub history: String,
     pub checkouts: Vec<CheckoutExplanation>,
+    /// Present when submodules are fetched: the repositories whose own access is used for them.
+    pub submodules: Option<Vec<String>>,
+    pub lfs: bool,
     /// The task-result reuse declaration, when the job opted in: what a served result covers and restores.
     pub reuse: Option<ReuseExplanation>,
 }
@@ -120,6 +125,8 @@ pub struct StepExplanation {
     pub id: String,
     pub condition: Option<String>,
     pub timeout_secs: u64,
+    /// A failure of the step does not fail the job.
+    pub may_fail: bool,
     pub outputs: Vec<String>,
 }
 
@@ -287,6 +294,7 @@ impl Explanation {
                         id: st.id.clone(),
                         condition: st.condition.as_ref().map(ToString::to_string),
                         timeout_secs: st.timeout_secs.unwrap_or(s.timeout_secs),
+                        may_fail: st.may_fail,
                         outputs: st.outputs.clone(),
                     }
                 })
@@ -315,8 +323,8 @@ impl Explanation {
             for name in &s.secrets {
                 push_unique(&mut requires.secrets, name);
             }
-            for checkout in &s.checkouts {
-                push_unique(&mut requires.repositories, &checkout.repo);
+            for name in s.repositories() {
+                push_unique(&mut requires.repositories, name);
             }
             jobs.push(JobExplanation {
                 name: j.name.clone(),
@@ -345,6 +353,7 @@ impl Explanation {
                     })
                     .collect(),
                 repeatable: s.repeatable,
+                may_fail: s.may_fail,
                 secrets: s.secrets.clone(),
                 permissions: s
                     .permissions
@@ -375,6 +384,8 @@ impl Explanation {
                         history: c.history.label(),
                     })
                     .collect(),
+                submodules: s.submodules.as_ref().map(|s| s.private.clone()),
+                lfs: s.lfs,
                 reuse: s.reuse.as_ref().map(|r| ReuseExplanation {
                     inputs: r.inputs.clone(),
                     paths: r.paths.clone(),
@@ -526,6 +537,9 @@ impl Explanation {
             if j.repeatable {
                 let _ = writeln!(s, "  runs again after an infrastructure fault");
             }
+            if j.may_fail {
+                let _ = writeln!(s, "  may fail without failing the run");
+            }
             if !j.secrets.is_empty() {
                 let _ = writeln!(s, "  secrets: {}", j.secrets.join(", "));
             }
@@ -552,6 +566,15 @@ impl Explanation {
             }
             if j.history != "shallow" {
                 let _ = writeln!(s, "  checkout history: {}", j.history);
+            }
+            if let Some(private) = &j.submodules {
+                let _ = match private.as_slice() {
+                    [] => writeln!(s, "  submodules"),
+                    named => writeln!(s, "  submodules, private: {}", named.join(", ")),
+                };
+            }
+            if j.lfs {
+                let _ = writeln!(s, "  Git LFS files");
             }
             for c in &j.checkouts {
                 let _ = writeln!(

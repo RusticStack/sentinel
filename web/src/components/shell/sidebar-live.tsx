@@ -68,7 +68,7 @@ export function Repositories() {
   );
 }
 
-const WORD: Record<string, string> = { passed: "passed", failed: "failed", timed_out: "timed out", infra_failed: "infrastructure failed", canceled: "canceled", skipped: "skipped" };
+const WORD: Record<string, string> = { passed: "passed", allowed_failure: "passed, with allowed failures", failed: "failed", timed_out: "timed out", infra_failed: "infrastructure failed", canceled: "canceled", skipped: "skipped" };
 
 export const Group = ({ title, ref, children }: { title: string; ref?: Ref<HTMLDivElement>; children: ReactNode }) => (
   <div ref={ref}>

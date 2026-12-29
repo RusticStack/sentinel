@@ -211,6 +211,7 @@ fn step(id: &str) -> sentinel_pipeline::schema::Step {
         secrets: Vec::new(),
         secret_files: Vec::new(),
         workdir: None,
+        may_fail: false,
         timeout_secs: None,
         outputs: Vec::new(),
     }
