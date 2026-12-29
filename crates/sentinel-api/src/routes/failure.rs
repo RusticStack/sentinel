@@ -17,7 +17,7 @@ use sentinel_protocol::{
     summary::{AttemptSummary, StepOutcome},
 };
 use sentinel_store::{
-    Connection, Error as StoreError, artifacts, auth as authz, dispatch, logs, lookup,
+    Connection, Error as StoreError, artifacts, auth as authz, dispatch, failures, logs, lookup,
     objects::{Digest, Kind, Reader},
     status::{self, AttemptJobStatus},
 };
@@ -68,6 +68,8 @@ pub(crate) struct Inputs {
     after: Option<u64>,
     status: AttemptJobStatus,
     summary: Option<Vec<u8>>,
+    /// What the run's document says of it, which is written a moment after the end.
+    reason: Option<String>,
     /// Artifact, path and content of each report file, and how many were left out; `None` without `artifacts:read`.
     files: Option<(Vec<ReportSource>, u64)>,
 }
@@ -110,7 +112,7 @@ pub(super) fn attempt_failure(
             })?,
     };
     let collect_files = who.scopes.contains(Scopes::ARTIFACTS_READ);
-    let (tenant, run, job, summary_bytes, attempt_status, files) = state
+    let (tenant, run, job, summary_bytes, attempt_status, reason, files) = state
         .store
         .read(|c| {
             let job = lookup::attempt_job(c, attempt)?;
@@ -124,7 +126,8 @@ pub(super) fn attempt_failure(
             } else {
                 ReportFiles::default()
             };
-            Ok((tenant, run, job, bytes, status, files))
+            let reason = failures::of_attempt(c, tenant, run, attempt)?;
+            Ok((tenant, run, job, bytes, status, reason, files))
         })
         .map_err(store_error)?;
     let summary = summary_bytes
@@ -172,6 +175,7 @@ pub(super) fn attempt_failure(
         after,
         status: attempt_status,
         summary: summary_bytes,
+        reason,
         files: collect_files.then(|| {
             let kept = files.files.iter();
             (
@@ -405,6 +409,7 @@ pub(super) fn attempt_failure(
                 _ => None,
             },
         })),
+        "failure": inputs.reason.as_deref().and_then(|body| serde_json::from_str::<Value>(body).ok()),
         "hint": hint::of(&summary, step, &log_view.frames),
         "timings_ns": {
             "checkout": summary.checkout_ns,
