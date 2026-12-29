@@ -1,7 +1,7 @@
 //! The micro benches of the paths every job takes: the controller's database, log acknowledgement, the worker's caches
 //! and placement. Each prints one JSON object; `bench/micro.py` stamps it into a record.
 //!
-//!     sentinel-bench store|logs|cache|fleet|shares --dir DIR [--quick]
+//!     sentinel-bench store|logs|cache|fleet|shares|overdue --dir DIR [--quick]
 //!
 //! DIR picks the file system under test; everything written there is removed. `--quick` runs tiny sizes to show that a
 //! bench still works, and measures nothing.
@@ -26,7 +26,7 @@ fn spread(mut ns: Vec<u64>) -> serde_json::Value {
 }
 
 fn run() -> Result<serde_json::Value, String> {
-    let usage = "usage: sentinel-bench store|logs|cache|fleet|shares --dir DIR [--quick]";
+    let usage = "usage: sentinel-bench store|logs|cache|fleet|shares|overdue --dir DIR [--quick]";
     let (mut name, mut dir, mut quick) = (None, None, false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -45,6 +45,7 @@ fn run() -> Result<serde_json::Value, String> {
         "logs" => logs::run,
         "fleet" => fleet::run,
         "shares" => fleet::run_shared,
+        "overdue" => fleet::run_overdue,
         #[cfg(target_os = "linux")]
         "cache" => cache::run,
         _ => return Err(usage.into()),

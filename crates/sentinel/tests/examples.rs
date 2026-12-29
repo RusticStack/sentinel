@@ -139,6 +139,14 @@ fn the_worker_unit_mounts_nothing_that_ends_with_the_service() {
     );
 }
 
+/// At 1000, the most there is, with the 200 the agent in a sandbox adds for steps, a step could no longer choose what of
+/// it goes first.
+#[test]
+fn the_kernel_ends_what_a_worker_runs_before_the_other_programs_of_the_machine() {
+    let unit = fs::read_to_string(example("sentinel-worker.service")).unwrap();
+    assert!(unit.lines().any(|line| line == "OOMScoreAdjust=700"));
+}
+
 #[test]
 fn unit_and_container_command_lines_use_flags_that_exist() {
     let mut seen = 0;

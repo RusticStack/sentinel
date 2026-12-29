@@ -9,7 +9,6 @@ mod insecure_loopback;
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    process::Command,
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -226,7 +225,7 @@ fn a_registry_that_stops_ends_the_pull_for_every_job_and_a_slow_one_does_not() {
         assert!(started.elapsed() > podman::PULL_SILENCE);
     });
     assert!(
-        Command::new("podman")
+        sentinel_worker::podman::command()
             .args(["rmi", &slow.image()])
             .status()
             .unwrap()

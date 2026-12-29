@@ -55,7 +55,7 @@ fn setup() -> Setup {
 
 fn pull() {
     // The image is pinned by digest, so a copy in the store is the image: the registry is asked only once.
-    let present = std::process::Command::new("podman")
+    let present = sentinel_worker::podman::command()
         .args(["image", "exists", IMAGE])
         .status()
         .is_ok_and(|status| status.success());
@@ -165,6 +165,26 @@ fn a_guest_may_change_its_system_and_the_owner_of_a_file() {
     let exit = vm.exec(&sh(script, 60), &[]).unwrap();
     let said = text(&exit.stderr);
     assert_eq!(text(&exit.stdout), "installed\n1001", "{said}");
+    vm.destroy().unwrap();
+}
+
+/// What `find -xdev`, `du -x` and tools that link instead of copy go by.
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn files_and_directories_of_a_guest_are_on_one_device() {
+    let setup = setup();
+    pull();
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (_, vm) = start(root.path(), &setup, workspace.path(), &[]);
+    let script = "mkdir q; echo x > q/f; echo x >> /etc/group; \
+                  stat -c '%d %n' / /etc /etc/passwd /etc/group /var /workspace q q/f";
+    let exit = vm.exec(&sh(script, 60), &[]).unwrap();
+    let said = text(&exit.stdout);
+    let mut devices: Vec<&str> = said.lines().filter_map(|l| l.split(' ').next()).collect();
+    assert_eq!(devices.len(), 8, "{said} {}", text(&exit.stderr));
+    devices.dedup();
+    assert_eq!(devices.len(), 1, "{said}");
     vm.destroy().unwrap();
 }
 
@@ -393,7 +413,6 @@ fn a_guest_runs_steps_with_the_workspace_and_brings_back_what_the_host_reads() {
     );
     let brought =
         |until| vm.bring_caches(workspace.path(), &caches, &AtomicBool::new(false), until);
-    brought(Instant::now()).unwrap_err();
     vm.yield_cpu();
     brought(Instant::now() + Duration::from_secs(60)).unwrap();
     assert_eq!(
@@ -430,6 +449,8 @@ fn a_guest_runs_steps_with_the_workspace_and_brings_back_what_the_host_reads() {
         "the guest serves steps after a timeout"
     );
 
+    // Last, because a copy that is cut off ends the connection to the guest.
+    brought(Instant::now()).unwrap_err();
     vm.destroy().unwrap();
     assert!(!microvm::exists(root.path(), attempt));
     assert!(microvm::owned(root.path()).is_empty());
@@ -1034,7 +1055,7 @@ fn losing_the_lease_has_the_vm_gone_within_two_seconds_with_or_without_a_network
         let pids = network_pids(root.path(), attempt);
         let started = Instant::now();
         // What the executor's lease watchdog does.
-        sentinel_worker::sandbox::remove(root.path(), attempt, &Store::Shared).unwrap();
+        sentinel_worker::sandbox::remove(root.path(), attempt, &Store::Shared, false).unwrap();
         let gone = started.elapsed();
         assert!(
             running.join().unwrap().is_err(),
@@ -1852,7 +1873,7 @@ fn the_rules_are_accepted_by_nft() {
     let rules = microvm::net::Policy::new(&host, &guard).guest_rules();
     let file = dir.path().join("egress.nft");
     fs::write(&file, &rules).unwrap();
-    let out = std::process::Command::new("podman")
+    let out = sentinel_worker::podman::command()
         .args(["unshare", "unshare", "--net", "nft", "-c", "-f"])
         .arg(&file)
         .output()

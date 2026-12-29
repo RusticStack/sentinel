@@ -33,8 +33,6 @@ use crate::{
 
 pub const MIRRORS_DIR: &str = "mirrors";
 pub const LOCK_WAIT: Duration = Duration::from_secs(120);
-/// How old a lease that cannot be read has to be before it is ignored. A readable one states its own expiry.
-pub const LEASE_TTL: Duration = Duration::from_secs(20 * 60);
 /// Past either count the store is repacked: a reflinked workspace costs per file, not per byte.
 pub const GC_MAX_PACKS: usize = 16;
 pub const GC_MAX_LOOSE: usize = 4096;
@@ -42,8 +40,6 @@ const MAX_OBJECT_FILES: u64 = 2_000_000;
 /// Without reflinks a store up to this size is copied whole. From a larger one it is cheaper to fetch only the commit.
 const COPY_MAX_BYTES: u64 = 48 << 20;
 const WAIT_POLL: Duration = Duration::from_millis(25);
-/// Added to the reader's own deadline, so a lease never ends before the copy it protects.
-const LEASE_MARGIN: Duration = Duration::from_secs(60);
 /// Files from Git LFS under the hash of their content. Beside the objects, so nobody but the repository gets them and
 /// they count and go with its mirror.
 const LFS_DIR: &str = "sentinel-lfs";
@@ -66,7 +62,12 @@ pub struct Mirrors {
     names: StorageKey,
 }
 
-struct Lease(PathBuf);
+/// Locked for as long as it is read from the mirror. The kernel lets go of the lock when the reader dies, so a worker
+/// that was killed, or whose machine lost power, leaves no lease that anyone would wait for.
+struct Lease(
+    PathBuf,
+    #[expect(dead_code, reason = "holds the lock")] File,
+);
 
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -300,7 +301,7 @@ impl Mirrors {
         })?;
         let store_bytes = self.gc_if_due(&dir, &leases, deadline)?;
         // Before the lock goes, or the next writer could collect what this reader is about to copy.
-        let lease = self.lease(&leases, lease_name, deadline)?;
+        let lease = Self::lease(&leases, lease_name)?;
         let fetch_ns = elapsed_ns(fetch_started);
         drop(lock);
 
@@ -623,35 +624,12 @@ impl Mirrors {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e.into()),
         };
-        let now_ms = UnixMillis::now().0;
         let mut live = false;
         for entry in entries.flatten() {
             let path = entry.path();
-            if entry.file_name().as_bytes().starts_with(b".") {
-                let _ = fs::remove_file(&path);
-                continue;
-            }
-            let declared = fs::read_to_string(&path)
-                .ok()
-                .and_then(|text| text.trim().parse::<i64>().ok());
-            match declared {
-                Some(expiry) if now_ms >= expiry => {
-                    let _ = fs::remove_file(&path);
-                    continue;
-                }
-                Some(_) => {
-                    live = true;
-                    continue;
-                }
-                None => {}
-            }
-            let stale = entry
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age > LEASE_TTL);
-            if stale {
+            // A lease gets its name under the writer's lock, which the caller holds, so this one never got it.
+            let torn = entry.file_name().as_bytes().starts_with(b".");
+            if torn || File::open(&path).is_ok_and(|lease| lease.try_lock().is_ok()) {
                 let _ = fs::remove_file(&path);
             } else {
                 live = true;
@@ -660,7 +638,7 @@ impl Mirrors {
         Ok(live)
     }
 
-    fn lease(&self, leases: &Path, name: &str, deadline: Instant) -> Result<Lease> {
+    fn lease(leases: &Path, name: &str) -> Result<Lease> {
         if name.is_empty()
             || name.len() > 128
             || !name
@@ -670,18 +648,12 @@ impl Mirrors {
             return Err(Error::Preparation("lease name is not usable".into()));
         }
         fs::create_dir_all(leases)?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let expiry = UnixMillis::now().0 + (remaining + LEASE_MARGIN).as_millis() as i64;
         let tmp = leases.join(format!(".{name}.tmp"));
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?
-            .write_all(format!("{expiry}\n").as_bytes())?;
+        let file = File::create(&tmp)?;
+        file.lock()?;
         let path = leases.join(name);
         fs::rename(&tmp, &path)?;
-        Ok(Lease(path))
+        Ok(Lease(path, file))
     }
 
     /// The workspace gets object files of its own, neither hard links nor `alternates`: a job can change what is in its
@@ -819,27 +791,20 @@ impl Mirrors {
         Ok(())
     }
 
+    /// The copy is for a job, whose image may have a user of its own, and Git leaves objects readable for everyone. In
+    /// a store that was filled under a closed umask they are not, so the mode found there is widened.
     fn copy_file(src: &Path, dst: &Path, reflink: bool) -> Result<()> {
-        if reflink && Self::reflink_file(src, dst).is_ok() {
-            return Ok(());
-        }
-        fs::copy(src, dst)?;
-        Ok(())
-    }
-
-    fn reflink_file(src: &Path, dst: &Path) -> std::io::Result<()> {
         let from = File::open(src)?;
         let mode = from.metadata()?.mode();
-        let to = OpenOptions::new()
+        let mut to = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(dst)?;
-        if let Err(error) = ficlone(&to, &from) {
-            let _ = fs::remove_file(dst);
-            return Err(error);
+        if !(reflink && ficlone(&to, &from).is_ok()) {
+            std::io::copy(&mut &from, &mut to)?;
         }
-        fs::set_permissions(dst, fs::Permissions::from_mode(mode & 0o7777))?;
+        to.set_permissions(fs::Permissions::from_mode(mode & 0o7777 | 0o444))?;
         Ok(())
     }
 }
@@ -1022,7 +987,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
         fs::write(&src, b"sentinel").unwrap();
-        let real = Mirrors::reflink_file(&src, &dir.path().join("dst")).is_ok();
+        let dst = File::create(dir.path().join("dst")).unwrap();
+        let real = ficlone(&dst, &File::open(&src).unwrap()).is_ok();
         assert_eq!(reflink_supported(dir.path()).unwrap(), real);
     }
 }

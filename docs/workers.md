@@ -34,7 +34,7 @@ It listens nowhere else. The address may appear after the server started, for ex
 
 ## Add a machine
 
-It needs Linux on x86_64 or arm64 with systemd and cgroup v2, root for the installation, Git, an SSH client, and Podman 4.9 or newer with `newuidmap` and a D-Bus user session. The installer checks all of it before it changes anything and prints the package command for what is missing. Keep Podman current through your distribution: jobs choose their images, and its 2026 releases (5.8.11 and 6.1.3 onwards) fix ways a hostile image could reach past its container.
+It needs Linux on x86_64 or arm64 with systemd and cgroup v2, root for the installation, Git, an SSH client, and Podman 4.9 or newer with its `overlay` storage driver, `newuidmap` and a systemd user session with D-Bus for the worker's account. Without that session a worker takes no jobs, because they could not be held to their limits, and it starts to take them once the session is there. The installer checks all of it before it changes anything and prints the package command for what is missing. Keep Podman current through your distribution: jobs choose their images, and its 2026 releases (5.8.11 and 6.1.3 onwards) fix ways a hostile image could reach past its container.
 
 1. On the Workers page choose **Add a worker**, a pool and a name. Limits (CPU, memory, disk) and a priority are optional.
    The network of jobs is a choice of its own: see [below](#network-of-jobs).
@@ -107,6 +107,17 @@ Two things Sentinel cannot see. Some providers put a public address in front of 
 
 It runs as the account `sentinel-worker`, which has no login, its own range of subordinate ids and, on a machine with `/dev/kvm`, that group. Firewalls, sysctls, Docker, sshd and other services are not touched.
 
+The worker calls Podman with `--transient-store`: images are on the disk, and what Podman knows of containers is in the account's runtime directory, in memory. A start and a removal then wait for no disk, however much jobs write to it, and a reboot leaves no containers. The worker removes their layers when it starts. It never makes the disk write an image at once, because that would wait for the data of everybody on the machine. What was pulled or built in the last 20 minutes before a crash or a power cut can therefore be damaged: the worker removes it at its next start and the next job pulls it again.
+
+To look at the containers and images of jobs, use `sudo sentinel-worker podman`, with what you would ask Podman after it:
+
+```sh
+sudo sentinel-worker podman ps
+sudo sentinel-worker podman images
+```
+
+It calls Podman as the worker's account and with that option. Do not call `podman` under that account in any other way, and use the account for nothing else: without the option even `podman ps` can take the files from a container that is just starting, whose job then fails.
+
 `systemctl status sentinel-worker` shows where it stands: `connected to ...`, `retrying ...` with the reason, or `cannot run jobs: ...`. A worker that loses its controller keeps trying, in the end about every 30 seconds. One that was removed on the controller stops for good with status 3.
 
 ### What somebody with root on it can read
@@ -128,7 +139,7 @@ On such a machine nothing of an organization stays readable once its last job th
 - Caches, Git mirrors and workspaces of an organization are in a directory of its own, which the file system encrypts (fscrypt, AES-256-XTS). The controller sends the key with each job, one for each organization and machine. The worker keeps it in memory only, gives it to the kernel with the organization's first job and takes it back after the last. Without it no file opens and names are unreadable.
 - Encryption does not notice a changed byte. Each time the directory is opened, a cache is read against its recorded digests before a job gets it, and one that differs counts as a miss. Git mirrors have only the checks Git makes itself.
 - Private images are removed with the organization's last job, so the next one pulls them again.
-- Podman's database is rebuilt after that job, so it no longer holds names, paths and images of containers that are gone.
+- What Podman knows of containers is in memory only. Its database there is rebuilt after that job, so it no longer holds names, paths and images of containers that are gone.
 - The machine is not told which images to fetch ahead.
 
 This needs a file system that can encrypt. The [disk the installer makes](#beside-other-services) can. Without one the machine keeps no cache and no mirror for the next job, and the worker's journal says so (`storage_not_encrypted`). An ext4 file system that you made for the worker learns it while it is not mounted; `/var/lib/sentinel-worker.img` is the file or device it is in. Go on to the next command only when the one before it succeeded: `tune2fs` can damage a file system that is still mounted.
@@ -164,6 +175,19 @@ The controller decides how much of a machine it uses. A machine reports its size
 
 A lower limit never stops running work: the machine gets nothing new until what it holds fits. By default the machine expected to finish first gets the job. With `placement_order` set to `priority` in the [settings](configuration.md#settings) a higher priority goes first. Neither gives a job to a machine that lacks its architecture, isolation, labels, pool or room. `GET /api/v1/admin/placement` shows the order and what decided it.
 
+**Memory.** A job may hold as much as it declared, and ends if it needs more. Linux after 6.8, seen on 7.0, also ends jobs that only write files faster than the disk takes them. There the worker lets the kernel write a job's files out at the limit instead, and a job reaches at most 64 MiB more than it declared: while files are being written, or in the seconds before it ends. Those 64 MiB are not reserved. They come out of what the worker leaves to the machine, and a limit on all jobs together ([below](#beside-other-services)) counts them. If the whole machine runs out of memory nevertheless, the kernel ends jobs before other programs.
+
+**Memory of a microVM.** The job has what it declared, and the virtual machine around it takes 512 MiB and 4 % of the job's memory more: 8.8 GiB for a job of 8 GiB. The worker's limit counts all of it, so a job as large as that limit no longer fits: let the limit be that much larger, or the job smaller. What a job writes to its disk first stays in the machine's memory. When it has filled the room above the guest, only this virtual machine waits for the disk. A job whose virtual machine was ended from outside all the same fails as a fault of the machine, and runs again by itself only with `repeatable: true`.
+
+### Which job goes first
+
+The organization whose jobs hold the fewest cores has the next turn, and in it the repository that holds the fewest. Among equals it is the one that was served longest ago, so the turn goes round also where there are fewer free places than organizations. There the job that has waited longest starts, if it fits what is free. Two kinds of jobs are preferred to that, each for 3 minutes:
+
+- While a pull request waits, other jobs leave a quarter of the machine's cores free.
+- While a job of 8 cores or more waits, jobs that came later and are smaller leave the room it needs.
+
+A job that has waited for 3 minutes no longer gives way to pull requests. If it does not fit, room is kept for it, whatever its size: on every machine that could run it, jobs that came later start only if they leave the cores, memory and disk it asks for. That goes for its own repository and for those whose turn comes after it. A long job may stand in the way, so room is kept only for half of the time, in spells that get longer: from 3 minutes to 4½, from 6 to 9, from 12 to 18. An organization with a [share](tenancy.md#give-each-a-share) keeps room only from its own jobs.
+
 ## Beside other services
 
 On a machine that also runs other things, jobs share processors, memory and disk with them. The [limits](#limits-and-priority) on the Workers page decide how many jobs the machine is offered. The limits here hold whatever a job does.
@@ -183,7 +207,7 @@ sudo systemctl daemon-reload
 sudo systemctl restart sentinel-worker
 ```
 
-It lasts, over restarts and upgrades. Set the limits of the worker on the page below that, for example 12 cores and 40 GiB, so that a job meets its own limit first. Before you uninstall the worker, take it away:
+It lasts, over restarts and upgrades. From then on the worker offers the whole processors of its share by itself. Of the memory limit it does not know: set the one on the page below it, here to 40 GiB, so that a job meets its own limit first. Before you uninstall the worker, take it away:
 
 ```sh
 sudo rm -r /etc/systemd/system/sentinel-worker.service.d

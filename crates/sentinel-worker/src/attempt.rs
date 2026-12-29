@@ -3,7 +3,7 @@
 //! so the controller knows every artifact's fate when the attempt ends.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -40,6 +40,7 @@ use crate::{
     Error, Result, artifacts,
     checkout::{self, CHECKOUT_TIMEOUT},
     context::WorkerContext,
+    executor::Stuck,
     host::Isolation,
     images::Images,
     job_token::JobToken,
@@ -552,13 +553,30 @@ pub trait Report: Send + Sync {
     fn remote(&self) -> Option<Arc<dyn sentinel_cache::remote::Remote>> {
         None
     }
+    /// A VM has other memory bounds than this worker gave it.
+    fn other_bounds(&self, _found: &str) {}
     /// The worker's measured restore and rebuild costs; without one the fixed default rule applies.
     fn cost_book(&self) -> Option<&sentinel_cache::CostBook> {
         None
     }
-    /// A tree the attempt left could not be removed: `what` names it (`workspace`, `sandbox`). The executor
-    /// retries the removal while the process lives (`executor::Inner::reap_leftovers`).
+    /// What the attempt left could not be removed: `what` names it (`workspace`, `sandbox`). The executor
+    /// retries the removal of a workspace while the process lives (`executor::Inner::reap_leftovers`).
     fn cleanup_failed(&self, _attempt: AttemptId, _what: &'static str, _error: &str) {}
+    /// Has the attempt's sandbox removed. The executor returns once it is gone, or once it takes no memory any more
+    /// (`spent`), so that the attempt is held until then; what is left then it finds by `stuck`.
+    fn remove(
+        &self,
+        attempt: AttemptId,
+        _stuck: Stuck,
+        remove: &mut dyn FnMut() -> Result<()>,
+        _spent: &dyn Fn() -> bool,
+    ) {
+        if let Err(error) = remove() {
+            self.cleanup_failed(attempt, "sandbox", &error.to_string());
+        }
+    }
+    /// The attempt's container has started. Without a footprint only Podman can end it and say that it is gone.
+    fn runs_in(&self, _attempt: AttemptId, _footprint: Option<podman::Footprint>) {}
     /// The storage guard did not see all of the attempt's storage: part of it was unreadable, or a sample ran
     /// out of its time budget. The figures it acted on were lower bounds.
     fn storage_unmeasured(&self, _attempt: AttemptId, _unreadable: bool, _timed_out: bool) {}
@@ -636,6 +654,7 @@ pub fn run(
         network: Some(job.network.is_egress()),
         ..AttemptSummary::default()
     };
+    let doing = Cell::new("making its workspace");
     let prepared = prepare(
         root,
         job,
@@ -644,7 +663,13 @@ pub fn run(
         cancel,
         &mut summary,
         remote.as_deref(),
-    );
+        &doing,
+    )
+    // What the system says alone leaves open what it was asked for.
+    .map_err(|error| match &error {
+        Error::Io(said) => Error::Preparation(format!("{}: {said}", doing.get())),
+        _ => error,
+    });
     // Judged once, before publication rewrites the carrier's stats, so the notice and the summary agree.
     let costly: Vec<Option<sentinel_cache::Costly>> = job
         .caches
@@ -672,7 +697,7 @@ pub fn run(
                 // Not the job's doing, and no step ran: it ends as any other preparation that failed, with nothing left,
                 // so that it can run again.
                 Some((_, why)) => {
-                    executed.discard(report, job.attempt);
+                    executed.discard(report, job.attempt, &job.store);
                     Err(Error::Runtime(why))
                 }
                 None => Ok(Prepared::Executed(executed)),
@@ -971,6 +996,7 @@ fn failure_detail(why: &str, notes: &str) -> String {
 #[cfg(test)]
 static CHECKOUTS_STARTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+#[allow(clippy::too_many_arguments)]
 fn prepare(
     root: &Path,
     job: &mut Job,
@@ -979,6 +1005,7 @@ fn prepare(
     cancel: &Cancel,
     summary: &mut AttemptSummary,
     remote: Option<&dyn sentinel_cache::remote::Remote>,
+    doing: &Cell<&'static str>,
 ) -> Result<Prepared> {
     let _preparing = podman::preparing();
     let compiled = job
@@ -1053,6 +1080,7 @@ fn prepare(
             lifetime_secs: timeout_secs.max(1),
         };
         let wanted = wanted_services(job)?;
+        doing.set("starting its services");
         if !wanted.is_empty() {
             let hosts = crate::services::hosts_mount(workspace.path(), &wanted)?;
             let setting = crate::services::Setting {
@@ -1066,9 +1094,12 @@ fn prepare(
                 authfile: authfile.clone(),
                 credential,
                 hosts: hosts.clone(),
+                system: podman::system_mounts(root, &job.network)?,
+                logs: crate::step_files::service_logs(root, job.attempt)?,
             };
             services = Some((Services::start(setting, wanted)?, hosts));
         }
+        doing.set("checking out its source");
         let checkout_began = SystemTime::now();
         let spawned = std::thread::Builder::new()
             .name(format!("sentinel-checkout-{}", job.attempt))
@@ -1219,8 +1250,11 @@ fn prepare(
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Preparation("canceled".into()));
         }
-        checked_out.and(pulled)?;
+        checked_out?;
+        doing.set("fetching its image");
+        pulled?;
         services_pulled?;
+        doing.set("fetching the artifacts it takes");
         take_handoffs(job, report, workspace.path(), cancel)?;
         if services.is_some() && !matches!(isolation, Isolation::Container) {
             return Err(Error::Preparation(
@@ -1235,6 +1269,7 @@ fn prepare(
                 Arch::X86_64
             },
         };
+        doing.set("restoring its caches");
         // The result decision comes before a cache is restored or a container exists: a served result runs
         // nothing at all, and the job's own caches have nothing to feed it.
         match crate::reuse::prepare(root, job, workspace.path(), &image, isolation, platform)? {
@@ -1301,6 +1336,7 @@ fn prepare(
                 });
             }
         }
+        doing.set("making the files of its steps");
         let outputs = match isolation {
             _ if !exchanges_outputs => None,
             Isolation::Container => {
@@ -1332,6 +1368,7 @@ fn prepare(
             Some((services, _)) => Some(services.pod(cancel)?),
             None => None,
         };
+        doing.set("starting its sandbox");
         // A guest does not start in the store, and building its image first can take minutes.
         let turn = podman::turn(&store, cancel, &waits)?;
         let _turn = matches!(isolation, Isolation::Container).then_some(turn);
@@ -1370,6 +1407,9 @@ fn prepare(
                     job.network.clone(),
                     cancel,
                 )?;
+                if let Some(bounds) = &vm.start_report().other_bounds {
+                    report.other_bounds(bounds);
+                }
                 // The digest the guest ran is the one it was built and checked against.
                 summary.guest_image = Some(vm.guest_image().clone());
                 if let Some(checkout) = &mut checkout {
@@ -1379,6 +1419,9 @@ fn prepare(
                 Sandbox::Vm(Box::new(vm))
             }
         };
+        if matches!(sandbox, Sandbox::Container(_)) {
+            report.runs_in(job.attempt, sandbox.footprint().cloned());
+        }
         summary.container_start_ns = ns(started);
         Ok(Some(Started {
             sandbox,
@@ -1404,11 +1447,15 @@ fn prepare(
             }
         },
         Err(e) => {
-            if matches!(e, Error::Unremoved(_)) {
-                report.cleanup_failed(job.attempt, "sandbox", &e.to_string());
-            }
             if let Some((services, _)) = services {
-                remove_services(report, job.attempt, services);
+                remove_services(report, job.attempt, &job.store, services, None);
+            } else if matches!(e, Error::Unremoved(_)) || microvm::exists(root, job.attempt) {
+                report.remove(
+                    job.attempt,
+                    Stuck::new(job.store.clone(), false),
+                    &mut || crate::sandbox::remove(root, job.attempt, &job.store, false),
+                    &|| crate::sandbox::spent(root, job.attempt, None),
+                );
             }
             discard_workspace(report, job.attempt, workspace);
             Err(e)
@@ -1735,7 +1782,7 @@ fn execute(
     let own_guard;
     let guard = match services {
         // Its services were being measured already.
-        Some(services) => Some(services.guard_with(crate::sandbox::storage_of(workspace, outputs))),
+        Some(services) => Some(services.guard_with(container.storage(workspace, outputs))),
         None => {
             let limit = compiled.resources.disk_bytes;
             own_guard = container.guard_storage_with(workspace, limit, outputs);
@@ -1953,18 +2000,32 @@ fn execute(
                 }
                 record.outcome = StepOutcome::Runtime;
                 summary.steps.push(record);
-                course.end((FailureClass::Runtime, format!("step {index}: {e}")));
+                let lost = container.lost();
+                summary.machine_lost = lost.is_some();
+                let why = lost.map_or_else(|| format!("step {index}: {e}"), str::to_owned);
+                course.end((FailureClass::Runtime, why));
                 continue;
             }
         };
         record.duration_ns = ns(started);
         // Read whatever the step's end was: a kill it survived, or that a timeout followed, is reported too, and is
         // never counted against a later step. A canceled attempt's sandbox may be gone.
-        let oom = !cancel.load(Ordering::Acquire) && {
+        let killed = if cancel.load(Ordering::Acquire) {
+            0
+        } else {
             let before = oom_seen;
             oom_seen = container.oom_kills().unwrap_or(before);
-            oom_seen > before
+            // More than any count: the container went with it.
+            if oom_seen == u64::MAX {
+                u64::from(before != oom_seen)
+            } else {
+                oom_seen.saturating_sub(before)
+            }
         };
+        summary.oom_kills = summary
+            .oom_kills
+            .saturating_add(u32::try_from(killed).unwrap_or(u32::MAX));
+        let oom = killed > 0;
         let (mut outcome, mut why) = if cancel.load(Ordering::Acquire) {
             (
                 StepOutcome::Signaled {
@@ -2013,17 +2074,31 @@ fn execute(
             (StepOutcome::Passed, None)
         };
         if oom && outcome != StepOutcome::OutOfMemory {
+            let killed = match killed {
+                1 => "a process".to_owned(),
+                n => format!("{n} processes"),
+            };
             match &mut why {
                 Some((_, why)) => {
-                    why.push_str("; before that the kernel killed a process of it for memory")
+                    why.push_str(&format!(
+                        "; before that the kernel killed {killed} of it for memory"
+                    ));
                 }
                 None => add_note(
                     &mut summary.detail,
                     &format!(
-                        "the kernel killed a process of step {index} for memory, and the step went on"
+                        "the kernel killed {killed} of step {index} for memory, and the step went on"
                     ),
                 ),
             }
+            // Whoever reads a green step has to see it too: what it printed may lack what that process had to say.
+            output.write(
+                index as u32,
+                Stream::Stderr,
+                format!("--- the kernel killed {killed} of this step for lack of memory\n")
+                    .as_bytes(),
+            );
+            output.step_done(index as u32);
         }
         // What the step declared and wrote is read as soon as it ends, so the steps after it see it. A value is
         // plain text and public within the tenant, so one that repeats a delivered secret fails the step instead.
@@ -2702,8 +2777,8 @@ struct PreparedExecution {
 
 impl PreparedExecution {
     /// Removes everything again before a step ran.
-    fn discard(self, report: &dyn Report, attempt: AttemptId) {
-        remove_sandbox(report, attempt, Some(self.sandbox), self.services);
+    fn discard(self, report: &dyn Report, attempt: AttemptId, store: &podman::Store) {
+        remove_sandbox(report, attempt, store, Some(self.sandbox), self.services);
         discard_workspace(report, attempt, self.workspace);
     }
 }
@@ -2814,7 +2889,7 @@ fn settle(
     } else {
         job.reuse_seal = None;
     }
-    remove_sandbox(report, job.attempt, sandbox, services);
+    remove_sandbox(report, job.attempt, &job.store, sandbox, services);
     discard_workspace(report, job.attempt, workspace);
     sealed
 }
@@ -2823,22 +2898,39 @@ fn settle(
 fn remove_sandbox(
     report: &dyn Report,
     attempt: AttemptId,
+    store: &podman::Store,
     sandbox: Option<Sandbox>,
     services: Option<Services>,
 ) {
     if let Some(services) = services {
-        remove_services(report, attempt, services);
-    } else if let Some(sandbox) = sandbox
-        && let Err(error) = sandbox.destroy()
-    {
-        report.cleanup_failed(attempt, "sandbox", &error.to_string());
+        remove_services(report, attempt, store, services, sandbox.as_ref());
+    } else if let Some(sandbox) = sandbox {
+        report.remove(
+            attempt,
+            Stuck::new(store.clone(), false),
+            &mut || sandbox.remove(),
+            &|| sandbox.spent(),
+        );
     }
 }
 
-fn remove_services(report: &dyn Report, attempt: AttemptId, services: Services) {
-    if let Err(error) = services.destroy() {
-        report.cleanup_failed(attempt, "sandbox", &error.to_string());
+fn remove_services(
+    report: &dyn Report,
+    attempt: AttemptId,
+    store: &podman::Store,
+    mut services: Services,
+    sandbox: Option<&Sandbox>,
+) {
+    // Its cgroup may be gone before a removal fails, and with it the names of services that started last.
+    if let Some(footprint) = sandbox.and_then(Sandbox::footprint) {
+        footprint.ids();
     }
+    report.remove(
+        attempt,
+        Stuck::new(store.clone(), true),
+        &mut || services.remove(),
+        &|| sandbox.is_some_and(Sandbox::spent),
+    );
 }
 
 /// Seals this attempt's task result, so the next run of the same task serves it instead of running.
@@ -3367,6 +3459,7 @@ mod tests {
             &cancel,
             &mut summary,
             None,
+            &Cell::new(""),
         );
         assert!(prepared.is_err());
         assert!(
@@ -3378,6 +3471,28 @@ mod tests {
         );
         assert!(Workspace::leftovers(&root).unwrap().is_empty());
         assert!(!secret_root(&root).join(attempt.to_string()).exists());
+    }
+
+    #[test]
+    fn a_fault_of_the_machine_says_what_was_being_done() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("worker");
+        fs::write(&root, "").unwrap();
+        let (verdict, _) = run(
+            &root,
+            &mut job(spec()),
+            &Notes::default(),
+            Arc::new(NoOutput),
+            Arc::new(artifacts::NoSink),
+            &Cancel::default(),
+        );
+        let Verdict::Failed(FailureClass::Preparation, why) = verdict else {
+            panic!("{verdict:?}");
+        };
+        assert!(
+            why.starts_with("preparation: making its workspace: "),
+            "{why}"
+        );
     }
 
     #[test]

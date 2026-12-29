@@ -26,7 +26,7 @@ struct Job {
 }
 
 fn pull(image: &str) {
-    let present = std::process::Command::new("podman")
+    let present = sentinel_worker::podman::command()
         .args(["image", "exists", image])
         .status()
         .is_ok_and(|status| status.success());
@@ -225,12 +225,12 @@ docker compose pull -q"#,
 #[test]
 #[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn testcontainers_finds_the_engine_without_being_told() {
-    let python = std::process::Command::new("podman")
+    let python = sentinel_worker::podman::command()
         .args(["pull", "-q", &format!("{M}/python:3.13-slim")])
         .status()
         .unwrap();
     assert!(python.success());
-    let digest = std::process::Command::new("podman")
+    let digest = sentinel_worker::podman::command()
         .args(["image", "inspect", "--format", "{{index .RepoDigests 0}}"])
         .arg(format!("{M}/python:3.13-slim"))
         .output()
