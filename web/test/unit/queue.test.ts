@@ -3,7 +3,8 @@ import { test } from "node:test";
 import type { WaitReason } from "../../src/api/work.ts";
 import type { Work } from "../../src/api/aggregate.ts";
 import { fitOf, fitsOf, kindOf } from "../../src/features/queue/fits.ts";
-import { reasonsOf, sentenceOf, waitingOf, wordsOf } from "../../src/features/queue/waiting.ts";
+import { reasonsOf } from "../../src/features/queue/same-reason.ts";
+import { sentenceOf, waitingOf, wordsOf } from "../../src/features/queue/waiting.ts";
 
 const waits = (run: string, age_ms: number, reason: Omit<WaitReason, "text">) => ({ job: "job_1", name: "test", run, repo: "repo_1", age_ms, reason: { ...reason, text: reason.code } });
 const queue = (...jobs: ReturnType<typeof waits>[]): Work => ({ queue: [{ organization: "acme", ok: true, value: { jobs, total: jobs.length, placement_paused: null } }] }) as unknown as Work;
