@@ -70,9 +70,30 @@ if [ $end = 1 ]; then
   exit
 fi
 if [ $end = 2 ]; then
-  on_host "! systemctl -q is-active $unit || { echo '$name is running a command: end it with -k $name' >&2; exit 75; }; $as_root rm -rf --one-file-system /var/tmp/sv/$name /var/tmp/sentinel-verify.name.$name && echo removed"
+  on_host "! systemctl -q is-active $unit || { echo '$name is running a command: end it with -k $name' >&2; exit 75; }; \
+    $as_root systemd-run -q --pipe --wait --collect -p User=$user -p Nice=19 -p IOSchedulingClass=idle \
+      /bin/sh -c '[ ! -x ~/.local/bin/mbx ] || MBX_CACHE_DIR=/var/tmp/sv/.mbx ~/.local/bin/mbx clean /var/tmp/sv/$name/src'; \
+    $as_root rm -rf --one-file-system /var/tmp/sv/$name /var/tmp/sentinel-verify.name.$name && echo removed"
   exit
 fi
+
+# The disk of a WSL distribution is a file that only grows, on the drive it was installed on, and the swap file is in TEMP. A
+# drive that runs full takes Windows with it.
+room=
+case $dest in wsl:*)
+  disk=$(MSYS_NO_PATHCONV=1 reg.exe query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss' /s | tr -d '\r' | awk -v wanted="${dest#wsl:}" '
+    function found() { if (name == wanted) print path; name = path = "" }
+    /^HKEY/ { found() }
+    sub(/^ *DistributionName +REG_SZ +/, "") { name = $0 }
+    sub(/^ *BasePath +REG_SZ +/, "") { path = $0 }
+    END { found() }')
+  [ -n "$disk" ] || { echo "WSL has no distribution ${dest#wsl:}" >&2; exit 2; }
+  for place in "$TEMP" "${disk#'\\?\'}"; do
+    room=$(df -BG --output=avail "$(cygpath -u "$place")" | tail -n 1 | tr -dc 0-9)
+    [ "$room" -ge 15 ] || { echo "nothing was started: ${room} GB are free on the drive of $place, and a run in WSL needs 15" >&2; exit 75; }
+  done
+  ;;
+esac
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"; [ -z "${ref:-}" ] || git update-ref -d "$ref"' EXIT
@@ -96,7 +117,7 @@ set -uo pipefail
 # systemd takes the end by its signal for a success, and a run that was ended has passed nothing.
 trap 'exit 143' TERM
 root=/var/tmp/sv/$1 lock=$2 force=$3 limit=$4 plain=$5 runs=$6
-command=$(printf %s "$7" | base64 -d) ref=$8 snapshot=$9 tested=$(printf %s "${10}" | base64 -d)
+command=$(printf %s "$7" | base64 -d) ref=$8 snapshot=$9 tested=$(printf %s "${10}" | base64 -d) room=${11}
 umask 022
 mkdir -p "$root" || exit 90
 cat >"$root/bundle" || exit 90
@@ -159,6 +180,8 @@ if [ "$plain" = 0 ] && [ -x "$shims/cargo" ]; then
   # directories too, and removes the ones used longest ago when everything together is over its size.
   export MBX_CACHE_DIR=/var/tmp/sv/.mbx MBX_SUMMARY=short MBX_SAVINGS=off MBX_GC_AUTO=0
   size=$(($(df --output=size -BG /var/tmp | tail -n 1 | tr -dc 0-9) / 5))
+  # Where this disk is a file on another drive, that one has less room than this one says.
+  [ -z "$room" ] || size=$((room / 2 < size ? room / 2 : size))
   export MBX_GC_MAX_TOTAL_SIZE=$((size < 100 ? size : 100))GiB
   export MBX_SCHEDULER_CPUS=$((all * 2 / 3)) MBX_SCHEDULER_MEMORY=$(($(sed -n 's/^MemTotal: *\([0-9]*\).*/\1/p' /proc/meminfo) / 2560))MiB
   export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$MBX_SCHEDULER_CPUS}
@@ -268,9 +291,16 @@ code=$?
 # Nobody can tell from an output with a hole that all went well.
 [ -z "$lost" ] || [ $code != 0 ] || code=74
 [ "$plain" = 0 ] || rm -rf "${root:?}/src/target"
-# Here, because everything the run leaves in the background ends with it.
-if [ -n "$shims" ] && [ -z "$(find "$MBX_CACHE_DIR/swept" -mmin -30 2>/dev/null)" ]; then
-  "$HOME/.local/bin/mbx" gc >"$root/gc.log" 2>&1 7<&- && touch "$MBX_CACHE_DIR/swept"
+# Here, because everything the run leaves in the background ends with it. It cleans down to three quarters of the limit, as
+# more comes before the next cleaning; a run that left that much by itself does not wait for that one.
+if [ -n "$shims" ]; then
+  # What is locked is left out, and this run needs its own target directory no longer.
+  exec 6>&-
+  quarter=$((${MBX_GC_MAX_TOTAL_SIZE%GiB} / 4)) left=$(du -sDk target 2>/dev/null | cut -f 1)
+  if [ -z "$(find "$MBX_CACHE_DIR/swept" -mmin -10 2>/dev/null)" ] || [ "${left:-0}" -ge $((quarter << 20)) ]; then
+    MBX_GC_MAX_TOTAL_SIZE=$((quarter * 3))GiB MBX_TARGET_MAX_AGE=2d MBX_GC_INCREMENTAL_MAX_AGE=2d \
+      "$HOME/.local/bin/mbx" gc >"$root/gc.log" 2>&1 7<&- && touch "$MBX_CACHE_DIR/swept"
+  fi
 fi
 exit $code
 REMOTE
@@ -306,7 +336,7 @@ run_on_host() {
     -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p 'TemporaryFileSystem=/dev/shm:mode=1777 /tmp:mode=1777' -p WorkingDirectory=/var/tmp \
     -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryHigh=35% -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=12h -p TimeoutStopSec=5 \
     -p 'ExecStopPost=-/bin/bash /var/tmp/sv/$name/clean-up /var/tmp/sv/$name' \
-    /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $plain '$runs' $encoded $ref $snapshot $(printf %s "$tested" | base64 | tr -d '\n'); code=\$?; $after; flock -u 4; exit \$code" <"$work/bundle"
+    /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $plain '$runs' $encoded $ref $snapshot $(printf %s "$tested" | base64 | tr -d '\n') '$room'; code=\$?; $after; flock -u 4; exit \$code" <"$work/bundle"
 }
 # What the host has already stays here.
 sent=refs/verify-sent/$host code=0
