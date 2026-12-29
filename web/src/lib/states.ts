@@ -2,7 +2,7 @@ import type { JobState, RunState, StepOutcome } from "@/api/types.ts";
 import { words } from "./format.ts";
 
 /** What a state looks like, everywhere: its mark, its colour and its bar. `warning` is a finding and not a state. */
-export type Look = "waiting" | "queued" | "preparing" | "running" | "passed" | "failed" | "timed-out" | "infra" | "canceled" | "skipped" | "warning";
+export type Look = "waiting" | "queued" | "preparing" | "running" | "passed" | "failed" | "timed-out" | "infra" | "canceled" | "skipped" | "allowed" | "warning";
 
 type AnyState = RunState | JobState | StepOutcome;
 
@@ -12,6 +12,7 @@ const STATES: Record<AnyState, [look: Look, label?: string]> = {
   signaled: ["failed", "Killed by a signal"],
   out_of_memory: ["failed"],
   timed_out: ["timed-out"],
+  allowed_failure: ["allowed", "Failed, allowed"],
   infra_failed: ["infra", "Infrastructure failed"],
   runtime: ["infra", "Infrastructure failed"],
   active: ["running", "Running"],
@@ -48,10 +49,11 @@ export const TONE: Record<Look, string> = {
   infra: "text-warn",
   canceled: "text-muted-foreground",
   skipped: "text-faint",
+  allowed: "text-warn",
   warning: "text-warn",
 };
 
 export const isFailure = (state: string) => ["failed", "timed-out", "infra"].includes(lookOf(state));
 export const isLive = (state: string) => ["preparing", "running"].includes(lookOf(state));
 /** Nothing will happen to it any more. */
-export const isOver = (state: string) => ["passed", "failed", "timed_out", "infra_failed", "canceled", "skipped"].includes(state);
+export const isOver = (state: string) => ["passed", "allowed_failure", "failed", "timed_out", "infra_failed", "canceled", "skipped"].includes(state);

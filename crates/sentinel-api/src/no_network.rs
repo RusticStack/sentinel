@@ -3,7 +3,7 @@
 
 use sentinel_protocol::{
     logs::Frame,
-    summary::{AttemptSummary, StepOutcome},
+    summary::{AttemptSummary, StepOutcome, StepRecord},
 };
 
 use crate::{error_line, reason::Last};
@@ -30,17 +30,15 @@ const FORMS: [&str; 13] = [
 ];
 
 /// The words for the failed step whose log these frames end, or `None` when the network was not what it lacked.
-pub(crate) fn of(summary: &AttemptSummary, frames: &[Frame]) -> Option<&'static str> {
+pub(crate) fn of(
+    summary: &AttemptSummary,
+    failed: Option<&StepRecord>,
+    frames: &[Frame],
+) -> Option<&'static str> {
     if summary.network != Some(false) {
         return None;
     }
-    let failed = summary.steps.iter().find(|record| {
-        !matches!(
-            record.outcome,
-            StepOutcome::Passed | StepOutcome::Skipped | StepOutcome::NotRun
-        )
-    })?;
-    if !matches!(failed.outcome, StepOutcome::Failed { .. }) {
+    if !matches!(failed?.outcome, StepOutcome::Failed { .. }) {
         return None;
     }
     let last = Last::of(frames);
@@ -64,7 +62,7 @@ fn unreachable(line: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use sentinel_protocol::{logs::Stream, summary::StepRecord};
+    use sentinel_protocol::logs::Stream;
 
     use super::*;
 
@@ -75,6 +73,7 @@ mod tests {
                 index: 0,
                 id: "deps".into(),
                 outcome,
+                allowed: false,
                 duration_ns: None,
             }],
             ..AttemptSummary::default()
@@ -85,7 +84,7 @@ mod tests {
             stream: Stream::Stderr,
             bytes: log.as_bytes().to_vec(),
         };
-        of(&summary, &[frame])
+        of(&summary, summary.failed_step(true), &[frame])
     }
 
     const FAILED: StepOutcome = StepOutcome::Failed { code: 1 };

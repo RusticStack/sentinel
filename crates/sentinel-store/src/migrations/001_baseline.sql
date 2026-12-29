@@ -376,6 +376,8 @@ CREATE TABLE repos(
     created_ms INTEGER NOT NULL,
     -- As the newest webhook named it; NULL for a repository no webhook has spoken of.
     default_branch TEXT CHECK(default_branch IS NULL OR length(default_branch) BETWEEN 1 AND 512),
+    -- The ref patterns whose runs may have a GitHub token that writes, as a JSON array. NULL: the default branch and tags.
+    write_refs TEXT CHECK(write_refs IS NULL OR length(write_refs) <= 40000),
     -- The number of its newest run. It never falls, so a number names one run even after old ones are gone.
     last_run INTEGER NOT NULL DEFAULT 0,
     UNIQUE(tenant_id, name)
@@ -1016,6 +1018,8 @@ CREATE TABLE webhook_deliveries(
     author TEXT CHECK(author IS NULL OR length(author) BETWEEN 1 AND 128),
     -- The account the webhook names as its sender, so that a person linked to it finds the runs it made.
     sender_id INTEGER CHECK(sender_id IS NULL OR sender_id > 0),
+    -- The slug of the GitHub App whose bot is that account, where it is one.
+    sender_app TEXT CHECK(sender_app IS NULL OR length(sender_app) BETWEEN 1 AND 100),
     -- Why the delivery, or a pipeline it matched, did not run, in words for its author.
     detail TEXT CHECK(detail IS NULL OR length(detail) BETWEEN 1 AND 1024),
     CHECK((state = 0) = (settled_ms IS NULL)),
@@ -1209,7 +1213,7 @@ CREATE TABLE runs(
     cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0, 1)),
     pipeline TEXT CHECK(pipeline IS NULL OR length(pipeline) BETWEEN 1 AND 64),
     reuse_fresh INTEGER NOT NULL DEFAULT 0 CHECK(reuse_fresh IN (0, 1)),
-    state INTEGER NOT NULL DEFAULT 0 CHECK(state IN (0, 1, 16, 17, 18, 19, 20, 21)),
+    state INTEGER NOT NULL DEFAULT 0 CHECK(state IN (0, 1, 16, 17, 18, 19, 20, 21, 22)),
     -- When the first job got a worker, when the last one ended, and when a finished run was last put back to work, on
     -- the clock of the jobs' own times.
     started_ms INTEGER,
@@ -1226,9 +1230,9 @@ CREATE INDEX runs_by_tenant ON runs(tenant_id, created_ms);
 CREATE INDEX runs_by_repo ON runs(tenant_id, repo_id, created_ms);
 CREATE INDEX runs_by_sha ON runs(tenant_id, repo_id, source_sha, created_ms);
 CREATE INDEX runs_by_state ON runs(tenant_id, repo_id, state, created_ms);
--- The runs a new one is compared with: passed at the first try, without being asked for fresh execution.
+-- The runs a new one is compared with: passed at the first try, or with nothing but failures that are allowed, without being asked for fresh execution.
 CREATE INDEX runs_usual ON runs(tenant_id, repo_id, trigger, pipeline, finished_ms)
-    WHERE state = 16 AND rerun_ms IS NULL AND reuse_fresh = 0;
+    WHERE state IN (16, 18) AND rerun_ms IS NULL AND reuse_fresh = 0;
 CREATE TRIGGER run_owner_insert BEFORE INSERT ON runs BEGIN
     SELECT RAISE(ABORT, 'run ownership mismatch') WHERE NOT EXISTS(SELECT 1 FROM repos WHERE id=NEW.repo_id AND tenant_id=NEW.tenant_id);
 END;
@@ -1341,8 +1345,8 @@ CREATE TRIGGER run_sources_immutable BEFORE UPDATE ON run_sources BEGIN
 END;
 
 -- What placement reads is copied here from the spec when the run is created, so the queue never decodes one. state_code 0
--- blocked, 1 queued, 2 leased, 3 preparing, 4 running, 5 finalizing, then 16 passed, 17 skipped, 18 canceled, 19 timed
--- out, 20 failed, 21 failed by the infrastructure. The image columns are written once: every attempt runs the
+-- blocked, 1 queued, 2 leased, 3 preparing, 4 running, 5 finalizing, then 16 passed, 17 skipped, 18 failed as
+-- the pipeline allows, 19 canceled, 20 timed out, 21 failed, 22 failed by the infrastructure. may_fail says it allows that. The image columns are written once: every attempt runs the
 -- same bytes. runtime holds the capability bits the job asks for. repeatable says the pipeline allows its steps to run
 -- twice, lost_reruns how often it ran again after an infrastructure fault since it was last put to work, lost_worker which
 -- worker lost it.
@@ -1386,6 +1390,7 @@ CREATE TABLE jobs(
     repeatable INTEGER NOT NULL DEFAULT 0 CHECK(repeatable IN (0, 1)),
     lost_reruns INTEGER NOT NULL DEFAULT 0 CHECK(lost_reruns >= 0),
     lost_worker BLOB CHECK(lost_worker IS NULL OR length(lost_worker) = 16),
+    may_fail INTEGER NOT NULL DEFAULT 0 CHECK(may_fail IN (0, 1)),
     UNIQUE(run_id, name)
 ) WITHOUT ROWID;
 CREATE INDEX jobs_by_run ON jobs(run_id);
@@ -1423,7 +1428,7 @@ WHEN NEW.state_code != OLD.state_code AND NEW.state_code NOT BETWEEN 2 AND 15
         finished_ms = CASE WHEN a.state > 1 THEN a.ended_ms END
     FROM (
         SELECT CASE
-            WHEN MIN(state_code) < 16 THEN MAX(state_code BETWEEN 2 AND 15 OR state_code IN (16, 18, 19, 20, 21))
+            WHEN MIN(state_code) < 16 THEN MAX(state_code BETWEEN 2 AND 15 OR state_code IN (16, 18, 19, 20, 21, 22))
             WHEN MIN(state_code) = 17 AND MAX(state_code) = 17 THEN 17
             ELSE MAX(CASE state_code WHEN 17 THEN 16 ELSE state_code END) END AS state,
             MAX(terminal_ms) AS ended_ms
@@ -1434,7 +1439,7 @@ CREATE TRIGGER run_state_added AFTER INSERT ON jobs
 WHEN NEW.state_code > 1 OR (SELECT state FROM runs WHERE id = NEW.run_id) != 0 BEGIN
     UPDATE runs SET state = a.state FROM (
         SELECT CASE
-            WHEN MIN(state_code) < 16 THEN MAX(state_code BETWEEN 2 AND 15 OR state_code IN (16, 18, 19, 20, 21))
+            WHEN MIN(state_code) < 16 THEN MAX(state_code BETWEEN 2 AND 15 OR state_code IN (16, 18, 19, 20, 21, 22))
             WHEN MIN(state_code) = 17 AND MAX(state_code) = 17 THEN 17
             ELSE MAX(CASE state_code WHEN 17 THEN 16 ELSE state_code END) END AS state
         FROM jobs WHERE run_id = NEW.run_id) AS a
@@ -2098,6 +2103,18 @@ CREATE TABLE secret_idempotency(
     PRIMARY KEY(tenant_id,principal,route,key)
 ) WITHOUT ROWID;
 CREATE INDEX secret_idempotency_by_age ON secret_idempotency(created_ms);
+
+-- The GitHub tokens of jobs that are still good. A row leaves when its token is revoked or has expired. It has no foreign
+-- key to its attempt: a token outlives the row of an attempt that is deleted.
+CREATE TABLE job_tokens(
+    seq INTEGER PRIMARY KEY,
+    attempt_id BLOB NOT NULL CHECK(length(attempt_id) = 16),
+    tenant_id BLOB NOT NULL REFERENCES tenants(id),
+    app_id BLOB NOT NULL CHECK(length(app_id) = 16),
+    sealed BLOB NOT NULL CHECK(length(sealed) BETWEEN 1 AND 8192),
+    expires_ms INTEGER NOT NULL,
+    retry_ms INTEGER NOT NULL DEFAULT 0
+);
 
 CREATE TABLE secret_audit(
     seq INTEGER PRIMARY KEY,

@@ -44,7 +44,7 @@ Before the first step the worker puts the cached files in place. Once the job ha
 
 If two jobs store the same cache at the same time, one wins and the other's changes are left out. Any problem with a cache means that the job builds from nothing. It never fails a job, and it never skips a step: tests run even if everything else was cached.
 
-**Files keep their times.** Files that came out of a cache, and sources that did not change, have the times they had when the cache was made. Tools that compare times, such as Cargo, Maven and make, therefore rebuild only what changed. In a microVM the sources always count as new, so there the workspace's own crates or modules are built again.
+**Files keep their times.** Files that came out of a cache, and sources that did not change, have the times they had when the cache was made. Tools that compare times, such as Cargo, Maven and make, therefore rebuild only what changed. A source that did change is always newer than everything that was restored, by at least a full second for tools that compare no finer; after a job that built at the same time, a job may wait up to 3 seconds for that. In a microVM the sources always count as new, so there the workspace's own crates or modules are built again.
 
 **Links are not stored.** Only files and directories are. That breaks a `.venv`, `node_modules/.bin` and pnpm's default layout; [recipes](recipes.md#symlinks-are-not-cached) shows what to do.
 

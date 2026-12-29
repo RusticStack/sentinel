@@ -190,7 +190,7 @@ fn explain(
         return Ok(None);
     }
     match summary.as_deref().map(AttemptSummary::decode) {
-        Some(Ok(summary)) => reason::of(logs, queued, &summary),
+        Some(Ok(summary)) => reason::of(logs, queued, &summary, status.failure_class.is_some()),
         _ => Ok(None),
     }
 }

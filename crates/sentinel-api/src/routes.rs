@@ -1149,6 +1149,7 @@ fn parse_run_state(name: &str) -> Option<RunState> {
             [
                 O::Passed,
                 O::Skipped,
+                O::AllowedFailure,
                 O::Canceled,
                 O::TimedOut,
                 O::Failed,
@@ -1522,7 +1523,7 @@ fn dispatch_run(state: &State, request: &mut Request, slug: &str, name: &str) ->
     {
         return Err(err(
             ErrorCode::Forbidden,
-            "a manually dispatched pipeline cannot use secrets; \
+            "a manually dispatched pipeline cannot use secrets or a GitHub token; \
              push the pipeline to a bound revision",
         )
         .with_detail("reason", "manual_run_secrets"));

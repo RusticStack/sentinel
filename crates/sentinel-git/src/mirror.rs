@@ -1,5 +1,5 @@
-//! Keyed by the repository's id and never by its URL, so two tenants with the same remote share nothing. Objects are
-//! deleted only under the writer's `<id>.lock` when no reader's lease in `<id>.leases` is live.
+//! Named after the repository's id and never its URL, so two tenants with the same remote share nothing. Objects are
+//! deleted only under the writer's `<name>.lock` when no reader's lease in `<name>.leases` is live.
 //!
 //! After `Error::Mirror` a direct checkout may still succeed; `Preparation` and `Remote` it would only repeat.
 
@@ -17,15 +17,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+use sentinel_auth::storage::StorageKey;
 use sentinel_core::{RepoId, UnixMillis};
 use sentinel_pipeline::PinnedSource;
 use sentinel_protocol::source::Access;
 
 use crate::{
     Cause, Checkout, Credential, Error, Result,
+    remote::{authenticate, given},
     unix::{
-        Askpass, Private, elapsed_ns, git, init, remote_step, step, transport, trim,
-        valid_ref_name, valid_sha,
+        Private, elapsed_ns, git, init, remote_step, step, transport, trim, valid_ref_name,
+        valid_sha,
     },
 };
 
@@ -58,6 +60,7 @@ pub struct Mirrors {
     gc_max_packs: usize,
     gc_max_loose: usize,
     copy_max: u64,
+    names: StorageKey,
 }
 
 struct Lease(PathBuf);
@@ -138,6 +141,7 @@ impl Mirrors {
             gc_max_packs,
             gc_max_loose,
             copy_max: COPY_MAX_BYTES,
+            names: StorageKey::default(),
         })
     }
 
@@ -152,8 +156,17 @@ impl Mirrors {
         self.reflink
     }
 
+    /// The same directory, named by one tenant's key for this worker.
+    pub fn named_by(&self, names: &StorageKey) -> Mirrors {
+        Mirrors {
+            names: names.clone(),
+            ..self.clone()
+        }
+    }
+
     pub fn path(&self, repo: &RepoId) -> PathBuf {
-        self.root.join(repo.to_string())
+        self.root
+            .join(self.names.name(&[b"mirror", repo.as_bytes()]))
     }
 
     pub fn checkout(
@@ -224,18 +237,20 @@ impl Mirrors {
         });
         let deadline = Instant::now() + timeout;
         let dir = self.path(repo);
-        let leases = self.root.join(format!("{repo}.leases"));
-        let suspect = self.root.join(format!("{repo}.suspect"));
+        let leases = dir.with_extension("leases");
+        let suspect = dir.with_extension("suspect");
+        // What the mirror keeps instead of the address it was filled from.
+        let remote = self.names.name(&[b"remote", source.repo.as_bytes()]);
 
-        let unseeded = Unseeded(self.root.join(format!("{repo}.unseeded")));
-        unseeded.check(&source.repo)?;
+        let unseeded = Unseeded(dir.with_extension("unseeded"));
+        unseeded.check(&remote)?;
 
         let lock_deadline = Instant::now() + LOCK_WAIT.min(timeout);
-        let lock = Self::lock(&self.root.join(format!("{repo}.lock")), lock_deadline)?;
+        let lock = Self::lock(&dir.with_extension("lock"), lock_deadline)?;
         // Again under the lock: the writer this one waited for may have been the seed that ran out.
-        unseeded.check(&source.repo)?;
+        unseeded.check(&remote)?;
         let fetch_started = Instant::now();
-        self.ensure(&dir, &suspect, &leases, &source.repo, deadline)?;
+        self.ensure(&dir, &suspect, &leases, &remote, deadline)?;
         let private = access.map(|a| Private::install(&dir, a)).transpose()?;
         let mut secrets = private.as_ref().map(|p| p.secrets()).unwrap_or_default();
         if let Some(credential) = credential
@@ -262,7 +277,7 @@ impl Mirrors {
             }
             Err(e) => {
                 if matches!(e, Error::Timeout(_)) && !seeded.exists() {
-                    unseeded.record(&source.repo)?;
+                    unseeded.record(&remote)?;
                 }
                 return Err(e);
             }
@@ -483,24 +498,16 @@ impl Mirrors {
 
     fn fetch(&self, dir: &Path, remote: &str, wants: &[String], ctx: &Ctx<'_>) -> Result<()> {
         let mut fetch = git(dir);
-        transport(&mut fetch, ctx.private);
+        transport(&mut fetch, remote, None, ctx.private);
+        if let Some(credential) = ctx.credential {
+            authenticate(&mut fetch, &credential.username, &credential.secret);
+        }
         // Git knows nothing of the leases, so it must not collect on its own.
         fetch.args(["-c", "gc.auto=0", "-c", "maintenance.auto=0"]);
-        fetch.args(["fetch", "-q", "--no-tags", "--", remote]);
+        fetch.args(["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--"]);
+        fetch.arg(given(remote));
         fetch.args(wants);
-        let askpass = match ctx.credential {
-            Some(credential) => Some(Askpass::install(dir, credential)?),
-            None => None,
-        };
-        if let Some(askpass) = &askpass {
-            fetch
-                .env("GIT_ASKPASS", &askpass.path)
-                .env("SENTINEL_GIT_USERNAME", &askpass.username)
-                .env("SENTINEL_GIT_SECRET", &askpass.secret);
-        }
-        let output = remote_step(fetch, ctx.deadline, "git fetch", ctx.secrets);
-        drop(askpass);
-        output.map(|_| ())
+        remote_step(fetch, ctx.deadline, "git fetch", ctx.secrets).map(|_| ())
     }
 
     /// The pinned commit or an error, never another revision in its place.

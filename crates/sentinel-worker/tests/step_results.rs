@@ -15,7 +15,7 @@ use std::{
     process::Command,
     sync::{Arc, Mutex, atomic::AtomicBool, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use sentinel_core::{AttemptId, Event, FailureClass, Fence, JobId, RepoId, RunId, WorkerId};
@@ -134,13 +134,23 @@ impl Ran {
     fn failure(&self) -> (FailureClass, &str) {
         match &self.verdict {
             Verdict::Failed(class, why) => (*class, why),
-            Verdict::Passed => panic!("the job passed"),
+            verdict => panic!("the job did not fail: {verdict:?}"),
         }
     }
 }
 
 /// Runs one attempt to its end, on its own thread so that a stuck one fails the test instead of hanging it.
 fn run(temp: &Path, yaml: &str, digest: &str, images: Option<Images>) -> Ran {
+    run_with(temp, yaml, digest, images, |_| {})
+}
+
+fn run_with(
+    temp: &Path,
+    yaml: &str,
+    digest: &str,
+    images: Option<Images>,
+    prepare: impl FnOnce(&mut Job),
+) -> Ran {
     let repo = temp.join("origin");
     let sha = make_repo(&repo);
     let worker_dir = temp.join("worker");
@@ -176,6 +186,7 @@ fn run(temp: &Path, yaml: &str, digest: &str, images: Option<Images>) -> Ran {
             tenant: sentinel_core::TenantId::new(),
             trust: Trust::Protected,
             reuse_fresh: false,
+            storage: Default::default(),
         },
         images: images.unwrap_or_else(|| Images::for_worker_data_dir(&worker_dir).unwrap()),
         secret_bundle: sentinel_protocol::secrets::DeliveryBundle::empty(),
@@ -189,6 +200,7 @@ fn run(temp: &Path, yaml: &str, digest: &str, images: Option<Images>) -> Ran {
         runtime: isolation::runtime().unwrap_or_default(),
         store: sentinel_worker::podman::Store::Shared,
     };
+    prepare(&mut job);
     let sink = Arc::new(Published::default());
     let (tx, rx) = mpsc::channel();
     let (dir, publish) = (worker_dir.clone(), Arc::clone(&sink) as Arc<dyn Sink>);
@@ -405,6 +417,123 @@ fn a_step_of_an_image_with_its_own_user_writes_its_outputs() {
         Some(Images::with_download(|_, _, _, _, _| Ok(true))),
     );
     assert_eq!(ran.verdict, Verdict::Passed, "{:?}", ran.summary);
+}
+
+fn outcomes(ran: &Ran) -> Vec<StepOutcome> {
+    ran.summary.steps.iter().map(|s| s.outcome).collect()
+}
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn steps_after_a_failure_run_when_their_condition_asks_for_it_and_never_undo_it() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        r#"    steps:
+      - {id: early, run: 'exit 9', if: failure()}
+      - {id: breaks, run: 'exit 3'}
+      - {id: plain, run: 'exit 9'}
+      - {id: stated, run: 'exit 9', if: "event.name == 'push'"}
+      - {id: good, run: 'exit 9', if: success()}
+      - {id: bad, run: 'true', if: failure()}
+      - {id: also-breaks, run: 'exit 4', if: always()}
+      - {id: last, run: 'true', if: "always() && !cancelled()"}
+"#,
+    );
+    let (class, why) = ran.failure();
+    assert_eq!(class, FailureClass::CommandFailed);
+    assert!(
+        why.contains("step 1"),
+        "the first failure is the job's: {why}"
+    );
+    assert_eq!(
+        outcomes(&ran),
+        [
+            StepOutcome::Skipped,
+            StepOutcome::Failed { code: 3 },
+            StepOutcome::NotRun,
+            StepOutcome::NotRun,
+            StepOutcome::Skipped,
+            StepOutcome::Passed,
+            StepOutcome::Failed { code: 4 },
+            StepOutcome::Passed,
+        ]
+    );
+}
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn a_step_that_may_fail_stops_nothing_and_the_job_does_not_count_as_passed() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        r#"    steps:
+      - {id: lint, run: 'exit 3', may_fail: true}
+      - {id: broken, run: 'exit 9', if: failure()}
+      - {id: test, run: 'true'}
+"#,
+    );
+    assert_eq!(ran.verdict, Verdict::AllowedFailure);
+    assert_eq!(
+        outcomes(&ran),
+        [
+            StepOutcome::Failed { code: 3 },
+            StepOutcome::Skipped,
+            StepOutcome::Passed
+        ]
+    );
+    assert!(ran.summary.steps[0].allowed && !ran.summary.steps[2].allowed);
+}
+
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn a_step_that_may_fail_may_use_up_its_own_time_but_not_the_jobs() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        r#"    steps:
+      - {id: slow, run: 'sleep 60', may_fail: true, timeout: 3s}
+      - {id: test, run: 'true'}
+"#,
+    );
+    assert_eq!(ran.verdict, Verdict::AllowedFailure);
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        r#"    timeout: 5s
+    steps:
+      - {id: slow, run: 'sleep 60', may_fail: true}
+"#,
+    );
+    assert_eq!(ran.failure().0, FailureClass::ExecutionTimeout);
+}
+
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn a_step_runs_after_the_job_ran_out_of_time_within_its_own_limit() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        r#"    timeout: 10s
+    steps:
+      - {id: slow, run: 'sleep 60'}
+      - {id: collect, run: 'sleep 2', if: always()}
+      - {id: hangs, run: 'sleep 60', if: always(), timeout: 3s}
+"#,
+    );
+    assert_eq!(ran.failure().0, FailureClass::ExecutionTimeout);
+    assert_eq!(
+        outcomes(&ran),
+        [
+            StepOutcome::TimedOut,
+            StepOutcome::Passed,
+            StepOutcome::TimedOut
+        ]
+    );
 }
 
 /// A step that ran out of time is when a report matters most: what it wrote is published, not the checkout's copy.
@@ -671,4 +800,132 @@ fn a_flood_of_output_and_of_files_costs_the_worker_little_memory() {
     assert_eq!(ran.verdict, Verdict::Passed, "{:?}", ran.summary);
     assert_eq!(*ran.sink.absent.lock().unwrap(), [("many".to_owned(), 1)]);
     assert!(grown < 64 << 20, "{} MiB", grown >> 20);
+}
+
+/// The fixture serves the job's repository over HTTPS, because only such a repository has a token.
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn every_step_has_the_job_s_token_and_nothing_else_does() {
+    use sentinel_protocol::{
+        secrets::{DeliveryBundle, DeliveryTarget, DeliveryValue, TOKEN_NAME, TargetKind},
+        source::{Access, Binding, Credential},
+    };
+    use std::{io::BufRead, process::Stdio};
+    const TOKEN: &str = "ghs_0123456789abcdefghij";
+
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let (cert, key) = (temp.path().join("ca.pem"), temp.path().join("tls.key"));
+    let made = Command::new("openssl")
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        ])
+        .args([
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+        ])
+        .arg("-keyout")
+        .arg(&key)
+        .arg("-out")
+        .arg(&cert)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let password = temp.path().join("password");
+    fs::write(&password, "source-password").unwrap();
+    let mut server = Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/git_https.py"
+        ))
+        .arg(temp.path())
+        .arg(&cert)
+        .arg(&key)
+        .env("FIXTURE_PASSWORD", &password)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut port = String::new();
+    std::io::BufReader::new(server.stdout.take().unwrap())
+        .read_line(&mut port)
+        .unwrap();
+    let remote = format!("https://127.0.0.1:{}/origin", port.trim());
+
+    // The scripts are arguments of their shells, so they put the value together themselves.
+    let halves = format!("t={}; t=${{t}}{}", &TOKEN[..12], &TOKEN[12..]);
+    let job = format!(
+        r#"    permissions: {{contents: write}}
+    artifacts:
+      - {{name: seen, paths: ['seen/*'], when: always, required: true}}
+    steps:
+      - id: first
+        run: |
+          set -e; {halves}
+          mkdir seen
+          test "$GITHUB_TOKEN" = "$t"
+          test "$GH_TOKEN" = "$t"
+          test "$GIT_CONFIG_COUNT" = 2
+          grep -q 'url = "{remote}"' .git/config
+          (while :; do sleep 1; done) >/dev/null 2>&1 &
+          echo $! > /tmp/service
+      - id: second
+        run: |
+          set -e; {halves}
+          test "$GITHUB_TOKEN" = "$t"
+          kill -0 "$(cat /tmp/service)"
+          if grep -rqF "$t" . /tmp; then exit 1; fi
+          tr '\0' '\n' < /proc/1/environ | grep -cF "$t" > seen/init || true
+          tr '\0' '\n' < /proc/$$/cmdline > seen/arguments
+    finalize: {{run: '{halves}; echo "token=${{GITHUB_TOKEN-}}" > seen/left; grep -rsF "$t" . /tmp /run/sentinel-env >> seen/left || true'}}
+"#
+    );
+    let trust = fs::read_to_string(&cert).unwrap();
+    let ran = run_with(
+        temp.path(),
+        &yaml(&format!("{IMAGE}:1.36"), &job),
+        DIGEST,
+        None,
+        |job| {
+            let sha = job.spec.source.sha.clone();
+            let git = |args: &[&str]| git(&temp.path().join("origin"), args);
+            git(&["config", "uploadpack.allowAnySHA1InWant", "true"]);
+            job.spec.source = PinnedSource::new(&remote, &sha, Some("refs/heads/main")).unwrap();
+            job.context.source = Some(Access {
+                binding: Binding {
+                    remote: remote.clone(),
+                    allowed_refs: vec!["refs/heads/main".into()],
+                    pipeline_path: ".sentinel.yml".into(),
+                    trust,
+                },
+                version: 1,
+                expires_ms: sentinel_core::UnixMillis::now().0 + 60_000,
+                credential: Credential::Https {
+                    username: "deploy".into(),
+                    secret: "source-password".into(),
+                },
+            });
+            job.context.source_valid_until = Some(Instant::now() + Duration::from_secs(60));
+            job.secret_bundle = DeliveryBundle {
+                values: vec![DeliveryValue::new(TOKEN.into())],
+                targets: vec![DeliveryTarget {
+                    step: 0,
+                    name: TOKEN_NAME.into(),
+                    value: 0,
+                    target: TargetKind::Token,
+                }],
+            };
+        },
+    );
+    let _ = server.kill();
+    let _ = server.wait();
+    assert_eq!(ran.verdict, Verdict::Passed, "{:?}", ran.summary);
+    let stored = ran.sink.stored.lock().unwrap();
+    let seen = |name: &str| String::from_utf8_lossy(&stored["seen"][name]).into_owned();
+    assert_eq!(seen("seen/init").trim(), "0");
+    assert!(!seen("seen/arguments").contains(TOKEN));
+    assert_eq!(seen("seen/left"), "token=\n", "after the last step");
+    assert!(!format!("{:?}", ran.summary).contains(TOKEN));
 }

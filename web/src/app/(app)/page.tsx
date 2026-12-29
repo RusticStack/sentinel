@@ -1,6 +1,5 @@
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
-import { Suspense } from "react";
 import { type Work, workPath } from "@/api/aggregate";
 import { Problem } from "@/components/page/load";
 import { PageHead } from "@/components/page/page-head";
@@ -12,6 +11,7 @@ import { OverviewSkeleton } from "@/features/overview/skeleton";
 import { runsHref } from "@/lib/routes";
 import { readAggregate, required, session } from "@/server/controller";
 import { scope } from "@/server/scope";
+import { Soon } from "@/server/soon";
 
 export const metadata: Metadata = { title: "Overview" };
 
@@ -22,14 +22,12 @@ export default async function OverviewPage({ searchParams }: PageProps<"/">) {
   return (
     <>
       <TopBar page="Overview" />
-      <Suspense fallback={<OverviewSkeleton />}>
-        <Now />
-      </Suspense>
+      <Soon fallback={<OverviewSkeleton />}>{now()}</Soon>
     </>
   );
 }
 
-async function Now() {
+async function now() {
   const [{ all, narrow, chosen }, current] = await Promise.all([scope(), session()]);
   const platform = current.ok && current.value.me.super_admin;
   const at = Date.now();

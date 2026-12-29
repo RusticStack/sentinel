@@ -73,6 +73,8 @@ pub struct Attached {
     pub basis: Basis,
     /// The one time every restored file was given, when that is not the time its listing records.
     pub at: Option<i64>,
+    /// The latest time of anything restored. Every source that is not known to be unchanged has to be newer.
+    pub newest: Option<i64>,
     pub targets: Vec<Target>,
     pub lease: Option<Lease>,
     pub stats: Stats,
@@ -235,6 +237,7 @@ mod tests {
             refused: false,
             basis: Basis::default(),
             at: None,
+            newest: None,
             targets: Vec::new(),
             lease: None,
             stats: Stats::default(),

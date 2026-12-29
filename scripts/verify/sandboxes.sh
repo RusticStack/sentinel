@@ -14,10 +14,10 @@ case ${1:-} in podman | microvm) which=$1; shift ;; esac
 suite=(cargo nextest run --locked --all-features -p sentinel-worker --run-ignored only --no-fail-fast)
 
 # These need root, strace or dm-flakey; scripts/qualify runs them on a disposable machine.
-left_out='binary(crash_consistency) or test(=ssh_deploy_keys_use_pinned_host_trust_and_leave_no_private_files)'
+left_out='binary(crash_consistency)'
 runner='test(=a_configuration_over_the_workers_bound_is_refused_before_anything_exists) or test(=a_runner_sandbox_runs_once_and_leaves_nothing_behind)'
 guests='test(=a_guest_runs_its_runner_once_and_leaves_nothing_behind)'
-only_guests="binary(microvm) or $guests or test(=a_condition_does_not_hash_the_checkout_when_the_copy_failed) or test(=an_artifact_that_could_not_be_copied_out_is_not_published_from_the_checkout)"
+only_guests="binary(microvm) or $guests or test(=a_condition_does_not_hash_the_checkout_when_the_copy_failed) or test(=an_artifact_that_could_not_be_copied_out_is_not_published_from_the_checkout) or test(=a_step_runs_after_the_job_ran_out_of_time_within_its_own_limit) or test(=a_step_that_may_fail_may_use_up_its_own_time_but_not_the_jobs)"
 if [ -z "${SENTINEL_RUNNER_IMAGE:-}" ]; then
   echo "left out: tests of a runner image (SENTINEL_RUNNER_IMAGE is not set)"
   left_out="$left_out or $runner or $guests"

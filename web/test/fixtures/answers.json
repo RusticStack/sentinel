@@ -888,11 +888,13 @@
           "image": "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662",
           "image_pinned": true,
           "locks": [],
+          "may_fail": false,
           "memory_bytes": 4294967296,
           "name": "alpha",
           "needs": [],
           "outputs": [],
           "paths": [],
+          "permissions": [],
           "repeatable": false,
           "reuse": null,
           "secrets": [],
@@ -900,6 +902,7 @@
             {
               "condition": null,
               "id": "deps",
+              "may_fail": false,
               "outputs": [],
               "timeout_secs": 3600
             }
@@ -919,6 +922,7 @@
           "image": "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662",
           "image_pinned": true,
           "locks": [],
+          "may_fail": false,
           "memory_bytes": 4294967296,
           "name": "beta",
           "needs": [
@@ -926,6 +930,7 @@
           ],
           "outputs": [],
           "paths": [],
+          "permissions": [],
           "repeatable": false,
           "reuse": null,
           "secrets": [],
@@ -933,6 +938,7 @@
             {
               "condition": null,
               "id": "prepare",
+              "may_fail": false,
               "outputs": [],
               "timeout_secs": 3600
             }
@@ -2477,7 +2483,8 @@
       "removed": null,
       "revoked": false,
       "trust_pinned": false,
-      "version": 1
+      "version": 1,
+      "write_refs": null
     },
     "module": "sources",
     "request": "/tenants/acme/repos/{repository}/source",

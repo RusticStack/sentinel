@@ -39,6 +39,15 @@ pub const PERMISSIONS: [(&str, &str); 8] = [
     ("members", "read"),
 ];
 
+/// What jobs that publish declare: releases and tags, packages, comments. Nothing of Sentinel's own needs it, so an App
+/// asks for it only where whoever creates it says so.
+pub const JOB_PERMISSIONS: [(&str, &str); 4] = [
+    ("contents", "write"),
+    ("issues", "write"),
+    ("packages", "write"),
+    ("pull_requests", "write"),
+];
+
 /// The events the webhook route acts on. `installation` and `installation_repositories` are
 /// delivered to every App without a subscription.
 pub const EVENTS: [&str; 10] = [
@@ -221,13 +230,17 @@ pub struct Request<'a> {
     /// Only a webhook GitHub can reach is active, and only an active one subscribes to events.
     pub hook_active: bool,
     pub public: bool,
+    /// Ask for [`JOB_PERMISSIONS`] as well.
+    pub jobs_write: bool,
 }
 
 /// The manifest text for the form field named `manifest`.
 pub fn manifest(request: &Request<'_>) -> String {
     let base = request.public_url.trim_end_matches('/');
+    let jobs = JOB_PERMISSIONS.iter().filter(|_| request.jobs_write);
     let permissions: serde_json::Map<String, Value> = PERMISSIONS
         .iter()
+        .chain(jobs)
         .map(|(k, v)| ((*k).to_owned(), Value::from(*v)))
         .collect();
     let mut value = json!({
@@ -476,6 +489,7 @@ mod tests {
             public_url: "https://ci.example.com",
             hook_active: true,
             public: false,
+            jobs_write: false,
         });
         let v: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(
@@ -509,10 +523,17 @@ mod tests {
             public_url: "https://ci.example.com",
             hook_active: false,
             public: false,
+            jobs_write: true,
         }))
         .unwrap();
         assert_eq!(inactive["hook_attributes"]["active"], false);
         assert!(inactive.get("default_events").is_none());
+        assert_eq!(
+            inactive["default_permissions"],
+            json!({"actions":"read","administration":"write","checks":"write","contents":"write",
+                   "issues":"write","metadata":"read","organization_self_hosted_runners":"write",
+                   "packages":"write","pull_requests":"write","members":"read"})
+        );
     }
 
     #[test]

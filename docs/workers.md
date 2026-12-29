@@ -93,6 +93,14 @@ It runs as the account `sentinel-worker`, which has no login, its own range of s
 
 `systemctl status sentinel-worker` shows where it stands: `connected to ...`, `retrying ...` with the reason, or `cannot run jobs: ...`. A worker that loses its controller keeps trying, in the end about every 30 seconds. One that was removed on the controller stops for good with status 3.
 
+### What somebody with root on it can read
+
+Whoever has root on a machine sees everything of a job for as long as it runs there: its checkout, its memory, its secrets and where it connects to. No setting changes that.
+
+What stays there afterwards says little about whose it is. Caches, Git mirrors and private images have names that are different on every machine and mean nothing without a key that only the controller has. The address of a repository or of a private image is in no argument of a process, in no file that is kept and not in the journal. It stays in what the content says of itself: a dependency's own files, a commit's author, a public image's name.
+
+A Git server that does not speak version 2 of Git's protocol gets one process whose arguments name it.
+
 ## Limits and priority
 
 The controller decides how much of a machine it uses. A machine reports its size; the limits you set cap it, and it is never offered more than the smaller of the two. Change them on the Workers page or with `PUT /api/v1/admin/workers/{id}/policy`.

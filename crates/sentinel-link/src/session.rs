@@ -324,6 +324,7 @@ pub enum WireEvent {
     StepsStarted,
     FinalizationStarted,
     Passed,
+    AllowedFailure,
     Failed(u8),
 }
 
@@ -334,6 +335,7 @@ impl WireEvent {
             Event::StepsStarted => WireEvent::StepsStarted,
             Event::FinalizationStarted => WireEvent::FinalizationStarted,
             Event::Passed => WireEvent::Passed,
+            Event::AllowedFailure => WireEvent::AllowedFailure,
             Event::Failed(class) => WireEvent::Failed(class as u8),
             _ => return None,
         })
@@ -345,6 +347,7 @@ impl WireEvent {
             WireEvent::StepsStarted => Event::StepsStarted,
             WireEvent::FinalizationStarted => Event::FinalizationStarted,
             WireEvent::Passed => Event::Passed,
+            WireEvent::AllowedFailure => Event::AllowedFailure,
             WireEvent::Failed(code) => Event::Failed(match code {
                 0 => FailureClass::CommandFailed,
                 1 => FailureClass::CommandSignaled,
@@ -643,7 +646,7 @@ pub enum ArtifactOfferReply {
 }
 
 /// `trust` is never defaulted: an undecodable byte is a protocol error, not a guessed cache boundary.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct WireContext {
     pub attempt: [u8; 16],
     pub tenant: [u8; 16],
@@ -659,6 +662,16 @@ pub struct WireContext {
     pub reuse_fresh: bool,
     pub needs: Vec<(String, u8)>,
     pub event: EventValues,
+    pub storage: [u8; 32],
+}
+
+/// Without the storage key.
+impl std::fmt::Debug for WireContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WireContext")
+            .field("attempt", &self.attempt)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -684,6 +697,8 @@ pub struct JobContext {
     pub outputs: Vec<(String, String, String)>,
     /// This run asked for fresh execution of every reusable task, so no sealed result may be served to it.
     pub reuse_fresh: bool,
+    /// Names what this worker keeps for the tenant. It never reaches the disk.
+    pub storage: sentinel_auth::storage::StorageKey,
 }
 
 /// A resolved revision as it travels: a full object id, so nothing else can be asked for by name.
@@ -737,10 +752,11 @@ const fn outcome_code(outcome: Outcome) -> u8 {
     match outcome {
         Outcome::Passed => 0,
         Outcome::Skipped => 1,
-        Outcome::Canceled => 2,
-        Outcome::TimedOut => 3,
-        Outcome::Failed => 4,
-        Outcome::InfraFailed => 5,
+        Outcome::AllowedFailure => 2,
+        Outcome::Canceled => 3,
+        Outcome::TimedOut => 4,
+        Outcome::Failed => 5,
+        Outcome::InfraFailed => 6,
     }
 }
 
@@ -748,10 +764,11 @@ const fn outcome_from_code(code: u8) -> Option<Outcome> {
     Some(match code {
         0 => Outcome::Passed,
         1 => Outcome::Skipped,
-        2 => Outcome::Canceled,
-        3 => Outcome::TimedOut,
-        4 => Outcome::Failed,
-        5 => Outcome::InfraFailed,
+        2 => Outcome::AllowedFailure,
+        3 => Outcome::Canceled,
+        4 => Outcome::TimedOut,
+        5 => Outcome::Failed,
+        6 => Outcome::InfraFailed,
         _ => return None,
     })
 }
@@ -777,6 +794,7 @@ impl JobContext {
                 .map(|(name, outcome)| (name.clone(), outcome_code(*outcome)))
                 .collect(),
             event: self.event.clone(),
+            storage: self.storage.to_bytes(),
         }
     }
 
@@ -800,6 +818,7 @@ impl JobContext {
                 trust: Trust::from_u8(wire.trust).ok_or(Error::Protocol("trust"))?,
                 outputs: Vec::new(),
                 reuse_fresh: wire.reuse_fresh,
+                storage: sentinel_auth::storage::StorageKey::from_bytes(wire.storage),
             },
         ))
     }
@@ -2629,7 +2648,10 @@ fn serve_connection(
                     return Err(Error::Protocol("control message on bulk"));
                 }
                 let event = event.to_event()?;
-                if !matches!(event, Event::Passed | Event::Failed(_)) {
+                if !matches!(
+                    event,
+                    Event::Passed | Event::AllowedFailure | Event::Failed(_)
+                ) {
                     return Err(Error::Protocol("a verdict that ends nothing"));
                 }
                 let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
@@ -5059,6 +5081,7 @@ mod tests {
             tenant: TenantId::new(),
             trust,
             reuse_fresh: false,
+            storage: Default::default(),
         }
     }
 

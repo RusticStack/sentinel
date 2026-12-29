@@ -38,27 +38,30 @@ pub struct FailedJob {
     pub job: JobId,
     pub name: String,
     pub body: Option<String>,
+    /// The pipeline allows this failure, so it is not why a run failed.
+    pub allowed: bool,
 }
 
-pub const OF_RUN_SQL: &str = "SELECT j.id, j.name, f.body
+pub const OF_RUN_SQL: &str = "SELECT j.id, j.name, f.body, j.state_code = 18
     FROM jobs j
     LEFT JOIN attempts a ON a.job_id = j.id AND a.fence = j.fence
     LEFT JOIN attempt_failures f ON f.run_id = j.run_id AND f.attempt_id = a.id
-    WHERE j.run_id = ?1 AND j.tenant_id = ?2 AND j.state_code IN (19, 20, 21)
-    ORDER BY j.spec_index";
+    WHERE j.run_id = ?1 AND j.tenant_id = ?2 AND j.state_code IN (18, 20, 21, 22)
+    ORDER BY j.state_code = 18, j.spec_index";
 
-/// The failed jobs of one run in the order of its pipeline, by the run's own key.
+/// The failed jobs of one run in the order of its pipeline, those that were allowed to fail last, by the run's own key.
 pub fn of_run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Vec<FailedJob>> {
     let mut stmt = conn.prepare_cached(OF_RUN_SQL)?;
     let rows = stmt.query_map(params![run.as_bytes(), tenant.as_bytes()], |r| {
-        Ok((r.get::<_, [u8; 16]>(0)?, r.get(1)?, r.get(2)?))
+        Ok((r.get::<_, [u8; 16]>(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
     })?;
     rows.map(|row| {
-        let (job, name, body) = row?;
+        let (job, name, body, allowed) = row?;
         Ok(FailedJob {
             job: JobId::from_bytes(job).map_err(|_| Error::Corrupt("job_id"))?,
             name,
             body,
+            allowed,
         })
     })
     .collect()

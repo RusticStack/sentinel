@@ -677,6 +677,9 @@ fn digest_step(d: &mut Digest, s: &Step) -> Result<(), CompileError> {
             d.str(name);
         }
     }
+    if s.may_fail {
+        d.str("may_fail");
+    }
     Ok(())
 }
 
@@ -784,6 +787,11 @@ fn digest_of(
             d.str(name);
         }
         d.opt_str(s.registry_auth.as_deref());
+        for permission in &s.permissions {
+            d.str("permission");
+            d.str(permission.scope.as_str());
+            d.u64(permission.access as u64);
+        }
         d.u64(s.artifacts.len() as u64);
         for a in &s.artifacts {
             d.str(&a.name);
@@ -813,6 +821,9 @@ fn digest_of(
         }
         if s.repeatable {
             d.str("repeatable");
+        }
+        if s.may_fail {
+            d.str("may_fail");
         }
         // Only when stated, so the digests of pipelines written before these fields stay the same.
         if s.history != crate::schema::History::Shallow || !s.checkouts.is_empty() {

@@ -421,6 +421,47 @@ impl Fixture {
             .unwrap()
     }
 
+    /// A push GitHub signed, caused by the bot of the App `app` or by a person.
+    fn accept_github_push(
+        &self,
+        id: &str,
+        reference: &str,
+        head: &str,
+        app: Option<&str>,
+    ) -> DeliveryId {
+        let (id, reference) = (id.to_owned(), reference.to_owned());
+        let (head, app) = (head.to_owned(), app.map(str::to_owned));
+        let repo = self.github_repo;
+        self.store
+            .writer()
+            .write(move |tx| {
+                let accepted = intake::accept(
+                    tx,
+                    repo,
+                    &NewDelivery {
+                        authentication: sentinel_store::intake::Authentication::SignedWebhook,
+                        provider: "github",
+                        external_id: &id,
+                        event: "push",
+                        ref_name: &reference,
+                        old_sha: &"0".repeat(40),
+                        new_sha: &head,
+                    },
+                    None,
+                    UnixMillis::now(),
+                )?;
+                let said = intake::Said {
+                    sender: Some(7),
+                    sender_app: app.as_deref(),
+                    default_branch: Some("main"),
+                    ..intake::Said::default()
+                };
+                intake::describe(tx, repo, accepted.id(), &said)?;
+                Ok(accepted.id())
+            })
+            .unwrap()
+    }
+
     fn accept_pr(&self, id: &str, head_repo: u64, merge: Option<&str>) -> DeliveryId {
         let (id, merge) = (id.to_owned(), merge.map(str::to_owned));
         let head_sha = "c".repeat(40);
@@ -964,7 +1005,7 @@ fn a_tag_becomes_the_digest_it_had_when_the_run_was_created() {
         .write(move |tx| {
             let job = sentinel_store::runs::run_jobs(tx, tenant, run)?[0].0;
             tx.execute(
-                "UPDATE jobs SET state_code = 18 WHERE id = ?1",
+                "UPDATE jobs SET state_code = 19 WHERE id = ?1",
                 [job.as_bytes()],
             )?;
             sentinel_store::runs::rerun_job(tx, tenant, job, UnixMillis::now())
@@ -2047,6 +2088,94 @@ fn a_dispatched_job_is_ready_from_its_creation_not_from_resolution_start() {
     );
 }
 
+fn declaring(access: &str) -> String {
+    pipeline("[push, pull_request]").replace(
+        "    steps:",
+        &format!("    permissions: {{contents: {access}}}\n    steps:"),
+    )
+}
+
+/// The stub answers as GitHub documents "Get an installation for the authenticated app": `permissions` holds what the
+/// account's owner accepted, here `contents: read`.
+#[test]
+fn a_permission_the_app_lacks_refuses_the_pipeline_and_says_how_to_grant_it() {
+    prerequisites();
+    let f = fixture();
+    let head = "e".repeat(40);
+    for (name, access) in [("lacks", "write"), ("has", "read")] {
+        let fetch = MergeFetch::new(declaring(access));
+        let (resolver, _stub) = app_resolver(&f, name, fetch);
+        let reference = format!("refs/heads/{name}");
+        let accepted = f.accept_github_push(name, &reference, &head, None);
+        let _ = f.validate(accepted);
+        let (outcome, _) = f.resolve_with(&resolver, accepted);
+        if access == "read" {
+            assert!(matches!(outcome, Outcome::Dispatched { .. }), "{outcome:?}");
+            continue;
+        }
+        let Outcome::Failed {
+            reason: "app_permission",
+            detail: Some(detail),
+        } = outcome
+        else {
+            panic!("expected a refusal, got {outcome:?}");
+        };
+        for part in [
+            "jobs.build.permissions",
+            "contents: write",
+            "https://github.com/organizations/account/settings/installations/42",
+        ] {
+            assert!(detail.contains(part), "{detail}");
+        }
+        assert_eq!(f.runs(), 0);
+    }
+}
+
+/// GitHub: "events triggered by the `GITHUB_TOKEN` will not create a new workflow run", and to trigger one "you can use a
+/// GitHub App installation access token": what an App's token pushes does send webhooks.
+#[test]
+fn what_a_job_pushes_starts_no_run_where_jobs_may_write() {
+    prerequisites();
+    let f = fixture();
+    // The App is named "shared" (`stand_in`), and the default branch is main.
+    let cases = [
+        ("own-main", REF, Some("shared"), false),
+        ("own-tag", "refs/tags/v2", Some("shared"), false),
+        ("own-topic", "refs/heads/topic", Some("shared"), true),
+        ("other-app", REF, Some("renovate"), true),
+        ("person", "refs/tags/v3", None, true),
+    ];
+    for (n, (name, reference, app, runs)) in cases.into_iter().enumerate() {
+        let on = "{push: {}, tag: {}}";
+        let (resolver, _stub) = app_resolver(&f, name, MergeFetch::new(pipeline(on)));
+        let head = format!("{:x}", n + 1).repeat(40);
+        let accepted = f.accept_github_push(name, reference, &head, app);
+        let _ = f.validate(accepted);
+        let (outcome, _) = f.resolve_with(&resolver, accepted);
+        if runs {
+            assert!(
+                matches!(outcome, Outcome::Dispatched { .. }),
+                "{name}: {outcome:?}"
+            );
+        } else {
+            assert_eq!(outcome, Outcome::Ignored("own_token"), "{name}");
+        }
+    }
+    // Neutral would count as passed where a branch requires the check.
+    let checks: i64 = f
+        .store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT count(*) FROM check_publications p JOIN webhook_deliveries d
+                 ON d.id = p.delivery_id WHERE d.reason = 'own_token'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(checks, 0);
+}
+
 fn filtered(on: &str) -> String {
     let step = "steps: [{ id: s, run: 'true' }]";
     format!(
@@ -2151,7 +2280,7 @@ fn a_push_leaves_out_what_did_not_change_since_the_last_good_run() {
         ],
         "a job that is left out waits for what it needs, and one behind it runs"
     );
-    f.end(docs, 18);
+    f.end(docs, 21);
     assert_eq!(
         f.jobs_of(docs)[3..5],
         [
@@ -2174,6 +2303,15 @@ fn a_push_leaves_out_what_did_not_change_since_the_last_good_run() {
     );
     f.end(after_green, 16);
 
+    let allowed = push("allowed", commit("allowed", &[("docs/a.md", "2")]));
+    f.end(allowed, 18);
+    let after_allowed = push("p5b", commit("p5b", &[("README", "4")]));
+    assert_eq!(
+        left_out(&f.jobs_of(after_allowed)),
+        ["server"],
+        "a failure that is allowed is not hidden by leaving its job out of the next run"
+    );
+
     let changed = text.replace("run: 'true'", "run: 'false'");
     let redefined = push("p6", commit("p6", &[(".sentinel.yml", &changed)]));
     assert_eq!(left_out(&f.jobs_of(redefined)), [""; 0]);
@@ -2190,7 +2328,7 @@ fn a_push_leaves_out_what_did_not_change_since_the_last_good_run() {
             Ok(())
         })
         .unwrap();
-    let unknown = push("p7", commit("p7", &[("README", "4")]));
+    let unknown = push("p7", commit("p7", &[("README", "5")]));
     assert_eq!(left_out(&f.jobs_of(unknown)), [""; 0]);
 }
 
@@ -2206,7 +2344,7 @@ fn a_rerun_keeps_the_decision_and_a_person_can_overrule_it() {
     f.end(first, 16);
     let next = git.commit("p2", &[("docs/a.md", "1")]);
     let run = f.push(&f.resolver, "p2", &base, &next);
-    f.end(run, 18);
+    f.end(run, 21);
     let tenant = f.tenant;
     let rerun = |name: &'static str| {
         f.store

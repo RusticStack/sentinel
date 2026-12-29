@@ -67,7 +67,11 @@ pub struct JobExplanation {
     pub locks: Vec<LockExplanation>,
     /// The steps may run again after an infrastructure fault.
     pub repeatable: bool,
+    /// A failure of the job does not fail the run.
+    pub may_fail: bool,
     pub secrets: Vec<String>,
+    /// What the job's GitHub token may do, each as scope and access; empty when it gets none.
+    pub permissions: Vec<(&'static str, &'static str)>,
     /// The step outputs this job publishes to the jobs that need it.
     pub outputs: Vec<String>,
     /// The artifacts this job takes from the jobs it needs, as `<job>/<artifact>` into their directory.
@@ -118,6 +122,8 @@ pub struct StepExplanation {
     pub id: String,
     pub condition: Option<String>,
     pub timeout_secs: u64,
+    /// A failure of the step does not fail the job.
+    pub may_fail: bool,
     pub outputs: Vec<String>,
 }
 
@@ -285,6 +291,7 @@ impl Explanation {
                         id: st.id.clone(),
                         condition: st.condition.as_ref().map(ToString::to_string),
                         timeout_secs: st.timeout_secs.unwrap_or(s.timeout_secs),
+                        may_fail: st.may_fail,
                         outputs: st.outputs.clone(),
                     }
                 })
@@ -343,7 +350,13 @@ impl Explanation {
                     })
                     .collect(),
                 repeatable: s.repeatable,
+                may_fail: s.may_fail,
                 secrets: s.secrets.clone(),
+                permissions: s
+                    .permissions
+                    .iter()
+                    .map(|p| (p.scope.as_str(), p.access.as_str()))
+                    .collect(),
                 outputs: s.outputs.clone(),
                 handoff: s
                     .handoff
@@ -519,8 +532,19 @@ impl Explanation {
             if j.repeatable {
                 let _ = writeln!(s, "  runs again after an infrastructure fault");
             }
+            if j.may_fail {
+                let _ = writeln!(s, "  may fail without failing the run");
+            }
             if !j.secrets.is_empty() {
                 let _ = writeln!(s, "  secrets: {}", j.secrets.join(", "));
+            }
+            if !j.permissions.is_empty() {
+                let named: Vec<String> = j
+                    .permissions
+                    .iter()
+                    .map(|(scope, access)| format!("{scope} {access}"))
+                    .collect();
+                let _ = writeln!(s, "  GitHub token: {}", named.join(", "));
             }
             if !j.outputs.is_empty() {
                 let _ = writeln!(s, "  outputs: {}", j.outputs.join(", "));

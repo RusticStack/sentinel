@@ -112,6 +112,14 @@ scripts/verify/on-host.sh NAME '
 
 There is no Chromium for Linux on arm64 that they could use.
 
+How soon a page shows its first run, or the first line of a log, with 90 repositories and 20,000 runs behind it, in the built interface and a release build of the controller:
+
+```sh
+scripts/verify/on-host.sh -x NAME '
+  pnpm -C web install --frozen-lockfile && pnpm -C web build
+  cargo test --release --locked --all-features -p sentinel-api --test web_browser -- --ignored --nocapture how_soon'
+```
+
 `web/test/fixtures/answers.json` has an example of what the controller answers to each read of the interface. A Rust test keeps it current, and the unit tests hold the types in `web/src/api` and the fake controller to it. After a change to an answer, on a Linux machine:
 
 ```sh

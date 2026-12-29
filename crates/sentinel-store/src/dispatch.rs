@@ -45,7 +45,9 @@ pub const MAX_HELD_ATTEMPTS: usize = MAX_LIST_ITEMS;
 /// Also ends a job no worker can run: a worker that fits may enroll later, so it is not refused when it is created.
 pub const QUEUE_TIMEOUT_MS: i64 = 6 * 60 * 60 * 1000;
 /// After the job's own timeout, for a worker that keeps renewing without enforcing it: a failure of the infrastructure.
-pub const EXECUTION_GRACE_MS: i64 = 10 * 60 * 1000;
+/// The steps that run after a failure may take their own time beyond that timeout.
+pub const EXECUTION_GRACE_MS: i64 =
+    (10 * 60 + sentinel_pipeline::schema::AFTER_FAILURE_SECS as i64) * 1000;
 const SWEEP_BATCH: usize = 256;
 
 /// In thousandths of a core. A waiting job of at least this size reserves a path: a worker that could run it takes no
@@ -1988,6 +1990,7 @@ fn advance(
     let finishing = matches!(
         event,
         Event::Passed
+            | Event::AllowedFailure
             | Event::Failed(_)
             | Event::LeaseExpired
             | Event::WorkerLost
@@ -1997,11 +2000,12 @@ fn advance(
     let mut event = event;
     let mut spec = None;
     if finishing {
+        let completed = matches!(event, Event::Passed | Event::AllowedFailure);
         let decoded = runs::get_run_spec(tx, tenant, run)?;
         let lost;
-        (missing, lost) = due_coverage(tx, &decoded, index, attempt, event == Event::Passed)?;
+        (missing, lost) = due_coverage(tx, &decoded, index, attempt, completed)?;
         spec = Some(decoded);
-        if event == Event::Passed && lost {
+        if completed && lost {
             event = Event::Failed(FailureClass::Publication);
         }
     }
@@ -2567,7 +2571,10 @@ fn judged(
     };
     // Dropped before the transition: an error after it would roll a finished job back and leave it to its lease.
     let summary = summary.filter(|s| s.len() <= MAX_SUMMARY_BYTES);
-    let ends = matches!(event, Event::Passed | Event::Failed(_));
+    let ends = matches!(
+        event,
+        Event::Passed | Event::AllowedFailure | Event::Failed(_)
+    );
     let next = advance(tx, attempt, Actor::Worker(fence), event, now, logs, machine)?;
     if let Some(summary) = summary
         && ends
@@ -2686,8 +2693,11 @@ pub fn job_context(conn: &Connection, worker: WorkerId, attempt: AttemptId) -> R
             return Err(Error::Corrupt("dependency not terminal"));
         };
         needs.push((upstream.name.clone(), outcome));
-        // Only a passed job published outputs: a failed or skipped dependency has none to carry.
-        if outcome == Outcome::Passed && !upstream.spec.outputs.is_empty() {
+        // A job that failed for good or was skipped has none to carry. One whose failure is allowed has those of the
+        // steps that passed.
+        if matches!(outcome, Outcome::Passed | Outcome::AllowedFailure)
+            && !upstream.spec.outputs.is_empty()
+        {
             let job: [u8; 16] = conn
                 .prepare_cached("SELECT id FROM jobs WHERE run_id = ?1 AND name = ?2")?
                 .query_row(params![run.as_bytes(), upstream.name.as_str()], |r| {

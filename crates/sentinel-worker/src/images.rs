@@ -1012,6 +1012,7 @@ mod tests {
             }
         });
         let private = podman::Store::Private {
+            names: None,
             graph: PathBuf::from("/g"),
             run: PathBuf::from("/r"),
         };

@@ -149,6 +149,7 @@ pub fn prepare(
             note: Note::Undecidable("entry_name"),
         });
     };
+    let scope = scope.named_by(&job.context.storage);
     let Ok(template) = Template::parse(&key.render()) else {
         return Ok(Decision::Execute {
             seal: None,
@@ -308,6 +309,7 @@ mod tests {
                 outputs: Vec::new(),
                 checkouts: Vec::new(),
                 reuse_fresh: false,
+                storage: Default::default(),
             },
             images: Images::with_download(|_, _, _, _, _| Ok(false)),
             caches: Vec::new(),
