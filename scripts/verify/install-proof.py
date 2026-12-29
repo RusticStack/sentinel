@@ -1149,6 +1149,14 @@ services:
         w.up(boot)
         self.retry(self.connected, 180)
         without_registry("a power cut that came long after the pull")
+        by_hand, mine = "sudo sentinel-worker podman", "localhost/by-hand:1"
+        w.ok(f"set -e; {by_hand} tag $({by_hand} images --quiet {self.args.images}/busybox | head -n 1) {mine}; {by_hand} save {mine} >by-hand.tar; {by_hand} rmi --all --force; sync; {by_hand} load <by-hand.tar")
+        boot = w.boot_id()
+        w.power("system_reset")
+        w.up(boot)
+        self.retry(self.connected, 180)
+        code, text = w.run(f"{by_hand} run --rm --network=none {mine} echo whole")
+        self.show("an image loaded by hand survives a power cut that comes at once", code == 0 and "whole" in text, text)
 
         runtime = "/run/user/$(id -u sentinel-worker)"
         w.run(f"sudo dd if=/dev/zero of={runtime}/fill bs=64k; df -k {runtime} | tail -n 1")

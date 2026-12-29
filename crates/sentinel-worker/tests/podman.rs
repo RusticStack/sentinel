@@ -1016,6 +1016,131 @@ fn an_image_that_was_new_at_a_power_cut_is_pulled_again_with_the_layers_it_share
     assert_eq!(images(), 1, "what was pulled since stays");
 }
 
+/// Seen with Podman 4.9.3 and 5.7: a call without the option unmounts what it does not know.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_container_that_lost_its_image_as_it_started_is_a_fault_of_the_machine_and_runs_no_step() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    let store = store_of_its_own(temp.path());
+    let podman::Store::Private { graph, run, .. } = &*store else {
+        unreachable!("a private store")
+    };
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let mut lost = 0;
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut plain = podman::command();
+                plain.arg("--root").arg(graph).arg("--runroot").arg(run);
+                let _ = plain.args(["--transient-store=false", "ps"]).output();
+            }
+        });
+        let _done = std::mem::DropGuard::new((), |()| {
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        for _ in 0..60 {
+            let attempt = AttemptId::new();
+            let ws = Workspace::create(temp.path(), attempt).unwrap();
+            let started = Container::start(
+                temp.path(),
+                WorkerId::new(),
+                attempt,
+                IMAGE,
+                Limits {
+                    cpu_millis: 500,
+                    memory_bytes: 64 << 20,
+                    pids: 32,
+                    disk_bytes: 0,
+                    lifetime_secs: 0,
+                },
+                ws.path(),
+                &[],
+                &store,
+                podman::Network::None,
+            );
+            match started {
+                Ok(container) => {
+                    let ended = container.exec(&sh("echo whole", 60), &[]).unwrap();
+                    assert_eq!(ended.stdout, b"whole\n", "{:?}", ended.code);
+                    container.destroy().unwrap();
+                }
+                Err(sentinel_worker::Error::Preparation(ref why))
+                    if why.contains("without its image") =>
+                {
+                    lost += 1;
+                }
+                Err(error) => panic!("{error}"),
+            }
+            if lost == 3 {
+                break;
+            }
+        }
+    });
+    assert!(lost > 0, "it never happened");
+}
+
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn an_image_loaded_by_hand_is_noted_until_it_is_on_the_disk() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    let store = store_of_its_own(temp.path());
+    let podman::Store::Private { graph, .. } = &*store else {
+        unreachable!("a private store")
+    };
+    let by_hand = |args: &[&str]| {
+        let args = Vec::from_iter(args.iter().map(std::ffi::OsString::from));
+        podman::run_by_hand(&store, &args).unwrap().success()
+    };
+    let image = store.image(IMAGE).into_owned();
+    let saved = temp.path().join("image.tar");
+    let saved = saved.to_str().unwrap();
+    assert!(by_hand(&["save", "--quiet", "--output", saved, &image]));
+    assert!(by_hand(&["rmi", "--all", "--force"]));
+    // The note of the pull would be there as well.
+    let notes = graph.join("sentinel-unwritten");
+    fs::remove_dir_all(&notes).unwrap();
+
+    let noted = format!("[ -n \"$(ls {})\" ]", notes.display());
+    assert!(by_hand(&["unshare", "sh", "-c", &noted]), "noted meanwhile");
+    assert!(by_hand(&["load", "--quiet", "--input", saved]));
+    assert_eq!(podman::stored(&store, graph).unwrap().images.len(), 1);
+    assert_eq!(fs::read_dir(&notes).unwrap().count(), 0);
+    assert!(!by_hand(&["load", "--input", "/nothing/here"]));
+    assert_eq!(fs::read_dir(&notes).unwrap().count(), 0);
+}
+
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn what_containers_left_that_cannot_be_removed_is_said_and_stops_no_start() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    let store = store_of_its_own(temp.path());
+    let podman::Store::Private { graph, .. } = &*store else {
+        unreachable!("a private store")
+    };
+    let recover = || {
+        sentinel_worker::recovery::recover(temp.path(), WorkerId::new())
+            .unwrap()
+            .0
+    };
+    assert_eq!(recover().layers_kept, None);
+    // Older than this boot, and the list that says whose it is cannot be read.
+    let lost = graph.join("overlay-containers").join("a".repeat(64));
+    fs::create_dir_all(&lost).unwrap();
+    let list = graph.join("overlay-containers/volatile-containers.json");
+    let _ = fs::remove_file(&list);
+    fs::create_dir(&list).unwrap();
+    fs::set_times(
+        &lost,
+        fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH),
+    )
+    .unwrap();
+    assert!(recover().layers_kept.is_some());
+    assert!(lost.exists());
+}
+
 #[test]
 #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn what_a_worker_from_before_left_in_the_database_on_the_disk_is_removed_and_the_owners_stays() {

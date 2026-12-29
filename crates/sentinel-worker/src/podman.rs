@@ -760,10 +760,27 @@ pub(crate) fn retire_database(worker: WorkerId, store: &Store) -> Result<usize> 
 /// Notes in `store` which layers it has, to be held while Podman may add some.
 pub(crate) fn note_new_layers(store: &Store) -> Result<Writing> {
     let graph = graph_of(store)?;
+    Ok(unwritten::note(&graph, &layers_in(&graph))?)
+}
+
+fn layers_in(graph: &Path) -> String {
     // No job waits for a list that cannot be read: then every layer counts as new.
-    let layers = listed(&graph, LAYERS).unwrap_or_default();
-    let known = Vec::from_iter(layers.iter().filter_map(|l| text(l, "id"))).join(" ");
-    Ok(unwritten::note(&graph, &known)?)
+    let layers = listed(graph, LAYERS).unwrap_or_default();
+    Vec::from_iter(layers.iter().filter_map(|l| text(l, "id"))).join(" ")
+}
+
+/// Runs a call of the operator that may bring an image, on the terminal it was given. Perhaps no registry has that
+/// image, so it is on the disk when this returns, although the disk then writes everybody's data first.
+pub fn run_by_hand(store: &Store, args: &[std::ffi::OsString]) -> Result<std::process::ExitStatus> {
+    let graph = graph_of(store)?;
+    let before = layers_in(&graph);
+    let note = unwritten::note(&graph, &before)?;
+    let status = podman_in(store).args(args).status()?;
+    if layers_in(&graph) != before {
+        rustix::fs::syncfs(std::fs::File::open(&graph)?).map_err(std::io::Error::from)?;
+    }
+    note.written()?;
+    Ok(status)
 }
 
 /// The stores in which a pod was made. Podman 4 builds an image of its own for the first one.
@@ -1616,6 +1633,33 @@ pub(crate) fn cgroup_of(pid: i32) -> Option<std::path::PathBuf> {
     cgroup.join("memory.events").exists().then_some(cgroup)
 }
 
+/// Fails when the first process of a container has an empty root. Podman without `--transient-store` takes the image away
+/// from a container it does not know while that starts, and the runtime then uses the directory below. The agent
+/// comes from a mount of its own and starts all the same, so every step would fail as if its command were missing.
+pub(crate) fn has_its_image(pid: i32) -> Result<()> {
+    match std::fs::read_to_string(format!("/proc/{pid}/mountinfo")) {
+        Ok(mounts) if lost_its_image(&mounts) => Err(Error::Preparation(
+            "the container started without its image: something calls Podman as the worker's account and not through \
+             `sentinel-worker podman`"
+                .into(),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The root of an overlay is `/`. That of a directory below one is its path.
+fn lost_its_image(mounts: &str) -> bool {
+    root_of(mounts)
+        .and_then(|root| root.split(' ').nth(3))
+        .is_some_and(|dir| dir.ends_with("/merged"))
+}
+
+fn root_of(mounts: &str) -> Option<&str> {
+    mounts
+        .lines()
+        .find(|line| line.split(' ').nth(4) == Some("/"))
+}
+
 /// Where the root of the process `pid` takes changes, as the kernel tells it: Podman takes 50 ms to answer that.
 fn layer_of(pid: i32) -> Option<std::path::PathBuf> {
     upper_dir(&std::fs::read_to_string(format!("/proc/{pid}/mountinfo")).ok()?)
@@ -1623,10 +1667,7 @@ fn layer_of(pid: i32) -> Option<std::path::PathBuf> {
 
 /// `None` too for a path that is escaped, or relative, as Podman gives it when an image has very many layers.
 fn upper_dir(mounts: &str) -> Option<std::path::PathBuf> {
-    let root = mounts
-        .lines()
-        .find(|line| line.split(' ').nth(4) == Some("/"))?;
-    let (_, source) = root.split_once(" - overlay ")?;
+    let (_, source) = root_of(mounts)?.split_once(" - overlay ")?;
     let dir = source
         .rsplit(' ')
         .next()?
@@ -1917,6 +1958,9 @@ impl Container {
         // The agent does nothing before it is asked to, so no step runs without them. A pod's are there already.
         if pod.is_none() {
             network.confine(init_pid, Some(cancel)).map_err(undone)?;
+        }
+        if let Some(pid) = init_pid {
+            has_its_image(pid).map_err(undone)?;
         }
         let layer = match init_pid.and_then(layer_of) {
             Some(layer) => layer,
@@ -2489,6 +2533,13 @@ mod tests {
         assert_eq!(upper_dir(&root("c1/diff")), None, "not from here");
         assert_eq!(upper_dir(&root("/a\\040b/diff")), None, "escaped");
         assert_eq!(upper_dir("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"), None);
+        assert!(!lost_its_image(&root("/s/overlay/c1/diff")));
+        assert!(!lost_its_image(
+            "1 0 8:1 /s/vfs/dir/c1 / rw - ext4 /dev/sda1 rw\n"
+        ));
+        assert!(lost_its_image(
+            "1 0 8:1 /s/overlay/c1/merged / rw - ext4 /dev/sda1 rw\n"
+        ));
     }
 
     /// Lines of Podman 5.7, with shorter names.
