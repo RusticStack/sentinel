@@ -62,7 +62,11 @@ Name the default branch exactly in the repository's [allowed refs](sources.md), 
 
 ## On another worker
 
-A worker that lacks a cache asks the controller, which keeps a copy of what workers stored. A cache in which only the times of files changed is not sent again for a day. That may take at most 5 seconds of a job, or a quarter of its timeout if that is less; past it the job starts without. Nothing needs to be set up. The copies count towards nobody's quota but are the first thing to go when an organization reaches its own.
+Each machine keeps the caches of its own jobs. The first job of a repository on a machine is cold; after that the machine has caches of its own. When a new lock file then gives a cache a new key, the machine that builds it first sends the controller a copy, and the others fetch that instead of starting cold.
+
+The controller takes a copy when another machine lacks what was stored and has used the same cache within the last 7 days: the same repository, trust, class, name, image and architecture. A machine that is drained, removed or away for more than a day does not count. A `dependencies` cache is copied once for each key, any other at most once an hour, and of one organization at most 36 GiB an hour. Which machine uses what is kept in the controller's memory: after a restart it takes no copy for a machine until that machine has stored the cache or looked for it again, so one more job there may be cold.
+
+The controller writes copies at 20 MB a second, all together, so that other programs on its disk do not notice; the job that stored the cache is long done by then. A cache that takes longer than 10 minutes at that speed, more than 12 GB, is not copied. Fetching a copy may take at most 5 seconds of a job, or a quarter of its timeout if that is less; past it the job starts without. Nothing needs to be set up. The copies count towards nobody's quota but are the first thing to go when an organization reaches its own.
 
 ## Reuse the result of a whole job
 
@@ -93,6 +97,8 @@ The run's page and `sentinel cache show` list each cache of a job: whether it wa
 | `unavailable` | It could not be read or fetched in time |
 
 A cache is stored after the job has its verdict. A job that `needs` that one on the same worker waits until its caches are stored, at most 10 minutes for all of them together; then it starts with what was stored before, or without. Any other job that finds no cache while the first is still being stored waits too, but no longer than a quarter of the time the steps of the storing job took: past that the wait could cost more than the cache saves.
+
+A job gives back its cores with the verdict, and its memory and disk when its caches are stored and its workspace is gone. A microVM that hands its caches over uses only the processor time that running jobs leave; storing them can take up to one core for each job that is being put away. A cache has 3 minutes plus one second for every 20 MB, and everything a job leaves has 30 minutes, the small caches first. One that takes longer is not stored, and for 6 hours the worker does not try it again; `sentinel cache show` then has `too_slow` for it. A faster disk helps, or a smaller cache.
 
 If the worker stops while it stores a cache, that cache is not kept and the verdict stands. The same goes for a microVM job that leaves a process which cannot be ended: the job's page then says that its caches are not stored.
 

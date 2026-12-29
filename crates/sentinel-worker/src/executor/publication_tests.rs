@@ -239,7 +239,6 @@ impl Bed {
         let image = format!("example.test/runner@sha256:{}", "0".repeat(64));
         self.executor.set_runner_policy(crate::runner::Policy {
             image: crate::runner::Image::parse(&image),
-            guard: crate::microvm::net::Guard::default(),
             sandbox: crate::runner::Sandbox::Container,
         });
         self.executor.ready.store(true, Ordering::Release);
@@ -426,9 +425,10 @@ fn an_artifact_the_controller_never_answered_is_closed_there_before_the_next_beg
     assert_eq!(*bed.controller.absent.lock().unwrap(), ["dist"]);
 }
 
-/// A hand-off that crosses the wire while the worker is not ready is refused whatever capacity the session stated.
+/// A hand-off that crosses the wire while the worker is not ready is refused whatever capacity the session stated, and so
+/// is one while the session's capacity includes what a job that does not end still holds.
 #[test]
-fn a_worker_that_is_not_ready_refuses_attempts_and_runners() {
+fn a_worker_refuses_attempts_and_runners_that_it_may_have_no_room_for() {
     let bed = attach(Controller::storing());
     bed.serve_runners();
     let taken = || {
@@ -454,6 +454,13 @@ fn a_worker_that_is_not_ready_refuses_attempts_and_runners() {
     bed.executor.ready.store(false, Ordering::Release);
     assert_eq!(taken(), (false, false));
     bed.executor.ready.store(true, Ordering::Release);
+    assert_eq!(taken(), (true, true));
+
+    let stuck = AttemptId::new();
+    live(&bed.executor, stuck);
+    let _ = bed.executor.state().live.get_mut(&stuck).unwrap().end();
+    assert_eq!(taken(), (false, false));
+    bed.executor.withhold();
     assert_eq!(taken(), (true, true));
 }
 

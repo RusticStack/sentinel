@@ -74,6 +74,7 @@ const SHOTS: Record<string, Shot> = {
   "repository-insights": { path: "/repositories/repo_app/insights", before: () => fake("history"), whole: true },
   menu: { path: "/", then: (page) => page.getByRole("button", { name: /Menu|dana/ }).click() },
   "run-failed": { path: `/runs/${FAILED}`, whole: true },
+  "run-cache-too-slow": { path: `/runs/${FAILED}/summary`, whole: true, before: () => fake("caches", { attempt: FAILED_ATTEMPT, caches: [{ name: "target", outcome: "hit", bytes: 9e9, publish: "too_slow" }, { name: "cargo", outcome: "hit", bytes: 734 << 20, publish: "sealed" }] }) },
   "run-live": { path: `/runs/${LIVE}`, whole: true },
   "run-asks": { path: `/runs/${LIVE}`, before: () => fake("approval", { rests: true }) },
   "run-asks-long": { path: `/runs/${LIVE}`, before: () => fake("approval", { ask: "Deploy_".repeat(28), not_author: true, secrets: [{ name: "DEPLOY_KEY", approval: "admins" }], inputs: [{ name: "target", value: "eu" }, { name: "note", value: "long_".repeat(200) }] }) },

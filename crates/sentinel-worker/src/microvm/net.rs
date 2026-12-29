@@ -11,9 +11,10 @@
 //!
 //! `pasta` (the same helper `--network pasta:--no-map-gw` uses for containers) is attached to the namespace
 //! from outside and forwards the namespace's outbound connections through the worker account's sockets. The
-//! namespace's nftables rules ([`Policy::rules`]) are what give the guest the container policy: it may open
-//! connections outward, but not to the host's own addresses, loopback, link-local and metadata addresses, or the
-//! controller's link endpoint, and it cannot speak IPv6 or reach the namespace itself.
+//! namespace's nftables rules ([`Policy::guest_rules`]) refuse the guest what [`Policy::container_rules`] refuse a
+//! container: the host's own addresses, loopback, link-local and metadata addresses, private networks the operator
+//! did not name, and the controller's link endpoint. Neither can speak IPv6, and a guest cannot reach the namespace
+//! itself.
 
 use std::{
     collections::BTreeSet,
@@ -22,6 +23,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use sentinel_link::address::Dialed;
@@ -40,111 +42,174 @@ pub const GUEST_MAC: &str = "06:00:0a:d3:00:02";
 
 /// What a sandbox granted egress may never reach, whatever the operator grants: the unspecified, loopback,
 /// link-local (which holds the cloud metadata endpoints 169.254.169.254 and 169.254.170.2), Alibaba Cloud's
-/// metadata address, the IETF protocol block (192.0.0.192 is a metadata address on some clouds), multicast,
-/// reserved and broadcast ranges. A runner container shares this list; only a guest adds its own link below.
-pub(crate) const ALWAYS_DENIED: [(Ipv4Addr, u8); 7] = [
-    (Ipv4Addr::new(0, 0, 0, 0), 8),
-    (Ipv4Addr::new(127, 0, 0, 0), 8),
-    (Ipv4Addr::new(169, 254, 0, 0), 16),
-    (Ipv4Addr::new(100, 100, 100, 200), 32),
-    (Ipv4Addr::new(192, 0, 0, 0), 24),
-    (Ipv4Addr::new(224, 0, 0, 0), 4),
-    (Ipv4Addr::new(240, 0, 0, 0), 4),
+/// metadata address, the IETF protocol block (192.0.0.192 is a metadata address on some clouds), the networks for
+/// measurements and examples, which only a local network can answer for, multicast, reserved and broadcast ranges.
+/// The third network for examples, 192.0.2.0/24, holds [`DNS`], which a container asks through the same rules.
+const ALWAYS_DENIED: [Net; 10] = [
+    Net(Ipv4Addr::new(0, 0, 0, 0), 8),
+    Net(Ipv4Addr::new(127, 0, 0, 0), 8),
+    Net(Ipv4Addr::new(169, 254, 0, 0), 16),
+    Net(Ipv4Addr::new(100, 100, 100, 200), 32),
+    Net(Ipv4Addr::new(192, 0, 0, 0), 24),
+    Net(Ipv4Addr::new(198, 18, 0, 0), 15),
+    Net(Ipv4Addr::new(198, 51, 100, 0), 24),
+    Net(Ipv4Addr::new(203, 0, 113, 0), 24),
+    Net(Ipv4Addr::new(224, 0, 0, 0), 4),
+    Net(Ipv4Addr::new(240, 0, 0, 0), 4),
 ];
 
-/// The tap's own network: the guest shares it with nothing, and it is refused inside that VM only.
-const VM_NET: (Ipv4Addr, u8) = (Ipv4Addr::new(10, 211, 0, 0), 30);
+/// Private networks, which hold what nobody meant to show to a job: the machines beside the worker, and the databases in
+/// the container networks of the worker itself. Closed but for what the operator names ([`Guard::private`]).
+const PRIVATE: [Net; 4] = [
+    Net(Ipv4Addr::new(10, 0, 0, 0), 8),
+    Net(Ipv4Addr::new(100, 64, 0, 0), 10),
+    Net(Ipv4Addr::new(172, 16, 0, 0), 12),
+    Net(Ipv4Addr::new(192, 168, 0, 0), 16),
+];
 
-/// A set of refused networks: the built-in ones, every address of the host itself (`/32`, because a sandbox
-/// reaching one reaches a service of the host) and whatever the caller adds, with an interval inside a wider
-/// refusal dropped because the set refuses overlapping intervals.
-pub(crate) fn denied_nets(
-    host_addresses: &[Ipv4Addr],
-    extra: impl IntoIterator<Item = (Ipv4Addr, u8)>,
-) -> BTreeSet<(u32, u8)> {
-    let mut nets: BTreeSet<(u32, u8)> = ALWAYS_DENIED
-        .iter()
-        .chain(extra.into_iter().collect::<Vec<_>>().iter())
-        .map(|(addr, prefix)| (u32::from(*addr), *prefix))
-        .collect();
-    nets.extend(host_addresses.iter().map(|addr| (u32::from(*addr), 32)));
-    let all: Vec<(u32, u8)> = nets.iter().copied().collect();
-    nets.retain(|&(addr, prefix)| {
-        !all.iter()
-            .any(|&(other, wider)| wider < prefix && addr & mask(wider) == other & mask(wider))
-    });
+/// How many private networks an operator can name.
+pub const MAX_PRIVATE: usize = 16;
+
+/// An IPv4 network, by its first address and the length of its prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Net(Ipv4Addr, u8);
+
+impl Net {
+    /// A private network as an operator writes it: `10.20.0.0/16`. `None` for anything that is not the whole of a
+    /// network inside a private range.
+    pub fn private(text: &str) -> Option<Net> {
+        let (addr, prefix) = text.split_once('/')?;
+        let net = Net(
+            addr.parse().ok()?,
+            prefix.parse().ok().filter(|p| *p <= 32)?,
+        );
+        let whole = u32::from(net.0) & !mask(net.1) == 0;
+        (whole && PRIVATE.iter().any(|range| range.holds(net))).then_some(net)
+    }
+
+    fn holds(self, other: Net) -> bool {
+        self.1 <= other.1 && u32::from(self.0) == u32::from(other.0) & mask(self.1)
+    }
+}
+
+/// `nets` without those that another one holds, because an nftables set refuses overlapping intervals.
+fn disjoint(nets: impl IntoIterator<Item = Net>) -> BTreeSet<Net> {
+    let mut nets: BTreeSet<Net> = nets.into_iter().collect();
+    let all: Vec<Net> = nets.iter().copied().collect();
+    nets.retain(|net| !all.iter().any(|other| other != net && other.holds(*net)));
     nets
 }
 
-/// The endpoints of `guard` a sandbox's sockets are refused by address and port; an IPv6 endpoint needs no
-/// rule because a sandbox this build makes has no IPv6.
-pub(crate) fn denied_endpoints(guard: &Guard) -> BTreeSet<(u32, u16)> {
-    guard
-        .link
-        .get()
-        .into_iter()
-        .filter_map(|endpoint| match endpoint {
-            SocketAddr::V4(v4) => Some((u32::from(*v4.ip()), v4.port())),
-            SocketAddr::V6(_) => None,
-        })
-        .collect()
-}
+/// The tap's own network: the guest shares it with nothing, and it is refused inside that VM only.
+const VM_NET: Net = Net(Ipv4Addr::new(10, 211, 0, 0), 30);
 
-/// The worker's own endpoints a guest must not reach, supplied by the operator's configuration.
+/// What the operator's grant leaves closed or opens, beyond the built-in refusals.
 #[derive(Clone, Debug, Default)]
 pub struct Guard {
     /// Where the worker found the controller when it last dialled. The IPv4 addresses are refused by address and
-    /// port; an IPv6 one needs no rule because a guest has no IPv6.
+    /// port; an IPv6 one needs no rule because no sandbox has IPv6.
     pub link: Dialed,
+    /// The private networks jobs may reach. They never open an address of the host itself.
+    pub private: Arc<[Net]>,
 }
 
-/// The destinations a granted guest is refused, as an nftables rule set.
+/// The destinations a sandbox granted egress is refused, as nftables rules for its own network namespace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
-    nets: BTreeSet<(u32, u8)>,
-    endpoints: BTreeSet<(u32, u16)>,
+    nets: BTreeSet<Net>,
+    private: BTreeSet<Net>,
+    endpoints: BTreeSet<(Ipv4Addr, u16)>,
 }
 
 impl Policy {
-    /// The built-in refusals, every address the host itself holds (a guest reaching one would reach a service
-    /// of the host through the worker account's sockets) and the worker's guarded endpoints.
+    /// The built-in refusals, every address the host itself holds (a sandbox reaching one would reach a service of the
+    /// host through the worker account's sockets) and what `guard` says.
     pub fn new(host_addresses: &[Ipv4Addr], guard: &Guard) -> Policy {
+        let host = host_addresses.iter().map(|addr| Net(*addr, 32));
         Policy {
-            nets: denied_nets(host_addresses, [VM_NET]),
-            endpoints: denied_endpoints(guard),
+            nets: disjoint(ALWAYS_DENIED.into_iter().chain(host)),
+            private: disjoint(guard.private.iter().copied()),
+            endpoints: guard
+                .link
+                .get()
+                .into_iter()
+                .filter_map(|endpoint| match endpoint {
+                    SocketAddr::V4(v4) => Some((*v4.ip(), v4.port())),
+                    SocketAddr::V6(_) => None,
+                })
+                .collect(),
         }
+    }
+
+    /// The sets the refusals name.
+    fn sets(&self, out: &mut String) {
+        let mut set = |name: &str, kind: &str, elements: &mut dyn Iterator<Item = String>| {
+            let _ = writeln!(out, "\tset {name} {{\n\t\ttype {kind}");
+            if !kind.contains(" . ") {
+                let _ = writeln!(out, "\t\tflags interval");
+            }
+            let elements = elements.collect::<Vec<_>>().join(", ");
+            // nft takes a set without the line, and none with an empty one.
+            if !elements.is_empty() {
+                let _ = writeln!(out, "\t\telements = {{ {elements} }}");
+            }
+            let _ = writeln!(out, "\t}}");
+        };
+        let net = |net: &Net| format!("{}/{}", net.0, net.1);
+        set("denied_nets", "ipv4_addr", &mut self.nets.iter().map(net));
+        set("private_nets", "ipv4_addr", &mut PRIVATE.iter().map(net));
+        set(
+            "granted_nets",
+            "ipv4_addr",
+            &mut self.private.iter().map(net),
+        );
+        set(
+            "denied_endpoints",
+            "ipv4_addr . inet_service",
+            &mut self
+                .endpoints
+                .iter()
+                .map(|(addr, port)| format!("{addr} . {port}")),
+        );
+    }
+
+    /// The refusals of traffic that `from` matches.
+    fn refusals(out: &mut String, from: &str) {
+        for refused in [
+            "ip daddr @denied_nets",
+            "ip daddr @private_nets ip daddr != @granted_nets",
+            "ip daddr . th dport @denied_endpoints",
+        ] {
+            let _ = writeln!(out, "\t\t{from} {refused} drop");
+        }
+    }
+
+    /// The script a container's namespace loads before anything of the job runs in it. The container's own sockets are
+    /// where its traffic is made, so the refusals are on output; loopback stays usable, for a job's tools and its
+    /// services listen there.
+    pub fn container_rules(&self) -> String {
+        const OUTPUT: &str =
+            "\tchain output {\n\t\ttype filter hook output priority filter; policy accept;\n";
+        const OUTWARD: &str = "oifname != \"lo\"";
+        let mut out = String::with_capacity(1536);
+        out.push_str("table ip sentinel_job {\n");
+        self.sets(&mut out);
+        out.push_str(OUTPUT);
+        Policy::refusals(&mut out, OUTWARD);
+        // The container has no IPv6 route of its own: nothing leaves except through loopback.
+        let _ = write!(
+            out,
+            "\t}}\n}}\ntable ip6 sentinel_job6 {{\n{OUTPUT}\t\t{OUTWARD} drop\n\t}}\n}}\n"
+        );
+        out
     }
 
     /// The nftables script the VM's namespace loads before the VMM starts: the guest's connections go outward
     /// through the namespace (masqueraded behind the namespace's own address) unless they are refused.
-    pub fn rules(&self) -> String {
-        let mut nets = String::new();
-        for (addr, prefix) in &self.nets {
-            if !nets.is_empty() {
-                nets.push_str(", ");
-            }
-            let _ = write!(nets, "{}/{}", Ipv4Addr::from(*addr), prefix);
-        }
-        let mut endpoints = String::new();
-        for (addr, port) in &self.endpoints {
-            if !endpoints.is_empty() {
-                endpoints.push_str(", ");
-            }
-            let _ = write!(endpoints, "{} . {}", Ipv4Addr::from(*addr), port);
-        }
+    pub fn guest_rules(&self) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "table ip sentinel_vm {{");
-        let _ = writeln!(out, "\tset denied_nets {{");
-        let _ = writeln!(out, "\t\ttype ipv4_addr");
-        let _ = writeln!(out, "\t\tflags interval");
-        let _ = writeln!(out, "\t\telements = {{ {nets} }}");
-        let _ = writeln!(out, "\t}}");
-        let _ = writeln!(out, "\tset denied_endpoints {{");
-        let _ = writeln!(out, "\t\ttype ipv4_addr . inet_service");
-        if !endpoints.is_empty() {
-            let _ = writeln!(out, "\t\telements = {{ {endpoints} }}");
-        }
-        let _ = writeln!(out, "\t}}");
+        self.sets(&mut out);
         // The namespace itself offers the guest nothing.
         let _ = writeln!(out, "\tchain input {{");
         let _ = writeln!(
@@ -164,12 +229,13 @@ impl Policy {
             out,
             "\t\tiifname \"{TAP}\" ip saddr {GUEST} ip daddr {DNS} meta l4proto {{ udp, tcp }} th dport 53 accept"
         );
-        // The first verdict ends the chain, so the refusals have to come before the accept that lets the rest out.
-        let _ = writeln!(out, "\t\tiifname \"{TAP}\" ip daddr @denied_nets drop");
         let _ = writeln!(
             out,
-            "\t\tiifname \"{TAP}\" ip daddr . th dport @denied_endpoints drop"
+            "\t\tiifname \"{TAP}\" ip daddr {}/{} drop",
+            VM_NET.0, VM_NET.1
         );
+        // The first verdict ends the chain, so the refusals have to come before the accept that lets the rest out.
+        Policy::refusals(&mut out, &format!("iifname \"{TAP}\""));
         let _ = writeln!(
             out,
             "\t\tiifname \"{TAP}\" oifname != \"{TAP}\" ip saddr {GUEST} accept"
@@ -238,6 +304,23 @@ pub fn host_addresses() -> io::Result<Vec<Ipv4Addr>> {
     out.sort();
     out.dedup();
     Ok(out)
+}
+
+/// What nft says of rules it does not take. It quotes the lines it means, and those have the addresses of the machine, of
+/// the controller and of the operator's networks, while whoever owns the job reads why it did not start.
+pub(crate) fn complaint(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let said: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.split_once("Error: "))
+        .map(|(_, what)| what)
+        .take(3)
+        .collect();
+    if said.is_empty() {
+        "nft refused them".to_owned()
+    } else {
+        said.join("; ")
+    }
 }
 
 /// The tools a VM with a network needs.
@@ -311,7 +394,11 @@ if [ -f "$dir/egress.nft" ]; then
 	ip addr add 10.211.0.1/30 dev vmtap
 	ip link set vmtap up
 	echo 1 > /proc/sys/net/ipv4/ip_forward
-	nft -f "$dir/egress.nft"
+	# Without the lines of the rules that nft quotes, see `complaint`.
+	if ! said=$(nft -f "$dir/egress.nft" 2>&1); then
+		printf '%s\n' "$said" | sed -n 's/^.*Error: /sentinel: the rules of the job'"'"'s network: /p' >&2
+		exit 1
+	fi
 fi
 jail_file() {
 	: > "$dir/$2"
@@ -360,9 +447,9 @@ exec </dev/null
 dir=$1
 shift
 if [ ! -f "$dir/uplink" ]; then
-	exec podman unshare unshare --mount --net --fork -- /bin/sh "$dir/netns.sh" "$dir" "$@"
+	exec podman --transient-store unshare unshare --mount --net --fork -- /bin/sh "$dir/netns.sh" "$dir" "$@"
 fi
-podman unshare unshare --mount --net --fork -- /bin/sh "$dir/netns.sh" "$dir" "$@" &
+podman --transient-store unshare unshare --mount --net --fork -- /bin/sh "$dir/netns.sh" "$dir" "$@" &
 inner=$!
 until [ -s "$dir/netns.pid" ]; do
 	if ! kill -0 "$inner" 2>/dev/null; then
@@ -431,19 +518,45 @@ mod tests {
                     "127.0.0.1:9001".parse().unwrap(),
                 ]
                 .into(),
+                private: [Net::private("10.20.0.0/16").unwrap()].into(),
             },
         )
     }
 
     #[test]
+    fn a_refused_rule_set_is_told_without_the_networks_in_it() {
+        // As nft 1.0.9 prints it.
+        let said = b"/dev/stdin:5:16-28: Error: conflicting intervals specified\n\t\telements = { 10.20.0.0/16, 10.20.1.0/24 }\n\t\t             ^^^^^^^^^^^^\n";
+        assert_eq!(complaint(said), "conflicting intervals specified");
+        assert_eq!(complaint(b"10.20.0.0/16\n"), "nft refused them");
+        assert!(NETNS_SCRIPT.contains("sed -n 's/^.*Error: /"));
+    }
+
+    #[test]
+    fn the_launcher_calls_podman_as_the_worker_does() {
+        let calls = LAUNCH_SCRIPT
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .filter(|words| words[0] == "podman")
+            .map(|words| words[1].to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(calls, ["--transient-store"; 2]);
+        assert!(crate::podman::GLOBAL.contains(&"--transient-store"));
+    }
+
+    #[test]
     fn the_built_in_refusals_cover_loopback_link_local_and_metadata() {
-        let rules = policy().rules();
+        let rules = policy().guest_rules();
         for net in [
             "0.0.0.0/8",
             "127.0.0.0/8",
             "169.254.0.0/16",
             "100.100.100.200/32",
             "192.0.0.0/24",
+            "198.18.0.0/15",
+            "198.51.100.0/24",
+            "203.0.113.0/24",
             "224.0.0.0/4",
             "240.0.0.0/4",
             "10.211.0.0/30",
@@ -454,7 +567,7 @@ mod tests {
 
     #[test]
     fn every_address_of_the_host_is_refused() {
-        let rules = policy().rules();
+        let rules = policy().guest_rules();
         assert!(rules.contains("192.168.7.20/32"), "{rules}");
         assert!(rules.contains("172.17.0.1/32"), "{rules}");
         // Loopback is refused as a whole, and an interval set takes no overlapping entries.
@@ -466,19 +579,88 @@ mod tests {
 
     #[test]
     fn a_network_inside_a_wider_refusal_is_not_listed_twice() {
-        let rules = Policy::new(
-            &[Ipv4Addr::new(169, 254, 1, 1), Ipv4Addr::new(10, 211, 0, 1)],
-            &Guard::default(),
-        )
-        .rules();
+        let rules = Policy::new(&[Ipv4Addr::new(169, 254, 1, 1)], &Guard::default()).guest_rules();
         assert!(!rules.contains("169.254.1.1/32"), "{rules}");
-        assert!(!rules.contains("10.211.0.1/32"), "{rules}");
-        assert!(rules.contains("169.254.0.0/16") && rules.contains("10.211.0.0/30"));
+        assert!(rules.contains("169.254.0.0/16"));
+    }
+
+    #[test]
+    fn a_private_network_is_named_whole_and_inside_a_private_range() {
+        for text in [
+            "10.20.0.0/16",
+            "172.16.0.0/12",
+            "192.168.7.20/32",
+            "100.64.0.0/10",
+        ] {
+            assert!(Net::private(text).is_some(), "{text}");
+        }
+        for text in [
+            "10.20.0.1/16",
+            "10.0.0.0/7",
+            "0.0.0.0/0",
+            "8.8.8.0/24",
+            "169.254.169.254/32",
+            "127.0.0.0/8",
+            "10.0.0.0",
+            "10.0.0.0/33",
+            "10.0.0.0/",
+            "fd00::/8",
+        ] {
+            assert!(Net::private(text).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn private_networks_are_refused_but_for_the_ones_that_were_named() {
+        for rules in [policy().guest_rules(), policy().container_rules()] {
+            let set = |name: &str| {
+                let set = rules.split(&format!("set {name} {{")).nth(1).unwrap();
+                set.split("\t}\n").next().unwrap().to_owned()
+            };
+            for net in [
+                "10.0.0.0/8",
+                "100.64.0.0/10",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+            ] {
+                assert!(set("private_nets").contains(net), "{rules}");
+            }
+            assert!(set("granted_nets").contains("{ 10.20.0.0/16 }"), "{rules}");
+            // What is named opens nothing of the host itself: its addresses are refused by a rule of their own.
+            assert!(set("denied_nets").contains("192.168.7.20/32"), "{rules}");
+            assert!(
+                rules.contains("ip daddr @private_nets ip daddr != @granted_nets drop"),
+                "{rules}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_container_is_refused_what_a_guest_is_and_keeps_its_own_loopback() {
+        let (container, guest) = (policy().container_rules(), policy().guest_rules());
+        let sets = |rules: &str| {
+            let from = rules.find("\tset ").unwrap();
+            rules[from..rules.find("\tchain ").unwrap()].to_owned()
+        };
+        assert_eq!(sets(&container), sets(&guest));
+        let refusals = |rules: &str, from: &str| {
+            let lines = rules.lines().filter(|line| line.contains(" @"));
+            let lines = lines.map(|line| line.trim().strip_prefix(from).unwrap().to_owned());
+            lines.collect::<Vec<_>>()
+        };
+        let refused = refusals(&container, "oifname != \"lo\" ");
+        assert_eq!(refused, refusals(&guest, "iifname \"vmtap\" "));
+        assert_eq!(refused.len(), 3);
+        assert!(!container.contains(" accept\n"), "{container}");
+        let v6 = container.split("table ip6").nth(1).unwrap();
+        assert!(v6.contains("\t\toifname != \"lo\" drop\n"), "{container}");
+        // The tap's network is a container's business only as far as every private one is.
+        assert!(!container.contains("10.211.0.0"), "{container}");
     }
 
     #[test]
     fn the_controller_link_is_refused_by_address_and_port() {
-        let rules = policy().rules();
+        let rules = policy().guest_rules();
         assert!(rules.contains("198.51.100.9 . 7443"), "{rules}");
         assert!(rules.contains("127.0.0.1 . 9001"), "{rules}");
         // A guest has no IPv6, so an IPv6 endpoint needs no entry (and none that nft could not parse).
@@ -491,7 +673,7 @@ mod tests {
 
     #[test]
     fn a_guest_forwards_outward_only_as_its_own_address_after_the_refusals() {
-        let rules = policy().rules();
+        let rules = policy().guest_rules();
         let line = |needle: &str| {
             rules
                 .lines()
@@ -515,7 +697,7 @@ mod tests {
 
     #[test]
     fn the_namespace_and_ipv6_are_closed_to_the_guest() {
-        let rules = policy().rules();
+        let rules = policy().guest_rules();
         assert_eq!(
             rules.matches("iifname \"vmtap\" drop").count(),
             2,
@@ -540,12 +722,12 @@ mod tests {
             ],
             &Guard::default(),
         );
-        assert_eq!(a.rules(), b.rules());
+        assert_eq!(a.guest_rules(), b.guest_rules());
     }
 
     #[test]
     fn a_policy_without_endpoints_has_an_empty_set_nft_accepts() {
-        let rules = Policy::new(&[], &Guard::default()).rules();
+        let rules = Policy::new(&[], &Guard::default()).guest_rules();
         let set = rules.split("set denied_endpoints").nth(1).unwrap();
         let set = set.split("chain input").next().unwrap();
         assert!(!set.contains("elements"), "{set}");

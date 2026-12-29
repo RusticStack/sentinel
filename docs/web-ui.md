@@ -38,7 +38,7 @@ No upload, stream or change passes through Next.js, so its limits on bodies and 
 | `/workers`, `/workers/{worker}` | Every worker the reader's organizations may use: state, load, version; for a platform administrator all of them, with isolation, limits, draining and removal |
 | `/workers/add` | One command that adds a machine, and its progress until the worker is connected |
 | `/organizations`, `/organizations/{name}` | The reader's organizations; for one: overview, repositories with their source and access (`/repositories?show=waiting` lists those that never ran and looks at the pipeline of each), GitHub sync, its [GitHub App](github-app.md), members and what each of them sees (`/members/{user}`), invitations, service accounts, secrets, storage with its limits and clean-ups, runners for GitHub Actions, activity |
-| `/platform` | For platform administrators: organizations, applications, registration and the domains that join by themselves, worker pools and placement, storage by organization and repository with its limits and clean-ups, backups, Git servers and runner labels, audit |
+| `/platform` | For platform administrators: organizations, applications, registration and the domains that join by themselves, worker pools and placement, storage by organization and repository with its limits and clean-ups, backups, Git servers and runner labels, audit, the last warnings and errors of the controller (`/platform/log`) |
 | `/account` | The account's address, password, authenticator app and recovery codes, GitHub link, the browsers it is signed in with, and the apps that act as it |
 | `/setup/github` | For platform administrators: the [GitHub App](github-app.md) that organizations without one of their own share. GitHub returns to `/setup/github/created` and `/setup/github/installed`, whoever set out |
 | `/login`, `/register`, `/forgot-password` | Password and GitHub sign-in (`/login?organization={code}` through the App of one organization); sign-up as the [registration policy](accounts.md#who-may-come-in) allows; who can set a new password |
@@ -56,6 +56,7 @@ A read that failed is shown as a failure with a way to try again, never as an em
 - **One-time links** carry their secret behind the `#`. The page takes it out of the address bar and spends it only when the person presses the button. Confirming an address takes the account's password, or a session of that account in this browser.
 - **An invitation** waits in the tab's session storage, for at most ten minutes, while the person signs in by password or on GitHub.
 - **Step-up** is one dialog for every page: a change goes through `withStepUp` (`src/components/form/step-up.tsx`), which asks for the [proof](accounts.md#confirm-it-is-you) only when the controller refuses for want of one, and then makes the change once more.
+- **What cannot be taken back** goes through two dialogs instead (`src/components/form/final.tsx`): what goes, then the name and the whole proof ([when](accounts.md#confirm-it-is-you)). The proof travels [in the request](api.md#the-last-step).
 - **Secrets shown once** stay in a dialog that closes only when the person says they are saved.
 - **Refusals** are told apart by `details.reason` ([API](api.md#errors)), never by the message.
 - **GitHub sign-in** that fails ends on a page of the controller. Its link leads to `/login`, which says what to do and keeps the page that was wanted.
@@ -88,7 +89,7 @@ The pages count the runs that the controller lists, at most 500 (`src/features/h
 
 ### Changes
 
-A page is rendered on the server; a form or a button on it sends its change straight to the controller (`useChange` in `src/components/form/use-change.ts`) and has the page read again. A refusal stands at the field it is about, or in the form or dialog it came from, and what was typed stays. What cannot be undone is asked first, with what it ends.
+A page is rendered on the server; a form or a button on it sends its change straight to the controller (`useChange` in `src/components/form/use-change.ts`) and has the page read again. A refusal stands at the field it is about, or in the form or dialog it came from, and what was typed stays. What cannot be undone is asked first, with what it ends, and twice where something is lost for good.
 
 - **Reason.** A platform administrator who changes people or access of an organization they do not administer gives a reason, once per visit to it (`src/features/organization/reason.tsx`).
 - **Secrets.** A secret's value is sent and never read. A command, an invitation link or a token that the controller tells once is only in the page that asked for it: not in the address, a cookie or the browser's storage.

@@ -2268,7 +2268,7 @@ impl Settling {
             .store
             .read(|c| dispatch::free_capacity(c, worker))
             .unwrap()
-            .cpu_millis
+            .memory_bytes
     }
 
     fn passed(&self) -> bool {
@@ -2277,11 +2277,32 @@ impl Settling {
 }
 
 #[test]
-fn a_verdict_starts_the_next_job_but_keeps_the_machine_until_the_worker_is_done_with_it() {
+fn a_verdict_frees_the_cores_and_the_worker_being_done_frees_the_rest() {
     let s = settling();
     assert!(s.passed());
     assert_eq!(state(&s.f, s.jobs[1]), JobState::Queued);
-    assert_eq!(s.free(), 0, "the machine is still busy with the first job");
+    let (worker, tenant) = (s.worker, s.f.tenant);
+    let held = || {
+        s.f.store
+            .read(|c| {
+                Ok((
+                    dispatch::free_capacity(c, worker)?,
+                    dispatch::held_by_tenant(c, worker, tenant)?,
+                    dispatch::reserved_on_host(c, worker)?,
+                    dispatch::held_by_worker(c)?.get(&worker).copied(),
+                ))
+            })
+            .unwrap()
+    };
+    let (free, tenants, host, ranked) = held();
+    let putting_away = Capacity {
+        cpu_millis: 0,
+        memory_bytes: 1 << 30,
+        disk_bytes: tenants.disk_bytes,
+    };
+    assert_eq!((free.cpu_millis, free.memory_bytes), (1_000, 0));
+    assert_eq!((tenants, host), (putting_away, putting_away));
+    assert_eq!(ranked, None);
     assert!(place(&s.f, s.worker, s.f.pool, at(1_500)).is_none());
 
     let (w, attempt, fence) = (s.worker, s.offer.attempt, s.offer.fence);
@@ -2305,7 +2326,7 @@ fn a_verdict_starts_the_next_job_but_keeps_the_machine_until_the_worker_is_done_
     assert_eq!(s.free(), 0);
     assert!(settled(fence));
     assert!(!settled(fence), "once");
-    assert_eq!(s.free(), 1_000);
+    assert_eq!(s.free(), 1 << 30);
     let tenant = s.f.tenant;
     let summary =
         s.f.store
@@ -2532,7 +2553,8 @@ fn a_job_that_never_began_runs_again_elsewhere_first_and_at_most_twice() {
             .unwrap();
     }
     assert_ne!(version(), before);
-    assert_eq!(fault(&told()), [Some("{\"a\":2}".to_owned()), None]);
+    let both = [2, 1].map(|n| Some(format!("{{\"a\":{n}}}")));
+    assert_eq!(fault(&told()), both);
     let reader = Principal::new(f.root, P::ALL, None, None);
     let root = f.root;
     f.store
@@ -2571,11 +2593,7 @@ fn a_job_that_never_began_runs_again_elsewhere_first_and_at_most_twice() {
         (ended.attempt, ended.attempt_number, ended.earlier.len()),
         (Some(third.attempt), 3, 2)
     );
-    assert_eq!(
-        fault(&ended),
-        [None, None],
-        "the job has a failure of its own"
-    );
+    assert_eq!(fault(&ended), both, "beside the job's own failure");
 
     // Somebody who asks for a rerun starts the count over.
     let (job, who) = (jobs[0], sentinel_core::UserId::new());
@@ -2823,7 +2841,7 @@ fn a_job_in_a_microvm_is_counted_with_all_its_vm_takes() {
         for _ in 0..2 {
             run(&f, &yaml, at(1_000));
         }
-        hold(&f, w, at(2_000));
+        let first = hold(&f, w, at(2_000));
         let free = f.store.read(|c| dispatch::free_capacity(c, w)).unwrap();
         assert_eq!(free.memory_bytes, takes - 1);
         assert!(place(&f, w, f.pool, at(2_001)).is_none(), "{takes}");
@@ -2841,6 +2859,31 @@ fn a_job_in_a_microvm_is_counted_with_all_its_vm_takes() {
             })
             .unwrap();
         assert!(place(&f, w, f.pool, at(2_002)).is_some(), "{takes}");
+
+        // The verdict gives back the cores alone: the VM is there until what the job left is put away.
+        let free = || f.store.read(|c| dispatch::free_capacity(c, w)).unwrap();
+        let busy = free();
+        let (attempt, fence) = (first.attempt, first.fence);
+        f.store
+            .writer()
+            .write(move |tx| {
+                for event in [
+                    Event::PreparationStarted,
+                    Event::StepsStarted,
+                    Event::FinalizationStarted,
+                ] {
+                    dispatch::report(tx, w, attempt, fence, event, None, at(2_100), None)?;
+                }
+                dispatch::verdict(tx, w, attempt, fence, Event::Passed, None, at(2_200))
+            })
+            .unwrap();
+        assert!(free().cpu_millis > busy.cpu_millis);
+        assert_eq!((busy.memory_bytes, free().memory_bytes), (0, 0));
+        f.store
+            .writer()
+            .write(move |tx| dispatch::settled(tx, w, attempt, fence, None, at(2_300)))
+            .unwrap();
+        assert_eq!(free().memory_bytes, takes);
     }
 }
 

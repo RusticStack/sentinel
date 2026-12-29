@@ -28,7 +28,7 @@ function Root({ id, name, host: { exposed }, onSaved }: { id: string; name: stri
       <div className="px-(--gutter) pb-4 text-muted-foreground">
         <p className="max-w-[72ch]">
           {exposed
-            ? "Caches, source and private images lie there sealed or not at all while no job of their organization runs. Jobs with caches start slower."
+            ? "Caches and source are encrypted there or not kept while no job of their organization runs, and private images are removed. The first job after a pause starts slower."
             : "Caches and source stay readable there between jobs, which is fastest. Say yes if anybody but you can get root. It then finishes its jobs, wipes what it keeps and takes the next one."}{" "}
           Root sees everything of a job while it runs, whatever you choose.
         </p>

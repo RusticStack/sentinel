@@ -1,7 +1,7 @@
 //! Why an attempt failed, in the few words a listing shows. Written once, when the attempt's log has been read, and
 //! gone with the log it was taken from.
 
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_core::{AttemptId, JobId, RunId, TenantId};
 
 use crate::{Error, Result};
@@ -31,6 +31,25 @@ pub fn record(
     ])?;
     Ok(())
 }
+
+/// What [`record`] wrote of one attempt.
+pub fn of_attempt(
+    conn: &Connection,
+    tenant: TenantId,
+    run: RunId,
+    attempt: AttemptId,
+) -> Result<Option<String>> {
+    Ok(conn
+        .prepare_cached(OF_ATTEMPT_SQL)?
+        .query_row(
+            params![run.as_bytes(), attempt.as_bytes(), tenant.as_bytes()],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub(crate) const OF_ATTEMPT_SQL: &str = "SELECT body FROM attempt_failures
+    WHERE run_id = ?1 AND attempt_id = ?2 AND tenant_id = ?3";
 
 /// A failed job of a run, with what is known of its newest attempt's failure.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1470,19 +1470,50 @@ fn the_start_route_is_limited_per_client() {
     let url = format!("{}/auth/github/start?return_to=%2Fdevice", d.base);
     let mut statuses = Vec::new();
     // The loopback proxy names one client; without the header every request would be a connection of its own.
-    for _ in 0..16 {
+    for _ in 0..40 {
         statuses.push(
             Browser::new(&d)
                 .request("GET", &url, None, &[("x-forwarded-for", "198.51.100.9")])
                 .status,
         );
     }
-    assert!(statuses[..10].iter().all(|s| *s == 303), "{statuses:?}");
+    assert!(statuses[..30].iter().all(|s| *s == 303), "{statuses:?}");
     assert!(statuses.contains(&429), "{statuses:?}");
     assert_eq!(
         count(&d, "SELECT count(*) FROM sign_in_states") as usize,
         statuses.iter().filter(|s| **s == 303).count()
     );
+}
+
+#[test]
+fn an_office_behind_one_address_signs_in_through_github_and_only_what_fails_is_slowed() {
+    let (d, _) = deployment(true);
+    let office = [("x-forwarded-for", "198.51.100.9")];
+    let there_and_back = |account: Account| {
+        d.github.sign_in_as(Some(account));
+        let mut browser = Browser::new(&d);
+        let ways = browser.request("GET", &format!("{}/api/v1/sign-in", d.base), None, &office);
+        assert_eq!(ways.status, 200, "{}", ways.text);
+        let start = format!("{}/auth/github/start?return_to=%2Fdevice", d.base);
+        let start = browser.request("GET", &start, None, &office);
+        assert_eq!(start.status, 303, "{}", start.text);
+        let to_github = start.header("location").unwrap().to_owned();
+        let back = browser.get(&to_github);
+        let back = back.header("location").unwrap().to_owned();
+        browser.cross_site = true;
+        browser.request("GET", &back, None, &office).status
+    };
+    for person in 0..14 {
+        assert_eq!(there_and_back(octo_github()), 200, "person {person}");
+    }
+    let nobody = || Account {
+        id: 6162,
+        login: "nobody".into(),
+        email: "nobody@example.com".into(),
+    };
+    let statuses: Vec<u16> = (0..14).map(|_| there_and_back(nobody())).collect();
+    assert!(statuses[..10].iter().all(|s| *s == 403), "{statuses:?}");
+    assert!(statuses.contains(&429), "{statuses:?}");
 }
 
 #[test]

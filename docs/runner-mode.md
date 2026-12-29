@@ -12,7 +12,7 @@ In a private repository the same risk remains if its Actions settings let workfl
 
 ## Set it up
 
-1. **Choose the classes.** Add the labels you want to serve to the setting `runners.classes` ([configuration](configuration.md#runner-classes)): `sentinel-<n>vcpu-ubuntu-2404`, or with `-arm` at the end. A class reserves its number of cores and 2 GiB of memory for each.
+1. **Choose the classes.** Add the labels you want to serve to the setting `runners.classes` ([configuration](configuration.md#runner-classes)): `sentinel-<n>vcpu-ubuntu-2404`, or with `-arm` at the end. A class reserves its number of cores and 2 GiB of memory for each, and in a microVM what [the VM takes](workers.md#limits-and-priority) as well.
 2. **Prepare workers.** In `worker.toml` of each machine that should serve them:
 
    ```toml
@@ -59,7 +59,7 @@ Jobs that seem to publish or deploy are left out of the preview until you name t
 
 - One runner, one job. Everything it wrote is removed with it, before the capacity is free again.
 - The runner is not root and has no access to the machine. A container may use 16 GiB of disk.
-- It reaches the internet, but not the worker itself, cloud metadata addresses or the controller. Other machines on your network, such as `10.0.0.0/8`, are reachable unless your firewall says otherwise. There is no IPv6.
+- It reaches the internet, but not the worker itself, cloud metadata addresses, the controller's port for workers, or private networks its owner did not [name](workers.md#private-networks). There is no IPv6.
 - The runner's registration is a credential for one job. It is never stored or logged.
 
 GitHub gives a job to any runner with a fitting label, so use the Sentinel label alone in `runs-on:`.

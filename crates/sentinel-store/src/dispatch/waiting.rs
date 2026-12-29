@@ -40,6 +40,31 @@ impl Machines {
     }
 }
 
+/// What goes before a job that would fit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum First {
+    /// For as long as the job has not waited for [`PATIENCE_MS`](super::PATIENCE_MS).
+    PullRequest,
+    /// A job that has waited longer than that, and for which room is kept.
+    Older,
+    /// A job of [`LARGE_JOB_CPU`](super::LARGE_JOB_CPU) or more that came before it.
+    Larger,
+}
+
+impl First {
+    fn text(self) -> &'static str {
+        const _: () = assert!(
+            super::PATIENCE_MS == 3 * 60 * 1000,
+            "the text says how long"
+        );
+        match self {
+            Self::PullRequest => "pull requests go first, until this job has waited for 3 minutes",
+            Self::Older => "room is kept for a job that has waited longer",
+            Self::Larger => "room is kept for a larger job that came first",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WaitReason {
     Dependency,
@@ -89,6 +114,8 @@ pub enum WaitReason {
     WorkerOffline(Machines),
     /// The organization's own jobs leave no connected worker that could run it the room.
     OwnJobs,
+    /// The same as [`FairnessHold`](Self::FairnessHold), and it is a job of the organization itself that goes first.
+    OwnFirst(First),
     /// Something else is ahead of it, which a reader who does not administer the platform is not told: what it is may be
     /// another organization's.
     FreeWorker,
@@ -96,7 +123,7 @@ pub enum WaitReason {
     Drain(Machines),
     /// The reasons from here on compare the organization with the others, and are for platform administrators.
     Capacity,
-    FairnessHold,
+    FairnessHold(First),
     LocalityWait,
     /// It was lost to a fault and rests before it runs again.
     RunsAgain,
@@ -287,7 +314,8 @@ impl WaitReason {
             Self::FreeWorker => "waiting for a free worker".into(),
             Self::Capacity => "the workers that could run it are busy".into(),
             Self::Drain(_) => "the workers that could run it are draining".into(),
-            Self::FairnessHold => "other work goes first, so that everybody gets a share".into(),
+            Self::FairnessHold(first) => first.text().into(),
+            Self::OwnFirst(first) => first.text().into(),
             Self::LocalityWait => "a worker that holds its caches is about to be free".into(),
             Self::RunsAgain => {
                 "a fault ended its last attempt, and it runs again in a moment".into()

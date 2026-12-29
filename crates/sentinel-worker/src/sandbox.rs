@@ -3,7 +3,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use sentinel_core::AttemptId;
@@ -11,7 +11,7 @@ use sentinel_pipeline::run::StepCommand;
 
 use crate::{
     Result, microvm,
-    podman::{self, Container, Exit, Store, Terminated},
+    podman::{self, Container, Exit, Footprint, Store, Terminated},
     process,
 };
 
@@ -91,16 +91,26 @@ impl Sandbox {
         }
     }
 
-    /// Copies `caches` to the host, which can take minutes. After an error none of them is whole.
+    /// What the sandbox still does leaves the processor to running jobs from here on.
+    pub fn yield_cpu(&self) {
+        match self {
+            Sandbox::Container(_) => {}
+            Sandbox::Vm(vm) => vm.yield_cpu(),
+        }
+    }
+
+    /// Copies `caches` to the host, one after the other until one fails or `until` has come, which can take minutes.
+    /// Returns how many are there whole.
     pub fn bring_caches(
         &self,
         workspace: &Path,
-        caches: &Caches,
+        caches: &[Caches],
         cancel: &AtomicBool,
-    ) -> Result<()> {
+        until: Instant,
+    ) -> usize {
         match self {
-            Sandbox::Container(_) => Ok(()),
-            Sandbox::Vm(vm) => vm.bring_caches(workspace, caches, cancel),
+            Sandbox::Container(_) => caches.len(),
+            Sandbox::Vm(vm) => vm.bring_caches(workspace, caches, cancel, until),
         }
     }
 
@@ -141,16 +151,37 @@ impl Sandbox {
     }
 
     pub fn destroy(self) -> Result<()> {
+        self.remove()
+    }
+
+    /// The same for a caller that tries again after an error.
+    pub(crate) fn remove(&self) -> Result<()> {
         match self {
             // The verdict stands and nothing of the job runs any more.
-            Sandbox::Container(c) => c.destroy_within(crate::podman::PATIENT_REMOVE_TIMEOUT),
-            Sandbox::Vm(vm) => vm.destroy(),
+            Sandbox::Container(c) => c.remove_known(crate::podman::PATIENT_REMOVE_TIMEOUT),
+            Sandbox::Vm(vm) => vm.remove(),
         }
     }
 
-    /// Watches the attempt's workspace and its job `/tmp` together against `limit` bytes while its steps run, when
-    /// the sandbox has no size bound of its own. A container's workspace and `/tmp` are bind mounts that rootless
-    /// Podman cannot bound, so the guard measures them ([`crate::quota`]); a microVM's disk is a scratch image of
+    /// What of a container takes memory, for who has to end it without this handle.
+    pub(crate) fn footprint(&self) -> Option<&Footprint> {
+        match self {
+            Sandbox::Container(c) => c.footprint(),
+            Sandbox::Vm(_) => None,
+        }
+    }
+
+    /// Ends what still runs, the services of the job too, and answers whether nothing takes memory any more. What is
+    /// not known counts as taken.
+    pub(crate) fn spent(&self) -> bool {
+        match self {
+            Sandbox::Container(c) => c.footprint().is_some_and(Footprint::spent),
+            Sandbox::Vm(vm) => vm.halt().is_ok(),
+        }
+    }
+
+    /// Watches the attempt's workspace, its job `/tmp` and what it changes in its system together against `limit` bytes while
+    /// its steps run, when the sandbox has no size bound of its own. Rootless Podman can bound none of them, so the guard measures them ([`crate::quota`]); a microVM's disk is a scratch image of
     /// exactly the declared size.
     pub fn guard_storage(&self, workspace: &Path, limit: u64) -> Option<crate::quota::Guard> {
         self.guard_storage_with(workspace, limit, None)
@@ -166,11 +197,28 @@ impl Sandbox {
     ) -> Option<crate::quota::Guard> {
         match self {
             Sandbox::Container(c) => {
-                let paths = storage_of(workspace, outputs);
+                let paths = self.storage(workspace, outputs);
                 Some(crate::quota::Guard::start(paths, limit, c.stopper()))
             }
             Sandbox::Vm(_) => None,
         }
+    }
+
+    /// The directories on the worker's disk that a container's steps write to.
+    pub(crate) fn storage(
+        &self,
+        workspace: &Path,
+        outputs: Option<std::path::PathBuf>,
+    ) -> Vec<std::path::PathBuf> {
+        let mut paths = vec![
+            workspace.to_path_buf(),
+            crate::workspace::tmp_beside(workspace),
+        ];
+        paths.extend(outputs);
+        if let Sandbox::Container(container) = self {
+            paths.extend(container.layer().map(Path::to_owned));
+        }
+        paths
     }
 
     pub fn attempt(&self) -> AttemptId {
@@ -181,18 +229,13 @@ impl Sandbox {
     }
 }
 
-/// The directories on the worker's disk that a container's steps write to.
-pub(crate) fn storage_of(
-    workspace: &Path,
-    outputs: Option<std::path::PathBuf>,
-) -> Vec<std::path::PathBuf> {
-    let mut paths = vec![
-        workspace.to_path_buf(),
-        crate::workspace::tmp_beside(workspace),
-        crate::workspace::var_tmp_beside(workspace),
-    ];
-    paths.extend(outputs);
-    paths
+/// [`Sandbox::spent`] by attempt, from another thread.
+pub(crate) fn spent(root: &Path, attempt: AttemptId, footprint: Option<&Footprint>) -> bool {
+    if microvm::exists(root, attempt) {
+        microvm::stop_named(root, attempt).is_ok()
+    } else {
+        footprint.is_some_and(Footprint::spent)
+    }
 }
 
 /// A cancel by attempt, from another thread: the VM if one exists for it, else the container.
@@ -209,21 +252,15 @@ pub fn terminate(
     }
 }
 
-/// Removes an attempt's sandbox by name: shutdown and lease loss.
-pub fn remove(root: &Path, attempt: AttemptId, store: &Store) -> Result<()> {
-    remove_within(root, attempt, store, podman::STOP_TIMEOUT)
-}
-
-/// The same with a limit for Podman, whose removals wait for each other.
-pub(crate) fn remove_within(
-    root: &Path,
-    attempt: AttemptId,
-    store: &Store,
-    limit: Duration,
-) -> Result<()> {
+/// Removes an attempt's sandbox by name. Podman gets its time, because its removals wait for each other.
+/// With `pod`, its services go too.
+pub fn remove(root: &Path, attempt: AttemptId, store: &Store, pod: bool) -> Result<()> {
     if microvm::exists(root, attempt) {
         microvm::remove_named(root, attempt)
+    } else if pod {
+        podman::remove_pod(&podman::pod_name(attempt), store)
     } else {
-        podman::remove_named_within(&format!("sentinel-{attempt}"), store, limit)
+        let name = format!("sentinel-{attempt}");
+        podman::remove_named_within(&name, store, podman::PATIENT_REMOVE_TIMEOUT)
     }
 }

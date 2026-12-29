@@ -871,6 +871,7 @@ fn a_caller_lists_only_the_tenants_it_belongs_to_and_the_platform_stays_closed()
         for path in [
             "/api/v1/admin/tenants",
             "/api/v1/admin/audit",
+            "/api/v1/admin/service-log",
             "/api/v1/admin/pools",
             "/api/v1/admin/policy",
             "/api/v1/admin/registrations",

@@ -14,7 +14,7 @@ use std::{
 
 use sentinel_core::{AttemptId, Event, Fence, UnixMillis};
 use sentinel_link::session::{
-    ArtifactCode, Executor as LinkExecutor, JobContext, Offer, Offered, Reporter,
+    ArtifactCode, Capacity, Executor as LinkExecutor, JobContext, Offer, Offered, Reporter,
 };
 use sentinel_pipeline::RunSpec;
 use sentinel_protocol::{
@@ -71,6 +71,15 @@ pub enum Notice {
     Wiped,
     /// It is not, so this machine takes no job; the worker tries again.
     WipeFailed(String),
+    /// On a machine where others have root a file of a tenant without a job is still open, so the tenant's directory
+    /// could not be locked.
+    StillReadable,
+    /// The machine is one where others have root, and its file system cannot encrypt.
+    KeepsNothing,
+    /// It can, but the kernel did not take a tenant's key, so this time nothing of the tenant is kept.
+    KeyRefused,
+    /// Containers here cannot be shown a cache through an overlay, so every job gets a copy of its own; and why.
+    CachesCopied(String),
     SpoolRefused {
         attempt: AttemptId,
         refused: Refused,
@@ -81,6 +90,8 @@ pub enum Notice {
     },
     CacheSwept(sentinel_cache::gc::GcStats),
     ImagesReclaimed(usize),
+    /// What a store holds is not known, so nothing of it goes, however full the disk is.
+    ImagesUnread(String),
     CostlyCacheHit {
         attempt: AttemptId,
         name: String,
@@ -101,11 +112,18 @@ pub enum Notice {
         left: usize,
         handed_back: usize,
     },
-    /// A tree an attempt left behind could not be removed (`what` is `workspace` or `sandbox`). The worker keeps
-    /// retrying while it runs; the notice comes once per attempt, not once per retry.
+    /// What an attempt left behind could not be removed (`what` is `workspace` or `sandbox`). The worker keeps
+    /// retrying while it runs. The notice comes once for a workspace, and once for each reason in a row for a sandbox.
     CleanupFailed {
         attempt: AttemptId,
         what: &'static str,
+        error: String,
+    },
+    /// Where the processes of an attempt's container are is not known, so only Podman can end it.
+    ContainerUnseen(AttemptId),
+    /// The sandbox of an attempt could not be removed for [`STUCK_AFTER`].
+    SandboxStuck {
+        attempt: AttemptId,
         error: String,
     },
     /// Workspaces that finished attempts left behind were removed while the worker ran.
@@ -223,6 +241,10 @@ pub const LEASE_GUARD: Duration = Duration::from_secs(5);
 const LEASE: Duration = Duration::from_millis(sentinel_protocol::limits::LEASE_MS as u64);
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How long a job that was to end at once may take before the controller is told what it still holds. That costs a
+/// session, and most are gone before.
+const WITHHOLD_AFTER: Duration = Duration::from_secs(5);
+
 /// The wait before a leftover the controller could not be told of is tried again.
 const ABANDON_RETRY: Duration = Duration::from_secs(1);
 pub const SPEC_RETRY: Duration = Duration::from_secs(10);
@@ -238,7 +260,31 @@ struct Live {
     /// The verdict is out: what still runs here is this worker's own cleanup, which no cancel and no lost lease is
     /// about.
     settling: bool,
+    /// Since when the controller may give its capacity to others although processes of it may still run here.
+    overdue: Option<Instant>,
+    /// What it asked for.
+    asked: Capacity,
+    /// What of its containers takes memory.
+    footprint: Option<podman::Footprint>,
     store: podman::Store,
+}
+
+impl Live {
+    /// Ends the job at once, whatever Podman does: it may wait for the lock of its store for longer than the lease has
+    /// left. The sandbox is still to be removed, from the store that is returned; a microVM ends with that. `None` when
+    /// somebody is at it already.
+    fn end(&mut self) -> Option<podman::Store> {
+        self.canceling = true;
+        self.cancel.store(true, Ordering::Release);
+        if let Some(footprint) = &self.footprint {
+            footprint.kill();
+        }
+        if self.overdue.is_some() {
+            return None;
+        }
+        self.overdue = Some(Instant::now());
+        Some(self.store.clone())
+    }
 }
 
 struct Awaiting {
@@ -541,6 +587,26 @@ struct State {
     /// Runner-mode leases this worker holds. A lease stays here until nothing of its sandbox is left, because
     /// the controller gives its capacity away once this worker stops naming it.
     runners: HashMap<[u8; 16], HeldRunner>,
+    /// The overdue attempts whose share the capacity of this session leaves out.
+    withheld: HashSet<AttemptId>,
+}
+
+impl State {
+    /// The controller places jobs by the capacity the session stated. While that includes what an overdue attempt still
+    /// holds, any offer may be for that room, and none says so.
+    fn overcommitted(&self) -> bool {
+        self.live
+            .iter()
+            .any(|(attempt, live)| live.overdue.is_some() && !self.withheld.contains(attempt))
+    }
+
+    fn takes_offers(&self) -> bool {
+        !self.draining
+            && self.cleaning == Cleaning::Done
+            && self.live.len() + self.awaiting.len() < MAX_LIST_ITEMS
+            && self.reporter.is_some()
+            && !self.overcommitted()
+    }
 }
 
 /// One ephemeral runner this worker has been given capacity for: the class reservation its offer
@@ -558,8 +624,35 @@ struct HeldRunner {
 /// The most runner leases one worker holds at once.
 const MAX_RUNNERS: usize = 16;
 
-/// How long a runner's sandbox that could not be removed waits for the next try.
-const SANDBOX_RETRY: Duration = Duration::from_secs(10);
+/// The first and the longest wait before the removal of a sandbox is tried again.
+const REMOVAL_RETRY_MIN: Duration = Duration::from_secs(1);
+const REMOVAL_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// How long a sandbox that cannot be removed is only this worker's own trouble.
+const STUCK_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// A sandbox whose removal failed: how it is found, and what was said about it.
+#[derive(Clone, Debug)]
+pub struct Stuck {
+    store: podman::Store,
+    /// Its container is in a pod, which goes with it.
+    pod: bool,
+    since: Instant,
+    reason: String,
+    told: bool,
+}
+
+impl Stuck {
+    pub(crate) fn new(store: podman::Store, pod: bool) -> Stuck {
+        Stuck {
+            store,
+            pod,
+            since: Instant::now(),
+            reason: String::new(),
+            told: false,
+        }
+    }
+}
 
 /// Overwrite a credential in place and keep the store from being optimised away.
 fn wipe(bytes: &mut Vec<u8>) {
@@ -667,7 +760,7 @@ pub struct Inner {
     images: Images,
     prefetch: crate::prefetch::Prefetcher,
     mirrors: Option<crate::checkout::Mirrors>,
-    vault: Arc<crate::vault::Vault>,
+    tenants: Arc<crate::tenants::Tenants>,
     spool: Arc<SpoolSpace>,
     admission_floor: std::sync::atomic::AtomicU64,
     measured_disk: std::sync::atomic::AtomicBool,
@@ -686,6 +779,7 @@ pub struct Inner {
     cache_bytes: std::sync::atomic::AtomicU64,
     cache_version: std::sync::atomic::AtomicU64,
     budgets: Mutex<StorageBudgets>,
+    image_sweep: Mutex<()>,
     image_swept: Mutex<Option<std::time::Instant>>,
     /// The last sweep left more images than the budget, because they were too fresh, or did not look.
     images_over: std::sync::atomic::AtomicBool,
@@ -694,13 +788,18 @@ pub struct Inner {
     leftover_reaping: std::sync::atomic::AtomicBool,
     /// Attempts whose leftover tree already raised a notice, so a tree that stays stuck does not repeat it.
     leftover_reported: Mutex<HashSet<AttemptId>>,
-    /// A sandbox removal failed since the last container pass, so a pass is worth its `podman ps`.
-    sandbox_leak: std::sync::atomic::AtomicBool,
+    /// Attempts whose sandbox is being removed, so that nobody else tries meanwhile.
+    removing: Mutex<HashSet<AttemptId>>,
+    removed: std::sync::Condvar,
+    /// Sandboxes that take no memory any more and could not be removed. The leftover pass tries them again.
+    stuck: Mutex<HashMap<AttemptId, Stuck>>,
     notify: Box<dyn Fn(Notice) + Send + Sync>,
     costs: sentinel_cache::CostBook,
     seals: Seals,
     /// Set before the worker is ready.
     overlays: std::sync::atomic::AtomicBool,
+    /// It was said that the caches of organizations are copied.
+    copies: std::sync::atomic::AtomicBool,
 }
 
 /// How often a publication that waits for a new session looks whether its attempt still counts.
@@ -718,6 +817,10 @@ const READY_RETRY_MIN: Duration = Duration::from_secs(1);
 const READY_RETRY_MAX: Duration = Duration::from_secs(60);
 
 const IMAGE_SWEEP_EVERY: Duration = Duration::from_secs(60);
+/// How long the removal of an image gives way to jobs that are being prepared.
+const CLEARING_PATIENCE: Duration = Duration::from_secs(30);
+/// Between the removals of two images.
+const CLEARING_PAUSE: Duration = Duration::from_secs(1);
 
 /// How often the worker retries the removal of trees that finished attempts left behind.
 const LEFTOVER_SWEEP_EVERY: Duration = Duration::from_secs(30);
@@ -821,6 +924,7 @@ impl Executor {
         notify: impl Fn(Notice) + Send + Sync + 'static,
         git_mirrors: bool,
     ) -> Result<Executor> {
+        crate::open_to_jobs(&root)?;
         for dir in [
             crate::workspace::WORKSPACES_DIR,
             crate::checkout::MIRRORS_DIR,
@@ -905,7 +1009,7 @@ impl Executor {
         let spool = SpoolSpace::new(root.clone(), DEFAULT_SPOOL_RESERVE, DEFAULT_SPOOL_QUOTA);
         let floor = admission_floor(crate::spool::filesystem_bytes(&root).unwrap_or(0));
         Executor(Arc::new(Inner {
-            vault: crate::vault::Vault::new(root.clone()),
+            tenants: crate::tenants::Tenants::new(root.clone()),
             root,
             worker,
             ready: AtomicBool::new(false),
@@ -932,6 +1036,7 @@ impl Executor {
                 exposed: None,
                 cleaning: Cleaning::Done,
                 runners: HashMap::new(),
+                withheld: HashSet::new(),
             }),
             admission_floor: std::sync::atomic::AtomicU64::new(floor),
             measured_disk: std::sync::atomic::AtomicBool::new(false),
@@ -945,16 +1050,20 @@ impl Executor {
             cache_bytes: std::sync::atomic::AtomicU64::new(0),
             cache_version: std::sync::atomic::AtomicU64::new(0),
             budgets: Mutex::new(StorageBudgets::default()),
+            image_sweep: Mutex::default(),
             image_swept: Mutex::new(None),
             images_over: std::sync::atomic::AtomicBool::new(false),
             leftover_swept: Mutex::new(None),
             watchdog: std::sync::OnceLock::new(),
             leftover_reaping: std::sync::atomic::AtomicBool::new(false),
             leftover_reported: Mutex::new(HashSet::new()),
-            sandbox_leak: std::sync::atomic::AtomicBool::new(false),
+            removing: Mutex::new(HashSet::new()),
+            removed: std::sync::Condvar::new(),
+            stuck: Mutex::new(HashMap::new()),
             costs: sentinel_cache::CostBook::new(),
             seals: Seals::default(),
             overlays: std::sync::atomic::AtomicBool::new(false),
+            copies: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -990,13 +1099,12 @@ impl Executor {
                 .drain()
                 .map(|(attempt, waiting)| (attempt, waiting.offer.fence))
                 .collect();
-            let live: Vec<(AttemptId, Cancel, podman::Store)> = state
+            let live: Vec<(AttemptId, Option<podman::Store>)> = state
                 .live
                 .iter_mut()
                 .map(|(attempt, live)| {
-                    live.canceling = true;
                     live.lost = !live.settling;
-                    (*attempt, Arc::clone(&live.cancel), live.store.clone())
+                    (*attempt, live.end())
                 })
                 .collect();
             (waiting, live, state.reporter.clone())
@@ -1010,17 +1118,12 @@ impl Executor {
                 }
             }
         }
-        for (_, cancel, _) in &live {
-            cancel.store(true, Ordering::Release);
-        }
-        let root = &self.root;
-        thread::scope(|scope| {
-            for (attempt, _, store) in &live {
-                scope.spawn(move || {
-                    let _ = crate::sandbox::remove(root, *attempt, store);
-                });
+        let ended = live.len();
+        for (attempt, store) in live {
+            if let Some(store) = store {
+                Inner::remove_beside(&self.0, attempt, store);
             }
-        });
+        }
         // A runner's sandbox gets the same grace: its lifetime bound is enforced from this process, so a
         // guest or container left behind once the worker exits would have none.
         let until = Instant::now() + grace;
@@ -1035,11 +1138,11 @@ impl Executor {
             }
             thread::sleep(Duration::from_millis(20));
         };
-        // What the last jobs left is still being sealed. The next start removes what does not make it.
-        self.vault
+        // What the last jobs left is still being locked. The next start locks what does not make it.
+        self.tenants
             .settle(until.saturating_duration_since(Instant::now()));
         (self.notify)(Notice::ShutDown {
-            ended: live.len() - left.min(live.len()),
+            ended: ended - left.min(ended),
             left: left + sandboxes,
             handed_back,
         });
@@ -1248,6 +1351,12 @@ impl Executor {
                     canceling: false,
                     lost: false,
                     settling: false,
+                    overdue: None,
+                    asked: Capacity {
+                        cpu_millis: offer.cpu_millis,
+                        memory_bytes: offer.memory_bytes,
+                    },
+                    footprint: None,
                     store: podman::Store::Shared,
                 },
             );
@@ -1259,7 +1368,7 @@ impl Executor {
             let state = self.state();
             (
                 state.prepare_hold.clone(),
-                state.network,
+                state.network.clone(),
                 state.runtime.clone(),
                 state.exposed == Some(true),
             )
@@ -1271,18 +1380,31 @@ impl Executor {
             .unwrap_or_else(|p| p.into_inner())
             .cache_bytes;
         // On an exposed machine the tenant's directory comes first: it is also what keeps the tenant's image store.
-        let open = if exposed {
-            self.vault.enter(&context.storage).map(Some)
+        let home = if exposed {
+            self.tenants.enter(&context.storage).map(Some)
         } else {
             Ok(None)
         };
+        if self.tenants.plain() {
+            (self.notify)(Notice::KeyRefused);
+        }
+        if let Ok(Some(home)) = &home
+            && let Some(tried) = home.overlays()
+        {
+            runtime.overlays = tried.is_ok();
+            if let Err(why) = tried
+                && !self.copies.swap(true, Ordering::AcqRel)
+            {
+                (self.notify)(Notice::CachesCopied(why.clone()));
+            }
+        }
         // Decided once: the cancel, stop, lease-loss and shutdown paths run podman against this store, so the
         // attempt must run in the same one. A store that cannot be prepared fails the attempt; it never falls back.
-        let prepared = open.map_err(crate::Error::from).and_then(|open| {
+        let prepared = home.map_err(crate::Error::from).and_then(|home| {
             let store = attempt::store_for(&self.root, &secret_bundle, &context.storage)?;
-            Ok((open, store))
+            Ok((home, store))
         });
-        let Ok((open, store)) = prepared else {
+        let Ok((home, store)) = prepared else {
             self.state().live.remove(&offer.attempt);
             logs.discard();
             self.send(
@@ -1307,11 +1429,11 @@ impl Executor {
             reuse_seal: None,
             reuse_fresh: context_fresh,
             cache_budget_bytes,
-            mirrors: match (&self.mirrors, &open) {
-                (Some(_), Some(open)) => open.mirrors().ok(),
+            mirrors: match (&self.mirrors, &home) {
+                (Some(_), Some(home)) => home.mirrors().ok(),
                 (mirrors, _) => mirrors.clone(),
             },
-            open,
+            home,
             prepare_hold,
             network,
             runtime,
@@ -1357,17 +1479,9 @@ impl Executor {
                     Ok((verdict, _)) => verdict,
                     Err(_) => {
                         cancel.store(true, Ordering::Release);
-                        if let Err(error) = crate::sandbox::remove_within(
-                            &executor.root,
-                            attempt,
-                            &store,
-                            podman::PATIENT_REMOVE_TIMEOUT,
-                        ) {
-                            executor.cleanup_failed(attempt, "sandbox", &error.to_string());
-                        }
+                        executor.remove_sandbox(attempt, store.clone());
                         if let Err(error) = crate::workspace::remove_attempt_dirs(
-                            &executor
-                                .root
+                            &job.home(&executor.root)
                                 .join(crate::workspace::WORKSPACES_DIR)
                                 .join(attempt.to_string()),
                         ) {
@@ -1411,6 +1525,8 @@ impl Executor {
                 drop(job);
                 executor.sweep_caches();
                 executor.clean();
+                // Last, because it gives way to jobs, and nothing else is to wait for that.
+                executor.sweep_images(executor.image_budget());
             });
         if spawned.is_err() {
             self.state().live.remove(&offer.attempt);
@@ -1445,9 +1561,11 @@ impl Inner {
                 return Some(retry);
             }
         };
-        inner
-            .overlays
-            .store(podman::mounts_overlays(&inner.root), Ordering::Release);
+        let overlays = podman::mounts_overlays(&inner.root);
+        inner.overlays.store(overlays.is_ok(), Ordering::Release);
+        if let Err(why) = overlays {
+            (inner.notify)(Notice::CachesCopied(why));
+        }
         inner.state().leftovers = leftovers;
         inner.ready.store(true, Ordering::Release);
         (inner.notify)(Notice::Ready { runtime, recovered });
@@ -1472,6 +1590,7 @@ impl Inner {
             .spawn(move || {
                 if let Some(inner) = watched.upgrade() {
                     inner.sweep_caches();
+                    inner.sweep_images(inner.image_budget());
                 }
             });
     }
@@ -1507,7 +1626,7 @@ impl Inner {
             && state.live.is_empty()
             && state.awaiting.is_empty()
             && state.starting.is_empty()
-            && self.vault.is_empty()
+            && self.tenants.is_empty()
     }
 
     /// Wipes what the machine may not keep, if that is due and no job is left that uses it.
@@ -1520,7 +1639,7 @@ impl Inner {
                 state.cleaning = Cleaning::Running;
                 state.exposed == Some(true)
             };
-            let wiped = self.vault.wipe(exposed);
+            let wiped = self.tenants.wipe(exposed);
             {
                 let mut state = self.state();
                 if state.cleaning == Cleaning::Running {
@@ -1561,7 +1680,7 @@ impl Inner {
         });
         wipe(&mut config);
         let removed = plan.destroy();
-        let mut gone = removed.is_ok();
+        let gone = removed.is_ok();
         (self.notify)(match (outcome, removed) {
             (Ok(exit), Ok(())) => Notice::RunnerEnded {
                 lease,
@@ -1582,27 +1701,131 @@ impl Inner {
             },
         });
         if !gone {
-            gone = self.remove_later(&plan);
+            self.until(&mut || {
+                let removed = plan.destroy();
+                if let Err(error) = &removed {
+                    (self.notify)(Notice::RunnerFailed {
+                        lease,
+                        error: format!("its sandbox is still there: {error}"),
+                    });
+                }
+                removed.is_ok()
+            });
         }
-        // What this process could not remove stays held: the next start removes it before it attaches.
-        if gone {
-            self.runner_gone(lease);
+        self.runner_gone(lease);
+    }
+
+    /// Tries `remove` until it says that this was enough, with longer and longer pauses. What a sandbox reserved stays
+    /// taken meanwhile. What is left when this process ends, the next start removes before it takes work.
+    fn until(&self, remove: &mut dyn FnMut() -> bool) {
+        let mut pause = REMOVAL_RETRY_MIN;
+        while !remove() {
+            let since = Instant::now();
+            // A worker that shuts down has little time left for it.
+            while since.elapsed()
+                < if self.state().draining {
+                    REMOVAL_RETRY_MIN
+                } else {
+                    pause
+                }
+            {
+                thread::sleep(Duration::from_millis(250));
+            }
+            pause = (pause * 2).min(REMOVAL_RETRY_MAX);
         }
     }
 
-    /// Tries to remove a runner's sandbox until it is gone or this worker shuts down.
-    fn remove_later(&self, plan: &crate::runner::Sandboxed) -> bool {
-        loop {
-            let until = Instant::now() + SANDBOX_RETRY;
-            while Instant::now() < until {
-                if self.state().draining {
-                    return plan.destroy().is_ok();
+    /// Only the holder removes the sandbox of this attempt. `None` when somebody else is at it and `wait` is false.
+    fn removal_of(&self, attempt: AttemptId, wait: bool) -> Option<impl Sized + '_> {
+        let removing = || self.removing.lock().unwrap_or_else(|p| p.into_inner());
+        let mut busy = removing();
+        while !busy.insert(attempt) {
+            if !wait {
+                return None;
+            }
+            busy = self.removed.wait(busy).unwrap_or_else(|p| p.into_inner());
+        }
+        Some(std::mem::DropGuard::new((), move |()| {
+            removing().remove(&attempt);
+            self.removed.notify_all();
+        }))
+    }
+
+    /// Says why a sandbox is still there, and again when it has been for long.
+    fn still_there(&self, attempt: AttemptId, stuck: &mut Stuck, error: &crate::Error) {
+        let error = error.to_string();
+        if stuck.reason != error {
+            self.cleanup_failed(attempt, "sandbox", &error);
+            stuck.reason.clone_from(&error);
+        }
+        if !stuck.told && stuck.since.elapsed() >= STUCK_AFTER {
+            stuck.told = true;
+            (self.notify)(Notice::SandboxStuck { attempt, error });
+        }
+    }
+
+    fn stuck(&self) -> std::sync::MutexGuard<'_, HashMap<AttemptId, Stuck>> {
+        self.stuck.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Tries once more to remove each sandbox that is left over.
+    fn reap_sandboxes(&self) {
+        let left = self.stuck().clone();
+        for (attempt, mut stuck) in left {
+            let Some(_only) = self.removal_of(attempt, false) else {
+                continue;
+            };
+            match crate::sandbox::remove(&self.root, attempt, &stuck.store, stuck.pod) {
+                Ok(()) => {
+                    self.stuck().remove(&attempt);
                 }
-                thread::sleep(Duration::from_millis(500));
+                Err(error) => {
+                    self.still_there(attempt, &mut stuck, &error);
+                    self.stuck().insert(attempt, stuck);
+                }
             }
-            if plan.destroy().is_ok() {
-                return true;
+        }
+    }
+
+    /// Removes the sandbox of an attempt by its name.
+    fn remove_sandbox(&self, attempt: AttemptId, store: podman::Store) {
+        let footprint = self
+            .state()
+            .live
+            .get(&attempt)
+            .and_then(|live| live.footprint.clone());
+        Report::remove(
+            self,
+            attempt,
+            Stuck::new(store.clone(), false),
+            &mut || crate::sandbox::remove(&self.root, attempt, &store, false),
+            &|| crate::sandbox::spent(&self.root, attempt, footprint.as_ref()),
+        );
+    }
+
+    /// Removes the sandbox of an attempt that [`Live::end`] has ended, on a thread of its own: the callers also watch the
+    /// leases of every other attempt. Without a thread it is tried once, and the next stop order tries again.
+    fn remove_beside(inner: &Arc<Inner>, attempt: AttemptId, store: podman::Store) {
+        let over = move |inner: &Inner| {
+            if let Some(live) = inner.state().live.get_mut(&attempt) {
+                live.overdue = None;
             }
+        };
+        let work = {
+            let (inner, store) = (Arc::clone(inner), store.clone());
+            move || {
+                inner.remove_sandbox(attempt, store);
+                over(&inner);
+            }
+        };
+        let spawned = thread::Builder::new()
+            .name(format!("sentinel-stop-{attempt}"))
+            .spawn(work);
+        if spawned.is_err() {
+            if let Err(error) = crate::sandbox::remove(&inner.root, attempt, &store, false) {
+                inner.cleanup_failed(attempt, "sandbox", &error.to_string());
+            }
+            over(inner);
         }
     }
 
@@ -1701,7 +1924,22 @@ impl Inner {
         }
     }
 
+    fn image_budget(&self) -> u64 {
+        let budgets = self.budgets.lock().unwrap_or_else(|p| p.into_inner());
+        budgets.image_bytes
+    }
+
     fn sweep_images(&self, budget: u64) {
+        self.sweep_stores(budget, &podman::Store::all(&self.root));
+    }
+
+    fn sweep_stores(&self, budget: u64, stores: &[podman::Store]) {
+        // One that gives way to jobs can take longer than the time until the next is due.
+        let _alone = match self.image_sweep.try_lock() {
+            Ok(alone) => alone,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
         {
             let mut swept = self.image_swept.lock().unwrap_or_else(|p| p.into_inner());
             if swept.is_some_and(|at| at.elapsed() < IMAGE_SWEEP_EVERY) {
@@ -1718,34 +1956,28 @@ impl Inner {
         let guest_total: u64 = guests.iter().map(|g| g.bytes).sum();
         let podman_budget = budget.saturating_sub(guest_total);
         let mut podman_left = 0u64;
+        let mut unread = None;
         // The runner image stays: in the store its containers start from, or as the disk its guests boot from.
         let runner = self
             .runner_policy
             .get()
             .and_then(|policy| Some((policy.sandbox, policy.image.as_ref()?.as_str())));
-        for store in podman::Store::all(&self.root) {
-            let Ok(images) = podman::list_images(&store) else {
-                continue;
-            };
-            let mut left: u64 = images.iter().map(|i| i.bytes).sum();
-            for id in self
-                .images
-                .reclaimable(&images, podman_budget, || match runner {
-                    Some((crate::runner::Sandbox::Container, image))
-                        if store == podman::Store::Shared =>
-                    {
-                        podman::image_id(&store, image)
-                    }
-                    _ => None,
-                })
-            {
-                if podman::remove_image(&store, &id) {
-                    removed += 1;
-                    left = left
-                        .saturating_sub(images.iter().find(|i| i.id == id).map_or(0, |i| i.bytes));
+        for store in stores {
+            let pinned = || match runner {
+                Some((crate::runner::Sandbox::Container, image))
+                    if *store == podman::Store::Shared =>
+                {
+                    podman::image_id(store, image)
                 }
+                _ => None,
+            };
+            match self.reclaim(store, podman_budget, pinned) {
+                Ok((gone, left)) => {
+                    removed += gone;
+                    podman_left = podman_left.max(left);
+                }
+                Err(error) => unread = Some(error.to_string()),
             }
-            podman_left = podman_left.max(left);
         }
         let over = crate::images::guest_overage(guest_total, podman_left, budget);
         let pinned = runner
@@ -1760,13 +1992,49 @@ impl Inner {
             }
         }
         self.images_over.store(
-            guests_left.saturating_add(podman_left) > budget,
+            unread.is_some() || guests_left.saturating_add(podman_left) > budget,
             Ordering::Release,
         );
+        if let Some(error) = unread {
+            (self.notify)(Notice::ImagesUnread(error));
+        }
         crate::microvm::sweep_guest_orphans(&self.root);
         if removed > 0 {
             (self.notify)(Notice::ImagesReclaimed(removed));
         }
+    }
+
+    /// Removes images from a store one at a time, each chosen by what is there and used just then. Podman holds the store's
+    /// lock while it deletes one, so between two of them there is room for the jobs. Returns how many went and what is left.
+    fn reclaim(
+        &self,
+        store: &podman::Store,
+        budget: u64,
+        pinned: impl Fn() -> Option<String>,
+    ) -> Result<(usize, u64)> {
+        let look = || podman::stored(store, &podman::graph_of(store)?);
+        let mut left = look()?.bytes();
+        let mut removed = 0;
+        let mut tried = HashSet::new();
+        while left > budget && tried.len() < crate::images::MAX_IMAGE_REMOVALS {
+            if !tried.is_empty() {
+                thread::sleep(CLEARING_PAUSE);
+            }
+            let Some(_turn) = podman::clearing(store, CLEARING_PATIENCE) else {
+                break;
+            };
+            let Ok(stored) = look() else { break };
+            left = stored.bytes();
+            let Some(id) = self.images.reclaimable(&stored, budget, &tried, &pinned) else {
+                break;
+            };
+            if podman::remove_image(store, &id) {
+                removed += 1;
+                left = look().map_or(left, |stored| stored.bytes());
+            }
+            tried.insert(id);
+        }
+        Ok((removed, left))
     }
 
     /// Whether images have to be looked at again although no attempt ends. A worker whose disk they fill is offered no
@@ -1799,11 +2067,13 @@ impl Inner {
             let _ = mirrors.sweep(budgets.mirror_bytes);
         }
         if self.state().exposed == Some(true) {
-            self.vault
-                .sweep_open(budgets.cache_bytes, budgets.mirror_bytes);
-            stats.estimated_bytes += self.vault.sweep(budgets.cache_bytes + budgets.mirror_bytes);
+            stats.estimated_bytes += self
+                .tenants
+                .sweep(budgets.cache_bytes, budgets.mirror_bytes);
+            if self.tenants.stuck() {
+                (self.notify)(Notice::StillReadable);
+            }
         }
-        self.sweep_images(budgets.image_bytes);
         if self
             .cache_bytes
             .swap(stats.estimated_bytes, std::sync::atomic::Ordering::Relaxed)
@@ -1826,12 +2096,8 @@ impl Inner {
         }
     }
 
-    /// Records a tree an attempt could not remove: one notice per attempt, and a container pass is armed.
+    /// Says what an attempt could not remove: a workspace once.
     fn cleanup_failed(&self, attempt: AttemptId, what: &'static str, error: &str) {
-        if what == "sandbox" {
-            self.sandbox_leak
-                .store(true, std::sync::atomic::Ordering::Release);
-        }
         let first = what != "workspace"
             || self
                 .leftover_reported
@@ -1907,15 +2173,22 @@ impl Inner {
         }
     }
 
-    /// Removes the workspaces and job `/tmp` directories of attempts that are no longer running, the directories
-    /// of runners that are not either, and the containers of both after a failed removal. Notices name what of an
-    /// attempt could not be removed, once.
+    /// Removes the workspaces and job `/tmp` directories of attempts that are no longer running, the directories of
+    /// runners that are not either, and the sandboxes that are left over.
+    /// Notices name what of an attempt could not be removed, once.
     fn reap_leftovers(&self) {
-        let Ok(reaped) =
-            crate::workspace::reap_leftovers(&self.root, |attempt| self.is_active(attempt))
-        else {
+        let reap = |home: &std::path::Path| {
+            crate::workspace::reap_leftovers(home, |attempt| self.is_active(attempt))
+        };
+        let Ok(mut reaped) = reap(&self.root) else {
             return;
         };
+        for home in self.tenants.open() {
+            if let Ok(more) = reap(home.dir()) {
+                reaped.removed += more.removed;
+                reaped.failed.extend(more.failed);
+            }
+        }
         if reaped.removed > 0 {
             (self.notify)(Notice::WorkspacesReaped(reaped.removed));
         }
@@ -1927,74 +2200,39 @@ impl Inner {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|attempt| reaped.failed.iter().any(|(failed, _)| failed == attempt));
-        self.reap_containers();
+        self.reap_sandboxes();
         crate::runner::reap_dirs(&self.root, |lease| self.is_runner_active(lease));
-    }
-
-    /// Removes the containers of finished attempts and runners that an earlier removal failed to remove: an exited
-    /// container pins its image, so image reclaim would skip it for good. Costs a `podman ps` only after such
-    /// a failure.
-    fn reap_containers(&self) {
-        use std::sync::atomic::Ordering::{AcqRel, Release};
-        if !self.sandbox_leak.swap(false, AcqRel) {
-            return;
-        }
-        let mut clean = true;
-        for store in podman::Store::all(&self.root) {
-            let Ok(names) = podman::names_in(self.worker, &store) else {
-                clean = false;
-                continue;
-            };
-            for name in names {
-                // Listed before asked about, as for workspaces: a container of an attempt that is not active
-                // when asked belongs to no step in progress.
-                let active = match podman::attempt_of(&name) {
-                    Some(attempt) => self.is_active(attempt),
-                    None => crate::runner::lease_of(&name)
-                        .is_some_and(|lease| self.is_runner_active(lease)),
-                };
-                if active {
-                    continue;
-                }
-                clean &= podman::remove_named_within(&name, &store, podman::PATIENT_REMOVE_TIMEOUT)
-                    .is_ok();
-            }
-        }
-        if !clean {
-            self.sandbox_leak.store(true, Release);
-        }
     }
 
     /// Ends every attempt once no renewal came in time, before the controller can expire them, so a job never runs in
     /// two places. The controller settles them by expiry; a report from here would be stale.
-    fn watch_lease(&self) {
-        let lost: Vec<(AttemptId, Cancel, podman::Store)> = {
+    fn watch_lease(self: &Arc<Self>) {
+        let lost: Vec<(AttemptId, Option<podman::Store>)> = {
             let mut state = self.state();
             let Some(deadline) = state.lease_deadline else {
                 return;
             };
-            if Instant::now() < deadline || state.live.values().all(|live| live.settling) {
+            let covered = |live: &Live| !live.settling && !live.lost;
+            if Instant::now() < deadline || !state.live.values().any(covered) {
                 return;
             }
             state.lease_deadline = None;
             state
                 .live
                 .iter_mut()
-                .filter(|(_, live)| !live.settling)
+                .filter(|(_, live)| covered(live))
                 .map(|(id, live)| {
-                    live.canceling = true;
                     live.lost = true;
-                    (*id, Arc::clone(&live.cancel), live.store.clone())
+                    (*id, live.end())
                 })
                 .collect()
         };
-        for (attempt, cancel, store) in &lost {
-            cancel.store(true, Ordering::Release);
-            let _ = crate::sandbox::remove(&self.root, *attempt, store);
+        (self.notify)(Notice::LeaseLost(lost.iter().map(|(a, _)| *a).collect()));
+        for (attempt, store) in lost {
+            if let Some(store) = store {
+                Inner::remove_beside(self, attempt, store);
+            }
         }
-        (self.notify)(Notice::LeaseLost(
-            lost.into_iter().map(|(a, _, _)| a).collect(),
-        ));
     }
 
     /// How long nothing can need the watchdog: until the next leftover pass, unless there is a job or a wipe to watch.
@@ -2188,6 +2426,43 @@ impl Report for Inner {
     fn cleanup_failed(&self, attempt: AttemptId, what: &'static str, error: &str) {
         Inner::cleanup_failed(self, attempt, what, error);
     }
+    fn remove(
+        &self,
+        attempt: AttemptId,
+        mut stuck: Stuck,
+        remove: &mut dyn FnMut() -> Result<()>,
+        spent: &dyn Fn() -> bool,
+    ) {
+        let _only = self.removal_of(attempt, true);
+        self.until(&mut || {
+            let Err(error) = remove() else {
+                // The container alone is not its pod.
+                self.stuck()
+                    .retain(|left, known| *left != attempt || (known.pod && !stuck.pod));
+                return true;
+            };
+            self.still_there(attempt, &mut stuck, &error);
+            let spent = spent();
+            if spent {
+                self.stuck()
+                    .entry(attempt)
+                    .and_modify(|known| known.pod |= stuck.pod)
+                    .or_insert_with(|| stuck.clone());
+            }
+            spent
+        });
+    }
+    fn runs_in(&self, attempt: AttemptId, footprint: Option<podman::Footprint>) {
+        let Some(footprint) = footprint else {
+            return (self.notify)(Notice::ContainerUnseen(attempt));
+        };
+        if let Some(live) = self.state().live.get_mut(&attempt) {
+            live.footprint = Some(footprint);
+            if live.overdue.is_some() {
+                let _ = live.end();
+            }
+        }
+    }
     fn storage_unmeasured(&self, attempt: AttemptId, unreadable: bool, timed_out: bool) {
         (self.notify)(Notice::StorageUnmeasured {
             attempt,
@@ -2280,16 +2555,8 @@ impl Inner {
         let policy = policy.ok_or_else(|| unusable("no policy"))?;
         let image = policy.image.as_ref().ok_or_else(|| unusable("no image"))?;
         match policy.sandbox {
-            Sandbox::Container => Plan::new(
-                &self.root,
-                self.worker,
-                lease,
-                image,
-                limits,
-                network,
-                &policy.guard,
-            )
-            .map(Sandboxed::Container),
+            Sandbox::Container => Plan::new(&self.root, self.worker, lease, image, limits, network)
+                .map(Sandboxed::Container),
             Sandbox::Microvm => {
                 let setup = setup.ok_or_else(|| unusable("no microVM setup"))?;
                 guest::Plan::new(
@@ -2478,6 +2745,44 @@ impl LinkExecutor for Executor {
         self.ready.load(Ordering::Acquire)
     }
 
+    fn withhold(&self) -> Capacity {
+        let mut state = self.state();
+        let overdue: Vec<(AttemptId, Capacity)> = state
+            .live
+            .iter()
+            .filter(|(_, live)| live.overdue.is_some())
+            .map(|(attempt, live)| (*attempt, live.asked))
+            .collect();
+        state.withheld = overdue.iter().map(|(attempt, _)| *attempt).collect();
+        drop(state);
+        overdue
+            .into_iter()
+            .fold(Capacity::default(), |sum, (attempt, asked)| Capacity {
+                cpu_millis: sum.cpu_millis.saturating_add(asked.cpu_millis),
+                memory_bytes: sum.memory_bytes.saturating_add(
+                    if crate::microvm::exists(&self.root, attempt) {
+                        sentinel_protocol::microvm::reserved_bytes(asked.memory_bytes)
+                    } else {
+                        asked.memory_bytes
+                    },
+                ),
+            })
+    }
+
+    fn withholds_otherwise(&self) -> bool {
+        let state = self.state();
+        let since = |attempt| state.live.get(attempt).and_then(|live| live.overdue);
+        state
+            .withheld
+            .iter()
+            .any(|attempt| since(attempt).is_none())
+            || state.live.iter().any(|(attempt, live)| {
+                live.overdue
+                    .is_some_and(|since| since.elapsed() >= WITHHOLD_AFTER)
+                    && !state.withheld.contains(attempt)
+            })
+    }
+
     fn availability(&self) -> Option<(u64, sentinel_protocol::negotiate::Availability)> {
         let version = self.images.version().wrapping_add(
             self.cache_version
@@ -2510,7 +2815,7 @@ impl LinkExecutor for Executor {
     }
 
     fn exposed(&self, exposed: bool) {
-        let unclean = self.vault.unclean(exposed);
+        let unclean = self.tenants.unclean(exposed);
         {
             let mut state = self.state();
             let before = state.exposed.replace(exposed);
@@ -2527,6 +2832,9 @@ impl LinkExecutor for Executor {
                 // Taken back before it began.
                 state.cleaning = Cleaning::Done;
             }
+        }
+        if exposed && !self.tenants.encrypts() {
+            (self.notify)(Notice::KeepsNothing);
         }
         Inner::spawn_cleaning(&self.0);
         self.wake_watchdog();
@@ -2557,7 +2865,11 @@ impl LinkExecutor for Executor {
         if state.runners.contains_key(&lease.lease) {
             return true;
         }
-        if state.draining || state.runners.len() >= MAX_RUNNERS || state.reporter.is_none() {
+        if state.draining
+            || state.runners.len() >= MAX_RUNNERS
+            || state.reporter.is_none()
+            || state.overcommitted()
+        {
             return false;
         }
         // A microVM runner on a worker whose microVM setup is absent or failed its check would be
@@ -2588,7 +2900,7 @@ impl LinkExecutor for Executor {
         let cancel = Arc::new(AtomicBool::new(false));
         let planned = {
             let mut state = self.state();
-            let (network, setup) = (state.network, state.runtime.microvm.clone());
+            let (network, setup) = (state.network.clone(), state.runtime.microvm.clone());
             let draining = state.draining;
             match state.runners.get_mut(&lease) {
                 // Not held any more, or already spent: a second configuration starts nothing.
@@ -2672,11 +2984,7 @@ impl LinkExecutor for Executor {
         if state.live.contains_key(&offer.attempt) || state.awaiting.contains_key(&offer.attempt) {
             return true;
         }
-        if state.draining
-            || state.cleaning != Cleaning::Done
-            || state.live.len() + state.awaiting.len() >= MAX_LIST_ITEMS
-            || state.reporter.is_none()
-        {
+        if !state.takes_offers() {
             return false;
         }
         drop(state);
@@ -2698,11 +3006,7 @@ impl LinkExecutor for Executor {
             return false;
         }
         let state = self.state();
-        if state.draining
-            || state.cleaning != Cleaning::Done
-            || state.live.len() + state.awaiting.len() >= MAX_LIST_ITEMS
-            || state.reporter.is_none()
-        {
+        if !state.takes_offers() {
             return false;
         }
         self.await_spec(state, offer.clone());
@@ -2730,9 +3034,9 @@ impl LinkExecutor for Executor {
             let waiting = state.awaiting.remove(&attempt).is_some();
             let live = state
                 .live
-                .get(&attempt)
+                .get_mut(&attempt)
                 .filter(|live| !live.settling)
-                .map(|l| (Arc::clone(&l.cancel), l.store.clone()));
+                .map(Live::end);
             let settling = state.live.contains_key(&attempt) && live.is_none();
             let only = settling || (confirmed && !waiting && live.is_none());
             (live, only)
@@ -2740,20 +3044,8 @@ impl LinkExecutor for Executor {
         if confirmed_only {
             return;
         }
-        // Removed on a thread of its own: this one also renews the leases of every other attempt.
-        if let Some((cancel, store)) = live {
-            cancel.store(true, Ordering::Release);
-            let spawned = thread::Builder::new()
-                .name(format!("sentinel-stop-{attempt}"))
-                .spawn({
-                    let (store, root) = (store.clone(), self.root.clone());
-                    move || {
-                        let _ = crate::sandbox::remove(&root, attempt, &store);
-                    }
-                });
-            if spawned.is_err() {
-                let _ = crate::sandbox::remove(&self.root, attempt, &store);
-            }
+        if let Some(store) = live.flatten() {
+            Inner::remove_beside(&self.0, attempt, store);
         }
         (self.notify)(Notice::Stopped(attempt));
     }
@@ -2794,10 +3086,19 @@ impl LinkExecutor for Executor {
                     }
                     // Nothing was signalled, for one because a step was still starting: the next heartbeat names the
                     // attempt again, and that cancel has to try again.
-                    Ok(podman::Terminated::Gone) | Err(_) => {
+                    Ok(podman::Terminated::Gone) => {
                         if let Some(live) = executor.state().live.get_mut(&attempt) {
                             live.canceling = false;
                         }
+                    }
+                    // It had its time to end by itself.
+                    Err(error) => {
+                        executor.cleanup_failed(attempt, "sandbox", &error.to_string());
+                        executor.remove_sandbox(attempt, store);
+                        (executor.notify)(Notice::Canceled {
+                            attempt,
+                            forced: true,
+                        });
                     }
                 }
             });
@@ -2812,7 +3113,10 @@ impl LinkExecutor for Executor {
         let state = self.state();
         state
             .live
-            .keys()
+            .iter()
+            // Named again, a lost attempt would get its lease back and its job would look as if it ran.
+            .filter(|(_, live)| !live.lost)
+            .map(|(attempt, _)| attempt)
             .chain(state.awaiting.keys())
             .chain(state.unconfirmed.keys())
             .copied()
@@ -3241,7 +3545,7 @@ mod tests {
 /// The executor without a Podman: enough of it to exercise its own bookkeeping.
 #[cfg(test)]
 mod bookkeeping_tests {
-    use std::path::Path;
+    use std::{path::Path, sync::atomic::AtomicUsize};
 
     use super::*;
     use sentinel_core::{JobId, RepoId, RunId, TenantId};
@@ -3255,7 +3559,7 @@ mod bookkeeping_tests {
     #[test]
     fn a_worker_full_of_fresh_images_looks_again_though_it_gets_no_job() {
         let root = tempfile::tempdir().unwrap();
-        let (executor, _) = executor(root.path());
+        let (executor, notices) = executor(root.path());
         let images = root.path().join(crate::microvm::DIR).join("images");
         std::fs::create_dir_all(&images).unwrap();
         let marker = images.join(format!("{}.json", "a".repeat(32)));
@@ -3267,7 +3571,7 @@ mod bookkeeping_tests {
         let later = |by: Duration| {
             *executor.image_swept.lock().unwrap() = Instant::now().checked_sub(by);
         };
-        executor.sweep_images(1);
+        executor.sweep_stores(1, &[]);
         assert!(marker.exists(), "an attempt may be about to boot from it");
         assert!(!executor.images_due(), "it is as fresh as before");
         later(crate::images::IMAGE_KEEP);
@@ -3281,7 +3585,7 @@ mod bookkeeping_tests {
             .set_modified(std::time::SystemTime::now() - crate::images::IMAGE_KEEP)
             .unwrap();
         later(crate::images::IMAGE_KEEP);
-        executor.sweep_images(1);
+        executor.sweep_stores(1, &[]);
         assert!(!marker.exists());
         later(crate::images::IMAGE_KEEP);
         assert!(
@@ -3291,9 +3595,92 @@ mod bookkeeping_tests {
 
         // A sweep that came too soon to look does not know.
         later(Duration::ZERO);
-        executor.sweep_images(1);
+        executor.sweep_stores(1, &[]);
         later(crate::images::IMAGE_KEEP);
         assert!(executor.images_due());
+
+        // Neither does one that cannot read a store.
+        let file = root.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let broken = podman::Store::Private {
+            graph: file.join("graph"),
+            run: file.join("run"),
+            names: None,
+        };
+        executor.sweep_stores(u64::MAX, &[broken]);
+        later(crate::images::IMAGE_KEEP);
+        assert!(executor.images_due());
+        let told = notices.lock().unwrap();
+        assert!(
+            told.iter().any(|n| n.starts_with("ImagesUnread")),
+            "{told:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+    fn as_many_images_go_as_have_to_one_at_a_time_and_beside_a_job_that_starts() {
+        const IMAGE: &str = "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
+        let root = tempfile::tempdir().unwrap();
+        let key = sentinel_auth::storage::StorageKey::from_bytes([0x1b; 32]);
+        let store = podman::Store::private(root.path(), &key).unwrap();
+        let podman::Store::Private { graph, .. } = &store else {
+            unreachable!("a private store")
+        };
+        let authfile = crate::images::prepare_anonymous_authfile(root.path()).unwrap();
+        let never = AtomicBool::new(false);
+        podman::pull(IMAGE, &authfile, &store, Duration::from_secs(600), &never).unwrap();
+        let podman = |args: &[&str]| {
+            let mut cmd = podman::podman_in(&store);
+            let ran = cmd.args(args).output().unwrap();
+            assert!(ran.status.success(), "{args:?}: {ran:?}");
+        };
+        let _gone = std::mem::DropGuard::new((), |()| {
+            let _ = podman::remove_store(&store);
+        });
+        for name in ["one", "two", "three"] {
+            let image = store.image(IMAGE);
+            let mut run = vec!["run", "--network=none", "--name", name, &*image];
+            run.extend(["dd", "if=/dev/urandom", "of=/more", "bs=1M", "count=3"]);
+            podman(&run);
+            podman(&["commit", name, &format!("localhost/{name}")]);
+            podman(&["rm", name]);
+        }
+        let look = || podman::stored(&store, graph).unwrap();
+        let all = look();
+        assert_eq!(all.images.len(), 4);
+        // Podman lists the newest first. The pulled one came last here, so it stays longest.
+        let hour = Duration::from_secs(3_600);
+        for (at, image) in all.images.iter().enumerate() {
+            std::fs::File::open(graph.join("overlay-images").join(&image.id))
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - hour * (9 - at as u32))
+                .unwrap();
+        }
+        let (executor, _) = executor(root.path());
+        let within = all.bytes() - (4 << 20);
+        assert_eq!(executor.reclaim(&store, all.bytes(), || None).unwrap().0, 0);
+
+        let began = Instant::now();
+        let start = podman::turn(&store, &never, &|| {}).unwrap();
+        let (removed, left) = thread::scope(|scope| {
+            let sweep = scope.spawn(|| executor.reclaim(&store, within, || None).unwrap());
+            thread::sleep(Duration::from_secs(2));
+            assert_eq!(look().images.len(), 4, "a container starts");
+            drop(start);
+            sweep.join().unwrap()
+        });
+        assert_eq!(
+            removed, 2,
+            "one does not free enough and three are not needed"
+        );
+        assert!(began.elapsed() >= Duration::from_secs(2) + CLEARING_PAUSE);
+        let kept = look();
+        assert_eq!(kept.bytes(), left);
+        let ids = |stored: &podman::Stored| -> Vec<String> {
+            stored.images.iter().map(|image| image.id.clone()).collect()
+        };
+        assert_eq!(ids(&kept), ids(&all)[2..]);
     }
 
     pub(super) fn executor(root: &Path) -> (Executor, Arc<Mutex<Vec<String>>>) {
@@ -3364,6 +3751,12 @@ mod bookkeeping_tests {
                 canceling: false,
                 lost: false,
                 settling: false,
+                overdue: None,
+                asked: Capacity {
+                    cpu_millis: 1000,
+                    memory_bytes: 1 << 30,
+                },
+                footprint: None,
                 store: podman::Store::Shared,
             },
         );
@@ -3465,7 +3858,7 @@ mod bookkeeping_tests {
         assert_eq!(executor.held(), [attempt], "until nothing of it is left");
         executor.cancel(attempt);
         executor.state().lease_deadline = Some(Instant::now());
-        executor.watch_lease();
+        executor.0.watch_lease();
         assert!(
             !cancel.load(Ordering::Acquire),
             "its caches are still being sealed"
@@ -3535,7 +3928,7 @@ mod bookkeeping_tests {
         let cancels = [running, settling].map(|attempt| live(&executor, attempt));
         executor.verdict(settling, Fence(1), Event::Passed, None);
         executor.state().lease_deadline = Some(Instant::now());
-        executor.watch_lease();
+        executor.0.watch_lease();
         assert_eq!(
             cancels.map(|cancel| cancel.load(Ordering::Acquire)),
             [true, false]
@@ -3551,14 +3944,64 @@ mod bookkeeping_tests {
         executor.await_spec(executor.state(), offer(first, TenantId::new()));
         executor.state().awaiting.clear();
         let cancel = live(&executor, first);
-        executor.watch_lease();
+        executor.0.watch_lease();
         assert!(!cancel.load(Ordering::Acquire));
 
         // One that covers a job stays, whatever else is offered.
         executor.state().lease_deadline = Some(Instant::now());
         executor.await_spec(executor.state(), offer(AttemptId::new(), TenantId::new()));
-        executor.watch_lease();
+        executor.0.watch_lease();
         assert!(cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn an_attempt_whose_lease_was_lost_is_not_named_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, _) = executor(dir.path());
+        let attempt = AttemptId::new();
+        live(&executor, attempt);
+        executor.state().lease_deadline = Some(Instant::now());
+        assert_eq!(executor.held(), [attempt]);
+        executor.0.watch_lease();
+        assert!(executor.held().is_empty());
+    }
+
+    #[test]
+    fn a_job_that_does_not_end_is_left_out_of_the_capacity_and_nothing_else_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, _) = executor(dir.path());
+        let share = |cpu_millis, memory_bytes| Capacity {
+            cpu_millis,
+            memory_bytes,
+        };
+        let [stuck, runs] = [(); 2].map(|()| AttemptId::new());
+        live(&executor, stuck);
+        live(&executor, runs);
+        assert_eq!(executor.withhold(), Capacity::default());
+
+        let ended = |ago| {
+            executor.state().live.get_mut(&stuck).unwrap().overdue = Instant::now().checked_sub(ago)
+        };
+        ended(Duration::ZERO);
+        assert!(executor.state().overcommitted());
+        assert!(
+            !executor.withholds_otherwise(),
+            "it ends in a moment as a rule"
+        );
+        ended(WITHHOLD_AFTER);
+        assert!(executor.withholds_otherwise());
+
+        assert_eq!(executor.withhold(), share(1000, 1 << 30));
+        assert!(!executor.state().overcommitted() && !executor.withholds_otherwise());
+        let vm = dir.path().join("microvm/vms").join(stuck.to_string());
+        std::fs::create_dir_all(vm).unwrap();
+        let reserved = sentinel_protocol::microvm::reserved_bytes(1 << 30);
+        assert_eq!(executor.withhold(), share(1000, reserved));
+
+        executor.state().live.remove(&stuck);
+        assert!(executor.withholds_otherwise(), "its share comes back");
+        assert_eq!(executor.withhold(), Capacity::default());
+        assert!(!executor.withholds_otherwise());
     }
 
     #[test]
@@ -3716,14 +4159,62 @@ mod bookkeeping_tests {
     }
 
     #[test]
-    fn a_failed_sandbox_removal_arms_the_container_pass_and_a_workspace_failure_does_not() {
-        use std::sync::atomic::Ordering::Acquire;
+    fn an_attempt_is_held_until_its_sandbox_takes_no_memory_and_the_rest_is_tried_again() {
         let dir = tempfile::tempdir().unwrap();
-        let (executor, _) = executor(dir.path());
-        Report::cleanup_failed(&*executor, AttemptId::new(), "workspace", "busy");
-        assert!(!executor.sandbox_leak.load(Acquire));
-        Report::cleanup_failed(&*executor, AttemptId::new(), "sandbox", "podman rm");
-        assert!(executor.sandbox_leak.load(Acquire));
+        let (executor, notices) = executor(dir.path());
+        let attempt = AttemptId::new();
+        let (tries, inside) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let mut refuse = || {
+            assert!(!inside.swap(true, Ordering::AcqRel), "two at a time");
+            thread::sleep(Duration::from_millis(50));
+            inside.store(false, Ordering::Release);
+            tries.fetch_add(1, Ordering::AcqRel);
+            Err(crate::Error::Runtime("database is locked".into()))
+        };
+        let mut refuse_too = refuse;
+        let stuck = || Stuck::new(podman::Store::Shared, false);
+        let spent = || tries.load(Ordering::Acquire) >= 3;
+        let began = Instant::now();
+        thread::scope(|scope| {
+            scope.spawn(|| executor.remove(attempt, stuck(), &mut refuse, &spent));
+            scope.spawn(|| executor.remove(attempt, stuck(), &mut refuse_too, &spent));
+        });
+        assert!(began.elapsed() >= REMOVAL_RETRY_MIN * 3, "the pause grows");
+        assert_eq!(
+            tries.load(Ordering::Acquire),
+            4,
+            "the second asks for itself"
+        );
+        let said = format!("failed sandbox {attempt}");
+        assert_eq!(*notices.lock().unwrap(), vec![said; 2], "a reason once");
+        assert_eq!(executor.stuck().len(), 1, "it is not forgotten");
+
+        let gone = |pod| {
+            let stuck = Stuck::new(podman::Store::Shared, pod);
+            executor.remove(attempt, stuck, &mut || Ok(()), &|| unreachable!());
+        };
+        executor.stuck().get_mut(&attempt).unwrap().pod = true;
+        gone(false);
+        assert_eq!(executor.stuck().len(), 1, "its services are still there");
+        gone(true);
+        assert!(executor.stuck().is_empty());
+    }
+
+    #[test]
+    fn a_sandbox_that_stays_is_said_once_more_after_ten_minutes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, notices) = executor(dir.path());
+        let attempt = AttemptId::new();
+        let mut stuck = Stuck::new(podman::Store::Shared, false);
+        let error = crate::Error::Runtime("database is locked".into());
+        executor.still_there(attempt, &mut stuck, &error);
+        assert_eq!(notices.lock().unwrap().len(), 1);
+        stuck.since = Instant::now().checked_sub(STUCK_AFTER).unwrap();
+        executor.still_there(attempt, &mut stuck, &error);
+        executor.still_there(attempt, &mut stuck, &error);
+        let notices = notices.lock().unwrap();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(notices[1].contains("SandboxStuck"), "{notices:?}");
     }
 
     #[test]

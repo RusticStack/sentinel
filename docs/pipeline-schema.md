@@ -102,6 +102,8 @@ Only `true`, `false`, `null` and decimal integers have a type in YAML here; `yes
 
 A job without a matching worker waits; the queue shows why. Jobs have no network unless they run on a worker with the label `egress`. `os: windows` with `isolation: microvm` or `native` is valid, but no worker offers it yet.
 
+In a microVM a 32-bit program that was built without large-file support cannot look at the files of the image: it says `Value too large for defined data type`. Run such a job with `isolation: container`.
+
 ## Source policies (`on:`)
 
 The list form takes every branch or tag. The mapping form filters:
@@ -170,7 +172,7 @@ The job reaches each service by its name, on the port the server listens on, als
 
 `sh` runs the text with `/bin/sh -e`, so the first failing command fails the step. `bash` runs it with `bash -e -o pipefail` and has to be in the image. What `$0` holds is not defined. Exit status 0 passes. After a failed step only the steps run whose [`if` asks for it](#when-a-step-runs).
 
-A step's `env` overrides the job's. Sentinel's own `SENTINEL_*` variables cannot be overridden. [Variables](#variables) lists them and shows how a step gets the branch, the tag or an input. The workspace, `/tmp`, `/var/tmp` and cache paths are writable; the rest is [only in a microVM](jobs.md#the-image).
+A step's `env` overrides the job's. Sentinel's own `SENTINEL_*` variables cannot be overridden. [Variables](#variables) lists them and shows how a step gets the branch, the tag or an input. The workspace, `/tmp` and cache paths are writable; the rest is [only in a microVM](jobs.md#the-image).
 
 Before and after a step that uses secrets, every process that earlier steps left running is stopped. The job's [services](#services-services) keep running.
 

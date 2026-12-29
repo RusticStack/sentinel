@@ -12,7 +12,7 @@
 #    loopback. As root that is
 #      unshare --net -- sh -c 'ip link set lo up; exec runuser -u ACCOUNT -- bash scripts/release/check-local-mode.sh ...'
 #  - The pinned busybox image must already be in the account's Podman store
-#    (`podman pull docker.io/library/busybox@sha256:73aaf090...` BEFORE the
+#    (`podman --transient-store pull docker.io/library/busybox@sha256:73aaf090...` BEFORE the
 #    network is closed); point CONTAINERS_STORAGE_CONF / CONTAINERS_CONF at a
 #    private store to keep the account's own images out of it.
 #  - <work-dir> must not exist yet or be empty; everything is written below it.

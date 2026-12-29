@@ -25,7 +25,9 @@ use serde_json::{Value, json};
 use crate::auth::{self, Identity};
 use crate::http::Request;
 use crate::routes::{
-    Reply, Route, body_limit, err, id, identify, ok, parse, query_param, store_error,
+    Reply, Route, body_limit, err, id, identify, ok, parse,
+    proof::{Final, last_step},
+    query_param, store_error,
 };
 use crate::{Share, State};
 
@@ -751,6 +753,12 @@ fn change(state: &State, request: &mut Request, slug: &str, name: &str) -> Route
 /// `DELETE /tenants/{slug}/repos/{name}/source`: nothing builds any more; the runs stay.
 fn remove(state: &State, request: &mut Request, slug: &str, name: &str) -> Route {
     let who = administrator(state, request, true)?;
+    state
+        .store
+        .read(|c| sources::load_metadata(c, repo_of(c, &who, slug, name)?))
+        .map_err(store_error)?;
+    let given = Final::read(request)?;
+    last_step(state, request, &who, given.proof.as_ref(), name)?;
     let (slug, name) = (slug.to_owned(), name.to_owned());
     state
         .store

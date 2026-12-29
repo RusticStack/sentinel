@@ -15,11 +15,12 @@ import { MenuButton, type MenuEntry } from "@/components/ui/menu-button";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { LogLook } from "@/features/logs/store";
 import { failureGroups } from "@/features/runs/failures";
+import { lostBefore } from "@/features/runs/lost";
 import { MACHINE } from "@/features/runs/machine";
 import { causeOf, endedAs } from "@/features/runs/said";
 import { clock } from "@/lib/format";
 import { jobHref } from "@/lib/routes";
-import { hasError, shownState, stateLabel } from "@/lib/states";
+import { hasError, lookOf, shownState, stateLabel } from "@/lib/states";
 import { Answered } from "./answered";
 import { ErrorPanel } from "./error-panel";
 import { Took } from "./job-column";
@@ -51,6 +52,8 @@ export interface JobPaneProps {
 export function JobPane({ run, job, attempt, pipeline, opened, fault, onRetry, onRerun, onCancel, look, search, nonce }: JobPaneProps) {
   const earlier = attempt !== job.attempt;
   const before = earlier ? job.earlier.find((each) => each.attempt === attempt) : undefined;
+  // While it runs again by itself, what ended it last; of an earlier attempt, what ended that one, once it is known.
+  const faulty = !earlier ? lostBefore(job) : before?.failure && lookOf(before.state) === "infra" ? before : null;
   const cause = before ? causeOf(before, before.number) : causeOf(job, job.attempt_number);
   const planned = pipeline?.jobs.find(({ name }) => name === job.name);
   const group = !earlier && hasError(job.state) ? failureGroups(run.jobs).find(({ jobs }) => jobs.some(({ id }) => id === job.id)) : undefined;
@@ -71,7 +74,7 @@ export function JobPane({ run, job, attempt, pipeline, opened, fault, onRetry, o
           </span>
         )}
         {job.earlier.length ? <Attempts run={run} job={job} attempt={attempt} /> : null}
-        {before && MACHINE[before.failure_class ?? ""] ? <span>{MACHINE[before.failure_class!]}</span> : cause && !(earlier && !before) ? <span className="max-md:hidden">{sentence(cause)}</span> : null}
+        {before && faulty ? null : before && MACHINE[before.failure_class ?? ""] ? <span>{MACHINE[before.failure_class!]}</span> : cause && !(earlier && !before) ? <span className="max-md:hidden">{sentence(cause)}</span> : null}
         {earlier ? (
           <Link href={jobHref(run.id, job.id)} className="text-foreground underline decoration-line-strong underline-offset-3 hover:decoration-current">
             See the newest
@@ -80,7 +83,7 @@ export function JobPane({ run, job, attempt, pipeline, opened, fault, onRetry, o
       </PaneHead>
       {job.approval && !earlier ? <Answered approval={job.approval} /> : null}
       {group ? <ErrorPanel run={run} group={group} job={job.id} pipeline={pipeline} opened={opened} /> : null}
-      {earlier || job.terminal || !job.earlier.length ? null : <LastFault job={job} />}
+      {faulty ? <LastFault attempt={faulty} label={earlier ? "Why it ended" : "Its last fault"} /> : null}
       {attempt === null ? (
         <NotBegun run={run} job={job} pipeline={pipeline} />
       ) : opened ? (

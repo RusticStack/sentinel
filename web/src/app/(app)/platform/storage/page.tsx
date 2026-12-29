@@ -17,6 +17,7 @@ import { BACKUP_ROWS, STORAGE_ROWS } from "@/features/platform/settings";
 import { Link } from "@/components/ui/link";
 import { CleanUp } from "@/features/storage/clean-up";
 import { UsersLegend, UsersTable } from "@/features/storage/users";
+import { Waiting } from "@/features/storage/waiting";
 import { bytes, count, duration } from "@/lib/format";
 import { platformHref } from "@/lib/places";
 import { read, required } from "@/server/controller";
@@ -133,7 +134,12 @@ async function Everything() {
         <Soon fallback={<TableSkeleton label="Reading the backups" rows={4} columns={4} />}>{() => BackupList()}</Soon>
         <Section title="Limits for everybody" className="border-t">
           <Load of={settings} what="the limits">
-            {(of) => <AmountsForm label="Limits for everybody" action="Save limits" rows={STORAGE_ROWS} of={of} />}
+            {(of) => (
+              <>
+                <Waiting path="/api/v1/admin/storage/shorter" subject="everybody" above="Sentinel's own default" waiting={of.waiting} />
+                <AmountsForm label="Limits for everybody" action="Save limits" rows={STORAGE_ROWS} of={of} />
+              </>
+            )}
           </Load>
         </Section>
       </WithRail>

@@ -5,6 +5,8 @@
 //! same removal ([`remove`]), which leaves nothing behind. Releases lie side by side ([`release`]), so an upgrade is a
 //! switch and can be switched back.
 
+#[cfg(feature = "worker")]
+pub mod disk;
 pub mod packages;
 pub mod release;
 pub mod remove;
@@ -244,6 +246,8 @@ pub fn leftovers(layout: &Layout, host: &mut dyn Host, adopts: bool) -> Result<V
     paths.extend(layout.product.services.iter().map(|s| layout.unit(s)));
     if !adopts {
         paths.push(layout.data.clone());
+        #[cfg(feature = "worker")]
+        paths.push(disk::image(layout));
     }
     for path in paths {
         if path.symlink_metadata().is_ok() {
@@ -272,6 +276,8 @@ impl State {
     /// The reverse proxy's configuration names ours.
     pub const PROXY: &str = "proxy";
     pub const PACKAGES: &str = "packages";
+    /// The data directory is a file system in a file beside it.
+    pub const DISK: &str = "disk";
     pub const COMPLETE: &str = "complete";
 
     pub fn load(layout: &Layout) -> Result<Option<State>> {

@@ -5,12 +5,12 @@ use std::{
     thread,
 };
 
-use sentinel_cache::remote::{Need, Upload};
+use sentinel_cache::remote::{Need, OFFER_BUDGET, Pace, Upload};
 use sentinel_core::{AttemptId, Event, Fence, JobId, RunId, RunnerLeaseId, UnixMillis, WorkerId};
 use sentinel_protocol::{
     limits::{MAX_ARTIFACT_BYTES, MAX_ARTIFACT_ENTRIES},
     logs::Frame,
-    negotiate::Profile,
+    negotiate::{CACHE_CREDIT, Profile},
 };
 use sentinel_store::{artifacts, classes, dispatch, objects, retention, workers};
 
@@ -426,22 +426,56 @@ impl SessionHandler for Inner {
     }
 
     fn cache_need(&self, worker: WorkerId, need: &Need) -> Option<std::path::PathBuf> {
-        self.cache_authorize(
+        let root = self.cache_authorize(
             worker,
             need.attempt,
             (need.tenant, need.repo, need.trust),
             None,
-        )
+        )?;
+        let served = need.stored(&root).is_some();
+        self.demand
+            .asked(worker, need, served, UnixMillis::steady());
+        Some(root)
     }
 
     fn cache_offer(&self, worker: WorkerId, upload: &Upload) -> Option<std::path::PathBuf> {
         let since = UnixMillis(UnixMillis::steady().0 - OFFER_WINDOW_MS);
-        self.cache_authorize(
+        let root = self.cache_authorize(
             worker,
             upload.attempt,
             (upload.tenant, upload.repo, upload.trust),
             Some(since),
-        )
+        )?;
+        let paced = self
+            .peer(worker)
+            .is_some_and(|peer| peer.protocol >= CACHE_CREDIT);
+        if !paced {
+            return None;
+        }
+        // Refused as too large before anything is written, so it takes nothing of what may be copied.
+        if self.pace.takes(upload.total) > OFFER_BUDGET {
+            return Some(root);
+        }
+        let now = UnixMillis::steady();
+        let lacking = self.demand.lacking(worker, upload, now);
+        let wanted = !lacking.is_empty()
+            && upload.stored(&root) != Some(upload.total)
+            && self
+                .store
+                .read(|c| {
+                    for other in &lacking {
+                        if workers::awaited(c, *other, UnixMillis::now())? {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                })
+                .unwrap_or(false);
+        (wanted && self.demand.due(upload, now)).then_some(root)
+    }
+
+    fn cache_pace(&self) -> Arc<Pace> {
+        Arc::clone(&self.pace)
     }
 
     fn cache_budget(&self) -> u64 {

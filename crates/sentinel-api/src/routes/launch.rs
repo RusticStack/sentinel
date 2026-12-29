@@ -9,7 +9,10 @@ use sentinel_protocol::{
     error::{ApiError, ErrorCode},
     idempotency::{Fingerprint, IdempotencyKey},
 };
-use sentinel_store::{auth as authz, checks, idempotency, lookup, provenance, runs, status};
+use sentinel_store::{
+    Error as StoreError, auth as authz, checks, idempotency, lookup, provenance, runs, sources,
+    status,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -169,10 +172,7 @@ fn committed(
         .as_ref()
         .is_some_and(|repo| *repo != terms.remote)
     {
-        return Err(err(
-            ErrorCode::InvalidRequest,
-            "source.repo: not this repository's source; leave it out",
-        ));
+        return Err(another_source());
     }
     let ref_name = match (&wanted.ref_name, &default_branch) {
         (Some(name), _) if name.starts_with("refs/") => name.clone(),
@@ -189,13 +189,7 @@ fn committed(
         .iter()
         .any(|allowed| sentinel_protocol::source::ref_matches(allowed, &ref_name))
     {
-        return Err(refused(
-            "ref_not_allowed",
-            format!(
-                "{ref_name} is not a ref this repository builds; its source allows {}",
-                terms.allowed_refs.join(", ")
-            ),
-        ));
+        return Err(ref_not_allowed(&ref_name, terms));
     }
     let slot = crate::repositories::lookup(state, tenant)?;
     request.yield_handler();
@@ -251,6 +245,71 @@ fn committed(
         pipeline,
         binding,
     })
+}
+
+/// Where a run whose pipeline was sent along fetches its commit. What is wrong with the request is said only to somebody who
+/// may start runs of the repository; the run is judged again when it is made.
+fn sent_remote(
+    state: &State,
+    who: &auth::Identity,
+    (slug, name): (&str, &str),
+    wanted: &SourceBody,
+) -> Result<String, ApiError> {
+    let source = state
+        .store
+        .read(|c| {
+            let tenant = authz::member_tenant_by_slug(c, who.principal, slug)?;
+            let repo = lookup::repo_by_name(c, tenant, name)?;
+            authz::require_repo(c, who.principal, repo, Permissions::RUN)?;
+            match sources::load_metadata(c, repo) {
+                Ok(source) => Ok(Some(source)),
+                Err(StoreError::NotFound) => Ok(None),
+                Err(error) => Err(error),
+            }
+        })
+        .map_err(store_error)?;
+    match (source, &wanted.repo) {
+        (Some(source), repo) => {
+            let own = &source.binding.remote;
+            if repo
+                .as_ref()
+                .is_some_and(|repo| repo != own && !source.former.contains(repo))
+            {
+                return Err(another_source());
+            }
+            if let Some(name) = &wanted.ref_name
+                && !source.binding.allows(name)
+            {
+                return Err(ref_not_allowed(name, &source.binding));
+            }
+            Ok(own.clone())
+        }
+        (None, Some(repo)) if repo.contains("://") || sources::manual_remote_allowed(repo) => {
+            Ok(repo.clone())
+        }
+        (None, _) => Err(err(
+            ErrorCode::InvalidRequest,
+            "source.repo: this repository has no source of its own; name a whole address, such as \
+             https://git.example.com/team/app.git",
+        )),
+    }
+}
+
+fn another_source() -> ApiError {
+    err(
+        ErrorCode::InvalidRequest,
+        "source.repo: not this repository's source; leave it out",
+    )
+}
+
+fn ref_not_allowed(name: &str, terms: &sentinel_protocol::source::Binding) -> ApiError {
+    crate::repositories::conflict(
+        "ref_not_allowed",
+        format!(
+            "{name} is not a ref this repository builds; its source allows {}",
+            terms.allowed_refs.join(", ")
+        ),
+    )
 }
 
 /// Refuses a run whose jobs would not get the GitHub token they declare, before it exists and in the same words.
@@ -318,9 +377,20 @@ fn resolve_tags(
     from: Option<&Committed>,
     spec: &mut RunSpec,
 ) -> Result<(), ApiError> {
-    use sentinel_intake::images::{Error as Image, Wanted};
-    use sentinel_store::secrets::{Login, guarded_login};
-    if spec.images.iter().all(|image| image.is_pinned()) {
+    use sentinel_intake::{
+        images::Error as Image,
+        pin::{Questions, Unpinned},
+    };
+    use sentinel_store::secrets::Login;
+    let mut questions = Questions::default();
+    let open = questions
+        .of(spec, |job, secret| match (from, &state.sources) {
+            (Some(from), Some(sources)) => sources.0.registry_auth(from.repo, job, secret),
+            _ => Ok(Login::Missing),
+        })
+        .map_err(store_error)?
+        .map_err(|why| err(ErrorCode::InvalidRequest, format!("pipeline: {why}")))?;
+    if open.is_empty() {
         return Ok(());
     }
     // Judged again with the run: this one only decides whether to ask a registry for the caller.
@@ -332,74 +402,34 @@ fn resolve_tags(
             authz::require_repo(c, who.principal, repo, Permissions::RUN)
         })
         .map_err(store_error)?;
-    let mut wanted: Vec<Wanted> = Vec::new();
-    // For each job whose image is asked for, its position and that of the question.
-    let mut asked: Vec<(usize, usize)> = Vec::new();
-    for (index, (image, job)) in spec.images.iter().zip(&spec.pipeline.jobs).enumerate() {
-        if image.is_pinned() {
-            continue;
-        }
-        let auth = match (from, &state.sources, &job.spec.registry_auth) {
-            (Some(from), Some(sources), Some(secret)) => match sources
-                .0
-                .registry_auth(from.repo, &job.name, secret)
-                .map_err(store_error)?
-            {
-                Login::Given(auth) => Some(auth),
-                Login::Missing => None,
-                Login::Guarded => {
-                    return Err(err(
-                        ErrorCode::InvalidRequest,
-                        format!("pipeline: {}", guarded_login(&job.name, secret)),
-                    ));
-                }
-            },
-            _ => None,
-        };
-        let same = wanted
-            .iter()
-            .position(|known| known.image == *image && known.auth == auth);
-        asked.push((
-            index,
-            same.unwrap_or_else(|| {
-                wanted.push(Wanted {
-                    image: image.clone(),
-                    auth,
-                });
-                wanted.len() - 1
-            }),
-        ));
-    }
     let slot = crate::repositories::lookup(state, tenant)?;
     request.yield_handler();
-    let answers = state.images.digests(&wanted);
+    let answers = state.images.digests(questions.wanted());
     drop(slot);
     request.resume_handler();
-    for (index, answer) in asked {
-        let (image, job) = (&mut spec.images[index], &spec.pipeline.jobs[index]);
-        match &answers[answer] {
-            Ok(digest) => image
-                .pin(digest)
-                .map_err(|_| err(ErrorCode::Internal, "controller fault"))?,
-            Err(Image::Refused(why)) => {
-                return Err(err(
-                    ErrorCode::InvalidRequest,
-                    format!("pipeline: jobs.{}.image: {why}", job.name),
-                ));
-            }
-            Err(Image::Unavailable { why, pause }) => {
-                let again = match pause.as_secs().div_ceil(60) {
-                    0 | 1 => "shortly".to_owned(),
-                    minutes => format!("in {minutes} minutes"),
-                };
-                return Err(err(
-                    ErrorCode::UpstreamFailed,
-                    format!("jobs.{}.image: {why}; retry {again}", job.name),
-                ));
-            }
+    match open.settle(spec, &answers).map_err(store_error)? {
+        Ok(()) => Ok(()),
+        Err(Unpinned {
+            field,
+            why: Image::Refused(why),
+        }) => Err(err(
+            ErrorCode::InvalidRequest,
+            format!("pipeline: {field}: {why}"),
+        )),
+        Err(Unpinned {
+            field,
+            why: Image::Unavailable { why, pause },
+        }) => {
+            let again = match pause.as_secs().div_ceil(60) {
+                0 | 1 => "shortly".to_owned(),
+                minutes => format!("in {minutes} minutes"),
+            };
+            Err(err(
+                ErrorCode::UpstreamFailed,
+                format!("{field}: {why}; retry {again}"),
+            ))
         }
     }
-    Ok(())
 }
 
 pub(super) fn dispatch_run(state: &State, request: &mut Request, slug: &str, name: &str) -> Route {
@@ -489,13 +519,14 @@ pub(super) fn dispatch_run(state: &State, request: &mut Request, slug: &str, nam
             Some(&from.ref_name),
         ),
         None => {
-            let (Some(repo), Some(sha)) = (&dispatch.source.repo, &dispatch.source.sha) else {
-                return Err(err(
+            let sha = dispatch.source.sha.as_ref().ok_or_else(|| {
+                err(
                     ErrorCode::InvalidRequest,
-                    "source: a pipeline that is sent along needs `repo` and `sha`",
-                ));
-            };
-            PinnedSource::new(repo, sha, dispatch.source.ref_name.as_deref())
+                    "source.sha: a pipeline that is sent along needs the commit it runs at",
+                )
+            })?;
+            let repo = sent_remote(state, &who, (slug, name), &dispatch.source)?;
+            PinnedSource::new(&repo, sha, dispatch.source.ref_name.as_deref())
         }
     }
     .map_err(|e| err(ErrorCode::InvalidRequest, format!("source: {e:?}")))?;

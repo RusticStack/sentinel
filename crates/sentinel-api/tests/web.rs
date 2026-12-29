@@ -519,6 +519,7 @@ fn platform_administration_needs_the_platform_and_privileged_changes_a_step_up()
         "/api/v1/admin/registrations",
         "/api/v1/admin/pools",
         "/api/v1/admin/audit",
+        "/api/v1/admin/service-log",
         "/api/v1/admin/policy",
     ] {
         assert_eq!(get(&f, path, &dana).0, 403, "{path}");
@@ -580,11 +581,25 @@ fn platform_administration_needs_the_platform_and_privileged_changes_a_step_up()
     assert_eq!(status, 400, "{body}");
 
     let root = session(&f, "root");
-    cold::forget_proof(&f.store, &root.0);
     let (status, body) = with_session(
         &f,
         "POST",
         "/api/v1/admin/tenants/beta/suspend",
+        Some(json!({ "proof": { "confirm": "beta", "password": PASSWORD } })),
+        &root,
+    );
+    assert_eq!(
+        (status, body["active"].as_bool()),
+        (200, Some(false)),
+        "{body}"
+    );
+    let (_, body) = get(&f, "/api/v1/admin/tenants", &f.auth);
+    assert_eq!(body["tenants"][1]["active"], false);
+    cold::forget_proof(&f.store, &root.0);
+    let (status, body) = with_session(
+        &f,
+        "POST",
+        "/api/v1/admin/tenants/beta/reactivate",
         Some(json!({})),
         &root,
     );
@@ -610,20 +625,6 @@ fn platform_administration_needs_the_platform_and_privileged_changes_a_step_up()
     assert_eq!(status, 200, "{body}");
     let (_, me) = with_session(&f, "GET", "/api/v1/me", None, &root);
     assert_eq!(me["stepped_up"], true);
-    let (status, body) = with_session(
-        &f,
-        "POST",
-        "/api/v1/admin/tenants/beta/suspend",
-        Some(json!({})),
-        &root,
-    );
-    assert_eq!(
-        (status, body["active"].as_bool()),
-        (200, Some(false)),
-        "{body}"
-    );
-    let (_, body) = get(&f, "/api/v1/admin/tenants", &f.auth);
-    assert_eq!(body["tenants"][1]["active"], false);
     let (status, _) = with_session(
         &f,
         "POST",
@@ -1181,14 +1182,43 @@ fn storage_policy_is_administered_per_level_and_an_expired_log_says_so() {
     );
     assert_ne!(status, 200);
 
-    let (status, body) = send(
-        &f,
-        "PUT",
+    let root = session(&f, "root");
+    // Shortens the time, confirmed, and lets the while pass in which it can be called off.
+    let shorten = |path: &str, name: &str, mut wanted: Value| {
+        let ms = wanted["log_retention_secs"].as_u64().unwrap() * 1000;
+        let shorter = format!("{path}/shorter");
+        let ask = format!("{shorter}?kind=logs&retention_secs={}", ms / 1000);
+        let (status, preview) = with_session(&f, "GET", &ask, None, &root);
+        assert_eq!(status, 200, "{preview}");
+        assert!(preview["before_ms"].is_i64(), "{preview}");
+        wanted["proof"] = json!({ "confirm": name, "password": PASSWORD });
+        for round in 0..2 {
+            let (status, body) = with_session(&f, "PUT", path, Some(wanted.clone()), &root);
+            assert_eq!(status, 200, "{body}");
+            assert_ne!(body["effective"]["log_retention_ms"], ms, "not yet: {body}");
+            assert_eq!(body["waiting"][0]["kind"], "logs", "{body}");
+            assert_eq!(body["waiting"][0]["retention_ms"], ms, "{body}");
+            if round == 0 {
+                let off = format!("{shorter}?kind=logs");
+                let (status, body) = with_session(&f, "DELETE", &off, None, &root);
+                assert_eq!(status, 200, "{body}");
+                assert_eq!(with_session(&f, "DELETE", &off, None, &root).0, 404);
+            }
+        }
+        let later = sentinel_core::UnixMillis(
+            sentinel_core::UnixMillis::now().0 + sentinel_store::shorter::DELAY_MS,
+        );
+        sentinel_store::shorter::put_in_force(&f.store, &f.objects.deployment(), later)
+            .1
+            .unwrap();
+        with_session(&f, "PUT", path, Some(wanted), &root).1
+    };
+    let body = shorten(
         "/api/v1/admin/tenants/acme/storage",
+        "acme",
         json!({ "quota_bytes": 1_u64 << 30, "log_retention_secs": 10 * DAY }),
-        &f.auth,
     );
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["waiting"], json!([]), "{body}");
     assert_eq!(body["effective"]["log_retention_ms"], 10 * DAY * 1000);
     assert_eq!(body["policy"]["artifact_retention_ms"], Value::Null);
     for wider in [
@@ -1206,14 +1236,11 @@ fn storage_policy_is_administered_per_level_and_an_expired_log_says_so() {
         );
         assert_eq!(status, 400, "{wider} {body}");
     }
-    let (status, body) = send(
-        &f,
-        "PUT",
+    let body = shorten(
         "/api/v1/tenants/acme/repos/app/storage",
+        "app",
         json!({ "log_retention_secs": 2 * DAY, "quota_bytes": 1_u64 << 20 }),
-        &f.auth,
     );
-    assert_eq!(status, 200, "{body}");
     assert_eq!(body["effective"]["repo_quota_bytes"], 1_u64 << 20);
 
     let (status, body) = get(&f, "/api/v1/tenants/acme/storage", &f.auth);

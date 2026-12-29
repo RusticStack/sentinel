@@ -62,6 +62,7 @@ struct Api {
     acme_repo: RepoId,
     beta_repo: RepoId,
     pool: PoolId,
+    key: Arc<sentinel_auth::sealed::Key>,
     /// The session cookie and the CSRF token every write carries.
     session: (String, String),
 }
@@ -72,6 +73,9 @@ fn start() -> Api {
         Arc::new(Store::open(dir.path().join("metadata.sqlite"), Durability::Normal).unwrap());
     let logs = Arc::new(LogStore::open(dir.path().join("logs")).unwrap());
     let objects = Arc::new(Objects::open(dir.path()).unwrap());
+    let key_path = dir.path().join("master.key");
+    sentinel_auth::sealed::Key::create(&key_path).unwrap();
+    let key = Arc::new(sentinel_auth::sealed::Key::load(&key_path).unwrap());
     objects.set_deployment(Deployment {
         tenant_quota_bytes: QUOTA,
         ..Deployment::default()
@@ -135,6 +139,7 @@ fn start() -> Api {
     controller.set_storage_policy(StoragePolicy { interval_ms: 25 });
     let mut api = Api {
         _dir: dir,
+        key,
         store,
         objects,
         logs,
@@ -179,7 +184,7 @@ impl Api {
                 logs: Arc::clone(&self.logs),
                 objects: Arc::clone(&self.objects),
                 controller: self.controller.handle(),
-                secret_key: None,
+                secret_key: Some(Arc::clone(&self.key)),
                 sessions: sentinel_store::local_auth::Policy::default(),
                 intake: None,
                 public_url: None,
@@ -215,6 +220,18 @@ impl Api {
     fn post(&self, path: &str, body: &Value) -> (u16, Value) {
         let (status, _, body) = call(&self.base, "POST", path, Some(body), &self.headers());
         (status, body)
+    }
+
+    /// Shortens a time of acme, confirmed, and lets the while pass in which it can be called off.
+    fn shorten(&self, mut body: Value) {
+        body["proof"] = json!({ "confirm": "acme", "password": PASSWORD });
+        let (status, body) = self.put("/api/v1/admin/tenants/acme/storage", &body);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["waiting"].as_array().map(Vec::len), Some(1), "{body}");
+        self.store
+            .writer()
+            .write(|tx| Ok(tx.execute("UPDATE retention_changes SET starts_ms = 1", [])?))
+            .unwrap();
     }
 
     fn storage(&self, slug: &str) -> Value {
@@ -500,11 +517,7 @@ fn an_override_changes_what_the_next_check_enforces_and_the_next_pass_removes_wi
         "the log's bytes joined the usage: {}",
         api.used(api.acme)
     );
-    let (status, body) = api.put(
-        "/api/v1/admin/tenants/acme/storage",
-        &json!({ "log_retention_secs": 3_600 }),
-    );
-    assert_eq!(status, 200, "{body}");
+    api.shorten(json!({ "log_retention_secs": 3_600 }));
     api.until("the pass expires the log", || {
         api.count("SELECT COUNT(*) FROM attempts WHERE log_expired_ms IS NOT NULL") == 1
     });
@@ -612,15 +625,10 @@ fn a_lowered_retention_frees_the_space_in_the_next_pass_and_the_pass_reports_wha
 
     // Lowered through the admin route: an hour of artifacts, so the row created an hour ago is due at the
     // very next pass. No restart and no resealed database.
-    let (status, body) = api.put(
-        "/api/v1/admin/tenants/acme/storage",
-        &json!({ "artifact_retention_secs": 3_600 }),
-    );
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(
-        body["effective"]["artifact_retention_ms"].as_u64(),
-        Some(3_600_000)
-    );
+    api.shorten(json!({ "artifact_retention_secs": 3_600 }));
+    api.until("the pass puts the shorter time in force", || {
+        api.storage("acme")["effective"]["artifact_retention_ms"].as_u64() == Some(3_600_000)
+    });
 
     api.until("the pass sweeps the artifact", || {
         api.count("SELECT COUNT(*) FROM artifacts") == 0

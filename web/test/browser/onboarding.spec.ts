@@ -218,6 +218,16 @@ test("every end of an invitation is explained", async ({ page, fake }) => {
   await expect(h1(page)).toHaveText("Open the whole link");
 });
 
+test("a platform administrator is told that an invitation of the machine is not for them, and joins on the page", async ({ page, fake }) => {
+  await fake("account", { invitation: "platform_administrator" });
+  await fake("office", { platform: true, outside: true });
+  await page.goto(`/invitations/accept#token=${INVITATION}`);
+  await press(page, "Accept the invitation");
+  await expect(h1(page)).toHaveText("Platform administrators join another way");
+  await page.getByRole("link", { name: "Join acme" }).click();
+  await expect(page.getByRole("dialog", { name: "Join acme?" })).toBeVisible();
+});
+
 test("an invitation can be accepted as somebody else", async ({ page }) => {
   await page.goto(`/invitations/accept#token=${INVITATION}`);
   await press(page, "Use another account");

@@ -126,14 +126,14 @@ def launch(args):
         (data / name).mkdir(exist_ok=True)
     if not args.tcg and not os.access("/dev/kvm", os.R_OK | os.W_OK):
         sys.exit("/dev/kvm cannot be used by this account; --tcg goes without it")
-    sh("podman", "build", "--quiet", "--tag", "localhost/install-proof", "-", input=TOOLS)
+    sh("podman", "--transient-store", "build", "--quiet", "--tag", "localhost/install-proof", "-", input=TOOLS)
     # Handed over open: the account may use it through a group, which runc does not take into a container.
     if not args.tcg:
         os.dup2(os.open("/dev/kvm", os.O_RDWR), KVM)
     kvm = [] if args.tcg else [f"--preserve-fds={KVM - 2}"]
     inside = [a for a in sys.argv[1:] if a != str(args.dir)]
     ran = subprocess.run(
-        ["podman", "run", "--rm", *kvm, f"--volume={ROOT}:/repo:ro", f"--volume={data}:/data",
+        ["podman", "--transient-store", "run", "--rm", *kvm, f"--volume={ROOT}:/repo:ro", f"--volume={data}:/data",
          "--security-opt=label=disable", "--pids-limit=-1", "--shm-size=256m", "--env=INSIDE=1", "localhost/install-proof",
          "python3", "-I", "/repo/scripts/verify/install-proof.py", inside[0], "/data", *inside[1:]],
         pass_fds=[] if args.tcg else [KVM],
@@ -224,12 +224,14 @@ class Machine:
         else:
             command = ["qemu-system-aarch64", "-machine", "virt", "-bios", "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd"]
         command += ["-accel", "tcg,thread=multi", "-cpu", "max"] if tcg else ["-add-fd", f"fd={KVM},set=1", "-accel", "kvm,device=/dev/fdset/1", "-cpu", "host"]
-        # In memory a disk has no direct I/O and holds nobody up.
+        # The host has other work: both machines together move less than 100 MB/s, past its page cache, because throttled
+        # data in there holds up everybody's fsync, and their own flushes stay here. A reset loses what the machine had
+        # not written, with or without those. In memory a disk has no direct I/O and holds nobody up.
         in_memory = subprocess.run(["stat", "-f", "-c", "%T", self.dir], capture_output=True, text=True, check=True).stdout.strip() == "tmpfs"
-        pace = "cache=unsafe" if in_memory else f"cache=none,throttling.bps-write={80 << 20}"
+        pace = "cache=unsafe" if in_memory else "cache.direct=on,cache.no-flush=on,throttling.bps-total=48000000,throttling.iops-total=2000"
         command += [
             "-smp", str(cpus), "-m", str(memory), "-display", "none", "-serial", f"file:{record / (name + '.console')}",
-            "-drive", f"file={disk},if=virtio,discard=unmap,detect-zeroes=unmap,werror=report,rerror=report,{pace}", "-drive", f"file={seed},if=virtio,format=raw,readonly=on",
+            "-drive", f"file={disk},if=virtio,discard=unmap,{pace}", "-drive", f"file={seed},if=virtio,format=raw,readonly=on",
             "-netdev", f"user,id=out{forward}", "-device", f"virtio-net-pci,netdev=out,mac={mac}",
             "-device", "virtio-rng-pci", "-qmp", f"unix:{self.dir / 'qmp'},server=on,wait=off",
         ]
@@ -406,7 +408,7 @@ class Proof:
             self.worker = Machine(*both, "build-1", 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, **({"memory": 11264, "size": "200G"} if not self.args.tcg and (not self.args.only or "full" in self.args.only) else {"memory": 6144}))
             try:
                 if self.step("start", self.start) and self.step("server", self.install_server) and self.step("worker", self.install_worker):
-                    for name in ("job", "beside", "stress", "near", "inside", "marked", "together", "journal", "coolify", "network", "microvm", "full", "reboot", "weekly", "upgrade", "remove"):
+                    for name in ("job", "beside", "stress", "near", "inside", "marked", "together", "journal", "coolify", "network", "microvm", "full", "reboot", "weekly", "power", "upgrade", "remove"):
                         self.step(name, getattr(self, name))
             finally:
                 self.server.stop()
@@ -869,8 +871,8 @@ services:
         issued = a.call("POST", "/api/v1/admin/worker-enrollments", {"pool": pools[0]["id"], "name": "build-1", "job_network": "egress"})
         code, text = w.run(issued["command"].replace(" --with-packages", ""))
         self.show("the worker names what is missing and changes nothing", code == 2 and w.files() == self.clean["build-1"], f"exit {code}: {text}")
-        code, text = w.run(issued["command"])
-        self.show("worker from the one pasted command", code == 0 and "is ready for jobs" in text, text)
+        code, text = w.run(issued["command"].replace("--with-packages", "--with-packages --disk 20"))
+        self.show("worker from the one pasted command", code == 0 and "is ready for jobs" in text and "20 GiB for jobs" in text, text)
         if code != 0:
             raise Failed("the worker is not ready")
         self.lap("worker ready")
@@ -967,6 +969,9 @@ services:
         for kind in kinds:
             run = self.quick(kind, f"{reach} && echo reached", self.EGRESS)
             self.show(f"a job with the network, in a {kind}", run["state"] == "passed", self.ended(run))
+        if not self.before:
+            # Distributions only recommend it, so many machines with Podman lack it.
+            w.ok("if command -v dpkg >/dev/null; then sudo apt-get remove --yes catatonit; else sudo rpm --erase --nodeps catatonit; fi")
         self.beside_job(self.EGRESS, f"{reach} && ")
         text = w.ok("sudo sentinel-worker job-network none")
         self.show("the owner takes the network away", "from \"egress\" to \"none\"" in text and "have no network" in text, text)
@@ -1031,6 +1036,150 @@ services:
         again = self.quick()
         self.show("a job after the reboot", again["state"] == "passed", self.ended(again))
 
+    TEN = 10
+    # Nobody asks a registry what this is.
+    PINNED = "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+
+    def ten(self, message: str) -> str:
+        """Ten jobs at once that do not end by themselves, each with files in its workspace and a service with some in its container."""
+        # What is left of a job is found by its sleep.
+        job = ("{image: IMAGE, runs_on: {isolation: container}, resources: {cpu: '0.25', memory: 128MiB, disk: 1GiB}, "
+               "services: {web: {image: IMAGE, command: [sh, -c, 'dd if=/dev/urandom of=/filled bs=1M count=40; exec sleep 98765'], ready: test -s /filled}}, "
+               "steps: [{id: say, run: 'dd if=/dev/urandom of=here bs=1M count=10; echo filled; exec sleep 98765'}]}").replace("IMAGE", f"{self.args.images}/{self.PINNED}")
+        run = self.push("schema: 1\non: [push]\njobs:\n" + "".join(f"  job{n}: {job}\n" for n in range(self.TEN)), message)
+
+        def all_run():
+            jobs = self.api.call("GET", f"/api/v1/runs/{run}")["jobs"]
+            states = {job["state"] for job in jobs}
+            if not states <= {"blocked", "queued", "leased", "preparing", "running"}:
+                return f"{states}; {self.log({'jobs': jobs})}"
+            if states != {"running"} or self.asleep() != 2 * self.TEN:
+                raise Failed(f"{states}, {self.asleep()} asleep")
+
+        if ended := self.retry(all_run, 90):
+            raise Failed(ended)
+        return run
+
+    def asleep(self) -> int:
+        return int(self.worker.run("pgrep -cxf 'sleep 98765'", quiet=True)[1].strip() or 0)
+
+    # Podman as the worker calls it, and with an option after it as it was called before.
+    PODMAN = ("sudo setpriv --reuid=sentinel-worker --regid=sentinel-worker --init-groups env -C / HOME=/var/lib/sentinel-worker "
+              "XDG_RUNTIME_DIR=/run/user/$(id -u sentinel-worker) podman --transient-store")
+
+    def stored(self) -> dict:
+        """What Podman has on the disk and in memory, in numbers, and which layers belong to images."""
+        w = self.worker
+        graph, run = w.ok(f"{self.PODMAN} info --format '{{{{.Store.GraphRoot}}}} {{{{.Store.RunRoot}}}}'").split()
+        text = w.ok(f"sudo sh -c 'ls {graph}/overlay | grep -cE \"^[0-9a-f]{{64}}$\"; ls {graph}/overlay/l | wc -l; ls {graph}/overlay-containers | grep -cE \"^[0-9a-f]{{64}}$\"; "
+                    f"du -sxm {graph} | cut -f1; du -sk {run} | cut -f1; ls {graph}/db.sql 2>/dev/null | wc -l; stat -f -c %T {run}; "
+                    f"grep -oE \"\\\"id\\\":\\\"[0-9a-f]{{64}}\" {graph}/overlay-layers/layers.json | sort | sha256sum | cut -c1-12'")
+        names = ("layers", "links", "containers", "disk_mib", "memory_kib", "database_on_disk", "memory_is", "image_layers")
+        return dict(zip(names, (int(v) if v.isdigit() else v for v in text.split()), strict=True))
+
+    def connected(self):
+        text = self.worker.ok("systemctl show sentinel-worker -p ActiveState,StatusText")
+        if "ActiveState=active" not in text or "connected to" not in text:
+            raise Failed(text)
+
+    def cut_off(self, run: str) -> tuple[bool, str]:
+        """Whether every job of a run ended without a verdict of its own, after one attempt, and nothing of it still runs."""
+        jobs = self.wait(run)["jobs"]
+        ends = {(job["state"], job["fence"]) for job in jobs}
+        left = self.asleep()
+        return ends == {("infra_failed", 1)} and not left, f"{ends}, {left} processes left"
+
+    def killed(self):
+        """A worker that is killed with ten jobs running, and the next build in its place."""
+        w = self.worker
+        w.ok("sudo mkdir -p /run/systemd/system/sentinel-worker.service.d && printf '[Service]\\nRestart=no\\n' | sudo tee /run/systemd/system/sentinel-worker.service.d/no.conf && sudo systemctl daemon-reload")
+        run = self.ten("a killed worker's update")
+        seen = lambda option: w.ok(f"{self.PODMAN} {option} ps -aq").split()
+        before = {"on disk": len(seen("--transient-store=false")), "in memory": len(seen(""))}
+        w.ok("sudo systemctl kill -s KILL sentinel-worker; sleep 2")
+        alive = self.asleep()
+        w.ok("sudo rm -r /run/systemd/system/sentinel-worker.service.d && sudo systemctl daemon-reload")
+        text = w.ok("sudo sentinel-worker upgrade", timeout=900)
+        self.retry(self.connected, 120)
+        good, facts = self.cut_off(run)
+        state = self.stored()
+        # The first of these makes a new database on the disk.
+        after = {"on disk": len(seen("--transient-store=false")), "in memory": len(seen(""))}
+        self.show("the next build ends and removes what a killed worker left running", good and alive >= self.TEN and not any(after.values()) and state["containers"] == 0 and not state["database_on_disk"],
+                  f"containers before {before}, {alive} processes outlived the worker; after {after}; {facts}; {state}; {text}")
+        ran = self.quick()
+        self.show("a job after that", ran["state"] == "passed", self.ended(ran))
+        w.ok("sudo sentinel-worker rollback")
+        self.retry(self.connected, 120)
+
+    def power(self):
+        """The reset button with ten jobs running, some times over, and a runtime directory without room."""
+        w = self.worker
+        pinned = lambda command: self.pipeline("container", "", command).replace("busybox:1", self.PINNED)
+        # On a disk this small the snapshots of earlier microVMs fill the images' budget, and then a start removes images.
+        w.ok("sudo find /var/lib/sentinel-worker/microvm/snapshots -mindepth 1 -delete || true")
+        # Podman 4 makes an image of its own for the first pod.
+        self.beside_job("", "")
+        self.wait(self.push(pinned("echo here"), "brings the image"))
+        first = self.stored()
+        self.show("containers are kept in memory, images on the disk", first["memory_is"] == "tmpfs" and first["containers"] == 0, f"{first}; {w.ok('podman --version; df -m --output=size,itotal /run/user/$(id -u sentinel-worker) | tail -n 1')}")
+        for n in range(1, 4):
+            run = self.ten(f"power goes, {n}")
+            busy = self.stored()
+            if n == 1:
+                names = w.ok("sudo sentinel-worker podman ps --format '{{.Names}}'").split()
+                self.show("an administrator sees the containers of the jobs", len(names) >= 2 * self.TEN, f"{len(names)}: {names[:3]}")
+            boot = w.boot_id()
+            w.power("system_reset")
+            w.up(boot)
+            self.retry(self.connected, 180)
+            good, facts = self.cut_off(run)
+            state = self.stored()
+            same = all(state[key] == first[key] for key in ("layers", "links", "containers", "image_layers"))
+            # An image that was just pulled goes with all its layers, and the next jobs run only if they get a whole one.
+            none = not any(state[key] for key in ("layers", "links", "containers"))
+            self.show(f"round {n}: power lost under ten jobs leaves nothing of them on the disk", good and (same or none), f"{facts}; with the jobs {busy}; after the start {state}")
+        ran = self.wait(self.push(pinned("echo it ran"), "after the last round"))
+        self.show("a job after that", ran["state"] == "passed", self.ended(ran))
+
+        def without_registry(after: str):
+            w.ok("sudo cp /etc/hosts /etc/hosts.kept && echo '0.0.0.0 registry-1.docker.io auth.docker.io' | sudo tee -a /etc/hosts")
+            began = time.monotonic()
+            ran = self.wait(self.push(pinned("echo it ran"), f"without the registry after {after}"))
+            took = time.monotonic() - began
+            w.ok("sudo mv /etc/hosts.kept /etc/hosts")
+            self.show(f"after {after} the image is still there without its registry, and the job waits for nothing", ran["state"] == "passed" and took < 60 * self.slow, f"{took:.0f} s; {self.ended(ran)}")
+
+        w.ok("sudo systemctl restart sentinel-worker")
+        self.retry(self.connected, 180)
+        without_registry("a restart of the worker")
+        # What the time does: the kernel writes the image, and the worker forgets that it was new.
+        w.ok(f"sudo find $({self.PODMAN} info --format '{{{{.Store.GraphRoot}}}}')/sentinel-unwritten -type f -delete; sync")
+        boot = w.boot_id()
+        w.power("system_reset")
+        w.up(boot)
+        self.retry(self.connected, 180)
+        without_registry("a power cut that came long after the pull")
+        by_hand, mine = "sudo sentinel-worker podman", "localhost/by-hand:1"
+        w.ok(f"set -e; {by_hand} tag $({by_hand} images --quiet {self.args.images}/busybox | head -n 1) {mine}; {by_hand} save {mine} >by-hand.tar; {by_hand} rmi --all --force; sync; {by_hand} load <by-hand.tar")
+        boot = w.boot_id()
+        w.power("system_reset")
+        w.up(boot)
+        self.retry(self.connected, 180)
+        code, text = w.run(f"{by_hand} run --rm --network=none {mine} echo whole")
+        self.show("an image loaded by hand survives a power cut that comes at once", code == 0 and "whole" in text, text)
+
+        runtime = "/run/user/$(id -u sentinel-worker)"
+        w.run(f"sudo dd if=/dev/zero of={runtime}/fill bs=64k; df -k {runtime} | tail -n 1")
+        full = self.push(self.pipeline("container", "", "echo it ran"), "no room in memory")
+        time.sleep(30)
+        states = [job["state"] for job in self.api.call("GET", f"/api/v1/runs/{full}")["jobs"]]
+        w.ok(f"sudo rm {runtime}/fill")
+        full = self.wait(full)
+        ran = self.quick()
+        self.show("a runtime directory without room fails no later job, and is not green unless the job ran",
+                  ran["state"] == "passed" and (full["state"] == "infra_failed" or "it ran" in self.log(full)), f"meanwhile {states}; {self.ended(full)}; then {self.ended(ran)}; {self.stored()}")
+
     def unpack(self, name: str):
         archive = next((Path("/data") / name).glob("*-linux-server.tar.gz"))
         self.server.put(archive, archive.name)
@@ -1072,7 +1221,7 @@ for name, group in sorted(seen):
 
     def watched(self, work):
         """Runs jobs and shows where the processes of the worker's account were meanwhile."""
-        w = self.worker
+        w, runs = self.worker, []
         w.ok("cat >watch.py", self.WATCH)
         first = w.ok("sed -n 's/^sentinel-worker:\\([0-9]*\\):.*/\\1/p' /etc/subuid").strip()
         for what, kind, labels, more, command in work:
@@ -1085,6 +1234,8 @@ for name, group in sorted(seen):
             outside = sorted({f"{name} in {group}" for name, group in seen if self.slice and not group.startswith(self.slice + "/")})
             self.show(f"everything of {what} is in the worker's slice" if self.slice else f"a job with {what}", run["state"] == "passed" and not outside and len(seen) > 3,
                       f"outside: {outside or 'nothing'}; inside: {', '.join(sorted({name for name, _ in seen}))}; {self.ended(run)}")
+            runs.append(run)
+        return runs
 
     STATES = """p=$(systemctl show -p MainPID --value sentinel-worker); u=$(id -u sentinel-worker)
 for t in /proc/$p/task/*; do echo "$(cat $t/comm) $(cut -d')' -f2 $t/stat | cut -c2-3) $(sudo cat $t/wchan) $(sudo head -n 1 $t/syscall)"; done | sort | uniq -c
@@ -1382,7 +1533,13 @@ kill $a $b; echo "wrote $n GiB; $(cat /tmp/sums) sums of 64 MiB; longest second 
             self.api.call("POST", "/api/v1/step-up", {"method": "password", "code": PASSWORD})
             self.api.call("PUT", f"/api/v1/admin/workers/{worker}/exposed", {"exposed": exposed}, want=(200, 201, 202, 204))
             if exposed:
-                self.watched([(f"{what}, sealed", *rest) for what, *rest in self.cached()])
+                kept = []
+                for run in self.watched([(f"{what}, where others have root", *rest) for _ in range(2) for what, *rest in self.cached()]):
+                    caches = self.api.call("GET", f"/api/v1/attempts/{run['jobs'][0]['attempt']}/summary").get("caches") or []
+                    kept.append(caches[0].get("outcome") if caches else None)
+                self.retry(lambda: w.ok("! sudo find /var/lib/sentinel-worker/tenants -name workspaces -o -name cache | grep ."), 60)
+                names = w.ok("sudo find /var/lib/sentinel-worker/tenants -mindepth 1 | head -n 12; sudo find /var/lib/sentinel-worker/tenants -type f | wc -l; sudo find /var/lib/sentinel-worker/tenants -type f | head -n 1 | sudo xargs cat 2>&1 | head -c 200")
+                self.show("where others have root nothing can be read between jobs, and the caches come back", "not available" in names and all(o in ("hit", "exact", "restored") for o in kept[len(kept) // 2:]), f"outcomes: {kept}; what root sees: {names}")
         try:
             ran = self.wait(self.push(self.pipeline("container", "", "echo it ran"), "after the mark"), limit=90)
             self.show("a machine that is no longer marked takes jobs", ran["state"] == "passed", self.ended(ran))
@@ -1394,9 +1551,12 @@ kill $a $b; echo "wrote $n GiB; $(cat /tmp/sums) sums of 64 MiB; longest second 
         """The limits of a worker that shares its machine, on a smaller machine than the page's."""
         w = self.worker
         section = (Path("/repo/docs/workers.md")).read_text().split("## Beside other services")[1].split("\n## ")[0]
-        limits, disk, self.apart = re.findall(r"^```sh\n(.*?)^```$", section, re.S | re.M)
+        encrypt = (Path("/repo/docs/workers.md")).read_text().split("### A machine where others have root")[1].split("```sh\n")[1].split("```")[0]
+        limits, self.apart = re.findall(r"^```sh\n(.*?)^```$", section, re.S | re.M)
         w.ok("set -e\n" + limits.replace("1200%", "350%").replace("48G", "4G"))
-        w.ok("set -e\n" + disk.replace("200G", "20G"))
+        w.ok("set -e\n" + encrypt.replace("sudo mount /var/lib/sentinel-worker", "sudo mount -o loop /var/lib/sentinel-worker.img /var/lib/sentinel-worker"))
+        # The installer's own way again.
+        w.ok("sudo systemctl stop sentinel-worker user@$(id -u sentinel-worker).service; sudo umount /var/lib/sentinel-worker; sudo systemctl restart sentinel-worker-disk && sudo systemctl start sentinel-worker")
 
         def connected():
             if "connected to" not in w.ok("systemctl show sentinel-worker -p StatusText"):
@@ -1583,6 +1743,7 @@ print(json.dumps(seen))
         good, facts = whole(started)
         self.show("the jobs that ran meanwhile ended well, with every line", good and self.intact(kept), facts)
         self.find_work(worker, *waiting)
+        self.killed()
         started = begin("a drained worker's update")
         self.api.call("POST", "/api/v1/step-up", {"method": "password", "code": PASSWORD})
         self.api.call("POST", f"/api/v1/workers/{worker}/drain")

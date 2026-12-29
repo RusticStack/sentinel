@@ -49,6 +49,11 @@ if [ "$sub" = run ]; then echo "$line" >> "$dir/creates"; fi
 if [ -e "$dir/copying" ]; then echo "$line" >> "$dir/beside-copy"; fi
 once() { rm "$dir/$1" 2>/dev/null; }
 case "$sub $after" in
+  "rm "*|rm|"pod rm")
+    if [ -e "$dir/broken-rm" ]; then echo "Error: database is locked" >&2; exit 125; fi ;;
+esac
+if [ "$sub" = unshare ] && [ -e "$dir/broken-unshare" ]; then exit 125; fi
+case "$sub $after" in
   "run "*)
     if once fail-run; then REAL "$@"; exit 125; fi ;;
   "start "*)
@@ -177,6 +182,12 @@ impl Probe {
 }
 
 impl LinkExecutor for Probe {
+    fn withhold(&self) -> sentinel_link::session::Capacity {
+        self.inner.withhold()
+    }
+    fn withholds_otherwise(&self) -> bool {
+        self.inner.withholds_otherwise()
+    }
     fn accepted(&self, attempt: AttemptId) {
         self.inner.accepted(attempt);
     }
@@ -320,6 +331,204 @@ fn a_lease_that_is_never_renewed_ends_the_work_and_reports_nothing() {
         row.failure_class,
         Some(sentinel_core::FailureClass::Canceled)
     );
+    live.stop();
+}
+
+/// How many processes of this machine run `sleep` for that long.
+fn sleeping(seconds: u32) -> usize {
+    let wanted = format!("sleep\0{seconds}\0");
+    fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            fs::read(entry.path().join("cmdline")).is_ok_and(|line| line == wanted.as_bytes())
+        })
+        .count()
+}
+
+/// Removals fail from here until the guard goes.
+fn break_removals() -> impl Sized {
+    let broken = shim().join("broken-rm");
+    fs::write(&broken, "").unwrap();
+    std::mem::DropGuard::new((), move |()| {
+        let _ = fs::remove_file(&broken);
+    })
+}
+
+/// The controller gives the jobs to another machine once their lease is over, whatever Podman does here.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn no_job_outlives_its_lease_when_podman_removes_nothing() {
+    require_podman();
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    shim();
+    let (live, probe) = live_with_services();
+    // One alone and one with a service; the shell of the image has a `sleep` of its own, which has no process.
+    let wait = "      - id: wait\n        run: 'echo x > /dev/shm/x; exec sleep 3179'\n";
+    live.enqueue(&one_job(wait));
+    live.enqueue(&job_with_service("ready: 'true'", wait).replace("sleep 600", "sleep 3178"));
+    eventually("both steps started", Duration::from_secs(120), || {
+        sleeping(3179) == 2 && sleeping(3178) == 1
+    });
+    let broken = break_removals();
+    probe.stalled.store(true, Ordering::SeqCst);
+    eventually("everything ended", Duration::from_secs(30), || {
+        sleeping(3179) == 0 && sleeping(3178) == 0
+    });
+    eventually("it is said", Duration::from_secs(30), || {
+        probe.notices_of("CleanupFailed") >= 2
+    });
+    // Nothing takes memory any more, so nothing is reserved for it.
+    let began = Instant::now();
+    while !probe.inner.state_is_idle() {
+        assert!(
+            began.elapsed() < Duration::from_secs(180),
+            "held {:?}: {:?}",
+            probe.inner.held(),
+            probe.notices.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let left = podman::owned(live.worker).unwrap();
+    assert!(left.len() >= 2, "{left:?}");
+    drop(broken);
+    eventually("the containers are gone", Duration::from_secs(90), || {
+        podman::owned(live.worker).unwrap().is_empty()
+    });
+    live.stop();
+}
+
+/// Without `podman unshare` nobody can say whether the memory of the job is free.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_job_that_cannot_be_ended_holds_its_own_share_of_the_machine_and_no_more() {
+    require_podman();
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    shim();
+    let mut live = Live::with_shared_pool();
+    let probe = live.join(
+        |dir, worker| Probe::start(dir, worker, 0),
+        5,
+        Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
+    );
+    let asks = |cpu: u32, memory: &str, steps: &str| {
+        one_job(steps).replace(
+            "cpu: 1, memory: 128MiB",
+            &format!("cpu: {cpu}, memory: {memory}"),
+        )
+    };
+    // The worker has four cores and 4 GiB.
+    let (_, stuck) = live.enqueue(&asks(
+        1,
+        "3GiB",
+        "      - id: wait\n        run: 'exec sleep 3177'\n",
+    ));
+    let stuck = stuck[0];
+    eventually("the step started", Duration::from_secs(120), || {
+        sleeping(3177) == 1
+    });
+    let broken = break_removals();
+    let unshare = shim().join("broken-unshare");
+    fs::write(&unshare, "").unwrap();
+    let unshare = std::mem::DropGuard::new(unshare, |file| {
+        let _ = fs::remove_file(file);
+    });
+    probe.stalled.store(true, Ordering::SeqCst);
+    eventually("the lease lost", Duration::from_secs(60), || {
+        probe.noticed("LeaseLost")
+    });
+    probe.stalled.store(false, Ordering::SeqCst);
+    eventually("the job ended", Duration::from_secs(90), || {
+        live.job(stuck).state == JobState::Terminal(Outcome::InfraFailed)
+    });
+
+    live.as_another_organization();
+    let (_, large) = live.enqueue(&asks(1, "2GiB", ECHO));
+    let (_, small) = live.enqueue(&asks(1, "512MiB", ECHO));
+    eventually("the small job ran", Duration::from_secs(120), || {
+        live.job(small[0]).state == JobState::Terminal(Outcome::Passed)
+    });
+    assert!(!probe.inner.state_is_idle(), "nothing was stuck");
+    assert_eq!(live.job(large[0]).state, JobState::Queued);
+
+    drop((unshare, broken));
+    eventually("the large job ran", Duration::from_secs(180), || {
+        live.job(large[0]).state == JobState::Terminal(Outcome::Passed)
+    });
+    live.stop();
+}
+
+/// The worker ends while the container of a job is still there: the next one removes it before it takes work, and what the
+/// job reserved comes back once.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_container_that_could_not_be_removed_goes_with_the_next_start() {
+    require_podman();
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    shim();
+    let (mut live, probe) = Live::start(|dir, worker| Probe::start(dir, worker, 0));
+    let broken = break_removals();
+    let (_, jobs) = live.enqueue(&one_job(ECHO));
+    eventually("the removal failed", Duration::from_secs(120), || {
+        probe.noticed("CleanupFailed")
+    });
+    // The worker says so without waiting until the controller has its verdict.
+    eventually("the job ended", Duration::from_secs(30), || {
+        live.job(jobs[0]).state == JobState::Terminal(Outcome::Passed)
+    });
+    live.leave();
+    drop(probe);
+    assert_eq!(podman::owned(live.worker).unwrap().len(), 1);
+    drop(broken);
+
+    let probe = live.join(
+        |dir, worker| Probe::start(dir, worker, 0),
+        5,
+        Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
+    );
+    assert!(probe.noticed("containers_removed: 1"));
+    assert!(podman::owned(live.worker).unwrap().is_empty());
+    let worker = live.worker;
+    eventually("nothing is reserved", Duration::from_secs(60), || {
+        let settling = live.store.read(|c| dispatch::settling(c, worker)).unwrap();
+        settling.is_empty() && probe.inner.held().is_empty()
+    });
+    let (_, jobs) = live.enqueue(&one_job(ECHO));
+    eventually("the next job ended", Duration::from_secs(120), || {
+        live.job(jobs[0]).state == JobState::Terminal(Outcome::Passed)
+    });
+    assert_eq!(probe.notices_of("Started("), 1, "nothing ran twice");
+    live.stop();
+}
+
+/// What a job leaves is put away after its verdict, and no lease is about that any more.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_lease_lost_while_the_caches_are_put_away_changes_nothing() {
+    require_podman();
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let slow = shim().join("slow-rm");
+    let (live, probe) = Live::start(|dir, worker| Probe::start(dir, worker, 0));
+    fs::write(&slow, "40").unwrap();
+    let _fast = std::mem::DropGuard::new((), |()| {
+        let _ = fs::remove_file(&slow);
+    });
+    let (_, jobs) = live.enqueue(&format!(
+        "{}    cache: [{{ name: deps, class: dependencies, key: one, paths: [/deps] }}]\n",
+        one_job("      - id: work\n        run: 'echo made > /deps/mark'\n")
+    ));
+    eventually("the job ended", Duration::from_secs(120), || {
+        live.job(jobs[0]).state == JobState::Terminal(Outcome::Passed)
+    });
+    probe.stalled.store(true, Ordering::SeqCst);
+    // The lease the worker knows of ends while the container is still being removed.
+    eventually("all is put away", Duration::from_secs(90), || {
+        probe.inner.state_is_idle()
+    });
+    assert!(probe.noticed("Sealed"));
+    assert!(!probe.noticed("LeaseLost") && !probe.noticed("CleanupFailed"));
+    assert!(podman::owned(live.worker).unwrap().is_empty());
+    assert_eq!(live.job(jobs[0]).state, JobState::Terminal(Outcome::Passed));
     live.stop();
 }
 

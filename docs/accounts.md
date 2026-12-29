@@ -25,7 +25,7 @@ Repositories belong to an **organization** or to a person's own **personal names
 - Removing a member takes their grants and their tokens for that organization with them. Adding them again brings neither back.
 - The owner of a personal namespace cannot be removed from it.
 
-A platform administrator who is not an administrator of an organization can still change its members, grants, invitations and service accounts, for example to help one that lost its administrator. That takes a fresh [confirmation](#confirm-it-is-you) and a written reason, and the audit log keeps both. It does not open the organization's data; adding yourself as a member does, and is recorded the same way.
+A platform administrator who is not an administrator of an organization can still change its members, grants, invitations and service accounts, for example to help one that lost its administrator. That takes a fresh [confirmation](#confirm-it-is-you) and a written reason, and the audit log keeps both. It does not open the organization's data; **Join**, at the top of the organization's pages, makes you an administrator there, and is recorded the same way.
 
 An administrator of an organization can look at it as one of its members sees it: **See as this person** in the menu of a member lists the repositories they see, what they may do in each and which grant or role that comes from, and the pages they get. It is a page to read. Nobody can act as somebody else.
 
@@ -77,11 +77,11 @@ sudo sentinel admin invite list
 sudo sentinel admin invite revoke --id inv_...
 ```
 
-`--identity` takes GitHub's numeric account id, not the login name: names can be changed and reused. It is how somebody without a password gets in, because signing in with GitHub alone creates no account. An invitation made on the machine cannot make a platform administrator a member of an organization.
+`--identity` takes GitHub's numeric account id, not the login name: names can be changed and reused. It is how somebody without a password gets in, because signing in with GitHub alone creates no account. An invitation made on the machine cannot make a platform administrator a member of an organization; they [join](#roles) on its page.
 
 ### Let a mail domain in
 
-With the setting `auto_join`, whoever proves an address in a listed domain joins its organization as a reader ([configuration](configuration.md#domain-auto-join)). It replaces no approval: under `approval-required` the person joins after being approved. It skips platform administrators, people an administrator removed from the organization, and organizations that take their members from GitHub.
+With the setting `auto_join`, whoever proves an address in a listed domain joins its organization as a reader ([configuration](configuration.md#domain-auto-join)). It replaces no approval: under `approval-required` the person joins after being approved. It skips platform administrators, people an administrator removed from the organization, and organizations that take their members from GitHub. One that is only connected to GitHub for its repositories is not skipped.
 
 ## Email addresses
 
@@ -146,6 +146,8 @@ Open a shared pool to an organization on the pools page. What organizations that
 
 **With GitHub.** GitHub's page names the [App](github-app.md#whose-app) a person signs in through, so a sign-in belongs to an organization. One with an App of its own has its own sign-in address, `/login?organization=` and 32 random characters. Its administrators find it on the organization's GitHub page and give it to their members; invitations lead there by themselves. If it got to somebody it was not for, renew it there: the old one stops working, and nobody is signed out. The general page has the button only if there is a shared App. It does not say which organizations there are, and the name of one in place of the characters is answered like any other text.
 
+A browser remembers for 30 days how somebody signed in with it: with a password, through the shared App, or through the App of which organization. When their session has run out and they open a link to a run, the sign-in page has the right button. It keeps the random characters and no name, and only after a sign-in that succeeded. Signing out forgets it. On a computer that others use, sign out.
+
 Sentinel reads only the numeric account id, asks for no permission and keeps no GitHub token. It signs in an account that is already linked, or one an invitation names. An existing account links GitHub on its account page, separately for each App. No command can do that, because whoever could type an id could sign in as anybody. Unlinking is done on the machine:
 
 ```sh
@@ -176,8 +178,10 @@ Changes that decide who gets in ask for a fresh code, or for the password if the
 | Who | Change |
 |---|---|
 | Anybody, on their own account | Link GitHub; replace recovery codes; change the password when a second factor is set; replace a proven address when the session is older than 10 minutes |
-| Organization administrators | Make or invite an administrator; create or remove the organization's GitHub App; anything about service accounts; follow GitHub's membership; open a pull request in the repository; give a secret with [fewer approvals](secrets.md#only-for-jobs-that-somebody-approved) than before; authorize a client for `tenant:admin` |
-| Platform administrators | Registration policy and settings; suspend an organization; reject an approved account; create or remove the shared GitHub App; enroll a worker, change its limits, remove it; authorize a client for `platform:admin`; act in an organization they do not administer, with a reason |
+| Organization administrators | Make or invite an administrator; create the organization's GitHub App; anything about service accounts; follow GitHub's membership; open a pull request in the repository; give a secret with [fewer approvals](secrets.md#only-for-jobs-that-somebody-approved) than before; authorize a client for `tenant:admin` |
+| Platform administrators | Registration policy and settings; reactivate an organization; reject an approved account; create the shared GitHub App; enroll a worker, change its limits; authorize a client for `platform:admin`; act in an organization they do not administer, with a reason |
+
+**What cannot be taken back asks each time**, however recent the last confirmation is. Two dialogs: the first says what goes, the second has the name typed in and asks for the password, and for a code where there is a second factor. An account that only signs in with GitHub needs an authenticator app for these. They are: deleting logs or artifacts, a shorter time for keeping them, deleting a secret, removing a repository, a GitHub App or a worker, and suspending an organization.
 
 Commands on the machine need no confirmation: whoever can run them already has the database.
 

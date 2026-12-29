@@ -5,17 +5,17 @@
 use sentinel_core::{CleanupId, UnixMillis};
 use sentinel_protocol::error::{ApiError, ErrorCode};
 use sentinel_store::{
-    Error as StoreError, Transaction, auth as authz, cleanup, lookup, mfa, retention, views,
+    Error as StoreError, Transaction, auth as authz, cleanup, lookup, retention, views,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Route, admin, body, err, id, ok, parse, query_param, store_error};
-use crate::{
-    State,
-    auth::{Identity, Via},
-    http::Request,
+use super::{
+    Route, admin, body, err, id, ok, parse,
+    proof::{Proof, last_step},
+    query_param, store_error,
 };
+use crate::{State, auth::Identity, http::Request};
 
 const DAY_MS: i64 = 86_400_000;
 /// Repositories a preview names.
@@ -99,14 +99,14 @@ fn tenant_of(
     Ok(tenant)
 }
 
-fn kind_of(text: Option<&str>) -> Result<cleanup::Kind, ApiError> {
+pub(super) fn kind_of(text: Option<&str>) -> Result<cleanup::Kind, ApiError> {
     text.and_then(cleanup::Kind::parse)
         .ok_or_else(|| err(ErrorCode::InvalidRequest, "kind must be logs or artifacts"))
 }
 
 /// Reads what a deletion would take, which can be seconds: one at a time for each organization, and no longer than the client
 /// waits for it.
-fn counted<T>(
+pub(super) fn counted<T>(
     state: &State,
     request: &Request,
     whose: impl Into<Option<sentinel_core::TenantId>>,
@@ -167,7 +167,15 @@ fn preview(state: &State, request: &Request, platform: bool, slug: &str, query: 
     let found = counted(state, request, scope.tenant, |c| {
         cleanup::preview(c, &scope)
     })?;
-    ok(json!({
+    ok(preview_json(kind, before, &found))
+}
+
+pub(super) fn preview_json(
+    kind: cleanup::Kind,
+    before: UnixMillis,
+    found: &cleanup::Preview,
+) -> Value {
+    json!({
         "kind": kind.as_str(),
         "before_ms": before.0,
         "items": found.items,
@@ -180,7 +188,7 @@ fn preview(state: &State, request: &Request, platform: bool, slug: &str, query: 
             "name": name, "items": items, "bytes": bytes,
         })).collect::<Vec<_>>(),
         "more_repos": found.repos.len().saturating_sub(REPOS_NAMED),
-    }))
+    })
 }
 
 #[derive(Deserialize)]
@@ -191,32 +199,15 @@ struct StartBody {
     repo: Option<String>,
     /// As the preview gave it, so that nothing goes that was not in it.
     before_ms: i64,
-    /// The name of the repository, or of the organization when it is about all of them.
-    confirm: String,
+    /// Its name is the repository's, or the organization's when it is about all of them.
     #[serde(default)]
-    password: Option<String>,
-    #[serde(default)]
-    code: Option<String>,
-    /// `totp` unless stated, or `recovery`.
-    #[serde(default)]
-    method: Option<String>,
+    proof: Option<Proof>,
 }
 
 fn start(state: &State, request: &mut Request, platform: bool, slug: &str) -> Route {
     let who = admitted(state, request, platform, true, slug)?;
-    // Only somebody signed in can prove who they are. The machine's administrator has the command line.
-    if who.via != Via::Session {
-        return Err(store_error(StoreError::StepUpRequired));
-    }
     let wanted: StartBody = parse(&body(request)?)?;
     let kind = kind_of(Some(&wanted.kind))?;
-    if wanted.confirm != wanted.repo.as_deref().unwrap_or(slug) {
-        return Err(err(
-            ErrorCode::InvalidRequest,
-            "confirm must be the name of what is cleaned up",
-        )
-        .with_detail("field", "confirm"));
-    }
     let scope = {
         let who = (who.authority(), who.principal);
         let (slug, repo) = (slug.to_owned(), wanted.repo.clone());
@@ -234,9 +225,9 @@ fn start(state: &State, request: &mut Request, platform: bool, slug: &str) -> Ro
             })
         }
     };
-    // Before the proof: a code is spent by it.
     state.store.read(&scope).map_err(store_error)?;
-    prove(state, request, &wanted)?;
+    let name = wanted.repo.as_deref().unwrap_or(slug);
+    last_step(state, request, &who, wanted.proof.as_ref(), name)?;
     let authority = who.authority();
     let asker = cleanup::Asker {
         user: Some(who.user),
@@ -252,39 +243,6 @@ fn start(state: &State, request: &mut Request, platform: bool, slug: &str) -> Ro
         })
         .map_err(store_error)?;
     ok(json!({ "id": id.to_string(), "starts_ms": now.0 + cleanup::DELAY_MS }))
-}
-
-fn prove(state: &State, request: &Request, given: &StartBody) -> Result<(), ApiError> {
-    let sized = |text: &Option<String>| text.as_ref().is_none_or(|t| (1..=1024).contains(&t.len()));
-    if !sized(&given.password) || !sized(&given.code) {
-        return Err(err(ErrorCode::InvalidRequest, "invalid proof"));
-    }
-    let code = match (given.code.as_deref(), given.method.as_deref()) {
-        (None, _) => None,
-        (Some(code), None | Some("totp")) => Some(mfa::Proof::Totp(code)),
-        (Some(code), Some("recovery")) => Some(mfa::Proof::Recovery(code)),
-        _ => {
-            return Err(err(
-                ErrorCode::InvalidRequest,
-                "method must be totp or recovery",
-            ));
-        }
-    };
-    super::account::admit(state, request)?;
-    let refused = admin::prove_again(
-        state,
-        request,
-        given.password.as_deref().map(str::as_bytes),
-        code,
-    )?;
-    let Some(refused) = refused else {
-        return Ok(());
-    };
-    let (reason, message) = match refused {
-        mfa::Refused::Password => ("wrong_password", "that password was not accepted"),
-        mfa::Refused::Code => ("wrong_code", "that code was not accepted"),
-    };
-    Err(err(ErrorCode::Forbidden, message).with_detail("reason", reason))
 }
 
 fn call_off(state: &State, request: &Request, platform: bool, slug: &str, cleanup: &str) -> Route {

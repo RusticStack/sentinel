@@ -1512,7 +1512,7 @@
         "skipped_files": 0,
         "status": "collected"
       },
-      "attempt": "att_785a7b79-2ab8-496f-a68b-78100946b6a0",
+      "attempt": "att_a1dd686a-c535-474a-ae4e-1a4cba7d2f08",
       "authoritative": {
         "current_attempt": true,
         "failure_class": "command_failed",
@@ -1527,8 +1527,29 @@
         "outcome": "failed",
         "signal": null
       },
+      "failure": {
+        "attempt": "att_a1dd686a-c535-474a-ae4e-1a4cba7d2f08",
+        "end_line": 405,
+        "group": "058b1f98ebbbb6f9",
+        "hint": null,
+        "kind": "message",
+        "line": 42,
+        "log_line": 403,
+        "log_seq": 3,
+        "message": "api_test.go:42: expected 200, got 500",
+        "path": "api_test.go",
+        "step": {
+          "exit_code": 1,
+          "id": "unit",
+          "index": 1,
+          "outcome": "failed",
+          "signal": null
+        },
+        "test": "TestCheckout",
+        "values": []
+      },
       "hint": null,
-      "job": "job_1905cccf-5408-44f5-912c-a52e6c880f69",
+      "job": "job_13f9397e-9da3-47ab-9e71-07a2a51ed0ee",
       "log_complete": false,
       "log_gaps": [
         [
@@ -1588,17 +1609,17 @@
             ],
             "freshness": "incomplete",
             "provenance": {
-              "attempt_id": "att_785a7b79-2ab8-496f-a68b-78100946b6a0",
+              "attempt_id": "att_a1dd686a-c535-474a-ae4e-1a4cba7d2f08",
               "collected_from": "stdout",
               "format": "go_test_json",
               "input_sha256": "92c7a9769350a0c8f832dca27cec96240723e34a6696d0b28b25c71c4b6ad6d8",
-              "job_id": "job_1905cccf-5408-44f5-912c-a52e6c880f69",
+              "job_id": "job_13f9397e-9da3-47ab-9e71-07a2a51ed0ee",
               "parser_version": "1",
               "producer": {
                 "name": "go test",
                 "version": null
               },
-              "run_id": "run_236b59e9-61f0-48e4-9f28-2164b8ec4735",
+              "run_id": "run_c754044a-d0f1-4566-973b-a7b9f981adc9",
               "step": {
                 "index": 1,
                 "key": "unit"
@@ -1612,7 +1633,7 @@
           }
         }
       ],
-      "run": "run_236b59e9-61f0-48e4-9f28-2164b8ec4735",
+      "run": "run_c754044a-d0f1-4566-973b-a7b9f981adc9",
       "schema": "sentinel.failure/1",
       "tail": {
         "frames": [
@@ -1646,7 +1667,7 @@
         "skipped_files": 0,
         "status": "collected"
       },
-      "attempt": "att_806e6a88-d1e3-4553-b8a1-a01c13e0f521",
+      "attempt": "att_c2931a1b-b7c8-46b1-a703-afef099c58ba",
       "authoritative": {
         "current_attempt": true,
         "failure_class": "command_failed",
@@ -1661,15 +1682,36 @@
         "outcome": "failed",
         "signal": null
       },
+      "failure": {
+        "attempt": "att_c2931a1b-b7c8-46b1-a703-afef099c58ba",
+        "end_line": 1,
+        "group": "620d6356071e9f92",
+        "hint": "This job had no network. To give it one, let it run on a worker that allows it: runs_on: { labels: [egress] }",
+        "kind": "output",
+        "line": null,
+        "log_line": null,
+        "log_seq": null,
+        "message": null,
+        "path": null,
+        "step": {
+          "exit_code": 6,
+          "id": "unit",
+          "index": 0,
+          "outcome": "failed",
+          "signal": null
+        },
+        "test": null,
+        "values": []
+      },
       "hint": "This job had no network. To give it one, let it run on a worker that allows it: runs_on: { labels: [egress] }",
-      "job": "job_ff7ac89c-a9d9-4b37-a772-e13423d2b16d",
+      "job": "job_3ee2748c-171c-4211-b6e1-b75a8a1d52ef",
       "log_complete": true,
       "log_gaps": [],
       "log_gaps_truncated": false,
       "next_cursor": null,
       "omitted_diagnostics": 0,
       "reports": [],
-      "run": "run_d9983548-3b51-443e-a0f3-71b40e2628c3",
+      "run": "run_b4ea7ad6-43a0-4c08-9675-8fd3c3dce0b6",
       "schema": "sentinel.failure/1",
       "tail": {
         "frames": [
@@ -2306,16 +2348,18 @@
       "invitations": [
         {
           "email": "new@example.invalid",
-          "expires_ms": 1799113280888,
-          "id": "inv_489da46f-15ba-4bc0-97c2-c3068ef4b48a",
+          "expires_ms": 1799163714461,
+          "github_account": null,
+          "id": "inv_994b9995-febb-4cf0-b14d-ac7a3733fa1d",
           "repositories": null,
           "role": "reader",
           "state": "pending"
         },
         {
           "email": null,
-          "expires_ms": 1798512080748,
-          "id": "inv_2d6ca0d9-c12a-4ed8-8d8e-69ccc97751dd",
+          "expires_ms": 1798562514353,
+          "github_account": null,
+          "id": "inv_427f483f-f235-4a42-ab94-aa91baee965f",
           "repositories": null,
           "role": "reader",
           "state": "redeemed"
@@ -2431,19 +2475,19 @@
       },
       "cleanups": [
         {
-          "before_ms": 1798372452994,
+          "before_ms": 1798380625417,
           "by": {
             "name": null,
             "platform": true
           },
           "bytes": 0,
-          "created_ms": 1798545252994,
+          "created_ms": 1798553425417,
           "ended_ms": null,
-          "id": "cln_cc3617bb-09e2-4011-8689-2c67974f2815",
+          "id": "cln_fbb90c5c-33bc-4fe2-9642-7c387c42b03d",
           "items": 0,
           "kind": "logs",
           "repo": "web",
-          "starts_ms": 1798545852994,
+          "starts_ms": 1798554025417,
           "state": "open"
         }
       ],
@@ -2464,8 +2508,8 @@
           {
             "bytes": 1049285,
             "class": "evidence",
-            "expires_ms": 1798631652964,
-            "id": "arf_4218d354-786a-4d9f-a063-da8a76d80f4a",
+            "expires_ms": 1798639825334,
+            "id": "arf_b5ff82ce-3811-4cfa-bcd9-c39a660c7e91",
             "name": "reports",
             "pinned": false,
             "repo": "app"
@@ -2477,8 +2521,8 @@
         {
           "bytes": 1049285,
           "class": "evidence",
-          "expires_ms": 1798631652964,
-          "id": "arf_4218d354-786a-4d9f-a063-da8a76d80f4a",
+          "expires_ms": 1798639825334,
+          "id": "arf_b5ff82ce-3811-4cfa-bcd9-c39a660c7e91",
           "name": "reports",
           "pinned": false,
           "repo": "app"
@@ -2502,7 +2546,7 @@
             "soft_percent": 80,
             "tenant_quota_bytes": 53687091200
           },
-          "id": "rep_aa3344ec-1911-4fd7-b412-657279cfcafa",
+          "id": "rep_1a692799-cbc4-4c2c-987c-94ba46dcc2e9",
           "name": "app",
           "policy": {
             "artifact_retention_ms": null,
@@ -2515,7 +2559,8 @@
             "artifact_bytes": 1049368,
             "log_bytes": 0,
             "shared_cache_bytes": null
-          }
+          },
+          "waiting": []
         }
       ],
       "thresholds": {
@@ -2527,7 +2572,8 @@
       "usage": {
         "log_bytes": 0,
         "object_bytes": 1049368
-      }
+      },
+      "waiting": []
     },
     "module": "administration",
     "request": "/tenants/acme/storage",
@@ -2902,6 +2948,25 @@
     "module": "administration",
     "request": "/admin/audit?limit=5",
     "type": "PlatformAudit"
+  },
+  {
+    "answer": {
+      "entries": [
+        {
+          "event": "poll_failed",
+          "first_ms": 2,
+          "last_ms": 3,
+          "level": "warning",
+          "text": "outcome=refused",
+          "times": 2
+        }
+      ],
+      "most": 256,
+      "started_ms": 1
+    },
+    "module": "administration",
+    "request": "/admin/service-log",
+    "type": "ServiceLog"
   },
   {
     "answer": {

@@ -106,6 +106,7 @@ impl Inner {
             seen_recorded_ms: AtomicI64::new(0),
             fingerprint: session.fingerprint,
             arch: session.admitted.negotiated.arch,
+            protocol: session.admitted.negotiated.protocol,
             transport: Mutex::new(None),
             missing_images: Mutex::default(),
             logging: Mutex::new(HashMap::new()),

@@ -10,6 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_core::{
     GithubAppId, InstallationId, RepoId, RunnerClass, RunnerLeaseId, TenantId, UnixMillis, WorkerId,
 };
+use sentinel_protocol::{microvm, negotiate::Capabilities};
 
 use crate::{
     Error, Result,
@@ -43,7 +44,8 @@ const fn class_capacity(vcpus: u16) -> (i64, i64) {
     (cpu, cpu * 2 * 1024 * 1024)
 }
 
-/// A lease just placed, as its offer states it.
+/// A lease just placed, as its offer states it. In a microVM the row holds more memory: what the VM takes beside the
+/// runner's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Placed {
     pub id: RunnerLeaseId,
@@ -88,9 +90,9 @@ pub fn place(
     skip: &[RepoId],
     now: UnixMillis,
 ) -> Result<Option<Placed>> {
-    let facts: Option<([u8; 16], Vec<u8>, Capacity)> = tx
+    let facts: Option<([u8; 16], Vec<u8>, Capacity, i64)> = tx
         .prepare_cached(
-            "SELECT pool_id, labels, cpu_millis, memory_bytes, disk_bytes FROM workers
+            "SELECT pool_id, labels, cpu_millis, memory_bytes, disk_bytes, capabilities FROM workers
              WHERE id = ?1 AND revoked_ms IS NULL AND drain_ms IS NULL
                AND (held_off_until_ms IS NULL OR held_off_until_ms <= ?2)",
         )?
@@ -100,12 +102,13 @@ pub fn place(
                 memory_bytes: r.get(3)?,
                 disk_bytes: r.get(4)?,
             };
-            Ok((r.get(0)?, r.get(1)?, size))
+            Ok((r.get(0)?, r.get(1)?, size, r.get(5)?))
         })
         .optional()?;
-    let Some((pool, labels, size)) = facts else {
+    let Some((pool, labels, size, capabilities)) = facts else {
         return Ok(None);
     };
+    let in_microvm = Capabilities(capabilities as u64).contains(Capabilities::MICROVM_RUNNERS);
     let free = dispatch::free_capacity(tx, worker)?;
     let mut found = None;
     {
@@ -117,14 +120,19 @@ pub fn place(
                 continue;
             };
             let (cpu, memory) = class_capacity(class.vcpus);
-            if cpu > free.cpu_millis || memory > free.memory_bytes {
+            let reserved = if in_microvm {
+                microvm::reserved_bytes(memory as u64) as i64
+            } else {
+                memory
+            };
+            if cpu > free.cpu_millis || reserved > free.memory_bytes {
                 continue;
             }
             let tenant =
                 TenantId::from_bytes(row.get(0)?).map_err(|_| Error::Corrupt("tenant_id"))?;
             if let Some(share) = dispatch::share_of(row.get(3)?, row.get(4)?, row.get(5)?) {
                 let room = dispatch::room_in_share(tx, worker, tenant, size, free, share)?;
-                if cpu > room.cpu_millis || memory > room.memory_bytes {
+                if cpu > room.cpu_millis || reserved > room.memory_bytes {
                     continue;
                 }
             }
@@ -137,18 +145,19 @@ pub fn place(
             if skip.contains(&repo) {
                 continue;
             }
-            found = Some(Placed {
+            let placed = Placed {
                 id: RunnerLeaseId::new(),
                 tenant,
                 repo,
                 class,
                 cpu_millis: cpu,
                 memory_bytes: memory,
-            });
+            };
+            found = Some((placed, reserved));
             break;
         }
     }
-    let Some(placed) = found else {
+    let Some((placed, reserved)) = found else {
         return Ok(None);
     };
     tx.prepare_cached(
@@ -164,7 +173,7 @@ pub fn place(
         pool,
         worker.as_bytes(),
         placed.cpu_millis,
-        placed.memory_bytes,
+        reserved,
         runner_name(placed.id),
         now.0,
         now.0 + LIFETIME_MS

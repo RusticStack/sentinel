@@ -860,6 +860,15 @@ impl HostView {
     }
 }
 
+/// The name of a worker that has not been removed.
+pub fn name_of(conn: &Connection, authority: Authority, worker: WorkerId) -> Result<String> {
+    authority.require_platform(conn)?;
+    conn.prepare_cached("SELECT name FROM workers WHERE id = ?1 AND revoked_ms IS NULL")?
+        .query_row([worker.as_bytes()], |r| r.get(0))
+        .optional()?
+        .ok_or(Error::NotFound)
+}
+
 /// The policy, report and effective size of one live worker (platform administration only).
 pub fn host_view(conn: &Connection, authority: Authority, worker: WorkerId) -> Result<HostView> {
     authority.require_platform(conn)?;
@@ -1145,6 +1154,18 @@ fn parse_arch(text: &str) -> Option<Arch> {
         "aarch64" => Some(Arch::Aarch64),
         _ => None,
     }
+}
+
+/// Whether the worker may get another job: it is neither removed nor drained, and was here within the last day.
+pub fn awaited(conn: &Connection, worker: WorkerId, now: UnixMillis) -> Result<bool> {
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM workers
+             WHERE id = ?1 AND revoked_ms IS NULL AND drain_ms IS NULL
+               AND COALESCE(last_seen_ms, enrolled_ms) > ?2)",
+        )?
+        .query_row(params![worker.as_bytes(), now.0 - DAY_MS], |r| r.get(0))?)
 }
 
 pub fn revoked(conn: &Connection, worker: WorkerId) -> Result<bool> {

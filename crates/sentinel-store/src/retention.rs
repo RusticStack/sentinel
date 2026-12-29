@@ -6,7 +6,12 @@ use std::collections::HashMap;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_core::{ArtifactId, AttemptId, JobId, RepoId, RunId, TenantId, UnixMillis};
 
-use crate::{Error, Result, auth::Authority, cleanup};
+use crate::{
+    Error, Result,
+    auth::Authority,
+    cleanup,
+    shorter::{self, Shorten},
+};
 
 const DAY_MS: i64 = 24 * 3_600_000;
 
@@ -432,6 +437,30 @@ pub fn effective(
     Ok(out)
 }
 
+/// How long logs and artifacts are kept with `policy` for this organization or repository.
+pub(crate) fn times(
+    conn: &Connection,
+    d: &Deployment,
+    tenant: TenantId,
+    repo: Option<RepoId>,
+    policy: &Policy,
+) -> Result<(i64, i64)> {
+    let (logs, artifacts) = (policy.log_retention_ms, policy.artifact_retention_ms);
+    if repo.is_none() {
+        return Ok((
+            logs.unwrap_or(d.log_retention_ms),
+            artifacts.unwrap_or(d.artifact_retention_ms),
+        ));
+    }
+    let above = effective(conn, d, tenant, None)?;
+    let narrowed = |own: Option<i64>, above: i64| own.map_or(above, |own| own.min(above));
+    Ok((
+        narrowed(logs, above.log_retention_ms),
+        narrowed(artifacts, above.artifact_retention_ms),
+    ))
+}
+
+/// Replaces a policy at once, also where that shortens a time.
 pub fn set(
     tx: &Transaction<'_>,
     authority: &Authority,
@@ -439,6 +468,18 @@ pub fn set(
     tenant: TenantId,
     repo: Option<RepoId>,
     policy: Policy,
+    now: UnixMillis,
+) -> Result<Reapply> {
+    set_with(tx, authority, d, (tenant, repo), policy, Shorten::Now, now)
+}
+
+pub fn set_with(
+    tx: &Transaction<'_>,
+    authority: &Authority,
+    d: &Deployment,
+    (tenant, repo): (TenantId, Option<RepoId>),
+    policy: Policy,
+    how: Shorten,
     now: UnixMillis,
 ) -> Result<Reapply> {
     // Who may write first, then what: a tenant administrator who states unlimited on a repository row is
@@ -494,6 +535,18 @@ pub fn set(
     {
         return Err(Error::InvalidInput("threshold above the deployment's"));
     }
+    let policy = shorter::split(tx, authority, d, (tenant, repo), policy, how, now)?;
+    write_policy(tx, tenant, repo, &policy, now)?;
+    reapply_step(tx, d, tenant, repo, Reapply::default(), REAPPLY_BATCH)
+}
+
+pub(crate) fn write_policy(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    repo: Option<RepoId>,
+    policy: &Policy,
+    now: UnixMillis,
+) -> Result<()> {
     if policy.is_empty() {
         tx.prepare_cached("DELETE FROM storage_policies WHERE tenant_id = ?1 AND repo_id = ?2")?
             .execute(params![tenant.as_bytes().as_slice(), blob_repo(repo)])?;
@@ -521,7 +574,7 @@ pub fn set(
             now.0,
         ])?;
     }
-    reapply_step(tx, d, tenant, repo, Reapply::default(), REAPPLY_BATCH)
+    Ok(())
 }
 
 fn effective_sql(col: &str, repo: &str) -> String {
@@ -673,6 +726,21 @@ pub fn finish_reapply(
         at = store
             .writer()
             .write(move |tx| reapply_step(tx, &d, tenant, repo, at, REAPPLY_BATCH))?;
+    }
+    Ok(())
+}
+
+/// The same for every organization, when a time of the platform has changed.
+pub(crate) fn reapply_all(store: &crate::Store, d: &Deployment) -> Result<()> {
+    let tenants = store.read(|conn| {
+        Ok(conn
+            .prepare_cached("SELECT id FROM tenants")?
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<[u8; 16]>, _>>()?)
+    })?;
+    for tenant in tenants {
+        let tenant = TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant_id"))?;
+        finish_reapply(store, d, tenant, None, Reapply::default())?;
     }
     Ok(())
 }

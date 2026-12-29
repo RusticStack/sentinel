@@ -1096,6 +1096,15 @@ pub enum WorkerHostCommand {
     Uninstall(UninstallArgs),
     /// Enroll without installing a service, for a worker that runs in a container
     Enroll(EnrollArgs),
+    /// Run Podman as the worker does, to look at the containers and images of its jobs
+    Podman(PodmanArgs),
+}
+
+#[derive(Args)]
+pub struct PodmanArgs {
+    /// What to ask Podman, for example `ps` or `logs NAME`
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    pub args: Vec<std::ffi::OsString>,
 }
 
 /// The enrollment secret is read from standard input.
@@ -1116,6 +1125,11 @@ pub struct InstallArgs {
     /// Whether jobs may use the network [default: none]. On a machine that is a worker already, another value changes it
     #[arg(long, value_name = "NETWORK")]
     pub job_network: Option<JobNetwork>,
+
+    /// Size of the worker's own file system, which holds its jobs, images and caches; 0 for none [default: half of what is
+    /// free, at most 200]
+    #[arg(long, value_name = "GIB")]
+    pub disk: Option<u64>,
 
     /// Install Podman and what it needs with the distribution's package manager if they are missing
     #[arg(long)]

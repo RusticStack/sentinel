@@ -2014,11 +2014,14 @@ mod tests {
     fn a_client_that_keeps_reading_below_the_floor_is_cut_off() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        const LEN: usize = 64 << 20;
+        // More than a machine with large socket buffers takes at once.
+        const LEN: usize = 128 << 20;
+        let (tell, told) = mpsc::channel();
         let conns = listen(
             listener,
-            Arc::new(|request: &mut Request| {
-                let _ = request.respond(Response::from_string("x".repeat(LEN)));
+            Arc::new(move |request: &mut Request| {
+                let sent = request.respond(Response::from_string("x".repeat(LEN)));
+                tell.send(sent.is_err()).unwrap();
             }),
             Arc::new(AtomicBool::new(false)),
             Tune {
@@ -2034,16 +2037,17 @@ mod tests {
             .write_all(b"GET / HTTP/1.1\r\nhost: h\r\n\r\n")
             .unwrap();
         // A read every 20 ms, so no single write ever stalls for the whole write_stall.
-        let (started, mut taken, mut buf) = (Instant::now(), 0, vec![0u8; 32 << 10]);
-        while started.elapsed() < Duration::from_secs(10) {
-            match client.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => taken += n,
+        // What the buffers hold can still be read long after the server has given up, so the server is asked.
+        let (started, mut buf) = (Instant::now(), vec![0u8; 32 << 10]);
+        let cut_off = loop {
+            if let Ok(cut_off) = told.try_recv() {
+                break cut_off;
             }
+            assert!(started.elapsed() < Duration::from_secs(10), "never cut off");
+            let _ = client.read(&mut buf);
             thread::sleep(Duration::from_millis(20));
-        }
-        assert!(started.elapsed() < Duration::from_secs(10), "never cut off");
-        assert!(taken < LEN, "{taken} bytes");
+        };
+        assert!(cut_off, "all of it was sent");
         conns.close();
     }
 

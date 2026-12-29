@@ -36,7 +36,11 @@ A credential never allows more than its account may do at that moment. Each requ
 
 A session or fixed token has the scopes that its permissions imply. A missing scope is `403` with `details.scope`.
 
-**Step-up.** Changes that decide who gets in need a browser session that [confirmed](accounts.md#confirm-it-is-you) in the last 10 minutes. The tables below mark them. Without it the answer is `403` with `details.step_up: true`; a token can never make them. Where a platform administrator acts in an organization they do not administer, the body also needs a `reason` of 1 to 100 characters.
+**Step-up.** Changes that decide who gets in need a browser session that [confirmed](accounts.md#confirm-it-is-you) in the last 10 minutes. The tables below mark them. Without it the answer is `403` with `details.step_up: true`; a token can never make them. What cannot be taken back asks for more, the [last step](#the-last-step). Where a platform administrator acts in an organization they do not administer, the body also needs a `reason` of 1 to 100 characters.
+
+#### The last step
+
+What deletes for good, or takes something out of use at once, wants the whole proof in the request itself, however recent the last step-up is: `proof: {confirm, password?, code?, method?}`. `confirm` repeats the name of what it is about. `password` is needed where the account has one, and a `code` (`method` `totp` or `recovery`) where it has a second factor, both where there are both. Without it the answer is `400` with `details.field` `proof` or `confirm`; when it is wrong, `403` with `details.reason` `wrong_password` or `wrong_code`. An account with neither, and any token, get `step_up`.
 
 ### Errors
 
@@ -73,7 +77,7 @@ Only repeat a request by itself when `retryable` is true.
 - **Bodies.** At most 1 MiB, a pipeline 256 KiB. Upload chunks 8 MiB, webhooks 4 MiB, a secret 64 KiB, forms without a sign-in 2 to 16 KiB.
 - **Artifacts.** One holds at most 4 GiB in 4,096 files, all of a run together 16 GiB. A name has at most 64 bytes, a path in it 1,024.
 - **At once.** 16 connections from one address that is not a trusted proxy, 8 waiting polls and 32 event streams per user, 24 and 480 per organization, and 4 uploads and downloads in all, of which one organization gets 3. Past a limit the answer is `rate_limited`.
-- **Without a sign-in** there are limits per client address, for example 10 sign-ins and then one every 3 seconds. A reverse proxy has to pass that address on ([deployment](deployment.md)).
+- **Without a sign-in** there are limits per client address, for example 10 sign-ins with a wrong password and then one every 3 seconds. One with the right password does not count, but no address gets more than 20 sign-ins at once and then one every 3 seconds. Changing a password, setting up a second factor and the proof before a clean-up count in the same way. A step-up does not count here: [five wrong ones](accounts.md#second-factor) end the session. Through GitHub it is 10 attempts that sign nobody in, then one every 2 seconds, and 30 starts, then one a second. A reverse proxy has to pass that address on ([deployment](deployment.md)).
 
 ## Follow a run
 
@@ -125,7 +129,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 |---|---|---|
 | `GET /runs?tenant&repository&state&branch&mine&event&author&pipeline&pr&number&include&after&limit` | signed in | The newest runs you may read → `{runs, next}`. `tenant=acme` keeps to one organization (`not_found` when you have no part in it), `repository=acme/app` to one repository; `state` is `pending`, `active`, `passed`, `allowed_failure`, `failed`, `infra_failed`, `timed_out`, `canceled` or `skipped`; `branch` is the base branch for pull requests; `mine=1`, `pr` or `number` instead of it: those you caused, of a pull request, or with that `number`; `event` is the run's `trigger`, `author` its `author` and `pipeline` its `pipeline`, all exactly. `waits_for_approval` says that a job of the run waits for an [approval](pipeline-schema.md#approvals-approval). `include=jobs` adds each job's times, `include=failure` why it failed (needs `logs:read`). `limit` to 500 |
 | `GET /tenants/{slug}/repos/{name}/runs?ref\|pr\|sha&after&limit` | read | The same for one repository, by one of a ref, a pull request number or the start of a commit (7 digits or more) |
-| `POST /tenants/{slug}/repos/{name}/runs` | run, `runs:write` | Start a run: `{source?: {ref?, sha?}, name?, inputs?, fresh?}` → `201` and the run. It runs the pipeline file of the newest commit of `ref` (else of the default branch), or of `sha`, which must be on that ref; the file needs `manual` in `on`. With `pipeline`, it runs that text instead, and `source` needs `repo` and `sha`; its jobs get no [secrets](secrets.md#which-runs-get-secrets) and no [GitHub token](pipeline-schema.md#github-token-permissions), and one that names any is refused (`pipeline_sent_along`). `name` picks one of several pipelines; `fresh` reuses no [results](cache.md#reuse-the-result-of-a-whole-job). |
+| `POST /tenants/{slug}/repos/{name}/runs` | run, `runs:write` | Start a run: `{source?: {ref?, sha?}, name?, inputs?, fresh?}` → `201` and the run. It runs the pipeline file of the newest commit of `ref` (else of the default branch), or of `sha`, which must be on that ref; the file needs `manual` in `on`. With `pipeline`, it runs that text instead, and `source` needs `sha`, and `repo`, a whole address, only if the repository has no source of its own; its jobs get no [secrets](secrets.md#which-runs-get-secrets) and no [GitHub token](pipeline-schema.md#github-token-permissions), and one that names any is refused (`pipeline_sent_along`). `name` picks one of several pipelines; `fresh` reuses no [results](cache.md#reuse-the-result-of-a-whole-job). |
 | `GET /tenants/{slug}/repos/{name}/start?branch` | run, `runs:write` | What can be started by hand at the tip of a branch, the default one if none is named: `{branches, branch, state, pipelines, source}`. Each of `pipelines` has `manual` and its [inputs](pipeline-schema.md#inputs) with type, bounds, default and description. Give `source` back to `POST …/runs` and the run is of exactly that commit. `409` reasons: `no_branch`, `no_source`, `refused`, `too_large` |
 | `GET /runs/{id}` | read | The run and its jobs, [below](#a-run) |
 | `GET /runs/{id}/events?since` | read | Event stream |
@@ -173,7 +177,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 
 `on_github` is what [other Apps' checks](checks.md#what-others-say-of-the-commit) say of the same commit, at most 100. It has no part in `state`. `status` is `queued`, `in_progress` or `completed`, and `conclusion` GitHub's own word, null until it completed. The times and `url` can be null. Name, App and address were chosen by whoever made the check.
 
-A job goes from `blocked` (waits for others) or `queued` through `offered`, `leased`, `preparing`, `running` and `finalizing` to its end. `allowed_failure` is the end of a job or a run in which something failed that [may](pipeline-schema.md#allowed-failures); with a `failure_class` the job itself failed, without one a step did. `attempt` is the one a worker holds or that ended the job, and null while the job waits. A rerun gives it a new one and raises `fence`, and so does an infrastructure fault that the job [ran again after by itself](pipeline-schema.md#running-again-after-a-fault-repeatable). `attempt_number` counts from 1; while the job waits it is the number the next attempt will have. `earlier` lists the attempts before it, newest first and at most 20, as `{attempt, number, state, failure_class, started_ms, finished_ms, started_by}`. `started_by` is there, for a job and for an earlier attempt, when an account ran the job again to get that attempt: `{user_id, display_name}`, without a name once the account has left the organization. While a job runs again by itself, the newest of `earlier` has a `failure` as well, in the form of the job's own: what the fault was. `skip_reason` says why a skipped job did not run: `paths` (no file changed that it is about), `condition` (its `if` was false), `dependency` (a job it needs did not pass) or `canceled`. `usual_ms` is the median of the last passed runs of the kind. `subject`, `author` and the failure are text from outside. `actor` is there on runs a Sentinel account started.
+A job goes from `blocked` (waits for others) or `queued` through `offered`, `leased`, `preparing`, `running` and `finalizing` to its end. `allowed_failure` is the end of a job or a run in which something failed that [may](pipeline-schema.md#allowed-failures); with a `failure_class` the job itself failed, without one a step did. `attempt` is the one a worker holds or that ended the job, and null while the job waits. A rerun gives it a new one and raises `fence`, and so does an infrastructure fault that the job [ran again after by itself](pipeline-schema.md#running-again-after-a-fault-repeatable). `attempt_number` counts from 1; while the job waits it is the number the next attempt will have. `earlier` lists the attempts before it, newest first and at most 20, as `{attempt, number, state, failure_class, started_ms, finished_ms, started_by}`. `started_by` is there, for a job and for an earlier attempt, when an account ran the job again to get that attempt: `{user_id, display_name}`, without a name once the account has left the organization. One that a fault of the machine ended has a `failure` as well, in the form of the job's own. `skip_reason` says why a skipped job did not run: `paths` (no file changed that it is about), `condition` (its `if` was false), `dependency` (a job it needs did not pass) or `canceled`. `usual_ms` is the median of the last passed runs of the kind. `subject`, `author` and the failure are text from outside. `actor` is there on runs a Sentinel account started.
 
 `approval` is what a job [asks before it goes on](pipeline-schema.md#approvals-approval), null when it asks nothing: `{state, ask, by, not_author, author_unknown, asked_ms, asked_again, expires_ms, answered_ms, answered_by, reason}`. `state` is `unasked` (its turn has not come, or it ended before anybody answered), `waiting`, `approved`, `refused` or `expired`; `by` is `members` or `admins`. With `author_unknown` it waits for somebody other than the author, and [nobody can be told from them](pipeline-schema.md#who-counts-as-the-author). While it waits the job is `blocked`. The run says nothing about whether you may answer: `GET /approvals` does.
 
@@ -189,7 +193,7 @@ These need `logs:read` and read access.
 | `GET /attempts/{id}/logs/stream?after` | Event stream |
 | `GET /attempts/{id}/logs/search?q&after&carry&limit` | Lines with this exact text, 4 MiB of log per request. While `complete` is false, continue with `next_after` as `after` and `next_carry` as `carry` |
 | `GET /attempts/{id}/logs/outline?points` | How the log grew over time, for a scroll bar → `points: [[seq, line, bytes, at_ms, step]]` |
-| `GET /attempts/{id}/failure?budget&limit&after\|cursor` | Why it failed, in at most 8 KiB unless `budget` says otherwise (to 64 KiB): the failed step, errors found in the output and in report files, the end of the log (`sentinel.failure/1`). Report files need `artifacts:read` too |
+| `GET /attempts/{id}/failure?budget&limit&after\|cursor` | Why it failed, in at most 8 KiB unless `budget` says otherwise (to 64 KiB): `failure` as in the run, null until the log was read, the failed step, errors found in the output and in report files, the end of the log (`sentinel.failure/1`). Report files need `artifacts:read` too |
 | `GET /runs/{id}/summaries?job&format&budget` | What the steps [wrote about themselves](pipeline-schema.md#summaries) → `{jobs: [{job, name, attempt, bytes, steps: [{index, id, bytes, markdown}]}]}`, of each job its last attempt. `format=html` gives `html` instead, which has no element or address the job could use against its reader. One answer has at most `budget` bytes of Markdown (512 KiB, which is also the most one job may write). A job that does not fit has `steps: null`: ask for it with `job` |
 | `GET /attempts/{id}/evidence?budget` | The same for a coding agent, in [one safe document](#the-evidence-bundle) (`sentinel.evidence/1`) |
 | `GET /attempts/{id}/source` | The lines of code around the place where it failed, at that commit |
@@ -250,7 +254,7 @@ To add files to a run, upload each one, then name them. Needs run access, `runs:
 | `POST /tenants/{slug}/repos` | org admin; step-up with `source` | `{name, source?}` → `201 {id, name}`. `source` is `{remote, credential?, trust?, allowed_refs?, pipeline_path?, polling?}`, with `credential` `{kind: "https", username, secret}` or `{kind: "ssh", private_key}`. `destination_not_allowed` names the server that a platform admin has to allow first |
 | `GET /tenants/{slug}/repos/{name}/source` | read | Where it is fetched from, or `{bound: false}`; no credential |
 | `PUT /tenants/{slug}/repos/{name}/source` | org admin, step-up | `{version, …}` changes what is named and keeps the rest. A GitHub repository can change only its refs, its path and `write_refs`, the refs [where jobs may write](sources.md#where-jobs-may-write); `null` is the default |
-| `DELETE /tenants/{slug}/repos/{name}/source` | org admin | Remove the repository: nothing builds any more, its runs stay |
+| `DELETE /tenants/{slug}/repos/{name}/source` | org admin | `{proof}` with the repository's name ([last step](#the-last-step)): remove it. Nothing builds any more, its runs stay |
 | `POST\|DELETE /tenants/{slug}/repos/{name}/source/hook-token` | org admin; step-up to make one | A new [hook secret](intake.md#hook-secrets), shown once → `{token, url}`. The old one stops working |
 | `GET /tenants/{slug}/repos/{name}/pipeline` | org admin | The pipeline on the default branch now: `state` is `valid`, `invalid` (with `error`), `missing` (with `starters` that fit) or `empty` |
 | `POST /tenants/{slug}/repos/{name}/pipeline/pull-request` | org admin, step-up | `{text}` → the pull request that adds it. `409` reasons: `permissions`, `not_github`, `exists`, `branch_changed` |
@@ -262,7 +266,9 @@ To add files to a run, upload each one, then name them. Needs run access, `runs:
 | `POST /tenants/{slug}/github/repositories` | org admin | `{installation, repositories}` adds up to 500 by GitHub's id. `409` reasons: `not_visible`, `archived`, `no_access` |
 | `GET /tenants/{slug}/repos/{name}/grants?after&limit` | org admin | Who may use the repository → `{grants, next}`, administrators included. `access` is what a member was given, `may` what that comes to with the role: an administrator may do everything, a reader starts no runs. `source` says whether the grant follows `github` |
 | `PUT /tenants/{slug}/repos/{name}/grants/{user}` | org admin | `{access: ["read", "run", "secrets"]}` replaces a member's access; `[]` withdraws it |
-| `PUT /tenants/{slug}/repos/{name}/storage` | org admin | `{quota_bytes?, log_retention_secs?, artifact_retention_secs?}`, never above the organization's |
+| `PUT /tenants/{slug}/repos/{name}/storage` | org admin | `{quota_bytes?, log_retention_secs?, artifact_retention_secs?, proof?}`, never above the organization's. A time that gets shorter deletes, so it needs the [last step](#the-last-step) with the repository's name, and holds ten minutes later: until then it is in `waiting`, as `{kind, retention_ms, starts_ms}`, with `retention_ms` null for the time from above |
+| `GET /tenants/{slug}/repos/{name}/storage/shorter?kind&retention_secs` | org admin | What such a time would delete now of `logs` or `artifacts`, in the form of a [clean-up's](#members-and-organization) preview. Without `retention_secs` the time from above |
+| `DELETE /tenants/{slug}/repos/{name}/storage/shorter?kind` | org admin | Call off what waits, of both kinds without `kind`. `conflict` once its time has come |
 | `GET /tenants/{slug}/sync?since_ms&after&limit` | member | Per repository: results that wait to reach GitHub, and webhooks that wait to be handled. `refusals` has the newest 10 results of these repositories that GitHub refused since `since_ms`, by default 24 hours: `{repository: {id, name}, run, job, check, reason, at_ms}`. `run` is null for a push that never became a run, `job` for the check of a whole run; `reason` has at most 120 characters and is partly GitHub's text |
 | `GET /tenants/{slug}/repos/{name}/workflows?commit` | org admin | Its GitHub Actions workflows, and which jobs could [run here](runner-mode.md#move-the-jobs) (`sentinel.workflow-inventory/1`) |
 | `POST /tenants/{slug}/repos/{name}/workflows/preview` | org admin | `{commit?, jobs?: [{workflow, job}]}` → the change as diffs, and the jobs `held` back. Writes nothing |
@@ -277,7 +283,7 @@ Needs `secrets:metadata` to read and `secrets:write` to change. A value is never
 | `GET /tenants/{slug}/secrets?repo&after&limit` | Names, versions and dates; `repositories`, `all` or `chosen`, null for a repository's own; `updated_by`, the display name of who set the current version; `last_used_ms`, when a job was last given the secret, or null for never; `approval`, `none`, `admins` or `not_author` |
 | `GET /tenants/{slug}/secrets/{name}?repo` | One of them |
 | `PUT /tenants/{slug}/secrets/{name}?repo` | The value as the raw body. `If-Match` has the current version, `0` to create |
-| `DELETE /tenants/{slug}/secrets/{name}?repo` | Also with `If-Match`; destroys every version |
+| `DELETE /tenants/{slug}/secrets/{name}?repo` | `{proof}` with the secret's name ([last step](#the-last-step)), and `If-Match`. Destroys every version |
 | `POST /tenants/{slug}/secrets/import?repo` | An env file as the body, all or nothing. `If-Match: A=0,B=3` names every entry |
 | `POST /tenants/{slug}/secrets/{name}/versions/{version}/revoke?repo` | Destroy one version |
 | `GET /tenants/{slug}/secrets/{name}/allow?after&limit` | The repositories that may use the organization's secret |
@@ -310,7 +316,7 @@ For browser sessions, unless marked. Changes need the `x-sentinel-csrf` header.
 | `POST /identities/github/link` | `{organization?}` → `{authorize_url}` to open. Step-up |
 | `POST /me/email` | `{email}`: add or change the address. Always `202` |
 | `POST /me/email/resend` | |
-| `POST /invitations/accept` | `{token}` → joined, or `202` while the address has to be proven |
+| `POST /invitations/accept` | `{token}` → joined, or `202` while the address has to be proven. `not_found` whatever is wrong with it; only a platform administrator with an invitation made on the machine gets `403` with the reason `platform_administrator` and its `tenant` |
 | `GET /grants` | Clients and tokens you authorized. A token without `tenant:admin` sees only itself |
 | `DELETE /grants/{grt}` | Withdraw one. Also its organization's admin for a service account's, and any token for itself |
 
@@ -337,7 +343,7 @@ Org admin, unless marked.
 | `GET /tenants/{slug}/members/{user}/access?after&limit` | Also the member, about themselves (`me`): the repositories they may use → `{user, role, repositories: [{name, access, may, source}], next}` |
 | `PUT\|DELETE /tenants/{slug}/members/{user}` | `{role}`: `reader`, `operator` or `admin` (step-up). `{user}` is a `usr_` id, or the name of somebody who is a member already |
 | `PUT /tenants/{slug}/membership-source` | `{source: "github"}` or `"app"`: [follow GitHub](accounts.md#take-the-members-from-github). Step-up |
-| `GET /tenants/{slug}/invitations` | `repositories` says what it opens: `{all, count, names, access}`, with the first five names, or null |
+| `GET /tenants/{slug}/invitations` | `email` or `github_account` (GitHub's numeric id) says whose it is; both null: anybody's who has the link. `repositories` says what it opens: `{all, count, names, access}`, with the first five names, or null |
 | `POST /tenants/{slug}/invitations` | `{email, role?, repositories?, access?, expires_in_secs?}`; `repositories` is `"all"`, which means all there are when the person joins, or up to 1,000 names, and `access` what they may do there, `["read"]` unless stated; the answer has a `token` to pass on when no mail is sent, and `sign_in_code` for `/invitations/accept?organization={sign_in_code}#token={token}`, null without an App of its own. Step-up for `admin`. An organization can send 50 an hour, then `429` with the reason `invitation_limit` and `retry_after_ms` |
 | `DELETE /tenants/{slug}/invitations/{inv}` | |
 | `POST /tenants/{slug}/service-accounts` | `{name, role?}` → `{user, name, role}`. Step-up |
@@ -346,14 +352,14 @@ Org admin, unless marked.
 | `GET /tenants/{slug}/service-accounts/{usr}/grants` | |
 | `GET /tenants/{slug}/storage?days` | Use against the quota, by kind and repository, over time, what is largest, what expires soon, and the last 10 `cleanups` |
 | `GET /tenants/{slug}/storage/cleanups?kind&older_than_days&repo` | What a clean-up of `logs` or `artifacts` would delete now → `{kind, before_ms, items, bytes, runs, pinned, oldest_ms, newest_ms, repos, more_repos}`. `pinned` are the ones that stay if they are still pinned when it begins. One count runs for each organization and two in all; `rate_limited` while another does. The bytes of artifacts are the most that can come free |
-| `POST /tenants/{slug}/storage/cleanups` | `{kind, before_ms, confirm, repo?, password?, code?, method?}` → `{id, starts_ms}`. `before_ms` is that of the preview, at least a day ago. `confirm` repeats the name of the repository, or of the organization without one. The proof is in the request and is asked for each time, however recent the last step-up is: the password of an account that has one, and a `code` (`method` `totp` or `recovery`) of one with a second factor, both where there are both. An account with neither, and a token, get `step_up`. `details.reason` is `wrong_password` or `wrong_code`. `conflict` when 8 have not ended |
+| `POST /tenants/{slug}/storage/cleanups` | `{kind, before_ms, repo?, proof}` → `{id, starts_ms}`. `before_ms` is that of the preview, at least a day ago. `proof` is the [last step](#the-last-step) with the name of the repository, or of the organization without one. `conflict` when 8 have not ended |
 | `DELETE /tenants/{slug}/storage/cleanups/{id}` | Calls it off; what is deleted by then stays deleted. Those of the platform only the platform calls off |
 | `GET /tenants/{slug}/audit?before&limit` | Who canceled, reran, approved and refused what |
 | `GET /tenants/{slug}/runner-mode` | Member: `{enabled, classes, missing}` |
 | `POST /tenants/{slug}/runner-mode` | `{enabled}` → `{enabled, refused}`: repositories that are not private. `409` with `missing` permissions, `not_configured` or `no_private_repository` |
 | `GET /tenants/{slug}/github/app` | Member: the [GitHub App](github-app.md#http-contract) the organization speaks through |
 | `POST /tenants/{slug}/github/app/manifest` | `{owner, public?, jobs_write?}` → what to send to GitHub for an App of its own. Step-up |
-| `DELETE /tenants/{slug}/github/app` | Forget its own App. Step-up |
+| `DELETE /tenants/{slug}/github/app` | `{proof}` with the App's name ([last step](#the-last-step)): forget its own App |
 | `POST /tenants/{slug}/github/app/sign-in-address` | Renew the address at which its people sign in with GitHub. Step-up |
 | `GET /tenants/{slug}/github/app/installation` | The account its own App is installed on: `{account}`, `null` when there is none |
 | `POST /tenants/{slug}/github/app/installation` | Connect that installation, for a browser session. Step-up |
@@ -369,9 +375,9 @@ Org admin, unless marked.
 | `POST /workers/{wrk}/drain` | platform admin | Give it no new jobs |
 | `POST /workers/{wrk}/undrain` | platform admin | Give it jobs again, also when it was held off |
 
-Reasons a job waits: `dependency`, `policy`, `concurrency_limit`, `resource_lock` (held by another job), `drain`, `worker_offline`, `runs_again` (a fault ended its last attempt and it rests for a moment), `held_off` (the machines [lost several jobs in a row](workers.md#a-worker-that-loses-jobs)), `own_jobs` (its organization's own jobs use the machines that could run it), `free_worker` (it waits for a free one). Every reason has `text`, the same in words.
+Reasons a job waits: `dependency`, `policy`, `concurrency_limit`, `resource_lock` (held by another job), `drain`, `worker_offline`, `runs_again` (a fault ended its last attempt and it rests for a moment), `held_off` (the machines [lost several jobs in a row](workers.md#a-worker-that-loses-jobs)), `own_jobs` (its organization's own jobs use the machines that could run it), `own_first` (there is room, and [another job of its organization goes first](workers.md#which-job-goes-first)), `free_worker` (it waits for a free one). Every reason has `text`, the same in words.
 
-Platform admins get the exact reason instead of the last two: `capacity`, `fairness_hold` (others are first), `locality_wait` (a machine with its caches is about to be free), `storage` (the controller's disk is too full; also as `placement_paused`), and `ready` when it starts next. They get `held_off` for every machine; others only for machines nobody else uses, and `free_worker` otherwise. To anybody else these would tell of [other organizations](tenancy.md).
+Platform admins get the exact reason instead of the last three: `capacity`, `fairness_hold` ([others go first](workers.md#which-job-goes-first)), `locality_wait` (a machine with its caches is about to be free), `storage` (the controller's disk is too full; also as `placement_paused`), and `ready` when it starts next. They get `held_off` for every machine; others only for machines nobody else uses, and `free_worker` otherwise. To anybody else these would tell of [other organizations](tenancy.md).
 
 When no machine fits, waiting does not help, and the reason says what was asked and what there is. It speaks only of machines in pools the organization may use:
 
@@ -394,15 +400,19 @@ Platform admin.
 |---|---|
 | `GET /admin/tenants?after&limit` | Every organization with its members and storage |
 | `POST /admin/tenants` | `{slug}`; add an administrator to it afterwards |
-| `POST /admin/tenants/{slug}/suspend\|reactivate` | Step-up |
+| `POST /admin/tenants/{slug}/suspend` | `{proof}` with the organization's name ([last step](#the-last-step)) |
+| `POST /admin/tenants/{slug}/reactivate` | Step-up |
 | `PUT\|DELETE /admin/tenants/{slug}/quota` | `{bytes}`, 0 for unlimited; `DELETE` returns to the default |
-| `PUT /admin/tenants/{slug}/storage` | `{quota_bytes?, soft_percent?, hard_percent?, log_retention_secs?, artifact_retention_secs?}` replaces all of it; what is left out follows the deployment |
+| `PUT /admin/tenants/{slug}/storage` | `{quota_bytes?, soft_percent?, hard_percent?, log_retention_secs?, artifact_retention_secs?, proof?}` replaces all of it; what is left out follows the deployment. A shorter time as for a repository, with the organization's name |
+| `GET\|DELETE /admin/tenants/{slug}/storage/shorter` | As for a repository |
 | `GET\|POST /admin/tenants/{slug}/storage/cleanups` | Like [those of an organization](#members-and-organization), for any of them |
 | `DELETE /admin/tenants/{slug}/storage/cleanups/{id}` | |
 | `GET /admin/registrations?limit` | Accounts that wait for approval |
 | `POST /admin/registrations/{usr}/approve\|reject` | Rejecting an approved account needs step-up |
 | `GET\|PUT /admin/policy` | `{registration, installation_binding}`. `PUT`: step-up |
-| `GET\|PATCH /admin/settings` | The [settings](configuration.md#settings), their defaults, and what follows from the disk. `PATCH` takes what to change; `null` returns one to its default. Step-up |
+| `GET\|PATCH /admin/settings` | The [settings](configuration.md#settings), their defaults, and what follows from the disk. `PATCH` takes what to change; `null` returns one to its default. Step-up. A shorter time for logs or artifacts also takes `proof`, the [last step](#the-last-step) with the word `platform`, and is in `waiting` for ten minutes. So does a smaller `backup.keep`, or a change after which `backup.keep` times `backup.interval_secs` is less; it holds at once, and each new backup deletes those above the number |
+| `GET\|DELETE /admin/storage/shorter` | As for a repository. The preview lists organizations in `repos` |
+| `GET /admin/service-log` | The last warnings and errors of the controller's process, newest first → `{started_ms, most, entries: [{level, event, text, first_ms, last_ms, times}]}`. `most` are kept, a start empties it, and one that repeats is counted instead of listed again |
 | `GET /admin/audit?before&limit` | `subject` is the account, organization, pool or worker an event is about. `actor_name` and `subject_name` are what these are called now, null once they are gone |
 | `GET /admin/storage` | The disk, what is stored, the size of the backups as of the last one since the start, `forecast` (`{full_ms, bytes_per_day, since_ms}`: when nothing new starts any more at the rate of the last week; null beyond 90 days or without a day of figures), the limits, and what was removed since the start |
 | `GET /admin/storage/usage?tenant` | What takes the room on the controller, the largest first: up to 200 organizations and how many `more`, or the repositories of one with its `cleanups`. `shared_cache` of a repository is null until the controller has walked that cache once |
@@ -418,7 +428,7 @@ Platform admin.
 | `GET /admin/workers/{wrk}/policy` | Limits you set, what it reports, what it is offered |
 | `PUT /admin/workers/{wrk}/policy` | `{cpu_millis?, memory_bytes?, disk_bytes?, priority?}` replaces all of it. Step-up |
 | `PUT /admin/workers/{wrk}/exposed` | `{exposed}`: whether [other people can get root](workers.md#a-machine-where-others-have-root) on it. Step-up |
-| `POST /admin/workers/{wrk}/uninstall` | Finish its jobs, then remove it. Step-up |
+| `POST /admin/workers/{wrk}/uninstall` | `{proof}` with the worker's name ([last step](#the-last-step)): finish its jobs, then remove it |
 | `GET /admin/placement` | Which machine gets the next job, and why |
 | `GET /admin/worker-setup` | Whether machines can be added, and what is missing |
 | `GET /admin/worker-enrollments?pool&before&limit` | |
@@ -431,7 +441,7 @@ Platform admin.
 | Route | |
 |---|---|
 | `GET /github/apps` | Every App and its organization |
-| `GET\|DELETE /github/app` | The shared one. `DELETE`: step-up |
+| `GET\|DELETE /github/app` | The shared one. `DELETE`: `{proof}` with its name ([last step](#the-last-step)) |
 | `POST /github/app/manifest` | `{owner, public?, jobs_write?}` → what to send to GitHub for a shared App. Step-up |
 | `POST /github/app/conversion` | `{code, state}` on the way back. Any session that started it |
 | `POST /github/app/installation` | `{installation_id, state, setup_action}`: connect an installation to an organization. Any session that started it |

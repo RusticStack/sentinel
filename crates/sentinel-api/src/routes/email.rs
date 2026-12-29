@@ -320,14 +320,20 @@ fn accept(state: &State, request: &mut Request) -> Route {
         now,
     )
     .map_err(store_error)?;
+    let slug = |tenant| {
+        state
+            .store
+            .read(|c| registration::tenant_slug(c, tenant))
+            .map_err(store_error)
+    };
     match outcome {
-        Accepted::Joined(tenant) => {
-            let slug = state
-                .store
-                .read(|c| registration::tenant_slug(c, tenant))
-                .map_err(store_error)?;
-            ok(json!({ "status": "joined", "tenant": slug }))
-        }
+        Accepted::Joined(tenant) => ok(json!({ "status": "joined", "tenant": slug(tenant)? })),
+        Accepted::NotForPlatformAdmins(tenant) => Err(err(
+            ErrorCode::Forbidden,
+            "an invitation made on the machine does not work for a platform administrator",
+        )
+        .with_detail("reason", "platform_administrator")
+        .with_detail("tenant", slug(tenant)?)),
         Accepted::Redeemed => ok(json!({ "status": "redeemed" })),
         Accepted::AlreadyMember => ok(json!({ "status": "already_member" })),
         Accepted::VerificationSent => Ok(Reply::Json(
@@ -532,6 +538,8 @@ fn list_invitations(state: &State, request: &Request, slug: &str) -> Route {
         "invitations": records.iter().map(|r| json!({
             "id": r.id.to_string(),
             "email": r.email,
+            "github_account": r.identity.as_ref()
+                .filter(|(provider, _)| provider == "github").map(|(_, id)| id),
             "role": r.role.map(role_name),
             "expires_ms": r.expires.0,
             "repositories": r.opened.as_ref().map(|opened| json!({

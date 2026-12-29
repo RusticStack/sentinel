@@ -219,10 +219,7 @@ fn payload(generation: &Path) -> Vec<(PathBuf, u64, i64, i64, u32)> {
 #[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
 fn a_job_sees_and_leaves_the_same_through_an_overlay_as_in_a_copy() {
     let bench = Bench::new(Class::Compiler);
-    assert!(
-        podman::mounts_overlays(bench.dir.path()),
-        "this host cannot mount an overlay"
-    );
+    podman::mounts_overlays(bench.dir.path()).expect("this host mounts overlays");
     let (_, seed, _) = bench.job(false, SEED);
     let first = bench.generation(&seed);
     let before = payload(&first);
@@ -257,7 +254,7 @@ fn a_job_waits_for_no_sync_behind_an_overlay_and_no_mount_outlasts_its_start() {
     let (.., mounted) = bench.job(true, "grep ' /deps overlay ' /proc/mounts");
     // Kernels write it as `volatile` or as `fsync=volatile`.
     assert!(mounted.contains("volatile"), "{mounted}");
-    let left = std::process::Command::new("podman")
+    let left = sentinel_worker::podman::command()
         .args(["unshare", "cat", "/proc/self/mountinfo"])
         .output()
         .unwrap();

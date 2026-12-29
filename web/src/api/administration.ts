@@ -62,6 +62,8 @@ export interface RepositoryGrants {
 export interface Invitation {
   id: string;
   email: string | null;
+  /** GitHub's number of the one account that can use it. */
+  github_account: string | null;
   role: Role | null;
   expires_ms: number;
   state: "pending" | "redeemed" | "revoked" | "expired";
@@ -186,7 +188,15 @@ export interface Cleanup {
   ended_ms: number | null;
 }
 
-/** What a clean-up would delete now. */
+/** A shorter time that is confirmed and does not hold yet. */
+export interface WaitingRetention {
+  kind: Cleanup["kind"];
+  /** Null for the time from above. */
+  retention_ms: number | null;
+  starts_ms: number;
+}
+
+/** What a clean-up or a shorter time would delete now. `repos` are organizations when it is about the whole platform. */
 export interface CleanupPreview {
   kind: Cleanup["kind"];
   before_ms: number;
@@ -205,6 +215,7 @@ export interface CleanupPreview {
 export interface Storage {
   /** The newest first. */
   cleanups: Cleanup[];
+  waiting: WaitingRetention[];
   usage: { object_bytes: number; log_bytes: number };
   classes: StorageClasses;
   policy: StoragePolicy;
@@ -223,6 +234,7 @@ export interface Storage {
     usage: { artifact_bytes: number; log_bytes: number; shared_cache_bytes: number | null };
     policy: StoragePolicy;
     effective: StorageLimits;
+    waiting: WaitingRetention[];
   }[];
 }
 
@@ -304,6 +316,7 @@ export interface PlatformSettings {
 }
 
 export interface Settings {
+  waiting: WaitingRetention[];
   settings: PlatformSettings;
   defaults: PlatformSettings;
   /** What a quota of null means on this disk. */
@@ -414,6 +427,14 @@ export interface Backups {
     key_required: boolean;
     key_ids: number[];
   }[];
+}
+
+/** The last warnings and errors of the controller's process, the newest first. A start empties it. */
+export interface ServiceLog {
+  started_ms: number;
+  /** Entries it keeps. */
+  most: number;
+  entries: { level: "error" | "warning"; event: string; text: string; first_ms: number; last_ms: number; times: number }[];
 }
 
 export interface PlatformAudit {

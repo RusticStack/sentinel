@@ -54,6 +54,7 @@ use crate::{
     podman::{Exit, Limits, Mount, Network, Store, Terminated, WORKSPACE_MOUNT},
     process,
     sandbox::Caches,
+    unwritten,
 };
 
 /// Under the worker's data root.
@@ -113,8 +114,6 @@ pub struct Setup {
     pub agent: PathBuf,
     /// Whether VMs start from snapshots of a booted guest. Off, every VM boots cold.
     pub snapshots: bool,
-    /// Endpoints of the worker itself that a guest granted egress must not reach.
-    pub guard: net::Guard,
 }
 
 impl Setup {
@@ -459,6 +458,7 @@ fn ensure_image(
         // file system of another size): drop the marker so nothing counts or serves it while it is rebuilt.
         let _ = fs::remove_file(&meta_path);
         let started = Instant::now();
+        let _new = unwritten::note(&dir, &key)?;
         let meta = build(image, digest, store, &rootfs, &meta_path, cancel)?;
         // A rebuilt root file system is a new file: snapshots taken from the old one no longer describe its disk.
         snapshot::remove_for_image(root, &key);
@@ -1346,12 +1346,16 @@ const STREAM_EXCEEDED: &str = "the guest streamed more than its declared disk";
 struct Cancelable<'a, R> {
     stream: R,
     cancel: &'a AtomicBool,
+    until: Instant,
 }
 
 impl<R: Read> Read for Cancelable<'_, R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.cancel.load(Ordering::Acquire) {
             return Err(io::Error::other("canceled"));
+        }
+        if Instant::now() >= self.until {
+            return Err(io::ErrorKind::TimedOut.into());
         }
         self.stream.read(out)
     }
@@ -1529,6 +1533,7 @@ struct Plan<'a> {
     engine: Option<&'a GuestImage>,
     initrd: &'a Path,
     limits: Limits,
+    network: Network,
     shape: snapshot::Shape,
     /// The attempt's VM directory and the scope its VMM runs in.
     dir: &'a Path,
@@ -1539,12 +1544,12 @@ struct Plan<'a> {
 impl Plan<'_> {
     /// The nftables rules of a VM granted egress (none for a VM without a network).
     fn rules(&self) -> Result<Option<String>> {
-        if !self.shape.net {
+        let Network::Egress(guard) = &self.network else {
             return Ok(None);
-        }
+        };
         let host = net::host_addresses()
             .map_err(|e| Error::Preparation(format!("the host's addresses: {e}")))?;
-        Ok(Some(net::Policy::new(&host, &self.setup.guard).rules()))
+        Ok(Some(net::Policy::new(&host, guard).guest_rules()))
     }
 
     /// Starts the VMM in its scope, in a chroot that is `dir` with the kernel, the initramfs, the guest image and
@@ -1779,7 +1784,7 @@ impl Plan<'_> {
         let rules = self
             .shape
             .net
-            .then(|| net::Policy::new(&[], &net::Guard::default()).rules());
+            .then(|| net::Policy::new(&[], &net::Guard::default()).guest_rules());
         let limits = Limits {
             cpu_millis: u32::try_from(self.shape.vcpus * 1000).unwrap_or(u32::MAX),
             ..self.limits
@@ -1829,6 +1834,7 @@ impl Plan<'_> {
         saved?;
         stop_unit(OsStr::new(SYSTEMCTL), unit)?;
         let staged = snapshot::staging(self.root, name, &builder.to_string())?;
+        let _new = unwritten::note(&images_dir(self.root), name)?;
         let moved = (|| -> Result<()> {
             for file in ["state", "mem", "scratch.ext4"] {
                 fs::rename(dir.join(file), staged.join(file))?;
@@ -2045,10 +2051,7 @@ impl Vm {
             root, setup, attempt, image, engine, limits, workspace, mounts, store, network, cancel,
             &dir,
         );
-        if started.is_err() {
-            let _ = fs::remove_dir_all(&dir);
-        }
-        started
+        started.map_err(|error| undo_start(OsStr::new(SYSTEMCTL), root, attempt, error))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2087,9 +2090,10 @@ impl Vm {
                 vcpus: u64::from(limits.cpu_millis.div_ceil(1000).max(1)),
                 mib: (memory::guest_bytes(limits.memory_bytes) >> 20).max(128),
                 scratch_bytes: limits.disk_bytes.max(1 << 30),
-                net: network == Network::Egress,
+                net: network.is_egress(),
                 engine: engine.is_some(),
             },
+            network,
             dir,
             unit: &unit,
             cancel,
@@ -2195,7 +2199,6 @@ impl Vm {
                 true => e,
                 false => vm.blamed(e),
             };
-            let _ = vm.remove();
             return Err(e);
         }
         Ok(vm)
@@ -2555,15 +2558,43 @@ impl Vm {
             .touched(&guest_path(WORKSPACE_MOUNT), 4 * MAX_TOUCHED_BYTES, each)
     }
 
-    /// Replaces the host's copy of each of `caches` by the guest's, so that a file the job deleted is gone.
+    /// Has the machine take only the processor time that running jobs leave.
+    pub fn yield_cpu(&self) {
+        let scope = format!("{}.scope", self.unit);
+        let _ = systemctl_user(
+            OsStr::new(SYSTEMCTL),
+            &["set-property", "--runtime", &scope, "CPUWeight=1"],
+        );
+    }
+
+    /// Replaces the host's copy of each of `caches` by the guest's, so that a file the job deleted is gone. Stops at the
+    /// first that does not come whole before `until`, and returns how many did.
     pub fn bring_caches(
         &self,
         workspace: &Path,
-        caches: &Caches,
+        caches: &[Caches],
         cancel: &AtomicBool,
-    ) -> Result<()> {
+        until: Instant,
+    ) -> usize {
         // One budget for all: they come off the guest's one disk.
         let mut left = self.stream_budget;
+        let failed = caches.iter().position(|one| {
+            Instant::now() >= until
+                || self
+                    .bring(workspace, one, &mut left, cancel, until)
+                    .is_err()
+        });
+        failed.unwrap_or(caches.len())
+    }
+
+    fn bring(
+        &self,
+        workspace: &Path,
+        caches: &Caches,
+        left: &mut u64,
+        cancel: &AtomicBool,
+        until: Instant,
+    ) -> Result<()> {
         let mut bring = |root: &str, path: &str, host: &Path, layer: bool| {
             let root = root.to_owned();
             let request = if layer {
@@ -2577,8 +2608,12 @@ impl Vm {
             };
             self.client
                 .receive(&root, &request, |stream| {
-                    let stream = Cancelable { stream, cancel };
-                    unpack_bounded(stream, host, &mut left, layer)
+                    let stream = Cancelable {
+                        stream,
+                        cancel,
+                        until,
+                    };
+                    unpack_bounded(stream, host, &mut *left, layer)
                 })
                 .map_err(|error| match cancel.load(Ordering::Acquire) {
                     true => error,
@@ -2644,7 +2679,7 @@ impl Vm {
         Ok(())
     }
 
-    fn remove(&self) -> Result<()> {
+    pub(crate) fn remove(&self) -> Result<()> {
         if self.gone.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -2663,10 +2698,25 @@ impl Vm {
 
 /// A handle that goes away without `destroy` (an attempt thread that panics, an early return) must not leave
 /// its VM running: the scope is killed and the directory removed, as `destroy` does. A worker that dies
-/// without running destructors (`kill -9`, power loss) leaves the VM to startup reconciliation instead.
+/// without running destructors (`kill -9`, power loss) leaves the VM to startup reconciliation instead. After a
+/// failure here the directory is still there, and whoever holds the attempt removes the VM by it.
 impl Drop for Vm {
     fn drop(&mut self) {
         let _ = self.remove();
+    }
+}
+
+/// Removes what a failed start left. A machine that does not stop keeps its directory, by which it is found.
+fn undo_start(systemctl: &OsStr, root: &Path, attempt: AttemptId, error: Error) -> Error {
+    let dir = vm_dir(root, attempt);
+    // Nothing asks for the scope before the script is there, so without it systemd is not needed to say so.
+    let removed = match net::launch_script(&dir).try_exists() {
+        Ok(false) => remove_dir(&dir),
+        _ => remove_named_with(systemctl, root, attempt),
+    };
+    match removed {
+        Ok(()) => error,
+        Err(left) => Error::Unremoved(format!("{error}; its microVM is left: {left}")),
     }
 }
 
@@ -2981,25 +3031,24 @@ fn last_lines(text: &[u8]) -> String {
     }
 }
 
-/// Whether `systemctl is-active` said the unit is up (or coming up or going down).
-fn unit_running(output: &std::process::Output) -> bool {
-    matches!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "active" | "activating" | "deactivating" | "reloading"
-    )
-}
-
 /// Kills and stops the VM's scope, then checks it is gone: a VM that may still be running must not have its
-/// files removed or its attempt abandoned. A `systemctl` that cannot run at all means no scope can exist.
+/// files removed or its attempt abandoned. A machine without `systemctl` has no scopes; one whose `systemctl` cannot
+/// say how the scope is may still run it.
 fn stop_unit(systemctl: &OsStr, unit: &str) -> Result<()> {
     let scope = format!("{unit}.scope");
     let _ = systemctl_user(systemctl, &["kill", "--signal=SIGKILL", &scope]);
     let _ = systemctl_user(systemctl, &["stop", &scope]);
-    match systemctl_user(systemctl, &["is-active", &scope]) {
-        Ok(status) if unit_running(&status) => {
-            Err(Error::Runtime("the VM's scope is still running".into()))
-        }
-        _ => Ok(()),
+    let answer = match systemctl_user(systemctl, &["is-active", &scope]) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        answer => answer?,
+    };
+    match answer.stdout.trim_ascii() {
+        b"inactive" | b"failed" | b"unknown" => Ok(()),
+        b"" => Err(Error::Runtime(format!(
+            "whether the VM's scope still runs is not known: {}",
+            String::from_utf8_lossy(&answer.stderr).trim()
+        ))),
+        _ => Err(Error::Runtime("the VM's scope is still running".into())),
     }
 }
 
@@ -3119,9 +3168,19 @@ pub fn remove_named(root: &Path, attempt: AttemptId) -> Result<()> {
     remove_named_with(OsStr::new(SYSTEMCTL), root, attempt)
 }
 
+/// Stops the VM's scope and keeps its directory.
+pub(crate) fn stop_named(root: &Path, attempt: AttemptId) -> Result<()> {
+    let dir = vm_dir(root, attempt);
+    stop_vm(OsStr::new(SYSTEMCTL), &dir, &unit_name(root, attempt))
+}
+
 fn remove_named_with(systemctl: &OsStr, root: &Path, attempt: AttemptId) -> Result<()> {
     let dir = vm_dir(root, attempt);
     stop_vm(systemctl, &dir, &unit_name(root, attempt))?;
+    remove_dir(&dir)
+}
+
+fn remove_dir(dir: &Path) -> Result<()> {
     match fs::remove_dir_all(dir) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::Io(e)),
         _ => Ok(()),
@@ -3200,6 +3259,12 @@ pub fn reconcile(root: &Path) -> Result<usize> {
 }
 
 fn reconcile_with(systemctl: &OsStr, root: &Path) -> Result<usize> {
+    for (note, new) in unwritten::damaged(&images_dir(root))? {
+        // An image takes its snapshots with it.
+        remove_guest_image(root, &new);
+        snapshot::remove(root, &new);
+        fs::remove_file(note)?;
+    }
     let mut leftover = owned(root);
     if root.join(DIR).is_dir() {
         for attempt in listed_units(systemctl, root)? {
@@ -3246,7 +3311,6 @@ mod tests {
             kernel: dir.path().join("vmlinux"),
             agent: dir.path().join("sentinel-agent"),
             snapshots: true,
-            guard: net::Guard::default(),
         };
         let error = setup.check().unwrap_err();
         assert!(error.contains("firecracker "), "{error}");
@@ -3293,7 +3357,6 @@ mod tests {
             kernel: "/nonexistent/vmlinux".into(),
             agent,
             snapshots: true,
-            guard: net::Guard::default(),
         };
         for _ in 0..20 {
             let data = tempfile::tempdir().unwrap();
@@ -3320,7 +3383,6 @@ mod tests {
             kernel: "/nonexistent/vmlinux".into(),
             agent: "/nonexistent/agent".into(),
             snapshots: true,
-            guard: net::Guard::default(),
         };
         assert!(setup.check().unwrap_err().contains("firecracker"));
     }
@@ -3887,6 +3949,41 @@ mod tests {
     }
 
     #[test]
+    fn a_start_after_a_power_cut_removes_the_guest_images_and_snapshots_that_were_new() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let systemctl = FakeSystemctl::new(temp.path(), "inactive", "", 0);
+        let (new, old) = (image_ref(DIGEST), image_ref(OTHER));
+        plant_image(&root, &new, DIGEST, 1000);
+        plant_image(&root, &old, OTHER, 1000);
+        let new = image_key(&Store::Shared, &new);
+        let old = image_key(&Store::Shared, &old);
+        let of_new = plant_snapshot(&root, &new, "aaaaaaaaaaaaaaaa", 16);
+        let new_of_old = plant_snapshot(&root, &old, "bbbbbbbbbbbbbbbb", 16);
+        let old_of_old = plant_snapshot(&root, &old, "cccccccccccccccc", 16);
+        let dir = images_dir(&root);
+        for name in [&new, &new_of_old] {
+            drop(unwritten::note(&dir, name).unwrap());
+        }
+        let start = || {
+            reconcile_with(systemctl.program.as_os_str(), &root).unwrap();
+            let there = [&of_new, &new_of_old, &old_of_old]
+                .map(|name| snapshot::open(&root, name).is_some());
+            (guest_images(&root).len(), there)
+        };
+        assert_eq!(start(), (2, [true; 3]), "the same boot");
+
+        for note in fs::read_dir(dir.join("sentinel-unwritten")).unwrap() {
+            let note = note.unwrap().path();
+            let text = fs::read_to_string(&note).unwrap();
+            let (_, name) = text.split_once('\n').unwrap();
+            fs::write(&note, format!("the-boot-before\n{name}")).unwrap();
+        }
+        assert_eq!(start(), (1, [false, false, true]));
+        assert!(unwritten::damaged(&dir).unwrap().is_empty());
+    }
+
+    #[test]
     fn the_orphan_sweep_takes_old_snapshots_of_missing_images_and_abandoned_builds() {
         let root = tempfile::tempdir().unwrap();
         let image = image_ref(DIGEST);
@@ -4316,7 +4413,20 @@ mod tests {
         let running = FakeSystemctl::new(temp.path(), "active", "", 0);
         assert!(remove_named_with(running.program.as_os_str(), &root, attempt).is_err());
         assert!(dir.exists(), "the VM is still found by name");
+        net::install(&dir, None, false).unwrap();
+        let failed = undo_start(
+            running.program.as_os_str(),
+            &root,
+            attempt,
+            canceled_start(),
+        );
+        std::assert_matches!(failed, Error::Unremoved(_));
+        assert!(dir.exists(), "and after a failed start too");
         assert!(reconcile_with(running.program.as_os_str(), &root).is_err());
+        // Without the user's bus it answers nothing on its output.
+        let silent = FakeSystemctl::new(temp.path(), "", "", 0);
+        assert!(remove_named_with(silent.program.as_os_str(), &root, attempt).is_err());
+        assert!(dir.exists(), "nobody knows whether it still runs");
         let stopped = FakeSystemctl::new(temp.path(), "inactive", "", 0);
         remove_named_with(stopped.program.as_os_str(), &root, attempt).unwrap();
         assert!(!dir.exists());
@@ -4404,7 +4514,7 @@ mod tests {
     #[test]
     fn a_guest_that_floods_output_is_held_back_and_cannot_stretch_a_wait() {
         const FRAME: usize = 64 << 10;
-        const FLOOD: usize = 256 << 20;
+        const FLOOD: usize = 8 << 30;
         let temp = tempfile::tempdir().unwrap();
         let socket = temp.path().join("a.sock");
         let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -4843,7 +4953,6 @@ mod tests {
             kernel: "/nonexistent/vmlinux".into(),
             agent: "/nonexistent/agent".into(),
             snapshots: true,
-            guard: net::Guard::default(),
         };
         let limits = Limits {
             cpu_millis: 1000,

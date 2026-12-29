@@ -41,7 +41,7 @@ use std::{
     time::Duration,
 };
 
-use sentinel_core::{TenantId, UserId};
+use sentinel_core::{TenantId, UnixMillis, UserId, service_log::ServiceLog};
 use sentinel_link::controller::Handle;
 use sentinel_store::{Store, logs::LogStore, objects::Objects};
 
@@ -130,6 +130,8 @@ pub struct Options {
     pub outcomes_every: Option<std::time::Duration>,
     /// Reads repositories; without it there are no excerpts and nothing to say of a repository's files.
     pub sources: Option<Sources>,
+    /// Where the process keeps its last warnings and errors.
+    pub service_log: Option<Arc<ServiceLog>>,
 }
 
 /// The intake's reader of source files, with the policy and the credentials it fetches a pipeline with.
@@ -230,6 +232,7 @@ pub(crate) struct State {
     pub lookups: Arc<Shares>,
     pub previews: Arc<Shares>,
     pub sources: Option<Sources>,
+    pub service_log: Arc<ServiceLog>,
     /// Shared with the intake, so a tag means one image to both.
     pub images: Arc<sentinel_intake::Images>,
 }
@@ -435,6 +438,9 @@ impl Server {
             failures: routes::Failures::default(),
             excerpts: excerpt::Excerpts::new(options.sources.clone()),
             sources: options.sources,
+            service_log: options
+                .service_log
+                .unwrap_or_else(|| Arc::new(ServiceLog::new(UnixMillis::now()))),
         });
         let conns = http::listen(
             listener,

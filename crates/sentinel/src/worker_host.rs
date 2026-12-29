@@ -9,7 +9,7 @@ mod enroll;
 mod install;
 mod preflight;
 
-use std::{fs, path::Path};
+use std::{ffi::OsString, fs, os::unix::process::CommandExt, path::Path, process::Command};
 
 use crate::{
     cli::WorkerHostCommand,
@@ -18,7 +18,7 @@ use crate::{
 
 pub const ACCOUNT: &str = "sentinel-worker";
 const SERVICE: &str = "sentinel-worker.service";
-const PRODUCT: Product = Product {
+pub const PRODUCT: Product = Product {
     what: "worker",
     name: "sentinel-worker",
     accounts: &[ACCOUNT],
@@ -36,11 +36,28 @@ pub fn run(command: WorkerHostCommand) -> Result<()> {
     }
     let layout = Layout::under(Path::new("/"), &PRODUCT);
     let mut host = System;
+    if let WorkerHostCommand::Podman(args) = &command {
+        let own = rustix::process::geteuid().as_raw().to_string();
+        if account(&mut host).is_ok_and(|uid| uid == own) {
+            // Podman ends at an interrupt by itself, and what it brought until then is still to be written.
+            let _ = ctrlc::set_handler(|| ());
+            let status = sentinel_worker::podman::run_by_hand(
+                &sentinel_worker::podman::Store::Shared,
+                &args.args,
+            )
+            .map_err(|error| Failure::failed(error.to_string()))?;
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        let error = podman(&layout, &mut host, &args.args)?.exec();
+        return Err(Failure::failed(format!("cannot run setpriv: {error}")));
+    }
     // An upgrade that still has to fetch its release leaves the lock to the installer in that release.
     let fetches = matches!(&command, WorkerHostCommand::Upgrade(args) if args.source.is_none());
     let _lock = host::claim(&layout, &host, !fetches)?;
     match command {
-        WorkerHostCommand::Enroll(_) => unreachable!("handled above"),
+        WorkerHostCommand::Enroll(_) | WorkerHostCommand::Podman(_) => {
+            unreachable!("handled above")
+        }
         WorkerHostCommand::Install(args) => install::install(&layout, &mut host, &args),
         WorkerHostCommand::JobNetwork(args) => {
             install::set_job_network(&layout, &mut host, args.network, args.with_packages)
@@ -56,6 +73,49 @@ pub fn run(command: WorkerHostCommand) -> Result<()> {
     }
 }
 
+/// The user id of the worker's account.
+fn account(host: &mut dyn host::Host) -> Result<String> {
+    let uid = host.run(&["id", "-u", ACCOUNT]);
+    if !uid.ok {
+        return Err(Failure::refused("no worker is installed on this machine"));
+    }
+    Ok(uid.out.trim().to_owned())
+}
+
+/// What can bring an image. This program then runs once more as the account, to see it onto the disk.
+const BRING: &[&str] = &[
+    "build", "commit", "create", "import", "load", "play", "pull", "run",
+];
+
+/// Without the option, any command of Podman takes the image from under jobs that are just starting.
+fn podman(layout: &Layout, host: &mut dyn host::Host, args: &[OsString]) -> Result<Command> {
+    if !host.is_root() {
+        return Err(Failure::refused("run it as root, for example with sudo"));
+    }
+    let uid = account(host)?;
+    let mut command = Command::new("setpriv");
+    command
+        .arg(format!("--reuid={ACCOUNT}"))
+        .arg(format!("--regid={ACCOUNT}"))
+        .args(["--init-groups", "--"]);
+    // An option may come before the word, and one word too many costs a moment.
+    if args.iter().any(|arg| BRING.iter().any(|word| arg == word)) {
+        let this = std::env::current_exe()
+            .map_err(|error| Failure::failed(format!("cannot find this program: {error}")))?;
+        command.arg(this).arg("podman");
+    } else {
+        command.args(["podman", "--transient-store"]);
+    }
+    command
+        .args(args)
+        // The operator's directory may be closed to the account.
+        .current_dir("/")
+        .env("HOME", &layout.data)
+        .env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"))
+        .env_remove("DBUS_SESSION_BUS_ADDRESS");
+    Ok(command)
+}
+
 fn uninstall(layout: &Layout, host: &mut dyn host::Host, keep_data: bool) -> Result<Vec<String>> {
     let Some(state) = State::load(layout)? else {
         return Err(Failure::refused("no worker is installed on this machine"));
@@ -67,7 +127,9 @@ fn uninstall(layout: &Layout, host: &mut dyn host::Host, keep_data: bool) -> Res
     remove::everything(layout, host, &state, keep_data)?;
     let mut said = vec!["removed   the worker, its service, its account and its files".to_owned()];
     if keep_data {
-        said.push(format!("kept      {}", layout.data.display()));
+        let image = host::disk::image(layout);
+        let kept = if image.exists() { &image } else { &layout.data };
+        said.push(format!("kept      {}", kept.display()));
     }
     if let Some(packages) = state.get(State::PACKAGES) {
         said.push(format!(
@@ -113,6 +175,41 @@ mod tests {
     }
 
     #[test]
+    fn an_operator_looks_at_the_jobs_with_the_worker_s_account_and_option() {
+        let (_dir, layout) = installed();
+        let mut host = Fake::default().answer("id -u", true, "998\n");
+        let command = podman(&layout, &mut host, &["ps".into(), "-a".into()]).unwrap();
+        let args: Vec<_> = command.get_args().filter_map(|arg| arg.to_str()).collect();
+        assert_eq!(
+            args.join(" "),
+            "--reuid=sentinel-worker --regid=sentinel-worker --init-groups -- podman --transient-store ps -a"
+        );
+        let runtime = command
+            .get_envs()
+            .find(|(name, _)| *name == "XDG_RUNTIME_DIR");
+        assert_eq!(runtime.unwrap().1.unwrap(), "/run/user/998");
+
+        let brings = ["--log-level".into(), "debug".into(), "load".into()];
+        let command = podman(&layout, &mut host, &brings).unwrap();
+        let args: Vec<_> = command.get_args().filter_map(|arg| arg.to_str()).collect();
+        let this = std::env::current_exe().unwrap();
+        assert_eq!(
+            args[3..],
+            [
+                "--",
+                this.to_str().unwrap(),
+                "podman",
+                "--log-level",
+                "debug",
+                "load"
+            ]
+        );
+
+        let mut host = Fake::default().answer("id -u", false, "no such user");
+        assert_eq!(podman(&layout, &mut host, &[]).unwrap_err().code, 2);
+    }
+
+    #[test]
     fn an_uninstall_leaves_nothing_and_keep_data_leaves_the_data() {
         for keep in [false, true] {
             let (dir, layout) = installed();
@@ -138,6 +235,36 @@ mod tests {
                 assert!(!path.exists(), "{}", path.display());
             }
             drop(dir);
+        }
+    }
+
+    #[test]
+    fn an_uninstall_takes_the_disk_away_after_the_account_and_keeps_it_when_told() {
+        for keep in [false, true] {
+            let (_dir, layout) = installed();
+            State::load(&layout)
+                .map_err(|f| f.message)
+                .unwrap()
+                .unwrap()
+                .set(&layout, State::DISK, "1")
+                .map_err(|f| f.message)
+                .unwrap();
+            let image = host::disk::image(&layout);
+            fs::write(&image, "").unwrap();
+            let unit = layout.unit("sentinel-worker-disk.service");
+            fs::write(&unit, "").unwrap();
+            let mut host = Fake::default().answer("id -u", true, "998\n");
+            let said = uninstall(&layout, &mut host, keep)
+                .map_err(|f| f.message)
+                .unwrap();
+            let at = |command: &str| host.ran.iter().position(|ran| ran.starts_with(command));
+            let unmounted = at("systemctl disable --now sentinel-worker-disk.service");
+            assert!(unmounted.is_some() && unmounted > at("userdel"));
+            assert!(!unit.exists());
+            assert_eq!(image.exists(), keep);
+            assert_eq!(said.concat().contains(&*image.to_string_lossy()), keep);
+            // The stand-in unmounts nothing, so what is to be kept is still in the directory.
+            assert_eq!(layout.data.join("worker.key").exists(), keep);
         }
     }
 

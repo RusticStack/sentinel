@@ -132,6 +132,10 @@ impl World {
             resolve::Config::default(),
         )
         .unwrap();
+        let service_log = sentinel_core::service_log::ServiceLog::new(UnixMillis(1));
+        for at in [2, 3] {
+            service_log.keep(false, "poll_failed", "outcome=refused", UnixMillis(at));
+        }
         let server = sentinel_api::Server::start_with(
             sentinel_api::Config {
                 listen: "127.0.0.1:0".parse().unwrap(),
@@ -147,6 +151,7 @@ impl World {
             },
             sentinel_api::Options {
                 sources: Some(sentinel_api::Sources(Arc::new(resolver))),
+                service_log: Some(Arc::new(service_log)),
                 ..sentinel_api::Options::default()
             },
         )
@@ -525,6 +530,58 @@ fn a_job_that_failed_for_want_of_the_network_is_told_how_to_get_it() {
             (none.clone(), none.clone(), none, group.clone())
         );
     }
+}
+
+#[test]
+fn an_attempt_that_no_step_ended_says_why_when_it_is_asked_itself() {
+    let w = World::new();
+    let (run, ids) = w.run(w.f.app, &["test"]);
+    let (tenant, worker, job) = (w.f.acme, w.f.worker, ids[0]);
+    let told = "podman pod create exceeded its deadline";
+    let attempt = w
+        .f
+        .store
+        .writer()
+        .write(move |tx| {
+            let now = UnixMillis::steady();
+            let (id, fence) = jobs::lease(tx, tenant, job, worker, UnixMillis(i64::MAX / 2), now)?;
+            dispatch::acknowledge(tx, worker, id, fence, now)?;
+            dispatch::report(
+                tx,
+                worker,
+                id,
+                fence,
+                Event::PreparationStarted,
+                None,
+                now,
+                None,
+            )?;
+            let summary = AttemptSummary {
+                detail: told.into(),
+                ..AttemptSummary::default()
+            };
+            let summary = summary.encode().unwrap();
+            let end = Event::Failed(FailureClass::Preparation);
+            dispatch::report(tx, worker, id, fence, end, Some(&summary), now, None)?;
+            Ok(id)
+        })
+        .unwrap();
+    let asked = Instant::now();
+    let failure = loop {
+        // Asked before the reason is there as well: an answer from then does not stay.
+        let failure = w.read(&format!("/attempts/{attempt}/failure"));
+        if failure["failure"] != Value::Null {
+            break failure;
+        }
+        assert!(asked.elapsed() < Duration::from_secs(10), "{failure}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(failure["failure"]["kind"], "message");
+    assert_eq!(failure["failure"]["message"], told);
+    let view = w.read(&format!("/runs/{run}"));
+    let earlier = &view["jobs"][0]["earlier"][0];
+    assert_eq!(earlier["attempt"], attempt.to_string(), "{view}");
+    assert_eq!(earlier["failure"], failure["failure"]);
 }
 
 #[test]
@@ -1559,4 +1616,21 @@ fn access_token(f: &Fixture, scopes: Scopes) -> String {
     )
     .unwrap();
     sentinel_auth::oauth::format(sentinel_auth::oauth::Kind::Access, &granted.access)
+}
+
+#[test]
+fn the_last_faults_of_the_controller_are_for_the_administrators_of_the_platform() {
+    let w = World::new();
+    let path = "/admin/service-log";
+    let (status, body) = w.get(&w.f.auth, path);
+    assert_eq!(status, 200, "{body}");
+    let said = json!({
+        "level": "warning", "event": "poll_failed", "text": "outcome=refused", "first_ms": 2, "last_ms": 3, "times": 2,
+    });
+    assert_eq!(
+        body,
+        json!({ "started_ms": 1, "most": 256, "entries": [said] })
+    );
+    let dana = w.f.member(w.f.dana);
+    assert_eq!(w.get(&dana, path).0, 403);
 }

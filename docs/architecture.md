@@ -67,7 +67,7 @@ A job that has not started can also end as `skipped`, `canceled` or `timed_out`.
 
 - **A fence makes an old worker harmless.** Every lease raises a counter on the job, and every report names the one it was given. A worker that was cut off, paused or replaced reports with an old number, and that changes nothing.
 - **Delivery is at least once, execution at most once per lease.** When an acknowledged attempt is lost, nobody knows which of its side effects happened. The job goes back to the queue only when its worker reported that preparation failed, so no step had run, or when the worker is gone and the pipeline calls the job `repeatable`; at most twice, and otherwise it ends as `infra_failed` ([the rule](pipeline-schema.md#running-again-after-a-fault-repeatable)).
-- **The worker gives up first.** It measures its lease on its own clock from the moment it sent the heartbeat, and stops the job some seconds before the controller could expire it. The two clocks are never compared.
+- **The worker gives up first.** It measures its lease on its own clock from the moment it sent the heartbeat, and stops the job some seconds before the controller could expire it. The two clocks are never compared. If something of that job cannot be ended, the worker connects again with a capacity that leaves out what the job had, so the rest of the machine goes on taking jobs.
 - **`infra_failed` is never the repository's fault.** It is kept apart from `failed` everywhere, so that a broken machine does not look like a broken test.
 - **A cancel is a wish that is stored.** It is pushed to the worker, and repeated with each heartbeat until the worker reports. The worker sends `TERM`, waits, then removes the sandbox. A finalizer is part of the job, not of the cleanup, so it cannot keep a cancelled job alive.
 - **A failure passes through skips.** A job skipped because something before it failed counts as failed for the jobs behind it.
@@ -89,8 +89,8 @@ Secret values are sealed with the master key, each bound to the row that owns it
 
 | Boundary | How |
 |---|---|
-| Job and worker host | A rootless container: no capabilities, a read-only root, bounds on CPU, memory and processes. Or, on a machine with KVM, a Firecracker microVM with its own kernel, which is the default there |
-| Job and network | No network, unless the operator grants it to that worker |
+| Job and worker host | A rootless container: no capabilities, bounds on CPU, memory, processes and disk. What it changes in its image is in a layer of its own, which goes with it and which the worker measures but never reads. Or, on a machine with KVM, a Firecracker microVM with its own kernel, which is the default there |
+| Job and network | No network, unless the operator grants it to that worker. Then the internet, and private networks only where the operator names them: rules in the job's own network namespace, loaded before anything of the job runs. If they cannot be loaded, the job does not start |
 | Job and the next job | Workspace and sandbox are new for each attempt and removed after it |
 | Job and shared caches | A job gets its own copy, by reflink where the file system can. Never a hard link, through which a job could write into the cache itself |
 | Pull request and protected branch | Caches are kept apart by trust: a pull request, a verified push to a branch that is allowed by its exact name, and everything else |
@@ -109,12 +109,12 @@ On a worker that several organizations share, a job sees no process, file, name 
 | Load, memory in use, disk activity and uptime of the machine (`/proc/loadavg`, `/proc/pressure`), and when another container starts, because all of them run the same file of Sentinel's agent and a job can watch it | yes | no, it has a kernel of its own |
 | Free space and files on the worker's disk | yes | no, its disk is its own |
 | Where the worker keeps its data and images, and the number of its account | yes | no |
-| The addresses of the machine and its name servers, with `egress` | yes | the address it goes out with |
+| The address the machine goes out with, with `egress` | yes | yes |
 | That an image without credentials is already there, because another job used it | yes | yes |
 | That the machine ran a job with `docker: true` in the same image and size before, and when: the engine's ID, its networks and the dates of its files are the ones of the snapshot that all of them start from | no such jobs | yes |
 | That it runs slower, or waits, because the machine is busy | yes | yes |
 
-`isolation = "microvm"` closes the first four, except for the address a job goes out with. The last three are not hidden on one machine: an engine of its own would start each such job half a second later. Images pulled without credentials are kept once for everybody, because a store for each organization would download and hold every image again; images pulled with credentials are kept apart. A pool of its own closes all three.
+`isolation = "microvm"` closes the first three. The last three are not hidden on one machine: an engine of its own would start each such job half a second later. Images pulled without credentials are kept once for everybody, because a store for each organization would download and hold every image again; images pulled with credentials are kept apart. A pool of its own closes all three.
 
 ## Caches
 

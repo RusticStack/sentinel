@@ -54,7 +54,7 @@ The organization then sees machines of exactly that size. Its jobs are placed wi
 - Names are used once in a deployment. Only platform administrators create organizations, pools and workers, so nobody else is told that one is taken. The organization reads the names of its own pools and machines: do not call them after a customer, nor "shared".
 - When the controller's disk is short, placement stops and uploads are refused for everybody.
 - When too many requests, streams or messages wait at once, the controller answers "busy" or offers a link instead of a mail.
-- Sign-ins and registrations are limited for each address on the network, so people behind the same one use up one allowance.
+- Failed sign-ins and registrations are limited for each address on the network, so people behind the same one use up one allowance. Sign-ins that succeed do not count, up to 20 at once and then one every 3 seconds.
 - A mailbox gets a few messages an hour, whoever sends them. A message that is too many arrives later; the sender is not told.
 - An organization with a GitHub App of its own has a [sign-in address](accounts.md#sign-in) of its own. Whoever has it sees that there is an organization behind it, and on GitHub's page its App; it cannot be guessed, and an administrator can renew it.
 - A GitHub account that cannot be connected may be another organization's. The answer does not say so.

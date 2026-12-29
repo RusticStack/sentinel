@@ -45,6 +45,7 @@ Enrolling writes the first three. The rest is for the owner of the machine: how 
 | `controller_fingerprint_also` | none | At most 3 more certificates, while one is [replaced](workers.md#replace-the-controllers-certificate) |
 | `labels` | none | At most 16 names a pipeline can select this machine by |
 | `job_network` | `none` | `egress` gives jobs outbound network and adds the label `egress`; for code you trust ([executor](architecture.md#isolation)) |
+| `job_private_networks` | none | With `egress`, the private networks jobs may reach, at most 16, such as `["10.20.0.0/16"]` ([workers](workers.md#private-networks)) |
 | `manual_destinations` | none | Internal `https://host[:port]` that a run without a bound repository may be fetched from ([sources](sources.md)) |
 | `isolation` | `auto` | `container` or `microvm` instead of the strongest one the machine has; `microvm` refuses to start without it. A container's limits, its disk limit above all, hold against mistakes, a microVM's against intent ([isolation](architecture.md#isolation)) |
 | `[microvm] firecracker`, `kernel` | no microVMs | The files a microVM needs; the installer sets them on a machine with `/dev/kvm` |
@@ -65,7 +66,7 @@ sudo sentinel admin settings set source_destinations '["https://git.example.com"
 sudo sentinel admin settings reset storage.log_retention_secs
 ```
 
-A change is checked as a whole, recorded in the audit log and in force when the command returns. A setting nobody stated follows the default of the release.
+A change is checked as a whole, recorded in the audit log and in force when the command returns. In the web interface and the API a shorter time for logs or artifacts is [confirmed first and waits ten minutes](operate.md#storage). So is a smaller `backup.keep`, or a `backup.interval_secs` with which the backups reach back less far: that holds at once, and each new backup deletes those above the number. A setting nobody stated follows the default of the release.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -89,7 +90,7 @@ What follows from the disk is not a setting: the space held back for metadata, t
 
 - A bare domain names the organization after itself, with hyphens for dots (`example-org`). The organization is made when its first member joins.
 - Domains are compared exactly, in lower case and punycode. A subdomain is another domain.
-- A list with an entry that cannot work is refused as a whole: a domain listed twice, two domains that would share a derived name, an organization that is personal, suspended or managed by GitHub. At most 1,024 entries.
+- A list with an entry that cannot work is refused as a whole: a domain listed twice, two domains that would share a derived name, an organization that is personal, suspended or [takes its members from GitHub](accounts.md#take-the-members-from-github). At most 1,024 entries.
 - Taking a domain off the list stops new joins and removes nobody. A member an administrator removed stays removed.
 
 ### Runner classes

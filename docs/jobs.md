@@ -6,19 +6,20 @@ A job runs in a fresh container, or in a virtual machine of its own (a microVM) 
 
 ## The image
 
-It needs `/bin/sh`, and `bash` for steps with `shell: bash`. Name it by digest. A job can write to `/workspace`, `/tmp`, `/var/tmp` and its cache paths; what the image has in the two temporary directories is not there in a container.
+It needs `/bin/sh`, and `bash` for steps with `shell: bash`. Name it by digest. A job can write wherever its user may, `$HOME` included, and the next job finds the image as it was.
 
 What a job may do to the system it runs in differs:
 
 | | Container | microVM |
 |---|---|---|
-| `apt-get install` and other changes to the image | Fails: "Read-only file system" | Works, for this job alone |
+| What a tool puts under `/root` or `/usr/local`: `npm install -g`, `corepack enable`, an installer script | Works | Works |
+| System packages | `apk add` works. `dnf` fails, and `apt-get` too, because they act as other users. With `-o APT::Sandbox::User=root`, `apt-get` installs what needs no account of its own | Works |
 | `chown` to another user, `mount` | Fails, although the user is root: it has no capabilities | Works |
 
 There are no hosted machines with everything on them, and no `sudo`. For a tool that the image lacks, in this order:
 
 1. Use an image that has it. Most tools publish one, and a job can have its own image.
-2. Unpack the tool's release into `/tmp` or a cache path and call it from there.
+2. Unpack the tool's release into `/usr/local/bin`, or into a cache path to keep it, and call it from there.
 3. Ask for a microVM with `runs_on: { isolation: microvm }` and install it there, which takes its time in every run.
 
 A step that fails because a package cannot be installed into a container is marked with that reason and the ways out, in the run and in `sentinel status`.
@@ -33,7 +34,7 @@ These variables are always set and cannot be changed: `CI=true`, `SENTINEL_RUN`,
 |---|---|---|
 | CPU | 2 | A microVM gets whole CPUs, rounded up |
 | Memory | 4 GiB | No swap. In a microVM `/tmp` is part of it |
-| Disk | 10 GiB, 1 to 1000 | The workspace, `/tmp`, `/var/tmp`, outputs, restored caches and what [services](pipeline-schema.md#services-services) write together. No single file can be larger |
+| Disk | 10 GiB, 1 to 1000 | The workspace, `/tmp`, all that the job changes in the image, outputs, restored caches and what [services](pipeline-schema.md#services-services) write together. No single file can be larger |
 | Processes | 4096 in a container | |
 | Time of the job | 1 hour, at most 24 | A step's own timeout never goes past it |
 
@@ -49,7 +50,11 @@ Before the first step there are limits too: 10 minutes for all checkouts, 10 for
     runs_on: { labels: [egress] }
 ```
 
-On such a worker a job can also reach other machines on the worker's network, unless a firewall stops it. Names from the worker's own `/etc/hosts` do not work in a job; put them in a name server. In a microVM it cannot reach the worker itself, cloud metadata addresses or the controller, and has no IPv6.
+On such a worker a job reaches the internet over IPv4, and its own [services](pipeline-schema.md#services-services) as always. It does not reach the worker itself, the controller's port for workers, cloud metadata addresses, or any private network: other machines beside the worker, and databases in the worker's container networks. A connection to one of them times out. The worker's owner can [name private networks](workers.md#private-networks) that jobs may reach. All of this is the same in a container and in a microVM.
+
+A job reaches no site on its own machine, not even by its public name. A job that checks or triggers one, after a deployment for example, belongs on a worker elsewhere.
+
+Names from the worker's own `/etc/hosts` do not work in a job; put them in a name server. A name that leads to a private address is resolved, and the address stays closed.
 
 A step that fails on a worker without network, with a line such as "Could not resolve host" at its end, is marked with that reason and these two lines in the run and in `sentinel status`.
 

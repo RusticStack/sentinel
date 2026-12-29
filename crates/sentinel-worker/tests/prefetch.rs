@@ -30,7 +30,7 @@ fn digest(image: &str) -> &str {
 }
 
 fn exists(image: &str) -> bool {
-    Command::new("podman")
+    sentinel_worker::podman::command()
         .args(["image", "exists", image])
         .status()
         .unwrap()
@@ -40,7 +40,7 @@ fn exists(image: &str) -> bool {
 /// Other suites share the store and may hold its lock briefly.
 fn remove(image: &str) {
     for _ in 0..5 {
-        let _ = Command::new("podman")
+        let _ = sentinel_worker::podman::command()
             .args(["rmi", "--force", image])
             .output();
         if !exists(image) {

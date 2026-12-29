@@ -62,7 +62,7 @@ fn without_addresses(text: &str) -> String {
 
 /// What `--check` says about this machine under this configuration.
 pub fn describe(config: &WorkerConfig) -> Result<String, Error> {
-    let setup = setup(config, Guard::default());
+    let setup = setup(config);
     let (virtualization, absent) = sentinel_worker::host::detect();
     let microvm = setup
         .as_ref()
@@ -122,13 +122,12 @@ fn stop(running: Running, reason: Reason) -> Result<(), Error> {
     }
 }
 
-fn setup(config: &WorkerConfig, guard: Guard) -> Option<Setup> {
+fn setup(config: &WorkerConfig) -> Option<Setup> {
     config.microvm.as_ref().map(|files| Setup {
         firecracker: files.firecracker.clone(),
         kernel: files.kernel.clone(),
         agent: sentinel_worker::step_agent::program().to_owned(),
         snapshots: true,
-        guard,
     })
 }
 
@@ -189,9 +188,13 @@ fn start(config: &WorkerConfig) -> Result<Running, Error> {
     let worker = worker_id(data_dir)?;
     let status = Arc::new(Status::new(&config.controller));
     let dialed = sentinel_link::address::Dialed::default();
-    // A guest granted egress never reaches the controller's link.
-    let guard = Guard {
-        link: dialed.clone(),
+    // A job granted egress never reaches the controller's link.
+    let network = match &config.job_network {
+        Network::Egress(guard) => Network::Egress(Guard {
+            link: dialed.clone(),
+            private: Arc::clone(&guard.private),
+        }),
+        Network::None => Network::None,
     };
     let capacity = capacity();
     let load = load_source();
@@ -211,9 +214,13 @@ fn start(config: &WorkerConfig) -> Result<Running, Error> {
     if sentinel_worker::cache_reflink(data_dir) {
         capabilities = capabilities.union(sentinel_protocol::negotiate::Capabilities::REFLINK);
     }
-    let setup = setup(config, guard.clone());
+    let setup = setup(config);
     let selection = select(config, setup.as_ref())?;
     capabilities = capabilities.union(sentinel_worker::host::capabilities(&selection));
+    if selection.microvm && matches!(config.runner, Some((_, Sandbox::Microvm))) {
+        capabilities =
+            capabilities.union(sentinel_protocol::negotiate::Capabilities::MICROVM_RUNNERS);
+    }
     let runtime = sentinel_worker::attempt::Runtime {
         default: Some(selection.default),
         microvm: setup.filter(|_| selection.microvm).map(Arc::new),
@@ -259,7 +266,7 @@ fn start(config: &WorkerConfig) -> Result<Running, Error> {
     let executor = executor(
         config,
         worker,
-        guard,
+        network,
         runtime,
         &metrics,
         Arc::clone(&status),
@@ -315,7 +322,7 @@ fn start(config: &WorkerConfig) -> Result<Running, Error> {
 fn executor(
     config: &WorkerConfig,
     worker: sentinel_core::WorkerId,
-    guard: Guard,
+    network: Network,
     runtime: sentinel_worker::attempt::Runtime,
     metrics: &Arc<Metrics>,
     status: Arc<Status>,
@@ -335,6 +342,9 @@ fn executor(
                     containers_removed = recovered.containers_removed,
                     workspaces_removed = recovered.workspaces_removed
                 );
+                if let Some(error) = &recovered.layers_kept {
+                    tracing::warn!(event = "container_layers_kept", error = %without_addresses(error), "what containers left on the disk before the machine started again could not be removed; the next start of the worker tries again");
+                }
             }
             Notice::NotReady { error, retry } => {
                 status.runtime(Some(error.clone()));
@@ -388,6 +398,31 @@ fn executor(
             Notice::WipeFailed(why) => {
                 tracing::error!(event = "storage_wipe_failed", reason = %without_addresses(&why), "no job is taken until what must not stay here is gone");
             }
+            Notice::StillReadable => {
+                tracing::error!(
+                    event = "storage_still_readable",
+                    "a file of an organization without a job is still open, so root can read what the organization keeps here; it is tried again after every job"
+                );
+            }
+            Notice::KeepsNothing => {
+                tracing::warn!(
+                    event = "storage_not_encrypted",
+                    "others have root on this machine and its file system cannot encrypt, so no cache is kept for the next job; docs/workers.md says how to change that"
+                );
+            }
+            Notice::KeyRefused => {
+                tracing::warn!(
+                    event = "storage_key_refused",
+                    "the kernel did not take an organization's key, so its caches here go with this job; the worker's account may have as many keys as kernel.keys.maxkeys says, and keys that jobs left count until the file system is mounted again"
+                );
+            }
+            Notice::CachesCopied(why) => {
+                tracing::warn!(
+                    event = "caches_copied",
+                    reason = %without_addresses(&why),
+                    "the kernel does not show containers a cache through an overlay here, so each job in a container gets a copy, which takes as long as the cache is large"
+                );
+            }
             Notice::SpoolRefused { attempt, refused } => {
                 tracing::warn!(event = "spool_refused", attempt = %attempt, cap = refused.cap, quota = refused.quota, low_space = refused.low_space, failed_writes = refused.failed, gap_limit = refused.gap_limit, "output the spool could not hold is declared as gaps in the attempt's log");
             }
@@ -404,6 +439,9 @@ fn executor(
             }
             Notice::ImagesReclaimed(removed) => {
                 tracing::info!(event = "images_reclaimed", removed);
+            }
+            Notice::ImagesUnread(why) => {
+                tracing::warn!(event = "images_unread", reason = %without_addresses(&why), "how much the images take is not known; none is removed until it is");
             }
             Notice::CostlyCacheHit {
                 attempt,
@@ -432,7 +470,13 @@ fn executor(
                 what,
                 error,
             } => {
-                tracing::warn!(event = "attempt_cleanup_failed", attempt = %attempt, what, error = %without_addresses(&error), "a tree the attempt left could not be removed; the worker retries while it runs, and its disk stays held until it succeeds");
+                tracing::warn!(event = "attempt_cleanup_failed", attempt = %attempt, what, error = %without_addresses(&error), "what the attempt left could not be removed; the worker retries while it runs, and what it takes stays held until it succeeds");
+            }
+            Notice::ContainerUnseen(attempt) => {
+                tracing::warn!(event = "container_unseen", attempt = %attempt, "the cgroup of this job's container was not found; if its lease is lost, only Podman can end it");
+            }
+            Notice::SandboxStuck { attempt, error } => {
+                tracing::warn!(event = "sandbox_stuck", attempt = %attempt, error = %without_addresses(&error), "the sandbox of this attempt could not be removed for ten minutes; its disk stays taken until it is");
             }
             Notice::RunnerStarted { lease, start } => {
                 tracing::info!(
@@ -501,8 +545,12 @@ fn executor(
     );
     executor.set_storage_budgets(budgets);
     executor.set_measured_disk(true);
-    let egress = config.job_network == Network::Egress;
-    executor.set_job_network(config.job_network);
+    let private = match &network {
+        Network::Egress(guard) => Some(guard.private.len()),
+        Network::None => None,
+    };
+    let egress = private.is_some();
+    executor.set_job_network(network);
     let (image, sandbox) = match &config.runner {
         Some((image, sandbox)) => (Some(image.clone()), *sandbox),
         None => (None, Sandbox::Container),
@@ -515,15 +563,14 @@ fn executor(
     }
     executor.set_runner_policy(sentinel_worker::runner::Policy {
         image: image.clone(),
-        guard,
         sandbox,
     });
-    let microvm_egress = egress && runtime.microvm.is_some();
     executor.set_runtime(runtime);
-    if egress {
+    if let Some(private) = private {
         tracing::info!(
             event = "job_egress_enabled",
-            "job containers on this worker have outbound network (job_network = \"egress\")"
+            private_networks = private,
+            "jobs on this worker reach the internet, and of private networks only those job_private_networks names"
         );
     }
     if let Some(image) = image {
@@ -536,13 +583,13 @@ fn executor(
         );
         executor.prepare_runner_image();
     }
-    if microvm_egress {
+    if egress {
         let missing = sentinel_worker::microvm::net::missing_prerequisites();
         if !missing.is_empty() {
             tracing::warn!(
-                event = "microvm_egress_unavailable",
+                event = "job_egress_unavailable",
                 missing = %missing.join(", "),
-                "microVM jobs on this worker cannot get network until these are installed"
+                "jobs on this worker fail at their start until these are installed"
             );
         }
     }

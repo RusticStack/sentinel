@@ -86,7 +86,8 @@ pub(super) fn wait_reason_json(reason: &WaitReason) -> Value {
         R::FreeWorker => json!({ "code": "free_worker" }),
         R::Capacity => json!({ "code": "capacity" }),
         R::Drain(machines) => of_machines("drain", machines),
-        R::FairnessHold => json!({ "code": "fairness_hold" }),
+        R::FairnessHold(_) => json!({ "code": "fairness_hold" }),
+        R::OwnFirst(_) => json!({ "code": "own_first" }),
         R::LocalityWait => json!({ "code": "locality_wait" }),
         R::RunsAgain => json!({ "code": "runs_again" }),
         R::HeldOff(machines) => of_machines("held_off", machines),
@@ -111,6 +112,7 @@ fn of_machines(code: &str, machines: &Machines) -> Value {
 #[cfg(test)]
 mod tests {
     use sentinel_core::WorkerId;
+    use sentinel_store::dispatch::First;
 
     use super::*;
 
@@ -304,7 +306,8 @@ mod tests {
             (R::OwnJobs, "own_jobs"),
             (R::FreeWorker, "free_worker"),
             (R::Capacity, "capacity"),
-            (R::FairnessHold, "fairness_hold"),
+            (R::FairnessHold(First::Older), "fairness_hold"),
+            (R::OwnFirst(First::PullRequest), "own_first"),
             (R::LocalityWait, "locality_wait"),
             (R::RunsAgain, "runs_again"),
             (R::Ready, "ready"),

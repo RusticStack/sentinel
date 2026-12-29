@@ -513,8 +513,14 @@ fn secret_http_writes_are_versioned_idempotent_and_metadata_only() {
         ("if-match", "2"),
         ("idempotency-key", "delete-access-token"),
     ];
-    let (status, deleted) = call_bytes(&d, "DELETE", path, b"", &auth, &delete_headers);
-    assert_eq!(status, 200);
+    let (cookie, csrf) = session_cookie(&d);
+    let mut headers = vec![("cookie", cookie.as_str()), ("x-sentinel-csrf", &csrf)];
+    headers.extend(delete_headers);
+    let proof =
+        br#"{"proof":{"confirm":"ACCESS_TOKEN","password":"correct horse battery staple"}}"#;
+    let (status, deleted, _) = raw(&d, "DELETE", path, Some(proof), None, &headers);
+    let deleted: serde_json::Value = serde_json::from_slice(&deleted).unwrap();
+    assert_eq!(status, 200, "{deleted}");
     assert_eq!(deleted["secret"]["active"], false);
 
     let (root, tenant) = (d.root, d.tenant);
@@ -3452,6 +3458,22 @@ fn the_login_lockout_follows_the_client_a_proxy_names() {
 // The request-level budget stands apart from the failure lockout (raised out of reach here): a client
 // past its burst is answered 429 with a retry hint before its password is judged, so even the right
 // password teaches it nothing, while another client is untouched.
+#[test]
+fn people_behind_one_address_do_not_use_up_each_others_sign_ins() {
+    let d = deployment();
+    let mut headers = LOGIN_JSON.to_vec();
+    headers.push(("x-forwarded-for", "198.51.100.7"));
+    for person in 0..15 {
+        let (status, _, body) = raw_login(&d, RIGHT_PASSWORD, &headers);
+        assert_eq!(status, 200, "person {person}: {body}");
+    }
+    let (status, _, _) = raw_login(&d, WRONG_PASSWORD, &headers);
+    assert_eq!(status, 401);
+    // What a right password costs to check is bounded too.
+    let refused = (0..60).any(|_| raw_login(&d, RIGHT_PASSWORD, &headers).0 == 429);
+    assert!(refused);
+}
+
 #[test]
 fn a_client_past_its_login_budget_is_refused_before_its_password_is_judged() {
     let policy = local_auth::Policy {

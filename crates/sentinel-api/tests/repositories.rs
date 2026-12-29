@@ -816,7 +816,9 @@ fn a_removed_repository_returns_with_its_name_and_a_followed_account_says_so() {
     let who = d.sign_in();
     let (_, added) = d.add(&who, &[91, 92]);
     let source = format!("{TENANT}/repos/widget/source");
-    let (status, body) = d.call(&who, "DELETE", &source, Value::Null);
+    assert_eq!(d.call(&who, "DELETE", &source, Value::Null).0, 400);
+    let proof = json!({ "proof": { "confirm": "widget", "password": PASSWORD } });
+    let (status, body) = d.call(&who, "DELETE", &source, proof);
     assert_eq!(status, 200, "{body}");
     let (_, body) = d.get(&who, &source);
     assert_eq!(
@@ -845,6 +847,7 @@ fn a_removed_repository_returns_with_its_name_and_a_followed_account_says_so() {
         "GitHub is asked at once, not in five minutes"
     );
 
+    cold::forget_proof(&d.store, &who.0);
     let (status, _) = d.call(&who, "DELETE", &installation, Value::Null);
     assert_eq!(status, 403, "releasing an account needs a fresh proof");
     d.step_up(&who);
@@ -973,6 +976,51 @@ fn an_installation_that_may_not_write_offers_the_text_alone() {
 }
 
 #[test]
+fn a_pipeline_sent_along_needs_no_address_and_a_wrong_one_is_explained() {
+    let d = deployment();
+    let who = d.sign_in();
+    d.add(&who, &[91]);
+    let runs = format!("{TENANT}/repos/widget/runs");
+    let image = format!("busybox@sha256:{}", "a".repeat(64));
+    let pipeline = format!(
+        "schema: 1\non: [manual]\njobs:\n  a: {{image: \"{image}\", steps: [{{id: s, run: 'true'}}]}}\n"
+    );
+    let send = |path: &str, source: Value| {
+        d.call(
+            &who,
+            "POST",
+            path,
+            json!({"pipeline": pipeline, "source": source}),
+        )
+    };
+    for source in [
+        json!({"sha": COMMIT}),
+        json!({"sha": COMMIT, "repo": remote("widget"), "ref": "refs/heads/main"}),
+    ] {
+        let (status, created) = send(&runs, source);
+        assert_eq!(status, 201, "{created}");
+    }
+    // Another repository of the installation is no better known than one that does not exist.
+    for repo in ["acme/widget".to_owned(), remote("nothing"), remote("tool")] {
+        let (status, refused) = send(&runs, json!({"sha": COMMIT, "repo": repo}));
+        assert_eq!(status, 400, "{refused}");
+        assert_eq!(
+            refused["message"],
+            "source.repo: not this repository's source; leave it out"
+        );
+    }
+    let (status, refused) = send(&runs, json!({"sha": COMMIT, "ref": "refs/pull/7/head"}));
+    assert_eq!(
+        (status, reason(&refused)),
+        (409, "ref_not_allowed"),
+        "{refused}"
+    );
+    // Nor does a stranger learn more than that there is nothing for them.
+    let nowhere = format!("{TENANT}/repos/nowhere/runs");
+    assert_eq!(send(&nowhere, json!({"sha": COMMIT, "repo": "a/b"})).0, 404);
+}
+
+#[test]
 fn a_run_started_by_hand_may_name_an_image_by_tag() {
     let d = deployment();
     let who = d.sign_in();
@@ -996,6 +1044,27 @@ fn a_run_started_by_hand_may_name_an_image_by_tag() {
         .tag("library/busybox:1", &format!("sha256:{}", "b".repeat(64)));
     let (status, created) = d.call(&who, "POST", &runs, body);
     assert_eq!(status, 201, "{created}");
+
+    // An image of a service is asked for like a job's own.
+    let pipeline = "schema: 1\non: [manual]\njobs:\n  a:\n    image: \"busybox:1\"\n    services: {db: {image: \"postgres:18\"}}\n    steps: [{id: s, run: 'true'}]\n";
+    let body = json!({"pipeline": pipeline, "source": {"repo": remote("widget"), "sha": COMMIT}});
+    let (status, refused) = d.call(&who, "POST", &runs, body.clone());
+    assert_eq!(status, 400, "{refused}");
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.contains("jobs.a.services.db.image"), "{refused}");
+    let digest = format!("sha256:{}", "c".repeat(64));
+    d.registry.tag("library/postgres:18", &digest);
+    let (status, created) = d.call(&who, "POST", &runs, body);
+    assert_eq!(status, 201, "{created}");
+    let run = created["id"].as_str().unwrap().parse().unwrap();
+    let spec = d
+        .store
+        .read(move |c| {
+            let tenant = sentinel_store::lookup::tenant_by_slug(c, "acme")?;
+            sentinel_store::runs::get_run_spec(c, tenant, run)
+        })
+        .unwrap();
+    assert!(format!("{:?}", spec.services).contains(&digest), "{spec:?}");
 }
 
 /// Whoever names a Git server decides how long a lookup takes.
