@@ -14,9 +14,11 @@ An event delivered twice makes one run.
 
 ## Pull requests
 
-A pull request runs when it is opened, reopened or gets new commits. Sentinel builds the merge of its head into the base branch, as GitHub made it, and reads the pipeline from that merge. If GitHub has not made the merge yet, Sentinel waits for it; if there is none, because of a conflict, the delivery ends as `merge_unavailable`. The base branch decides whether a pipeline's filter matches.
+A pull request runs when it is opened, reopened or gets new commits. Sentinel builds the merge of its head into the base branch, as GitHub made it, and reads the pipeline from that merge. If GitHub has not made the merge yet, Sentinel waits for it; if there is none, because of a conflict, the delivery ends as `merge_unavailable`: resolve the conflict and push. The base branch decides whether a pipeline's filter matches.
 
-A pull request from a fork never runs (`fork_pr`).
+A pull request from a fork never runs (`fork_pr`). To test it, somebody with write access looks through it, pushes its branch to this repository and opens a pull request from there.
+
+In both cases the [check](checks.md#what-is-published) on GitHub says "Not tested" and does not satisfy a branch rule that requires it.
 
 ## Deletions
 
@@ -33,7 +35,7 @@ It ends as `ref_deleted`, without a run, when no pipeline there wants it or when
 
 To run for a GitHub merge queue, the pipeline declares `merge_group` in `on:`, and the App needs one more permission and event ([GitHub App](github-app.md#permissions-and-events)). Without them GitHub sends nothing for a queued group.
 
-The run builds the commit GitHub made for the group and publishes the same [checks](checks.md#check-identity-for-merge-groups) as a pull request. The base branch decides whether the pipeline matches and whether the source allows it. One group makes one run, and when GitHub discards the group its run is cancelled. A group that will not run gets a neutral check, so the queue is not left waiting.
+The run builds the commit GitHub made for the group and publishes the same [checks](checks.md#check-identity-for-merge-groups) as a pull request. The base branch decides whether the pipeline matches and whether the source allows it. One group makes one run, and when GitHub discards the group its run is cancelled. If its pipeline wants no merge groups, the group gets a neutral check, so the queue is not left waiting.
 
 ## Runner mode jobs
 

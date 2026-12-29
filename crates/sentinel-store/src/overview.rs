@@ -144,6 +144,8 @@ pub const MAX_SEARCH: usize = 200;
 /// Repositories in one answer.
 pub const MAX_PAGE: u16 = 500;
 
+/// A run about a deleted ref builds the default branch and says nothing of it: its jobs are often others than those of a
+/// push, and whoever may delete a branch need not be able to push to this one.
 macro_rules! branch_runs {
     ($columns:literal, $tail:literal) => {
         concat!(
@@ -152,7 +154,7 @@ macro_rules! branch_runs {
             " FROM run_provenance p INDEXED BY provenance_by_branch
              CROSS JOIN runs r ON r.id = p.run_id
              WHERE p.tenant_id = ?1 AND p.repo_id = ?2 AND p.ref_name = ?3
-               AND p.trigger NOT IN ('pull_request', 'merge_group') ",
+               AND p.trigger NOT IN ('pull_request', 'merge_group') AND p.trigger <> 'delete' ",
             $tail
         )
     };
@@ -163,7 +165,7 @@ macro_rules! repo_runs {
             "SELECT ",
             $columns,
             " FROM runs r INDEXED BY runs_by_repo
-             WHERE r.tenant_id = ?1 AND r.repo_id = ?2 AND ?3 IS NULL ",
+             WHERE r.tenant_id = ?1 AND r.repo_id = ?2 AND ?3 IS NULL AND r.trigger IS NOT 'delete' ",
             $tail
         )
     };
@@ -181,7 +183,7 @@ const RECENT_BRANCHES_SQL: &str = "SELECT p.ref_name, recent.created_ms FROM (
        SELECT id, created_ms FROM runs INDEXED BY runs_by_repo
        WHERE tenant_id = ?1 AND repo_id = ?2 ORDER BY created_ms DESC, id DESC LIMIT ?3) recent
      CROSS JOIN run_provenance p ON p.run_id = recent.id
-     WHERE p.ref_name IS NOT NULL AND p.trigger NOT IN ('pull_request', 'merge_group')
+     WHERE p.ref_name IS NOT NULL AND p.trigger NOT IN ('pull_request', 'merge_group', 'delete')
      ORDER BY recent.created_ms DESC, recent.id DESC";
 /// Newest runs looked through for them, and how many of them are judged.
 const RECENT_RUNS: i64 = 400;
@@ -191,7 +193,7 @@ const RECENT_MS: i64 = 7 * DAY_MS;
 const BRANCH_COMMIT_SQL: &str = "SELECT r.pipeline, r.state FROM runs r INDEXED BY runs_by_sha
      CROSS JOIN run_provenance p ON p.run_id = r.id
      WHERE r.tenant_id = ?1 AND r.repo_id = ?2 AND r.source_sha = ?5 AND p.ref_name = ?3
-       AND p.trigger NOT IN ('pull_request', 'merge_group')
+       AND p.trigger NOT IN ('pull_request', 'merge_group', 'delete')
      ORDER BY r.created_ms DESC, r.id DESC LIMIT ?4";
 const BRANCH_DAY_SQL: &str = branch_runs!(
     "r.pipeline, r.state, CASE r.held WHEN 0 THEN r.finished_ms - r.created_ms END, r.rerun_ms IS NULL",

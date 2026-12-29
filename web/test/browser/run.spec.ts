@@ -280,6 +280,17 @@ test("R asks first on a branch, because what runs there may deploy", async ({ pa
   await expect(page.getByText("apply runs again.")).toBeVisible();
 });
 
+test("what a step wrote is not drawn over the page around it", async ({ page }) => {
+  await page.goto(summary(FAILED));
+  const written = page.locator(".written").first();
+  const above = page.locator("details", { has: written }).locator("summary");
+  await written.scrollIntoViewIfNeeded();
+  const before = await above.screenshot({ animations: "disabled" });
+  // Thai marks stand on each other in any font that has them; those of Latin letters mostly fall into one place.
+  await written.evaluate((box) => box.firstElementChild!.prepend("\u0e01" + "\u0e49\u0e34".repeat(60)));
+  expect((await above.screenshot({ animations: "disabled" })).equals(before)).toBe(true);
+});
+
 test("E opens the error from the summary", async ({ page }) => {
   await page.goto(summary(FAILED));
   await expect(async () => {

@@ -233,6 +233,40 @@ fn accept(f: &mut Fixture, repo: RepoId, id: &str, ref_name: &str) -> DeliveryId
     accepted
 }
 
+fn accept_pull(f: &mut Fixture, id: &str, head: &str) -> DeliveryId {
+    let merge = "c".repeat(40);
+    let tx = f.conn.transaction().unwrap();
+    let accepted = intake::accept(
+        &tx,
+        f.repo,
+        &NewDelivery {
+            authentication: sentinel_store::intake::Authentication::SignedWebhook,
+            provider: "github",
+            external_id: id,
+            event: "pull_request",
+            ref_name: REF,
+            old_sha: SHA_A,
+            new_sha: &merge,
+        },
+        Some(&PrTerms {
+            number: 7,
+            action: "opened",
+            draft: false,
+            head_ref: "feature",
+            head_sha: head,
+            head_repo: 999,
+            base_ref: "main",
+            base_sha: SHA_A,
+            merge_sha: Some(&merge),
+        }),
+        NOW,
+    )
+    .unwrap()
+    .id();
+    tx.commit().unwrap();
+    accepted
+}
+
 fn settle(f: &mut Fixture, delivery: DeliveryId, resolution: intake::Resolution) {
     let tx = f.conn.transaction().unwrap();
     intake::settle(&tx, delivery, resolution, NOW).unwrap();
@@ -651,41 +685,12 @@ fn a_manual_run_never_satisfies_the_required_aggregate() {
 #[test]
 fn a_settled_event_owes_a_completed_check_unless_nothing_can_be_told() {
     let mut f = fixture();
-    let merge = "c".repeat(40);
-    let tx = f.conn.transaction().unwrap();
-    let accepted = intake::accept(
-        &tx,
-        f.repo,
-        &NewDelivery {
-            authentication: sentinel_store::intake::Authentication::SignedWebhook,
-            provider: "github",
-            external_id: "pr-1",
-            event: "pull_request",
-            ref_name: REF,
-            old_sha: SHA_A,
-            new_sha: &merge,
-        },
-        Some(&PrTerms {
-            number: 7,
-            action: "opened",
-            draft: false,
-            head_ref: "feature",
-            head_sha: SHA_A,
-            head_repo: 999,
-            base_ref: "main",
-            base_sha: SHA_A,
-            merge_sha: Some(&merge),
-        }),
-        NOW,
-    )
-    .unwrap()
-    .id();
-    tx.commit().unwrap();
+    let accepted = accept_pull(&mut f, "pr-1", SHA_A);
     settle(&mut f, accepted, intake::Resolution::Ignored("fork_pr"));
     let row = checks::of_delivery(&f.conn, accepted).unwrap().unwrap();
     assert_eq!(row.name, checks::AGGREGATE_NAME);
     assert_eq!(row.status, Status::Completed);
-    assert_eq!(row.conclusion, Some(Conclusion::Neutral));
+    assert_eq!(row.conclusion, Some(Conclusion::ActionRequired));
     assert_eq!(row.head_sha, SHA_A);
     assert_eq!(row.external_id, format!("sentinel:dlv:{accepted}"));
     assert!(row.summary.contains("fork"), "{}", row.summary);
@@ -756,12 +761,9 @@ fn a_settled_event_owes_a_completed_check_unless_nothing_can_be_told() {
         no_trigger,
         intake::Resolution::Ignored("no_trigger"),
     );
-    assert_eq!(
-        checks::of_delivery(&f2.conn, no_trigger)
-            .unwrap()
-            .unwrap()
-            .conclusion,
-        Some(Conclusion::Neutral)
+    assert!(
+        checks::of_delivery(&f2.conn, no_trigger).unwrap().is_none(),
+        "a pull request for the branch decides, not its push"
     );
 
     let plain = {
@@ -805,6 +807,57 @@ fn a_settled_event_owes_a_completed_check_unless_nothing_can_be_told() {
         checks::of_delivery(&f4.conn, tag).unwrap().is_none(),
         "a tag object is not a commit"
     );
+}
+
+/// "Successful check statuses are `success`, `skipped`, and `neutral`", says GitHub's page "Troubleshooting required
+/// status checks". So what nothing tested gets none of them, except where the repository's own pipeline wants no run.
+#[test]
+fn a_required_check_is_not_satisfied_by_what_nothing_tested() {
+    let mut f = fixture();
+    let mut conclusion = |n: usize, reason: &'static str| {
+        let accepted = accept_pull(&mut f, &format!("pr-{n}"), &format!("{n:040x}"));
+        settle(&mut f, accepted, intake::Resolution::Ignored(reason));
+        checks::of_delivery(&f.conn, accepted)
+            .unwrap()
+            .map(|row| (row.conclusion.unwrap().as_str(), row.title, row.summary))
+    };
+    for (n, reason, help) in [
+        (1, "fork_pr", "push its branch to this repository"),
+        (2, "merge_unavailable", "resolve the conflict"),
+    ] {
+        let (conclusion, title, summary) = conclusion(n, reason).unwrap();
+        assert_eq!(
+            (conclusion, title.as_str()),
+            ("action_required", "Not tested")
+        );
+        assert!(summary.contains(help), "{summary}");
+    }
+    assert_eq!(
+        conclusion(3, "merge_group_repository").unwrap().0,
+        "failure"
+    );
+    assert_eq!(conclusion(4, "merge_group_merged"), None);
+    assert_eq!(conclusion(5, "merge_group_destroyed"), None);
+    assert_eq!(conclusion(6, "no_trigger").unwrap().0, "neutral");
+}
+
+/// GitHub goes by the newest check of a name.
+#[test]
+fn an_event_that_did_not_run_never_takes_the_place_of_a_runs_check() {
+    let mut f = fixture();
+    let repo = f.repo;
+    let (run, _) = create_run(&mut f, repo, true);
+    let head = publication(&f, run, checks::AGGREGATE_SCOPE).head_sha;
+    for reason in ["no_trigger", "fork_pr", "merge_unavailable"] {
+        let beside = accept_pull(&mut f, reason, &head);
+        settle(&mut f, beside, intake::Resolution::Ignored(reason));
+        assert!(checks::of_delivery(&f.conn, beside).unwrap().is_none());
+    }
+
+    let alone = accept_pull(&mut f, "alone", &"d".repeat(40));
+    settle(&mut f, alone, intake::Resolution::Ignored("no_trigger"));
+    let row = checks::of_delivery(&f.conn, alone).unwrap().unwrap();
+    assert_eq!(row.conclusion, Some(Conclusion::Neutral));
 }
 
 #[test]

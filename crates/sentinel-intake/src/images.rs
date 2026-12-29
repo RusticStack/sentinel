@@ -112,6 +112,7 @@ impl Images {
 
     fn with(resolver: impl ureq::unversioned::resolver::Resolver, origin: Option<String>) -> Self {
         let config = ureq::Agent::config_builder()
+            .tls_config(sentinel_core::trust::machine())
             .https_only(origin.is_none())
             // A proxy would resolve the name itself, past the check of its addresses.
             .proxy(None)

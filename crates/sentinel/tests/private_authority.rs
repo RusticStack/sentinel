@@ -68,3 +68,41 @@ fn a_controller_is_trusted_through_the_machines_authorities_and_not_without_them
     let unknown = ask("missing.pem");
     assert!(unknown.contains("UnknownIssuer"), "{unknown}");
 }
+
+/// What the machine trusts is read once per process, so the test runs itself again for each answer.
+#[test]
+fn github_and_registries_are_trusted_through_the_machines_authorities_too() {
+    const ORIGIN: &str = "PRIVATE_AUTHORITY_ORIGIN";
+    if let Ok(origin) = std::env::var(ORIGIN) {
+        let github = sentinel_github::http::Client::new().get_authenticated(&origin, "token");
+        println!("github: {github:?}");
+        let images = sentinel_intake::Images::of_origin(&origin);
+        let image = sentinel_pipeline::ImageRef::parse("registry.example.com/app:1").unwrap();
+        let answer = images.digest(&sentinel_intake::images::Wanted { image, auth: None });
+        println!("registry: {answer:?}");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let origin = controller(dir.path());
+    let ask = |trusted: &str| {
+        let run = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "github_and_registries_are_trusted_through_the_machines_authorities_too",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(ORIGIN, &origin)
+            .env("SSL_CERT_FILE", dir.path().join(trusted))
+            .output()
+            .unwrap();
+        String::from_utf8(run.stdout).unwrap()
+    };
+    let known = ask("controller.pem");
+    for answer in ["status 401", "asks for a sign-in"] {
+        assert!(known.contains(answer), "{known}");
+    }
+    let unknown = ask("missing.pem");
+    for answer in ["github: Err(Transport(\"io\"))", "could not be reached"] {
+        assert!(unknown.contains(answer), "{unknown}");
+    }
+}

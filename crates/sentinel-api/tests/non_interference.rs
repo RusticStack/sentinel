@@ -1616,6 +1616,8 @@ fn tools(pair: &mut Pair) {
 /// One open stream, read the way a browser reads it.
 struct Listener {
     lines: Arc<Mutex<Vec<String>>>,
+    /// Every byte that came, comments too.
+    raw: Arc<Mutex<String>>,
 }
 
 impl Listener {
@@ -1642,6 +1644,8 @@ impl Listener {
         }
         let lines = Arc::new(Mutex::new(Vec::new()));
         let heard = Arc::clone(&lines);
+        let raw = Arc::new(Mutex::new(String::new()));
+        let bytes = Arc::clone(&raw);
         // Ends with the server, which closes what is open.
         thread::spawn(move || {
             loop {
@@ -1657,6 +1661,7 @@ impl Listener {
                     return;
                 }
                 let text = String::from_utf8_lossy(&chunk[..size]).into_owned();
+                bytes.lock().unwrap().push_str(&text);
                 let mut heard = heard.lock().unwrap();
                 heard.extend(
                     text.lines()
@@ -1666,7 +1671,7 @@ impl Listener {
                 );
             }
         });
-        Ok(Listener { lines })
+        Ok(Listener { lines, raw })
     }
 }
 
@@ -1816,6 +1821,101 @@ fn what_another_organization_does_is_heard_by_nobody_else() {
     assert_eq!(refused.status, 429);
     let body: Value = serde_json::from_str(&refused.body).unwrap();
     assert_eq!(body["message"], "too many open streams; retry");
+}
+
+/// The stream of everything a person may see, which a page of the interface can be open on whatever it is about.
+#[test]
+fn a_stream_of_everything_says_nothing_of_an_organization_that_was_left_or_not_opened() {
+    let world = World::new(true);
+    let (slug, own) = (A.slug, B.slug);
+    let (tenant, repo, birch, cleo) = world
+        .store
+        .read(move |c| {
+            let tenant = sentinel_store::lookup::tenant_by_slug(c, slug)?;
+            let cleo: [u8; 16] = c.query_row(
+                "SELECT id FROM users WHERE display_name = ?1",
+                [SHARED],
+                |r| r.get(0),
+            )?;
+            Ok((
+                tenant,
+                sentinel_store::lookup::repo_by_name(c, tenant, A.repo)?,
+                sentinel_store::lookup::tenant_by_slug(c, own)?,
+                UserId::from_bytes(cleo).unwrap(),
+            ))
+        })
+        .unwrap();
+    let root = world.admin(world.root);
+    world.write(move |tx| auth::set_repo_grant(tx, root, repo, cleo, P::READ));
+    // Signed in through the App of B, which opens B only.
+    let narrow = world.session(SHARED);
+    world.write(move |tx| {
+        // What a session opens is written once.
+        tx.execute_batch("CREATE TEMP TABLE opened AS SELECT * FROM sessions")?;
+        tx.execute("UPDATE opened SET tenant_id = ?1", [birch.as_bytes()])?;
+        tx.execute("DELETE FROM sessions WHERE user_id = ?1", [cleo.as_bytes()])?;
+        let back = "INSERT INTO sessions SELECT * FROM opened WHERE user_id = ?1";
+        assert_eq!(tx.execute(back, [cleo.as_bytes()])?, 1);
+        Ok(tx.execute_batch("DROP TABLE opened")?)
+    });
+    let whole = world.session(SHARED);
+    let paths = ["/api/v1/events", "/api/v1/events?tenant=birch"];
+    let open = |caller: &Caller| paths.map(|path| Listener::open(&world, caller, path));
+    let (apart, alone, both) = (open(&narrow), open(&world.callers[0]), open(&whole));
+    // Changes are joined to one a second, so what is to come has come after two. A beat comes after 15.
+    let heard = || {
+        thread::sleep(Duration::from_millis(2_500));
+        [&apart, &alone, &both].map(|open| {
+            open.each_ref()
+                .map(|l| std::mem::take(&mut *l.raw.lock().unwrap()))
+        })
+    };
+    eventually("the reasons of the failures", || {
+        let waiting = |c: &sentinel_store::Connection| -> sentinel_store::Result<bool> {
+            let sql = "SELECT EXISTS(SELECT 1 FROM test_outcome_queue)";
+            Ok(c.query_row(sql, [], |r| r.get(0))?)
+        };
+        (!world.store.read(waiting).unwrap()).then_some(())
+    });
+    heard();
+
+    let works = || {
+        let (run, jobs) = world.run(tenant, repo, world.root_member(tenant), 1);
+        let (attempt, fence) = world.placed(tenant, jobs[0]);
+        world.log(run, jobs[0], attempt, "somebody else's line\n");
+        world.fail(attempt, fence);
+        let id = UserId::new();
+        world.write(move |tx| {
+            auth::provisioning::insert_human(tx, id, "newcomer", false, UnixMillis::now())?;
+            auth::set_membership(tx, root, tenant, id, Role::Reader)?;
+            auth::create_repo(
+                tx,
+                root,
+                tenant,
+                RepoId::new(),
+                &id.to_string(),
+                UnixMillis::now(),
+            )
+        });
+    };
+    works();
+    let [narrowed, stranger, [everything, chosen]] = heard();
+    assert!(everything.contains("event: changed"), "{everything}");
+    assert_eq!(chosen, "");
+    assert_eq!((narrowed, stranger), Default::default());
+
+    world.write(move |tx| auth::remove_membership(tx, root, tenant, cleo, UnixMillis::now()));
+    works();
+    let [narrowed, stranger, [everything, chosen]] = heard();
+    assert_eq!(
+        everything.matches("event: ").count(),
+        1,
+        "that it is gone, once: {everything}"
+    );
+    assert_eq!(chosen, "");
+    assert_eq!((narrowed, stranger), Default::default());
+    works();
+    assert_eq!(heard(), <[[String; 2]; 3]>::default(), "after it was left");
 }
 
 impl World {
