@@ -179,10 +179,11 @@ const LEVELS = [
 function GiveRepository({ slug, user, account, role, repositories, given, onClose }: About & Closing & { given: MemberAccess["repositories"] }) {
   const { busy, send } = useAccessChange();
   const [level, setLevel] = useState("");
+  const [publish, setPublish] = useState(false);
   const [secrets, setSecrets] = useState(false);
   const { form, problems } = useForm(async ({ repo }): Promise<Problems | void> => {
     const given = LEVELS.find(({ value }) => value === level)?.access;
-    const access = given && secrets && given.length ? [...given, "secrets"] : given;
+    const access = given?.length ? [...given, ...(publish && level === "run" ? ["publish"] : []), ...(secrets ? ["secrets"] : [])] : given;
     if (!repo || !access) return { repo: repo ? undefined : "Choose a repository.", access: access ? undefined : "Choose what it may do." };
     const result = await send("access", `${servicePath(slug, user, "repos")}/${encodeURIComponent(repo)}`, { method: "PUT", body: { access } }, access.length ? `${account} may ${level === "run" ? "read and run" : "read"} ${repo}.` : `${account} has no access to ${repo} any more.`);
     if (!result.ok) return { form: why(result.error) };
@@ -204,6 +205,7 @@ function GiveRepository({ slug, user, account, role, repositories, given, onClos
             onChange={(event) => {
               const now = given.find(({ name }) => name === event.target.value)?.access;
               setLevel(now?.includes("run") ? "run" : now?.length ? "read" : "none");
+              setPublish(now?.includes("publish") ?? false);
               setSecrets(now?.includes("secrets") ?? false);
             }}
           >
@@ -217,6 +219,15 @@ function GiveRepository({ slug, user, account, role, repositories, given, onClos
         )}
       </Field>
       <Choices legend="Access from now on" name="access" options={LEVELS.map(({ value, label, hint }) => ({ value, label, hint: value === "run" && role === "reader" ? `${hint} No effect while its role is Reader.` : hint }))} chosen={level} onChoose={setLevel} error={problems.access} />
+      {level === "run" ? (
+        <label className="flex cursor-pointer items-start gap-2.5">
+          <Checkbox name="publish" checked={publish} onChange={(event) => setPublish(event.target.checked)} className="mt-0.5" />
+          <span className="min-w-0">
+            May also publish
+            <span className="block text-xs text-muted-foreground">Runs it starts by hand may write to the repository on GitHub, where a job declares that.</span>
+          </span>
+        </label>
+      ) : null}
       {level === "none" ? null : (
         <label className="flex cursor-pointer items-start gap-2.5">
           <Checkbox name="secrets" checked={secrets} onChange={(event) => setSecrets(event.target.checked)} className="mt-0.5" />

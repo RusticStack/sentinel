@@ -209,10 +209,14 @@ fn absent_and_failed_rows_round_trip_without_a_manifest() {
     assert_eq!(row.job_name.as_deref(), Some("build"));
     assert_eq!(row.state, artifacts::State::Absent);
     assert_eq!(row.manifest_version, None);
-    assert!(
+    assert_eq!(
         f.store
-            .read(move |c| artifacts::exists(c, attempt, "dist"))
-            .unwrap()
+            .read(move |c| Ok((
+                artifacts::state(c, attempt, "dist")?,
+                artifacts::state(c, attempt, "cov")?
+            )))
+            .unwrap(),
+        (Some(artifacts::State::Absent), None)
     );
     assert_eq!(
         f.store

@@ -14,7 +14,7 @@ export function Breadcrumb({ className, children }: { className?: string; childr
 
 export function BreadcrumbLink({ className, ...props }: ComponentProps<typeof Link>) {
   return (
-    <li className={cn("flex min-w-0 shrink-[8] items-center gap-1.5 sm:shrink-0", className)}>
+    <li className={cn("flex min-w-0 shrink-[999] items-center gap-1.5 sm:shrink-0", className)}>
       <Link className="truncate text-muted-foreground transition-colors hover:text-foreground" {...props} />
       <ChevronRightIcon className="size-3.5 shrink-0 text-faint" />
     </li>

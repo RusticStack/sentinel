@@ -391,7 +391,7 @@ CREATE TABLE repo_grants(
     tenant_id BLOB NOT NULL,
     repo_id BLOB NOT NULL,
     user_id BLOB NOT NULL,
-    permissions INTEGER NOT NULL CHECK(permissions BETWEEN 1 AND 7),
+    permissions INTEGER NOT NULL CHECK(permissions BETWEEN 1 AND 39 AND permissions & 24 = 0),
     synced_ms INTEGER,
     PRIMARY KEY(tenant_id, user_id, repo_id),
     FOREIGN KEY(tenant_id, repo_id) REFERENCES repos(tenant_id, id),
@@ -440,7 +440,7 @@ CREATE TABLE api_tokens(
     name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 128),
     -- Repository bits plus the two administrative bits; never zero, since a credential that can do nothing is a
     -- mistake, not a safe default.
-    permissions INTEGER NOT NULL CHECK(permissions BETWEEN 1 AND 31),
+    permissions INTEGER NOT NULL CHECK(permissions BETWEEN 1 AND 63),
     tenant_id BLOB REFERENCES tenants(id),
     repo_id BLOB REFERENCES repos(id),
     created_ms INTEGER NOT NULL,
@@ -1600,6 +1600,17 @@ CREATE TABLE test_outcome_queue(
     queued_ms INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX test_outcome_queue_due ON test_outcome_queue(queued_ms);
+
+-- Who put a job back to work, by the fence it had then: the next attempt a worker takes is that person's. Without a user it
+-- was asked for on GitHub. An attempt with no row before it was made by the pipeline itself. state_code is how the job had ended with the attempt of that fence.
+CREATE TABLE job_reruns(
+    job_id BLOB NOT NULL REFERENCES jobs(id),
+    fence INTEGER NOT NULL,
+    state_code INTEGER NOT NULL,
+    tenant_id BLOB NOT NULL REFERENCES tenants(id),
+    user_id BLOB CHECK(length(user_id) = 16),
+    PRIMARY KEY(job_id, fence)
+) WITHOUT ROWID;
 
 -- Why an attempt failed, as its log says it, written once when the log has been read. body is the answer's own JSON. It is
 -- log text, so it goes when the log goes.

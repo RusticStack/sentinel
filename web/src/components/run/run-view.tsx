@@ -11,16 +11,15 @@ import { say, toast } from "@/components/form/messages";
 import { useShortcut } from "@/components/shell/keys";
 import { TopBar } from "@/components/shell/top-bar";
 import { NotLive } from "@/components/time/elapsed";
-import { Button, buttonVariants } from "@/components/ui/button";
-import { EllipsisIcon, RotateCcwIcon } from "@/components/ui/icons";
+import { Button } from "@/components/ui/button";
+import { RotateCcwIcon } from "@/components/ui/icons";
 import { Kbd } from "@/components/ui/kbd";
-import { MenuButton, type MenuEntry } from "@/components/ui/menu-button";
 import type { LogLook } from "@/features/logs/store";
 import { failureGroups } from "@/features/runs/failures";
 import { placeOf, titleOf } from "@/features/runs/names";
 import { type RunLink, useDetails, useOpened, useRun } from "@/features/runs/use-run";
 import { jobHref, repositoryHref } from "@/lib/routes";
-import { lookOf, stateLabel } from "@/lib/states";
+import { isFailure, lookOf, stateLabel } from "@/lib/states";
 import { cn } from "@/lib/utils";
 import type { Late } from "@/server/late";
 import { JobColumn } from "./job-column";
@@ -109,14 +108,13 @@ export function RunView({ initial, pipeline: planned, first, details: given, loo
     return null;
   }
 
-  const again = finished && groups.length > 0;
+  const again = finished && groups.some(({ state }) => isFailure(state));
   // A key is pressed by accident more easily than a button, and what is on a branch may deploy.
   useShortcut("r", "Run failed jobs again", () => (run.pr === null ? setQuestion({ ask: "rerun" }) : void rerunFailed()), { on: again });
   const worst = groups[0]?.jobs[0];
   // Where a failed job is open, the key belongs to its log.
   useShortcut("e", "Open the error", () => choose(jobHref(run.id, worst!.id)), { on: worst !== undefined && !opened?.error });
 
-  const more: MenuEntry[] = !job ? [] : job.terminal ? [{ label: `Run ${job.name} again`, icon: <RotateCcwIcon />, onSelect: () => rerun(job) }] : [{ label: `Cancel ${job.name}`, disabled: job.cancel_requested, onSelect: () => setQuestion({ ask: "cancel", job }) }];
   const stale = "refused" in link || link.since !== null;
   return (
     <Choose value={choose}>
@@ -135,11 +133,6 @@ export function RunView({ initial, pipeline: planned, first, details: given, loo
               {run.cancel_requested ? "Canceling…" : "Cancel run"}
             </Button>
           )}
-          {more.length ? (
-            <MenuButton items={more} aria-label="More" className={buttonVariants({ variant: "ghost", size: "icon-sm" })}>
-              <EllipsisIcon className="size-4" />
-            </MenuButton>
-          ) : null}
         </TopBar>
         <div className={cn("shrink-0 border-b", finished && lookOf(run.state) === "passed" ? "bg-pass-tint" : "")}>
           <RunHeader run={run} pipeline={pipeline} finished={finished} notice={outage(link, finished)} />
@@ -148,7 +141,7 @@ export function RunView({ initial, pipeline: planned, first, details: given, loo
           <JobColumn run={run} job={job} onNear={want} />
           <section aria-label={job?.name ?? "Summary"} className="flex min-w-0 flex-1 flex-col">
             {job ? (
-              <JobPane key={job.id} run={run} job={job} attempt={attempt} pipeline={pipeline} opened={opened} fault={fault} onRetry={retry} look={look} search={opened === first ? search : ""} nonce={nonce} />
+              <JobPane key={job.id} run={run} job={job} attempt={attempt} pipeline={pipeline} opened={opened} fault={fault} onRetry={retry} onRerun={() => void rerun(job)} onCancel={() => setQuestion({ ask: "cancel", job })} look={look} search={opened === first ? search : ""} nonce={nonce} />
             ) : (
               <RunSummary run={run} finished={finished} pipeline={planned} details={details} onReread={reread} groups={groups} onRerun={(which) => void rerun(which)} onCancel={(which) => setQuestion({ ask: "cancel", job: which })} onJob={(which) => choose(jobHref(run.id, which.id))} />
             )}

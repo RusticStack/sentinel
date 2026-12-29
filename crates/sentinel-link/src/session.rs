@@ -357,6 +357,7 @@ impl WireEvent {
                 6 => FailureClass::Preparation,
                 10 => FailureClass::Publication,
                 11 => FailureClass::Runtime,
+                13 => FailureClass::ArtifactMissing,
                 _ => return Err(Error::Protocol("failure class")),
             }),
         })
@@ -418,12 +419,13 @@ pub enum ServerMessage {
     },
     /// One additional checkout of the attempt's job: the checkout's index in the job's spec, the repository the
     /// worker's mirror is keyed by, the revision the controller resolved for it and the access that fetch runs under.
-    /// One frame per checkout, in index order, after the context and ahead of the spec.
+    /// One frame per checkout, in index order, after the context and ahead of the spec. The repositories of the job's
+    /// private submodules follow, without a revision: the commit that names a submodule decides that.
     CheckoutSource {
         attempt: [u8; 16],
         index: u32,
         repo: [u8; 16],
-        revision: String,
+        revision: Option<String>,
         /// True when `revision` is the manifest's recorded one, so a fetch that cannot find it is reported
         /// as a vanished recorded revision rather than an unknown one.
         recorded: bool,
@@ -554,7 +556,8 @@ pub const ARTIFACT_MODE_BITS: u32 = 0o777;
 pub enum ArtifactCode {
     Stored,
     NotDeclared,
-    Duplicate,
+    /// The worker's own word, never sent: the session ended before the controller had answered.
+    Interrupted,
     Invalid,
     TooLarge,
     Absent,
@@ -571,7 +574,7 @@ impl ArtifactCode {
         match self {
             Self::Stored => 0,
             Self::NotDeclared => 1,
-            Self::Duplicate => 2,
+            Self::Interrupted => 2,
             Self::Invalid => 3,
             Self::TooLarge => 4,
             Self::Absent => 5,
@@ -585,7 +588,6 @@ impl ArtifactCode {
         match code {
             0 => Self::Stored,
             1 => Self::NotDeclared,
-            2 => Self::Duplicate,
             3 => Self::Invalid,
             4 => Self::TooLarge,
             5 => Self::Absent,
@@ -715,7 +717,8 @@ fn hex_revision(revision: &str) -> bool {
 pub struct CheckoutSource {
     pub index: u32,
     pub repo: sentinel_core::RepoId,
-    pub revision: String,
+    /// Absent for the access of a private submodule.
+    pub revision: Option<String>,
     pub recorded: bool,
     pub access: sentinel_protocol::source::Access,
     /// This process's monotonic bound, restated when the access arrived. Never sent on the wire.
@@ -728,7 +731,7 @@ impl CheckoutSource {
     pub fn at_arrival(
         index: u32,
         repo: sentinel_core::RepoId,
-        revision: String,
+        revision: Option<String>,
         recorded: bool,
         access: sentinel_protocol::source::Access,
     ) -> Self {
@@ -4346,7 +4349,7 @@ fn handle_bulk_message(
             access,
         } => {
             let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
-            if !access.well_formed() || !hex_revision(&revision) {
+            if !access.well_formed() || revision.as_deref().is_some_and(|r| !hex_revision(r)) {
                 return Err(Error::Protocol("checkout source"));
             }
             let repo = sentinel_core::RepoId::from_bytes(repo)

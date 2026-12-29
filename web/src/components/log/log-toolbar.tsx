@@ -4,6 +4,7 @@ import { Button, buttonVariants } from "@/components/ui/button";
 import { ChevronDownIcon, ChevronUpIcon, ClockIcon, DownloadIcon, EllipsisIcon, FileTextIcon, SearchIcon, WrapTextIcon, XIcon } from "@/components/ui/icons";
 import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { MenuButton, type MenuEntry } from "@/components/ui/menu-button";
+import { StateGlyph } from "@/components/state";
 import { summary, type useSearch } from "@/features/logs/use-search";
 import { useShortcut } from "@/components/shell/keys";
 import { cn } from "@/lib/utils";
@@ -51,7 +52,9 @@ export function LogToolbar({ search, wrap, onWrap, times, onTimes, following, on
     event.preventDefault();
   }
   const { found } = search;
+  // On a phone all of it is in one row, and what has no room there is in this menu.
   const more: MenuEntry[] = [
+    ...(onError ? [{ label: "Jump to the error", icon: <StateGlyph state="failed" />, onSelect: onError }] : []),
     { label: wrap ? "Do not wrap lines" : "Wrap long lines", icon: <WrapTextIcon />, onSelect: () => onWrap(!wrap) },
     { label: times ? "Hide times" : "Show times", icon: <ClockIcon />, onSelect: () => onTimes(!times) },
     ...(text
@@ -60,10 +63,11 @@ export function LogToolbar({ search, wrap, onWrap, times, onTimes, following, on
           { label: "Open as plain text", icon: <FileTextIcon />, onSelect: () => void open(text.raw, "_blank", "noopener") },
         ]
       : []),
+    ...menus.flatMap(({ label, items }) => ["separator" as const, { heading: label }, ...items]),
   ];
   return (
     <div role="toolbar" aria-label="Log" className="flex shrink-0 flex-wrap items-center gap-2 border-b px-(--gutter) py-2">
-      <div role="search" className="flex min-w-0 flex-1 basis-60 items-center gap-1 md:max-w-md">
+      <div role="search" className="flex min-w-0 flex-1 basis-60 items-center gap-1 max-md:basis-0 md:max-w-md">
         <InputGroup className="h-7! flex-1 pointer-coarse:h-10!">
           <SearchIcon className="size-3.5 shrink-0" />
           <InputGroupInput ref={input} type="search" aria-label="Find in this log" placeholder="Find in this log" value={search.text} onChange={(event) => search.setText(event.target.value)} onKeyDown={key} maxLength={256} autoComplete="off" autoCapitalize="none" spellCheck={false} />
@@ -76,10 +80,10 @@ export function LogToolbar({ search, wrap, onWrap, times, onTimes, following, on
             </button>
           ) : null}
         </InputGroup>
-        <Button variant="ghost" size="icon-sm" aria-label="Previous match" disabled={!found?.matches.length} onClick={() => search.next(-1)}>
+        <Button variant="ghost" size="icon-sm" aria-label="Previous match" className={found ? undefined : "max-md:hidden"} disabled={!found?.matches.length} onClick={() => search.next(-1)}>
           <ChevronUpIcon className="size-4" />
         </Button>
-        <Button variant="ghost" size="icon-sm" aria-label="Next match" disabled={!found?.matches.length} onClick={() => search.next(1)}>
+        <Button variant="ghost" size="icon-sm" aria-label="Next match" className={found ? undefined : "max-md:hidden"} disabled={!found?.matches.length} onClick={() => search.next(1)}>
           <ChevronDownIcon className="size-4" />
         </Button>
       </div>
@@ -88,9 +92,9 @@ export function LogToolbar({ search, wrap, onWrap, times, onTimes, following, on
           Search further
         </Button>
       ) : null}
-      <div className="ml-auto flex items-center gap-1 max-md:order-last max-md:ml-0 max-md:basis-full max-md:flex-wrap">
+      <div className="ml-auto flex items-center gap-1">
         {menus.map(({ label, items }) => (
-          <MenuButton key={label} items={items} align="start" menuLabel={label} menuClassName="max-w-80" className={cn(buttonVariants({ variant: "ghost", size: "sm" }), "max-md:first:-ml-2.5")}>
+          <MenuButton key={label} items={items} align="start" menuLabel={label} menuClassName="max-w-80" className={cn(buttonVariants({ variant: "ghost", size: "sm" }), "max-md:hidden")}>
             {label}
             <ChevronDownIcon className="size-3.5 text-faint" />
           </MenuButton>
@@ -112,13 +116,13 @@ export function LogToolbar({ search, wrap, onWrap, times, onTimes, following, on
           </>
         ) : null}
         {following === null ? null : (
-          <Button variant="ghost" size="sm" aria-pressed={following} title="F" className={cn(TOGGLE, "max-md:ml-auto")} onClick={() => onFollow(!following)}>
+          <Button variant="ghost" size="sm" aria-pressed={following} title="F" className={TOGGLE} onClick={() => onFollow(!following)}>
             <span className={cn("size-1.5 rounded-full", following ? "bg-live" : "bg-trace")} />
             {following ? "Following" : "Follow"}
           </Button>
         )}
         {onError ? (
-          <Button size="sm" title="E" onClick={onError} className="ml-1 max-md:ml-auto">
+          <Button size="sm" title="E" onClick={onError} className={cn("ml-1", search.text ? "max-md:hidden" : "")}>
             Jump to the error
           </Button>
         ) : null}

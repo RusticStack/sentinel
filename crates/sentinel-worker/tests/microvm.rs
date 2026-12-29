@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 //! The microVM executor end to end: a Firecracker guest per attempt on a KVM host.
 //! Runs only with SENTINEL_MICROVM_TESTS=1 and the setup in SENTINEL_FIRECRACKER, SENTINEL_GUEST_KERNEL and
-//! SENTINEL_GUEST_AGENT, as an account that can use /dev/kvm and rootless Podman.
+//! SENTINEL_AGENT, as an account that can use /dev/kvm and rootless Podman.
 
 use std::{
     fs,
@@ -34,7 +34,7 @@ fn setup() -> Setup {
     let (firecracker, kernel, agent) = (
         path("SENTINEL_FIRECRACKER"),
         path("SENTINEL_GUEST_KERNEL"),
-        path("SENTINEL_GUEST_AGENT"),
+        path("SENTINEL_AGENT"),
     );
     let setup = Setup {
         firecracker,

@@ -13,6 +13,7 @@ use sentinel_core::{
     auth::{Namespace, Permissions as P, Principal, Role},
 };
 use sentinel_link::{controller::Controller, identity::Identity};
+use sentinel_protocol::step_summary;
 use sentinel_store::{
     Durability, Store, artifacts,
     auth::{self, NamespaceKind},
@@ -866,6 +867,129 @@ fn mcp_reads_artifacts_through_the_shared_tools_and_refuses_an_entry_over_the_te
         .read_to_end(&mut body)
         .unwrap();
     assert_eq!(body, b"# notes\n");
+}
+
+/// Stores what a worker would publish for the steps of an attempt.
+fn write_summaries(
+    d: &Deployment,
+    run: RunId,
+    job: JobId,
+    attempt: AttemptId,
+    steps: &[(&str, String)],
+) {
+    let (tenant, objects) = (d.tenant, Arc::clone(&d.objects));
+    let staged: Vec<_> = steps
+        .iter()
+        .enumerate()
+        .map(|(index, (id, text))| {
+            let staged = objects
+                .stage(tenant, text.as_bytes(), u64::MAX, Expect::default())
+                .unwrap();
+            (step_summary::entry(index as u32, id), staged)
+        })
+        .collect();
+    d.store
+        .writer()
+        .write(move |tx| {
+            let mut entries = Vec::new();
+            for (path, staged) in &staged {
+                objects.commit(tx, staged)?;
+                entries.push(Entry {
+                    path: path.clone(),
+                    digest: staged.digest(),
+                    len: staged.len(),
+                    mode: 0o644,
+                });
+            }
+            let name = step_summary::ARTIFACT;
+            let version = objects.commit_manifest(
+                tx,
+                tenant,
+                Kind::Artifact,
+                &artifacts::manifest_name(job, name),
+                &entries,
+            )?;
+            let now = UnixMillis::now();
+            artifacts::record(
+                tx,
+                tenant,
+                run,
+                job,
+                attempt,
+                name,
+                artifacts::State::Captured,
+                Some(version),
+                entries.len() as u64,
+                entries.iter().map(|entry| entry.len).sum(),
+                UnixMillis(now.0 + 86_400_000),
+                now,
+            )
+        })
+        .unwrap();
+}
+
+#[test]
+fn what_steps_wrote_about_themselves_is_read_as_text_as_a_page_and_by_members_only() {
+    let d = deployment();
+    let (run, job) = dispatch_run(&d);
+    let (_, attempt, _) = lease(&d, job);
+    let long = "word ".repeat(10_000);
+    write_summaries(
+        &d,
+        run,
+        job,
+        attempt,
+        &[
+            ("test", "# 3 *passed*\u{1b}[31m <script>".to_owned()),
+            ("bench", long),
+        ],
+    );
+    let id = run.to_string();
+
+    let out = cli(&d, &["run", "summary", &id]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains(" / test\n\n# 3 *passed*[31m <script>\n"),
+        "{text:?}"
+    );
+    assert!(!text.contains('\u{1b}'));
+
+    let url = |query: &str| format!("{}/api/v1/runs/{id}/summaries{query}", d.base);
+    let (status, page) = plain_get(&url("?format=html"), &d.token);
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(
+        page["jobs"][0]["steps"][0]["html"],
+        "<h4>3 <em>passed</em>[31m &lt;script&gt;</h4>"
+    );
+    assert_eq!(page["jobs"][0]["attempt"], attempt.to_string());
+    // A budget the job does not fit in lists it and says how large it is.
+    let (_, small) = plain_get(&url("?budget=1000"), &d.token);
+    assert_eq!(small["jobs"][0]["steps"], Value::Null);
+    assert!(small["jobs"][0]["bytes"].as_u64().unwrap() > 50_000);
+    let (_, none) = plain_get(&url("?job=another"), &d.token);
+    assert_eq!(none["jobs"], json!([]));
+    for bad in ["?budget=0", "?budget=9999999", "?format=pdf"] {
+        assert_eq!(plain_get(&url(bad), &d.token).0, 400, "{bad}");
+    }
+    let (_, listed) = plain_get(&format!("{}/api/v1/runs/{id}/artifacts", d.base), &d.token);
+    assert_eq!(listed["artifacts"], json!([]));
+
+    let stranger = UserId::new();
+    let now = UnixMillis::now();
+    d.store
+        .writer()
+        .write(move |tx| auth::provisioning::insert_human(tx, stranger, "stranger", false, now))
+        .unwrap();
+    let granted = tokens::provision(&d.store, Grant::new(stranger, "t", P::READ), now).unwrap();
+    let token = sentinel_auth::token::format(&granted.secret);
+    let (status, refused) = plain_get(&url(""), &token);
+    let (absent_status, absent) = plain_get(
+        &format!("{}/api/v1/runs/{}/summaries", d.base, RunId::new()),
+        &token,
+    );
+    assert_eq!((status, absent_status), (404, 404));
+    assert_eq!(refused["message"], absent["message"]);
 }
 
 #[test]

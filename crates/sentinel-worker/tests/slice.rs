@@ -392,10 +392,12 @@ fn the_vertical_slice_survives_cancel_network_loss_and_controller_restart() {
         + "\n    resources: { cpu: 1, memory: 128MiB }\n    steps:\n      - id: s\n        run: 'true'\n    artifacts:\n      - { name: needed, paths: ['nope/**'], when: always, required: true }\n";
     let must = api.dispatch(&required_missing, &repo, &sha);
     let must_id = must["id"].as_str().unwrap().to_owned();
-    eventually("must infra_failed", || {
-        api.run(&must_id)["state"] == "infra_failed"
-    });
-    assert_eq!(api.job(&must_id, "must")["failure_class"], "publication");
+    // The job did not make the file, which is no fault of the machine.
+    eventually("must failed", || api.run(&must_id)["state"] == "failed");
+    assert_eq!(
+        api.job(&must_id, "must")["failure_class"],
+        "artifact_missing"
+    );
     let (status, list) = api.call("GET", &format!("/api/v1/runs/{must_id}/artifacts"), None);
     assert_eq!(status, 200, "{list}");
     assert!(

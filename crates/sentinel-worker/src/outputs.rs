@@ -26,6 +26,9 @@ pub const FILE_VAR: &str = "SENTINEL_OUTPUT";
 /// What an output's environment variable starts with, so a job's own environment never collides by accident.
 pub const ENV_PREFIX: &str = "SENTINEL_OUTPUT_";
 
+/// The bytes of a file a job left, or why they are not taken.
+pub type Contents = std::result::Result<Vec<u8>, Violation>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Violation {
     /// A line that is not `name=value`.

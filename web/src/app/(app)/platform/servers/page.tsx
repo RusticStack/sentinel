@@ -8,11 +8,11 @@ import { Destinations, RunnerClasses } from "@/features/platform/setting-lists";
 import { GROUP_ROWS } from "@/features/platform/settings";
 import { settingsOf } from "@/server/settings";
 
-export const metadata: Metadata = { title: "Servers and runners" };
+export const metadata: Metadata = { title: "Git servers and runners" };
 
 export default function ServersPage() {
   return (
-    <PlatformPage section="servers" title="Servers and runners" facts="Where code may come from, and what jobs of GitHub Actions may ask for." skeleton={<TableSkeleton label="Reading the settings" rows={6} columns={2} />}>
+    <PlatformPage section="servers" title="Git servers and runners" facts="Where code may come from, and what jobs of GitHub Actions may ask for." skeleton={<TableSkeleton label="Reading the settings" rows={6} columns={2} />}>
       <Lists />
     </PlatformPage>
   );

@@ -20,7 +20,10 @@ use sentinel_protocol::negotiate::{
     Arch, Capabilities, Hello, ProtocolVersion, SUPPORTED_MAX, negotiate,
 };
 
-use super::{bookkeeping_tests::executor, *};
+use super::{
+    bookkeeping_tests::{executor, live},
+    *,
+};
 use crate::artifacts::Outcome;
 
 /// Well above what a publication needs here and well below the reply window, which is what a lost answer costs.
@@ -326,6 +329,55 @@ fn an_answer_about_another_artifact_is_not_taken_for_this_one() {
         bed.executor
             .artifact_verdict(attempt, "dist", ArtifactCode::Store);
         assert_eq!(publishing.join().unwrap(), Outcome::Published);
+    });
+}
+
+/// The controller restarted, or the link broke for less than the lease: the attempt is still this worker's.
+#[test]
+fn a_publication_whose_session_ends_goes_on_in_the_next_while_its_attempt_counts() {
+    let bed = attach(Controller {
+        begin: Box::new(|| {
+            thread::sleep(LATER);
+            ArtifactReply::Grant(1)
+        }),
+        ..Controller::storing()
+    });
+    let reporter = bed.executor.state().reporter.clone().unwrap();
+    let interrupt = |attempt| {
+        while !bed.executor.state().artifact_waits.contains_key(&attempt) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        LinkExecutor::detached(&bed.executor);
+        // The answer to the first beginning comes while nobody waits for it.
+        thread::sleep(2 * LATER);
+    };
+
+    let attempt = AttemptId::new();
+    let _held = live(&bed.executor, attempt);
+    thread::scope(|scope| {
+        let publishing = scope.spawn(|| bed.publish(attempt, "dist"));
+        interrupt(attempt);
+        assert!(!publishing.is_finished(), "it gave up with the session");
+        LinkExecutor::attached(&bed.executor, reporter.clone());
+        assert_eq!(publishing.join().unwrap(), Outcome::Published);
+    });
+    // One that begins while there is no session waits for it too.
+    LinkExecutor::detached(&bed.executor);
+    thread::scope(|scope| {
+        let publishing = scope.spawn(|| bed.publish(attempt, "docs"));
+        thread::sleep(LATER);
+        LinkExecutor::attached(&bed.executor, reporter.clone());
+        assert_eq!(publishing.join().unwrap(), Outcome::Published);
+    });
+
+    // An attempt that is over waits for nothing.
+    let attempt = AttemptId::new();
+    let canceled = live(&bed.executor, attempt);
+    thread::scope(|scope| {
+        let publishing = scope.spawn(|| bed.publish(attempt, "dist"));
+        interrupt(attempt);
+        canceled.store(true, Ordering::Release);
+        assert_eq!(publishing.join().unwrap(), Outcome::Failed);
     });
 }
 

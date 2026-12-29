@@ -532,8 +532,8 @@ fn a_verified_member_joins_with_the_role_and_repository_permission_github_report
     assert_eq!(f.role(), Some(2), "a plain member operates");
     assert_eq!(
         f.grant(),
-        Some(3),
-        "write maps to read and run, not secrets"
+        Some(35),
+        "write maps to read, run and publish, not secrets"
     );
 
     let requests = f.stub.requests().join("\n");
@@ -572,7 +572,7 @@ fn an_owner_demoted_on_github_is_demoted_here_and_loses_the_implicit_reach() {
     assert_eq!(f.role(), Some(2));
     assert_eq!(
         f.grant(),
-        Some(3),
+        Some(35),
         "the demoted owner's grants are derived afresh"
     );
 }
@@ -645,7 +645,7 @@ fn a_pending_invitation_is_not_membership_and_a_removed_member_is_removed() {
             .insert("alice-gh".into(), (ALICE_ID, "active", "member"));
     });
     assert_eq!(f.pass(), "joined");
-    assert_eq!(f.grant(), Some(3));
+    assert_eq!(f.grant(), Some(35));
     f.stub.with(|w| {
         w.members.remove("alice-gh");
     });
@@ -674,7 +674,7 @@ fn rate_limits_server_errors_and_a_missing_permission_keep_access_and_grant_noth
         f.stub.with(|w| w.fail_memberships = Some(failure));
         assert_eq!(f.pass(), "kept: unreachable", "{failure:?}");
         assert_eq!(f.role(), Some(2), "{failure:?}");
-        assert_eq!(f.grant(), Some(3), "{failure:?}");
+        assert_eq!(f.grant(), Some(35), "{failure:?}");
         f.stub.with(|w| w.fail_memberships = None);
         let deadline = Instant::now() + Duration::from_secs(20);
         while f.pass() != "confirmed" {
@@ -759,7 +759,7 @@ fn a_repository_that_cannot_be_read_does_not_stop_the_walk_over_the_rest() {
     let _lane = f.start();
     assert_eq!(f.pass(), "joined");
     assert_eq!(f.role(), Some(2));
-    assert_eq!(f.grant(), Some(3), "the readable repository is settled");
+    assert_eq!(f.grant(), Some(35), "the readable repository is settled");
     assert_eq!(f.grant_on(f.lib), None, "unknown grants nothing new");
 
     f.stub.with(|w| w.fail_repos.clear());
@@ -776,7 +776,7 @@ fn a_repository_that_cannot_be_read_does_not_stop_the_walk_over_the_rest() {
     });
     f.pass();
     assert_eq!(f.grant_on(f.lib), Some(1), "unknown keeps what exists");
-    assert_eq!(f.grant(), Some(3));
+    assert_eq!(f.grant(), Some(35));
 }
 
 #[test]
@@ -797,7 +797,7 @@ fn a_repository_the_installation_cannot_see_withdraws_only_that_grant() {
     });
     f.pass();
     assert_eq!(f.grant_on(f.lib), None, "a confirmed 404 is no access");
-    assert_eq!(f.grant(), Some(3), "the other repository is untouched");
+    assert_eq!(f.grant(), Some(35), "the other repository is untouched");
     assert_eq!(f.role(), Some(2), "the person is still a member");
 }
 
@@ -806,7 +806,7 @@ fn a_renamed_organization_answering_404_for_every_repository_withdraws_nothing()
     let f = fixture();
     let _lane = f.start();
     assert_eq!(f.pass(), "joined");
-    assert_eq!(f.grant(), Some(3));
+    assert_eq!(f.grant(), Some(35));
 
     // The membership read still works (a cached session), but every repository path is stale and the
     // fresh installation snapshot names another login: the 404s are not believed.
@@ -818,7 +818,7 @@ fn a_renamed_organization_answering_404_for_every_repository_withdraws_nothing()
     let outcome = f.pass();
     assert_eq!(outcome, "kept: unreachable");
     assert_eq!(f.role(), Some(2));
-    assert_eq!(f.grant(), Some(3));
+    assert_eq!(f.grant(), Some(35));
 }
 
 #[test]

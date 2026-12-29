@@ -295,6 +295,9 @@ fn job_content(
                 (O::Failed, "out_of_memory") => {
                     ("Failed", "the container ran out of memory".to_owned())
                 }
+                (O::Failed, "artifact_missing") => {
+                    ("Failed", "a required artifact is missing".to_owned())
+                }
                 (O::Failed, _) => ("Failed", "failed".to_owned()),
                 (O::InfraFailed, _) => (
                     "Infrastructure failure",
@@ -797,6 +800,10 @@ pub fn record_delivery(
         "app_permission" => (
             "Not run",
             "the GitHub App lacks a permission that a job declares",
+        ),
+        "pusher_unknown" => (
+            "Not run",
+            "nobody says who made this tag, and a job could write to the repository",
         ),
         "pipeline_too_large" => ("Not run", "the pipeline file is over the size limit"),
         "source_unavailable" => ("Not run", "no usable source credential exists"),

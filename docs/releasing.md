@@ -7,9 +7,9 @@ For whoever builds a release, and for whoever wants to check one. There has been
 | Archive | Contents |
 |---|---|
 | `sentinel-VERSION-ARCH-linux-server.tar.gz` | the controller, which [installs itself](deployment.md#install-the-controller); in `web/` the web interface with the Node that runs it; its service files and examples; and in `workers/` the worker packages it hands to machines that join |
-| `sentinel-VERSION-ARCH-linux-worker.tar.gz` | the worker and its service file; on x86_64 also `microvm/` |
+| `sentinel-VERSION-ARCH-linux-worker.tar.gz` | the worker, the static first process of its sandboxes and its service file; on x86_64 also `microvm/` |
 | `sentinel-VERSION-ARCH-linux-cli.tar.gz` | the command line alone |
-| `sentinel-agent-VERSION-ARCH-linux-musl.tar.gz` | the static first process of a microVM guest |
+| `sentinel-agent-VERSION-ARCH-linux-musl.tar.gz` | the static first process of every sandbox |
 | `sentinel-VERSION-x86_64-windows-cli.zip` | the command line for Windows |
 | `SHA256SUMS`, `release-manifest.json` | the digests, for people and for programs |
 
@@ -24,7 +24,7 @@ rustup target add "$(uname -m)-unknown-linux-musl"
 scripts/release/package.sh build --out dist
 ```
 
-On x86_64 this needs the [microVM assets](#microvm-assets) first, and on both the pinned Node, which the same `fetch-assets` downloads. The web interface is built with pnpm and Go. For a test build, `--allow-dirty`, `--skip-agent`, `--skip-microvm` and `--skip-web` leave requirements out; `sentinel server install` refuses a package without the web interface. On Windows:
+`scripts/release/package.sh fetch-assets` once before that puts the pinned Node and, on x86_64, the [microVM assets](#microvm-assets) in place. The web interface is built with pnpm and Go. The programs need the glibc of the machine that built them or a newer one, and at least 2.39, so build on the oldest distribution they have to run on. For a test build, `--allow-dirty`, `--skip-microvm` and `--skip-web` leave requirements out; `sentinel server install` refuses a package without the web interface. On Windows:
 
 ```powershell
 scripts\release\package.ps1 -Out dist
@@ -40,6 +40,34 @@ scripts/release/package.sh verify --out dist
 `verify` checks the digests, that every expected file is there, that each package was built from the manifest's commit, and that the Linux binaries of this architecture start.
 
 The same binaries always give the same archive. The binaries themselves are not claimed to be reproducible.
+
+## Install a build of your own
+
+Without a release, the packages come from a commit. On a Linux machine with Rust, pnpm, Go and rootless Podman:
+
+```sh
+git clone <repository> sentinel && cd sentinel
+rustup target add "$(uname -m)-unknown-linux-musl"
+scripts/release/package.sh fetch-assets        # once; builds the guest kernel in a container, which takes some minutes
+scripts/release/package.sh build --out dist
+scp dist/sentinel-*-linux-server.tar.gz ci.example.com:
+```
+
+That one file is the whole installation: the controller, the web interface with its Node, and the worker package that machines download when they join. From here on it is [onboarding](onboarding.md), step 1. The packages serve the architecture they were built on. For workers of the other one, build there too and `assemble` first, as above.
+
+[Runner mode](runner-mode.md) needs an image as well, which every worker pulls by its digest: [build and publish one](runner-images.md#build-and-publish-one).
+
+To update, name a directory for [backups](operate.md#back-up) and see that there is one, build again from the newer commit, and copy the package over:
+
+```sh
+tar -xzf sentinel-*-linux-server.tar.gz --one-top-level=new --strip-components=1
+sudo new/bin/sentinel server upgrade           # on the controller
+sudo sentinel-worker upgrade                   # then on each worker
+```
+
+Two builds may have the same version; the installer tells them apart by their content. Nothing of the configuration, the accounts or the data is touched, and [a build that does not come up is taken back](upgrades.md).
+
+**A changed schema.** Before the first release, a commit may change the baseline of the database instead of adding a migration. The upgrade then refuses with `made by a development build whose schema 1 is not the one this build has`, and the old build goes on with all its data. So once an installation holds data that has to stay, schema changes are [appended as migrations](compatibility.md#rules).
 
 ## Qualify a release
 
@@ -70,7 +98,7 @@ The installers are proven on virtual machines that start from a distribution's o
 scripts/verify/on-host.sh NAME 'scripts/verify/install-proof.py packages ../proof && scripts/verify/install-proof.py run ../proof'
 ```
 
-It builds packages of this checkout, of a next release with another migration, and of one whose migration fails. Then it follows [onboarding](onboarding.md) with them: a controller, a worker from the pasted command, a real project whose dependencies come from the public registry, both kinds of isolation, a reboot, upgrades that work and that do not, rollback and removal. It needs rootless Podman and `/dev/kvm`, no root, and network. `--distro` picks distributions, `--only` steps, `--tcg` goes without KVM. The transcript, the consoles and the minutes to the first green run are in `../proof/record`. Caddy uses its own authority there, so obtaining a public certificate is not covered, and neither is what a browser shows.
+It builds packages of this checkout, of a next release with another migration, and of one whose migration fails. Then it follows [onboarding](onboarding.md) with them: a controller, a worker from the pasted command, a real project whose dependencies come from the public registry, both kinds of isolation, a reboot, upgrades that work and that do not, rollback and removal. It needs rootless Podman and `/dev/kvm`, no root, and network. `--distro` picks distributions, `--proxy nginx` puts the controller behind a server that has ports 80 and 443 already, `--only` picks steps, `--tcg` goes without KVM. The transcript, the consoles and the minutes to the first green run are in `../proof/record`. Caddy uses its own authority there, so obtaining a public certificate is not covered, and neither is what a browser shows.
 
 ## Verifying a download
 
@@ -100,15 +128,13 @@ The x86_64 worker package carries in `microvm/` what Firecracker needs. The inst
 |---|---|
 | `firecracker`, unchanged from its project | `firecracker` |
 | `vmlinux`, the guest's kernel | `kernel` |
-| `sentinel-agent`, the guest's first process | `agent` |
 
 The arm64 package has none: the guest kernel is configured for x86_64 only. `sentinel worker --check` says `microvm=ready` or names everything that is missing.
 
 To build them:
 
 ```sh
-scripts/release/package.sh fetch-assets --assets assets   # downloads Node and Firecracker and checks them
-bench/microvm/build-kernel.sh assets                      # builds the kernel in a container
+scripts/release/package.sh fetch-assets --assets assets   # downloads Node and Firecracker, checks them, and builds the kernel in a container
 scripts/release/package.sh build --out dist --assets assets
 ```
 

@@ -58,6 +58,19 @@ A job may check out up to eight more repositories ([pipeline](pipeline-schema.md
 
 The branch or tag is resolved to a commit when the job first starts. The run records it, and every later attempt and rerun uses it. If the server no longer has that commit, the attempt fails instead of building another one. `GET /runs/{id}/sources` lists what each job checked out.
 
+## Submodules and Git LFS
+
+A job asks for them in its [checkout](pipeline-schema.md#checkout). What a `.gitmodules` says is text from a repository, so it decides little:
+
+- An address is `https://`, `ssh://`, `user@host:path` or relative to its parent's. Any other, and one with a password or a query, fails the job. Without a credential every address is fetched over HTTPS.
+- A submodule whose address is that of a repository named under `private` is fetched with the source of that repository. No credential goes to another address. Every other submodule is fetched without one, only from servers with a public address or listed as `manual_destinations`.
+- At most 256 submodules, 8 levels deep. A path that leads out of the workspace, or where something else already is, fails the job.
+- A submodule with `update = none` is left out.
+
+Files in Git LFS come from the server of the source, which has to be an HTTPS one; `.lfsconfig` is not read. The source's credential goes only to that server, also when it sends the worker elsewhere for a file. Every file has to have the size and the SHA-256 its pointer names. The worker keeps the files beside the mirror of the repository, so the next job does not fetch them again. A checkout may have 20,000 of them and 16 GiB. Git in the job takes them for unchanged, with or without `git-lfs` in the image; `git update-index --no-assume-unchanged FILE` ends that for a file the job wants to commit.
+
+All of it belongs to the 10 minutes of the checkout.
+
 ## Checkout on the worker
 
 The worker fetches with Git into the workspace, usually through a local [mirror](architecture.md#caches) of the repository. A checkout has 10 minutes. Git uses no configuration, credential helper or SSH agent of the machine, follows no redirect, and speaks only the source's own protocol.

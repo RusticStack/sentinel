@@ -840,6 +840,16 @@ fn digest_of(
                 d.u64(c.history.depth().map_or(u64::MAX, u64::from));
             }
         }
+        if let Some(submodules) = &s.submodules {
+            d.str("submodules");
+            d.u64(submodules.private.len() as u64);
+            for name in &submodules.private {
+                d.str(name);
+            }
+        }
+        if s.lfs {
+            d.str("lfs");
+        }
         // Only when stated, so the digest of a pipeline that never opted in stays exactly as it was.
         if let Some(reuse) = &s.reuse {
             d.str("reuse");

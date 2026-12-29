@@ -36,7 +36,7 @@ export interface Members {
   next: string | null;
 }
 
-export type Access = "read" | "run" | "secrets";
+export type Access = "read" | "run" | "publish" | "secrets";
 
 /** What an account may do in a repository: what it was given, and what that comes to with its role. */
 interface Given {

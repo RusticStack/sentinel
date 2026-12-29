@@ -60,6 +60,11 @@ impl Worker {
                 ),
             )
             .env("NOTIFY_SOCKET", root.path().join("notify"))
+            // Without its agent a worker does not get as far as asking the runtime.
+            .env(
+                "SENTINEL_AGENT",
+                std::env::var_os("SENTINEL_AGENT").unwrap_or_else(|| "/bin/sh".into()),
+            )
             .stdout(Stdio::null())
             .stderr(fs::File::create(root.path().join("log")).unwrap())
             .spawn()

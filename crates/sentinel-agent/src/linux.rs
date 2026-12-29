@@ -20,7 +20,7 @@ use std::{
 
 use sentinel_protocol::{
     agent::{self, Exec, Reply, Request, Stream},
-    archive,
+    archive, step_summary,
 };
 
 mod engine;
@@ -262,6 +262,10 @@ fn boot() -> io::Result<()> {
             "mode=0755,size=64m",
         )?;
     }
+    // Every step writes a file of its own here, as whatever user its image names.
+    let summaries = format!("{JOB_ROOT}{}", step_summary::MOUNT);
+    std::fs::create_dir_all(&summaries)?;
+    std::fs::set_permissions(&summaries, std::fs::Permissions::from_mode(0o1777))?;
     std::fs::create_dir_all("/job/workspace")?;
     // SAFETY: the pointer and the length are those of one live string.
     if unsafe { libc::sethostname(agent::HOST_NAME.as_ptr().cast(), agent::HOST_NAME.len()) } != 0 {

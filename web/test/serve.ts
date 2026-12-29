@@ -6,12 +6,13 @@
  * `UGLY=1` serves the world of `test/fake/ugly.ts`, `UGLY='{"workers":1}'` a variation of it.
  */
 import { spawn } from "node:child_process";
-import { createServer, type Server } from "node:http";
+import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fakeController } from "./fake/controller.ts";
 import { front } from "./fake/front.ts";
 import { uglyFrom } from "./fake/ugly.ts";
+import { freePort } from "./serving.ts";
 
 const port = Number(process.env.PORT ?? 4310);
 const listen = (server: Server, at: number) =>
@@ -20,9 +21,7 @@ const listen = (server: Server, at: number) =>
 let controller = process.env.SENTINEL_API ? Number(new URL(process.env.SENTINEL_API).port) : 0;
 if (!controller) controller = await listen(fakeController({ ugly: uglyFrom(process.env.UGLY) }).server, 0);
 
-const probe = createServer();
-const webPort = await listen(probe, 0);
-await new Promise((resolve) => probe.close(resolve));
+const webPort = await freePort();
 const web = spawn(process.execPath, [path.join(import.meta.dirname, "../.next/standalone/server.mjs")], {
   stdio: ["ignore", "inherit", "inherit"],
   env: {

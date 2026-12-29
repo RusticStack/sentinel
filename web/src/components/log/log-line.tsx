@@ -9,7 +9,6 @@ export interface LogLineProps {
   line: Line;
   /** Its text grows in place: without this nothing would say that it did. */
   chars: number;
-  href: string;
   wrap: boolean;
   /** Characters in a row of wrapped lines. Infinite until the page knows its own width. */
   columns: number;
@@ -27,7 +26,7 @@ export interface LogLineProps {
 const NUMBER = "log-number sticky left-0 z-1 w-(--number) shrink-0 pr-3 text-right select-none";
 
 /** One line: text nodes and colours, nothing else. What a job wrote is never markup. */
-export const LogLine = memo(function LogLine({ line, href, wrap, columns, whole, selected, marked, time, unsure, onWhole }: LogLineProps) {
+export const LogLine = memo(function LogLine({ line, wrap, columns, whole, selected, marked, time, unsure, onWhole }: LogLineProps) {
   if (line.kind === "gap") {
     return (
       <div className="log-row flex min-h-5 bg-warn-tint">
@@ -49,9 +48,10 @@ export const LogLine = memo(function LogLine({ line, href, wrap, columns, whole,
   const ground = selected ? "bg-live-tint" : marked ? "bg-fail-tint" : "bg-well";
   return (
     <div data-spot={`${line.seq}.${line.row}`} data-unsure={unsure || undefined} aria-current={selected || undefined} className={cn("log-row flex min-h-5 [contain:layout_style]", ground, marked ? "shadow-[inset_2px_0_0_var(--fail)]" : "")}>
-      <a href={href} tabIndex={-1} title={line.kind === "stderr" ? "Standard error" : undefined} className={cn(NUMBER, ground, selected ? "text-live" : marked ? "text-fail" : "text-faint", "hover:text-foreground", marked ? "shadow-[inset_2px_0_0_var(--fail)]" : line.kind === "stderr" ? "shadow-[inset_-2px_0_0_var(--line-strong)]" : "")}>
+      {/* No link: a list of the links on the page would be nothing but these. A chosen line has one to copy. */}
+      <span aria-hidden="true" title={line.kind === "stderr" ? "Standard error" : undefined} className={cn(NUMBER, ground, selected ? "text-live" : marked ? "text-fail" : "text-faint", "cursor-pointer hover:text-foreground", marked ? "shadow-[inset_2px_0_0_var(--fail)]" : line.kind === "stderr" ? "shadow-[inset_-2px_0_0_var(--line-strong)]" : "")}>
         {line.number}
-      </a>
+      </span>
       {time === null ? null : <span className="log-time w-(--time) shrink-0 text-faint select-none">{time}</span>}
       <span className={cn("log-text pr-4", line.kind === "stderr" ? "pl-2" : "pl-2", wrap ? "min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]" : "whitespace-pre")} style={TABS}>
         {wrap ? wrapped(parts, columns) : inks(parts)}

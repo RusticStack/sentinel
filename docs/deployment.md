@@ -103,7 +103,7 @@ Everything except GitHub and mail works with no public name, no certificate and 
 2. **A repository**, served over SSH or HTTPS; a path or a `file://` URL is refused. Approve the server with `sentinel admin settings set source_destinations '["ssh://git@127.0.0.1:2222"]' --data-dir D`, then create and bind the repository and make its hook token ([sources](sources.md#commands)).
 3. **Pushes.** Put [`examples/hooks/post-receive`](../examples/hooks/post-receive) into the bare repository, with a `sentinel-hook.env` beside it that names `http://127.0.0.1:7080/api/v1/intake/rep_…`. Use HTTPS if the repository is on another machine, because the hook sends a secret.
 4. **A worker.** `sentinel admin worker enroll --data-dir D --pool local > secret-file`, then [enroll and start it](configuration.md#run-the-processes) under its own account.
-5. **Images.** A pinned image that is already in the worker account's Podman store is not looked up anywhere, so `podman load` it beforehand.
+5. **Images.** A pinned image that is already in the worker account's Podman store is not looked up anywhere, so `podman load` it beforehand. Jobs with [`docker: true`](pipeline-schema.md#docker-docker) also need the engine's image, `public.ecr.aws/docker/library/docker@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c`, which a worker otherwise pulls for the first such job.
 
 [`scripts/release/check-local-mode.sh`](../scripts/release/check-local-mode.sh) does all of this from the unpacked packages, in a network namespace that has only loopback, and requires a push to end in a passed run.
 

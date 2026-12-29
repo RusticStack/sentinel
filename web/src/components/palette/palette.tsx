@@ -250,8 +250,8 @@ function Search({ onClose, places, tenant, slugs }: { onClose: () => void; place
             </CommandGroup>
           ) : null}
           <CommandGroup heading="Go to">
-            {places.map(({ label, href, key }) => (
-              <CommandItem key={href} value={href} label={label}>
+            {places.map(({ label, href, key, words }) => (
+              <CommandItem key={href} value={href} label={label} keywords={words}>
                 <Mark>
                   <ArrowRightIcon />
                 </Mark>

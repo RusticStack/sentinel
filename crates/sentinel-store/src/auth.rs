@@ -22,7 +22,7 @@ macro_rules! repo_query {
             AND (u.kind = 0 OR u.service_tenant_id = r.tenant_id)
             AND (?3 IS NULL OR r.tenant_id = ?3) AND (?4 IS NULL OR r.id = ?4)
             AND ((m.role = 3 AND u.kind = 0) OR
-                (m.role IN (1, 2) AND (g.permissions & ?2) = ?2 AND (m.role = 2 OR (?2 & 2) = 0))) ", $tail)
+                (m.role IN (1, 2) AND (g.permissions & ?2) = ?2 AND (m.role = 2 OR (?2 & 34) = 0))) ", $tail)
     };
 }
 
@@ -99,18 +99,18 @@ pub fn create_run(
     now: UnixMillis,
 ) -> Result<Vec<sentinel_core::JobId>> {
     let tenant = require_repo(tx, principal, repo, Permissions::RUN)?;
-    // An additional checkout is the same grant as the run's own: the repository is one of this tenant's and
-    // the principal may run work on it. A pipeline authorizes nothing by naming a repository.
-    for checkout in spec
+    // An additional checkout, or a private submodule, is the same grant as the run's own: the repository is one of
+    // this tenant's and the principal may run work on it. A pipeline authorizes nothing by naming a repository.
+    for name in spec
         .pipeline
         .jobs
         .iter()
-        .flat_map(|job| &job.spec.checkouts)
+        .flat_map(|job| job.spec.repositories())
     {
         require_repo(
             tx,
             principal,
-            crate::lookup::repo_by_name(tx, tenant, &checkout.repo)?,
+            crate::lookup::repo_by_name(tx, tenant, name)?,
             Permissions::RUN,
         )?;
     }

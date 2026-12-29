@@ -62,6 +62,17 @@ End to end on one host, from [`latency.jsonl`](../bench/records/latency.jsonl). 
 
 One `fdatasync` takes 9 ms on this host's disk (below), which is most of every single-digit figure.
 
+### Docker engine of a job
+
+From a job's microVM being asked for to its first step, on `kvm-host` while other work ran beside it, with the images already converted. One series each, with `cargo nextest run` on `an_engine_is_ready_when_the_first_step_starts`:
+
+| Start | n | Without an engine | With one that answers |
+|---|---|---|---|
+| From a snapshot, median | 10 | 70 ms | 118 ms |
+| Cold | 1 | 281 ms | 609 ms |
+
+The first job of an image on a worker also makes the snapshot: 3.5 s without an engine, 4.0 s with one.
+
 ### Micro benches
 
 From [`micro.jsonl`](../bench/records/micro.jsonl), taken on 2026-12-27 at commit `04f461dc`.
@@ -98,9 +109,8 @@ From [`rest.jsonl`](../bench/records/rest.jsonl), taken on 2026-12-28 on `refere
 | Worker: resident memory, of it its own | 10.1 MiB, 1.5 | 12.1 MiB, 1.8 | 12.7 MiB, 2.4 |
 | Worker: wake-ups per second | 1.4 | 3.4 | 9.4 |
 | Worker: CPU time per minute | under 10 ms | 70 ms | 220 ms |
-| The `podman exec` clients of the running steps | none | 40.6 MiB | 69.8 MiB |
 
-What is not a process's own memory is mostly pages of the executable, which the kernel can drop and read again. A job costs the worker little; the memory goes to the Podman client that stays for as long as a step runs. The containers' monitors are not counted.
+What is not a process's own memory is mostly pages of the executable, which the kernel can drop and read again. A job costs the worker little. The agent that is the first process of its container holds 0.8 MiB, of which 0.05 MiB is its own; that was read separately, on `kvm-host` on 2026-12-29, because the record is from before the agent and counts a Podman client for each running step instead. The containers' monitors are not counted.
 
 ### Verdicts under faults
 
@@ -112,6 +122,8 @@ The harnesses need Linux, Python 3.12, rootless Podman, `openssl` and Git, and t
 
 ```sh
 cargo build --release --locked --all-features -p sentinel -p sentinel-bench
+cargo build --release --locked -p sentinel-agent --target "$(uname -m)-unknown-linux-musl"
+export SENTINEL_AGENT=$PWD/target/$(uname -m)-unknown-linux-musl/release/sentinel-agent
 export SENTINEL_BENCH_HOST_LABEL=kvm-host
 B=target/release
 

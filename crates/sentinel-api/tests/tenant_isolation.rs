@@ -482,6 +482,7 @@ fn probes(t: &Target) -> Vec<Probe> {
         get(v1(&format!("/runs/{}/pipeline", t.run))),
         get(v1(&format!("/runs/{}/wait?timeout_ms=1", t.run))),
         get(v1(&format!("/runs/{}/artifacts", t.run))),
+        get(v1(&format!("/runs/{}/summaries", t.run))),
         get(v1(&format!("/runs/{}/artifacts/{}", t.run, t.artifact))),
         get(v1(&format!("/attempts/{}/logs", t.attempt))),
         get(v1(&format!("/attempts/{}/logs?limit=1", t.attempt))),

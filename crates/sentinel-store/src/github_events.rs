@@ -322,7 +322,7 @@ fn rerequest(
             } else {
                 JobState::Blocked
             };
-            runs::reset_terminal_job(tx, tenant, *job, row, state, queued, true)?;
+            runs::reset_terminal_job(tx, tenant, *job, row, state, queued, None)?;
         }
         let cleared = tx
             .prepare_cached(

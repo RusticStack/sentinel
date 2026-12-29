@@ -32,7 +32,7 @@ const heightOf = (row: Row) => (row.kind === "span" ? SPAN_PX : JOB_PX);
 function widthOf(row: Row): number {
   if (row.kind === "group") return Math.max(74 + 7.8 * row.name.length + 130, ...row.children!.map(widthOf));
   if (row.kind !== "job") return 0;
-  return row.cell ? 98 + 6.6 * row.label.length : 74 + 7.8 * row.label.length + (row.job.fence > 1 ? 66 : 0);
+  return row.cell ? 98 + 6.6 * row.label.length : 74 + 7.8 * row.label.length + (row.job.attempt_number > 1 ? 66 : 0);
 }
 
 const COLUMNS = "grid grid-cols-[minmax(0,1fr)_auto] md:grid-cols-[var(--name)_minmax(0,1fr)_var(--time)] md:items-center";
@@ -173,8 +173,8 @@ function said(row: Row): string {
   if (row.kind === "more") return "";
   if (row.kind === "group") return `${row.jobs.length} jobs, ${row.failed} failed`;
   if (row.kind === "span") {
-    const { from, to, outcome } = row.span;
-    const how = outcome ? `${stateLabel(outcome)}. ` : "";
+    const { from, to, outcome, allowed } = row.span;
+    const how = outcome ? `${stateLabel(outcome, allowed)}. ` : "";
     return from === null ? how || "Not measured" : `${how}Starts at ${duration(from)}${to === null ? "" : `, takes ${duration(to - from)}`}`;
   }
   const { bar, job, note } = row;
@@ -215,7 +215,7 @@ function JobRow({ line, row, run, axis, at, plan, lines, onRerun, onCancel }: { 
             </span>
           )}
           {job.cancel_requested && live ? <span className="h-5 text-xs leading-5 text-faint">canceling</span> : null}
-          {job.fence > 1 && job.attempt ? <span className="h-5 text-xs leading-5 text-faint">attempt {job.fence}</span> : null}
+          {job.attempt_number > 1 && job.attempt ? <span className="h-5 text-xs leading-5 text-faint">attempt {job.attempt_number}</span> : null}
           {!cell && job.worker ? (
             <span className={cn("ml-auto h-5 max-w-full truncate text-xs leading-5 text-faint max-lg:hidden", act ? "group-focus-within/row:invisible group-hover/row:invisible" : "")} title={`Ran on ${job.worker.name}`}>
               {job.worker.name}
@@ -296,7 +296,7 @@ function JobBar({ bar: { look, ready, start, work, wrap, end }, plan, run, axis,
   if (start !== null && end !== null) {
     if (work !== null && work > start) pieces.push([start, work, "bg-trace-dim", "Setup and caches"]);
     const over = wrap ?? end;
-    pieces.push([work ?? start, over, look === "infra" ? "bg-warn" : isBad(look) ? "bg-fail" : look === "canceled" ? "hatch" : "bg-trace", work === null ? "Setup" : "Steps"]);
+    pieces.push([work ?? start, over, look === "infra" || look === "allowed" ? "bg-warn" : isBad(look) ? "bg-fail" : look === "canceled" ? "hatch" : "bg-trace", work === null ? "Setup" : "Steps"]);
     if (end > over) pieces.push([over, end, "bg-trace-dim", "Caches and artifacts"]);
   }
   return (
@@ -380,7 +380,7 @@ function SpanRow({ line, row, span: { kind, name, from, to, outcome, parts = [] 
           to - from > WAIT_MS ? <span className="dotted-line absolute inset-y-0" style={span(from, to, axis)} /> : null
         ) : (
           <>
-            <span className={cn("absolute inset-y-[10px] rounded-sm", bad ? "bg-fail" : kind === "step" ? "bg-trace" : "bg-trace-dim")} style={span(from, to, axis)} />
+            <span className={cn("absolute inset-y-[10px] rounded-sm", bad ? "bg-fail" : outcome === "allowed_failure" ? "bg-warn" : kind === "step" ? "bg-trace" : "bg-trace-dim")} style={span(from, to, axis)} />
             {inside && to / axis < 0.6 ? (
               <span className="absolute inset-y-0 right-0 flex items-center text-2xs text-faint" style={{ left: `calc(${place(to, axis)} + 0.5rem)` }}>
                 <span className="truncate bg-background pr-1 group-hover/row:bg-transparent">{inside}</span>

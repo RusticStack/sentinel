@@ -38,7 +38,7 @@ import { createFrom, installationRoute, type Reply, sourceRoute, type Sources, s
 import type { Workflows } from "../../src/api/sources.ts";
 import type { Grant } from "../../src/api/types.ts";
 import type { Comparison, Durations, FlakyTests, JobDurations, QueuedJob, RepositoryMatch, RepositorySync, Sample, Sync, Worker, WorkerJob } from "../../src/api/work.ts";
-import { attemptId, FAILED, FAILED_ATTEMPT, LIVE, PASSED, runId, type World } from "./data.ts";
+import { attemptId, FAILED, FAILED_ATTEMPT, jobId, LIVE, PASSED, runId, type World } from "./data.ts";
 import { comparisonOf, durationsOf } from "./history.ts";
 import { hostOf, ownPart, wholeWorker } from "./reads.ts";
 
@@ -140,7 +140,7 @@ export function office(now = Date.now()): Office {
     updated_by: n % 2 ? "Dana Okafor" : "Rui Tavares",
     last_used_ms: active ? now - n * 5 * 3_600_000 : null,
   });
-  const waits = (n: number, name: string, run: string, repo: string, seconds: number, reason: QueuedJob["reason"]): QueuedJob => ({ job: id("job", n), name, run, repo, age_ms: seconds * 1000, reason });
+  const waits = (n: number, name: string, run: string, repo: string, seconds: number, reason: QueuedJob["reason"]): QueuedJob => ({ job: jobId(n), name, run, repo, age_ms: seconds * 1000, reason });
   // What a worker holds and has free is worked out from its jobs, when it is read.
   const worker = (n: number, name: string, pool: string, cpu: number, memory: number, extra: Partial<Worker> = {}): Worker & { pool: string } => ({
     id: id("wrk", n),
@@ -217,11 +217,11 @@ export function office(now = Date.now()): Office {
     queue: {
       acme: {
         jobs: [
-          waits(1, "lint", runId(4), "repo_web", 50, { code: "no_matching_worker", cpu_millis: 32_000, memory_bytes: 16 * GIB, cpu_short: 16_000, memory_short: 0, closest: { id: id("wrk", 1), name: "build-1", cpu_millis: 16_000, memory_bytes: 64 * GIB }, text: "no worker is large enough for 32 cores and 16 GiB of memory; the closest, build-1, has 16 cores and 64 GiB" }),
-          waits(2, "test", runId(4), "repo_web", 50, { code: "dependency", text: "other jobs of the run have to end first" }),
+          waits(42, "lint", runId(4), "repo_web", 50, { code: "no_matching_worker", cpu_millis: 32_000, memory_bytes: 16 * GIB, cpu_short: 16_000, memory_short: 0, closest: { id: id("wrk", 1), name: "build-1", cpu_millis: 16_000, memory_bytes: 64 * GIB }, text: "no worker is large enough for 32 cores and 16 GiB of memory; the closest, build-1, has 16 cores and 64 GiB" }),
+          waits(41, "test", runId(4), "repo_web", 50, { code: "dependency", text: "other jobs of the run have to end first" }),
           waits(3, "end-to-end", runId(4), "repo_web", 50, { code: "dependency", text: "other jobs of the run have to end first" }),
-          waits(4, "build", LIVE, "repo_app", 95, { code: "capacity", text: "the workers that could run it are busy" }),
-          waits(5, "deploy-to-staging-environment", LIVE, "repo_app", 95, { code: "dependency", text: "other jobs of the run have to end first" }),
+          waits(13, "build", LIVE, "repo_app", 95, { code: "capacity", text: "the workers that could run it are busy" }),
+          waits(14, "deploy-to-staging-environment", LIVE, "repo_app", 95, { code: "dependency", text: "other jobs of the run have to end first" }),
           waits(6, "apply", runId(12), "repo_infra", 41, { code: "resource_lock", resource: "staging-database", text: "another job is using staging-database" }),
         ],
         total: 6,
@@ -441,7 +441,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     const slug = query.get("tenant")!;
     if (!roleIn(slug)) return missing();
     if (area === "queue") {
-      const { jobs, total, paused } = it.queue[slug]!;
+      const { jobs, total, paused } = it.queue[slug] ?? { jobs: [], total: 0, paused: null };
       // To a member these would tell of other organizations.
       const vague = new Set(["capacity", "fairness_hold", "locality_wait", "storage", "ready", "held_off"]);
       const told = state.me.super_admin ? jobs : jobs.map((job) => (vague.has(job.reason.code) ? { ...job, reason: { code: "free_worker", text: "waiting for a free worker" } } : job));
@@ -617,8 +617,8 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     const list = (it.secrets[repo] ??= []);
     if (b === "secret-bindings") {
       const [job, step] = [query.get("job") ?? "", query.get("step") ?? ""];
-      if (method === "GET") return ok({ tenant: "ten_1", repo, bindings: repo === "app" ? it.bindings : [], next: null });
-      it.bindings = it.bindings.filter((each) => !(each.name === c && each.job === job && each.step === step));
+      if (method === "GET") return ok({ tenant: "ten_1", repo, bindings: it.bindings.filter((each) => each.repo === `repo_${repo}`), next: null });
+      it.bindings = it.bindings.filter((each) => !(each.repo === `repo_${repo}` && each.name === c && each.job === job && each.step === step));
       if (method === "DELETE") return ok({ bound: false });
       const source = (body?.from_tenant ? it.secrets[""]! : list).find((each) => each.name === c && each.active);
       if (!source || (body?.from_tenant && !it.allowed[c]?.includes(repo))) return missing();
@@ -696,6 +696,15 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
         return ok({ id: `pool_${body.name}`, name: body.name }, 201);
       }
       const pool = it.pools.find((each) => each.id === b)!;
+      if (c === "shares") {
+        const shares = body.shares as Record<string, Share>;
+        // The refusals of `share_pool_out`.
+        if (Object.keys(shares).length && Object.keys(shares).sort().join() !== [...pool.grants].sort().join()) return invalid("share: every organization of a pool has one, or none has");
+        const sizes = it.hosts.filter((host) => host.pool === b).map(({ host }) => host.effective);
+        if (sizes.some((size) => size.cpu_millis < Object.values(shares).reduce((sum, share) => sum + share.cpu_millis, 0))) return invalid("share: together they are larger than the smallest worker");
+        pool.shares = shares;
+        return ok({ pool: b, shares: Object.keys(shares).length });
+      }
       if (!it.tenants.some(({ slug, active }) => slug === d && active)) return missing();
       const others = pool.grants.filter((slug) => slug !== d);
       const share: Share | null = method === "PUT" && body?.cpu_millis ? body : null;

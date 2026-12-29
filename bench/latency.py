@@ -2,7 +2,7 @@
 """The latency budgets, end to end: real pushes through a real controller and a real rootless-Podman worker.
 
     SENTINEL_BENCH_HOST_LABEL=kvm-host python3 bench/latency.py --binary target/release/sentinel \\
-        [--first 200] [--logs 10] [--cancel 30] [--cache 30] [--failure 3] [--root DIR] [--out FILE]
+        [--first 200] [--logs 10] [--cancel 30] [--cache 30] [--failure 3] [--steps 10] [--root DIR] [--out FILE]
 
 Prints one record. Controller, worker and this driver share one host, so their wall clocks compare to the
 millisecond the store keeps. Every sample waits for a quiet host. What is timed:
@@ -16,6 +16,7 @@ millisecond the store keeps. Every sample waits for a quiet host. What is timed:
   log_visible      a line's print to a following client receiving it, 100 lines a run
   cancel           POST /cancel to the job terminal; the step ends on SIGTERM
   cache_restore    lookup, lock and copy of a 64 MiB cache of 1,000 files, as the worker times them
+  twenty_steps     from the first to the last of 20 steps that do next to nothing, by their own clocks
   failure_query    GET /attempts/{id}/failure, 50 times a run, on a 100 MiB log that ends in a failed test
 """
 import argparse
@@ -54,13 +55,15 @@ BRANCHES = {
     "cache": pipeline(
         "cd /cache/fixture\n[ -f 999 ] || for i in $(seq 0 999); do head -c 65536 /dev/urandom > $i; done\n[ $(ls | wc -l) = 1000 ]",
         "    cache:\n      - { name: fixture, class: dependencies, key: v1, paths: [/cache/fixture] }\n"),
+    "steps": pipeline("date +%s%N") + "".join(
+        f"      - {{ id: s{i}, run: '{'date +%s%N' if i == 19 else 'true'}' }}\n" for i in range(1, 20)),
     "failure": pipeline(f"yes 'a line of build output that nobody will read' | head -c 104857600\nprintf '{FAILED_TEST}\\n'\nexit 1"),
 }
 
 
 class Bench:
     def __init__(self, d, quiet):
-        self.d, self.quiet, self.ms = d, quiet, {name: [] for name in [*BUDGETS, "verdict"]}
+        self.d, self.quiet, self.ms = d, quiet, {name: [] for name in [*BUDGETS, "verdict", "twenty_steps"]}
 
     def push(self, branch):
         old, new = self.d.push(branch)
@@ -120,6 +123,11 @@ class Bench:
         if cache["outcome"] == "hit":
             self.ms["cache_restore"].append(sum(cache.get(k) or 0 for k in ("lookup_ns", "lock_wait_ns", "clone_ns")) / 1e6)
 
+    def steps(self):
+        run, _ = self.push("steps")
+        first, last = map(int, self.d.log_text(self.d.finished(run)["jobs"][0]["attempt"]).split())
+        self.ms["twenty_steps"].append((last - first) / 1e6)
+
     def failure(self):
         run, _ = self.push("failure")
         attempt = self.d.finished(run)["jobs"][0]["attempt"]
@@ -138,7 +146,7 @@ def main():
     p.add_argument("--root", default=os.path.join(tempfile.gettempdir(), "bench-latency"))
     p.add_argument("--quiet", type=float, default=2.0, help="the CPU pressure, in percent, a sample may start at")
     p.add_argument("--out")
-    counts = {"first": 200, "logs": 10, "cancel": 30, "cache": 30, "failure": 3}
+    counts = {"first": 200, "logs": 10, "cancel": 30, "cache": 30, "failure": 3, "steps": 10}
     for name, default in counts.items():
         p.add_argument(f"--{name}", type=int, default=default)
     a = p.parse_args()

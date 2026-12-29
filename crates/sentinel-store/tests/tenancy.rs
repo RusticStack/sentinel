@@ -584,14 +584,14 @@ fn what_a_member_is_said_to_be_able_to_do_is_what_every_check_lets_them_do() {
     let f = fixture();
     let admin = Principal::new(f.root, P::ALL, None, None);
     let (acme, repo, dev) = (f.acme, f.repo, f.dev);
-    let bits = [P::READ, P::RUN, P::WRITE_SECRETS];
+    let bits = [P::READ, P::RUN, P::WRITE_SECRETS, P::PUBLISH];
     f.store
         .writer()
         .write(move |tx| auth::set_membership(tx, admin, acme, f.root, Role::TenantAdmin))
         .unwrap();
     for role in [Role::Reader, Role::Operator, Role::TenantAdmin] {
-        for grant in 0..8u8 {
-            let grant = P::from_bits(grant).unwrap();
+        let grants = (0..=P::REPOSITORY.bits()).filter_map(P::from_bits);
+        for grant in grants.filter(|grant| P::REPOSITORY.contains(*grant)) {
             f.store
                 .writer()
                 .write(move |tx| {

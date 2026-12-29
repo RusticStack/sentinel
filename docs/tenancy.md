@@ -28,7 +28,7 @@ curl -X PUT https://ci.example.com/api/v1/admin/pools/pol_.../grants/acme \
 
 The organization then sees machines of exactly that size. Its jobs are placed within the share, a job that is larger is told that no worker is large enough, and "busy" can only mean its own jobs.
 
-- In one pool every organization has a share or none has. To change over, close the pool to all but one of them, give that one its share, and open it to the others again.
+- In one pool every organization has a share or none has. **Platform → Pools → Change → Divide into shares** gives all of them one at once.
 - Together the shares may not be larger than the smallest machine of the pool. A machine that is added later and is smaller, or a limit lowered later, is not refused, but then the shares overlap there. So they do on a machine that has workers in two pools.
 - What one does not use stays idle; no other organization borrows it. Two that share a machine half and half and are never busy at the same time each have half the speed they could have.
 - In a burst of 10,000 jobs on 100 workers, 70 % of them from one of four organizations with a quarter each, the last job started after 18 rounds of the fleet instead of 7. Finding a job for a worker took the controller 0.08 ms in the middle and 0.8 ms at the 95th percentile, instead of 0.12 and 0.2 ms.

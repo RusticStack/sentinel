@@ -1,7 +1,11 @@
-//! The worker ↔ guest agent protocol for microVM jobs.
+//! The protocol between the worker and the agent that is the first process of a sandbox.
 //!
-//! The agent serves several connections at once: the attempt's, and a canceler's that only signals. Every
-//! frame is a little-endian `u32` body length followed by a postcard body;
+//! In a container the agent inherits one end of a socket pair, [`Request::Exec`] is the only request, and the frame
+//! brings the step's standard input, output and error as descriptors, so there are no output frames.
+//!
+//! In a microVM it serves several connections at once: the attempt's, and a canceler's that only signals.
+//!
+//! Every frame is a little-endian `u32` body length followed by a postcard body;
 //! bodies are bounded by [`MAX_FRAME`]. The worker sends [`Request`]s, the agent answers with [`Reply`]s.
 //! While a command runs the agent keeps reading requests, so [`Request::Signal`] reaches it mid-step, and
 //! output frames for that command interleave with the replies to other requests.
@@ -24,6 +28,17 @@ pub const SECRET_MOUNTS: [&str; 2] = ["/run/sentinel-secrets", "/run/sentinel-en
 pub const HOST_NAME: &str = "sentinel";
 pub const HOSTS: &str =
     "127.0.0.1\tlocalhost sentinel\n::1\tlocalhost ip6-localhost ip6-loopback\n";
+
+/// Where a container finds the agent.
+pub const CONTAINER_PATH: &str = "/run/sentinel-agent";
+
+/// The descriptor on which the agent of a container finds its end of the socket pair.
+pub const CONTAINER_SOCKET: i32 = 3;
+
+/// What the agent of a container is started with. One of another version ends at once.
+pub fn container_args() -> [String; 2] {
+    ["container".to_owned(), VERSION.to_string()]
+}
 
 /// The vsock port the agent listens on.
 pub const PORT: u32 = 1024;
@@ -105,13 +120,14 @@ pub enum Request {
 pub struct Exec {
     pub id: u32,
     pub argv: Vec<String>,
-    /// The whole environment: the agent passes nothing of its own.
+    /// The later one of a name wins. In a microVM this is the whole environment; a container's agent has the image's
+    /// already and adds these.
     pub env: Vec<(String, String)>,
-    /// Absolute guest path.
+    /// Absolute path in the sandbox.
     pub workdir: String,
-    /// The command's root: the job image's file system, entered with `chroot`.
+    /// The command's root in a microVM: the job image's file system, entered with `chroot`.
     pub root: String,
-    /// The image's `USER` (`name`, `uid`, `name:group` or `uid:gid`); empty runs the step as root.
+    /// The image's `USER` in a microVM (`name`, `uid`, `name:group` or `uid:gid`); empty runs the step as root.
     pub user: String,
 }
 
