@@ -133,6 +133,8 @@ def g3(a):
     # A copy: it is started again and again, and a build beside this may replace or clean up the original.
     os.makedirs(os.path.join(a.root, fresh), mode=0o700)
     binary = shutil.copy2(a.binary, os.path.join(a.root, fresh, "sentinel"))
+    agent = os.environ.get("SENTINEL_AGENT") or os.path.join(os.path.dirname(a.binary), "sentinel-agent")
+    os.environ["SENTINEL_AGENT"] = shutil.copy2(agent, os.path.join(a.root, fresh, "sentinel-agent"))
     d = Deployment(os.path.join(a.root, fresh), binary, workers)
     d.faults = []
     d.seed()

@@ -14,6 +14,28 @@ test("the overview says in one sentence what is broken, and leads to the error",
   await expect(page).toHaveURL(new RegExp(FAILED));
 });
 
+test("the overview counts every failing branch, and leads to those it does not list", async ({ page, fake }) => {
+  await fake("ugly");
+  await page.goto("/");
+  await page.getByRole("button", { name: /^\d+ more$/ }).click();
+  const all = page.getByRole("link", { name: /^All \d+ repositories whose default branch fails$/ });
+  const failing = Number((await all.textContent())!.match(/\d+/)![0]);
+  expect(failing).toBeGreaterThan(12);
+  const said = Number((await page.locator(heading).first().textContent())!.match(/^\d+/)![0]);
+  expect(said).toBeGreaterThanOrEqual(failing);
+  await all.click();
+  await expect(page.getByRole("heading", { name: `Failing on the default branch ${failing}` })).toBeVisible();
+});
+
+test("a big screen has the repositories beside the runs, and the page begins at the sidebar", async ({ page }) => {
+  await page.setViewportSize({ width: 2560, height: 1300 });
+  await page.goto("/");
+  const box = async (name: string) => (await page.locator("#main").getByRole("heading", { name, exact: true }).boundingBox())!;
+  const [running, repositories] = [await box("Running now"), await box("Repositories")];
+  expect(repositories.x).toBeGreaterThan(running.x + 400);
+  expect((await page.locator("#main").boundingBox())!.x).toBe(232);
+});
+
 test("the overview follows what the controller says", async ({ page, fake }) => {
   await page.goto("/");
   await expect(page.getByRole("list", { name: "Needs you" })).toBeVisible();
@@ -209,18 +231,17 @@ test("a queue that could not be read is named and the others are shown", async (
   await expect(page.getByText("Nothing waits")).toHaveCount(0);
 });
 
-test("on a very wide screen a page keeps to the middle, a log takes all of it, and the runs stay beside their name", async ({ page }) => {
-  await page.setViewportSize({ width: 2560, height: 1400 });
+test("on a very wide screen a page begins at the sidebar and ends before the window, a log takes all of it, and what is said of a repository stands together", async ({ page }) => {
+  await page.setViewportSize({ width: 3440, height: 1400 });
   const box = async (selector: string) => (await page.locator(selector).first().boundingBox())!;
   await page.goto("/repositories");
   const main = await box("#main");
-  expect(main.width).toBe(1680);
-  expect(Math.abs(main.x - 232 - (2560 - 8 - main.x - main.width))).toBeLessThan(2);
+  expect([main.x, main.width]).toEqual([232, 2400]);
   const frame = await box(".shell-frame");
   expect([frame.x, frame.width]).toEqual([main.x, main.width]);
-  const [name, runs] = [(await page.locator("#main li a").first().locator("span").first().boundingBox())!, (await page.locator("#main li svg[role=img][viewBox='0 0 600 28']").first().boundingBox())!];
-  expect(runs.x - name.x).toBeLessThan(320);
-  expect(runs.width).toBeLessThanOrEqual(352);
+  const row = page.locator("#main li a").first();
+  const [name, last] = [(await row.locator("span").first().boundingBox())!, (await row.locator("> span").last().boundingBox())!];
+  expect(last.x + last.width - name.x).toBeLessThan(1536);
   await page.goto(`/runs/${FAILED}`);
-  expect((await box("#main")).width).toBe(2560 - 232 - 8);
+  expect((await box("#main")).width).toBe(3440 - 232 - 8);
 });

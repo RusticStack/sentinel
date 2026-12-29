@@ -1052,7 +1052,19 @@ impl Executor {
                     let Some(policy) = inner.runner_policy.get() else {
                         return;
                     };
-                    match policy.prepare(&inner.root, inner.worker) {
+                    let made = inner
+                        .runner_engine(&Cancel::default())
+                        .and_then(|()| policy.prepare(&inner.root, inner.worker));
+                    if let Some(image) = &policy.image {
+                        let engine = inner
+                            .images
+                            .missing()
+                            .contains(&crate::microvm::ENGINE_IMAGE.into());
+                        inner
+                            .images
+                            .note_missing(image.as_str(), made.is_err() && !engine);
+                    }
+                    match made {
                         Ok(()) => {
                             inner.runner_waits.store(false, Ordering::Release);
                             (inner.notify)(Notice::RunnerImageReady(started.elapsed()));
@@ -1427,6 +1439,16 @@ impl Inner {
             });
     }
 
+    /// Gets the Docker engine that a runner's guest boots with; a container has none.
+    fn runner_engine(&self, cancel: &Cancel) -> Result<()> {
+        match self.runner_policy.get() {
+            Some(policy) if policy.sandbox == crate::runner::Sandbox::Microvm => {
+                self.images.pull_engine(&self.root, cancel)
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn spawn_cleaning(inner: &Arc<Inner>) {
         if !inner.may_clean() {
             return;
@@ -1492,10 +1514,12 @@ impl Inner {
         mut config: Vec<u8>,
         cancel: Arc<AtomicBool>,
     ) {
-        let outcome = plan.start(&config, &cancel, &|start| {
-            (self.notify)(Notice::RunnerStarted {
-                lease,
-                start: start.clone(),
+        let outcome = self.runner_engine(&cancel).and_then(|()| {
+            plan.start(&config, &cancel, &|start| {
+                (self.notify)(Notice::RunnerStarted {
+                    lease,
+                    start: start.clone(),
+                })
             })
         });
         wipe(&mut config);
@@ -2373,6 +2397,7 @@ impl LinkExecutor for Executor {
                     .held_keys(sentinel_protocol::limits::MAX_LIST_ITEMS),
                 cache_bytes: self.cache_bytes.load(std::sync::atomic::Ordering::Relaxed),
                 load_ns: 0,
+                missing_images: self.images.missing(),
             },
         ))
     }

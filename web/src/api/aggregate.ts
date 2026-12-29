@@ -33,6 +33,8 @@ export interface Opened {
   complete: boolean;
   /** When retention removed the log. */
   expired: number | null;
+  /** The services that had ended by themselves before the last step was over. */
+  services_ended: string[];
   given: Given | null;
   /** The steps that are open at first. */
   open: number[];

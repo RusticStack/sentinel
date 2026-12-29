@@ -3,10 +3,11 @@
 
 use std::{
     borrow::Cow,
+    mem::DropGuard,
     path::Path,
     process::Command,
     sync::{
-        Arc,
+        Arc, Condvar, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -37,6 +38,65 @@ pub const WORKSPACE_MOUNT: &str = "/workspace";
 pub const LABEL_WORKER: &str = "io.sentinel.worker";
 pub const LABEL_ATTEMPT: &str = "io.sentinel.attempt";
 const NAME_PREFIX: &str = "sentinel-";
+
+/// Who may start containers in the shared store. The first container of a user mapping gets a copy of its image, and while
+/// Podman makes it, minutes for a large image, it holds the lock without which no other Podman gets anywhere.
+struct Turns {
+    copying: bool,
+    starting: usize,
+}
+static TURNS: Mutex<Turns> = Mutex::new(Turns {
+    copying: false,
+    starting: 0,
+});
+static TURN_ENDED: Condvar = Condvar::new();
+
+/// Keeps new containers waiting until the guard is dropped, and first lets the starts under way end.
+pub(crate) fn copying() -> impl Drop {
+    let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+    turns.copying = true;
+    drop(
+        TURN_ENDED
+            .wait_while(turns, |turns| turns.starting > 0)
+            .unwrap_or_else(PoisonError::into_inner),
+    );
+    DropGuard::new((), |()| {
+        let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+        turns.copying = false;
+        TURN_ENDED.notify_all();
+    })
+}
+
+/// Waits, on no limit of the caller's, while an image is copied, and says so once with `waits`. The copy itself has a
+/// limit. A copy waits for the guard to be dropped, so it is held for one start and nothing longer.
+pub(crate) fn turn(
+    store: &Store,
+    cancel: &AtomicBool,
+    waits: &dyn Fn(),
+) -> Result<Option<impl Drop + use<>>> {
+    if !matches!(store, Store::Shared) {
+        return Ok(None);
+    }
+    let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+    if turns.copying {
+        waits();
+    }
+    while turns.copying {
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Preparation("canceled".into()));
+        }
+        turns = TURN_ENDED
+            .wait_timeout(turns, Duration::from_millis(200))
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+    }
+    turns.starting += 1;
+    Ok(Some(DropGuard::new((), |()| {
+        let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+        turns.starting -= 1;
+        TURN_ENDED.notify_all();
+    })))
+}
 
 /// The pod of an attempt with services ([`crate::services`]), and the containers in it beside the job's.
 pub(crate) fn pod_name(attempt: AttemptId) -> String {

@@ -1,4 +1,5 @@
 "use client";
+import dynamic from "next/dynamic";
 import { useMemo, useState } from "react";
 import type { RunDetails } from "@/api/aggregate";
 import type { Loaded } from "@/api/loaded";
@@ -25,6 +26,9 @@ import { Rail } from "./rail";
 import { Section } from "./section";
 
 const ArtifactDialog = later(() => import("./artifact-dialog"));
+const JobWait = dynamic(() => import("@/features/queue/job-wait").then((all) => all.JobWait));
+/** A job that a worker takes at once has no reason to wait. */
+const WAITS_AFTER_MS = 3_000;
 
 export interface RunSummaryProps {
   run: Run;
@@ -49,6 +53,8 @@ export default function RunSummary({ run, finished, pipeline: planned, details: 
   const [worst] = groups;
   const failed = finished && worst !== undefined && lookOf(worst.state) !== "infra";
   const many = run.jobs.length > 12;
+  const queued = !finished && run.started_ms === null ? run.jobs.find(({ state }) => state === "queued") : undefined;
+  const waits = useOverTime((now) => (now - run.queued_ms > WAITS_AFTER_MS ? 1 : 0), queued !== undefined) === 1;
   // Which jobs are open is chosen once, and not again with every state of a live run.
   const [first] = useState(() => (failed ? openAtFirst(run, worst.jobs[0]!.id, details !== null) : []));
   return (
@@ -56,6 +62,11 @@ export default function RunSummary({ run, finished, pipeline: planned, details: 
       <PaneHead run={run} job={null} />
       {/* Beside the jobs this scrolls by itself, and nothing covers its top. */}
       <div className="min-h-0 flex-1 md:overflow-y-auto md:[--sticky-top:0px]">
+        {queued && waits ? (
+          <Section id="waits" title={`Why ${queued.name} waits`}>
+            <JobWait job={queued} tenant={run.repository.tenant} pipeline={pipeline} short />
+          </Section>
+        ) : null}
         {groups.length ? <Failures run={run} groups={groups} pipeline={pipeline} /> : null}
         {failed ? <FailureContext run={run} test={worst.reason?.test ?? null} details={details} unread={answer !== null && !answer.ok} /> : null}
         <Section id="jobs" title="Timeline" lead={<Slower run={run} />} legend={many ? null : <Legend />} aside={many ? <Filters jobs={run.jobs} filter={filter} onFilter={setFilter} /> : null}>

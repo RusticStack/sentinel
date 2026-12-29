@@ -1204,6 +1204,30 @@ fn two_organizations_have_an_app_each_and_neither_sees_the_other() {
         d.bind(&alice, 21, &state_of(install)),
         (200, json!({ "tenant": "beta", "account": "beta-gh" }))
     );
+    // The fake lists every repository it holds, whichever token asks: another account's is left out here all the same.
+    for (id, owner, account, name) in [
+        (61, "beta-gh", 8001, "ledger"),
+        (62, "gamma-gh", 8002, "atlas"),
+    ] {
+        d.github.add_repository(
+            id,
+            &json!({
+                "id": id, "name": name, "full_name": format!("{owner}/{name}"),
+                "owner": { "id": account, "login": owner }, "clone_url": format!("https://github.com/{owner}/{name}.git"),
+                "default_branch": "main", "private": true, "fork": false, "archived": false,
+                "pushed_at": "2026-12-01T10:00:00Z",
+            })
+            .to_string(),
+        );
+    }
+    let (status, listed) = d.get(&alice, "/api/v1/tenants/beta/github/repositories");
+    assert_eq!(status, 200, "{listed}");
+    assert_eq!(listed["repositories"][0]["full_name"], "beta-gh/ledger");
+    assert_eq!(
+        listed["repositories"].as_array().unwrap().len(),
+        1,
+        "{listed}"
+    );
 
     // Removing one leaves the other.
     let (status, removed) = d.delete(&alice, "/api/v1/tenants/beta/github/app");
