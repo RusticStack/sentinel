@@ -65,6 +65,8 @@ use std::fmt;
 
 #[derive(Debug)]
 pub enum Error {
+    /// The repository or its pipeline asks for something that no worker could do: the job's own failure.
+    Repository(String),
     Preparation(String),
     Runtime(String),
     Timeout(&'static str),
@@ -75,6 +77,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Repository(what) => f.write_str(what),
             Self::Preparation(what) => write!(f, "preparation: {what}"),
             Self::Runtime(what) => write!(f, "runtime: {what}"),
             Self::Timeout(what) => write!(f, "{what} exceeded its deadline"),
@@ -86,7 +89,10 @@ impl fmt::Display for Error {
 impl Drop for Error {
     fn drop(&mut self) {
         let text = match self {
-            Self::Preparation(text) | Self::Runtime(text) | Self::Workspace(text) => text,
+            Self::Repository(text)
+            | Self::Preparation(text)
+            | Self::Runtime(text)
+            | Self::Workspace(text) => text,
             Self::Timeout(_) | Self::Io(_) => return,
         };
         let mut bytes = std::mem::take(text).into_bytes();

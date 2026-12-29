@@ -614,7 +614,7 @@ fn a_refused_delivery_is_explained_and_audited() {
         .write(move |tx| secrets::unbind(tx, admin, repo, "build", "", "CERT", UnixMillis(2_130)))
         .unwrap();
     let refusal = refuse(&f, &offer).expect("a refusal");
-    assert_eq!(refusal.detail, "secret CERT: unbound");
+    assert_eq!(refusal.detail, "secret CERT: not set for this job");
     assert_eq!(
         use_audit(&f, offer.attempt),
         [("CERT".to_owned(), "missing".to_owned())]

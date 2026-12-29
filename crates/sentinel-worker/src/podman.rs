@@ -7,7 +7,7 @@ use std::{
     path::Path,
     process::Command,
     sync::{
-        Arc, Condvar, Mutex, PoisonError,
+        Arc, Condvar, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -33,6 +33,9 @@ pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// For a removal nobody waits for, and for one that decides whether the job's processes are gone: on a busy machine Podman
 /// can queue behind its own lock for longer than [`STOP_TIMEOUT`], and one cut off each time would never finish.
 pub const PATIENT_REMOVE_TIMEOUT: Duration = Duration::from_secs(60);
+/// For a question a job or a recovery depends on. Podman answers behind the lock of its store, which a pull or a copy for
+/// another job can hold for more than a minute.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
 pub const DEFAULT_PIDS_LIMIT: u32 = 4096;
 pub const WORKSPACE_MOUNT: &str = "/workspace";
 pub const LABEL_WORKER: &str = "io.sentinel.worker";
@@ -532,6 +535,32 @@ pub fn graph_root() -> Result<std::path::PathBuf> {
     Ok(std::path::PathBuf::from(root))
 }
 
+/// Makes the shared store's database forget the containers it removed. Podman deletes their rows, and pieces of them, with
+/// names, mounted paths and images, stay in the file until something else needs the room.
+///
+/// SQLite's own lock keeps this and Podman's other commands apart, so jobs may run meanwhile.
+pub(crate) fn forget_removed() -> Result<()> {
+    static DATABASE: OnceLock<std::path::PathBuf> = OnceLock::new();
+    let path = match DATABASE.get() {
+        Some(path) => path,
+        None => {
+            let path = graph_root()?.join("db.sql");
+            DATABASE.get_or_init(|| path)
+        }
+    };
+    if !path.exists() {
+        return Ok(());
+    }
+    let failed = |e: rusqlite::Error| Error::Runtime(format!("podman's database: {e}"));
+    let database =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(failed)?;
+    database
+        .busy_timeout(Duration::from_secs(30))
+        .map_err(failed)?;
+    database.execute_batch("VACUUM").map_err(failed)
+}
+
 pub fn image_bytes(image: &str) -> Option<u64> {
     let mut cmd = podman();
     cmd.args(["image", "inspect", "--format", "{{.Size}}", "--", image]);
@@ -578,13 +607,9 @@ pub fn list_images(store: &Store) -> Result<Vec<StoredImage>> {
 pub fn image_id(store: &Store, reference: &str) -> Option<String> {
     let mut cmd = podman_in(store);
     cmd.args(["image", "inspect", "--format", "{{.Id}}", "--", reference]);
-    let output = process::run(
-        cmd,
-        deadline(Duration::from_secs(30)),
-        "podman image inspect",
-    )
-    .ok()
-    .filter(process::Output::success)?;
+    let output = process::run(cmd, deadline(ANSWER_TIMEOUT), "podman image inspect")
+        .ok()
+        .filter(process::Output::success)?;
     Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
@@ -648,12 +673,7 @@ pub fn pull_checked(
     }
     let mut exists = podman_in(store);
     exists.args(["image", "exists", "--", &store.image(image)]);
-    let present = process::run(
-        exists,
-        deadline(Duration::from_secs(30)),
-        "podman image exists",
-    )?
-    .success();
+    let present = process::run(exists, deadline(ANSWER_TIMEOUT), "podman image exists")?.success();
     if present && !recheck {
         return Ok(true);
     }
@@ -754,6 +774,11 @@ impl Limits {
             "--memory-swap".to_owned(),
             format!("{}b", self.memory_bytes),
         ]
+    }
+
+    /// No single file can be larger than the whole declared disk.
+    pub(crate) fn file_size_argument(&self) -> Option<String> {
+        (self.disk_bytes > 0).then(|| format!("--ulimit=fsize={0}:{0}", self.disk_bytes))
     }
 }
 
@@ -878,7 +903,7 @@ pub(crate) fn inspect_named(
         "--",
         name,
     ]);
-    let output = process::run(inspect, deadline(Duration::from_secs(30)), "podman inspect")?;
+    let output = process::run(inspect, deadline(ANSWER_TIMEOUT), "podman inspect")?;
     if !output.success() {
         return Err(Error::Runtime(format!(
             "podman inspect: {}",
@@ -1150,10 +1175,7 @@ impl Container {
                 "{WORKSPACE_MOUNT}/{private}:ro,size=4k,mode=0555,notmpcopyup"
             ));
         }
-        if limits.disk_bytes > 0 {
-            cmd.arg("--ulimit")
-                .arg(format!("fsize={0}:{0}", limits.disk_bytes));
-        }
+        cmd.args(limits.file_size_argument());
         for mount in mounts.iter().chain([&steps.mount()]) {
             if let Some(overlay) = &mount.overlay {
                 std::fs::create_dir_all(shown(overlay))?;
@@ -1309,7 +1331,7 @@ impl Container {
                 "--",
                 &self.name,
             ]);
-            match process::run(inspect, deadline(Duration::from_secs(30)), "podman inspect") {
+            match process::run(inspect, deadline(ANSWER_TIMEOUT), "podman inspect") {
                 Ok(output) if output.success() => match output.stdout.trim_ascii() {
                     b"true false" if Instant::now() < until => {
                         std::thread::sleep(Duration::from_millis(50));
@@ -1499,7 +1521,7 @@ pub fn names_in(worker: WorkerId, store: &Store) -> Result<Vec<String>> {
     cmd.args(["ps", "-a", "--filter"])
         .arg(format!("label={LABEL_WORKER}={worker}"))
         .args(["--format", "{{.Names}}"]);
-    let output = process::run(cmd, deadline(Duration::from_secs(30)), "podman ps")?;
+    let output = process::run(cmd, deadline(ANSWER_TIMEOUT), "podman ps")?;
     if !output.success() {
         return Err(Error::Runtime(format!(
             "podman ps: {}",
@@ -1521,7 +1543,7 @@ pub fn pods_in(worker: WorkerId, store: &Store) -> Result<Vec<String>> {
     cmd.args(["pod", "ps", "--filter"])
         .arg(format!("label={LABEL_WORKER}={worker}"))
         .args(["--format", "{{.Name}}"]);
-    let output = process::run(cmd, deadline(Duration::from_secs(30)), "podman pod ps")?;
+    let output = process::run(cmd, deadline(ANSWER_TIMEOUT), "podman pod ps")?;
     if !output.success() {
         return Err(Error::Runtime(format!(
             "podman pod ps: {}",
@@ -1532,6 +1554,42 @@ pub fn pods_in(worker: WorkerId, store: &Store) -> Result<Vec<String>> {
         .split_whitespace()
         .map(str::to_owned)
         .collect())
+}
+
+/// Ends these containers at once and keeps them. One that does not exist or has ended is as good.
+pub(crate) fn stop_named(names: &[String], store: &Store) -> Result<()> {
+    let mut cmd = podman_in(store);
+    cmd.args(["stop", "--time=0", "--ignore", "--"]).args(names);
+    let output = process::run(cmd, deadline(PATIENT_REMOVE_TIMEOUT), "podman stop")?;
+    if output.success() {
+        Ok(())
+    } else {
+        Err(Error::Runtime(format!(
+            "podman stop: {}",
+            output.stderr_excerpt()
+        )))
+    }
+}
+
+/// The directory a container's own files are written to on the worker's disk.
+pub(crate) fn writable_layer(name: &str, store: &Store) -> Result<std::path::PathBuf> {
+    let mut cmd = podman_in(store);
+    cmd.args([
+        "inspect",
+        "--format",
+        "{{.GraphDriver.Data.UpperDir}}",
+        "--",
+        name,
+    ]);
+    let output = process::run(cmd, deadline(CONTAINER_START_TIMEOUT), "podman inspect")?;
+    let layer = std::path::PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    if layer.is_absolute() {
+        return Ok(layer);
+    }
+    Err(Error::Runtime(format!(
+        "what it writes cannot be held to the job's disk limit: Podman does not use the overlay storage driver {}",
+        output.stderr_excerpt()
+    )))
 }
 
 /// Removes a pod with every container in it. One that is gone when asked is the outcome wanted.

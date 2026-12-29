@@ -354,6 +354,7 @@ class Proof:
         self.shown: list[tuple[str, bool, str]] = []
         self.minutes: dict[str, float] = {}
         self.slow = 10 if args.tcg else 1
+        self.apart = ""
 
     def show(self, what: str, good: bool, seen: str):
         seen = " ".join(str(seen).split())
@@ -396,12 +397,12 @@ class Proof:
             os.chmod(work, 0o755)
             self.git_server()
             both = (self.work, self.record, base)
-            self.server = Machine(*both, "controller", 2210, self.args.tcg, forwards=[(443, 443), (7443, 7443), (7080, 7080), (3000, 3000)], memory=1536 if self.args.tcg else 4096)
+            self.server = Machine(*both, "controller", 2210, self.args.tcg, forwards=[(443, 443), (7443, 7443), (7080, 7080), (7081, 7081)], memory=1536 if self.args.tcg else 4096)
             memory = 2048 if self.args.tcg else 6144
             self.worker = Machine(*both, "build-1", 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, memory=memory)
             try:
                 if self.step("start", self.start) and self.step("server", self.install_server) and self.step("worker", self.install_worker):
-                    for name in ("job", "journal", "coolify", "network", "microvm", "reboot", "weekly", "upgrade", "remove"):
+                    for name in ("job", "beside", "journal", "coolify", "network", "microvm", "reboot", "weekly", "upgrade", "remove"):
                         self.step(name, getattr(self, name))
             finally:
                 self.server.stop()
@@ -581,6 +582,8 @@ services:
             s.ok(f"sudo tee {at}/dynamic/Caddyfile >/dev/null", "import /dynamic/*.caddy")
             labels = ["caddy=old.example.com", "caddy.reverse_proxy={{upstreams 80}}"]
         self.restart_proxy()
+        # What such a machine often has already: a person or a program called like us, and something on the usual port.
+        s.ok("sudo useradd --create-home sentinel; sudo docker run -d --name other --restart unless-stopped -p 3000:80 nginx:alpine 2>&1", timeout=900)
         # An application of the owner's, on the network Coolify gives it.
         s.ok("sudo docker run -d --name app --restart unless-stopped --network coolify " + " ".join(f"--label {shlex.quote(label)}" for label in labels)
              + " nginx:alpine sh -c 'echo the old site >/usr/share/nginx/html/index.html; exec nginx -g \"daemon off;\"' 2>&1", timeout=900)
@@ -602,19 +605,28 @@ services:
     def behind_coolify(self, text: str):
         s, at = self.server, self.proxy_dir()
         self.show("the installer says what the proxy needs", "/etc/sentinel/proxy" in text and "Coolify" in text, text)
-        _, network, firewall, _ = self.page("coolify.md")
+        _, network, connect, firewall, _ = self.page("coolify.md")
+        # Somebody uses the application all the while.
+        s.ok("sudo cat /etc/ssl/sentinel/ca.pem >/tmp/ca.pem; nohup sh -c 'touch /tmp/visit; while [ -e /tmp/visit ]; do curl -s -m 2 -o /dev/null -w \"%{http_code}\\n\" --cacert /tmp/ca.pem "
+             "--resolve old.example.com:443:127.0.0.1 https://old.example.com/; sleep 0.05; done' >/tmp/visits 2>&1 </dev/null &")
+        born = "sudo docker inspect -f '{{.Id}} {{.State.StartedAt}}' coolify-proxy app"
+        before = s.ok(born)
         self.show("the network and the way to it", True, s.ok("set -e\n" + network))
+        s.ok("set -e\n" + connect)
         compose = self.COOLIFY[self.behind]
         compose = compose.replace("    networks:\n      - coolify\n", "    networks:\n      - coolify\n      - sentinel\n")
         compose = compose.replace("networks:\n  coolify:\n    external: true\n", "networks:\n  coolify:\n    external: true\n  sentinel:\n    external: true\n", 1)
         s.ok(f"sudo tee {at}/docker-compose.yml >/dev/null", compose)
-        self.restart_proxy()
         name = "sentinel.yaml" if self.behind == "traefik" else "sentinel.caddy"
         s.ok(f"sudo cp /etc/sentinel/proxy/coolify/{name} {at}/dynamic/{name}")
         if self.behind == "caddy":
             s.ok("sudo docker exec coolify-proxy caddy validate --config /dynamic/Caddyfile --adapter caddyfile 2>&1")
             s.ok("sudo docker exec coolify-proxy caddy reload --config /config/caddy/Caddyfile.autosave 2>&1")
         s.ok("set -e\n" + firewall)
+        time.sleep(5)
+        visits = s.ok("rm /tmp/visit; sleep 3; sort /tmp/visits | uniq -c").split()
+        same = before == s.ok(born)
+        self.show("no container is restarted, and nobody at the application notices", same and visits[1::2] == ["200"] and int(visits[0]) > 50, f"the same containers: {same}; answers {visits}")
         self.ca = s.ok("sudo cat /etc/ssl/sentinel/ca.pem")
         self.show("the application is still there", self.retry(lambda: self.old_site() or 1 / 0), "https://old.example.com/ answers as before")
 
@@ -632,8 +644,8 @@ services:
         if not self.behind:
             return
         a, s = self.api, self.server
-        ask = "wget -T 3 -q -O /dev/null http://{}:{}{}"
-        paths = {7080: "/api/v1/ready", 3000: "/setup"}
+        ask = "timeout 4 wget -T 3 -q -O /dev/null http://{}:{}{}"
+        paths = {7080: "/api/v1/ready", 7081: "/setup"}
         for port, path in paths.items():
             code, text = s.run(f"sudo docker exec coolify-proxy {ask.format('172.30.71.1', port, path)}")
             self.show(f"the proxy reaches port {port}", code == 0, text or "answered")
@@ -665,7 +677,7 @@ services:
         self.show("Coolify starts its proxy anew, and the controller is behind it", True, "ready")
         s.ok("sudo systemctl restart docker")
         self.retry(lambda: a.call("GET", "/api/v1/ready"))
-        self.show("Docker starts anew, and the controller is behind it", True, s.ok("systemctl is-active sentinel-bridge@7080.socket sentinel-bridge@3000.socket"))
+        self.show("Docker starts anew, and the controller is behind it", True, s.ok("systemctl is-active sentinel-bridge@7080.socket sentinel-bridge@7081.socket"))
 
     def stream(self):
         """An event stream over the proxy: longer than its timeouts, and each event at once."""
@@ -685,10 +697,8 @@ services:
                 if changed and late is None and seen[-1] == "changed":
                     late = now - changed
             if now - began > 75 and changed is None:
-                self.api.call("POST", "/api/v1/step-up", {"method": "password", "code": PASSWORD})
-                self.server.ok("sudo -u sentinel sentinel admin status >/dev/null; true")
                 changed = time.monotonic()
-                self.push(self.pipeline("container", "", "true"), "an event")
+                self.push(self.pipeline("container", "", "echo told"), "an event")
         lasted = time.monotonic() - began
         connection.close()
         self.show("an event stream stays open and tells a change at once", answer.status == 200 and lasted >= 100 and gap < 20 and late is not None and late < 20,
@@ -789,6 +799,7 @@ services:
         # What the page sends.
         self.api.call("POST", "/api/v1/setup", {"token": token, "email": "owner@example.com", "password": PASSWORD, "registration": "invite-only",
                                                 "instance_name": "Example", "organization": "acme"})
+        self.set_up = int(self.server.ok("date +%s")) + 1
         self.show("setup from the page's own request", self.api.call("GET", "/api/v1/setup")["open"] is False, s.ok("sudo sentinel admin status"))
         self.lap("administrator and organization")
 
@@ -804,7 +815,7 @@ services:
 
     def services(self):
         s = self.server
-        for unit in ("sentinel-server", "sentinel-web", *(["sentinel-bridge@7080.socket", "sentinel-bridge@3000.socket"] if self.behind else [self.args.proxy])):
+        for unit in ("sentinel-server", "sentinel-web", *(["sentinel-bridge@7080.socket", "sentinel-bridge@7081.socket"] if self.behind else [self.args.proxy])):
             state = s.ok(f"systemctl show {unit} -p ActiveState,SubState,Type,StatusText,User,NRestarts,ProtectSystem,NoNewPrivileges,UnitFileState")
             facts = dict(line.split("=", 1) for line in state.splitlines())
             wanted = {"ActiveState": "active", "UnitFileState": "enabled"}
@@ -812,16 +823,16 @@ services:
             if product:
                 wanted |= {"NRestarts": "0", "ProtectSystem": "strict", "NoNewPrivileges": "yes"}
             if unit == "sentinel-server":
-                wanted |= {"Type": "notify", "User": "sentinel"}
+                wanted |= {"Type": "notify", "User": "sentinel-server"}
             self.show(f"{unit} is active under its sandbox" if product else f"{unit} is active", all(facts.get(k) == v for k, v in wanted.items()), state)
         exposure = s.run("systemd-analyze security --no-pager sentinel-server sentinel-web")[1]
         self.show("systemd's own rating of the sandboxes", True, "; ".join(line for line in exposure.splitlines() if "exposure level" in line))
         socket_path = "/var/lib/sentinel/admin.sock"
         facts = s.ok(f"sudo stat -c '%A %U:%G' /var/lib/sentinel {socket_path}")
         code = {}
-        for account in ("root", "sentinel", "sentinel-web", "nobody", "owner"):
+        for account in ("root", "sentinel-server", "sentinel-web", "nobody", "owner"):
             code[account] = s.run(f"sudo runuser -u {account} -- sentinel admin status")[0]
-        self.show("admin.sock is for root and the service account", [a for a, c in code.items() if c == 0] == ["root", "sentinel"], f"{facts}; exit status by account: {code}")
+        self.show("admin.sock is for root and the service account", [a for a, c in code.items() if c == 0] == ["root", "sentinel-server"], f"{facts}; exit status by account: {code}")
         denied = s.run("sudo journalctl -k --no-pager | grep -iE 'avc: +denied|type=1326|apparmor=\"DENIED\"' | grep -E 'sentinel|caddy|nginx|node' | tail -5")[1]
         self.show("the kernel refused the services nothing", not denied.strip(), denied or "no denial in the kernel's log")
 
@@ -941,6 +952,11 @@ services:
     def quick(self, isolation="container", command="uname -r && echo it ran", labels=""):
         return self.wait(self.push(self.pipeline(isolation, labels, command), command))
 
+    def beside_job(self, labels: str, first: str):
+        services = f"    services:\n      web: {{image: {self.args.images}/busybox:1, command: httpd -f -p 8080, ready: nc -z localhost 8080}}\n    steps:"
+        run = self.wait(self.push(self.pipeline("container", labels, f"{first}nc -z web 8080 && echo reached the service").replace("    steps:", services), "a service"))
+        self.show(f"a job with a service, {'with' if labels else 'without'} the network", run["state"] == "passed", self.ended(run))
+
     def network(self):
         w = self.worker
         reach = "wget -q -O /dev/null https://index.crates.io/config.json"
@@ -948,11 +964,13 @@ services:
         for kind in kinds:
             run = self.quick(kind, f"{reach} && echo reached", self.EGRESS)
             self.show(f"a job with the network, in a {kind}", run["state"] == "passed", self.ended(run))
+        self.beside_job(self.EGRESS, f"{reach} && ")
         text = w.ok("sudo sentinel-worker job-network none")
         self.show("the owner takes the network away", "from \"egress\" to \"none\"" in text and "have no network" in text, text)
         for kind in kinds:
             run = self.quick(kind, f"if {reach}; then exit 1; fi; echo cut off")
             self.show(f"a job without the network, in a {kind}", run["state"] == "passed", self.ended(run))
+        self.beside_job("", "")
         waits = self.push(self.pipeline("container", self.EGRESS, f"{reach} && echo reached"), "waits")
         time.sleep(5)
         queue = json.dumps(self.api.call("GET", "/api/v1/queue?tenant=acme"))
@@ -1010,7 +1028,7 @@ services:
         return self.server.ok("readlink /opt/sentinel/current").strip().rsplit("/", 1)[-1]
 
     def schema(self) -> str:
-        text = self.server.run("sudo runuser -u sentinel -- /opt/sentinel/current/bin/sentinel admin upgrade check --data-dir /var/lib/sentinel")[1]
+        text = self.server.run("sudo runuser -u sentinel-server -- /opt/sentinel/current/bin/sentinel admin upgrade check --data-dir /var/lib/sentinel")[1]
         return re.search(r'"schema":(\{[^}]*\})', text)[1]
 
     def intact(self, run: str) -> bool:
@@ -1019,14 +1037,121 @@ services:
 
         return self.retry(look, 120)
 
+    # Every process of the worker's account and its subordinate ids, by name and control group, while something runs.
+    WATCH = """import os, sys, time
+uid, first = int(sys.argv[1]), int(sys.argv[2])
+seen = set()
+open("/tmp/watch", "w").close()
+while os.path.exists("/tmp/watch"):
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            owner, name = os.stat("/proc/" + pid).st_uid, open("/proc/" + pid + "/comm").read().strip()
+            if owner == uid or first <= owner < first + 65536 or name in ("newuidmap", "newgidmap", "firecracker"):
+                seen.add((name, open("/proc/" + pid + "/cgroup").read().strip().removeprefix("0::")))
+        except OSError:
+            pass
+    time.sleep(0.02)
+for name, group in sorted(seen):
+    print(name, group, sep="\\t")
+"""
+
+    def beside(self):
+        """The limits of a worker that shares its machine, on a smaller machine than the page's."""
+        w = self.worker
+        section = (Path("/repo/docs/workers.md")).read_text().split("## Beside other services")[1].split("\n## ")[0]
+        limits, disk, self.apart = re.findall(r"^```sh\n(.*?)^```$", section, re.S | re.M)
+        w.ok("set -e\n" + limits.replace("1200%", "150%").replace("48G", "4G"))
+        w.ok("set -e\n" + disk.replace("200G", "12G"))
+
+        def connected():
+            if "connected to" not in w.ok("systemctl show sentinel-worker -p StatusText"):
+                raise Failed("not connected")
+
+        self.retry(connected, 120)
+        uid = int(w.ok("id -u sentinel-worker"))
+        slice_ = f"/user.slice/user-{uid}.slice"
+        self.show("the worker's slice and its file system are set", True, w.ok(f"cat /sys/fs/cgroup{slice_}/cpu.max /sys/fs/cgroup{slice_}/memory.max; df -h --output=source,size,target /var/lib/sentinel-worker | tail -n 1"))
+        w.ok("cat >watch.py", self.WATCH)
+        first = w.ok("sed -n 's/^sentinel-worker:\\([0-9]*\\):.*/\\1/p' /etc/subuid").strip()
+        worker = self.api.call("GET", "/api/v1/workers?tenant=acme")["pools"][0]["workers"][0]["id"]
+        small = "    resources: {cpu: 1, memory: 1GiB, disk: 3GiB}\n"
+        cache = small + "    cache:\n      - {name: kept, class: downloads, key: kept, paths: [/cache/kept]}\n"
+        service = small + f"    services:\n      web: {{image: {self.args.images}/busybox:1, command: httpd -f -p 8080, ready: nc -z localhost 8080}}\n"
+        burn = "for i in 1 2 3 4; do timeout 20 yes >/dev/null & done; wait; echo burned"
+        fill = "dd if=/dev/urandom of=/cache/kept/$(date +%s) bs=1M count=64 2>/dev/null; echo filled"
+        reach = "wget -q -O /dev/null https://index.crates.io/config.json && echo reached"
+        work = [("a container", "container", "", small, burn), ("a container with the network", "container", self.EGRESS, small, reach),
+                ("services", "container", self.EGRESS, service, "nc -z web 8080 && echo reached the service"), ("a cache", "container", "", cache, fill)]
+        if w.run("test -c /dev/kvm")[0] == 0:
+            work += [("a microVM, with its guest image", "microvm", self.EGRESS, small, burn), ("docker: true", "microvm", self.EGRESS, small + "    docker: true\n", "docker info >/dev/null && echo docker answers"),
+                     ("a cache of a microVM", "microvm", "", cache, fill)]
+        sealed = [(f"{what}, sealed", *rest) for what, *rest in work if "cache" in what]
+        record = []
+        for at, (what, kind, labels, more, command) in enumerate(work + sealed):
+            if at == len(work):
+                self.api.call("POST", "/api/v1/step-up", {"method": "password", "code": PASSWORD})
+                self.api.call("PUT", f"/api/v1/admin/workers/{worker}/exposed", {"exposed": True}, want=(200, 201, 202, 204))
+            w.ok(f"nohup sudo python3 watch.py {uid} {first} >watched 2>&1 </dev/null & until [ -e /tmp/watch ]; do sleep 0.1; done")
+            run = self.wait(self.push(self.pipeline(kind, labels, command).replace("    steps:", more + "    steps:"), what))
+            time.sleep(3)
+            seen = [line.split("\t") for line in w.ok("sudo rm /tmp/watch; sleep 1; cat watched").splitlines()]
+            record += [f"{what}\t{name}\t{group}" for name, group in seen]
+            outside = sorted({f"{name} in {group}" for name, group in seen if not group.startswith(slice_ + "/")})
+            self.show(f"everything of {what} is in the worker's slice", run["state"] == "passed" and not outside and len(seen) > 3,
+                      f"outside: {outside or 'nothing'}; inside: {', '.join(sorted({name for name, _ in seen}))}; {self.ended(run)}")
+        (self.record / "slice").write_text("\n".join(record))
+        self.api.call("PUT", f"/api/v1/admin/workers/{worker}/exposed", {"exposed": False}, want=(200, 201, 202, 204))
+
+        usage = f"awk '$1 == \"usage_usec\" {{print $2}}' /sys/fs/cgroup{slice_}/cpu.stat"
+        run = self.push(self.pipeline("container", "", burn).replace("    steps:", "    resources: {cpu: 3, memory: 1GiB, disk: 2GiB}\n    steps:"), "burns")
+        self.wait(run, ("running",))
+        time.sleep(5)
+        used = int(w.ok(usage))
+        time.sleep(10)
+        cores = (int(w.ok(usage)) - used) / 10e6
+        ended = self.wait(run)
+        self.show("a job that takes all it can stays in the worker's share", 1 < cores < 1.6 and ended["state"] == "passed", f"{cores:.2f} processors of 1.5; {self.ended(ended)}")
+
+        host = "df --output=avail -BM / | tail -n 1 | tr -dc 0-9"
+        before = int(w.ok(host))
+        w.run("sudo dd if=/dev/zero of=/var/lib/sentinel-worker/fill bs=1M 2>&1 | tail -n 1")
+        lost = before - int(w.ok(host))
+        full = w.ok("df --output=avail -BM /var/lib/sentinel-worker | tail -n 1; sudo rm /var/lib/sentinel-worker/fill").strip()
+        ran = self.quick()
+        self.show("a worker whose disk is full takes nothing from the machine", lost < 100 and ran["state"] == "passed", f"the worker had {full} left, the machine lost {lost} MiB; {self.ended(ran)}")
+
+        # The file system is broken, and the machine starts.
+        image = "/var/lib/sentinel-worker.img"
+        w.ok(f"sudo systemctl stop sentinel-worker user@{uid}.service; sudo umount /var/lib/sentinel-worker; sudo dd if={image} of=/var/tmp/head bs=1M count=16 2>&1; "
+             f"sudo dd if=/dev/zero of={image} bs=1M count=16 conv=notrunc 2>&1; sync")
+        below = "sudo find /var/lib/sentinel-worker | sort | sha256sum; sudo du -sm /var/lib/sentinel-worker"
+        bare, boot = w.ok(below), w.boot_id()
+        w.run("sudo systemctl reboot", timeout=30)
+        w.up(boot)
+        w.run("systemctl is-system-running --wait", timeout=300)
+        time.sleep(20)
+        state = w.run("systemctl show sentinel-worker -p ActiveState --value; systemctl --failed --no-legend --plain | awk '{print $1}'; systemctl status --no-pager sentinel-worker | tail -n 4; mountpoint /var/lib/sentinel-worker")[1]
+        self.show("without its file system the worker stays down, and the machine starts", state.startswith(("inactive", "failed")) and "is not a mountpoint" in state and w.ok(below) == bare,
+                  f"{state}; the directory below is as it was; other services: {w.run('systemctl is-active ssh cron')[1]}")
+        w.ok(f"sudo dd if=/var/tmp/head of={image} bs=1M conv=notrunc 2>&1; sudo rm /var/tmp/head; sync")
+        boot = w.boot_id()
+        w.run("sudo systemctl reboot", timeout=30)
+        w.up(boot)
+        self.retry(connected, 120)
+        ran = self.quick()
+        inside = w.ok("cat /proc/$(systemctl show -p MainPID --value sentinel-worker)/cgroup").strip()
+        self.show("with it the worker comes back, with its limits", ran["state"] == "passed" and slice_ in inside and "150000 100000" in w.ok(f"cat /sys/fs/cgroup{slice_}/cpu.max"), f"{inside}; {self.ended(ran)}")
+
     def journal(self):
         """What both machines write by themselves, for a reader to judge."""
         time.sleep(self.args.idle * 60)
         for m in (self.server, self.worker):
             text = m.ok("sudo journalctl -b --no-pager -o short-iso --grep sentinel; sudo journalctl -b --no-pager -o short-iso -u 'sentinel*'")
             (self.record / f"{m.name}.journal").write_text(text)
-            loud = m.run("sudo journalctl -b --no-pager -o cat -u 'sentinel*' | grep -E 'WARN|ERROR|\"level\":\"(warn|error)\"' | tail -30; "
-                         "sudo journalctl -b --no-pager -o short-iso -p warning -u 'sentinel*' | tail -30")[1]
+            loud = m.run("sudo journalctl -b --no-pager -o cat -u 'sentinel*' | grep -E 'WARN|ERROR|\"level\":\"(warn|error)\"' | grep -v setup_required | tail -30; "
+                         "sudo journalctl -b --no-pager -o short-iso -p warning -u 'sentinel*' | tail -30; "
+                         # Intended until somebody has set the controller up, and not after that.
+                         f"sudo journalctl -b --no-pager -o short-iso --since @{self.set_up} -u 'sentinel*' | grep setup_required")[1]
             self.show(f"the journal of {m.name} after {self.args.idle} minutes without work has no warning", not loud.replace("-- No entries --", "").strip(), loud or "none")
 
     def weekly(self):
@@ -1035,24 +1160,27 @@ services:
             return
         s, w = self.server, self.worker
         kinds = ["container"] + (["microvm"] if w.run("test -c /dev/kvm")[0] == 0 else [])
-        kept = self.quick()["id"]
+        # The first microVM of an image takes longer than the jobs below run.
+        kept = [self.quick(kind)["id"] for kind in kinds][0]
 
         def begin(what):
             # One job writes all the time, so that a line lost on the way shows.
             command = "'i=0; while [ $i -lt 90 ]; do i=$((i+1)); echo tick $i; sleep 1; done; echo slept'"
-            started = [self.push(self.pipeline(kind, "", command), f"{what} {kind}") for kind in kinds]
+            # Small enough to run beside each other.
+            small = "    resources: {cpu: 1, memory: 1GiB, disk: 2GiB}\n    steps:"
+            started = [self.push(self.pipeline(kind, "", command).replace("    steps:", small), f"{what} {kind}") for kind in kinds]
             for run in started:
                 self.wait(run, ("running",))
             time.sleep(5)
             return started
 
-        def whole(started, first=True):
-            """Whether every job ended well, with the whole log of its last attempt."""
+        def whole(started):
+            """Whether every job ended well in its first attempt, with its whole log."""
             seen = [self.wait(run) for run in started]
             for run in seen:
                 run["ticks"] = re.findall(r"tick (\d+)", self.log(run))
             facts = "; ".join(f"{run['state']}, fence {run['jobs'][0]['fence']}, {len(run['ticks'])} ticks" for run in seen)
-            return all(run["state"] == "passed" and (run["jobs"][0]["fence"] == 1 or not first) and run["ticks"] == [str(n + 1) for n in range(90)] for run in seen), facts
+            return all(run["state"] == "passed" and run["jobs"][0]["fence"] == 1 and run["ticks"] == [str(n + 1) for n in range(90)] for run in seen), facts
 
         old = self.release()
         archive = next((Path("/data") / "one").glob("*-linux-server.tar.gz"))
@@ -1067,12 +1195,22 @@ services:
                   f"exit {code} after {took:.1f} s: {text}; {old} -> {self.release()}; jobs {running}")
         good, facts = whole(started)
         self.show("the jobs that ran meanwhile ended well, with every line", good and self.intact(kept), facts)
-        started = begin("a worker's update")
-        code, text = w.run("sudo sentinel-worker upgrade", timeout=900)
-        good, facts = whole(started, first=False)
-        self.show("the jobs a worker's update hands back run again and end well", code == 0 and good, f"exit {code}: {text}; {facts}")
+        worker = self.api.call("GET", "/api/v1/workers?tenant=acme")["pools"][0]["workers"][0]["id"]
+        started = begin("a drained worker's update")
+        self.api.call("POST", "/api/v1/step-up", {"method": "password", "code": PASSWORD})
+        self.api.call("POST", f"/api/v1/workers/{worker}/drain")
+        waits = self.push(self.pipeline("container", "", "echo waited"), "waits for the update")
+        good, facts = whole(started)
+        text = w.ok("sudo sentinel-worker upgrade", timeout=900)
+        self.api.call("POST", f"/api/v1/workers/{worker}/undrain")
+        ran = self.wait(waits)
+        self.show("a drained worker finishes its jobs, is updated, and takes the ones that waited", good and ran["state"] == "passed", f"{text}; {facts}; {self.ended(ran)}")
+        started = begin("a busy worker's restart")
+        w.ok("sudo systemctl restart sentinel-worker")
+        cut = [self.wait(run) for run in started]
+        self.show("a worker that is restarted without that cuts its jobs off, and none of them is green", all(run["state"] == "infra_failed" for run in cut), "; ".join(self.ended(run) for run in cut))
         ran = self.quick()
-        self.show("a job after the update", ran["state"] == "passed", self.ended(ran))
+        self.show("a job after the restart", ran["state"] == "passed", self.ended(ran))
 
     def upgrade(self):
         s = self.server
@@ -1116,12 +1254,14 @@ services:
     def remove(self):
         s, w = self.server, self.worker
         kept = self.quick()["id"]
+        if self.apart:
+            w.ok("set -e\n" + self.apart)
         text = w.ok("sudo sentinel-worker uninstall")
         left = [line for line in self.left(w) if "sentinel" in line]
         (self.record / "worker.left").write_text("\n".join(self.left(w)))
         self.show("worker uninstall leaves nothing of Sentinel", not left, f"{text}; left: {left or 'nothing'}")
         text = s.ok("sudo sentinel server uninstall --keep-data")
-        left = [line for line in self.left(s) if "sentinel" in line and "/var/lib/sentinel" not in line and not re.search("/etc/nginx|/data/coolify|sentinel-bridge@", line)]
+        left = [line for line in self.left(s) if "sentinel" in line and "/var/lib/sentinel" not in line and not re.search("/etc/nginx|/data/coolify|sentinel-bridge@|sentinel0", line)]
         owner = s.ok("sudo stat -c '%A %U:%G %n' /var/lib/sentinel /var/lib/sentinel/master.key")
         self.show("uninstall --keep-data keeps the data alone, for root", not left and "root:root" in owner, f"{text}; {owner}; left: {left or 'nothing'}")
         caddy = self.args.proxy == "caddy"
@@ -1130,8 +1270,7 @@ services:
         text = s.ok("sudo sentinel server uninstall --delete-data")
         if self.behind:
             s.ok(f"sudo tee {self.proxy_dir()}/docker-compose.yml >/dev/null; sudo rm {self.proxy_dir()}/dynamic/sentinel.*", self.COOLIFY[self.behind])
-            self.restart_proxy()
-            s.ok("set -e\n" + self.page("coolify.md")[3])
+            s.ok("set -e\n" + self.page("coolify.md")[4])
             self.show("the application outlives Sentinel", self.retry(lambda: self.old_site() or 1 / 0), "https://old.example.com/ answers as before")
         elif not caddy:
             s.ok("sudo rm /etc/nginx/conf.d/sentinel.conf && sudo systemctl reload nginx")

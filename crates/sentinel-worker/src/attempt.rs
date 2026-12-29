@@ -3,6 +3,7 @@
 //! so the controller knows every artifact's fate when the attempt ends.
 
 use std::{
+    cell::RefCell,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -243,12 +244,11 @@ fn take_handoffs(job: &Job, report: &dyn Report, workspace: &Path, cancel: &Canc
                 &mut sink,
             )
             .map_err(|e| {
-                Error::Preparation(format!(
-                    "handoff `{}/{}`: {}",
-                    declaration.from,
-                    declaration.artifact,
-                    sink.refused().unwrap_or(e.reason())
-                ))
+                let named = format!("handoff `{}/{}`", declaration.from, declaration.artifact);
+                match sink.refused() {
+                    Some(why) => Error::Repository(format!("{named}: {why}")),
+                    None => Error::Preparation(format!("{named}: {}", e.reason())),
+                }
             })?;
     }
     Ok(())
@@ -661,7 +661,11 @@ pub fn run(
             let verdict = if cancel.load(Ordering::Acquire) {
                 Verdict::Failed(FailureClass::Canceled, "canceled during preparation".into())
             } else {
-                Verdict::Failed(FailureClass::Preparation, e.to_string())
+                let class = match e {
+                    Error::Repository(_) => FailureClass::CommandFailed,
+                    _ => FailureClass::Preparation,
+                };
+                Verdict::Failed(class, e.to_string())
             };
             (verdict, None)
         }
@@ -1397,6 +1401,7 @@ fn wanted_services(job: &Job) -> Result<Vec<crate::services::Wanted>> {
                 name: service.name.clone(),
                 image: format!("{repository}@{digest}"),
                 env: service.env.clone(),
+                command: service.command.clone(),
                 ready: service.ready.clone(),
                 timeout: Duration::from_secs(service.timeout_secs),
             })
@@ -1423,7 +1428,7 @@ fn await_services(
             FailureClass::Canceled,
             "canceled before the services were ready".into(),
         )),
-        Err(error) => Some((FailureClass::Preparation, error.to_string())),
+        Err(failed) => Some((failed.class, failed.why)),
     }
 }
 
@@ -1685,12 +1690,14 @@ fn execute(
     // A VM works on its own copy of the workspace: before `hash_files` reads one, bring back what the steps
     // that already ran changed there. Nothing ran before the first step, and a container shares the directory.
     let ran = AtomicBool::new(false);
+    let publications = RefCell::new(publications);
     let refresh = |patterns: &[&str]| {
-        if ran.load(Ordering::Acquire) {
-            container.pull_workspace(workspace, patterns)
-        } else {
-            Ok(())
+        if !ran.load(Ordering::Acquire) || matches!(container, Sandbox::Container(_)) {
+            return Ok(());
         }
+        // The files are replaced, and an upload may still be reading them.
+        publications.borrow_mut().wait();
+        container.pull_workspace(workspace, patterns)
     };
     let failed = std::cell::Cell::new(false);
     let context = WorkerContext::new(&job.context, &job.spec, workspace)
@@ -1703,13 +1710,19 @@ fn execute(
     }
     // A container's workspace has no kernel quota: the guard measures it and stops the container once it passes
     // the declared disk. A microVM's scratch disk is the bound there.
-    let guard = container.guard_storage_with(
-        workspace,
-        compiled.resources.disk_bytes,
-        Some(crate::workspace::outputs_beside(workspace)),
-    );
+    let outputs = Some(crate::workspace::outputs_beside(workspace));
+    let own_guard;
+    let guard = match services {
+        // Its services were being measured already.
+        Some(services) => Some(services.guard_with(crate::sandbox::storage_of(workspace, outputs))),
+        None => {
+            let limit = compiled.resources.disk_bytes;
+            own_guard = container.guard_storage_with(workspace, limit, outputs);
+            own_guard.as_ref()
+        }
+    };
     let over_disk = |index: usize| {
-        guard.as_ref().and_then(|g| {
+        guard.and_then(|g| {
             g.exceeded().map(|used| {
                 (
                     FailureClass::CommandFailed,
@@ -1770,17 +1783,14 @@ fn execute(
                 Ok(None) => {
                     summary.steps.push(record);
                     course.fail((
-                        FailureClass::Preparation,
+                        FailureClass::CommandFailed,
                         format!("step {index} `if` did not evaluate to a boolean"),
                     ));
                     continue;
                 }
                 Err(e) => {
                     summary.steps.push(record);
-                    course.fail((
-                        FailureClass::Preparation,
-                        format!("step {index} `if`: {}", describe(&e)),
-                    ));
+                    course.fail((class_of(&e), format!("step {index} `if`: {}", describe(&e))));
                     continue;
                 }
             }
@@ -1798,7 +1808,7 @@ fn execute(
             Ok(values) => values,
             Err(e) => {
                 summary.steps.push(record);
-                course.fail((FailureClass::Preparation, format!("step {index} {e}")));
+                course.fail((class_of(&e.error), format!("step {index} {e}")));
                 continue;
             }
         };
@@ -1913,7 +1923,7 @@ fn execute(
                     course.end((FailureClass::Canceled, format!("step {index} canceled")));
                     continue;
                 }
-                // The guard removed the container under the running step: that is the disk limit, not a fault.
+                // The guard ended the container under the running step: that is the disk limit, not a fault.
                 if let Some(over) = over_disk(index) {
                     record.outcome = StepOutcome::Failed { code: -1 };
                     summary.steps.push(record);
@@ -1942,12 +1952,7 @@ fn execute(
                 Some((FailureClass::Canceled, format!("step {index} canceled"))),
             )
         } else if let Some(over) = over_disk(index) {
-            (
-                StepOutcome::Failed {
-                    code: exit.code.unwrap_or(-1),
-                },
-                Some(over),
-            )
+            (StepOutcome::Failed { code: -1 }, Some(over))
         } else if exit.timed_out {
             (
                 StepOutcome::TimedOut,
@@ -2067,7 +2072,7 @@ fn execute(
                 step,
                 workspace,
                 sink,
-                publications,
+                &publications,
                 &refresh,
             );
             if let Err(e) = published {
@@ -2106,7 +2111,7 @@ fn execute(
             output.step_done(step);
         }
     }
-    if let Some(g) = &guard
+    if let Some(g) = guard
         && (g.unreadable() || g.timed_out())
     {
         report.storage_unmeasured(job.attempt, g.unreadable(), g.timed_out());
@@ -2273,7 +2278,7 @@ fn publish_step_artifacts(
     step: u8,
     workspace: &Path,
     sink: &Arc<dyn artifacts::Sink>,
-    publications: &mut artifacts::StepPublications,
+    publications: &RefCell<&mut artifacts::StepPublications>,
     pull: &dyn Fn(&[&str]) -> Result<()>,
 ) -> Result<()> {
     // Two passes over at most `MAX_ARTIFACTS` declarations: the pull needs every path first, because one upload
@@ -2288,6 +2293,7 @@ fn publish_step_artifacts(
         return Ok(());
     }
     let pulled = pull(&patterns);
+    let mut publications = publications.borrow_mut();
     for (index, decl) in compiled.artifacts.iter().enumerate() {
         if decl.when.step() == Some(step) {
             match &pulled {
@@ -2335,7 +2341,7 @@ fn settle_artifacts(
 /// stays `command_failed` (the job's own writes did it); this text is what names the limit.
 fn disk_exceeded(step: usize, used: u64, limit: u64) -> String {
     format!(
-        "step {step} exceeded the job's disk limit: the workspace and /tmp held {used} bytes of the {limit} declared as resources.disk"
+        "step {step} exceeded the job's disk limit: the workspace, /tmp and the files of its services held {used} bytes of the {limit} declared as resources.disk"
     )
 }
 
@@ -2348,6 +2354,14 @@ fn too_deep(step: usize) -> String {
     )
 }
 
+/// What the pipeline or the files at hand make impossible is the job's own failure, as a command's is.
+fn class_of(error: &EvalError) -> FailureClass {
+    match error {
+        EvalError::HashFiles(e) if !e.is_of_the_files() => FailureClass::Preparation,
+        _ => FailureClass::CommandFailed,
+    }
+}
+
 fn describe(error: &EvalError) -> String {
     match error {
         EvalError::Unresolved { needs, .. } => {
@@ -2356,7 +2370,7 @@ fn describe(error: &EvalError) -> String {
         EvalError::TypeMismatch { expected, found } => {
             format!("expected {expected}, found {found}")
         }
-        EvalError::HashFiles(e) => format!("hash_files: {e:?}"),
+        EvalError::HashFiles(e) => format!("hash_files: {e}"),
     }
 }
 

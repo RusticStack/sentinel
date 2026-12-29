@@ -1,11 +1,13 @@
 import type { Metadata } from "next";
 import { Problem } from "@/components/page/load";
 import { PageHead } from "@/components/page/page-head";
+import { Follows } from "@/components/shell/live";
 import { TopBar } from "@/components/shell/top-bar";
 import { ExternalLinkIcon } from "@/components/ui/icons";
 import { place } from "@/features/organization/source-words";
 import { BranchStanding } from "@/features/repository/standing";
 import { StartRun } from "@/features/repository/start-run";
+import { Unstarted } from "@/features/repository/unstarted";
 import { RepositoryTabs } from "@/features/repository/tabs";
 import { ALL_REPOSITORIES } from "@/lib/routes";
 import { standing } from "@/server/organizations";
@@ -35,6 +37,7 @@ export default async function RepositoryLayout({ children, params }: LayoutProps
   const { admin, role } = await standing(tenant);
   return (
     <>
+      <Follows tenant={tenant} />
       <TopBar trail={[{ label: "Repositories", href: ALL_REPOSITORIES }]} page={`${tenant}/${name}`} />
       <PageHead
         title={name}
@@ -47,6 +50,7 @@ export default async function RepositoryLayout({ children, params }: LayoutProps
         actions={admin || (role && role !== "reader") ? <StartRun slug={tenant} name={name} /> : null}
       />
       <RepositoryTabs id={id} name={name} admin={admin} />
+      {found.value.unstarted ? <Unstarted id={id} of={found.value.unstarted} admin={admin} /> : null}
       {children}
     </>
   );

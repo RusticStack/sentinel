@@ -13,10 +13,12 @@ use sentinel_store::{
     auth::{self, NamespaceKind, provisioning},
     checks, github_events,
     github_events::Event,
+    on_github,
     provenance::{self, Provenance},
     registration::{self, Authority},
     runs, sources,
     sources_forge::{self, Snapshot},
+    status,
 };
 
 const NOW: UnixMillis = UnixMillis(1_000_000);
@@ -989,4 +991,243 @@ fn a_runs_recorded_actor_cannot_be_rewritten() {
             rusqlite::params![run.as_bytes().as_slice(), alice.as_slice()],
         )
         .expect_err("provenance is written once");
+}
+
+fn github_check(id: i64, suite: i64, name: &str, conclusion: Option<&str>) -> on_github::Check {
+    on_github::Check {
+        id,
+        suite,
+        head: SHA_B.into(),
+        name: name.into(),
+        app: "GitHub Actions".into(),
+        status: match conclusion {
+            Some(_) => on_github::Status::Completed,
+            None => on_github::Status::Queued,
+        },
+        conclusion: conclusion.map(Into::into),
+        started: Some(NOW),
+        completed: conclusion.map(|_| UnixMillis(NOW.0 + id)),
+        url: Some("https://github.com/account/app/actions/runs/1/job/2".into()),
+    }
+}
+
+fn tell(f: &mut Fixture, check: &on_github::Check, now: UnixMillis) -> bool {
+    let tx = f.conn.transaction().unwrap();
+    let kept = on_github::record(&tx, (f.tenant, f.repo), check, now).unwrap();
+    tx.commit().unwrap();
+    kept
+}
+
+fn shown(f: &Fixture, run: RunId) -> Vec<(String, Option<String>)> {
+    status::run(&f.conn, f.tenant, run)
+        .unwrap()
+        .on_github
+        .into_iter()
+        .map(|check| (check.name, check.conclusion))
+        .collect()
+}
+
+fn purge_checks(f: &mut Fixture, now: UnixMillis) -> usize {
+    let tx = f.conn.transaction().unwrap();
+    let dropped = on_github::purge(&tx, now, 1000).unwrap();
+    tx.commit().unwrap();
+    dropped
+}
+
+#[test]
+fn a_run_shows_what_others_say_of_its_commit_and_keeps_its_own_state() {
+    let mut f = fixture();
+    // GitHub tells of its jobs before the push has become a run.
+    assert!(tell(&mut f, &github_check(5, 1, "windows", None), NOW));
+    let (run, _) = create_run(&mut f, NOW);
+    assert_eq!(shown(&f, run), [("windows".into(), None)]);
+    let before = status::run(&f.conn, f.tenant, run).unwrap().state;
+    let version = status::run_version(&f.conn, f.tenant, run).unwrap();
+
+    assert!(tell(
+        &mut f,
+        &github_check(5, 1, "windows", Some("failure")),
+        NOW
+    ));
+    let failed = [("windows".to_owned(), Some("failure".to_owned()))];
+    assert_eq!(shown(&f, run), failed);
+    assert_eq!(status::run(&f.conn, f.tenant, run).unwrap().state, before);
+    let now = status::run_version(&f.conn, f.tenant, run).unwrap();
+    assert_ne!(
+        now.version, version.version,
+        "whoever watches the run is told"
+    );
+    assert_eq!(now.finished, version.finished);
+
+    // An event that comes late or twice takes nothing back, a job that ran again replaces itself, and another
+    // workflow's job of the same name stands beside it.
+    assert!(!tell(&mut f, &github_check(5, 1, "windows", None), NOW));
+    assert!(!tell(
+        &mut f,
+        &github_check(4, 1, "windows", Some("success")),
+        NOW
+    ));
+    assert_eq!(shown(&f, run), failed);
+    assert!(tell(&mut f, &github_check(9, 1, "windows", None), NOW));
+    assert!(tell(
+        &mut f,
+        &github_check(6, 2, "windows", Some("success")),
+        NOW
+    ));
+    assert_eq!(
+        shown(&f, run),
+        [
+            ("windows".into(), None),
+            ("windows".into(), Some("success".into()))
+        ]
+    );
+}
+
+#[test]
+fn a_pull_requests_run_shows_the_checks_of_its_own_commit_and_not_of_the_merge() {
+    let mut f = fixture();
+    let (run, _) = create_run(&mut f, NOW);
+    let head = "c".repeat(40);
+    let pull = RunId::new();
+    let spec = spec_at(REF);
+    let tx = f.conn.transaction().unwrap();
+    runs::create_run(&tx, f.tenant, f.repo, pull, &spec, NOW).unwrap();
+    provenance::insert(
+        &tx,
+        &Provenance {
+            tenant: f.tenant,
+            repo: f.repo,
+            trigger: "pull_request".into(),
+            delivery: None,
+            provider: None,
+            ref_name: Some(REF.into()),
+            old_sha: None,
+            new_sha: Some(SHA_B.into()),
+            head_sha: Some(head.clone()),
+            base_sha: None,
+            merge_sha: Some(SHA_B.into()),
+            pipeline_sha: SHA_B.into(),
+            pipeline_path: Some(".sentinel.yml".into()),
+            pipeline_digest: spec.pipeline.digest.to_le_bytes(),
+            pr_number: Some(7),
+            group_ref: None,
+        },
+        pull,
+        NOW,
+    )
+    .unwrap();
+    checks::record_run(&tx, f.tenant, pull, NOW).unwrap();
+    tx.commit().unwrap();
+    let check = on_github::Check {
+        head,
+        ..github_check(5, 1, "windows", Some("success"))
+    };
+    assert!(tell(&mut f, &check, NOW));
+    assert_eq!(shown(&f, pull).len(), 1);
+    assert!(shown(&f, run).is_empty());
+    assert_eq!(
+        purge_checks(&mut f, UnixMillis(i64::MAX)),
+        0,
+        "it has a run"
+    );
+    assert_eq!(shown(&f, pull).len(), 1);
+}
+
+#[test]
+fn the_checks_of_a_commit_are_bounded_and_go_when_it_gets_no_run() {
+    let mut f = fixture();
+    for n in 1..=on_github::MAX_PER_COMMIT {
+        assert!(tell(
+            &mut f,
+            &github_check(n, 1, &format!("job {n}"), None),
+            NOW
+        ));
+    }
+    assert!(!tell(&mut f, &github_check(500, 1, "one more", None), NOW));
+    assert!(
+        tell(&mut f, &github_check(501, 1, "job 1", Some("failure")), NOW),
+        "a known one is kept current"
+    );
+
+    let hour = 60 * 60 * 1000;
+    assert_eq!(purge_checks(&mut f, UnixMillis(NOW.0 + hour - 1)), 0);
+    assert_eq!(purge_checks(&mut f, UnixMillis(NOW.0 + hour)), 100);
+
+    // Of a repository only so many stay, and the commits heard of first go whole.
+    for commit in 0..60 {
+        for n in 1..=on_github::MAX_PER_COMMIT {
+            let check = on_github::Check {
+                head: format!("{commit:040x}"),
+                ..github_check(n, 1, &format!("job {n}"), None)
+            };
+            assert!(tell(&mut f, &check, UnixMillis(NOW.0 + commit)));
+        }
+    }
+    let (rows, commits, oldest): (i64, i64, String) = f
+        .conn
+        .query_row(
+            "SELECT COUNT(*), COUNT(DISTINCT head_sha), MIN(head_sha) FROM github_checks",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert!(rows <= 5_000, "{rows}");
+    assert_eq!(rows, commits * on_github::MAX_PER_COMMIT);
+    assert_eq!(oldest, format!("{:040x}", 60 - commits));
+}
+
+#[test]
+fn a_check_is_kept_for_the_tenant_of_the_app_that_heard_of_it_and_not_for_its_own() {
+    let f = fixture();
+    let app = sentinel_store::github_app::stand_in_id();
+    let own: i64 = f
+        .conn
+        .query_row("SELECT app_id FROM github_apps", [], |r| r.get(0))
+        .unwrap();
+    let of = |app, installation: u64, repository: u64, reporter| {
+        on_github::target(
+            &f.conn,
+            app,
+            &installation.to_string(),
+            repository as i64,
+            reporter,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        of(app, INSTALLATION, GITHUB_REPO_ID, own + 1),
+        Some((f.tenant, f.repo))
+    );
+    assert_eq!(
+        of(app, INSTALLATION, GITHUB_REPO_ID, own),
+        None,
+        "Sentinel's own check"
+    );
+    assert_eq!(of(app, INSTALLATION + 1, GITHUB_REPO_ID, own + 1), None);
+    assert_eq!(of(app, INSTALLATION, GITHUB_REPO_ID + 1, own + 1), None);
+    assert_eq!(
+        of(
+            sentinel_core::GithubAppId::new(),
+            INSTALLATION,
+            GITHUB_REPO_ID,
+            own + 1
+        ),
+        None,
+        "another App may name any installation"
+    );
+}
+
+#[test]
+fn the_checks_of_a_run_are_an_index_range() {
+    let f = fixture();
+    let id = [0u8; 16];
+    let plan: Vec<String> = f
+        .conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", on_github::OF_RUN_SQL))
+        .unwrap()
+        .query_map([id.as_slice(), id.as_slice()], |r| r.get(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(!plan.iter().any(|step| step.contains("SCAN")), "{plan:?}");
 }

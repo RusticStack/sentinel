@@ -285,6 +285,15 @@ fn summary_json(r: &overview::Summary, brief: bool) -> Value {
             })
             .collect();
         value["change_ms"] = json!(r.change_ms);
+        value["unstarted"] = json!(r.unstarted.as_ref().map(|came| json!({
+            "event": came.event,
+            "ref": came.ref_name,
+            "subject": came.subject,
+            "reason": came.reason,
+            "detail": came.detail,
+            "received_ms": came.received.0,
+            "next_attempt_ms": came.next_attempt.map(|at| at.0),
+        })));
     }
     value
 }

@@ -927,7 +927,8 @@ fn sent_host_bytes(sink: &Published) -> bool {
             .any(|(_, b)| secret(b))
 }
 
-/// Whatever stands where the artifact should be: links to a file and to a directory of the host, a FIFO nobody writes.
+/// Whatever stands where the artifact should be: links to a file and to a directory of the host, a link within the
+/// workspace, a FIFO nobody writes, or nothing at all, where the checkout had a file.
 #[test]
 #[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn an_artifact_that_is_a_link_or_a_fifo_is_not_published_and_holds_nothing_up() {
@@ -940,6 +941,16 @@ fn an_artifact_that_is_a_link_or_a_fifo_is_not_published_and_holds_nothing_up() 
         (format!("rmdir out; ln -s {at} out"), "out/*"),
         (format!("rmdir out; ln -s {at} out"), "out/secret.txt"),
         ("mkfifo out/pipe".to_owned(), "out/*"),
+        ("rm dist/stale.txt".to_owned(), "dist/stale.txt"),
+        ("rm -r dist; mkfifo dist".to_owned(), "dist/stale.txt"),
+        (
+            "rm -r dist; echo mine > out/stale.txt; ln -s out dist".to_owned(),
+            "dist/stale.txt",
+        ),
+        (
+            "rmdir out; mkdir real; echo mine > real/f; ln -s real out".to_owned(),
+            "out/f",
+        ),
     ] {
         let temp = tempfile::tempdir().unwrap();
         let ran = run_steps(
@@ -955,6 +966,67 @@ fn an_artifact_that_is_a_link_or_a_fifo_is_not_published_and_holds_nothing_up() 
         assert!(!sent_host_bytes(&ran.sink), "{plant}");
         assert!(ran.sink.stored.lock().unwrap().is_empty(), "{plant}");
         assert_eq!(ran.failure().0, FailureClass::ArtifactMissing, "{plant}");
+    }
+}
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn a_condition_over_what_no_hash_can_be_made_of_fails_the_job_and_not_the_machine() {
+    isolation::require();
+    for (plant, said) in [
+        ("ln -s stale.txt dist/link", "may only meet regular files"),
+        ("mkfifo dist/pipe", "may only meet regular files"),
+        ("rm dist/stale.txt", "no file matches"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let ran = run_steps(
+            temp.path(),
+            &format!(
+                r#"    steps:
+      - {{id: plant, run: '{plant}'}}
+      - {{id: asks, if: "${{{{ hash_files('dist/*') != '' }}}}", run: 'true'}}
+      - {{id: after, if: "${{{{ always() }}}}", run: 'true'}}
+"#
+            ),
+        );
+        let (class, why) = ran.failure();
+        assert_eq!(class, FailureClass::CommandFailed, "{plant}: {why}");
+        assert!(why.contains("step 1 `if`: hash_files: "), "{plant}: {why}");
+        assert!(why.contains(said), "{plant}: {why}");
+        assert_eq!(outcomes(&ran)[2], StepOutcome::Passed, "{plant}");
+    }
+}
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn a_step_that_cannot_start_fails_like_a_command() {
+    isolation::require();
+    for (allowed, plant) in [
+        (false, "true"),
+        (false, "ln -s /nowhere gone"),
+        (true, "rm -r dist"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let ran = run_steps(
+            temp.path(),
+            &format!(
+                r#"    steps:
+      - {{id: plant, run: '{plant}'}}
+      - {{id: stuck, run: 'true', workdir: {}, may_fail: {allowed}}}
+"#,
+                if allowed { "dist" } else { "gone" }
+            ),
+        );
+        assert_eq!(
+            outcomes(&ran)[1],
+            StepOutcome::Failed { code: 127 },
+            "{plant}"
+        );
+        if allowed {
+            assert_eq!(ran.verdict, Verdict::AllowedFailure, "{plant}");
+        } else {
+            assert_eq!(ran.failure().0, FailureClass::CommandFailed, "{plant}");
+        }
     }
 }
 

@@ -1050,6 +1050,7 @@ CREATE TABLE webhook_deliveries(
 ) WITHOUT ROWID;
 CREATE INDEX deliveries_pending_by_repo ON webhook_deliveries(repo_id) WHERE state IN (0, 1);
 CREATE INDEX deliveries_by_repo ON webhook_deliveries(tenant_id, repo_id, received_ms);
+CREATE INDEX deliveries_failed ON webhook_deliveries(tenant_id, repo_id, received_ms) WHERE state = 3;
 CREATE INDEX deliveries_by_settled ON webhook_deliveries(settled_ms) WHERE state NOT IN (0, 1);
 CREATE INDEX deliveries_open ON webhook_deliveries(state, received_ms) WHERE state IN (0, 1);
 CREATE INDEX deliveries_dispatched ON webhook_deliveries(tenant_id, repo_id, ref_name, settled_ms)
@@ -1251,6 +1252,7 @@ CREATE INDEX runs_by_tenant ON runs(tenant_id, created_ms);
 CREATE INDEX runs_by_repo ON runs(tenant_id, repo_id, created_ms);
 CREATE INDEX runs_by_sha ON runs(tenant_id, repo_id, source_sha, created_ms);
 CREATE INDEX runs_by_state ON runs(tenant_id, repo_id, state, created_ms);
+CREATE INDEX runs_by_pipeline ON runs(tenant_id, repo_id, pipeline, created_ms) WHERE pipeline IS NOT NULL;
 -- The runs a new one is compared with: passed at the first try, or with nothing but failures that are allowed, without being asked for fresh execution.
 CREATE INDEX runs_usual ON runs(tenant_id, repo_id, trigger, pipeline, finished_ms)
     WHERE state IN (16, 18) AND rerun_ms IS NULL AND reuse_fresh = 0;
@@ -1732,6 +1734,30 @@ CREATE TRIGGER check_owner_insert BEFORE INSERT ON check_publications BEGIN
       AND NOT EXISTS(SELECT 1 FROM webhook_deliveries d
         WHERE d.id = NEW.delivery_id AND d.tenant_id = NEW.tenant_id AND d.repo_id = NEW.repo_id);
 END;
+
+-- What the checks of other Apps say of a commit, shown beside a run of it. seen_ms is when the commit was first heard
+-- of. kept: it has a run, and stays while the repository has room.
+CREATE TABLE github_checks(
+    tenant_id BLOB NOT NULL CHECK(length(tenant_id) = 16),
+    repo_id BLOB NOT NULL CHECK(length(repo_id) = 16),
+    head_sha TEXT NOT NULL CHECK(length(head_sha) IN (40, 64)),
+    suite_id INTEGER NOT NULL CHECK(suite_id > 0),
+    name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 255),
+    check_id INTEGER NOT NULL CHECK(check_id > 0),
+    app TEXT NOT NULL CHECK(length(app) BETWEEN 1 AND 100),
+    status TEXT NOT NULL CHECK(status IN ('queued', 'in_progress', 'completed')),
+    conclusion TEXT CHECK(conclusion IS NULL OR length(conclusion) BETWEEN 1 AND 32),
+    started_ms INTEGER,
+    completed_ms INTEGER,
+    url TEXT CHECK(url IS NULL OR (length(url) <= 1024 AND url LIKE 'https://%')),
+    seen_ms INTEGER NOT NULL,
+    kept INTEGER NOT NULL DEFAULT 0 CHECK(kept IN (0, 1)),
+    CHECK((conclusion IS NULL) = (status != 'completed')),
+    PRIMARY KEY(tenant_id, repo_id, head_sha, suite_id, name),
+    FOREIGN KEY(tenant_id, repo_id) REFERENCES repos(tenant_id, id)
+) WITHOUT ROWID;
+CREATE INDEX github_checks_by_age ON github_checks(tenant_id, repo_id, seen_ms);
+CREATE INDEX github_checks_waiting ON github_checks(seen_ms) WHERE kept = 0;
 
 -- =======
 -- Workers

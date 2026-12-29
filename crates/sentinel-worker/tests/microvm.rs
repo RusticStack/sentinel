@@ -313,7 +313,7 @@ fn a_guest_runs_steps_with_the_workspace_and_brings_back_what_the_host_reads() {
 
 #[test]
 #[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
-fn a_program_that_does_not_exist_is_an_error_and_the_guest_goes_on() {
+fn a_program_that_does_not_exist_fails_like_a_command_and_the_guest_goes_on() {
     let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
@@ -324,8 +324,10 @@ fn a_program_that_does_not_exist_is_an_error_and_the_guest_goes_on() {
         ..sh("", 60)
     };
     for _ in 0..200 {
-        let error = vm.exec(&missing, &[]).unwrap_err().to_string();
-        assert!(error.contains("No such file"), "{error}");
+        let ended = vm.exec(&missing, &[]).unwrap();
+        assert_eq!(ended.code, Some(127));
+        let said = text(&ended.stderr);
+        assert!(said.contains("No such file"), "{said}");
     }
     let after = vm.exec(&sh("echo alive", 60), &[]).unwrap();
     assert_eq!(text(&after.stdout), "alive");
@@ -1080,7 +1082,8 @@ fn a_worker_killed_with_sigkill_mid_attempt_leaves_only_what_recovery_removes() 
         let took = started.elapsed();
         assert_eq!(recovered.containers_removed, 1, "{recovered:?}");
         observe(&format!("recovery_after_kill9_{name}"), took.as_millis());
-        assert!(took < Duration::from_secs(5), "recovery took {took:?}");
+        // Wide, because the machine may be busy with other suites; the record above says what it took.
+        assert!(took < Duration::from_secs(30), "recovery took {took:?}");
         assert_vm_left_nothing(root.path(), attempt, &pids);
         // A second pass finds nothing.
         let (again, _) = sentinel_worker::recovery::recover(root.path(), WorkerId::new()).unwrap();

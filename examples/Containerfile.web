@@ -42,12 +42,12 @@ RUN groupadd --system --gid 10003 sentinel-web \
       --shell /usr/sbin/nologin sentinel-web
 # Root-owned and read-only to the service: the process cannot rewrite its code.
 COPY --from=build --chown=0:0 /src/web/.next/standalone /opt/sentinel/web
-ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000
+ENV NODE_ENV=production HOST=0.0.0.0 PORT=7081
 USER sentinel-web
 WORKDIR /opt/sentinel/web
 # The controller's api_listen is SENTINEL_API (compose.server.yaml sets it). The
 # host decides who can connect: publish on 127.0.0.1, behind the reverse proxy.
-EXPOSE 3000
+EXPOSE 7081
 STOPSIGNAL SIGTERM
 # The web process alone: the controller has its own check, and restarting this one
 # would not mend it. Node is the only tool here.

@@ -851,6 +851,10 @@ fn digest_of(
                     d.str(k);
                     d.str(v);
                 }
+                d.u64(service.command.len() as u64);
+                for argument in &service.command {
+                    d.str(argument);
+                }
                 d.opt_str(service.ready.as_deref());
                 d.u64(service.timeout_secs);
             }

@@ -22,4 +22,4 @@ cache:
 | Directory depth | 64 |
 | Directory entries looked at | 100,000, so avoid `**` at the root of a large repository |
 
-Beyond a limit the job fails in its preparation; there is no partial hash. `sentinel pipeline explain` shows such a key as unresolved, because only a worker has the files.
+Beyond a limit there is no partial hash. A cache whose key it was is not used. In a step's `if`, that and every other error fails the job with the reason, and later steps run only if their condition asks for it. `sentinel pipeline explain` shows such a key as unresolved, because only a worker has the files.

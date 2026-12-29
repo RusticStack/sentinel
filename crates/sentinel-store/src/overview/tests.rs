@@ -801,6 +801,11 @@ fn days_are_written_once_and_medians_need_three_runs() {
         ..PUSH
     };
     w.finished(&lone, 70_000, 21);
+    let allowed = Made {
+        at: NOON - DAY_MS + 3 * HOUR,
+        ..PUSH
+    };
+    w.finished(&allowed, 1_010, 18);
     let pr = Made {
         at: NOON - DAY_MS,
         trigger: "pull_request",
@@ -835,9 +840,10 @@ fn days_are_written_once_and_medians_need_three_runs() {
         Day {
             day: today - 1,
             median_ms: Some(1_010),
-            passed: 3,
+            passed: 4,
             failed: 0
-        }
+        },
+        "an allowed failure is not a failure"
     );
     assert_eq!(
         row.pipeline, None,
@@ -1097,6 +1103,15 @@ fn every_new_read_goes_through_an_index() {
             &["attempts_released_by_worker"],
         ),
         (
+            "what could not start",
+            UNSTARTED_SQL,
+            &[
+                "deliveries_failed (tenant_id=? AND repo_id=? AND received_ms>?)",
+                "deliveries_pending_by_repo (repo_id=?)",
+                "deliveries_dispatched (tenant_id=? AND repo_id=? AND ref_name=? AND settled_ms>?)",
+            ],
+        ),
+        (
             "worker's others",
             views::WORKER_OTHERS_SQL,
             &["attempts_held_by_worker"],
@@ -1118,7 +1133,7 @@ fn every_new_read_goes_through_an_index() {
             assert!(text.contains(index), "{name}: {index}\n{text}");
         }
         let own = [
-            "visible", "every", "v", "s", "h", "held", "states", "constant",
+            "visible", "every", "v", "s", "h", "held", "states", "constant", "came",
         ];
         for step in plan.iter().filter_map(|step| step.strip_prefix("SCAN ")) {
             let table = step.split(' ').next().unwrap_or_default();

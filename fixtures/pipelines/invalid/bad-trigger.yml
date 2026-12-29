@@ -1,4 +1,4 @@
-# expect: on[0]: expected push, pull_request, merge_group, tag, manual or schedule
+# expect: on[0]: expected push, pull_request, merge_group, tag, delete, manual or schedule
 schema: 1
 on: [deploy]
 jobs:

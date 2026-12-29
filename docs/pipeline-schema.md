@@ -21,7 +21,7 @@ jobs:
 
 ```yaml
 schema: 1                       # required
-on: [push, pull_request, merge_group, tag, manual, schedule]   # required; one or more
+on: [push, pull_request, merge_group, tag, delete, manual, schedule]   # required; one or more
 concurrency:
   group: "${{ repo.id }}:${{ event.key }}"
   cancel_in_progress: true
@@ -111,11 +111,16 @@ on:
   tag: {tags: ["v*"]}
   pull_request: {branches: [main]}     # the base branch
   merge_group: {branches: [main]}      # the base branch
+  delete: {branches: ["feature/*"]}    # the deleted branch; `tags` for tags, without both every one
   manual: true                         # a person or the API starts it
   schedule: true                       # a schedule may start it
 ```
 
 `*` matches within one part of a name, `**` across parts: `release/*` does not match `release/1.0/x`, `release/**` does. A filter has at most 32 patterns; leave the key out to take every ref.
+
+`delete` runs after a branch or tag was deleted, for example to take down its preview. The file on the default branch decides, and its newest commit is built ([deletions](intake.md#deletions)).
+
+There is no counterpart to GitHub's `workflow_run`: a job that has to wait for others names them in `needs`, in the same pipeline.
 
 When a schedule fires is set for the repository, not in the file ([schedules](schedules.md)). If GitHub's merge queue requires the check, declare `merge_group` beside `pull_request` ([merge groups](intake.md#merge-groups)).
 
@@ -148,14 +153,15 @@ test:
     - {id: test, run: cargo test}
 ```
 
-The job reaches each service by its name, on the port the server listens on, also without a network. Nothing has to be published. Services start while the job's checkout and image are prepared, and the first step waits until `ready` has succeeded in every one of them. `ready` is a command for the service's own shell; without it a service counts as ready once it has started. For PostgreSQL say `-h localhost`: while it sets itself up it answers on its socket only.
+The job reaches each service by its name, on the port the server listens on, also without a network. Nothing has to be published. Services start while the job's checkout and image are prepared, and the first step waits until `ready` has succeeded in every one of them. `ready` is a command for the service's own shell; without it a service counts as ready once it has started. For PostgreSQL say `-h localhost`: while it sets itself up it answers on its socket only. For RabbitMQ say `test -s /var/lib/rabbitmq/.erlang.cookie && rabbitmq-diagnostics -q ping`: its tools would otherwise make that file before the server does, and the server could not read it.
 
 - **Limits.** The job and its services share the job's `resources`.
-- **Data.** The file system of a service is read-only except for `/tmp`, `/run` and the volumes its image declares. These are kept in memory, count against `memory` and are gone when the job ends.
+- **Data.** What a service writes counts against the job's `disk` and is gone when the job ends. The volumes its image declares are kept in memory and count against `memory`.
+- **Command.** `command` replaces the image's own and is given to its entry point: `command: -c max_connections=200` for PostgreSQL, `command: -js` for NATS. No shell reads it. An argument with a space, a quote or a `$` needs a list: `command: [redis-server, --requirepass, "a b"]`.
 - **Ports.** All containers of a job share one network, so two services cannot listen on the same port. Give the second another one, for PostgreSQL with `PGPORT`.
 - **Rights.** A service gets what it needs to prepare its data directory and then become another user, and nothing more.
-- **Failure.** When a job fails, the last 50 lines of each service's log stand under the step that failed. A service that ends before it is ready, or is not ready in time, fails the job before its first step. One that ends later does not fail the job by itself; a step that needs it does. Its log is shown also when the job passes.
-- **Values.** `env` is plain text in the file, in which only `${{ matrix.NAME }}` is replaced. A service cannot have secrets, so use made-up passwords.
+- **Failure.** When a job fails, the last 50 lines of each service's log stand under the step that failed. A service that ends before it is ready, is not ready in time or cannot start fails the job before its first step. One that ends later does not fail the job by itself; a step that needs it does. Its log is shown also when the job passes.
+- **Values.** `env` and `command` are plain text in the file, in which only `${{ matrix.NAME }}` is replaced. A service cannot have secrets, so use made-up passwords.
 - A job with services runs in a container, whatever the worker's default is. `isolation: microvm` is refused, and so are `reuse` and [`docker`](#docker-docker); a job with `docker` starts its servers with Compose.
 
 ## Steps and shells
@@ -240,18 +246,19 @@ jobs:
 
 | Value | Meaning |
 |---|---|
-| `event.name` | `push`, `tag`, `pull_request`, `merge_group`, `manual` or `schedule` |
+| `event.name` | `push`, `tag`, `pull_request`, `merge_group`, `delete`, `manual` or `schedule` |
 | `event.sha` | The commit that is built; for a pull request, its merge into the base branch |
 | `event.ref` | The full ref: `refs/heads/main`, `refs/tags/v1`, `refs/pull/7/merge` |
-| `event.branch` | The branch whose own commit is built (`main`): a push, a manual run or a schedule, else `null` |
+| `event.branch` | The branch whose own commit is built (`main`): a push, a manual run, a schedule or a deletion (the default branch), else `null` |
 | `event.tag` | The tag that is built (`v1`), else `null` |
 | `event.base_ref` | The base branch of a pull request or merge group (`main`), else `null` |
 | `event.head_ref` | The branch a pull request wants to merge, else `null` |
 | `event.pr_number` | The number of the pull request, else `null` |
 | `event.base_sha` | The commit of the base branch that GitHub named for a pull request or merge group, else `null` |
-| `event.previous_sha` | The commit the pushed branch had before; `null` for a new branch and for every other event |
+| `event.previous_sha` | The commit the pushed branch had before, or the deleted branch or tag at its end; `null` for a new branch and for every other event |
+| `event.deleted_ref` | The full ref that was deleted (`refs/heads/feature/a`), else `null` |
 | `event.actor` | The display name of the account that started a manual run, else `null`. Accounts choose it themselves: show it, do not decide by it |
-| `event.key` | A short name for the event's stream: the branch, the tag, `pr-7`, `manual` |
+| `event.key` | A short name for the event's stream: the branch, the tag, `pr-7`, `manual`; after a deletion the name that is gone |
 | `repo.id`, `repo.name`, `run.id`, `job.id`, `job.name` | |
 | `needs.JOB.result` | How a job in `needs` ended |
 | `inputs.NAME`, `matrix.NAME` | See [inputs](#inputs) and [matrices](#matrices) |
@@ -550,7 +557,7 @@ build:
 
 Every combination is a job of its own with its own check, such as `build (17, x86_64)`. They count towards the 64 jobs of a pipeline.
 
-`matrix.NAME` works in `image`, `env`, `paths`, `run`, `if` and a cache `key`, and is an error anywhere else. `needs: [build]` waits for all combinations. `needs.build.result` and `handoff` from `build` are errors, because they would mean several jobs.
+`matrix.NAME` works in `image`, `env`, `paths`, `run`, `if`, a cache `key` and the `image`, `env` and `command` of a service, and is an error anywhere else. `needs: [build]` waits for all combinations. `needs.build.result` and `handoff` from `build` are errors, because they would mean several jobs.
 
 ## Named pipelines
 

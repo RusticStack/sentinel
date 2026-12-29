@@ -234,6 +234,7 @@ impl World {
         );
         assert!(invited.0 < 300, "{}", invited.1);
         let (tenant, app, web, run) = (self.f.acme, self.f.app, self.f.web, self.f.stuck_run);
+        let shown = self.f.diamond;
         self.f
             .store
             .writer()
@@ -266,6 +267,15 @@ impl World {
                         "1".repeat(40),
                         now,
                     ),
+                )?;
+                tx.execute(
+                    "INSERT INTO github_checks(tenant_id, repo_id, head_sha, suite_id, name, check_id, app,
+                        status, conclusion, started_ms, completed_ms, url, seen_ms)
+                     SELECT r.tenant_id, r.repo_id, COALESCE(p.head_sha, r.source_sha), 1, 'windows', 2,
+                        'GitHub Actions', 'completed', 'success', ?2 - 60000, ?2,
+                        'https://github.com/account/widget/actions/runs/1/job/2', ?2
+                     FROM runs r LEFT JOIN run_provenance p ON p.run_id = r.id WHERE r.id = ?1",
+                    (shown.as_bytes(), now),
                 )?;
                 Ok(())
             })
@@ -302,6 +312,7 @@ fn the_web_interface_is_tested_with_answers_of_this_shape() {
         frames,
         StepOutcome::Failed { code: 6 },
         Some(false),
+        "",
     );
     for run in [told.run, offline.run, w.f.diamond] {
         w.explained(run);

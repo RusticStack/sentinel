@@ -158,6 +158,25 @@ test("lines that come fast are drawn together, and none is lost", async () => {
   store.stop();
 });
 
+test("a phone first draws the lines that the server drew, and then goes to its own place", () => {
+  const log = new GrowingLog();
+  for (let i = 1; i <= 400; i++) log.add(0, `line ${i}\n`);
+  const given = { page: page(log.finish(), "att", new URLSearchParams("limit=500")) as LogPage, after: 0, step: 0 };
+  const build = () => over(log, { open: [0], steps: [{ index: 0, id: "0" }], given, start: { seq: 200, row: 0 } }).store;
+  const drawn = (store: LogStore) => store.visible().map(({ from, to }) => [from, to]);
+  const server = drawn(build());
+  Object.assign(globalThis, { innerWidth: 390, innerHeight: 844 });
+  try {
+    const phone = build();
+    assert.deepEqual(drawn(phone), server);
+    phone.sized(600, 40);
+    assert.equal(phone.goal, phone.doc.topOf(phone.doc.of(0), 199) - HEAD - ROW);
+  } finally {
+    Reflect.deleteProperty(globalThis, "innerWidth");
+    Reflect.deleteProperty(globalThis, "innerHeight");
+  }
+});
+
 test("lines that arrive between a scroll and its event do not undo it", async () => {
   const log = new GrowingLog();
   for (let i = 1; i <= 200; i++) log.add(0, `line ${i}\n`);
