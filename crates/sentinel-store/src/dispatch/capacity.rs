@@ -34,9 +34,10 @@ impl Capacity {
         }
     }
 
-    pub(super) fn holds(self, pick: &Pick) -> bool {
+    /// Whether `pick` fits into this room of a worker with these runtime bits.
+    pub(super) fn holds(self, pick: &Pick, worker: i64) -> bool {
         self.cpu_millis >= pick.cpu_millis
-            && self.memory_bytes >= pick.memory_bytes
+            && largest_job(self.memory_bytes, pick.runtime, worker) >= pick.memory_bytes
             && (pick.disk_bytes == 0 || self.disk_bytes >= pick.disk_bytes)
     }
 }
@@ -81,6 +82,9 @@ pub fn report_capacity(tx: &Transaction<'_>, worker: WorkerId, capacity: Capacit
     Ok(())
 }
 
+/// An attempt whose verdict is in holds its memory and its disk until the worker has put away what the job left, but no
+/// cores: that work leaves them to the jobs (`released_ms` is set, `freed_ms` is not).
+///
 /// Counted per machine: every identity on a host reports the whole host. A running job's bytes are missing from the
 /// measured disk and in its reservation, so disk errs towards offering less. Negative when a report shrinks below it.
 pub(super) const FREE_CAPACITY_SQL: &str =
@@ -88,8 +92,8 @@ pub(super) const FREE_CAPACITY_SQL: &str =
             w.memory_bytes - COALESCE(s.memory, 0) - COALESCE(l.memory, 0),
             CASE WHEN w.disk_bytes = 0 THEN 0 ELSE w.disk_bytes - COALESCE(s.disk, 0) END
      FROM workers w,
-          (SELECT SUM(a.cpu_millis) AS cpu, SUM(a.memory_bytes) AS memory,
-                  SUM(a.disk_bytes) AS disk
+          (SELECT SUM(a.cpu_millis) FILTER (WHERE a.released_ms IS NULL) AS cpu,
+                  SUM(a.memory_bytes) AS memory, SUM(a.disk_bytes) AS disk
            FROM workers me JOIN workers h
                 ON ((me.host_id IS NOT NULL AND h.host_id = me.host_id)
                     OR (me.host_id IS NULL AND h.id = me.id))
@@ -126,7 +130,8 @@ pub(super) const HELD_BY_TENANT_SQL: &str = "WITH machine(id) AS (
                   OR (me.host_id IS NULL AND h.id = me.id))
          WHERE me.id = ?1)
      SELECT COALESCE(SUM(cpu), 0), COALESCE(SUM(memory), 0), COALESCE(SUM(disk), 0) FROM (
-         SELECT a.cpu_millis AS cpu, a.memory_bytes AS memory, a.disk_bytes AS disk
+         SELECT CASE WHEN a.released_ms IS NULL THEN a.cpu_millis ELSE 0 END AS cpu,
+                a.memory_bytes AS memory, a.disk_bytes AS disk
          FROM machine m CROSS JOIN attempts a INDEXED BY attempts_held_by_worker
               ON a.worker_id = m.id AND a.freed_ms IS NULL
          WHERE a.tenant_id = ?2
@@ -332,6 +337,21 @@ pub(super) struct WorkerFacts {
 }
 
 impl WorkerFacts {
+    /// What `pick` takes of the machine's memory.
+    pub(super) fn reserves(&self, pick: &Pick) -> i64 {
+        self.reserved(pick.memory_bytes, pick.runtime)
+    }
+
+    /// The same of a job that asks for `memory` bytes and requires `job`.
+    pub(super) fn reserved(&self, memory: i64, job: i64) -> i64 {
+        match u64::try_from(memory) {
+            Ok(asked) if in_microvm(job, self.runtime) => {
+                i64::try_from(sentinel_protocol::microvm::reserved_bytes(asked)).unwrap_or(i64::MAX)
+            }
+            _ => memory,
+        }
+    }
+
     pub(super) fn size(&self) -> Capacity {
         Capacity {
             cpu_millis: self.cpu_millis,
@@ -388,6 +408,35 @@ pub(super) fn runtime_fits(job: i64, worker: i64) -> bool {
     } else {
         worker & job == job
     }
+}
+
+/// Whether a worker with these runtime bits runs a job that requires `job` in a microVM (the SQL in `eligible_sql`).
+fn in_microvm(job: i64, worker: i64) -> bool {
+    use sentinel_protocol::negotiate::Capabilities as C;
+    let any = C::ISOLATION_CONTAINER
+        .union(C::ISOLATION_MICROVM)
+        .union(C::ISOLATION_NATIVE);
+    let (job, worker) = (C(job as u64), C(worker as u64));
+    if job.intersection(any) == C::NONE {
+        worker.contains(C::MICROVM_DEFAULT)
+    } else {
+        job.contains(C::ISOLATION_MICROVM)
+    }
+}
+
+/// The most memory a job that requires `job` may ask for to fit into `room` bytes of such a worker.
+pub(super) fn largest_job(room: i64, job: i64, worker: i64) -> i64 {
+    if in_microvm(job, worker) {
+        largest_vm_job(room)
+    } else {
+        room
+    }
+}
+
+pub(super) fn largest_vm_job(room: i64) -> i64 {
+    u64::try_from(room).map_or(room, |room| {
+        sentinel_protocol::microvm::largest_job(room) as i64
+    })
 }
 
 pub(super) fn worker_facts(
@@ -450,7 +499,7 @@ pub(super) fn worker_facts(
 pub fn held_by_worker(conn: &Connection) -> Result<HashMap<WorkerId, i64>> {
     let mut stmt = conn.prepare_cached(
         "SELECT worker_id, SUM(cpu_millis) FROM attempts
-         WHERE freed_ms IS NULL GROUP BY worker_id",
+         WHERE freed_ms IS NULL AND released_ms IS NULL GROUP BY worker_id",
     )?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, i64>(1)?)))?;
     let mut out = HashMap::new();
@@ -509,7 +558,8 @@ pub fn approved_by_worker(conn: &Connection) -> Result<HashMap<WorkerId, Approve
 /// worker measured; compare it with the effective size only when that is non-zero.
 pub fn reserved_on_host(conn: &Connection, worker: WorkerId) -> Result<Capacity> {
     conn.prepare_cached(
-        "SELECT COALESCE(SUM(a.cpu_millis), 0), COALESCE(SUM(a.memory_bytes), 0),
+        "SELECT COALESCE(SUM(a.cpu_millis) FILTER (WHERE a.released_ms IS NULL), 0),
+                COALESCE(SUM(a.memory_bytes), 0),
                 COALESCE(SUM(a.disk_bytes), 0)
          FROM workers me JOIN workers h
               ON ((me.host_id IS NOT NULL AND h.host_id = me.host_id)

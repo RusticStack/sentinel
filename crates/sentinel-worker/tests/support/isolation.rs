@@ -7,7 +7,7 @@
 
 #![allow(dead_code)]
 
-use std::{path::Path, process::Command, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 use sentinel_core::{AttemptId, WorkerId};
 use sentinel_worker::{
@@ -55,7 +55,6 @@ fn setup() -> Option<Arc<Setup>> {
         kernel: path("SENTINEL_GUEST_KERNEL"),
         agent: path("SENTINEL_AGENT"),
         snapshots: true,
-        guard: Default::default(),
     };
     setup.check().unwrap();
     Some(Arc::new(setup))
@@ -97,7 +96,7 @@ pub fn sandbox_exists(worker: WorkerId, worker_dir: &Path, attempt: AttemptId) -
         return microvm::exists(worker_dir, attempt);
     }
     let _ = worker;
-    Command::new("podman")
+    podman::command()
         .args(["container", "exists", &format!("sentinel-{attempt}")])
         .status()
         .unwrap()

@@ -81,9 +81,9 @@ export function Rail({ run, details, failed, finished, onRetry, onOpen }: { run:
           {caches.length || unread ? (
             <Section id="caches" title="Caches">
               <ul className={LIST}>
-                {caches.map(({ name, jobs, missed, bytes: size, why }) => (
-                  <li key={name} className="flex min-h-7 items-center gap-2 text-xs">
-                    <StateGlyph state={missed ? "warning" : "passed"} size={12} />
+                {caches.map(({ name, jobs, missed, bytes: size, why, tooSlow }) => (
+                  <li key={name} className="flex min-h-7 flex-wrap items-center gap-x-2 text-xs">
+                    <StateGlyph state={missed || tooSlow ? "warning" : "passed"} size={12} />
                     <span className="min-w-0 flex-1 truncate font-mono" title={name}>
                       {name}
                     </span>
@@ -94,6 +94,11 @@ export function Rail({ run, details, failed, finished, onRetry, onOpen }: { run:
                     ) : (
                       <span className="shrink-0 text-muted-foreground">{size === null ? "Restored" : `${bytes(size)} restored`}</span>
                     )}
+                    {tooSlow ? (
+                      <p className="basis-full pb-1.5 pl-5 text-muted-foreground">
+                        Not stored: too large for the time there is. The next job starts {missed ? "without it" : "with the one from before"}. The worker tries again after 6 hours.
+                      </p>
+                    ) : null}
                   </li>
                 ))}
               </ul>

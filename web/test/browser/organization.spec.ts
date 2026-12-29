@@ -245,6 +245,12 @@ test.describe("as an administrator", () => {
     await expect(page.getByRole("button", { name: "Add people" })).toHaveCount(0);
   });
 
+  test("the list says whose an invitation is", async ({ page }) => {
+    await page.goto(org("/invitations"));
+    await expect(page.getByRole("row", { name: /GitHub account 6161/ })).toContainText("Expired");
+    await expect(page.getByRole("row", { name: /Anybody with the link/ })).toContainText("Withdrawn");
+  });
+
   test("an invitation opens repositories, and says so in the list", async ({ page, fake }) => {
     // Whoever has no account cannot get one through GitHub alone, so people are invited there too.
     await fake("office", { set: { settings: { acme: { slug: "acme", kind: "organization", membership: "app", github_installation: true, created_ms: 1 } } } });

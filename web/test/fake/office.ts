@@ -263,9 +263,11 @@ export function office(now = Date.now()): Office {
       dana: [{ ...member(1, "dana", "Dana Okafor", "admin"), user: "usr_1" }],
     },
     invitations: [
-      { id: id("inv", 1), email: "new.colleague@example.test", role: "operator", expires_ms: now + 5 * DAY, state: "pending", repositories: { all: false, count: 2, names: ["app", "docs"], access: ["read", "run"] } },
-      { id: id("inv", 2), email: "mina@example.test", role: "reader", expires_ms: now - 20 * DAY, state: "redeemed", repositories: { all: true, count: 0, names: [], access: ["read"] } },
-      { id: id("inv", 3), email: "typo@example.test", role: "reader", expires_ms: now - 30 * DAY, state: "expired", repositories: null },
+      { id: id("inv", 1), email: "new.colleague@example.test", github_account: null, role: "operator", expires_ms: now + 5 * DAY, state: "pending", repositories: { all: false, count: 2, names: ["app", "docs"], access: ["read", "run"] } },
+      { id: id("inv", 2), email: "mina@example.test", github_account: null, role: "reader", expires_ms: now - 20 * DAY, state: "redeemed", repositories: { all: true, count: 0, names: [], access: ["read"] } },
+      { id: id("inv", 4), email: null, github_account: "6161", role: "operator", expires_ms: now - 10 * DAY, state: "expired", repositories: null },
+      { id: id("inv", 5), email: null, github_account: null, role: "operator", expires_ms: now - 15 * DAY, state: "revoked", repositories: null },
+      { id: id("inv", 3), email: "typo@example.test", github_account: null, role: "reader", expires_ms: now - 30 * DAY, state: "expired", repositories: null },
     ],
     mail: false,
     domains: [],
@@ -542,7 +544,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
         invitation.state = "revoked";
         return ok({ id: c, revoked: true });
       }
-      it.invitations.unshift({ id: id("inv", 100 + it.invitations.length), email: body.email, role: body.role, expires_ms: now + body.expires_in_secs * 1000, state: "pending", repositories: !body.repositories ? null : body.repositories === "all" ? { all: true, count: 0, names: [], access: body.access } : { all: false, count: body.repositories.length, names: body.repositories.toSorted().slice(0, 5), access: body.access } });
+      it.invitations.unshift({ id: id("inv", 100 + it.invitations.length), email: body.email, github_account: null, role: body.role, expires_ms: now + body.expires_in_secs * 1000, state: "pending", repositories: !body.repositories ? null : body.repositories === "all" ? { all: true, count: 0, names: [], access: body.access } : { all: false, count: body.repositories.length, names: body.repositories.toSorted().slice(0, 5), access: body.access } });
       return ok({ id: it.invitations[0]!.id, role: body.role, expires_ms: it.invitations[0]!.expires_ms, delivery: it.mail ? "email" : "link", ...(it.mail ? null : { token: `sntl_${"5e".repeat(32)}` }) }, 201);
     }
     if (b === "service-accounts") {
@@ -951,7 +953,8 @@ function everything(it: Office, now = Date.now()) {
     { code: "runs_again", text: "a fault ended its last attempt, and it runs again in a moment" },
     { code: "held_off", workers: [{ id: id("wrk", 25), name: "flaky-machine-1" }], more: 0, text: "the workers that could run it have lost several jobs in a row and are held off: flaky-machine-1" },
     { code: "concurrency_limit", text: "its concurrency group is full" },
-    { code: "fairness_hold", text: "other work goes first, so that everybody gets a share" },
+    { code: "fairness_hold", text: "pull requests go first, until this job has waited for 3 minutes" },
+    { code: "own_first", text: "room is kept for a job that has waited longer" },
     { code: "locality_wait", text: "a worker that holds its caches is about to be free" },
     { code: "ready", text: "it starts next" },
     { code: "runtime_missing", os: "linux", isolation: "microvm", docker: true, have: [{ os: "linux", isolation: ["container", "microvm"] }], text: "no worker can give a job a Docker engine, which takes KVM on an amd64 machine" },

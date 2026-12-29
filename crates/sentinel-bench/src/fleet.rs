@@ -201,15 +201,25 @@ fn pull_request(tenant: TenantId, repo: RepoId) -> Provenance {
 }
 
 pub fn run(dir: &Path, quick: bool) -> Result<serde_json::Value, String> {
-    drain(dir, quick, false)
+    drain(dir, quick, false, NOW)
+}
+
+/// The same burst after everything has waited for longer than a preference lasts.
+pub fn run_overdue(dir: &Path, quick: bool) -> Result<serde_json::Value, String> {
+    drain(dir, quick, false, UnixMillis(NOW.0 + 10 * 60_000))
 }
 
 /// The same burst when every tenant has a share: what the busy one waits for although the others leave room.
 pub fn run_shared(dir: &Path, quick: bool) -> Result<serde_json::Value, String> {
-    drain(dir, quick, true)
+    drain(dir, quick, true, NOW)
 }
 
-fn drain(dir: &Path, quick: bool, shared: bool) -> Result<serde_json::Value, String> {
+fn drain(
+    dir: &Path,
+    quick: bool,
+    shared: bool,
+    now: UnixMillis,
+) -> Result<serde_json::Value, String> {
     let (workers, queued_runs) = if quick { (10, 4) } else { (100, 200) };
     let total = queued_runs * JOBS_PER_RUN;
     let f = fleet(dir, workers, queued_runs, shared)?;
@@ -232,10 +242,10 @@ fn drain(dir: &Path, quick: bool, shared: bool) -> Result<serde_json::Value, Str
                     for worker in round {
                         let begun = Instant::now();
                         let offer =
-                            dispatch::place(tx, worker, pool, dispatch::DEFAULT_LEASE_MS, NOW)?;
+                            dispatch::place(tx, worker, pool, dispatch::DEFAULT_LEASE_MS, now)?;
                         times.push(begun.elapsed().as_nanos() as u64);
                         if let Some(offer) = &offer {
-                            dispatch::acknowledge(tx, worker, offer.attempt, offer.fence, NOW)?;
+                            dispatch::acknowledge(tx, worker, offer.attempt, offer.fence, now)?;
                         }
                         offers.push((worker, offer));
                     }
@@ -273,7 +283,7 @@ fn drain(dir: &Path, quick: bool, shared: bool) -> Result<serde_json::Value, Str
                         o.fence,
                         sentinel_core::FailureClass::Preparation,
                         &summary,
-                        NOW,
+                        now,
                     )?;
                 }
                 Ok(())

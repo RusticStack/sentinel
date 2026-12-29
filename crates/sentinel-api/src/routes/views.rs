@@ -341,6 +341,7 @@ pub(super) fn attempt_steps(state: &State, request: &crate::http::Request, attem
         "image_present": summary.image_present,
         "guest_image": summary.guest_image,
         "services_ended": summary.services_ended,
+        "oom_kills": summary.oom_kills,
         "reuse": summary.reuse.map(|reuse| json!({
             "entry": reuse.entry,
             "key": reuse.key,

@@ -86,7 +86,7 @@ test("a session that ended leaves no organization's name in the browser", async 
 });
 
 test("changing the account for an invitation leaves no organization's name in the browser", async ({ page, context, baseURL }) => {
-  await context.addCookies([{ name: "sentinel-scope", value: "acme", url: baseURL! }]);
+  await context.addCookies([{ name: "sentinel-scope", value: "acme", url: baseURL! }, { name: "sentinel-sign-in", value: "acme", url: baseURL! }]);
   await page.goto(`/invitations/accept#token=${INVITATION}`);
   await page.getByRole("button", { name: "Use another account" }).click();
   await expect(page.getByText("Create an account with the address")).toBeVisible();
@@ -110,6 +110,61 @@ test("an organization's sign-in address offers its own App, and a name looks lik
   expect(nobody).toContain("It has a sign-in address of its own.");
   expect(await shown("acme")).toBe(nobody);
   expect(await shown("nobody-has-this")).toBe(nobody);
+});
+
+test("the sign-in page of a link offers the way this browser was signed in last", async ({ page, context, fake }) => {
+  const { OWN, SIGN_IN_CODE } = await import("../fake/account.ts");
+  await fake("account", { own: { acme: OWN }, github: "nowhere" });
+  await fake("session", { signedIn: false });
+  await context.clearCookies();
+  const link = `/runs/${FAILED}`;
+  const github = page.getByRole("link", { name: /GitHub/ });
+
+  // Only looking at an organization's address, or giving up on the way, leaves nothing to offer.
+  await page.goto(`/login?organization=${SIGN_IN_CODE}`);
+  await github.click();
+  await expect(page.getByRole("link", { name: "Approve" })).toBeVisible();
+  await page.goto(link);
+  await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
+  await expect(github).toHaveCount(0);
+
+  await page.goto(`/login?organization=${SIGN_IN_CODE}`);
+  await github.click();
+  await page.getByRole("link", { name: "Approve" }).click();
+  await expect(page.getByRole("complementary", { name: "Sidebar" })).toBeVisible();
+  const kept = (await context.cookies()).find(({ name }) => name === "sentinel-sign-in");
+  expect(kept!.expires - Date.now() / 1000).toBeGreaterThan(29 * 86_400);
+  expect(kept!.expires - Date.now() / 1000).toBeLessThan(31 * 86_400);
+  // The session runs out.
+  await fake("session", { signedIn: false });
+  await page.goto(link);
+  await expect(github).toHaveText("Sign in with GitHub, as last time");
+  await expect(github).toHaveAttribute("href", `/auth/github/start?organization=${SIGN_IN_CODE}`);
+  await github.click();
+  await page.getByRole("link", { name: "Approve" }).click();
+  await expect(page).toHaveURL(new RegExp(`${link}$`));
+
+  // Signing out forgets the organization.
+  await page.goto("/runs");
+  await page.getByRole("button", { name: "dana account menu" }).click();
+  await page.getByRole("menuitem", { name: "Sign out" }).click();
+  await expect(page.getByText("You are signed out.")).toBeVisible();
+  await expect(github).toHaveCount(0);
+  expect(JSON.stringify(await context.storageState())).not.toContain(SIGN_IN_CODE);
+  await page.goto(link);
+  await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
+  await expect(github).toHaveCount(0);
+
+  await page.goto(`/login?organization=${SIGN_IN_CODE}`);
+  await github.click();
+  await page.getByRole("link", { name: "Approve" }).click();
+  await expect(page.getByRole("complementary", { name: "Sidebar" })).toBeVisible();
+  // Renewed since: the old address leads nowhere.
+  await fake("account", { own: {}, github: "nowhere" });
+  await fake("session", { signedIn: false });
+  await page.goto(link);
+  await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
+  await expect(github).toHaveCount(0);
 });
 
 test("a sign-in in another tab does not break the changes of this one", async ({ page, fake }) => {

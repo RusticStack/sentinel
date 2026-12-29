@@ -199,7 +199,8 @@ test("an app is signed out after a word on what that ends", async ({ page }) => 
   await expect(apps.getByRole("row")).toHaveCount(2);
 });
 
-test("a browser is signed out, and this one leads to signing in", async ({ page }) => {
+test("a browser is signed out, and this one leads to signing in", async ({ page, context, baseURL }) => {
+  await context.addCookies([{ name: "sentinel-sign-in", value: "github", url: baseURL! }]);
   const browsers = page.getByRole("table", { name: "Browsers" });
   await expect(browsers.getByRole("row", { name: /Firefox on Linux/ })).toContainText("this one");
   await browsers.getByRole("button", { name: "Sign out Safari on iPhone" }).click();
@@ -207,7 +208,8 @@ test("a browser is signed out, and this one leads to signing in", async ({ page 
   await expect(browsers.getByRole("row")).toHaveCount(3);
   await browsers.getByRole("button", { name: "Sign out Firefox on Linux" }).click();
   await page.getByRole("alertdialog", { name: "Sign out here?" }).getByRole("button", { name: "Sign out", exact: true }).click();
-  await expect(page).toHaveURL(/\/login/);
+  await expect(page.getByText("You are signed out.")).toBeVisible();
+  expect((await context.cookies()).map(({ name }) => name)).not.toContain("sentinel-sign-in");
 });
 
 test("what cannot be read is not shown as absent", async ({ page, fake }) => {

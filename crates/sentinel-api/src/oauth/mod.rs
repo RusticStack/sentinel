@@ -59,7 +59,11 @@ const REGISTRATION_CLIENT: Rate = Rate::per_sec(2, 5);
 const REGISTRATION_CEILING: Rate = Rate::per_sec(10, 20);
 const METADATA_CLIENT: Rate = Rate::new(std::time::Duration::from_secs(5), 4);
 const METADATA_CEILING: Rate = Rate::per_sec(10, 20);
+// Passwords and codes that were wrong: a right one is given back (`login_succeeded`), so that people behind one address do
+// not use up each other's attempts.
 const LOGIN_CLIENT: Rate = Rate::new(std::time::Duration::from_secs(3), 10);
+// Right or wrong, each costs a password hash, and all addresses share what `LOGIN_CEILING` admits.
+const LOGIN_WORK_CLIENT: Rate = Rate::new(std::time::Duration::from_secs(3), 20);
 const LOGIN_CEILING: Rate = Rate::per_sec(10, 20);
 const SIGNUP_CLIENT: Rate = Rate::new(std::time::Duration::from_secs(20), 5);
 const SIGNUP_CEILING: Rate = Rate::per_sec(2, 10);
@@ -100,6 +104,7 @@ pub(crate) struct OAuthState {
     pub registration_budget: Mutex<Limiter>,
     pub metadata_budget: Mutex<Limiter>,
     pub login_budget: Mutex<Limiter>,
+    pub login_work: Mutex<Limiter>,
     pub signup_budget: Mutex<Limiter>,
     pub mail_budget: Mutex<Limiter>,
     pub setup_budget: Mutex<Limiter>,
@@ -149,6 +154,7 @@ impl OAuthState {
             )),
             metadata_budget: Mutex::new(Limiter::new(METADATA_CLIENT, Some(METADATA_CEILING), now)),
             login_budget: Mutex::new(Limiter::new(LOGIN_CLIENT, Some(LOGIN_CEILING), now)),
+            login_work: Mutex::new(Limiter::new(LOGIN_WORK_CLIENT, None, now)),
             signup_budget: Mutex::new(Limiter::new(SIGNUP_CLIENT, Some(SIGNUP_CEILING), now)),
             mail_budget: Mutex::new(Limiter::new(MAIL_CLIENT, Some(MAIL_CEILING), now)),
             setup_budget: Mutex::new(Limiter::new(SETUP_CLIENT, Some(SETUP_CEILING), now)),
@@ -339,6 +345,16 @@ pub(crate) fn admitted(state: &State, request: &Request, budget: Budget) -> bool
     admitted_as(state, client_of(state, request), budget)
 }
 
+/// After a password or code that was right: the attempt [`Budget::Login`] admitted was no guess.
+pub(crate) fn login_succeeded(state: &State, request: &Request) {
+    let client = client_of(state, request);
+    let budget = &state.oauth.login_budget;
+    budget
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .forgive(client);
+}
+
 /// Like [`admitted`], for a budget kept per authenticated actor instead of per client address.
 pub(crate) fn admitted_as(state: &State, client: u128, budget: Budget) -> bool {
     let now = Instant::now();
@@ -356,7 +372,7 @@ pub(crate) fn admitted_as(state: &State, client: u128, budget: Budget) -> bool {
         Budget::Device => take(&oauth.device_budget) && take(&oauth.begin_budget),
         Budget::Registration => take(&oauth.registration_budget),
         Budget::Metadata => take(&oauth.metadata_budget),
-        Budget::Login => take(&oauth.login_budget),
+        Budget::Login => take(&oauth.login_work) && take(&oauth.login_budget),
         Budget::Signup => take(&oauth.signup_budget),
         Budget::Mail => take(&oauth.mail_budget),
         Budget::Setup => take(&oauth.setup_budget),

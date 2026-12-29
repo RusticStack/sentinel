@@ -755,7 +755,8 @@ pub fn worker_load(
         .ok_or(Error::NotFound)?;
     let (count, cpu, memory, disk): (i64, i64, i64, i64) = conn
         .prepare_cached(
-            "SELECT COUNT(*), COALESCE(SUM(cpu_millis), 0), COALESCE(SUM(memory_bytes), 0),
+            "SELECT COUNT(*), COALESCE(SUM(cpu_millis) FILTER (WHERE released_ms IS NULL), 0),
+                COALESCE(SUM(memory_bytes), 0),
                 COALESCE(SUM(disk_bytes), 0)
              FROM attempts WHERE worker_id = ?1 AND freed_ms IS NULL
                AND (?2 IS NULL OR tenant_id = ?2)",

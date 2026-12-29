@@ -2268,7 +2268,7 @@ impl Settling {
             .store
             .read(|c| dispatch::free_capacity(c, worker))
             .unwrap()
-            .cpu_millis
+            .memory_bytes
     }
 
     fn passed(&self) -> bool {
@@ -2277,11 +2277,32 @@ impl Settling {
 }
 
 #[test]
-fn a_verdict_starts_the_next_job_but_keeps_the_machine_until_the_worker_is_done_with_it() {
+fn a_verdict_frees_the_cores_and_the_worker_being_done_frees_the_rest() {
     let s = settling();
     assert!(s.passed());
     assert_eq!(state(&s.f, s.jobs[1]), JobState::Queued);
-    assert_eq!(s.free(), 0, "the machine is still busy with the first job");
+    let (worker, tenant) = (s.worker, s.f.tenant);
+    let held = || {
+        s.f.store
+            .read(|c| {
+                Ok((
+                    dispatch::free_capacity(c, worker)?,
+                    dispatch::held_by_tenant(c, worker, tenant)?,
+                    dispatch::reserved_on_host(c, worker)?,
+                    dispatch::held_by_worker(c)?.get(&worker).copied(),
+                ))
+            })
+            .unwrap()
+    };
+    let (free, tenants, host, ranked) = held();
+    let putting_away = Capacity {
+        cpu_millis: 0,
+        memory_bytes: 1 << 30,
+        disk_bytes: tenants.disk_bytes,
+    };
+    assert_eq!((free.cpu_millis, free.memory_bytes), (1_000, 0));
+    assert_eq!((tenants, host), (putting_away, putting_away));
+    assert_eq!(ranked, None);
     assert!(place(&s.f, s.worker, s.f.pool, at(1_500)).is_none());
 
     let (w, attempt, fence) = (s.worker, s.offer.attempt, s.offer.fence);
@@ -2305,7 +2326,7 @@ fn a_verdict_starts_the_next_job_but_keeps_the_machine_until_the_worker_is_done_
     assert_eq!(s.free(), 0);
     assert!(settled(fence));
     assert!(!settled(fence), "once");
-    assert_eq!(s.free(), 1_000);
+    assert_eq!(s.free(), 1 << 30);
     let tenant = s.f.tenant;
     let summary =
         s.f.store
@@ -2741,6 +2762,128 @@ fn a_job_whose_steps_may_have_run_runs_again_only_when_the_pipeline_says_they_ma
             let free = f.store.read(|c| dispatch::free_capacity(c, w)).unwrap();
             assert_eq!(free, ROOMY, "{why}");
         }
+    }
+}
+
+#[test]
+fn a_job_whose_machine_was_ended_around_it_runs_again_only_when_the_pipeline_says_it_may() {
+    let repeatable = CHAIN.replacen("    steps:", "    repeatable: true\n    steps:", 1);
+    for (yaml, class, expected) in [
+        (CHAIN, FailureClass::Runtime, INFRA),
+        (&repeatable, FailureClass::Runtime, JobState::Queued),
+        // The word that the machine was lost makes nothing of another failure.
+        (
+            &repeatable,
+            FailureClass::CommandFailed,
+            JobState::Terminal(Outcome::Failed),
+        ),
+    ] {
+        let f = fixture();
+        let w = worker(&f, f.pool, ROOMY);
+        run(&f, yaml, at(1_000));
+        let offer = hold(&f, w, at(2_000));
+        let (attempt, fence) = (offer.attempt, offer.fence);
+        let summary = AttemptSummary {
+            machine_lost: true,
+            ..AttemptSummary::default()
+        };
+        let summary = summary.encode().unwrap();
+        let next = f
+            .store
+            .writer()
+            .write(move |tx| {
+                for event in [Event::PreparationStarted, Event::StepsStarted] {
+                    dispatch::report(tx, w, attempt, fence, event, None, at(3_000), None)?;
+                }
+                let end = Event::Failed(class);
+                dispatch::report(tx, w, attempt, fence, end, Some(&summary), at(3_000), None)
+            })
+            .unwrap();
+        assert_eq!(next, expected, "{class:?}");
+    }
+}
+
+#[test]
+fn a_job_in_a_microvm_is_counted_with_all_its_vm_takes() {
+    let vm = sentinel_protocol::microvm::reserved_bytes(1 << 30) as i64;
+    let stated = |isolation: &str| {
+        CHAIN.replace(
+            "    steps:",
+            &format!("    runs_on: {{isolation: {isolation}}}\n    steps:"),
+        )
+    };
+    let microvms = Capabilities::OS_LINUX
+        .union(Capabilities::ISOLATION_CONTAINER)
+        .union(Capabilities::ISOLATION_MICROVM);
+    let by_default = microvms.union(Capabilities::MICROVM_DEFAULT);
+    for (yaml, offers, takes) in [
+        (CHAIN.to_owned(), by_default, vm),
+        (CHAIN.to_owned(), microvms, 1 << 30),
+        (stated("microvm"), microvms, vm),
+        (stated("container"), by_default, 1 << 30),
+    ] {
+        let f = fixture();
+        let size = Capacity {
+            memory_bytes: 2 * takes - 1,
+            ..ROOMY
+        };
+        let w = worker(&f, f.pool, size);
+        f.store
+            .writer()
+            .write(move |tx| {
+                tx.execute(
+                    "UPDATE workers SET capabilities = capabilities | ?1",
+                    [offers.0 as i64],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        for _ in 0..2 {
+            run(&f, &yaml, at(1_000));
+        }
+        let first = hold(&f, w, at(2_000));
+        let free = f.store.read(|c| dispatch::free_capacity(c, w)).unwrap();
+        assert_eq!(free.memory_bytes, takes - 1);
+        assert!(place(&f, w, f.pool, at(2_001)).is_none(), "{takes}");
+        f.store
+            .writer()
+            .write(move |tx| {
+                dispatch::report_capacity(
+                    tx,
+                    w,
+                    Capacity {
+                        memory_bytes: 2 * takes,
+                        ..size
+                    },
+                )
+            })
+            .unwrap();
+        assert!(place(&f, w, f.pool, at(2_002)).is_some(), "{takes}");
+
+        // The verdict gives back the cores alone: the VM is there until what the job left is put away.
+        let free = || f.store.read(|c| dispatch::free_capacity(c, w)).unwrap();
+        let busy = free();
+        let (attempt, fence) = (first.attempt, first.fence);
+        f.store
+            .writer()
+            .write(move |tx| {
+                for event in [
+                    Event::PreparationStarted,
+                    Event::StepsStarted,
+                    Event::FinalizationStarted,
+                ] {
+                    dispatch::report(tx, w, attempt, fence, event, None, at(2_100), None)?;
+                }
+                dispatch::verdict(tx, w, attempt, fence, Event::Passed, None, at(2_200))
+            })
+            .unwrap();
+        assert!(free().cpu_millis > busy.cpu_millis);
+        assert_eq!((busy.memory_bytes, free().memory_bytes), (0, 0));
+        f.store
+            .writer()
+            .write(move |tx| dispatch::settled(tx, w, attempt, fence, None, at(2_300)))
+            .unwrap();
+        assert_eq!(free().memory_bytes, takes);
     }
 }
 

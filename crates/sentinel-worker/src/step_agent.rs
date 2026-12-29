@@ -299,7 +299,7 @@ pub(crate) fn oom_kills(events: &File) -> io::Result<u64> {
         .unwrap_or(0))
 }
 
-fn poll(wait: &mut [libc::pollfd], limit: Option<Duration>) -> io::Result<()> {
+pub(crate) fn poll(wait: &mut [libc::pollfd], limit: Option<Duration>) -> io::Result<()> {
     // Rounded up: a rest of less than a millisecond is not waited for in a busy loop.
     let limit = limit.map_or(-1, |limit| {
         i32::try_from(limit.as_micros().div_ceil(1000)).unwrap_or(i32::MAX)

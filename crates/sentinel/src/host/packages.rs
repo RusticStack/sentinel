@@ -137,6 +137,29 @@ pub fn system(layout: &Layout) -> String {
         .to_owned()
 }
 
+/// What the machine lacks, and the command that brings it.
+pub fn lacking(layout: &Layout, lacks: &[Lack]) -> String {
+    let names: Vec<&str> = lacks.iter().map(|lack| lack.name).collect();
+    let names = names.join(", ");
+    let packages: Vec<&str> = lacks
+        .iter()
+        .flat_map(|lack| lack.packages.iter().copied())
+        .collect();
+    let Some(packager) = of(layout).filter(|_| !packages.is_empty()) else {
+        return format!(
+            "this machine lacks {names}; install it with the distribution's packages, then run the same command again"
+        );
+    };
+    let refresh = packager
+        .refresh
+        .map_or_default(|refresh| format!("{} && ", refresh.join(" ")));
+    format!(
+        "this machine lacks {names}. Install it and run the same command again:\n  {refresh}{} {}",
+        packager.command.join(" "),
+        packages.join(" ")
+    )
+}
+
 /// Installs what is lacking, or says how to. Returns the packages it installed. Installs nothing while something else is
 /// in the way, and then names all of it.
 pub fn provide(
@@ -155,24 +178,19 @@ pub fn provide(
     if lacks.is_empty() {
         return Ok(Vec::new());
     }
+    let lacking = lacking(layout, &lacks);
     let names: Vec<&str> = lacks.iter().map(|lack| lack.name).collect();
     let names = names.join(", ");
     let packages: Vec<&'static str> = lacks.into_iter().flat_map(|lack| lack.packages).collect();
     let Some(packager) = of(layout).filter(|_| !packages.is_empty()) else {
-        return Err(Failure::refused(format!(
-            "this machine lacks {names}; install it with the distribution's packages, then run the same command again"
-        )));
+        return Err(Failure::refused(lacking));
     };
-    let command: Vec<&str> = packager.command.iter().chain(&packages).copied().collect();
     if !with_packages {
-        let refresh = packager
-            .refresh
-            .map_or_default(|refresh| format!("{} && ", refresh.join(" ")));
         return Err(Failure::refused(format!(
-            "this machine lacks {names}. Install it and run the same command again:\n  {refresh}{}\nor add --with-packages to have it done",
-            command.join(" ")
+            "{lacking}\nor add --with-packages to have it done"
         )));
     }
+    let command: Vec<&str> = packager.command.iter().chain(&packages).copied().collect();
     say("packages", packages.join(" "));
     if let Some(refresh) = packager.refresh {
         // One source that does not answer fails this, and the package may well be in another.

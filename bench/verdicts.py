@@ -457,8 +457,8 @@ def canceled(name, i=None, printed=()):
 def vanishes(rng, p):
     how = rng.choice(["agent killed", "container removed"])
     name = "sentinel-$ATTEMPT"
-    return taken(p, how, "podman rm -f -t 0 " + name if how == "container removed" else
-                 "kill -KILL $(podman inspect --format '{{.State.Pid}}' %s)" % name)
+    return taken(p, how, "podman --transient-store rm -f -t 0 " + name if how == "container removed" else
+                 "kill -KILL $(podman --transient-store inspect --format '{{.State.Pid}}' %s)" % name)
 
 
 def guest_vanishes(rng, p):

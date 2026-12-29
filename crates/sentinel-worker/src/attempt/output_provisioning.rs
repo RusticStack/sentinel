@@ -104,7 +104,7 @@ fn job(text: &str, outputs: Vec<(String, String, String)>) -> Job {
         reuse_fresh: false,
         cache_budget_bytes: sentinel_cache::gc::DEFAULT_BUDGET_BYTES,
         mirrors: None,
-        open: None,
+        home: None,
         prepare_hold: None,
         network: podman::Network::None,
         runtime: Default::default(),

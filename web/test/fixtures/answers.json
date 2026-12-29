@@ -1443,11 +1443,12 @@
   },
   {
     "answer": {
-      "attempt": "att_3321a534-a9a4-47e1-b4de-39f036c0776b",
+      "attempt": "att_0971d094-f36c-4abb-969b-0ee5cea7303e",
       "detail": "step unit exited 1",
       "finalizer": null,
       "guest_image": null,
       "image_present": null,
+      "oom_kills": 0,
       "present": true,
       "reuse": null,
       "services_ended": [],
@@ -2347,16 +2348,18 @@
       "invitations": [
         {
           "email": "new@example.invalid",
-          "expires_ms": 1799113280888,
-          "id": "inv_489da46f-15ba-4bc0-97c2-c3068ef4b48a",
+          "expires_ms": 1799163714461,
+          "github_account": null,
+          "id": "inv_994b9995-febb-4cf0-b14d-ac7a3733fa1d",
           "repositories": null,
           "role": "reader",
           "state": "pending"
         },
         {
           "email": null,
-          "expires_ms": 1798512080748,
-          "id": "inv_2d6ca0d9-c12a-4ed8-8d8e-69ccc97751dd",
+          "expires_ms": 1798562514353,
+          "github_account": null,
+          "id": "inv_427f483f-f235-4a42-ab94-aa91baee965f",
           "repositories": null,
           "role": "reader",
           "state": "redeemed"

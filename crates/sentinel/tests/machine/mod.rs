@@ -12,8 +12,16 @@ use std::{
 /// The tested program runs in it, so its C library must not be older than the build machine's.
 pub const BASE: &str = "docker.io/library/ubuntu:24.04";
 
+/// As a worker calls it: without the option Podman takes the store away from the containers that a worker's tests start
+/// beside these.
+fn command() -> Command {
+    let mut podman = Command::new("podman");
+    podman.arg("--transient-store");
+    podman
+}
+
 pub fn podman(args: &[&str]) -> Said {
-    said(Command::new("podman").args(args))
+    said(command().args(args))
 }
 
 pub struct Said {
@@ -58,7 +66,7 @@ pub struct Machine {
 
 impl Machine {
     pub fn start(image: &str, network: &str) -> Machine {
-        let run = Command::new("podman")
+        let run = command()
             .args(["run", "--detach", network, image, "sleep", "3600"])
             .output()
             .unwrap();
@@ -73,7 +81,7 @@ impl Machine {
     }
 
     pub fn sh(&self, script: &str) -> Said {
-        said(Command::new("podman").args(["exec", &self.id, "sh", "-c", script]))
+        said(command().args(["exec", &self.id, "sh", "-c", script]))
     }
 
     pub fn ok(&self, script: &str) -> String {
@@ -83,7 +91,7 @@ impl Machine {
     }
 
     pub fn write(&self, path: &str, text: &str) {
-        let mut child = Command::new("podman")
+        let mut child = command()
             .args(["exec", "--interactive", &self.id, "tee", path])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

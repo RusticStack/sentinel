@@ -538,6 +538,8 @@ fn list_invitations(state: &State, request: &Request, slug: &str) -> Route {
         "invitations": records.iter().map(|r| json!({
             "id": r.id.to_string(),
             "email": r.email,
+            "github_account": r.identity.as_ref()
+                .filter(|(provider, _)| provider == "github").map(|(_, id)| id),
             "role": r.role.map(role_name),
             "expires_ms": r.expires.0,
             "repositories": r.opened.as_ref().map(|opened| json!({

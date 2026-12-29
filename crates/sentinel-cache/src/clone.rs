@@ -9,6 +9,8 @@ use std::{
     time::SystemTime,
 };
 
+#[cfg(unix)]
+use crate::publish::file_mode;
 use crate::{manifest::FileEntry, publish::stamp_file_mode, times};
 
 const COPY_BUFFER: usize = 256 << 10;
@@ -217,6 +219,25 @@ pub(crate) fn date(_path: &Path, _time: SystemTime) -> io::Result<()> {
 pub(crate) fn upper(dir: &Path, mtime: i64) -> io::Result<()> {
     empty(dir)?;
     date(dir, times::from_ns(mtime))
+}
+
+/// Gives the directories of a sealed tree at `src` the mode they have in a copy of it. An overlay shows a job the tree
+/// itself, and one that was sealed under a closed umask would keep out every user but the first. The root comes last, so
+/// that its mode says whether the others have theirs.
+#[cfg(unix)]
+pub(crate) fn open_dirs(src: &Path, tree: &Tree<'_>) -> io::Result<()> {
+    if file_mode(&fs::symlink_metadata(src)?) & 0o755 == 0o755 {
+        return Ok(());
+    }
+    for (rel, _) in tree.dirs.iter().filter(|(rel, _)| !rel.is_empty()) {
+        set_mode(&src.join(rel), 0o755)?;
+    }
+    set_mode(src, 0o755)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn open_dirs(_src: &Path, _tree: &Tree<'_>) -> io::Result<()> {
+    Ok(())
 }
 
 pub(crate) fn empty(dir: &Path) -> io::Result<()> {

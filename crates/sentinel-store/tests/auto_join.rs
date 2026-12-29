@@ -232,6 +232,19 @@ impl Fixture {
             })
             .unwrap();
     }
+
+    fn follow_github(&self, tenant: TenantId) {
+        self.store
+            .writer()
+            .write(move |tx| {
+                tx.execute(
+                    "UPDATE tenants SET membership_source = 1 WHERE id = ?1",
+                    [tenant.as_bytes()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
 }
 
 #[test]
@@ -459,7 +472,7 @@ fn a_suspended_account_cannot_confirm_an_address_or_auto_join() {
 fn a_github_backed_organization_is_never_joined_by_domain() {
     let f = fixture();
     let tenant = f.organization("example-com");
-    f.bind_github(tenant);
+    f.follow_github(tenant);
     let refused = f.rules("other.example, example.com");
     assert_eq!(
         refused,
@@ -470,22 +483,20 @@ fn a_github_backed_organization_is_never_joined_by_domain() {
     );
     let user = f.verified("ana@example.com");
     assert_eq!(f.memberships_of(user), 0);
+}
 
-    let g = fixture();
-    g.organization("example-com");
-    g.store
-        .writer()
-        .write(|tx| {
-            tx.execute(
-                "UPDATE tenants SET membership_source = 1 WHERE slug = 'example-com'",
-                [],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(g.rules("example.com").len(), 1);
-    let user = g.verified("ana@example.com");
-    assert_eq!(g.memberships_of(user), 0);
+#[test]
+fn an_organization_that_only_uses_github_for_its_repositories_is_joined_by_domain() {
+    let f = fixture();
+    let tenant = f.organization("example-com");
+    assert!(f.rules("example.com").is_empty());
+    // Connected after the rule was set, and a second time while it is.
+    f.bind_github(tenant);
+    let early = f.verified("ana@example.com");
+    assert_eq!(f.role_in(SLUG, early), 1);
+    assert!(f.rules("example.com, other.example").is_empty());
+    let late = f.verified("bruno@example.com");
+    assert_eq!(f.role_in(SLUG, late), 1);
 }
 
 #[test]
@@ -497,7 +508,7 @@ fn an_organization_converted_after_start_stops_admitting_by_domain() {
     assert_eq!(f.role_in(SLUG, early), 1);
 
     // Converted after start: the stored rule still names the organization, so the joining transaction must refuse it.
-    f.bind_github(tenant);
+    f.follow_github(tenant);
     let late = f.verified("bruno@example.com");
     assert_eq!(f.role_in(SLUG, late), 0);
     f.sign_in("bruno@example.com");
@@ -866,7 +877,7 @@ fn the_generation_moves_only_when_the_effective_rules_change() {
 
     // A rule the joining transaction would refuse is not part of the effective set.
     let tenant = f.organization("example-com");
-    f.bind_github(tenant);
+    f.follow_github(tenant);
     let before = f.generation();
     assert_eq!(f.rules("example.com").len(), 1);
     assert_eq!(f.generation(), before, "a refused rule changes nothing");

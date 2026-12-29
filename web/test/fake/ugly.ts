@@ -118,7 +118,7 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
       }
       if (made.terminal && outcome !== "infra_failed" && work !== undefined && end !== undefined) {
         const bad = outcome !== "passed" && !after;
-        state.steps.set(made.attempt, { attempt: made.attempt, present: true, timings_ns: { checkout: 2.1e9, image_pull: 0.4e9, steps: (end - work) * 1e9 }, image_present: true, guest_image: null, services_ended: runId(n) === UGLY.exitCode ? ["postgres"] : [], reuse: null, detail: null, finalizer: runId(n) === UGLY.exitCode ? { outcome: "failed", duration_ns: 2e8, annotation: "finalizer exited with 3" } : null, steps: [
+        state.steps.set(made.attempt, { attempt: made.attempt, present: true, timings_ns: { checkout: 2.1e9, image_pull: 0.4e9, steps: (end - work) * 1e9 }, image_present: true, guest_image: null, services_ended: runId(n) === UGLY.exitCode ? ["postgres"] : [], oom_kills: 0, reuse: null, detail: null, finalizer: runId(n) === UGLY.exitCode ? { outcome: "failed", duration_ns: 2e8, annotation: "finalizer exited with 3" } : null, steps: [
           { index: 0, id: "install", outcome: "passed", duration_ns: (end - work) * 0.1e9 },
           { index: 1, id: step.id, outcome: bad ? (outcome === "canceled" ? "signaled" : step.outcome) : "passed", ...(bad && step.exit_code !== null ? { exit_code: step.exit_code } : null), duration_ns: (end - work) * 0.9e9 },
           { index: 2, id: "report", outcome: bad ? "not_run" : "passed" },

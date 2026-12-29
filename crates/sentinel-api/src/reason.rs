@@ -94,8 +94,9 @@ pub(crate) fn of(
             out.message = Some(shown(summary.detail.trim(), MAX_MESSAGE_BYTES));
         }
         Some(record) => {
-            // The worker ended it, for its disk or what it wrote as an output, and only the worker says so.
-            if let StepOutcome::Failed { code: ..0 } = record.outcome
+            // The worker ended it, for its disk or what it wrote as an output, or could not run it, and only the worker says
+            // so.
+            if let StepOutcome::Failed { code: ..0 } | StepOutcome::Runtime = record.outcome
                 && !summary.detail.trim().is_empty()
             {
                 out.kind = "message";

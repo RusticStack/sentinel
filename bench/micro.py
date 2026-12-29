@@ -2,7 +2,7 @@
 """Runs the micro benches (crates/sentinel-bench) and prints one record each.
 
     SENTINEL_BENCH_HOST_LABEL=kvm-host python3 bench/micro.py --binary target/release/sentinel-bench \\
-        [--dir DIR] [--out FILE] [store logs cache fleet shares]
+        [--dir DIR] [--out FILE] [store logs cache fleet shares overdue]
 
 DIR picks the file system under test. Its type is part of the record: a cache restore on a file system that clones
 does other work than one that copies.
@@ -18,7 +18,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from record import emit, record, say, settle, stamp  # noqa: E402
 
-BENCHES = ("store", "logs", "cache", "fleet", "shares")
+BENCHES = ("store", "logs", "cache", "fleet", "shares", "overdue")
 
 
 def main():

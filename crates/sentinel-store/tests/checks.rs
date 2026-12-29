@@ -1,16 +1,18 @@
 use rusqlite::Connection;
 use sentinel_auth::sealed::Key;
 use sentinel_core::{
-    DeliveryId, Fence, JobId, RepoId, RunId, TenantId, UnixMillis, UserId,
+    AttemptId, DeliveryId, Fence, JobId, RepoId, RunId, TenantId, UnixMillis, UserId, WorkerId,
     auth::{Namespace, Permissions, Principal},
     state::{Actor, Event, FailureClass, JobState},
 };
 use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
 use sentinel_protocol::source::{Binding, Credential};
+use sentinel_protocol::summary::AttemptSummary;
 use sentinel_store::{
     Error,
     auth::{self, NamespaceKind, provisioning},
     checks::{self, Conclusion, Status},
+    dispatch,
     intake::{self, NewDelivery, PrTerms},
     provenance::{self, Provenance},
     registration::{self, Authority},
@@ -2299,6 +2301,65 @@ fn a_failure_that_is_allowed_is_neutral_on_github_and_says_what_happened() {
         assert_eq!(check.title, title);
         assert!(check.summary.contains(says), "{}", check.summary);
     }
+}
+
+#[test]
+fn the_check_of_a_passed_job_says_that_the_kernel_killed_processes_of_it() {
+    let mut f = fixture();
+    let repo = f.repo;
+    let (run, jobs) = create_run(&mut f, repo, true);
+    let build = jobs[0];
+    let (worker, attempt) = (WorkerId::new(), AttemptId::new());
+    // No pool: placing is not what this is about.
+    f.conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+    f.conn
+        .execute(
+            "INSERT INTO workers(id, pool_id, fingerprint, name, arch, capabilities, protocol, enrolled_ms)
+             VALUES(?1, ?1, zeroblob(32), 'worker', 'x86_64', 0, 1, 0)",
+            [worker.as_bytes()],
+        )
+        .unwrap();
+    f.conn
+        .execute(
+            "INSERT INTO attempts(id, tenant_id, job_id, fence, worker_id, lease_until_ms, acked_ms, repo_id)
+             VALUES(?1, ?2, ?3, 1, ?4, 100000, 1, ?5)",
+            [
+                attempt.as_bytes(),
+                f.tenant.as_bytes(),
+                build.as_bytes(),
+                worker.as_bytes(),
+                repo.as_bytes(),
+            ],
+        )
+        .unwrap();
+    step(&mut f, build, Event::Leased(Fence(1)), NOW.0 + 1);
+    for event in [Event::StepsStarted, Event::FinalizationStarted] {
+        step_as(&mut f, build, Actor::Worker(Fence(1)), event, NOW.0 + 2);
+    }
+    let summary = AttemptSummary {
+        oom_kills: 2,
+        ..AttemptSummary::default()
+    };
+    let summary = summary.encode().unwrap();
+    let tx = f.conn.transaction().unwrap();
+    dispatch::report(
+        &tx,
+        worker,
+        attempt,
+        Fence(1),
+        Event::Passed,
+        Some(&summary),
+        UnixMillis(NOW.0 + 3),
+        None,
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let check = publication(&f, run, &build.to_string());
+    assert_eq!(check.conclusion, Some(Conclusion::Success));
+    assert_eq!(
+        check.summary,
+        "job build: passed, but the kernel killed 2 processes of it for lack of memory"
+    );
 }
 
 #[test]

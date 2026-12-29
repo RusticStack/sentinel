@@ -38,7 +38,7 @@ impl Reason {
             Reason::Duplicate => "domain listed earlier",
             Reason::SlugCollision => "organization name already taken by another entry's domain",
             Reason::TooMany => "too many entries",
-            Reason::GithubBacked => "organization is GitHub-backed",
+            Reason::GithubBacked => "organization takes its members from GitHub",
             Reason::PersonalNamespace => "name is a personal namespace",
             Reason::Suspended => "organization is suspended",
         }
@@ -167,23 +167,19 @@ enum Target {
 }
 
 fn target(tx: &Transaction<'_>, slug: &str) -> Result<Target> {
-    let row: Option<([u8; 16], i64, bool, i64, bool)> = tx
+    let row: Option<([u8; 16], i64, bool, bool)> = tx
         .prepare_cached(
-            "SELECT t.id, t.kind, t.active = 1, t.membership_source,
-                    EXISTS(SELECT 1 FROM installations i
-                           WHERE i.tenant_id = t.id)
-             FROM tenants t WHERE t.slug = ?1",
+            "SELECT id, kind, active = 1, membership_source = 1 FROM tenants WHERE slug = ?1",
         )?
-        .query_row([slug], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        })
+        .query_row([slug], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .optional()?;
-    let Some((id, kind, active, source, installed)) = row else {
+    // An installation alone changes nothing: most organizations have one, for their repositories.
+    let Some((id, kind, active, github_backed)) = row else {
         return Ok(Target::Absent);
     };
     Ok(if kind != 0 {
         Target::Refused(Reason::PersonalNamespace)
-    } else if source != 0 || installed {
+    } else if github_backed {
         Target::Refused(Reason::GithubBacked)
     } else if !active {
         Target::Refused(Reason::Suspended)

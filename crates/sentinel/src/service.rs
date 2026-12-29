@@ -104,7 +104,7 @@ fn process(
         data_dir = %common.data_dir.display(),
     );
     let mut result = Supervisor::install(role, started).and_then(|supervisor| {
-        create_data_dir(&common.data_dir)
+        create_data_dir(&common.data_dir, role)
             .map_err(|error| Error::runtime(format!("cannot initialize data_dir: {error}")))?;
         run(&supervisor)
     });
@@ -142,13 +142,14 @@ fn keep_memory_out_of_dumps() {
     }
 }
 
-fn create_data_dir(path: &Path) -> std::io::Result<()> {
+fn create_data_dir(path: &Path, role: &str) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(path)?;
-    if fs::metadata(path)?.permissions().mode() & 0o077 != 0 {
+    // The executor of a worker closes it itself, or refuses to start.
+    if role != "worker" && fs::metadata(path)?.permissions().mode() & 0o077 != 0 {
         tracing::warn!(
             event = "data_dir_permissive",
             "the data directory is open to other accounts; restrict it to its owner (chmod 700)"

@@ -113,7 +113,7 @@ pub fn command(layout: &Layout, program: &str) -> Result<()> {
         .map_err(at("write", &layout.command))
 }
 
-pub fn write_units(layout: &Layout, units: &[(&'static str, String)]) -> Result<()> {
+pub fn write_units(layout: &Layout, units: &[(&str, String)]) -> Result<()> {
     for (service, text) in units {
         // The comments above the first section are for whoever writes the unit by hand.
         let body = text.find("[Unit]").map_or(text.as_str(), |at| &text[at..]);

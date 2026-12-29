@@ -37,8 +37,14 @@ use crate::{
     routes::{self, Reply, Route},
 };
 
-const CLIENT: Rate = Rate::new(std::time::Duration::from_secs(2), 10);
+/// Answers of GitHub that signed nobody in; one that did is given back.
+const CLIENT: Rate = Rate::new(Duration::from_secs(2), 10);
+/// Ways to GitHub: a row each, whether the person comes back or not.
+const START_CLIENT: Rate = Rate::per_sec(1, 30);
 const CEILING: Rate = Rate::per_sec(20, 40);
+/// Looks at a sign-in page: one indexed read each, for everybody who opens it.
+const LOOK_CLIENT: Rate = Rate::per_sec(5, 60);
+const LOOK_CEILING: Rate = Rate::per_sec(100, 200);
 
 pub(crate) struct Github {
     apps: Apps,
@@ -47,6 +53,8 @@ pub(crate) struct Github {
     callback_url: String,
     start_url: String,
     budget: Mutex<Limiter>,
+    starts: Mutex<Limiter>,
+    looks: Mutex<Limiter>,
     handoffs: Mutex<VecDeque<Handoff>>,
     links: Mutex<VecDeque<PendingLink>>,
 }
@@ -90,12 +98,15 @@ struct Handoff {
 
 impl Github {
     pub(crate) fn new(apps: Apps, issuer: &str) -> Github {
+        let now = Instant::now();
         Github {
             apps,
             http: Client::new(),
             callback_url: format!("{issuer}/auth/github/callback"),
             start_url: format!("{issuer}/auth/github/start"),
-            budget: Mutex::new(Limiter::new(CLIENT, Some(CEILING), Instant::now())),
+            budget: Mutex::new(Limiter::new(CLIENT, Some(CEILING), now)),
+            starts: Mutex::new(Limiter::new(START_CLIENT, Some(CEILING), now)),
+            looks: Mutex::new(Limiter::new(LOOK_CLIENT, Some(LOOK_CEILING), now)),
             handoffs: Mutex::new(VecDeque::new()),
             links: Mutex::new(VecDeque::new()),
         }
@@ -193,14 +204,14 @@ impl Github {
         let at = queue.iter().position(|h| digest_eq(&h.cookie, cookie))?;
         queue.remove(at)
     }
+}
 
-    fn admit(&self, state: &State, request: &Request) -> bool {
-        let client = crate::oauth::client_of(state, request);
-        self.budget
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .admit(client, Instant::now())
-    }
+fn admit(limiter: &Mutex<Limiter>, state: &State, request: &Request) -> bool {
+    let client = crate::oauth::client_of(state, request);
+    limiter
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .admit(client, Instant::now())
 }
 
 /// Parks `link`, keeping the queue in deadline order and bounded without letting one account push
@@ -260,7 +271,7 @@ fn too_many() -> sentinel_protocol::error::ApiError {
 
 /// `GET /sign-in?organization=`: how a person signs in at the address with that code, besides a password.
 fn offered(state: &State, github: &Github, request: &Request, query: &str) -> Route {
-    if !github.admit(state, request) {
+    if !admit(&github.looks, state, request) {
         return Err(too_many());
     }
     let organization = form_urlencoded::parse(query.as_bytes())
@@ -296,7 +307,7 @@ fn link_start(state: &State, github: &Github, request: &mut Request) -> Route {
     } else {
         routes::parse(&bytes)?
     };
-    if !github.admit(state, request) {
+    if !admit(&github.starts, state, request) {
         return Err(too_many());
     }
     session
@@ -387,7 +398,7 @@ fn busy_page(status: u16, message: &str) -> Reply {
 }
 
 fn start(state: &State, github: &Github, request: &Request, query: &str) -> Reply {
-    if !github.admit(state, request) {
+    if !admit(&github.starts, state, request) {
         return busy_page(
             429,
             "Too many sign-in attempts from this address. Wait a moment, then try again.",
@@ -457,7 +468,7 @@ fn ended(status: u16, message: &str) -> Reply {
 const START_AGAIN: &str = "This sign-in did not start in this browser, or it has already been used. Start again from the page you were on.";
 
 fn callback(state: &State, github: &Github, request: &Request, query: &str) -> Reply {
-    if !github.admit(state, request) {
+    if !admit(&github.budget, state, request) {
         return busy_page(
             429,
             "Too many sign-in attempts from this address. Wait a moment, then reload this page.",
@@ -528,6 +539,12 @@ fn callback(state: &State, github: &Github, request: &Request, query: &str) -> R
             Err(_) => return ended(503, "Sentinel is busy. Start again in a moment."),
         },
     };
+    let client = crate::oauth::client_of(state, request);
+    let budget = &github.budget;
+    budget
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .forgive(client);
     let now = Instant::now();
     github.park(
         Handoff {
