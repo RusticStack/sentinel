@@ -7,6 +7,7 @@ has both and must match one of them completely.
 """
 import hashlib
 import json
+import os
 import random
 import re
 import struct
@@ -290,6 +291,40 @@ def service(rng, p):
     return Piece({p: job("service", p, [start, seconds(rng, 5), ask], [[], [], [word]])})
 
 
+def services(rng, p):
+    """A server in a container of its own. What it said stands at the end of the job's log when the job fails or the server has ended."""
+    word, end = f"hello-{rng.randrange(10 ** 6)}", rng.choice(["serves", "serves", "step fails", "never ready", "ends"])
+    serve = f"mkdir /www; echo {word} > /www/index.html; exec httpd -f -p 8080 -h /www"
+    ready, ask = "wget -q -O /dev/null http://127.0.0.1:8080/index.html", "wget -q -O - http://web:8080/index.html"
+    bodies, printed, stops, tail = [ask, seconds(rng, 4), ask], [[word], [], [word]], None, []
+    if end == "step fails":
+        code = rng.randint(1, 100)
+        bodies[1], stops, tail = f"exit {code}", failing(1, code), ["--- service web: running"]
+    elif end == "never ready":
+        serve, tail = "echo no luck today; exit 3", ["--- service web: ended with 3", "no luck today"]
+    elif end == "ends":
+        serve, ready = "echo up; nc -l -p 9000 > /dev/null; echo asked to end; exit 4", "true"
+        bodies, printed = ["until echo now | nc web 9000 2> /dev/null; do sleep 0.2; done; sleep 2", "true"], [[], []]
+        tail = ["--- service web: ended with 4", "up", "asked to end"]
+    one = job("services", p, bodies, printed, stops, services={"web": {"image": IMAGE, "command": ["sh", "-c", serve], "ready": ready}})
+    if end == "never ready":
+        one.wants = [Want("failed", "command_failed", [("not_run", None)] * 3, [])]
+    one.wants[0].log += tail
+    one.wants[0].trait = f"service {end}"
+    return Piece({p: one})
+
+
+def docker(rng, p):
+    """An engine of its own: an image from the job's files, a container that reads the workspace, one that says how it ends, and one
+    that is left running."""
+    word, code = f"hello-{rng.randrange(10 ** 6)}", rng.choice([0, 0, rng.randint(1, 100)])
+    bodies = ["tar -c -C / bin lib lib64 | docker import - local > /dev/null",
+              f'echo {word} > word; docker run --rm -v "$PWD:/w" local /bin/cat /w/word',
+              f"docker run -d local /bin/sleep 900 > /dev/null; docker run --rm local /bin/sh -c 'exit {code}'", "docker ps -q | wc -l"]
+    return Piece({p: job("docker", p, bodies, [[], [word], [], ["1"]], failing(2, code) if code else None, docker=True,
+                         resources={"cpu": "1", "memory": "1GiB", "disk": "2GiB"})})
+
+
 def large_log(rng, p):
     lines, code = rng.randint(20_000, 60_000), rng.choice([0, 0, rng.randint(1, 100)])
     return Piece({p: job("large log", p, [f"seq 1 {lines}" + (f"; exit {code}" if code else ""), "true"],
@@ -420,8 +455,18 @@ def canceled(name, i=None, printed=()):
 
 
 def vanishes(rng, p):
-    """Its container ends under a step, from outside: no fault of the job, and never green."""
     how = rng.choice(["agent killed", "container removed"])
+    name = "sentinel-$ATTEMPT"
+    return taken(p, how, "podman rm -f -t 0 " + name if how == "container removed" else
+                 "kill -KILL $(podman inspect --format '{{.State.Pid}}' %s)" % name)
+
+
+def guest_vanishes(rng, p):
+    return taken(p, "guest killed", "systemctl --user kill --signal=KILL $GUEST")
+
+
+def taken(p, how, end):
+    """Its sandbox ends under a step, from outside: no fault of the job, and never green."""
     one = job("vanishes", p, ["true", "sleep 120", ("true", {"if": "always()"})])
     gone = Want("infra_failed", "runtime", [("passed", None), ("runtime", None), ("not_run", None)],
                 [begins(p, 0), f"end {p} 0", begins(p, 1)], trait=how)
@@ -432,13 +477,13 @@ def vanishes(rng, p):
             return attempt and f"begin {p} 1" in log_of(d, attempt)
         if not (yield from until(run, begun)):
             return
-        name = "sentinel-" + run.job(p)["attempt"]
-        end = "podman rm -f -t 0 " + name if how == "container removed" else "kill -KILL $(podman inspect --format '{{.State.Pid}}' %s)" % name
-        ended = subprocess.run(["sh", "-c", end], capture_output=True, text=True, timeout=120)
+        attempt, worker = run.job(p)["attempt"], run.job(p)["worker"]["name"]
+        guest = next(w for w in d.workers if w.name == worker).guests.replace("*", attempt)
+        ended = subprocess.run(["sh", "-c", end], capture_output=True, text=True, timeout=120, env={**os.environ, "ATTEMPT": attempt, "GUEST": guest})
         if ended.returncode == 0:
             one.wants.append(gone)  # beside the first: a lost worker may have had it run again
         else:  # a fault may have taken the container first; without one the missing trait fails the whole run
-            say(f"  {p} kept its container: {ended.stderr.strip()[-200:]}")
+            say(f"  {p} kept its sandbox: {ended.stderr.strip()[-200:]}")
     return Piece({p: one}, act)
 
 
@@ -569,9 +614,10 @@ def group(rng, p):
 
 
 MIX_OF = [  # (piece, how often in a hundred)
-    (passes, 7), (long_pass, 5), (exit_code, 14), (signal_death, 6), (out_of_memory, 5), (time_out, 5), (background, 3), (vanishes, 4), (dependencies, 4), (allowed, 4), (step_flow, 4), (matrix, 4), (service, 5),
+    (passes, 7), (long_pass, 5), (exit_code, 14), (signal_death, 6), (out_of_memory, 5), (time_out, 5), (background, 3), (vanishes, 4), (dependencies, 4), (allowed, 4), (step_flow, 4), (matrix, 4), (service, 5), (services, 6),
     (large_log, 4), (artifacts, 4), (outputs, 3), (finalizer, 3), (locked, 3), (cached_exact, 5), (cached_make, 6), (reused, 6),
     (cancel_before, 3), (cancel_during, 4), (cancel_late, 3), (cancel_after, 2), (cancel_run, 2), (rerun, 3), (group, 4)]
+GUESTS = [(guest_vanishes, share) if make is vanishes else (make, share) for make, share in MIX_OF] + [(docker, 5)]
 CACHES = [(cached_exact, 3), (cached_make, 3)]  # runs beside each other that change the input of the same caches
 ONCE_A_RUN = {cached_exact, cached_make, reused}  # their names are fixed
 
@@ -615,7 +661,7 @@ def deal(seed, jobs, mix=MIX_OF):
     return runs, [rng.choice(INPUTS) for _ in runs]
 
 
-def pipeline(pieces, arch, workers):
+def pipeline(pieces, arch, workers, isolation="container"):
     jobs = {}
     for piece in pieces:
         for name, one in piece.jobs.items():
@@ -623,7 +669,8 @@ def pipeline(pieces, arch, workers):
                 continue
             for key, spec in (one.spec.items() if len(one.spec) == 1 else [(name, one.spec)]):
                 where = {} if one.worker is None else {"labels": [f"bench-{one.worker % workers}"]}
-                jobs[key] = {**spec, "repeatable": one.repeatable, "runs_on": {"isolation": "container", "arch": arch, **where}}
+                inside = "container" if "services" in spec else isolation  # services run beside a container only
+                jobs[key] = {**spec, "repeatable": one.repeatable, "runs_on": {"isolation": inside, "arch": arch, **where}}
     return json.dumps({"schema": 1, "on": ["push"], "jobs": jobs, **pieces[0].pipeline}, indent=1)
 
 
@@ -899,7 +946,7 @@ def say(text):
 
 # The run as a whole.
 
-def drive(d, runs, at_once, patience, arch, faults):
+def drive(d, runs, at_once, patience, arch, faults, isolation="container"):
     """Pushes every run and does to it what its pieces ask for. Returns what went wrong outside any job."""
     problems, waiting, live = [], list(runs), []
     deadline = None
@@ -913,7 +960,7 @@ def drive(d, runs, at_once, patience, arch, faults):
             if after and not (before.finished or before.job(after)["state"] == "running"):
                 break
             waiting.pop(0)
-            files = {".sentinel.yml": pipeline(run.pieces, arch, len(d.workers)), "nonce": run.nonce + "\n", "input": run.input}
+            files = {".sentinel.yml": pipeline(run.pieces, arch, len(d.workers), isolation), "nonce": run.nonce + "\n", "input": run.input}
             old, new = d.push("main", files=files)
             # The same delivery id every time, as a forge resends one that got no answer: it must make one run.
             delivery = patiently(lambda: d.deliver("main", old, new, delivery=f"{run.nonce}-{new}"))  # noqa: B023
@@ -1007,4 +1054,7 @@ def table(runs):
 
 
 # Without these a run proves less than it says.
-TRAITS = ("cache hit", "cache miss", "kept build", "rebuild", "served result", "canceled", "canceled before", "passed on a rerun", "agent killed", "container removed")
+CACHE_TRAITS = ("cache hit", "cache miss", "kept build", "rebuild")
+TRAITS = (*CACHE_TRAITS, "served result", "canceled", "canceled before", "passed on a rerun", "service serves", "service step fails",
+          "service never ready", "service ends")
+TAKEN = {"container": ("agent killed", "container removed"), "microvm": ("guest killed",)}

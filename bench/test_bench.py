@@ -6,6 +6,7 @@ import contextlib
 import copy
 import glob
 import io
+import json
 import os
 import socket
 import subprocess
@@ -211,9 +212,18 @@ class Verdicts(unittest.TestCase):
         text = lambda seed: [verdicts.pipeline(pieces, "amd64", 3) for pieces in verdicts.deal(seed, 500)[0]]  # noqa: E731
         self.assertEqual(text(7), text(7))
         self.assertNotEqual(text(7), text(8))
-        met = {one.kind for pieces in verdicts.deal(7, 500)[0] for piece in pieces for one in piece.jobs.values()}
-        self.assertGreaterEqual(met, {"pass", "exit code", "allowed", "step flow", "signal", "out of memory", "timeout", "background", "vanishes", "cancel", "dependency", "matrix", "rerun", "service",
+        kinds = lambda mix: {one.kind for pieces in verdicts.deal(7, 500, mix)[0] for piece in pieces for one in piece.jobs.values()}  # noqa: E731
+        self.assertEqual(kinds(verdicts.GUESTS), kinds(verdicts.MIX_OF) | {"docker"})
+        self.assertGreaterEqual(kinds(verdicts.MIX_OF), {"services", "pass", "exit code", "allowed", "step flow", "signal", "out of memory", "timeout", "background", "vanishes", "cancel", "dependency", "matrix", "rerun", "service",
                                       "large log", "cache", "reuse", "concurrency", "artifact", "output", "lock", "finalizer"})
+
+
+    def test_only_a_job_with_services_stays_in_a_container_among_microvms(self):
+        jobs = [spec for pieces in verdicts.deal(7, 500, verdicts.GUESTS)[0]
+                for spec in json.loads(verdicts.pipeline(pieces, "amd64", 3, "microvm"))["jobs"].values()]
+        for spec in jobs:
+            self.assertEqual(spec["runs_on"]["isolation"], "container" if "services" in spec else "microvm")
+        self.assertTrue(any("docker" in spec for spec in jobs))
 
 
 class Cuts(unittest.TestCase):
