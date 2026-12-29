@@ -78,7 +78,7 @@ The App can be created anyway. Checks, source access and sign-in work, because t
 | `organization_self_hosted_runners` (organization) | write | Runner mode: registering a runner in an organization |
 | `administration` | write | Runner mode: registering a runner for a personal account, which has no organization |
 
-Events: `push`, `pull_request`, `check_run`, `check_suite`, `repository`, `organization`, `membership`, `member`, `team`, `workflow_job`. GitHub sends `installation` and `installation_repositories` to every App.
+Events: `push`, `pull_request`, `check_run`, `check_suite`, `repository`, `organization`, `membership`, `member`, `team`, `workflow_job`. GitHub sends `installation` and `installation_repositories` to every App. `check_run` also tells of the checks of other Apps, which a run shows [beside its own](checks.md#what-others-say-of-the-commit).
 
 None of these lets Sentinel or a job change a repository's files. Four features need more. Add the permission in the App's settings on GitHub; the owner of each installation is then asked to accept it, and until they do everything else keeps working.
 

@@ -118,6 +118,17 @@ test("another job opens in place, and the browser goes back to the one before", 
   await fake("calm");
 });
 
+test("what others say of the commit on GitHub stands beside the run and changes nothing about it", async ({ page }) => {
+  await page.goto(summary(FAILED));
+  const others = page.getByRole("region", { name: "Also on GitHub" });
+  await expect(others.getByRole("listitem")).toHaveText([/^review.*Neutral/, /^check \(windows-2025\).*Not finished$/, /Action required/, /^test \(macos-15\).*Passed5:12$/, /^test \(windows-2025\).*Failed/]);
+  await expect(others.getByRole("link")).toHaveCount(4);
+  await expect(others.getByRole("link").first()).toHaveAttribute("href", /^https:\/\/github\.com\//);
+  await page.goto(summary(PASSED));
+  await expect(page.getByRole("region", { name: "Timeline" })).toBeVisible();
+  await expect(others).toHaveCount(0);
+});
+
 test("a job has an address, for a line and for an earlier attempt too", async ({ page }) => {
   await page.goto(TEST);
   await expect(log(page).getByText(REASON)).toBeInViewport();

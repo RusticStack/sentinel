@@ -243,6 +243,20 @@ export interface Run extends RunTimes {
   /** The account that started a manual run. */
   actor?: Actor;
   jobs: Job[];
+  /** What other Apps' checks on GitHub say of its commit. The state of the run does not depend on them. */
+  on_github: GithubCheck[];
+}
+
+export interface GithubCheck {
+  name: string;
+  /** Who reports it: "GitHub Actions". */
+  app: string;
+  status: "queued" | "in_progress" | "completed";
+  /** GitHub's own word, once it completed. */
+  conclusion: string | null;
+  started_ms: number | null;
+  completed_ms: number | null;
+  url: string | null;
 }
 
 /** A state of a run, with the version that updates go on from. */

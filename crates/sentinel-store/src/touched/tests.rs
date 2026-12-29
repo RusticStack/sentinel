@@ -36,6 +36,7 @@ const QUIET_TABLES: &[&str] = &[
     "github_events",
     "github_refresh",
     "github_member_checks",
+    "github_checks",
     "source_bindings",
     "source_intake_tokens",
     "source_audit",

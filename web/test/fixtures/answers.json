@@ -605,6 +605,17 @@
         }
       ],
       "number": 1,
+      "on_github": [
+        {
+          "app": "GitHub Actions",
+          "completed_ms": 1798505005431,
+          "conclusion": "success",
+          "name": "windows",
+          "started_ms": 1798504945431,
+          "status": "completed",
+          "url": "https://github.com/account/widget/actions/runs/1/job/2"
+        }
+      ],
       "pipeline": null,
       "pr": null,
       "queued_ms": 1798505005397,
@@ -693,6 +704,7 @@
         }
       ],
       "number": 5,
+      "on_github": [],
       "pipeline": null,
       "pr": null,
       "queued_ms": 1798505005431,
@@ -766,6 +778,7 @@
         }
       ],
       "number": 7,
+      "on_github": [],
       "pipeline": null,
       "pr": null,
       "queued_ms": 1798505005638,
@@ -942,6 +955,17 @@
           }
         ],
         "number": 1,
+        "on_github": [
+          {
+            "app": "GitHub Actions",
+            "completed_ms": 1798505005431,
+            "conclusion": "success",
+            "name": "windows",
+            "started_ms": 1798504945431,
+            "status": "completed",
+            "url": "https://github.com/account/widget/actions/runs/1/job/2"
+          }
+        ],
         "pipeline": null,
         "pr": null,
         "queued_ms": 1798505005397,

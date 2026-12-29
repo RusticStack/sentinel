@@ -1,7 +1,7 @@
 use sentinel_core::{DeliveryId, GithubAppId, Labelled, RepoId, RunnerClass, UnixMillis};
 use sentinel_github::webhook::About;
 use sentinel_protocol::intake::{RefUpdate, valid_delivery_id, valid_ref, valid_sha};
-use sentinel_store::{Store, intake, runner};
+use sentinel_store::{Store, intake, on_github, runner};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -109,6 +109,9 @@ pub fn github(
         return Err(Error::InvalidRequest("delivery header"));
     }
     match event {
+        "check_run" if let Some(result) = check_run(store, app, body, now).transpose() => {
+            return result;
+        }
         "check_run"
         | "check_suite"
         | "installation"
@@ -160,6 +163,62 @@ pub fn github(
         now,
     )
     .map(Github::Ingested)
+}
+
+/// What another App says of a commit, for the page of the commit's run. `None`: it is another kind of event.
+///
+/// It is not recorded as a delivery: the same event twice leaves the same row.
+fn check_run(
+    store: &Store,
+    app: GithubAppId,
+    body: &[u8],
+    now: UnixMillis,
+) -> Result<Option<Github>, Error> {
+    let Some(check) = sentinel_github::webhook::parse_check_run(body)
+        .map_err(|_| Error::InvalidRequest("payload"))?
+    else {
+        return Ok(None);
+    };
+    if !valid_sha(&check.head) {
+        return Err(Error::InvalidRequest("payload object id"));
+    }
+    let repository =
+        i64::try_from(check.repository).map_err(|_| Error::InvalidRequest("payload"))?;
+    let installation = check.installation.to_string();
+    let Some(target) = store
+        .read(|c| on_github::target(c, app, &installation, repository, check.app))
+        .map_err(Error::from)?
+    else {
+        return Ok(Some(Github::Ignored("check_run")));
+    };
+    let check = on_github::Check {
+        id: check.id,
+        suite: check.suite,
+        head: check.head,
+        name: check.name,
+        app: check.app_name,
+        status: match (&check.conclusion, check.in_progress) {
+            (Some(_), _) => on_github::Status::Completed,
+            (None, true) => on_github::Status::InProgress,
+            (None, false) => on_github::Status::Queued,
+        },
+        conclusion: check.conclusion,
+        started: check.started_ms.map(UnixMillis),
+        completed: check.completed_ms.map(UnixMillis),
+        url: check.url,
+    };
+    let kept = store
+        .writer()
+        .write(move |tx| on_github::record(tx, target, &check, now))
+        .map_err(Error::from)?;
+    Ok(Some(if kept {
+        Github::Controlled {
+            outcome: "check_shown".into(),
+            duplicate: false,
+        }
+    } else {
+        Github::Ignored("check_run")
+    }))
 }
 
 fn control(
