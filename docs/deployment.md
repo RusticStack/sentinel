@@ -25,7 +25,7 @@ It needs Linux on x86_64 or arm64 with systemd and glibc 2.39 or newer, `git` an
 |---|---|
 | `/opt/sentinel` | Releases (`current`, `previous`), and the record of what the installer made |
 | `/etc/sentinel/server.toml` | The [configuration](configuration.md) |
-| `/etc/sentinel/proxy/` | The configuration of a reverse proxy for this site, for Caddy and for nginx |
+| `/etc/sentinel/proxy/` | The configuration of a reverse proxy for this site, for Caddy, for nginx and for [Coolify's proxy](coolify.md) |
 | `/var/lib/sentinel` | Database, `master.key`, logs, artifacts; readable to the account `sentinel` alone |
 | `/usr/local/bin/sentinel` | The command, for [administration](cli.md#host-administration) |
 | `sentinel-server.service`, `sentinel-web.service` | The controller and the web interface; change them with `systemctl edit` |
@@ -58,7 +58,7 @@ This removes the services, the accounts, the files and what `--caddy` added. Wit
 
 ## TLS and a reverse proxy
 
-A reverse proxy ends TLS for the public address, and `public_url` in the [configuration](configuration.md) is exactly that address. `--caddy` sets one up. For another one the installer prints what to add, and keeps it in `/etc/sentinel/proxy/`; [`examples/sentinel.nginx.conf`](../examples/sentinel.nginx.conf) and [`examples/Caddyfile`](../examples/Caddyfile) are complete files.
+A reverse proxy ends TLS for the public address, and `public_url` in the [configuration](configuration.md) is exactly that address. `--caddy` sets one up. For another one the installer prints what to add, and keeps it in `/etc/sentinel/proxy/`; [`examples/sentinel.nginx.conf`](../examples/sentinel.nginx.conf) and [`examples/Caddyfile`](../examples/Caddyfile) are complete files. Where Coolify holds ports 80 and 443, see [behind Coolify](coolify.md).
 
 | Traffic | Goes to |
 |---|---|
@@ -81,7 +81,7 @@ A sign-in that ends at the wrong address means that `public_url` is wrong.
 
 ### `trusted_proxies`
 
-The addresses the proxy connects from: at most 64 addresses or networks, such as `["127.0.0.1", "10.89.0.0/24"]`. The default is loopback, which is right for a proxy on the controller's machine. If a proxy elsewhere is missing here, all clients behind it share one allowance; if the network is wider than the proxy, anything in it can choose whose allowance it uses.
+The addresses the proxy connects from: at most 64 addresses or networks, such as `["127.0.0.1", "10.89.0.0/24"]`. The default is loopback, which is right for a proxy on the controller's machine. The API has no TLS, so beyond the machine only these addresses may connect to it, wherever `api_listen` is; the log says once that somebody else tried (`api_peer_refused`). If the network is wider than the proxy, anything in it can choose whose allowance it uses.
 
 ### Without the web interface
 

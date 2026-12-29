@@ -90,7 +90,7 @@ expected() {
   case "$1" in
     server)
       [ $skip_web = 1 ] || echo "web/server.mjs web/bin/node web/NODE-LICENSE"
-      echo "bin/sentinel BUILD-INFO LICENSE THIRD-PARTY-LICENSES.md examples/server.toml examples/sentinel-server.service examples/sentinel-web.service examples/server-container.toml examples/Containerfile.server examples/Containerfile.web examples/compose.server.yaml examples/sentinel.nginx.conf examples/Caddyfile examples/sentinel-server.container examples/sentinel-web.container examples/sentinel.network examples/sentinel-data.volume workers/SHA256SUMS workers/$(archive_name worker).tar.gz"
+      echo "bin/sentinel BUILD-INFO LICENSE THIRD-PARTY-LICENSES.md examples/server.toml examples/sentinel-server.service examples/sentinel-web.service examples/server-container.toml examples/Containerfile.server examples/Containerfile.web examples/compose.server.yaml examples/sentinel.nginx.conf examples/Caddyfile examples/sentinel.traefik.yaml examples/sentinel-bridge@.socket examples/sentinel-bridge@.service examples/sentinel-server.container examples/sentinel-web.container examples/sentinel.network examples/sentinel-data.volume workers/SHA256SUMS workers/$(archive_name worker).tar.gz"
       ;;
     worker)
       echo "bin/sentinel bin/sentinel-agent BUILD-INFO LICENSE THIRD-PARTY-LICENSES.md examples/worker.toml examples/sentinel-worker.service examples/Containerfile.worker examples/compose.worker.yaml"
@@ -426,7 +426,7 @@ cargo build --locked --release -p sentinel-agent --target "$triple"
 agent_binary=$target_dir/$triple/release/sentinel-agent
 cargo build --locked --release -p sentinel --features server
 package server "$target_dir/release/sentinel" examples/server.toml examples/sentinel-server.service examples/sentinel-web.service \
-  examples/server-container.toml examples/Containerfile.server examples/Containerfile.web examples/compose.server.yaml examples/sentinel.nginx.conf examples/Caddyfile examples/sentinel-server.container examples/sentinel-web.container examples/sentinel.network examples/sentinel-data.volume
+  examples/server-container.toml examples/Containerfile.server examples/Containerfile.web examples/compose.server.yaml examples/sentinel.nginx.conf examples/Caddyfile examples/sentinel.traefik.yaml examples/sentinel-bridge@.socket examples/sentinel-bridge@.service examples/sentinel-server.container examples/sentinel-web.container examples/sentinel.network examples/sentinel-data.volume
 cargo build --locked --release -p sentinel --features worker
 package worker "$target_dir/release/sentinel" examples/worker.toml examples/sentinel-worker.service \
   examples/Containerfile.worker examples/compose.worker.yaml
