@@ -1016,6 +1016,70 @@ fn an_image_that_was_new_at_a_power_cut_is_pulled_again_with_the_layers_it_share
     assert_eq!(images(), 1, "what was pulled since stays");
 }
 
+/// Seen with Podman 4.9.3 and 5.7: a call without the option unmounts what it does not know.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_container_that_lost_its_image_as_it_started_is_a_fault_of_the_machine_and_runs_no_step() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    let store = store_of_its_own(temp.path());
+    let podman::Store::Private { graph, run, .. } = &*store else {
+        unreachable!("a private store")
+    };
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let mut lost = 0;
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut plain = podman::command();
+                plain.arg("--root").arg(graph).arg("--runroot").arg(run);
+                let _ = plain.args(["--transient-store=false", "ps"]).output();
+            }
+        });
+        let _done = std::mem::DropGuard::new((), |()| {
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        for _ in 0..60 {
+            let attempt = AttemptId::new();
+            let ws = Workspace::create(temp.path(), attempt).unwrap();
+            let started = Container::start(
+                temp.path(),
+                WorkerId::new(),
+                attempt,
+                IMAGE,
+                Limits {
+                    cpu_millis: 500,
+                    memory_bytes: 64 << 20,
+                    pids: 32,
+                    disk_bytes: 0,
+                    lifetime_secs: 0,
+                },
+                ws.path(),
+                &[],
+                &store,
+                podman::Network::None,
+            );
+            match started {
+                Ok(container) => {
+                    let ended = container.exec(&sh("echo whole", 60), &[]).unwrap();
+                    assert_eq!(ended.stdout, b"whole\n", "{:?}", ended.code);
+                    container.destroy().unwrap();
+                }
+                Err(sentinel_worker::Error::Preparation(ref why))
+                    if why.contains("without its image") =>
+                {
+                    lost += 1;
+                }
+                Err(error) => panic!("{error}"),
+            }
+            if lost == 3 {
+                break;
+            }
+        }
+    });
+    assert!(lost > 0, "it never happened");
+}
+
 #[test]
 #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn an_image_loaded_by_hand_is_noted_until_it_is_on_the_disk() {

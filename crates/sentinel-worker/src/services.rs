@@ -602,13 +602,21 @@ impl Shared {
         if let Some(failed) = &self.state().failed {
             return Err(failed.clone());
         }
-        self.podman(
-            |cmd| {
-                // With it Podman leaves the monitor in the worker's own cgroup (`moveConmonToCgroupAndSignal`).
-                cmd.args(["start", "--", name]).env_remove("INVOCATION_ID");
-            },
-            "podman start",
-        )?;
+        let start = || {
+            self.podman(
+                |cmd| {
+                    // With it Podman leaves the monitor in the worker's own cgroup (`moveConmonToCgroupAndSignal`).
+                    cmd.args(["start", "--", name]).env_remove("INVOCATION_ID");
+                },
+                "podman start",
+            )
+        };
+        // No command is found either when the container lost its image as it started ([`podman::has_its_image`]), and no
+        // process is left to tell. That does not happen twice.
+        start().or_else(|failed| match failed.class {
+            FailureClass::CommandFailed => start(),
+            _ => Err(failed),
+        })?;
         let layer = podman::writable_layer(name, &setting.store)?;
         let mut storage = self.storage.lock().unwrap_or_else(PoisonError::into_inner);
         storage.push(layer);

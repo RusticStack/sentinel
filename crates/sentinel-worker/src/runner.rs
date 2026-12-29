@@ -425,6 +425,7 @@ impl Plan {
                 )));
             }
             let (pid, layer) = self.inspect(&store)?;
+            podman::has_its_image(pid)?;
             self.network.confine(Some(pid), Some(cancel))?;
             let relief = match podman::cgroup_of(pid) {
                 Some(cgroup) => Relief::start(&cgroup, self.memory_bytes)?,
