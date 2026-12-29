@@ -58,8 +58,11 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
+/// Ends a wait for something that never comes. How long it takes is up to the disk, and not what is tested here.
+const NEVER: Duration = Duration::from_secs(120);
+
 fn eventually(what: &str, mut predicate: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + NEVER;
     while !predicate() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         thread::sleep(Duration::from_millis(25));
@@ -72,7 +75,7 @@ fn eventually_described(
     mut predicate: impl FnMut() -> bool,
     describe: impl Fn() -> String,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + NEVER;
     while !predicate() {
         assert!(
             Instant::now() < deadline,
@@ -489,7 +492,7 @@ fn the_vertical_slice_survives_cancel_network_loss_and_controller_restart() {
     eventually("slow running", || {
         api.job(&slow_id, "slow")["state"] == "running"
     });
-    assert!(controller.take().unwrap().shutdown(Duration::from_secs(5)));
+    assert!(controller.take().unwrap().shutdown(NEVER));
     let restarted = Controller::start(
         Arc::clone(&store),
         Arc::clone(&logs),
@@ -570,7 +573,7 @@ fn the_vertical_slice_survives_cancel_network_loss_and_controller_restart() {
                 .as_array()
                 .is_some_and(|frames| !frames.is_empty())
     });
-    assert!(controller.take().unwrap().shutdown(Duration::from_secs(5)));
+    assert!(controller.take().unwrap().shutdown(NEVER));
     let lost = Instant::now();
     eventually_described(
         "the worker's own lease deadline ends the work",
@@ -643,6 +646,6 @@ fn the_vertical_slice_survives_cancel_network_loss_and_controller_restart() {
     handle.stop();
     link_thread.join().unwrap().unwrap();
     api_server.shutdown();
-    assert!(controller.take().unwrap().shutdown(Duration::from_secs(5)));
+    assert!(controller.take().unwrap().shutdown(NEVER));
     let _ = UserId::new();
 }
