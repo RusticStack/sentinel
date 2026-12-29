@@ -10,6 +10,7 @@ import { GrowingLog, page, search, stretch } from "./log.ts";
 import { arrange, handle, office } from "./office.ts";
 import { read, row, whole } from "./reads.ts";
 import { addPast } from "./history.ts";
+import { dispatch, start } from "./start.ts";
 import { type Ugly, uglify } from "./ugly.ts";
 
 const SESSION = "__Host-sentinel_session";
@@ -108,6 +109,15 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
     if (path === "/api/v1/tenants") return send(200, { tenants: state.tenants, super_admin: state.me.super_admin });
 
     const asked = { method: request.method!, parts: path.split("/").slice(3).map(decodeURIComponent), query: url.searchParams, body: input as any, headers: request.headers as Record<string, string | undefined>, send, refuse };
+    const [area, slug = "", repos, repository = "", what] = asked.parts;
+    const held = area === "tenants" && repos === "repos" ? state.repositories[slug]?.find(({ name }) => name === repository) : undefined;
+    if (held && (what === "start" || (what === "runs" && request.method === "POST"))) {
+      if (state.tenants.find((tenant) => tenant.slug === slug)?.role === "reader") return refuse(403, "forbidden", "not permitted");
+      const { status, body, code, message, details } = what === "start" ? start(url.searchParams.get("branch")) : dispatch(state, held.id, input as any);
+      if (status >= 400) return refuse(status, code!, message!, details);
+      if (what === "runs") touch();
+      return send(status, body);
+    }
     const own = accountRoute(state, key, input);
     if (own) return reply(own);
     if (read(state, books, asked)) return void (request.method === "GET" || touch());

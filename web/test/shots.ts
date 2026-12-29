@@ -61,6 +61,13 @@ const SHOTS: Record<string, Shot> = {
   "runs-broken": { path: "/runs", before: () => fake("break", { match: "/api/v1/runs?", times: 99 }) },
   repositories: { path: "/repositories" },
   repository: { path: "/repositories/repo_app" },
+  "start-run": {
+    path: "/repositories/repo_app",
+    then: async (page) => {
+      await page.getByRole("button", { name: "Start a run" }).click();
+      await page.getByLabel("target").waitFor();
+    },
+  },
   "repository-insights": { path: "/repositories/repo_app/insights", before: () => fake("history"), whole: true },
   menu: { path: "/", then: (page) => page.getByRole("button", { name: /Menu|dana/ }).click() },
   "run-failed": { path: `/runs/${FAILED}`, whole: true },

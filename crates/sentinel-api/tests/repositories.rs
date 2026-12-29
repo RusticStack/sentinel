@@ -21,7 +21,7 @@ use sentinel_core::{
     DeliveryId, RunnerPermissions, TenantId, UnixMillis, UserId, WritePermissions,
     auth::{Namespace, Permissions, Principal, Role},
 };
-use sentinel_git::{Error as GitError, FetchedFile, Overview, RefTip};
+use sentinel_git::{Branches, Error as GitError, FetchedFile, Overview, RefTip};
 use sentinel_github::{fake::FakeGithub, workflows::PIPELINE_BRANCH};
 use sentinel_intake::{
     Fetch, FileRequest, ListRequest, Lister, Outcome, Resolver,
@@ -125,6 +125,17 @@ impl Fetch for Remotes {
             self.1.wait();
         }
         Ok(self.0.0.lock().unwrap().get(request.remote).cloned())
+    }
+
+    fn branches(&self, request: FileRequest<'_>) -> Result<Branches, GitError> {
+        assert!(request.access.is_some());
+        let shown = self.0.0.lock().unwrap();
+        Ok(shown.get(request.remote).map_or_default(|found| Branches {
+            default: found.branch.clone(),
+            tips: ["an-old-one", "main"]
+                .map(|name| (name.to_owned(), found.commit.clone()))
+                .into(),
+        }))
     }
 }
 
@@ -594,6 +605,87 @@ fn a_repository_goes_from_the_list_to_a_run_through_the_interface() {
     let (_, body) = d.get(&who, &page);
     assert_eq!(body["state"], "valid");
     assert_eq!(body["pipelines"], json!([{"name": null, "jobs": ["test"]}]));
+}
+
+#[test]
+fn a_run_is_started_from_the_form_that_the_pipeline_at_that_commit_asks_for() {
+    let d = deployment();
+    let who = d.sign_in();
+    d.add(&who, &[91]);
+    let page = format!("{TENANT}/repos/widget/start");
+    let (status, body) = d.get(&who, &page);
+    assert_eq!((status, &body["state"]), (200, &json!("empty")), "{body}");
+
+    let job = "{image: \"busybox:1\", steps: [{id: s, run: 'true'}]}";
+    let secret =
+        "{image: \"busybox:1\", secrets: [KEY], steps: [{id: s, run: 'true', secrets: [KEY]}]}";
+    let text = format!(
+        "schema: 1
+pipelines:
+  test: {{on: [push], jobs: {{unit: {job}}}}}
+  deploy:
+    on: [manual]
+    inputs:
+      target: {{type: choice, values: [staging, production], description: Where it goes}}
+      count: {{type: integer, min: 1, max: 4, default: 2}}
+    jobs: {{ship: {job}}}
+  publish: {{on: [manual], jobs: {{push: {secret}}}}}
+"
+    );
+    d.shown
+        .put(&remote("widget"), Some(&text), &[".sentinel.yml"]);
+    let digest = format!("sha256:{}", "b".repeat(64));
+    d.registry.tag("library/busybox:1", &digest);
+    let (_, body) = d.get(&who, &page);
+    assert_eq!(body["state"], "valid", "{body}");
+    assert_eq!(body["branches"], json!(["main", "an-old-one"]));
+    assert_eq!(body["branch"], "main");
+    let told: Vec<_> = body["pipelines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|each| (&each["name"], &each["manual"], &each["secrets"]))
+        .collect();
+    let (yes, no) = (json!(true), json!(false));
+    assert_eq!(
+        told,
+        [
+            (&json!("deploy"), &yes, &no),
+            (&json!("publish"), &yes, &yes),
+            (&json!("test"), &no, &no),
+        ]
+    );
+    assert_eq!(
+        body["pipelines"][0]["inputs"],
+        json!([
+            {"name": "count", "type": "integer", "description": null, "default": 2, "min": 1, "max": 4},
+            {"name": "target", "type": "choice", "description": "Where it goes", "default": null, "values": ["staging", "production"]},
+        ])
+    );
+
+    // What was read goes back as it is.
+    let start = |inputs: Value| {
+        let ask = json!({"pipeline": body["pipeline"], "source": body["source"], "name": "deploy", "inputs": inputs});
+        d.call(&who, "POST", &format!("{TENANT}/repos/widget/runs"), ask)
+    };
+    let (status, refusal) = start(json!({}));
+    assert_eq!(
+        (status, &refusal["message"]),
+        (400, &json!("inputs.target: required"))
+    );
+    let (status, run) = start(json!({"target": "staging"}));
+    assert_eq!(status, 201, "{run}");
+    assert_eq!(
+        (&run["trigger"], &run["ref"], &run["sha"]),
+        (&json!("manual"), &json!("refs/heads/main"), &json!(COMMIT))
+    );
+
+    let (_, other) = d.get(&who, &format!("{page}?branch=an-old-one"));
+    assert_eq!(other["source"]["ref"], "refs/heads/an-old-one");
+    let (status, none) = d.get(&who, &format!("{page}?branch=a%2Fb"));
+    assert_eq!((status, reason(&none)), (409, "no_branch"));
+    d.shown.put(&remote("widget"), None, &[]);
+    assert_eq!(d.get(&who, &page).1["state"], "missing");
 }
 
 #[test]

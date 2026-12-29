@@ -323,19 +323,18 @@ struct Rerun {
     jobs: Which,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Which {
     Failed,
+    All,
 }
 
 pub(super) fn rerun(state: &State, request: &mut Request, run: &str) -> Route {
     let who = identify(state, request, true)?;
     auth::require_scope(&who, Scopes::RUNS_WRITE)?;
     let run: RunId = id(run, "run")?;
-    let Rerun {
-        jobs: Which::Failed,
-    } = parse(&body(request)?)?;
+    let Rerun { jobs } = parse(&body(request)?)?;
     let again = state
         .store
         .writer()
@@ -343,7 +342,11 @@ pub(super) fn rerun(state: &State, request: &mut Request, run: &str) -> Route {
             let repo = lookup::run_repo(tx, run)?;
             let tenant = authz::require_repo(tx, who.principal, repo, Permissions::RUN)?;
             let now = UnixMillis::now();
-            let again = runs::rerun_failed(tx, tenant, run, UnixMillis::steady())?;
+            let steady = UnixMillis::steady();
+            let again = match jobs {
+                Which::Failed => runs::rerun_failed(tx, tenant, run, steady),
+                Which::All => runs::rerun_all(tx, tenant, run, steady),
+            }?;
             for (job, _) in &again {
                 operations::record(
                     tx,
@@ -357,10 +360,15 @@ pub(super) fn rerun(state: &State, request: &mut Request, run: &str) -> Route {
             Ok(again)
         })
         .map_err(|e| match e {
-            sentinel_store::Error::Conflict => {
-                err(ErrorCode::Conflict, "no job of this run failed")
-                    .with_detail("reason", "nothing_failed")
-            }
+            sentinel_store::Error::Conflict => match jobs {
+                Which::Failed => err(ErrorCode::Conflict, "no job of this run failed")
+                    .with_detail("reason", "nothing_failed"),
+                Which::All => err(
+                    ErrorCode::Conflict,
+                    "this run goes on, was canceled or ran no job; start a new one instead",
+                )
+                .with_detail("reason", "not_whole"),
+            },
             e => store_error(e),
         })?;
     state.controller.wake();

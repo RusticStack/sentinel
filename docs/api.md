@@ -127,6 +127,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 | `GET /runs?tenant&repository&state&branch&mine&event&author&include&after&limit` | signed in | The newest runs you may read → `{runs, next}`. `tenant=acme` keeps to one organization (`not_found` when you have no part in it), `repository=acme/app` to one repository; `state` is `pending`, `active`, `passed`, `allowed_failure`, `failed`, `infra_failed`, `timed_out`, `canceled` or `skipped`; `branch` is the base branch for pull requests; `mine=1` instead of it: those you caused; `event` is the run's `trigger`, and `author` its `author`, both exactly. `include=jobs` adds each job's times, `include=failure` why it failed (needs `logs:read`). `limit` to 500 |
 | `GET /tenants/{slug}/repos/{name}/runs?ref\|pr\|sha&after&limit` | read | The same for one repository, by one of a ref, a pull request number or the start of a commit (7 digits or more) |
 | `POST /tenants/{slug}/repos/{name}/runs` | run, `runs:write` | Start a run: `{pipeline, source: {repo, sha, ref}, name?, inputs?, fresh?}` → `201` and the run. `name` picks one of several pipelines; `fresh` reuses no [results](cache.md#reuse-the-result-of-a-whole-job). The pipeline must not use secrets (`manual_run_secrets`) |
+| `GET /tenants/{slug}/repos/{name}/start?branch` | run, `runs:write` | What can be started by hand at the tip of a branch, the default one if none is named: `{branches, branch, state, pipelines, pipeline, source}`. Each of `pipelines` has `manual`, `secrets` and its [inputs](pipeline-schema.md#inputs) with type, bounds, default and description. Give `pipeline` and `source` back to `POST …/runs` and the run is of exactly that commit. `409` reasons: `no_branch`, `no_source`, `refused`, `too_large` |
 | `GET /runs/{id}` | read | The run and its jobs, [below](#a-run) |
 | `GET /runs/{id}/events?since` | read | Event stream |
 | `GET /events?tenant` | signed in | Event stream of what changed in the lists, for everything you may read or one organization |
@@ -136,7 +137,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 | `POST /runs/{id}/cancel` | run, `runs:write` | Cancel all of it |
 | `POST /jobs/{id}/cancel` | run, `runs:write` | → `terminal`, `requested` or `alreadyterminal` |
 | `POST /jobs/{id}/rerun` | run, `runs:write` | A new attempt of a finished job. Jobs after it that were skipped are decided again. `conflict` while it runs |
-| `POST /runs/{id}/rerun` | run, `runs:write` | `{"jobs": "failed"}`: every job that failed, timed out or lost its worker → `{run, jobs}`; `conflict` with `nothing_failed` |
+| `POST /runs/{id}/rerun` | run, `runs:write` | `{"jobs": "failed"}`: every job that failed, timed out or lost its worker → `{run, jobs}`; `conflict` with `nothing_failed`. `{"jobs": "all"}`: every job of a finished run, at the same commit; `conflict` with `not_whole` when it was canceled |
 
 #### A run
 

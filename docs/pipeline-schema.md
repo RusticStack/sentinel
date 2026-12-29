@@ -474,9 +474,11 @@ on: [manual]
 inputs:                             # at most 16; names [a-z][a-z0-9_]*, at most 32 characters
   target: {type: string, max_length: 40}             # max_length is required, at most 1024
   workers: {type: integer, min: 1, max: 8, default: 2}
-  full: {type: boolean, default: false}
+  full: {type: boolean, default: false, description: Also the slow tests}
   profile: {type: choice, values: [debug, release], default: debug}
 ```
+
+"Start a run" on the page of the repository asks for them in a form; `description`, one line of at most 200 characters, says there what the value is for.
 
 Read them as `inputs.NAME` in `env`, `if`, cache keys and `concurrency.group`. A value outside its bounds is refused before the run exists. An input without a default is required, which is only allowed when `manual` is the pipeline's only event.
 

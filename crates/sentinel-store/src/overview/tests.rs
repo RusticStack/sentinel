@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use rusqlite::{ToSql, types::Null};
 use sentinel_core::{AttemptId, DeliveryId, JobId, JobState, PoolId, UserId, WorkerId, auth::Role};
 use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
@@ -497,6 +499,51 @@ fn failed_jobs_run_again_together_each_behind_what_it_needs() {
     assert!(
         runs::rerun_failed(&tx, TenantId::new(), run, UnixMillis(1)).is_err(),
         "a run of another organization"
+    );
+}
+
+#[test]
+fn a_whole_run_goes_again_once_it_is_over_and_nobody_canceled_it() {
+    let mut w = world();
+    let tenant = w.tenant;
+    let (run, jobs) = w.create(&PUSH);
+    let rerun = |w: &mut World| {
+        let tx = w.conn.transaction().unwrap();
+        let again = runs::rerun_all(&tx, tenant, run, UnixMillis(NOON + 500))?;
+        tx.commit()?;
+        Ok::<_, Error>(again)
+    };
+    assert_matches!(rerun(&mut w), Err(Error::Conflict), "it goes on");
+    w.play(jobs[0], NOON, NOON + 10, 16);
+    w.play(jobs[1], NOON, NOON + 10, 18);
+    w.play(jobs[2], NOON, NOON + 10, 17);
+    w.play(jobs[3], NOON, NOON + 10, 16);
+    assert_eq!(rerun(&mut w).unwrap().len(), 3);
+    assert_eq!(
+        [0, 1, 2, 3].map(|at| w.job(run, jobs[at]).state),
+        [
+            JobState::Queued,
+            JobState::Blocked,
+            JobState::Blocked,
+            JobState::Queued
+        ],
+        "what was skipped is decided again"
+    );
+
+    let (run, jobs) = w.create(&PUSH);
+    for job in &jobs {
+        w.play(*job, NOON, NOON + 10, 16);
+    }
+    w.conn
+        .execute(
+            "UPDATE jobs SET cancel_requested = 1 WHERE id = ?1",
+            [jobs[3].as_bytes()],
+        )
+        .unwrap();
+    let tx = w.conn.transaction().unwrap();
+    assert_matches!(
+        runs::rerun_all(&tx, tenant, run, UnixMillis(NOON + 500)),
+        Err(Error::Conflict)
     );
 }
 

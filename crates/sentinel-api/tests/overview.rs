@@ -827,7 +827,7 @@ fn all_failed_jobs_run_again_in_one_request() {
     assert_eq!(w.post(&w.oauth(Scopes::RUNS_READ), &path, &failed).0, 403);
     for bad in [
         json!({}),
-        json!({ "jobs": "all" }),
+        json!({ "jobs": "every" }),
         json!({ "jobs": "failed", "x": 1 }),
     ] {
         assert_eq!(w.post(&w.f.auth, &path, &bad).0, 400, "{bad}");
@@ -855,6 +855,12 @@ fn all_failed_jobs_run_again_in_one_request() {
     assert_eq!(
         (status, &body["details"]["reason"]),
         (409, &json!("nothing_failed"))
+    );
+    let (status, body) = w.post(&w.f.auth, &path, &json!({ "jobs": "all" }));
+    assert_eq!(
+        (status, &body["details"]["reason"]),
+        (409, &json!("not_whole")),
+        "it runs"
     );
 }
 

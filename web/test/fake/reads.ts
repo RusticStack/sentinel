@@ -268,8 +268,8 @@ export function read(state: World, books: Office, { method, parts, query, body, 
   if (area === "runs" && b === "rerun" && method === "POST") {
     const held = state.runs.get(a);
     if (!held) return no(404, "not_found", "not found");
-    if (body.jobs !== "failed") return no(400, "invalid_request", "jobs must be \"failed\"");
-    const failed = held.run.jobs.filter((job) => FAILED.includes(job.state));
+    if (!["failed", "all"].includes(body.jobs)) return no(400, "invalid_request", "jobs must be \"failed\" or \"all\"");
+    const failed = held.run.jobs.filter(({ state }) => (body.jobs === "all" ? state !== "skipped" : FAILED.includes(state) && state !== "allowed_failure"));
     if (!failed.length) return no(409, "conflict", "no job of this run failed", { reason: "nothing_failed" });
     const none = { leased_ms: null, preparing_ms: null, running_ms: null, finalizing_ms: null, terminal_ms: null };
     for (const job of failed) Object.assign(job, { state: "queued", terminal: false, attempt: null, log_state: null, failure_class: null, fence: job.fence + 1, timestamps: { ...none, queued_ms: now } });

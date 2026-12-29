@@ -7,7 +7,10 @@ use sentinel_core::{RepoId, TenantId, UnixMillis, auth::Scopes};
 use sentinel_git::{Cause, Error as GitError, Overview};
 use sentinel_github::workflows::{Access, Description, Edit, PIPELINE_BRANCH};
 use sentinel_intake::source::Binding;
-use sentinel_pipeline::starter::{self, Runs};
+use sentinel_pipeline::{
+    CompiledPipeline,
+    starter::{self, Runs},
+};
 use sentinel_protocol::{
     error::{ApiError, ErrorCode},
     limits::MAX_PIPELINE_FILE_BYTES,
@@ -105,7 +108,7 @@ fn network(c: &Connection, tenant: TenantId) -> Result<bool, StoreError> {
     Ok(false)
 }
 
-fn source(state: &State, repo: RepoId) -> Result<Binding, ApiError> {
+pub(crate) fn source(state: &State, repo: RepoId) -> Result<Binding, ApiError> {
     let none = || {
         conflict(
             "no_source",
@@ -134,13 +137,21 @@ fn read(state: &State, request: &Request, binding: &Binding) -> Result<Option<Ov
     let found = sources.0.overview(binding, READ_BUDGET);
     drop(slot);
     request.resume_handler();
-    found.map_err(|error| match error {
+    found.map_err(refused)
+}
+
+/// Why a repository could not be read, for the person who asked.
+pub(crate) fn refused(error: GitError) -> ApiError {
+    match error {
         GitError::Remote {
             cause: Cause::Auth, ..
         } => conflict(
             "refused",
             "the Git server does not give the repository to its credential",
         ),
+        GitError::TooLarge("git ls-remote") => {
+            conflict("too_large", "the repository has too many branches to list")
+        }
         GitError::TooLarge(_) => conflict("too_large", "the pipeline file is over the size limit"),
         GitError::UnsupportedPlatform => {
             conflict("no_source", "this controller reads no repositories")
@@ -149,7 +160,7 @@ fn read(state: &State, request: &Request, binding: &Binding) -> Result<Option<Ov
             ErrorCode::UpstreamFailed,
             "the Git server did not answer in time; retry shortly",
         ),
-    })
+    }
 }
 
 /// `GET /tenants/{slug}/repos/{name}/pipeline`
@@ -238,8 +249,8 @@ fn new_file_url(remote: &str, branch: &str, path: &str) -> Option<String> {
     Some(url.into())
 }
 
-/// The pipelines of a file, or its error with the line it is on.
-fn compiled(bytes: &[u8]) -> Result<Vec<Value>, Value> {
+/// A file as text with its pipelines, or its error with the line it is on.
+pub(crate) fn compile(bytes: &[u8]) -> Result<(&str, Vec<CompiledPipeline>), Value> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| json!({"line": null, "message": "the file is not UTF-8"}))?;
     let pipelines = sentinel_pipeline::compile_document(text).map_err(|error| {
@@ -253,6 +264,11 @@ fn compiled(bytes: &[u8]) -> Result<Vec<Value>, Value> {
             });
         json!({"line": line, "message": message})
     })?;
+    Ok((text, pipelines))
+}
+
+fn compiled(bytes: &[u8]) -> Result<Vec<Value>, Value> {
+    let (_, pipelines) = compile(bytes)?;
     Ok(pipelines
         .iter()
         .map(|pipeline| {
