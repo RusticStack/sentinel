@@ -592,7 +592,7 @@ fn a_cache_is_there_for_the_next_job_before_the_container_that_filled_it_is_gone
     let job = format!(
         "{}    cache: [{{ name: deps, class: dependencies, key: one, paths: [/deps] }}]\n",
         one_job(
-            "      - id: work\n        run: 'cat /deps/mark || echo it-was-cold; echo it-was-warm > /deps/mark'\n"
+            "      - id: work\n        run: 'cat /deps/mark || { echo it-was-cold; sleep 20; }; echo it-was-warm > /deps/mark'\n"
         )
     );
     let ended = |job| live.job(job).state == JobState::Terminal(Outcome::Passed);
@@ -601,17 +601,12 @@ fn a_cache_is_there_for_the_next_job_before_the_container_that_filled_it_is_gone
         ended(first[0])
     });
     assert!(live.printed(first_run, first[0], "it-was-cold"));
-    let began = Instant::now();
     let (run, second) = live.enqueue(&job);
-    eventually("the cache was found", Duration::from_secs(60), || {
-        live.printed(run, second[0], "it-was-warm")
-    });
-    // The first removal alone takes as long as this.
-    let waited = began.elapsed();
-    assert!(waited < podman::STOP_TIMEOUT, "waited {waited:?}");
-    eventually("the second job ended", Duration::from_secs(60), || {
+    eventually("the second job ended", Duration::from_secs(120), || {
         ended(second[0])
     });
+    // It waits for a quarter of the first one's 20 s, and the removal takes longer than that.
+    assert!(live.printed(run, second[0], "it-was-warm"));
     fs::remove_file(&slow).unwrap();
     eventually("nothing held", Duration::from_secs(90), || {
         probe.inner.state_is_idle()

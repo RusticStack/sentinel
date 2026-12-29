@@ -878,7 +878,9 @@ pub fn run(
             .filter(|attached| remains.synced && cache_worthy(&verdict, attached.scope.class))
             .map(|attached| attached.entry_dir(&job.cache_root(root)))
             .collect();
-        seals.announce(job.attempt, job.context.run, &job.context.job_name, entries)
+        let steps = Duration::from_nanos(summary.steps_ns.unwrap_or(0));
+        let (run, name) = (job.context.run, &job.context.job_name);
+        seals.announce(job.attempt, run, name, entries, steps)
     });
     report.verdict(job.attempt, job.fence, event, encoded.ok());
     let started = Instant::now();
@@ -1447,10 +1449,6 @@ fn join_checkout(co: &mut Option<CheckoutThread>, summary: &mut AttemptSummary) 
 /// How long a job waits for the caches of a job it needs, which a microVM may still have to hand over.
 const NEEDED_CACHE_PATIENCE: Duration = Duration::from_secs(10 * 60);
 
-/// How long a job waits for the first content of a cache that a job it does not need is sealing. Sealing takes about a second for each
-/// gigabyte; what takes longer than this may cost more than it saves.
-const EMPTY_CACHE_PATIENCE: Duration = Duration::from_secs(30);
-
 #[allow(clippy::too_many_arguments)]
 fn restore_caches(
     root: &Path,
@@ -1503,6 +1501,7 @@ fn restore_caches(
     };
     let toolchain = sentinel_cache::Scope::toolchain_digest(image.as_bytes());
     let owner = job.attempt.to_string();
+    let began = Instant::now();
     let restore = |env: &sentinel_cache::restore::Context<'_>,
                    decl: &sentinel_pipeline::schema::Cache| {
         let scope = sentinel_cache::Scope::new(
@@ -1531,10 +1530,9 @@ fn restore_caches(
         if let (Some(seals), Some(entry)) = (seals, &entry) {
             let needs = job.context.needs.iter().map(|(name, _)| name.as_str());
             let until = Instant::now() + NEEDED_CACHE_PATIENCE;
-            seals.wait(job.context.run, needs.clone(), entry, false, until, cancel);
+            seals.wait(job.context.run, needs, entry, until, cancel);
             if !entry.join(sentinel_cache::scope::CURRENT_NAME).exists() {
-                let until = Instant::now() + EMPTY_CACHE_PATIENCE;
-                seals.wait(job.context.run, needs, entry, true, until, cancel);
+                seals.wait_for_first(entry, began, until, cancel);
             }
         }
         let mut attached =
@@ -3323,18 +3321,18 @@ mod tests {
         fs::write(ws.join("vendor/lib"), b"new").unwrap();
         let entry = first.caches[0].entry_dir(&root.join(sentinel_cache::CACHE_DIR));
         let run = first.context.run;
+        let (began, steps) = (Instant::now(), Duration::from_secs(400));
         // Held to the end, as while the first job's sandbox and workspace are still being removed.
         let _sealing = notes
             .seals
-            .announce(first.attempt, run, "build", vec![entry]);
-        let began = Instant::now();
+            .announce(first.attempt, run, "build", vec![entry], steps);
         std::thread::scope(|scope| {
             scope.spawn(|| restore(&mut second, &temp.path().join("second")));
             std::thread::sleep(Duration::from_millis(200));
             let flag: Cancel = Arc::new(AtomicBool::new(false));
             publish_caches(&root, &mut first, &Verdict::Passed, None, &notes, &flag);
         });
-        assert!(began.elapsed() < EMPTY_CACHE_PATIENCE / 2);
+        assert!(began.elapsed() < steps / 8);
         std::assert_matches!(second.caches[0].outcome, sentinel_cache::Outcome::Hit(_));
     }
 
