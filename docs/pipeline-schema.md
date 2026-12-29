@@ -124,7 +124,7 @@ Name an image as in Docker: `rust:1` is `docker.io/library/rust:1`, and no tag m
 
 `sh` runs the text with `/bin/sh -e`, so the first failing command fails the step. `bash` runs it with `bash -e -o pipefail` and has to be in the image. What `$0` holds is not defined. Exit status 0 passes. After a failed step only the steps run whose [`if` asks for it](#when-a-step-runs).
 
-A step's `env` overrides the job's. Sentinel's own `SENTINEL_*` variables cannot be overridden. [Variables](#variables) lists them and shows how a step gets the branch, the tag or an input. The root file system is read-only; the workspace, `/tmp` and cache paths are writable.
+A step's `env` overrides the job's. Sentinel's own `SENTINEL_*` variables cannot be overridden. [Variables](#variables) lists them and shows how a step gets the branch, the tag or an input. The workspace, `/tmp` and cache paths are writable; the rest is [only in a microVM](jobs.md#the-image).
 
 Before and after a step that uses secrets, every process that earlier steps left running is stopped.
 
@@ -382,10 +382,10 @@ artifacts:
 package:
   needs: [build]
   handoff:
-    - {from: build, artifact: release, into: dist}
+    - {from: build, artifact: release, into: built}
 ```
 
-The files are in `dist` before the first step runs. If the artifact is missing, expired or damaged, the job fails without running. Each may have at most 1 GiB.
+The files are there before the first step runs. Each keeps its whole path in the workspace it came from, below `into`: `dist/app.js` of the artifact above is `built/dist/app.js` here, and with `into: dist` it would be `dist/dist/app.js`. `into` is a directory in the workspace and cannot be `.`. If the artifact is missing, expired or damaged, the job fails without running. Each may have at most 1 GiB.
 
 ## Declared outputs
 

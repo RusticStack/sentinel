@@ -38,6 +38,12 @@ pub const LABEL_WORKER: &str = "io.sentinel.worker";
 pub const LABEL_ATTEMPT: &str = "io.sentinel.attempt";
 const NAME_PREFIX: &str = "sentinel-";
 
+/// GNU tar, run as root, gives every file the owner the archive names. Without the capability for that it unpacks
+/// everything and then fails, which most archives of other people's releases bring about. BusyBox does not read this.
+fn tar_options() -> (String, String) {
+    ("TAR_OPTIONS".into(), "--no-same-owner".into())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Runtime {
     pub version: String,
@@ -1110,7 +1116,11 @@ impl Container {
             Step {
                 argv,
                 // The worker's variables come last and win, so a pipeline cannot spoof them.
-                env: step.env.iter().chain(extra).cloned().collect(),
+                env: std::iter::once(&tar_options())
+                    .chain(&step.env)
+                    .chain(extra)
+                    .cloned()
+                    .collect(),
                 workdir,
                 input: None,
                 deadline: deadline(Duration::from_secs(step.timeout_secs.max(1))),

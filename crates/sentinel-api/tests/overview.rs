@@ -416,7 +416,7 @@ fn a_failed_test_is_told_in_the_run_and_in_the_list() {
             "log_seq": 2,
             "log_line": line,
             "end_line": 2 + CARGO.matches('\n').count(),
-            "no_network": null,
+            "hint": null,
         })
     );
     // The same line by the log's own count.
@@ -475,9 +475,9 @@ fn a_job_that_failed_for_want_of_the_network_is_told_how_to_get_it() {
         assert_eq!(job["state"], "failed");
         assert_eq!(job["failure_class"], "command_failed");
         (
-            job["failure"]["no_network"].clone(),
-            w.read(&format!("/attempts/{}/failure", attempt.id))["no_network"].clone(),
-            w.read(&format!("/attempts/{}/evidence", attempt.id))["no_network"].clone(),
+            job["failure"]["hint"].clone(),
+            w.read(&format!("/attempts/{}/failure", attempt.id))["hint"].clone(),
+            w.read(&format!("/attempts/{}/evidence", attempt.id))["hint"].clone(),
             job["failure"]["group"].clone(),
         )
     };
