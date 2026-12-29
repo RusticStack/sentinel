@@ -155,7 +155,8 @@ test("a press anywhere in a row opens its page, and so does Enter after J and K"
     await page.setViewportSize({ width, height: 800 });
     await page.goto("/queue");
     // On words that are no link. `force`: the area of the row's link lies over them, which is the point.
-    await page.locator("main").getByText("no worker is large enough").click({ position: { x: 4, y: 4 }, force: true });
+    await expect(page.getByText("no worker is large enough")).toBeVisible();
+    await page.getByText("no worker is large enough").click({ position: { x: 4, y: 4 }, force: true });
     await expect(page).toHaveURL(new RegExp(`/runs/${runId(4)}`));
     await page.goto("/workers");
     await page.getByRole("row", { name: /build-1/ }).getByText(/of 16/).click({ force: true });

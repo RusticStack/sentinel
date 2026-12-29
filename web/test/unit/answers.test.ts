@@ -20,6 +20,7 @@ const NAMES: Record<string, string> = {
   live: LIVE_ATTEMPT,
   artifact: world().artifacts.get(FAILED)![0]!.id,
   repository: "app",
+  repository_id: "repo_app",
   secret: "NPM_TOKEN",
   member: "usr_1",
 };
