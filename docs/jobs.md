@@ -48,7 +48,7 @@ Exit code 0 passes. Every other one fails the job, and the steps after it are le
 | `command_signaled` | A signal ended it. When a command inside the step was killed, the shell ends with 128 plus the signal's number, a plain code |
 | `out_of_memory` | It needed more memory than the job has |
 | `execution_timeout` | The step or the job took too long |
-| `artifact_missing` | The commands passed, but no file matches a [required artifact](pipeline-schema.md#artifacts), or something else than an unchanging file does |
+| `artifact_missing` | The commands passed, but no file matches a [required artifact](pipeline-schema.md#artifacts), or what matches is a link or a pipe, or was still being written |
 | An infrastructure failure | Not your code: the worker, the image or the registry. |
 
 A canceled job gets 30 seconds to end by itself.
