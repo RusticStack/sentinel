@@ -21,6 +21,25 @@ export async function summaryOf(limit: number): Promise<Loaded<RepositoriesSumma
   return required(await read<RepositoriesSummary>(`/api/v1/repositories/summary?${new URLSearchParams({ limit: String(limit), ...(narrow ? { tenant: narrow } : null) })}`));
 }
 
+/** Rows of the list of all repositories that are read at once. */
+export const ROWS = 100;
+
+/** Those whose default branch fails first. `show` of them, in as many reads as that takes. */
+export async function standingsOf({ org, q, show }: { org: string | null; q: string; show: number }): Promise<Loaded<RepositoriesSummary>> {
+  const { narrow } = await scope();
+  const tenant = org ?? narrow;
+  const rows: RepositoriesSummary["repositories"] = [];
+  let after: string | null = null;
+  for (;;) {
+    const query = new URLSearchParams({ order: "standing", limit: String(ROWS), ...(tenant ? { tenant } : null), ...(q ? { q } : null), ...(after ? { after } : null) });
+    const page: Loaded<RepositoriesSummary> = await required(await read<RepositoriesSummary>(`/api/v1/repositories/summary?${query}`));
+    if (!page.ok) return page;
+    rows.push(...page.value.repositories);
+    after = page.value.next;
+    if (!after || rows.length >= show) return { ok: true, value: { ...page.value, repositories: rows } };
+  }
+}
+
 /** The repository of the address, or else the one that ran last: nobody has to choose before there is anything to see. Null when there is none. */
 export async function chosenRepository(raw: Raw, hrefOf: (query: Record<string, string>) => Route): Promise<Where | null> {
   const where = repositoryOf(raw);

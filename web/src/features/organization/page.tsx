@@ -1,5 +1,5 @@
 import { cache, type ReactNode, Suspense } from "react";
-import type { Invitations } from "@/api/administration";
+import type { Invitations, Role } from "@/api/administration";
 import { Problem } from "@/components/page/load";
 import { PageHead } from "@/components/page/page-head";
 import { SectionLinks } from "@/components/page/section-links";
@@ -40,9 +40,12 @@ async function pendingInvitations(slug: string): Promise<number> {
   return found.ok ? found.value.invitations.filter(({ state }) => state === "pending").length : 0;
 }
 
+/** The pages of an organization, and whether somebody with that role gets each. */
+export const sectionsFor = (role: Role | null, admin = role === "admin") => SECTIONS.map(({ label, section, for: whom }) => ({ label, section, gets: admin || whom === "all" || (whom === "operator" && role === "operator") }));
+
 export async function offeredSections(slug: string) {
   const { admin, role } = await standing(slug);
-  return SECTIONS.filter((each) => admin || each.for === "all" || (each.for === "operator" && role === "operator"));
+  return sectionsFor(role, admin).filter(({ gets }) => gets);
 }
 
 interface OrganizationPageProps {

@@ -485,10 +485,26 @@ export interface RepositorySummary {
 }
 
 export interface RepositoriesSummary {
-  /** The newest run first. */
+  /** The newest run first; asked for by standing, what fails before the others. */
   repositories: RepositorySummary[];
-  /** Every repository the reader may read, of which these are some. */
+  /** Every repository that was asked for, on all pages. */
   total: number;
+  /** Goes back as `after`. */
+  next: string | null;
+  /** Asked for by standing: how those that were asked for stand, on all pages, … */
+  standing?: Standings;
+  /** … and all of each organization of the reader. */
+  organizations?: (Standings & { tenant: string })[];
+}
+
+/** How many default branches are in which state. */
+export interface Standings {
+  failing: number;
+  not_failing: number;
+  /** Without a finished run. */
+  none: number;
+  /** Behind the 2,000 last used, which are not looked at. */
+  unread: number;
 }
 
 export interface LogMatches {

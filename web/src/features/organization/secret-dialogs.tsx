@@ -10,15 +10,17 @@ import { toast } from "@/components/form/messages";
 import { useChange, why } from "@/components/form/use-change";
 import { type Problems, useForm } from "@/components/form/use-form";
 import { Command } from "@/components/page/disclosure";
+import { Choices } from "@/components/form/choices";
 import { Load } from "@/components/page/load";
 import { Button } from "@/components/ui/button";
-import { Switch } from "@/components/ui/checkbox";
+import { Checkbox, Switch } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { JobFields, readJob, useKnownJobs } from "./secret-job-fields";
+import { count } from "@/lib/format";
 import { bindingPath, MOVED, once, receiver, secretPath } from "./secret-paths";
 import { expectedVersion, nameProblem, valueProblem } from "./secret-rules";
 
@@ -182,7 +184,7 @@ function UseShared({ slug, repo, secrets, shared, onClose }: SecretDialogProps &
             <option value="" disabled>
               Choose one
             </option>
-            {shared.map(({ id, name }) => (
+            {shared.filter(({ repositories }) => repositories !== "all").map(({ id, name }) => (
               <option key={id} value={name} disabled={own.has(name)}>
                 {name}
                 {own.has(name) ? ` (${repo} has its own)` : ""}
@@ -203,8 +205,78 @@ function UseShared({ slug, repo, secrets, shared, onClose }: SecretDialogProps &
   );
 }
 
-/** Which repositories may use a secret of the whole organization. Each switch takes effect at once. */
-function Repositories({ slug, name, repositories, onClose }: SecretDialogProps & { name: string }) {
+/** Which repositories get a secret of the whole organization: every one, or those on a list. */
+function Repositories({ secrets, ...props }: SecretDialogProps & { name: string }) {
+  const { slug, name, repositories, onClose } = props;
+  const { busy, send } = useChange();
+  const now = secrets.find((each) => each.name === name && each.active)?.repositories ?? "chosen";
+  const [reach, setReach] = useState<string>(now);
+  const [keep, setKeep] = useState(true);
+  const [problem, setProblem] = useState<string | null>(null);
+  const there = repositories.length;
+  async function change() {
+    setProblem(null);
+    const result = await send(
+      "reach",
+      secretPath(slug, name, null, "/reach"),
+      { method: "PUT", body: reach === "all" ? { repositories: "all" } : { repositories: "chosen", keep: keep && there > 0 } },
+      reach === "all" ? `Every repository of ${slug} gets ${name}, new ones too.` : keep && there ? `${name} goes to the ${count(there, "repository", "repositories")} there are now, and to no new one.` : `No repository gets ${name} until you choose it.`,
+    );
+    if (!result.ok) setProblem(why(result.error));
+  }
+  return (
+    <>
+      <DialogHeader>
+        <DialogTitle>Repositories that get {name}</DialogTitle>
+        <DialogDescription>Every job there that names it in the pipeline gets it, so whoever can change a pipeline there can use it. A repository with a {name} of its own keeps using that.</DialogDescription>
+      </DialogHeader>
+      <Choices
+        legend="Who gets it"
+        name="reach"
+        options={[
+          { value: "chosen", label: "Chosen ones", hint: "Those on the list. One that is added later is not on it." },
+          { value: "all", label: "All repositories, new ones too", hint: `Every one of ${slug}${there ? `, now ${there}` : ""}. For what all of them share, such as a package registry.` },
+        ]}
+        chosen={reach}
+        onChoose={(value) => {
+          setReach(value);
+          setProblem(null);
+        }}
+      />
+      {reach === now ? (
+        now === "chosen" ? <Chosen {...props} /> : null
+      ) : reach === "all" ? (
+        <p className="text-warn">
+          From now on whoever can change a pipeline in any repository of {slug} can use {name}. The list of chosen ones, and which single jobs get it, is dropped.
+        </p>
+      ) : there ? (
+        <label className="flex cursor-pointer items-start gap-2.5">
+          <Checkbox className="mt-0.5" checked={keep} onChange={(event) => setKeep(event.target.checked)} />
+          <span>
+            Start with the {count(there, "repository", "repositories")} there are now
+            <span className="block text-xs text-muted-foreground">{keep ? "No job that gets it today loses it." : `Every job that names ${name} fails until you choose its repository.`}</span>
+          </span>
+        </label>
+      ) : null}
+      <FormProblem>{problem}</FormProblem>
+      <DialogFooter>
+        {reach === now ? (
+          <Button onClick={onClose}>Close</Button>
+        ) : (
+          <>
+            <Button onClick={() => setReach(now)}>Leave it</Button>
+            <BusyButton variant="primary" busy={busy === "reach"} onClick={change}>
+              {busy === "reach" ? "Changing…" : reach === "all" ? "Give it to all" : "Only chosen ones"}
+            </BusyButton>
+          </>
+        )}
+      </DialogFooter>
+    </>
+  );
+}
+
+/** The list. Each switch takes effect at once. */
+function Chosen({ slug, name, repositories }: Pick<SecretDialogProps, "slug" | "repositories"> & { name: string }) {
   const { busy, press, sendEach } = useChange();
   const [problem, setProblem] = useState<string | null>(null);
   const [allowed, setAllowed] = useState<Loaded<AllowedRepositories> | null>(null);
@@ -238,13 +310,7 @@ function Repositories({ slug, name, repositories, onClose }: SecretDialogProps &
     setAsked((n) => n + 1);
   }
 
-  return (
-    <>
-      <DialogHeader>
-        <DialogTitle>Repositories that may use {name}</DialogTitle>
-        <DialogDescription>Every job there that names it in the pipeline gets it, so whoever can change a pipeline there can use it. The secrets of a repository narrow it to one job.</DialogDescription>
-      </DialogHeader>
-      {allowed ? (
+  return allowed ? (
         <Load of={allowed} what="which repositories may use it" inside onRetry={() => setAsked((n) => n + 1)}>
           {({ repos, next }) => {
             const has = new Set(repos.map((repo) => repo.name));
@@ -268,7 +334,6 @@ function Repositories({ slug, name, repositories, onClose }: SecretDialogProps &
                 <div className="flex min-h-7 flex-wrap items-center justify-between gap-x-4 gap-y-2">
                   <p className="text-xs text-muted-foreground">
                     {has.size ? `${has.size}${next ? " or more" : ""} of ${all.length} may use it.` : "None may use it yet, so no job gets it."}
-                    {has.size && !without.length && !text ? " One that is added later is not among them." : ""}
                   </p>
                   {without.length > 1 ? (
                     <BusyButton size="sm" busy={busy === "all"} onClick={() => allow("all", without)}>
@@ -286,10 +351,5 @@ function Repositories({ slug, name, repositories, onClose }: SecretDialogProps &
           <span className="sr-only">Reading which repositories may use it</span>
           <Skeleton className="h-32" />
         </div>
-      )}
-      <DialogFooter>
-        <Button onClick={onClose}>Close</Button>
-      </DialogFooter>
-    </>
-  );
+      );
 }
