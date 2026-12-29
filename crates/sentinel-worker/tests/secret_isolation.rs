@@ -421,6 +421,7 @@ fn secret_delivery_holds_its_boundaries_in_rootless_podman() {
         env: Vec::new(),
         workdir: None,
         timeout_secs: 30,
+        values: Vec::new(),
         secrets: Vec::new(),
         secret_files: Vec::new(),
     };

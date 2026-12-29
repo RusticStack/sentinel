@@ -108,6 +108,19 @@ pub struct AncestryRequest<'a> {
     pub budget: Duration,
 }
 
+#[derive(Clone, Copy)]
+pub struct ChangedRequest<'a> {
+    /// Where `commit` was read.
+    pub work: &'a std::path::Path,
+    pub remote: &'a str,
+    pub access: Option<&'a sentinel_protocol::source::Access>,
+    /// `None`: the first parent of `commit`.
+    pub base: Option<&'a str>,
+    pub commit: &'a str,
+    pub max_files: usize,
+    pub budget: Duration,
+}
+
 pub trait Fetch: Send + Sync {
     fn file_at(
         &self,
@@ -118,6 +131,11 @@ pub trait Fetch: Send + Sync {
         request: MergeRequest<'_>,
     ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error>;
     fn is_ancestor(&self, request: AncestryRequest<'_>) -> Result<bool, sentinel_git::Error>;
+    /// An error means that nobody knows what changed, never that nothing did.
+    fn changed(&self, request: ChangedRequest<'_>) -> Result<Vec<String>, sentinel_git::Error> {
+        let _ = request;
+        Err(sentinel_git::Error::UnsupportedPlatform)
+    }
     /// The default branch as it is now; `sha` of the request is not read.
     fn overview(
         &self,
@@ -176,6 +194,18 @@ impl Fetch for GitFetch {
         )
     }
 
+    fn changed(&self, request: ChangedRequest<'_>) -> Result<Vec<String>, sentinel_git::Error> {
+        sentinel_git::changed_files(
+            request.work,
+            request.remote,
+            request.access,
+            request.base,
+            request.commit,
+            request.max_files,
+            request.budget,
+        )
+    }
+
     fn overview(
         &self,
         request: FileRequest<'_>,
@@ -198,8 +228,8 @@ struct Pinned {
     refused: Vec<intake::Refusal>,
 }
 
-/// A pinned pipeline with the provenance its run records, ready to create.
-type Part = (RunSpec, Vec<(String, String)>, Provenance);
+/// A pinned pipeline with the provenance its run records and the jobs its change does not concern, ready to create.
+type Part = (RunSpec, Vec<(String, String)>, Provenance, Vec<bool>);
 
 pub struct Resolver {
     store: Arc<Store>,
@@ -603,14 +633,29 @@ impl Resolver {
             }
             Err(outcome) => return self.settle(delivery, outcome, now),
         };
+        let left_out = self.left_out(
+            &plan,
+            &binding,
+            &pinned.ready,
+            ChangedRequest {
+                work: &work,
+                remote: &binding.metadata.binding.remote,
+                access: Some(&access),
+                base: None,
+                commit: &fetched.commit,
+                max_files: sentinel_pipeline::paths::MAX_CHANGED_FILES,
+                budget: self.config.budget,
+            },
+        )?;
         let refusals = pinned.refused;
         let refused = detail_of(&refusals);
         let parts: Vec<Part> = pinned
             .ready
             .into_iter()
-            .map(|(spec, images)| {
+            .zip(left_out)
+            .map(|((spec, images), left_out)| {
                 let provenance = plan.provenance(delivery, &binding, &spec, &fetched.commit);
-                (spec, images, provenance)
+                (spec, images, provenance, left_out)
             })
             .collect();
         let dispatched = delivery.clone();
@@ -618,10 +663,11 @@ impl Resolver {
         let run = match self.store.writer().write(move |tx| {
             let parts: Vec<intake::Part<'_>> = parts
                 .iter()
-                .map(|(spec, images, provenance)| intake::Part {
+                .map(|(spec, images, provenance, left_out)| intake::Part {
                     spec,
                     images,
                     provenance,
+                    left_out,
                 })
                 .collect();
             let now = UnixMillis::steady();
@@ -634,6 +680,67 @@ impl Resolver {
             Err(e) => return Err(e),
         };
         Ok(Outcome::Dispatched { run, refused })
+    }
+
+    /// For each pipeline, which of its jobs the change does not concern: empty when all of them run. A job is left out only
+    /// when it is known what changed since a state it was fine in, so whatever cannot be found out makes everything run.
+    fn left_out(
+        &self,
+        plan: &Plan,
+        binding: &source::Binding,
+        ready: &[(RunSpec, Vec<(String, String)>)],
+        request: ChangedRequest<'_>,
+    ) -> Result<Vec<Vec<bool>>, StoreError> {
+        // The pipelines of a document mostly share a base.
+        let mut known: Vec<(Option<String>, Option<Vec<String>>)> = Vec::new();
+        let mut out = Vec::with_capacity(ready.len());
+        for (spec, _) in ready {
+            out.push(Vec::new());
+            if !spec.pipeline.filters_paths() {
+                continue;
+            }
+            let base = match plan.kind {
+                // GitHub's merge commit has the tip of the base branch as its first parent.
+                EventKind::PullRequest => None,
+                EventKind::MergeGroup => plan.base_sha.clone(),
+                // Not the commit before the push: that one may have failed, been canceled or never run, and what it
+                // broke would then be left out of every later run.
+                EventKind::Push => {
+                    let (tenant, repo) = (binding.tenant, binding.repo);
+                    let (branch, name) = (plan.policy_ref.clone(), spec.pipeline.name.clone());
+                    let good = self.store.read(move |c| {
+                        runs::last_good_commit(c, tenant, repo, &branch, name.as_deref())
+                    })?;
+                    if good.is_none() {
+                        continue;
+                    }
+                    good
+                }
+                EventKind::Tag | EventKind::Manual | EventKind::Schedule => continue,
+            };
+            if plan.kind == EventKind::MergeGroup && base.is_none() {
+                continue;
+            }
+            let at = match known.iter().position(|(b, _)| *b == base) {
+                Some(at) => at,
+                None => {
+                    let changed = self.fetch.changed(ChangedRequest {
+                        base: base.as_deref(),
+                        ..request
+                    });
+                    known.push((base, changed.ok()));
+                    known.len() - 1
+                }
+            };
+            if let Some(changed) = &known[at].1
+                && let Some(last) = out.last_mut()
+            {
+                *last = spec
+                    .pipeline
+                    .left_out(changed, &binding.metadata.binding.pipeline_path);
+            }
+        }
+        Ok(out)
     }
 
     /// Compile the pipeline document fetched at `commit` and pin every pipeline it declares that
@@ -950,7 +1057,8 @@ impl Resolver {
                     pr_number: None,
                     group_ref: None,
                 };
-                (spec, images, provenance)
+                // A schedule runs because of the time, not because of a change.
+                (spec, images, provenance, Vec::new())
             })
             .collect();
         let dispatched = claim.clone();
@@ -958,10 +1066,11 @@ impl Resolver {
         match self.store.writer().write(move |tx| {
             let parts: Vec<intake::Part<'_>> = parts
                 .iter()
-                .map(|(spec, images, provenance)| intake::Part {
+                .map(|(spec, images, provenance, left_out)| intake::Part {
                     spec,
                     images,
                     provenance,
+                    left_out,
                 })
                 .collect();
             sentinel_store::schedule::dispatch_all(tx, &dispatched, &parts, UnixMillis::steady())

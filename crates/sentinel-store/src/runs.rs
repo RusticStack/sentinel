@@ -3,6 +3,7 @@ use sentinel_core::{
     Actor, Event, JobControl, JobId, JobState, RepoId, RunId, TenantId, UnixMillis,
 };
 use sentinel_pipeline::{
+    EventValues,
     expr::{Context, DependencySummary, HashFilesError, Lookup, Phase, Value},
     run::RunSpec,
 };
@@ -10,8 +11,7 @@ use sentinel_pipeline::{
 use crate::{
     Error, Result,
     codec::{TERMINAL_BASE, decode_state, encode_state},
-    dispatch, jobs,
-    provenance::{self, EventFacts},
+    dispatch, jobs, provenance,
 };
 
 pub const DEFAULT_PRIORITY: u8 = 5;
@@ -22,6 +22,20 @@ pub fn create_run(
     repo: RepoId,
     run: RunId,
     spec: &RunSpec,
+    now: UnixMillis,
+) -> Result<Vec<JobId>> {
+    create_run_without(tx, tenant, repo, run, spec, &[], now)
+}
+
+/// A run whose change does not concern the jobs marked in `left_out`, by their place in the pipeline: they are skipped when
+/// their turn comes.
+pub fn create_run_without(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    repo: RepoId,
+    run: RunId,
+    spec: &RunSpec,
+    left_out: &[bool],
     now: UnixMillis,
 ) -> Result<Vec<JobId>> {
     crate::sources::validate_source(tx, repo, &spec.source)?;
@@ -39,7 +53,7 @@ pub fn create_run(
     let mut mark_index = tx.prepare_cached(
         "UPDATE jobs SET spec_index = ?1, cpu_millis = ?3, memory_bytes = ?4, timeout_ms = ?5,
                 disk_bytes = ?6, arch = ?7, labels = ?8, concurrency_group = ?9,
-                runtime = ?10, locks = ?11, repeatable = ?12, may_fail = ?13
+                runtime = ?10, locks = ?11, skip = ?12, repeatable = ?13, may_fail = ?14
          WHERE id = ?2",
     )?;
     let mut insert_lock = tx.prepare_cached(
@@ -47,6 +61,7 @@ pub fn create_run(
     )?;
     for (index, job) in spec.pipeline.jobs.iter().enumerate() {
         let id = JobId::new();
+        let left_out = left_out.get(index).copied().unwrap_or(false);
         jobs::insert_job(
             tx,
             tenant,
@@ -72,6 +87,7 @@ pub fn create_run(
             group,
             dispatch::job_runtime(&job.spec.runs_on),
             job.spec.locks.len() as i64,
+            left_out.then_some(SkipReason::Paths.code()),
             job.spec.repeatable,
             job.spec.may_fail,
         ])?;
@@ -99,7 +115,7 @@ pub fn create_run(
             }
         }
         // A job with an `if` starts blocked: its condition reads the run's event, recorded after this transaction.
-        if job.needs.is_empty() && job.spec.condition.is_none() {
+        if job.needs.is_empty() && job.spec.condition.is_none() && !left_out {
             jobs::transition(
                 tx,
                 tenant,
@@ -119,6 +135,105 @@ pub fn create_run(
     Ok(ids)
 }
 
+/// Why a job was skipped. `Paths` is decided when the run is created and stays through a rerun of the jobs before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SkipReason {
+    /// No file changed that its `paths`, or those of its pipeline, name.
+    Paths = 1,
+    /// Its own `if` was false.
+    Condition = 2,
+    /// A job it needs did not pass.
+    Dependency = 3,
+    /// The run was canceled before its turn.
+    Canceled = 4,
+}
+
+impl SkipReason {
+    pub const fn code(self) -> i64 {
+        self as i64
+    }
+
+    pub(crate) fn decode(code: Option<i64>) -> Result<Option<Self>> {
+        Ok(match code {
+            None => None,
+            Some(1) => Some(Self::Paths),
+            Some(2) => Some(Self::Condition),
+            Some(3) => Some(Self::Dependency),
+            Some(4) => Some(Self::Canceled),
+            Some(_) => return Err(Error::Corrupt("jobs.skip")),
+        })
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Paths => "paths",
+            Self::Condition => "condition",
+            Self::Dependency => "dependency",
+            Self::Canceled => "canceled",
+        }
+    }
+}
+
+pub(crate) fn set_skip(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    job: JobId,
+    why: SkipReason,
+) -> Result<()> {
+    tx.prepare_cached("UPDATE jobs SET skip = ?1 WHERE id = ?2 AND tenant_id = ?3")?
+        .execute(params![why.code(), job.as_bytes(), tenant.as_bytes()])?;
+    Ok(())
+}
+
+/// The jobs of a run that its change does not concern.
+pub(crate) fn left_out(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Vec<JobId>> {
+    conn.prepare_cached("SELECT id FROM jobs WHERE run_id = ?1 AND tenant_id = ?2 AND skip = 1")?
+        .query_map(params![run.as_bytes(), tenant.as_bytes()], |r| {
+            r.get::<_, [u8; 16]>(0)
+        })?
+        .map(|id| JobId::from_bytes(id?).map_err(|_| Error::Corrupt("job_id")))
+        .collect()
+}
+
+/// The commit of the newest run of this pipeline for a push to `branch` in which nothing failed. Such a run left out only
+/// jobs that nothing concerned since the one before it, so every job was fine at this commit or at one that is the same to
+/// it. `None` when the last [`GOOD_WITHIN`] pushes have none.
+pub fn last_good_commit(
+    conn: &Connection,
+    tenant: TenantId,
+    repo: RepoId,
+    branch: &str,
+    pipeline: Option<&str>,
+) -> Result<Option<String>> {
+    Ok(conn
+        .prepare_cached(LAST_GOOD_SQL)?
+        .query_row(
+            params![
+                tenant.as_bytes(),
+                repo.as_bytes(),
+                branch,
+                pipeline,
+                GOOD_WITHIN
+            ],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+const GOOD_WITHIN: i64 = 200;
+
+// The states are passed and skipped. A run with an allowed failure is not among them: the job that failed would be left out
+// of the next one, which would then look as if everything had passed.
+const LAST_GOOD_SQL: &str = "SELECT source_sha FROM (
+        SELECT r.source_sha, r.state, r.created_ms
+        FROM run_provenance p INDEXED BY provenance_by_branch CROSS JOIN runs r ON r.id = p.run_id
+        WHERE p.tenant_id = ?1 AND p.repo_id = ?2 AND p.ref_name = ?3
+          AND p.trigger NOT IN ('pull_request', 'merge_group')
+          AND p.trigger = 'push' AND r.pipeline IS ?4
+        ORDER BY p.created_ms DESC LIMIT ?5)
+    WHERE state IN (16, 17) ORDER BY created_ms DESC LIMIT 1";
+
 /// Spelled as `workers.arch` is, because placement compares the two as text.
 fn job_arch(arch: Option<sentinel_pipeline::schema::Arch>) -> Option<&'static str> {
     match arch {
@@ -135,7 +250,7 @@ struct RunContext<'a> {
     repo_name: String,
     run: RunId,
     sha: String,
-    event: Option<EventFacts>,
+    event: Option<EventValues>,
     inputs: &'a [(String, sentinel_pipeline::InputValue)],
 }
 
@@ -148,23 +263,11 @@ impl Context for RunContext<'_> {
         let key: Vec<&str> = path.iter().map(String::as_str).collect();
         match key.as_slice() {
             ["event", "sha"] => Lookup::Value(Value::Str(self.sha.clone())),
-            ["event", _] => match &self.event {
-                None => Lookup::Unresolved,
-                Some(event) => Lookup::Value(match key[1] {
-                    "name" => Value::Str(event.name.clone()),
-                    "ref" => Value::Str(event.ref_name.clone()),
-                    "key" => Value::Str(event.key.clone()),
-                    "base_ref" => match &event.base_ref {
-                        Some(base) => Value::Str(base.clone()),
-                        None => Value::Null,
-                    },
-                    "pr_number" => match event.pr_number {
-                        Some(number) => Value::Int(number as i64),
-                        None => Value::Null,
-                    },
-                    _ => return Lookup::Unresolved,
-                }),
-            },
+            ["event", field] => self
+                .event
+                .as_ref()
+                .and_then(|event| event.lookup(field, &self.sha))
+                .map_or(Lookup::Unresolved, Lookup::Value),
             ["repo", "id"] => Lookup::Value(Value::Str(self.repo.to_string())),
             ["repo", "name"] => Lookup::Value(Value::Str(self.repo_name.clone())),
             ["run", "id"] => Lookup::Value(Value::Str(self.run.to_string())),
@@ -195,7 +298,7 @@ fn render_group(
     repo: RepoId,
     run: RunId,
     spec: &RunSpec,
-    event: Option<EventFacts>,
+    event: Option<EventValues>,
 ) -> Result<Option<String>> {
     let Some(concurrency) = spec.pipeline.concurrency.as_ref() else {
         return Ok(None);
@@ -519,7 +622,7 @@ fn rerun(
     let mut revive = tx.prepare_cached(
         "UPDATE jobs SET state_code = ?1, failure_class = NULL, queued_ms = NULL,
             leased_ms = NULL, preparing_ms = NULL, running_ms = NULL, finalizing_ms = NULL,
-            terminal_ms = NULL
+            terminal_ms = NULL, skip = CASE skip WHEN 1 THEN 1 END
          WHERE id = ?2 AND tenant_id = ?3 AND state_code = ?4 AND cancel_requested = 0",
     )?;
     let mut again = vec![false; states.len()];
@@ -621,7 +724,7 @@ pub(crate) fn reset_terminal_job(
             "UPDATE jobs SET state_code = ?1, failure_class = NULL, lock_wait = NULL,
                  outputs = NULL, queued_ms = ?2, leased_ms = NULL, preparing_ms = NULL,
                  running_ms = NULL, finalizing_ms = NULL, terminal_ms = NULL, cancel_requested = ?3,
-                 lost_reruns = 0, lost_worker = NULL
+                 skip = NULL, lost_reruns = 0, lost_worker = NULL
              WHERE id = ?4 AND tenant_id = ?5 AND state_code = ?6 AND fence = ?7
                AND cancel_requested = ?8",
         )?
@@ -649,6 +752,34 @@ mod tests {
     use super::*;
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn the_last_good_commit_is_found_through_the_branch_index() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrate(&mut conn).unwrap();
+        let id = [0u8; 16];
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {LAST_GOOD_SQL}"))
+            .unwrap()
+            .query_map(
+                params![id, id, "refs/heads/main", None::<&str>, GOOD_WITHIN],
+                |r| r.get(3),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|step| step
+                .contains("provenance_by_branch (tenant_id=? AND repo_id=? AND ref_name=?)")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|step| step.starts_with("SCAN p") || step.starts_with("SCAN r")),
+            "{plan:?}"
+        );
+    }
 
     fn terminal_job(cancel_requested: bool) -> (Connection, TenantId, JobId) {
         let mut conn = Connection::open_in_memory().unwrap();

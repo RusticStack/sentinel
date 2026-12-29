@@ -3,6 +3,7 @@
 
 use std::{
     fs,
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
@@ -28,6 +29,8 @@ use sentinel_store::{
 };
 
 const CHILD: &str = "SENTINEL_R07_GC_CHILD";
+/// What the child says after each round of work.
+const ROUND: &str = "one round of storage work is done";
 const NOW: UnixMillis = UnixMillis(1_000_000_000);
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -273,7 +276,9 @@ fn expired(store: &Store, attempt: AttemptId) -> bool {
 fn storage_work_killed_at_staggered_points_leaves_only_what_the_sweeps_collect() {
     if let Some(data) = std::env::var_os(CHILD) {
         let (store, objects, logs) = open(Path::new(&data));
-        while storage_round(&store, &objects, &logs, 2) {}
+        while storage_round(&store, &objects, &logs, 2) {
+            println!("{ROUND}");
+        }
         return;
     }
 
@@ -282,10 +287,9 @@ fn storage_work_killed_at_staggered_points_leaves_only_what_the_sweeps_collect()
     fs::create_dir_all(&data).unwrap();
     let seeded = seed(&data);
 
-    // Kills that found the child still working. A host fast enough to finish all the work before the first kill would
-    // otherwise pass this drill without a process ever being cut off.
-    let mut interrupted = 0u32;
-    for delay_ms in [150, 300, 500, 800, 1_200] {
+    // Each kill lands after a counted number of rounds, and all of them together are fewer than the work takes, so the child
+    // is always cut off at work, however fast the host is. The pause after the last round moves the kill inside the next one.
+    for (rounds, pause_us) in [(1, 0), (20, 300), (60, 700), (120, 1_500), (200, 3_000)] {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -293,28 +297,32 @@ fn storage_work_killed_at_staggered_points_leaves_only_what_the_sweeps_collect()
                 "--nocapture",
             ])
             .env(CHILD, &data)
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        std::thread::sleep(Duration::from_millis(delay_ms));
-        if child.try_wait().unwrap().is_none() {
-            interrupted += 1;
-            child.kill().unwrap();
+        let mut said = BufReader::new(child.stdout.take().unwrap()).lines();
+        for _ in 0..rounds {
+            said.by_ref()
+                .map(Result::unwrap)
+                .find(|line| line == ROUND)
+                .expect("the child is still at work");
         }
-        child.wait().unwrap();
+        std::thread::sleep(Duration::from_micros(pause_us));
+        child.kill().unwrap();
+        assert!(
+            !child.wait().unwrap().success(),
+            "the kill came too late to interrupt anything"
+        );
 
         // Whatever instant the kill landed on, the database opens and no committed object is missing.
         let (store, objects, _) = open(&data);
         let recovery = store.read(|c| objects.recover(c)).unwrap();
         assert!(
             recovery.missing.is_empty() && recovery.corrupt.is_empty(),
-            "after a kill at {delay_ms} ms: {recovery:?}"
+            "after a kill {pause_us} µs past round {rounds}: {recovery:?}"
         );
     }
-
-    eprintln!("{interrupted} of 5 kills landed on a child still at work");
-    assert!(interrupted > 0, "no kill landed inside storage work");
 
     // What is left finishes under the same stages, then the sweeps collect the rest.
     let (store, objects, logs) = open(&data);

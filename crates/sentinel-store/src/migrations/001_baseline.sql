@@ -1381,6 +1381,8 @@ CREATE TABLE jobs(
     locks INTEGER NOT NULL DEFAULT 0 CHECK(locks >= 0),
     lock_wait TEXT CHECK(lock_wait IS NULL OR length(lock_wait) BETWEEN 1 AND 128),
     usual_ms INTEGER CHECK(usual_ms IS NULL OR usual_ms >= 0),
+    -- Why it is skipped, as `runs::SkipReason`. 1 stands from the start for a job the change does not concern.
+    skip INTEGER CHECK(skip IS NULL OR skip BETWEEN 1 AND 4),
     repeatable INTEGER NOT NULL DEFAULT 0 CHECK(repeatable IN (0, 1)),
     lost_reruns INTEGER NOT NULL DEFAULT 0 CHECK(lost_reruns >= 0),
     lost_worker BLOB CHECK(lost_worker IS NULL OR length(lost_worker) = 16),

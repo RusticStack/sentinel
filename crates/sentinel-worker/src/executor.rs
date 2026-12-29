@@ -2936,7 +2936,7 @@ mod bookkeeping_tests {
 
     use super::*;
     use sentinel_core::{JobId, RepoId, RunId, TenantId};
-    use sentinel_link::session::EventContext;
+    use sentinel_pipeline::EventValues;
     use sentinel_pipeline::{PinnedSource, compile_str};
     use sentinel_protocol::{
         cache::Trust,
@@ -3284,12 +3284,11 @@ mod bookkeeping_tests {
             job: JobId::new(),
             job_name: "build".into(),
             sha: "a".repeat(40),
-            event: EventContext {
+            event: EventValues {
                 name: "push".into(),
                 ref_name: "main".into(),
-                base_ref: None,
-                pr_number: None,
                 key: "k".into(),
+                ..Default::default()
             },
             cancelled: false,
             needs: Vec::new(),

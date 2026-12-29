@@ -27,7 +27,7 @@ use crate::{
     codec::{READY, TERMINAL_BASE, decode_state, encode_failure, encode_state},
     jobs,
     logs::LogStore,
-    runs::{self, ResolvedImage},
+    runs::{self, ResolvedImage, SkipReason},
     sweep::{self, Swept},
 };
 
@@ -2615,7 +2615,7 @@ pub struct JobContext {
     pub job: JobId,
     pub job_name: String,
     pub sha: String,
-    pub event: crate::provenance::EventFacts,
+    pub event: sentinel_pipeline::EventValues,
     pub trust: sentinel_protocol::cache::Trust,
     pub cancelled: bool,
     pub needs: Vec<(String, Outcome)>,
@@ -2947,6 +2947,12 @@ fn release_dependents_with(
     }
     let spec = cached.as_ref().ok_or(Error::Corrupt("run_specs.spec"))?;
     let mut by_failure = failure_skips(&states, spec)?;
+    // Asked only of a pipeline that filters: every other release goes without the query.
+    let left_out = if spec.pipeline.filters_paths() {
+        runs::left_out(tx, tenant, run)?
+    } else {
+        Vec::new()
+    };
     let mut facts: Option<RunFacts> = None;
     let mut released = 0;
     for index in 0..states.len() {
@@ -2965,7 +2971,20 @@ fn release_dependents_with(
         {
             return Err(Error::Corrupt("run_specs.spec"));
         }
+        let mut why = SkipReason::Condition;
         let event = match &compiled.spec.condition {
+            // It waits for its turn like any other, or what needs it would start before what it needs.
+            _ if left_out.contains(&job) => {
+                if compiled
+                    .needs
+                    .iter()
+                    .any(|need| !matches!(effective(*need), JobState::Terminal(_)))
+                {
+                    continue;
+                }
+                why = SkipReason::Paths;
+                Event::Skip
+            }
             None => {
                 let mut decision = Some(true);
                 for need in &compiled.needs {
@@ -2983,7 +3002,10 @@ fn release_dependents_with(
                 }
                 match decision {
                     Some(true) => Event::DependenciesSatisfied,
-                    Some(false) => Event::Skip,
+                    Some(false) => {
+                        why = SkipReason::Dependency;
+                        Event::Skip
+                    }
                     None => continue,
                 }
             }
@@ -3018,6 +3040,11 @@ fn release_dependents_with(
                 };
                 if !condition.uses_status_function() && (!summary.all_succeeded || facts.cancelled)
                 {
+                    why = if summary.all_succeeded {
+                        SkipReason::Canceled
+                    } else {
+                        SkipReason::Dependency
+                    };
                     Event::Skip
                 } else {
                     let context = ScheduleContext {
@@ -3038,6 +3065,9 @@ fn release_dependents_with(
                 }
             }
         };
+        if event == Event::Skip {
+            runs::set_skip(tx, tenant, job, why)?;
+        }
         let next = jobs::transition(tx, tenant, job, Actor::Controller, event, now)?;
         let ended_by_failure = next == JobState::Terminal(Outcome::Skipped)
             && compiled.needs.iter().any(|need| {
@@ -3095,7 +3125,7 @@ struct RunFacts {
     repo: RepoId,
     repo_name: String,
     cancelled: bool,
-    event: crate::provenance::EventFacts,
+    event: sentinel_pipeline::EventValues,
 }
 
 fn run_facts(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunFacts> {
@@ -3137,19 +3167,10 @@ impl Context for ScheduleContext<'_> {
 
     fn lookup(&self, path: &[String]) -> Lookup {
         let key: Vec<&str> = path.iter().map(String::as_str).collect();
-        let event = &self.facts.event;
         Lookup::Value(match key.as_slice() {
-            ["event", "sha"] => Value::Str(self.sha.to_owned()),
-            ["event", "name"] => Value::Str(event.name.clone()),
-            ["event", "ref"] => Value::Str(event.ref_name.clone()),
-            ["event", "key"] => Value::Str(event.key.clone()),
-            ["event", "base_ref"] => match &event.base_ref {
-                Some(base) => Value::Str(base.clone()),
-                None => Value::Null,
-            },
-            ["event", "pr_number"] => match event.pr_number {
-                Some(number) => Value::Int(number as i64),
-                None => Value::Null,
+            ["event", field] => match self.facts.event.lookup(field, self.sha) {
+                Some(value) => value,
+                None => return Lookup::Unresolved,
             },
             ["repo", "id"] => Value::Str(self.facts.repo.to_string()),
             ["repo", "name"] => Value::Str(self.facts.repo_name.clone()),

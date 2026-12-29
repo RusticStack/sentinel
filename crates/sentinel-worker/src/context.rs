@@ -52,21 +52,11 @@ impl Context for WorkerContext<'_> {
     // Unknown fields are Unresolved, never defaulted: preparation fails naming the field.
     fn lookup(&self, path: &[String]) -> Lookup {
         let key: Vec<&str> = path.iter().map(String::as_str).collect();
-        let event = &self.job.event;
         let value = match key.as_slice() {
-            ["event", "sha"] => Value::Str(self.job.sha.clone()),
-            ["event", "name"] => Value::Str(event.name.clone()),
-            ["event", "ref"] => Value::Str(event.ref_name.clone()),
-            ["event", "key"] => Value::Str(event.key.clone()),
-            ["event", "base_ref"] => match &event.base_ref {
-                Some(base) => Value::Str(base.clone()),
-                None => Value::Null,
+            ["event", field] => match self.job.event.lookup(field, &self.job.sha) {
+                Some(value) => value,
+                None => return Lookup::Unresolved,
             },
-            ["event", "pr_number"] => match event.pr_number {
-                Some(number) => Value::Int(number as i64),
-                None => Value::Null,
-            },
-            ["event", _] => return Lookup::Unresolved,
             ["repo", "id"] => Value::Str(self.job.repo.to_string()),
             ["repo", "name"] => Value::Str(self.job.repo_name.clone()),
             ["run", "id"] => Value::Str(self.job.run.to_string()),

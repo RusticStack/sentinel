@@ -14,7 +14,8 @@ use std::{
 };
 
 use sentinel_core::{AttemptId, Event, FailureClass, Fence, JobId, RepoId, RunId, WorkerId};
-use sentinel_link::session::{EventContext, JobContext};
+use sentinel_link::session::JobContext;
+use sentinel_pipeline::EventValues;
 use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
 use sentinel_protocol::summary::AttemptSummary;
 use sentinel_worker::{
@@ -129,12 +130,11 @@ fn the_pull_overlaps_the_checkout() {
             job: JobId::new(),
             job_name: "main".into(),
             sha: sha.clone(),
-            event: EventContext {
+            event: EventValues {
                 name: "push".into(),
                 ref_name: "main".into(),
-                base_ref: None,
-                pr_number: None,
                 key: "k".into(),
+                ..Default::default()
             },
             cancelled: false,
             needs: Vec::new(),

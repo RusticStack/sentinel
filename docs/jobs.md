@@ -8,7 +8,7 @@ A job runs in a fresh container, or in a virtual machine of its own (a microVM) 
 
 It needs `/bin/sh`, and `bash` for steps with `shell: bash`. Name it by digest; the root file system is read-only. A job can write to `/workspace`, `/tmp` and its cache paths.
 
-These variables are always set and cannot be changed: `CI=true`, `SENTINEL_RUN`, `SENTINEL_JOB`, `SENTINEL_ATTEMPT`, `SENTINEL_SHA`, `SENTINEL_WORKSPACE`.
+These variables are always set and cannot be changed: `CI=true`, `SENTINEL_RUN`, `SENTINEL_JOB`, `SENTINEL_ATTEMPT`, `SENTINEL_SHA`, `SENTINEL_WORKSPACE`. The branch, the tag, the pull request or an input is there when the job [asks for it](pipeline-schema.md#variables).
 
 ## Size and time
 
