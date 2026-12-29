@@ -408,6 +408,8 @@
 
 /* Markdown a step wrote. The controller made the elements, so they carry no classes. */
 .written {
+  /* Marks stacked on a letter are drawn far above and below its line. */
+  overflow: clip;
   overflow-wrap: anywhere;
   line-height: 1.6;
 
