@@ -291,7 +291,8 @@ class Machine:
         """What an administrator may care about: every file outside the places that change by themselves, the accounts and
         the units that start by themselves."""
         text = self.run(
-            "sudo find / -xdev \\( -path /proc -o -path /sys -o -path /dev -o -path /tmp -o -path /run -o -path /var/tmp -o -path /var/log "
+            # /var has a file system of its own on Fedora.
+            "sudo find / /var -xdev \\( -path /proc -o -path /sys -o -path /dev -o -path /tmp -o -path /run -o -path /var/tmp -o -path /var/log "
             "-o -path /var/cache -o -path /var/lib/apt -o -path /var/lib/dpkg -o -path /var/lib/dnf -o -path /usr/lib/sysimage "
             "-o -path /var/lib/systemd -o -path /home -o -path /root -o -path /var/lib/cloud -o -path /var/lib/docker -o -path /var/lib/containerd \\) -prune -o -print; "
             "for f in passwd group subuid subgid; do sudo sed \"s|^|$f: |\" /etc/$f; done; "
@@ -386,8 +387,8 @@ class Proof:
         return ""
 
     def journals(self):
-        for machine, units in ((self.server, "-u sentinel-server -u sentinel-web"), (self.worker, "-u sentinel-worker")):
-            text = machine.run(f"sudo journalctl --no-pager -n 60 -o short-monotonic {units}; sudo dmesg | grep -iE 'denied|audit' | tail -20", timeout=60)[1]
+        for machine, units in ((self.server, "-u sentinel-server -u sentinel-web -u caddy"), (self.worker, "-u sentinel-worker")):
+            text = machine.run(f"sudo journalctl --no-pager -n 60 -o short-monotonic {units}; sudo dmesg | grep -iE 'denied|audit' | tail -20; sudo journalctl --no-pager _TRANSPORT=audit | grep 'avc: *denied' | tail -20", timeout=60)[1]
             print(textwrap.indent(text[-6000:], f"  {machine.name}| "), flush=True)
 
     def all(self) -> bool:
@@ -458,7 +459,7 @@ class Proof:
         self.server.ok(f"""set -e; cd "$(mktemp -d)"
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj '/CN=The owner' -keyout ca.key -out ca.pem -addext keyUsage=critical,keyCertSign 2>/dev/null
 openssl req -newkey rsa:2048 -nodes -subj /CN=old.example.com -keyout privkey.pem -out site.csr 2>/dev/null
-printf 'subjectAltName=DNS:old.example.com,DNS:{NAME}' >names
+printf 'subjectAltName=DNS:old.example.com,DNS:{NAME}\\nsubjectKeyIdentifier=hash\\nauthorityKeyIdentifier=keyid' >names
 openssl x509 -req -in site.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 30 -extfile names -out site.pem 2>/dev/null
 sudo mkdir -p /etc/ssl/sentinel; cat site.pem ca.pem | sudo tee /etc/ssl/sentinel/fullchain.pem >/dev/null; sudo cp privkey.pem ca.pem /etc/ssl/sentinel/""")
 
@@ -739,7 +740,7 @@ services:
         s = self.server
         # A public authority gives no certificate here, so Caddy signs with its own; the machines trust it as they would a public one.
         s.ok("sudo sed -i '1i {\\n\\tlocal_certs\\n}' /etc/caddy/Caddyfile && sudo systemctl restart caddy")
-        find = "sudo sh -c 'cat $(find / -xdev -path \"*pki/authorities/local/root.crt\" 2>/dev/null | head -1)'"
+        find = "sudo sh -c 'cat $(find / /var -xdev -path \"*pki/authorities/local/root.crt\" 2>/dev/null | head -1)'"
         for _ in range(60 * self.slow):
             self.ca = s.run(find, quiet=True)[1]
             if "BEGIN CERTIFICATE" in self.ca:
@@ -751,6 +752,7 @@ services:
     def behind_nginx(self, text: str):
         s = self.server
         self.show("the installer says what the proxy needs", "/etc/sentinel/proxy" in text, text)
+        s.ok("[ ! -e /sys/fs/selinux/enforce ] || sudo setsebool -P httpd_can_network_connect on")
         self.show("nginx takes the file of the installer", *(lambda ran: (ran[0] == 0, ran[1]))(
             s.run("sudo cp /etc/sentinel/proxy/nginx.conf /etc/nginx/conf.d/sentinel.conf && sudo nginx -t && sudo systemctl reload nginx")))
         self.show("the old site is still there", self.old_site(), "https://old.example.com/ answers as before")
