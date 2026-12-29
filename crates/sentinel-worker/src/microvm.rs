@@ -2567,16 +2567,34 @@ impl Vm {
         );
     }
 
-    /// Replaces the host's copy of each of `caches` by the guest's, so that a file the job deleted is gone.
+    /// Replaces the host's copy of each of `caches` by the guest's, so that a file the job deleted is gone. Stops at the
+    /// first that does not come whole before `until`, and returns how many did.
     pub fn bring_caches(
         &self,
         workspace: &Path,
+        caches: &[Caches],
+        cancel: &AtomicBool,
+        until: Instant,
+    ) -> usize {
+        // One budget for all: they come off the guest's one disk.
+        let mut left = self.stream_budget;
+        let failed = caches.iter().position(|one| {
+            Instant::now() >= until
+                || self
+                    .bring(workspace, one, &mut left, cancel, until)
+                    .is_err()
+        });
+        failed.unwrap_or(caches.len())
+    }
+
+    fn bring(
+        &self,
+        workspace: &Path,
         caches: &Caches,
+        left: &mut u64,
         cancel: &AtomicBool,
         until: Instant,
     ) -> Result<()> {
-        // One budget for all: they come off the guest's one disk.
-        let mut left = self.stream_budget;
         let mut bring = |root: &str, path: &str, host: &Path, layer: bool| {
             let root = root.to_owned();
             let request = if layer {
@@ -2595,7 +2613,7 @@ impl Vm {
                         cancel,
                         until,
                     };
-                    unpack_bounded(stream, host, &mut left, layer)
+                    unpack_bounded(stream, host, &mut *left, layer)
                 })
                 .map_err(|error| match cancel.load(Ordering::Acquire) {
                     true => error,

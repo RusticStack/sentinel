@@ -99,16 +99,17 @@ impl Sandbox {
         }
     }
 
-    /// Copies `caches` to the host until `until`, which can take minutes. After an error none of them is whole.
+    /// Copies `caches` to the host, one after the other until one fails or `until` has come, which can take minutes.
+    /// Returns how many are there whole.
     pub fn bring_caches(
         &self,
         workspace: &Path,
-        caches: &Caches,
+        caches: &[Caches],
         cancel: &AtomicBool,
         until: Instant,
-    ) -> Result<()> {
+    ) -> usize {
         match self {
-            Sandbox::Container(_) => Ok(()),
+            Sandbox::Container(_) => caches.len(),
             Sandbox::Vm(vm) => vm.bring_caches(workspace, caches, cancel, until),
         }
     }
