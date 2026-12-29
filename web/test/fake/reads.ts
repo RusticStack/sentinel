@@ -170,6 +170,7 @@ export function whole(state: World, books: Office, run: HeldRun): Run {
   return {
     ...run,
     ...times(state, run),
+    on_github: state.onGithub.get(run.id) ?? [],
     jobs: run.jobs.map((job) => {
       const worker = job.attempt ? workerOf(books, places, job.attempt) : null;
       return {

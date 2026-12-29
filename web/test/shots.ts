@@ -6,6 +6,7 @@ import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { chromium, type Page } from "@playwright/test";
 import { FAILED, FAILED_ATTEMPT, LIVE } from "./fake/data.ts";
+import { UGLY } from "./fake/ugly.ts";
 import { officeShots } from "./shots-office.ts";
 import { accountShots } from "./shots-account.ts";
 import { freePort, serving } from "./serving.ts";
@@ -86,6 +87,8 @@ const SHOTS: Record<string, Shot> = {
   "run-cancel": { path: `/runs/${LIVE}`, then: (page) => page.getByRole("button", { name: "Cancel run" }).click() },
   "run-details-broken": { path: `/runs/${FAILED}/summary`, whole: true, before: () => fake("break", { match: "/artifacts", times: 9 }) },
   "run-summary": { path: `/runs/${FAILED}/summary` },
+  "run-on-github": { path: `/runs/${FAILED}/summary`, then: (page) => page.getByRole("region", { name: "Also on GitHub" }).scrollIntoViewIfNeeded() },
+  "run-on-github-ugly": { path: `/runs/${UGLY.uneven}/summary`, before: () => fake("ugly"), then: (page) => page.getByRole("region", { name: "Also on GitHub" }).scrollIntoViewIfNeeded() },
   "run-live-summary": { path: `/runs/${LIVE}/summary` },
   "log-line": { path: `/runs/${FAILED}?attempt=${FAILED_ATTEMPT}&seq=25&row=1` },
   "log-search": {

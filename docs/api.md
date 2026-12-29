@@ -157,11 +157,15 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
     "failure": { "kind": "values", "message": "assertion failed", "test": "parser::empty", "path": "src/parser.rs",
                  "line": 41, "values": [{ "label": "left", "value": "1" }, { "label": "right", "value": "2" }],
                  "log_line": 212, "end_line": 230, "hint": null }
-  }]
+  }],
+  "on_github": [{ "name": "test (windows-2025)", "app": "GitHub Actions", "status": "completed", "conclusion": "success",
+                  "started_ms": 1767000001000, "completed_ms": 1767000061000, "url": "https://github.com/..." }]
 }
 ```
 
 `number` counts the runs of the repository from 1, and is never given twice.
+
+`on_github` is what [other Apps' checks](checks.md#what-others-say-of-the-commit) say of the same commit, at most 100. It has no part in `state`. `status` is `queued`, `in_progress` or `completed`, and `conclusion` GitHub's own word, null until it completed. The times and `url` can be null. Name, App and address were chosen by whoever made the check.
 
 A job goes from `blocked` (waits for others) or `queued` through `offered`, `leased`, `preparing`, `running` and `finalizing` to its end. `allowed_failure` is the end of a job or a run in which something failed that [may](pipeline-schema.md#allowed-failures); with a `failure_class` the job itself failed, without one a step did. `attempt` is the one a worker holds or that ended the job, and null while the job waits. A rerun gives it a new one and raises `fence`, and so does an infrastructure fault that the job [ran again after by itself](pipeline-schema.md#running-again-after-a-fault-repeatable). `attempt_number` counts from 1; while the job waits it is the number the next attempt will have. `earlier` lists the attempts before it, newest first and at most 20, as `{attempt, number, state, failure_class, started_ms, finished_ms, started_by}`. `started_by` is there, for a job and for an earlier attempt, when an account ran the job again to get that attempt: `{user_id, display_name}`, without a name once the account has left the organization. `skip_reason` says why a skipped job did not run: `paths` (no file changed that it is about), `condition` (its `if` was false), `dependency` (a job it needs did not pass) or `canceled`. `usual_ms` is the median of the last passed runs of the kind. `subject`, `author` and the failure are text from outside. `actor` is there on runs a Sentinel account started.
 

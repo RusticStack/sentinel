@@ -1,5 +1,6 @@
 /** What the fake controller serves: one small company's day of runs, in the controller's own types. */
 import type {
+  GithubCheck,
   Artifact,
   ArtifactDetail,
   AttemptCaches,
@@ -38,7 +39,7 @@ export const BULK_BYTES = 256 << 20;
 
 /** What the world holds. `reads.ts` works out the rest of a run and its jobs. */
 export type HeldJob = Omit<Job, "worker" | "usual_ms" | "failure" | "failure_pending">;
-export type HeldRun = Omit<Run, "jobs" | keyof RunTimes> & Partial<RunTimes> & { jobs: HeldJob[] };
+export type HeldRun = Omit<Run, "jobs" | "on_github" | keyof RunTimes> & Partial<RunTimes> & { jobs: HeldJob[] };
 
 export interface World {
   me: Me;
@@ -48,6 +49,8 @@ export interface World {
   repositories: Record<string, { id: string; name: string }[]>;
   /** The feed is made of these, so whatever happens to a run shows in every place. */
   runs: Map<string, { run: HeldRun; version: number }>;
+  /** By run, what other Apps say of its commit. */
+  onGithub: Map<string, GithubCheck[]>;
   pipelines: Map<string, Pipeline>;
   artifacts: Map<string, ArtifactDetail[]>;
   steps: Map<string, AttemptSteps>;
@@ -137,6 +140,8 @@ export function run(n: number, repo: string, state: RunState, created: number, o
     ...extra,
   };
 }
+
+export const onGithub = (app: string, name: string, conclusion: string | null, started_ms: number, took = 0, url: string | null = "https://github.com/acme/app/actions/runs/52440712353/job/162222790961"): GithubCheck => ({ name, app, status: conclusion ? "completed" : "queued", conclusion, started_ms, completed_ms: conclusion ? started_ms + took : null, url });
 
 const sha = (n: number) => `${(n * 2654435761).toString(16).padStart(10, "0")}c41d7be09f35aa186e2dfb${String(n).padStart(8, "0")}`.slice(0, 40).padEnd(40, "0");
 
@@ -500,6 +505,18 @@ export function world(now = Date.now()): World {
       [LIVE, PLAN],
       [FAILED, PLAN],
       [PASSED, { jobs: [{ ...PLAN.jobs[1]!, needs: [] }] }],
+    ]),
+    onGithub: new Map([
+      [
+        FAILED,
+        [
+          onGithub("CodeRabbit", "review", "neutral", failedStart, 95_000, null),
+          onGithub("GitHub Actions", "check (windows-2025)", null, failedStart),
+          onGithub("GitHub Actions", "publish / sign the installer", "action_required", failedStart, 2_000),
+          onGithub("GitHub Actions", "test (macos-15)", "success", failedStart, 312_000),
+          onGithub("GitHub Actions", "test (windows-2025)", "failure", failedStart, 441_000),
+        ],
+      ],
     ]),
     artifacts: new Map([
       [LIVE, []],

@@ -242,3 +242,57 @@ fn the_fake_answers_in_the_shapes_github_does() {
     assert_eq!(open.as_array().unwrap().len(), 1);
     same_shape(&open[0], &like(&recorded, "pulls")[0][0], "pull");
 }
+
+/// `delivery` is the example of a `check_run` event in github.com/octokit/webhooks (payload-examples), and `actions` a
+/// check run of GitHub Actions as the REST API answered it for a public repository, with the names replaced. The event
+/// carries the same object. Its `installation` is what GitHub adds for an App.
+#[test]
+fn a_check_of_another_app_is_read_from_its_event() {
+    let mut recorded: Value =
+        serde_json::from_str(include_str!("recorded/check_runs.json")).unwrap();
+    let mut event = recorded["delivery"].take();
+    let parse = |event: &Value| {
+        sentinel_github::webhook::parse_check_run(&serde_json::to_vec(event).unwrap())
+    };
+    assert!(parse(&event).is_err(), "no installation, so nobody's");
+    event["installation"] = serde_json::json!({"id": 42});
+    let linter = parse(&event).unwrap().unwrap();
+    assert_eq!(
+        (
+            linter.app,
+            linter.app_name.as_str(),
+            linter.conclusion.as_deref()
+        ),
+        (29310, "octocoders-linter", Some("success"))
+    );
+    assert_eq!(linter.repository, 186853002);
+
+    event["check_run"] = recorded["actions"].take();
+    let job = parse(&event).unwrap().unwrap();
+    assert_eq!(
+        (job.app_name.as_str(), job.name.as_str()),
+        ("GitHub Actions", "dispatch")
+    );
+    assert_eq!(job.head, "19a8e684264c8e5c7e89949c0363c4b9b86fbf06");
+    assert_eq!(job.completed_ms.unwrap() - job.started_ms.unwrap(), 7_000);
+    assert_eq!(
+        job.url.as_deref(),
+        Some("https://github.com/account/widget/actions/runs/52440712353/job/162222790961")
+    );
+
+    event["check_run"]["name"] = "a\u{202e}b\nc".into();
+    event["check_run"]["details_url"] = "javascript:alert(1)".into();
+    let hostile = parse(&event).unwrap().unwrap();
+    assert_eq!(hostile.name, "ab");
+    assert!(
+        hostile.url.unwrap().starts_with("https://github.com/"),
+        "GitHub's own page instead"
+    );
+    event["check_run"]["html_url"] = "http://example.com/".into();
+    assert_eq!(parse(&event).unwrap().unwrap().url, None);
+    // Without an end it is not one, whatever else it says.
+    event["check_run"]["conclusion"] = Value::Null;
+    assert!(parse(&event).is_err());
+    event["action"] = "rerequested".into();
+    assert_eq!(parse(&event).unwrap(), None);
+}
