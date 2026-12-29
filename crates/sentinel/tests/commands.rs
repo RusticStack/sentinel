@@ -193,6 +193,8 @@ fn lease(d: &Deployment, job: JobId) -> (WorkerId, AttemptId, Fence) {
             let worker = enrolled_worker(tx, tenant, now)?;
             let (attempt, fence) =
                 jobs::lease(tx, tenant, job, worker, UnixMillis(i64::MAX / 2), now)?;
+            // The controller of the test takes back an offer that nobody accepts in time.
+            dispatch::acknowledge(tx, worker, attempt, fence, now)?;
             Ok((worker, attempt, fence))
         })
         .unwrap()
