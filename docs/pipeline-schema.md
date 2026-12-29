@@ -588,7 +588,7 @@ build:
 
 Every combination is a job of its own with its own check, such as `build (17, x86_64)`. They count towards the 64 jobs of a pipeline.
 
-`matrix.NAME` works in `image`, `env`, `paths`, `run`, `if`, a cache `key` and the `image`, `env` and `command` of a service, and is an error anywhere else. `needs: [build]` waits for all combinations. `needs.build.result` and `handoff` from `build` are errors, because they would mean several jobs.
+`matrix.NAME` works in `image`, `env`, `paths`, `run`, `if`, a cache `key`, the `ask` of an [approval](#approvals-approval) and the `image`, `env` and `command` of a service, and is an error anywhere else. `needs: [build]` waits for all combinations. `needs.build.result` and `handoff` from `build` are errors, because they would mean several jobs.
 
 ## Named pipelines
 
