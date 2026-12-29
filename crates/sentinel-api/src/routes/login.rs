@@ -86,6 +86,7 @@ pub(super) fn login(state: &State, request: &mut Request) -> Route {
     match outcome {
         local_auth::Login::Accepted(issued) => {
             state.logins.succeeded(client, &creds.username);
+            crate::oauth::login_succeeded(state, request);
             let mut csrf = String::new();
             issued.csrf.expose(&mut csrf);
             let set_cookie =
