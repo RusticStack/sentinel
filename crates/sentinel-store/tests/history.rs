@@ -77,7 +77,8 @@ fn seed_run(
         .writer()
         .write(move |tx| {
             tx.execute(
-                "INSERT INTO runs(id, tenant_id, repo_id, source_sha, created_ms) VALUES (?1, ?2, ?3, 'abc', ?4)",
+                "INSERT INTO runs(id, tenant_id, repo_id, source_sha, created_ms, number)
+                 VALUES (?1, ?2, ?3, 'abc', ?4, 1 + (SELECT COUNT(*) FROM runs WHERE repo_id = ?3))",
                 rusqlite::params![run.as_bytes(), tenant.as_bytes(), repo.as_bytes(), created_ms],
             )?;
             let mut out = Vec::new();
@@ -515,8 +516,13 @@ fn log_targets_are_the_newest_attempt_of_each_job_in_pipeline_order() {
 #[test]
 fn search_runs_are_the_newest_first_from_the_named_run_and_bounded() {
     let f = fixture();
-    let runs: Vec<RunId> = (1..=5)
-        .map(|i| seed_run(&f, f.app, NOW.0 + i, vec![("build", vec![None])]).0)
+    let runs: Vec<(RunId, i64)> = (1..=5)
+        .map(|i| {
+            (
+                seed_run(&f, f.app, NOW.0 + i, vec![("build", vec![None])]).0,
+                i,
+            )
+        })
         .collect();
     let newest = f
         .store
@@ -525,7 +531,7 @@ fn search_runs_are_the_newest_first_from_the_named_run_and_bounded() {
     assert_eq!(newest, [runs[4], runs[3], runs[2]]);
     let from = f
         .store
-        .read(|c| history::search_runs(c, f.tenant, f.app, Some(runs[2]), 10))
+        .read(|c| history::search_runs(c, f.tenant, f.app, Some(runs[2].0), 10))
         .unwrap();
     assert_eq!(from, [runs[2], runs[1], runs[0]]);
 }

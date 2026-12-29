@@ -192,10 +192,10 @@ function summaries(state: World): RepositorySummary[] {
       repos.map(({ id, name }): RepositorySummary => {
         const all = [...state.runs.values()].map(({ run }) => run).filter((run) => run.repo === id).sort((a, b) => a.created_ms - b.created_ms);
         const main = all.filter((run) => run.pr === null && run.ref === "refs/heads/main" && !LIVE.includes(run.state) && run.state !== "skipped");
-        const passed = main.filter((run) => run.state === "passed").map((run) => took(run)!);
+        const passed = main.filter((run) => run.state === "passed" || run.state === "allowed_failure").map((run) => took(run)!);
         const days = Array.from({ length: 14 }, (_, i) => today - (14 - i) * DAY).flatMap((day_ms) => {
           const on = main.filter((run) => finished(run)! >= day_ms && finished(run)! < day_ms + DAY);
-          const good = on.filter((run) => run.state === "passed").map((run) => took(run)!);
+          const good = on.filter((run) => run.state === "passed" || run.state === "allowed_failure").map((run) => took(run)!);
           return on.length ? [{ day_ms, median_ms: good.length < 3 ? null : median(good), passed: good.length, failed: on.filter((run) => ["failed", "timed_out"].includes(run.state)).length }] : [];
         });
         // Like the controller: the median of the days' medians of one week against the week before.

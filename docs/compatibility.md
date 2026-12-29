@@ -1,6 +1,6 @@
 # Changing a format
 
-For contributors. Until the first release none of this applies: change the format and drop the old one. After it, data that a release has written and peers that still run it have to keep working, by these rules.
+For contributors. Data that an installation holds, and workers that still run the build before, have to keep working through an upgrade, by these rules. They apply since the database schema is frozen, although there has been no release yet; until there is one, only the HTTP API may still change what it has.
 
 ## Where each format lives
 
@@ -23,7 +23,7 @@ Each has one module with one encoder and one decoder, and states its version fir
 
 ## Rules
 
-- **Never edit what a release has shipped.** A changed layout is a new version. A decoder accepts exactly its versions and refuses trailing bytes, so a mistake is an error and not a wrong value.
+- **Never edit what an installation has got.** A changed layout is a new version. A decoder accepts exactly its versions and refuses trailing bytes, so a mistake is an error and not a wrong value.
 - **Postcard names nothing.** A field added to a struct, even an optional one at the end, makes every older reader fail. `#[serde(default)]` does not help.
 - **The database moves forward only.** Add `migrations/NNN_name.sql` and append it to `MIGRATIONS`; its position is its number. An upgrade runs all it needs in one transaction. Never edit one that has shipped, the baseline included: a test compares each with its hash in `FROZEN`. Another one upgrades the rows in `tests/filled/` of every frozen schema. Foreign keys are off while migrations run and checked at the end, so a table that others refer to can be rebuilt; set `legacy_alter_table` around that, or the renaming fails on triggers that name the table.
 - **What the database holds outlives the release that wrote it.** Run specs, summaries, manifests, sealed values and logs stay readable for as long as their rows are kept: the decoder keeps the old version, and the encoder writes only the new one. A format that can be rewritten in place, like sealed values, may drop the old version one release after the pass that rewrites it.

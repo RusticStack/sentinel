@@ -1250,8 +1250,11 @@ CREATE TABLE runs(
 ) WITHOUT ROWID;
 CREATE INDEX runs_by_tenant ON runs(tenant_id, created_ms);
 CREATE INDEX runs_by_repo ON runs(tenant_id, repo_id, created_ms);
+CREATE INDEX runs_by_number ON runs(tenant_id, repo_id, number, created_ms);
 CREATE INDEX runs_by_sha ON runs(tenant_id, repo_id, source_sha, created_ms);
 CREATE INDEX runs_by_state ON runs(tenant_id, repo_id, state, created_ms);
+CREATE INDEX runs_by_pipeline ON runs(tenant_id, repo_id, pipeline, created_ms) WHERE pipeline IS NOT NULL;
+CREATE INDEX runs_by_pipeline_state ON runs(tenant_id, repo_id, pipeline, state, created_ms) WHERE pipeline IS NOT NULL;
 -- The runs a new one is compared with: passed at the first try, or with nothing but failures that are allowed, without being asked for fresh execution.
 CREATE INDEX runs_usual ON runs(tenant_id, repo_id, trigger, pipeline, finished_ms)
     WHERE state IN (16, 18) AND rerun_ms IS NULL AND reuse_fresh = 0;

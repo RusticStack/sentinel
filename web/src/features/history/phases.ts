@@ -19,7 +19,8 @@ export const nanos = (ns: number | null | undefined) => (ns === null || ns === u
 /** A change with its sign in the text, so that no colour is needed to read it. */
 export function changeOf(ns: number | null | undefined, base: number | null | undefined): string {
   if (ns === null || ns === undefined) return NONE;
-  if (Math.abs(ns) < 500_000) return "no change";
+  // Shorter than what a duration shows.
+  if (Math.abs(ns) < 50_000_000) return "no change";
   const sign = ns > 0 ? "+" : "−";
   const share = base ? ` (${sign}${Math.abs(Math.round((100 * ns) / base))}%)` : "";
   return `${sign}${duration(Math.abs(ns) / 1e6)}${share}`;

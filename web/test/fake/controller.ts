@@ -46,7 +46,7 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
   let waiting = new Set<() => void>();
   const streams = new Set<{ response: ServerResponse; emit: Emit }>();
 
-  /** By topic, the change that touched it last. The count goes on over a reset, so that no position comes twice. */
+  /** By topic, and by organization and topic, the change that touched it last. The count goes on over a reset, so that no position comes twice. */
   const TOPICS = ["runs", "queue", "workers", "repositories"];
   const touched = new Map<string, number>();
   let change = 1;
@@ -145,7 +145,8 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
     return stream(response, gone, async (emit) => {
       if (!begun) await emit("status", { state: "live" });
       begun = true;
-      const of = at === 0 ? TOPICS : TOPICS.filter((topic) => (touched.get(topic) ?? 0) > at);
+      const heard = ["", ...(query.has("tenant") ? [query.get("tenant")] : Object.keys(state.repositories)).map((slug) => `${slug} `)];
+      const of = at === 0 ? TOPICS : TOPICS.filter((topic) => heard.some((whose) => (touched.get(whose + topic) ?? 0) > at));
       at = change;
       if (of.length) await emit("changed", { of }, position());
       return false;
@@ -175,7 +176,7 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
   }
 
   function feed(mine: World["repositories"], query: URLSearchParams, send: Send, refuse: Refuse) {
-    const [repository, wanted, branch, event, author] = ["repository", "state", "branch", "event", "author"].map((name) => query.get(name));
+    const [repository, wanted, branch, pipeline, event, author] = ["repository", "state", "branch", "pipeline", "event", "author"].map((name) => query.get(name));
     const may = (tenant: string, name: string) => mine[tenant]?.some((repo) => repo.name === name) ?? false;
     if (repository) {
       const [tenant = "", name] = repository.split("/");
@@ -192,6 +193,7 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       (!one || each.repository.tenant === one) &&
       (!repository || `${each.repository.tenant}/${each.repository.name}` === repository) &&
       (!wanted || each.state === wanted) &&
+      (!pipeline || each.pipeline === pipeline) &&
       (!event || each.trigger === event) &&
       (!author || each.author === author) &&
       (!own || each.author === "Dana Okafor" || each.actor?.user_id === state.me.user) &&
@@ -363,9 +365,11 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
     });
   }
 
+  /** Only whoever follows its organization hears of it. */
   function bump(id: string) {
-    state.runs.get(id)!.version++;
-    touch();
+    const held = state.runs.get(id)!;
+    held.version++;
+    touch(...TOPICS.map((topic) => `${held.run.repository.tenant} ${topic}`));
   }
 
   /** Breaks every open stream, as a restarted proxy or a lost network does. */
@@ -475,10 +479,10 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       if (input.finish) log.finish();
       wake();
     } else if (what === "lose") {
-      // The machines failed so often before the attempt there is now.
+      // The machines failed so often before the attempt there is now; `message` is what the newest fault said, in the worker's words.
       const job = state.runs.get(input.run)!.run.jobs.find((each) => each.name === input.job)!;
       const { length } = input.attempts;
-      const earlier = input.attempts.map((attempt: string, i: number) => ({ attempt, number: length - i, state: "infra_failed", failure_class: "worker_lost", started_ms: job.timestamps.queued_ms! - (i + 2) * 60_000, finished_ms: job.timestamps.queued_ms! - (i + 1) * 60_000 }));
+      const earlier = input.attempts.map((attempt: string, i: number) => ({ attempt, number: length - i, state: "infra_failed", failure_class: input.message ? "preparation" : "worker_lost", ...(input.message && i === 0 ? { failure: { attempt, kind: "message", step: null, message: input.message, test: null, path: null, line: null, values: [], log_seq: null, log_line: null, end_line: null, hint: null, group: "lost" } } : {}), started_ms: job.timestamps.queued_ms! - (i + 2) * 60_000, finished_ms: job.timestamps.queued_ms! - (i + 1) * 60_000 }));
       Object.assign(job, { earlier, fence: length + 1, attempt_number: (input.of ?? length) + 1, started_by: undefined });
       bump(input.run);
     } else if (what === "settle") {

@@ -177,22 +177,21 @@ test("a job that somebody runs again waits as a new attempt, and keeps those bef
   await expect(earlier.getByRole("link").last()).toHaveAttribute("href", `${TEST}?attempt=${EARLIER_ATTEMPT}`);
 });
 
-test("on a phone the line of the error is on the first screen, also between the bars of a browser", async ({ browser, baseURL, page: other, fake }) => {
-  const session = (await other.context().storageState()).cookies;
-  const context = await browser.newContext({ baseURL, viewport: { width: 390, height: 664 }, hasTouch: true, isMobile: true });
-  await context.addCookies(session);
-  const page = await context.newPage();
-  await fake("ugly", { workers: 1 });
-  for (const run of [FAILED, UGLY.matrix]) {
-    await context.addCookies([{ name: LOG_WRAP_COOKIE, value: "1", url: "http://127.0.0.1" }]);
-    await page.goto(`/runs/${run}`);
-    const line = log(page).locator(".log-row.bg-fail-tint");
-    await expect(line).toBeVisible();
-    const { y, height } = (await line.boundingBox())!;
-    expect(y + height, run).toBeLessThanOrEqual(664);
-    expect(await page.evaluate(() => scrollY)).toBe(0);
-  }
-  await context.close();
+test.describe("on a phone", () => {
+  test.use({ viewport: { width: 390, height: 664 }, hasTouch: true, isMobile: true });
+
+  test("the line of the error is on the first screen, also between the bars of a browser", async ({ page, context, fake }) => {
+    await fake("ugly", { workers: 1 });
+    for (const run of [FAILED, UGLY.matrix]) {
+      await context.addCookies([{ name: LOG_WRAP_COOKIE, value: "1", url: "http://127.0.0.1" }]);
+      await page.goto(`/runs/${run}`);
+      const line = log(page).locator(".log-row.bg-fail-tint");
+      await expect(line).toBeVisible();
+      const { y, height } = (await line.boundingBox())!;
+      expect(y + height, run).toBeLessThanOrEqual(664);
+      expect(await page.evaluate(() => scrollY)).toBe(0);
+    }
+  });
 });
 
 test("on a phone the jobs are a menu", async ({ page }) => {
@@ -526,6 +525,25 @@ test("a job that waits names the workers that could take it", async ({ page }) =
   await jobs(page).getByRole("link", { name: /lint/ }).click();
   await expect(page.getByText(/^Waits for a worker for/)).toBeVisible();
   await expect(page.getByRole("region", { name: "Workers for lint" })).toBeVisible();
+});
+
+test("a job that runs again by itself names the fault that ended its last attempt", async ({ page, fake }) => {
+  const fault = page.getByRole("region", { name: "Its last fault" });
+  await page.goto(`/runs/${runId(4)}`);
+  await jobs(page).getByRole("link", { name: /lint/ }).click();
+  await expect(page.getByText(/^Waits for a worker for/)).toBeVisible();
+  await expect(fault).toHaveCount(0);
+  await fake("lose", { run: runId(4), job: "lint", attempts: [EARLIER_ATTEMPT], message: "image pull: registry-1.docker.io sent nothing for 30 s" });
+  await expect(fault).toContainText("Attempt 1 ended by a fault. The worker could not get the image from the registry.");
+  await expect(fault).toContainText("registry-1.docker.io sent nothing for 30 s");
+  await page.goto(summary(runId(4)));
+  await expect(page.getByRole("region", { name: "Why lint waits" })).toContainText("The worker could not get the image from the registry.");
+
+  // Also while it runs, and where the machine can no longer say what happened.
+  await fake("lose", { run: LIVE, job: "test", attempts: [EARLIER_ATTEMPT] });
+  await page.goto(`/runs/${LIVE}`);
+  await expect(fault).toContainText("Attempt 1 ended by a fault. The worker was lost while the job ran.");
+  await expect(log(page)).toBeVisible();
 });
 
 test("a run that waits says why before anybody opens a job", async ({ page, fake }) => {

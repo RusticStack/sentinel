@@ -875,6 +875,32 @@ mod tests {
         assert!(parse_push(&serde_json::to_vec(&wrong_type).unwrap()).is_err());
     }
 
+    /// The example of a `push` in octokit/webhooks (`payload-examples/api.github.com/push`) is a deletion. It is cut to what
+    /// is read, and has an `installation` as every event sent to an App.
+    #[test]
+    fn a_deletion_arrives_as_a_push_to_nothing() {
+        let body = serde_json::json!({
+            "ref": "refs/tags/simple-tag",
+            "before": "6113728f27ae82c7b1a177c8d03f9e96e0adf246",
+            "after": "0000000000000000000000000000000000000000",
+            "created": false,
+            "deleted": true,
+            "forced": false,
+            "base_ref": null,
+            "commits": [],
+            "head_commit": null,
+            "installation": {"id": 42},
+            "repository": {"id": 186853002, "full_name": "Codertocat/Hello-World", "default_branch": "master"},
+            "sender": {"login": "Codertocat", "id": 21031067, "type": "User"},
+        });
+        let push = parse_push(&serde_json::to_vec(&body).unwrap()).unwrap();
+        assert!(push.deleted);
+        assert_eq!(push.ref_name, "refs/tags/simple-tag");
+        assert_eq!(push.before, "6113728f27ae82c7b1a177c8d03f9e96e0adf246");
+        assert_eq!(push.after, "0".repeat(40));
+        assert_eq!(push.about.author, None);
+    }
+
     /// GitHub: "Installation access tokens will attribute activity to your app." The account of that activity has the type
     /// `Bot` and the login `SLUG[bot]`; that form is seen in deliveries and not stated in the documentation.
     #[test]

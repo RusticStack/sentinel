@@ -89,6 +89,8 @@ fn percentiles(values: &mut [u64]) -> Option<Percentiles> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sample {
     pub run: RunId,
+    /// The run's, counted in its repository.
+    pub number: i64,
     pub attempt: AttemptId,
     pub fence: u64,
     pub created_ms: i64,
@@ -133,8 +135,9 @@ pub const DURATIONS_SQL: &str = "SELECT j.name, a.id, a.fence, r.created_ms, r.i
     JOIN attempts a ON a.id = (SELECT a2.id FROM attempts a2
         WHERE a2.job_id = j.id AND a2.summary IS NOT NULL ORDER BY a2.fence DESC LIMIT 1)";
 
-pub const JOB_DURATIONS_SQL: &str = "SELECT j.name, a.id, a.fence, r.created_ms, r.id, a.summary
-    FROM (SELECT id, created_ms FROM runs WHERE tenant_id = ?1 AND repo_id = ?2
+pub const JOB_DURATIONS_SQL: &str =
+    "SELECT j.name, a.id, a.fence, r.created_ms, r.id, a.summary, r.number
+    FROM (SELECT id, created_ms, number FROM runs WHERE tenant_id = ?1 AND repo_id = ?2
           ORDER BY created_ms DESC, id DESC LIMIT ?3) r
     JOIN jobs j ON j.run_id = r.id AND j.name = ?4
     JOIN attempts a ON a.id = (SELECT a2.id FROM attempts a2
@@ -215,6 +218,7 @@ pub fn durations(
         if job.is_some() {
             acc.samples.push(Sample {
                 run: RunId::from_bytes(row.get(4)?).map_err(|_| Error::Corrupt("run_id"))?,
+                number: row.get(6)?,
                 attempt: AttemptId::from_bytes(row.get(1)?)
                     .map_err(|_| Error::Corrupt("attempt_id"))?,
                 fence: u64::try_from(row.get::<_, i64>(2)?).map_err(|_| Error::Corrupt("fence"))?,
@@ -254,6 +258,8 @@ pub fn durations(
 pub struct Side {
     pub attempt: AttemptId,
     pub run: RunId,
+    /// The run's, counted in its repository.
+    pub number: i64,
     pub fence: u64,
     pub created_ms: i64,
     /// `None` until the attempt reported its summary.
@@ -274,7 +280,7 @@ pub fn delta(base: Option<u64>, head: Option<u64>) -> Option<i64> {
     Some(i64::try_from(head - base).unwrap_or(if head > base { i64::MAX } else { i64::MIN }))
 }
 
-pub const SIDE_SQL: &str = "SELECT j.name, j.run_id, a.fence, r.created_ms, a.summary
+pub const SIDE_SQL: &str = "SELECT j.name, j.run_id, a.fence, r.created_ms, a.summary, r.number
     FROM attempts a JOIN jobs j ON j.id = a.job_id JOIN runs r ON r.id = j.run_id
     WHERE a.id = ?1 AND r.tenant_id = ?2 AND r.repo_id = ?3";
 
@@ -289,10 +295,11 @@ pub fn compare(
 ) -> Result<Comparison> {
     let mut stmt = conn.prepare_cached(SIDE_SQL)?;
     let mut side = |attempt: AttemptId| -> Result<(String, Side)> {
-        let (name, run, fence, created_ms, summary): (String, [u8; 16], i64, i64, Option<Vec<u8>>) =
-            stmt.query_row(
+        type Row = (String, [u8; 16], i64, i64, Option<Vec<u8>>, i64);
+        let (name, run, fence, created_ms, summary, number): Row = stmt
+            .query_row(
                 params![attempt.as_bytes(), tenant.as_bytes(), repo.as_bytes()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| r.try_into(),
             )
             .optional()?
             .ok_or(Error::NotFound)?;
@@ -308,6 +315,7 @@ pub fn compare(
             Side {
                 attempt,
                 run: RunId::from_bytes(run).map_err(|_| Error::Corrupt("run_id"))?,
+                number,
                 fence: u64::try_from(fence).map_err(|_| Error::Corrupt("fence"))?,
                 created_ms,
                 total_ns: measured.as_ref().and_then(total_ns),
@@ -327,17 +335,18 @@ pub fn compare(
     })
 }
 
-pub const SEARCH_RUNS_SQL: &str = "SELECT id FROM runs WHERE tenant_id = ?1 AND repo_id = ?2
+pub const SEARCH_RUNS_SQL: &str =
+    "SELECT id, number FROM runs WHERE tenant_id = ?1 AND repo_id = ?2
         AND (created_ms, id) <= (?3, ?4) ORDER BY created_ms DESC, id DESC LIMIT ?5";
 
-/// The newest `runs` runs of the repository, newest first; from `from` (a run of this repository, included) when given.
+/// The newest `runs` runs of the repository with their numbers, newest first; from `from` (a run of this repository, included) when given.
 pub fn search_runs(
     conn: &Connection,
     tenant: TenantId,
     repo: RepoId,
     from: Option<RunId>,
     runs: u16,
-) -> Result<Vec<RunId>> {
+) -> Result<Vec<(RunId, i64)>> {
     let (created, id): (i64, [u8; 16]) = match from {
         None => (i64::MAX, [0xff; 16]),
         Some(run) => (
@@ -362,10 +371,16 @@ pub fn search_runs(
             &id[..],
             i64::from(runs.clamp(1, MAX_SEARCH_RUNS))
         ],
-        |r| r.get::<_, [u8; 16]>(0),
+        |r| Ok((r.get::<_, [u8; 16]>(0)?, r.get(1)?)),
     )?;
-    rows.map(|row| RunId::from_bytes(row?).map_err(|_| Error::Corrupt("run_id")))
-        .collect()
+    rows.map(|row| {
+        let (run, number) = row?;
+        Ok((
+            RunId::from_bytes(run).map_err(|_| Error::Corrupt("run_id"))?,
+            number,
+        ))
+    })
+    .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

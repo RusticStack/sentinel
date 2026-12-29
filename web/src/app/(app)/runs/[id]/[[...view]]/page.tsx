@@ -8,7 +8,6 @@ import { RunView } from "@/components/run/run-view";
 import { LOG_TIMES_COOKIE, LOG_WRAP_COOKIE } from "@/components/shell/cookies";
 import { TopBar } from "@/components/shell/top-bar";
 import { titleOf } from "@/features/runs/names";
-import { shortId } from "@/lib/format";
 import { runsHref } from "@/lib/routes";
 import { stateLabel } from "@/lib/states";
 import { readAggregate, required } from "@/server/controller";
@@ -43,8 +42,8 @@ export default async function RunPage(props: Props) {
   if (!run.ok) {
     return (
       <>
-        <TopBar trail={[{ label: "Runs", href: runsHref() }]} page={shortId(id)} />
-        <h1 className="px-(--gutter) pt-5 pb-4 text-xl">Run {shortId(id).slice(4)}</h1>
+        <TopBar trail={[{ label: "Runs", href: runsHref() }]} page="Run" />
+        <h1 className="px-(--gutter) pt-5 pb-4 text-xl">The run could not be read</h1>
         <Problem fault={run.error} what="this run" />
       </>
     );

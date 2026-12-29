@@ -67,6 +67,7 @@ fn full_fixture_decodes_every_field() {
             push: Some(RefFilter::default()),
             pull_request: Some(RefFilter::default()),
             merge_group: None,
+            delete: None,
             tag: None,
             manual: true,
             schedule: false,

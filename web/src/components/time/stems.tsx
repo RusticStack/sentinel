@@ -43,9 +43,9 @@ export function Stems({ results, className }: { results: RepositorySummary["resu
   );
 }
 
-/** The share of the runs with a verdict that passed, or null without one. An allowed failure is no verdict, as in the controller's days. */
+/** The share of the runs with a verdict that did not fail, or null without one. An allowed failure is not a failure, as in the controller's days. */
 export function passedOf(results: [state: Outcome, ms: number | null][]): number | null {
-  const passed = results.filter(([state]) => state === "passed").length;
+  const passed = results.filter(([state]) => state === "passed" || state === "allowed_failure").length;
   const all = passed + results.filter(([state]) => isFailure(state)).length;
   return all ? passed / all : null;
 }

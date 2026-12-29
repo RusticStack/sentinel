@@ -44,7 +44,8 @@ test("a push that no run came of is where somebody looks for its run", async ({ 
   await fake("unstarted", { id: "repo_app", of: { detail: limited, next_attempt_ms: Date.now() + 600_000 } });
   await expect(band).toContainText(/has not started yet.*tried again at \d\d:\d\d\. A login, or a mirror of your own/);
   await page.goto("/");
-  await expect(page.locator("h1")).toContainText("one push started no run");
+  await expect(page.locator("h1")).toContainText("one push waits to be tried again");
+  await expect(page.locator("h1")).not.toContainText("started no run");
   await expect(page.getByRole("list", { name: "Needs you" })).toContainText(/Tried again at \d\d:\d\d: jobs\.test\.image/);
 });
 

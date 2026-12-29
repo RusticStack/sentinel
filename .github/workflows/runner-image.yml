@@ -55,11 +55,14 @@ jobs:
         with:
           persist-credentials: false
       - name: build, and check the toolset
-        run: RUNNER_IMAGE=ubuntu-2404 PUBLISH=0 scripts/release/publish-runner-image.sh localhost/sentinel-runner-ubuntu-2404
+        run: |
+          out=$(RUNNER_IMAGE=ubuntu-2404 PUBLISH=0 scripts/release/publish-runner-image.sh localhost/sentinel-runner-ubuntu-2404)
+          # What it prints goes into release notes.
+          [ -z "$out" ] || { echo "::error::the script printed more than the line a worker pins"; exit 1; }
       - name: a command the image leaves out is refused by name
         run: |
           version=$(sed -n 's/^ARG RUNNER_VERSION=\(.*\)$/\1/p' examples/Containerfile.runner)
-          image="localhost/sentinel-runner-ubuntu-2404:$version"
+          image="localhost/sentinel-runner-ubuntu-2404:$version-$(uname -m)"
           code=0
           out=$(podman run --rm --entrypoint docker "$image" version 2>&1) || code=$?
           echo "$out"
@@ -77,12 +80,17 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
-      packages: write
+      packages: write # pushes the image
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: build and push
+      # Without the token: the build runs what it downloads. The push below finds every layer built.
+      - name: build
+        env:
+          REPOSITORY: ${{ vars.RUNNER_IMAGE_REPOSITORY }}
+        run: RUNNER_IMAGE=ubuntu-2404 PUBLISH=0 scripts/release/publish-runner-image.sh "$REPOSITORY"
+      - name: push
         env:
           REPOSITORY: ${{ vars.RUNNER_IMAGE_REPOSITORY }}
           REGISTRY_USER: ${{ github.actor }}
