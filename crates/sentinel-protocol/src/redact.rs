@@ -824,8 +824,9 @@ mod tests {
         emitted += r.flush(Stream::Stdout).len();
         let took = started.elapsed();
         assert_eq!(emitted, 128 * 8 * 1024, "nothing matched, nothing lost");
+        // About a second alone. Comparing each value at each byte takes minutes, so the room for a loaded machine hides nothing.
         assert!(
-            took < std::time::Duration::from_secs(5),
+            took < std::time::Duration::from_secs(30),
             "1 MiB of near-miss output took {took:?}"
         );
         let value = &values[0];

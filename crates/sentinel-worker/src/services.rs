@@ -459,14 +459,14 @@ impl Shared {
         let setting = &self.setting;
         let parent = cgroup_parent()?;
         let path = with_pause_program(&setting.hosts.host.with_file_name("pause"))?;
-        let network = setting.network.argument();
         let created = self.podman(
             |cmd| {
                 cmd.env("PATH", path)
                     .args(["pod", "create", "--name", &self.pod])
                     .args(["--infra-name", &podman::infra_name(setting.attempt)])
                     .args(podman::labels(setting.worker, setting.attempt))
-                    .args(["--share", "net", "--network", &network])
+                    .args(["--share", "net"])
+                    .args(setting.network.arguments())
                     // Nothing of it outlives its containers, which end by themselves should the worker never return.
                     .args(["--exit-policy", "stop"])
                     .args(setting.limits.cgroup_arguments());
@@ -483,9 +483,17 @@ impl Shared {
             },
             "podman pod start",
         )?;
-        self.update(|state| state.pod = true);
-        let (_, infra) =
+        // Only what needs the rules waits for them: without a network the others go on while Podman answers.
+        let confined = setting.network.is_egress();
+        if !confined {
+            self.update(|state| state.pod = true);
+        }
+        let (pid, infra) =
             podman::inspect_named(&podman::infra_name(setting.attempt), &setting.store)?;
+        if confined {
+            setting.network.confine(pid, Some(&self.stop))?;
+            self.update(|state| state.pod = true);
+        }
         let cgroup = infra.as_deref().and_then(|path| pod_cgroup(path, &id));
         let cgroup = cgroup.ok_or_else(|| {
             Error::Runtime(

@@ -958,7 +958,10 @@ fn a_host_local_invitation_does_not_make_the_platform_administrator_a_member() {
         Some(json!({ "token": secret })),
         &root,
     );
-    assert_eq!(status, 404, "{body}");
+    // Everybody else reads one sentence whatever is wrong; this is about the reader's own account, which may see every
+    // organization.
+    let why = json!({ "reason": "platform_administrator", "tenant": "bench" });
+    assert_eq!((status, &body["details"]), (403, &why), "{body}");
     assert!(!is_member(&f, tenant, f.root));
 
     let rui = session(&f, "rui");

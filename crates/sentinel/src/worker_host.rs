@@ -18,7 +18,7 @@ use crate::{
 
 pub const ACCOUNT: &str = "sentinel-worker";
 const SERVICE: &str = "sentinel-worker.service";
-const PRODUCT: Product = Product {
+pub const PRODUCT: Product = Product {
     what: "worker",
     name: "sentinel-worker",
     accounts: &[ACCOUNT],
@@ -67,7 +67,9 @@ fn uninstall(layout: &Layout, host: &mut dyn host::Host, keep_data: bool) -> Res
     remove::everything(layout, host, &state, keep_data)?;
     let mut said = vec!["removed   the worker, its service, its account and its files".to_owned()];
     if keep_data {
-        said.push(format!("kept      {}", layout.data.display()));
+        let image = host::disk::image(layout);
+        let kept = if image.exists() { &image } else { &layout.data };
+        said.push(format!("kept      {}", kept.display()));
     }
     if let Some(packages) = state.get(State::PACKAGES) {
         said.push(format!(
@@ -138,6 +140,36 @@ mod tests {
                 assert!(!path.exists(), "{}", path.display());
             }
             drop(dir);
+        }
+    }
+
+    #[test]
+    fn an_uninstall_takes_the_disk_away_after_the_account_and_keeps_it_when_told() {
+        for keep in [false, true] {
+            let (_dir, layout) = installed();
+            State::load(&layout)
+                .map_err(|f| f.message)
+                .unwrap()
+                .unwrap()
+                .set(&layout, State::DISK, "1")
+                .map_err(|f| f.message)
+                .unwrap();
+            let image = host::disk::image(&layout);
+            fs::write(&image, "").unwrap();
+            let unit = layout.unit("sentinel-worker-disk.service");
+            fs::write(&unit, "").unwrap();
+            let mut host = Fake::default().answer("id -u", true, "998\n");
+            let said = uninstall(&layout, &mut host, keep)
+                .map_err(|f| f.message)
+                .unwrap();
+            let at = |command: &str| host.ran.iter().position(|ran| ran.starts_with(command));
+            let unmounted = at("systemctl disable --now sentinel-worker-disk.service");
+            assert!(unmounted.is_some() && unmounted > at("userdel"));
+            assert!(!unit.exists());
+            assert_eq!(image.exists(), keep);
+            assert_eq!(said.concat().contains(&*image.to_string_lossy()), keep);
+            // The stand-in unmounts nothing, so what is to be kept is still in the directory.
+            assert_eq!(layout.data.join("worker.key").exists(), keep);
         }
     }
 

@@ -727,3 +727,31 @@ test("a platform administrator from outside gives a reason first", async ({ page
   await expect(page.getByRole("row", { name: /Rui Tavares/ })).toHaveCount(0);
   expect((await fake("changes")).at(-1).body).toEqual({ reason: "their account was taken over" });
 });
+
+test("a platform administrator who is no member joins with a reason and a proof", async ({ page, fake }) => {
+  await fake("office", { platform: true, outside: true, proven: false });
+  await page.goto(org(""));
+  await expect(page.getByText("You see it as a platform administrator, and are not a member.")).toBeVisible();
+  await page.getByRole("button", { name: "Join acme" }).click();
+  const dialog = page.getByRole("dialog", { name: "Join acme?" });
+  await dialog.getByRole("button", { name: "Join", exact: true }).click();
+  await expect(dialog.getByText("Give your reason first.")).toBeVisible();
+  expect(await fake("changes")).toEqual([]);
+  await dialog.getByLabel("Your reason").fill("I set it up");
+  await dialog.getByRole("button", { name: "Join", exact: true }).click();
+  const proof = page.getByRole("dialog", { name: "Confirm that it is you" });
+  await proof.getByLabel("Your password").fill("correct horse");
+  await proof.getByRole("button", { name: "Confirm" }).click();
+  await expect(page.getByText("You are an administrator here.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Join acme" })).toHaveCount(0);
+  const made = (await fake("changes")).at(-1);
+  expect(made.path).toMatch(/\/tenants\/acme\/members\/usr_1$/);
+  expect(made.body).toEqual({ role: "admin", reason: "I set it up" });
+});
+
+test("a platform administrator who is a member is not offered to join", async ({ page, fake }) => {
+  await fake("office", { platform: true, admin: true });
+  await page.goto(org("/members"));
+  await expect(page.getByRole("button", { name: "Add people" })).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Join/ })).toHaveCount(0);
+});

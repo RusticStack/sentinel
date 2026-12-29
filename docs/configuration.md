@@ -45,6 +45,7 @@ Enrolling writes the first three. The rest is for the owner of the machine: how 
 | `controller_fingerprint_also` | none | At most 3 more certificates, while one is [replaced](workers.md#replace-the-controllers-certificate) |
 | `labels` | none | At most 16 names a pipeline can select this machine by |
 | `job_network` | `none` | `egress` gives jobs outbound network and adds the label `egress`; for code you trust ([executor](architecture.md#isolation)) |
+| `job_private_networks` | none | With `egress`, the private networks jobs may reach, at most 16, such as `["10.20.0.0/16"]` ([workers](workers.md#private-networks)) |
 | `manual_destinations` | none | Internal `https://host[:port]` that a run without a bound repository may be fetched from ([sources](sources.md)) |
 | `isolation` | `auto` | `container` or `microvm` instead of the strongest one the machine has; `microvm` refuses to start without it. A container's limits, its disk limit above all, hold against mistakes, a microVM's against intent ([isolation](architecture.md#isolation)) |
 | `[microvm] firecracker`, `kernel` | no microVMs | The files a microVM needs; the installer sets them on a machine with `/dev/kvm` |

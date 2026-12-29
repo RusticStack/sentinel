@@ -6,7 +6,9 @@ use std::{
 };
 
 use sentinel_cache::remote::{Need, Upload};
-use sentinel_core::{AttemptId, Event, Fence, JobId, RunId, RunnerLeaseId, UnixMillis, WorkerId};
+use sentinel_core::{
+    AttemptId, Event, Fence, JobId, RunId, RunnerLeaseId, TenantId, UnixMillis, WorkerId,
+};
 use sentinel_protocol::{
     limits::{MAX_ARTIFACT_BYTES, MAX_ARTIFACT_ENTRIES},
     logs::Frame,
@@ -436,12 +438,24 @@ impl SessionHandler for Inner {
 
     fn cache_offer(&self, worker: WorkerId, upload: &Upload) -> Option<std::path::PathBuf> {
         let since = UnixMillis(UnixMillis::steady().0 - OFFER_WINDOW_MS);
-        self.cache_authorize(
+        let root = self.cache_authorize(
             worker,
             upload.attempt,
             (upload.tenant, upload.repo, upload.trust),
             Some(since),
-        )
+        )?;
+        let tenant = TenantId::from_bytes(upload.tenant).ok()?;
+        // Unknown counts as yes: a copy too many costs room, one too few a cold job.
+        if self
+            .store
+            .read(|c| dispatch::cache_has_other_takers(c, worker, tenant))
+            .unwrap_or(true)
+        {
+            return Some(root);
+        }
+        // The worker has a newer one than what is left here from when there were others.
+        sentinel_cache::remote::forget(&root, upload);
+        None
     }
 
     fn cache_budget(&self) -> u64 {

@@ -528,6 +528,58 @@ fn a_job_that_failed_for_want_of_the_network_is_told_how_to_get_it() {
 }
 
 #[test]
+fn an_attempt_that_no_step_ended_says_why_when_it_is_asked_itself() {
+    let w = World::new();
+    let (run, ids) = w.run(w.f.app, &["test"]);
+    let (tenant, worker, job) = (w.f.acme, w.f.worker, ids[0]);
+    let told = "podman pod create exceeded its deadline";
+    let attempt = w
+        .f
+        .store
+        .writer()
+        .write(move |tx| {
+            let now = UnixMillis::steady();
+            let (id, fence) = jobs::lease(tx, tenant, job, worker, UnixMillis(i64::MAX / 2), now)?;
+            dispatch::acknowledge(tx, worker, id, fence, now)?;
+            dispatch::report(
+                tx,
+                worker,
+                id,
+                fence,
+                Event::PreparationStarted,
+                None,
+                now,
+                None,
+            )?;
+            let summary = AttemptSummary {
+                detail: told.into(),
+                ..AttemptSummary::default()
+            };
+            let summary = summary.encode().unwrap();
+            let end = Event::Failed(FailureClass::Preparation);
+            dispatch::report(tx, worker, id, fence, end, Some(&summary), now, None)?;
+            Ok(id)
+        })
+        .unwrap();
+    let asked = Instant::now();
+    let failure = loop {
+        // Asked before the reason is there as well: an answer from then does not stay.
+        let failure = w.read(&format!("/attempts/{attempt}/failure"));
+        if failure["failure"] != Value::Null {
+            break failure;
+        }
+        assert!(asked.elapsed() < Duration::from_secs(10), "{failure}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(failure["failure"]["kind"], "message");
+    assert_eq!(failure["failure"]["message"], told);
+    let view = w.read(&format!("/runs/{run}"));
+    let earlier = &view["jobs"][0]["earlier"][0];
+    assert_eq!(earlier["attempt"], attempt.to_string(), "{view}");
+    assert_eq!(earlier["failure"], failure["failure"]);
+}
+
+#[test]
 fn what_a_service_wrote_below_a_failed_step_is_not_why_it_failed() {
     let w = World::new();
     let (run, ids) = w.run(w.f.app, &["test"]);
