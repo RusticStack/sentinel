@@ -4,7 +4,7 @@
  */
 import type { RepositorySync } from "../../src/api/work.ts";
 import type { GithubRepository } from "../../src/api/sources.ts";
-import { attemptId, FAILED, FAILED_ATTEMPT, type HeldRun, job, keep, type Origin, PLACES, pull, push, runId, schedule, usual, type World, world } from "./data.ts";
+import { FAILED, type HeldRun, job, keep, type Origin, PLACES, pull, push, runId, schedule, usual, type World, world } from "./data.ts";
 import type { Office } from "./office.ts";
 import { fromGithub, NO_PIPELINE, pipeline } from "./sources.ts";
 
@@ -63,16 +63,8 @@ export function ninety(state: World, books: Office, { as }: Ninety = {}): void {
   const deployed = add("acme/shop", "passed", 19, push("main", "Show the delivery date in the cart", "Dana Okafor"), 96);
   deployed.jobs.push(job(50023, "deploy", "passed", deployed.created_ms, [152, 153, 158, 187, 189]));
   state.artifacts.set(DEPLOYED, world().artifacts.get(FAILED)!.map((each, i) => ({ ...each, run: DEPLOYED, job: deployed.jobs[0]!.id, attempt: deployed.jobs[0]!.attempt!, name: ["release-binaries", "test-report"][i]!, ...(i ? {} : { state: "captured", failure: null }) })));
-  add("northwind/orders", "active", 1.5, push("main", "Split an order by warehouse", "Dana Okafor")).jobs = [
-    job(50031, "lint", "passed", ago(1.5), [0, 2, 8, 39, 41]),
-    job(50032, "test", "running", ago(1.5), [41, 43, 52]),
-  ];
-  state.logs.set(attemptId(50032), state.logs.get(FAILED_ATTEMPT)!);
-  add("acme/storefront", "active", 2.2, pull(311, "faster-search", "Search while typing", "mina-h")).jobs = [
-    job(50041, "lint", "passed", ago(2.2), [0, 2, 8, 39, 41]),
-    job(50042, "test", "running", ago(2.2), [41, 43, 52]),
-  ];
-  state.logs.set(attemptId(50042), state.logs.get(FAILED_ATTEMPT)!);
+  add("northwind/orders", "active", 1.5, push("main", "Split an order by warehouse", "Dana Okafor"));
+  add("acme/storefront", "active", 2.2, pull(311, "faster-search", "Search while typing", "mina-h"));
   add("acme/billing", "failed", 8.3 * 1440, push("fix/invoice-rounding", "Round each line and not the sum", "Dana Okafor"), 55);
   add("acme/billing", "passed", 8.1 * 1440, push("fix/invoice-rounding", "Round each line and not the sum", "Dana Okafor"), 58);
 

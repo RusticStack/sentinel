@@ -156,6 +156,7 @@ export function usual(n: number, repo: string, state: RunState, created: number,
   const tested = (outcome: JobState, extra?: Partial<HeldJob>) => job(test, "test", outcome, created, [41, 43, 52, 52 + seconds, 54 + seconds], extra);
   const jobs: Partial<Record<RunState, HeldJob[]>> = {
     pending: [job(lint, "lint", "queued", created, [0]), job(test, "test", "blocked", created, [])],
+    active: [linted, job(test, "test", "running", created, [41, 43, 52])],
     passed: [linted, tested("passed")],
     failed: [linted, tested("failed", { failure_class: "step_failed" })],
     infra_failed: [linted, tested("infra_failed", { failure_class: "worker_lost", log_state: "incomplete" })],

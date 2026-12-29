@@ -29,8 +29,8 @@ for (const [name, change] of Object.entries(SCENES)) {
       const record = hostOf(state, books, books.hosts.find(({ id }) => id === books.workers[i]!.id)!);
       if (capacity) assert.equal(record.host.reserved!.cpu_millis, held.cpu_millis, name);
       // What each organization is told adds up to the whole without the jobs of others.
-      const parts = ["acme", "dana"].map((slug) => ownPart(state, books, books.workers[i]!, slug).held_attempts);
-      assert.equal(parts[0]! + parts[1]!, held_attempts - (books.elsewhere[books.workers[i]!.id]?.length ?? 0), name);
+      const parts = Object.keys(state.repositories).map((slug) => ownPart(state, books, books.workers[i]!, slug).held_attempts);
+      assert.equal(parts.reduce((sum, part) => sum + part, 0), held_attempts - (books.elsewhere[books.workers[i]!.id]?.length ?? 0), name);
     }
   });
 }
