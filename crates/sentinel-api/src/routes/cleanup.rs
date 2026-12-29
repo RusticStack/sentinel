@@ -115,7 +115,8 @@ fn counted<T>(
     let _turn = state.previews.take(whose).ok_or_else(|| {
         err(
             ErrorCode::RateLimited,
-            "another count of what would be deleted is still running; retry",
+            // Whose count it waits for may be another organization's, which nobody is told of.
+            "this cannot be counted just now; retry",
         )
         .with_detail("retry_after_ms", 1_000)
     })?;

@@ -87,12 +87,16 @@ pub fn sample(
     stop: u64,
     now: UnixMillis,
 ) -> Result<Option<Forecast>> {
+    // A file system that cannot be measured has everything free, and one such hour would make a trend.
+    let Ok(measured) = i64::try_from(free) else {
+        return Ok(None);
+    };
     let hour = now.0 / HOUR_MS;
     // Hours to come are left by a clock that was ahead.
     tx.prepare_cached("DELETE FROM storage_free WHERE hour <= ?1 OR hour > ?2")?
         .execute(params![hour - HOURS_KEPT, hour])?;
     tx.prepare_cached("INSERT OR IGNORE INTO storage_free(hour, free_bytes) VALUES(?1, ?2)")?
-        .execute(params![hour, free as i64])?;
+        .execute(params![hour, measured])?;
     let Some(forecast) = forecast(tx, free, stop, now)?.filter(|f| f.is_near(now)) else {
         return Ok(None);
     };
@@ -207,6 +211,22 @@ mod tests {
         let daily = hours(168, |h| if h % 24 < 6 { 80 * GIB } else { 100 * GIB });
         let found = judge(&daily, 100 * GIB, 4 * GIB, at(167));
         assert!(found.is_none_or(|f| !f.is_near(at(167))), "{found:?}");
+    }
+
+    #[test]
+    fn hours_without_a_figure_make_no_trend() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("db"), Durability::Normal).unwrap();
+        for hour in 0..48 {
+            let free = if hour < 40 { 100 * GIB } else { u64::MAX };
+            let told = store
+                .writer()
+                .write(move |tx| sample(tx, None, free, 0, at(hour)))
+                .unwrap();
+            assert_eq!(told, None);
+        }
+        let found = store.read(|c| forecast(c, 100 * GIB, 0, at(48))).unwrap();
+        assert_eq!(found, None);
     }
 
     #[test]
