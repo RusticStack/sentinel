@@ -26,7 +26,7 @@ export default async function ActivityPage({ params, searchParams }: PageProps<"
   const [{ slug }, { before }] = await Promise.all([params, searchParams]);
   return (
     <OrganizationPage slug={slug} section="activity" title="Activity" facts="Who stopped work or ran it again." skeleton={<TableSkeleton label="Reading the activity" rows={12} columns={4} />}>
-      <Events slug={slug} from={beforeOf(before)} />
+      {() => Events({ slug, from: beforeOf(before) })}
     </OrganizationPage>
   );
 }

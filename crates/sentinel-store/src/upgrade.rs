@@ -69,6 +69,18 @@ fn inspect_as(path: &Path, binary: u32) -> Result<Inspection> {
     })
 }
 
+/// Whether another build gave its schema the number this database has.
+fn differs(path: &Path, inspection: &Inspection, migrations: &[&str]) -> Result<bool> {
+    if inspection.database == 0 || inspection.newer() {
+        return Ok(false);
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    Ok(!schema::is_ours(&conn, inspection.database, migrations)?)
+}
+
 pub fn snapshot_path(database: &Path, version: u32) -> PathBuf {
     let mut name = database.as_os_str().to_owned();
     name.push(format!(".v{version:03}"));
@@ -107,6 +119,11 @@ fn open_with(
 ) -> Result<(Store, Option<PathBuf>)> {
     let owner = Store::own(path)?;
     let inspection = inspect_as(path, migrations.len() as u32)?;
+    if differs(path, &inspection, migrations)? {
+        return Err(Error::SchemaDiffers {
+            database: inspection.database,
+        });
+    }
     let mut snapshot = None;
     if inspection.upgrades() {
         let dest = snapshot_path(path, inspection.database);
@@ -221,6 +238,14 @@ pub fn preflight(data_dir: &Path) -> Result<Preflight> {
             .to_string(),
         );
     }
+    if differs(&path, &inspection, schema::MIGRATIONS)? {
+        blocking.push(
+            Error::SchemaDiffers {
+                database: inspection.database,
+            }
+            .to_string(),
+        );
+    }
     if inspection.integrity != "ok" {
         blocking.push(format!(
             "the database fails its integrity check: {}",
@@ -248,6 +273,9 @@ pub fn preflight(data_dir: &Path) -> Result<Preflight> {
         copy,
     })
 }
+
+#[cfg(test)]
+mod filled;
 
 #[cfg(test)]
 mod tests {
@@ -383,6 +411,38 @@ mod tests {
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert!(snapshots(&path).is_empty());
+    }
+
+    #[test]
+    fn a_database_of_a_build_with_another_baseline_is_refused_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ran(dir.path(), &[FIRST]);
+        let edited = format!("{FIRST} CREATE TABLE added(id INTEGER) STRICT;");
+        let before = std::fs::read(&path).unwrap();
+        for release in [&[&*edited] as &[&str], &[&*edited, SECOND]] {
+            assert_matches!(
+                open_with(&path, Durability::Normal, release).err(),
+                Some(Error::SchemaDiffers { database: 1 })
+            );
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(snapshots(&path).is_empty());
+        open_with(&path, Durability::Normal, &[FIRST, SECOND]).unwrap();
+        assert_eq!(rows(&path), 1);
+
+        // The check before an upgrade says it too.
+        let real = tempfile::tempdir().unwrap();
+        let path = real.path().join(crate::METADATA_FILE);
+        open_upgrading(&path, Durability::Normal).unwrap();
+        assert_eq!(preflight(real.path()).unwrap().blocking, [""; 0]);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE added(id INTEGER) STRICT;")
+            .unwrap();
+        let started = std::time::Instant::now();
+        let report = preflight(real.path()).unwrap();
+        println!("preflight {:?}", started.elapsed());
+        assert!(report.blocking[0].contains("development build"));
     }
 
     #[test]

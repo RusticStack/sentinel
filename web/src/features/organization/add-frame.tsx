@@ -20,7 +20,7 @@ export async function AddFrame({ slug, git = false, children }: { slug: string; 
         ]}
         page="Add"
       />
-      <PageHead title={`Add repositories to ${slug}`} facts={git ? "From any server that Git can read over HTTPS or SSH." : "The ones GitHub shows this deployment's App, the newest push first."} />
+      <PageHead title={`Add repositories to ${slug}`} facts={git ? "From any server that Git can read over HTTPS or SSH." : "The ones GitHub shows the App, the newest push first."} />
       <div className="flex px-(--gutter) pb-4">
         <Segments
           label="Where the repository is"

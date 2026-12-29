@@ -218,6 +218,7 @@ impl Deployment {
 struct Sim {
     held: Mutex<Vec<AttemptId>>,
     jobs: Mutex<Vec<JobId>>,
+    taken: Mutex<Option<Offer>>,
     offers: Mutex<Vec<Offer>>,
     renewed: AtomicI64,
 }
@@ -227,6 +228,7 @@ impl Sim {
         Arc::new(Sim {
             held: Mutex::new(Vec::new()),
             jobs: Mutex::new(Vec::new()),
+            taken: Mutex::new(None),
             offers: Mutex::new(Vec::new()),
             renewed: AtomicI64::new(0),
         })
@@ -237,8 +239,13 @@ impl Executor for Sim {
     fn offered(&self, offer: &Offer) -> bool {
         self.held.lock().unwrap().push(offer.attempt);
         self.jobs.lock().unwrap().push(offer.job);
-        self.offers.lock().unwrap().push(offer.clone());
+        *self.taken.lock().unwrap() = Some(offer.clone());
         true
+    }
+    fn accepted(&self, _: AttemptId) {
+        // Only now does the controller know that the attempt is held here, and what is reported before is stale.
+        let taken = self.taken.lock().unwrap().take();
+        self.offers.lock().unwrap().extend(taken);
     }
     fn stop(&self, attempt: AttemptId) {
         self.held.lock().unwrap().retain(|a| *a != attempt);

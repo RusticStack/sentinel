@@ -8,7 +8,7 @@ Every event is stored before it is acknowledged. Sentinel then reads the pipelin
 |---|---|---|---|
 | [GitHub App](github-app.md) | Signed webhook | yes | yes |
 | [Git hook](#the-git-hook) on your own server | `POST /api/v1/intake/{repo}` with the repository's hook secret | no | yes |
-| [Polling](#ref-polling) | Sentinel asks the server | no | no |
+| [Polling](#ref-polling) | Sentinel asks the server | no | yes |
 
 An event delivered twice makes one run. Deleting a branch or tag starts nothing.
 
@@ -79,7 +79,6 @@ Where no hook can be installed, Sentinel can ask the Git server which branches a
 
 - The first look only records where everything stands. After that, each new, moved or deleted ref is an event like any other.
 - A push that is overtaken by another before the next look is never seen.
-- Runs from polling get no secrets, because nobody proved who pushed.
 - A server that lists more than 4,096 refs is refused.
 - After a failure the interval doubles, up to 15 minutes, until a look succeeds. The repository's source shows the last error.
 
@@ -91,7 +90,7 @@ Deliveries are handled oldest first, eight at a time, at most two of one tenant 
 
 **Order.** Events can arrive late or out of order. A push whose commit is already contained in what last ran for that branch is `superseded` and does not run, so an old push never cancels the run of a newer one. A force-push back to an older commit runs when it starts from the commit that ran last.
 
-**Faults.** When a Git server, GitHub or an image registry does not answer, the delivery is tried again with growing pauses, eight times, and then fails as `resolution_attempts`.
+**Faults.** When a Git server or GitHub does not answer, the delivery is tried again with growing pauses, eight times, and then fails as `resolution_attempts`. For an image registry that does not answer or limits requests it waits up to 6 hours ([images](pipeline-schema.md#images)); a schedule does too, until its next occurrence takes over. `detail` says what it waits for, `next_attempt_ms` when it is looked at again.
 
 **Several pipelines.** Each [named pipeline](pipeline-schema.md#named-pipelines) that wants the event gets its own run. If some cannot run, the others do; the delivery is dispatched with the reason `pipelines_refused` and one failed check names those that were refused.
 
@@ -100,6 +99,8 @@ Deliveries are handled oldest first, eight at a time, at most two of one tenant 
 GitHub sends a webhook for what a job does with its [GitHub token](pipeline-schema.md#github-token-permissions), as for a person's push. So that a job cannot start itself for ever, a push, tag or pull request made with a token of the repository's App starts no run **on a ref where jobs may write**: the reason is `own_token`, and no check is published. On every other ref it runs as usual, but that run gets no token that writes, so the chain ends there.
 
 With the default refs this means: a commit or tag that a job pushes to the default branch runs nothing, and a pull request that a job opens is tested. Publish from the job that makes the tag, not from a pipeline that waits for it. The rule goes by the App's bot account, so it holds for all tokens of the App and for nobody else's.
+
+A push that [polling](#ref-polling) found names no author. If one of its jobs has `contents: write` on such a ref, Sentinel asks GitHub who pushed. For tags GitHub does not say, so the pipeline is refused as `pusher_unknown`.
 
 ### Why did nothing run?
 
@@ -110,10 +111,11 @@ A delivery is `dispatched`, `ignored` (understood, nothing to do) or `failed`. I
 | `no_pipeline` | There is no pipeline file at that commit. [Add one](sources.md#the-first-pipeline) |
 | `pipeline_invalid` | The file does not compile; the detail says where |
 | `no_trigger` | No pipeline's `on:` names this event or branch |
-| `image_unresolved` | An image is not in its registry, or the registry did not answer for about a minute ([images](pipeline-schema.md#images)) |
+| `image_unresolved` | An image is not in its registry, or the registry gave no answer for 6 hours ([images](pipeline-schema.md#images)) |
 | `artifact_class_unknown` | The pipeline names an artifact class the deployment does not have |
 | `app_permission` | A job declares a permission the GitHub App does not have; the detail says how to [grant it](github-app.md#let-jobs-write) |
 | `own_token` | A job did this with its token ([loops](#what-a-job-does-with-its-token)) |
+| `pusher_unknown` | Polling found a tag, and a job has `contents: write`. Let GitHub send its events to the controller, or start the run by hand |
 | `fork_pr`, `merge_unavailable` | See [pull requests](#pull-requests) |
 | `duplicate`, `superseded` | This push, or a newer one that contains it, already ran |
 | `merge_group_duplicate`, `merge_group_merged`, `merge_group_destroyed` | The group already has a run, or is gone |

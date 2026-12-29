@@ -170,6 +170,12 @@ fn check(
             packages: packages::of(layout).map_or_default(|p| vec![p.ssh]),
         });
     }
+    if !packages::has_library(layout, "libatomic.so.1") {
+        lacks.push(Lack {
+            name: "libatomic, which the web interface's Node needs",
+            packages: packages::of(layout).map_or_default(|p| vec![p.atomic]),
+        });
+    }
     if args.caddy && !packages::has(layout, "caddy") {
         lacks.push(Lack {
             name: "Caddy",
@@ -283,7 +289,7 @@ fn report(layout: &Layout, site: &Site, caddy: bool) -> Result<()> {
         say(
             "proxy",
             format_args!(
-                "yours to set up: {name} has to lead to {API} and {WEB}. {} has it for Caddy and for nginx; the one for Caddy is:",
+                "yours to set up: {name} has to lead to {API} and {WEB}. {} has it for Caddy, for nginx and for the proxy of Coolify; the one for Caddy is:",
                 layout.conf.join("proxy").display()
             ),
         );

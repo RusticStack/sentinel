@@ -32,7 +32,9 @@ const STATES: Record<AnyState, [look: Look, label?: string]> = {
 /** A state this version does not know is shown by its own name rather than as something it is not. */
 export const lookOf = (state: string): Look => STATES[state as AnyState]?.[0] ?? "queued";
 
-export function stateLabel(state: string): string {
+/** `how` it ended says more of a failure that is allowed: "Out of memory, allowed". */
+export function stateLabel(state: string, how?: string): string {
+  if (how && lookOf(state) === "allowed") return `${stateLabel(how)}, allowed`;
   const label = STATES[state as AnyState]?.[1] ?? words(state);
   return label.charAt(0).toUpperCase() + label.slice(1);
 }
@@ -54,6 +56,8 @@ export const TONE: Record<Look, string> = {
 };
 
 export const isFailure = (state: string) => ["failed", "timed-out", "infra"].includes(lookOf(state));
+/** Something in it failed, also when the pipeline allows that: there is an error to show. */
+export const hasError = (state: string) => isFailure(state) || lookOf(state) === "allowed";
 export const isLive = (state: string) => ["preparing", "running"].includes(lookOf(state));
 /** Nothing will happen to it any more. */
 export const isOver = (state: string) => ["passed", "allowed_failure", "failed", "timed_out", "infra_failed", "canceled", "skipped"].includes(state);

@@ -2,7 +2,7 @@
 import type { LogStep } from "../features/logs/document.ts";
 import type { Given, Spot } from "../features/logs/store.ts";
 import type { Loaded } from "./loaded.ts";
-import type { Artifacts, AttemptCaches, AttemptId, AttemptSteps, JobId, LogOutline, Pipeline, RepositoriesSummary, RunHistogram, RunId, RunPage, RunSnapshot } from "./types.ts";
+import type { Artifacts, AttemptCaches, AttemptId, AttemptSteps, JobId, LogOutline, Pipeline, RepositoriesSummary, RunHistogram, RunId, RunPage, RunSnapshot, Summaries } from "./types.ts";
 import type { FlakyTests, Queue, Workers } from "./work.ts";
 
 interface OfAttempt<T> {
@@ -62,6 +62,7 @@ export function openingPath(run: RunId, query: { view?: "summary" | "job"; job?:
 /** What the summary of a run shows beside the run and its plan. */
 export interface RunDetails {
   artifacts: Loaded<Artifacts>;
+  summaries: Loaded<Summaries>;
   /** Of the first jobs that failed, timed out or could not run. */
   steps: OfAttempt<AttemptSteps>[];
   /** Of the first jobs that have settled. */

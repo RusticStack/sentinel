@@ -88,8 +88,7 @@ curl -N -H "authorization: Bearer $TOKEN" https://ci.example.com/api/v1/runs/run
 
 ```json
 {
-  "pipeline": "schema: 1\non: [manual]\njobs: ...",
-  "source": { "repo": "https://github.com/acme/app.git", "sha": "<full commit>", "ref": "refs/heads/main" },
+  "source": { "ref": "main" },
   "inputs": { "environment": "staging" }
 }
 ```
@@ -126,7 +125,8 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 |---|---|---|
 | `GET /runs?tenant&repository&state&branch&mine&event&author&include&after&limit` | signed in | The newest runs you may read → `{runs, next}`. `tenant=acme` keeps to one organization (`not_found` when you have no part in it), `repository=acme/app` to one repository; `state` is `pending`, `active`, `passed`, `allowed_failure`, `failed`, `infra_failed`, `timed_out`, `canceled` or `skipped`; `branch` is the base branch for pull requests; `mine=1` instead of it: those you caused; `event` is the run's `trigger`, and `author` its `author`, both exactly. `include=jobs` adds each job's times, `include=failure` why it failed (needs `logs:read`). `limit` to 500 |
 | `GET /tenants/{slug}/repos/{name}/runs?ref\|pr\|sha&after&limit` | read | The same for one repository, by one of a ref, a pull request number or the start of a commit (7 digits or more) |
-| `POST /tenants/{slug}/repos/{name}/runs` | run, `runs:write` | Start a run: `{pipeline, source: {repo, sha, ref}, name?, inputs?, fresh?}` → `201` and the run. `name` picks one of several pipelines; `fresh` reuses no [results](cache.md#reuse-the-result-of-a-whole-job). The pipeline must not use secrets (`manual_run_secrets`) |
+| `POST /tenants/{slug}/repos/{name}/runs` | run, `runs:write` | Start a run: `{source?: {ref?, sha?}, name?, inputs?, fresh?}` → `201` and the run. It runs the pipeline file of the newest commit of `ref` (else of the default branch), or of `sha`, which must be on that ref; the file needs `manual` in `on`. With `pipeline`, it runs that text instead, and `source` needs `repo` and `sha`; its jobs get no [secrets](secrets.md#which-runs-get-secrets) and no [GitHub token](pipeline-schema.md#github-token-permissions), and one that names any is refused (`pipeline_sent_along`). `name` picks one of several pipelines; `fresh` reuses no [results](cache.md#reuse-the-result-of-a-whole-job). |
+| `GET /tenants/{slug}/repos/{name}/start?branch` | run, `runs:write` | What can be started by hand at the tip of a branch, the default one if none is named: `{branches, branch, state, pipelines, source}`. Each of `pipelines` has `manual` and its [inputs](pipeline-schema.md#inputs) with type, bounds, default and description. Give `source` back to `POST …/runs` and the run is of exactly that commit. `409` reasons: `no_branch`, `no_source`, `refused`, `too_large` |
 | `GET /runs/{id}` | read | The run and its jobs, [below](#a-run) |
 | `GET /runs/{id}/events?since` | read | Event stream |
 | `GET /events?tenant` | signed in | Event stream of what changed in the lists, for everything you may read or one organization |
@@ -136,7 +136,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 | `POST /runs/{id}/cancel` | run, `runs:write` | Cancel all of it |
 | `POST /jobs/{id}/cancel` | run, `runs:write` | → `terminal`, `requested` or `alreadyterminal` |
 | `POST /jobs/{id}/rerun` | run, `runs:write` | A new attempt of a finished job. Jobs after it that were skipped are decided again. `conflict` while it runs |
-| `POST /runs/{id}/rerun` | run, `runs:write` | `{"jobs": "failed"}`: every job that failed, timed out or lost its worker → `{run, jobs}`; `conflict` with `nothing_failed` |
+| `POST /runs/{id}/rerun` | run, `runs:write` | `{"jobs": "failed"}`: every job that failed, timed out or lost its worker → `{run, jobs}`; `conflict` with `nothing_failed`. `{"jobs": "all"}`: every job of a finished run, at the same commit; `conflict` with `not_whole` when it was canceled |
 
 #### A run
 
@@ -150,22 +150,22 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
   "finished_ms": 1767000093000, "usual_ms": 88000,
   "jobs": [{
     "id": "job_...", "name": "test", "state": "failed", "terminal": true, "failure_class": "command_failed", "skip_reason": null,
-    "attempt": "att_...", "fence": 1, "log_state": "complete", "worker": { "id": "wrk_...", "name": "build-1" },
+    "attempt": "att_...", "attempt_number": 1, "earlier": [], "fence": 1, "log_state": "complete", "worker": { "id": "wrk_...", "name": "build-1" },
     "timestamps": { "queued_ms": 1767000000000, "leased_ms": 1767000001200, "running_ms": 1767000003000,
                     "terminal_ms": 1767000093000 },
-    "lost": [], "outputs": {}, "lock_wait": null, "failure_pending": false,
+    "outputs": {}, "lock_wait": null, "failure_pending": false,
     "failure": { "kind": "values", "message": "assertion failed", "test": "parser::empty", "path": "src/parser.rs",
                  "line": 41, "values": [{ "label": "left", "value": "1" }, { "label": "right", "value": "2" }],
-                 "log_line": 212, "end_line": 230, "no_network": null }
+                 "log_line": 212, "end_line": 230, "hint": null }
   }]
 }
 ```
 
 `number` counts the runs of the repository from 1, and is never given twice.
 
-A job goes from `blocked` (waits for others) or `queued` through `offered`, `leased`, `preparing`, `running` and `finalizing` to its end. `allowed_failure` is the end of a job or a run in which something failed that [may](pipeline-schema.md#allowed-failures); with a `failure_class` the job itself failed, without one a step did. A rerun gives it a new `attempt` and raises `fence`. `skip_reason` says why a skipped job did not run: `paths` (no file changed that it is about), `condition` (its `if` was false), `dependency` (a job it needs did not pass) or `canceled`. `lost` lists the attempts that an infrastructure fault ended and that the job [ran again after by itself](pipeline-schema.md#running-again-after-a-fault-repeatable), as `{attempt, failure_class}`. `usual_ms` is the median of the last passed runs of the kind. `subject`, `author` and the failure are text from outside. `actor` is there on runs a Sentinel account started.
+A job goes from `blocked` (waits for others) or `queued` through `offered`, `leased`, `preparing`, `running` and `finalizing` to its end. `allowed_failure` is the end of a job or a run in which something failed that [may](pipeline-schema.md#allowed-failures); with a `failure_class` the job itself failed, without one a step did. `attempt` is the one a worker holds or that ended the job, and null while the job waits. A rerun gives it a new one and raises `fence`, and so does an infrastructure fault that the job [ran again after by itself](pipeline-schema.md#running-again-after-a-fault-repeatable). `attempt_number` counts from 1; while the job waits it is the number the next attempt will have. `earlier` lists the attempts before it, newest first and at most 20, as `{attempt, number, state, failure_class, started_ms, finished_ms, started_by}`. `started_by` is there, for a job and for an earlier attempt, when an account ran the job again to get that attempt: `{user_id, display_name}`, without a name once the account has left the organization. `skip_reason` says why a skipped job did not run: `paths` (no file changed that it is about), `condition` (its `if` was false), `dependency` (a job it needs did not pass) or `canceled`. `usual_ms` is the median of the last passed runs of the kind. `subject`, `author` and the failure are text from outside. `actor` is there on runs a Sentinel account started.
 
-`failure` is a short account of why the job failed; `failure_pending` is true for the moment until the log was read. `kind` is `values` (compared values are known), `message` (an error was recognized) or `output` (only the log is there). `log_line` is the line that states the error, counted from 1, and null when no line does; `end_line` is where the step's output stopped. A line counts as the error only when it has a form that shells, compilers and build tools use for one, among the last 20 lines of a step that failed by its exit code. `group` is equal for failures that look the same. `no_network` is null, or a sentence that says the job had no network and what to write to give it one: when a step failed by its exit code on a worker without network for jobs, and one of its last 20 lines says that a name or a network could not be reached. It is a hint beside the failure and changes nothing else. `GET /attempts/{id}/failure` and `…/evidence` have it at the top level, and the command line prints it.
+`failure` is a short account of why the job failed; `failure_pending` is true for the moment until the log was read. `kind` is `values` (compared values are known), `message` (an error was recognized) or `output` (only the log is there). `log_line` is the line that states the error, counted from 1, and null when no line does; `end_line` is where the step's output stopped. A line counts as the error only when it has a form that shells, compilers and build tools use for one, among the last 20 lines of a step that failed by its exit code. `group` is equal for failures that look the same. `hint` is null, or a sentence that says what the job lacked and what to write to give it that. It is there when a step failed by its exit code and one of its last 20 lines says that a name or a network could not be reached, on a worker without network for jobs, or that the system cannot be written, in a container. It is a hint beside the failure and changes nothing else. `GET /attempts/{id}/failure` and `…/evidence` have it at the top level, and the command line prints it.
 
 ### Logs and failures
 
@@ -178,6 +178,7 @@ These need `logs:read` and read access.
 | `GET /attempts/{id}/logs/search?q&after&carry&limit` | Lines with this exact text, 4 MiB of log per request. While `complete` is false, continue with `next_after` as `after` and `next_carry` as `carry` |
 | `GET /attempts/{id}/logs/outline?points` | How the log grew over time, for a scroll bar → `points: [[seq, line, bytes, at_ms, step]]` |
 | `GET /attempts/{id}/failure?budget&limit&after\|cursor` | Why it failed, in at most 8 KiB unless `budget` says otherwise (to 64 KiB): the failed step, errors found in the output and in report files, the end of the log (`sentinel.failure/1`). Report files need `artifacts:read` too |
+| `GET /runs/{id}/summaries?job&format&budget` | What the steps [wrote about themselves](pipeline-schema.md#summaries) → `{jobs: [{job, name, attempt, bytes, steps: [{index, id, bytes, markdown}]}]}`, of each job its last attempt. `format=html` gives `html` instead, which has no element or address the job could use against its reader. One answer has at most `budget` bytes of Markdown (512 KiB, which is also the most one job may write). A job that does not fit has `steps: null`: ask for it with `job` |
 | `GET /attempts/{id}/evidence?budget` | The same for a coding agent, in [one safe document](#the-evidence-bundle) (`sentinel.evidence/1`) |
 | `GET /attempts/{id}/source` | The lines of code around the place where it failed, at that commit |
 | `GET /tenants/{slug}/repos/{name}/logs/search?q&runs&limit&run&attempt&after&carry` | The same search over the newest runs of a repository (20, at most 100). `next` has the parameters to continue with. `expired_attempts` and `missing_logs` count the jobs it could not search |
@@ -200,7 +201,7 @@ The secrets a job was given are blanked in every log. The bundle also blanks tex
 | `GET /tenants/{slug}/repos/{name}/compare?base&head` | read | Two attempts of the same job side by side, and the difference |
 | `GET /tenants/{slug}/repos/{name}/flakes?days&limit` | read | [Flaky tests](flaky-tests.md), worst first |
 | `GET /runs/histogram?tenant&since_ms&buckets&repository` | signed in | How many runs were created over time, by state; at most 7 days. `tenant` and `repository` as in `GET /runs` |
-| `GET /repositories/summary?tenant&limit` | signed in | The repositories with the newest runs: state of the default branch, recent results, usual duration. `tenant` as in `GET /runs` |
+| `GET /repositories/summary?tenant&q&order&after&limit` | signed in | The repositories: state of the default branch, recent results, usual duration → `{repositories, total, next}`. Those with the newest runs come first; `limit` is 12, at most 100, and `next` goes back as `after`. `q` is a part of `organization/name`. `tenant` as in `GET /runs`. With `order=standing` those whose default branch fails come first, and the answer counts all of them: `standing` those that were asked for, `organizations` every organization of the reader, each `{failing, not_failing, none, unread}`. `none` has no finished run, `unread` are those behind the 2,000 last used |
 | `GET /repositories/{id}` | read | One of them |
 
 ### Artifacts
@@ -260,7 +261,7 @@ Needs `secrets:metadata` to read and `secrets:write` to change. A value is never
 
 | Route | |
 |---|---|
-| `GET /tenants/{slug}/secrets?repo&after&limit` | Names, versions and dates; `updated_by`, the display name of who set the current version; `last_used_ms`, when a job was last given the secret, or null for never |
+| `GET /tenants/{slug}/secrets?repo&after&limit` | Names, versions and dates; `repositories`, `all` or `chosen`, null for a repository's own; `updated_by`, the display name of who set the current version; `last_used_ms`, when a job was last given the secret, or null for never |
 | `GET /tenants/{slug}/secrets/{name}?repo` | One of them |
 | `PUT /tenants/{slug}/secrets/{name}?repo` | The value as the raw body. `If-Match` has the current version, `0` to create |
 | `DELETE /tenants/{slug}/secrets/{name}?repo` | Also with `If-Match`; destroys every version |
@@ -268,7 +269,8 @@ Needs `secrets:metadata` to read and `secrets:write` to change. A value is never
 | `POST /tenants/{slug}/secrets/{name}/versions/{version}/revoke?repo` | Destroy one version |
 | `GET /tenants/{slug}/secrets/{name}/allow?after&limit` | The repositories that may use the organization's secret |
 | `PUT\|DELETE /tenants/{slug}/secrets/{name}/allow?repo` | Allow one, or stop. Org admin |
-| `GET /tenants/{slug}/secret-bindings?repo&after&limit` | Which job and step gets what |
+| `PUT /tenants/{slug}/secrets/{name}/reach` | `{repositories: "all"}`: every repository of the organization, also one added later. `{repositories: "chosen", keep?}`: only those on the list, which starts with all there are now if `keep`, else empty. Org admin |
+| `GET /tenants/{slug}/secret-bindings?repo&after&limit` | Which job and step gets what. `from_organization` names the organization's secrets for all repositories, which every job gets that names one |
 | `PUT\|DELETE /tenants/{slug}/secret-bindings/{name}?repo&job&step` | Bind, or remove. `PUT` takes `{from_tenant?, override_tenant?}` |
 
 `PUT`, `DELETE` and import of a secret need an `Idempotency-Key`. A version that is not current is `conflict`.
@@ -321,11 +323,11 @@ Org admin, unless marked.
 | `GET /tenants/{slug}/members/{user}/access?after&limit` | Also the member, about themselves (`me`): the repositories they may use → `{user, role, repositories: [{name, access, may, source}], next}` |
 | `PUT\|DELETE /tenants/{slug}/members/{user}` | `{role}`: `reader`, `operator` or `admin` (step-up). `{user}` is a `usr_` id, or the name of somebody who is a member already |
 | `PUT /tenants/{slug}/membership-source` | `{source: "github"}` or `"app"`: [follow GitHub](accounts.md#take-the-members-from-github). Step-up |
-| `GET /tenants/{slug}/invitations` | |
-| `POST /tenants/{slug}/invitations` | `{email, role?, expires_in_secs?}`; the answer has a `token` to pass on when no mail is sent, and `sign_in_code` for `/invitations/accept?organization={sign_in_code}#token={token}`, null without an App of its own. Step-up for `admin` |
+| `GET /tenants/{slug}/invitations` | `repositories` says what it opens: `{all, count, names, access}`, with the first five names, or null |
+| `POST /tenants/{slug}/invitations` | `{email, role?, repositories?, access?, expires_in_secs?}`; `repositories` is `"all"`, which means all there are when the person joins, or up to 1,000 names, and `access` what they may do there, `["read"]` unless stated; the answer has a `token` to pass on when no mail is sent, and `sign_in_code` for `/invitations/accept?organization={sign_in_code}#token={token}`, null without an App of its own. Step-up for `admin` |
 | `DELETE /tenants/{slug}/invitations/{inv}` | |
 | `POST /tenants/{slug}/service-accounts` | `{name, role?}` → `{user, name, role}`. Step-up |
-| `PUT /tenants/{slug}/service-accounts/{usr}/repos/{name}` | `{access}`, any of `read`, `run` and `secrets` → `{user, repo, access}`. Step-up |
+| `PUT /tenants/{slug}/service-accounts/{usr}/repos/{name}` | `{access}`, any of `read`, `run`, `publish` and `secrets` → `{user, repo, access}`. Step-up |
 | `POST /tenants/{slug}/service-accounts/{usr}/grants` | `{name, scope, repo?, expires_in_ms?}` → `{grant, refresh_token, expires_ms, scope}`, the token once. Step-up |
 | `GET /tenants/{slug}/service-accounts/{usr}/grants` | |
 | `GET /tenants/{slug}/storage?days` | Use against the quota, by kind and repository, over time, what is largest and what expires soon |
@@ -336,6 +338,8 @@ Org admin, unless marked.
 | `POST /tenants/{slug}/github/app/manifest` | `{owner, public?, jobs_write?}` → what to send to GitHub for an App of its own. Step-up |
 | `DELETE /tenants/{slug}/github/app` | Forget its own App. Step-up |
 | `POST /tenants/{slug}/github/app/sign-in-address` | Renew the address at which its people sign in with GitHub. Step-up |
+| `GET /tenants/{slug}/github/app/installation` | The account its own App is installed on: `{account}`, `null` when there is none |
+| `POST /tenants/{slug}/github/app/installation` | Connect that installation, for a browser session. Step-up |
 | `POST /tenants/{slug}/github/installation-url` | → `{install_url, expires_ms}`, for a browser session |
 
 ### Workers and queue
@@ -389,6 +393,7 @@ Platform admin.
 | `GET /admin/pools` | `shares` has the share of each organization that has one |
 | `POST /admin/pools` | `{name, kind: "shared"}` or `{name, kind: "dedicated", tenant}` |
 | `PUT\|DELETE /admin/pools/{pool}/grants/{slug}` | Open a shared pool to an organization, or close it. `PUT` takes `{cpu_millis, memory_bytes, disk_bytes}` for a [share](tenancy.md#give-each-a-share), or `{}` |
+| `PUT /admin/pools/{pool}/shares` | `{shares: {"{slug}": {cpu_millis, memory_bytes, disk_bytes}}}` gives every organization of the pool its share at once. It names all of them; `{}` takes all shares away |
 | `GET /admin/workers?pool` | Every machine with its limits, size and version |
 | `GET /admin/workers/{wrk}/policy` | Limits you set, what it reports, what it is offered |
 | `PUT /admin/workers/{wrk}/policy` | `{cpu_millis?, memory_bytes?, disk_bytes?, priority?}` replaces all of it. Step-up |

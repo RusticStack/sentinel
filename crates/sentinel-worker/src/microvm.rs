@@ -49,7 +49,7 @@ use sentinel_protocol::{
 
 use crate::{
     Error, Result,
-    outputs::{Unread, Violation},
+    outputs::{Contents, Unread, Violation},
     podman::{Exit, Limits, Mount, Network, Store, Terminated, WORKSPACE_MOUNT},
     process,
 };
@@ -75,6 +75,8 @@ const JAIL_CONFIG: &str = "/vm.json";
 const JAIL_SNAPSHOT: &str = "/snap";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(60);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bytes a guest has to stream for a second more of the worker's patience. A disk it can use streams many times that.
+const LEAST_STREAM_RATE: u64 = 256 << 10;
 const IMAGE_BUILD_TIMEOUT: Duration = Duration::from_secs(900);
 /// Memory the VMM process needs beyond the guest's RAM, in the scope's cap.
 const VMM_OVERHEAD: u64 = 256 << 20;
@@ -169,7 +171,15 @@ pub fn scope_name(root: &Path, attempt: AttemptId) -> String {
 }
 
 fn systemctl_user(program: &OsStr, args: &[&str]) -> io::Result<std::process::Output> {
-    Command::new(program).arg("--user").args(args).output()
+    systemd_user(program).args(args).output()
+}
+
+/// A tool of systemd's, for the account's own manager. Each of them reports its exit to a notify socket it finds, and
+/// systemd complains in the worker's journal about every message that is not the worker's.
+fn systemd_user(program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command.env_remove("NOTIFY_SOCKET").arg("--user");
+    command
 }
 
 // ---------------------------------------------------------------- initramfs
@@ -243,7 +253,7 @@ fn cpio_entry(out: &mut Vec<u8>, ino: &mut u32, name: &str, mode: u32, data: &[u
 
 // ---------------------------------------------------------------- images
 
-/// A job image as the guest sees it: its root file system and the environment `podman exec` would add.
+/// A job image as the guest sees it: its root file system and the environment a container of it would start with.
 #[derive(Clone, Debug)]
 pub struct GuestImage {
     pub rootfs: PathBuf,
@@ -603,13 +613,7 @@ fn build_image(
     let mut inspect = crate::podman::podman_in(store);
     let image = store.image(image);
     inspect.args(["image", "inspect", "--format", INSPECT_FORMAT, "--", &image]);
-    let inspected = process::run_canceled(
-        inspect,
-        deadline,
-        "podman image inspect",
-        None,
-        Some(cancel),
-    )?;
+    let inspected = process::run_canceled(inspect, deadline, "podman image inspect", Some(cancel))?;
     if !inspected.success() {
         return Err(Error::Preparation(format!(
             "image inspect: {}",
@@ -637,7 +641,7 @@ fn build_image(
     build
         .args(["unshare", "sh", "-c", &script, "sh", &inspected.id])
         .arg(&tmp);
-    let built = process::run_canceled(build, deadline, "guest image build", None, Some(cancel));
+    let built = process::run_canceled(build, deadline, "guest image build", Some(cancel));
     match built {
         Ok(built) if built.success() => {}
         Ok(built) => {
@@ -887,6 +891,8 @@ fn connect(socket: &Path, deadline: Instant, alive: &mut dyn FnMut() -> bool) ->
                 other => return Err(io::Error::other(format!("agent answered {other:?}"))),
             }
             stream.set_read_timeout(None)?;
+            // A guest that reads nothing more would otherwise hold a request, and the job's place, for good.
+            stream.set_write_timeout(Some(CONTROL_TIMEOUT))?;
             let (tx, rx) = mpsc::sync_channel(REPLY_FRAMES);
             let mut reader = BufReader::with_capacity(agent::CHUNK, stream.try_clone()?);
             thread::Builder::new()
@@ -933,7 +939,11 @@ impl Client {
             .writer
             .lock()
             .map_err(|_| Error::Runtime("agent writer".into()))?;
-        agent::write(&mut *w, request).map_err(Error::Io)
+        agent::write(&mut *w, request).map_err(|error| {
+            // Part of a frame may be out, and nothing can follow it.
+            let _ = w.shutdown(std::net::Shutdown::Both);
+            Error::Io(error)
+        })
     }
 
     /// The next reply that is not output of an earlier command (late output after its `Exited` is dropped).
@@ -1046,23 +1056,12 @@ impl Client {
     /// The bytes of the file `name` in the guest's `guest_root`, at most `max` of them, without a file of the host
     /// in between; empty when the guest has no such file. The stream may be as long as `budget`, so that a file far
     /// past `max` is read off and the connection stays usable.
-    fn get_file(
-        &self,
-        guest_root: &str,
-        name: &str,
-        max: usize,
-        budget: u64,
-    ) -> Result<std::result::Result<Vec<u8>, Violation>> {
+    fn get_file(&self, guest_root: &str, name: &str, max: usize, budget: u64) -> Result<Contents> {
         self.get(guest_root, vec![name.to_owned()], |stream| {
             let mut capped = Capped::new(stream, budget);
             let file = archive::read_file(&mut capped, max);
             io::copy(&mut capped, &mut io::sink())?;
-            Ok(match file? {
-                archive::Single::Missing => Ok(Vec::new()),
-                archive::Single::File(bytes) => Ok(bytes),
-                archive::Single::NotAFile => Err(Violation::NotAFile),
-                archive::Single::TooLarge => Err(Violation::FileTooLarge),
-            })
+            Ok(contents(file?))
         })
     }
 
@@ -1085,6 +1084,7 @@ impl Client {
             replies: &replies,
             buf: Vec::new(),
             pos: 0,
+            patience: CONTROL_TIMEOUT,
             ended: false,
             failed: None,
         };
@@ -1096,6 +1096,15 @@ impl Client {
             return Err(Error::Runtime(format!("get {guest_root}: {message}")));
         }
         outcome.map_err(Error::Io)
+    }
+}
+
+fn contents(file: archive::Single) -> Contents {
+    match file {
+        archive::Single::Missing => Ok(Vec::new()),
+        archive::Single::File(bytes) => Ok(bytes),
+        archive::Single::NotAFile => Err(Violation::NotAFile),
+        archive::Single::TooLarge => Err(Violation::FileTooLarge),
     }
 }
 
@@ -1156,6 +1165,9 @@ struct DataIn<'a> {
     replies: &'a mpsc::Receiver<Reply>,
     buf: Vec<u8>,
     pos: usize,
+    /// How long the guest may still keep the worker waiting. Only bytes earn more of it: one that sends a little now
+    /// and then would hold the job's place for days.
+    patience: Duration,
     ended: bool,
     failed: Option<String>,
 }
@@ -1165,13 +1177,18 @@ impl Read for DataIn<'_> {
         if self.pos < self.buf.len() {
             return Ok(self.copy(out));
         }
-        let deadline = Instant::now() + CONTROL_TIMEOUT;
         while self.pos == self.buf.len() {
             if self.ended {
                 return Ok(0);
             }
-            match recv_before(self.replies, deadline) {
+            let asked = Instant::now();
+            let reply = recv_before(self.replies, asked + self.patience);
+            self.patience = self.patience.saturating_sub(asked.elapsed());
+            match reply {
                 Ok(Reply::Data(bytes)) => {
+                    let earned = bytes.len() as u64 * 1000 / LEAST_STREAM_RATE;
+                    self.patience =
+                        (self.patience + Duration::from_millis(earned)).min(CONTROL_TIMEOUT);
                     self.buf = bytes;
                     self.pos = 0;
                 }
@@ -1328,7 +1345,9 @@ pub struct Vm {
     stream_budget: u64,
     /// Keeps image GC off this VM's root file system until the VM is gone.
     _image: Arc<ImageLease>,
-    /// Set once the scope is confirmed stopped and the directory removed, so dropping the handle is then a no-op.
+    /// Set once the scope is confirmed stopped.
+    stopped: AtomicBool,
+    /// Set once the directory is removed too, so dropping the handle is then a no-op.
     gone: AtomicBool,
 }
 
@@ -1398,9 +1417,9 @@ impl Plan<'_> {
         // that, this worker leaves a process no scope names yet ([`stop_vm`]).
         let launching = fs::File::open(net::launch_script(dir))?;
         launching.lock_shared()?;
-        let mut command = Command::new("systemd-run");
+        let mut command = systemd_user("systemd-run");
         command
-            .args(["--user", "--scope", "--quiet", "--collect", "--unit"])
+            .args(["--scope", "--quiet", "--collect", "--unit"])
             .arg(unit)
             .arg(format!("-pCPUQuota={}%", (limits.cpu_millis / 10).max(1)))
             .arg(format!(
@@ -1543,6 +1562,10 @@ impl Plan<'_> {
     ) -> Result<Option<snapshot::Snapshot>> {
         if let Some(snap) = snapshot::open(self.root, name) {
             return Ok(Some(snap));
+        }
+        if !snapshot::leaves_room(crate::spool::free_bytes(self.root), self.shape.mib) {
+            report.fallback = Some("a snapshot would take the disk space jobs need".into());
+            return Ok(None);
         }
         match self.build_snapshot(name) {
             Ok(()) => {
@@ -1866,6 +1889,7 @@ impl Vm {
             writable: Vec::new(),
             stream_budget: stream_budget(limits.disk_bytes.max(1 << 30)),
             _image: guest.lease,
+            stopped: AtomicBool::new(false),
             gone: AtomicBool::new(false),
         };
         let prepared = (|| -> Result<()> {
@@ -1892,7 +1916,7 @@ impl Vm {
             Ok(())
         })();
         if let Err(e) = prepared {
-            let _ = vm.halt();
+            let _ = vm.remove();
             return Err(e);
         }
         Ok(vm)
@@ -2099,6 +2123,26 @@ impl Vm {
         Ok(file?)
     }
 
+    /// The files `names` the job left in the guest directory `mount`, read into memory, at most `max` bytes of each.
+    /// One that is not there is left out.
+    pub fn take_files(
+        &self,
+        mount: &str,
+        names: Vec<String>,
+        max: usize,
+    ) -> Result<Vec<(String, Contents)>> {
+        let count = names.len();
+        self.client.get(&guest_path(mount), names, |stream| {
+            let mut capped = Capped::new(stream, self.stream_budget);
+            let files = archive::read_files(&mut capped, max, count);
+            io::copy(&mut capped, &mut io::sink())?;
+            Ok(files?
+                .into_iter()
+                .map(|(name, file)| (name, contents(file)))
+                .collect())
+        })
+    }
+
     /// Empties the guest's secret directories: nothing a step was given stays for the next one to read.
     pub fn retract_secrets(&self) -> Result<()> {
         self.client.send(&Request::Wipe {
@@ -2165,12 +2209,13 @@ impl Vm {
     }
 
     pub fn destroy(self) -> Result<()> {
-        self.halt()
+        self.remove()
     }
 
-    /// Stops the machine and removes what it ran from; once is enough.
+    /// Stops the machine; once is enough. What it ran from stays, so that files which cannot be removed are never
+    /// mistaken for a machine that still runs.
     pub fn halt(&self) -> Result<()> {
-        if self.gone.load(Ordering::Acquire) {
+        if self.stopped.load(Ordering::Acquire) {
             return Ok(());
         }
         let _ = self.client.send(&Request::Shutdown);
@@ -2186,6 +2231,15 @@ impl Vm {
         let _ = child.wait();
         // A scope that is still running keeps its directory: startup reconciliation finds the VM by it.
         stop_unit(OsStr::new(SYSTEMCTL), &self.unit)?;
+        self.stopped.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn remove(&self) -> Result<()> {
+        if self.gone.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.halt()?;
         fs::remove_dir_all(&self.dir).or_else(|e| {
             if e.kind() == io::ErrorKind::NotFound {
                 Ok(())
@@ -2203,7 +2257,7 @@ impl Vm {
 /// without running destructors (`kill -9`, power loss) leaves the VM to startup reconciliation instead.
 impl Drop for Vm {
     fn drop(&mut self) {
-        let _ = self.halt();
+        let _ = self.remove();
     }
 }
 
@@ -2718,6 +2772,15 @@ fn reconcile_with(systemctl: &OsStr, root: &Path) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_of_systemd_s_does_not_speak_for_the_worker() {
+        let command = systemd_user("systemctl");
+        let removed = command
+            .get_envs()
+            .any(|(name, value)| name == "NOTIFY_SOCKET" && value.is_none());
+        assert!(removed, "{command:?}");
+    }
 
     #[test]
     fn a_start_mode_is_spelled_one_way_in_logs() {
@@ -3880,6 +3943,63 @@ mod tests {
         drop(client);
         agent.join().unwrap();
         assert!(sent.load(Ordering::Relaxed) < FLOOD);
+    }
+
+    #[test]
+    fn a_guest_that_streams_a_little_now_and_then_uses_the_patience_up() {
+        const PATIENCE: Duration = Duration::from_millis(400);
+        const FRAMES: usize = 100;
+        let read = |frame: usize| {
+            let (tx, replies) = mpsc::sync_channel(REPLY_FRAMES);
+            let guest = thread::spawn(move || {
+                for _ in 0..FRAMES {
+                    if tx.send(Reply::Data(vec![0; frame])).is_err() {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                let _ = tx.send(Reply::End);
+            });
+            let mut stream = DataIn {
+                replies: &replies,
+                buf: Vec::new(),
+                pos: 0,
+                patience: PATIENCE,
+                ended: false,
+                failed: None,
+            };
+            let read = io::copy(&mut stream, &mut io::sink());
+            drop(replies);
+            guest.join().unwrap();
+            read
+        };
+        assert!(read(1).is_err());
+        assert_eq!(read(64 << 10).unwrap(), (FRAMES * (64 << 10)) as u64);
+    }
+
+    #[test]
+    fn a_guest_that_stops_reading_holds_no_request_for_good() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("a.sock");
+        let (done, wait) = mpsc::channel::<()>();
+        let agent = serve_agent(&socket, move |_stream| {
+            let _ = wait.recv();
+        });
+        let client = client_of(&socket);
+        {
+            let writer = client.writer.lock().unwrap();
+            assert_eq!(writer.write_timeout().unwrap(), Some(CONTROL_TIMEOUT));
+            writer
+                .set_write_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+        }
+        let chunk = Request::Data(vec![0; agent::CHUNK]);
+        let refused = (0..64).find(|_| client.send(&chunk).is_err());
+        assert!(refused.is_some());
+        // Not even once there is room again: the last frame is incomplete.
+        assert!(client.send(&Request::End).is_err());
+        drop(done);
+        agent.join().unwrap();
     }
 
     #[test]

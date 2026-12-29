@@ -26,7 +26,7 @@ Writing needs the `secrets` access to the repository, which is granted apart fro
 
 ## Give it to a job
 
-Two things have to agree: a **binding**, set by somebody who may write secrets, and the pipeline, which names the secret.
+Two things have to agree: a **binding**, set by somebody who may write secrets, and the pipeline, which names the secret. Only a secret [for every repository](#for-every-repository-of-the-organization) needs no binding.
 
 ```sh
 sentinel secret bind DEPLOY_TOKEN --tenant acme --repo app --job deploy     # without --job, every job that names it
@@ -48,28 +48,32 @@ jobs:
           CLIENT_CERT: tls/client.pem       # /run/sentinel-secrets/tls/client.pem
 ```
 
-- Only the step that names a secret gets it. Before and after such a step every other process of the job is ended, so a service started in an earlier step does not survive it.
+- Only the step that names a secret gets it. Before and after such a step every other process of the job is ended, so a service started in an earlier step does not survive it. That is no wall between the steps of one job: an earlier step can change the files a later one runs, and in a microVM, where steps are root, the whole system. If you do not trust what runs before, such as the install scripts of packages, use the secret in a job of its own.
 - `registry_auth` takes a registry login file that holds nothing but `{"auths": {...}}`. The job never sees it. The image is stored for your organization alone, and access is asked of the registry at every pull.
 - The binding for a step wins over the one for its job, and that over the repository's. If a repository and its organization both have a secret of the bound name, delivery fails until the binding says which: `--override-tenant` for the repository's.
 - Every attempt, a rerun included, gets the version that is current when it starts.
 
 If a secret cannot be delivered, the job fails before its first step with `secret NAME: reason`: not bound, deleted, revoked or ambiguous. A value that breaks a rule above, such as a binary one in an environment variable, gives the same message with that rule.
 
+### For every repository of the organization
+
+A secret of the organization goes to chosen repositories, or to all of them. On the Secrets page, "All repositories, new ones too" gives it to every job of the organization that names it, also in a repository that is added later, and needs no binding. Whoever can change a pipeline in any of the repositories can then use it, so keep a secret that one team or one deployment needs with chosen ones. A repository that has a secret of that name of its own keeps using that. Only an administrator of the organization can switch, and the record of the secret says when it went to all and when back.
+
 ## Which runs get secrets
 
-Only a run that came from an authenticated event: a GitHub webhook with a valid signature, or a request with the repository's [hook secret](intake.md#hook-secrets). It then runs the pipeline as committed.
+Every run whose pipeline is the file of its commit, as the Git server has it. The commit has to be on a ref the repository's source allows. The same rule decides about a [GitHub token](pipeline-schema.md#github-token-permissions) that reads; one that writes needs more.
 
 | Run | Secrets |
 |---|---|
-| Push, tag, pull request from the same repository, merge queue | Yes |
-| Started by hand, from the CLI, the API or an agent | Never, whoever starts it: that person may have written the pipeline |
-| Found by polling, or started by a schedule | Never: nothing authenticated it |
+| Push, tag, pull request from the same repository, merge queue | Yes, also when [polling](intake.md#ref-polling) found it or a [hook secret](intake.md#hook-secrets) reported it |
+| Started by a schedule | Yes |
+| Started by hand, for the newest commit of a ref or an older one on it | Yes, whoever starts it: the pipeline is the repository's |
+| Started by hand with a pipeline that was sent along | Never: whoever starts it may have written the pipeline. It is refused at once (`pipeline_sent_along`) |
 
-A [GitHub token](pipeline-schema.md#github-token-permissions) follows the same table; one that writes has a further condition. A pipeline started by hand that names a secret or permissions is refused at once (`manual_run_secrets`).
-
-Two consequences:
+Three consequences:
 
 - Whoever can push to a ref the repository's binding allows can write a pipeline that uses its secrets. Bind a secret to the narrowest job, and protect the branch.
+- Whoever may start runs can start one with secrets for any commit on an allowed ref, an old one too, and choose its [inputs](pipeline-schema.md). Treat an input like any other text from outside.
 - Whoever has the hook secret can start such a run for any commit. Guard it like a deployment key.
 
 ## What protects a value, and what does not

@@ -204,7 +204,7 @@ pub fn upgrade(
     })?;
     let before = layout.linked("previous");
     if *new == old {
-        say("upgrade", format_args!("{VERSION} runs here already"));
+        say("upgrade", format_args!("{new} runs here already"));
         return Ok(());
     }
     let mut units: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();

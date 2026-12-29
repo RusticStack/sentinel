@@ -53,7 +53,7 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
           {sidebar}
         </aside>
         <div aria-hidden="true" className="shell-frame" />
-        <div className="md:py-2 md:pr-2 md:pl-(--sidebar-width)">
+        <div className="md:py-2 md:pr-(--page-right) md:pl-(--page-left)">
           <main id="main" tabIndex={-1} className="flex min-h-svh min-w-0 flex-col outline-none md:min-h-[calc(100svh-1rem)]">
             <ZoneOf guess={zoneOf(jar.get(ZONE_COOKIE)?.value)}>{children}</ZoneOf>
           </main>

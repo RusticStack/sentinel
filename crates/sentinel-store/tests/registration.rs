@@ -1,6 +1,6 @@
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
-    InstallationId, TenantId, UnixMillis, UserId,
+    InstallationId, RepoId, TenantId, UnixMillis, UserId,
     auth::{Namespace, Permissions as P, Principal, Role},
 };
 use sentinel_store::{
@@ -8,10 +8,10 @@ use sentinel_store::{
     auth::{self, NamespaceKind},
     local_auth::{self, Event, Login, Policy},
     registration::{
-        self, Admission, Applicant, Authority, DeploymentPolicy, InstallationBinding, Refusal,
-        Registration, Terms,
+        self, Admission, Applicant, Authority, DeploymentPolicy, InstallationBinding, Opened,
+        Opens, Refusal, Registration, Terms,
     },
-    sign_in,
+    sign_in, views,
 };
 
 const PASSWORD: &[u8] = b"an acceptable member password";
@@ -1060,4 +1060,163 @@ fn redeeming_an_invitation_moves_the_tenants_authorization_epoch() {
         registration::Accepted::AlreadyMember
     );
     assert_eq!(epoch(), joined);
+}
+
+#[test]
+fn an_invitation_opens_repositories_with_the_membership_and_never_later() {
+    let f = fixture();
+    f.second_admin();
+    let (admin, tenant) = (f.admin, f.tenant);
+    let (one, two) = (RepoId::new(), RepoId::new());
+    f.store
+        .writer()
+        .write(move |tx| {
+            auth::create_repo(tx, admin, tenant, one, "one", at(2))?;
+            auth::create_repo(tx, admin, tenant, two, "two", at(2))
+        })
+        .unwrap();
+    let open = |role: Role, names: Option<&'static [&'static str]>, access: P| {
+        f.store.writer().write(move |tx| {
+            let terms = Terms {
+                tenant: Some(tenant),
+                role: Some(role),
+                ..Terms::default()
+            };
+            let authority = Authority::credential(admin);
+            let invitation = registration::invite(tx, authority, terms, at(3))?;
+            let names: Option<Vec<String>> =
+                names.map(|names| names.iter().map(|name| (*name).to_owned()).collect());
+            let opens = names.as_deref().map_or(Opens::All, Opens::Named);
+            registration::open_with_invitation(
+                tx,
+                authority,
+                tenant,
+                invitation.id,
+                opens,
+                access,
+            )?;
+            Ok(invitation)
+        })
+    };
+    let sees = |user: UserId| -> Vec<(String, P)> {
+        let who = Principal::new(user, P::ALL, None, None);
+        f.store
+            .read(|c| views::member_repos(c, who, tenant, user, None, 100))
+            .unwrap()
+            .1
+            .into_iter()
+            .map(|(name, access)| (name, access.granted))
+            .collect()
+    };
+    let named = open(Role::Reader, Some(&["two", "two"]), P::READ).unwrap();
+    let all = open(Role::Operator, None, P::READ.union(P::RUN)).unwrap();
+    assert!(matches!(
+        open(Role::Reader, Some(&["two", "three"]), P::READ),
+        Err(Error::NotFound)
+    ));
+    for refused in [
+        open(Role::TenantAdmin, None, P::READ),
+        open(Role::Reader, Some(&[]), P::READ),
+        open(Role::Reader, None, P::NONE),
+        open(Role::Reader, None, P::ALL),
+    ] {
+        assert!(matches!(refused, Err(Error::InvalidInput(_))));
+    }
+    let records = f
+        .store
+        .read(|c| registration::invitations(c, Authority::credential(admin), Some(tenant), 10))
+        .unwrap();
+    assert_eq!(records.len(), 2, "a refused one leaves nothing");
+    let opened = |id| {
+        let record = records.iter().find(|record| record.id == id).unwrap();
+        record.opened.clone().unwrap()
+    };
+    assert_eq!(
+        opened(named.id),
+        Opened {
+            all: false,
+            count: 1,
+            names: vec!["two".into()],
+            permissions: P::READ
+        }
+    );
+    assert!(opened(all.id).all);
+
+    let reader = admitted(f.apply_local("reader", Some(&named.secret)));
+    assert_eq!(sees(reader), [("two".to_owned(), P::READ)]);
+    // One that is there by the time of joining is among all of them; a later one is given by hand.
+    let (three, four) = (RepoId::new(), RepoId::new());
+    let add = |repo: RepoId, name: &'static str| {
+        f.store
+            .writer()
+            .write(move |tx| auth::create_repo(tx, admin, tenant, repo, name, at(9)))
+            .unwrap()
+    };
+    add(three, "three");
+    let operator = admitted(f.apply_local("operator", Some(&all.secret)));
+    add(four, "four");
+    let run = P::READ.union(P::RUN);
+    assert_eq!(
+        sees(operator),
+        ["one", "three", "two"].map(|name| (name.to_owned(), run))
+    );
+
+    f.store
+        .writer()
+        .write(|tx| {
+            let changed = tx.execute("UPDATE invitation_repos SET permissions = 7", []);
+            assert!(changed.is_err(), "terms do not change");
+            Ok(())
+        })
+        .unwrap();
+    let late =
+        UnixMillis(3 + registration::DEFAULT_INVITATION_MS + registration::INVITATION_RETAIN_MS);
+    registration::purge_expired_invitations(&f.store, late, 10).unwrap();
+    let left: i64 = f
+        .store
+        .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM invitation_repos", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(left, 0);
+    assert_eq!(sees(reader).len(), 1);
+}
+
+// A commit waits for the disk, which whoever asked can measure from outside.
+#[test]
+fn an_application_waits_for_the_disk_whether_or_not_its_address_is_taken() {
+    let f = fixture();
+    f.set_registration(Registration::ApprovalRequired);
+    let root = f.root;
+    f.store
+        .writer()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE users SET email = 'taken@example.com', email_verified_ms = 1 WHERE id = ?1",
+                [root.as_bytes()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let file = rusqlite::Connection::open(f._dir.path().join("metadata.sqlite")).unwrap();
+    let version = || -> i64 {
+        file.pragma_query_value(None, "data_version", |r| r.get(0))
+            .unwrap()
+    };
+    // More than the audit trail keeps in one window.
+    for attempt in 0..9 {
+        let before = version();
+        let answer = registration::register_with(
+            &f.store,
+            Applicant::Email {
+                display_name: "A Member",
+                email: "taken@example.com",
+                password: PASSWORD,
+            },
+            None,
+            None,
+            at(30 + attempt),
+        )
+        .unwrap();
+        std::assert_matches!(answer, Admission::Refused(Refusal::AlreadyRegistered));
+        assert_ne!(version(), before, "attempt {attempt}");
+    }
 }

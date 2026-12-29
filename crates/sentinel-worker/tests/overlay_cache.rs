@@ -136,7 +136,9 @@ impl Bench {
         let exit = container.exec(&step, &[]).unwrap();
         assert_eq!(exit.code, Some(0), "{}", exit.stderr_excerpt());
         container.halt().unwrap();
-        container.destroy().unwrap();
+        container
+            .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
+            .unwrap();
         let sealed = publish::commit(
             &self.root(),
             &at,
@@ -253,7 +255,8 @@ fn a_job_waits_for_no_sync_behind_an_overlay_and_no_mount_outlasts_its_start() {
     let bench = Bench::new(Class::Compiler);
     bench.job(false, SEED);
     let (.., mounted) = bench.job(true, "grep ' /deps overlay ' /proc/mounts");
-    assert!(mounted.contains(",volatile"), "{mounted}");
+    // Kernels write it as `volatile` or as `fsync=volatile`.
+    assert!(mounted.contains("volatile"), "{mounted}");
     let left = std::process::Command::new("podman")
         .args(["unshare", "cat", "/proc/self/mountinfo"])
         .output()

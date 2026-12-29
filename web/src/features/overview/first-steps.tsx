@@ -1,7 +1,7 @@
 import type { Route } from "next";
-import { type ReactNode, Suspense } from "react";
+import type { ReactNode } from "react";
 import type { Work } from "@/api/aggregate";
-import type { PipelineState } from "@/api/sources";
+import type { Installations, PipelineState } from "@/api/sources";
 import type { GithubApp, Tenant } from "@/api/types";
 import { PageHead } from "@/components/page/page-head";
 import { Refresh } from "@/components/shell/changes";
@@ -16,6 +16,7 @@ import { read } from "@/server/controller";
 import { repositoryPath, tenantPath } from "@/server/organizations";
 import { capital, inWords } from "@/lib/in-words";
 import { machinesOf } from "./needs";
+import { Soon } from "@/server/soon";
 
 type Place = { say: string; href: Route };
 interface Step {
@@ -35,8 +36,10 @@ export async function FirstSteps({ work, tenants, platform, at }: { work: Work; 
   // A shared organization before somebody's own namespace.
   const own = tenants.filter(({ role }) => role === "admin").sort((a, b) => Number(a.kind === "personal") - Number(b.kind === "personal"))[0]?.slug ?? null;
   const github = own ? await read<GithubApp>(`${tenantPath(own)}/github/app`) : null;
+  const installations = own && github?.ok && github.value.app ? await read<Installations>(`${tenantPath(own)}/github/installations`) : null;
+  const uninstalled = installations?.ok === true && !installations.value.installations.length;
   const repositories = (work.repositories?.ok ? work.repositories.value.repositories : []).map(({ repository }) => repository);
-  const steps = [repositoryStep({ github: github?.ok ? github.value : null, own, platform, repositories, tenants }), workerStep(work, platform)];
+  const steps = [repositoryStep({ github: github?.ok ? github.value : null, uninstalled, own, platform, repositories, tenants }), workerStep(work, platform)];
   const left = steps.filter(({ done }) => !done).length + 1;
   const undone = steps.findIndex(({ done }) => !done);
   // Somebody else brings the worker, and the pipeline need not wait for that.
@@ -50,9 +53,7 @@ export async function FirstSteps({ work, tenants, platform, at }: { work: Work; 
           <Row key={step.title} step={step} number={i + 1} next={i === next} />
         ))}
         {next < 0 && repositories.length ? (
-          <Suspense fallback={<Row step={{ ...PUSH, says: "Reading the default branch…", act: null }} number={3} next />}>
-            <Pipeline repositories={repositories} tenants={tenants} />
-          </Suspense>
+          <Soon fallback={<Row step={{ ...PUSH, says: "Reading the default branch…", act: null }} number={3} next />}>{() => Pipeline({ repositories, tenants })}</Soon>
         ) : (
           <Row step={{ ...PUSH, says: "The file .sentinel.yml in the repository says what to run. Sentinel offers one that fits, and its push starts the first run.", act: null }} number={3} next={false} />
         )}
@@ -64,7 +65,7 @@ export async function FirstSteps({ work, tenants, platform, at }: { work: Work; 
 const PUSH = { title: "Push a pipeline", done: false };
 const nameOf = ({ tenant, name }: { tenant: string; name: string }) => `${tenant}/${name}`;
 
-function repositoryStep({ github, own, platform, repositories, tenants }: { /** Null when it could not be read. */ github: GithubApp | null; own: string | null; platform: boolean; repositories: { tenant: string; name: string }[]; tenants: Tenant[] }): Step {
+function repositoryStep({ github, uninstalled, own, platform, repositories, tenants }: { /** Null when it could not be read. */ github: GithubApp | null; /** There is an App, and GitHub shows it nothing yet. */ uninstalled: boolean; own: string | null; platform: boolean; repositories: { tenant: string; name: string }[]; tenants: Tenant[] }): Step {
   const [first] = repositories;
   if (first) {
     const others = repositories.length - 1;
@@ -74,6 +75,7 @@ function repositoryStep({ github, own, platform, repositories, tenants }: { /** 
   if (!tenants.length) return platform ? { title: "Create an organization", done: false, says: "Repositories and their runs belong to one.", act: { say: "Create an organization", href: "/platform" } } : { title, done: false, says: "You are not in an organization yet. Somebody who administers one has to add you.", act: null };
   if (!own) return { title, done: false, says: `Somebody who administers ${tenants.map(({ slug }) => slug).join(" or ")} does this.`, act: null };
   const git = { say: "Use another Git server", href: addRepositoriesHref(own, "git") };
+  if (github?.app && uninstalled) return { title: "Install the GitHub App and add a repository", done: false, says: `${github.app.name} exists. An owner on GitHub installs it and chooses the repositories that Sentinel may see.`, act: { say: "Install the App", href: addRepositoriesHref(own) }, or: git };
   if (github?.app) return { title, done: false, says: "From GitHub, or from any other Git server.", act: { say: "Add a repository", href: addRepositoriesHref(own) }, or: git };
   if (github?.can_create || platform) return { title: "Connect GitHub and add a repository", done: false, says: "Pushes and pull requests then start runs, and results appear on commits. Any other Git server works too.", act: { say: "Connect GitHub", href: organizationHref(own, "github") }, or: git };
   return { title, done: false, says: "From any Git server. GitHub is not connected yet, which is up to a platform administrator.", act: { say: "Add from a Git server", href: git.href } };

@@ -119,7 +119,7 @@ export interface FailureReason {
   /** Where the output of the step stopped. */
   end_line: number | null;
   /** What to write to give the job the network, when it seems to have failed for want of it. Shown beside the failure. */
-  no_network: string | null;
+  hint: string | null;
   /** Equal for equal failures within one answer. */
   group: string;
 }
@@ -174,6 +174,23 @@ export interface JobTimes {
   terminal_ms: number | null;
 }
 
+/** An account that did something. The name is null once it is not a member of the organization. */
+export interface Actor {
+  user_id: string;
+  display_name: string | null;
+}
+
+export interface EarlierAttempt {
+  attempt: AttemptId;
+  number: number;
+  state: JobState;
+  failure_class: string | null;
+  started_ms: number;
+  finished_ms: number;
+  /** Absent of the first one, and of one that followed a fault by itself. */
+  started_by?: Actor;
+}
+
 export interface Job {
   id: JobId;
   name: string;
@@ -183,16 +200,20 @@ export interface Job {
   /** Of a skipped job: nothing changed that it is about, its `if` was false, a job it needs did not pass, or the run was canceled. */
   skip_reason: "paths" | "condition" | "dependency" | "canceled" | null;
   cancel_requested: boolean;
-  /** The current attempt; a re-run replaces it and raises `fence`. */
+  /** The one a worker holds or that ended the job. Null while the job waits, also for another one. */
   attempt: AttemptId | null;
+  /** Which one that is, or the one it waits for will be, from 1. */
+  attempt_number: number;
+  /** Who ran the job again to get it. */
+  started_by?: Actor;
+  /** Those before it, newest first and at most 20. */
+  earlier: EarlierAttempt[];
   log_state: "pending" | "incomplete" | "complete" | null;
   fence: number;
   outputs: Record<string, string>;
   lock_wait: string | null;
-  /** Attempts lost to infrastructure faults that the job was run again after by itself, newest first. */
-  lost: { attempt: AttemptId; failure_class: string }[];
   timestamps: JobTimes;
-  /** Of the newest attempt. */
+  /** Of `attempt`. */
   worker: { id: string; name: string } | null;
   /** From getting a worker to its end, over the runs that `usual_ms` of the run is about. */
   usual_ms: number | null;
@@ -219,8 +240,8 @@ export interface Run extends RunTimes {
   state: RunState;
   trigger: string | null;
   pipeline: string | null;
-  /** The Sentinel account that started a manual run; `display_name` is null once it left the tenant. */
-  actor?: { user_id: string; display_name: string | null };
+  /** The account that started a manual run. */
+  actor?: Actor;
   jobs: Job[];
 }
 
@@ -269,12 +290,28 @@ export interface Artifact {
   pinned_ms: number | null;
   created_ms: number;
   failure: string | null;
-  uploader?: { user_id: string; display_name: string | null };
+  uploader?: Actor;
 }
 
 export interface Artifacts {
   tenant: string;
   artifacts: Artifact[];
+}
+
+/** What the steps of a run wrote about themselves, as the controller made HTML of it. Its markup is the controller's own. */
+export interface Summaries {
+  tenant: string;
+  untrusted: boolean;
+  jobs: JobSummary[];
+}
+
+export interface JobSummary {
+  job: JobId;
+  name: string;
+  attempt: AttemptId;
+  bytes: number;
+  /** Null when the answer had no room for it. */
+  steps: { index: number; id: string; bytes: number; html: string }[] | null;
 }
 
 export interface ArtifactFile {
@@ -379,7 +416,7 @@ export interface Failure {
   omitted_diagnostics: number;
   log_complete: boolean;
   /** As in `FailureReason`. */
-  no_network: string | null;
+  hint: string | null;
   [field: string]: unknown;
 }
 
@@ -451,6 +488,38 @@ export interface SourceExcerpt {
   total_lines: number;
 }
 
+/** One value a pipeline asks whoever starts it for. Without a `default` it has to be given. */
+export type RunInput = { name: string; description: string | null } & (
+  | { type: "string"; default: string | null; min_length: number; max_length: number }
+  | { type: "choice"; default: string | null; values: string[] }
+  | { type: "boolean"; default: boolean | null }
+  | { type: "integer"; default: number | null; min: number; max: number }
+);
+
+export interface StartablePipeline {
+  /** Null for the one the file has without a name. */
+  name: string | null;
+  /** It says `manual` in its `on`. */
+  manual: boolean;
+  jobs: string[];
+  inputs: RunInput[];
+}
+
+/** `GET …/start`: what somebody can start by hand at the tip of a branch. `POST …/runs` gets `source` back as it is. */
+export interface Startable {
+  path: string;
+  default_branch: string | null;
+  /** The default one first. */
+  branches: string[];
+  more_branches: boolean;
+  branch: string | null;
+  /** `empty`: no branch has a commit that may be built. */
+  state: "valid" | "invalid" | "missing" | "empty";
+  error: { line: number | null; message: string } | null;
+  pipelines: StartablePipeline[];
+  source: { sha: string; ref: string } | null;
+}
+
 /** What became of `POST /runs/{id}/rerun`. */
 export interface Rerun {
   run: RunId;
@@ -485,10 +554,26 @@ export interface RepositorySummary {
 }
 
 export interface RepositoriesSummary {
-  /** The newest run first. */
+  /** The newest run first; asked for by standing, what fails before the others. */
   repositories: RepositorySummary[];
-  /** Every repository the reader may read, of which these are some. */
+  /** Every repository that was asked for, on all pages. */
   total: number;
+  /** Goes back as `after`. */
+  next: string | null;
+  /** Asked for by standing: how those that were asked for stand, on all pages, … */
+  standing?: Standings;
+  /** … and all of each organization of the reader. */
+  organizations?: (Standings & { tenant: string })[];
+}
+
+/** How many default branches are in which state. */
+export interface Standings {
+  failing: number;
+  not_failing: number;
+  /** Without a finished run. */
+  none: number;
+  /** Behind the 2,000 last used, which are not looked at. */
+  unread: number;
 }
 
 export interface LogMatches {

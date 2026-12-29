@@ -277,6 +277,13 @@ CREATE TRIGGER audit_undeletable BEFORE DELETE ON auth_audit BEGIN
     SELECT RAISE(ABORT, 'audit records are append-only');
 END;
 
+-- How many events auth_audit had no room for, because strangers cause them at will.
+CREATE TABLE audit_dropped(
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    events INTEGER NOT NULL CHECK(events >= 0)
+);
+INSERT INTO audit_dropped(id, events) VALUES (1, 0);
+
 -- ==========================================
 -- Tenants, repositories and who may use them
 -- ==========================================
@@ -391,7 +398,7 @@ CREATE TABLE repo_grants(
     tenant_id BLOB NOT NULL,
     repo_id BLOB NOT NULL,
     user_id BLOB NOT NULL,
-    permissions INTEGER NOT NULL CHECK(permissions BETWEEN 1 AND 7),
+    permissions INTEGER NOT NULL CHECK(permissions BETWEEN 1 AND 39 AND permissions & 24 = 0),
     synced_ms INTEGER,
     PRIMARY KEY(tenant_id, user_id, repo_id),
     FOREIGN KEY(tenant_id, repo_id) REFERENCES repos(tenant_id, id),
@@ -432,6 +439,20 @@ CREATE TRIGGER invitation_update BEFORE UPDATE ON invitations BEGIN
         (OLD.revoked_ms IS NOT NULL AND NEW.revoked_ms IS NULL);
 END;
 
+-- What the person is given with the membership. Without a repository: all there are when they join.
+CREATE TABLE invitation_repos(
+    invitation_id BLOB NOT NULL REFERENCES invitations(id) ON DELETE CASCADE,
+    tenant_id BLOB NOT NULL,
+    repo_id BLOB,
+    permissions INTEGER NOT NULL CHECK(permissions BETWEEN 1 AND 39 AND permissions & 24 = 0),
+    UNIQUE(invitation_id, repo_id),
+    FOREIGN KEY(tenant_id, repo_id) REFERENCES repos(tenant_id, id) ON DELETE CASCADE
+);
+CREATE INDEX invitation_repos_by_repo ON invitation_repos(tenant_id, repo_id);
+CREATE TRIGGER invitation_repo_update BEFORE UPDATE ON invitation_repos BEGIN
+    SELECT RAISE(ABORT, 'invitation terms are immutable');
+END;
+
 -- permissions are the repository bits and the two administrative ones; tenant_id and repo_id narrow them.
 CREATE TABLE api_tokens(
     token_digest BLOB PRIMARY KEY NOT NULL CHECK(length(token_digest) = 32),
@@ -440,7 +461,7 @@ CREATE TABLE api_tokens(
     name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 128),
     -- Repository bits plus the two administrative bits; never zero, since a credential that can do nothing is a
     -- mistake, not a safe default.
-    permissions INTEGER NOT NULL CHECK(permissions BETWEEN 1 AND 31),
+    permissions INTEGER NOT NULL CHECK(permissions BETWEEN 1 AND 63),
     tenant_id BLOB REFERENCES tenants(id),
     repo_id BLOB REFERENCES repos(id),
     created_ms INTEGER NOT NULL,
@@ -1601,6 +1622,17 @@ CREATE TABLE test_outcome_queue(
 ) WITHOUT ROWID;
 CREATE INDEX test_outcome_queue_due ON test_outcome_queue(queued_ms);
 
+-- Who put a job back to work, by the fence it had then: the next attempt a worker takes is that person's. Without a user it
+-- was asked for on GitHub. An attempt with no row before it was made by the pipeline itself. state_code is how the job had ended with the attempt of that fence.
+CREATE TABLE job_reruns(
+    job_id BLOB NOT NULL REFERENCES jobs(id),
+    fence INTEGER NOT NULL,
+    state_code INTEGER NOT NULL,
+    tenant_id BLOB NOT NULL REFERENCES tenants(id),
+    user_id BLOB CHECK(length(user_id) = 16),
+    PRIMARY KEY(job_id, fence)
+) WITHOUT ROWID;
+
 -- Why an attempt failed, as its log says it, written once when the log has been read. body is the answer's own JSON. It is
 -- log text, so it goes when the log goes.
 CREATE TABLE attempt_failures(
@@ -2002,6 +2034,9 @@ CREATE TABLE secrets(
     name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 64),
     current_version INTEGER NOT NULL DEFAULT 0 CHECK(current_version >= 0),
     active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
+    -- One of an organization that every job of every repository gets when it names it, also of repositories added later.
+    -- It has no rows in secret_repo_allow and secret_bindings then.
+    all_repos INTEGER NOT NULL DEFAULT 0 CHECK(all_repos IN (0,1) AND (all_repos=0 OR scope_repo_id IS NULL)),
     created_ms INTEGER NOT NULL,
     updated_ms INTEGER NOT NULL,
     FOREIGN KEY(tenant_id, scope_repo_id) REFERENCES repos(tenant_id,id),
@@ -2126,7 +2161,7 @@ CREATE TABLE secret_audit(
     actor BLOB REFERENCES users(id),
     attempt_id BLOB,
     step TEXT CHECK(step IS NULL OR length(step)<=64),
-    action TEXT NOT NULL CHECK(action IN ('create','rotate','delete','allow','deny','bind','unbind','revoke','use')),
+    action TEXT NOT NULL CHECK(action IN ('create','rotate','delete','allow','deny','allow-all','allow-chosen','bind','unbind','revoke','use')),
     result TEXT NOT NULL CHECK(result IN ('ok','denied','missing')),
     at_ms INTEGER NOT NULL,
     FOREIGN KEY(tenant_id,repo_id) REFERENCES repos(tenant_id,id),

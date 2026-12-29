@@ -152,6 +152,7 @@ impl Deployment {
 }
 
 struct Recorder {
+    taken: Mutex<Option<(Offer, Instant)>>,
     offers: Mutex<Vec<(Offer, Instant)>>,
     held: Mutex<Vec<AttemptId>>,
     hints: Mutex<Vec<Vec<String>>>,
@@ -167,6 +168,7 @@ struct Warm {
 impl Recorder {
     fn new(warm: &[[u8; 8]], pull: Duration) -> Arc<Recorder> {
         Arc::new(Recorder {
+            taken: Mutex::new(None),
             offers: Mutex::new(Vec::new()),
             held: Mutex::new(Vec::new()),
             hints: Mutex::new(Vec::new()),
@@ -191,11 +193,13 @@ impl Recorder {
 impl Executor for Recorder {
     fn offered(&self, offer: &Offer) -> bool {
         self.held.lock().unwrap().push(offer.attempt);
-        self.offers
-            .lock()
-            .unwrap()
-            .push((offer.clone(), Instant::now()));
+        *self.taken.lock().unwrap() = Some((offer.clone(), Instant::now()));
         true
+    }
+    fn accepted(&self, _: AttemptId) {
+        // Only now does the controller know that the attempt is held here, and what is reported before is stale.
+        let taken = self.taken.lock().unwrap().take();
+        self.offers.lock().unwrap().extend(taken);
     }
     fn stop(&self, attempt: AttemptId) {
         self.held.lock().unwrap().retain(|a| *a != attempt);

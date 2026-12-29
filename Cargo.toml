@@ -26,6 +26,7 @@ idna = "1.1"
 libc = "0.2"
 memchr = "2.8"
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }
+pulldown-cmark = { version = "0.13.6", default-features = false }
 quick-xml = { version = "0.43", default-features = false }
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto"] }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache", "functions"] }

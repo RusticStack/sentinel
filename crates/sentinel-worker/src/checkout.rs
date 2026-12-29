@@ -3,6 +3,12 @@
 //! An additional checkout of the job is fetched the same way as the run's own: through that repository's
 //! mirror when it asks for nothing but its commit, and directly at the depth it declares otherwise.
 
+mod lfs;
+mod submodules;
+
+pub use lfs::fetch as lfs;
+pub use submodules::fetch as submodules;
+
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};

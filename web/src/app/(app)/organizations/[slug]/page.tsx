@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { type ReactNode, Suspense } from "react";
+import type { ReactNode } from "react";
 import type { Organization, OrganizationAudit, RunnerMode, Secrets, Storage } from "@/api/administration";
 import type { Loaded } from "@/api/loaded";
 import type { RepositoriesSummary } from "@/api/types";
@@ -16,6 +16,7 @@ import { type OrganizationSection, organizationHref } from "@/lib/places";
 import { read } from "@/server/controller";
 import { reported, syncOf } from "@/server/exchange";
 import { membersOf, organization, standing, tenantPath } from "@/server/organizations";
+import { type Contents, Soon } from "@/server/soon";
 
 export async function generateMetadata({ params }: PageProps<"/organizations/[slug]">): Promise<Metadata> {
   return { title: (await params).slug };
@@ -27,33 +28,33 @@ export default async function OverviewPage({ params }: PageProps<"/organizations
   const it = found.ok ? found.value : null;
   return (
     <OrganizationPage slug={slug} section="" title={slug} facts={it ? <Standing it={it} /> : null} skeleton={null}>
-      {it ? (
-        <WithRail
-          rail={
-            <>
-              <Section title="Who belongs here">
-                <Membership it={it} />
-              </Section>
-              <Section title="About">
-                <Facts>
-                  <Fact label="GitHub App">{it.github_installation ? "Installed" : "Not installed"}</Fact>
-                  <Fact label="Created">
-                    <Ago ms={it.created_ms} />
-                  </Fact>
-                </Facts>
-              </Section>
-            </>
-          }
-        >
-          {it.github_sync?.unanswered ? <Unanswered {...it.github_sync} /> : null}
-          {admin ? (
-            <Suspense fallback={null}>
-              <StorageNotice slug={slug} />
-            </Suspense>
-          ) : null}
-          <Places slug={slug} />
-        </WithRail>
-      ) : null}
+      {async () =>
+        it ? (
+          <WithRail
+            rail={
+              <>
+                <Section title="Who belongs here">
+                  <Membership it={it} />
+                </Section>
+                <Section title="About">
+                  <Facts>
+                    <Fact label="GitHub App">{it.github_installation ? "Installed" : "Not installed"}</Fact>
+                    <Fact label="Created">
+                      <Ago ms={it.created_ms} />
+                    </Fact>
+                  </Facts>
+                </Section>
+              </>
+            }
+          >
+            {it.github_sync?.unanswered ? <Unanswered {...it.github_sync} /> : null}
+            {admin ? (
+              <Soon fallback={null}>{() => StorageNotice({ slug })}</Soon>
+            ) : null}
+            <Places slug={slug} />
+          </WithRail>
+        ) : null
+      }
     </OrganizationPage>
   );
 }
@@ -73,9 +74,7 @@ async function Places({ slug }: { slug: string }) {
             <Link href={organizationHref(slug, section)} className="group grid min-h-12 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-6 px-(--gutter) py-2 transition-colors -outline-offset-2! hover:bg-muted md:grid-cols-[10rem_minmax(0,1fr)_auto]">
               <span className="font-medium">{label}</span>
               <span className="text-muted-foreground max-md:col-start-1 max-md:row-start-2 max-md:text-xs">
-                <Suspense fallback={<Skeleton className="h-3 w-40" />}>
-                  <Say slug={slug} />
-                </Suspense>
+                <Soon fallback={<Skeleton className="h-3 w-40" />}>{() => Say({ slug })}</Soon>
               </span>
               <ChevronRightIcon className="size-4 text-faint transition-colors group-hover:text-foreground max-md:row-span-2 max-md:row-start-1 max-md:col-start-2" />
             </Link>
@@ -87,13 +86,13 @@ async function Places({ slug }: { slug: string }) {
 }
 
 const Warn = ({ children }: { children: ReactNode }) => <span className="text-warn">{children}</span>;
-const said = <T,>(of: Loaded<T>, say: (value: T) => ReactNode) => (of.ok ? say(of.value) : of.error.status === 403 ? "You may not see this." : "Could not be read.");
+const said = <T,>(of: Loaded<T>, say: (value: T) => Awaited<ReactNode>) => (of.ok ? say(of.value) : of.error.status === 403 ? "You may not see this." : "Could not be read.");
 
 async function Repositories({ slug }: { slug: string }) {
-  const [summary, sync] = await Promise.all([read<RepositoriesSummary>(`/api/v1/repositories/summary?limit=100&tenant=${encodeURIComponent(slug)}`), syncOf(slug)]);
+  const [summary, sync] = await Promise.all([read<RepositoriesSummary>(`/api/v1/repositories/summary?limit=1&order=standing&tenant=${encodeURIComponent(slug)}`), syncOf(slug)]);
   const late = sync ? [...sync.of.values()].filter((each) => reported(each, sync.now).late).length : 0;
-  return said(summary, ({ total, repositories }) => {
-    const failing = repositories.filter(({ state }) => state === "failed").length;
+  return said(summary, ({ total, standing }) => {
+    const failing = standing?.failing ?? 0;
     return total ? (
       <>
         {total.toLocaleString("en")}
@@ -259,7 +258,7 @@ async function StorageNotice({ slug }: { slug: string }) {
 }
 
 /** What each section holds, so that the way there starts with knowing whether it is worth going. */
-const PLACES: Partial<Record<OrganizationSection, (at: { slug: string }) => Promise<ReactNode>>> = {
+const PLACES: Partial<Record<OrganizationSection, (at: { slug: string }) => ReturnType<Contents>>> = {
   repositories: Repositories,
   members: People,
   invitations: Waiting,

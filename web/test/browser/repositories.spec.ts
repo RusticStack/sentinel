@@ -82,7 +82,8 @@ test.describe("as an administrator", () => {
     const dialog = page.getByRole("dialog", { name: "Set access to app" });
     await dialog.getByLabel("Member").selectOption({ label: "Rui Tavares" });
     await expect(dialog.getByRole("radio", { name: /^Read and run/ })).toBeChecked();
-    await expect(dialog.getByRole("checkbox")).toBeChecked();
+    await expect(dialog.getByRole("checkbox", { name: /^May also set the repository's secrets/ })).toBeChecked();
+    await expect(dialog.getByRole("checkbox", { name: /^May also publish/ })).not.toBeChecked();
   });
 
   test("an App that may not write leaves the commit to the person, on GitHub's page", async ({ page, fake }) => {

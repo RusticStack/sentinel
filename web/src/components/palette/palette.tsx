@@ -181,6 +181,12 @@ function Search({ onClose, places, tenant, slugs }: { onClose: () => void; place
   return (
     <div
       onKeyDownCapture={(event) => {
+        // Here and not in the list, whose first Escape would only empty the field.
+        if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+          event.preventDefault();
+          event.stopPropagation();
+          return onClose();
+        }
         if (event.key !== "Enter" || !(event.ctrlKey || event.metaKey) || !at.current?.startsWith("/")) return;
         event.preventDefault();
         event.stopPropagation();
@@ -250,8 +256,8 @@ function Search({ onClose, places, tenant, slugs }: { onClose: () => void; place
             </CommandGroup>
           ) : null}
           <CommandGroup heading="Go to">
-            {places.map(({ label, href, key }) => (
-              <CommandItem key={href} value={href} label={label}>
+            {places.map(({ label, href, key, words }) => (
+              <CommandItem key={href} value={href} label={label} keywords={words}>
                 <Mark>
                   <ArrowRightIcon />
                 </Mark>

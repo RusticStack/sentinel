@@ -3,7 +3,7 @@
 mod registry;
 
 use std::{
-    fs,
+    assert_matches, fs,
     io::BufRead,
     process::{Command, Stdio},
     sync::Arc,
@@ -1008,7 +1008,13 @@ fn a_tag_becomes_the_digest_it_had_when_the_run_was_created() {
                 "UPDATE jobs SET state_code = 19 WHERE id = ?1",
                 [job.as_bytes()],
             )?;
-            sentinel_store::runs::rerun_job(tx, tenant, job, UnixMillis::now())
+            sentinel_store::runs::rerun_job(
+                tx,
+                tenant,
+                job,
+                sentinel_core::UserId::new(),
+                UnixMillis::now(),
+            )
         })
         .unwrap();
     assert_eq!(image(run).digest, Some(digest("a")));
@@ -1041,7 +1047,7 @@ impl Fetch for Text {
 }
 
 #[test]
-fn a_private_image_is_resolved_with_the_job_s_credential_for_an_authenticated_event_only() {
+fn a_private_image_is_resolved_with_the_job_s_credential_however_the_event_came() {
     prerequisites();
     let f = fixture();
     let digest = format!("sha256:{}", "c".repeat(64));
@@ -1122,16 +1128,7 @@ fn a_private_image_is_resolved_with_the_job_s_credential_for_an_authenticated_ev
         resolver.resolve(&delivery, UnixMillis::now()).unwrap()
     };
     let outcome = resolve("polled-1", 0, false);
-    assert!(
-        matches!(
-            outcome,
-            Outcome::Failed {
-                reason: "image_unresolved",
-                ..
-            }
-        ),
-        "{outcome:?}"
-    );
+    assert!(matches!(outcome, Outcome::Dispatched { .. }), "{outcome:?}");
     let outcome = resolve("signed-1", 1, true);
     assert!(matches!(outcome, Outcome::Dispatched { .. }), "{outcome:?}");
     let used: Vec<(String, String, bool)> = f
@@ -1144,45 +1141,75 @@ fn a_private_image_is_resolved_with_the_job_s_credential_for_an_authenticated_ev
             Ok(rows.collect::<Result<_, _>>()?)
         })
         .unwrap();
-    assert_eq!(used, [("use".to_owned(), "ok".to_owned(), true)]);
+    let one = ("use".to_owned(), "ok".to_owned(), true);
+    assert_eq!(used, [one.clone(), one]);
 }
 
 #[test]
-fn a_silent_registry_is_asked_again_and_then_named_to_the_author() {
+fn a_push_waits_as_long_as_the_registry_limits_requests_and_then_runs() {
+    prerequisites();
+    let f = fixture();
+    let digest = format!("sha256:{}", "a".repeat(64));
+    f.registry.tag("library/busybox:latest", &digest);
+    f.registry.limited("retry-after: 2\r\n");
+    let accepted = f.accept_push("limited-1", REF, &f.commits[0], &f.commits[3]);
+    let _ = f.validate(accepted);
+    // More often than any budget of attempts allows.
+    for _ in 0..2 * intake::MAX_ATTEMPTS {
+        let (outcome, row) = f.resolve(accepted);
+        assert_matches!(
+            outcome,
+            Outcome::Retried {
+                reason: "registry_unreachable",
+                pause: Some(_),
+                ..
+            }
+        );
+        assert_eq!((row.state, row.attempts), (State::Ready, 0));
+    }
+    let (tenant, repo) = (f.tenant, f.repo);
+    let told = f
+        .store
+        .read(move |c| intake::records(c, tenant, repo, 1))
+        .unwrap()
+        .remove(0);
+    let why = told.detail.unwrap();
+    assert!(
+        why.contains("limits how often this controller's address may ask"),
+        "{why}"
+    );
+    let next = told.next_attempt.unwrap().0 - UnixMillis::now().0;
+    assert!((0..=60_000).contains(&next), "{next}");
+
+    f.registry.down(None);
+    std::thread::sleep(Duration::from_millis(2_100));
+    let (outcome, _) = f.resolve(accepted);
+    assert_matches!(outcome, Outcome::Dispatched { .. });
+}
+
+#[test]
+fn a_registry_that_stays_silent_is_named_to_the_author_in_the_end() {
     prerequisites();
     let f = fixture();
     f.registry.down(Some(503));
     let accepted = f.accept_push("silent-1", REF, &f.commits[0], &f.commits[3]);
     let _ = f.validate(accepted);
-    for _ in 0..5 {
-        let (outcome, row) = f.resolve(accepted);
-        assert!(
-            matches!(
-                outcome,
-                Outcome::Retried {
-                    reason: "registry_unreachable",
-                    ..
-                }
-            ),
-            "{outcome:?}"
-        );
-        assert_eq!(row.state, State::Ready);
-        assert_eq!(
-            f.told("silent-1").1.as_deref(),
-            Some("registry-1.docker.io answered 503"),
-            "whoever looks in between sees what it waits for"
-        );
-    }
     let (outcome, _) = f.resolve(accepted);
-    assert!(
-        matches!(
-            outcome,
-            Outcome::Failed {
-                reason: "image_unresolved",
-                ..
-            }
-        ),
-        "{outcome:?}"
+    assert_matches!(outcome, Outcome::Retried { .. });
+    assert_eq!(
+        f.told("silent-1").1.as_deref(),
+        Some("registry-1.docker.io answered 503"),
+        "whoever looks in between sees what it waits for"
+    );
+    let delivery = f.store.read(move |c| intake::get(c, accepted)).unwrap();
+    let late = UnixMillis(delivery.received.0 + intake::WAIT_MS);
+    let outcome = f.resolver.resolve(&delivery, late).unwrap();
+    assert_matches!(
+        outcome,
+        Outcome::Failed {
+            reason: "image_unresolved",
+            ..
+        }
     );
 }
 
@@ -1426,6 +1453,24 @@ fn serve_github(mut stream: std::net::TcpStream) {
                 "{{\"token\":\"ghs_stub_token\",\"expires_at\":\"{expires}\",\"permissions\":{{\"contents\":\"read\",\"metadata\":\"read\"}}}}"
             ),
         )
+    } else if request.starts_with("GET ") && request.contains("/repositories/91/activity?") {
+        assert!(
+            request.contains("ref=refs%2Fheads%2Fmain"),
+            "asked for something else: {request}"
+        );
+        let moved = |after: &str, login: &str, kind: &str| {
+            serde_json::json!({
+                "id": 1, "node_id": "x", "before": "0".repeat(40), "after": after.repeat(40),
+                "ref": REF, "timestamp": "2026-01-01T00:00:00Z", "activity_type": "push",
+                "actor": {"id": 7, "login": login, "type": kind},
+            })
+        };
+        let list = serde_json::json!([
+            moved("1", "shared[bot]", "Bot"),
+            moved("2", "ada", "User"),
+            moved("3", "renovate[bot]", "Bot"),
+        ]);
+        (200, list.to_string())
     } else if request.starts_with("GET ") && request.contains("/repositories/91") {
         (
             200,
@@ -2332,6 +2377,33 @@ fn a_push_leaves_out_what_did_not_change_since_the_last_good_run() {
     assert_eq!(left_out(&f.jobs_of(unknown)), [""; 0]);
 }
 
+/// An administrator can choose another file, and no commit changes with that.
+#[test]
+fn a_good_run_of_another_pipeline_file_leaves_nothing_out() {
+    prerequisites();
+    let f = fixture();
+    let git = Repo {
+        git: f.dir.path().join("repo"),
+    };
+    let text = filtered("[push]");
+    let base = git.commit("p1", &[(".sentinel.yml", &text), ("ci.yml", &text)]);
+    let first = f.push(&f.resolver, "p1", &f.commits[4], &base);
+    f.end(first, 16);
+    f.store
+        .writer()
+        .write(move |tx| {
+            tx.execute_batch(
+                "DROP TRIGGER provenance_immutable;
+                 UPDATE run_provenance SET pipeline_path = 'ci.yml'",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let next = git.commit("p2", &[("README", "1")]);
+    let run = f.push(&f.resolver, "p2", &base, &next);
+    assert_eq!(left_out(&f.jobs_of(run)), [""; 0]);
+}
+
 #[test]
 fn a_rerun_keeps_the_decision_and_a_person_can_overrule_it() {
     prerequisites();
@@ -2356,7 +2428,7 @@ fn a_rerun_keeps_the_decision_and_a_person_can_overrule_it() {
                     .find(|j| j.name == name)
                     .unwrap()
                     .id;
-                runs::rerun_job(tx, tenant, job, UnixMillis::now())
+                runs::rerun_job(tx, tenant, job, UserId::new(), UnixMillis::now())
             })
             .unwrap();
     };
@@ -2470,4 +2542,82 @@ fn a_pull_request_that_concerns_no_job_completes_its_checks_as_skipped() {
     let (jobs, checks) = resolve("unknown", None);
     assert_eq!(left_out(&jobs), [""; 0], "unknown: it runs");
     assert!(checks.iter().all(|c| c.conclusion.is_none()));
+}
+
+/// GitHub's "List repository activities": "Lists a detailed history of changes to a repository, such as pushes, merges,
+/// force pushes, and branch changes, and associates these changes with commits and users." Tags are not among them.
+#[test]
+fn what_a_job_pushes_starts_no_run_when_polling_finds_it() {
+    prerequisites();
+    let f = fixture();
+    let repo = f.github_repo;
+    f.store
+        .writer()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE repos SET default_branch = 'main' WHERE id = ?1",
+                [repo.as_bytes()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let polled = |name: &str, reference: &str, n: usize| {
+        let on = "{push: {}, tag: {}}";
+        let text = declaring("write").replace("[push, pull_request]", on);
+        let (resolver, _stub) = app_resolver(&f, name, MergeFetch::new(text));
+        let (id, reference) = (name.to_owned(), reference.to_owned());
+        let accepted = f
+            .store
+            .writer()
+            .write(move |tx| {
+                let delivery = NewDelivery {
+                    authentication: sentinel_store::intake::Authentication::Observed,
+                    provider: "poll",
+                    external_id: &id,
+                    event: "ref_update",
+                    ref_name: &reference,
+                    old_sha: &"0".repeat(40),
+                    new_sha: &format!("{n:x}").repeat(40),
+                };
+                intake::accept(tx, repo, &delivery, None, UnixMillis::now()).map(|a| a.id())
+            })
+            .unwrap();
+        let _ = f.validate(accepted);
+        f.resolve_with(&resolver, accepted).0
+    };
+    assert_eq!(polled("own", REF, 1), Outcome::Ignored("own_token"));
+    // Whoever else pushed gets as far as what this App may do.
+    for (name, n) in [("person", 2), ("other-app", 3)] {
+        assert_matches!(
+            polled(name, REF, n),
+            Outcome::Failed {
+                reason: "app_permission",
+                ..
+            }
+        );
+    }
+    assert_matches!(
+        polled("not-listed", REF, 4),
+        Outcome::Retried {
+            reason: "github_unavailable",
+            ..
+        }
+    );
+    let Outcome::Failed {
+        reason: "pusher_unknown",
+        detail: Some(detail),
+    } = polled("tag", "refs/tags/v2", 5)
+    else {
+        panic!("a tag that nobody signed for ran");
+    };
+    assert!(detail.contains("start the run by hand"), "{detail}");
+    // Jobs cannot write there, so the chain ends by itself.
+    assert_matches!(
+        polled("topic", "refs/heads/topic", 6),
+        Outcome::Failed {
+            reason: "app_permission",
+            ..
+        }
+    );
+    assert_eq!(f.runs(), 0);
 }

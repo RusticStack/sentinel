@@ -58,6 +58,8 @@ export function runsHref({ repository, branch, state, event, author, mine, q, af
 }
 
 export const ALL_REPOSITORIES = "/repositories" as Route;
+/** Rows on that page. Beyond that somebody searches. */
+export const MOST_REPOSITORIES = 1_000;
 
 export type RepositoryTab = "" | "insights" | "settings";
 /** `id` is the controller's own, which stays when a repository is renamed. */

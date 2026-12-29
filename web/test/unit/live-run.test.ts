@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Job, Pipeline, Run } from "../../src/api/types.ts";
 import { forecast, timeLeft } from "../../src/components/time/forecast.ts";
-import { listed, refOf, tallyOf, titleOf } from "../../src/features/runs/names.ts";
+import { listed, refOf, titleOf } from "../../src/features/runs/names.ts";
+import { endedAs, tallyOf } from "../../src/features/runs/said.ts";
 
 const NONE = { queued_ms: null, leased_ms: null, preparing_ms: null, running_ms: null, finalizing_ms: null, terminal_ms: null };
 const job = (name: string, state: string, times: Partial<typeof NONE> | object = {}, usual_ms: number | null = 60_000) =>
@@ -50,5 +51,15 @@ test("a run is called what it is", () => {
   const of = (...states: string[]) => tallyOf(states.map((state) => ({ state })) as never);
   assert.equal(of("failed"), "");
   assert.equal(of("failed", "passed", "passed", "skipped"), " in 1 of 4 jobs, 1 skipped");
+  assert.equal(of("allowed_failure", "passed", "skipped"), " in 1 of 3 jobs");
   assert.equal(of("canceled", "passed"), " after 1 of 2 jobs had passed");
+  assert.equal(of("allowed_failure", "passed", "skipped"), " in 1 of 3 jobs");
+  assert.equal(of("allowed_failure", "failed", "passed"), " in 1 of 3 jobs, 1 allowed to fail");
+});
+
+test("how an allowed job ended is its own end before that of a step", () => {
+  const step = (outcome: string) => ({ step: { outcome } }) as never;
+  assert.equal(endedAs({ failure_class: null, failure: step("timed_out") }), "timed_out");
+  assert.equal(endedAs({ failure_class: "execution_timeout", failure: step("failed") }), "timed_out");
+  assert.equal(endedAs({ failure_class: "artifact_missing", failure: null }), undefined);
 });

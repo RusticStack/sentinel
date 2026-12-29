@@ -373,6 +373,14 @@ fn create(
     Ok(repo)
 }
 
+pub fn default_branch(conn: &Connection, repo: RepoId) -> Result<Option<String>> {
+    Ok(conn
+        .prepare_cached("SELECT default_branch FROM repos WHERE id = ?1")?
+        .query_row([repo.as_bytes()], |r| r.get(0))
+        .optional()?
+        .flatten())
+}
+
 /// Webhooks keep the default branch up to date; until the first one it is what the list said.
 fn name_branch(tx: &Transaction<'_>, repo: RepoId, seen: &Seen) -> Result<()> {
     let branch = seen.default_branch.as_deref();

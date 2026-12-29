@@ -1214,6 +1214,61 @@ fn two_organizations_have_an_app_each_and_neither_sees_the_other() {
     assert_eq!(d.hook(&gamma.app, gamma.secret.as_bytes(), PING).0, 200);
 }
 
+/// Somebody closed the tab on GitHub, or an owner there approved the request later: no browser came back with a state.
+#[test]
+fn an_own_app_that_is_installed_is_found_without_a_way_back() {
+    let d = deployment(Some(PUBLIC_URL));
+    let (alice, bob) = (d.login("alice"), d.login("bob"));
+    d.step_up(&alice);
+    d.step_up(&bob);
+    let path = |slug: &str| format!("/api/v1/tenants/{slug}/github/app/installation");
+    assert_eq!(
+        d.get(&alice, &path("beta")),
+        (200, json!({ "account": null })),
+        "no App"
+    );
+    d.own_app(&alice, "beta", 5001, "beta-gh", 8001);
+    d.own_app(&bob, "gamma", 5002, "gamma-gh", 8002);
+    let installed = |id: u64, app: u64, login: &str, account: u64| {
+        d.github.add_installation(
+            id,
+            &json!({
+                "id": id, "app_id": app, "suspended_at": null,
+                "account": { "id": account, "login": login, "type": "Organization" },
+                "permissions": { "checks": "write", "contents": "read", "members": "read" },
+            })
+            .to_string(),
+        );
+    };
+    // Another organization's App, and this one's on an account that does not own it, are not it.
+    installed(21, 5002, "gamma-gh", 8002);
+    installed(22, 5001, "elsewhere", 8003);
+    assert_eq!(
+        d.get(&alice, &path("beta")),
+        (200, json!({ "account": null }))
+    );
+    let (status, body) = d.post(&alice, &path("beta"), json!({}));
+    assert_eq!(
+        (status, &body["details"]["reason"]),
+        (409, &json!("not_installed"))
+    );
+
+    installed(23, 5001, "beta-gh", 8001);
+    assert_eq!(
+        d.get(&alice, &path("beta")),
+        (200, json!({ "account": "beta-gh" }))
+    );
+    assert_eq!(d.get(&bob, &path("beta")).0, 404);
+    assert_eq!(d.post(&bob, &path("beta"), json!({})).0, 404);
+    assert_eq!(
+        d.post(&alice, &path("beta"), json!({})),
+        (200, json!({ "tenant": "beta", "account": "beta-gh" }))
+    );
+    let (_, listed) = d.get(&alice, "/api/v1/tenants/beta/github/installations");
+    assert_eq!(listed["installations"][0]["account"], "beta-gh");
+    assert_eq!(listed["installations"].as_array().unwrap().len(), 1);
+}
+
 #[test]
 fn a_person_in_two_organizations_is_one_account_and_each_sign_in_opens_one() {
     let d = deployment(Some(PUBLIC_URL));

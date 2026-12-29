@@ -45,13 +45,15 @@ use std::{
 };
 
 use sentinel_core::{RunnerLeaseId, WorkerId};
-use sentinel_protocol::agent::{HOST_NAME, HOSTS};
+use sentinel_protocol::agent::{HOST_NAME, HOSTS, container_args};
 
 use crate::{
     Error, Result,
     microvm::net,
     podman::{self, LABEL_WORKER, Limits, Network},
-    process, workspace,
+    process,
+    step_agent::{self, End, Step},
+    workspace,
 };
 
 const NAME_PREFIX: &str = "sentinel-runner-";
@@ -280,7 +282,11 @@ impl Plan {
         let dir = dir_of(root, lease);
         let mut args = Vec::with_capacity(32);
         let text = |args: &mut Vec<String>, value: String| args.push(value);
-        text(&mut args, "create".to_owned());
+        text(&mut args, "run".to_owned());
+        text(&mut args, "--detach".to_owned());
+        // What the first process prints is for nobody, and the default driver keeps it in the host's journal.
+        text(&mut args, "--log-driver=none".to_owned());
+        args.extend(step_agent::arguments());
         text(&mut args, "--name".to_owned());
         text(&mut args, name.clone());
         for label in [
@@ -321,14 +327,11 @@ impl Plan {
             "no-new-privileges",
             "--ulimit",
             "core=0:0",
-            "--interactive",
             "--rm",
             "--pull",
             "never",
             "--workdir",
             WORK_MOUNT,
-            "--entrypoint",
-            "/bin/sh",
         ] {
             text(&mut args, pair.to_owned());
         }
@@ -357,10 +360,7 @@ impl Plan {
         );
         text(&mut args, "--".to_owned());
         text(&mut args, image.as_str().to_owned());
-        for arg in ["-c", crate::podman::KEEPALIVE, "sentinel-runner-keepalive"] {
-            text(&mut args, arg.to_owned());
-        }
-        text(&mut args, limits.lifetime_secs.to_string());
+        args.extend(container_args());
         let rules = match network {
             Network::Egress => {
                 let host = net::host_addresses()
@@ -424,8 +424,8 @@ impl Plan {
     /// Creates the sandbox, installs what confines it and starts the runner with `config` on its
     /// standard input. Returns when the runner exits, which for an ephemeral runner is its one job.
     ///
-    /// The container's own process is a keepalive: the runner is an `exec` into it, so the refusals
-    /// can be installed between the two, and a cancel stops the runner's process group.
+    /// The container's first process is the agent: the runner is started through it, so the refusals
+    /// can be installed between the two, and a cancel removes the container.
     pub fn start(&self, config: &[u8], cancel: &AtomicBool) -> Result<Exit> {
         if config.is_empty() || config.len() > MAX_CONFIG_BYTES {
             return Err(Error::Preparation("runner configuration".into()));
@@ -434,60 +434,30 @@ impl Plan {
         let store = podman::Store::Shared;
         let mut create = podman::podman_in(&store);
         create.args(&self.args);
-        let created = process::run_canceled(
+        // The agent does nothing before it is asked to, so the refusals are installed into its namespace
+        // between the start of the container and the runner's: a job never runs with egress whose policy
+        // is not in place, and a policy that cannot be installed fails the start rather than being skipped.
+        let mut agent = step_agent::attach(&mut create)?;
+        let started = process::run_canceled(
             create,
             deadline(CREATE_TIMEOUT),
-            "runner create",
-            None,
+            "runner start",
             Some(cancel),
         )
         .and_then(|out| {
-            if out.success() {
-                Ok(())
-            } else {
-                Err(Error::Preparation(format!(
-                    "runner create: {}",
+            if !out.success() {
+                return Err(Error::Preparation(format!(
+                    "runner start: {}",
                     out.stderr_excerpt()
-                )))
+                )));
             }
+            let (pid, layer) = self.inspect(&store)?;
+            self.confine(pid, cancel)?;
+            Ok((pid, layer))
         });
-        if let Err(e) = created {
+        let (pid, layer) = match started {
+            Ok(started) => started,
             // The runtime may have made the container before a timed-out or canceled client left.
-            let _ = self.remove();
-            return Err(e);
-        }
-        // The container's own process is a keepalive that touches nothing, so the refusals are
-        // installed into its namespace between the start and the runner's exec: a job never runs
-        // with egress whose policy is not in place, and a policy that cannot be installed fails the
-        // start rather than being skipped.
-        let started = {
-            let mut start = podman::podman_in(&store);
-            start.args(["start", "--", &self.name]);
-            process::run_canceled(
-                start,
-                deadline(CREATE_TIMEOUT),
-                "runner start",
-                None,
-                Some(cancel),
-            )
-            .and_then(|out| {
-                if out.success() {
-                    Ok(())
-                } else {
-                    Err(Error::Preparation(format!(
-                        "runner start: {}",
-                        out.stderr_excerpt()
-                    )))
-                }
-            })
-            .and_then(|()| {
-                let (pid, layer) = self.inspect(&store)?;
-                self.confine(pid, cancel)?;
-                Ok(layer)
-            })
-        };
-        let layer = match started {
-            Ok(layer) => layer,
             Err(e) => {
                 let _ = self.remove();
                 return Err(e);
@@ -499,16 +469,25 @@ impl Plan {
         let disk = crate::quota::Guard::start(writable, self.disk_bytes, move || {
             podman::remove_named(&name, &podman::Store::Shared).is_ok()
         });
-        let mut exec = podman::podman_in(&store);
-        exec.args(["exec", "--interactive", "--", &self.name, START]);
-        podman::kill_before_keepalive(&mut exec);
-        let outcome = process::run_canceled_input(
-            exec,
-            deadline(Duration::from_secs(self.lifetime_secs)),
-            "runner",
-            config,
-            Some(cancel),
+        agent.watch(pid, None);
+        let mut input = Vec::with_capacity(config.len() + 1);
+        input.extend_from_slice(config);
+        input.push(b'\n');
+        let outcome = agent.run(
+            Step {
+                argv: vec![START.to_owned()],
+                env: Vec::new(),
+                workdir: WORK_MOUNT.to_owned(),
+                input: Some(&input),
+                deadline: deadline(Duration::from_secs(self.lifetime_secs)),
+                cancel: Some(cancel),
+            },
+            None,
+            // Whatever is left goes with the container.
+            &|| {},
         );
+        input.fill(0);
+        core::hint::black_box(&mut input);
         let removed = self.remove();
         if let Some(used) = disk.exceeded() {
             return Err(Error::Preparation(format!(
@@ -516,10 +495,19 @@ impl Plan {
                 self.disk_bytes
             )));
         }
-        let out = outcome?;
+        let code = match outcome?.end {
+            End::Exited { code, signal } => code.or(signal.map(|signal| 128 + signal)),
+            End::TimedOut => return Err(Error::Timeout("runner")),
+            End::Canceled => return Err(Error::Preparation("runner canceled".into())),
+            End::Lost => {
+                return Err(Error::Runtime(
+                    "the container ended under the runner".into(),
+                ));
+            }
+        };
         removed?;
         Ok(Exit {
-            code: out.code,
+            code,
             canceled: cancel.load(Ordering::Acquire),
         })
     }
@@ -531,8 +519,13 @@ impl Plan {
         workspace::remove_tree(&self.dir)
     }
 
+    /// The capacity stays held until this succeeds, so it may take its time: cut off early each time, it never would.
     fn remove(&self) -> Result<()> {
-        podman::remove_named(&self.name, &podman::Store::Shared)
+        podman::remove_named_within(
+            &self.name,
+            &podman::Store::Shared,
+            podman::PATIENT_REMOVE_TIMEOUT,
+        )
     }
 
     /// Puts the refusals into the container's namespace before anything in it can reach out.
@@ -545,13 +538,8 @@ impl Plan {
             .arg(format!("--net=/proc/{pid}/ns/net"))
             .args(["nft", "-f"])
             .arg(self.dir.join("egress.nft"));
-        let out = process::run_canceled(
-            cmd,
-            deadline(CREATE_TIMEOUT),
-            "runner rules",
-            None,
-            Some(cancel),
-        )?;
+        let out =
+            process::run_canceled(cmd, deadline(CREATE_TIMEOUT), "runner rules", Some(cancel))?;
         if out.success() {
             Ok(())
         } else {
@@ -836,11 +824,9 @@ mod tests {
         assert!(args.contains(&format!("{DIAG_MOUNT}:rw")), "{args}");
         assert!(args.contains(&format!("{TMP_MOUNT}:rw")), "{args}");
         assert!(args.contains("--network none"), "{args}");
-        assert!(args.contains("--entrypoint /bin/sh"), "{args}");
+        assert!(args.contains("--entrypoint /run/sentinel-agent"), "{args}");
         assert!(!args.contains("--env-file"), "{args}");
         assert!(!args.contains("--jitconfig"), "{args}");
-        // The container's keepalive is bounded, so a sandbox nobody stops cannot outlive it.
-        assert!(args.ends_with("sentinel-runner-keepalive 60"), "{args}");
     }
 
     /// The runner's user is the worker's own account inside the sandbox — so the host directory this
@@ -889,14 +875,18 @@ mod tests {
             .filter(|(i, _)| plan.args()[i.saturating_sub(1)] == "--volume")
             .map(|(_, v)| v)
             .collect();
-        assert_eq!(volumes.len(), 2, "{volumes:?}");
+        assert_eq!(volumes.len(), 3, "{volumes:?}");
         assert!(
-            volumes[0].ends_with(&format!(":{WORK_MOUNT}:rw")),
+            volumes[0].ends_with(":/run/sentinel-agent:ro"),
             "{volumes:?}"
         );
-        assert!(volumes[0].starts_with(plan.dir().join("work").to_str().unwrap()));
+        assert!(
+            volumes[1].ends_with(&format!(":{WORK_MOUNT}:rw")),
+            "{volumes:?}"
+        );
+        assert!(volumes[1].starts_with(plan.dir().join("work").to_str().unwrap()));
         assert_eq!(
-            *volumes[1],
+            *volumes[2],
             format!("{}:/etc/hosts:ro", plan.dir().join("hosts").display())
         );
     }

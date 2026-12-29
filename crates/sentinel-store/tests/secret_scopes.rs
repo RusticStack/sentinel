@@ -612,3 +612,184 @@ fn a_deleted_name_is_set_again_with_the_next_version_and_no_old_access() {
         .unwrap();
     assert_eq!(resolved.version, 2);
 }
+
+#[test]
+fn a_secret_for_all_repositories_reaches_those_added_later_and_no_other_organization() {
+    let s = scoped();
+    let admin = principal(s.admin, P::ALL);
+    let writer = principal(s.writer, P::WRITE_SECRETS);
+    let (tenant, repo_a, repo_b, root) = (s.tenant, s.repo_a, s.repo_b, s.root);
+    put_as(&s, admin, Scope::Tenant(tenant), "SHARED").unwrap();
+    let reach = |who: Principal, all: bool, keep: bool| {
+        s.store
+            .writer()
+            .write(move |tx| secrets::allow_all(tx, who, tenant, "SHARED", all, keep, NOW))
+    };
+    let gets = |repo: RepoId| {
+        s.store
+            .read(|c| secrets::resolve(c, repo, "build", "x", "SHARED"))
+            .map(|got| got.scope)
+    };
+    let bind = |from_tenant: bool, override_tenant: bool| {
+        s.store.writer().write(move |tx| {
+            secrets::bind_named(
+                tx,
+                writer,
+                repo_a,
+                "",
+                "",
+                "SHARED",
+                from_tenant,
+                override_tenant,
+                NOW,
+            )
+        })
+    };
+    let allow = |allowed: bool| {
+        s.store
+            .writer()
+            .write(move |tx| secrets::allow_repo(tx, admin, tenant, "SHARED", repo_a, allowed, NOW))
+    };
+    let given = |repo: RepoId| {
+        s.store
+            .read(|c| secrets::given_to_all(c, admin, repo))
+            .unwrap()
+    };
+    assert!(gets(repo_a).is_err());
+    let narrowed = Principal::new(s.admin, P::ALL, Some(tenant), Some(repo_a));
+    for who in [writer, narrowed] {
+        assert!(matches!(reach(who, true, false), Err(Error::NotFound)));
+    }
+    allow(true).unwrap();
+    bind(true, false).unwrap();
+
+    assert!(reach(admin, true, false).unwrap().all_repos);
+    assert!(reach(admin, true, false).unwrap().all_repos, "said twice");
+    let later = RepoId::new();
+    let (other, elsewhere) = (TenantId::new(), RepoId::new());
+    let other_admin = s.writer;
+    s.store
+        .writer()
+        .write(move |tx| {
+            auth::create_repo(tx, admin, tenant, later, "later", NOW)?;
+            let root = principal(root, P::ALL);
+            auth::create_namespace(
+                tx,
+                root,
+                other,
+                Namespace::parse("two").unwrap(),
+                NamespaceKind::Organization,
+                NOW,
+            )?;
+            auth::set_membership(tx, root, other, other_admin, Role::TenantAdmin)?;
+            let theirs = principal(other_admin, P::ALL);
+            auth::create_repo(tx, theirs, other, elsewhere, "a", NOW)
+        })
+        .unwrap();
+    for repo in [repo_a, repo_b, later] {
+        assert_eq!(gets(repo).unwrap(), Scope::Tenant(tenant));
+        assert_eq!(given(repo), ["SHARED"]);
+    }
+    assert!(matches!(gets(elsewhere), Err(Error::NotFound)));
+    let theirs = principal(s.writer, P::ALL);
+    assert!(
+        s.store
+            .read(|c| secrets::given_to_all(c, theirs, elsewhere))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        s.store
+            .read(|c| secrets::given_to_all(c, theirs, repo_b))
+            .is_err()
+    );
+    // It has no list of repositories, and a binding to one job would look as if the others did not get it.
+    for allowed in [true, false] {
+        assert!(matches!(allow(allowed), Err(Error::Conflict)));
+    }
+    assert!(matches!(bind(true, false), Err(Error::Conflict)));
+
+    // A repository's own secret of the name is never replaced by it, whether or not a job gets that one.
+    put_as(&s, writer, Scope::Repo(repo_a), "SHARED").unwrap();
+    assert!(gets(repo_a).is_err());
+    assert!(given(repo_a).is_empty());
+    bind(false, false).unwrap();
+    assert_eq!(gets(repo_a).unwrap(), Scope::Repo(repo_a));
+
+    // Back to chosen ones, the present repositories keep what they have; one added later does not get it.
+    assert!(!reach(admin, false, true).unwrap().all_repos);
+    assert_eq!(gets(repo_a).unwrap(), Scope::Repo(repo_a));
+    assert_eq!(gets(repo_b).unwrap(), Scope::Tenant(tenant));
+    let allowed = s
+        .store
+        .read(|c| secrets::list_allowed(c, admin, tenant, "SHARED", None, 100))
+        .unwrap();
+    assert_eq!(allowed.len(), 2, "without the one that has its own");
+    let last = RepoId::new();
+    s.store
+        .writer()
+        .write(move |tx| auth::create_repo(tx, admin, tenant, last, "last", NOW))
+        .unwrap();
+    assert!(gets(last).is_err());
+    reach(admin, true, false).unwrap();
+    reach(admin, false, false).unwrap();
+    assert!(gets(repo_b).is_err(), "without keep nobody is on the list");
+
+    reach(admin, true, false).unwrap();
+    s.store
+        .writer()
+        .write(move |tx| {
+            secrets::revoke_version(tx, admin, Scope::Tenant(tenant), "SHARED", 1, NOW)
+        })
+        .unwrap();
+    assert!(gets(repo_b).is_err());
+    let next = put_with(
+        &s.store,
+        s.key.clone(),
+        admin,
+        Scope::Tenant(tenant),
+        "SHARED",
+        1,
+        b"later",
+    )
+    .unwrap();
+    assert!(next.all_repos, "a new value goes to the same repositories");
+    assert_eq!(gets(repo_b).unwrap(), Scope::Tenant(tenant));
+    s.store
+        .writer()
+        .write(move |tx| secrets::delete(tx, admin, Scope::Tenant(tenant), "SHARED", 2, NOW))
+        .unwrap();
+    assert!(gets(repo_b).is_err());
+    let again = put_with(
+        &s.store,
+        s.key.clone(),
+        admin,
+        Scope::Tenant(tenant),
+        "SHARED",
+        0,
+        b"again",
+    )
+    .unwrap();
+    assert!(!again.all_repos, "a name used again starts with nobody");
+    let kinds: Vec<String> = s
+        .store
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT action FROM secret_audit WHERE action LIKE 'allow-%' ORDER BY seq",
+            )?;
+            Ok(stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?)
+        })
+        .unwrap();
+    assert_eq!(
+        kinds,
+        [
+            "allow-all",
+            "allow-chosen",
+            "allow-all",
+            "allow-chosen",
+            "allow-all"
+        ]
+    );
+}

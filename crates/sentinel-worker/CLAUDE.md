@@ -1,6 +1,6 @@
 # sentinel-worker
 
-An attempt runs in a rootless Podman container or in a Firecracker microVM. `attempt.rs` drives both through `sandbox::Sandbox`, so a change in behaviour has to hold, and be tested, in both. The guest's half is `sentinel-agent`; its messages are in `sentinel-protocol`.
+An attempt runs in a rootless Podman container or in a Firecracker microVM. `attempt.rs` drives both through `sandbox::Sandbox`, so a change in behaviour has to hold, and be tested, in both. The first process of both is `sentinel-agent`, which starts the steps; its messages are in `sentinel-protocol`.
 
 ## Tests with real sandboxes
 

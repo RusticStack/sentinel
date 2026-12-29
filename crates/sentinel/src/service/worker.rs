@@ -126,7 +126,7 @@ fn setup(config: &WorkerConfig, guard: Guard) -> Option<Setup> {
     config.microvm.as_ref().map(|files| Setup {
         firecracker: files.firecracker.clone(),
         kernel: files.kernel.clone(),
-        agent: files.agent.clone(),
+        agent: sentinel_worker::step_agent::program().to_owned(),
         snapshots: true,
         guard,
     })
@@ -502,7 +502,7 @@ fn executor(
     let microvm_egress = egress && runtime.microvm.is_some();
     executor.set_runtime(runtime);
     if egress {
-        tracing::warn!(
+        tracing::info!(
             event = "job_egress_enabled",
             "job containers on this worker have outbound network (job_network = \"egress\")"
         );

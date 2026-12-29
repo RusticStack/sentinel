@@ -247,6 +247,7 @@ pub const ACCESS: &[(Who, &[&str])] = &[
             "GET /api/v1/runs/{}/pipeline",
             "GET /api/v1/runs/{}/sources",
             "GET /api/v1/runs/{}/artifacts",
+            "GET /api/v1/runs/{}/summaries",
             "GET /api/v1/runs/{}/artifacts/{}",
             "GET /api/v1/runs/{}/artifacts/{}/archive",
             "GET /api/v1/runs/{}/artifacts/{}/preview",
@@ -265,6 +266,7 @@ pub const ACCESS: &[(Who, &[&str])] = &[
     (
         Who::Operator,
         &[
+            "GET /api/v1/tenants/{}/repos/{}/start",
             "POST /api/v1/tenants/{}/repos/{}/runs",
             "POST /api/v1/runs/{}/cancel",
             "POST /api/v1/runs/{}/rerun",
@@ -283,6 +285,7 @@ pub const ACCESS: &[(Who, &[&str])] = &[
             "GET /api/v1/tenants/{}/secrets/{}/allow",
             "PUT /api/v1/tenants/{}/secrets/{}/allow",
             "DELETE /api/v1/tenants/{}/secrets/{}/allow",
+            "PUT /api/v1/tenants/{}/secrets/{}/reach",
             "PUT /api/v1/tenants/{}/secret-bindings/{}",
             "DELETE /api/v1/tenants/{}/secret-bindings/{}",
         ],
@@ -305,6 +308,8 @@ pub const ACCESS: &[(Who, &[&str])] = &[
             "GET /api/v1/tenants/{}/github/repositories",
             "POST /api/v1/tenants/{}/github/repositories",
             "POST /api/v1/tenants/{}/github/installation-url",
+            "GET /api/v1/tenants/{}/github/app/installation",
+            "POST /api/v1/tenants/{}/github/app/installation",
             "GET /api/v1/tenants/{}/members",
             "GET /api/v1/tenants/{}/members/{}/access",
             "GET /api/v1/tenants/{}/repos/{}/grants",
@@ -362,6 +367,7 @@ pub const ACCESS: &[(Who, &[&str])] = &[
             "POST /api/v1/admin/pools",
             "PUT /api/v1/admin/pools/{}/grants/{}",
             "DELETE /api/v1/admin/pools/{}/grants/{}",
+            "PUT /api/v1/admin/pools/{}/shares",
             "GET /api/v1/admin/workers",
             "GET /api/v1/admin/workers/{}/policy",
             "GET /api/v1/admin/placement",
@@ -464,6 +470,7 @@ pub fn accepted_body(route: &str) -> Body {
         }),
         "/tenants/{}/secrets/{}" | "/uploads/{}" if method == "PUT" => return Body::Raw(b"abcd"),
         "/tenants/{}/secrets/import" => return Body::Raw(b"TOKEN=abcd\n"),
+        "/tenants/{}/secrets/{}/reach" => json!({ "repositories": "all" }),
         "/tenants/{}/uploads" => json!({ "len": 4 }),
         "/runs/{}/rerun" => json!({ "jobs": "failed" }),
         "/runs/{}/artifacts" => json!({

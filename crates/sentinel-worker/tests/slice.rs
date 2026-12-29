@@ -392,10 +392,12 @@ fn the_vertical_slice_survives_cancel_network_loss_and_controller_restart() {
         + "\n    resources: { cpu: 1, memory: 128MiB }\n    steps:\n      - id: s\n        run: 'true'\n    artifacts:\n      - { name: needed, paths: ['nope/**'], when: always, required: true }\n";
     let must = api.dispatch(&required_missing, &repo, &sha);
     let must_id = must["id"].as_str().unwrap().to_owned();
-    eventually("must infra_failed", || {
-        api.run(&must_id)["state"] == "infra_failed"
-    });
-    assert_eq!(api.job(&must_id, "must")["failure_class"], "publication");
+    // The job did not make the file, which is no fault of the machine.
+    eventually("must failed", || api.run(&must_id)["state"] == "failed");
+    assert_eq!(
+        api.job(&must_id, "must")["failure_class"],
+        "artifact_missing"
+    );
     let (status, list) = api.call("GET", &format!("/api/v1/runs/{must_id}/artifacts"), None);
     assert_eq!(status, 200, "{list}");
     assert!(
@@ -434,14 +436,16 @@ fn the_vertical_slice_survives_cancel_network_loss_and_controller_restart() {
     let held_job = api.job(&held_id, "held");
     assert_eq!(held_job["failure_class"], "canceled");
     let held_attempt = held_job["attempt"].as_str().unwrap();
-    let recorded = notices.lock().unwrap();
-    assert!(
-        recorded.iter().any(|n| {
-            n.starts_with(&format!("Finished({held_attempt},")) && n.contains("Failed(Canceled")
-        }),
-        "cancel during preparation did not finish as canceled: {recorded:?}"
+    // The worker says so after it has reported, which is when the controller shows the run as canceled.
+    eventually_described(
+        "the worker finished the held attempt as canceled",
+        || {
+            notices.lock().unwrap().iter().any(|n| {
+                n.starts_with(&format!("Finished({held_attempt},")) && n.contains("Failed(Canceled")
+            })
+        },
+        || format!("{:?}", notices.lock().unwrap()),
     );
-    drop(recorded);
 
     let long = api.dispatch(
         &pipeline("long", "echo start; sleep 4; echo end"),

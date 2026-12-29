@@ -15,6 +15,7 @@ blake3.workspace = true
 crc32fast.workspace = true
 form_urlencoded.workspace = true
 memchr.workspace = true
+pulldown-cmark.workspace = true
 sentinel-auth = { path = "../sentinel-auth" }
 sentinel-core = { path = "../sentinel-core" }
 sentinel-git = { path = "../sentinel-git" }

@@ -142,17 +142,88 @@ pub(super) fn repositories(state: &State, request: &Request, query: &str) -> Rou
     auth::require_scope(&who, Scopes::RUNS_READ)?;
     let limit = number(query, "limit", DEFAULT_REPOSITORIES, 1, 100)?;
     let tenant = super::decoded(query, "tenant")?;
-    let (rows, total) = state
+    let search = super::decoded(query, "q")?.unwrap_or_default();
+    if search.len() > overview::MAX_SEARCH {
+        return Err(err(ErrorCode::InvalidRequest, "q is too long"));
+    }
+    let by_standing = match super::decoded(query, "order")?.as_deref() {
+        None | Some("newest") => false,
+        Some("standing") => true,
+        Some(_) => {
+            return Err(err(
+                ErrorCode::InvalidRequest,
+                "order is newest or standing",
+            ));
+        }
+    };
+    let after = super::decoded(query, "after")?
+        .map(|text| {
+            cursor(&text, by_standing)
+                .ok_or_else(|| err(ErrorCode::InvalidCursor, "invalid cursor"))
+        })
+        .transpose()?;
+    let page = state
         .store
         .read(|c| {
-            let principal = super::views::within(c, who.principal, tenant.as_deref())?;
-            overview::summary(c, principal, limit, UnixMillis::now())
+            let within = super::views::within(c, who.principal, tenant.as_deref())?;
+            // By standing it goes on counting the others, which are the choices beside this one.
+            let (principal, organization) = if by_standing {
+                (who.principal, tenant.as_deref())
+            } else {
+                (within, None)
+            };
+            let asked = overview::Asked {
+                limit,
+                after,
+                search: &search,
+                organization,
+                by_standing,
+            };
+            overview::summary(c, principal, asked, UnixMillis::now())
         })
         .map_err(store_error)?;
-    ok(json!({
-        "repositories": rows.iter().map(summary_json).collect::<Vec<_>>(),
-        "total": total,
-    }))
+    let mut value = json!({
+        "repositories": page.repositories.iter().map(summary_json).collect::<Vec<_>>(),
+        "total": page.total,
+        "next": page.next.map(|at| match at.standing {
+            Some(standing) => format!("{}.{}.{}", standing as u8, at.last_ms, at.repo),
+            None => format!("{}.{}", at.last_ms, at.repo),
+        }),
+    });
+    if let Some((found, organizations)) = &page.counts {
+        value["standing"] = counts_json(found);
+        value["organizations"] = organizations
+            .iter()
+            .map(|(slug, counts)| {
+                let mut counts = counts_json(counts);
+                counts["tenant"] = json!(slug);
+                counts
+            })
+            .collect();
+    }
+    ok(value)
+}
+
+fn counts_json(counts: &overview::Counts) -> Value {
+    let [failing, not_failing, none, unread] = counts.standing;
+    json!({ "failing": failing, "not_failing": not_failing, "none": none, "unread": unread })
+}
+
+/// `next` of a page, given back: `standing.last_ms.repository`, in the order newest without the first part.
+fn cursor(text: &str, by_standing: bool) -> Option<overview::Cursor> {
+    let (standing, rest) = if by_standing {
+        let (standing, rest) = text.split_once('.')?;
+        let standing: usize = standing.parse().ok()?;
+        (Some(*overview::Standing::ALL.get(standing)?), rest)
+    } else {
+        (None, text)
+    };
+    let (last_ms, repo) = rest.split_once('.')?;
+    Some(overview::Cursor {
+        standing,
+        last_ms: last_ms.parse().ok()?,
+        repo: repo.parse().ok()?,
+    })
 }
 
 /// The row of one repository in the list above.
@@ -168,10 +239,10 @@ pub(super) fn repository(state: &State, request: &Request, text: &str) -> Route 
                 repo: Some(repo),
                 ..who.principal
             };
-            overview::summary(c, principal, 1, UnixMillis::now())
+            overview::summary(c, principal, overview::Asked::newest(1), UnixMillis::now())
         })
         .map_err(store_error)?
-        .0;
+        .repositories;
     match rows.first() {
         Some(row) => ok(summary_json(row)),
         None => Err(store_error(sentinel_store::Error::NotFound)),
@@ -323,19 +394,18 @@ struct Rerun {
     jobs: Which,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Which {
     Failed,
+    All,
 }
 
 pub(super) fn rerun(state: &State, request: &mut Request, run: &str) -> Route {
     let who = identify(state, request, true)?;
     auth::require_scope(&who, Scopes::RUNS_WRITE)?;
     let run: RunId = id(run, "run")?;
-    let Rerun {
-        jobs: Which::Failed,
-    } = parse(&body(request)?)?;
+    let Rerun { jobs } = parse(&body(request)?)?;
     let again = state
         .store
         .writer()
@@ -343,7 +413,11 @@ pub(super) fn rerun(state: &State, request: &mut Request, run: &str) -> Route {
             let repo = lookup::run_repo(tx, run)?;
             let tenant = authz::require_repo(tx, who.principal, repo, Permissions::RUN)?;
             let now = UnixMillis::now();
-            let again = runs::rerun_failed(tx, tenant, run, UnixMillis::steady())?;
+            let steady = UnixMillis::steady();
+            let again = match jobs {
+                Which::Failed => runs::rerun_failed(tx, tenant, run, who.user, steady),
+                Which::All => runs::rerun_all(tx, tenant, run, who.user, steady),
+            }?;
             for (job, _) in &again {
                 operations::record(
                     tx,
@@ -357,10 +431,15 @@ pub(super) fn rerun(state: &State, request: &mut Request, run: &str) -> Route {
             Ok(again)
         })
         .map_err(|e| match e {
-            sentinel_store::Error::Conflict => {
-                err(ErrorCode::Conflict, "no job of this run failed")
-                    .with_detail("reason", "nothing_failed")
-            }
+            sentinel_store::Error::Conflict => match jobs {
+                Which::Failed => err(ErrorCode::Conflict, "no job of this run failed")
+                    .with_detail("reason", "nothing_failed"),
+                Which::All => err(
+                    ErrorCode::Conflict,
+                    "this run goes on, was canceled or ran no job; start a new one instead",
+                )
+                .with_detail("reason", "not_whole"),
+            },
             e => store_error(e),
         })?;
     state.controller.wake();

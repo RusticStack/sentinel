@@ -127,6 +127,7 @@ impl Deployment {
 }
 
 struct Holder {
+    taken: Mutex<Option<Offer>>,
     offers: Mutex<mpsc::Sender<Offer>>,
     held: Mutex<Vec<AttemptId>>,
     reporter: Mutex<Option<session::Reporter>>,
@@ -138,6 +139,7 @@ impl Holder {
         let (tx, rx) = mpsc::channel();
         (
             Arc::new(Holder {
+                taken: Mutex::new(None),
                 offers: Mutex::new(tx),
                 held: Mutex::new(Vec::new()),
                 reporter: Mutex::new(None),
@@ -162,8 +164,14 @@ impl Holder {
 impl Executor for Holder {
     fn offered(&self, offer: &Offer) -> bool {
         self.held.lock().unwrap().push(offer.attempt);
-        let _ = self.offers.lock().unwrap().send(offer.clone());
+        *self.taken.lock().unwrap() = Some(offer.clone());
         true
+    }
+    fn accepted(&self, _: AttemptId) {
+        // Only now does the controller know that the attempt is held here, and what is reported before is stale.
+        if let Some(taken) = self.taken.lock().unwrap().take() {
+            let _ = self.offers.lock().unwrap().send(taken);
+        }
     }
     fn stop(&self, attempt: AttemptId) {
         self.held.lock().unwrap().retain(|a| *a != attempt);

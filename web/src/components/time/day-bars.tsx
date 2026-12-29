@@ -12,17 +12,20 @@ const GAP = 2;
 const LEAST = 4;
 
 const failedIn = (bucket: RunHistogram["buckets"][number]) => Object.entries(bucket).reduce((sum, [state, n]) => sum + (isFailure(state) ? n : 0), 0);
+/** Failures the pipeline allows: neither passed nor failed, so they are named and count for no share. */
+const allowedIn = (bucket: RunHistogram["buckets"][number]) => bucket.allowed_failure ?? 0;
 const sum = (numbers: number[]) => numbers.reduce((a, b) => a + b, 0);
 
-/** "312 runs, 91 % passed". The share is of those with a verdict. */
+/** "312 runs, 91 % passed, 4 with allowed failures". The share is of those with a verdict. */
 export function dayWords({ buckets }: RunHistogram): string {
   const all = sum(buckets.flatMap((bucket) => Object.values(bucket)));
   const passed = sum(buckets.map((bucket) => bucket.passed ?? 0));
   const failed = sum(buckets.map(failedIn));
-  return `${count(all, "run")}${passed + failed ? `, ${percent(passed / (passed + failed))} passed` : ""}`;
+  const allowed = sum(buckets.map(allowedIn));
+  return `${count(all, "run")}${passed + failed ? `, ${percent(passed / (passed + failed))} passed` : ""}${allowed ? `, ${allowed} with allowed failures` : ""}`;
 }
 
-/** Runs by when they began. Passed ones stand on the line and failed ones hang below it, both to one scale, so that the two never need their colour. */
+/** Runs by when they began. Passed ones stand on the line and failed ones hang below it, both to one scale, so that the two never need their colour. Those with allowed failures float above the passed ones. */
 export function DayBars({ of }: { of: RunHistogram }) {
   const { buckets, since_ms, until_ms, bucket_ms } = of;
   const zone = useZone();
@@ -31,11 +34,13 @@ export function DayBars({ of }: { of: RunHistogram }) {
   const old = useOverTime((now) => (now - until_ms > bucket_ms ? 1 : 0));
   const up = buckets.map((bucket) => bucket.passed ?? 0);
   const down = buckets.map(failedIn);
-  const most = Math.max(...up);
+  const above = buckets.map(allowedIn);
+  const most = Math.max(...up.map((n, i) => n + above[i]!));
   const worst = Math.max(...down);
-  const scale = (HEIGHT - GAP) / Math.max(LEAST, most + worst);
+  const scale = (HEIGHT - GAP - (above.some(Boolean) ? GAP : 0)) / Math.max(LEAST, most + worst);
   const line = HEIGHT - GAP - worst * scale;
-  const bars = (counts: number[], from: number, to: 1 | -1) => counts.map((n, i) => (n ? `M${i * 10 + 1} ${from}h8v${(to * Math.max(1.5, n * scale)).toFixed(1)}h-8z` : "")).join("");
+  const tall = (n: number) => (n ? Math.max(1.5, n * scale) : 0);
+  const bars = (counts: number[], from: (i: number) => number, to: 1 | -1) => counts.map((n, i) => (n ? `M${i * 10 + 1} ${from(i).toFixed(1)}h8v${(to * tall(n)).toFixed(1)}h-8z` : "")).join("");
   const clockAt = (ms: number) => new Date(ms - zone * 60_000).toISOString().slice(11, 16);
   const day = (ms: number) => Math.floor((ms - zone * 60_000) / 86_400_000);
   const at = over === null ? null : buckets[over];
@@ -56,8 +61,9 @@ export function DayBars({ of }: { of: RunHistogram }) {
       >
         {over === null ? null : <rect x={over * 10} width="10" height={HEIGHT} className="fill-accent" />}
         <path d={`M0 ${line + GAP / 2}H${buckets.length * 10}`} vectorEffect="non-scaling-stroke" className="stroke-border" />
-        <path d={bars(up, line, -1)} className="fill-trace" />
-        <path d={bars(down, line + GAP, 1)} className="fill-fail" />
+        <path d={bars(up, () => line, -1)} className="fill-trace" />
+        <path d={bars(above, (i) => line - (up[i] ? tall(up[i]!) + GAP : 0), -1)} className="fill-warn" />
+        <path d={bars(down, () => line + GAP, 1)} className="fill-fail" />
       </svg>
       <p aria-hidden="true" className="mt-1 flex h-4 justify-between text-2xs text-faint">
         {at ? (
@@ -84,6 +90,6 @@ export function DayBars({ of }: { of: RunHistogram }) {
 
 function saidOf(bucket: Partial<Record<RunState, number>>): string {
   const failed = failedIn(bucket);
-  const others = sum(Object.values(bucket)) - (bucket.passed ?? 0) - failed;
-  return [bucket.passed && `${bucket.passed} passed`, failed && `${failed} failed`, others && `${others} other`].filter(Boolean).join(", ") || "No runs";
+  const others = sum(Object.values(bucket)) - (bucket.passed ?? 0) - allowedIn(bucket) - failed;
+  return [bucket.passed && `${bucket.passed} passed`, allowedIn(bucket) && `${allowedIn(bucket)} with allowed failures`, failed && `${failed} failed`, others && `${others} other`].filter(Boolean).join(", ") || "No runs";
 }

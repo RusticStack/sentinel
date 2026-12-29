@@ -36,7 +36,7 @@ export interface Members {
   next: string | null;
 }
 
-export type Access = "read" | "run" | "secrets";
+export type Access = "read" | "run" | "publish" | "secrets";
 
 /** What an account may do in a repository: what it was given, and what that comes to with its role. */
 interface Given {
@@ -65,6 +65,8 @@ export interface Invitation {
   role: Role | null;
   expires_ms: number;
   state: "pending" | "redeemed" | "revoked" | "expired";
+  /** What it opens with the membership: every repository there is by then, or `count` that were named, here the first of them. */
+  repositories: { all: boolean; count: number; names: string[]; access: Access[] } | null;
 }
 
 export interface Invitations {
@@ -79,6 +81,8 @@ export interface Secret {
   /** What a change must name, so that two people cannot overwrite each other unseen. */
   version: number;
   active: boolean;
+  /** An organization's own: `all` goes to every repository, also one added later. Null for a repository's. */
+  repositories: "all" | "chosen" | null;
   created_ms: number;
   updated_ms: number;
   /** Who set the version that is there now; null when that is not recorded. */
@@ -115,6 +119,8 @@ export interface SecretBindings {
   tenant: string;
   repo: string;
   bindings: SecretBinding[];
+  /** The organization's secrets for all repositories: every job here gets one that it names. */
+  from_organization: string[];
   next: string | null;
 }
 

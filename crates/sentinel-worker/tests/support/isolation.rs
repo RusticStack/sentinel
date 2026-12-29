@@ -2,7 +2,7 @@
 //!
 //! The same test runs under rootless Podman by default and under Firecracker microVMs when
 //! `SENTINEL_MICROVM_TESTS` is set, with the setup in `SENTINEL_FIRECRACKER`, `SENTINEL_GUEST_KERNEL` and
-//! `SENTINEL_GUEST_AGENT` (a KVM host, an account that can use `/dev/kvm`). Both need Podman: the image
+//! `SENTINEL_AGENT` (a KVM host, an account that can use `/dev/kvm`). Both need Podman: the image
 //! is pulled into its store, and the microVM executor builds the guest root file system from it.
 
 #![allow(dead_code)]
@@ -35,6 +35,10 @@ pub fn require() {
         std::env::var_os("SENTINEL_PODMAN_TESTS").is_some() || microvm(),
         "set SENTINEL_PODMAN_TESTS=1 as a rootless Podman account, or SENTINEL_MICROVM_TESTS=1 on a KVM host"
     );
+    assert!(
+        std::env::var_os("SENTINEL_AGENT").is_some(),
+        "SENTINEL_AGENT is required: the static sentinel-agent"
+    );
 }
 
 fn setup() -> Option<Arc<Setup>> {
@@ -49,7 +53,7 @@ fn setup() -> Option<Arc<Setup>> {
     let setup = Setup {
         firecracker: path("SENTINEL_FIRECRACKER"),
         kernel: path("SENTINEL_GUEST_KERNEL"),
-        agent: path("SENTINEL_GUEST_AGENT"),
+        agent: path("SENTINEL_AGENT"),
         snapshots: true,
         guard: Default::default(),
     };

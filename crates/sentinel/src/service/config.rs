@@ -438,7 +438,6 @@ mod worker {
     pub struct Microvm {
         pub firecracker: PathBuf,
         pub kernel: PathBuf,
-        pub agent: PathBuf,
     }
 
     /// The runners this worker starts.

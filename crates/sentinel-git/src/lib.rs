@@ -8,15 +8,23 @@ mod destination;
 mod remote;
 
 #[cfg(unix)]
+mod submodules;
+
+#[cfg(unix)]
 mod unix;
 
 #[cfg(unix)]
 pub mod mirror;
 
 #[cfg(unix)]
+pub use submodules::{
+    Submodule, anonymous, assume_unchanged, lfs_files, same_repository, submodules,
+};
+
+#[cfg(unix)]
 pub use unix::{
     CHECKOUT_TIMEOUT, Checkout, Credential, ExitWatch, FetchedFile, MAX_PATH_BYTES, Output,
-    SHALLOW, cancel_scope, changed_files, checkout, checkout_at, checkout_authorized,
+    SHALLOW, branches, cancel_scope, changed_files, checkout, checkout_at, checkout_authorized,
     checkout_authorized_at, die_with_parent, file_at, file_at_merge, is_ancestor, ls_remote,
     ls_remote_ref, overview, run, wait_step,
 };
@@ -26,7 +34,7 @@ mod stub;
 
 #[cfg(not(unix))]
 pub use stub::{
-    CHECKOUT_TIMEOUT, Checkout, Credential, FetchedFile, Output, SHALLOW, cancel_scope,
+    CHECKOUT_TIMEOUT, Checkout, Credential, FetchedFile, Output, SHALLOW, branches, cancel_scope,
     changed_files, checkout, checkout_at, checkout_authorized, checkout_authorized_at, file_at,
     file_at_merge, is_ancestor, ls_remote, ls_remote_ref, overview, run,
 };
@@ -54,6 +62,15 @@ pub struct Overview {
     pub commit: String,
     pub file: Option<Vec<u8>>,
     pub root: Vec<String>,
+}
+
+/// The branches a remote has now, without `refs/heads/`, each with its tip.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Branches {
+    /// `None` when the remote's HEAD is no branch.
+    pub default: Option<String>,
+    /// In the order of their names.
+    pub tips: Vec<(String, String)>,
 }
 
 /// Why a remote did not give Git what was asked of it, read once from what Git printed when it failed.

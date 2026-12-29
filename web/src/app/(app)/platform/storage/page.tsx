@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { type ReactNode, Suspense } from "react";
+import type { ReactNode } from "react";
 import type { Backups, PlatformStorage } from "@/api/administration";
 import { WithRail } from "@/components/page/layouts";
 import { Load, sentence } from "@/components/page/load";
@@ -12,16 +12,19 @@ import { AmountsForm } from "@/features/platform/amounts-form";
 import { BackUpNow } from "@/features/platform/backups";
 import { PlatformPage } from "@/features/platform/page";
 import { BACKUP_ROWS, STORAGE_ROWS } from "@/features/platform/settings";
+import { Link } from "@/components/ui/link";
 import { bytes, count, duration } from "@/lib/format";
+import { platformHref } from "@/lib/places";
 import { read, required } from "@/server/controller";
 import { settingsOf } from "@/server/settings";
+import { Soon } from "@/server/soon";
 
 export const metadata: Metadata = { title: "Storage and backups" };
 
 export default function PlatformStoragePage() {
   return (
     <PlatformPage section="storage" title="Storage and backups" skeleton={<TableSkeleton label="Reading the disk and the backups" rows={8} columns={2} />}>
-      <Everything />
+      {() => Everything()}
     </PlatformPage>
   );
 }
@@ -36,7 +39,14 @@ async function Everything() {
       <WithRail
         rail={
           storage.ok ? (
-            <Section title="On the disk">
+            <Section
+              title="On the disk"
+              aside={
+                <Link href={platformHref()} className="hover:text-foreground hover:underline">
+                  By organization
+                </Link>
+              }
+            >
               <Facts>
                 <Fact label="Stored by organizations">{bytes(storage.value.stored_bytes)}</Fact>
                 <Fact label="Database">{bytes(storage.value.metadata_bytes)}</Fact>
@@ -49,9 +59,7 @@ async function Everything() {
           ) : null
         }
       >
-        <Suspense fallback={<TableSkeleton label="Reading the backups" rows={4} columns={4} />}>
-          <BackupList />
-        </Suspense>
+        <Soon fallback={<TableSkeleton label="Reading the backups" rows={4} columns={4} />}>{() => BackupList()}</Soon>
         <Section title="Limits for everybody" className="border-t">
           <Load of={settings} what="the limits">
             {(of) => <AmountsForm label="Limits for everybody" action="Save limits" rows={STORAGE_ROWS} of={of} />}

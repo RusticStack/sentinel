@@ -116,6 +116,7 @@ type MetadataRow = (
     bool,
     i64,
     i64,
+    bool,
 );
 
 pub struct Update<'a> {
@@ -141,6 +142,8 @@ pub struct Metadata {
     pub active: bool,
     pub created_ms: i64,
     pub updated_ms: i64,
+    /// One of an organization that every job of every repository gets when it names it, also of repositories added later.
+    pub all_repos: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -255,6 +258,7 @@ fn metadata_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MetadataRow> {
         row.get(5)?,
         row.get(6)?,
         row.get(7)?,
+        row.get(8)?,
     ))
 }
 fn decode(row: MetadataRow) -> Result<Metadata> {
@@ -271,6 +275,7 @@ fn decode(row: MetadataRow) -> Result<Metadata> {
         active: row.5,
         created_ms: row.6,
         updated_ms: row.7,
+        all_repos: row.8,
     })
 }
 
@@ -431,7 +436,8 @@ fn put_owned(
                 }
             }
             tx.prepare_cached(
-                "UPDATE secrets SET current_version=?2,updated_ms=?3,active=1 WHERE id=?1",
+                "UPDATE secrets SET current_version=?2,updated_ms=?3,all_repos=all_repos AND active,active=1
+                 WHERE id=?1",
             )?
             .execute(params![id.as_bytes(), version as i64, now.0])?;
         }
@@ -449,6 +455,9 @@ fn put_owned(
         active: true,
         created_ms,
         updated_ms: now.0,
+        all_repos: current
+            .as_ref()
+            .is_some_and(|meta| meta.active && meta.all_repos),
     };
     audit(
         tx,
@@ -516,14 +525,14 @@ fn lookup(
     let row = match repo {
         None => conn
             .prepare_cached(
-                "SELECT id,tenant_id,scope_repo_id,name,current_version,active,created_ms,updated_ms
+                "SELECT id,tenant_id,scope_repo_id,name,current_version,active,created_ms,updated_ms,all_repos
                  FROM secrets WHERE tenant_id=?1 AND scope_repo_id IS NULL AND name=?2",
             )?
             .query_row(params![tenant.as_bytes(), name], metadata_row)
             .optional()?,
         Some(repo) => conn
             .prepare_cached(
-                "SELECT id,tenant_id,scope_repo_id,name,current_version,active,created_ms,updated_ms
+                "SELECT id,tenant_id,scope_repo_id,name,current_version,active,created_ms,updated_ms,all_repos
                  FROM secrets WHERE scope_repo_id=?1 AND name=?2 AND tenant_id=?3",
             )?
             .query_row(
@@ -548,12 +557,12 @@ pub fn list(
     }
     let mut stmt = match repo {
         None => conn.prepare_cached(
-            "SELECT id,tenant_id,scope_repo_id,name,current_version,active,created_ms,updated_ms
+            "SELECT id,tenant_id,scope_repo_id,name,current_version,active,created_ms,updated_ms,all_repos
              FROM secrets WHERE tenant_id=?1 AND scope_repo_id IS NULL AND name>?2
              ORDER BY name LIMIT ?3",
         )?,
         Some(_) => conn.prepare_cached(
-            "SELECT id,tenant_id,scope_repo_id,name,current_version,active,created_ms,updated_ms
+            "SELECT id,tenant_id,scope_repo_id,name,current_version,active,created_ms,updated_ms,all_repos
              FROM secrets WHERE scope_repo_id=?1 AND name>?2 ORDER BY name LIMIT ?3",
         )?,
     };
@@ -588,6 +597,10 @@ pub fn allow_repo(
     let owner = TenantId::from_bytes(owner).map_err(|_| Error::Corrupt("repo owner"))?;
     if owner != tenant {
         return Err(Error::NotFound);
+    }
+    if meta.all_repos {
+        // There is no list to change, and taking one repository off would silently make one.
+        return Err(Error::Conflict);
     }
     let changed = if allow {
         if !meta.active {
@@ -626,6 +639,70 @@ pub fn allow_repo(
         },
         now,
     )
+}
+
+/// Gives a secret of the organization to every repository, those added later too, or back to chosen ones. `keep` starts the
+/// list with every repository there is, so that no job loses it; without it nobody may use the secret until chosen.
+pub fn allow_all(
+    tx: &Transaction<'_>,
+    principal: Principal,
+    tenant: TenantId,
+    name: &str,
+    all: bool,
+    keep: bool,
+    now: UnixMillis,
+) -> Result<Metadata> {
+    tenant_secret_admin(tx, principal, tenant)?;
+    if !name_valid(name) {
+        return Err(Error::InvalidInput("secret name"));
+    }
+    let mut meta = lookup(tx, tenant, None, name)?;
+    if !meta.active {
+        return Err(Error::NotFound);
+    }
+    if meta.all_repos == all {
+        return Ok(meta);
+    }
+    let id = meta.id.as_bytes();
+    if all {
+        for sql in [
+            "DELETE FROM secret_bindings WHERE secret_id=?1",
+            "DELETE FROM secret_repo_allow WHERE secret_id=?1",
+        ] {
+            tx.prepare_cached(sql)?.execute([id])?;
+        }
+    }
+    tx.prepare_cached("UPDATE secrets SET all_repos=?2 WHERE id=?1")?
+        .execute(params![id, all])?;
+    if !all && keep {
+        // A repository with a secret of this name of its own was not given this one, and would not know which is meant.
+        tx.prepare_cached(
+            "INSERT INTO secret_repo_allow(secret_id,tenant_id,repo_id,granted_ms)
+             SELECT ?1,r.tenant_id,r.id,?4 FROM repos r WHERE r.tenant_id=?2 AND NOT EXISTS(
+                 SELECT 1 FROM secrets o WHERE o.scope_repo_id=r.id AND o.name=?3 AND o.active=1)",
+        )?
+        .execute(params![id, tenant.as_bytes(), name, now.0])?;
+        tx.prepare_cached(
+            "INSERT INTO secret_bindings(tenant_id,repo_id,job,step,name,secret_id,override_tenant,created_ms)
+             SELECT tenant_id,repo_id,'','',?2,?1,0,?3 FROM secret_repo_allow WHERE secret_id=?1
+             ON CONFLICT DO NOTHING",
+        )?
+        .execute(params![id, name, now.0])?;
+    }
+    meta.all_repos = all;
+    audit(
+        tx,
+        &meta,
+        Audit {
+            repo: None,
+            actor: Some(principal.user),
+            attempt: None,
+            action: if all { "allow-all" } else { "allow-chosen" },
+            result: "ok",
+        },
+        now,
+    )?;
+    Ok(meta)
 }
 
 pub fn list_allowed(
@@ -783,7 +860,7 @@ fn bind_owned(
     }
     let row = tx
         .prepare_cached(
-            "SELECT id,tenant_id,scope_repo_id,name,current_version,active,created_ms,updated_ms
+            "SELECT id,tenant_id,scope_repo_id,name,current_version,active,created_ms,updated_ms,all_repos
              FROM secrets WHERE id=?1",
         )?
         .query_row([binding.secret.as_bytes()], metadata_row)
@@ -798,6 +875,10 @@ fn bind_owned(
         return Err(Error::NotFound);
     }
     if meta.repo.is_none() {
+        if meta.all_repos {
+            // Every job that names it gets it already, and a binding to one job would look as if the others did not.
+            return Err(Error::Conflict);
+        }
         if !allowed_in(tx, meta.id, binding.repo)? || binding.override_tenant {
             return Err(Error::NotFound);
         }
@@ -873,7 +954,7 @@ pub fn unbind(
     let secret = SecretId::from_bytes(secret).map_err(|_| Error::Corrupt("secret id"))?;
     let meta = decode(
         tx.prepare_cached(
-            "SELECT id,tenant_id,scope_repo_id,name,current_version,active,created_ms,updated_ms
+            "SELECT id,tenant_id,scope_repo_id,name,current_version,active,created_ms,updated_ms,all_repos
              FROM secrets WHERE id=?1",
         )?
         .query_row([secret.as_bytes()], metadata_row)?,
@@ -932,6 +1013,21 @@ pub fn list_bindings(
         })
     })
     .collect()
+}
+
+/// The names of the organization's secrets that every job of this repository gets without a binding, for whoever may see
+/// its bindings.
+pub fn given_to_all(conn: &Connection, principal: Principal, repo: RepoId) -> Result<Vec<String>> {
+    scope_owner(conn, principal, Scope::Repo(repo), false)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT s.name FROM repos r JOIN secrets s ON s.tenant_id=r.tenant_id AND s.scope_repo_id IS NULL
+         WHERE r.id=?1 AND s.active=1 AND s.all_repos=1 AND NOT EXISTS(
+             SELECT 1 FROM secrets o WHERE o.scope_repo_id=r.id AND o.name=s.name AND o.active=1)
+         ORDER BY s.name LIMIT 1000",
+    )?;
+    Ok(stmt
+        .query_map([repo.as_bytes()], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 fn allowed_in(conn: &Connection, secret: SecretId, repo: RepoId) -> Result<bool> {
@@ -1029,6 +1125,9 @@ fn resolve_detail(
         })
         .optional()?;
     let Some(row) = row else {
+        if let Some(reached) = for_all(conn, repo, name)? {
+            return Ok(reached);
+        }
         return Ok(Err(Refused {
             secret: None,
             version: 0,
@@ -1051,7 +1150,12 @@ fn resolve_detail(
         Scope::Tenant(tenant)
     };
     if !row.4 {
-        return refused(false);
+        // What is bound is deleted: the job is as good as unbound.
+        return Ok(for_all(conn, repo, name)?.unwrap_or(Err(Refused {
+            secret: Some(id),
+            version,
+            denied: false,
+        })));
     }
     match scope {
         Scope::Tenant(_) => {
@@ -1073,6 +1177,49 @@ fn resolve_detail(
         version,
         scope,
         name: name.to_owned(),
+    }))
+}
+
+/// What a job that names it gets without a binding: the organization's secret for all repositories, unless the repository
+/// has one of that name of its own.
+fn for_all(
+    conn: &Connection,
+    repo: RepoId,
+    name: &str,
+) -> Result<Option<std::result::Result<Resolved, Refused>>> {
+    let row: Option<([u8; 16], [u8; 16], i64, bool)> = conn
+        .prepare_cached(
+            "SELECT s.id,s.tenant_id,s.current_version,
+                    EXISTS(SELECT 1 FROM secret_versions v WHERE v.secret_id=s.id
+                           AND v.version=s.current_version AND v.revoked=0)
+             FROM repos r JOIN tenants t ON t.id=r.tenant_id AND t.active=1
+             JOIN secrets s ON s.tenant_id=r.tenant_id AND s.scope_repo_id IS NULL AND s.name=?2
+             WHERE r.id=?1 AND s.active=1 AND s.all_repos=1 AND NOT EXISTS(
+                 SELECT 1 FROM secrets o WHERE o.scope_repo_id=r.id AND o.name=?2 AND o.active=1)",
+        )?
+        .query_row(params![repo.as_bytes(), name], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()?;
+    let Some((id, tenant, version, usable)) = row else {
+        return Ok(None);
+    };
+    let secret = SecretId::from_bytes(id).map_err(|_| Error::Corrupt("secret id"))?;
+    let tenant = TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("secret tenant"))?;
+    let version = version as u64;
+    Ok(Some(if usable {
+        Ok(Resolved {
+            secret,
+            version,
+            scope: Scope::Tenant(tenant),
+            name: name.to_owned(),
+        })
+    } else {
+        Err(Refused {
+            secret: Some(secret),
+            version,
+            denied: false,
+        })
     }))
 }
 
@@ -1265,21 +1412,21 @@ fn prepare(
             encoded: encoded(&DeliveryBundle::empty())?,
         });
     }
-    // Bindings match any job and step, so only a verified delivery keeps caller-authored and polled runs from receiving secrets.
-    if !crate::provenance::may_receive_secrets(tx, run)? {
-        if let Some((step, name)) = declared_targets(compiled).next() {
-            *refusal = Some(AuditedRefusal {
-                tenant,
-                repo,
-                step: step.to_owned(),
-                name: name.to_owned(),
-                refused: Refused {
-                    secret: None,
-                    version: 0,
-                    denied: true,
-                },
-            });
-        }
+    // Bindings match any job and step, so nothing else keeps a pipeline of the caller's from the repository's secrets.
+    if let Some((step, name)) = declared_targets(compiled).next()
+        && !crate::provenance::basis(tx, run)?.word.of_repository()
+    {
+        *refusal = Some(AuditedRefusal {
+            tenant,
+            repo,
+            step: step.to_owned(),
+            name: name.to_owned(),
+            refused: Refused {
+                secret: None,
+                version: 0,
+                denied: true,
+            },
+        });
         return Err(Error::Forbidden);
     }
     let permissions = &compiled.spec.permissions;
@@ -1508,14 +1655,12 @@ pub fn refuse_delivery(
     else {
         return Err(Error::Corrupt("job spec index"));
     };
-    if !crate::provenance::may_receive_secrets(tx, run)?
-        && let Some((_, name)) = declared_targets(compiled).next()
+    if let Some((_, name)) = declared_targets(compiled).next()
+        && !crate::provenance::basis(tx, run)?.word.of_repository()
     {
         return Ok(Some(Refusal {
             fence: Fence(fence as u64),
-            detail: format!(
-                "secret {name}: withheld from a run without a verified webhook delivery"
-            ),
+            detail: format!("secret {name}: {}", crate::job_tokens::SENT_ALONG),
         }));
     }
     for (step, name) in declared_targets(compiled) {
@@ -1543,6 +1688,7 @@ pub fn refuse_delivery(
             (Some(reason), _) => reason,
             (None, Some((false, _))) => "deleted",
             (None, Some((true, false))) => "revoked",
+            (None, _) if for_all(tx, repo, name)?.is_some() => "revoked",
             (None, _) => "unbound",
         };
         return Ok(Some(Refusal {

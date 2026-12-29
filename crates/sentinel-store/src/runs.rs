@@ -1,6 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_core::{
-    Actor, Event, JobControl, JobId, JobState, RepoId, RunId, TenantId, UnixMillis,
+    Actor, Event, JobControl, JobId, JobState, RepoId, RunId, TenantId, UnixMillis, UserId,
 };
 use sentinel_pipeline::{
     EventValues,
@@ -198,13 +198,15 @@ pub(crate) fn left_out(conn: &Connection, tenant: TenantId, run: RunId) -> Resul
 
 /// The commit of the newest run of this pipeline for a push to `branch` in which nothing failed. Such a run left out only
 /// jobs that nothing concerned since the one before it, so every job was fine at this commit or at one that is the same to
-/// it. `None` when the last [`GOOD_WITHIN`] pushes have none.
+/// it. The run of another `file` had other jobs and says nothing about these. `None` when the last [`GOOD_WITHIN`]
+/// pushes have none.
 pub fn last_good_commit(
     conn: &Connection,
     tenant: TenantId,
     repo: RepoId,
     branch: &str,
     pipeline: Option<&str>,
+    file: &str,
 ) -> Result<Option<String>> {
     Ok(conn
         .prepare_cached(LAST_GOOD_SQL)?
@@ -214,6 +216,7 @@ pub fn last_good_commit(
                 repo.as_bytes(),
                 branch,
                 pipeline,
+                file,
                 GOOD_WITHIN
             ],
             |r| r.get(0),
@@ -230,8 +233,8 @@ const LAST_GOOD_SQL: &str = "SELECT source_sha FROM (
         FROM run_provenance p INDEXED BY provenance_by_branch CROSS JOIN runs r ON r.id = p.run_id
         WHERE p.tenant_id = ?1 AND p.repo_id = ?2 AND p.ref_name = ?3
           AND p.trigger NOT IN ('pull_request', 'merge_group')
-          AND p.trigger = 'push' AND r.pipeline IS ?4
-        ORDER BY p.created_ms DESC LIMIT ?5)
+          AND p.trigger = 'push' AND r.pipeline IS ?4 AND p.pipeline_path = ?5
+        ORDER BY p.created_ms DESC LIMIT ?6)
     WHERE state IN (16, 17) ORDER BY created_ms DESC LIMIT 1";
 
 /// Spelled as `workers.arch` is, because placement compares the two as text.
@@ -563,6 +566,7 @@ pub fn rerun_job(
     tx: &Transaction<'_>,
     tenant: TenantId,
     job: JobId,
+    by: UserId,
     now: UnixMillis,
 ) -> Result<JobState> {
     let run = dispatch::run_of(tx, tenant, job)?;
@@ -571,16 +575,18 @@ pub fn rerun_job(
         .iter()
         .position(|(id, _)| *id == job)
         .ok_or(Error::Corrupt("run jobs"))?;
-    let mut again = rerun(tx, tenant, run, &states, &[index], now)?;
+    let mut again = rerun(tx, tenant, run, &states, &[index], by, now)?;
     Ok(again.pop().ok_or(Error::Corrupt("run jobs"))?.1)
 }
 
 /// Puts every job of a run that failed, timed out or was lost to its worker back to work, and what was skipped because of
-/// them behind them. A job whose failure is allowed stays as it is: its run did not fail by it. A job whose cancellation was asked for stays as it is. `Conflict` when that leaves no job.
+/// them behind them. A job whose failure is allowed stays as it is: its run did not fail by it. A job whose
+/// cancellation was asked for stays as it is. `Conflict` when that leaves no job.
 pub fn rerun_failed(
     tx: &Transaction<'_>,
     tenant: TenantId,
     run: RunId,
+    by: UserId,
     now: UnixMillis,
 ) -> Result<Vec<(JobId, JobState)>> {
     use sentinel_core::Outcome as O;
@@ -598,7 +604,33 @@ pub fn rerun_failed(
         return Err(Error::Conflict);
     }
     let states = run_jobs(tx, tenant, run)?;
-    rerun(tx, tenant, run, &states, &failed, now)
+    rerun(tx, tenant, run, &states, &failed, by, now)
+}
+
+/// Puts every job of a finished run back to work, whatever became of it; one that its condition skipped is decided again
+/// when a job it needs is among them. `Conflict` while the run goes on, and for one that somebody canceled: a canceled job
+/// does not run again, and without it this would be a part of the run.
+pub fn rerun_all(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    run: RunId,
+    by: UserId,
+    now: UnixMillis,
+) -> Result<Vec<(JobId, JobState)>> {
+    let mut every = Vec::new();
+    for (index, (_, row)) in jobs::for_run(tx, tenant, run)?.iter().enumerate() {
+        match row.state {
+            JobState::Terminal(_) if row.cancel_requested => return Err(Error::Conflict),
+            JobState::Terminal(sentinel_core::Outcome::Skipped) => {}
+            JobState::Terminal(_) => every.push(index),
+            _ => return Err(Error::Conflict),
+        }
+    }
+    if every.is_empty() {
+        return Err(Error::Conflict);
+    }
+    let states = run_jobs(tx, tenant, run)?;
+    rerun(tx, tenant, run, &states, &every, by, now)
 }
 
 /// Resets the `chosen` jobs, ascending indexes into `states`, and returns the state of each.
@@ -608,6 +640,7 @@ fn rerun(
     run: RunId,
     states: &[(JobId, JobState)],
     chosen: &[usize],
+    by: UserId,
     now: UnixMillis,
 ) -> Result<Vec<(JobId, JobState)>> {
     begin_again(tx, tenant, run, now)?;
@@ -651,18 +684,21 @@ fn rerun(
             if behind {
                 next = JobState::Blocked;
             }
-            reset_terminal_job(tx, tenant, job, &row, next, now, false)?;
+            reset_terminal_job(tx, tenant, job, &row, next, now, Some(by))?;
             out.push((job, next));
-        } else if state != skipped
-            || !behind
-            || revive.execute(params![
-                encode_state(JobState::Blocked),
-                job.as_bytes(),
-                tenant.as_bytes(),
-                encode_state(skipped),
-            ])? != 1
-        {
-            continue;
+        } else {
+            if state != skipped
+                || !behind
+                || revive.execute(params![
+                    encode_state(JobState::Blocked),
+                    job.as_bytes(),
+                    tenant.as_bytes(),
+                    encode_state(skipped),
+                ])? != 1
+            {
+                continue;
+            }
+            put_back(tx, tenant, job, state, Some(by))?;
         }
         again[index] = true;
         crate::checks::record_job(tx, tenant, job, now)?;
@@ -704,7 +740,31 @@ pub fn force_fresh(tx: &Transaction<'_>, tenant: TenantId, run: RunId) -> Result
     Ok(())
 }
 
-/// Reset one observed terminal job without rewriting its attempt history.
+/// Keeps how a job had ended that goes back to work, and who asked for it.
+fn put_back(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    job: JobId,
+    ended: JobState,
+    by: Option<UserId>,
+) -> Result<()> {
+    // Called off before a worker took it, a rerun left the fence where it was, and its end is not the attempt's.
+    tx.prepare_cached(
+        "INSERT INTO job_reruns(job_id, fence, state_code, tenant_id, user_id)
+         SELECT id, fence, ?3, tenant_id, ?4 FROM jobs WHERE id = ?1 AND tenant_id = ?2
+         ON CONFLICT(job_id, fence) DO UPDATE SET user_id = excluded.user_id",
+    )?
+    .execute(params![
+        job.as_bytes(),
+        tenant.as_bytes(),
+        encode_state(ended),
+        by.map(|user| *user.as_bytes()),
+    ])?;
+    Ok(())
+}
+
+/// Reset one observed terminal job without rewriting its attempt history. `by` is `None` for a request on GitHub, which
+/// also clears a cancellation.
 pub(crate) fn reset_terminal_job(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -712,7 +772,7 @@ pub(crate) fn reset_terminal_job(
     observed: &jobs::JobRow,
     next: JobState,
     now: UnixMillis,
-    clear_cancel: bool,
+    by: Option<UserId>,
 ) -> Result<()> {
     if !matches!(observed.state, JobState::Terminal(_))
         || !matches!(next, JobState::Queued | JobState::Blocked)
@@ -731,7 +791,7 @@ pub(crate) fn reset_terminal_job(
         .execute(params![
             encode_state(next),
             (next == JobState::Queued).then_some(now.0),
-            !clear_cancel && observed.cancel_requested,
+            by.is_some() && observed.cancel_requested,
             job.as_bytes(),
             tenant.as_bytes(),
             encode_state(observed.state),
@@ -741,7 +801,7 @@ pub(crate) fn reset_terminal_job(
     if changed != 1 {
         return Err(Error::Conflict);
     }
-    Ok(())
+    put_back(tx, tenant, job, observed.state, by)
 }
 
 #[cfg(test)]
@@ -762,7 +822,14 @@ mod tests {
             .prepare(&format!("EXPLAIN QUERY PLAN {LAST_GOOD_SQL}"))
             .unwrap()
             .query_map(
-                params![id, id, "refs/heads/main", None::<&str>, GOOD_WITHIN],
+                params![
+                    id,
+                    id,
+                    "refs/heads/main",
+                    None::<&str>,
+                    "ci.yml",
+                    GOOD_WITHIN
+                ],
                 |r| r.get(3),
             )
             .unwrap()
@@ -841,7 +908,7 @@ mod tests {
                 &observed,
                 JobState::Queued,
                 UnixMillis(2),
-                false,
+                Some(UserId::new()),
             ),
             Err(Error::Conflict)
         ));
@@ -865,7 +932,7 @@ mod tests {
                 &observed,
                 JobState::Queued,
                 UnixMillis(2),
-                true,
+                None,
             ),
             Err(Error::Conflict)
         ));

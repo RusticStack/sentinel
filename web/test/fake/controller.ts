@@ -3,17 +3,19 @@
  * world or breaks an endpoint, which is how a test makes happen what a healthy controller never does.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { JobState, RunState } from "../../src/api/types.ts";
+import type { JobState, RunState, StepOutcome } from "../../src/api/types.ts";
 import { accountRoute, type Answer, publicRoute } from "./account.ts";
-import { FAILED, runId, type HeldRun, type World, world } from "./data.ts";
+import { again, FAILED, type HeldRun, runId, type World, world } from "./data.ts";
 import { GrowingLog, page, search, stretch } from "./log.ts";
 import { arrange, handle, office } from "./office.ts";
-import { read, row, whole } from "./reads.ts";
+import { read, row, summariesOf, whole } from "./reads.ts";
 import { addPast } from "./history.ts";
+import { dispatch, start } from "./start.ts";
+import { ninety } from "./ninety.ts";
 import { type Ugly, uglify } from "./ugly.ts";
 
 const SESSION = "__Host-sentinel_session";
-const OUTCOMES = ["passed", "failed", "infra_failed", "timed_out", "canceled", "skipped"];
+const OUTCOMES = ["passed", "allowed_failure", "failed", "infra_failed", "timed_out", "canceled", "skipped"];
 const RUN_STATES = ["pending", "active", ...OUTCOMES];
 
 type Emit = (event: string, data: unknown, id?: string | number) => Promise<void>;
@@ -108,6 +110,15 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
     if (path === "/api/v1/tenants") return send(200, { tenants: state.tenants, super_admin: state.me.super_admin });
 
     const asked = { method: request.method!, parts: path.split("/").slice(3).map(decodeURIComponent), query: url.searchParams, body: input as any, headers: request.headers as Record<string, string | undefined>, send, refuse };
+    const [area, slug = "", repos, repository = "", what] = asked.parts;
+    const held = area === "tenants" && repos === "repos" ? state.repositories[slug]?.find(({ name }) => name === repository) : undefined;
+    if (held && (what === "start" || (what === "runs" && request.method === "POST"))) {
+      if (state.tenants.find((tenant) => tenant.slug === slug)?.role === "reader") return refuse(403, "forbidden", "not permitted");
+      const { status, body, code, message, details } = what === "start" ? start(url.searchParams.get("branch")) : dispatch(state, held.id, input as any);
+      if (status >= 400) return refuse(status, code!, message!, details);
+      if (what === "runs") touch();
+      return send(status, body);
+    }
     const own = accountRoute(state, key, input);
     if (own) return reply(own);
     if (read(state, books, asked)) return void (request.method === "GET" || touch());
@@ -267,6 +278,7 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
     if (what === "artifacts" && !name) {
       return send(200, { tenant: held.run.repository.tenant, artifacts: artifacts.map(({ manifest: _, tenant: __, ...row }) => row) });
     }
+    if (what === "summaries") return send(200, summariesOf(held.run, query.get("job")));
     const artifact = artifacts.find((each) => each.id === name);
     if (!artifact) return refuse(404, "not_found", "not found");
     if (!last) return send(200, artifact);
@@ -285,7 +297,8 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       if (what === "cancel") found.cancel_requested = true;
       else {
         const now = Date.now();
-        const attempt = found.attempt!.replace(/.{4}$/, String(++found.fence).padStart(4, "0"));
+        again(found, { user_id: state.me.user, display_name: state.me.display_name });
+        const attempt = found.attempt!.replace(/.{4}$/, String(found.fence).padStart(4, "0"));
         Object.assign(found, { state: "running", terminal: false, attempt, log_state: "pending", failure_class: null });
         found.timestamps = { queued_ms: now, leased_ms: now, preparing_ms: now, running_ms: now, finalizing_ms: null, terminal_ms: null };
         // A finished run begins a new round.
@@ -373,6 +386,9 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
     } else if (what === "ugly") {
       uglify(state, books, input);
       touch();
+    } else if (what === "ninety") {
+      ninety(state, books, input);
+      touch();
     } else if (what === "history") {
       addPast(state, input);
       touch();
@@ -434,13 +450,22 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
     } else if (what === "lose") {
       // The machines failed so often before the attempt there is now.
       const job = state.runs.get(input.run)!.run.jobs.find((each) => each.name === input.job)!;
-      Object.assign(job, { lost: input.attempts.map((attempt: string) => ({ attempt, failure_class: "worker_lost" })), fence: input.attempts.length + 1 });
+      const { length } = input.attempts;
+      const earlier = input.attempts.map((attempt: string, i: number) => ({ attempt, number: length - i, state: "infra_failed", failure_class: "worker_lost", started_ms: job.timestamps.queued_ms! - (i + 2) * 60_000, finished_ms: job.timestamps.queued_ms! - (i + 1) * 60_000 }));
+      Object.assign(job, { earlier, fence: length + 1, attempt_number: (input.of ?? length) + 1, started_by: undefined });
       bump(input.run);
     } else if (what === "settle") {
       const { run } = state.runs.get(input.run)!;
       for (const [name, outcome] of Object.entries(input.jobs) as [string, JobState][]) {
         const job = run.jobs.find((each) => each.name === name)!;
         Object.assign(job, { state: outcome, terminal: true, log_state: job.attempt ? "complete" : null });
+        if (outcome === "allowed_failure" && job.attempt) {
+          const how = (input.how ?? "failed") as StepOutcome;
+          const told = state.steps.get(job.attempt);
+          for (const step of told?.present ? told.steps : []) if (step.outcome === "failed") Object.assign(step, { outcome, allowed: how });
+          Object.assign(state.reasons.get(job.attempt)!.step!, { outcome: how });
+          job.failure_class = null;
+        }
         job.timestamps.terminal_ms ??= Date.now();
         if (input.artifacts) state.artifacts.set(input.run, world().artifacts.get(FAILED)!);
       }

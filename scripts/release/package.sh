@@ -2,10 +2,10 @@
 # Build and package a Sentinel release for this host's architecture, or verify
 # one that was built (docs/deployment.md).
 #
-#   scripts/release/package.sh build  [--out DIR] [--allow-dirty] [--skip-agent] [--skip-microvm] [--skip-web] [--assets DIR]
+#   scripts/release/package.sh build  [--out DIR] [--allow-dirty] [--skip-microvm] [--skip-web] [--assets DIR]
 #   scripts/release/package.sh fetch-assets [--assets DIR]
 #   scripts/release/package.sh assemble [--out DIR]
-#   scripts/release/package.sh verify [--out DIR] [--skip-agent] [--skip-microvm] [--skip-web]
+#   scripts/release/package.sh verify [--out DIR] [--skip-microvm] [--skip-web]
 #
 # `build` runs `cargo build --locked --release` for each package from the
 # checkout it is in and writes, for <arch> in x86_64|aarch64:
@@ -14,19 +14,18 @@
 #                                                       workers/ the worker packages it hands out
 #   sentinel-<version>-<arch>-linux-worker.tar.gz       sentinel with the worker role
 #   sentinel-<version>-<arch>-linux-cli.tar.gz          sentinel with default features
-#   sentinel-agent-<version>-<arch>-linux-musl.tar.gz   the static microVM guest agent
 #   SHA256SUMS
 #   release-manifest.json                               sentinel.release/1: digests and pinned helpers (docs/releasing.md)
 #
 # Run it once on an x86_64 host and once on an arm64 host: each packages the
 # architecture it builds on. The agent needs the <arch>-unknown-linux-musl
-# standard library (`rustup target add`); --skip-agent leaves it out.
+# standard library (`rustup target add`).
 #
-# The x86_64 worker package also carries microvm/: the pinned Firecracker, the guest kernel and the
-# static agent (docs/releasing.md#microvm-assets). Their pinned digests are in scripts/release/pins.env.
-# The inputs are in --assets DIR (default <target dir>/release-assets): `fetch-assets` downloads
-# Firecracker and checks it against the pin; the kernel is built once by bench/microvm/build-kernel.sh,
-# whose vmlinux-<version>, .config and .build files go in the same directory. --skip-microvm builds an
+# The x86_64 worker package also carries microvm/: the pinned Firecracker and the guest
+# kernel (docs/releasing.md#microvm-assets). Their pinned digests are in scripts/release/pins.env.
+# The inputs are in --assets DIR (default <target dir>/release-assets): `fetch-assets` downloads Firecracker,
+# checks it against the pin, and builds the kernel with bench/microvm/build-kernel.sh in a container unless it is
+# there. --skip-microvm builds an
 # x86_64 worker without them (development).
 #
 # The server package carries the web interface, built with pnpm (web/package.json names the version) and Go, and the
@@ -60,7 +59,6 @@ esac
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 out=
 allow_dirty=0
-skip_agent=0
 skip_microvm=0
 skip_web=0
 assets=
@@ -68,7 +66,6 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --out) out=${2:?--out needs a directory}; shift 2 ;;
     --allow-dirty) allow_dirty=1; shift ;;
-    --skip-agent) skip_agent=1; shift ;;
     --skip-microvm) skip_microvm=1; shift ;;
     --skip-web) skip_web=1; shift ;;
     --assets) assets=${2:?--assets needs a directory}; shift 2 ;;
@@ -78,11 +75,14 @@ done
 target_dir=${CARGO_TARGET_DIR:-$root/target}
 out=${out:-$target_dir/dist}
 assets=${assets:-$target_dir/release-assets}
+# Packing works from other directories.
+[[ $out = /* ]] || out=$PWD/$out
+[[ $assets = /* ]] || assets=$PWD/$assets
 # shellcheck source=pins.env
 . "$root/scripts/release/pins.env"
-# The x86_64 worker carries the microVM files unless told otherwise (they need the agent).
+# The x86_64 worker carries the microVM files unless told otherwise.
 with_microvm=0
-[ "$arch" = x86_64 ] && [ $skip_agent = 0 ] && [ $skip_microvm = 0 ] && with_microvm=1
+[ "$arch" = x86_64 ] && [ $skip_microvm = 0 ] && with_microvm=1
 
 version=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p}' "$root/Cargo.toml")
 [ -n "$version" ] || die "no workspace version in Cargo.toml"
@@ -92,20 +92,16 @@ expected() {
   case "$1" in
     server)
       [ $skip_web = 1 ] || echo "web/server.mjs web/bin/node web/NODE-LICENSE"
-      echo "bin/sentinel BUILD-INFO LICENSE THIRD-PARTY-LICENSES.md examples/server.toml examples/sentinel-server.service examples/sentinel-web.service examples/server-container.toml examples/Containerfile.server examples/Containerfile.web examples/compose.server.yaml examples/sentinel.nginx.conf examples/Caddyfile examples/sentinel-server.container examples/sentinel-web.container examples/sentinel.network examples/sentinel-data.volume workers/SHA256SUMS workers/$(archive_name worker).tar.gz"
+      echo "bin/sentinel BUILD-INFO LICENSE THIRD-PARTY-LICENSES.md examples/server.toml examples/sentinel-server.service examples/sentinel-web.service examples/server-container.toml examples/Containerfile.server examples/Containerfile.web examples/compose.server.yaml examples/sentinel.nginx.conf examples/Caddyfile examples/sentinel.traefik.yaml examples/sentinel-bridge@.socket examples/sentinel-bridge@.service examples/sentinel-server.container examples/sentinel-web.container examples/sentinel.network examples/sentinel-data.volume workers/SHA256SUMS workers/$(archive_name worker).tar.gz"
       ;;
     worker)
-      echo "bin/sentinel BUILD-INFO LICENSE THIRD-PARTY-LICENSES.md examples/worker.toml examples/sentinel-worker.service examples/Containerfile.worker examples/compose.worker.yaml"
-      if [ $with_microvm = 1 ]; then echo "microvm/firecracker microvm/vmlinux microvm/vmlinux.config microvm/vmlinux.build microvm/sentinel-agent microvm/build-kernel.sh microvm/SOURCES.md microvm/SHA256SUMS microvm/licenses/firecracker-LICENSE microvm/licenses/firecracker-NOTICE microvm/licenses/firecracker-THIRD-PARTY"; fi
+      echo "bin/sentinel bin/sentinel-agent BUILD-INFO LICENSE THIRD-PARTY-LICENSES.md examples/worker.toml examples/sentinel-worker.service examples/Containerfile.worker examples/compose.worker.yaml"
+      if [ $with_microvm = 1 ]; then echo "microvm/firecracker microvm/vmlinux microvm/vmlinux.config microvm/vmlinux.build microvm/build-kernel.sh microvm/SOURCES.md microvm/SHA256SUMS microvm/licenses/firecracker-LICENSE microvm/licenses/firecracker-NOTICE microvm/licenses/firecracker-THIRD-PARTY"; fi
       ;;
     cli) echo "bin/sentinel BUILD-INFO LICENSE THIRD-PARTY-LICENSES.md" ;;
-    agent) echo "bin/sentinel-agent BUILD-INFO LICENSE THIRD-PARTY-LICENSES.md" ;;
   esac
 }
-archive_name() {
-  if [ "$1" = agent ]; then echo "sentinel-agent-$version-$arch-linux-musl"
-  else echo "sentinel-$version-$arch-linux-$1"; fi
-}
+archive_name() { echo "sentinel-$version-$arch-linux-$1"; }
 
 # helper <name> <version> <arch> <sha256> <license> <source> <archive sha256 or ""> <package> <path in package>:
 # one entry of the manifest's helpers array, for an executable inside a package (verify-manifest.py hashes it there).
@@ -185,7 +181,7 @@ assemble() {
   embed_workers
   local commit file base rest first=1 sha bytes kind os a
   commit=$(git -C "$root" rev-parse HEAD)
-  (cd "$out" && ls -1 | grep -E '^sentinel(-agent)?-.*\.(tar\.gz|zip)$' | LC_ALL=C sort | xargs sha256sum -- >SHA256SUMS) \
+  (cd "$out" && ls -1 | grep -E '^sentinel-.*\.(tar\.gz|zip)$' | LC_ALL=C sort | xargs sha256sum -- >SHA256SUMS) \
     || die "no release archives in $out"
   {
     printf '{\n  "schema": "sentinel.release/1",\n  "version": "%s",\n  "commit": "%s",\n  "artifacts": [' "$version" "$commit"
@@ -193,7 +189,6 @@ assemble() {
       file=${file#\*}
       base=${file%.tar.gz}; base=${base%.zip}
       case "$base" in
-        sentinel-agent-"$version"-*) rest=${base#sentinel-agent-"$version"-}; kind=agent ;;
         sentinel-"$version"-*) rest=${base#sentinel-"$version"-}; kind=${rest##*-} ;;
         *) die "$file does not carry version $version" ;;
       esac
@@ -252,30 +247,41 @@ stage_web() {
   rm -rf "$unpack"
 }
 
-# fetch-assets: download the pinned Node and Firecracker archives into $assets and check them.
+# fetch-assets: what a build needs and $assets lacks: the pinned Node and Firecracker, downloaded, and the guest kernel,
+# built in a container.
 fetch_assets() {
-  local node
+  local node name kernel
   node=$(node_archive)
   mkdir -p "$assets"
-  curl -fsSL -o "$assets/$node.part" "https://nodejs.org/dist/$NODE_VERSION/$node.tar.gz" || die "cannot download $node.tar.gz"
-  check_digest "$assets/$node.part" "$(node_pin TGZ_SHA256)" "$node.tar.gz"
-  mv "$assets/$node.part" "$assets/$node.tar.gz"
-  [ "$arch" = x86_64 ] || { echo "fetched $node.tar.gz into $assets"; return; }
-  local name=firecracker-$FIRECRACKER_VERSION-x86_64.tgz
-  curl -fsSL -o "$assets/$name.part" "https://github.com/firecracker-microvm/firecracker/releases/download/$FIRECRACKER_VERSION/$name" \
-    || die "cannot download $name"
-  check_digest "$assets/$name.part" "$FIRECRACKER_X86_64_TGZ_SHA256" "$name"
-  mv "$assets/$name.part" "$assets/$name"
-  echo "fetched $node.tar.gz and $name into $assets; the kernel comes from bench/microvm/build-kernel.sh (docs/releasing.md#microvm-assets)"
+  has "$node.tar.gz" "$(node_pin TGZ_SHA256)" || {
+    curl -fsSL -o "$assets/$node.part" "https://nodejs.org/dist/$NODE_VERSION/$node.tar.gz" || die "cannot download $node.tar.gz"
+    check_digest "$assets/$node.part" "$(node_pin TGZ_SHA256)" "$node.tar.gz"
+    mv "$assets/$node.part" "$assets/$node.tar.gz"
+  }
+  [ "$arch" = x86_64 ] && [ $skip_microvm = 0 ] || { echo "$assets has $node.tar.gz"; return; }
+  name=firecracker-$FIRECRACKER_VERSION-x86_64.tgz
+  has "$name" "$FIRECRACKER_X86_64_TGZ_SHA256" || {
+    curl -fsSL -o "$assets/$name.part" "https://github.com/firecracker-microvm/firecracker/releases/download/$FIRECRACKER_VERSION/$name" \
+      || die "cannot download $name"
+    check_digest "$assets/$name.part" "$FIRECRACKER_X86_64_TGZ_SHA256" "$name"
+    mv "$assets/$name.part" "$assets/$name"
+  }
+  kernel=vmlinux-$KERNEL_VERSION
+  has "$kernel" "$KERNEL_SHA256" || "$root/bench/microvm/build-kernel.sh" "$(realpath "$assets")"
+  check_digest "$assets/$kernel" "$KERNEL_SHA256" "the guest kernel"
+  echo "$assets has $node.tar.gz, $name and $kernel"
 }
 
-# stage_microvm <top> <agent binary>: add microvm/ to the x86_64 worker package under <top>.
+# has <file> <sha256>: whether $assets holds exactly that file.
+has() { [ -f "$assets/$1" ] && printf '%s  %s\n' "$2" "$assets/$1" | sha256sum --check --status; }
+
+# stage_microvm <top>: add microvm/ to the x86_64 worker package under <top>.
 stage_microvm() {
-  local top=$1 agent=$2 tgz kernel unpack fc f
+  local top=$1 tgz kernel unpack fc f
   tgz=$assets/firecracker-$FIRECRACKER_VERSION-x86_64.tgz
   kernel=$assets/vmlinux-$KERNEL_VERSION
   for f in "$tgz" "$kernel" "$kernel.config" "$kernel.build"; do
-    [ -f "$f" ] || die "$f is missing; run package.sh fetch-assets and bench/microvm/build-kernel.sh (docs/releasing.md#microvm-assets), or pass --skip-microvm"
+    [ -f "$f" ] || die "$f is missing; run package.sh fetch-assets, or pass --skip-microvm"
   done
   check_digest "$tgz" "$FIRECRACKER_X86_64_TGZ_SHA256" "the Firecracker archive"
   check_digest "$kernel" "$KERNEL_SHA256" "the guest kernel"
@@ -290,13 +296,12 @@ stage_microvm() {
   install -m 0644 "$kernel" "$top/microvm/vmlinux"
   install -m 0644 "$kernel.config" "$top/microvm/vmlinux.config"
   install -m 0644 "$kernel.build" "$top/microvm/vmlinux.build"
-  install -m 0755 "$agent" "$top/microvm/sentinel-agent"
   install -m 0755 bench/microvm/build-kernel.sh "$top/microvm/build-kernel.sh"
   install -m 0644 scripts/release/microvm-SOURCES.md "$top/microvm/SOURCES.md"
   for f in LICENSE NOTICE THIRD-PARTY; do
     install -m 0644 "$fc/$f" "$top/microvm/licenses/firecracker-$f"
   done
-  (cd "$top/microvm" && sha256sum firecracker vmlinux vmlinux.config sentinel-agent >SHA256SUMS && chmod 0644 SHA256SUMS)
+  (cd "$top/microvm" && sha256sum firecracker vmlinux vmlinux.config >SHA256SUMS && chmod 0644 SHA256SUMS)
   rm -rf "$unpack"
 }
 
@@ -318,9 +323,9 @@ verify() {
     || status=1
   scratch=$(mktemp -d)
   trap 'rm -rf "$scratch"' RETURN
-  for kind in server worker cli agent; do
+  for kind in server worker cli; do
     name=$(archive_name $kind)
-    [ -f "$out/$name.tar.gz" ] || { [ "$kind" = agent ] && [ $skip_agent = 1 ] && continue; die "$name.tar.gz is not in $out"; }
+    [ -f "$out/$name.tar.gz" ] || die "$name.tar.gz is not in $out"
     grep -q " \*\?$name.tar.gz\$" "$out/SHA256SUMS" || die "$name.tar.gz is not listed in SHA256SUMS"
     tar -xzf "$out/$name.tar.gz" -C "$scratch"
     top=$scratch/$name
@@ -329,13 +334,12 @@ verify() {
     done
     grep -q "^commit: $manifest_commit\$" "$top/BUILD-INFO" \
       || { echo "error: $name.tar.gz was not built from the manifest's commit" >&2; status=1; }
-    if [ $kind = agent ]; then
+    if [ $kind = worker ]; then
       if readelf -lW "$top/bin/sentinel-agent" | grep -q INTERP; then
-        echo "error: $name is not statically linked" >&2; status=1
+        echo "error: $name: bin/sentinel-agent is not statically linked" >&2; status=1
       fi
-    else
-      "$top/bin/sentinel" --version >/dev/null || { echo "error: $name: bin/sentinel does not run" >&2; status=1; }
     fi
+    "$top/bin/sentinel" --version >/dev/null || { echo "error: $name: bin/sentinel does not run" >&2; status=1; }
     if [ $kind = worker ] && [ $with_microvm = 1 ]; then
       (cd "$top/microvm" && sha256sum --check --strict --quiet SHA256SUMS) \
         || { echo "error: $name.tar.gz: microvm/SHA256SUMS does not match its files" >&2; status=1; }
@@ -396,7 +400,8 @@ package() {
     mkdir -p "$top/examples"
     install -m 0644 "$file" "$top/examples/"
   done
-  if [ "$kind" = worker ] && [ $with_microvm = 1 ]; then stage_microvm "$top" "$agent_binary"; fi
+  if [ "$kind" = worker ]; then install -m 0755 "$agent_binary" "$top/bin/"; fi
+  if [ "$kind" = worker ] && [ $with_microvm = 1 ]; then stage_microvm "$top"; fi
   if [ "$kind" = server ] && [ $skip_web = 0 ]; then stage_web "$top"; fi
   {
     echo "package: $kind"
@@ -411,23 +416,17 @@ package() {
   echo "packaged $name.tar.gz"
 }
 
-agent_binary=
-if [ $skip_agent = 0 ]; then
-  triple=$arch-unknown-linux-musl
-  cargo build --locked --release -p sentinel-agent --target "$triple"
-  agent_binary=$target_dir/$triple/release/sentinel-agent
-fi
+triple=$arch-unknown-linux-musl
+cargo build --locked --release -p sentinel-agent --target "$triple"
+agent_binary=$target_dir/$triple/release/sentinel-agent
 cargo build --locked --release -p sentinel --features server
 package server "$target_dir/release/sentinel" examples/server.toml examples/sentinel-server.service examples/sentinel-web.service \
-  examples/server-container.toml examples/Containerfile.server examples/Containerfile.web examples/compose.server.yaml examples/sentinel.nginx.conf examples/Caddyfile examples/sentinel-server.container examples/sentinel-web.container examples/sentinel.network examples/sentinel-data.volume
+  examples/server-container.toml examples/Containerfile.server examples/Containerfile.web examples/compose.server.yaml examples/sentinel.nginx.conf examples/Caddyfile examples/sentinel.traefik.yaml examples/sentinel-bridge@.socket examples/sentinel-bridge@.service examples/sentinel-server.container examples/sentinel-web.container examples/sentinel.network examples/sentinel-data.volume
 cargo build --locked --release -p sentinel --features worker
 package worker "$target_dir/release/sentinel" examples/worker.toml examples/sentinel-worker.service \
   examples/Containerfile.worker examples/compose.worker.yaml
 cargo build --locked --release -p sentinel
 package cli "$target_dir/release/sentinel"
-if [ $skip_agent = 0 ]; then
-  package agent "$agent_binary"
-fi
 
 assemble
 verify

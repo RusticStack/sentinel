@@ -6,7 +6,10 @@ use std::{fs, path::PathBuf, sync::Arc, time::Duration};
 use sentinel_auth::sealed::Key;
 use sentinel_core::{Labelled, RunId, UnixMillis};
 use sentinel_github::apps::Apps;
-use sentinel_pipeline::{CompiledPipeline, Event, EventKind, PinnedSource, RunSpec};
+use sentinel_pipeline::{
+    CompiledPipeline, Event, EventKind, PinnedSource, RunSpec,
+    permissions::{Access, Scope},
+};
 use sentinel_store::{
     Error as StoreError, Store,
     intake::{self, Delivery, MergeDelivery, PrDelivery},
@@ -52,6 +55,8 @@ pub enum Outcome {
     Retried {
         reason: &'static str,
         detail: Option<String>,
+        /// How long a server that limits requests or is down asked to be left alone. Without it the attempts are counted.
+        pause: Option<Duration>,
     },
     Skipped,
 }
@@ -144,6 +149,28 @@ pub trait Fetch: Send + Sync {
         let _ = request;
         Err(sentinel_git::Error::UnsupportedPlatform)
     }
+    /// Every branch with its tip; `sha`, `path` and `max_bytes` of the request are not read.
+    fn branches(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<sentinel_git::Branches, sentinel_git::Error> {
+        let _ = request;
+        Err(sentinel_git::Error::UnsupportedPlatform)
+    }
+}
+
+/// A commit's pipeline file.
+pub struct Committed {
+    pub commit: String,
+    pub file: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub enum Uncommitted {
+    NoRef,
+    /// It is not among the newest commits of the ref that are looked through.
+    NotOnRef,
+    Git(sentinel_git::Error),
 }
 
 pub struct GitFetch;
@@ -219,6 +246,13 @@ impl Fetch for GitFetch {
             request.budget,
         )
     }
+
+    fn branches(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<sentinel_git::Branches, sentinel_git::Error> {
+        sentinel_git::branches(request.work, request.remote, request.access, request.budget)
+    }
 }
 
 /// The pipelines of one document the event matched: those pinned at one revision with their images,
@@ -241,10 +275,6 @@ pub struct Resolver {
     work_root: PathBuf,
     config: Config,
 }
-
-/// Attempts at a delivery whose registry gives no answer, about a minute in all. After them the pipelines that need it are
-/// refused by name, and the others run.
-const REGISTRY_ATTEMPTS: u32 = 6;
 
 impl Resolver {
     #[allow(clippy::too_many_arguments)]
@@ -313,6 +343,77 @@ impl Resolver {
         })
     }
 
+    /// The pipeline file of a commit that is on this ref now, both read from the source itself: over the network, for each
+    /// of its up to three steps in `budget` at most. Without `sha` it is the newest commit.
+    ///
+    /// A server gives a commit to whoever names it, also one that only a fork has, so the ref is what proves it.
+    pub fn committed(
+        &self,
+        binding: &source::Binding,
+        ref_name: &str,
+        sha: Option<&str>,
+        budget: Duration,
+    ) -> Result<Committed, Uncommitted> {
+        self.reading(binding, |work, access| {
+            let remote = &*binding.metadata.binding.remote;
+            let access = Some(access);
+            let Some(tip) = self.lister.tip(&TipRequest {
+                dir: work,
+                remote,
+                access,
+                ref_name,
+                budget,
+            })?
+            else {
+                return Ok(Err(Uncommitted::NoRef));
+            };
+            let tip = tip.peeled.unwrap_or(tip.oid);
+            let sha = sha.unwrap_or(&tip);
+            if sha != tip {
+                let ancestry = work.join("ancestry");
+                fs::create_dir(&ancestry).map_err(sentinel_git::Error::Io)?;
+                if !self.fetch.is_ancestor(AncestryRequest {
+                    work: &ancestry,
+                    remote,
+                    access,
+                    ancestor: sha,
+                    tip: &tip,
+                    depth: self.config.ancestry_depth,
+                    budget,
+                })? {
+                    return Ok(Err(Uncommitted::NotOnRef));
+                }
+            }
+            let files = work.join("file");
+            fs::create_dir(&files).map_err(sentinel_git::Error::Io)?;
+            let fetched = self.fetch.file_at(FileRequest {
+                work: &files,
+                remote,
+                access,
+                sha,
+                path: &binding.metadata.binding.pipeline_path,
+                max_bytes: self.config.max_pipeline_bytes,
+                budget,
+            })?;
+            Ok(Ok(Committed {
+                commit: fetched.commit,
+                file: fetched.bytes,
+            }))
+        })
+        .map_err(Uncommitted::Git)?
+    }
+
+    /// Why the App cannot give a job of this pipeline what it declares, or that GitHub could not be asked.
+    pub fn ungranted(
+        &self,
+        binding: &source::Binding,
+        spec: &RunSpec,
+    ) -> Result<Result<Option<String>, Outcome>, StoreError> {
+        let mut specs = vec![spec.clone()];
+        let refused = self.granted(binding, &mut specs, &Event::manual(), None)?;
+        Ok(refused.map(|refused| detail_of(&refused)))
+    }
+
     /// The default branch as it is now, with its pipeline file: over the network, in `budget` at most.
     pub fn overview(
         &self,
@@ -327,6 +428,25 @@ impl Resolver {
                 sha: "",
                 path: &binding.metadata.binding.pipeline_path,
                 max_bytes: self.config.max_pipeline_bytes,
+                budget,
+            })
+        })
+    }
+
+    /// Its branches as they are now: over the network, in `budget` at most.
+    pub fn branches(
+        &self,
+        binding: &source::Binding,
+        budget: Duration,
+    ) -> Result<sentinel_git::Branches, sentinel_git::Error> {
+        self.reading(binding, |work, access| {
+            self.fetch.branches(FileRequest {
+                work,
+                remote: &binding.metadata.binding.remote,
+                access: Some(access),
+                sha: "",
+                path: "",
+                max_bytes: 0,
                 budget,
             })
         })
@@ -623,9 +743,17 @@ impl Resolver {
             &plan.checkout_ref,
             &plan.event(),
             Some(delivery),
+            now.0 - delivery.received.0,
         )? {
             Ok(pinned) => pinned,
-            Err(Outcome::Retried { reason, detail }) => {
+            Err(Outcome::Retried {
+                reason,
+                detail,
+                pause: Some(pause),
+            }) => {
+                return self.wait(delivery, reason, detail, pause, now);
+            }
+            Err(Outcome::Retried { reason, detail, .. }) => {
                 return self.retry(
                     delivery,
                     reason,
@@ -711,8 +839,9 @@ impl Resolver {
                 EventKind::Push => {
                     let (tenant, repo) = (binding.tenant, binding.repo);
                     let (branch, name) = (plan.policy_ref.clone(), spec.pipeline.name.clone());
+                    let file = &binding.metadata.binding.pipeline_path;
                     let good = self.store.read(move |c| {
-                        runs::last_good_commit(c, tenant, repo, &branch, name.as_deref())
+                        runs::last_good_commit(c, tenant, repo, &branch, name.as_deref(), file)
                     })?;
                     if good.is_none() {
                         continue;
@@ -753,6 +882,10 @@ impl Resolver {
     /// pinned, and its own checks are published. One that names an artifact class this deployment
     /// does not define, or an image its registry does not have, is refused alone; only when none is
     /// left does the delivery fail.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what a schedule and a delivery know"
+    )]
     fn pinned_runs(
         &self,
         binding: &source::Binding,
@@ -761,6 +894,7 @@ impl Resolver {
         checkout_ref: &str,
         event: &Event<'_>,
         delivery: Option<&Delivery>,
+        waited_ms: i64,
     ) -> Result<Result<Pinned, Outcome>, StoreError> {
         let compiled = match sentinel_pipeline::compile_document(text) {
             Ok(compiled) => compiled,
@@ -805,12 +939,12 @@ impl Resolver {
                 }),
             }
         }
-        let patient = delivery.is_none_or(|d| d.attempts + 1 < REGISTRY_ATTEMPTS);
+        let patient = waited_ms < intake::WAIT_MS;
         match self.granted(binding, &mut specs, event, delivery)? {
             Ok(mut refused) => pinned.refused.append(&mut refused),
             Err(outcome) => return Ok(Err(outcome)),
         }
-        match self.pin(binding.repo, specs, delivery, patient)? {
+        match self.pin(binding.repo, specs, patient)? {
             Ok(mut resolved) => {
                 pinned.ready.append(&mut resolved.ready);
                 pinned.refused.append(&mut resolved.refused);
@@ -861,6 +995,102 @@ impl Resolver {
         })
     }
 
+    /// The rule of [`Resolver::own_doing`] for a change that polling found, which no event names a sender for: GitHub is
+    /// asked who made it. Takes out the pipelines that could move refs themselves when it does not know, because one that
+    /// pushes would then start itself for ever.
+    fn unattributed(
+        &self,
+        delivery: &Delivery,
+        binding: &source::Binding,
+        specs: &mut Vec<RunSpec>,
+        event: &Event<'_>,
+        installed: &sentinel_github::app::Installation,
+    ) -> Result<Result<Vec<intake::Refusal>, Outcome>, StoreError> {
+        let pushes = |spec: &RunSpec| {
+            spec.pipeline.jobs.iter().find_map(|job| {
+                job.spec
+                    .permissions
+                    .iter()
+                    .any(|p| p.scope == Scope::Contents && p.access == Access::Write)
+                    .then(|| job.name.clone())
+            })
+        };
+        let (Some(grant), Some(commit)) = (&binding.forge, &delivery.new_sha) else {
+            return Ok(Ok(Vec::new()));
+        };
+        let (id, repo) = (delivery.id, delivery.repo);
+        let (writable, own) = self.store.read(|conn| {
+            let asks = intake::observed(conn, id)?
+                && sentinel_store::job_tokens::write_refs(conn, repo)?.allow(event.ref_name);
+            Ok((asks, sentinel_store::github_app::facts(conn, grant.app)?))
+        })?;
+        if !writable || specs.iter().all(|spec| pushes(spec).is_none()) {
+            return Ok(Ok(Vec::new()));
+        }
+        let Some(app) = self.apps.app(grant.app) else {
+            return Ok(Err(Outcome::Failed {
+                reason: "github_unconfigured",
+                detail: None,
+            }));
+        };
+        let mover = if event.ref_name.starts_with("refs/heads/") {
+            match app.mover(
+                grant.installation,
+                grant.account,
+                grant.repo,
+                &binding.metadata.binding.remote,
+                UnixMillis::now().0,
+                event.ref_name,
+                commit,
+            ) {
+                Ok(Some(mover)) => Some(mover),
+                Ok(None) => {
+                    return Ok(Err(Outcome::Retried {
+                        reason: "github_unavailable",
+                        detail: Some("GitHub does not say yet who pushed this commit".into()),
+                        pause: None,
+                    }));
+                }
+                Err(error) => {
+                    return Ok(Err(Outcome::Retried {
+                        reason: "github_unavailable",
+                        detail: Some(error.to_string()),
+                        pause: None,
+                    }));
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(mover) = mover {
+            let own = mover.app.is_some_and(|mover| {
+                installed.app_slug.as_ref() == Some(&mover)
+                    || own.is_some_and(|own| own.slug == mover)
+            });
+            return Ok(if own {
+                Err(Outcome::Ignored("own_token"))
+            } else {
+                Ok(Vec::new())
+            });
+        }
+        let mut refused = Vec::new();
+        specs.retain(|spec| {
+            let Some(job) = pushes(spec) else {
+                return true;
+            };
+            refused.push(intake::Refusal {
+                pipeline: spec.pipeline.name.clone(),
+                reason: "pusher_unknown",
+                detail: format!(
+                    "jobs.{job}.permissions: polling found {}, and GitHub does not tell who made a tag, so a job with `contents: write` could start itself for ever. Let GitHub send its events to this controller, or start the run by hand",
+                    event.ref_name
+                ),
+            });
+            false
+        });
+        Ok(Ok(refused))
+    }
+
     /// Takes out the pipelines whose jobs declare a permission the App does not have, so that they are refused before a run
     /// exists and with the way to grant it. GitHub is asked: a permission counts once the account's owner accepted it.
     fn granted(
@@ -892,24 +1122,29 @@ impl Resolver {
                         return Ok(Err(Outcome::Retried {
                             reason: "github_unavailable",
                             detail: Some(error.to_string()),
+                            pause: None,
                         }));
                     }
                 }
             }
         };
         let mut web = String::new();
+        let mut refused = Vec::new();
         if let Some((at, app)) = &installed {
-            if let Some(delivery) = delivery
-                && self.own_doing(delivery, binding, event, at.app_slug.as_deref())?
-            {
-                return Ok(Err(Outcome::Ignored("own_token")));
+            if let Some(delivery) = delivery {
+                if self.own_doing(delivery, binding, event, at.app_slug.as_deref())? {
+                    return Ok(Err(Outcome::Ignored("own_token")));
+                }
+                match self.unattributed(delivery, binding, specs, event, at)? {
+                    Ok(mut unattributed) => refused.append(&mut unattributed),
+                    Err(outcome) => return Ok(Err(outcome)),
+                }
             }
             let facts = self
                 .store
                 .read(|conn| sentinel_store::github_app::facts(conn, *app))?;
             web = facts.map_or_default(|app| app.web_url);
         }
-        let mut refused = Vec::new();
         specs.retain(|spec| {
             let lacking = spec.pipeline.jobs.iter().find_map(|job| {
                 let permission = job.spec.permissions.iter().find(|permission| {
@@ -956,7 +1191,6 @@ impl Resolver {
         &self,
         repo: sentinel_core::RepoId,
         mut specs: Vec<RunSpec>,
-        delivery: Option<&Delivery>,
         patient: bool,
     ) -> Result<Result<Pinned, Outcome>, StoreError> {
         let mut wanted: Vec<Wanted> = Vec::new();
@@ -969,7 +1203,7 @@ impl Resolver {
                     continue;
                 }
                 let auth = match &job.spec.registry_auth {
-                    Some(name) => self.registry_auth(repo, &job.name, name, delivery)?,
+                    Some(name) => self.registry_auth(repo, &job.name, name)?,
                     None => None,
                 };
                 let same = wanted
@@ -990,14 +1224,18 @@ impl Resolver {
         }
         let answers = self.images.digests(&wanted);
         if patient
-            && let Some(why) = answers.iter().find_map(|answer| match answer {
-                Err(images::Error::Unavailable(why)) => Some(why),
-                _ => None,
-            })
+            && let Some((why, pause)) = answers
+                .iter()
+                .filter_map(|answer| match answer {
+                    Err(images::Error::Unavailable { why, pause }) => Some((why, *pause)),
+                    _ => None,
+                })
+                .max_by_key(|(_, pause)| *pause)
         {
             return Ok(Err(Outcome::Retried {
                 reason: "registry_unreachable",
                 detail: Some(why.clone()),
+                pause: Some(pause),
             }));
         }
         let mut pinned = Pinned {
@@ -1011,7 +1249,7 @@ impl Resolver {
                     Ok(digest) => spec.images[job]
                         .pin(digest)
                         .map_err(|_| StoreError::InvalidInput("image digest"))?,
-                    Err(images::Error::Refused(why) | images::Error::Unavailable(why)) => {
+                    Err(images::Error::Refused(why) | images::Error::Unavailable { why, .. }) => {
                         let job = &spec.pipeline.jobs[job];
                         refusal = Some(format!("jobs.{}.image: {why}", job.name));
                         break;
@@ -1033,23 +1271,20 @@ impl Resolver {
         Ok(Ok(pinned))
     }
 
-    /// The credential a job names for its registry, for an event that may use secrets at all.
-    fn registry_auth(
+    /// The credential a job names for its registry. Only for a pipeline that was read from the repository: see
+    /// [`sentinel_store::provenance::Word::of_repository`].
+    pub fn registry_auth(
         &self,
         repo: sentinel_core::RepoId,
         job: &str,
         name: &str,
-        delivery: Option<&Delivery>,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        let (Some(delivery), Some(key)) = (delivery, &self.key) else {
+        let Some(key) = &self.key else {
             return Ok(None);
         };
-        let (id, key) = (delivery.id, Arc::clone(key));
+        let key = Arc::clone(key);
         let (job, name) = (job.to_owned(), name.to_owned());
         self.store.writer().write(move |tx| {
-            if !intake::authenticated(tx, id)? {
-                return Ok(None);
-            }
             sentinel_store::secrets::registry_auth(tx, &key, repo, &job, &name, UnixMillis::now())
         })
     }
@@ -1153,9 +1388,25 @@ impl Resolver {
             &claim.schedule.ref_name,
             &event,
             None,
+            now.0 - claim.at_ms,
         )? {
             Ok(pinned) => pinned,
-            Err(Outcome::Retried { reason, detail }) => {
+            Err(Outcome::Retried {
+                reason,
+                detail,
+                pause: Some(pause),
+            }) => {
+                let waiting = claim.clone();
+                self.store.writer().write(move |tx| {
+                    sentinel_store::schedule::wait(tx, &waiting, reason, now, pause)
+                })?;
+                return Ok(Outcome::Retried {
+                    reason,
+                    detail,
+                    pause: Some(pause),
+                });
+            }
+            Err(Outcome::Retried { reason, detail, .. }) => {
                 return self.retry_scheduled(claim, reason, detail, now);
             }
             Err(Outcome::Ignored(reason)) => return self.settle_scheduled(claim, reason, now),
@@ -1225,7 +1476,11 @@ impl Resolver {
             self.settle_scheduled(claim, reason, now)?;
             return Ok(Outcome::Failed { reason, detail });
         }
-        Ok(Outcome::Retried { reason, detail })
+        Ok(Outcome::Retried {
+            reason,
+            detail,
+            pause: None,
+        })
     }
 
     /// Record what became of a scheduled occurrence that dispatched no run.
@@ -1489,6 +1744,30 @@ impl Resolver {
         }
     }
 
+    /// Leaves the delivery for when a server wants to be asked again, and says so to whoever looks in between.
+    fn wait(
+        &self,
+        delivery: &Delivery,
+        reason: &'static str,
+        detail: Option<String>,
+        pause: Duration,
+        now: UnixMillis,
+    ) -> Result<Outcome, StoreError> {
+        let (waiting, met) = (delivery.clone(), detail.clone());
+        match self.store.writer().write(move |tx| {
+            intake::note(tx, waiting.id, met.as_deref().unwrap_or(reason))?;
+            intake::wait(tx, &waiting, now, pause)
+        }) {
+            Ok(()) => Ok(Outcome::Retried {
+                reason,
+                detail,
+                pause: Some(pause),
+            }),
+            Err(StoreError::Conflict) => Ok(Outcome::Skipped),
+            Err(e) => Err(e),
+        }
+    }
+
     fn retry(
         &self,
         delivery: &Delivery,
@@ -1505,7 +1784,11 @@ impl Resolver {
             }
             intake::defer(tx, &deferred, now, exhausted)
         }) {
-            Ok(intake::Retry::Scheduled { .. }) => Ok(Outcome::Retried { reason, detail }),
+            Ok(intake::Retry::Scheduled { .. }) => Ok(Outcome::Retried {
+                reason,
+                detail,
+                pause: None,
+            }),
             Ok(intake::Retry::Exhausted) => Ok(match exhausted {
                 intake::Resolution::Ignored(reason) => Outcome::Ignored(reason),
                 intake::Resolution::Failed(reason) => Outcome::Failed { reason, detail },

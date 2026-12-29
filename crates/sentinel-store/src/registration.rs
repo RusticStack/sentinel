@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_auth::{password, secret::Secret};
 use sentinel_core::{
     GithubAppId, InstallationId, InvitationId, TenantId, UnixMillis, UserId,
-    auth::{Principal, Role},
+    auth::{Permissions, Principal, Role},
 };
 
 use crate::{
@@ -211,6 +211,103 @@ pub fn invite_by_email(
     })
 }
 
+/// At most so many repositories are named by one invitation; "all" has no such bound.
+pub const MAX_INVITED_REPOS: usize = 1_000;
+
+/// Which repositories an invitation opens.
+#[derive(Clone, Copy, Debug)]
+pub enum Opens<'a> {
+    /// Every one there is when the person joins.
+    All,
+    Named(&'a [String]),
+}
+
+/// Adds what the invited person may do from the start. Belongs into the transaction that made the invitation.
+pub fn open_with_invitation(
+    tx: &Transaction<'_>,
+    authority: Authority,
+    tenant: TenantId,
+    invitation: InvitationId,
+    opens: Opens<'_>,
+    permissions: Permissions,
+) -> Result<()> {
+    if authority.require_platform(tx).is_err() {
+        let principal = authority.principal().ok_or(Error::Forbidden)?;
+        crate::auth::require_tenant_admin(tx, principal, tenant)?;
+    }
+    if permissions == Permissions::NONE || !Permissions::REPOSITORY.contains(permissions) {
+        return Err(Error::InvalidInput("repository permissions"));
+    }
+    let admin: bool = tx
+        .prepare_cached(
+            "SELECT role IS 3 FROM invitations
+             WHERE id = ?1 AND tenant_id = ?2 AND redeemed_ms IS NULL AND revoked_ms IS NULL",
+        )?
+        .query_row(params![invitation.as_bytes(), tenant.as_bytes()], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .ok_or(Error::NotFound)?;
+    if admin {
+        return Err(Error::InvalidInput(
+            "repositories of an administrator, who has all",
+        ));
+    }
+    let names = match opens {
+        Opens::All => {
+            tx.prepare_cached(
+                "INSERT INTO invitation_repos(invitation_id, tenant_id, permissions) VALUES (?1, ?2, ?3)",
+            )?
+            .execute(params![invitation.as_bytes(), tenant.as_bytes(), permissions.bits()])?;
+            return Ok(());
+        }
+        Opens::Named(names) => names,
+    };
+    if names.is_empty() || names.len() > MAX_INVITED_REPOS {
+        return Err(Error::InvalidInput("invited repositories"));
+    }
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO invitation_repos(invitation_id, tenant_id, repo_id, permissions)
+         SELECT ?1, tenant_id, id, ?4 FROM repos WHERE tenant_id = ?2 AND name = ?3",
+    )?;
+    let mut given = std::collections::BTreeSet::new();
+    for name in names.iter().filter(|name| given.insert(name.as_str())) {
+        if insert.execute(params![
+            invitation.as_bytes(),
+            tenant.as_bytes(),
+            name,
+            permissions.bits()
+        ])? == 0
+        {
+            return Err(Error::NotFound);
+        }
+    }
+    Ok(())
+}
+
+/// Returns how many repositories were opened.
+fn give_invited(
+    tx: &Transaction<'_>,
+    invitation: InvitationId,
+    tenant: TenantId,
+    user: UserId,
+) -> Result<usize> {
+    Ok(tx
+        .prepare_cached(
+            "INSERT INTO repo_grants(tenant_id, user_id, repo_id, permissions)
+             SELECT r.tenant_id, ?3, r.id, i.permissions
+             FROM invitation_repos i JOIN repos r
+               ON r.tenant_id = i.tenant_id AND (i.repo_id IS NULL OR r.id = i.repo_id)
+             WHERE i.invitation_id = ?1 AND i.tenant_id = ?2
+             ON CONFLICT(tenant_id, user_id, repo_id) DO NOTHING",
+        )?
+        .execute(params![
+            invitation.as_bytes(),
+            tenant.as_bytes(),
+            user.as_bytes()
+        ])?)
+}
+
 pub struct Invited {
     pub invitation: Invitation,
     /// Of the organization's own App, for the link to lead there.
@@ -360,6 +457,42 @@ pub struct InvitationRecord {
     pub redeemed: bool,
     pub revoked: bool,
     pub email: Option<String>,
+    pub opened: Option<Opened>,
+}
+
+/// The repositories an invitation names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opened {
+    /// All there are when the person joins; `count` and `names` are empty then.
+    pub all: bool,
+    pub count: u32,
+    /// The first few by name.
+    pub names: Vec<String>,
+    pub permissions: Permissions,
+}
+
+fn opened(conn: &Connection, invitation: &[u8; 16]) -> Result<Option<Opened>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT i.permissions, r.name, COUNT(*) OVER () FROM invitation_repos i
+         LEFT JOIN repos r ON r.id = i.repo_id
+         WHERE i.invitation_id = ?1 ORDER BY r.name LIMIT 5",
+    )?;
+    let mut rows = stmt.query([invitation])?;
+    let mut out: Option<Opened> = None;
+    while let Some(r) = rows.next()? {
+        let name: Option<String> = r.get(1)?;
+        let permissions = Permissions::from_bits(r.get(0)?)
+            .ok_or(Error::Corrupt("invitation_repos.permissions"))?;
+        let count = if name.is_some() { r.get(2)? } else { 0 };
+        let out = out.get_or_insert(Opened {
+            all: name.is_none(),
+            count,
+            names: Vec::new(),
+            permissions,
+        });
+        out.names.extend(name);
+    }
+    Ok(out)
 }
 
 pub fn invitations(
@@ -411,6 +544,7 @@ pub fn invitations(
             redeemed: row.6.is_some(),
             revoked: row.7.is_some(),
             email: row.8,
+            opened: opened(conn, &row.0)?,
         })
     })
     .collect()
@@ -616,6 +750,7 @@ pub(crate) fn redeem(
     if spent != 1 {
         return Ok(None);
     }
+    let mut opened = 0;
     let joined = match (invitation.tenant, invitation.role) {
         (Some(tenant), Some(role)) => {
             // Both or neither, so a redemption that already held the membership moved no access.
@@ -625,6 +760,7 @@ pub(crate) fn redeem(
                 params![tenant.as_bytes(), user.as_bytes(), role as u8],
             )?;
             if added == 1 {
+                opened = give_invited(tx, invitation.id, tenant, user)?;
                 crate::tenancy::bump_epoch(tx, tenant)?;
             }
             Some(tenant)
@@ -637,7 +773,9 @@ pub(crate) fn redeem(
         Some(user),
         Some(user),
         false,
-        None,
+        (opened > 0)
+            .then(|| format!("repositories={opened}"))
+            .as_deref(),
     )?;
     Ok(joined)
 }

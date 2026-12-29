@@ -21,6 +21,8 @@ export interface Span {
   to: number | null;
   /** Of a step, once the attempt has reported it. */
   outcome: StepOutcome | null;
+  /** Of a failure that is allowed: how the step ended. */
+  allowed?: StepOutcome;
   /** What was measured inside it, longest name first shown as it is. */
   parts?: { name: string; ms: number }[];
 }
@@ -60,10 +62,10 @@ export function spansOf(bar: Bar, steps: AttemptSteps | null, planned: string[])
   out.push({ kind: "setup", name: "setup", from: start, to: work ?? end, outcome: null, parts });
   let at = work;
   if (told) {
-    for (const { id, outcome, duration_ns } of told.steps) {
+    for (const { id, outcome, allowed, duration_ns } of told.steps) {
       const ran = duration_ns !== undefined && at !== null && outcome !== "not_run" && outcome !== "skipped";
       const to = ran ? at! + duration_ns / 1e6 : null;
-      out.push({ kind: "step", name: id, from: ran ? at : null, to, outcome });
+      out.push({ kind: "step", name: id, from: ran ? at : null, to, outcome, ...(allowed ? { allowed } : null) });
       if (to !== null) at = to;
     }
   } else for (const name of planned) out.push({ kind: "step", name, from: null, to: null, outcome: null });
@@ -74,7 +76,7 @@ export function spansOf(bar: Bar, steps: AttemptSteps | null, planned: string[])
 /** The jobs that `job` needed and that did not pass, or that it still waits for. */
 export function heldBy(job: Job, run: Run, pipeline: Pipeline | null): string[] {
   const needs = pipeline?.jobs.find(({ name }) => name === job.name)?.needs ?? [];
-  const held = needs.filter((need) => run.jobs.some(({ name, state, terminal }) => name === need && (job.state === "blocked" ? !terminal : state !== "passed")));
+  const held = needs.filter((need) => run.jobs.some(({ name, state, terminal }) => name === need && (job.state === "blocked" ? !terminal : !["passed", "allowed_failure"].includes(state))));
   const groups = held.map((name) => cellOf(name).group);
   // A whole matrix is one name.
   return [...new Set(held.map((name, i) => (groups.filter((group) => group === groups[i]).length >= MATRIX ? groups[i]! : name)))];
@@ -113,7 +115,7 @@ const inOrder = (a: { job: Job; bar: Bar }, b: { job: Job; bar: Bar }) =>
 /** What several jobs of one name come to. */
 export function togetherAs(jobs: Job[]): string {
   const states = jobs.map(({ state }) => state);
-  return states.find(isFailure) ?? states.find(isLive) ?? states.find((state) => !isOver(state)) ?? (states.includes("passed") ? "passed" : states[0]!);
+  return states.find(isFailure) ?? states.find(isLive) ?? states.find((state) => !isOver(state)) ?? (["allowed_failure", "passed"] as const).find((state) => states.includes(state)) ?? states[0]!;
 }
 
 /** The parts of the cells' names that differ, first the one that tells most of them apart: a name may be cut at its end. */

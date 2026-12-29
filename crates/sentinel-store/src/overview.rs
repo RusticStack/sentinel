@@ -61,17 +61,38 @@ pub struct Summary {
     pub change_ms: Option<i64>,
 }
 
-const REPOS_SQL: &str = concat!(
-    "WITH visible(tenant_id, repo_id, slug, name, branch) AS MATERIALIZED (",
-    repo_query!("r.tenant_id, r.id, t.slug, r.name, r.default_branch", ""),
-    ")
-     SELECT v.tenant_id, v.repo_id, v.slug, v.name, v.branch,
-            (SELECT x.created_ms FROM runs x INDEXED BY runs_by_repo
-             WHERE x.tenant_id = v.tenant_id AND x.repo_id = v.repo_id
-             ORDER BY x.created_ms DESC LIMIT 1) AS last,
-            COUNT(*) OVER ()
-     FROM visible v ORDER BY last DESC, v.repo_id LIMIT ?5"
+/// `last` is the time of the newest run, or -1.
+macro_rules! visible {
+    ($tail:literal) => {
+        concat!(
+            "WITH visible(tenant_id, repo_id, slug, name, branch, last) AS MATERIALIZED (",
+            repo_query!(
+                "r.tenant_id, r.id, t.slug, r.name, r.default_branch,
+                 COALESCE((SELECT x.created_ms FROM runs x INDEXED BY runs_by_repo
+                  WHERE x.tenant_id = r.tenant_id AND x.repo_id = r.id
+                  ORDER BY x.created_ms DESC LIMIT 1), -1)",
+                ""
+            ),
+            ") ",
+            $tail
+        )
+    };
+}
+const NEWEST_REPOS_SQL: &str = visible!(
+    "SELECT v.tenant_id, v.repo_id, v.slug, v.name, v.branch, v.last,
+            (SELECT COUNT(*) FROM visible every WHERE instr(lower(every.slug || '/' || every.name), ?6) > 0)
+     FROM visible v
+     WHERE instr(lower(v.slug || '/' || v.name), ?6) > 0
+       AND (?7 IS NULL OR v.last < ?7 OR (v.last = ?7 AND v.repo_id > ?8))
+     ORDER BY v.last DESC, v.repo_id LIMIT ?5"
 );
+const ALL_REPOS_SQL: &str = visible!(
+    "SELECT v.tenant_id, v.repo_id, v.slug, v.name, v.branch, v.last
+     FROM visible v ORDER BY v.last DESC, v.repo_id"
+);
+/// Of this many repositories, those with the newest runs, an answer about all of them says how they stand.
+const STANDINGS: usize = 2_000;
+pub const MAX_SEARCH: usize = 200;
 
 macro_rules! branch_runs {
     ($columns:literal, $tail:literal) => {
@@ -122,76 +143,286 @@ struct Newest {
     first: bool,
 }
 
-/// The repositories the reader may read, those with the newest runs first, and how many there are.
+/// How a default branch stands, in the order a list by standing has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Standing {
+    Failing,
+    NotFailing,
+    /// Nothing has a verdict yet.
+    None,
+    /// Beyond the `STANDINGS` that were looked at.
+    Unread,
+}
+
+impl Standing {
+    pub const ALL: [Standing; 4] = [
+        Standing::Failing,
+        Standing::NotFailing,
+        Standing::None,
+        Standing::Unread,
+    ];
+
+    fn of(state: Option<RunState>) -> Standing {
+        match state {
+            Some(RunState::Terminal(
+                Outcome::Failed | Outcome::TimedOut | Outcome::InfraFailed,
+            )) => Standing::Failing,
+            Some(_) => Standing::NotFailing,
+            None => Standing::None,
+        }
+    }
+}
+
+/// Where a list goes on: behind this repository.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    /// Only in a list by standing.
+    pub standing: Option<Standing>,
+    pub last_ms: i64,
+    pub repo: RepoId,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Asked<'a> {
+    pub limit: u16,
+    pub after: Option<Cursor>,
+    /// Part of `organization/name`; empty for all.
+    pub search: &'a str,
+    /// Only this organization's are listed, while `Counts` goes on telling of all.
+    pub organization: Option<&'a str>,
+    /// Those that fail first, then the others, each with the newest runs first. Reads the runs of every repository.
+    pub by_standing: bool,
+}
+
+impl Asked<'_> {
+    pub fn newest(limit: u16) -> Self {
+        Self {
+            limit,
+            after: None,
+            search: "",
+            organization: None,
+            by_standing: false,
+        }
+    }
+}
+
+/// How the repositories of one organization stand, or those that a search found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// By `Standing`.
+    pub standing: [u32; 4],
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Page {
+    pub repositories: Vec<Summary>,
+    /// Those that were asked for, on all pages.
+    pub total: u64,
+    pub next: Option<Cursor>,
+    /// Of a list by standing: how those asked for stand, and all of each organization.
+    pub counts: Option<(Counts, BTreeMap<String, Counts>)>,
+}
+
+struct Listed {
+    tenant: TenantId,
+    repo: RepoId,
+    slug: String,
+    name: String,
+    branch: Option<String>,
+    last_ms: i64,
+}
+
+fn listed(r: &rusqlite::Row<'_>) -> Result<Listed> {
+    Ok(Listed {
+        tenant: TenantId::from_bytes(r.get(0)?).map_err(|_| Error::Corrupt("tenant_id"))?,
+        repo: RepoId::from_bytes(r.get(1)?).map_err(|_| Error::Corrupt("repo_id"))?,
+        slug: r.get(2)?,
+        name: r.get(3)?,
+        branch: r.get(4)?,
+        last_ms: r.get(5)?,
+    })
+}
+
+/// The repositories the reader may read.
 pub fn summary(
     conn: &Connection,
     principal: Principal,
-    limit: u16,
+    asked: Asked<'_>,
     now: UnixMillis,
-) -> Result<(Vec<Summary>, u64)> {
-    if !(1..=100).contains(&limit) {
+) -> Result<Page> {
+    if !(1..=100).contains(&asked.limit) || asked.search.len() > MAX_SEARCH {
         return Err(Error::InvalidInput("page size"));
     }
     if repo_scope(principal, Permissions::READ).is_err() {
-        return Ok((Vec::new(), 0));
+        return Ok(Page::default());
     }
+    let search = asked.search.to_ascii_lowercase();
+    let mut page = if asked.by_standing {
+        by_standing(conn, principal, &asked, &search)?
+    } else {
+        by_newest(conn, principal, &asked, &search)?
+    };
+    let more = page.0.len() > usize::from(asked.limit);
+    page.0.truncate(asked.limit.into());
+    let next = page
+        .0
+        .last()
+        .filter(|_| more)
+        .map(|(standing, last)| Cursor {
+            standing: *standing,
+            last_ms: last.last_ms,
+            repo: last.repo,
+        });
     let today = now.0.div_euclid(DAY_MS);
-    let mut total = 0;
-    let mut out = Vec::new();
-    let mut stmt = conn.prepare_cached(REPOS_SQL)?;
+    Ok(Page {
+        repositories: page
+            .0
+            .into_iter()
+            .map(|(_, repo)| summarize(conn, repo, today))
+            .collect::<Result<_>>()?,
+        total: page.1,
+        next,
+        counts: page.2,
+    })
+}
+
+type Found = (
+    Vec<(Option<Standing>, Listed)>,
+    u64,
+    Option<(Counts, BTreeMap<String, Counts>)>,
+);
+
+fn by_newest(
+    conn: &Connection,
+    principal: Principal,
+    asked: &Asked<'_>,
+    search: &str,
+) -> Result<Found> {
+    if asked.organization.is_some() {
+        return Err(Error::InvalidInput("organization without a standing"));
+    }
+    let mut stmt = conn.prepare_cached(NEWEST_REPOS_SQL)?;
     let mut rows = stmt.query(params![
         principal.user.as_bytes(),
         Permissions::READ.bits(),
         principal.tenant.as_ref().map(TenantId::as_bytes),
         principal.repo.as_ref().map(RepoId::as_bytes),
-        limit
+        asked.limit + 1,
+        search,
+        asked.after.map(|after| after.last_ms),
+        asked.after.map(|after| *after.repo.as_bytes()),
     ])?;
+    let (mut out, mut total) = (Vec::new(), 0);
     while let Some(r) = rows.next()? {
-        let tenant = TenantId::from_bytes(r.get(0)?).map_err(|_| Error::Corrupt("tenant_id"))?;
-        let repo = RepoId::from_bytes(r.get(1)?).map_err(|_| Error::Corrupt("repo_id"))?;
-        let branch: Option<String> = r.get(4)?;
         total = r.get::<_, i64>(6)?.unsigned_abs();
-        let runs = newest(conn, tenant, repo, branch.as_deref())?;
-        let pipeline = main_pipeline(&runs);
-        let mut lengths: Vec<i64> = runs
-            .iter()
-            .filter(|run| {
-                run.first
-                    && Some(&run.pipeline) == pipeline.as_ref()
-                    && matches!(
-                        run.state,
-                        RunState::Terminal(Outcome::Passed | Outcome::AllowedFailure)
-                    )
-            })
-            .filter_map(|run| run.length)
-            .take(usual::SAMPLES)
-            .collect();
-        let days = match &pipeline {
-            Some(pipeline) => days(conn, repo, pipeline.as_deref(), today)?,
-            None => Vec::new(),
-        };
-        let mut results: Vec<_> = runs
-            .iter()
-            .filter(|run| matches!(run.state, RunState::Terminal(o) if o != Outcome::Skipped))
-            .take(RESULTS)
-            .map(|run| (run.state, run.length))
-            .collect();
-        results.reverse();
-        out.push(Summary {
-            repo,
-            tenant: r.get(2)?,
-            name: r.get(3)?,
-            branch,
-            last_run: r.get::<_, Option<i64>>(5)?.map(UnixMillis),
-            state: standing(&runs),
-            usual_ms: usual::median(&mut lengths),
-            pipeline: pipeline.flatten(),
-            results,
-            change_ms: change(&days, today),
-            days,
-        });
+        out.push((None, listed(r)?));
     }
-    Ok((out, total))
+    Ok((out, total, None))
+}
+
+fn by_standing(
+    conn: &Connection,
+    principal: Principal,
+    asked: &Asked<'_>,
+    search: &str,
+) -> Result<Found> {
+    let mut stmt = conn.prepare_cached(ALL_REPOS_SQL)?;
+    let mut rows = stmt.query(params![
+        principal.user.as_bytes(),
+        Permissions::READ.bits(),
+        principal.tenant.as_ref().map(TenantId::as_bytes),
+        principal.repo.as_ref().map(RepoId::as_bytes),
+    ])?;
+    let mut found = Counts::default();
+    let mut organizations: BTreeMap<String, Counts> = BTreeMap::new();
+    let mut out = Vec::new();
+    let mut read = 0;
+    while let Some(r) = rows.next()? {
+        let repo = listed(r)?;
+        let is = if repo.last_ms < 0 {
+            Standing::None
+        } else if read == STANDINGS {
+            Standing::Unread
+        } else {
+            read += 1;
+            Standing::of(standing(&newest(
+                conn,
+                repo.tenant,
+                repo.repo,
+                repo.branch.as_deref(),
+            )?))
+        };
+        match organizations.get_mut(&repo.slug) {
+            Some(counts) => counts.standing[is as usize] += 1,
+            None => {
+                let counts = organizations.entry(repo.slug.clone()).or_default();
+                counts.standing[is as usize] += 1;
+            }
+        }
+        if asked.organization.is_some_and(|slug| slug != repo.slug)
+            || !format!("{}/{}", repo.slug, repo.name)
+                .to_ascii_lowercase()
+                .contains(search)
+        {
+            continue;
+        }
+        found.standing[is as usize] += 1;
+        out.push((Some(is), repo));
+    }
+    // Stable: within a standing the newest stay first.
+    out.sort_by_key(|(is, _)| *is);
+    if let Some(after) = asked.after {
+        let behind = |is: Option<Standing>, last_ms: i64, repo: RepoId| {
+            (is, std::cmp::Reverse(last_ms), *repo.as_bytes())
+        };
+        let from = behind(after.standing, after.last_ms, after.repo);
+        out.retain(|(is, repo)| behind(*is, repo.last_ms, repo.repo) > from);
+    }
+    out.truncate(usize::from(asked.limit) + 1);
+    let total = found.standing.iter().map(|n| u64::from(*n)).sum();
+    Ok((out, total, Some((found, organizations))))
+}
+
+fn summarize(conn: &Connection, of: Listed, today: i64) -> Result<Summary> {
+    let runs = newest(conn, of.tenant, of.repo, of.branch.as_deref())?;
+    let pipeline = main_pipeline(&runs);
+    let mut lengths: Vec<i64> = runs
+        .iter()
+        .filter(|run| {
+            run.first
+                && Some(&run.pipeline) == pipeline.as_ref()
+                && matches!(
+                    run.state,
+                    RunState::Terminal(Outcome::Passed | Outcome::AllowedFailure)
+                )
+        })
+        .filter_map(|run| run.length)
+        .take(usual::SAMPLES)
+        .collect();
+    let days = match &pipeline {
+        Some(pipeline) => days(conn, of.repo, pipeline.as_deref(), today)?,
+        None => Vec::new(),
+    };
+    let mut results: Vec<_> = runs
+        .iter()
+        .filter(|run| matches!(run.state, RunState::Terminal(o) if o != Outcome::Skipped))
+        .take(RESULTS)
+        .map(|run| (run.state, run.length))
+        .collect();
+    results.reverse();
+    Ok(Summary {
+        repo: of.repo,
+        tenant: of.slug,
+        name: of.name,
+        branch: of.branch,
+        last_run: (of.last_ms >= 0).then_some(UnixMillis(of.last_ms)),
+        state: standing(&runs),
+        usual_ms: usual::median(&mut lengths),
+        pipeline: pipeline.flatten(),
+        results,
+        change_ms: change(&days, today),
+        days,
+    })
 }
 
 fn newest(

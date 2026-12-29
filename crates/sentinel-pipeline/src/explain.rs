@@ -34,6 +34,7 @@ pub struct InputExplanation {
     pub bound: String,
     pub default: Option<String>,
     pub required: bool,
+    pub description: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -80,6 +81,9 @@ pub struct JobExplanation {
     /// The run's own checkout: how much history it needs, and what is fetched beside it.
     pub history: String,
     pub checkouts: Vec<CheckoutExplanation>,
+    /// Present when submodules are fetched: the repositories whose own access is used for them.
+    pub submodules: Option<Vec<String>>,
+    pub lfs: bool,
     /// The task-result reuse declaration, when the job opted in: what a served result covers and restores.
     pub reuse: Option<ReuseExplanation>,
 }
@@ -320,8 +324,8 @@ impl Explanation {
             for name in &s.secrets {
                 push_unique(&mut requires.secrets, name);
             }
-            for checkout in &s.checkouts {
-                push_unique(&mut requires.repositories, &checkout.repo);
+            for name in s.repositories() {
+                push_unique(&mut requires.repositories, name);
             }
             jobs.push(JobExplanation {
                 name: j.name.clone(),
@@ -381,6 +385,8 @@ impl Explanation {
                         history: c.history.label(),
                     })
                     .collect(),
+                submodules: s.submodules.as_ref().map(|s| s.private.clone()),
+                lfs: s.lfs,
                 reuse: s.reuse.as_ref().map(|r| ReuseExplanation {
                     inputs: r.inputs.clone(),
                     paths: r.paths.clone(),
@@ -403,6 +409,7 @@ impl Explanation {
                         crate::input::InputValue::Int(i) => i.to_string(),
                     }),
                     required: spec.default.is_none(),
+                    description: spec.description.clone(),
                 }
             })
             .collect();
@@ -455,7 +462,7 @@ impl Explanation {
         for i in &self.inputs {
             let _ = writeln!(
                 s,
-                "input {}: {} ({}){}{}",
+                "input {}: {} ({}){}{}{}",
                 i.name,
                 i.kind,
                 i.bound,
@@ -463,7 +470,11 @@ impl Explanation {
                     Some(default) => format!(", default {default}"),
                     None => String::new(),
                 },
-                if i.required { ", required" } else { "" }
+                if i.required { ", required" } else { "" },
+                match &i.description {
+                    Some(text) => format!(": {text}"),
+                    None => String::new(),
+                }
             );
         }
         for j in &self.jobs {
@@ -561,6 +572,15 @@ impl Explanation {
             }
             if j.history != "shallow" {
                 let _ = writeln!(s, "  checkout history: {}", j.history);
+            }
+            if let Some(private) = &j.submodules {
+                let _ = match private.as_slice() {
+                    [] => writeln!(s, "  submodules"),
+                    named => writeln!(s, "  submodules, private: {}", named.join(", ")),
+                };
+            }
+            if j.lfs {
+                let _ = writeln!(s, "  Git LFS files");
             }
             for c in &j.checkouts {
                 let _ = writeln!(

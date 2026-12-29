@@ -116,15 +116,15 @@ When a schedule fires is set for the repository, not in the file ([schedules](sc
 
 Name an image as in Docker: `rust:1` is `docker.io/library/rust:1`, and no tag means `latest`. When a run is created, Sentinel asks the registry which digest the tag names and records it. All jobs, attempts and reruns of that run use that digest; a new run asks again. `GET /runs/{id}/sources` shows the digests. To use the same image in every run, name it by digest.
 
-- An answer is used for 60 seconds. If the registry is down or limits requests, the last answer of the past 24 hours counts. Without one, the event is tried again for about a minute, and then the pipelines that need the image fail with `image_unresolved`.
-- A private image needs `registry_auth`, a [secret](secrets.md) the job also lists under `secrets`. Runs started by hand and other runs without secrets can use public images only.
+- An answer is used for 60 seconds. If the registry is down or limits requests, the last answer of the past 24 hours counts. Without one, the event waits, for up to 6 hours: a registry that limits requests is asked again when it says, and one that says nothing after a minute. Then the pipelines that need the image fail with `image_unresolved`. Docker Hub limits each address, and an account by itself: a login in `registry_auth` counts apart from everybody else on the controller's address.
+- A private image needs `registry_auth`, a [secret](secrets.md) the job also lists under `secrets`. A run started with a [pipeline that was sent along](secrets.md#which-runs-get-secrets) can use public images only.
 - Registries are asked over HTTPS at public addresses. An internal registry has to be approved in the setting `source_destinations`, as `https://host[:port]` ([settings](configuration.md#settings)); otherwise name its images by digest.
 
 ## Steps and shells
 
 `sh` runs the text with `/bin/sh -e`, so the first failing command fails the step. `bash` runs it with `bash -e -o pipefail` and has to be in the image. What `$0` holds is not defined. Exit status 0 passes. After a failed step only the steps run whose [`if` asks for it](#when-a-step-runs).
 
-A step's `env` overrides the job's. Sentinel's own `SENTINEL_*` variables cannot be overridden. [Variables](#variables) lists them and shows how a step gets the branch, the tag or an input. The root file system is read-only; the workspace, `/tmp` and cache paths are writable.
+A step's `env` overrides the job's. Sentinel's own `SENTINEL_*` variables cannot be overridden. [Variables](#variables) lists them and shows how a step gets the branch, the tag or an input. The workspace, `/tmp` and cache paths are writable; the rest is [only in a microVM](jobs.md#the-image).
 
 Before and after a step that uses secrets, every process that earlier steps left running is stopped.
 
@@ -152,7 +152,9 @@ jobs:
 | `actions`, `attestations`, `deployments`, `discussions`, `pages`, `security-events` | yes | yes | |
 | `checks`, `statuses` | yes | no | A job that wrote them could turn its own result green |
 
-- **Who gets one.** The runs that get [secrets](secrets.md#which-runs-get-secrets). `write` also needs an event that GitHub signed, on a ref the repository's administrators allow: the default branch and all tags, unless they [chose others](sources.md#where-jobs-may-write). Otherwise the job fails before its first step and says which refs are allowed.
+- **`read`**: every run whose pipeline is the file of its commit: an event, a schedule, polling, or a [run started by hand](cli.md#runs-jobs-and-logs) without a pipeline of its own. Pull requests from forks never run.
+- **`write`**: such a run on a ref the repository's administrators allow, which are the default branch and all tags unless they [chose others](sources.md#where-jobs-may-write). A request with only the [hook secret](intake.md#hook-secrets) is not enough.
+- **`write` started by hand**: also needs a starter who may publish: an organization administrator, whoever has write access on GitHub where [members come from there](accounts.md), or an account, service accounts included, that was given `publish`. Whoever does not get a token is told what to change.
 - **The App must have the permission**, or the pipeline does not run and the check says how to [grant it](github-app.md#let-jobs-write).
 - **It ends with the job.** GitHub ends it after one hour in any case, so publish early in a long job, or in a job of its own.
 - **What a job pushes** starts no run on a ref where jobs may write, or a job that pushes would start itself for ever ([loops](intake.md#what-a-job-does-with-its-token)).
@@ -281,6 +283,7 @@ Every step has these, and `CI=true`:
 | `SENTINEL_RUN`, `SENTINEL_JOB`, `SENTINEL_ATTEMPT` | The ids of the run, the job and this attempt |
 | `SENTINEL_WORKSPACE` | The directory of the checkout |
 | `SENTINEL_OUTPUT` | The file for [declared outputs](#declared-outputs), in jobs that use them |
+| `SENTINEL_SUMMARY` | The file for the step's [summary](#summaries) |
 
 Everything else about the event, and the inputs of a manual run, a job asks for by name in `env`:
 
@@ -321,10 +324,10 @@ The job holds its locks from the moment it goes to a worker until its attempt en
 
 A job that Sentinel lost, because a worker died, its disk was full or a registry did not answer, runs again by itself at most twice, if that is safe:
 
-- If its worker reports that preparation failed, no step has run. It always runs again.
+- If its worker reports that preparation failed, no step has run. It always runs again. That includes an image pull whose registry sends nothing for 60 seconds, and one that takes longer than 15 minutes.
 - If its worker is gone, because it was killed, restarted or cut off, nobody knows how far the steps came. The job runs again only with `repeatable: true`. Say so for a build or a test, not for a job that deploys, publishes or notifies: its steps could do that twice.
 
-It rests for 3 seconds before the first rerun and 12 before the second, and the worker that lost it last leaves it to others for 10 seconds more. A failed step, a timeout, a cancelled job and a job that is refused its secrets never run again by themselves, and neither does a job whose worker is still there and reports a fault after the first step began, because a step can bring that about. On GitHub the checks stay in progress in between, with the title "Running again". Each lost attempt keeps its log and is listed as `lost` on the job ([API](api.md#a-run)).
+It rests for 3 seconds before the first rerun and 12 before the second, and the worker that lost it last leaves it to others for 10 seconds more. A failed step, a timeout, a cancelled job and a job that is refused its secrets never run again by themselves, and neither does a job whose worker is still there and reports a fault after the first step began, because a step can bring that about. On GitHub the checks stay in progress in between, with the title "Running again". Each lost attempt keeps its log and is listed in `earlier` on the job ([API](api.md#a-run)).
 
 ## Checkout
 
@@ -333,11 +336,19 @@ The workspace holds the repository at the run's commit, without history. `histor
 ```yaml
 checkout:
   history: full
+  submodules: true                  # default false
+  lfs: true                         # default false
   repositories:                     # at most 8
     - {repo: shared, path: vendor/shared, ref: refs/heads/main, history: {depth: 50}}
 ```
 
 `repo` is the name of another repository of the same tenant. `ref` is a full branch or tag name that its source allows. The paths must not contain one another. The commit is chosen once per run, so a rerun builds the same one ([repositories](sources.md#additional-checkouts)).
+
+`submodules: true` fetches the submodules and theirs, each at the commit its parent names and without history. They are fetched as anybody could. For private ones, name their repositories, which have to belong to the same tenant: `submodules: {private: [engine]}`. They count towards the eight.
+
+`lfs: true` replaces the pointers of the run's own repository by the files in Git LFS. In submodules and additional repositories they stay pointers.
+
+[Submodules and Git LFS](sources.md#submodules-and-git-lfs) has the limits and where each credential goes. A job with `submodules` cannot have `reuse`.
 
 ## Caches
 
@@ -363,7 +374,7 @@ artifacts:
     class: standard
 ```
 
-`when: step:ID` publishes as soon as that step passes, while later steps run. A `required` artifact that is missing or cannot be published fails the job; an optional one never does. `class` is one of the deployment's [retention classes](operate.md#storage), which can shorten `retain`. An artifact is not published when one of its file names holds a backslash, a colon or a control character.
+`when: step:ID` publishes as soon as that step passes, while later steps run. An artifact consists of regular files that no longer change, and of no links. A `required` one that the job did not leave that way fails it with `artifact_missing`, and one that Sentinel could not store ends it as `infra_failed`; an optional one never does either. `class` is one of the deployment's [retention classes](operate.md#storage), which can shorten `retain`. An artifact is not published when one of its file names holds a backslash, a colon or a control character.
 
 ### Artifact handoff
 
@@ -371,10 +382,10 @@ artifacts:
 package:
   needs: [build]
   handoff:
-    - {from: build, artifact: release, into: dist}
+    - {from: build, artifact: release, into: built}
 ```
 
-The files are in `dist` before the first step runs. If the artifact is missing, expired or damaged, the job fails without running. Each may have at most 1 GiB.
+The files are there before the first step runs. Each keeps its whole path in the workspace it came from, below `into`: `dist/app.js` of the artifact above is `built/dist/app.js` here, and with `into: dist` it would be `dist/dist/app.js`. `into` is a directory in the workspace and cannot be `.`. If the artifact is missing, expired or damaged, the job fails without running. Each may have at most 1 GiB.
 
 ## Declared outputs
 
@@ -397,6 +408,27 @@ publish:
 ```
 
 In variable names letters are upper case and `-` becomes `_`. A value has at most 1 KiB, a step at most 8 outputs, a job 16. Everyone who may read the run sees them, so a step that writes one of its secrets fails.
+
+## Summaries
+
+A step that writes Markdown to the file `$SENTINEL_SUMMARY` puts it on the page of the run, under its job:
+
+```yaml
+- id: coverage
+  run: |
+    make coverage
+    { echo "| File | Lines |"; echo "|---|--:|"; ./coverage-table.sh; } >> "$SENTINEL_SUMMARY"
+```
+
+Every step has a file of its own, and nothing has to be declared. The summaries are read when the last step has ended, also when a step failed or ran out of time.
+
+- Headings, lists, tables, code and links to `http` and `https` are shown. HTML appears as the text it is, except `<br>`; a picture becomes a link to it.
+- A step may write 256 KiB and a job 512 KiB. What is larger is not kept, and a line says so in its place.
+- The secrets of the job are masked as in its log.
+- They are kept for 90 days, or as long as the organization keeps artifacts if that is less.
+- A job whose [task result](#task-results) is reused runs no step and has no summary.
+
+`sentinel run summary RUN` prints them.
 
 ## Bounded finalizers
 
@@ -474,9 +506,11 @@ on: [manual]
 inputs:                             # at most 16; names [a-z][a-z0-9_]*, at most 32 characters
   target: {type: string, max_length: 40}             # max_length is required, at most 1024
   workers: {type: integer, min: 1, max: 8, default: 2}
-  full: {type: boolean, default: false}
+  full: {type: boolean, default: false, description: Also the slow tests}
   profile: {type: choice, values: [debug, release], default: debug}
 ```
+
+"Start a run" on the page of the repository asks for them in a form; `description`, one line of at most 200 characters, says there what the value is for.
 
 Read them as `inputs.NAME` in `env`, `if`, cache keys and `concurrency.group`. A value outside its bounds is refused before the run exists. An input without a default is required, which is only allowed when `manual` is the pipeline's only event.
 

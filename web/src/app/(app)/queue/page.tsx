@@ -15,7 +15,7 @@ export default function QueuePage() {
   return (
     <>
       <TopBar page="Queue" />
-      <Soon fallback={<QueueSkeleton />}>{queue()}</Soon>
+      <Soon fallback={<QueueSkeleton />}>{() => queue()}</Soon>
     </>
   );
 }

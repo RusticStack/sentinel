@@ -381,7 +381,7 @@ fn write_log(
 
 /// A controller that can enroll workers: they redeem at the web origin (a loopback address in tests), so the page can
 /// be driven end to end.
-fn worker_setup(
+pub fn worker_setup(
     dir: &std::path::Path,
     origin: Option<&str>,
     controller: &Controller,
@@ -1168,6 +1168,25 @@ impl Fixture {
             "bundle",
             "standard",
             &[("dist/app.tar", b"not really a tarball\n".to_vec())],
+        );
+    }
+
+    /// What a step of `beta` wrote about itself.
+    pub fn seed_summary(&self) {
+        use sentinel_protocol::step_summary;
+        publish_artifact(
+            &self.store,
+            &self.objects,
+            self.acme,
+            self.diamond,
+            self.jobs["beta"],
+            self.attempts["beta"].0,
+            step_summary::ARTIFACT,
+            "standard",
+            &[(
+                step_summary::entry(1, "test").as_str(),
+                b"### 41 of 42 passed\n\n| Suite | Failed |\n|---|--:|\n| api | 1 |\n".to_vec(),
+            )],
         );
     }
 

@@ -4,25 +4,21 @@ import { Problem } from "@/components/page/load";
 import { Refresh } from "@/components/shell/changes";
 import { TopBar } from "@/components/shell/top-bar";
 import { TableSkeleton } from "@/components/table/skeleton";
-import { buttonVariants } from "@/components/ui/button";
 import { Empty } from "@/components/ui/empty";
-import { Link } from "@/components/ui/link";
-import { Repositories } from "@/features/overview/repositories";
-import { addRepositoriesHref } from "@/lib/places";
-import { type RepositoryTab, repositoryHref } from "@/lib/routes";
-import { summaryOf } from "@/server/history";
+import { AddRepositories } from "@/features/overview/add-repositories";
+import { EveryRepository } from "@/features/overview/every-repository";
+import { MOST_REPOSITORIES, type RepositoryTab, repositoryHref } from "@/lib/routes";
+import { ROWS, standingsOf } from "@/server/history";
 import { repositoriesOf } from "@/server/organizations";
 import { scope } from "@/server/scope";
 import { Soon } from "@/server/soon";
 
 export const metadata: Metadata = { title: "Repositories" };
 
-/** As many as the controller sums up at once. */
-const MOST = 100;
 const TABS: RepositoryTab[] = ["insights", "settings"];
 
 export default async function RepositoriesPage({ searchParams }: PageProps<"/repositories">) {
-  const { open, tab } = await searchParams;
+  const { open, tab, org, q, show } = await searchParams;
   if (typeof open === "string") {
     const [slug = "", name = ""] = open.split("/", 2);
     const found = /^[a-z0-9-]{1,63}$/.test(slug) ? (await repositoriesOf(slug)).repositories.find((each) => each.name === name) : undefined;
@@ -30,29 +26,31 @@ export default async function RepositoriesPage({ searchParams }: PageProps<"/rep
     redirect(repositoryHref(found.id, TABS.find((each) => each === tab)));
   }
   const { all, chosen } = await scope();
-  const own = all.find(({ slug, role }) => chosen.includes(slug) && role === "admin")?.slug;
+  const own = all.filter(({ slug, role }) => chosen.includes(slug) && role === "admin").map(({ slug }) => slug);
   return (
     <>
       <TopBar page="Repositories" heading>
-        {own ? (
-          <Link href={addRepositoriesHref(own)} className={buttonVariants({ size: "sm" })}>
-            Add
-          </Link>
-        ) : null}
+        <AddRepositories to={own} />
       </TopBar>
-      <Soon fallback={<TableSkeleton label="Reading the repositories" rows={8} />}>{every()}</Soon>
+      <Soon fallback={<TableSkeleton label="Reading the repositories" rows={8} />}>{() => every(own, typeof org === "string" && chosen.length > 1 && chosen.includes(org) ? org : null, typeof q === "string" ? q.trim().slice(0, 100) : "", Math.min(MOST_REPOSITORIES, Math.max(ROWS, Number(show) || 0)), chosen)}</Soon>
     </>
   );
 }
 
-async function every() {
+async function every(own: string[], org: string | null, q: string, show: number, chosen: string[]) {
   const at = Date.now();
-  const found = await summaryOf(MOST);
+  const found = await standingsOf({ org, q, show });
   if (!found.ok) return <Problem fault={found.error} what="the repositories" />;
   return (
     <>
       <Refresh on={["repositories"]} at={at} />
-      {found.value.repositories.length ? <Repositories of={found.value} alone /> : <Empty title="There is no repository yet" />}
+      {found.value.total || org || q ? <EveryRepository of={found.value} org={org} q={q} chosen={chosen} /> : own.length ? (
+        <Empty title="No repository yet" action={<AddRepositories to={own} />}>
+          Add one from GitHub or from any other Git server. Its next push starts a run.
+        </Empty>
+      ) : (
+        <Empty title="You were given no repository yet">An administrator of your organization gives access, repository by repository.</Empty>
+      )}
     </>
   );
 }

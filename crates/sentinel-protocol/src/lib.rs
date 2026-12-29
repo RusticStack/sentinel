@@ -19,6 +19,7 @@ pub mod patterns;
 pub mod redact;
 pub mod secrets;
 pub mod source;
+pub mod step_summary;
 pub mod summary;
 
 pub use cache::{Class, Trust};

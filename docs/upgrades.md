@@ -17,7 +17,7 @@ An installed deployment is upgraded with `sentinel server upgrade` and taken bac
 3. Stop the controller, replace the binary, and the web interface with it, and start the controller. The first command of the new release that opens the database upgrades it, a host-local `sentinel admin` command included.
 4. Upgrade the workers at your own pace. A worker and a controller that share no protocol version part at the hello, and the worker's log says which side has to move. `GET /api/v1/workers` shows the version and software of each.
 
-A database is refused, and left as it was, when a newer release has already upgraded it, or when no release of Sentinel made it. The second includes the databases of development builds from before the first release: start those over with an empty data directory.
+A database is refused, and left as it was, when a newer release has already upgraded it, or when no release of Sentinel made it. The same goes for a database of a development build whose schema has the same number and another content: go on with that build.
 
 ## What is copied
 

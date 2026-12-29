@@ -16,7 +16,7 @@ use serde::Serialize;
 
 use crate::error_line;
 use crate::evidence::{LogScope, Reports, log_reports, sha256_hex, step_outcome_name};
-use crate::no_network;
+use crate::hint;
 
 const MAX_MESSAGE_BYTES: usize = 512;
 const MAX_TEXT_BYTES: usize = 1024;
@@ -41,7 +41,7 @@ struct Failure<'a> {
     log_seq: Option<u64>,
     log_line: Option<u64>,
     end_line: Option<u64>,
-    no_network: Option<&'static str>,
+    hint: Option<&'static str>,
     group: String,
 }
 
@@ -86,7 +86,7 @@ pub(crate) fn of(
         log_seq: None,
         log_line: None,
         end_line: None,
-        no_network: None,
+        hint: None,
         group: String::new(),
     };
     match failed {
@@ -113,7 +113,7 @@ pub(crate) fn of(
                 Err(error) => return Err(error),
             };
             if let Some(page) = &page {
-                out.no_network = no_network::of(summary, failed, &page.frames);
+                out.hint = hint::of(summary, failed, &page.frames);
                 // A step that was killed or ran out of time did not end because of what it printed.
                 let stated = matches!(record.outcome, StepOutcome::Failed { .. })
                     .then(|| {

@@ -445,15 +445,18 @@ fn an_owner_administers_and_a_demotion_follows_github() {
 fn repository_grants_follow_github_and_never_exceed_it() {
     assert_eq!(
         github_members::repo_permissions("admin"),
-        P::READ.union(P::RUN).union(P::WRITE_SECRETS)
+        P::READ
+            .union(P::RUN)
+            .union(P::PUBLISH)
+            .union(P::WRITE_SECRETS)
     );
     assert_eq!(
         github_members::repo_permissions("maintain"),
-        P::READ.union(P::RUN)
+        P::READ.union(P::RUN).union(P::PUBLISH)
     );
     assert_eq!(
         github_members::repo_permissions("write"),
-        P::READ.union(P::RUN)
+        P::READ.union(P::RUN).union(P::PUBLISH)
     );
     assert_eq!(github_members::repo_permissions("triage"), P::READ);
     assert_eq!(github_members::repo_permissions("read"), P::READ);
@@ -494,7 +497,7 @@ fn repository_grants_follow_github_and_never_exceed_it() {
     .unwrap();
     let grants = f.grants(bob);
     assert_eq!(grants.len(), 2);
-    assert!(grants.contains(&(*app.as_bytes(), 3)));
+    assert!(grants.contains(&(*app.as_bytes(), 35)));
     assert!(grants.contains(&(*lib.as_bytes(), 1)));
     assert!(f.can_read(bob, app) && f.can_read(bob, lib));
     let principal = f.principal(bob);

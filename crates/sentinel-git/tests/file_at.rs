@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use sentinel_git::{Error, Merge, file_at, file_at_merge, overview};
+use sentinel_git::{Error, Merge, branches, file_at, file_at_merge, overview};
 use sentinel_protocol::source::{Access, Binding, Credential};
 
 struct Repo {
@@ -476,6 +476,35 @@ fn the_default_branch_is_shown_with_its_pipeline_and_the_names_beside_it() {
     let remote = empty.to_str().unwrap();
     let found = overview(&dir, remote, None, "x", 1, Duration::from_secs(30));
     assert!(matches!(found, Ok(None)), "{found:?}");
+}
+
+#[test]
+fn every_branch_is_listed_with_its_tip_and_the_default_one_is_named() {
+    let repo = repository();
+    git(&repo.path, &["branch", "release/2.x", &repo.second]);
+    let look = |name: &str, remote: &std::path::Path| {
+        let dir = work(&repo, name);
+        branches(
+            &dir,
+            remote.to_str().unwrap(),
+            None,
+            Duration::from_secs(30),
+        )
+        .unwrap()
+    };
+    let found = look("listed", &repo.path);
+    assert_eq!(found.default.as_deref(), Some("main"));
+    assert_eq!(
+        found.tips,
+        [
+            ("main".to_owned(), repo.big.clone()),
+            ("release/2.x".to_owned(), repo.second.clone()),
+        ]
+    );
+    let empty = repo.dir.path().join("bare");
+    fs::create_dir(&empty).unwrap();
+    git(&empty, &["init", "-q", "--initial-branch=main"]);
+    assert!(look("nothing", &empty).tips.is_empty());
 }
 
 #[test]

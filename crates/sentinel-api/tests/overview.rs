@@ -416,7 +416,7 @@ fn a_failed_test_is_told_in_the_run_and_in_the_list() {
             "log_seq": 2,
             "log_line": line,
             "end_line": 2 + CARGO.matches('\n').count(),
-            "no_network": null,
+            "hint": null,
         })
     );
     // The same line by the log's own count.
@@ -475,9 +475,9 @@ fn a_job_that_failed_for_want_of_the_network_is_told_how_to_get_it() {
         assert_eq!(job["state"], "failed");
         assert_eq!(job["failure_class"], "command_failed");
         (
-            job["failure"]["no_network"].clone(),
-            w.read(&format!("/attempts/{}/failure", attempt.id))["no_network"].clone(),
-            w.read(&format!("/attempts/{}/evidence", attempt.id))["no_network"].clone(),
+            job["failure"]["hint"].clone(),
+            w.read(&format!("/attempts/{}/failure", attempt.id))["hint"].clone(),
+            w.read(&format!("/attempts/{}/evidence", attempt.id))["hint"].clone(),
             job["failure"]["group"].clone(),
         )
     };
@@ -827,7 +827,7 @@ fn all_failed_jobs_run_again_in_one_request() {
     assert_eq!(w.post(&w.oauth(Scopes::RUNS_READ), &path, &failed).0, 403);
     for bad in [
         json!({}),
-        json!({ "jobs": "all" }),
+        json!({ "jobs": "every" }),
         json!({ "jobs": "failed", "x": 1 }),
     ] {
         assert_eq!(w.post(&w.f.auth, &path, &bad).0, 400, "{bad}");
@@ -844,6 +844,33 @@ fn all_failed_jobs_run_again_in_one_request() {
     assert!(after["queued_ms"].as_i64() >= before["finished_ms"].as_i64());
     assert_eq!(after["created_ms"], before["created_ms"]);
     assert_eq!(after["finished_ms"], Value::Null);
+    let (job, was) = (&after["jobs"][1], &before["jobs"][1]);
+    assert_eq!(
+        (&job["attempt"], &job["attempt_number"]),
+        (&Value::Null, &json!(2))
+    );
+    let who = job["started_by"].clone();
+    assert!(
+        who["user_id"].is_string() && who["display_name"].is_string(),
+        "{who}"
+    );
+    let earlier = &job["earlier"][0];
+    assert_eq!(
+        json!([
+            earlier["attempt"],
+            earlier["number"],
+            earlier["state"],
+            earlier["failure_class"]
+        ]),
+        json!([was["attempt"], 1, "failed", "command_failed"])
+    );
+    assert_eq!(earlier["finished_ms"], was["timestamps"]["terminal_ms"]);
+    assert_eq!(
+        earlier.get("started_by"),
+        None,
+        "nobody asked for the first"
+    );
+    assert_eq!(after["jobs"][0]["earlier"], json!([]));
     let listed = w.read("/runs?limit=1&include=jobs,failure");
     let row = &listed["runs"][0];
     assert_eq!(row["failure"], Value::Null, "it runs again");
@@ -856,6 +883,25 @@ fn all_failed_jobs_run_again_in_one_request() {
         (status, &body["details"]["reason"]),
         (409, &json!("nothing_failed"))
     );
+    let (status, body) = w.post(&w.f.auth, &path, &json!({ "jobs": "all" }));
+    assert_eq!(
+        (status, &body["details"]["reason"]),
+        (409, &json!("not_whole")),
+        "it runs"
+    );
+
+    // Who has left the organization has no name in it any more.
+    let (tenant, user) = (w.f.acme, w.f.root);
+    let gone = w.f.store.writer().write(move |tx| {
+        let sql = "DELETE FROM memberships WHERE user_id = ?1 AND tenant_id = ?2";
+        Ok(tx.execute(sql, (user.as_bytes(), tenant.as_bytes()))?)
+    });
+    assert_eq!(gone.unwrap(), 1);
+    let left =
+        w.f.store
+            .read(|c| sentinel_store::status::run(c, tenant, run));
+    let by = left.unwrap().jobs[1].started_by.clone().unwrap();
+    assert_eq!((by.user, by.display_name), (user, None));
 }
 
 #[test]
@@ -908,9 +954,44 @@ fn a_home_page_covers_what_its_reader_may_read_and_nothing_else() {
     let (status, none) = w.get(&outsider, "/repositories/summary");
     assert_eq!(
         (status, none),
-        (200, json!({ "repositories": [], "total": 0 }))
+        (200, json!({ "repositories": [], "total": 0, "next": null }))
     );
     assert_eq!(w.get(&w.f.auth, "/repositories/summary?limit=101").0, 400);
+    let mut seen = Vec::new();
+    let mut path = "/repositories/summary?order=standing&limit=1".to_owned();
+    loop {
+        let page = w.read(&path);
+        assert_eq!(page["total"], 3);
+        assert_eq!(page["standing"]["failing"], 1);
+        assert_eq!(page["organizations"][0]["tenant"], "acme");
+        seen.push(page["repositories"][0]["repository"]["name"].clone());
+        let Some(next) = page["next"].as_str() else {
+            break;
+        };
+        path = format!("/repositories/summary?order=standing&limit=1&after={next}");
+    }
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0], "app", "what fails comes first");
+    let found = w.read("/repositories/summary?q=ACME%2Fap");
+    assert_eq!((&found["total"], &found["next"]), (&json!(1), &Value::Null));
+    let inside = w.read("/repositories/summary?order=standing&tenant=acme&q=web");
+    assert_eq!(inside["repositories"].as_array().unwrap().len(), 1);
+    for (wrong, status) in [
+        ("order=oldest", 400),
+        ("after=1", 400),
+        ("order=standing&after=9.1.x", 400),
+        ("order=standing&tenant=nobody", 404),
+    ] {
+        let path = format!("/repositories/summary?{wrong}");
+        assert_eq!(w.get(&w.f.auth, &path).0, status, "{wrong}");
+    }
+    // A member without a repository is told of none, not how many there are.
+    let (status, none) = w.get(
+        &outsider,
+        "/repositories/summary?order=standing&tenant=acme",
+    );
+    assert_eq!((status, &none["total"]), (200, &json!(0)));
+    assert_eq!(none["organizations"], json!([]));
 
     let sum = |body: &Value| -> i64 {
         let buckets = body["buckets"].as_array().unwrap();
@@ -1108,7 +1189,7 @@ fn access_to_repositories_can_be_read_by_administrators_and_by_the_person() {
         .iter()
         .find(|m| m["user"] == w.f.root.to_string())
         .unwrap();
-    assert_eq!(root["may"], json!(["read", "run", "secrets"]));
+    assert_eq!(root["may"], json!(["read", "run", "publish", "secrets"]));
 
     let root = Principal::new(w.f.root, P::ALL, None, None);
     w.f.store

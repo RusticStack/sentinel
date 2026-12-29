@@ -19,8 +19,8 @@ The installers write both files: `sentinel server install` ([deployment](deploym
 | `data_dir` | `/var/lib/sentinel` | Database, key, logs, artifacts, link identity |
 | `public_url` | `http://{api_listen}` | The address people and machines use, exactly as they type it: `https://`, lower case, no trailing slash. Links, OAuth and enrollment are built on it, so a deployment beyond one machine needs it |
 | `listen` | `127.0.0.1:7443` | Where workers connect ([workers](workers.md#prepare-the-controller)). The installer writes `0.0.0.0:7443` |
-| `api_listen` | `127.0.0.1:7080` | The API, for the web interface and the reverse proxy |
-| `trusted_proxies` | loopback | Addresses or networks whose `X-Forwarded-For` is believed ([deployment](deployment.md#trusted_proxies)) |
+| `api_listen` | `127.0.0.1:7080` | The API, for the web interface and the reverse proxy. It has no TLS: on another address than loopback it still answers only this machine and `trusted_proxies` |
+| `trusted_proxies` | loopback | Addresses or networks that may connect to the API and whose `X-Forwarded-For` is believed ([deployment](deployment.md#trusted_proxies)) |
 | `log_format`, `log_level` | `text`, `info` | `json`; `error`, `warn`, `debug`, `trace`. Also as options of the command |
 | `[backup] dir` | no backups | A directory on another disk, outside `data_dir` ([backup](operate.md#back-up)). The unit may write to `/var/backups/sentinel`; another place needs `ReadWritePaths=` in a `systemctl edit sentinel-server` |
 | `[mail] api_key_file`, `from` | no mail | [Email delivery](#email-delivery) |
@@ -45,7 +45,7 @@ Enrolling writes the first three. The rest is for the owner of the machine: how 
 | `job_network` | `none` | `egress` gives jobs outbound network and adds the label `egress`; for code you trust ([executor](architecture.md#isolation)) |
 | `manual_destinations` | none | Internal `https://host[:port]` that a run without a bound repository may be fetched from ([sources](sources.md)) |
 | `isolation` | `auto` | `container` or `microvm` instead of the strongest one the machine has; `microvm` refuses to start without it. A container's limits, its disk limit above all, hold against mistakes, a microVM's against intent ([isolation](architecture.md#isolation)) |
-| `[microvm] firecracker`, `kernel`, `agent` | no microVMs | The files a microVM needs; the installer sets them on a machine with `/dev/kvm` |
+| `[microvm] firecracker`, `kernel` | no microVMs | The files a microVM needs; the installer sets them on a machine with `/dev/kvm` |
 | `[runner] image`, `sandbox` | no runners | [Runner image](#runner-image) |
 | `metrics_listen` | off | A loopback address for `GET /metrics` ([monitoring](operate.md#metrics)) |
 | `log_format`, `log_level` | `text`, `info` | As above |

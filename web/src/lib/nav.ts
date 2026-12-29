@@ -5,6 +5,8 @@ export interface Place {
   label: string;
   href: Route;
   key: string;
+  /** What somebody may call it who comes from elsewhere. */
+  words?: string[];
 }
 
 const under = (href: string) => (path: string) => path === href || path.startsWith(`${href}/`);
@@ -16,7 +18,7 @@ export const placesFor = ({ settings, platform }: { settings: Route; platform: b
   { label: "Overview", href: "/", key: "o" },
   { label: "Runs", href: "/runs", key: "r" },
   { label: "Queue", href: "/queue", key: "q" },
-  { label: "Workers", href: "/workers", key: "w" },
+  { label: "Workers", href: "/workers", key: "w", words: ["servers", "machines", "runners"] },
   { label: "History", href: "/history", key: "h" },
   { label: "Settings", href: settings, key: "s" },
   ...(platform ? [{ label: "Platform", href: "/platform" as Route, key: "p" }] : []),

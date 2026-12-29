@@ -124,7 +124,7 @@ impl Access {
                 _ if !active => Permissions::NONE,
                 Role::TenantAdmin => Permissions::REPOSITORY,
                 Role::Operator => grant(bits)?,
-                Role::Reader => grant(bits & !Permissions::RUN.bits())?,
+                Role::Reader => grant(bits & !Permissions::RUN.union(Permissions::PUBLISH).bits())?,
             },
             synced,
         })
