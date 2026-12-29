@@ -208,8 +208,8 @@ def out_of_memory(rng, p):
 def time_out(rng, p):
     end = (1, "timed_out", None, "timed_out", "execution_timeout")
     if rng.random() < 0.5:
-        return Piece({p: job("timeout", p, ["sleep 1", "sleep 600", "sleep 1"], end=end, timeout=f"{rng.randint(8, 14)}s")})
-    return Piece({p: job("timeout", p, ["sleep 1", ("sleep 600", {"timeout": f"{rng.randint(3, 9)}s"}), "sleep 1"], end=end)})
+        return Piece({p: job("timeout", p, ["sleep 1", "sleep 600", "sleep 1"], end=end, timeout=f"{rng.randint(16, 24)}s")})
+    return Piece({p: job("timeout", p, ["sleep 1", ("sleep 600", {"timeout": f"{rng.randint(12, 18)}s"}), "sleep 1"], end=end)})
 
 
 def dependencies(rng, p):
@@ -318,7 +318,7 @@ def cached_exact(rng, p):
     poison = job("cache", "exact-poison", ["echo poison > /cache/exact/out\n" + ("sleep 600" if rng.random() < 0.3 else "exit 1")],
                  end=failing(0, 1), cache=[declared])
     if "sleep 600" in poison.spec["steps"][0]["run"]:
-        poison.spec["steps"][0]["timeout"] = "3s"
+        poison.spec["steps"][0]["timeout"] = "12s"  # a busy machine takes seconds to start a step, and that counts
         poison.wants[0].state, poison.wants[0].failure, poison.wants[0].steps = "timed_out", "execution_timeout", [("timed_out", None)]
     good.wants = [variant(good.wants[0], "{state}", word, trait) for word, trait in (("hit", "cache hit"), ("miss", "cache miss"))]
     return Piece({"exact": good, "exact-poison": poison})
