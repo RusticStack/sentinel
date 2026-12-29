@@ -15,7 +15,7 @@ import { MenuButton, type MenuEntry } from "@/components/ui/menu-button";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { LogLook } from "@/features/logs/store";
 import { failureGroups } from "@/features/runs/failures";
-import { causeOf } from "@/features/runs/names";
+import { causeOf } from "@/features/runs/said";
 import { clock } from "@/lib/format";
 import { jobHref } from "@/lib/routes";
 import { hasError, stateLabel } from "@/lib/states";

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Job, Pipeline, Run } from "../../src/api/types.ts";
 import { forecast, timeLeft } from "../../src/components/time/forecast.ts";
-import { listed, refOf, tallyOf, titleOf } from "../../src/features/runs/names.ts";
+import { listed, refOf, titleOf } from "../../src/features/runs/names.ts";
+import { tallyOf } from "../../src/features/runs/said.ts";
 
 const NONE = { queued_ms: null, leased_ms: null, preparing_ms: null, running_ms: null, finalizing_ms: null, terminal_ms: null };
 const job = (name: string, state: string, times: Partial<typeof NONE> | object = {}, usual_ms: number | null = 60_000) =>
