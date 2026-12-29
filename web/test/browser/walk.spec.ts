@@ -138,8 +138,9 @@ test("what uses the disk", async ({ page }) => {
 
 test("a run of last week by its branch", async ({ page }) => {
   await jumpTo(page, "fix/invoice-rounding");
-  await expect(page.getByRole("dialog").getByRole("option", { name: /Round each line and not the sum/ }).first()).toBeVisible();
-  await page.keyboard.press("Escape");
+  await page.getByRole("dialog").getByRole("option", { name: /Round each line and not the sum/ }).first().click();
+  await expect(page.locator("h1")).toHaveText("Round each line and not the sum");
+  await page.goto("/");
   const { press, presses } = counted();
   await press(side(page, "Runs"));
   await page.getByPlaceholder("Branch, #pull request, commit").fill("fix/invoice-rounding");

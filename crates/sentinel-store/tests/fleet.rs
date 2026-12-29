@@ -986,7 +986,7 @@ fn a_pool_is_shared_out_at_once_or_not_at_all() {
     let out = |shares: Vec<(TenantId, Capacity)>| {
         f.store
             .writer()
-            .write(move |tx| tenancy::share_pool_out(tx, Authority::HostLocal, pool, &shares))
+            .write(move |tx| tenancy::share_pool_out(tx, Authority::HostLocal, pool, &shares, NOW))
     };
     let share_of = |tenant| {
         f.store

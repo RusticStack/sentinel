@@ -1117,7 +1117,7 @@ fn share_pool_out(state: &State, request: &mut Request, pool: &str) -> Route {
                     Ok((views::tenant_for_platform(tx, authority, slug)?, share))
                 })
                 .collect::<sentinel_store::Result<Vec<_>>>()?;
-            tenancy::share_pool_out(tx, authority, pool, &shares)
+            tenancy::share_pool_out(tx, authority, pool, &shares, UnixMillis::now())
         })
         .map_err(store_error)?;
     state.controller.wake();

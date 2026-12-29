@@ -279,6 +279,17 @@ pub fn grant_pool_share(
             },
         )?;
     }
+    put_grant(tx, authority, pool, tenant, share, now)
+}
+
+fn put_grant(
+    tx: &Transaction<'_>,
+    authority: Authority,
+    pool: PoolId,
+    tenant: TenantId,
+    share: Option<Capacity>,
+    now: UnixMillis,
+) -> Result<()> {
     tx.execute(
         "DELETE FROM pool_grants WHERE pool_id = ?1 AND tenant_id = ?2",
         params![pool.as_bytes(), tenant.as_bytes()],
@@ -337,6 +348,7 @@ pub fn share_pool_out(
     authority: Authority,
     pool: PoolId,
     shares: &[(TenantId, Capacity)],
+    now: UnixMillis,
 ) -> Result<()> {
     authority.require_platform(tx)?;
     let granted = tx
@@ -370,27 +382,7 @@ pub fn share_pool_out(
     for tenant in granted {
         let tenant = TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant id"))?;
         let share = shares.iter().find(|(of, _)| *of == tenant).map(|(_, s)| s);
-        tx.execute(
-            "UPDATE pool_grants SET share_cpu_millis = ?3, share_memory_bytes = ?4, share_disk_bytes = ?5
-             WHERE pool_id = ?1 AND tenant_id = ?2",
-            params![
-                pool.as_bytes(),
-                tenant.as_bytes(),
-                share.map(|s| s.cpu_millis),
-                share.map(|s| s.memory_bytes),
-                share.map(|s| s.disk_bytes)
-            ],
-        )?;
-        bump_epoch(tx, tenant)?;
-        let slug = slug(tx, tenant)?;
-        audit_about(
-            tx,
-            Event::PoolGranted,
-            authority.actor(),
-            About::Pool(pool),
-            authority.host_local(),
-            Some(&slug),
-        )?;
+        put_grant(tx, authority, pool, tenant, share.copied(), now)?;
     }
     Ok(())
 }
