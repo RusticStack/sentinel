@@ -4,6 +4,7 @@ import { Problem } from "@/components/page/load";
 import { type Column, DataTable } from "@/components/table/data-table";
 import { OPENS, RowLink } from "@/components/table/opens";
 import { useRowKeys } from "@/components/table/use-row-keys";
+import { useStill } from "@/components/table/use-still";
 import { TopBar } from "@/components/shell/top-bar";
 import { CoreTicks } from "@/components/time/core-ticks";
 import { Elapsed, NotLive } from "@/components/time/elapsed";
@@ -44,10 +45,11 @@ export const WorkersBar = ({ add }: { add: boolean }) => (
 );
 
 export function WorkersView(props: FleetProps) {
-  const { fleet, ran, read, following, reread } = useFleet(props);
+  const { fleet: newest, ran, read, following, reread } = useFleet(props);
+  const list = useRowKeys("worker");
+  const fleet = useStill(list, newest);
   const { machines, stuck, failed, empty, upgrade } = fleet;
   const { busy, entriesOf, dialog } = useWorkerActions(reread);
-  const list = useRowKeys("worker");
   const none = !machines.length && !failed.length;
   const few = machines.length <= FEW;
   const largest = Math.max(1, ...machines.map((machine) => (loadOf(machine).cpu?.[1] ?? 0) / 1000));

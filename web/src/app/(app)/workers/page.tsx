@@ -1,18 +1,18 @@
 import type { Metadata } from "next";
-import { Suspense } from "react";
 import { PageHead } from "@/components/page/page-head";
 import { Problem } from "@/components/page/load";
 import { WorkersSkeleton } from "@/features/workers/skeleton";
 import { WorkersBar, WorkersView } from "@/features/workers/workers-view";
 import { session } from "@/server/controller";
 import { readFleet, readRan } from "@/server/fleet";
+import { Soon } from "@/server/soon";
 
 export const metadata: Metadata = { title: "Workers" };
 
 export default async function WorkersPage() {
   const current = await session();
   return (
-    <Suspense
+    <Soon
       fallback={
         <>
           <WorkersBar add={current.ok && current.value.me.super_admin} />
@@ -20,12 +20,12 @@ export default async function WorkersPage() {
         </>
       }
     >
-      <Fleet />
-    </Suspense>
+      {fleet()}
+    </Soon>
   );
 }
 
-async function Fleet() {
+async function fleet() {
   const answer = await readFleet();
   if (!answer.ok) {
     return (
