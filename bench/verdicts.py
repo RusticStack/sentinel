@@ -462,7 +462,9 @@ def vanishes(rng, p):
 
 
 def guest_vanishes(rng, p):
-    return taken(p, "guest killed", "systemctl --user kill --signal=KILL $GUEST")
+    # systemctl reports an error although the machine is dead, so what counts is that its scope ends.
+    return taken(p, "guest killed", "systemctl --user is-active -q $GUEST || exit 1; systemctl --user kill --signal=KILL $GUEST; "
+                 "for i in $(seq 100); do systemctl --user is-active -q $GUEST || exit 0; sleep 0.1; done; exit 1")
 
 
 def taken(p, how, end):
