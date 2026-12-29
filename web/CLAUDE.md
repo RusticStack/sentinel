@@ -18,7 +18,8 @@ Next.js 16.5 with React 19.3, Tailwind 4 and parts of shadcn/ui on UI SDK. `docs
 | a list that changes while somebody looks | `useChanges` for the news, `useStill` so that no row moves under a pointer |
 | a page of the server that has to follow | `<Refresh on={[…]} at={at} />` |
 | a change | `useChange`: asks for the proof, reads the page again, then reports. Do not call `toast` beside it: before the page shows the change, a row can still move away from under a menu |
-| a question before something final | `form/confirm`, with `lazy` |
+| a dialog, or anything else fetched when it is opened | `later` (`src/lib/later.tsx`), never `lazy`: its fallback, even an empty one, costs the same 300 ms |
+| a question before something final | `form/confirm`, with `later` |
 | a menu | `ui/menu-button`, which loads its script when a pointer comes near |
 
 ## What costs time when it is not known

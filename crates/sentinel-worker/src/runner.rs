@@ -234,7 +234,9 @@ impl Policy {
         create.args(["--userns", &user_mapping(), "--network", "none"]);
         create.args(["--pull", "never", "--entrypoint", "/bin/sh"]);
         create.args(["--", image.as_str()]);
+        let alone = podman::copying();
         let created = process::run(create, deadline(PREPARE_TIMEOUT), "runner image");
+        drop(alone);
         let removed = podman::remove_named(&name, &store);
         let out = created?;
         if !out.success() {

@@ -312,10 +312,7 @@ fn step_json(record: &StepRecord, scrub: &mut Scrub) -> Value {
         "index": record.index,
         "id": scrub.text(&record.id),
         "outcome": step_state(record),
-        "exit_code": match record.outcome {
-            StepOutcome::Failed { code } => Some(code),
-            _ => None,
-        },
+        "exit_code": record.outcome.exit_code(),
         "signal": match record.outcome {
             StepOutcome::Signaled { signal } => Some(signal),
             _ => None,

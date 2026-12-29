@@ -21,7 +21,7 @@ use sentinel_auth::sealed::Key;
 use sentinel_core::{JobId, JobState, Outcome, RunId, WorkerId};
 use sentinel_protocol::negotiate::Capabilities;
 use sentinel_store::{auth::Authority, workers};
-use sentinel_worker::executor::Executor;
+use sentinel_worker::{executor::Executor, podman};
 
 const MINUTE: Duration = Duration::from_secs(60);
 /// In the repository, see `Live`.
@@ -104,6 +104,13 @@ fn readable(worker_dir: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Whether Podman's database still tells of a container that had something of this worker mounted.
+fn remembered(worker_dir: &Path) -> bool {
+    let database = podman::graph_root().unwrap().join("db.sql");
+    let dir = worker_dir.to_str().unwrap().as_bytes();
+    fs::read(database).is_ok_and(|bytes| bytes.windows(dir.len()).any(|w| w == dir))
+}
+
 fn entries(dir: &Path) -> usize {
     fs::read_dir(dir).map_or(0, |entries| entries.count())
 }
@@ -126,6 +133,7 @@ fn a_marked_machine_shows_nothing_between_jobs_and_its_caches_still_hit() {
         eventually("the open files are gone", MINUTE, || {
             entries(&dir.join("open")) == 0
         });
+        eventually("Podman has forgotten the job", MINUTE, || !remembered(&dir));
         assert_eq!(readable(&dir), Vec::<String>::new());
         assert_eq!(entries(&dir.join("mirrors")), 0);
         assert!(entries(&dir.join("sealed")) > 0);
@@ -193,7 +201,7 @@ fn a_marked_machine_whose_worker_is_killed_in_a_job_shows_nothing_once_it_starts
     let executor = Executor::start(dir.to_path_buf(), worker, |_| {}, false).unwrap();
     isolation::apply(&executor);
     eventually("what the killed worker left is gone", MINUTE, || {
-        readable(dir).is_empty() && entries(&dir.join("open")) == 0
+        readable(dir).is_empty() && entries(&dir.join("open")) == 0 && !remembered(dir)
     });
     assert_eq!(isolation::sandboxes(worker, dir), 0);
 }

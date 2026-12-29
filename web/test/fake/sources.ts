@@ -2,7 +2,7 @@
  * The part of the fake controller that adds repositories: GitHub installations, other Git servers, first pipelines and
  * deliveries. Shapes and refusals are those of the running controller, as its own tests recorded them.
  */
-import type { BoundSource, Delivery, GithubRepository, Installation, PipelineState, Source } from "../../src/api/sources.ts";
+import type { BoundSource, Delivery, GithubRepository, Installation, PipelineState, Source, Undelivered } from "../../src/api/sources.ts";
 
 const MINUTE = 60_000;
 const DAY = 86_400_000;
@@ -14,18 +14,19 @@ export interface Sources {
   of: Record<string, Source>;
   pipelines: Record<string, PipelineState>;
   deliveries: Record<string, Delivery[]>;
+  undelivered: Undelivered["undelivered"];
   /** Git servers that repositories may come from. */
   destinations: string[];
 }
 
 export const STARTER = `schema: 1
 on:
-  push: {branches: ["main"]}
-  pull_request: {branches: ["main"]}
+  push: { branches: ["main"] }
+  pull_request: { branches: ["main"] }
 jobs:
   test:
     image: rust:1
-    runs_on: {labels: [egress]}  # a worker whose jobs may use the network
+    runs_on: { labels: [egress] } # a worker whose jobs may use the network
     env:
       HOME: /tmp
     steps:
@@ -126,6 +127,7 @@ export function sources(now: number): Sources {
       }),
     },
     pipelines: { infrastructure: NO_PIPELINE },
+    undelivered: null,
     deliveries: {
       app: [
         delivery(1, { event: "pull_request", ref: "refs/pull/482/merge", subject: "Renew leases without the global lock" }),
@@ -204,6 +206,7 @@ export function createFrom(it: Sources, name: string, source: any): Reply | null
 export function sourceRoute(it: Sources, name: string, method: string, what: string, more: string, body: any, admin: boolean): Reply | null {
   const source = it.of[name];
   if (what === "deliveries") return ok({ deliveries: it.deliveries[name] ?? [] });
+  if (what === "undelivered") return admin ? ok({ undelivered: it.undelivered } satisfies Undelivered) : refuse(403, "forbidden", "not permitted");
   if (what === "pipeline") {
     if (!admin) return refuse(403, "forbidden", "not permitted");
     if (!source?.bound) return refuse(409, "conflict", "the repository has no source", { reason: "no_source" });

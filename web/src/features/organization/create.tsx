@@ -1,9 +1,10 @@
 "use client";
-import { type ComponentProps, lazy, Suspense, useState } from "react";
+import { type ComponentProps, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { later } from "@/lib/later";
 
 const load = () => import("./create-dialog");
-const CreateDialog = lazy(load);
+const CreateDialog = later(load);
 
 export function CreateOrganization({ size }: Pick<ComponentProps<typeof Button>, "size">) {
   const [open, setOpen] = useState(false);
@@ -14,7 +15,7 @@ export function CreateOrganization({ size }: Pick<ComponentProps<typeof Button>,
           Create<span className={size === "sm" ? "max-sm:sr-only" : ""}> an organization</span>
         </span>
       </Button>
-      <Suspense fallback={null}>{open ? <CreateDialog onClose={() => setOpen(false)} /> : null}</Suspense>
+      {open ? <CreateDialog onClose={() => setOpen(false)} /> : null}
     </>
   );
 }

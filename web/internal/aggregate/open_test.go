@@ -64,7 +64,7 @@ func opens(t *testing.T, state string, finished bool, jobs string, query string,
 	run := "/api/v1/runs/" + runName
 	l := &logs{frames: frames, width: 999, complete: finished, controller: &controller{broken: map[string]int{}, answers: map[string]string{
 		run + "/wait":     fmt.Sprintf(`{"version":"1","finished":%t,"run":{"state":"%s","jobs":[%s]}}`, finished, state, jobs),
-		run + "/pipeline": `{"jobs":[{"name":"a","needs":[],"steps":[{"id":"install","timeout_secs":5,"run":"secret script"},{"id":"test","timeout_secs":5},{"id":"report","timeout_secs":5}]}]}`,
+		run + "/pipeline": `{"jobs":[{"name":"a","needs":[],"services":[{"name":"postgres","env":{"A":"secret script"}}],"steps":[{"id":"install","timeout_secs":5,"run":"secret script"},{"id":"test","timeout_secs":5},{"id":"report","timeout_secs":5}]}]}`,
 		"/api/v1/attempts/" + attemptA + "/steps":        `{"present":true,"services_ended":["postgres"],"steps":[{"index":0,"id":"install","outcome":"allowed_failure","allowed":"timed_out","duration_ns":7},{"index":1,"id":"test","outcome":"failed","exit_code":101}]}`,
 		"/api/v1/attempts/" + attemptA + "/failure":      `{"reports":[{"report":{"diagnostics":[{"severity":"error","message":"no\nmore","source":{"path":"a.rs","line":3},"evidence":[{"start":{"sequence":150}}]},{"severity":"warning","message":"unused"}]}}]}`,
 		"/api/v1/attempts/" + attemptC + "/failure":      `{"run":"` + runName + `","job":"` + jobA + `","reports":[]}`,
@@ -140,7 +140,8 @@ func TestAFailedJobOpensAtItsErrorWithTheLinesAroundIt(t *testing.T) {
 	equal(t, "how it was allowed to fail", dig(t, opened, "steps", 0, "allowed"), "timed_out")
 	equal(t, "exit code", dig(t, opened, "steps", 1, "exit_code"), 101)
 	equal(t, "planned", dig(t, opened, "steps", 2, "id"), "report")
-	equal(t, "services", dig(t, opened, "services_ended"), []string{"postgres"})
+	equal(t, "ended early", dig(t, opened, "services_ended"), []string{"postgres"})
+	equal(t, "beside it", dig(t, body, "pipeline", "value", "jobs", 0, "services"), []any{map[string]any{"name": "postgres"}})
 	equal(t, "found", dig(t, opened, "findings"), []any{map[string]any{"severity": "error", "message": "no", "place": "a.rs:3", "seq": 150}})
 	if strings.Contains(fmt.Sprint(body), "secret script") {
 		t.Error("the plan carries the scripts of its steps")

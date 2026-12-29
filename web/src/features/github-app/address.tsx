@@ -1,12 +1,13 @@
 "use client";
-import { lazy, Suspense, useState } from "react";
+import { useState } from "react";
 import { why } from "@/components/form/use-change";
 import { Section } from "@/components/page/section";
 import { CopyButton } from "@/components/run/copy-button";
 import { Button } from "@/components/ui/button";
 import { ReasonQuestion, useAccessChange } from "@/features/organization/reason";
+import { later } from "@/lib/later";
 
-const Confirm = lazy(() => import("@/components/form/confirm"));
+const Confirm = later(() => import("@/components/form/confirm"));
 
 /** Where the people of an organization sign in through its own App. Nobody can guess the address, so it can be renewed. */
 export function SignInAddress({ slug, url }: { slug: string; url: string }) {
@@ -30,13 +31,11 @@ export function SignInAddress({ slug, url }: { slug: string; url: string }) {
           </Button>
         </div>
       </div>
-      <Suspense fallback={null}>
-        {asking ? (
-          <Confirm title="Renew the sign-in address?" action="Renew" question={<ReasonQuestion />} onConfirm={renew} onClose={() => setAsking(false)}>
-            <p>The address of now stops working at once, also in invitations that were sent. Everybody who signs in with GitHub needs the new one. Nobody is signed out.</p>
-          </Confirm>
-        ) : null}
-      </Suspense>
+      {asking ? (
+        <Confirm title="Renew the sign-in address?" action="Renew" question={<ReasonQuestion />} onConfirm={renew} onClose={() => setAsking(false)}>
+          <p>The address of now stops working at once, also in invitations that were sent. Everybody who signs in with GitHub needs the new one. Nobody is signed out.</p>
+        </Confirm>
+      ) : null}
     </Section>
   );
 }

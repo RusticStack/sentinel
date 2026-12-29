@@ -357,6 +357,9 @@ struct Shared {
     wake: Condvar,
 }
 
+/// Directories charged together. Whoever holds them may add one while a guard watches.
+pub type Roots = Arc<Mutex<Vec<PathBuf>>>;
+
 /// Watches a job's directories (its workspace and its `/tmp`) while its steps run, charging them together.
 /// Dropping it stops the watcher.
 pub struct Guard {
@@ -375,11 +378,16 @@ impl Guard {
         limit: u64,
         stop: impl FnMut() -> bool + Send + 'static,
     ) -> Guard {
+        Self::watch(Arc::new(Mutex::new(roots)), limit, stop)
+    }
+
+    /// [`Guard::start`] for directories that are not all there yet.
+    pub fn watch(roots: Roots, limit: u64, stop: impl FnMut() -> bool + Send + 'static) -> Guard {
         Self::start_with(roots, limit, WALK_BUDGET, stop)
     }
 
     fn start_with(
-        roots: Vec<PathBuf>,
+        roots: Roots,
         limit: u64,
         budget: Duration,
         stop: impl FnMut() -> bool + Send + 'static,
@@ -612,7 +620,7 @@ fn measure_all(
 
 fn watch(
     shared: &Shared,
-    roots: &[PathBuf],
+    roots: &Mutex<Vec<PathBuf>>,
     limit: u64,
     mut budget: Duration,
     mut stop: impl FnMut() -> bool,
@@ -623,7 +631,8 @@ fn watch(
             return;
         }
         let started = Instant::now();
-        let sample = measure_all(roots, limit, budget, &shared.abort, namespace_usage);
+        let current = roots.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let sample = measure_all(&current, limit, budget, &shared.abort, namespace_usage);
         if shared.abort.load(Ordering::Relaxed) {
             return;
         }
@@ -706,7 +715,7 @@ mod tests {
             fs::File::create(dir.path().join(format!("f{i}"))).unwrap();
         }
         let guard = Guard::start_with(
-            vec![dir.path().to_path_buf()],
+            Arc::new(Mutex::new(vec![dir.path().to_path_buf()])),
             19_000 * ENTRY_BYTES,
             Duration::from_micros(50),
             || true,

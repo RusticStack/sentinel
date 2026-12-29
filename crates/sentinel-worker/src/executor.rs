@@ -531,8 +531,8 @@ struct State {
     recovering: HashMap<AttemptId, Arc<LogPipe>>,
     artifact_waits: HashMap<AttemptId, Arc<Watch>>,
     draining: bool,
-    /// Other people can get root on this machine, as the controller said last.
-    exposed: bool,
+    /// Other people can get root on this machine, as the controller said last. Absent until it said so once.
+    exposed: Option<bool>,
     cleaning: Cleaning,
     /// Runner-mode leases this worker holds. A lease stays here until nothing of its sandbox is left, because
     /// the controller gives its capacity away once this worker stops naming it.
@@ -900,7 +900,7 @@ impl Executor {
                 recovering: HashMap::new(),
                 artifact_waits: HashMap::new(),
                 draining: false,
-                exposed: false,
+                exposed: None,
                 cleaning: Cleaning::Done,
                 runners: HashMap::new(),
             }),
@@ -1231,7 +1231,7 @@ impl Executor {
                 state.prepare_hold.clone(),
                 state.network,
                 state.runtime.clone(),
-                state.exposed,
+                state.exposed == Some(true),
             )
         };
         runtime.overlays = self.overlays.load(Ordering::Acquire);
@@ -1481,7 +1481,7 @@ impl Inner {
             let exposed = {
                 let mut state = self.state();
                 state.cleaning = Cleaning::Running;
-                state.exposed
+                state.exposed == Some(true)
             };
             let wiped = self.vault.wipe(exposed);
             {
@@ -1761,7 +1761,7 @@ impl Inner {
         if let Some(mirrors) = &self.mirrors {
             let _ = mirrors.sweep(budgets.mirror_bytes);
         }
-        if self.state().exposed {
+        if self.state().exposed == Some(true) {
             self.vault
                 .sweep_open(budgets.cache_bytes, budgets.mirror_bytes);
             stats.estimated_bytes += self.vault.sweep(budgets.cache_bytes + budgets.mirror_bytes);
@@ -2419,9 +2419,14 @@ impl LinkExecutor for Executor {
         let unclean = self.vault.unclean(exposed);
         {
             let mut state = self.state();
+            let before = state.exposed.replace(exposed);
+            // Said again after a reconnect. The private images on the disk are then those of the jobs that run.
+            if before == Some(exposed) {
+                return;
+            }
             // A job of before the change still puts things where they lay then.
             let busy = !(state.live.is_empty() && state.starting.is_empty());
-            let changed = std::mem::replace(&mut state.exposed, exposed) != exposed;
+            let changed = before.unwrap_or(false) != exposed;
             if unclean || (changed && busy) {
                 state.cleaning = Cleaning::Due;
             } else if state.cleaning == Cleaning::Due {
@@ -3358,6 +3363,14 @@ mod bookkeeping_tests {
         // Told the same again, as after every reconnect.
         executor.exposed(true);
         assert!(cleaning() == Cleaning::Done);
+        // The private images of a job that runs are no reason to turn the next one away.
+        let images = dir.path().join(podman::STORES_DIR).join("tenant");
+        std::fs::create_dir_all(&images).unwrap();
+        live(&executor, attempt);
+        executor.exposed(true);
+        assert!(cleaning() == Cleaning::Done);
+        executor.state().live.clear();
+        std::fs::remove_dir(images).unwrap();
         // A job of before the change leaves its cache where it lay then, even if nothing is there yet.
         executor.exposed(false);
         live(&executor, attempt);

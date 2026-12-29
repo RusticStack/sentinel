@@ -7,10 +7,10 @@ import { BusyButton } from "@/components/form/busy-button";
 import { toast } from "@/components/form/messages";
 import { StateGlyph } from "@/components/state";
 import { ListRow } from "@/components/table/list-row";
-import { Ago, Elapsed } from "@/components/time/elapsed";
+import { Ago, At, Elapsed } from "@/components/time/elapsed";
 import { RunRow } from "@/features/feed/row";
 import { titleOf } from "@/features/runs/names";
-import { bytes, clock, count, duration, percent } from "@/lib/format";
+import { bytes, clock, count, duration, percent, refName, words } from "@/lib/format";
 import { capital, inWords } from "@/lib/in-words";
 import { organizationHref, workerHref, workersHref } from "@/lib/places";
 import { repositoryHref, runHref } from "@/lib/routes";
@@ -75,6 +75,23 @@ function lineOf(need: Exclude<Need, { kind: "failed"; run: RunSummary }>, at: nu
         line: `${bytes(care.used_bytes)}${care.quota_bytes ? ` of ${bytes(care.quota_bytes)}` : ""} used`,
         href: organizationHref(organization, "storage"),
         end: care.quota_bytes ? <span className="text-warn">{percent(care.used_bytes / care.quota_bytes)}</span> : null,
+      };
+    }
+    case "unstarted": {
+      const { id, repository } = need.of;
+      const { subject, ref, reason, detail, next_attempt_ms, received_ms } = need.came;
+      return {
+        mark: "warning",
+        title: subject ?? `${repository.tenant}/${repository.name}`,
+        line: (
+          <>
+            {repository.name}
+            {ref ? ` · ${refName(ref)}` : null} · {next_attempt_ms ? <>Tried again <At ms={next_attempt_ms} />: </> : "Started no run: "}
+            {detail ?? words(reason ?? "")}
+          </>
+        ),
+        href: repositoryHref(id),
+        end: <Ago ms={received_ms} />,
       };
     }
     case "refused":

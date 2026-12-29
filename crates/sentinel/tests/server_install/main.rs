@@ -163,7 +163,7 @@ fn one_command_makes_a_controller_that_is_set_up_while_it_runs_and_uninstall_lea
     let secret = machine.ok("sentinel admin worker enroll --pool builders 2>/dev/null");
     assert!(secret.starts_with("sntl_"), "{secret}");
     // Nothing root did took a file away from the service.
-    let foreign = machine.ok("find /var/lib/sentinel ! -user sentinel");
+    let foreign = machine.ok("find /var/lib/sentinel ! -user sentinel-server");
     assert_eq!(foreign, "", "{foreign}");
 
     for account in ["nobody", "sentinel-web"] {
@@ -216,10 +216,10 @@ fn a_failed_or_killed_installation_is_taken_back() {
     }
     machine.ok("rm /stub/fails");
 
-    machine.ok("setsid perl -MIO::Socket::INET -e 'my $s = IO::Socket::INET->new(LocalAddr => \"127.0.0.1\", LocalPort => 3000, Listen => 1); sleep 600' >/dev/null 2>&1 </dev/null & sleep 1");
+    machine.ok("setsid perl -MIO::Socket::INET -e 'my $s = IO::Socket::INET->new(LocalAddr => \"127.0.0.1\", LocalPort => 7081, Listen => 1); sleep 600' >/dev/null 2>&1 </dev/null & sleep 1");
     let refused = machine.sh(INSTALL);
     assert_eq!(refused.code, Some(2), "{}", refused.text);
-    assert!(refused.text.contains("127.0.0.1:3000"), "{}", refused.text);
+    assert!(refused.text.contains("127.0.0.1:7081"), "{}", refused.text);
     assert_eq!(machine.state(), before);
     machine.ok("pkill perl; sleep 0.2");
 
@@ -302,10 +302,12 @@ fn root_restores_and_changes_the_key_as_the_owner_of_the_data() {
     let installed = machine.sh(INSTALL);
     assert_eq!(installed.code, Some(0), "{}", installed.text);
     machine.ok("printf 'correct horse battery staple' | sentinel admin bootstrap --username root");
-    machine.ok("install -d -m 700 -o sentinel -g sentinel /srv/backup \
+    machine.ok(
+        "install -d -m 700 -o sentinel-server -g sentinel-server /srv/backup \
          && sentinel admin backup create --to /srv/backup \
-         && systemctl stop sentinel-server.service");
-    let foreign = || machine.ok("find /var/lib/sentinel ! -user sentinel");
+         && systemctl stop sentinel-server.service",
+    );
+    let foreign = || machine.ok("find /var/lib/sentinel ! -user sentinel-server");
 
     // The key goes where only root can write.
     machine.ok("install -d -m 700 /root/keys && cp /var/lib/sentinel/master.key /root/keys/now");
@@ -328,7 +330,7 @@ fn root_restores_and_changes_the_key_as_the_owner_of_the_data() {
     let of_root = machine.sh(restore);
     assert_eq!(of_root.code, Some(2), "{}", of_root.text);
     assert!(of_root.text.contains("belongs to root"), "{}", of_root.text);
-    machine.ok("chown sentinel:sentinel /var/lib/sentinel && chmod o+w /var/lib");
+    machine.ok("chown sentinel-server:sentinel-server /var/lib/sentinel && chmod o+w /var/lib");
     let exchangeable = machine.sh(restore);
     assert_eq!(exchangeable.code, Some(2), "{}", exchangeable.text);
     assert!(

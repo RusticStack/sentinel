@@ -90,6 +90,9 @@ export function exactly(ms: number, zone: number): string {
   return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}, ${two(d.getUTCHours())}:${two(d.getUTCMinutes())}:${two(d.getUTCSeconds())}`;
 }
 
+/** The time of day on the reader's own clock: "14:02". */
+export const timeOfDay = (ms: number, zone: number) => exactly(ms, zone).slice(-8, -3);
+
 /** For a refusal that says when to come back. */
 export function tooMany({ retry_after_ms = 5000 }: { retry_after_ms?: number }): string {
   const seconds = Math.max(1, Math.ceil(retry_after_ms / 1000));

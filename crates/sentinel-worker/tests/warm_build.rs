@@ -251,7 +251,7 @@ fn a_cached_cargo_build_runs_the_program_the_sources_say() {
     assert!(back.contains("program says old"), "{back}");
 }
 
-const GO_DIGEST: &str = "sha256:8aa2821993207ae840ce09e4223217efcd14e01f71525db734faf4232bd59999";
+const GO_DIGEST: &str = "sha256:af1bfc2614ebb1dbd31af514b78740fd678850e76498762b425ecee4c5c6ea80";
 const GO_PIPELINE: &str = r#"
 schema: 1
 on: [push]
@@ -346,11 +346,13 @@ fn a_cached_go_test_is_run_again_when_anything_it_read_changed() {
 
     // A file beside them that the test does not read leaves its result valid.
     let settled = commit(&origin, &[]);
-    run(&settled);
+    // Go keeps no result of a test that read a file younger than this.
+    std::thread::sleep(Duration::from_secs(2));
+    let before = run(&settled);
     let again = run(&settled);
     assert!(
         again.contains("entries=2") && cached(&again) == kept,
-        "{again}"
+        "{before}\n{again}"
     );
 }
 

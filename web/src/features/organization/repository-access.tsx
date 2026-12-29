@@ -1,13 +1,14 @@
 "use client";
-import { lazy, Suspense, useState } from "react";
+import { useState } from "react";
 import type { Member, RepositoryGrants } from "@/api/administration";
 import { type Column, DataTable } from "@/components/table/data-table";
 import { Button } from "@/components/ui/button";
 import { SquareTerminalIcon, UserIcon } from "@/components/ui/icons";
+import { later } from "@/lib/later";
 import { accessWords, memberName, roleName } from "./words";
 
 const load = () => import("./repository-access-dialog");
-const AccessDialog = lazy(load);
+const AccessDialog = later(load);
 
 interface GiveAccessProps {
   slug: string;
@@ -25,7 +26,7 @@ export function GiveAccess(props: GiveAccessProps) {
       <Button size="sm" aria-haspopup="dialog" onPointerEnter={load} onFocus={load} onClick={() => setOpen(true)}>
         Set access
       </Button>
-      <Suspense fallback={null}>{open ? <AccessDialog {...props} onClose={() => setOpen(false)} /> : null}</Suspense>
+      {open ? <AccessDialog {...props} onClose={() => setOpen(false)} /> : null}
     </>
   );
 }

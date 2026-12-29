@@ -1,4 +1,5 @@
 use std::{
+    assert_matches,
     sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
@@ -729,4 +730,65 @@ fn the_lane_resolves_on_a_wake_and_on_its_tick() {
         state(&f, f.repo).contains(&State::Pending),
         "nothing resolves after the lane stopped"
     );
+}
+
+/// The event is a recorded one (see `sentinel-github/tests/recorded.rs`), about this fixture's repository.
+#[test]
+fn a_signed_check_of_another_app_is_kept_and_starts_nothing() {
+    let f = fixture();
+    let recorded: serde_json::Value = serde_json::from_str(include_str!(
+        "../../sentinel-github/tests/recorded/check_runs.json"
+    ))
+    .unwrap();
+    let send = |installation: u64, repository: i64, app: Option<i64>| {
+        let mut event = recorded["delivery"].clone();
+        event["check_run"] = recorded["actions"].clone();
+        event["installation"] = serde_json::json!({"id": installation});
+        event["repository"]["id"] = repository.into();
+        if let Some(app) = app {
+            event["check_run"]["app"]["id"] = app.into();
+        }
+        let (body, signature, _) = sign(event, None);
+        ingest::github(
+            &f.store,
+            (sentinel_store::github_app::stand_in_id(), WEBHOOK_SECRET),
+            "check_run",
+            Some("check-1"),
+            Some(&signature),
+            &body,
+            UnixMillis::now(),
+        )
+        .unwrap()
+    };
+    let rows = || {
+        f.store
+            .read(|c| {
+                Ok(c.query_row("SELECT COUNT(*) FROM github_checks", [], |r| {
+                    r.get::<_, i64>(0)
+                })?)
+            })
+            .unwrap()
+    };
+    let own: i64 = f
+        .store
+        .read(|c| Ok(c.query_row("SELECT app_id FROM github_apps", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(
+        send(42, GITHUB_REPO_ID, Some(own)),
+        Github::Ignored("check_run")
+    );
+    assert_eq!(send(43, GITHUB_REPO_ID, None), Github::Ignored("check_run"));
+    assert_eq!(
+        send(42, GITHUB_REPO_ID + 1, None),
+        Github::Ignored("check_run")
+    );
+    assert_eq!(rows(), 0);
+    assert_matches!(send(42, GITHUB_REPO_ID, None), Github::Controlled { .. });
+    assert_eq!(
+        send(42, GITHUB_REPO_ID, None),
+        Github::Ignored("check_run"),
+        "the same again"
+    );
+    assert_eq!(rows(), 1);
+    assert_eq!(state(&f, f.github_repo), vec![]);
 }

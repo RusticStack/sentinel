@@ -1074,6 +1074,8 @@ fn every_new_read_goes_through_an_index() {
         ("all repositories", ALL_REPOS_SQL, &["runs_by_repo"]),
         ("branch", BRANCH_NEWEST_SQL, &["provenance_by_branch"]),
         ("repository", REPO_NEWEST_SQL, &["runs_by_repo"]),
+        ("commit of a branch", BRANCH_COMMIT_SQL, &["runs_by_sha"]),
+        ("commit of a repository", REPO_COMMIT_SQL, &["runs_by_sha"]),
         ("branch day", BRANCH_DAY_SQL, &["provenance_by_branch"]),
         ("repository day", REPO_DAY_SQL, &["runs_by_repo"]),
         (
@@ -1093,6 +1095,15 @@ fn every_new_read_goes_through_an_index() {
             "worker ran",
             views::WORKER_RAN_SQL,
             &["attempts_released_by_worker"],
+        ),
+        (
+            "what could not start",
+            UNSTARTED_SQL,
+            &[
+                "deliveries_failed (tenant_id=? AND repo_id=? AND received_ms>?)",
+                "deliveries_pending_by_repo (repo_id=?)",
+                "deliveries_dispatched (tenant_id=? AND repo_id=? AND ref_name=? AND settled_ms>?)",
+            ],
         ),
         (
             "worker's others",
@@ -1116,7 +1127,7 @@ fn every_new_read_goes_through_an_index() {
             assert!(text.contains(index), "{name}: {index}\n{text}");
         }
         let own = [
-            "visible", "every", "v", "s", "h", "held", "states", "constant",
+            "visible", "every", "v", "s", "h", "held", "states", "constant", "came",
         ];
         for step in plan.iter().filter_map(|step| step.strip_prefix("SCAN ")) {
             let table = step.split(' ').next().unwrap_or_default();
