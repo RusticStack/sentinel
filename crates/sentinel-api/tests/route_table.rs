@@ -148,6 +148,18 @@ fn every_router_module_is_read_by_the_route_table_test() {
     }
 }
 
+/// A slug is easy to guess. Looked up on its own, and the caller's membership after it, a name that is taken takes one
+/// question more to refuse than one that is not.
+#[test]
+fn no_route_looks_an_organization_up_before_it_asks_who_is_asking() {
+    let found: Vec<String> = sources()
+        .into_iter()
+        .filter(|(_, text)| text.contains("lookup::tenant_by_slug"))
+        .map(|(file, _)| file)
+        .collect();
+    assert_eq!(found, [""; 0], "use auth::member_tenant_by_slug");
+}
+
 #[test]
 fn the_extraction_reads_the_arm_shapes_the_router_uses() {
     let mut found = BTreeSet::new();

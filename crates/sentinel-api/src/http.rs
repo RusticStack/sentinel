@@ -478,7 +478,7 @@ impl Read for Chunked<'_> {
                     .ok_or_else(Self::eof)?;
                     let size = std::str::from_utf8(&line)
                         .ok()
-                        .and_then(|l| l.trim_end().split(';').next())
+                        .and_then(|l| l.strip_suffix("\r\n")?.split(';').next())
                         .and_then(|s| parse_digits(s, 16))
                         .ok_or_else(|| {
                             io::Error::new(io::ErrorKind::InvalidData, "bad chunk size")
@@ -544,11 +544,8 @@ impl Read for Chunked<'_> {
                     }
                     Some(line) => {
                         self.trailers += line.len();
-                        if self.trailers > 8 << 10 {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "trailers too long",
-                            ));
+                        if self.trailers > 8 << 10 || !line.ends_with(b"\r\n") {
+                            return Err(io::Error::new(io::ErrorKind::InvalidData, "trailers"));
                         }
                     }
                     None => return Err(Self::eof()),
@@ -679,7 +676,7 @@ fn head(
             lengths += 1;
             length = Some(parse_digits(value, 10).ok_or(HeadErr::Status(400))?);
         } else if header.field.equiv("transfer-encoding") {
-            if !value.eq_ignore_ascii_case("chunked") {
+            if chunked || !value.eq_ignore_ascii_case("chunked") {
                 return Err(HeadErr::Status(400));
             }
             chunked = true;
@@ -697,6 +694,10 @@ fn head(
             }
             expect_continue = true;
         } else if header.field.equiv("host") {
+            // RFC 9112, 3.2: a request with more than one is answered 400.
+            if host {
+                return Err(HeadErr::Status(400));
+            }
             host = true;
         }
         headers.push(header);
@@ -927,12 +928,7 @@ impl Request<'_> {
             };
             let deadline = Instant::now() + hold;
             self.yield_handler();
-            let forwarded = self
-                .headers
-                .iter()
-                .find(|h| h.field.equiv("x-forwarded-for"))
-                .map(|h| h.value.as_str());
-            let key = connection_key(self.peer_addr(), forwarded, &gate.trusted);
+            let key = connection_key(self.peer_addr(), self.forwarded_for(), &gate.trusted);
             let Some(reader) = ReaderKey::take(&gate.readers, key) else {
                 return Err(self.turned_away());
             };
@@ -968,6 +964,14 @@ impl Request<'_> {
         } else {
             BodyErr::Unreadable
         }
+    }
+
+    /// The last `X-Forwarded-For` line: a proxy that adds one of its own puts it after what the client sent.
+    pub(crate) fn forwarded_for(&self) -> Option<&str> {
+        self.headers
+            .iter()
+            .rfind(|h| h.field.equiv("x-forwarded-for"))
+            .map(|h| h.value.as_str())
     }
 
     pub(crate) fn body_length(&self) -> Option<usize> {
@@ -1571,6 +1575,8 @@ mod tests {
             &b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 1\r\ncontent-length: 2\r\n\r\n"[..],
             b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 1\r\ntransfer-encoding: chunked\r\n\r\n",
             b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: gzip\r\n\r\n",
+            b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\ntransfer-encoding: chunked\r\n\r\n",
+            b"GET / HTTP/1.1\r\nhost: h\r\nhost: i\r\n\r\n",
             b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: +5\r\n\r\n",
             b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: -0\r\n\r\n",
             b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length:\r\n\r\n",
@@ -1688,7 +1694,16 @@ mod tests {
     #[test]
     fn chunked_rejects_bad_size_and_short_eof() {
         let stop = AtomicBool::new(false);
-        for wire in [&b"zz\r\n"[..], b"4\r\nab", b"+4\r\nabcd\r\n0\r\n\r\n"] {
+        // RFC 9112, 7.1: every line ends in CRLF, and white space stands only around an extension.
+        for wire in [
+            &b"zz\r\n"[..],
+            b"4\r\nab",
+            b"+4\r\nabcd\r\n0\r\n\r\n",
+            b"4\nabcd\r\n0\r\n\r\n",
+            b"4 \r\nabcd\r\n0\r\n\r\n",
+            b"4;a\nabcd\r\n0\r\n\r\n",
+            b"4\r\nabcd\r\n0\r\nx-t: y\n\r\n",
+        ] {
             let (mut client, server) = pair();
             client.write_all(wire).unwrap();
             drop(client);
@@ -1699,7 +1714,11 @@ mod tests {
                 trailers: 0,
                 done: false,
             };
-            assert!(body.read_to_end(&mut Vec::new()).is_err());
+            assert!(
+                body.read_to_end(&mut Vec::new()).is_err(),
+                "{}",
+                wire.escape_ascii()
+            );
         }
     }
 

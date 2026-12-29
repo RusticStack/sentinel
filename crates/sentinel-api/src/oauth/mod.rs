@@ -373,7 +373,7 @@ pub(crate) fn admitted_as(state: &State, client: u128, budget: Budget) -> bool {
 pub(crate) fn client_of(state: &State, request: &Request) -> u128 {
     limit::connection_key(
         request.peer_addr(),
-        routes::header_value(request, "x-forwarded-for"),
+        request.forwarded_for(),
         &state.trusted_proxies,
     )
 }
@@ -381,7 +381,7 @@ pub(crate) fn client_of(state: &State, request: &Request) -> u128 {
 pub(crate) fn address_of(state: &State, request: &Request) -> Option<std::net::IpAddr> {
     limit::client_address(
         request.peer(),
-        routes::header_value(request, "x-forwarded-for"),
+        request.forwarded_for(),
         &state.trusted_proxies,
     )
 }
@@ -391,7 +391,7 @@ pub(crate) fn address_of(state: &State, request: &Request) -> Option<std::net::I
 pub(crate) fn client_of_address(state: &State, request: &Request) -> u128 {
     limit::client_key(
         request.peer(),
-        routes::header_value(request, "x-forwarded-for"),
+        request.forwarded_for(),
         &state.trusted_proxies,
     )
 }

@@ -117,6 +117,8 @@ This costs time on each job with a cache, and more for larger ones: about 5 % on
 Not covered:
 
 - Root sees everything of a job while it runs, and can change it.
+- An older sealed copy of the same cache or mirror that somebody puts back opens. A job then works with what an earlier one left.
+- Podman's own database keeps parts of the containers it removed until it needs the room: when they started, their random names, their public image and the cache paths of the job.
 - What is removed is not overwritten. Until the disk reuses the space, somebody who reads the raw disk can find parts of it. The opened files are on the disk and not in memory because they can be larger than the memory. Put `/var/lib/sentinel-worker` on a disk you encrypt if the machine may be taken away; it does not help against root while it is mounted.
 - Images that are pulled without credentials keep their public names.
 - While the controller cannot be reached, logs that it has not confirmed wait on the machine.
