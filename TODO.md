@@ -28,7 +28,6 @@ The four gates and their latest results are in [performance](docs/performance.md
 - [ ] A file system of a fixed size for the data of jobs, set up by the installer, so that they cannot fill the machine.
 - [ ] Split the largest modules of the worker link and the store.
 - [ ] Release qualification on a disposable machine ([how](docs/releasing.md#qualify-a-release)).
-- [ ] Polling a generic Git repository: find out why a run once kept retrying `source_unreachable` for a commit that could be fetched by hand (`scripts/git-fixtures/controller-run.sh` sets the scene).
 
 ## Later
 

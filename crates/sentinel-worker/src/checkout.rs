@@ -299,7 +299,10 @@ pub fn checkout_extra(
         Err(
             sentinel_git::Error::Missing
             | sentinel_git::Error::Remote {
-                cause: sentinel_git::Cause::RefMissing | sentinel_git::Cause::ObjectMissing,
+                cause:
+                    sentinel_git::Cause::RefMissing
+                    | sentinel_git::Cause::ObjectMissing
+                    | sentinel_git::Cause::Unadvertised,
                 ..
             },
         ) if recorded => Err(Error::Preparation(format!(
