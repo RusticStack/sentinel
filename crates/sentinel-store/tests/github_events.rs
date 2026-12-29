@@ -289,8 +289,8 @@ fn a_receipt_replays_identically_and_a_changed_body_conflicts() {
     tx.rollback().unwrap();
 }
 
-/// The jobs of a run that passed, in a commit whose pull request #7 failed. Re-run on its check starts what failed only
-/// where that is of the same kind.
+/// A run that passed, and a newer one that decides what its check says. Re-run starts what failed there only where that
+/// is of a pull request as well, not a run of another branch.
 #[test]
 fn a_rerequest_of_a_check_that_another_run_decides_starts_only_one_of_its_kind() {
     for (number, outcome) in [(None, "decided_elsewhere"), (Some(8), "rerequested")] {
@@ -299,7 +299,11 @@ fn a_rerequest_of_a_check_that_another_run_decides_starts_only_one_of_its_kind()
             None => create_run(&mut f, NOW),
             some => create_run_for(&mut f, NOW, REF, some),
         };
-        let (pull, pull_jobs) = create_run_for(&mut f, UnixMillis(NOW.0 + 1), REF, Some(7));
+        let other = match number {
+            None => (RELEASE, None),
+            Some(_) => (REF, Some(7)),
+        };
+        let (pull, pull_jobs) = create_run_for(&mut f, UnixMillis(NOW.0 + 1), other.0, other.1);
         let worker = Actor::Worker(Fence(1));
         for (actor, event) in [
             (Actor::Controller, JobEvent::Leased(Fence(1))),
@@ -319,7 +323,10 @@ fn a_rerequest_of_a_check_that_another_run_decides_starts_only_one_of_its_kind()
             .find(|row| row.scope == jobs[0].to_string())
             .unwrap();
         assert!(
-            shown.summary.starts_with("Decided by pull request #7"),
+            shown.summary.starts_with(match number {
+                None => "Decided by a newer run",
+                Some(_) => "Decided by pull request #7",
+            }),
             "{shown:?}"
         );
         let tx = f.conn.transaction().unwrap();
@@ -1037,7 +1044,7 @@ fn the_rerequest_lookups_are_index_ranges() {
         &[&id.as_slice(), &SHA_B, &Some(1i64), &"x", &1i64],
     );
     assert!(
-        candidates.contains("check_publications_head"),
+        candidates.contains("check_publications_name"),
         "a rerequest finds a head's runs on its index: {candidates}"
     );
     assert!(

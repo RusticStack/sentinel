@@ -327,9 +327,6 @@ pub fn accept_with_terms(
             pr.updated.map(|at| at.0)
         ])?;
     }
-    if sentinel_protocol::intake::is_zero_sha(delivery.new_sha) {
-        crate::checks::ref_gone(tx, repo, delivery.ref_name, now)?;
-    }
     if let Some(merge) = merge {
         tx.prepare_cached(
             "INSERT INTO merge_deliveries(delivery_id, tenant_id, repo_id, action, head_ref,
@@ -1548,6 +1545,11 @@ pub fn dispatch(
 }
 
 pub fn purge_settled(tx: &Transaction<'_>, before: UnixMillis, limit: u32) -> Result<usize> {
+    tx.prepare_cached(
+        "DELETE FROM check_pulls WHERE closed = 1 AND (repo_id, number, event) IN (
+            SELECT repo_id, number, event FROM check_pulls WHERE closed = 1 AND at_ms <= ?1 LIMIT ?2)",
+    )?
+    .execute(params![before.0, limit])?;
     Ok(tx
         .prepare_cached(
             "DELETE FROM webhook_deliveries WHERE id IN (

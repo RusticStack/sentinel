@@ -10,7 +10,9 @@ Runs of a repository added from GitHub report to the commit and the pull request
 | One job | `sentinel / <job>` | From the creation of the run until the job ends |
 | An event that could not run | `sentinel / ci` | When the pipeline wants it, or might have, but nothing ran |
 
-**Protect `sentinel / ci`** in your branch rules. It passes only when the run passed, or when nothing but [allowed failures](pipeline-schema.md#allowed-failures) kept it from passing, and it has the same name on every run.
+What a push started has `(push)` at the end of its name, such as `sentinel / ci (push)`, and what a tag started `(tag)`. Pull requests and merge groups have the names of the table.
+
+**Require `sentinel / ci`** in the rules of a branch that takes pull requests. It passes only when the run passed, or when nothing but [allowed failures](pipeline-schema.md#allowed-failures) kept it from passing. Do not require the name with `(push)` there: a push tests the branch alone, a pull request what the merge gives. Require `sentinel / ci (push)` only where the pipeline runs on `push` and not on `pull_request`.
 
 A [named pipeline](pipeline-schema.md#named-pipelines) publishes `sentinel / <pipeline>` and `sentinel / <pipeline> / <job>` instead. Each combination of a [matrix](pipeline-schema.md#matrices) is a job with its own check, such as `sentinel / build (17)`.
 
@@ -24,18 +26,18 @@ An event that did not run gets a completed check, so a required check does not s
 
 ## Several runs of one commit
 
-One commit can have several runs: its push, and each pull request with that head. Their checks have the same names, and GitHub shows and requires a check by its name. So a check never says anything better than the worst of the runs that count:
+GitHub shows and requires a check by its name, and several pull requests can have the same head. So under the name of pull requests a check never says anything better than the worst of those that count:
 
-- What counts is the newest event of each branch, tag, merge group and open pull request that is at that commit now. An older event of the same one does not, nor does a pull request that was closed, merged or has a new head, or a branch that moved on or was deleted. Once nothing is at the commit any more, its last verdict stays.
-- A run that was canceled because a newer one of its [concurrency group](pipeline-schema.md#concurrency) took its place does not count. One that a person canceled does.
+- What counts is the newest event of each open pull request with that head. A pull request that was closed, merged or has a new head does not. Once none has the commit any more, the last verdict stays.
 - If one of them did not pass, all checks of the name say so at once. Otherwise they wait for the last of them.
 - The summary names the one that decides, such as "Decided by pull request #7", and how this run ended. The page of each run in Sentinel shows its own result.
-- An event that could not run, such as one with an invalid pipeline or a conflict with its base branch, counts for every check of the commit. If only some pipelines of the file were refused, it counts for the checks of those.
+- A run that was canceled because one of another pull request with the same head took its place ([concurrency](pipeline-schema.md#concurrency)) does not count. Any other canceled run does.
+- A pull request that could not run, such as one with an invalid pipeline or a conflict with its base branch, counts for every check of the commit. If only some pipelines of the file were refused, it counts for the checks of those.
 - A pull request that takes one of several pipelines or jobs out of the file, and leaves the others, is judged by what is left. Require the check of each pipeline or job that must not go missing.
-- A pull request from a fork, or one that no pipeline wants, changes nothing where another event of the commit already has a check.
-- With more than 32 branches, tags and pull requests at one commit the check asks for action. Push a new commit.
+- A pull request from a fork changes nothing where the commit already has a check.
+- With more than 32 open pull requests of one commit the check asks for action. Push a new commit.
 
-Between opening a pull request and its first check, GitHub shows what the push of the same commit got. Let the pipeline run on `push` only for the default branch, as the examples do, and no earlier check is there.
+Under a name with `(push)` or `(tag)`, and for a merge group, the newest run of the commit counts.
 
 ## Check identity for merge groups
 
@@ -72,7 +74,7 @@ The address is `public_url` in `server.toml`. It must be the origin of the web i
 
 ## Rerequests and lifecycle reconciliation
 
-*Re-run* on GitHub starts the run of the check again, or for a suite every run of that commit, at most 64. If another run [decides](#several-runs-of-one-commit) and this one did not fail as badly, it starts the failed jobs of that one, provided that both are of pull requests or of the same branch. Otherwise nothing starts, and the summary names what decides. The run must have ended, still be the newest for its ref, and its repository must still be allowed to build it. The new attempt appears as new checks. It uses the same commit, pipeline and images; a new push is what picks up changes.
+*Re-run* on GitHub starts the run of the check again, or for a suite every run of that commit, at most 64. If another run [decides](#several-runs-of-one-commit) and this one did not fail as badly, it starts the failed jobs of that one, provided that both are of pull requests or of the same branch or tag. Otherwise nothing starts, and the summary names what decides. The run must have ended, still be the newest for its ref, and its repository must still be allowed to build it. The new attempt appears as new checks. It uses the same commit, pipeline and images; a new push is what picks up changes.
 
 Changes to the App's installation and its repositories arrive the same way. Losing access takes effect at once; gaining it is confirmed with GitHub first ([repositories](sources.md#repositories-of-a-github-installation)).
 

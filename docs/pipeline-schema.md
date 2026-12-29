@@ -617,7 +617,7 @@ pipelines:
     jobs: {}
 ```
 
-An event starts a run of every pipeline that wants it. The unnamed one publishes the checks `sentinel / ci` and `sentinel / JOB`, a named one `sentinel / NAME` and `sentinel / NAME / JOB`. A pipeline therefore cannot have the name of a job of the unnamed one. Concurrency groups are separate for each pipeline.
+An event starts a run of every pipeline that wants it. The unnamed one publishes the checks `sentinel / ci` and `sentinel / JOB`, a named one `sentinel / NAME` and `sentinel / NAME / JOB`; those of a push or a tag [end with](checks.md#what-is-published) `(push)` or `(tag)`. A pipeline therefore cannot have the name of a job of the unnamed one. Concurrency groups are separate for each pipeline.
 
 ## Inputs
 

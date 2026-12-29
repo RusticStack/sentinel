@@ -58,7 +58,7 @@ const QUIET_TABLES: &[&str] = &[
     "test_outcomes",
     "test_outcome_queue",
     "check_publications",
-    "check_sources",
+    "check_pulls",
     "worker_enrollments",
     "worker_enrollment_refusals",
     "link_known_sources",
@@ -224,7 +224,7 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
     (
         "runs",
         &[
-            "replaced",
+            "replaced_by",
             "id",
             "tenant_id",
             "repo_id",

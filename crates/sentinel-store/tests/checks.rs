@@ -283,7 +283,12 @@ fn accept_pull_as(
             draft: false,
             head_ref: "feature",
             head_sha: head,
-            head_repo: 999,
+            // Anything but the repository itself is a fork.
+            head_repo: if id.starts_with("fork") {
+                999
+            } else {
+                GITHUB_REPO_ID
+            },
             base_ref: "main",
             base_sha: SHA_A,
             merge_sha: Some(&merge),
@@ -473,9 +478,9 @@ pipelines:
         tx.commit().unwrap();
 
         let aggregate = publication(&f, run, checks::AGGREGATE_SCOPE);
-        assert_eq!(aggregate.name, format!("sentinel / {name}"));
+        assert_eq!(aggregate.name, format!("sentinel / {name} (push)"));
         let job = publication(&f, run, &jobs[0].to_string());
-        assert_eq!(job.name, format!("sentinel / {name} / test"));
+        assert_eq!(job.name, format!("sentinel / {name} / test (push)"));
         assert_eq!(
             sentinel_store::status::run(&f.conn, f.tenant, run)
                 .unwrap()
@@ -488,12 +493,12 @@ pipelines:
         names,
         [
             (
-                "sentinel / acceptance".to_owned(),
-                "sentinel / acceptance / test".to_owned()
+                "sentinel / acceptance (push)".to_owned(),
+                "sentinel / acceptance / test (push)".to_owned()
             ),
             (
-                "sentinel / release".to_owned(),
-                "sentinel / release / test".to_owned()
+                "sentinel / release (push)".to_owned(),
+                "sentinel / release / test (push)".to_owned()
             ),
         ]
     );
@@ -510,14 +515,14 @@ fn a_run_gets_a_stable_aggregate_and_one_check_per_job() {
     let rows = checks::of_run(&f.conn, f.tenant, run).unwrap();
     assert_eq!(rows.len(), 3, "two jobs and the aggregate");
     let aggregate = publication(&f, run, checks::AGGREGATE_SCOPE);
-    assert_eq!(aggregate.name, checks::AGGREGATE_NAME);
+    assert_eq!(aggregate.name, "sentinel / ci (push)");
     assert_eq!(aggregate.status, Status::Queued);
     assert!(aggregate.conclusion.is_none());
     assert_eq!(aggregate.head_sha, SHA_B);
     assert_eq!(aggregate.external_id, format!("sentinel:{run}:aggregate"));
     for (name, job) in [("build", jobs[0]), ("test", jobs[1])] {
         let row = publication(&f, run, &job.to_string());
-        assert_eq!(row.name, format!("sentinel / {name}"));
+        assert_eq!(row.name, format!("sentinel / {name} (push)"));
         assert_eq!(row.status, Status::Queued);
         assert_eq!(row.external_id, format!("sentinel:{run}:{job}"));
     }
@@ -708,7 +713,7 @@ fn a_manual_run_never_satisfies_the_required_aggregate() {
     let rows = checks::of_run(&f.conn, f.tenant, event).unwrap();
     assert_eq!(rows.len(), 3);
     let build = publication(&f, event, &event_jobs[0].to_string());
-    assert_eq!(build.name, "sentinel / build");
+    assert_eq!(build.name, "sentinel / build (push)");
     assert_eq!(build.scope, event_jobs[0].to_string());
 }
 
@@ -917,37 +922,65 @@ fn a_pull_request_that_cannot_be_merged_into_its_new_base_loses_the_check_of_the
     assert_eq!(row.conclusion, Some(Conclusion::ActionRequired));
     let unwanted = accept_pull_as(&mut f, "unwanted", "edited", 7, &head, NOW);
     settle(&mut f, unwanted, intake::Resolution::Ignored("no_trigger"));
-    assert!(checks::of_delivery(&f.conn, unwanted).unwrap().is_none());
+    let row = checks::of_delivery(&f.conn, unwanted).unwrap().unwrap();
+    // Of two events in one second nobody knows which was the last.
+    assert_eq!(row.conclusion, Some(Conclusion::ActionRequired));
+}
+
+/// A branch rule has to be able to go by one of them, and neither may hold up or stand in for the other.
+#[test]
+fn a_push_a_tag_and_a_pull_request_of_one_commit_have_names_of_their_own() {
+    let mut f = fixture();
+    let repo = f.repo;
+    let (pull, _) = create_run_for(&mut f, repo, Some(Some(7)));
+    let (push, _) = create_run_for(&mut f, repo, Some(None));
+    let name = |f: &Fixture, run| publication(f, run, checks::AGGREGATE_SCOPE).name;
+    assert_eq!(name(&f, pull), "sentinel / ci");
+    assert_eq!(name(&f, push), "sentinel / ci (push)");
+    for (id, reference, expected) in [
+        ("p", "refs/heads/feature", Some("sentinel / ci (push)")),
+        ("t", "refs/tags/v1", None),
+    ] {
+        let refused = accept(&mut f, repo, id, reference);
+        settle(&mut f, refused, Failed("ref_not_allowed"));
+        let row = checks::of_delivery(&f.conn, refused).unwrap();
+        assert_eq!(row.map(|row| row.name).as_deref(), expected);
+    }
+    let shown = publication(&f, pull, checks::AGGREGATE_SCOPE);
+    assert_eq!(shown.conclusion, None, "{}", shown.summary);
 }
 
 #[test]
-fn an_event_that_did_not_run_adds_nothing_where_a_run_speaks_but_a_merge_that_cannot_be_tested() {
+fn under_the_name_of_a_push_the_newest_run_of_the_commit_counts() {
     let mut f = fixture();
+    let mut hub = Hub::default();
     let repo = f.repo;
-    let (run, _) = create_run(&mut f, repo, true);
-    for reason in ["no_trigger", "fork_pr"] {
-        let beside = accept_pull(&mut f, reason, SHA_B);
-        settle(&mut f, beside, intake::Resolution::Ignored(reason));
-        assert!(checks::of_delivery(&f.conn, beside).unwrap().is_none());
-    }
-    let beside = accept_pull(&mut f, "conflict", SHA_B);
-    settle(
-        &mut f,
-        beside,
-        intake::Resolution::Ignored("merge_unavailable"),
-    );
-    let shown = publication(&f, run, checks::AGGREGATE_SCOPE);
-    assert_eq!(shown.conclusion, Some(Conclusion::ActionRequired));
-    assert!(
-        shown.summary.starts_with("Decided by pull request #7"),
-        "{}",
-        shown.summary
-    );
+    let pushed = "sentinel / build (push)";
+    let (_, old) = create_run_for(&mut f, repo, Some(None));
+    let (_, new) = create_run_for(&mut f, repo, Some(None));
+    finish(&mut f, new[0], 1, FAILED);
+    assert_eq!(hub.deliver(&mut f, pushed), (false, false));
+    finish(&mut f, old[0], 1, Event::Passed);
+    assert_eq!(hub.deliver(&mut f, pushed), (false, false));
+}
 
-    let alone = accept_pull(&mut f, "alone", &"d".repeat(40));
-    settle(&mut f, alone, intake::Resolution::Ignored("no_trigger"));
-    let row = checks::of_delivery(&f.conn, alone).unwrap().unwrap();
-    assert_eq!(row.conclusion, Some(Conclusion::Neutral));
+/// A stranger chooses the head and the base of a pull request from a fork.
+#[test]
+fn whatever_a_fork_opens_with_a_commit_of_ours_changes_nothing() {
+    let mut f = fixture();
+    let mut hub = Hub::default();
+    let repo = f.repo;
+    let (_, pull) = create_run_for(&mut f, repo, Some(Some(7)));
+    finish(&mut f, pull[0], 1, Event::Passed);
+    for (id, resolution) in [
+        ("fork-a", Ignored("fork_pr")),
+        ("fork-b", Failed("ref_not_allowed")),
+        ("fork-c", Ignored("own_token")),
+        ("fork-d", Ignored("pr_closed")),
+    ] {
+        pull_event(&mut f, id, "opened", 900, 9, resolution);
+        assert_eq!(hub.deliver(&mut f, BUILD), (true, true), "{id}");
+    }
 }
 
 /// The check runs of one App as GitHub keeps them. "List check runs for a Git reference" says of its `filter`: "Filters
@@ -1026,7 +1059,7 @@ fn of_two_runs_of_a_commit_a_failure_is_never_hidden_whichever_ends_or_is_sent_l
         let mut f = fixture();
         let repo = f.repo;
         let mut hub = Hub::default();
-        let (_, push) = create_run_for(&mut f, repo, Some(None));
+        let (_, push) = create_run_for(&mut f, repo, Some(Some(1)));
         if sent_at_once {
             hub.deliver(&mut f, BUILD);
         }
@@ -1104,7 +1137,7 @@ fn a_run_that_was_overtaken_or_whose_pull_request_is_closed_does_not_count() {
 fn a_job_with_the_name_of_the_runs_check_shares_its_verdict() {
     let mut f = fixture();
     let repo = f.repo;
-    let (run, jobs) = create_run(&mut f, repo, true);
+    let (run, jobs) = create_run_for(&mut f, repo, Some(Some(7)));
     // Two checks of one run with one name, as a job called `ci` makes them.
     f.conn
         .execute_batch(
@@ -1118,10 +1151,10 @@ fn a_job_with_the_name_of_the_runs_check_shares_its_verdict() {
 }
 
 #[test]
-fn a_commit_with_more_sources_than_are_told_apart_is_not_let_through() {
+fn a_commit_with_more_pull_requests_than_are_told_apart_is_not_let_through() {
     let mut f = fixture();
     let repo = f.repo;
-    let (run, jobs) = create_run_for(&mut f, repo, Some(None));
+    let (run, jobs) = create_run_for(&mut f, repo, Some(Some(100)));
     for number in 1..=32 {
         create_run_for(&mut f, repo, Some(Some(number)));
     }
@@ -1159,8 +1192,6 @@ fn neither_forks_nor_one_pull_request_over_and_over_fill_a_commit() {
     }
     let (_, pull) = create_run_for(&mut f, repo, Some(Some(7)));
     finish(&mut f, pull[0], 1, Event::Passed);
-    let (_, push) = create_run_for(&mut f, repo, Some(None));
-    finish(&mut f, push[0], 1, Event::Passed);
     while !checks::due(&f.conn, UnixMillis(i64::MAX), 100)
         .unwrap()
         .publications
@@ -1187,10 +1218,11 @@ fn pull_event(
     delivery
 }
 
-fn green_push_red_pull(f: &mut Fixture, hub: &mut Hub) {
+/// Pull request #1 passed and #7 failed, with one head.
+fn green_and_red(f: &mut Fixture, hub: &mut Hub) {
     let repo = f.repo;
-    let (_, push) = create_run_for(f, repo, Some(None));
-    finish(f, push[0], 1, Event::Passed);
+    let (_, green) = create_run_for(f, repo, Some(Some(1)));
+    finish(f, green[0], 1, Event::Passed);
     let (_, pull) = create_run_for(f, repo, Some(Some(7)));
     finish(f, pull[0], 1, FAILED);
     assert_eq!(hub.deliver(f, BUILD), (false, false));
@@ -1201,7 +1233,7 @@ fn another_pull_request_of_the_commit_keeps_it_red_when_the_first_is_closed() {
     let mut f = fixture();
     let mut hub = Hub::default();
     let repo = f.repo;
-    green_push_red_pull(&mut f, &mut hub);
+    green_and_red(&mut f, &mut hub);
     let (_, twin) = create_run_for(&mut f, repo, Some(Some(8)));
     finish(&mut f, twin[0], 1, FAILED);
     pull_event(&mut f, "closed", "closed", 7, 11, Ignored("pr_closed"));
@@ -1212,7 +1244,7 @@ fn another_pull_request_of_the_commit_keeps_it_red_when_the_first_is_closed() {
 fn a_pull_request_that_comes_back_to_a_commit_counts_there_again() {
     let mut f = fixture();
     let mut hub = Hub::default();
-    green_push_red_pull(&mut f, &mut hub);
+    green_and_red(&mut f, &mut hub);
     pull_event(&mut f, "closed", "closed", 7, 11, Ignored("pr_closed"));
     assert_eq!(hub.deliver(&mut f, BUILD), (true, true));
     // Opened again elsewhere, and pushed back.
@@ -1226,7 +1258,7 @@ fn a_pull_request_that_comes_back_to_a_commit_counts_there_again() {
 fn a_closing_that_is_told_after_the_reopening_does_not_hide_a_failure() {
     let mut f = fixture();
     let mut hub = Hub::default();
-    green_push_red_pull(&mut f, &mut hub);
+    green_and_red(&mut f, &mut hub);
     pull_event(&mut f, "again", "reopened", 7, 12, Ignored("duplicate"));
     for (id, at) in [("closed", 11), ("same-second", 12)] {
         pull_event(&mut f, id, "closed", 7, at, Ignored("pr_closed"));
@@ -1244,8 +1276,8 @@ fn an_event_that_could_not_run_counts_for_every_name_of_the_commit() {
         let mut f = fixture();
         let mut hub = Hub::default();
         let repo = f.repo;
-        let (_, push) = create_run_for(&mut f, repo, Some(None));
-        finish(&mut f, push[0], 1, Event::Passed);
+        let (_, other) = create_run_for(&mut f, repo, Some(Some(1)));
+        finish(&mut f, other[0], 1, Event::Passed);
         // The pull request passed before its base branch changed.
         let (_, pull) = create_run_for(&mut f, repo, Some(Some(7)));
         finish(&mut f, pull[0], 1, Event::Passed);
@@ -1286,17 +1318,17 @@ fn every_refused_pipeline_has_a_check_and_counts_for_its_jobs() {
     for (pipeline, expected) in [("lint", Some(Conclusion::ActionRequired)), ("lint2", None)] {
         let mut spec = spec(&remote);
         spec.pipeline.name = Some(pipeline.into());
-        let (run, jobs) = create_run_of(&mut f, repo, Some(None), &spec);
+        let (run, jobs) = create_run_of(&mut f, repo, Some(Some(1)), &spec);
         let shown = publication(&f, run, &jobs[0].to_string());
         assert_eq!(shown.conclusion, expected, "{}", shown.name);
     }
 }
 
 #[test]
-fn a_source_counts_only_where_it_is_unless_nothing_else_does() {
+fn a_pull_request_counts_only_where_it_is_unless_nothing_else_does() {
     let mut f = fixture();
     let mut hub = Hub::default();
-    green_push_red_pull(&mut f, &mut hub);
+    green_and_red(&mut f, &mut hub);
     let next = "d".repeat(40);
     let moved = accept_pull_as(
         &mut f,
@@ -1350,10 +1382,10 @@ fn a_run_that_another_took_the_place_of_does_not_count_and_one_that_a_person_can
             compile_str(&yaml).unwrap(),
         )
         .unwrap();
-        let (push, _) = create_run_of(&mut f, repo, Some(None), &spec);
+        let (first, _) = create_run_of(&mut f, repo, Some(Some(1)), &spec);
         if !replaced {
             let tx = f.conn.transaction().unwrap();
-            sentinel_store::dispatch::cancel_run(&tx, f.tenant, push, NOW).unwrap();
+            sentinel_store::dispatch::cancel_run(&tx, f.tenant, first, NOW).unwrap();
             tx.commit().unwrap();
         }
         let (_, pull) = create_run_of(&mut f, repo, Some(Some(7)), &spec);
@@ -1363,11 +1395,147 @@ fn a_run_that_another_took_the_place_of_does_not_count_and_one_that_a_person_can
     }
 }
 
+/// Nothing of its commit was tested.
+#[test]
+fn a_run_that_a_run_of_another_commit_took_the_place_of_counts_as_canceled() {
+    let mut f = fixture();
+    let mut hub = Hub::default();
+    let repo = f.repo;
+    let remote = sources::metadata_trusted(&f.conn, repo)
+        .unwrap()
+        .binding
+        .remote;
+    let yaml = format!(
+        "schema: 1\non: [pull_request]\nconcurrency: {{ group: one, cancel_in_progress: true }}\njobs:\n  build:\n    image: {IMAGE}\n    steps: [{{ id: s, run: 'true' }}]\n"
+    );
+    let spec = RunSpec::new(
+        PinnedSource::new(&remote, SHA_B, Some(REF)).unwrap(),
+        compile_str(&yaml).unwrap(),
+    )
+    .unwrap();
+    let (_, other) = create_run_for(&mut f, repo, Some(Some(1)));
+    finish(&mut f, other[0], 1, Event::Passed);
+    let (seven, jobs) = create_run_of(&mut f, repo, Some(Some(7)), &spec);
+    let (eight, _) = create_run_of(&mut f, repo, Some(Some(8)), &spec);
+    let shown = publication(&f, seven, &jobs[0].to_string());
+    assert_eq!(shown.conclusion, None, "#8 tests the same: {shown:?}");
+    // The same with a run of another commit.
+    f.conn
+        .execute_batch("DROP TRIGGER provenance_immutable")
+        .unwrap();
+    f.conn
+        .execute(
+            "UPDATE run_provenance SET head_sha = ?2 WHERE run_id = ?1",
+            rusqlite::params![eight.as_bytes(), "d".repeat(40)],
+        )
+        .unwrap();
+    let tx = f.conn.transaction().unwrap();
+    checks::record_run(&tx, f.tenant, seven, NOW).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(hub.deliver(&mut f, BUILD), (false, false));
+    let shown = publication(&f, seven, &jobs[0].to_string());
+    assert_eq!(shown.conclusion, Some(Conclusion::Cancelled));
+}
+
+/// A job closes the pull request that failed and opens it again, or moves it to another branch and back.
+#[test]
+fn an_event_that_a_job_makes_with_its_token_hides_no_failure() {
+    let mut f = fixture();
+    let mut hub = Hub::default();
+    green_and_red(&mut f, &mut hub);
+    pull_event(&mut f, "closed", "closed", 7, 11, Ignored("pr_closed"));
+    pull_event(&mut f, "again", "reopened", 7, 12, Ignored("own_token"));
+    assert_eq!(hub.deliver(&mut f, BUILD), (false, false));
+    pull_event(&mut f, "there", "edited", 7, 13, Ignored("own_token"));
+    pull_event(&mut f, "older", "edited", 7, 14, Ignored("superseded"));
+    assert_eq!(hub.deliver(&mut f, BUILD), (false, false));
+}
+
+/// GitHub's times are whole seconds.
+#[test]
+fn of_two_events_in_one_second_the_worse_counts() {
+    let mut events = [
+        ("bad", Failed("pipeline_invalid")),
+        ("unwanted", Ignored("no_trigger")),
+    ];
+    for _ in 0..2 {
+        let mut f = fixture();
+        let mut hub = Hub::default();
+        for (id, resolution) in events {
+            pull_event(&mut f, id, "edited", 7, 5, resolution);
+        }
+        assert_eq!(hub.deliver(&mut f, checks::AGGREGATE_NAME), (false, false));
+        events.reverse();
+    }
+}
+
+#[test]
+fn a_time_in_the_future_hides_nothing_that_comes_after_it() {
+    let mut f = fixture();
+    let mut hub = Hub::default();
+    green_and_red(&mut f, &mut hub);
+    let tx = f.conn.transaction().unwrap();
+    let odd = intake::accept(
+        &tx,
+        f.repo,
+        &NewDelivery {
+            authentication: sentinel_store::intake::Authentication::SignedWebhook,
+            provider: "github",
+            external_id: "odd",
+            event: "pull_request",
+            ref_name: REF,
+            old_sha: SHA_A,
+            new_sha: SHA_B,
+        },
+        Some(&PrTerms {
+            number: 7,
+            action: "closed",
+            draft: false,
+            head_ref: "feature",
+            head_sha: SHA_B,
+            head_repo: GITHUB_REPO_ID,
+            base_ref: "main",
+            base_sha: SHA_A,
+            merge_sha: None,
+            updated: Some(UnixMillis(NOW.0 + 9_000_000)),
+        }),
+        UnixMillis(NOW.0 + 11),
+    )
+    .unwrap()
+    .id();
+    tx.commit().unwrap();
+    settle(&mut f, odd, Ignored("pr_closed"));
+    assert_eq!(hub.deliver(&mut f, BUILD), (true, true));
+    pull_event(&mut f, "again", "reopened", 7, 12, Ignored("duplicate"));
+    assert_eq!(hub.deliver(&mut f, BUILD), (false, false));
+}
+
+/// A push had the name of a pull request. Its run was under way when the server was updated.
+#[test]
+fn a_run_from_before_the_names_were_told_apart_keeps_its_name_and_hides_no_failure() {
+    let mut f = fixture();
+    let mut hub = Hub::default();
+    let repo = f.repo;
+    let (run, push) = create_run_for(&mut f, repo, Some(None));
+    f.conn
+        .execute_batch(
+            "DROP TRIGGER check_identity_immutable;
+             UPDATE check_publications SET name = replace(name, ' (push)', '');",
+        )
+        .unwrap();
+    let (_, pull) = create_run_for(&mut f, repo, Some(Some(7)));
+    finish(&mut f, pull[0], 1, FAILED);
+    assert_eq!(hub.deliver(&mut f, BUILD), (false, false));
+    finish(&mut f, push[0], 1, Event::Passed);
+    assert_eq!(hub.deliver(&mut f, BUILD), (false, false));
+    assert_eq!(publication(&f, run, &push[0].to_string()).name, BUILD);
+}
+
 #[test]
 fn a_closing_is_still_known_when_its_event_is_deleted() {
     let mut f = fixture();
     let mut hub = Hub::default();
-    green_push_red_pull(&mut f, &mut hub);
+    green_and_red(&mut f, &mut hub);
     pull_event(&mut f, "closed", "closed", 7, 11, Ignored("pr_closed"));
     assert_eq!(hub.deliver(&mut f, BUILD), (true, true));
     let tx = f.conn.transaction().unwrap();
@@ -1899,7 +2067,7 @@ fn a_refused_delivery_says_what_is_wrong_within_the_summary_bound() {
     intake::settle_with(&tx, long, failed, Some(&endless), NOW).unwrap();
     tx.commit().unwrap();
     let row = checks::of_delivery(&f.conn, refused).unwrap().unwrap();
-    assert_eq!(row.name, "sentinel / ci");
+    assert_eq!(row.name, "sentinel / ci (push)");
     assert_eq!(row.conclusion, Some(Conclusion::Failure));
     assert!(row.summary.contains("did not compile"), "{}", row.summary);
     assert!(row.summary.ends_with(detail), "{}", row.summary);
@@ -1925,7 +2093,7 @@ fn a_refused_pipeline_publishes_its_own_check_beside_the_runs() {
     intake::refuse_pipelines(&tx, delivery, &[refusal], NOW).unwrap();
     tx.commit().unwrap();
     let row = checks::of_delivery(&f.conn, delivery).unwrap().unwrap();
-    assert_eq!(row.name, "sentinel / release");
+    assert_eq!(row.name, "sentinel / release (push)");
     assert_eq!(row.conclusion, Some(Conclusion::Failure));
     assert!(
         row.summary
@@ -1935,7 +2103,7 @@ fn a_refused_pipeline_publishes_its_own_check_beside_the_runs() {
     );
     assert_eq!(
         publication(&f, run, checks::AGGREGATE_SCOPE).name,
-        "sentinel / ci",
+        "sentinel / ci (push)",
         "the run's own check is untouched"
     );
     let stored = intake::get(&f.conn, delivery).unwrap();
@@ -2197,7 +2365,7 @@ fn no_order_of_sending_and_no_lost_answer_hides_a_failure() {
                     if gone[s as usize] {
                         continue;
                     }
-                    let (_, j) = create_run_for(&mut f, repo, Some((s > 0).then_some(s)));
+                    let (_, j) = create_run_for(&mut f, repo, Some(Some(s + 1)));
                     runs.push((s, j[0], 0, 1));
                 }
                 2 | 3 if !runs.is_empty() => {
@@ -2217,7 +2385,7 @@ fn no_order_of_sending_and_no_lost_answer_hides_a_failure() {
                     }
                 }
                 4 => {
-                    let s = 1 + roll(2);
+                    let s = roll(3);
                     if !runs.iter().any(|r| r.0 == s) {
                         continue;
                     }
@@ -2229,14 +2397,14 @@ fn no_order_of_sending_and_no_lost_answer_hides_a_failure() {
                         // It moves on to another commit.
                         let next = "d".repeat(40);
                         let at = UnixMillis(NOW.0 + at);
-                        let moved = accept_pull_as(&mut f, &id, "synchronize", s, &next, at);
+                        let moved = accept_pull_as(&mut f, &id, "synchronize", s + 1, &next, at);
                         settle(&mut f, moved, Ignored("duplicate"));
                     } else {
                         pull_event(
                             &mut f,
                             &id,
                             if was { "reopened" } else { "closed" },
-                            s,
+                            s + 1,
                             at,
                             Ignored(if was { "duplicate" } else { "pr_closed" }),
                         );
