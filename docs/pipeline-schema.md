@@ -414,7 +414,7 @@ It asks when everything before it has ended and its `if` is true. Until somebody
 
 A run that asked has no usual time and does not count for that of others: its length is that of the answer. Its jobs keep theirs.
 
-A rerun of the job asks again, and so does one of a job before it: the question, or an approval with which the job has not begun yet, is withdrawn, and the job asks anew once that has ended. An answer is for the question that was shown and for no later one. When Sentinel itself runs the job again after a [fault](#running-again-after-a-fault-repeatable), the answer stays: it is the same job at the same commit. `${{ matrix.NAME }}` works in `ask`, and each job of the matrix asks for itself.
+A rerun of the job asks again, and so does one of a job before it: the question, or an approval with which no worker has begun yet, is withdrawn, and the job asks anew once that has ended. An answer is for the question that was shown and for no later one. When Sentinel itself runs the job again after a [fault](#running-again-after-a-fault-repeatable), the answer stays: it is the same job at the same commit. `${{ matrix.NAME }}` works in `ask`, and each job of the matrix asks for itself.
 
 Answer on the page of the run, with [`sentinel run approve`](cli.md#runs-jobs-and-logs) or over the [API](api.md#runs-and-jobs). A pull request from a fork never runs, so it cannot ask either.
 

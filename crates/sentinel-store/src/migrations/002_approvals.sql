@@ -15,6 +15,8 @@ CREATE TABLE approvals(
     wait_ms INTEGER NOT NULL CHECK(wait_ms > 0),
     asked_ms INTEGER,
     times_asked INTEGER NOT NULL DEFAULT 0 CHECK(times_asked >= 0),
+    -- 1 when a job before it ran again while an offer made on the answer was out: the answer ends if nobody takes that offer.
+    outdated INTEGER NOT NULL DEFAULT 0 CHECK(outdated IN (0, 1)),
     due_ms INTEGER,
     user_id BLOB CHECK(user_id IS NULL OR length(user_id) = 16),
     answered_ms INTEGER,
