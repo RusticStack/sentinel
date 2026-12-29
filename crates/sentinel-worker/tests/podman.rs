@@ -1421,3 +1421,35 @@ fn a_step_of_an_image_with_a_user_runs_as_that_user_and_can_open_its_output_by_n
     container.destroy().unwrap();
     ws.destroy().unwrap();
 }
+
+/// What the kernel lets any process of the same user do to another without tracing it.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_job_that_meddles_with_the_agent_never_turns_a_failing_step_into_a_passed_one() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    pulled(temp.path());
+    for script in [
+        "kill -TERM 1; sleep 1",
+        "kill -INT 1; sleep 1",
+        "(while :; do for p in /proc/[0-9]*; do n=${p#/proc/}; [ $n = 1 ] || [ $n = $$ ] || kill -STOP $n; done; done) >/dev/null 2>&1 &",
+        "(while :; do for p in /proc/[0-9]*; do n=${p#/proc/}; [ $n = 1 ] || [ $n = $$ ] || kill -9 $n; done; done) >/dev/null 2>&1 &",
+        "(while :; do for i in 1 2 3 4 5 6 7 8 9; do (exit 0) & done; wait; done) >/dev/null 2>&1 &",
+        "(while :; do cat /proc/[0-9]*/fd/1 /proc/[0-9]*/fd/2 >/dev/null 2>&1; done) &",
+        "for i in $(seq 1 70); do sleep 100 & done; true",
+    ] {
+        let (container, ws) = started(temp.path(), IMAGE);
+        let _on_failure = RemoveOnFailure(container.name().to_owned());
+        let _ = container.exec(&sh(script, 20), &[]);
+        for _ in 0..5 {
+            let begun = std::time::Instant::now();
+            let exit = container.exec(&sh("sleep 0.05; exit 7", 10), &[]);
+            assert!(begun.elapsed() < Duration::from_secs(40), "{script}");
+            if let Ok(exit) = exit {
+                assert_ne!(exit.code, Some(0), "{script}");
+            }
+        }
+        container.destroy().unwrap();
+        ws.destroy().unwrap();
+    }
+}
