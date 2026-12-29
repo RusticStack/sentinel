@@ -3,7 +3,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use sentinel_core::AttemptId;
@@ -83,16 +83,25 @@ impl Sandbox {
         }
     }
 
-    /// Copies `caches` to the host, which can take minutes. After an error none of them is whole.
+    /// What the sandbox still does leaves the processor to running jobs from here on.
+    pub fn yield_cpu(&self) {
+        match self {
+            Sandbox::Container(_) => {}
+            Sandbox::Vm(vm) => vm.yield_cpu(),
+        }
+    }
+
+    /// Copies `caches` to the host until `until`, which can take minutes. After an error none of them is whole.
     pub fn bring_caches(
         &self,
         workspace: &Path,
         caches: &Caches,
         cancel: &AtomicBool,
+        until: Instant,
     ) -> Result<()> {
         match self {
             Sandbox::Container(_) => Ok(()),
-            Sandbox::Vm(vm) => vm.bring_caches(workspace, caches, cancel),
+            Sandbox::Vm(vm) => vm.bring_caches(workspace, caches, cancel, until),
         }
     }
 
