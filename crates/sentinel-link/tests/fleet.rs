@@ -1522,6 +1522,10 @@ fn a_worker_is_told_whether_others_have_root_before_its_first_offer_and_when_it_
     eventually("the first job leased", || {
         d.state(d.tenant_a, first) == JobState::Leased
     });
+    // The lease is the controller's and is written before the worker reads anything.
+    eventually("the first word", || {
+        !recorder.exposed.lock().unwrap().is_empty()
+    });
     assert_eq!(*recorder.exposed.lock().unwrap(), [(false, 0)]);
 
     let mark = |exposed| {
