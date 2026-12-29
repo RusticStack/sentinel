@@ -366,7 +366,8 @@ pub(crate) fn materialize(
             && let Some((_, mtime)) = tree.dirs.iter().find(|(rel, _)| rel.is_empty())
         {
             let work = scratch.join(&attached.name).join(index.to_string());
-            clone::upper(&target.dir, *mtime)
+            clone::open_dirs(&src, tree)
+                .and_then(|()| clone::upper(&target.dir, *mtime))
                 .and_then(|()| fs::create_dir_all(&work))
                 .map_err(|_| Miss::Unavailable)?;
             overlays[index] = Some(attach::Overlay { lower: src, work });

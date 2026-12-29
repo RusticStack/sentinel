@@ -819,6 +819,7 @@ impl Executor {
         notify: impl Fn(Notice) + Send + Sync + 'static,
         git_mirrors: bool,
     ) -> Result<Executor> {
+        crate::open_to_jobs(&root)?;
         for dir in [
             crate::workspace::WORKSPACES_DIR,
             crate::checkout::MIRRORS_DIR,

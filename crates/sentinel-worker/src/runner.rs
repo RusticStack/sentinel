@@ -406,11 +406,7 @@ impl Plan {
     /// interrupted by a worker crash is finished by the next one.
     pub fn stage(&self) -> Result<()> {
         let work = work_dir(&self.dir);
-        for dir in [&self.dir, &work] {
-            fs::create_dir_all(dir).map_err(|e| Error::Preparation(format!("runner dir: {e}")))?;
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-                .map_err(|e| Error::Preparation(format!("runner dir: {e}")))?;
-        }
+        stage_dirs(&self.dir, &work)?;
         // Podman would copy the machine's own, with every name in it.
         let hosts = self.dir.join("hosts");
         fs::write(&hosts, HOSTS)
@@ -627,6 +623,17 @@ pub(crate) fn reap_dirs(root: &Path, active: impl Fn(&str) -> bool) {
 /// The lease, in hex, of a container [`container_name`] named.
 pub(crate) fn lease_of(container: &str) -> Option<&str> {
     container.strip_prefix(NAME_PREFIX)
+}
+
+/// Makes the lease's directory, which is the worker account's alone, and in it the one that the runner works in. That one
+/// is open as on GitHub's machines: a container of the job can have a user of its own.
+fn stage_dirs(dir: &Path, work: &Path) -> Result<()> {
+    for (dir, mode) in [(dir, 0o700), (work, 0o755)] {
+        fs::create_dir_all(dir)
+            .and_then(|()| fs::set_permissions(dir, fs::Permissions::from_mode(mode)))
+            .map_err(|e| Error::Preparation(format!("runner dir: {e}")))?;
+    }
+    Ok(())
 }
 
 fn work_dir(dir: &Path) -> PathBuf {
@@ -967,10 +974,8 @@ mod tests {
         created.stage().unwrap();
         let work = created.dir().join("work");
         assert!(work.is_dir());
-        assert_eq!(
-            fs::metadata(work).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
+        let mode = |dir: &Path| fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(created.dir()), mode(&work)), (0o700, 0o755));
         assert!(created.dir().join("egress.nft").is_file());
         assert_eq!(
             fs::read_to_string(created.dir().join("hosts")).unwrap(),
