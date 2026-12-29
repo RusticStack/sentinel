@@ -1,6 +1,9 @@
 //! Where an attempt's steps run: a rootless container or a microVM, behind the calls the attempt makes.
 
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use sentinel_core::AttemptId;
 use sentinel_pipeline::run::StepCommand;
@@ -10,6 +13,16 @@ use crate::{
     podman::{self, Container, Exit, Store, Terminated},
     process,
 };
+
+/// What becomes of the caches a job wrote in a VM, which can take minutes to copy.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Back {
+    /// Directories of the workspace, and host directories of writable mounts, that are stored afterwards.
+    pub views: Vec<String>,
+    pub mounts: Vec<PathBuf>,
+    /// Directories of the workspace that are not: the host's restored copy is no longer what the job has.
+    pub dropped: Vec<String>,
+}
 
 #[derive(Debug)]
 pub enum Sandbox {
@@ -49,17 +62,11 @@ impl Sandbox {
     }
 
     /// Makes what the host reads after the steps current on the host: a container shares the host's
-    /// directories already; a VM copies the artifact paths, the `replaced` workspace directories (cache
-    /// views) and its writable mounts back.
-    pub fn sync_out(
-        &self,
-        workspace: &Path,
-        artifact_paths: &[String],
-        replaced: &[String],
-    ) -> Result<()> {
+    /// directories already; a VM copies the artifact paths and the caches in `back` back.
+    pub fn sync_out(&self, workspace: &Path, artifact_paths: &[String], back: &Back) -> Result<()> {
         match self {
             Sandbox::Container(_) => Ok(()),
-            Sandbox::Vm(vm) => vm.sync_out(workspace, artifact_paths, replaced),
+            Sandbox::Vm(vm) => vm.sync_out(workspace, artifact_paths, back),
         }
     }
 

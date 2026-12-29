@@ -52,6 +52,7 @@ use crate::{
     outputs::{Contents, Unread, Violation},
     podman::{Exit, Limits, Mount, Network, Store, Terminated, WORKSPACE_MOUNT},
     process,
+    sandbox::Back,
 };
 
 /// Under the worker's data root.
@@ -2223,20 +2224,23 @@ impl Vm {
     }
 
     /// Brings back what the host reads after the steps: `workspace_paths` (relative to the workspace, the
-    /// artifacts), the workspace directories in `replaced` (the cache views declared by relative paths), whose
-    /// host copy is replaced by the guest's so a file the job deleted is gone, and every writable mount, whose
-    /// host directory is replaced the same way.
+    /// artifacts) and the caches in `back`, whose host copy is replaced by the guest's so a file the job deleted
+    /// is gone.
     pub fn sync_out(
         &self,
         workspace: &Path,
         workspace_paths: &[String],
-        replaced: &[String],
+        back: &Back,
     ) -> Result<()> {
         // One budget for the whole sync: all of it comes off the guest's one disk.
         let mut left = self.stream_budget;
+        // First, so that an artifact in one of them is what the guest has and never what was restored.
+        for rel in &back.dropped {
+            clear_view(workspace, rel)?;
+        }
         let patterns: Vec<&str> = workspace_paths.iter().map(String::as_str).collect();
         self.pull_workspace_within(workspace, &patterns, &mut left)?;
-        for rel in replaced {
+        for rel in &back.views {
             // Only a real directory is replaced: a path the job's checkout made a link or a file, or one that
             // lies behind such a link, is left to publication, which resolves it without following links.
             if !clear_view(workspace, rel)? {
@@ -2249,7 +2253,8 @@ impl Vm {
                 &mut left,
             )?;
         }
-        for (guest, host) in &self.writable {
+        let kept = |host: &PathBuf| back.mounts.contains(host);
+        for (guest, host) in self.writable.iter().filter(|(_, host)| kept(host)) {
             clear_dir(host)?;
             self.client
                 .get_into(guest, vec![".".into()], host, &mut left)?;

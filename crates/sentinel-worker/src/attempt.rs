@@ -46,7 +46,7 @@ use crate::{
     outputs::Unread,
     podman::{self, Container, DEFAULT_PIDS_LIMIT, Limits},
     recovery,
-    sandbox::Sandbox,
+    sandbox::{Back, Sandbox},
     seals::Seals,
     services::{Services, State},
     sources::Checkout,
@@ -765,21 +765,10 @@ pub fn run(
             if let Some(sandbox) = &remains.sandbox {
                 let paths: Vec<String> = declared
                     .iter()
+                    .filter(|decl| artifacts::due(decl, verdict.completed()))
                     .flat_map(|a| a.paths.iter().cloned())
                     .collect();
-                // The cache views declared by a relative path live in the workspace: a VM works on a copy, so they
-                // are brought back whole before publication reads them.
-                let views: Vec<String> = job
-                    .caches
-                    .iter()
-                    .chain(job.reuse_seal.iter().map(Box::as_ref))
-                    .flat_map(|attached| attached.targets.iter())
-                    .filter(|target| !target.mount)
-                    .filter_map(|target| target.dir.strip_prefix(&target.root).ok())
-                    .filter(|rel| !rel.as_os_str().is_empty())
-                    .filter_map(|rel| rel.to_str().map(str::to_owned))
-                    .collect();
-                if let Err(e) = sandbox.sync_out(workspace, &paths, &views) {
+                if let Err(e) = sandbox.sync_out(workspace, &paths, &brought_back(job, &verdict)) {
                     remains.synced = false;
                     add_note(
                         &mut summary.detail,
@@ -2381,6 +2370,38 @@ fn cache_worthy(verdict: &Verdict, class: Class) -> bool {
     }
 }
 
+/// A VM works on copies of the caches. What this verdict stores is brought back whole; what comes after it can only turn
+/// a passed job into a failed one, which stores less.
+fn brought_back(job: &Job, verdict: &Verdict) -> Back {
+    let mut back = Back::default();
+    for attached in job
+        .caches
+        .iter()
+        .chain(job.reuse_seal.iter().map(Box::as_ref))
+    {
+        let kept = cache_worthy(verdict, attached.scope.class);
+        for target in &attached.targets {
+            if target.mount {
+                if kept {
+                    back.mounts.push(target.dir.clone());
+                }
+                continue;
+            }
+            let rel = target.dir.strip_prefix(&target.root).ok();
+            let Some(rel) = rel.and_then(Path::to_str).filter(|rel| !rel.is_empty()) else {
+                continue;
+            };
+            let views = if kept {
+                &mut back.views
+            } else {
+                &mut back.dropped
+            };
+            views.push(rel.to_owned());
+        }
+    }
+    back
+}
+
 fn cache_record(attached: &sentinel_cache::attach::Attached, costly_hit: bool) -> CacheRecord {
     let stats = &attached.stats;
     let (staged, reused, dirty, publish) = match stats.committed {
@@ -3599,6 +3620,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn only_a_cache_that_is_stored_is_brought_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, ws) = (temp.path().join("worker"), temp.path().join("ws"));
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("f.lock"), b"locked").unwrap();
+        let mut job = job(spec());
+        let declared = job.spec.pipeline.jobs[0].spec.cache.clone();
+        restore_caches(
+            &root,
+            &mut job,
+            &declared,
+            &ws,
+            SystemTime::now(),
+            "example.test/i",
+            None,
+            None,
+            false,
+            &Cancel::default(),
+        );
+        let mounted = job.caches[0].targets.iter().find(|t| t.mount).unwrap();
+        let mounted = mounted.dir.clone();
+        let failed = Verdict::Failed(FailureClass::CommandFailed, String::new());
+        assert_eq!(
+            brought_back(&job, &Verdict::Passed),
+            Back {
+                views: vec!["vendor".into()],
+                mounts: vec![mounted.clone()],
+                dropped: Vec::new(),
+            }
+        );
+        assert_eq!(
+            brought_back(&job, &failed),
+            Back {
+                dropped: vec!["vendor".into()],
+                ..Back::default()
+            }
+        );
+        // What its tools check themselves is stored after a failed command too.
+        job.caches[0].scope.class = Class::Compiler;
+        assert_eq!(brought_back(&job, &failed).mounts, [mounted]);
     }
 
     #[test]

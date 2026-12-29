@@ -15,6 +15,7 @@ use sentinel_pipeline::run::StepCommand;
 use sentinel_worker::{
     microvm::{self, Setup, Vm},
     podman::{self, Limits, Mount, Network, Store, Terminated},
+    sandbox::Back,
 };
 
 const IMAGE: &str = "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
@@ -266,10 +267,30 @@ fn a_guest_runs_steps_with_the_workspace_and_brings_back_what_the_host_reads() {
         .exec(&sh("mkdir -p out && echo built > out/app && echo cached > /cache/c/new && rm /cache/c/restored && echo scratch > notanartifact && rm vendor/old && echo fresh > vendor/new", 60), &[])
         .unwrap();
     assert_eq!(made.code, Some(0));
+    // The job failed: nothing is stored, and an artifact in a cache is still what the guest has.
+    let other = tempfile::tempdir().unwrap();
+    fs::create_dir(other.path().join("vendor")).unwrap();
+    fs::write(other.path().join("vendor/old"), "restored\n").unwrap();
+    let dropped = Back {
+        dropped: vec!["vendor".into()],
+        ..Back::default()
+    };
+    vm.sync_out(other.path(), &["vendor/n*".into()], &dropped)
+        .unwrap();
+    let names = fs::read_dir(other.path().join("vendor")).unwrap();
+    let names: Vec<_> = names.map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(names, ["new"]);
+    assert!(cache.path().join("restored").exists(), "left as it was");
+
+    let kept = Back {
+        views: vec!["vendor".into()],
+        mounts: vec![cache.path().to_path_buf()],
+        dropped: Vec::new(),
+    };
     vm.sync_out(
         workspace.path(),
         &["out/app".into(), "missing".into()],
-        &["vendor".into()],
+        &kept,
     )
     .unwrap();
     assert_eq!(
