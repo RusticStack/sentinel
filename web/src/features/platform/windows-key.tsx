@@ -28,14 +28,16 @@ export function WindowsKey({ editions, held }: { editions: string[]; held: Windo
       ) : (
         <p className="min-w-0 flex-1 basis-72 text-muted-foreground">There is no key.</p>
       )}
-      <Button size="sm" aria-haspopup="dialog" onClick={() => setAsking(true)}>
-        {held ? "Replace key" : "Enter key"}
-      </Button>
-      {held ? (
-        <Button size="sm" aria-haspopup="dialog" onClick={() => setRemoving(true)}>
-          Remove key
+      <div className="flex gap-2">
+        <Button size="sm" aria-haspopup="dialog" onClick={() => setAsking(true)}>
+          {held ? "Replace key" : "Enter key"}
         </Button>
-      ) : null}
+        {held ? (
+          <Button size="sm" aria-haspopup="dialog" onClick={() => setRemoving(true)}>
+            Remove key
+          </Button>
+        ) : null}
+      </div>
       {asking ? <WindowsKeyDialog editions={editions} onClose={() => setAsking(false)} /> : null}
       {removing ? (
         <Confirm

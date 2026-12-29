@@ -134,10 +134,12 @@ impl SessionHandler for Scripted {
     fn abandoned(&self, _: WorkerId, _: AttemptId, _: Fence) {}
 }
 
+#[derive(Default)]
 struct ScriptedAdmission {
     answers: Mutex<Vec<Result<Option<Negotiated>, Rejection>>>,
     asked: AtomicUsize,
     stated: Mutex<Vec<Capacity>>,
+    offers: Mutex<Vec<Capabilities>>,
 }
 
 impl Admission for ScriptedAdmission {
@@ -149,6 +151,7 @@ impl Admission for ScriptedAdmission {
         capacity: Capacity,
     ) -> Result<Admitted, Rejection> {
         self.stated.lock().unwrap().push(capacity);
+        self.offers.lock().unwrap().push(hello.capabilities);
         self.asked.fetch_add(1, Ordering::SeqCst);
         let next = {
             let mut answers = self.answers.lock().unwrap();
@@ -283,6 +286,7 @@ fn with_session(handler: Arc<Scripted>, body: impl FnOnce(&Reporter, &Quiet, &se
             answers: Mutex::new(Vec::new()),
             asked: AtomicUsize::new(0),
             stated: Mutex::default(),
+            offers: Mutex::default(),
         }),
         handler,
         Arc::new(AtomicBool::new(true)),
@@ -567,6 +571,7 @@ fn a_refusal_that_can_pass_is_retried_and_the_worker_connects() {
         ]),
         asked: AtomicUsize::new(0),
         stated: Mutex::default(),
+        offers: Mutex::default(),
     });
     let (addr, fingerprint, _) = stand_in(
         Arc::clone(&admission),
@@ -624,6 +629,7 @@ fn a_worker_of_another_release_waits_minutes_and_does_not_give_up() {
                 answers: Mutex::new(vec![Err(refusal)]),
                 asked: AtomicUsize::new(0),
                 stated: Mutex::default(),
+                offers: Mutex::default(),
             }),
             Arc::new(Scripted::default()),
             Arc::new(AtomicBool::new(true)),
@@ -660,6 +666,7 @@ fn a_refusal_the_operator_has_to_resolve_is_returned_at_once() {
                 answers: Mutex::new(vec![Err(refusal)]),
                 asked: AtomicUsize::new(0),
                 stated: Mutex::default(),
+                offers: Mutex::default(),
             }),
             Arc::new(Scripted::default()),
             Arc::new(AtomicBool::new(true)),
@@ -710,6 +717,7 @@ fn a_worker_states_no_capacity_until_it_can_run_and_then_all_of_it() {
         answers: Mutex::default(),
         asked: AtomicUsize::new(0),
         stated: Mutex::default(),
+        offers: Mutex::default(),
     });
     let (addr, fingerprint, _) = stand_in(
         Arc::clone(&admission),
@@ -746,6 +754,74 @@ fn a_worker_states_no_capacity_until_it_can_run_and_then_all_of_it() {
     assert!(running.join().unwrap().is_ok());
 }
 
+#[derive(Default)]
+struct Withholding {
+    withholds: AtomicBool,
+    quiet: Quiet,
+}
+
+impl Executor for Withholding {
+    fn withheld(&self) -> Capabilities {
+        if self.withholds.load(Ordering::SeqCst) {
+            Capabilities::OS_WINDOWS
+        } else {
+            Capabilities(0)
+        }
+    }
+    fn offered(&self, offer: &Offer) -> bool {
+        self.quiet.offered(offer)
+    }
+    fn stop(&self, _: AttemptId) {}
+    fn cancel(&self, _: AttemptId) {}
+    fn held(&self) -> Vec<AttemptId> {
+        Vec::new()
+    }
+    fn renewed(&self, _: UnixMillis) {}
+    fn attached(&self, _: Reporter) {}
+    fn detached(&self) {}
+    fn spec(&self, _: AttemptId, _: JobContext, _: Vec<u8>) {}
+    fn no_spec(&self, _: AttemptId) {}
+    fn log_acked(&self, _: AttemptId, _: u64) {}
+    fn log_refused(&self, _: AttemptId) {}
+}
+
+#[test]
+fn what_a_worker_can_no_longer_do_is_taken_out_of_its_next_hello() {
+    let admission = Arc::new(ScriptedAdmission::default());
+    let (addr, fingerprint, _) = stand_in(
+        Arc::clone(&admission),
+        Arc::new(Scripted::default()),
+        Arc::new(AtomicBool::new(true)),
+    );
+    let handle = Arc::new(worker::Handle::new());
+    let executor = Arc::new(Withholding::default());
+    let (grip, runner) = (Arc::clone(&handle), Arc::clone(&executor));
+    let running = thread::spawn(move || {
+        let mut config = config(addr, fingerprint);
+        config.hello.capabilities = config.hello.capabilities.union(Capabilities::OS_WINDOWS);
+        let identity = Identity::generate("worker").unwrap();
+        worker::run(config, identity, &*runner, &grip, &|_| {})
+    });
+    let offers = |expected: &[bool]| {
+        eventually("the next hello", Duration::from_secs(20), || {
+            let offers = admission.offers.lock().unwrap();
+            offers
+                .iter()
+                .map(|offered| offered.contains(Capabilities::OS_WINDOWS))
+                .eq(expected.iter().copied())
+        });
+    };
+    offers(&[true]);
+    executor.withholds.store(true, Ordering::SeqCst);
+    offers(&[true, false]);
+    executor.withholds.store(false, Ordering::SeqCst);
+    offers(&[true, false, true]);
+    handle.stop();
+    assert!(running.join().unwrap().is_ok());
+    let offers = admission.offers.lock().unwrap();
+    assert!(offers.iter().all(|o| o.contains(Capabilities::OS_LINUX)));
+}
+
 #[test]
 fn a_welcome_outside_the_hellos_range_is_refused() {
     let forced = Negotiated {
@@ -758,6 +834,7 @@ fn a_welcome_outside_the_hellos_range_is_refused() {
             answers: Mutex::new(vec![Ok(Some(forced))]),
             asked: AtomicUsize::new(0),
             stated: Mutex::default(),
+            offers: Mutex::default(),
         }),
         Arc::new(Scripted::default()),
         Arc::new(AtomicBool::new(true)),
@@ -785,6 +862,7 @@ fn a_transient_log_fault_closes_the_connection_instead_of_refusing() {
             answers: Mutex::new(Vec::new()),
             asked: AtomicUsize::new(0),
             stated: Mutex::default(),
+            offers: Mutex::default(),
         }),
         Arc::clone(&handler),
         Arc::new(AtomicBool::new(true)),
@@ -833,6 +911,7 @@ fn an_idle_bulk_connection_lives_as_long_as_its_session() {
             answers: Mutex::new(Vec::new()),
             asked: AtomicUsize::new(0),
             stated: Mutex::default(),
+            offers: Mutex::default(),
         }),
         Arc::new(Scripted::default()),
         Arc::clone(&alive),
@@ -1069,6 +1148,7 @@ fn deferred_log_frames_are_acknowledged_only_after_a_sync() {
             answers: Mutex::new(Vec::new()),
             asked: AtomicUsize::new(0),
             stated: Mutex::default(),
+            offers: Mutex::default(),
         }),
         Arc::clone(&handler),
         Arc::new(AtomicBool::new(true)),
@@ -1134,6 +1214,7 @@ fn full_size_log_frames_share_their_syncs() {
             answers: Mutex::new(Vec::new()),
             asked: AtomicUsize::new(0),
             stated: Mutex::default(),
+            offers: Mutex::default(),
         }),
         Arc::clone(&handler),
         Arc::new(AtomicBool::new(true)),
@@ -1191,6 +1272,7 @@ fn a_failed_log_sync_closes_the_connection_without_an_acknowledgement() {
             answers: Mutex::new(Vec::new()),
             asked: AtomicUsize::new(0),
             stated: Mutex::default(),
+            offers: Mutex::default(),
         }),
         Arc::clone(&handler),
         Arc::new(AtomicBool::new(true)),

@@ -635,4 +635,26 @@ mod worker {
         }
         Some(out)
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn windows_is_set_up_beside_microvms_and_an_evaluation_only_on_request() {
+            let parse = |more: &str| {
+                let text = format!(
+                    "[microvm]\nfirecracker = '/a/firecracker'\nkernel = '/a/vmlinux'\n{more}"
+                );
+                toml::from_str::<WorkerFile>(&text).map(|file| file.microvm.unwrap().windows)
+            };
+            const FILES: &str = "[microvm.windows]\ncloud_hypervisor = '/a/ch'\nfirmware = '/a/CLOUDHV.fd'\nimage = 'server'\n";
+            assert!(parse("").unwrap().is_none());
+            assert!(!parse(FILES).unwrap().unwrap().trial);
+            let trial = parse(&format!("{FILES}trial = true\n"));
+            assert!(trial.unwrap().unwrap().trial);
+            assert!(parse("[microvm.windows]\nimage = 'server'\n").is_err());
+            assert!(parse(&format!("{FILES}product_key = 'x'\n")).is_err());
+        }
+    }
 }

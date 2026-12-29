@@ -3596,6 +3596,32 @@ mod bookkeeping_tests {
         assert!((2..=4).contains(&failed), "{failed}: {:?}", notices.first());
     }
 
+    #[test]
+    fn a_worker_without_a_usable_windows_image_says_so_once_and_offers_no_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, notices) = executor(dir.path());
+        assert_eq!(executor.withheld(), Capabilities(0), "nothing is set up");
+        executor.state().runtime.windows = Some(Arc::new(crate::microvm::windows::Windows {
+            cloud_hypervisor: dir.path().join("cloud-hypervisor"),
+            firmware: dir.path().join("CLOUDHV.fd"),
+            image: "server".into(),
+            trial: true,
+            guard: crate::microvm::net::Guard::default(),
+        }));
+        let refusals = || {
+            let notices = notices.lock().unwrap();
+            notices.iter().filter(|n| n.contains("Windows(Err")).count()
+        };
+        for _ in 0..3 {
+            assert_eq!(executor.withheld(), Capabilities::OS_WINDOWS);
+        }
+        assert_eq!(refusals(), 1);
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        executor.windows_seen.lock().unwrap().as_mut().unwrap().0 = long_ago;
+        assert_eq!(executor.withheld(), Capabilities::OS_WINDOWS);
+        assert_eq!(refusals(), 1, "the same reason is not told again");
+    }
+
     fn said(executor: &Executor) -> Vec<Word> {
         let state = executor.state();
         state

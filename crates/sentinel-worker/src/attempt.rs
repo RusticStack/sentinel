@@ -2981,6 +2981,30 @@ mod tests {
             let error = chosen(Some(Os::Windows), isolation).unwrap_err();
             assert!(error.to_string().contains("Windows"), "{error}");
         }
+        let equipped = Runtime {
+            windows: Some(Arc::new(crate::microvm::windows::Windows {
+                cloud_hypervisor: "/none".into(),
+                firmware: "/none".into(),
+                image: "server".into(),
+                trial: false,
+                guard: crate::microvm::net::Guard::default(),
+            })),
+            default: Some(Isolation::Container),
+            ..Runtime::default()
+        };
+        let chosen_there = |os, isolation| {
+            equipped.for_job(&RunsOn {
+                os,
+                isolation,
+                ..RunsOn::default()
+            })
+        };
+        for isolation in [None, Some(Stated::Microvm)] {
+            let isolation = chosen_there(Some(Os::Windows), isolation).unwrap();
+            assert_eq!(isolation, Isolation::Microvm);
+        }
+        assert!(chosen_there(Some(Os::Windows), Some(Stated::Native)).is_err());
+        assert_eq!(chosen_there(None, None).unwrap(), Isolation::Container);
         assert!(chosen(None, Some(Stated::Native)).is_err());
         assert_eq!(chosen(Some(Os::Linux), None).unwrap(), Isolation::Microvm);
         assert_eq!(
