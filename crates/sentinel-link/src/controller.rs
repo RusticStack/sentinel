@@ -35,6 +35,7 @@ use crate::{
 };
 
 mod deferred;
+mod demand;
 mod dispatcher;
 mod handler;
 mod listener;
@@ -139,6 +140,7 @@ struct Peer {
     seen_recorded_ms: AtomicI64,
     fingerprint: Digest,
     arch: sentinel_protocol::negotiate::Arch,
+    protocol: sentinel_protocol::negotiate::ProtocolVersion,
     transport: Mutex<Option<TransportStats>>,
     missing_images: Mutex<Vec<String>>,
     logging: Mutex<HashMap<AttemptId, (RunId, JobId)>>,
@@ -158,6 +160,8 @@ struct Inner {
     objects: Arc<Objects>,
     publications: Publications,
     remote_budget: AtomicU64,
+    demand: demand::Demand,
+    pace: Arc<sentinel_cache::remote::Pace>,
     /// The last UTC day whose per-tenant class snapshot is complete, and where an unfinished day's batches stop.
     snapshot_done: AtomicI64,
     snapshot_resume: Mutex<Option<(i64, [u8; 16])>>,
@@ -432,6 +436,8 @@ impl Controller {
             objects,
             publications: Publications::default(),
             remote_budget: AtomicU64::new(sentinel_cache::remote::STORE_BUDGET_BYTES),
+            demand: demand::Demand::default(),
+            pace: Arc::default(),
             snapshot_done: AtomicI64::new(-1),
             snapshot_resume: Mutex::new(None),
             maintenance: Default::default(),

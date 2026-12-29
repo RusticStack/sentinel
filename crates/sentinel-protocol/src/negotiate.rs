@@ -4,10 +4,16 @@ use serde::{Deserialize, Serialize};
 #[repr(transparent)]
 pub struct ProtocolVersion(pub u16);
 
-/// The worker protocol this build speaks. There is one version until a release exists whose peers an incompatible
-/// change must keep serving; from then on `SUPPORTED_MIN` trails `SUPPORTED_MAX` by what is still served.
+/// The worker protocol this build speaks. `SUPPORTED_MIN` trails `SUPPORTED_MAX` by what is still served.
+///
+/// 1. The first.
+/// 2. The controller says how fast it takes the copy of a cache ([`CACHE_CREDIT`]).
 pub const SUPPORTED_MIN: ProtocolVersion = ProtocolVersion(1);
-pub const SUPPORTED_MAX: ProtocolVersion = ProtocolVersion(1);
+pub const SUPPORTED_MAX: ProtocolVersion = ProtocolVersion(2);
+
+/// From this version on a worker sends the copy of a cache only as fast as the controller takes it. No other worker may
+/// send one: what waits to be written would hold up the logs behind it on the same connection, or fill the memory.
+pub const CACHE_CREDIT: ProtocolVersion = ProtocolVersion(2);
 
 /// The most additional checkouts one job may declare, `sentinel_pipeline::schema::MAX_CHECKOUTS`.
 pub const MAX_CHECKOUT_SOURCES: usize = 8;

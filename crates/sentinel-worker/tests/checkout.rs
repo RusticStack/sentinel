@@ -558,7 +558,7 @@ fn a_fetch_names_its_remote_in_no_argument_and_in_no_file() {
                 for process in fs::read_dir("/proc").unwrap().flatten() {
                     let line = fs::read(process.path().join("cmdline")).unwrap_or_default();
                     let line = String::from_utf8_lossy(&line).replace('\0', " ");
-                    if line.contains(&port.to_string()) || line.contains("team/repo") {
+                    if line.contains(&format!(":{port}")) || line.contains("team/repo") {
                         named.push(line);
                     }
                 }
