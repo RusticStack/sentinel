@@ -65,7 +65,7 @@ A waiting account can do nothing. Approving lets it sign in. Rejecting is final:
 
 ### Invite people
 
-An organization administrator invites by email address, with a role and the repositories the person sees from the start: chosen ones, all there are when they join, or none yet. The person opens the link, proves the address and is a member. An invitation works once, for 7 days unless you choose otherwise (at most 30), and only while the one who sent it is still an administrator there. An organization can send 50 an hour.
+An organization administrator invites by email address, also where the GitHub App is installed (but not where [the members come from GitHub](#take-the-members-from-github)), with a role and the repositories the person sees from the start: chosen ones, all there are when they join, or none yet. The person opens the link, proves the address and is a member. An invitation works once, for 7 days unless you choose otherwise (at most 30), and only while the one who sent it is still an administrator there. An organization can send 50 an hour.
 
 Without [mail delivery](configuration.md#email-delivery) the interface shows the link once, for you to pass on. On the machine:
 

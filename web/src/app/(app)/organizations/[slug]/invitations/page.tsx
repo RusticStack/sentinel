@@ -15,7 +15,6 @@ export const metadata: Metadata = { title: "Invitations" };
 const WITHOUT = {
   personal: "A personal space has no other members. To work with others, ask a platform administrator for an organization.",
   github: "GitHub decides who is a member. Invite the person to the organization there.",
-  installed: "GitHub is connected, so nobody is invited by email. The person signs in once, then gives you their user ID for Add people.",
 };
 
 export default async function InvitationsPage({ params }: PageProps<"/organizations/[slug]/invitations">) {
@@ -27,7 +26,7 @@ export default async function InvitationsPage({ params }: PageProps<"/organizati
       section="invitations"
       title="Invitations"
       facts={off ? null : "Each works once, and only for the account that confirms its address."}
-      actions={admin && off !== "personal" && off !== "github" ? <AddPeople slug={slug} invites={!off} /> : null}
+      actions={admin && !off ? <AddPeople slug={slug} /> : null}
       skeleton={<TableSkeleton label="Reading the invitations" rows={4} columns={3} />}
     >
       {async () =>

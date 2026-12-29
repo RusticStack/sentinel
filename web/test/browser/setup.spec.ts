@@ -58,6 +58,7 @@ test("a fresh deployment is set up from sign-in to a protected account", async (
   await page.getByRole("button", { name: "Turn it on" }).click();
   await page.getByRole("button", { name: "I have stored them" }).click();
   await expect(h1(page)).toHaveText("Sentinel is ready");
+  expect((await page.context().cookies()).find(({ name }) => name === "sentinel-scope")?.value).toBe("acme");
   await page.getByRole("link", { name: "Connect GitHub" }).click();
   await expect(page).toHaveURL(/\/organizations\/\w+\/github$/);
   await expect(h1(page)).toHaveText("GitHub");

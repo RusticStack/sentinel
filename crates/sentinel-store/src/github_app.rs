@@ -750,6 +750,36 @@ pub fn bind(
     Ok(Bound::Bound(id))
 }
 
+/// Whether an installation is one that whoever connects `tenant` must have meant. GitHub's page offers every account of
+/// the person, so one that merely came back may be a slip, and it would show a stranger's repositories to the members.
+pub fn is_expected(
+    conn: &Connection,
+    app: &Facts,
+    tenant: TenantId,
+    external_id: u64,
+    account_id: u64,
+    login: &str,
+) -> Result<bool> {
+    let bound: Option<[u8; 16]> = conn
+        .prepare_cached(
+            "SELECT tenant_id FROM installations WHERE app_id = ?1 AND external_id = ?2",
+        )?
+        .query_row(params![app.id.as_bytes(), external_id.to_string()], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .flatten();
+    if bound == Some(*tenant.as_bytes()) {
+        return Ok(true);
+    }
+    if app.tenant.is_some() {
+        return Ok(account_id == app.owner_id);
+    }
+    Ok(tenant_is_personal(conn, tenant)?
+        || crate::registration::tenant_slug(conn, tenant)?
+            .is_some_and(|slug| slug.eq_ignore_ascii_case(login)))
+}
+
 /// The App of tests that only need installations to have one: shared, with an id that never changes and a key that does
 /// not open. Built only with the `test-support` feature, which dev-dependencies enable and no shipped binary does.
 #[cfg(any(test, feature = "test-support"))]

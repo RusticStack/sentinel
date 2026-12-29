@@ -360,7 +360,7 @@ fn invite_to(
         if terms.identity.is_some() {
             return Err(Error::InvalidInput("invitation identity"));
         }
-        if tenant_is_github_backed(tx, tenant)? {
+        if crate::github_members::is_github_backed(tx, tenant)? {
             return Err(Error::InvalidInput("organization backed by GitHub"));
         }
         if next_email_invite(tx, tenant, now)?.is_some() {
@@ -723,17 +723,13 @@ pub(crate) fn enter(
     Ok(redeem(tx, &invitation, user, now)?.is_some())
 }
 
-pub fn tenant_is_github_backed(conn: &Connection, tenant: TenantId) -> Result<bool> {
-    Ok(conn
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM installations WHERE tenant_id = ?1)")?
-        .query_row([tenant.as_bytes()], |r| r.get(0))?)
-}
-
+/// Whether people join by email. An App that is installed says nothing about it: only an organization that takes its members
+/// from GitHub has them named elsewhere.
 fn tenant_is_open(conn: &Connection, tenant: TenantId) -> Result<bool> {
     let active: bool = conn
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM tenants WHERE id = ?1 AND active = 1)")?
         .query_row([tenant.as_bytes()], |r| r.get(0))?;
-    Ok(active && !tenant_is_github_backed(conn, tenant)?)
+    Ok(active && !crate::github_members::is_github_backed(conn, tenant)?)
 }
 
 /// A platform administrator has no ambient tenant access, and joining one needs step-up and an audited

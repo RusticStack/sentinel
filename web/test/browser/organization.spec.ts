@@ -246,6 +246,8 @@ test.describe("as an administrator", () => {
   });
 
   test("an invitation opens repositories, and says so in the list", async ({ page, fake }) => {
+    // Whoever has no account cannot get one through GitHub alone, so people are invited there too.
+    await fake("office", { set: { settings: { acme: { slug: "acme", kind: "organization", membership: "app", github_installation: true, created_ms: 1 } } } });
     await page.goto(org("/invitations"));
     await page.getByRole("button", { name: "Add people" }).click();
     const adding = page.getByRole("dialog", { name: "Add people to acme" });

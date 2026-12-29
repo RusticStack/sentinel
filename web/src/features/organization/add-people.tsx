@@ -33,7 +33,7 @@ type Opens = "chosen" | "all" | "none";
  * One question for everybody. The controller tells nobody whether an address has an account, so a name is not looked up:
  * an address gets an invitation, and only an ID, which the person hands over, adds at once.
  */
-export default function AddPeopleDialog({ slug, invites, onClose, onAdded }: { slug: string; /** False where GitHub is connected: the controller sends no invitations then. */ invites: boolean; onClose: () => void; /** Somebody who sees nothing yet. */ onAdded: (user: string, role: Role) => void }) {
+export default function AddPeopleDialog({ slug, onClose, onAdded }: { slug: string; onClose: () => void; /** Somebody who sees nothing yet. */ onAdded: (user: string, role: Role) => void }) {
   const { busy, send } = useAccessChange();
   const [link, setLink] = useState<{ email: string; url: string } | null>(null);
   const [role, setRole] = useState<string>("reader");
@@ -43,9 +43,8 @@ export default function AddPeopleDialog({ slug, invites, onClose, onAdded }: { s
   const [repositories, setRepositories] = useState<Loaded<string[]> | null>(null);
   const [asked, setAsked] = useState(0);
   // An ID adds at once, and the repositories are the next question.
-  const asks = invites && role !== "admin" && !who.trim().startsWith("usr_");
+  const asks = role !== "admin" && !who.trim().startsWith("usr_");
   useEffect(() => {
-    if (!invites) return;
     const stop = new AbortController();
     const names: string[] = [];
     every<Repositories>(`/api/v1/tenants/${encodeURIComponent(slug)}/repos`, stop.signal, ({ repos }) => names.push(...repos.map(({ name }) => name))).then(
@@ -53,19 +52,18 @@ export default function AddPeopleDialog({ slug, invites, onClose, onAdded }: { s
       () => {},
     );
     return () => stop.abort();
-  }, [slug, invites, asked]);
+  }, [slug, asked]);
   const none = repositories?.ok === true && !repositories.value.length;
   const sees = role === "admin" ? "" : opens === "none" || none ? " They see no repository until you give them one under Members." : opens === "all" ? " They see every repository there is when they join." : ` They see ${chosen.size === 1 ? [...chosen][0] : count(chosen.size, "repository", "repositories")} as soon as they join.`;
   const { form, problems } = useForm(async ({ who = "", role = "" }): Promise<Record<string, string | undefined> | void> => {
     const text = who.trim();
-    if (!text) return { who: invites ? "Enter an email address or a user ID." : "Enter the person's user ID." };
+    if (!text) return { who: "Enter an email address or a user ID." };
     if (text.startsWith("usr_")) {
       if (!USER.test(text)) return { who: "Part of this ID is missing. The person can copy all of it from their account page." };
       const result = await send("add", memberPath(slug, text), { method: "PUT", body: { role } }, role === "admin" ? "Added as an administrator." : undefined);
       if (result.ok) return role === "admin" ? onClose() : onAdded(text, role as Role);
       return result.error.status === 404 ? { who: "No active account has this ID." } : { form: why(result.error) };
     }
-    if (!invites) return { who: "This is not a user ID. It starts with usr_ and is on the person's account page." };
     const wrong = emailProblem(text);
     if (wrong) return { who: text.includes("@") ? wrong : "Enter a whole email address or a user ID. A name is not enough, because Sentinel does not tell who has an account." };
     if (asks && !none && opens === "chosen" && !chosen.size) return { repositories: "Choose a repository, or say that they get none yet." };
@@ -98,9 +96,8 @@ export default function AddPeopleDialog({ slug, invites, onClose, onAdded }: { s
         <form {...form} className="flex flex-col gap-4">
           <DialogHeader>
             <DialogTitle>Add people to {slug}</DialogTitle>
-            {invites ? null : <DialogDescription>GitHub is connected here, so there are no invitations by email. The person signs in once, then gives you their ID.</DialogDescription>}
           </DialogHeader>
-          <Field label={invites ? "Email address or user ID" : "User ID"} hint={invites ? "An address gets an invitation. An ID, from the person's account page, adds them at once." : "It is on the person's account page."} error={problems.who}>
+          <Field label="Email address or user ID" hint="An address gets an invitation. An ID, from the person's account page, adds them at once." error={problems.who}>
             {(wiring) => <Input {...wiring} name="who" value={who} onChange={(event) => setWho(event.target.value)} autoComplete="off" autoCapitalize="none" spellCheck={false} />}
           </Field>
           <Choices legend="Role" name="role" options={ROLES} chosen={role} onChoose={setRole} />

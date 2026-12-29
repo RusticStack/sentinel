@@ -308,6 +308,17 @@ pub fn install_url(web: &str, slug: &str, state: Option<&str>) -> String {
     out
 }
 
+/// The same page for one account. docs.github.com/en/apps/creating-github-apps/about-creating-github-apps/migrating-oauth-apps-to-github-apps:
+/// `suggested_target_id` is "the ID of the user or organization that is installing your GitHub App".
+pub fn install_url_on(web: &str, slug: &str, account: u64, state: &str) -> String {
+    let mut out = format!(
+        "{}/apps/{slug}/installations/new/permissions?suggested_target_id={account}&state=",
+        web.trim_end_matches('/')
+    );
+    push_query_value(&mut out, state);
+    out
+}
+
 /// A code GitHub hands back: a short opaque token. Anything else never reaches a URL path.
 pub fn valid_code(code: &str) -> bool {
     !code.is_empty()
