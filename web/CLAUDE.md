@@ -24,7 +24,7 @@ Next.js 16.5 with React 19.3, Tailwind 4 and parts of shadcn/ui on UI SDK. `docs
 ## What costs time when it is not known
 
 - A file with "use client" that takes one helper from a large module brings all of it to every page that uses it. `pnpm budget --files` shows the parts. Raise a limit only with a reason.
-- Colours, sizes and corners exist only as tokens (`src/app/globals.css`); Tailwind's own palette is gone. A page is at most 1680 px wide, everywhere, by the shell; only a log takes more, with `data-wide`.
+- Colours, sizes and corners exist only as tokens (`src/app/globals.css`); Tailwind's own palette is gone. A page begins at the sidebar and is at most 2400 px wide, by the shell; only a log takes more, with `data-wide`. From 1920 px on (`3xl:`) a page gives the width a use: the overview has three columns, a run in a list its reason beside the title, a table one column that takes the rest.
 - The server does not know the reader's zone at the first visit. Times go through `Ago`, `Elapsed` and `useZone`; anything else differs between server and browser.
 - Text of a commit, a branch, a job or a log is hostile and can be of any length.
 - Members of one organization must not notice that another exists: no totals, names or gaps that would be different without it. Only the platform's pages say more.

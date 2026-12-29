@@ -477,6 +477,14 @@ test("a job that waits names the workers that could take it", async ({ page }) =
   await expect(page.getByRole("region", { name: "Workers for lint" })).toBeVisible();
 });
 
+test("a run that waits says why before anybody opens a job", async ({ page, fake }) => {
+  await fake("ugly");
+  await page.goto(`/runs/${UGLY.waiting}`);
+  const why = page.getByRole("region", { name: "Why image waits" });
+  await expect(why).toContainText("no worker has the labels machine-room-2-with-the-signing-hardware or release");
+  await expect(why.getByRole("region", { name: "Workers for image" })).toBeVisible();
+});
+
 test("one job of a run is canceled where its log is", async ({ page, fake }) => {
   await page.goto(`/runs/${LIVE}`);
   const dialog = page.getByRole("alertdialog", { name: "Cancel test?" });

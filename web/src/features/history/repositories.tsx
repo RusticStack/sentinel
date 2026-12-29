@@ -16,7 +16,7 @@ const MOST = 100;
 const nameOf = ({ repository }: RepositorySummary) => `${repository.tenant}/${repository.name}`;
 
 const COLUMNS: Column<RepositorySummary>[] = [
-  { head: "Repository", cell: (of) => <Link href={durationsHref({ repo: nameOf(of) })} title={nameOf(of)} className="block truncate hover:underline">{nameOf(of)}</Link> },
+  { head: "Repository", width: "3xl:w-[28rem]", cell: (of) => <Link href={durationsHref({ repo: nameOf(of) })} title={nameOf(of)} className="block truncate hover:underline">{nameOf(of)}</Link> },
   { head: "A run takes", width: "w-32", align: "end", phone: "side", cell: ({ usual_ms }) => (usual_ms === null ? <span className="text-faint" title="Too few runs passed">{NONE}</span> : duration(usual_ms)) },
   {
     head: "Than the week before",
@@ -29,7 +29,7 @@ const COLUMNS: Column<RepositorySummary>[] = [
       return isSlower({ ...of, usual_ms: of.usual_ms! + by, change_ms: by }) ? `${duration(by)} shorter` : <span className="text-faint">About the same</span>;
     },
   },
-  { head: "Median of each day", width: "w-48", priority: 2, phone: "off", cell: (of) => <StepLine days={of.days} slower={isSlower(of)} /> },
+  { head: "Median of each day", width: "w-48 3xl:w-auto", priority: 2, phone: "off", cell: (of) => <StepLine days={of.days} slower={isSlower(of)} /> },
   {
     head: "Passed in two weeks",
     width: "w-44",

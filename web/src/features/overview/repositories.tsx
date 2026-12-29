@@ -1,22 +1,53 @@
+import type { CSSProperties, ReactNode } from "react";
 import type { RepositoriesSummary, RepositorySummary } from "@/api/types";
 import { StateGlyph } from "@/components/state";
-import { passedOf, Stems, StepLine } from "@/components/time/stems";
+import { passedOf, Stems } from "@/components/time/stems";
 import { Ago } from "@/components/time/elapsed";
 import { Link } from "@/components/ui/link";
-import { clock, count, percent } from "@/lib/format";
+import { clock, percent } from "@/lib/format";
 import { ALL_REPOSITORIES, repositoryHref } from "@/lib/routes";
 import { stateLabel } from "@/lib/states";
 import { cn } from "@/lib/utils";
 import { by } from "./by";
 import { isSlower } from "./needs";
 
-/** The runs stand beside the name on any width. What is left over goes to the end, where every list says when. */
-const COLUMNS = "lg:grid-cols-[14px_minmax(0,16rem)_minmax(0,1fr)_3.25rem_7.5rem_4rem_3.25rem] xl:grid-cols-[14px_minmax(0,16rem)_minmax(0,22rem)_3.25rem_7.5rem_4rem_3.25rem_minmax(6.5rem,1fr)]";
+/** Which columns say something about any of the rows. One that is empty for all of them is not there. */
+interface Shown {
+  usual: boolean;
+  change: boolean;
+}
+const shownOf = (of: RepositorySummary[]): Shown => ({ usual: of.some(({ usual_ms }) => usual_ms !== null), change: of.some(({ change_ms }) => change_ms !== null) });
+
+/** By the room the list has, not the window: beside the runs it has less than under them. */
+const GRID = "grid items-center gap-x-3 px-(--gutter) @xl:grid-cols-(--some) @xl:gap-x-4 @4xl:grid-cols-(--all) @min-[100rem]:pr-[calc(100%-96rem)]";
+
+/** What the rows and their heads stand in. */
+export function RepositoryRows({ of, children }: { /** All of them, also of other parts. */ of: RepositorySummary[]; children: (shown: Shown) => ReactNode }) {
+  const shown = shownOf(of);
+  const pace = `${shown.usual ? " 3.25rem" : ""}${shown.change ? " 3.75rem" : ""}`;
+  return (
+    <div className="@container" style={{ "--some": `14px minmax(0,1fr) 10rem${pace}`, "--all": `14px minmax(0,20rem) minmax(8rem,1fr) 3rem${pace} 6.5rem` } as CSSProperties}>
+      <div aria-hidden="true" className={cn(GRID, "h-7 border-t bg-well text-2xs text-faint @max-xl:hidden")}>
+        <span className="col-start-2">Default branch</span>
+        <span className="flex justify-between">
+          <span>60 runs ago</span>
+          <span>Now</span>
+        </span>
+        <span className="text-right @max-4xl:hidden">Passed</span>
+        {shown.usual ? <span className="text-right">Usual</span> : null}
+        {shown.change ? <span className="text-right">Change</span> : null}
+        <span className="text-right @max-4xl:hidden">Last run</span>
+      </div>
+      {children(shown)}
+    </div>
+  );
+}
 
 /** How the default branch of each does, and whether it is getting slower. */
 export function Repositories({ of: { repositories, total } }: { of: RepositoriesSummary }) {
+  const mixed = repositories.some(({ repository }) => repository.tenant !== repositories[0]!.repository.tenant);
   return (
-    <section aria-label="Repositories" className="border-t">
+    <section aria-label="Repositories">
       <div className="flex min-h-10 items-center justify-between gap-4 px-(--gutter)">
         <h2 className="text-sm font-medium">Repositories</h2>
         {total > repositories.length ? (
@@ -25,61 +56,50 @@ export function Repositories({ of: { repositories, total } }: { of: Repositories
           </Link>
         ) : null}
       </div>
-      <Heads />
-      <ul className="pb-4">
-        <Rows of={repositories} mixed={isMixed(repositories)} />
-      </ul>
+      <RepositoryRows of={repositories}>
+        {(shown) => (
+          <ul className="pb-4">
+            <Rows of={repositories} mixed={mixed} shown={shown} />
+          </ul>
+        )}
+      </RepositoryRows>
     </section>
   );
 }
 
-/** Of several organizations, so each says whose it is. */
-export const isMixed = (repositories: RepositorySummary[]) => repositories.some(({ repository }) => repository.tenant !== repositories[0]!.repository.tenant);
+export const Rows = ({ of, mixed, shown }: { of: RepositorySummary[]; /** Of several organizations, so each says whose it is. */ mixed: boolean; shown: Shown }) => of.map((each) => <Row key={each.id} of={each} mixed={mixed} shown={shown} />);
 
-export const Rows = ({ of, mixed }: { of: RepositorySummary[]; mixed: boolean }) => of.map((each) => <Row key={each.id} of={each} mixed={mixed} />);
-
-export const Heads = () => (
-      <div aria-hidden="true" className={cn("grid h-7 items-center gap-x-4 border-t bg-well px-(--gutter) text-2xs text-faint max-lg:hidden", COLUMNS)}>
-        <span className="col-start-2">Default branch</span>
-        <span className="flex justify-between">
-          <span>60 runs ago</span>
-          <span>Now</span>
-        </span>
-        <span className="text-right">Usual</span>
-        <span>14 days</span>
-        <span className="text-right">Change</span>
-        <span className="text-right">Passed</span>
-        <span className="text-right max-xl:hidden">Last run</span>
-      </div>
-);
-
-function Row({ of, mixed }: { of: RepositorySummary; mixed: boolean }) {
-  const { repository, branch, state, usual_ms, change_ms, results, days, last_run_ms } = of;
+function Row({ of, mixed, shown }: { of: RepositorySummary; mixed: boolean; shown: Shown }) {
+  const { repository, branch, state, usual_ms, change_ms, results, last_run_ms } = of;
   const full = `${repository.tenant}/${repository.name}`;
   const passed = passedOf(results);
   const slower = isSlower(of);
   return (
     <li className="border-t last:border-b hover:bg-muted">
-      <Link href={repositoryHref(of.id)} title={full} className={cn("grid grid-cols-[14px_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 px-(--gutter) py-2.5 focus-visible:outline-offset-[-2px] lg:h-11 lg:gap-x-4 lg:py-0", COLUMNS)}>
+      <Link href={repositoryHref(of.id)} title={branch ? `${full}, ${branch}` : full} className={cn(GRID, "grid-cols-[14px_minmax(0,1fr)_auto] gap-y-1.5 py-2.5 focus-visible:outline-offset-[-2px] @xl:h-11 @xl:py-0")}>
         {state ? <StateGlyph state={state} label={stateLabel(state)} /> : <span className="mx-auto size-1 rounded-full bg-trace-dim" />}
-        <span className="flex min-w-0 items-baseline gap-1.5">
-          <span className="shrink truncate font-medium">
+        {/* A branch that does not fit beside the name goes to a second line, which nobody sees: a letter of it says nothing. */}
+        <span className="flex h-5 min-w-0 flex-wrap items-baseline gap-x-1.5 overflow-hidden leading-5">
+          <span className="max-w-full truncate font-medium">
             {mixed ? <span className="font-normal text-muted-foreground">{repository.tenant}/</span> : null}
             {repository.name}
           </span>
-          {branch ? <span className="min-w-0 shrink-[9] truncate text-xs text-faint">{branch}</span> : null}
+          {branch ? <span className="max-w-full truncate text-xs text-faint">{branch}</span> : null}
         </span>
-        {results.length ? <Stems results={results} className="max-lg:order-last max-lg:col-span-3" /> : <span className="text-xs text-faint max-lg:order-last max-lg:col-span-3 max-lg:pl-6.5">No finished run yet</span>}
-        <span className="text-right text-xs">
-          <span className="sr-only">usually </span>
-          {usual_ms === null ? <span className="text-faint">—</span> : clock(usual_ms)}
+        {results.length ? <Stems results={results} className="@max-xl:order-last @max-xl:col-span-3" /> : <span className="text-xs text-faint @max-xl:order-last @max-xl:col-span-3 @max-xl:pl-6.5">No finished run yet</span>}
+        <span className="text-right text-xs text-faint @max-4xl:hidden">{passed === null ? null : percent(passed)}</span>
+        <span className={cn("text-right text-xs", !shown.usual && "@xl:hidden")}>
+          {usual_ms === null ? null : (
+            <>
+              <span className="sr-only">usually </span>
+              {clock(usual_ms)}
+            </>
+          )}
           {/* Where there is no column for it, and only when it says something. */}
-          {slower ? <span className="ml-2 text-warn lg:hidden">{by(change_ms!)}</span> : null}
+          {slower ? <span className="ml-2 text-warn @xl:hidden">{by(change_ms!)}</span> : null}
         </span>
-        <StepLine days={days} slower={slower} className="max-lg:hidden" />
-        <span className={cn("text-right text-xs max-lg:hidden", slower ? "text-warn" : "text-faint")}>{change_ms === null ? "—" : by(change_ms)}</span>
-        <span className="text-right text-xs text-faint max-lg:hidden">{passed === null ? "—" : percent(passed)}</span>
-        <span className="truncate text-right text-xs text-muted-foreground max-xl:hidden">{last_run_ms === null ? "—" : <Ago ms={last_run_ms} />}</span>
+        {shown.change ? <span className={cn("text-right text-xs @max-xl:hidden", slower ? "text-warn" : "text-faint")}>{change_ms === null ? null : by(change_ms)}</span> : null}
+        <span className="truncate text-right text-xs text-muted-foreground @max-4xl:hidden">{last_run_ms === null ? null : <Ago ms={last_run_ms} />}</span>
       </Link>
     </li>
   );

@@ -1,9 +1,9 @@
-import { WithRail } from "@/components/page/layouts";
+import { Board } from "@/components/page/layouts";
 import { Skeleton } from "@/components/ui/skeleton";
 
 const Bars = ({ widths }: { widths: string[] }) =>
   widths.map((width) => (
-    <div key={width} className="flex h-14.5 flex-col justify-center gap-2 border-t px-(--gutter) pl-[calc(var(--gutter)+26px)]">
+    <div key={width} className="flex h-14.5 flex-col justify-center gap-2 not-first:border-t px-(--gutter) pl-[calc(var(--gutter)+26px)]">
       <span style={{ width }}>
         <Skeleton className="h-3.5 w-full" />
       </span>
@@ -16,8 +16,13 @@ export const OverviewSkeleton = () => (
   <div role="status">
     <span className="sr-only">Reading what goes on</span>
     <div aria-hidden="true" className="-mt-px">
-      <WithRail
-        layout="dashboard"
+      <Board
+        head={
+          <div className="px-(--gutter) pt-6 pb-5">
+            <Skeleton className="h-6 w-3/5" />
+          </div>
+        }
+        below={<Bars widths={["40%", "32%", "46%", "37%"]} />}
         rail={
           <>
             <div className="h-37 px-(--gutter) pt-3">
@@ -32,11 +37,8 @@ export const OverviewSkeleton = () => (
           </>
         }
       >
-        <div className="px-(--gutter) pt-6 pb-5">
-          <Skeleton className="h-6 w-3/5" />
-        </div>
         <Bars widths={["52%", "38%", "61%", "44%", "57%", "35%"]} />
-      </WithRail>
+      </Board>
     </div>
   </div>
 );

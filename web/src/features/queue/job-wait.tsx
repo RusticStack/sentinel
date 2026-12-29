@@ -21,6 +21,8 @@ import { fitsOf, kindOf, type Size } from "./fits";
 import { ReasonText } from "./reason-text";
 
 const MOST_WORKERS = 10;
+/** Where the reason is a part of a page and not the page. */
+const FEW_WORKERS = 3;
 const TOPICS: readonly Topic[] = ["queue", "workers"];
 const PARTS: (keyof Work)[] = ["queue", "workers"];
 const ABOUT_WORKERS = ["no_worker", "arch_mismatch", "label_missing", "runtime_missing", "no_matching_worker", "disk_short", "worker_offline", "capacity", "free_worker", "own_jobs", "drain", "held_off", "fairness_hold", "locality_wait", "ready"];
@@ -28,7 +30,7 @@ const ABOUT_WORKERS = ["no_worker", "arch_mismatch", "label_missing", "runtime_m
 const needsOf = (parts: string[]) => (parts.length > 1 ? `${parts.slice(0, -1).join(", ")}, and ${parts.at(-1)}` : parts[0]);
 
 /** Why a job waits, and which worker would do. For the page of its run, and only while no worker has the job. */
-export function JobWait({ job, tenant, pipeline }: { job: Pick<Job, "id" | "name">; /** The organization of its repository. */ tenant: string; pipeline: Pipeline | null }) {
+export function JobWait({ job, tenant, pipeline, short }: { job: Pick<Job, "id" | "name">; /** The organization of its repository. */ tenant: string; pipeline: Pipeline | null; /** Only the workers that come nearest. */ short?: boolean }) {
   const [work, setWork] = useState<Loaded<Work> | null>(null);
   const [at] = useState(() => Date.now());
   const path = workPath(PARTS, { one: tenant, slugs: [tenant] });
@@ -64,17 +66,17 @@ export function JobWait({ job, tenant, pipeline }: { job: Pick<Job, "id" | "name
         <ReasonText of={reason} />.
       </p>
       {needs && ABOUT_WORKERS.includes(reason.code) ? (
-        <WorkersFor lists={(work.value.workers ?? []).flatMap((answer) => (answer.ok ? [answer.value] : []))} name={job.name} needs={{ cpu_millis: needs.cpu_millis, memory_bytes: needs.memory_bytes, disk_bytes: typeof needs.disk_bytes === "number" ? needs.disk_bytes : undefined }} reason={reason} />
+        <WorkersFor lists={(work.value.workers ?? []).flatMap((answer) => (answer.ok ? [answer.value] : []))} name={job.name} needs={{ cpu_millis: needs.cpu_millis, memory_bytes: needs.memory_bytes, disk_bytes: typeof needs.disk_bytes === "number" ? needs.disk_bytes : undefined }} reason={reason} most={short ? FEW_WORKERS : undefined} />
       ) : null}
     </>
   );
 }
 
-export function WorkersFor({ lists, name, needs, reason }: { lists: Workers[]; name: string; needs: Size; reason: WaitReason }) {
+export function WorkersFor({ lists, name, needs, reason, most = MOST_WORKERS }: { lists: Workers[]; name: string; needs: Size; reason: WaitReason; most?: number }) {
   const machines = merge(lists, null, null);
   const all = machines.flatMap(({ work }) => (work ? [work] : []));
   const fits = fitsOf(all, needs, reason, machines.some(({ poolKind }) => poolKind !== null));
-  const shown = fits.slice(0, MOST_WORKERS);
+  const shown = fits.slice(0, most);
   const largest = Math.max(needs.cpu_millis, ...shown.map(({ worker }) => worker.capacity?.cpu_millis ?? 0));
   return (
     <section aria-label={`Workers for ${name}`} className="border-t">
