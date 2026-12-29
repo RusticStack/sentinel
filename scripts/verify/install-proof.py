@@ -952,6 +952,11 @@ services:
     def quick(self, isolation="container", command="uname -r && echo it ran", labels=""):
         return self.wait(self.push(self.pipeline(isolation, labels, command), command))
 
+    def beside_job(self, labels: str, first: str):
+        services = f"    services:\n      web: {{image: {self.args.images}/busybox:1, command: httpd -f -p 8080, ready: nc -z localhost 8080}}\n    steps:"
+        run = self.wait(self.push(self.pipeline("container", labels, f"{first}nc -z web 8080 && echo reached the service").replace("    steps:", services), "a service"))
+        self.show(f"a job with a service, {'with' if labels else 'without'} the network", run["state"] == "passed", self.ended(run))
+
     def network(self):
         w = self.worker
         reach = "wget -q -O /dev/null https://index.crates.io/config.json"
@@ -959,11 +964,13 @@ services:
         for kind in kinds:
             run = self.quick(kind, f"{reach} && echo reached", self.EGRESS)
             self.show(f"a job with the network, in a {kind}", run["state"] == "passed", self.ended(run))
+        self.beside_job(self.EGRESS, f"{reach} && ")
         text = w.ok("sudo sentinel-worker job-network none")
         self.show("the owner takes the network away", "from \"egress\" to \"none\"" in text and "have no network" in text, text)
         for kind in kinds:
             run = self.quick(kind, f"if {reach}; then exit 1; fi; echo cut off")
             self.show(f"a job without the network, in a {kind}", run["state"] == "passed", self.ended(run))
+        self.beside_job("", "")
         waits = self.push(self.pipeline("container", self.EGRESS, f"{reach} && echo reached"), "waits")
         time.sleep(5)
         queue = json.dumps(self.api.call("GET", "/api/v1/queue?tenant=acme"))
