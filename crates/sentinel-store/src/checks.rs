@@ -3,7 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_core::{CheckId, DeliveryId, JobId, RepoId, RunId, TenantId, UnixMillis};
 
-use crate::{Error, Result, runs::SkipReason};
+use crate::{Error, Result, approvals::Standing, runs::SkipReason};
 
 pub const AGGREGATE_SCOPE: &str = "aggregate";
 pub const AGGREGATE_NAME: &str = "sentinel / ci";
@@ -232,6 +232,7 @@ fn job_content(
     class: Option<sentinel_core::FailureClass>,
     skip: Option<SkipReason>,
     lost: bool,
+    asks: &Asks,
     job: &str,
 ) -> (Status, Option<Conclusion>, &'static str, String) {
     use sentinel_core::JobState as S;
@@ -241,6 +242,19 @@ fn job_content(
             None,
             RUNNING_AGAIN,
             format!("job {job}: an infrastructure fault ended it, and it runs again by itself"),
+        ),
+        S::Blocked if asks.standing == Some(Standing::Waiting) => (
+            Status::Queued,
+            None,
+            WAITS_FOR_APPROVAL,
+            match &asks.ask {
+                // The summary is Markdown, and the question is whatever the pipeline says.
+                Some(ask) => format!(
+                    "job {job} waits until somebody approves it: {}",
+                    sentinel_core::text::escape_markdown(ask)
+                ),
+                None => format!("job {job} waits until somebody approves it"),
+            },
         ),
         S::Blocked | S::Queued => (
             Status::Queued,
@@ -286,6 +300,13 @@ fn job_content(
                     }
                     .to_owned(),
                 ),
+                // Who refused stays in Sentinel: the check may be public.
+                (O::Canceled, _) if asks.standing == Some(Standing::Refused) => {
+                    ("Refused", "somebody refused to let it go on".to_owned())
+                }
+                (O::Canceled, _) if asks.standing == Some(Standing::Expired) => {
+                    ("Not approved", "nobody approved it in time".to_owned())
+                }
                 (O::Canceled, _) => ("Cancelled", "cancellation was requested".to_owned()),
                 (O::TimedOut, "queue_timeout") => {
                     ("Timed out", "waited too long for a worker".to_owned())
@@ -327,6 +348,14 @@ fn job_content(
 
 /// The title while a job runs again after a fault, or is about to.
 pub const RUNNING_AGAIN: &str = "Running again";
+
+pub const WAITS_FOR_APPROVAL: &str = "Waiting for approval";
+
+/// How the question of a job stands, and what it asks while it is open.
+struct Asks {
+    standing: Option<Standing>,
+    ask: Option<String>,
+}
 
 pub const NO_WORKER_FITS: &str = "No worker fits";
 
@@ -379,14 +408,18 @@ pub fn waits_said(
 }
 
 fn aggregate_content(
-    states: impl Iterator<Item = (sentinel_core::JobState, bool)>,
+    states: impl Iterator<Item = (sentinel_core::JobState, bool, bool)>,
 ) -> Result<(Status, Option<Conclusion>, &'static str, String)> {
     use sentinel_core::{JobState, Outcome as O};
     let (mut total, mut passed, mut failed, mut skipped, mut cancelled) = (0usize, 0, 0, 0, 0);
     let mut allowed = 0usize;
     let mut again = false;
-    let state = sentinel_core::aggregate(states.map(|(state, lost)| {
+    // Blocked jobs besides those that ask wait for others, so they move only once somebody answers.
+    let (mut asking, mut moving) = (0usize, false);
+    let state = sentinel_core::aggregate(states.map(|(state, lost, asks)| {
         total += 1;
+        asking += usize::from(asks);
+        moving |= !state.is_terminal() && state != JobState::Blocked;
         again |= lost && !state.is_terminal();
         if let JobState::Terminal(outcome) = state {
             match outcome {
@@ -409,7 +442,17 @@ fn aggregate_content(
     if allowed > 0 {
         summary.push_str(&format!(" · {allowed} with allowed failures"));
     }
+    let stopped = asking > 0 && !moving;
+    if stopped {
+        summary.push_str(&format!(" · {asking} waiting for approval"));
+    }
     Ok(match state {
+        sentinel_core::RunState::Pending if stopped => {
+            (Status::Queued, None, WAITS_FOR_APPROVAL, summary)
+        }
+        sentinel_core::RunState::Active if stopped => {
+            (Status::InProgress, None, WAITS_FOR_APPROVAL, summary)
+        }
         sentinel_core::RunState::Pending if again => {
             (Status::InProgress, None, RUNNING_AGAIN, summary)
         }
@@ -556,7 +599,8 @@ pub fn record_run(
     };
     let rows = tx
         .prepare_cached(
-            "SELECT id, name, state_code, failure_class, skip, lost_reruns > 0 FROM jobs
+            "SELECT id, name, state_code, failure_class, skip, lost_reruns > 0, approval,
+                CASE approval WHEN 2 THEN (SELECT ask FROM approvals WHERE job_id = jobs.id) END FROM jobs
              WHERE run_id = ?1 AND tenant_id = ?2 ORDER BY spec_index",
         )?
         .query_map(params![run.as_bytes(), tenant.as_bytes()], |r| {
@@ -591,9 +635,10 @@ pub fn aggregate_name(pipeline: Option<&str>) -> String {
     sentinel_pipeline::compile::aggregate_check_name(pipeline)
 }
 
-fn state_and_lost(row: &rusqlite::Row<'_>) -> Result<(sentinel_core::JobState, bool)> {
+/// The state of a job, whether it was lost before, and whether it waits for an approval.
+fn standing(row: &rusqlite::Row<'_>) -> Result<(sentinel_core::JobState, bool, bool)> {
     let state = crate::codec::decode_state(row.get(0)?).ok_or(Error::Corrupt("state_code"))?;
-    Ok((state, row.get(1)?))
+    Ok((state, row.get(1)?, row.get(2)?))
 }
 
 fn record_aggregate(
@@ -604,12 +649,12 @@ fn record_aggregate(
     now: UnixMillis,
 ) -> Result<usize> {
     let mut stmt = tx.prepare_cached(
-        "SELECT state_code, lost_reruns > 0 FROM jobs WHERE run_id = ?1 AND tenant_id = ?2",
+        "SELECT state_code, lost_reruns > 0, approval = 2 FROM jobs WHERE run_id = ?1 AND tenant_id = ?2",
     )?;
     let mut rows = stmt.query(params![run.as_bytes(), tenant.as_bytes()])?;
     let mut fault = None;
     let content = aggregate_content(std::iter::from_fn(|| match rows.next() {
-        Ok(Some(row)) => match state_and_lost(row) {
+        Ok(Some(row)) => match standing(row) {
             Ok(job) => Some(job),
             Err(e) => {
                 fault = Some(e);
@@ -648,8 +693,17 @@ fn record_aggregate(
     Ok(1)
 }
 
-/// The name, state, failure class and skip reason of a job, and whether it was lost before, from column `at` on.
-type JobRow = (String, i64, Option<i64>, Option<i64>, bool);
+/// The name, state, failure class and skip reason of a job, whether it was lost before, how its approval stands and what
+/// it asks, from column `at` on.
+type JobRow = (
+    String,
+    i64,
+    Option<i64>,
+    Option<i64>,
+    bool,
+    i64,
+    Option<String>,
+);
 
 fn job_row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<JobRow> {
     Ok((
@@ -658,6 +712,8 @@ fn job_row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<JobRow> {
         r.get(at + 2)?,
         r.get(at + 3)?,
         r.get(at + 4)?,
+        r.get(at + 5)?,
+        r.get(at + 6)?,
     ))
 }
 
@@ -667,15 +723,19 @@ fn upsert_job(
     run: RunId,
     job: JobId,
     facts: &RunFacts,
-    (name, state, class, skip, lost): JobRow,
+    (name, state, class, skip, lost, approval, ask): JobRow,
     now: UnixMillis,
 ) -> Result<()> {
     let state = crate::codec::decode_state(state).ok_or(Error::Corrupt("state_code"))?;
     let class = class
         .map(|code| crate::codec::decode_failure(code).ok_or(Error::Corrupt("failure_class")))
         .transpose()?;
+    let asks = Asks {
+        standing: Standing::decode(approval)?,
+        ask,
+    };
     let (status, conclusion, title, summary) =
-        job_content(state, class, SkipReason::decode(skip)?, lost, &name);
+        job_content(state, class, SkipReason::decode(skip)?, lost, &asks, &name);
     let scope = job.to_string();
     upsert(
         tx,
@@ -705,7 +765,8 @@ pub fn record_job(
 ) -> Result<()> {
     let row = tx
         .prepare_cached(
-            "SELECT run_id, name, state_code, failure_class, skip, lost_reruns > 0 FROM jobs
+            "SELECT run_id, name, state_code, failure_class, skip, lost_reruns > 0, approval,
+                CASE approval WHEN 2 THEN (SELECT ask FROM approvals WHERE job_id = jobs.id) END FROM jobs
              WHERE id = ?1 AND tenant_id = ?2",
         )?
         .query_row(params![job.as_bytes(), tenant.as_bytes()], |r| {

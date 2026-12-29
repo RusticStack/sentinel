@@ -65,6 +65,13 @@ test("jobs that waiting will not start are one entry for their run", () => {
   assert.equal(sentenceOf(needs, null, false), "Two jobs have nowhere to run");
 });
 
+test("what waits for the reader's approval comes first and is named by itself", () => {
+  const asks = { job: { id: "j", name: "deploy" }, run: { id: "r", number: 7 }, repository: { tenant: "acme", name: "app" }, ask: "Deploy?", asked_ms: 1, expires_ms: 2 };
+  const needs = needsOf(work({ approvals: { ok: true, value: { approvals: [asks] } }, mine: page(run("b", "failed", "x")) }));
+  assert.deepEqual(kinds(needs), ["approval", "failed"]);
+  assert.equal(sentenceOf(needs, null, false), "One job waits for your approval, one run failed");
+});
+
 test("a push that started no run is something to look at", () => {
   const came = { event: "push", ref: "refs/heads/main", subject: "Try it", reason: "image_unresolved", detail: "jobs.test.image: no such tag", received_ms: 1, next_attempt_ms: null };
   const needs = needsOf(work({ repositories: { ok: true, value: { repositories: [repository("r", { unstarted: came }), repository("s", { unstarted: null })], total: 2 } } }));

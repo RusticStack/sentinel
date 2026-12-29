@@ -9,7 +9,10 @@ use crate::{Error, Result};
 
 /// Entry `n` brings a database from schema `n` to schema `n + 1`, in one transaction. A change
 /// is appended here: databases have been made with what is there, so no entry ever changes.
-pub const MIGRATIONS: &[&str] = &[include_str!("migrations/001_baseline.sql")];
+pub const MIGRATIONS: &[&str] = &[
+    include_str!("migrations/001_baseline.sql"),
+    include_str!("migrations/002_approvals.sql"),
+];
 
 pub const LATEST: u32 = MIGRATIONS.len() as u32;
 
@@ -60,8 +63,10 @@ pub(crate) mod tests {
     /// The BLAKE3 hash of each entry of [`MIGRATIONS`]. Databases somewhere were made with them, so none of them changes
     /// again. To freeze a new one, add what the test prints and run the ignored test `write_a_filled_database`, which keeps
     /// a filled database of it.
-    pub(crate) const FROZEN: &[&str] =
-        &["1d13af1f5c88d2164365f1e349e2a021395536852b5c7d294b68fd1133973b76"];
+    pub(crate) const FROZEN: &[&str] = &[
+        "1d13af1f5c88d2164365f1e349e2a021395536852b5c7d294b68fd1133973b76",
+        "cfdca7d6cd8a1aa4cf94266c90786195c8d94b4487ca43b34789040d25c5fa4c",
+    ];
 
     fn hashes(migrations: &[&str]) -> Vec<String> {
         let hash = |sql: &&str| blake3::hash(sql.as_bytes()).to_hex().to_string();

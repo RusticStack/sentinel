@@ -454,6 +454,29 @@ fn the_usual_time_is_the_median_of_comparable_passed_runs_or_nothing() {
 }
 
 #[test]
+fn a_run_that_waited_for_a_person_is_compared_with_none_and_its_jobs_still_are() {
+    let mut w = world();
+    let at = |i: i64| Made {
+        at: NOON + i * HOUR,
+        ..PUSH
+    };
+    for i in 0..3 {
+        let run = w.finished(&at(i), DAY_MS, 16);
+        w.conn
+            .execute(
+                "UPDATE runs SET held = 1 WHERE id = ?1",
+                [run.as_bytes().as_slice()],
+            )
+            .unwrap();
+    }
+    let status = w.create(&at(3)).0;
+    let status = w.status(status);
+    assert_eq!(status.usual_ms, None);
+    assert!(status.jobs.iter().any(|job| job.usual_ms.is_some()));
+    assert_eq!(row(&w).usual_ms, None);
+}
+
+#[test]
 fn failed_jobs_run_again_together_each_behind_what_it_needs() {
     let mut w = world();
     let tenant = w.tenant;

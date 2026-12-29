@@ -12,6 +12,8 @@ pub enum Action {
     CancelRun = 1,
     CancelJob = 2,
     RerunJob = 3,
+    ApproveJob = 4,
+    RefuseJob = 5,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +106,8 @@ pub fn page(
             1 => Action::CancelRun,
             2 => Action::CancelJob,
             3 => Action::RerunJob,
+            4 => Action::ApproveJob,
+            5 => Action::RefuseJob,
             _ => return Err(Error::Corrupt("operation_audit.action")),
         };
         let user = user

@@ -173,11 +173,11 @@ macro_rules! repo_runs {
     };
 }
 const BRANCH_NEWEST_SQL: &str = branch_runs!(
-    "r.source_sha, r.pipeline, r.state, r.finished_ms - COALESCE(r.rerun_ms, r.created_ms), r.rerun_ms IS NULL",
+    "r.source_sha, r.pipeline, r.state, CASE r.held WHEN 0 THEN r.finished_ms - COALESCE(r.rerun_ms, r.created_ms) END, r.rerun_ms IS NULL",
     "ORDER BY p.created_ms DESC, p.run_id DESC LIMIT ?4"
 );
 const REPO_NEWEST_SQL: &str = repo_runs!(
-    "r.source_sha, r.pipeline, r.state, r.finished_ms - COALESCE(r.rerun_ms, r.created_ms), r.rerun_ms IS NULL",
+    "r.source_sha, r.pipeline, r.state, CASE r.held WHEN 0 THEN r.finished_ms - COALESCE(r.rerun_ms, r.created_ms) END, r.rerun_ms IS NULL",
     "ORDER BY r.created_ms DESC, r.id DESC LIMIT ?4"
 );
 /// The branches of the newest runs.
@@ -193,11 +193,11 @@ const RECENT_BRANCHES: usize = 32;
 /// How long a branch that is not run again goes on speaking for a repository without a known default branch.
 const RECENT_MS: i64 = 7 * DAY_MS;
 const BRANCH_DAY_SQL: &str = branch_runs!(
-    "r.pipeline, r.state, r.finished_ms - r.created_ms, r.rerun_ms IS NULL",
+    "r.pipeline, r.state, CASE r.held WHEN 0 THEN r.finished_ms - r.created_ms END, r.rerun_ms IS NULL",
     "AND p.created_ms >= ?4 AND p.created_ms < ?5"
 );
 const REPO_DAY_SQL: &str = repo_runs!(
-    "r.pipeline, r.state, r.finished_ms - r.created_ms, r.rerun_ms IS NULL",
+    "r.pipeline, r.state, CASE r.held WHEN 0 THEN r.finished_ms - r.created_ms END, r.rerun_ms IS NULL",
     "AND r.created_ms >= ?4 AND r.created_ms < ?5"
 );
 

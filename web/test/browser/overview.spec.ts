@@ -285,3 +285,19 @@ test("on a very wide screen a page begins at the sidebar and ends before the win
   await page.goto(`/runs/${FAILED}`);
   expect((await box("#main")).width).toBe(3440 - 232 - 8);
 });
+
+test("what waits for the reader's approval comes first on the overview, and is marked in the lists", async ({ page, fake }) => {
+  await fake("calm");
+  await page.goto("/");
+  await fake("reset");
+  await fake("approval", { rests: true });
+  const first = page.getByRole("list", { name: "Needs you" }).getByRole("listitem").first();
+  await expect(first).toContainText("Deploy to production?", { timeout: 15_000 });
+  await expect(page.locator(heading).first()).toHaveText(/^One job waits for your approval/);
+  // It is said once: nothing of it runs.
+  await expect(page.locator("main li[data-run]").filter({ hasText: "Waits for approval" })).toHaveCount(0);
+  await first.getByRole("link").click();
+  await expect(page.getByRole("region", { name: "Waits for approval" })).toBeVisible();
+  await page.goto("/runs");
+  await expect(page.locator("main li[data-run]").filter({ hasText: "Waits for approval" })).toContainText("#899");
+});

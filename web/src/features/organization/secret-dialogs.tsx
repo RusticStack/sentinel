@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
-import type { AllowedRepositories, Secret, SecretBinding } from "@/api/administration";
+import type { AllowedRepositories, Secret, SecretApproval, SecretBinding } from "@/api/administration";
 import { every } from "@/api/every";
 import { type Loaded, loaded } from "@/api/loaded";
 import { BusyButton } from "@/components/form/busy-button";
@@ -21,14 +21,15 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { JobFields, readJob, useKnownJobs } from "./secret-job-fields";
 import { count } from "@/lib/format";
-import { bindingPath, MOVED, once, receiver, secretPath } from "./secret-paths";
+import { bindingPath, MOVED, once, receiver, RULES, secretPath } from "./secret-paths";
 import { expectedVersion, nameProblem, valueProblem } from "./secret-rules";
 
 export type SecretQuestion =
   | { of: "set"; /** The one whose value is replaced; without it, a new one. */ name?: string }
   | { of: "jobs"; name: string; shared: boolean }
   | { of: "shared" }
-  | { of: "repositories"; name: string };
+  | { of: "repositories"; name: string }
+  | { of: "approval"; name: string };
 
 interface SecretDialogProps {
   slug: string;
@@ -49,7 +50,7 @@ export default function SecretDialogs({ asked, ...props }: SecretDialogProps & {
   return (
     <Dialog open onOpenChange={(open) => open || onClose()}>
       <DialogContent>
-        {asked.of === "set" ? <SetSecret {...props} replaces={asked.name} /> : asked.of === "repositories" ? <Repositories {...props} name={asked.name} /> : repo === null ? null : asked.of === "jobs" ? <Jobs key={asked.name} {...props} repo={repo} name={asked.name} from={asked.shared} /> : <UseShared {...props} repo={repo} />}
+        {asked.of === "set" ? <SetSecret {...props} replaces={asked.name} /> : asked.of === "repositories" ? <Repositories {...props} name={asked.name} /> : asked.of === "approval" ? <Rule {...props} name={asked.name} /> : repo === null ? null : asked.of === "jobs" ? <Jobs key={asked.name} {...props} repo={repo} name={asked.name} from={asked.shared} /> : <UseShared {...props} repo={repo} />}
       </DialogContent>
     </Dialog>
   );
@@ -270,6 +271,50 @@ function Repositories({ secrets, ...props }: SecretDialogProps & { name: string 
             </BusyButton>
           </>
         )}
+      </DialogFooter>
+    </>
+  );
+}
+
+/** Who must have approved a job before it gets the secret. */
+function Rule({ slug, repo, secrets, name, onClose }: SecretDialogProps & { name: string }) {
+  const { busy, send } = useChange();
+  const now = secrets.find((each) => each.name === name && each.active)?.approval ?? "none";
+  const [rule, setRule] = useState<SecretApproval>(now);
+  const [problem, setProblem] = useState<string | null>(null);
+  async function change() {
+    if (rule === now) return onClose();
+    setProblem(null);
+    const result = await send("approval", secretPath(slug, name, repo, "/approval"), { method: "PUT", body: { approval: rule } }, `${name}: ${RULES[rule].toLowerCase()}.`);
+    if (result.ok) onClose();
+    else setProblem(result.error.status === 403 ? `Only an administrator of ${slug} can ask for less than now.` : why(result.error));
+  }
+  return (
+    <>
+      <DialogHeader>
+        <DialogTitle>Who must approve before a job gets {name}?</DialogTitle>
+        <DialogDescription>Whoever can push writes the pipeline, but not this. A job without such an approval fails before its first step.</DialogDescription>
+      </DialogHeader>
+      <Choices
+        legend="It goes to"
+        name="approval"
+        options={[
+          { value: "none", label: RULES.none, hint: "Nobody has to approve anything." },
+          { value: "admins", label: RULES.admins, hint: "The job needs an approval in its pipeline, by: admins, which is what it has unless it says otherwise." },
+          { value: "not_author", label: RULES.not_author, hint: "The job also needs not_author: true. Alone in an organization, nobody could approve your own runs." },
+        ]}
+        chosen={rule}
+        onChoose={(value) => {
+          setRule(value as SecretApproval);
+          setProblem(null);
+        }}
+      />
+      <FormProblem>{problem}</FormProblem>
+      <DialogFooter>
+        <Button onClick={onClose}>Cancel</Button>
+        <BusyButton variant="primary" busy={busy === "approval"} onClick={change}>
+          {busy === "approval" ? "Saving…" : "Save"}
+        </BusyButton>
       </DialogFooter>
     </>
   );

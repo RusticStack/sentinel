@@ -143,14 +143,22 @@ fn spec(remote: &str) -> RunSpec {
 }
 
 fn create_run(f: &mut Fixture, repo: RepoId, event: bool) -> (RunId, Vec<JobId>) {
-    let run = RunId::new();
     let remote = sources::metadata_trusted(&f.conn, repo)
         .unwrap()
         .binding
         .remote;
-    let spec = spec(&remote);
+    create_run_of(f, repo, event, &spec(&remote))
+}
+
+fn create_run_of(
+    f: &mut Fixture,
+    repo: RepoId,
+    event: bool,
+    spec: &RunSpec,
+) -> (RunId, Vec<JobId>) {
+    let run = RunId::new();
     let tx = f.conn.transaction().unwrap();
-    let jobs = runs::create_run(&tx, f.tenant, repo, run, &spec, NOW).unwrap();
+    let jobs = runs::create_run(&tx, f.tenant, repo, run, spec, NOW).unwrap();
     if event {
         provenance::insert(
             &tx,
@@ -1548,5 +1556,74 @@ fn a_failure_that_is_allowed_is_neutral_on_github_and_says_what_happened() {
         assert_eq!(check.conclusion, Some(Conclusion::Neutral));
         assert_eq!(check.title, title);
         assert!(check.summary.contains(says), "{}", check.summary);
+    }
+}
+
+#[test]
+fn a_check_says_that_its_job_waits_for_an_approval_and_not_who_refused() {
+    let mut f = fixture();
+    let yaml = format!(
+        "schema: 1\non: [push]\njobs:\n  ship:\n    image: {IMAGE}\n    approval: {{ ask: '[Deploy](https://a.example) to production?' }}\n    steps: [{{ id: s, run: 'true' }}]\n"
+    );
+    let remote = sources::metadata_trusted(&f.conn, f.repo)
+        .unwrap()
+        .binding
+        .remote;
+    let spec = RunSpec::new(
+        PinnedSource::new(&remote, SHA_B, Some(REF)).unwrap(),
+        compile_str(&yaml).unwrap(),
+    )
+    .unwrap();
+    let repo = f.repo;
+    for (approve, title) in [(Some(false), "Refused"), (None, "Not approved")] {
+        let (run, jobs) = create_run_of(&mut f, repo, true, &spec);
+        let scope = jobs[0].to_string();
+        for scope in [scope.as_str(), checks::AGGREGATE_SCOPE] {
+            let check = publication(&f, run, scope);
+            assert_eq!(check.status, checks::Status::Queued);
+            assert_eq!(check.title, checks::WAITS_FOR_APPROVAL);
+        }
+        let check = publication(&f, run, &scope);
+        assert!(
+            check
+                .summary
+                .contains(r"\[Deploy\]\(https\://a\.example\) to production?"),
+            "{check:?}"
+        );
+        assert_eq!(checks::why(&f.conn, &check).unwrap(), None);
+        let tx = f.conn.transaction().unwrap();
+        match approve {
+            Some(approve) => {
+                let answer = Some("the secret plan");
+                let asked: i64 = tx
+                    .query_row(
+                        "SELECT asked_ms FROM approvals WHERE job_id = ?1",
+                        [jobs[0].as_bytes()],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                sentinel_store::approvals::answer(
+                    &tx,
+                    f.alice,
+                    jobs[0],
+                    UnixMillis(asked),
+                    approve,
+                    answer,
+                    UnixMillis(asked + 1),
+                )
+                .unwrap()
+                .unwrap();
+            }
+            None => {
+                sentinel_store::approvals::sweep_due(&tx, UnixMillis(i64::MAX)).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        let check = publication(&f, run, &scope);
+        assert_eq!(
+            (check.title.as_str(), check.conclusion),
+            (title, Some(Conclusion::Cancelled))
+        );
+        assert!(!check.summary.contains("alice") && !check.summary.contains("secret plan"));
     }
 }

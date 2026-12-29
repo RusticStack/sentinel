@@ -1,7 +1,7 @@
 import type { Care, Work } from "@/api/aggregate.ts";
 import type { Loaded } from "@/api/loaded.ts";
 import type { Cause } from "@/components/shell/changes";
-import type { Place, RepositorySummary, RunSummary, Unstarted } from "@/api/types.ts";
+import type { Approvals, Place, RepositorySummary, RunSummary, Unstarted } from "@/api/types.ts";
 import type { QueuedJob } from "@/api/work.ts";
 import { isStuck } from "../queue/stuck.ts";
 import { differs } from "../runs/compare.ts";
@@ -12,7 +12,7 @@ import { isFailure, judgedBranch } from "../../lib/states.ts";
 
 /** What the page reads again when something of a topic changed. */
 export const PARTS: Record<Cause, (keyof Work)[]> = {
-  runs: ["active", "pending", "failed", "mine", "day"],
+  runs: ["active", "pending", "failed", "mine", "approvals", "day"],
   queue: ["queue"],
   workers: ["workers"],
   repositories: ["repositories"],
@@ -22,6 +22,7 @@ export const PARTS: Record<Cause, (keyof Work)[]> = {
 export const CAUSES = Object.keys(PARTS) as Cause[];
 
 export type Need =
+  | { kind: "approval"; key: string; of: Approvals["approvals"][number] }
   | { kind: "failed"; key: string; /** Null when only the state of its branch is known. */ run: RunSummary | null; repository: Place; branch: string | null; state: string; /** Of the run that decides, with how it began. */ by: RepositorySummary["by"]; own: boolean }
   | { kind: "stuck"; key: string; run: string; /** Null when the run is not among those in hand. */ known: RunSummary | null; jobs: { name: string; text: string }[]; age_ms: number }
   | { kind: "offline"; key: string; machines: Machine[] }
@@ -38,7 +39,7 @@ const pagesOf = (pages: (Loaded<{ runs: RunSummary[] }> | undefined)[]) => pages
 
 /** What somebody has to do something about, the most pressing first. */
 export function needsOf(work: Work): Need[] {
-  const needs: Need[] = [];
+  const needs: Need[] = (valueOf(work.approvals)?.approvals ?? []).map((of) => ({ kind: "approval", key: `approval ${of.job.id}`, of }));
   const mine = pagesOf([work.mine]);
   const failed = pagesOf(work.failed ?? []).sort((a, b) => b.created_ms - a.created_ms);
   const under = pagesOf([work.active, work.pending]);
@@ -112,14 +113,16 @@ export function sentenceOf(needs: Need[], running: { count: number; more: boolea
   const failed = needs.filter(({ kind }) => kind === "failed").length + unseen;
   const stuck = needs.filter((need) => need.kind === "stuck");
   const waiting = stuck.reduce((sum, { jobs }) => sum + jobs.length, 0);
+  const asking = needs.filter(({ kind }) => kind === "approval").length;
   const [came, tried] = [false, true].map((again) => needs.filter((need) => need.kind === "unstarted" && (need.came.next_attempt_ms !== null) === again).length) as [number, number];
-  const others = needs.length + unseen - failed - stuck.length - came - tried;
+  const others = needs.length + unseen - failed - stuck.length - came - tried - asking;
   const said = [
+    asking && `${inWords(asking)} ${asking === 1 ? "job waits" : "jobs wait"} for your approval`,
     failed && `${inWords(failed)} ${failed === 1 ? "run" : "runs"} failed`,
     waiting && `${inWords(waiting)} ${waiting === 1 ? "job has" : "jobs have"} nowhere to run`,
     came && `${inWords(came)} ${came === 1 ? "push" : "pushes"} started no run`,
     tried && `${inWords(tried)} ${tried === 1 ? "push waits" : "pushes wait"} to be tried again`,
-    !failed && !waiting && !came && !tried && others && `${inWords(others)} ${others === 1 ? "thing needs" : "things need"} a look`,
+    !asking && !failed && !waiting && !came && !tried && others && `${inWords(others)} ${others === 1 ? "thing needs" : "things need"} a look`,
   ].filter((part) => typeof part === "string");
   if (unread) said.push("not everything could be read");
   else if (!said.length) said.push("nothing needs you");

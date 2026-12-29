@@ -153,6 +153,8 @@ export interface RunSummary extends RunTimes {
   state: RunState;
   trigger: string | null;
   pipeline: string | null;
+  /** A job of it waits until somebody approves it. */
+  waits_for_approval: boolean;
   /** With `include=jobs`. */
   jobs?: JobShape[];
   /** With `include=failure`: of the first job that failed. */
@@ -193,6 +195,44 @@ export interface EarlierAttempt {
   failure?: FailureReason;
 }
 
+/** What a job asks before it goes on, and what became of it. */
+export interface Approval {
+  /** `unasked`: its turn has not come, or it ended before anybody answered. */
+  state: "unasked" | "waiting" | "approved" | "refused" | "expired";
+  /** Text of the pipeline. */
+  ask: string;
+  by: "members" | "admins";
+  not_author: boolean;
+  /** Somebody other than the author has to answer, and a machine caused the run: nobody can. */
+  author_unknown: boolean;
+  /** Names the question: an answer is for the one asked then. */
+  asked_ms: number | null;
+  /** Not for the first time. */
+  asked_again: boolean;
+  /** While it waits. */
+  expires_ms: number | null;
+  answered_ms: number | null;
+  answered_by?: Actor;
+  /** Of a refusal. */
+  reason: string | null;
+}
+
+/** The questions that the reader may answer. */
+export interface Approvals {
+  approvals: {
+    job: { id: JobId; name: string };
+    run: { id: RunId; number: number };
+    repository: Place;
+    ask: string;
+    asked_ms: number;
+    expires_ms: number;
+    /** What goes only to approved jobs and this one names. Only when asked about one run, like the next. */
+    secrets?: { name: string; approval: "admins" | "not_author" }[];
+    /** Of the run. Characters that nobody would see are written out. */
+    inputs?: { name: string; value: string }[];
+  }[];
+}
+
 export interface Job {
   id: JobId;
   name: string;
@@ -214,6 +254,7 @@ export interface Job {
   fence: number;
   outputs: Record<string, string>;
   lock_wait: string | null;
+  approval: Approval | null;
   timestamps: JobTimes;
   /** Of `attempt`. */
   worker: { id: string; name: string } | null;

@@ -19,7 +19,8 @@ import { MACHINE } from "@/features/runs/fault";
 import { causeOf, endedAs } from "@/features/runs/said";
 import { clock } from "@/lib/format";
 import { jobHref } from "@/lib/routes";
-import { hasError, stateLabel } from "@/lib/states";
+import { hasError, shownState, stateLabel } from "@/lib/states";
+import { Answered } from "./approvals";
 import { ErrorPanel } from "./error-panel";
 import { Took } from "./job-column";
 import { LastFault } from "./last-fault";
@@ -65,7 +66,7 @@ export function JobPane({ run, job, attempt, pipeline, opened, fault, onRetry, o
           )
         ) : (
           <span>
-            <StateWord state={job.state}>{stateLabel(job.state, endedAs(job))}</StateWord> <Took job={job} />
+            <StateWord state={shownState(job)}>{stateLabel(shownState(job), endedAs(job))}</StateWord> <Took job={job} />
           </span>
         )}
         {job.earlier.length ? <Attempts run={run} job={job} attempt={attempt} /> : null}
@@ -76,6 +77,7 @@ export function JobPane({ run, job, attempt, pipeline, opened, fault, onRetry, o
           </Link>
         ) : null}
       </PaneHead>
+      {job.approval && !earlier ? <Answered approval={job.approval} /> : null}
       {group ? <ErrorPanel run={run} group={group} job={job.id} pipeline={pipeline} opened={opened} /> : null}
       {earlier ? null : <LastFault job={job} />}
       {attempt === null ? (

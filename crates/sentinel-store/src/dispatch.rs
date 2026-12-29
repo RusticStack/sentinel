@@ -48,7 +48,7 @@ pub const QUEUE_TIMEOUT_MS: i64 = 6 * 60 * 60 * 1000;
 /// The steps that run after a failure may take their own time beyond that timeout.
 pub const EXECUTION_GRACE_MS: i64 =
     (10 * 60 + sentinel_pipeline::schema::AFTER_FAILURE_SECS as i64) * 1000;
-const SWEEP_BATCH: usize = 256;
+pub(crate) const SWEEP_BATCH: usize = 256;
 
 /// In thousandths of a core. A waiting job of at least this size reserves a path: a worker that could run it takes no
 /// younger, smaller job that would leave too little room for it.
@@ -559,7 +559,8 @@ const _: () = assert!(
 );
 
 /// A group is free when no other run has a job on a worker and no older run has a live one. Runs are ordered by
-/// `(created_ms, id)`, a total order, so two queued runs never wait for each other.
+/// `(created_ms, id)`, a total order, so two queued runs never wait for each other. What stands behind a question nobody
+/// has answered holds nothing.
 macro_rules! group_free_sql {
     () => {
         "(j.concurrency_group IS NULL OR NOT EXISTS (
@@ -567,6 +568,8 @@ macro_rules! group_free_sql {
              WHERE o.tenant_id = j.tenant_id AND o.repo_id = j.repo_id
                AND o.concurrency_group = j.concurrency_group
                AND o.run_id <> j.run_id AND o.state_code < 16
+               AND (o.state_code <> 0 OR NOT EXISTS (
+                    SELECT 1 FROM jobs w WHERE w.run_id = o.run_id AND w.approval = 2))
                AND (o.state_code >= 2
                     OR (ro.created_ms, ro.id)
                        < (SELECT r.created_ms, r.id FROM runs r WHERE r.id = j.run_id))))"
@@ -2451,10 +2454,11 @@ pub fn refuse(
     worker: WorkerId,
     attempt: AttemptId,
     fence: Fence,
+    class: FailureClass,
     summary: &[u8],
     now: UnixMillis,
 ) -> Result<JobState> {
-    let (event, machine) = (Event::Failed(FailureClass::Preparation), Reserved::Refused);
+    let (event, machine) = (Event::Failed(class), Reserved::Refused);
     let summary = Some(summary);
     judged(
         tx, worker, attempt, fence, event, summary, now, None, machine,
@@ -3070,7 +3074,14 @@ fn release_dependents_with(
         if event == Event::Skip {
             runs::set_skip(tx, tenant, job, why)?;
         }
-        let next = jobs::transition(tx, tenant, job, Actor::Controller, event, now)?;
+        let next = if event == Event::DependenciesSatisfied {
+            crate::approvals::proceed(tx, tenant, job, now)?
+        } else {
+            jobs::transition(tx, tenant, job, Actor::Controller, event, now)?
+        };
+        if next == JobState::Blocked {
+            continue;
+        }
         let ended_by_failure = next == JobState::Terminal(Outcome::Skipped)
             && compiled.needs.iter().any(|need| {
                 matches!(
@@ -3263,7 +3274,7 @@ macro_rules! waiting_columns {
                 j.memory_bytes, j.disk_bytes, j.cancel_requested, j.arch, j.labels,
                 j.image_digest, j.image_platform IS NOT NULL,
                 j.concurrency_group IS NOT NULL, j.pull_request, j.spec_index,
-                j.runtime, j.locks, j.name, j.lost_reruns, j.lost_worker
+                j.runtime, j.locks, j.name, j.lost_reruns, j.lost_worker, j.approval = 2
          FROM jobs j "
     };
 }
@@ -3319,6 +3330,8 @@ struct Waiting {
     /// How often the job was lost since it was last put to work, and which worker lost it last.
     lost: i64,
     lost_worker: Option<[u8; 16]>,
+    /// It asked, and nobody has answered.
+    asks: bool,
     pick: Pick,
 }
 
@@ -3346,7 +3359,7 @@ fn waiting_row(tenant: TenantId, r: &rusqlite::Row<'_>) -> rusqlite::Result<Resu
     );
     let locks = r.get::<_, i64>(17)?;
     let name = r.get(18)?;
-    let (lost, lost_worker) = (r.get(19)?, r.get(20)?);
+    let (lost, lost_worker, asks) = (r.get(19)?, r.get(20)?, r.get(21)?);
     Ok((|| {
         let job = JobId::from_bytes(job).map_err(|_| Error::Corrupt("job_id"))?;
         let run = RunId::from_bytes(run).map_err(|_| Error::Corrupt("run_id"))?;
@@ -3365,6 +3378,7 @@ fn waiting_row(tenant: TenantId, r: &rusqlite::Row<'_>) -> rusqlite::Result<Resu
             locks,
             lost,
             lost_worker,
+            asks,
             pick: Pick {
                 tenant,
                 repo,
@@ -3427,6 +3441,7 @@ impl<'c> Explainer<'c> {
 
     fn explain(&mut self, w: &Waiting) -> Result<WaitReason> {
         match decode_state(w.state).ok_or(Error::Corrupt("state_code"))? {
+            JobState::Blocked if w.asks => return Ok(WaitReason::Approval),
             JobState::Blocked => {
                 let index =
                     usize::try_from(w.pick.spec_index).map_err(|_| Error::Corrupt("spec_index"))?;
@@ -3768,7 +3783,7 @@ pub fn never_fits(
         return Ok(None);
     };
     let row = row?;
-    if row.state > READY || row.cancel {
+    if row.state > READY || row.cancel || row.asks {
         return Ok(None);
     }
     let workers = waiting::reachable(conn, tenant)?;

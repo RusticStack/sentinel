@@ -49,6 +49,7 @@ const QUIET_TABLES: &[&str] = &[
     "schedule_occurrences",
     "run_specs",
     "run_sources",
+    "approvals",
     "job_locks",
     "job_reruns",
     "resource_locks",
@@ -222,6 +223,8 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
             "created_ms",
             "reuse_fresh",
             "number",
+            // Set where a job begins to ask, which is told.
+            "held",
         ],
     ),
     (

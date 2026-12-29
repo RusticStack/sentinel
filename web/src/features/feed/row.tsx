@@ -12,22 +12,24 @@ import { runHref } from "@/lib/routes";
 import { isFailure } from "@/lib/states";
 import { cn } from "@/lib/utils";
 import { useZone } from "@/lib/zone";
-import { isUnderWay, noteOf } from "./describe";
+import { isUnderWay, noteOf, restsOnApproval } from "./describe";
 
 export function RunMark({ run, label }: { run: RunSummary; label?: boolean }) {
+  if (restsOnApproval(run)) return <StateGlyph state="approval" label={label} />;
   return run.state === "active" ? <LiveGlyph state="active" since={run.queued_ms} usual={run.usual_ms} label={label} /> : <StateGlyph state={run.state} label={label} />;
 }
 
 /** How long it took, or has been going on. Amber once it is well past the usual. */
 export function RunTime({ run, first, className }: { run: RunSummary; /** When the server read the page. */ first?: number; className?: string }) {
   const { state, queued_ms, usual_ms } = run;
-  const late = useOverTime((now) => (overUsual(now - queued_ms, usual_ms) ? 1 : 0), state === "active", first);
+  const rests = state === "pending" || restsOnApproval(run);
+  const late = useOverTime((now) => (overUsual(now - queued_ms, usual_ms) ? 1 : 0), !rests && state === "active", first);
   const took = tookOf(run);
   if (isUnderWay(run)) {
     return (
-      <span className={cn(state === "pending" ? "text-muted-foreground" : late ? "text-warn" : "text-live", className)}>
+      <span className={cn(rests ? "text-muted-foreground" : late ? "text-warn" : "text-live", className)}>
         <Elapsed since={queued_ms} />
-        <span className="sr-only">{state === "pending" ? " waiting" : late ? " so far, longer than usual" : " so far"}</span>
+        <span className="sr-only">{rests ? " waiting" : late ? " so far, longer than usual" : " so far"}</span>
       </span>
     );
   }
@@ -79,7 +81,7 @@ export const RunRow = memo(function RunRow({ run, first, mixed, wait, calm, fres
           {!why && run.pr === null && run.trigger ? ` · ${eventWords(run.trigger)}` : null}
         </>
       }
-      aside={why ? <span className={calm && isFailure(run.state) ? "text-foreground" : TONE[run.state]}>{why}</span> : null}
+      aside={why ? <span className={calm && isFailure(run.state) ? "text-foreground" : run.waits_for_approval ? "text-warn" : TONE[run.state]}>{why}</span> : null}
       end={
         <>
           <Ago ms={run.created_ms} />

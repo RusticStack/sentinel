@@ -15,6 +15,7 @@ use sentinel_store::{
     intake::{self, Delivery, MergeDelivery, PrDelivery},
     provenance::Provenance,
     runner, runs,
+    secrets::{Login, guarded_login},
 };
 
 use crate::{
@@ -1306,8 +1307,10 @@ impl Resolver {
         let mut wanted: Vec<Wanted> = Vec::new();
         // For each pipeline, the images asked for: the job, its service if it is one's, and the position in `wanted`.
         let mut asked: Vec<Vec<(usize, Option<usize>, usize)>> = Vec::with_capacity(specs.len());
+        let mut guarded: Vec<Option<String>> = Vec::with_capacity(specs.len());
         for spec in &specs {
             let mut jobs = Vec::new();
+            let mut refusal = None;
             for (index, job) in spec.pipeline.jobs.iter().enumerate() {
                 let services = spec.services[index].iter().enumerate();
                 let open: Vec<_> = std::iter::once((None, &spec.images[index]))
@@ -1318,7 +1321,15 @@ impl Resolver {
                     continue;
                 }
                 let auth = match &job.spec.registry_auth {
-                    Some(name) => self.registry_auth(repo, &job.name, name)?,
+                    Some(name) => match self.registry_auth(repo, &job.name, name)? {
+                        Login::Given(auth) => Some(auth),
+                        Login::Missing => None,
+                        Login::Guarded => {
+                            refusal = Some(guarded_login(&job.name, name));
+                            jobs.clear();
+                            break;
+                        }
+                    },
                     None => None,
                 };
                 for (service, image) in open {
@@ -1342,6 +1353,7 @@ impl Resolver {
                 }
             }
             asked.push(jobs);
+            guarded.push(refusal);
         }
         let answers = self.images.digests(&wanted);
         if patient
@@ -1363,8 +1375,7 @@ impl Resolver {
             ready: Vec::with_capacity(specs.len()),
             refused: Vec::new(),
         };
-        for (mut spec, jobs) in specs.drain(..).zip(asked) {
-            let mut refusal = None;
+        for ((mut spec, jobs), mut refusal) in specs.drain(..).zip(asked).zip(guarded) {
             for (job, service, answer) in jobs {
                 match &answers[answer] {
                     Ok(digest) => match service {
@@ -1405,9 +1416,9 @@ impl Resolver {
         repo: sentinel_core::RepoId,
         job: &str,
         name: &str,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
+    ) -> Result<Login, StoreError> {
         let Some(key) = &self.key else {
-            return Ok(None);
+            return Ok(Login::Missing);
         };
         let key = Arc::clone(key);
         let (job, name) = (job.to_owned(), name.to_owned());
