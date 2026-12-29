@@ -1391,6 +1391,32 @@ jobs:
 }
 
 #[test]
+fn a_warm_worker_that_cannot_hold_the_jobs_microvm_is_not_waited_for() {
+    use sentinel_protocol::negotiate::Capabilities as C;
+    let f = fixture();
+    let key = [0xaa_u8; 8];
+    let cold = worker(&f, f.pool, 8_000, 16 << 30, 20 << 30, &[], None, &[]);
+    worker(&f, f.pool, 8_000, 4 << 30, 20 << 30, &[], None, &[key]);
+    let vms = C::OS_LINUX
+        .union(C::ISOLATION_MICROVM)
+        .union(C::MICROVM_DEFAULT);
+    f.store
+        .writer()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE workers SET capabilities = capabilities | ?1",
+                [vms.0 as i64],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let job = single_job(4, "4GiB", "4GiB");
+    let (_, target) = run(&f, f.tenant, f.repo, &job, at(2_000));
+    let placed = place(&f, cold, f.pool, at(2_100));
+    assert_eq!(placed.unwrap().job, target[0]);
+}
+
+#[test]
 fn a_new_run_supersedes_the_live_run_it_replaces() {
     let f = fixture();
     let w = worker(&f, f.pool, 8_000, 16 << 30, 20 << 30, &[], None, &[]);

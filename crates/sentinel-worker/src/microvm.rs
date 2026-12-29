@@ -1937,7 +1937,7 @@ fn lost_by(ended: &str) -> Option<&'static str> {
             "the virtual machine around the job was killed from outside. This is not the job's fault: run it again if it may run twice",
         ),
         ("137", _) => Some(
-            "Linux ended the virtual machine around the job because it reached its memory limit on the worker. This is Sentinel's fault and not the job's, which can only fill the memory inside: run it again if it may run twice",
+            "Linux ended the virtual machine around the job because memory ran out on the worker. This is Sentinel's fault and not the job's, which can only fill the memory inside: run it again if it may run twice",
         ),
         _ => None,
     }
@@ -4115,7 +4115,7 @@ mod tests {
 
     #[test]
     fn only_a_vmm_that_was_killed_is_one_that_was_lost() {
-        assert!(lost_by("137 1\n").unwrap().contains("memory limit"));
+        assert!(lost_by("137 1\n").unwrap().contains("memory ran out"));
         assert!(lost_by("137 0\n").unwrap().contains("from outside"));
         // Shut down by the guest, ended by an error of its own, and stopped.
         for own in ["0 0", "1 0", "148 0", "143 0", "0 2", ""] {
