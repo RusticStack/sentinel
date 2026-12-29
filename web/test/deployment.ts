@@ -285,16 +285,6 @@ mirror = "https://downloads.example.invalid"
     await picture("overview-calm");
   });
 
-  await step("the list of runs follows a push from its start to its failure", async () => {
-    await page.goto("/runs");
-    await expect(page.getByRole("link", { name: "Push to main" }).first()).toBeVisible();
-    push("round-totals", "Round totals down", { ".sentinel.yml": FAILS });
-    await expect(page.getByRole("link", { name: "Push to round-totals" }).first()).toBeVisible({ timeout: 30_000 });
-    await settled("round-totals", "failed");
-    await expect(page.locator("main").getByText(/a half cent is the customer's/).first()).toBeVisible({ timeout: 30_000 });
-    await picture("runs");
-  });
-
   await step("pages of one organization follow it while another is chosen, and those of the other hear nothing", async () => {
     // By the same calls as the dialogs of the platform and of the members, which have tests of their own.
     const { user, csrf } = (await json(context, "/api/v1/me")) as { user: string; csrf: string };
@@ -323,7 +313,7 @@ mirror = "https://downloads.example.invalid"
     })().catch((error) => until.signal.aborted || Promise.reject(error));
     await page.waitForTimeout(1_000);
     const before = heard.join("");
-    push("beside", "Build beside another organization", { ".sentinel.yml": PASSES });
+    push("beside", "Build beside another organization", { ".sentinel.yml": PASSES, "beside.txt": "beside\n" });
     const row = (of: Page) => of.locator("main [data-run]").filter({ hasText: "Push to beside" });
     for (const each of [repository, list]) {
       // A page behind another one lets go of its stream.
@@ -332,13 +322,24 @@ mirror = "https://downloads.example.invalid"
     }
     await settled("beside", "passed");
     for (const each of [repository, list]) await expect(row(each).getByRole("img", { name: "Passed" })).toBeVisible({ timeout: 10_000 });
-    await expect(elsewhere.locator("main")).not.toHaveText(/acme|ledger|Push to/, { useInnerText: true });
+    await expect(elsewhere.locator("main").getByText("No runs yet")).toBeVisible();
+    await expect(elsewhere.locator("body")).not.toHaveText(/acme|ledger/, { useInnerText: true });
     until.abort();
     await listening;
     // Only the signs of life, which come without anything having happened.
     const news = heard.join("").slice(before.length);
     expect(news.split("\n").filter((line) => line && !line.startsWith(":"))).toEqual([]);
     await other.close();
+  });
+
+  await step("the list of runs follows a push from its start to its failure", async () => {
+    await page.goto("/runs");
+    await expect(page.getByRole("link", { name: "Push to main" }).first()).toBeVisible();
+    push("round-totals", "Round totals down", { ".sentinel.yml": FAILS });
+    await expect(page.getByRole("link", { name: "Push to round-totals" }).first()).toBeVisible({ timeout: 30_000 });
+    await settled("round-totals", "failed");
+    await expect(page.locator("main").getByText(/a half cent is the customer's/).first()).toBeVisible({ timeout: 30_000 });
+    await picture("runs");
   });
 
   await step("the failed run says why, and its log opens at the line", async () => {
