@@ -184,7 +184,15 @@ log_format = "json"
 listen = "127.0.0.1:${linkPort}"
 api_listen = "127.0.0.1:${apiPort}"
 public_url = "${origin}"
+
+[workers]
+releases = "${at("releases")}"
+mirror = "https://downloads.example.invalid"
 `);
+  // Without a release to install nobody gets a command. This one is only named: the worker below is already here.
+  mkdirSync(at("releases"));
+  const [version] = run(binary, ["--version"]).match(/\d+\.\d+\.\d+[\w.-]*/)!;
+  writeFileSync(at("releases/SHA256SUMS"), ["x86_64", "aarch64"].map((arch) => `${"0".repeat(64)}  sentinel-${version}-${arch}-linux-worker.tar.gz\n`).join(""));
   start("controller", binary, ["server", "--config", at("server.toml")]);
   await says("controller", "api_listening");
   web = await serving(webPort, { SENTINEL_API: api });
@@ -241,12 +249,21 @@ public_url = "${origin}"
   await step("a worker that is added shows by itself", async () => {
     admin("pool", "create", "--name", "local", "--tenant", "acme");
     mkdirSync(at("worker"), { mode: 0o700 });
-    const enrollment = admin("worker", "enroll", "--pool", "local");
+    // Whoever has just added a machine looks at one of these two pages and loads neither again.
+    const [list, adding] = [await context.newPage(), await context.newPage()];
+    await list.goto("/workers");
+    await adding.goto("/workers/add");
+    await adding.getByRole("radio", { name: /^Yes/ }).check();
+    await adding.getByRole("button", { name: "Create command" }).click();
+    await expect(heading(adding)).toHaveText("Run this command on the machine");
+    const [, enrollment] = (await adding.getByRole("region", { name: "Command that adds the worker" }).innerText()).match(/<<'EOF'\n(.+)\nEOF/)!;
     run(binary, ["worker", "enroll", "--controller-url", api, "--name", "local-1", "--config", at("worker.toml"), "--data-dir", at("worker")], enrollment);
     start("worker", binary, ["worker", "--config", at("worker.toml"), "--log-format", "json"]);
     await says("worker", "executor_ready");
     await expect(heading(watcher)).toHaveText("One step to the first run", { timeout: 30_000 });
     await expect(watcher.getByText("local-1 is ready")).toBeVisible();
+    await expect(list.getByRole("link", { name: "local-1" })).toBeVisible({ timeout: 10_000 });
+    await expect(heading(adding)).toHaveText("local-1 is ready for jobs", { timeout: 10_000 });
     await expect(watcher.getByText(/has no commit yet/)).toBeVisible({ timeout: 15_000 });
   });
 
