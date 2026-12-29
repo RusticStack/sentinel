@@ -35,7 +35,12 @@ impl<W: Write> Packer<W> {
     pub fn append_all(&mut self, name: &Path, path: &Path) -> io::Result<()> {
         let mut stack = vec![(name.to_path_buf(), path.to_path_buf())];
         while let Some((name, path)) = stack.pop() {
-            if self.append(&name, &path)? {
+            let directory = match self.append(&name, &path) {
+                // Something of the job's still runs and has removed it since its directory was read.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                appended => appended?,
+            };
+            if directory {
                 for child in fs::read_dir(&path)? {
                     let child = child?;
                     stack.push((name.join(child.file_name()), child.path()));
@@ -127,18 +132,23 @@ pub fn unpack(stream: impl Read, root: &Path) -> io::Result<()> {
         allowance.set(None);
         let mut entry = entry?;
         let kind = entry.header().entry_type();
+        let time = time_of(&mut entry)?;
+        let Some(path) = destination(root, &entry.path()?) else {
+            continue;
+        };
+        if !kind.is_dir()
+            && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir())
+            && lies_in_directories(root, &path)
+        {
+            fs::remove_dir_all(&path)?;
+        }
         // The crate would leave an empty regular file in its place, which could pass for the job's.
         if matches!(
             kind,
             tar::EntryType::Fifo | tar::EntryType::Char | tar::EntryType::Block
         ) {
-            continue;
-        }
-        let time = time_of(&mut entry)?;
-        let Some(path) = destination(root, &entry.path()?) else {
-            continue;
-        };
-        if !kind.is_dir() {
+            fifo(root, &path)?;
+        } else if !kind.is_dir() {
             if entry.unpack_in(root)? {
                 set_times(&path, time)?;
             }
@@ -224,6 +234,42 @@ fn single(entry: tar::Entry<'_, impl Read>, max: usize) -> io::Result<Single> {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     Ok(Single::File(bytes))
+}
+
+/// Whether every directory between `root`, a canonical path, and `path` is one, and not a link.
+fn lies_in_directories(root: &Path, path: &Path) -> bool {
+    path.ancestors()
+        .skip(1)
+        .take_while(|above| *above != root)
+        .all(|above| fs::symlink_metadata(above).is_ok_and(|meta| meta.is_dir()))
+}
+
+#[cfg(not(unix))]
+fn fifo(_root: &Path, _path: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(unix)]
+fn fifo(root: &Path, path: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, FileType, Mode, mknodat};
+    let behind = || io::Error::other("a special file of the archive lies behind a link");
+    let parent = path.parent().ok_or_else(behind)?;
+    let there = parent.ancestors().find(|above| above.exists());
+    if there.is_none_or(|there| there != root && !lies_in_directories(root, &there.join("_"))) {
+        return Err(behind());
+    }
+    fs::create_dir_all(parent)?;
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    Ok(mknodat(
+        CWD,
+        path,
+        FileType::Fifo,
+        Mode::from_raw_mode(0o600),
+        0,
+    )?)
 }
 
 /// Where `tar` puts an entry of this name; `None` for one it skips.

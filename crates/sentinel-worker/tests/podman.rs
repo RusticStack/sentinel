@@ -182,12 +182,16 @@ fn a_container_is_limited_unprivileged_offline_read_only_and_owned() {
     );
     let mut missing_workdir = sh("true", 30);
     missing_workdir.workdir = Some("does-not-exist".into());
-    let error = container.exec(&missing_workdir, &[]).unwrap_err();
-    assert!(error.to_string().contains("working directory"), "{error}");
+    let exit = container.exec(&missing_workdir, &[]).unwrap();
+    assert_eq!(exit.code, Some(127));
+    let said = exit.stderr_excerpt();
+    assert!(said.contains("working directory"), "{said}");
     let mut missing_program = sh("true", 30);
     missing_program.argv = vec!["no-such-program".into()];
-    let error = container.exec(&missing_program, &[]).unwrap_err();
-    assert!(error.to_string().contains("no-such-program"), "{error}");
+    let exit = container.exec(&missing_program, &[]).unwrap();
+    assert_eq!(exit.code, Some(127));
+    let said = exit.stderr_excerpt();
+    assert!(said.contains("no-such-program"), "{said}");
     assert_eq!(container.oom_kills().unwrap(), 0);
     // The pipeline's environment cannot override the worker's context.
     let mut cmd = sh("echo $SENTINEL_ATTEMPT", 30);

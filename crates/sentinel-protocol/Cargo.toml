@@ -17,9 +17,12 @@ serde_json.workspace = true
 form_urlencoded.workspace = true
 tar = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, optional = true }
+
 [features]
 # The tar streams the worker and the guest agent exchange directories in.
-archive = ["dep:tar"]
+archive = ["dep:rustix", "dep:tar"]
 
 [dev-dependencies]
 tempfile.workspace = true
