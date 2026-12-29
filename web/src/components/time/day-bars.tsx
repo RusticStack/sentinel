@@ -12,17 +12,17 @@ const GAP = 2;
 const LEAST = 4;
 
 const failedIn = (bucket: RunHistogram["buckets"][number]) => Object.entries(bucket).reduce((sum, [state, n]) => sum + (isFailure(state) ? n : 0), 0);
-/** Failures the pipeline allows: neither passed nor failed, so they are named and count for no share. */
+/** Failures the pipeline allows: they are no failures of the run, and are named beside the share that passed. */
 const allowedIn = (bucket: RunHistogram["buckets"][number]) => bucket.allowed_failure ?? 0;
 const sum = (numbers: number[]) => numbers.reduce((a, b) => a + b, 0);
 
-/** "312 runs, 91 % passed, 4 with allowed failures". The share is of those with a verdict. */
+/** "312 runs, 91 % passed, 4 with allowed failures". The share is of those with a verdict, and those with allowed failures are in it. */
 export function dayWords({ buckets }: RunHistogram): string {
   const all = sum(buckets.flatMap((bucket) => Object.values(bucket)));
   const passed = sum(buckets.map((bucket) => bucket.passed ?? 0));
   const failed = sum(buckets.map(failedIn));
   const allowed = sum(buckets.map(allowedIn));
-  return `${count(all, "run")}${passed + failed ? `, ${percent(passed / (passed + failed))} passed` : ""}${allowed ? `, ${allowed} with allowed failures` : ""}`;
+  return `${count(all, "run")}${passed + allowed + failed ? `, ${percent((passed + allowed) / (passed + allowed + failed))} passed` : ""}${allowed ? `, ${allowed} with allowed failures` : ""}`;
 }
 
 /** Runs by when they began. Passed ones stand on the line and failed ones hang below it, both to one scale, so that the two never need their colour. Those with allowed failures float above the passed ones. */

@@ -23,7 +23,7 @@ const STATUSES: Choice[] = Object.entries(STATUS).map(([value, label]) => ({ val
 const EVENTS: Choice[] = ["push", "pull_request", "merge_group", "tag", "delete", "schedule", "manual", "poll"].map((value) => ({ value, label: eventName(value) }));
 /** Stands for the reader among the authors. No author is called so: an author's name has no control characters. */
 const ME = "\u0000me";
-/** The controller lists neither branches nor authors, so what is offered comes from the newest runs. */
+/** The controller lists neither branches nor pipelines nor authors, so what is offered comes from the newest runs. */
 const LOOKED_AT = 200;
 
 const values = (all: (string | null)[]): Choice[] => [...new Set(all)].filter((value): value is string => Boolean(value)).map((value) => ({ value, label: value }));
@@ -40,7 +40,7 @@ async function newest({ repository }: RunsFilter, narrow: string | null) {
 export function RunFilters({ filter, at, narrow, onType }: { filter: RunsFilter; /** The page of the list. */ at: Route; narrow: string | null; /** Not given where there are no rows to narrow. */ onType?: (text: string) => void }) {
   const router = useRouter();
   const input = useRef<HTMLInputElement>(null);
-  const { repository, branch, state, event, author, mine, q } = filter;
+  const { repository, branch, pipeline, state, event, author, mine, q } = filter;
   const base = { ...filter, after: undefined };
   const everywhere = at === runsHref();
   useShortcut("/", "Search runs", () => input.current?.select());
@@ -54,13 +54,13 @@ export function RunFilters({ filter, at, narrow, onType }: { filter: RunsFilter;
   const search = (text: string) => {
     if (text !== (q ?? "")) open({ q: text || undefined });
   };
-  const hidden = Object.entries({ repository: everywhere ? repository : undefined, branch, state, event, author, mine: mine && "1" });
+  const hidden = Object.entries({ repository: everywhere ? repository : undefined, branch, pipeline, state, event, author, mine: mine && "1" });
   return (
-    <div className="flex items-center gap-2 px-(--gutter) py-3 max-md:flex-wrap">
+    <div className="flex items-center gap-2 px-(--gutter) py-3 max-xl:flex-wrap">
       <form
         role="search"
         action={at}
-        className="min-w-48 flex-1 max-md:w-full max-md:flex-none md:max-w-80"
+        className="min-w-48 flex-1 max-xl:w-full max-xl:flex-none xl:max-w-80"
         onSubmit={(event) => {
           event.preventDefault();
           search(input.current!.value.trim());
@@ -108,10 +108,11 @@ export function RunFilters({ filter, at, narrow, onType }: { filter: RunsFilter;
           )}
         </InputGroup>
       </form>
-      <div role="group" aria-label="Filters" className="flex min-w-0 items-center gap-2 max-md:-mx-(--gutter) max-md:w-screen max-md:overflow-x-auto max-md:px-(--gutter) max-md:py-0.5 max-md:[scrollbar-width:none]">
+      <div role="group" aria-label="Filters" className="flex min-w-0 items-center gap-2 md:flex-wrap max-md:-mx-(--gutter) max-md:w-screen max-md:overflow-x-auto max-md:px-(--gutter) max-md:py-0.5 max-md:[scrollbar-width:none]">
         {everywhere ? <FilterButton name="Repository" shown={repository} chosen={repository} any="All repositories" choices={async () => (await knownRepositories()).map(({ name, state }) => ({ value: name, label: name, mark: state ? <StateGlyph state={state} /> : null }))} onChoose={(repository) => open({ repository, branch: undefined })} /> : null}
         {/* The controller looks for a branch or for what the reader started, not for both. */}
         <FilterButton name="Branch" shown={branch} chosen={branch} any="Every branch" free choices={async () => values((await newest(filter, narrow)).map(({ ref }) => (ref?.startsWith("refs/heads/") ? refName(ref) : null)))} onChoose={(branch) => open({ branch, ...(branch ? { mine: undefined } : null) })} />
+        <FilterButton name="Pipeline" shown={pipeline} chosen={pipeline} any="Every pipeline" free choices={async () => values((await newest(filter, narrow)).map(({ pipeline }) => pipeline))} onChoose={(pipeline) => open({ pipeline })} />
         <FilterButton name="Status" shown={state && (STATUS[state as keyof typeof STATUS] ?? state.replaceAll("_", " "))} chosen={state} any="Every status" choices={STATUSES} onChoose={(state) => open({ state })} />
         <FilterButton name="Event" shown={event && eventName(event)} chosen={event} any="Every event" choices={EVENTS} onChoose={(event) => open({ event })} />
         <FilterButton
@@ -123,7 +124,7 @@ export function RunFilters({ filter, at, narrow, onType }: { filter: RunsFilter;
           choices={async () => [{ value: ME, label: "Me" }, ...values((await newest(filter, narrow)).map(({ author }) => author))]}
           onChoose={(chosen) => open(chosen === ME ? { mine: true, author: undefined, branch: undefined } : { mine: undefined, author: chosen })}
         />
-        {branch || state || event || author || mine || (everywhere && repository) ? (
+        {branch || pipeline || state || event || author || mine || (everywhere && repository) ? (
           <Link href={runsHref({ q }, at)} replace scroll={false} className="shrink-0 rounded-md px-1.5 py-1 text-xs text-muted-foreground hover:text-foreground">
             Clear
           </Link>
