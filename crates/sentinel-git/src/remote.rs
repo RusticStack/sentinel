@@ -87,7 +87,7 @@ pub(crate) fn ssh_config(remote: &str, key: &str, trust: &str) -> Option<String>
         path
     };
     let path = path.replace('\'', r"'\''");
-    let port = port.map_or_else(String::new, |port| format!("Port {port}\n"));
+    let port = port.map_or_default(|port| format!("Port {port}\n"));
     // ssh_config(5) expands a percent sign in a file's name.
     let (key, trust) = (key.replace('%', "%%"), trust.replace('%', "%%"));
     Some(format!(
