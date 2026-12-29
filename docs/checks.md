@@ -82,7 +82,7 @@ Changes to the App's installation and its repositories arrive the same way. Losi
 
 The summary of a run shows the checks that other Apps report for the same commit under "Also on GitHub": jobs of GitHub Actions, of hosted runners, of a review tool. Each has its name, its App, how it ended, how long it took and a link. They never change the state of the run, and Sentinel's own checks are not among them. For a pull request it is the commit of its branch.
 
-GitHub tells every App with the permission for checks when a check is created and when it completes, and nothing between, so a check without a result is "not finished". Nothing is asked of GitHub: a check whose event did not arrive is missing. The page of a run that is still going follows them; of one that is over, load it again.
+GitHub tells every App with the permission for checks when a check is created and when it completes, and nothing between, so a check without a result is "not finished", and "not known" once it began more than a day ago or GitHub gave no time for its start. It is never shown as passed. Nothing is asked of GitHub: a check whose first event did not arrive is missing. The page of a run that is still going follows them; of one that is over, load it again.
 
 At most 100 checks of a commit are kept, and about 5,000 of a repository, where the commits heard of first go first. Checks of a commit that has no run after an hour are removed.
 

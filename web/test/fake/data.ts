@@ -523,6 +523,7 @@ export function world(now = Date.now()): World {
         [
           onGithub("CodeRabbit", "review", "neutral", failedStart, 95_000, null),
           onGithub("GitHub Actions", "check (windows-2025)", null, failedStart),
+          onGithub("GitHub Actions", "notarize (macos-15)", null, now - 48 * 60 * minute),
           onGithub("GitHub Actions", "publish / sign the installer", "action_required", failedStart, 2_000),
           onGithub("GitHub Actions", "test (macos-15)", "success", failedStart, 312_000),
           onGithub("GitHub Actions", "test (windows-2025)", "failure", failedStart, 441_000),
