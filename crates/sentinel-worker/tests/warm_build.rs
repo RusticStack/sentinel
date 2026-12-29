@@ -346,11 +346,13 @@ fn a_cached_go_test_is_run_again_when_anything_it_read_changed() {
 
     // A file beside them that the test does not read leaves its result valid.
     let settled = commit(&origin, &[]);
-    run(&settled);
+    // Go keeps no result of a test that read a file younger than this.
+    std::thread::sleep(Duration::from_secs(2));
+    let before = run(&settled);
     let again = run(&settled);
     assert!(
         again.contains("entries=2") && cached(&again) == kept,
-        "{again}"
+        "{before}\n{again}"
     );
 }
 
