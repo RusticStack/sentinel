@@ -277,6 +277,13 @@ CREATE TRIGGER audit_undeletable BEFORE DELETE ON auth_audit BEGIN
     SELECT RAISE(ABORT, 'audit records are append-only');
 END;
 
+-- How many events auth_audit had no room for, because strangers cause them at will.
+CREATE TABLE audit_dropped(
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    events INTEGER NOT NULL CHECK(events >= 0)
+);
+INSERT INTO audit_dropped(id, events) VALUES (1, 0);
+
 -- ==========================================
 -- Tenants, repositories and who may use them
 -- ==========================================
@@ -1780,6 +1787,7 @@ CREATE TABLE worker_enrollments(
     memory_ceiling_bytes INTEGER CHECK(memory_ceiling_bytes IS NULL OR memory_ceiling_bytes > 0),
     disk_ceiling_bytes INTEGER CHECK(disk_ceiling_bytes IS NULL OR disk_ceiling_bytes > 0),
     priority INTEGER NOT NULL DEFAULT 0 CHECK(priority BETWEEN -100 AND 100),
+    exposed INTEGER NOT NULL DEFAULT 0 CHECK(exposed IN (0, 1)),
     CHECK((redeemed_ms IS NULL) = (redeemed_worker IS NULL))
 ) WITHOUT ROWID;
 CREATE TRIGGER worker_enrollment_update BEFORE UPDATE ON worker_enrollments BEGIN
@@ -1791,6 +1799,7 @@ CREATE TRIGGER worker_enrollment_update BEFORE UPDATE ON worker_enrollments BEGI
         NEW.memory_ceiling_bytes IS NOT OLD.memory_ceiling_bytes OR
         NEW.disk_ceiling_bytes IS NOT OLD.disk_ceiling_bytes OR
         NEW.priority != OLD.priority OR
+        NEW.exposed != OLD.exposed OR
         (OLD.redeemed_ms IS NOT NULL AND NEW.redeemed_ms IS NULL) OR
         (OLD.revoked_ms IS NOT NULL AND NEW.revoked_ms IS NULL);
 END;
@@ -1810,7 +1819,7 @@ CREATE INDEX worker_enrollment_refusals_unsummarized ON worker_enrollment_refusa
 -- The certificate is made on the worker; only its fingerprint is known here. cpu_millis, memory_bytes and disk_bytes are
 -- what placement may use: the reported size under the ceilings of the enrollment. faults counts the jobs in a row that the
 -- worker lost and another one ran, fault_ms and fault_tenant say when the last was lost and whose it was, and
--- held_off_until_ms is set while the worker has to prove itself.
+-- held_off_until_ms is set while the worker has to prove itself. On an exposed worker other people can get root.
 CREATE TABLE workers(
     id BLOB PRIMARY KEY NOT NULL CHECK(length(id) = 16),
     pool_id BLOB NOT NULL REFERENCES pools(id),
@@ -1843,8 +1852,10 @@ CREATE TABLE workers(
     faults INTEGER NOT NULL DEFAULT 0 CHECK(faults >= 0),
     fault_ms INTEGER,
     fault_tenant BLOB CHECK(fault_tenant IS NULL OR length(fault_tenant) = 16),
-    held_off_until_ms INTEGER
+    held_off_until_ms INTEGER,
+    exposed INTEGER NOT NULL DEFAULT 0 CHECK(exposed IN (0, 1))
 ) WITHOUT ROWID;
+CREATE INDEX workers_exposed ON workers(id) WHERE exposed = 1 AND revoked_ms IS NULL;
 CREATE INDEX workers_by_pool ON workers(pool_id) WHERE revoked_ms IS NULL;
 CREATE INDEX workers_host ON workers(host_id) WHERE host_id IS NOT NULL;
 CREATE INDEX workers_revoked ON workers(revoked_ms) WHERE revoked_ms IS NOT NULL;

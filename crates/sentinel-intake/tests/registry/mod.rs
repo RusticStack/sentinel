@@ -1,6 +1,7 @@
 //! A registry on loopback that answers as the distribution specification says and as Docker Hub, GHCR, GitLab and
 //! registry.k8s.io were seen to on 2026-12-25: a `401` with a Bearer challenge for `HEAD`, the token at the named realm,
-//! then the digest in `Docker-Content-Digest`; or a redirect to another path first.
+//! then the digest in `Docker-Content-Digest`; or a redirect to another path first. Docker documents a `429` over the
+//! limit on pulls, for `HEAD` too, and `Retry-After` in seconds with that of its other API.
 #![allow(dead_code)]
 
 use std::{
@@ -17,8 +18,8 @@ struct Data {
     /// Repositories only this Basic credential may read.
     private: HashMap<String, String>,
     moved: HashMap<String, String>,
-    /// Answers every request with this status.
-    down: Option<u16>,
+    /// Answers every request with this status and these headers.
+    down: Option<(u16, String)>,
     /// Says the digest only through the manifest's bytes.
     silent: bool,
     requests: Vec<(String, Option<String>)>,
@@ -66,7 +67,12 @@ impl Registry {
     }
 
     pub fn down(&self, status: Option<u16>) {
-        self.data.lock().unwrap().down = status;
+        self.data.lock().unwrap().down = status.map(|status| (status, String::new()));
+    }
+
+    /// Answers everybody that they ask too often.
+    pub fn limited(&self, headers: &str) {
+        self.data.lock().unwrap().down = Some((429, headers.to_owned()));
     }
 
     pub fn silent(&self) {
@@ -123,8 +129,8 @@ impl Registry {
             format!("HTTP/1.1 {status} X\r\n{headers}{length}\r\n{body}")
         };
         let data = self.data.lock().unwrap();
-        if let Some(status) = data.down {
-            return reply(status, "", "");
+        if let Some((status, headers)) = &data.down {
+            return reply(*status, headers, "");
         }
         let (_, target) = line.split_once(' ').unwrap();
         if let Some(query) = target.strip_prefix("/token?") {

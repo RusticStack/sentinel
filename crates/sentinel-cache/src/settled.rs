@@ -28,7 +28,7 @@ fn boot() -> Option<&'static [u8]> {
 }
 
 /// Unsynced on purpose: a marker that is lost or torn means the payload is verified again.
-pub(crate) fn mark(generation: &Path) {
+pub fn mark(generation: &Path) {
     if let Some(boot) = boot() {
         let _ = fs::write(generation.join(BOOT_NAME), boot);
     }

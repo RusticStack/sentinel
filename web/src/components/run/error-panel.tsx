@@ -53,7 +53,7 @@ export function ErrorPanel({ run, group, job, pipeline, opened }: { run: Run; gr
       </section>
     );
   }
-  const { step, test, path, line, values = [], no_network } = reason ?? {};
+  const { step, test, path, line, values = [], hint } = reason ?? {};
   // The heading says it of a job that was stopped, and such a job did not end because of what it wrote.
   const stopped = lookOf(group.state) === "timed-out" || (step && step.outcome !== "failed");
   const how = step?.outcome === "timed_out" ? null : endOf(step ?? null);
@@ -80,7 +80,7 @@ export function ErrorPanel({ run, group, job, pipeline, opened }: { run: Run; gr
           ) : null}
           {values.length ? <Values values={values} /> : null}
           {found ? <p className="mt-1 text-xs text-muted-foreground">Found in the log. No test or compiler format was recognized.</p> : null}
-          {no_network ? <p className="mt-2 max-w-[80ch] text-pretty [overflow-wrap:anywhere]">{no_network}</p> : null}
+          {hint ? <p className="mt-2 max-w-[80ch] text-pretty [overflow-wrap:anywhere]">{hint}</p> : null}
         </div>
         {own.attempt && !pending ? (
           <div className="flex shrink-0 gap-2 self-start">

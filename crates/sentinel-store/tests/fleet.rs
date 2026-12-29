@@ -1856,6 +1856,46 @@ jobs:
     );
 }
 
+#[test]
+fn a_docker_job_waits_for_a_worker_that_can_give_it_an_engine_and_says_so() {
+    let f = fixture();
+    let docker = "    docker: true\n";
+    let (_, jobs) = run(&f, f.tenant, f.repo, &n_jobs(1, "1", docker), at(2_000));
+    let container = Capabilities::OS_LINUX.union(Capabilities::ISOLATION_CONTAINER);
+    let microvm = container
+        .union(Capabilities::ISOLATION_MICROVM)
+        .union(Capabilities::KVM);
+    let on = |capabilities, arch| {
+        worker_on(
+            &f,
+            f.pool,
+            (8_000, 16 << 30, 20 << 30),
+            &[],
+            None,
+            &[],
+            Capabilities::REQUIRED.union(capabilities),
+            arch,
+        )
+    };
+    // What each states is what `sentinel_worker::host::capabilities` gives such a machine.
+    let without = [
+        on(container, Arch::X86_64),
+        on(container, Arch::Aarch64),
+        on(microvm, Arch::Aarch64),
+    ];
+    for w in without {
+        assert!(place(&f, w, f.pool, at(3_000)).is_none());
+    }
+    let why = reason(&f, jobs[0], &without).public_text();
+    assert!(
+        why.starts_with("no worker can give a job a Docker engine"),
+        "{why}"
+    );
+    let with = on(microvm.union(Capabilities::DOCKER), Arch::X86_64);
+    assert_eq!(reason(&f, jobs[0], &[with]), WaitReason::Ready);
+    assert_eq!(place(&f, with, f.pool, at(3_100)).unwrap().job, jobs[0]);
+}
+
 // Labels filter the candidate scan, not a per-tenant LIMIT after it, or forty gpu jobs hide a plain job.
 #[test]
 fn label_mismatched_jobs_never_hide_a_fitting_one() {

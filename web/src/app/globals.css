@@ -341,8 +341,16 @@
  * The frame. The page scrolls as a document, so that finding in it, going back to a place and phones work as anywhere,
  * under a fixed hole with round corners that paints everything around itself.
  */
+/*
+ * How wide a page gets: what a screen of 1920 px has beside the sidebar. Beyond that a row's end is too far from its
+ * beginning, so the page stands in the middle. Only a log takes all there is, with `data-wide` on the page.
+ */
 .shell {
   --sidebar-width: 0px;
+  --page-most: 105rem;
+  --page-spare: 0px;
+  --page-left: calc(var(--sidebar-width) + var(--page-spare));
+  --page-right: calc(0.5rem + var(--page-spare));
 }
 .shell-frame {
   display: none;
@@ -350,10 +358,15 @@
 @media (width >= 48rem) {
   .shell {
     --sidebar-width: 3rem;
+    /* A percentage is of the window for what is fixed and for the page alike, without a scroll bar. */
+    --page-spare: max(0px, (100% - var(--sidebar-width) - 0.5rem - var(--page-most)) / 2);
+  }
+  .shell:has([data-wide]) {
+    --page-spare: 0px;
   }
   .shell-frame {
     position: fixed;
-    inset: 0.5rem 0.5rem 0.5rem var(--sidebar-width);
+    inset: 0.5rem var(--page-right) 0.5rem var(--page-left);
     z-index: 30;
     display: block;
     border-radius: var(--radius-lg);

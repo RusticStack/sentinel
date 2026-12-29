@@ -33,6 +33,8 @@ export interface AccountWorld {
   app: GithubApp;
   /** The Apps that organizations have for themselves. */
   own: Record<string, GithubApp>;
+  /** The account an organization's own App is installed on, while nobody has connected it. */
+  installed: Record<string, string>;
   /** The organization whose App is being registered; null for the shared one. */
   creating: string | null;
 }
@@ -75,6 +77,7 @@ export function accountWorld(now: number): AccountWorld {
     github: "linked",
     app: NO_APP,
     own: {},
+    installed: {},
     creating: null,
   };
 }
@@ -276,6 +279,16 @@ export function accountRoute(state: World, key: string, input: any): Answer | nu
     if (!grant) return null;
     grant.revoked = true;
     return answer(200, { grant: grant.id, revoked: true });
+  }
+  const looked = key.match(/^(GET|POST) \/api\/v1\/tenants\/([^/]+)\/github\/app\/installation$/);
+  if (looked) {
+    const [, verb, slug = ""] = looked;
+    if (state.tenants.find((tenant) => tenant.slug === slug)?.role !== "admin" && !me.super_admin) return refuse(403, "forbidden", "not permitted");
+    const on = account.installed[slug] ?? null;
+    if (verb === "GET") return answer(200, { account: on });
+    if (!on) return refuse(409, "conflict", "the App is not installed on the account that owns it", { reason: "not_installed" });
+    delete account.installed[slug];
+    return answer(200, { tenant: slug, account: on });
   }
   const [, verb, slug = "", rest] = key.match(/^(\w+) \/api\/v1\/tenants\/([^/]+)\/github\/app(\/manifest|\/sign-in-address)?$/) ?? [];
   if (verb) {

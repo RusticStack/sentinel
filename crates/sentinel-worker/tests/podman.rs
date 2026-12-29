@@ -1402,6 +1402,41 @@ fn a_container_that_ends_under_a_step_is_a_failure_of_the_sandbox() {
 /// The agent and the steps are the image's user, who is not the owner of the pipes.
 #[test]
 #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn gnu_tar_unpacks_an_archive_of_another_user_unless_the_job_wants_its_owners() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    podman::pull(
+        DEBIAN,
+        &authfile(temp.path()),
+        &podman::Store::Shared,
+        Duration::from_secs(600),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    let (container, ws) = started(temp.path(), DEBIAN);
+    let _on_failure = RemoveOnFailure(container.name().to_owned());
+    let mut step = sh(
+        "echo text > file; tar --owner=1001 --group=1001 -cf a.tar file; rm file; tar -xf a.tar; cat file",
+        30,
+    );
+    let exit = container.exec(&step, &[]).unwrap();
+    assert_eq!(
+        (exit.code, exit.stdout.as_slice()),
+        (Some(0), &b"text\n"[..]),
+        "{}",
+        exit.stderr_excerpt()
+    );
+    step.env = vec![("TAR_OPTIONS".into(), "--same-owner".into())];
+    let exit = container.exec(&step, &[]).unwrap();
+    assert_eq!(exit.code, Some(2));
+    let said = String::from_utf8_lossy(&exit.stderr);
+    assert!(said.contains("Cannot change ownership"), "{said}");
+    container.destroy().unwrap();
+    ws.destroy().unwrap();
+}
+
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_step_of_an_image_with_a_user_runs_as_that_user_and_can_open_its_output_by_name() {
     require_podman();
     let temp = tempfile::tempdir().unwrap();

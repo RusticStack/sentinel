@@ -260,6 +260,18 @@ pipelines:
     assert!(
         error(&document("      a: {type: string}\n")).contains("inputs.a.max_length: required")
     );
+    let described = |text: &str| {
+        document(&format!(
+            "      a: {{type: boolean, description: {text}}}\n"
+        ))
+    };
+    let read = compile(&described("Also the slow tests"));
+    let said = read[0].inputs.get("a").unwrap().description.as_deref();
+    assert_eq!(said, Some("Also the slow tests"));
+    assert!(
+        error(&described("\"two\\nlines\"")).contains("inputs.a.description: must be one line")
+    );
+    assert!(error(&described(&"x".repeat(201))).contains("inputs.a.description: longer than 200"));
     assert!(
         error(&document("      a: {type: string, max_length: 0}\n"))
             .contains("inputs.a.max_length: must be between 1 and 1024")

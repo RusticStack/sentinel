@@ -13,7 +13,7 @@ export default async function SearchPage({ searchParams }: PageProps<"/history/s
   const q = textOf(raw, "q", 256);
   return (
     <HistoryFrame view="search" repo={where?.repo ?? null} reading="Searching the logs">
-      {where ? <Search where={where} runs={windowOf(raw, "runs", WINDOWS, "20")} q={q} tooLong={Boolean(raw.q && !q)} /> : <NoRepository />}
+      {async () => (where ? Search({ where, runs: windowOf(raw, "runs", WINDOWS, "20"), q, tooLong: Boolean(raw.q && !q) }) : <NoRepository />)}
     </HistoryFrame>
   );
 }

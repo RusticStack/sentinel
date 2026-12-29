@@ -345,6 +345,35 @@ impl App {
         }
     }
 
+    /// The App's installation on an account, by the account's immutable id. Only the first hundred are looked at: an App
+    /// with more is not one that waits for its first.
+    pub fn installed_on(&self, account: u64, now_ms: i64) -> Result<Option<Installation>> {
+        let reply = self.http.send_json_bounded(
+            "GET",
+            &format!("{}/app/installations?per_page=100", self.endpoint),
+            &self.jwt(now_ms)?,
+            None,
+            2 * 1024 * 1024,
+        )?;
+        if reply.status != 200 {
+            return Err(reply.failure());
+        }
+        let list = reply
+            .body
+            .as_array()
+            .ok_or(Error::Response("installations"))?;
+        list.iter()
+            .find(|each| each["account"]["id"].as_u64() == Some(account))
+            .map(|each| {
+                let id = each["id"]
+                    .as_u64()
+                    .filter(|id| *id > 0 && *id <= i64::MAX as u64)
+                    .ok_or(Error::Response("installation identity"))?;
+                parse_installation(each, self.id, id)
+            })
+            .transpose()
+    }
+
     pub fn reconciliation_token(&self, installation: &Installation, now_ms: i64) -> Result<Token> {
         if installation.suspended || !installation.permissions_valid {
             return Err(Error::Response("installation access refused"));

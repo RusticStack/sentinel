@@ -20,6 +20,7 @@ export interface WaitReason {
   pools?: number;
   os?: string;
   isolation?: string | null;
+  docker?: boolean;
   arch?: string | null;
   labels?: string[];
   /** Those of `labels` that no worker has. */
@@ -72,6 +73,8 @@ export interface Worker {
   /** Platform administrators alone are told, as of the next ones that may be missing. */
   transport?: { reconnects: number; bytes_in: number; bytes_out: number; rtt_ns?: number } | null;
   draining: boolean;
+  /** Others than its operator can get root on the machine. */
+  exposed: boolean;
   draining_since_ms?: number;
   /** It lost several jobs in a row that others then ran. Until this time it gets none, then one at a time until one starts. */
   held_off_until_ms?: number;

@@ -43,7 +43,7 @@ export function failuresSentence(runs: RunSummary[], troubles: Trouble[]): strin
   const judged = judgedOf(runs).length;
   if (!judged) return "No run has ended yet";
   const failed = runs.filter(({ state }) => ["failed", "timed_out", "infra_failed"].includes(state)).length;
-  if (!failed) return judged === 1 ? "The only run that ended has passed" : `None of the last ${count(judged, "run")} failed`;
+  if (!failed) return judged === 1 ? (runs.some(({ state }) => state === "passed") ? "The only run that ended has passed" : "The only run that ended has an allowed failure") : `None of the last ${count(judged, "run")} failed`;
   const jobs = new Map<string, number>();
   for (const { job, runs: own } of troubles) jobs.set(job, (jobs.get(job) ?? 0) + own.length);
   const [most, next] = [...jobs].sort((a, b) => b[1] - a[1]);

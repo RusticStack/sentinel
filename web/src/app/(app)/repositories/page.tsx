@@ -32,7 +32,7 @@ export default async function RepositoriesPage({ searchParams }: PageProps<"/rep
       <TopBar page="Repositories" heading>
         <AddRepositories to={own} />
       </TopBar>
-      <Soon fallback={<TableSkeleton label="Reading the repositories" rows={8} />}>{every(own, typeof org === "string" && chosen.length > 1 && chosen.includes(org) ? org : null, typeof q === "string" ? q.trim().slice(0, 100) : "", Math.min(MOST_REPOSITORIES, Math.max(ROWS, Number(show) || 0)), chosen)}</Soon>
+      <Soon fallback={<TableSkeleton label="Reading the repositories" rows={8} />}>{() => every(own, typeof org === "string" && chosen.length > 1 && chosen.includes(org) ? org : null, typeof q === "string" ? q.trim().slice(0, 100) : "", Math.min(MOST_REPOSITORIES, Math.max(ROWS, Number(show) || 0)), chosen)}</Soon>
     </>
   );
 }
