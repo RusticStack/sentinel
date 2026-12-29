@@ -6,7 +6,9 @@ use rusqlite::Connection;
 use sentinel_core::{PoolId, TenantId, UnixMillis, WorkerId};
 use sentinel_protocol::negotiate::Capabilities as C;
 
-use super::{Capacity, Pick, WorkerFacts, labels_subset, runtime_fits, share_of, worker_runtime};
+use super::capacity::{
+    Capacity, Pick, WorkerFacts, labels_subset, runtime_fits, share_of, worker_runtime,
+};
 use crate::{Error, Result};
 
 /// The label a worker has when its owner lets jobs use the network.
