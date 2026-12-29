@@ -11,6 +11,7 @@ import { type Problems, useForm } from "@/components/form/use-form";
 import { Phase } from "@/components/page/phase";
 import { Note } from "@/components/page/note";
 import { Wizard } from "@/components/page/wizard";
+import { remember, SCOPE_COOKIE } from "@/components/shell/cookies";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Link } from "@/components/ui/link";
@@ -156,6 +157,8 @@ export function SetupWizard({ mail }: { mail: boolean }) {
     if (result.ok) {
       saveDraft(null);
       setToken("");
+      // What is left to do happens in this organization, so the pages about work are about it and not about the personal space.
+      if (result.value.organization) remember(SCOPE_COOKIE, result.value.organization);
       return setDone({ phase: "secure", organization: result.value.organization });
     }
     const { error } = result;
@@ -217,7 +220,7 @@ export function SetupWizard({ mail }: { mail: boolean }) {
               {step === DEPLOYMENT ? (
                 <>
                   <Text name="organization" label="First organization" hint="Optional. Lowercase letters, digits and hyphens, such as acme." code initial={answers.organization} problem={problems.organization} />
-                  <Text name="instance_name" label="Name of this deployment" hint="Shown to people who are invited, and part of the GitHub App's name." maxLength={64} initial={answers.instance_name} problem={problems.instance_name} />
+                  <Text name="instance_name" label="Name of this deployment" hint="Part of the name of a GitHub App that all organizations share. Everybody who uses that App reads it." maxLength={64} initial={answers.instance_name} problem={problems.instance_name} />
                   <Text name="base_url" label="Address people open" type="url" hint="Keep it the same as public_url in server.toml, which links in emails and GitHub use." initial={answers.base_url} problem={problems.base_url} />
                   <Text name="personal_namespace" label="Your personal namespace" hint="Optional. Like an organization, for repositories of your own." code initial={answers.personal_namespace} problem={problems.personal_namespace} />
                 </>

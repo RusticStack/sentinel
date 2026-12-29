@@ -360,7 +360,7 @@ fn invite_to(
         if terms.identity.is_some() {
             return Err(Error::InvalidInput("invitation identity"));
         }
-        if tenant_is_github_backed(tx, tenant)? {
+        if crate::github_members::is_github_backed(tx, tenant)? {
             return Err(Error::InvalidInput("organization backed by GitHub"));
         }
         if next_email_invite(tx, tenant, now)?.is_some() {
@@ -723,17 +723,13 @@ pub(crate) fn enter(
     Ok(redeem(tx, &invitation, user, now)?.is_some())
 }
 
-pub fn tenant_is_github_backed(conn: &Connection, tenant: TenantId) -> Result<bool> {
-    Ok(conn
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM installations WHERE tenant_id = ?1)")?
-        .query_row([tenant.as_bytes()], |r| r.get(0))?)
-}
-
+/// Whether people join by email. An App that is installed says nothing about it: only an organization that takes its members
+/// from GitHub has them named elsewhere.
 fn tenant_is_open(conn: &Connection, tenant: TenantId) -> Result<bool> {
     let active: bool = conn
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM tenants WHERE id = ?1 AND active = 1)")?
         .query_row([tenant.as_bytes()], |r| r.get(0))?;
-    Ok(active && !tenant_is_github_backed(conn, tenant)?)
+    Ok(active && !crate::github_members::is_github_backed(conn, tenant)?)
 }
 
 /// A platform administrator has no ambient tenant access, and joining one needs step-up and an audited
@@ -841,6 +837,9 @@ pub enum Accepted {
     Redeemed,
     AlreadyMember,
     VerificationSent,
+    /// Made on the machine, which lets no platform administrator into the organization; the caller is one. The invitation still
+    /// works for somebody else.
+    NotForPlatformAdmins(TenantId),
     Unusable,
 }
 
@@ -866,8 +865,25 @@ pub fn accept_invitation(
                 "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND kind = 0 AND active = 1)",
             )?
             .query_row([user.as_bytes()], |r| r.get(0))?;
-        if !active || barred_platform_admin(tx, &invitation, user)? {
+        if !active {
             return Ok(Accepted::Unusable);
+        }
+        let member = match invitation.tenant {
+            Some(tenant) => tx
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM memberships WHERE tenant_id = ?1 AND user_id = ?2)",
+                )?
+                .query_row(params![tenant.as_bytes(), user.as_bytes()], |r| r.get(0))?,
+            None => false,
+        };
+        if let Some(tenant) = invitation.tenant
+            && barred_platform_admin(tx, &invitation, user)?
+        {
+            return Ok(if member {
+                Accepted::AlreadyMember
+            } else {
+                Accepted::NotForPlatformAdmins(tenant)
+            });
         }
         if let Some((provider, subject)) = &invitation.identity {
             let linked: bool = tx
@@ -890,11 +906,6 @@ pub fn accept_invitation(
             }
         }
         if let Some(tenant) = invitation.tenant {
-            let member: bool = tx
-                .prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM memberships WHERE tenant_id = ?1 AND user_id = ?2)",
-                )?
-                .query_row(params![tenant.as_bytes(), user.as_bytes()], |r| r.get(0))?;
             if member {
                 return Ok(Accepted::AlreadyMember);
             }

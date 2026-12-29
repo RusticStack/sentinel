@@ -436,12 +436,30 @@ impl Deployment {
         )
     }
 
+    fn returned(
+        &self,
+        s: &Session,
+        installation: u64,
+        state: &str,
+        account: Option<&str>,
+    ) -> (u16, Value) {
+        let mut body =
+            json!({ "installation_id": installation, "state": state, "setup_action": "install" });
+        if let Some(account) = account {
+            body["account"] = json!(account);
+        }
+        self.post(s, "/api/v1/github/app/installation", body)
+    }
+
+    /// By somebody who means the account, whatever it is.
     fn bind(&self, s: &Session, installation: u64, state: &str) -> (u16, Value) {
-        self.post(
-            s,
-            "/api/v1/github/app/installation",
-            json!({ "installation_id": installation, "state": state, "setup_action": "install" }),
-        )
+        let first = self.returned(s, installation, state, None);
+        let details = &first.1["details"];
+        if details["reason"] != "another_account" {
+            return first;
+        }
+        let (state, account) = (details["state"].as_str(), details["account"].as_str());
+        self.returned(s, installation, state.unwrap(), account)
     }
 
     fn audit_details(&self) -> Vec<String> {
@@ -1236,6 +1254,119 @@ fn two_organizations_have_an_app_each_and_neither_sees_the_other() {
     assert_eq!(at(&renewed), Value::Null);
     assert_eq!(d.post(&alice, renew, json!({})).0, 404);
     assert_eq!(d.hook(&gamma.app, gamma.secret.as_bytes(), PING).0, 200);
+}
+
+/// GitHub's page offers every account of the person, and the first one is their own.
+#[test]
+fn an_app_installed_on_another_account_connects_nothing_until_that_account_is_named() {
+    let d = deployment(Some(PUBLIC_URL));
+    let root = d.login("root");
+    d.step_up(&root);
+    let own = d.own_app(&root, "acme", 5003, "acme-gh", 9000);
+    let on = |id: u64, login: &str, account: u64, kind: &str| {
+        let body = json!({
+            "id": id, "app_id": 5003,
+            "account": { "id": account, "login": login, "type": kind },
+            "suspended_at": null,
+            "permissions": { "checks": "write", "contents": "read", "metadata": "read" },
+        });
+        d.github.add_installation(id, &body.to_string());
+    };
+    on(31, "root-gh", 7100, "User");
+    on(32, "acme-gh", 9000, "Organization");
+    let bound = || -> Vec<String> {
+        d.store
+            .read(|c| {
+                let mut rows = c.prepare(
+                    "SELECT external_id FROM installations WHERE tenant_id IS NOT NULL ORDER BY 1",
+                )?;
+                Ok(rows
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?)
+            })
+            .unwrap()
+    };
+
+    let state = state_of(own.converted["install_url"].as_str().unwrap());
+    let (status, asked) = d.returned(&root, 31, &state, None);
+    let details = &asked["details"];
+    assert_eq!(
+        (status, &details["reason"]),
+        (409, &json!("another_account"))
+    );
+    assert_eq!(details["account"], "root-gh");
+    assert_eq!(details["owner"], "acme-gh");
+    assert_eq!(details["tenant"], "acme");
+    let state = details["state"].as_str().unwrap();
+    assert_eq!(
+        details["install_url"],
+        format!(
+            "{}/apps/acme-gh-ci/installations/new/permissions?suggested_target_id=9000&state={state}",
+            d.github.base()
+        )
+    );
+    assert_eq!(bound(), Vec::<String>::new());
+
+    // Another name than the installation's is no yes to it.
+    let (status, asked) = d.returned(&root, 31, state, Some("acme-gh"));
+    assert_eq!((status, bound().len()), (409, 0), "{asked}");
+    // The way to the owner's account needs no second question.
+    let state = asked["details"]["state"].as_str().unwrap();
+    assert_eq!(
+        d.returned(&root, 32, state, None),
+        (200, json!({ "tenant": "acme", "account": "acme-gh" }))
+    );
+    // Named, the other is connected as well, and from then on it is known.
+    let fresh = || {
+        let (_, minted) = d.mint(&root, "acme", json!({}));
+        state_of(minted["install_url"].as_str().unwrap())
+    };
+    let (_, asked) = d.returned(&root, 31, &fresh(), None);
+    let state = asked["details"]["state"].as_str().unwrap();
+    assert_eq!(d.returned(&root, 31, state, Some("root-gh")).0, 200);
+    assert_eq!(bound(), ["31", "32"]);
+    assert_eq!(d.returned(&root, 31, &fresh(), None).0, 200);
+
+    // Naming an account is no proof of it.
+    let alice = d.login("alice");
+    d.step_up(&alice);
+    let beta = d.own_app(&alice, "beta", 5001, "beta-gh", 8001);
+    d.github.add_installation(
+        33,
+        &json!({
+            "id": 33, "app_id": 5001,
+            "account": { "id": 7999, "login": "someone-gh", "type": "User" },
+            "suspended_at": null,
+            "permissions": { "checks": "write", "contents": "read", "metadata": "read" },
+        })
+        .to_string(),
+    );
+    let state = state_of(beta.converted["install_url"].as_str().unwrap());
+    assert_eq!(d.bind(&alice, 33, &state).0, 403);
+}
+
+/// One person sets up several organizations with the shared App, and GitHub's page still has the account of the last.
+#[test]
+fn a_shared_app_asks_before_an_account_of_another_name_is_connected() {
+    let d = deployment(Some(PUBLIC_URL));
+    let root = d.configure();
+    d.installation(11, "beta", 8001, false);
+    d.installation(12, "acme", 8002, false);
+    let state = |slug: &str, body: Value| {
+        state_of(d.mint(&root, slug, body).1["install_url"].as_str().unwrap())
+    };
+    let (status, asked) = d.returned(&root, 11, &state("acme", json!({})), None);
+    let details = &asked["details"];
+    assert_eq!(
+        (status, &details["reason"]),
+        (409, &json!("another_account"))
+    );
+    assert_eq!(details["owner"], Value::Null);
+    assert_eq!(
+        d.returned(&root, 12, details["state"].as_str().unwrap(), None)
+            .0,
+        200
+    );
 }
 
 /// Somebody closed the tab on GitHub, or an owner there approved the request later: no browser came back with a state.

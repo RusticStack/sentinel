@@ -3,14 +3,15 @@
 
 use std::{
     borrow::Cow,
+    collections::HashMap,
     mem::DropGuard,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc, Condvar, Mutex, OnceLock, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use sentinel_auth::storage::StorageKey;
@@ -42,49 +43,106 @@ pub const LABEL_WORKER: &str = "io.sentinel.worker";
 pub const LABEL_ATTEMPT: &str = "io.sentinel.attempt";
 const NAME_PREFIX: &str = "sentinel-";
 
-/// Who may start containers in the shared store. The first container of a user mapping gets a copy of its image, and while
-/// Podman makes it, minutes for a large image, it holds the lock without which no other Podman gets anywhere.
+/// Who may keep the lock of a store. The first container of a user mapping gets a copy of its image, and while Podman makes
+/// it, minutes for a large image, no other Podman gets anywhere; nor does one while an image is deleted.
 struct Turns {
+    /// Jobs that are being prepared.
+    preparing: usize,
     copying: bool,
-    starting: usize,
+    /// The store an image is being removed from.
+    clearing: Option<PathBuf>,
+    /// The store of every container that is being started.
+    starting: Vec<PathBuf>,
 }
 static TURNS: Mutex<Turns> = Mutex::new(Turns {
+    preparing: 0,
     copying: false,
-    starting: 0,
+    clearing: None,
+    starting: Vec::new(),
 });
 static TURN_ENDED: Condvar = Condvar::new();
 
-/// Keeps new containers waiting until the guard is dropped, and first lets the starts under way end.
-pub(crate) fn copying() -> impl Drop {
-    let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
-    turns.copying = true;
-    drop(
-        TURN_ENDED
-            .wait_while(turns, |turns| turns.starting > 0)
-            .unwrap_or_else(PoisonError::into_inner),
-    );
-    DropGuard::new((), |()| {
-        let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
-        turns.copying = false;
+fn turns() -> MutexGuard<'static, Turns> {
+    TURNS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A guard that changes the turns when it is dropped.
+fn until_dropped(end: impl FnOnce(&mut Turns)) -> impl Drop {
+    DropGuard::new((), move |()| {
+        end(&mut turns());
         TURN_ENDED.notify_all();
     })
 }
 
-/// Waits, on no limit of the caller's, while an image is copied, and says so once with `waits`. The copy itself has a
-/// limit. A copy waits for the guard to be dropped, so it is held for one start and nothing longer.
+/// Keeps new containers waiting until the guard is dropped, and first lets the starts under way end.
+pub(crate) fn copying() -> impl Drop {
+    let mut turns = turns();
+    turns.copying = true;
+    let shared = Store::Shared.place();
+    drop(
+        TURN_ENDED
+            .wait_while(turns, |turns| turns.holds(shared))
+            .unwrap_or_else(PoisonError::into_inner),
+    );
+    until_dropped(|turns| turns.copying = false)
+}
+
+/// Says that a job is being prepared, until the guard is dropped.
+pub(crate) fn preparing() -> impl Drop {
+    turns().preparing += 1;
+    until_dropped(|turns| turns.preparing -= 1)
+}
+
+/// The turn to remove one image, for which new containers of the store wait. It is the last to get one: it waits up to
+/// `patience` for a moment in which no job is being prepared, and then as long for one in which no container of the store
+/// starts. `None` when there was none.
+pub(crate) fn clearing(store: &Store, patience: Duration) -> Option<impl Drop + use<>> {
+    let (turns, _) = TURN_ENDED
+        .wait_timeout_while(turns(), patience, |turns| turns.preparing > 0)
+        .unwrap_or_else(PoisonError::into_inner);
+    let place = store.place();
+    let (mut turns, late) = TURN_ENDED
+        .wait_timeout_while(turns, patience, |turns| {
+            turns.clearing.is_some() || turns.holds(place) || turns.copies(place)
+        })
+        .unwrap_or_else(PoisonError::into_inner);
+    if late.timed_out() {
+        return None;
+    }
+    turns.clearing = Some(place.to_owned());
+    Some(until_dropped(|turns| turns.clearing = None))
+}
+
+impl Turns {
+    /// Whether a container is being started there or an image removed.
+    fn holds(&self, place: &Path) -> bool {
+        self.starting.iter().any(|at| at == place) || self.clears(place)
+    }
+
+    fn clears(&self, place: &Path) -> bool {
+        self.clearing.as_deref() == Some(place)
+    }
+
+    /// Only the shared store has images copied.
+    fn copies(&self, place: &Path) -> bool {
+        self.copying && place == Store::Shared.place()
+    }
+}
+
+/// Waits, on no limit of the caller's, while an image is copied or removed, and says so once with `waits` if it is
+/// copied. Both have limits of their own. They wait for the guard to be dropped, so it is held for one start and nothing
+/// longer.
 pub(crate) fn turn(
     store: &Store,
     cancel: &AtomicBool,
     waits: &dyn Fn(),
-) -> Result<Option<impl Drop + use<>>> {
-    if !matches!(store, Store::Shared) {
-        return Ok(None);
-    }
-    let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
-    if turns.copying {
+) -> Result<impl Drop + use<>> {
+    let place = store.place().to_owned();
+    let mut turns = turns();
+    if turns.copies(&place) {
         waits();
     }
-    while turns.copying {
+    while turns.copies(&place) || turns.clears(&place) {
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Preparation("canceled".into()));
         }
@@ -93,12 +151,13 @@ pub(crate) fn turn(
             .unwrap_or_else(PoisonError::into_inner)
             .0;
     }
-    turns.starting += 1;
-    Ok(Some(DropGuard::new((), |()| {
-        let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
-        turns.starting -= 1;
-        TURN_ENDED.notify_all();
-    })))
+    turns.starting.push(place.clone());
+    drop(turns);
+    Ok(until_dropped(move |turns| {
+        if let Some(at) = turns.starting.iter().position(|at| *at == place) {
+            turns.starting.swap_remove(at);
+        }
+    }))
 }
 
 /// The pod of an attempt with services ([`crate::services`]), and the containers in it beside the job's.
@@ -222,6 +281,14 @@ impl Store {
                 Cow::Owned(format!("{IMAGE_HOST}/{name}@{digest}"))
             }
             _ => Cow::Borrowed(image),
+        }
+    }
+
+    /// The same for every value that names the store, with its image names or without.
+    fn place(&self) -> &Path {
+        match self {
+            Store::Shared => Path::new(""),
+            Store::Private { graph, .. } => graph,
         }
     }
 
@@ -576,22 +643,75 @@ pub fn image_bytes(image: &str) -> Option<u64> {
     String::from_utf8_lossy(&output.stdout).trim().parse().ok()
 }
 
+/// An image of a store that Podman may be asked to remove.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredImage {
     pub id: String,
-    pub bytes: u64,
     pub containers: u32,
-    pub digest: String,
+    /// All it is known by: a job may name the index or the manifest of its architecture, and Podman lists one of them.
+    pub digests: Vec<String>,
+    /// When it came into the store.
+    pub arrived: SystemTime,
+    /// Its layers in [`Stored::layers`].
+    pub layers: Vec<usize>,
 }
 
-pub fn list_images(store: &Store) -> Result<Vec<StoredImage>> {
+/// The images of a store. Many share layers, so an image's own size says neither what the store holds nor what its removal
+/// gives back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Stored {
+    pub images: Vec<StoredImage>,
+    /// The bytes of every layer that an image has, each once.
+    pub layers: Vec<u64>,
+}
+
+impl Stored {
+    pub fn bytes(&self) -> u64 {
+        self.layers
+            .iter()
+            .fold(0, |all, layer| all.saturating_add(*layer))
+    }
+}
+
+/// The lists of a store with a thousand images take a few MiB.
+const MAX_LIST: u64 = 16 << 20;
+/// Podman's storage stacks at most 500.
+const MAX_LAYERS: usize = 512;
+
+/// One of the lists of a store. Jobs start only after it was read, so nothing in its place may hold that up.
+fn read_list(path: &Path) -> Result<Vec<u8>> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path);
+    let file = match file {
+        // An empty store has neither list.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(b"[]".to_vec()),
+        file => file?,
+    };
+    let mut list = Vec::new();
+    if file.metadata()?.is_file() {
+        file.take(MAX_LIST + 1).read_to_end(&mut list)?;
+        if list.len() as u64 <= MAX_LIST {
+            return Ok(list);
+        }
+    }
+    Err(Error::Runtime(
+        "podman's lists of images are too large or no files".into(),
+    ))
+}
+
+/// What a store holds, by the lists Podman's storage keeps beside the layers. Podman itself tells the size of a layer only by
+/// walking through the files of all.
+pub fn stored(store: &Store, graph: &Path) -> Result<Stored> {
     let mut cmd = podman_in(store);
     cmd.args([
         "images",
         "--noheading",
         "--no-trunc",
         "--format",
-        "{{.Id}} {{.VirtualSize}} {{.Containers}} {{.Digest}}",
+        "{{.Id}} {{.Containers}} {{.Digest}}",
     ]);
     let output = process::run(cmd, deadline(Duration::from_secs(30)), "podman images")?;
     if !output.success() {
@@ -600,7 +720,21 @@ pub fn list_images(store: &Store) -> Result<Vec<StoredImage>> {
             output.stderr_excerpt()
         )));
     }
-    Ok(parse_images(&output.stdout))
+    let kept = graph.join("overlay-images");
+    parse_stored(
+        &output.stdout,
+        &read_list(&kept.join("images.json"))?,
+        &read_list(&graph.join("overlay-layers/layers.json"))?,
+        |id| kept.join(id).metadata()?.modified(),
+    )
+}
+
+/// Where the images of a store are.
+pub fn graph_of(store: &Store) -> Result<PathBuf> {
+    match store {
+        Store::Shared => graph_root(),
+        Store::Private { graph, .. } => Ok(graph.clone()),
+    }
 }
 
 /// The id of the image `reference` names in `store`, as [`list_images`] lists it.
@@ -613,26 +747,83 @@ pub fn image_id(store: &Store, reference: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-fn parse_images(stdout: &[u8]) -> Vec<StoredImage> {
-    String::from_utf8_lossy(stdout)
+fn parse_stored(
+    listed: &[u8],
+    images: &[u8],
+    layers: &[u8],
+    arrived: impl Fn(&str) -> std::io::Result<SystemTime>,
+) -> Result<Stored> {
+    let read = |list: &[u8]| -> Result<Vec<serde_json::Value>> {
+        serde_json::from_slice(list)
+            .map_err(|e| Error::Runtime(format!("podman's lists of images: {e}")))
+    };
+    let (images, layers) = (read(images)?, read(layers)?);
+    let by_id = |list| -> HashMap<&str, &serde_json::Value> {
+        let list: &[serde_json::Value] = list;
+        let ids = list
+            .iter()
+            .filter_map(|each| Some((each["id"].as_str()?, each)));
+        ids.collect()
+    };
+    let (tops, all) = (by_id(&images), by_id(&layers));
+
+    let mut stored = Stored::default();
+    let mut places: HashMap<&str, usize> = HashMap::new();
+    for line in String::from_utf8_lossy(listed)
         .lines()
         .take(sentinel_protocol::limits::MAX_LIST_ITEMS)
-        .filter_map(|line| {
-            let mut fields = line.split_ascii_whitespace();
-            let id = fields.next()?;
-            let bytes = fields.next()?.parse().ok()?;
-            let containers = fields.next()?.parse().ok()?;
-            let digest = fields.next()?;
-            (id.bytes().all(|b| b.is_ascii_hexdigit()) && digest.starts_with("sha256:")).then(
-                || StoredImage {
-                    id: id.to_owned(),
-                    bytes,
-                    containers,
-                    digest: digest.to_owned(),
-                },
-            )
-        })
-        .collect()
+    {
+        let mut fields = line.split_ascii_whitespace();
+        let (Some(id), Some(Ok(containers)), Some(digest)) =
+            (fields.next(), fields.next().map(str::parse), fields.next())
+        else {
+            continue;
+        };
+        if !id.bytes().all(|b| b.is_ascii_hexdigit()) || !digest.starts_with("sha256:") {
+            continue;
+        }
+        // One of several names of an image, or an image that went since it was listed.
+        let (false, Some(top), Ok(arrived)) = (
+            stored.images.iter().any(|image| image.id == id),
+            tops.get(id),
+            arrived(id),
+        ) else {
+            continue;
+        };
+        let mut own = Vec::new();
+        // The others are copies of the uppermost one for user mappings.
+        let copies = top["mapped-layers"].as_array().into_iter().flatten();
+        for mut layer in std::iter::once(&top["layer"]).chain(copies.take(MAX_LAYERS)) {
+            while own.len() < MAX_LAYERS
+                && let Some((id, found)) = layer.as_str().and_then(|id| all.get_key_value(id))
+            {
+                let place = *places.entry(id).or_insert_with(|| {
+                    stored.layers.push(found["diff-size"].as_u64().unwrap_or(0));
+                    stored.layers.len() - 1
+                });
+                // From here on down it is what the uppermost layer has as well.
+                if own.contains(&place) {
+                    break;
+                }
+                own.push(place);
+                layer = &found["parent"];
+            }
+        }
+        let names = top["names"].as_array().into_iter().flatten();
+        let named = names.filter_map(|name| Some(name.as_str()?.split_once('@')?.1));
+        let digests = std::iter::once(digest)
+            .chain(named.take(MAX_LAYERS))
+            .map(str::to_owned)
+            .collect();
+        stored.images.push(StoredImage {
+            id: id.to_owned(),
+            containers,
+            digests,
+            arrived,
+            layers: own,
+        });
+    }
+    Ok(stored)
 }
 
 pub fn remove_image(store: &Store, id: &str) -> bool {
@@ -1686,34 +1877,121 @@ mod tests {
         assert_eq!(attempt_of("sentinel-runner-0011"), None);
     }
 
+    /// The lists have the form Podman 5.7 writes, less the fields that are not read.
     #[test]
-    fn the_image_listing_parses_and_skips_what_it_cannot_trust() {
-        let out = b"b116e155 4660174 0 sha256:73aa\n\
-            ffff 10 2 sha256:beef\n\
-            not-hex 5 0 sha256:dead\n\
-            abcd twelve 0 sha256:dead\n\
-            abcd 7 0 md5:dead\n\
+    fn an_images_layers_are_counted_once_and_what_cannot_be_trusted_is_skipped() {
+        let listed = b"a1 0 sha256:73aa\n\
+            a1 0 sha256:73aa\n\
+            b2 2 sha256:beef\n\
+            c3 0 sha256:gone\n\
+            not-hex 0 sha256:dead\n\
+            abcd twelve sha256:dead\n\
+            abcd 0 md5:dead\n\
             \n";
-        let images = parse_images(out);
+        let images = br#"[
+            {"id":"a1","digest":"sha256:73aa","names":["x@sha256:73aa","x@sha256:1dex","localhost/x:1"],"layer":"a-top","mapped-layers":["a-mapped"],"created":"2023-05-18T22:34:17Z"},
+            {"id":"b2","digest":"sha256:beef","layer":"b-top","metadata":"{}"}]"#;
+        let layers = br#"[
+            {"id":"base","diff-digest":"sha256:0","diff-size":1000,"compression":2},
+            {"id":"a-top","parent":"base","diff-size":10},
+            {"id":"a-mapped","parent":"base","diff-size":11},
+            {"id":"b-top","parent":"base","diff-size":20},
+            {"id":"of-a-pull-that-broke-off","diff-size":5000}]"#;
+        let came = |id: &str| match id {
+            "a1" => Ok(SystemTime::UNIX_EPOCH),
+            _ => Ok(SystemTime::UNIX_EPOCH + Duration::from_secs(9)),
+        };
+        let stored = parse_stored(listed, images, layers, came).unwrap();
+        assert_eq!(stored.bytes(), 1041);
+        let told: Vec<(&str, u32, u64)> = stored
+            .images
+            .iter()
+            .map(|image| {
+                let own = image.layers.iter().map(|at| stored.layers[*at]).sum();
+                (&*image.id, image.containers, own)
+            })
+            .collect();
+        assert_eq!(told, [("a1", 0, 1021), ("b2", 2, 1020)]);
         assert_eq!(
-            images,
-            vec![
-                StoredImage {
-                    id: "b116e155".into(),
-                    bytes: 4_660_174,
-                    containers: 0,
-                    digest: "sha256:73aa".into(),
-                },
-                StoredImage {
-                    id: "ffff".into(),
-                    bytes: 10,
-                    containers: 2,
-                    digest: "sha256:beef".into(),
-                },
-            ]
+            stored.images[0].digests,
+            ["sha256:73aa", "sha256:73aa", "sha256:1dex"]
+        );
+        assert_eq!(stored.images[0].arrived, SystemTime::UNIX_EPOCH);
+        assert_eq!(
+            parse_stored(b"", b"[]", b"[]", came).unwrap(),
+            Stored::default()
         );
         assert!(!remove_image(&Store::Shared, "not-hex; rm -rf /"));
         assert!(!remove_image(&Store::Shared, ""));
+    }
+
+    #[test]
+    fn a_list_of_images_that_is_no_file_or_too_large_or_goes_on_for_ever_holds_nothing_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("images.json");
+        assert_eq!(read_list(&list).unwrap(), b"[]");
+        std::fs::File::create(&list)
+            .unwrap()
+            .set_len(MAX_LIST + 1)
+            .unwrap();
+        assert!(read_list(&list).is_err());
+        let other = dir.path().join("other");
+        std::fs::rename(&list, &other).unwrap();
+        std::fs::write(&other, "[]").unwrap();
+        std::os::unix::fs::symlink(&other, &list).unwrap();
+        assert!(read_list(&list).is_err());
+        std::fs::remove_file(&list).unwrap();
+        let made = Command::new("mkfifo").arg(&list).status().unwrap();
+        assert!(made.success());
+        assert!(read_list(&list).is_err());
+
+        let layers: Vec<_> = (0..5000)
+            .map(|n| serde_json::json!({"id": n.to_string(), "parent": (n + 1).to_string(), "diff-size": u64::MAX}))
+            .collect();
+        let stored = parse_stored(
+            b"a1 0 sha256:73aa",
+            br#"[{"id":"a1","layer":"0"}]"#,
+            &serde_json::to_vec(&layers).unwrap(),
+            |_| Ok(SystemTime::UNIX_EPOCH),
+        )
+        .unwrap();
+        assert_eq!(stored.images[0].layers.len(), MAX_LAYERS);
+        assert_eq!(stored.bytes(), u64::MAX);
+    }
+
+    #[test]
+    fn an_image_is_removed_after_the_starts_and_a_start_waits_for_it_without_a_limit() {
+        let store = |graph: &str, names| Store::Private {
+            graph: graph.into(),
+            run: "/r".into(),
+            names,
+        };
+        // As a job knows it and as the sweep finds it.
+        let of_job = store("/turns/g", Some(Arc::new(StorageKey::from_bytes([1; 32]))));
+        let found = store("/turns/g", None);
+        let (never, short) = (AtomicBool::new(false), Duration::from_millis(50));
+        let start = turn(&of_job, &never, &|| {}).unwrap();
+        assert!(clearing(&found, short).is_none(), "a container starts");
+        assert!(clearing(&store("/turns/other", None), short).is_some());
+        drop(start);
+
+        let job = preparing();
+        let began = Instant::now();
+        let removal = clearing(&found, short).expect("jobs without end do not keep every image");
+        assert!(
+            began.elapsed() >= short,
+            "it gives way to a job for a while"
+        );
+        drop(job);
+        let canceled = AtomicBool::new(true);
+        assert!(turn(&of_job, &canceled, &|| {}).is_err());
+        std::thread::scope(|scope| {
+            let start = scope.spawn(|| turn(&of_job, &never, &|| {}).map(drop));
+            std::thread::sleep(short);
+            assert!(!start.is_finished(), "it waits for the removal");
+            drop(removal);
+            start.join().unwrap().unwrap();
+        });
     }
 
     #[test]

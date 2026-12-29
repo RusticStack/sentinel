@@ -147,6 +147,9 @@ impl std::fmt::Debug for Sources {
 pub(crate) const LOOKUPS: usize = 5;
 /// People GitHub is confirming at once, bounded in the same way.
 const EXCHANGES: usize = 4;
+/// Previews of what a clean-up deletes, which read every log of an organization: one of each, and two in all, so that they
+/// leave the readers to everybody else.
+const PREVIEWS: usize = 2;
 
 /// Slots that the organizations share. How long one is held is up to a client or to a server an organization named, so
 /// no organization takes the last: there is always one that only another can have.
@@ -225,6 +228,7 @@ pub(crate) struct State {
     pub excerpts: excerpt::Excerpts,
     pub failures: routes::Failures,
     pub lookups: Arc<Shares>,
+    pub previews: Arc<Shares>,
     pub sources: Option<Sources>,
     /// Shared with the intake, so a tag means one image to both.
     pub images: Arc<sentinel_intake::Images>,
@@ -426,6 +430,7 @@ impl Server {
             requests: metrics::Requests::default(),
             refresh,
             lookups: Shares::new(LOOKUPS),
+            previews: Shares::new(PREVIEWS),
             images,
             failures: routes::Failures::default(),
             excerpts: excerpt::Excerpts::new(options.sources.clone()),
@@ -466,6 +471,16 @@ mod tests {
 
     #[test]
     fn one_organization_never_takes_the_last_slot() {
+        let previews = Shares::new(PREVIEWS);
+        let (a, b, c) = (TenantId::new(), TenantId::new(), TenantId::new());
+        let held = [previews.take(a), previews.take(b)];
+        assert!(held.iter().all(Option::is_some));
+        assert!(previews.take(c).is_none(), "two in all");
+        drop(held);
+        let _held = previews.take(a);
+        assert!(previews.take(a).is_none(), "one of each");
+        assert!(previews.take(b).is_some());
+
         let shares = Shares::new(3);
         let (one, other) = (TenantId::new(), TenantId::new());
         let first = shares.take(one).unwrap();

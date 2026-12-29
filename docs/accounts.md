@@ -25,7 +25,7 @@ Repositories belong to an **organization** or to a person's own **personal names
 - Removing a member takes their grants and their tokens for that organization with them. Adding them again brings neither back.
 - The owner of a personal namespace cannot be removed from it.
 
-A platform administrator who is not an administrator of an organization can still change its members, grants, invitations and service accounts, for example to help one that lost its administrator. That takes a fresh [confirmation](#confirm-it-is-you) and a written reason, and the audit log keeps both. It does not open the organization's data; adding yourself as a member does, and is recorded the same way.
+A platform administrator who is not an administrator of an organization can still change its members, grants, invitations and service accounts, for example to help one that lost its administrator. That takes a fresh [confirmation](#confirm-it-is-you) and a written reason, and the audit log keeps both. It does not open the organization's data; **Join**, at the top of the organization's pages, makes you an administrator there, and is recorded the same way.
 
 An administrator of an organization can look at it as one of its members sees it: **See as this person** in the menu of a member lists the repositories they see, what they may do in each and which grant or role that comes from, and the pages they get. It is a page to read. Nobody can act as somebody else.
 
@@ -65,7 +65,7 @@ A waiting account can do nothing. Approving lets it sign in. Rejecting is final:
 
 ### Invite people
 
-An organization administrator invites by email address, with a role and the repositories the person sees from the start: chosen ones, all there are when they join, or none yet. The person opens the link, proves the address and is a member. An invitation works once, for 7 days unless you choose otherwise (at most 30), and only while the one who sent it is still an administrator there. An organization can send 50 an hour.
+An organization administrator invites by email address, also where the GitHub App is installed (but not where [the members come from GitHub](#take-the-members-from-github)), with a role and the repositories the person sees from the start: chosen ones, all there are when they join, or none yet. The person opens the link, proves the address and is a member. An invitation works once, for 7 days unless you choose otherwise (at most 30), and only while the one who sent it is still an administrator there. An organization can send 50 an hour.
 
 Without [mail delivery](configuration.md#email-delivery) the interface shows the link once, for you to pass on. On the machine:
 
@@ -77,7 +77,7 @@ sudo sentinel admin invite list
 sudo sentinel admin invite revoke --id inv_...
 ```
 
-`--identity` takes GitHub's numeric account id, not the login name: names can be changed and reused. It is how somebody without a password gets in, because signing in with GitHub alone creates no account. An invitation made on the machine cannot make a platform administrator a member of an organization.
+`--identity` takes GitHub's numeric account id, not the login name: names can be changed and reused. It is how somebody without a password gets in, because signing in with GitHub alone creates no account. An invitation made on the machine cannot make a platform administrator a member of an organization; they [join](#roles) on its page.
 
 ### Let a mail domain in
 

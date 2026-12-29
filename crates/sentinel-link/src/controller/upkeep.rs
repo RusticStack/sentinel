@@ -6,7 +6,7 @@ use std::{
 };
 
 use sentinel_core::{TenantId, UnixMillis};
-use sentinel_store::{artifacts, classes, retention, skipped};
+use sentinel_store::{artifacts, classes, cleanup, retention, skipped};
 
 use super::Inner;
 
@@ -15,6 +15,9 @@ const ORPHAN_SCAN_BUDGET: u32 = 4096;
 const LOG_STAMP_ROUNDS: u32 = 16;
 const LOG_EXPIRE_ROUNDS: u32 = 16;
 const STORAGE_ROUNDS: u32 = 16;
+/// Requests of people a pass works on, and the batches each gets.
+const CLEANUPS: u32 = 16;
+const CLEANUP_ROUNDS: u32 = 32;
 const MAINTENANCE_RETRY_MS: i64 = 250;
 /// The longest rest between two storage passes: they go by the wall clock, which can be set.
 const MAINTENANCE_REST: Duration = Duration::from_secs(60);
@@ -115,6 +118,7 @@ impl Inner {
         }
         self.logs.close_idle(sentinel_store::logs::WRITER_IDLE);
         removed.logs = self.log_retention(now);
+        removed += self.clean_ups(now);
         self.class_snapshots(now);
         if removed.any() {
             self.stats
@@ -151,6 +155,56 @@ impl Inner {
             );
         }
         true
+    }
+
+    /// Deletes what somebody asked to have deleted. The requests take turns, a batch each, so that a large one does not keep
+    /// the others waiting; what a pass does not reach is looked for anew by the next.
+    fn clean_ups(&self, now: UnixMillis) -> Removed {
+        let mut removed = Removed::default();
+        let Ok(due) = self.store.read(|c| cleanup::due(c, now, CLEANUPS)) else {
+            return removed;
+        };
+        let mut waiting: Vec<_> = due
+            .into_iter()
+            .map(|(id, scope)| (id, scope, [0; 16]))
+            .collect();
+        for _ in 0..CLEANUP_ROUNDS {
+            waiting.retain_mut(|(id, scope, after)| {
+                let Ok(batch) = self
+                    .store
+                    .read(|c| cleanup::batch(c, scope, *after, STORAGE_BATCH as u32))
+                else {
+                    return false;
+                };
+                *after = batch.after;
+                let (id, last, objects) = (*id, batch.last, Arc::clone(&self.objects));
+                let Ok(Some(taken)) =
+                    self.write(move |tx| cleanup::take(tx, &objects, id, &batch, now))
+                else {
+                    return false;
+                };
+                removed.logs += taken.logs.len() as u64;
+                removed.artifacts += taken.artifacts;
+                for log in &taken.logs {
+                    let _ = self.logs.remove(log.run, log.job, log.attempt);
+                }
+                if !taken.doomed.is_empty() {
+                    let _ = self.objects.unlink_all(self.store.writer(), taken.doomed);
+                }
+                if last {
+                    tracing::info!(
+                        event = "storage_cleanup_done",
+                        cleanup = %id,
+                        "everything that somebody asked to have deleted is gone"
+                    );
+                }
+                !last
+            });
+            if waiting.is_empty() {
+                break;
+            }
+        }
+        removed
     }
 
     /// Writes each tenant's snapshot for the current UTC day, a batch per writer transaction and up to

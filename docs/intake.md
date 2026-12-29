@@ -14,13 +14,18 @@ An event delivered twice makes one run.
 
 ## Pull requests
 
-A pull request runs when it is opened, reopened, gets new commits or gets another base branch. Sentinel builds the merge of its head into the base branch, as GitHub made it, and reads the pipeline from that merge. If GitHub has not made the merge yet, Sentinel waits for it; if there is none, because of a conflict, the delivery ends as `merge_unavailable`: resolve the conflict and push. The base branch decides whether a pipeline's filter matches.
+A pull request runs when it is opened, reopened, gets new commits or gets another base branch. Sentinel builds the merge of its head into the base branch, as GitHub made it, and reads the pipeline from that merge. The base branch decides whether a pipeline's filter matches.
+
+GitHub makes that merge only when somebody asks for the pull request, so Sentinel asks, which needs the App's permission `pull_requests: read`. Two things can keep the pull request from being tested:
+
+- `merge_unavailable`: GitHub says that there is a conflict. Resolve it and push.
+- `merge_unanswered`: GitHub did not say within about 15 minutes whether the pull request can be merged, or did not let Sentinel ask. A rate limit can make it longer. The detail has GitHub's last answer, if it refused or failed. *Re-run* on the check looks again, and so does a push or closing and reopening the pull request.
 
 A pull request from a fork never runs (`fork_pr`). To test it, somebody with write access looks through it, pushes its branch to this repository and opens a pull request from there.
 
 A pull request that takes `pull_request` out of `on:`, while the pipeline of its base branch has it, is not run (`pull_request_dropped`). If you want that change, somebody who may merge without the check has to do it.
 
-In all three cases the [check](checks.md#what-is-published) on GitHub says "Not tested" and does not satisfy a branch rule that requires it.
+In all these cases the [check](checks.md#what-is-published) on GitHub says "Not tested" and does not satisfy a branch rule that requires it.
 
 ## Deletions
 
@@ -141,7 +146,7 @@ A delivery is `dispatched`, `ignored` (understood, nothing to do) or `failed`. I
 | `app_permission` | A job declares a permission the GitHub App does not have; the detail says how to [grant it](github-app.md#let-jobs-write) |
 | `own_token` | A job did this with its token ([loops](#what-a-job-does-with-its-token)) |
 | `pusher_unknown` | Polling found a tag or a deletion, and a job has `contents: write`. Let GitHub send its events to the controller, or start the run by hand |
-| `fork_pr`, `merge_unavailable`, `pull_request_dropped` | See [pull requests](#pull-requests) |
+| `fork_pr`, `merge_unavailable`, `merge_unanswered`, `pull_request_dropped` | See [pull requests](#pull-requests) |
 | `pr_closed` | A pull request was closed. Nothing runs, and its results no longer count for [the checks of its commit](checks.md#several-runs-of-one-commit) |
 | `duplicate`, `superseded` | This push, or a newer one that contains it, already ran |
 | `merge_group_duplicate`, `merge_group_merged`, `merge_group_destroyed` | The group already has a run, or is gone |

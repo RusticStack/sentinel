@@ -556,3 +556,90 @@ fn a_password_just_given_confirms_unless_the_account_has_a_second_factor() {
         (403, Some(true))
     );
 }
+
+#[test]
+fn a_clean_up_wants_the_name_and_the_whole_proof_each_time() {
+    const PATH: &str = "/api/v1/tenants/acme/storage/cleanups";
+    let f = Fixture::new(1);
+    let root = session(&f, "root");
+    let before = sentinel_core::UnixMillis::now().0 - 2 * 86_400_000;
+    let ask = |more: Value, s: &(String, String)| {
+        let mut body = json!({ "kind": "logs", "before_ms": before, "confirm": "acme" });
+        for (name, value) in more.as_object().unwrap() {
+            body[name] = value.clone();
+        }
+        post(&f, PATH, body, s)
+    };
+    // The session has just signed in, which is proof enough for everything else.
+    let (status, body) = ask(json!({}), &root);
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = ask(json!({ "confirm": "app", "password": PASSWORD }), &root);
+    assert_eq!(
+        (status, &body["details"]["field"]),
+        (400, &json!("confirm"))
+    );
+    let (status, body) = ask(json!({ "password": "not it at all" }), &root);
+    assert_eq!(
+        (status, &body["details"]["reason"]),
+        (403, &json!("wrong_password"))
+    );
+    let (status, _, body) = call(
+        &f.base,
+        "POST",
+        PATH,
+        Some(
+            &json!({ "kind": "logs", "before_ms": before, "confirm": "acme", "password": PASSWORD }),
+        ),
+        &[("authorization", &f.auth)],
+    );
+    assert_eq!(
+        (status, &body["details"]["step_up"]),
+        (403, &json!(true)),
+        "{body}"
+    );
+    let (status, body) = ask(
+        json!({ "password": PASSWORD, "before_ms": before + 86_400_000 * 2 }),
+        &root,
+    );
+    assert_eq!(status, 400, "what is younger than a day stays: {body}");
+    let (status, body) = ask(json!({ "password": PASSWORD }), &root);
+    assert_eq!(status, 200, "{body}");
+    let first = body["id"].as_str().unwrap().to_owned();
+
+    let (_, recovery) = enroll(&f, &root);
+    let (status, body) = ask(json!({ "password": PASSWORD }), &root);
+    assert_eq!(
+        status, 400,
+        "a password alone is not enough beside a second factor: {body}"
+    );
+    let code =
+        |password: &str| json!({ "password": password, "code": recovery[0], "method": "recovery" });
+    let (status, body) = ask(code("not it at all"), &root);
+    assert_eq!(
+        (status, &body["details"]["reason"]),
+        (403, &json!("wrong_password"))
+    );
+    let (status, body) = ask(code(PASSWORD), &root);
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = ask(code(PASSWORD), &root);
+    assert_eq!(
+        (status, &body["details"]["reason"]),
+        (403, &json!("wrong_code"))
+    );
+
+    let (status, _, body) = send(&f, "DELETE", &format!("{PATH}/{first}"), None, &root);
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = send(&f, "DELETE", &format!("{PATH}/{first}"), None, &root);
+    assert_eq!(status, 409, "{body}");
+    let audited: i64 = f
+        .store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM auth_audit WHERE event IN (104, 105)",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(audited, 3);
+}

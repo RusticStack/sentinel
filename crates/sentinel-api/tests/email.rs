@@ -620,7 +620,7 @@ fn an_organization_that_sent_its_invitations_of_the_hour_is_told_when_the_next_c
 }
 
 #[test]
-fn a_github_backed_organization_cannot_be_invited_into_by_email() {
+fn people_are_invited_by_email_beside_an_app_but_not_beside_members_from_github() {
     let f = Fixture::new(1);
     let beta = f.beta;
     f.store
@@ -636,12 +636,27 @@ fn a_github_backed_organization_cannot_be_invited_into_by_email() {
             registration::bind_installation_trusted(tx, installation, beta, UnixMillis::now())
         })
         .unwrap();
-    let (status, body) = as_root(
-        &f,
-        "POST",
-        "/api/v1/tenants/beta/invitations",
-        Some(json!({ "email": "guest@example.com" })),
-    );
+    let invite = |address: &str| {
+        as_root(
+            &f,
+            "POST",
+            "/api/v1/tenants/beta/invitations",
+            Some(json!({ "email": address })),
+        )
+    };
+    let (status, body) = invite("friend@example.com");
+    assert_eq!(status, 201, "{body}");
+    f.store
+        .writer()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE tenants SET membership_source = 1 WHERE id = ?1",
+                [beta.as_bytes()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (status, body) = invite("guest@example.com");
     assert_eq!(status, 400, "{body}");
     assert!(body["message"].as_str().unwrap().contains("GitHub"));
     let (status, _) = as_root(
@@ -943,7 +958,10 @@ fn a_host_local_invitation_does_not_make_the_platform_administrator_a_member() {
         Some(json!({ "token": secret })),
         &root,
     );
-    assert_eq!(status, 404, "{body}");
+    // Everybody else reads one sentence whatever is wrong; this is about the reader's own account, which may see every
+    // organization.
+    let why = json!({ "reason": "platform_administrator", "tenant": "bench" });
+    assert_eq!((status, &body["details"]), (403, &why), "{body}");
     assert!(!is_member(&f, tenant, f.root));
 
     let rui = session(&f, "rui");

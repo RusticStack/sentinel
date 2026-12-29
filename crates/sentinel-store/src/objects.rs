@@ -20,7 +20,7 @@ use std::{
 };
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use sentinel_core::{TenantId, UnixMillis, UploadId};
+use sentinel_core::{RepoId, TenantId, UnixMillis, UploadId};
 use sentinel_protocol::binary;
 
 use crate::{Error, Result, space::Admission};
@@ -411,6 +411,7 @@ pub struct Objects {
     deployment: Mutex<crate::retention::Deployment>,
     maintenance: Mutex<()>,
     backups: OnceLock<Arc<dyn crate::backup::Control>>,
+    shared_cache: Mutex<Option<Arc<HashMap<RepoId, u64>>>>,
 }
 
 pub fn manifest_relpath(tenant: TenantId, kind: u8, name: &[u8], version: u64) -> PathBuf {
@@ -466,6 +467,7 @@ impl Objects {
             deployment: Mutex::new(crate::retention::Deployment::default()),
             maintenance: Mutex::new(()),
             backups: OnceLock::new(),
+            shared_cache: Mutex::new(None),
         })
     }
 
@@ -491,6 +493,20 @@ impl Objects {
 
     pub fn backups(&self) -> Option<&Arc<dyn crate::backup::Control>> {
         self.backups.get()
+    }
+
+    /// What each repository holds in the shared cache, as a complete walk of it found.
+    pub fn set_shared_cache(&self, repos: Vec<(RepoId, u64)>) {
+        *self.shared_cache.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(Arc::new(repos.into_iter().collect()));
+    }
+
+    /// None until the cache was walked once. A repository that is not named holds nothing.
+    pub fn shared_cache(&self) -> Option<Arc<HashMap<RepoId, u64>>> {
+        self.shared_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     fn open_file(&self, tenant: TenantId, digest: Digest) -> Result<File> {

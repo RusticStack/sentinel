@@ -12,6 +12,8 @@ export const INVITATION = `sntl_${"cd".repeat(32)}`;
 export const SETUP_TOKEN = "ef".repeat(32);
 /** The random part of the sign-in address of an organization with an App of its own. */
 export const SIGN_IN_CODE = "5e".repeat(16);
+/** The deployment's public address, which the controller puts in front of its own. */
+const PUBLIC = "https://ci.example.test";
 export const GITHUB_STATE = "s".repeat(43);
 const KEY = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
 const CODES = Array.from({ length: 10 }, (_, i) => `K7WM${i}-9QXT${i}`);
@@ -26,7 +28,7 @@ export interface AccountWorld {
   delivery: "email" | "operator";
   /** Links and invitations that still work. */
   verification: { password: string; joins: boolean } | null;
-  invitation: "joined" | "already_member" | "verification_sent" | "redeemed" | null;
+  invitation: "joined" | "already_member" | "verification_sent" | "redeemed" | "platform_administrator" | null;
   /** What GitHub sign-in finds. */
   github: "linked" | "nobody" | "nowhere";
   /** The shared App, as a platform administrator sees it. */
@@ -37,6 +39,8 @@ export interface AccountWorld {
   installed: Record<string, string>;
   /** The organization whose App is being registered; null for the shared one. */
   creating: string | null;
+  /** The account a visit to GitHub ended at, where it is not the one the App belongs to. */
+  elsewhere: string | null;
 }
 
 const DAY = 86_400_000;
@@ -79,6 +83,7 @@ export function accountWorld(now: number): AccountWorld {
     own: {},
     installed: {},
     creating: null,
+    elsewhere: null,
   };
 }
 
@@ -161,8 +166,8 @@ export function publicRoute(state: World, key: string, url: URL, input: any, sig
     }
     case "GET /api/v1/sign-in": {
       const code = url.searchParams.get("organization");
-      if (code && Object.values(account.own).some((own) => own.sign_in_url?.endsWith(`=${code}`))) return answer(200, { github: `/auth/github/start?organization=${code}` });
-      return answer(200, { github: account.github === "nowhere" ? null : "/auth/github/start" });
+      if (code && Object.values(account.own).some((own) => own.sign_in_url?.endsWith(`=${code}`))) return answer(200, { github: `${PUBLIC}/auth/github/start?organization=${code}` });
+      return answer(200, { github: account.github === "nowhere" ? null : `${PUBLIC}/auth/github/start` });
     }
     case "GET /auth/github/start":
       return page(200, `<p><a href="/auth/github/finish">Approve</a></p>`);
@@ -237,6 +242,7 @@ export function accountRoute(state: World, key: string, input: any): Answer | nu
     case "POST /api/v1/invitations/accept": {
       const status = input.token === INVITATION ? account.invitation : null;
       if (!status) return refuse(404, "not_found", "invitation not found");
+      if (status === "platform_administrator") return refuse(403, "forbidden", "an invitation made on the machine does not work for a platform administrator", { reason: status, tenant: "acme" });
       if (status === "joined") return answer(200, { status, tenant: "acme" });
       return status === "verification_sent" ? answer(202, { status, verification: account.delivery }) : answer(200, { status });
     }
@@ -262,7 +268,16 @@ export function accountRoute(state: World, key: string, input: any): Answer | nu
     case "POST /api/v1/github/app/installation":
       if (input.state !== GITHUB_STATE) return refuse(404, "not_found", "this GitHub setup link is not valid any more");
       if (!account.security.identities.length) return refuse(403, "forbidden", "link your GitHub account first", { reason: "link_github" });
-      return answer(200, { tenant: "acme", account: "acme-inc" });
+      if (account.elsewhere && input.account !== account.elsewhere)
+        return refuse(409, "conflict", "the App was installed on another account than expected; nothing is connected", {
+          reason: "another_account",
+          tenant: "acme",
+          account: account.elsewhere,
+          owner: "acme-inc",
+          install_url: `https://github.com/apps/acme-ci-7f3a/installations/new/permissions?suggested_target_id=9000&state=${GITHUB_STATE}`,
+          state: GITHUB_STATE,
+        });
+      return answer(200, { tenant: "acme", account: account.elsewhere ?? "acme-inc" });
   }
   const ended = key.match(/^DELETE \/api\/v1\/me\/sessions\/(\w+)$/)?.[1];
   if (ended) {

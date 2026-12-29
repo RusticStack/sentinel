@@ -1511,7 +1511,7 @@
         "skipped_files": 0,
         "status": "collected"
       },
-      "attempt": "att_785a7b79-2ab8-496f-a68b-78100946b6a0",
+      "attempt": "att_a1dd686a-c535-474a-ae4e-1a4cba7d2f08",
       "authoritative": {
         "current_attempt": true,
         "failure_class": "command_failed",
@@ -1526,8 +1526,29 @@
         "outcome": "failed",
         "signal": null
       },
+      "failure": {
+        "attempt": "att_a1dd686a-c535-474a-ae4e-1a4cba7d2f08",
+        "end_line": 405,
+        "group": "058b1f98ebbbb6f9",
+        "hint": null,
+        "kind": "message",
+        "line": 42,
+        "log_line": 403,
+        "log_seq": 3,
+        "message": "api_test.go:42: expected 200, got 500",
+        "path": "api_test.go",
+        "step": {
+          "exit_code": 1,
+          "id": "unit",
+          "index": 1,
+          "outcome": "failed",
+          "signal": null
+        },
+        "test": "TestCheckout",
+        "values": []
+      },
       "hint": null,
-      "job": "job_1905cccf-5408-44f5-912c-a52e6c880f69",
+      "job": "job_13f9397e-9da3-47ab-9e71-07a2a51ed0ee",
       "log_complete": false,
       "log_gaps": [
         [
@@ -1587,17 +1608,17 @@
             ],
             "freshness": "incomplete",
             "provenance": {
-              "attempt_id": "att_785a7b79-2ab8-496f-a68b-78100946b6a0",
+              "attempt_id": "att_a1dd686a-c535-474a-ae4e-1a4cba7d2f08",
               "collected_from": "stdout",
               "format": "go_test_json",
               "input_sha256": "92c7a9769350a0c8f832dca27cec96240723e34a6696d0b28b25c71c4b6ad6d8",
-              "job_id": "job_1905cccf-5408-44f5-912c-a52e6c880f69",
+              "job_id": "job_13f9397e-9da3-47ab-9e71-07a2a51ed0ee",
               "parser_version": "1",
               "producer": {
                 "name": "go test",
                 "version": null
               },
-              "run_id": "run_236b59e9-61f0-48e4-9f28-2164b8ec4735",
+              "run_id": "run_c754044a-d0f1-4566-973b-a7b9f981adc9",
               "step": {
                 "index": 1,
                 "key": "unit"
@@ -1611,7 +1632,7 @@
           }
         }
       ],
-      "run": "run_236b59e9-61f0-48e4-9f28-2164b8ec4735",
+      "run": "run_c754044a-d0f1-4566-973b-a7b9f981adc9",
       "schema": "sentinel.failure/1",
       "tail": {
         "frames": [
@@ -1645,7 +1666,7 @@
         "skipped_files": 0,
         "status": "collected"
       },
-      "attempt": "att_806e6a88-d1e3-4553-b8a1-a01c13e0f521",
+      "attempt": "att_c2931a1b-b7c8-46b1-a703-afef099c58ba",
       "authoritative": {
         "current_attempt": true,
         "failure_class": "command_failed",
@@ -1660,15 +1681,36 @@
         "outcome": "failed",
         "signal": null
       },
+      "failure": {
+        "attempt": "att_c2931a1b-b7c8-46b1-a703-afef099c58ba",
+        "end_line": 1,
+        "group": "620d6356071e9f92",
+        "hint": "This job had no network. To give it one, let it run on a worker that allows it: runs_on: { labels: [egress] }",
+        "kind": "output",
+        "line": null,
+        "log_line": null,
+        "log_seq": null,
+        "message": null,
+        "path": null,
+        "step": {
+          "exit_code": 6,
+          "id": "unit",
+          "index": 0,
+          "outcome": "failed",
+          "signal": null
+        },
+        "test": null,
+        "values": []
+      },
       "hint": "This job had no network. To give it one, let it run on a worker that allows it: runs_on: { labels: [egress] }",
-      "job": "job_ff7ac89c-a9d9-4b37-a772-e13423d2b16d",
+      "job": "job_3ee2748c-171c-4211-b6e1-b75a8a1d52ef",
       "log_complete": true,
       "log_gaps": [],
       "log_gaps_truncated": false,
       "next_cursor": null,
       "omitted_diagnostics": 0,
       "reports": [],
-      "run": "run_d9983548-3b51-443e-a0f3-71b40e2628c3",
+      "run": "run_b4ea7ad6-43a0-4c08-9675-8fd3c3dce0b6",
       "schema": "sentinel.failure/1",
       "tail": {
         "frames": [
@@ -2417,7 +2459,7 @@
   {
     "answer": {
       "classes": {
-        "artifacts": 1049306,
+        "artifacts": 1049368,
         "counted": [
           "artifacts",
           "uploads",
@@ -2428,6 +2470,24 @@
         "uploads": 0,
         "worker_cache": 5368709120
       },
+      "cleanups": [
+        {
+          "before_ms": 1798372452994,
+          "by": {
+            "name": null,
+            "platform": true
+          },
+          "bytes": 0,
+          "created_ms": 1798545252994,
+          "ended_ms": null,
+          "id": "cln_cc3617bb-09e2-4011-8689-2c67974f2815",
+          "items": 0,
+          "kind": "logs",
+          "repo": "web",
+          "starts_ms": 1798545852994,
+          "state": "open"
+        }
+      ],
       "effective": {
         "artifact_retention_ms": 7776000000,
         "hard_percent": 100,
@@ -2437,16 +2497,16 @@
         "tenant_quota_bytes": 53687091200
       },
       "expiring": {
-        "artifact_bytes": 1049306,
-        "artifacts": 2,
+        "artifact_bytes": 1049368,
+        "artifacts": 3,
         "log_bytes": 0,
         "logs": 0,
         "soonest": [
           {
             "bytes": 1049285,
             "class": "evidence",
-            "expires_ms": 1798480459170,
-            "id": "arf_2f3bbb21-a0c2-4fcc-a7f0-c9ba0233657f",
+            "expires_ms": 1798631652964,
+            "id": "arf_4218d354-786a-4d9f-a063-da8a76d80f4a",
             "name": "reports",
             "pinned": false,
             "repo": "app"
@@ -2458,8 +2518,8 @@
         {
           "bytes": 1049285,
           "class": "evidence",
-          "expires_ms": 1798480459170,
-          "id": "arf_2f3bbb21-a0c2-4fcc-a7f0-c9ba0233657f",
+          "expires_ms": 1798631652964,
+          "id": "arf_4218d354-786a-4d9f-a063-da8a76d80f4a",
           "name": "reports",
           "pinned": false,
           "repo": "app"
@@ -2483,7 +2543,7 @@
             "soft_percent": 80,
             "tenant_quota_bytes": 53687091200
           },
-          "id": "rep_be518ee1-c6d0-4014-91cf-0d0f19bd83e7",
+          "id": "rep_aa3344ec-1911-4fd7-b412-657279cfcafa",
           "name": "app",
           "policy": {
             "artifact_retention_ms": null,
@@ -2493,8 +2553,9 @@
             "soft_percent": null
           },
           "usage": {
-            "artifact_bytes": 1049306,
-            "log_bytes": 0
+            "artifact_bytes": 1049368,
+            "log_bytes": 0,
+            "shared_cache_bytes": null
           }
         }
       ],
@@ -2506,12 +2567,29 @@
       "trend": [],
       "usage": {
         "log_bytes": 0,
-        "object_bytes": 1049306
+        "object_bytes": 1049368
       }
     },
     "module": "administration",
     "request": "/tenants/acme/storage",
     "type": "Storage"
+  },
+  {
+    "answer": {
+      "before_ms": 1798458853408,
+      "bytes": 0,
+      "items": 0,
+      "kind": "logs",
+      "more_repos": 0,
+      "newest_ms": null,
+      "oldest_ms": null,
+      "pinned": 0,
+      "repos": [],
+      "runs": 0
+    },
+    "module": "administration",
+    "request": "/tenants/acme/storage/cleanups?kind=logs&older_than_days=1",
+    "type": "CleanupPreview"
   },
   {
     "answer": {
@@ -2711,12 +2789,26 @@
         "default_class": "standard"
       },
       "artifact_retention_ms": 7776000000,
-      "filesystem_bytes": 1080795422720,
+      "backups": null,
+      "classes": {
+        "artifacts": 1049368,
+        "counted": [
+          "artifacts",
+          "uploads",
+          "logs"
+        ],
+        "logs": 0,
+        "remote_cache": 0,
+        "uploads": 0,
+        "worker_cache": 5368709120
+      },
+      "filesystem_bytes": 3256852480,
+      "forecast": null,
       "free_bytes": null,
       "hard_percent": 100,
       "inflight_bytes": null,
       "log_retention_ms": 1209600000,
-      "metadata_bytes": 2908728,
+      "metadata_bytes": 3464928,
       "personal_quota_bytes": 10737418240,
       "quota_bytes": 0,
       "removed": {
@@ -2727,13 +2819,67 @@
       },
       "run_artifact_bytes": 17179869184,
       "soft_percent": 80,
-      "stored_bytes": 1049306,
+      "stored_bytes": 1049368,
       "tenant_quota_bytes": 53687091200,
       "watermarks": null
     },
     "module": "administration",
     "request": "/admin/storage",
     "type": "PlatformStorage"
+  },
+  {
+    "answer": {
+      "more": 0,
+      "tenants": [
+        {
+          "active": true,
+          "artifacts": 1049368,
+          "id": "tnt_f29ee712-2261-404f-92de-56774219e992",
+          "kind": "organization",
+          "logs": 0,
+          "shared_cache": 0,
+          "slug": "acme",
+          "uploads": 0
+        }
+      ]
+    },
+    "module": "administration",
+    "request": "/admin/storage/usage",
+    "type": "StorageUsers"
+  },
+  {
+    "answer": {
+      "cleanups": [
+        {
+          "before_ms": 1798372452994,
+          "by": {
+            "name": null,
+            "platform": true
+          },
+          "bytes": 0,
+          "created_ms": 1798545252994,
+          "ended_ms": null,
+          "id": "cln_cc3617bb-09e2-4011-8689-2c67974f2815",
+          "items": 0,
+          "kind": "logs",
+          "repo": "web",
+          "starts_ms": 1798545852994,
+          "state": "open"
+        }
+      ],
+      "repos": [
+        {
+          "artifacts": 1049368,
+          "id": "rep_aa3344ec-1911-4fd7-b412-657279cfcafa",
+          "logs": 0,
+          "name": "app",
+          "shared_cache": null
+        }
+      ]
+    },
+    "module": "administration",
+    "request": "/admin/storage/usage?tenant=acme",
+    "type": "StorageOfRepositories"
   },
   {
     "answer": {
@@ -2748,9 +2894,20 @@
     "answer": {
       "events": [
         {
-          "actor": "usr_0498d3a3-906c-4e37-bb3f-893636d0d27f",
+          "actor": null,
+          "actor_name": null,
+          "at_ms": 1798545252995,
+          "detail": "logs before 20261227T115412Z of web",
+          "event": "storage-cleanup",
+          "host_local": true,
+          "seq": 21,
+          "subject": "tnt_ebfc585c-df99-46ea-9b98-7c9ac3566ad9",
+          "subject_name": "acme"
+        },
+        {
+          "actor": "usr_9a360c31-239c-416f-ab5c-0ecd88655eea",
           "actor_name": "Root Admin",
-          "at_ms": 1798497707589,
+          "at_ms": 1798545252993,
           "detail": "email",
           "event": "invitation-created",
           "host_local": false,
@@ -2759,51 +2916,29 @@
           "subject_name": null
         },
         {
-          "actor": "usr_0498d3a3-906c-4e37-bb3f-893636d0d27f",
+          "actor": "usr_9a360c31-239c-416f-ab5c-0ecd88655eea",
           "actor_name": "Root Admin",
-          "at_ms": 1798497707575,
+          "at_ms": 1798545252979,
           "detail": null,
           "event": "grant-changed",
           "host_local": false,
           "seq": 19,
-          "subject": "usr_d66f6410-f92a-48aa-b291-17b44b30f239",
+          "subject": "usr_f5cdd6ef-2017-41a7-b12e-4541b8b51b9e",
           "subject_name": "Dana"
         },
         {
           "actor": null,
           "actor_name": null,
-          "at_ms": 1798497707470,
+          "at_ms": 1798545252961,
           "detail": "settings source_destinations",
           "event": "policy-changed",
           "host_local": true,
           "seq": 18,
           "subject": null,
           "subject_name": null
-        },
-        {
-          "actor": null,
-          "actor_name": null,
-          "at_ms": 1798497707157,
-          "detail": "fixture",
-          "event": "token-issued",
-          "host_local": true,
-          "seq": 17,
-          "subject": "usr_0498d3a3-906c-4e37-bb3f-893636d0d27f",
-          "subject_name": "Root Admin"
-        },
-        {
-          "actor": null,
-          "actor_name": null,
-          "at_ms": 1798497707155,
-          "detail": null,
-          "event": "registration-pending",
-          "host_local": false,
-          "seq": 16,
-          "subject": "usr_16e197bc-e1d7-4772-9a54-92d977170944",
-          "subject_name": "Pat"
         }
       ],
-      "next": 16
+      "next": 17
     },
     "module": "administration",
     "request": "/admin/audit?limit=5",

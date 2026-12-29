@@ -96,6 +96,12 @@ type opening struct {
 	Opened *opened `json:"opened"`
 }
 
+// deleted says when a log was deleted, and by whom unless its time was over.
+type deleted struct {
+	At int64          `json:"expired_ms"`
+	By jsontext.Value `json:"deleted_by"`
+}
+
 // opened is one job with the beginning of what is read of its log.
 type opened struct {
 	Job string `json:"job"`
@@ -106,7 +112,7 @@ type opened struct {
 	Steps    []logStep      `json:"steps"`
 	Points   jsontext.Value `json:"points"`
 	Complete bool           `json:"complete"`
-	Expired  *int64         `json:"expired"`
+	Expired  *deleted       `json:"expired"`
 	// The services that had ended by themselves before the last step was over.
 	ServicesEnded []string `json:"services_ended"`
 	// How the job's finalizer went wrong; empty when it did not.
@@ -357,9 +363,13 @@ func (r *reader) open(job openJob, attempt string, asked *spot, plan func() []lo
 			Complete bool           `json:"complete"`
 			Points   jsontext.Value `json:"points"`
 			Expired  *int64         `json:"expired_ms"`
+			By       jsontext.Value `json:"deleted_by"`
 		}](r, logs+"/outline?points=512")
 		if fault == nil {
-			out.Complete, out.Expired = outline.Complete, outline.Expired
+			out.Complete = outline.Complete
+			if outline.Expired != nil {
+				out.Expired = &deleted{At: *outline.Expired, By: outline.By}
+			}
 			if len(outline.Points) > 0 {
 				out.Points = outline.Points
 			}

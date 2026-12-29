@@ -6,9 +6,10 @@ import { SectionLinks } from "@/components/page/section-links";
 import { TopBar } from "@/components/shell/top-bar";
 import { Skeleton } from "@/components/ui/skeleton";
 import { type OrganizationSection, organizationHref } from "@/lib/places";
-import { read } from "@/server/controller";
+import { read, session } from "@/server/controller";
 import { organization, standing, tenantPath } from "@/server/organizations";
 import { type Contents, Soon } from "@/server/soon";
+import { Join } from "./join";
 
 /** `for`: who can do anything there. A section nobody may open is not offered; the controller refuses it anyway. */
 const SECTIONS: { label: string; section: OrganizationSection; for: "all" | "operator" | "admin" }[] = [
@@ -25,11 +26,10 @@ const SECTIONS: { label: string; section: OrganizationSection; for: "all" | "ope
 ];
 
 /** Why nobody is invited by email here, or null where people are. */
-export async function uninvited(slug: string): Promise<"personal" | "github" | "installed" | null> {
+export async function uninvited(slug: string): Promise<"personal" | "github" | null> {
   const found = await organization(slug);
   if (!found.ok || found.value.kind === "personal") return "personal";
-  if (found.value.membership === "github") return "github";
-  return found.value.github_installation ? "installed" : null;
+  return found.value.membership === "github" ? "github" : null;
 }
 
 export const invitationsOf = cache((slug: string) => read<Invitations>(`${tenantPath(slug)}/invitations`));
@@ -49,6 +49,12 @@ export async function offeredSections(slug: string) {
   return sectionsFor(role, admin).filter(({ gets }) => gets);
 }
 
+/** The reader's own ID when they administer the platform and are no member of an organization whose members are kept here. */
+async function mayJoin(slug: string): Promise<string | null> {
+  const [{ platform, role }, off, current] = await Promise.all([standing(slug), uninvited(slug), session()]);
+  return platform && !role && !off && current.ok ? current.value.me.user : null;
+}
+
 interface OrganizationPageProps {
   slug: string;
   section: OrganizationSection;
@@ -63,10 +69,11 @@ interface OrganizationPageProps {
 
 /** The frame of an organization's section: where it is, the other sections, and its heading. */
 export async function OrganizationPage({ slug, section, title, facts, actions, skeleton, children }: OrganizationPageProps) {
-  const [found, offered, pending] = await Promise.all([organization(slug), offeredSections(slug), pendingInvitations(slug)]);
+  const [found, offered, pending, joins] = await Promise.all([organization(slug), offeredSections(slug), pendingInvitations(slug), mayJoin(slug)]);
   return (
     <>
       <TopBar trail={[{ label: "Organizations", href: "/organizations" }]} page={slug}>
+        {joins ? <Join slug={slug} me={joins} /> : null}
         {found.ok ? actions : null}
       </TopBar>
       {found.ok ? (

@@ -76,6 +76,7 @@ export function accountShots(fake: Fake): Record<string, Shot> {
     invitation: { path: `/invitations/accept#token=${INVITATION}` },
     "invitation-joined": { path: `/invitations/accept#token=${INVITATION}`, then: (page) => press(page, "Accept the invitation") },
     "invitation-unusable": { path: `/invitations/accept#token=${INVITATION}`, before: account({ invitation: null }), then: (page) => press(page, "Accept the invitation") },
+    "invitation-platform": { path: `/invitations/accept#token=${INVITATION}`, before: account({ invitation: "platform_administrator" }), then: (page) => press(page, "Accept the invitation") },
     "setup-1-token": { path: "/setup", signedOut: true, before: open(false), then: (page) => press(page, "Next") },
     "setup-2-administrator": { path: "/setup", signedOut: true, whole: true, before: open(false), then: wizard(2) },
     "setup-3-accounts": { path: "/setup", signedOut: true, whole: true, before: open(false), then: wizard(3) },
@@ -139,6 +140,11 @@ export function accountShots(fake: Fake): Record<string, Shot> {
     "org-github-remove": { path: "/organizations/dana/github", before: account({ own: { dana: OWN } }), then: (page) => press(page, "Remove the App") },
     "account-through-app": { path: "/account", before: account({ security: { ...enrolled.security, organization: "acme" } }) },
     "github-created": { path: `/setup/github/created?code=abc&state=${GITHUB_STATE}` },
+    "github-installed-elsewhere": {
+      path: `/setup/github/installed?installation_id=1&setup_action=install&state=${GITHUB_STATE}`,
+      before: account({ elsewhere: "dana-on-github", security: { ...enrolled.security, identities: [{ provider: "github", organization: null, linked_ms: 1 }] } }),
+      then: (page) => page.getByText("I do want dana-on-github").click(),
+    },
     "github-installed-unlinked": { path: `/setup/github/installed?installation_id=1&setup_action=install&state=${GITHUB_STATE}` },
   };
 }

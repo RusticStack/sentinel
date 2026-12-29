@@ -10,7 +10,7 @@ mod fixture;
 use std::sync::Arc;
 
 use fixture::{Fixture, call};
-use sentinel_core::UnixMillis;
+use sentinel_core::{RepoId, UnixMillis};
 use sentinel_store::{classes, retention::Deployment};
 use serde_json::{Value, json};
 
@@ -275,4 +275,42 @@ fn another_tenants_storage_reports_none_of_it() {
     let dana = f.member(f.dana);
     assert_ne!(get(&f, "/api/v1/tenants/beta/storage", &dana).0, 200);
     assert_ne!(get(&f, "/api/v1/tenants/acme/storage", &dana).0, 200);
+}
+
+#[test]
+fn what_takes_the_room_is_listed_by_organization_and_by_repository_the_largest_first() {
+    let f = Fixture::new(1);
+    f.seed_artifacts();
+    stamp_logs(&f);
+    let path = "/api/v1/admin/storage/usage";
+    let (status, body) = get(&f, path, &f.auth);
+    assert_eq!(status, 200, "{body}");
+    let first = &body["tenants"][0];
+    assert_eq!(first["slug"], "acme", "{body}");
+    assert_eq!(first["logs"], 4_096 + 2_048);
+    assert!(first["artifacts"].as_u64().unwrap() > 1 << 20);
+    assert_eq!(body["more"], 0);
+
+    let of_acme = format!("{path}?tenant=acme");
+    let (_, body) = get(&f, &of_acme, &f.auth);
+    let app = &body["repos"][0];
+    assert_eq!(app["name"], "app", "{body}");
+    assert_eq!(app["logs"], 4_096 + 2_048);
+    assert_eq!(
+        app["shared_cache"],
+        Value::Null,
+        "the cache was not walked yet, which is not the same as empty"
+    );
+    let repo: RepoId = app["id"].as_str().unwrap().parse().unwrap();
+    f.objects.set_shared_cache(vec![(repo, 77)]);
+    let (_, body) = get(&f, &of_acme, &f.auth);
+    assert_eq!(body["repos"][0]["shared_cache"], 77);
+    let (_, body) = get(&f, "/api/v1/tenants/acme/storage", &f.auth);
+    let app = body["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "app");
+    assert_eq!(app.unwrap()["usage"]["shared_cache_bytes"], 77);
+    assert_eq!(get(&f, &format!("{path}?tenant=nobody"), &f.auth).0, 404);
 }

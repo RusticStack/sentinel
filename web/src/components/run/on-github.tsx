@@ -1,39 +1,25 @@
 import type { GithubCheck } from "@/api/types";
 import { StateGlyph } from "@/components/state";
 import { ExternalLinkIcon } from "@/components/ui/icons";
-import { clock, words } from "@/lib/format";
-import { stateLabel } from "@/lib/states";
+import { useOverTime } from "@/lib/clock";
+import { clock } from "@/lib/format";
+import { endOf, MISSED_AFTER_MS } from "./github-end";
 import { Section } from "./section";
 
 /** The most that the controller keeps of one commit. */
 const MOST = 100;
 
-/** GitHub's conclusions as our states. One that is not here is shown by its own word, and never as passed. */
-const ENDS: Record<string, [glyph: string, name?: string]> = {
-  success: ["passed"],
-  failure: ["failed"],
-  startup_failure: ["failed", "Could not start"],
-  timed_out: ["timed_out"],
-  cancelled: ["canceled"],
-  skipped: ["skipped"],
-  neutral: ["skipped", "Neutral"],
-};
-
-function endOf({ status, conclusion }: GithubCheck): [glyph: string, name: string] {
-  // GitHub says when a check begins and when it ends, and nothing between.
-  if (status !== "completed" || conclusion === null) return ["queued", "Not finished"];
-  const [glyph, name] = ENDS[conclusion] ?? ["warning", stateLabel(words(conclusion))];
-  return [glyph, name ?? stateLabel(glyph)];
-}
-
 /** What other Apps report of the same commit. It is beside the run and not a part of it. */
 export function OnGithub({ checks }: { checks: GithubCheck[] }) {
+  const open = checks.filter(({ status }) => status !== "completed");
+  // It changes when another one has been open for too long, and the page needs no clock before that.
+  const now = useOverTime((at) => Math.max(0, ...open.flatMap(({ started_ms }) => (started_ms !== null && at - started_ms >= MISSED_AFTER_MS ? [started_ms + MISSED_AFTER_MS] : []))), open.length > 0);
   if (!checks.length) return null;
   return (
     <Section id="on-github" title="Also on GitHub" lead={`Checks of this commit that Sentinel did not run${checks.length < MOST ? "" : `. Only the first ${MOST} are kept`}`} className="border-t">
       <ul className="border-t">
         {checks.map((check, at) => {
-          const [glyph, end] = endOf(check);
+          const [glyph, end] = endOf(check, now);
           const took = check.started_ms === null || check.completed_ms === null ? null : check.completed_ms - check.started_ms;
           const row = (
             <>

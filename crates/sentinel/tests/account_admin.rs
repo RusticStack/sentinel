@@ -168,3 +168,117 @@ fn an_operator_releases_an_installation_so_another_tenant_can_bind_it() {
     assert!(!source(&unbind).status.success(), "nothing left to release");
     assert!(source(&bind).status.success());
 }
+
+#[test]
+fn a_clean_up_from_the_command_line_shows_first_and_wants_the_name() {
+    let (dir, root, _) = deployment();
+    let data = dir.path();
+    let old = UnixMillis(UnixMillis::now().0 - 3 * 86_400_000);
+    open(data)
+        .writer()
+        .write(move |tx| {
+            let (tenant, repo) = (TenantId::new(), sentinel_core::RepoId::new());
+            let run = sentinel_core::RunId::new();
+            let platform = Principal::new(root, Permissions::ALL, None, None);
+            let acme = Namespace::parse("acme").unwrap();
+            auth::create_namespace(tx, platform, tenant, acme, NamespaceKind::Organization, old)?;
+            sentinel_store::jobs::insert_repo(tx, tenant, repo, "app", old)?;
+            let spec = sentinel_pipeline::RunSpec::new(
+                sentinel_pipeline::PinnedSource::new(
+                    "https://github.com/o/r.git",
+                    &"a".repeat(40),
+                    Some("main"),
+                )
+                .unwrap(),
+                sentinel_pipeline::compile_str(
+                    "schema: 1\non: [push]\njobs:\n  build:\n    image: alpine:3\n    steps: [{ id: s, run: 'true' }]\n",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            sentinel_store::runs::create_run(tx, tenant, repo, run, &spec, old)?;
+            tx.execute("UPDATE runs SET state = 16", [])?;
+            tx.execute(
+                "INSERT INTO artifacts(id, tenant_id, origin_code, run_id, uploader_id, name, state_code,
+                    manifest_version, entries, bytes, retain_until_ms, created_ms)
+                 VALUES (randomblob(16), ?1, 1, ?2, ?3, 'dist', 0, 1, 1, 1048576, ?4 * 2, ?4)",
+                (tenant.as_bytes(), run.as_bytes(), root.as_bytes(), old.0),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let clean = |more: &[&str]| {
+        let mut args = vec![
+            "admin",
+            "storage",
+            "clean",
+            "--tenant",
+            "acme",
+            "--kind",
+            "artifacts",
+        ];
+        args.extend(more);
+        let out = sentinel(&args, data);
+        let said = |bytes| String::from_utf8_lossy_owned(bytes);
+        (out.status.code(), said(out.stdout), said(out.stderr))
+    };
+    let (code, shown, why) = clean(&["--older-than", "2d"]);
+    assert_eq!(code, Some(2), "{shown}{why}");
+    assert!(
+        shown.contains("1 artifacts of 1 runs, up to 1.0 MiB"),
+        "{shown}"
+    );
+    assert!(shown.contains("app: 1, 1.0 MiB"), "{shown}");
+    assert!(why.contains("--confirm acme"), "{why}");
+    let (code, _, why) = clean(&["--older-than", "2d", "--repo", "app", "--confirm", "acme"]);
+    assert_eq!(code, Some(2));
+    assert!(why.contains("--confirm app"), "{why}");
+    assert_eq!(
+        clean(&["--older-than", "2h"]).0,
+        Some(2),
+        "younger than a day"
+    );
+    assert!(clean(&["--older-than", "4d"]).1.contains("0 artifacts"));
+
+    let (code, shown, why) = clean(&["--older-than", "2d", "--confirm", "acme"]);
+    assert_eq!(code, Some(0), "{shown}{why}");
+    let id = shown.lines().last().unwrap().to_owned();
+    let call_off = || {
+        sentinel(
+            &["admin", "storage", "call-off", "--tenant", "acme", &id],
+            data,
+        )
+    };
+    assert!(call_off().status.success());
+    assert_eq!(call_off().status.code(), Some(2), "it has ended");
+    let usage = sentinel(&["admin", "storage", "usage"], data);
+    assert!(usage.status.success());
+    assert!(String::from_utf8_lossy(&usage.stdout).contains("database: "));
+}
+
+#[test]
+fn an_invitation_to_an_organization_says_who_cannot_use_it() {
+    let (dir, root, _) = deployment();
+    let data = dir.path();
+    open(data)
+        .writer()
+        .write(move |tx| {
+            let platform = Principal::new(root, Permissions::ALL, None, None);
+            let acme = Namespace::parse("acme").unwrap();
+            let kind = NamespaceKind::Organization;
+            auth::create_namespace(tx, platform, TenantId::new(), acme, kind, UnixMillis::now())
+        })
+        .unwrap();
+    let warned = |more: &[&str]| {
+        let made = sentinel(&[&["admin", "invite", "create"], more].concat(), data);
+        let said = String::from_utf8_lossy(&made.stderr).into_owned();
+        assert!(made.status.success(), "{said}");
+        said.contains("platform administrators cannot use it")
+    };
+    let acme = ["--tenant", "acme", "--role", "admin"];
+    assert!(warned(&acme));
+    assert!(warned(
+        &[&acme[..], &["--email", "dev@example.com"]].concat()
+    ));
+    assert!(!warned(&[]), "an account alone joins nothing");
+}

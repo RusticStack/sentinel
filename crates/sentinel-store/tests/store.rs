@@ -1,6 +1,6 @@
 use std::{assert_matches, sync::Arc, thread, time::Duration};
 
-use rusqlite::params;
+use rusqlite::{Connection, params};
 use sentinel_core::{
     Actor, Event, FailureClass, Fence, JobId, JobState, Outcome, RepoId, RunId, RunState, TenantId,
     UnixMillis, WorkerId,
@@ -486,4 +486,27 @@ fn the_offline_diagnostic_bundle_counts_without_naming() {
         "{flat}"
     );
     assert_eq!(std::fs::read(&path).unwrap(), before, "read-only");
+}
+
+#[test]
+fn a_long_read_ends_when_nobody_waits_for_it_and_its_connection_serves_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("metadata.sqlite"), Durability::Normal).unwrap();
+    let count = |c: &Connection, to: i64| -> Result<i64, Error> {
+        let sql = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) SELECT COUNT(*) FROM n";
+        Ok(c.query_row(sql, [to], |r| r.get(0))?)
+    };
+    let mut asked = 0;
+    let unwanted = move || {
+        asked += 1;
+        asked == 3
+    };
+    assert!(store.read_unless(unwanted, |c| count(c, i64::MAX)).is_err());
+    assert_eq!(store.read(|c| count(c, 1_000_000)).unwrap(), 1_000_000);
+    assert_eq!(
+        store
+            .read_unless(|| false, |c| count(c, 1_000_000))
+            .unwrap(),
+        1_000_000
+    );
 }

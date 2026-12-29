@@ -32,7 +32,7 @@ export async function runs({ filter, page, none }: { filter: RunsFilter; page: R
         ) : (
           <>
             <Refresh on={["runs"]} at={at} />
-            <Nothing filter={filter} page={page} among={feed.value.among} none={none} />
+            <Nothing filter={filter} page={page} among={feed.value.among} narrow={narrow} none={none} />
           </>
         )}
       </Filtered>
@@ -40,7 +40,7 @@ export async function runs({ filter, page, none }: { filter: RunsFilter; page: R
   );
 }
 
-function Nothing({ filter, page, among, none }: { filter: RunsFilter; page: Route; among: number | null; none: ReactNode }) {
+function Nothing({ filter, page, among, narrow, none }: { filter: RunsFilter; page: Route; among: number | null; narrow: string | null; none: ReactNode }) {
   const names = namesOf(filter);
   const say = (title: string, children: ReactNode, action?: ReactNode) => (
     <Empty title={title} action={action} className="border-t">
@@ -60,8 +60,8 @@ function Nothing({ filter, page, among, none }: { filter: RunsFilter; page: Rout
     );
   }
   return say(
-    "No runs yet",
-    "Push to a connected repository, or start a run from the command line.",
+    narrow ? `No runs of ${narrow} yet` : "No runs yet",
+    narrow ? "Push to one of its repositories, or start a run from the command line. The runs of your other organizations are shown when you choose them at the top of the sidebar." : "Push to a connected repository, or start a run from the command line.",
     <Link href="/organizations" className={buttonVariants({ variant: "primary" })}>
       Connect a repository
     </Link>,

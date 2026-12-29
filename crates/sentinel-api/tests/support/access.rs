@@ -325,6 +325,8 @@ pub const ACCESS: &[(Who, &[&str])] = &[
             "DELETE /api/v1/tenants/{}/invitations/{}",
             "GET /api/v1/tenants/{}/service-accounts/{}/grants",
             "GET /api/v1/tenants/{}/storage",
+            "GET /api/v1/tenants/{}/storage/cleanups",
+            "DELETE /api/v1/tenants/{}/storage/cleanups/{}",
             "GET /api/v1/tenants/{}/audit",
             "POST /api/v1/tenants/{}/runner-mode",
         ],
@@ -341,6 +343,7 @@ pub const ACCESS: &[(Who, &[&str])] = &[
             "DELETE /api/v1/tenants/{}/github/app",
             "POST /api/v1/tenants/{}/github/app/sign-in-address",
             "PUT /api/v1/tenants/{}/membership-source",
+            "POST /api/v1/tenants/{}/storage/cleanups",
             "POST /api/v1/tenants/{}/service-accounts",
             "PUT /api/v1/tenants/{}/service-accounts/{}/repos/{}",
             "POST /api/v1/tenants/{}/service-accounts/{}/grants",
@@ -358,6 +361,8 @@ pub const ACCESS: &[(Who, &[&str])] = &[
             "PUT /api/v1/admin/tenants/{}/quota",
             "DELETE /api/v1/admin/tenants/{}/quota",
             "PUT /api/v1/admin/tenants/{}/storage",
+            "GET /api/v1/admin/tenants/{}/storage/cleanups",
+            "DELETE /api/v1/admin/tenants/{}/storage/cleanups/{}",
             "GET /api/v1/admin/registrations",
             "POST /api/v1/admin/registrations/{}/approve",
             "POST /api/v1/admin/registrations/{}/reject",
@@ -365,6 +370,7 @@ pub const ACCESS: &[(Who, &[&str])] = &[
             "GET /api/v1/admin/settings",
             "GET /api/v1/admin/audit",
             "GET /api/v1/admin/storage",
+            "GET /api/v1/admin/storage/usage",
             "GET /api/v1/admin/backups",
             "POST /api/v1/admin/backups",
             "GET /api/v1/admin/diagnostics",
@@ -389,6 +395,7 @@ pub const ACCESS: &[(Who, &[&str])] = &[
         &[
             "POST /api/v1/admin/tenants/{}/suspend",
             "POST /api/v1/admin/tenants/{}/reactivate",
+            "POST /api/v1/admin/tenants/{}/storage/cleanups",
             "PUT /api/v1/admin/policy",
             "PATCH /api/v1/admin/settings",
             "PUT /api/v1/admin/workers/{}/policy",
@@ -401,8 +408,11 @@ pub const ACCESS: &[(Who, &[&str])] = &[
     ),
 ];
 
-/// What these need before they ask for the step-up is not here: a GitHub App, a public URL. Their own suites prove it.
+/// What these need before they ask for the step-up is not here: a GitHub App, a public URL, or a body that carries the proof
+/// itself. Their own suites prove it.
 pub const NOT_CONFIGURED: &[&str] = &[
+    "POST /api/v1/admin/tenants/{}/storage/cleanups",
+    "POST /api/v1/tenants/{}/storage/cleanups",
     "POST /api/v1/admin/worker-enrollments",
     "POST /api/v1/github/app/manifest",
     "POST /api/v1/tenants/{}/github/app/manifest",
@@ -434,6 +444,7 @@ pub fn filled(route: &str, t: &Target) -> String {
             ("{}", Some("grants" | "members" | "service-accounts" | "registrations")) => {
                 t.user.clone()
             }
+            ("{}", Some("cleanups")) => sentinel_core::CleanupId::new().to_string(),
             ("{}", Some("sessions")) => sentinel_core::SessionId::new().to_string(),
             ("{}", Some("secrets" | "secret-bindings")) => "TOKEN".into(),
             ("{}", Some("versions")) => "1".into(),

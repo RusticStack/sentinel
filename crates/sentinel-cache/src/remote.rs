@@ -1735,6 +1735,16 @@ pub fn evict_repos(root: &Path, repos: &[RepoId], keep_bytes: u64, max_entries: 
     out
 }
 
+/// Removes the entry an upload is for, unless another upload is writing it.
+pub fn forget(root: &Path, upload: &Upload) {
+    if let Ok(entry) = Entry::of_upload(upload).dir(root)
+        && entry.exists()
+        && !lease::writing_lock_live(&entry)
+    {
+        let _ = fs::remove_dir_all(entry);
+    }
+}
+
 fn mtime_ms(m: &fs::Metadata) -> i64 {
     m.modified()
         .ok()

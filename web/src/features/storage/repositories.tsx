@@ -4,7 +4,7 @@ import { buttonVariants } from "@/components/ui/button";
 import { FolderGit2Icon } from "@/components/ui/icons";
 import { Link } from "@/components/ui/link";
 import { days } from "@/lib/amounts";
-import { bytes } from "@/lib/format";
+import { bytes, NONE } from "@/lib/format";
 import { organizationHref } from "@/lib/places";
 
 /** What the two parts of every bar here are. */
@@ -53,6 +53,18 @@ export function StorageByRepository({ slug, repos }: { slug: string; repos: Row[
             <span className="bg-trace-dim" style={{ width: `${(100 * row.usage.log_bytes) / most}%` }} />
           </span>
         </span>
+      ),
+    },
+    {
+      head: "Shared cache",
+      width: "md:w-28",
+      align: "end",
+      priority: 2,
+      cell: ({ usage: { shared_cache_bytes: shared } }) => (
+        <>
+          {shared === null ? <span className="text-faint max-md:hidden">{NONE}</span> : bytes(shared)}
+          <span className="md:sr-only"> {shared === null ? "shared cache not measured yet" : "shared cache"}</span>
+        </>
       ),
     },
     {
