@@ -3,6 +3,7 @@
  * A number that goes up is a decision, not a detail.
  */
 import type { Locator, Page } from "@playwright/test";
+import { LAST_PUSH } from "../fake/ninety.ts";
 import { expect, test } from "./base.ts";
 
 test.beforeEach(async ({ page, fake }) => {
@@ -43,6 +44,25 @@ test("my last push, why it failed, and again", async ({ page }) => {
   await expect(page.getByRole("button", { name: "Cancel run" })).toBeVisible();
   expect(presses(), "again").toBe(2);
 });
+
+for (const width of [1440, 390]) {
+  test(`from a red check on GitHub to the error, again, and to the repository, ${width} wide`, async ({ page }) => {
+    const { press, presses } = counted();
+    await page.setViewportSize({ width, height: 844 });
+    // The address that a check carries.
+    await page.goto(`/runs/${LAST_PUSH}`);
+    await expect(page.getByRole("region", { name: "Why it failed" })).toBeInViewport();
+    await expect(page.getByRole("region", { name: /^Log of/ }).locator(".log-row.bg-fail-tint").first()).toBeInViewport();
+    expect(presses(), "to the error").toBe(0);
+    // It has a name on a phone too, and nothing beside it does the same.
+    await expect(page.getByRole("button", { name: /^Run .*again/ })).toHaveCount(1);
+    await press(button(page, /^Run .*again/));
+    await expect(page.getByRole("button", { name: "Cancel run" })).toBeVisible();
+    await press(page.locator('main a[href^="/repositories/"]').first());
+    await expect(page.locator("main li[data-run]").first()).toBeVisible();
+    expect(presses(), "again, and to the repository").toBe(2);
+  });
+}
 
 test("a run is canceled", async ({ page }) => {
   const { press, presses } = counted();
@@ -143,7 +163,7 @@ test("a run of last week by its branch", async ({ page }) => {
   await page.goto("/");
   const { press, presses } = counted();
   await press(side(page, "Runs"));
-  await page.getByPlaceholder("Branch, #pull request, commit").fill("fix/invoice-rounding");
+  await page.getByPlaceholder("Branch, #number, commit").fill("fix/invoice-rounding");
   await page.keyboard.press("Enter");
   await press(link(page, "Round each line and not the sum"));
   await expect(page.locator("h1")).toHaveText("Round each line and not the sum");

@@ -285,6 +285,53 @@ mirror = "https://downloads.example.invalid"
     await picture("overview-calm");
   });
 
+  await step("pages of one organization follow it while another is chosen, and those of the other hear nothing", async () => {
+    // By the same calls as the dialogs of the platform and of the members, which have tests of their own.
+    const { user, csrf } = (await json(context, "/api/v1/me")) as { user: string; csrf: string };
+    const headers = { "x-sentinel-csrf": csrf, origin };
+    for (const [method, address, data] of [
+      ["POST", "/api/v1/admin/tenants", { slug: "northwind" }],
+      ["PUT", `/api/v1/tenants/northwind/members/${user}`, { role: "admin", reason: "their first administrator" }],
+    ] as const) {
+      const answer = await context.request.fetch(address, { method, headers, data });
+      if (!answer.ok()) throw new Error(`${method} ${address}: ${answer.status()} ${await answer.text()}`);
+    }
+    const other = await browser.newContext({ baseURL: origin, storageState: await context.storageState() });
+    await other.addCookies([{ name: "sentinel-scope", value: "northwind", url: origin }]);
+    const [repository, list, elsewhere] = [await other.newPage(), await other.newPage(), await other.newPage()];
+    await repository.goto("/repositories?open=acme/ledger");
+    await list.goto("/runs?repository=acme/ledger");
+    await elsewhere.goto("/runs");
+    await expect(repository.getByRole("button", { name: "northwind choose an organization" })).toBeVisible();
+    const heard: string[] = [];
+    const cookie = (await other.cookies()).map(({ name, value }) => `${name}=${value}`).join("; ");
+    const until = new AbortController();
+    const stream = await fetch(`${origin}/api/v1/events?tenant=northwind`, { headers: { cookie }, signal: until.signal });
+    expect(stream.status).toBe(200);
+    const listening = (async () => {
+      for await (const piece of stream.body!.pipeThrough(new TextDecoderStream())) heard.push(piece);
+    })().catch((error) => until.signal.aborted || Promise.reject(error));
+    await page.waitForTimeout(1_000);
+    const before = heard.join("");
+    push("beside", "Build beside another organization", { ".sentinel.yml": PASSES, "beside.txt": "beside\n" });
+    const row = (of: Page) => of.locator("main [data-run]").filter({ hasText: "Push to beside" });
+    for (const each of [repository, list]) {
+      // A page behind another one lets go of its stream.
+      await each.bringToFront();
+      await expect(row(each)).toBeVisible({ timeout: 30_000 });
+    }
+    await settled("beside", "passed");
+    for (const each of [repository, list]) await expect(row(each).getByRole("img", { name: "Passed" })).toBeVisible({ timeout: 10_000 });
+    await expect(elsewhere.locator("main").getByText("No runs yet")).toBeVisible();
+    await expect(elsewhere.locator("body")).not.toHaveText(/acme|ledger/, { useInnerText: true });
+    until.abort();
+    await listening;
+    // Only the signs of life, which come without anything having happened.
+    const news = heard.join("").slice(before.length);
+    expect(news.split("\n").filter((line) => line && !line.startsWith(":"))).toEqual([]);
+    await other.close();
+  });
+
   await step("the list of runs follows a push from its start to its failure", async () => {
     await page.goto("/runs");
     await expect(page.getByRole("link", { name: "Push to main" }).first()).toBeVisible();

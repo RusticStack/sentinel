@@ -119,6 +119,8 @@ export function RunView({ initial, pipeline: planned, first, details: given, loo
   // Where a failed job is open, the key belongs to its log.
   useShortcut("e", "Open the error", () => choose(jobHref(run.id, worst!.id)), { on: worst !== undefined && !opened?.error });
 
+  // The button above does the same.
+  const alone = again && job !== null && isFailure(job.state) && run.jobs.filter(({ state }) => isFailure(state)).length === 1;
   const all = () => setQuestion({ ask: "rerun", jobs: "all" });
   const stale = "refused" in link || link.since !== null;
   return (
@@ -128,14 +130,13 @@ export function RunView({ initial, pipeline: planned, first, details: given, loo
         <TopBar trail={[{ label: placeOf(run), href: repositoryHref(run.repo) }]} page={`#${run.number}`}>
           {again ? (
             <Button size="sm" onClick={() => void rerunJobs("failed")} aria-keyshortcuts="r">
-              <RotateCcwIcon className="size-3.5 sm:hidden" />
-              <span className="max-sm:sr-only">Run failed jobs again</span>
+              <span className="sm:hidden">Run again</span>
+              <span className="max-sm:hidden">Run failed jobs again</span>
               <Kbd className="-mr-1 ml-0.5">R</Kbd>
             </Button>
           ) : whole ? (
             <Button size="sm" onClick={all}>
-              <RotateCcwIcon className="size-3.5 sm:hidden" />
-              <span className="max-sm:sr-only">Run again</span>
+              Run again
             </Button>
           ) : null}
           {again && whole ? (
@@ -156,7 +157,7 @@ export function RunView({ initial, pipeline: planned, first, details: given, loo
           <JobColumn run={run} job={job} onNear={want} />
           <section aria-label={job?.name ?? "Summary"} className="flex min-w-0 flex-1 flex-col">
             {job ? (
-              <JobPane key={job.id} run={run} job={job} attempt={attempt} pipeline={pipeline} opened={opened} fault={fault} onRetry={retry} onRerun={() => void rerun(job)} onCancel={() => setQuestion({ ask: "cancel", job })} look={look} search={opened === first ? search : ""} nonce={nonce} />
+              <JobPane key={job.id} run={run} job={job} attempt={attempt} pipeline={pipeline} opened={opened} fault={fault} onRetry={retry} onRerun={alone ? null : () => void rerun(job)} onCancel={() => setQuestion({ ask: "cancel", job })} look={look} search={opened === first ? search : ""} nonce={nonce} />
             ) : (
               <RunSummary run={run} finished={finished} pipeline={planned} details={details} onReread={reread} groups={groups} onRerun={(which) => void rerun(which)} onCancel={(which) => setQuestion({ ask: "cancel", job: which })} onJob={(which) => choose(jobHref(run.id, which.id))} />
             )}

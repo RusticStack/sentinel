@@ -1,5 +1,5 @@
 import AxeBuilder from "@axe-core/playwright";
-import { FAILED } from "../fake/data.ts";
+import { FAILED, jobId, runId } from "../fake/data.ts";
 import { expect, listening, test } from "./base.ts";
 
 
@@ -147,7 +147,21 @@ test("Ctrl K jumps to runs, places and what the controller finds", async ({ page
   await field.fill("invitat");
   await expect(palette.getByRole("option")).toHaveText(["Invitations", "Invitations"]);
   await field.fill("no such thing");
-  await expect(palette.getByText("Nothing matches “no such thing”. Try a branch, a #pull request or a commit.")).toBeVisible();
+  await expect(palette.getByText("Nothing matches “no such thing”. Try a branch, a #number or a commit.")).toBeVisible();
+  // The run that has the number, then the pull request, each under its name; the first is what Enter opens.
+  await field.fill("#898");
+  await expect(palette.getByRole("group", { name: "Run #898" }).getByRole("option")).toHaveCount(1);
+  await expect(palette.getByRole("option").first()).toHaveAttribute("aria-selected", "true");
+  await field.fill("app#128");
+  await expect(palette.getByRole("group", { name: "Pull request #128" }).getByRole("option")).toHaveCount(2);
+  await expect(palette.getByRole("group", { name: /^Run/ })).toHaveCount(0);
+  await field.fill(`https://ci.example.test/runs/${runId(40)}/jobs/${jobId(1)}#24`);
+  await expect(palette.getByRole("option")).toHaveCount(1);
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(`/runs/${runId(40)}`);
+  await page.goto("/runs");
+  await listening(page);
+  await page.keyboard.press("Control+k");
   await field.fill("storefront");
   await palette.getByRole("group", { name: "Repositories" }).getByRole("option").click();
   await expect(page).toHaveURL("/repositories/repo_web");
