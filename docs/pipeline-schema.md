@@ -102,6 +102,8 @@ Only `true`, `false`, `null` and decimal integers have a type in YAML here; `yes
 
 A job without a matching worker waits; the queue shows why. Jobs have no network unless they run on a worker with the label `egress`. `os: windows` with `isolation: microvm` or `native` is valid, but no worker offers it yet.
 
+In a microVM a 32-bit program that was built without large-file support cannot look at the files of the image: it says `Value too large for defined data type`. Run such a job with `isolation: container`.
+
 ## Source policies (`on:`)
 
 The list form takes every branch or tag. The mapping form filters:
