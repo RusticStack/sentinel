@@ -226,8 +226,10 @@ class Machine:
         command += ["-accel", "tcg,thread=multi", "-cpu", "max"] if tcg else ["-add-fd", f"fd={KVM},set=1", "-accel", "kvm,device=/dev/fdset/1", "-cpu", "host"]
         command += [
             "-smp", str(cpus), "-m", str(memory), "-display", "none", "-serial", f"file:{record / (name + '.console')}",
-            # Both machines together stay under 100 MB/s: the host has other work.
-            "-drive", f"file={disk},if=virtio,discard=unmap,throttling.bps-write=48000000", "-drive", f"file={seed},if=virtio,format=raw,readonly=on",
+            # The host has other work: both machines together move less than 100 MB/s, past its page cache, because throttled
+            # data in there holds up everybody's fsync, and their own flushes stay here. A reset loses what the machine
+            # had not written, with or without those.
+            "-drive", f"file={disk},if=virtio,discard=unmap,cache.direct=on,cache.no-flush=on,throttling.bps-total=48000000,throttling.iops-total=2000", "-drive", f"file={seed},if=virtio,format=raw,readonly=on",
             "-netdev", f"user,id=out{forward}", "-device", f"virtio-net-pci,netdev=out,mac={mac}",
             "-device", "virtio-rng-pci", "-qmp", f"unix:{self.dir / 'qmp'},server=on,wait=off",
         ]
@@ -1028,7 +1030,7 @@ services:
     def ten(self, message: str) -> str:
         """Ten jobs at once that do not end by themselves, each with files in its workspace and a service with some in its container."""
         # What is left of a job is found by its sleep.
-        job = ("{image: IMAGE, runs_on: {isolation: container}, resources: {cpu: '0.15', memory: 128MiB, disk: 1GiB}, "
+        job = ("{image: IMAGE, runs_on: {isolation: container}, resources: {cpu: '0.25', memory: 128MiB, disk: 1GiB}, "
                "services: {web: {image: IMAGE, command: [sh, -c, 'dd if=/dev/urandom of=/filled bs=1M count=40; exec sleep 98765'], ready: test -s /filled}}, "
                "steps: [{id: say, run: 'dd if=/dev/urandom of=here bs=1M count=10; echo filled; exec sleep 98765'}]}").replace("IMAGE", f"{self.args.images}/{self.PINNED}")
         run = self.push("schema: 1\non: [push]\njobs:\n" + "".join(f"  job{n}: {job}\n" for n in range(self.TEN)), message)
@@ -1101,6 +1103,8 @@ services:
         """The reset button with ten jobs running, some times over, and a runtime directory without room."""
         w = self.worker
         pinned = lambda command: self.pipeline("container", "", command).replace("busybox:1", self.PINNED)
+        # On a disk this small the snapshots of earlier microVMs fill the images' budget, and then a start removes images.
+        w.ok("sudo find /var/lib/sentinel-worker/microvm/snapshots -mindepth 1 -delete || true")
         # Podman 4 makes an image of its own for the first pod.
         self.beside_job("", "")
         self.wait(self.push(pinned("echo here"), "brings the image"))
@@ -1116,14 +1120,30 @@ services:
             good, facts = self.cut_off(run)
             state = self.stored()
             same = all(state[key] == first[key] for key in ("layers", "links", "containers", "image_layers"))
-            self.show(f"round {n}: power lost under ten jobs leaves nothing on the disk, and the images", good and same, f"{facts}; with the jobs {busy}; after the start {state}")
-        # Nothing can be pulled now.
-        w.ok("sudo cp /etc/hosts /etc/hosts.kept && echo '0.0.0.0 registry-1.docker.io auth.docker.io' | sudo tee -a /etc/hosts")
-        began = time.monotonic()
-        ran = self.wait(self.push(pinned("echo it ran"), "without the registry"))
-        took = time.monotonic() - began
-        w.ok("sudo mv /etc/hosts.kept /etc/hosts")
-        self.show("the image is still there without its registry, and the job waits for nothing", ran["state"] == "passed" and took < 60 * self.slow, f"{took:.0f} s; {self.ended(ran)}")
+            # An image that was just pulled goes with all its layers, and the next jobs run only if they get a whole one.
+            none = not any(state[key] for key in ("layers", "links", "containers"))
+            self.show(f"round {n}: power lost under ten jobs leaves nothing of them on the disk", good and (same or none), f"{facts}; with the jobs {busy}; after the start {state}")
+        ran = self.wait(self.push(pinned("echo it ran"), "after the last round"))
+        self.show("a job after that", ran["state"] == "passed", self.ended(ran))
+
+        def without_registry(after: str):
+            w.ok("sudo cp /etc/hosts /etc/hosts.kept && echo '0.0.0.0 registry-1.docker.io auth.docker.io' | sudo tee -a /etc/hosts")
+            began = time.monotonic()
+            ran = self.wait(self.push(pinned("echo it ran"), f"without the registry after {after}"))
+            took = time.monotonic() - began
+            w.ok("sudo mv /etc/hosts.kept /etc/hosts")
+            self.show(f"after {after} the image is still there without its registry, and the job waits for nothing", ran["state"] == "passed" and took < 60 * self.slow, f"{took:.0f} s; {self.ended(ran)}")
+
+        w.ok("sudo systemctl restart sentinel-worker")
+        self.retry(self.connected, 180)
+        without_registry("a restart of the worker")
+        # What the time does: the kernel writes the image, and the worker forgets that it was new.
+        w.ok(f"sudo find $({self.PODMAN} info --format '{{{{.Store.GraphRoot}}}}')/sentinel-unwritten -type f -delete; sync")
+        boot = w.boot_id()
+        w.power("system_reset")
+        w.up(boot)
+        self.retry(self.connected, 180)
+        without_registry("a power cut that came long after the pull")
 
         runtime = "/run/user/$(id -u sentinel-worker)"
         w.run(f"sudo dd if=/dev/zero of={runtime}/fill bs=64k; df -k {runtime} | tail -n 1")
