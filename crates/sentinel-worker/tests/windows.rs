@@ -588,3 +588,40 @@ jobs:
         ids.push(id);
     }
 }
+
+#[test]
+#[ignore = "needs a KVM host and a Windows with the Build Tools and Rust (SENTINEL_WINDOWS_DISK)"]
+fn a_windows_job_builds_with_the_tools_of_its_image() {
+    let place = Place::new(podman::Network::None);
+    let (run, jobs) = place.start(
+        r#"schema: 1
+on: [push]
+jobs:
+  build:
+    runs_on: {os: windows}
+    resources: {cpu: 4, memory: 4GiB}
+    steps:
+      - id: c
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -products * -latest -property installationPath
+          Set-Content one.c '#include <stdio.h>', 'int main(void) { puts("built by cl"); return 0; }'
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" && cl /nologo one.c"
+          if ($LASTEXITCODE) { exit 1 }
+          .\one.exe
+          exit $LASTEXITCODE
+      - id: rust
+        run: |
+          cmd /c "cargo new --vcs none two 2>&1"
+          if ($LASTEXITCODE) { exit 1 }
+          cd two
+          cmd /c "cargo run --release --offline 2>&1"
+          exit $LASTEXITCODE
+"#,
+    );
+    let ended = place.ended(run, jobs[0].1, Duration::from_secs(900));
+    println!("{ended}");
+    assert_eq!(ended.outcome, Outcome::Passed);
+    for said in ["built by cl", "Hello, world!"] {
+        assert!(ended.stdout.lines().any(|l| l == said), "{said}");
+    }
+}
