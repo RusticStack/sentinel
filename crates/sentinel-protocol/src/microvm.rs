@@ -1,8 +1,9 @@
 //! What a job in a microVM takes of its machine beyond the memory it asked for. The worker sets its limits by it and the
 //! controller counts it against what the machine has, so both have to say the same.
 
-/// The guest's kernel, its agent and the file system caches they need.
-const GUEST: u64 = 64 << 20;
+/// The guest's kernel, its agent, what they allocate for the steps, and the memory the kernel keeps free. The guest runs
+/// out as a whole before the steps reach their limit when this is too little, although files could be written out.
+const GUEST: u64 = 192 << 20;
 /// What the VMM holds itself, and the files a guest's disk is written to until they are written out.
 const VMM: u64 = 192 << 20;
 /// Above the limit from which on the kernel writes those files out before it gives more memory.
@@ -22,16 +23,17 @@ pub const fn high_bytes(job: u64) -> u64 {
         .saturating_add(job / 256)
 }
 
-/// The most the VM of a job that asked for `job` bytes takes.
+/// The most the VM of a job that asked for `job` bytes takes. The kernel slows down by the share a VM is above its
+/// limit, so a larger one gets further above it before it stands still.
 pub const fn reserved_bytes(job: u64) -> u64 {
-    high_bytes(job).saturating_add(GAP)
+    high_bytes(job).saturating_add(GAP).saturating_add(job / 64)
 }
 
 /// The most a job may ask for whose VM is to fit into `room` bytes.
 pub const fn largest_job(room: u64) -> u64 {
     // In this order no product overflows.
     let left = room.saturating_sub(GUEST + VMM + GAP);
-    left / 261 * 256 + left % 261 * 256 / 261
+    left / 265 * 256 + left % 265 * 256 / 265
 }
 
 #[cfg(test)]
@@ -56,7 +58,7 @@ mod tests {
     fn a_guest_can_hold_all_a_job_asked_for_beside_its_own_tables() {
         for job in [512u64 << 20, 8 << 30, 64 << 30] {
             let guest = guest_bytes(job);
-            assert!(guest - guest / 64 >= job + (32 << 20));
+            assert!(guest - guest / 64 >= job + (160 << 20));
         }
     }
 }

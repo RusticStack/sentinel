@@ -1505,10 +1505,11 @@ impl std::fmt::Debug for Vm {
     }
 }
 
-/// The kernel command line of a guest.
+/// The kernel command line of a guest. `swiotlb`: a guest with memory above 4 GiB would set 64 MiB aside for devices that
+/// cannot reach there, and it has none.
 fn boot_args(shape: &snapshot::Shape) -> String {
     let mut args = String::from(
-        "console=ttyS0 reboot=k panic=1 pci=off i8042.noaux i8042.nomux i8042.dumbkbd quiet",
+        "console=ttyS0 reboot=k panic=1 pci=off i8042.noaux i8042.nomux i8042.dumbkbd quiet swiotlb=noforce",
     );
     if shape.net {
         args.push_str(&net::boot_args());
