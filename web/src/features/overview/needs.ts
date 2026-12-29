@@ -22,7 +22,7 @@ export const PARTS: Record<Cause, (keyof Work)[]> = {
 export const CAUSES = Object.keys(PARTS) as Cause[];
 
 export type Need =
-  | { kind: "failed"; key: string; /** Null when only the state of its branch is known. */ run: RunSummary | null; repository: Place; branch: string | null; state: string; own: boolean }
+  | { kind: "failed"; key: string; /** Null when only the state of its branch is known. */ run: RunSummary | null; repository: Place; branch: string | null; state: string; /** Of the run that decides, with how it began. */ by: RepositorySummary["by"]; own: boolean }
   | { kind: "stuck"; key: string; run: string; /** Null when the run is not among those in hand. */ known: RunSummary | null; jobs: { name: string; text: string }[]; age_ms: number }
   | { kind: "offline"; key: string; machines: Machine[] }
   | { kind: "outdated"; key: string; count: number }
@@ -44,7 +44,7 @@ export function needsOf(work: Work): Need[] {
   const under = pagesOf([work.active, work.pending]);
   const line = (run: RunSummary) => `${placeOf(run)} ${run.pr ?? branchOf(run)} ${run.pipeline}`;
   const add = (run: RunSummary, own: boolean) => {
-    if (!needs.some(({ key }) => key === run.id)) needs.push({ kind: "failed", key: run.id, run, repository: run.repository, branch: branchOf(run), state: run.state, own });
+    if (!needs.some(({ key }) => key === run.id)) needs.push({ kind: "failed", key: run.id, run, repository: run.repository, branch: branchOf(run), state: run.state, by: null, own });
   };
 
   // Of each of the reader's branches only the newest run counts, and one that goes on has no verdict yet.
@@ -54,12 +54,11 @@ export function needsOf(work: Work): Need[] {
 
   const repositories = valueOf(work.repositories)?.repositories ?? [];
   for (const of of repositories) {
-    const { id, repository, state } = of;
+    const { id, repository, state, by } = of;
     if (!state || !isFailure(state)) continue;
-    const branch = judgedBranch(of);
-    const run = [...failed, ...mine].find((each) => placeOf(each) === `${repository.tenant}/${repository.name}` && each.pr === null && branchOf(each) === branch);
+    const run = [...failed, ...mine].find((each) => each.id === by?.run);
     if (run) add(run, false);
-    else needs.push({ kind: "failed", key: id, run: null, repository, branch, state, own: false });
+    else needs.push({ kind: "failed", key: id, run: null, repository, branch: judgedBranch(of), state, by, own: false });
   }
 
   for (const of of repositories) if (of.unstarted) needs.push({ kind: "unstarted", key: `unstarted ${of.id}`, of, came: of.unstarted });

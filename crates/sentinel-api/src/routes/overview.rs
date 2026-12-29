@@ -273,6 +273,7 @@ fn summary_json(r: &overview::Summary, brief: bool) -> Value {
                 "branch": of.branch,
                 "state": run_state(of.state),
             })),
+            "by": r.by.map(|by| json!({ "run": by.run.to_string(), "trigger": by.kind.as_str() })),
             "last_run_ms": r.last_run.map(|at| at.0),
             "usual_ms": r.usual_ms,
     });
