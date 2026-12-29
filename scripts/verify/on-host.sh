@@ -8,9 +8,9 @@
 # account. <name> picks a persistent checkout on the host, so repeated runs build incrementally; use one per
 # line of work, and -d removes it once the work is merged. What one name has compiled, the others reuse (mbx).
 # -p builds without that cache and keeps nothing: for the suite before a merge. -x takes the host lock
-# exclusively, for measurements.
+# exclusively, for measurements. The first line of the output says which commit of which worktree was checked out.
 # -f runs even when the host is under CPU pressure. A machine takes one run per three cores, kvm
-# one, and the others wait in the order they came. A name runs one command at a time; -k ends the one
+# one and reference two, and the others wait in the order they came. A name runs one command at a time; -k ends the one
 # that is running or waiting. A command that runs longer than SENTINEL_VERIFY_MAX seconds (5400) is ended.
 #
 # The hosts also run production services. Everything here stays in /var/tmp/sv, at idle CPU and I/O
@@ -41,13 +41,15 @@ env_file=.env
 # shellcheck disable=SC1090
 [ ! -f "$env_file" ] || . "$env_file"
 # What all runs of a host may use together: the processors, a third of the machine always left, the memory, and how many
-# runs are on at once (nothing: one per three cores). How much may wait to be written follows from the memory.
+# runs are on at once (nothing: one per three cores). `containers` bounds what the tests start beside their run. On
+# reference and arm64 both bounds, those of the worker there and what the services use add up to less than the memory,
+# because a service that finds none left is ended. How much may wait to be written follows from the memory.
 # On kvm 12 to 23 are the second threads of 0 to 11. Two processors cannot be divided by naming them.
 case $host in
-  kvm) dest=${SENTINEL_KVM_SSH:-} processors=0-7,12-19 quota=1600% memory='MemoryHigh=26% MemoryMax=30%' runs=1 ;;
-  reference) dest=${SENTINEL_REFERENCE_SSH:-} processors=0-7 quota=800% memory='MemoryHigh=45% MemoryMax=50%' runs= ;;
-  arm64) dest=${SENTINEL_ARM64_SSH:-} processors= quota=130% memory='MemoryHigh=45% MemoryMax=50%' runs= ;;
-  local) dest=${SENTINEL_LOCAL_SSH:-} processors= quota= memory='MemoryHigh=45% MemoryMax=50%' runs= ;;
+  kvm) dest=${SENTINEL_KVM_SSH:-} processors=0-7,12-19 quota=1600% memory='MemoryHigh=26% MemoryMax=30%' containers='MemoryHigh=20% MemoryMax=25%' runs=1 ;;
+  reference) dest=${SENTINEL_REFERENCE_SSH:-} processors=0-7 quota=800% memory='MemoryHigh=20% MemoryMax=25%' containers='MemoryHigh=5% MemoryMax=7%' runs=2 ;;
+  arm64) dest=${SENTINEL_ARM64_SSH:-} processors= quota=130% memory='MemoryHigh=25% MemoryMax=30%' containers='MemoryHigh=7% MemoryMax=10%' runs= ;;
+  local) dest=${SENTINEL_LOCAL_SSH:-} processors= quota= memory='MemoryHigh=45% MemoryMax=50%' containers='MemoryHigh=20% MemoryMax=25%' runs= ;;
   *) usage ;;
 esac
 [ -n "$dest" ] || { echo "no ssh destination for '$host' in $env_file" >&2; exit 2; }
@@ -70,26 +72,54 @@ if [ $end = 1 ]; then
   exit
 fi
 if [ $end = 2 ]; then
-  on_host "! systemctl -q is-active $unit || { echo '$name is running a command: end it with -k $name' >&2; exit 75; }; $as_root rm -rf --one-file-system /var/tmp/sv/$name && echo removed"
+  on_host "! systemctl -q is-active $unit || { echo '$name is running a command: end it with -k $name' >&2; exit 75; }; \
+    $as_root systemd-run -q --pipe --wait --collect -p User=$user -p Nice=19 -p IOSchedulingClass=idle \
+      /bin/sh -c '[ ! -x ~/.local/bin/mbx ] || MBX_CACHE_DIR=/var/tmp/sv/.mbx ~/.local/bin/mbx clean /var/tmp/sv/$name/src'; \
+    $as_root rm -rf --one-file-system /var/tmp/sv/$name /var/tmp/sentinel-verify.name.$name && echo removed"
   exit
 fi
 
+# The disk of a WSL distribution is a file that only grows, on the drive it was installed on, and the swap file is in TEMP. A
+# drive that runs full takes Windows with it.
+room=
+case $dest in wsl:*)
+  disk=$(MSYS_NO_PATHCONV=1 reg.exe query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss' /s | tr -d '\r' | awk -v wanted="${dest#wsl:}" '
+    function found() { if (name == wanted) print path; name = path = "" }
+    /^HKEY/ { found() }
+    sub(/^ *DistributionName +REG_SZ +/, "") { name = $0 }
+    sub(/^ *BasePath +REG_SZ +/, "") { path = $0 }
+    END { found() }')
+  [ -n "$disk" ] || { echo "WSL has no distribution ${dest#wsl:}" >&2; exit 2; }
+  for place in "$TEMP" "${disk#'\\?\'}"; do
+    room=$(df -BG --output=avail "$(cygpath -u "$place")" | tail -n 1 | tr -dc 0-9)
+    [ "$room" -ge 15 ] || { echo "nothing was started: ${room} GB are free on the drive of $place, and a run in WSL needs 15" >&2; exit 75; }
+  done
+  ;;
+esac
+
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'rm -rf "$work"; [ -z "${ref:-}" ] || git update-ref -d "$ref"' EXIT
 cp "$(git rev-parse --git-path index)" "$work/index"
 GIT_INDEX_FILE=$work/index git add -A
 tree=$(GIT_INDEX_FILE=$work/index git write-tree)
 export GIT_AUTHOR_NAME=verify GIT_AUTHOR_EMAIL=verify@sentinel.invalid
 export GIT_COMMITTER_NAME=$GIT_AUTHOR_NAME GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
 snapshot=$(git commit-tree "$tree" -p HEAD -m "snapshot on $(git rev-parse --short HEAD)")
-git update-ref "refs/verify/$name" "$snapshot"
+# A bundle takes nothing without a ref. All worktrees share them, so this one is of this run alone and nobody reads it back.
+# One that a killed run left goes once no run can be that old.
+git for-each-ref --format='%(committerdate:unix) %(refname) %(objectname)' refs/verify-run/ |
+  awk -v old=$(($(date +%s) - 86400)) '$1 < old { print "delete", $2, $3 }' | git update-ref --stdin
+ref=refs/verify-run/$name.$$.$snapshot
+git update-ref "$ref" "$snapshot"
+changed=$(git diff --name-only "$snapshot^" "$snapshot" | wc -l)
+tested="on-host: $(git rev-parse --short "$snapshot^") ($(git branch --show-current | grep . || echo 'no branch')) and $((changed)) changed files of $PWD, as $(git rev-parse --short "$snapshot")"
 
 remote=$(cat <<'REMOTE'
 set -uo pipefail
 # systemd takes the end by its signal for a success, and a run that was ended has passed nothing.
 trap 'exit 143' TERM
 root=/var/tmp/sv/$1 lock=$2 force=$3 limit=$4 plain=$5 runs=$6
-command=$(printf %s "$7" | base64 -d)
+command=$(printf %s "$7" | base64 -d) ref=$8 snapshot=$9 tested=$(printf %s "${10}" | base64 -d) room=${11}
 umask 022
 mkdir -p "$root" || exit 90
 cat >"$root/bundle" || exit 90
@@ -131,7 +161,7 @@ runroot = "$runtime/containers"
 graphroot = "$root/containers"
 CONF
 # Containers leave files of other users behind.
-rm -rf "${root:?}/tmp" 2>/dev/null || PATH=$HOME/.local/bin:$PATH podman unshare rm -rf "$root/tmp"
+rm -rf "${root:?}/tmp" 2>/dev/null || PATH=$HOME/.local/bin:$PATH podman --transient-store unshare rm -rf "$root/tmp"
 mkdir -p "$root/tmp" || exit 90
 # Tests with a store of their own pull their images anew, and Docker Hub's anonymous limit is per
 # address. The account's file, not the environment: the worker starts Podman with a clean one.
@@ -152,8 +182,13 @@ if [ "$plain" = 0 ] && [ -x "$shims/cargo" ]; then
   # directories too, and removes the ones used longest ago when everything together is over its size.
   export MBX_CACHE_DIR=/var/tmp/sv/.mbx MBX_SUMMARY=short MBX_SAVINGS=off MBX_GC_AUTO=0
   size=$(($(df --output=size -BG /var/tmp | tail -n 1 | tr -dc 0-9) / 5))
+  # Where this disk is a file on another drive, that one has less room than this one says.
+  [ -z "$room" ] || size=$((room / 2 < size ? room / 2 : size))
   export MBX_GC_MAX_TOTAL_SIZE=$((size < 100 ? size : 100))GiB
-  export MBX_SCHEDULER_CPUS=$((all * 2 / 3)) MBX_SCHEDULER_MEMORY=$(($(sed -n 's/^MemTotal: *\([0-9]*\).*/\1/p' /proc/meminfo) / 2560))MiB
+  # Not more memory than all runs may have, or the compilers it lets start hold each other up.
+  budget=$(($(sed -n 's/^MemTotal: *\([0-9]*\).*/\1/p' /proc/meminfo) / 2560)) high=$(cat /sys/fs/cgroup/sentinelverify.slice/memory.high 2>/dev/null)
+  case $high in '' | max) ;; *) high=$((high >> 20)); budget=$((high < budget ? high : budget)) ;; esac
+  export MBX_SCHEDULER_CPUS=$((all * 2 / 3)) MBX_SCHEDULER_MEMORY=${budget}MiB
   export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$MBX_SCHEDULER_CPUS}
 else
   shims=
@@ -168,12 +203,13 @@ export GIT_CONFIG_KEY_2=init.defaultBranch GIT_CONFIG_VALUE_2=main
 # One store of commits for all names, so that only what is new travels. 93 asks for everything.
 commits=/var/tmp/sv/.commits
 [ -d "$commits/objects" ] || git init -q --bare "$commits" || exit 91
-git -C "$commits" -c gc.auto=0 -c maintenance.auto=false fetch -q --no-write-fetch-head "$root/bundle" "+refs/verify/$1:refs/verify/$1" 2>"$root/fetch.log" || exit 93
+git -C "$commits" -c gc.auto=0 -c maintenance.auto=false fetch -q --no-write-fetch-head "$root/bundle" "+$ref:refs/verify/$1" 2>"$root/fetch.log" || exit 93
 [ -d "$root/src/.git" ] || git init -q "$root/src" || exit 91
 echo "$commits/objects" >"$root/src/.git/objects/info/alternates"
 # What the cache put there is not a build from nothing.
 [ "$plain" = 0 ] || rm -rf "$root/src/target"
-cd "$root/src" && git checkout -q -f --detach "$(git -C "$commits" rev-parse "refs/verify/$1")" && git clean -qfd || exit 91
+cd "$root/src" && git checkout -q -f --detach "$snapshot" && git clean -qfd || exit 91
+echo "$tested"
 # Read-only, because the lock file can belong to another account. The command does not inherit it.
 [ -e /var/tmp/sentinel-verify.lock ] || (umask 0; : >/var/tmp/sentinel-verify.lock)
 exec 9</var/tmp/sentinel-verify.lock || exit 92
@@ -260,9 +296,16 @@ code=$?
 # Nobody can tell from an output with a hole that all went well.
 [ -z "$lost" ] || [ $code != 0 ] || code=74
 [ "$plain" = 0 ] || rm -rf "${root:?}/src/target"
-# Here, because everything the run leaves in the background ends with it.
-if [ -n "$shims" ] && [ -z "$(find "$MBX_CACHE_DIR/swept" -mmin -30 2>/dev/null)" ]; then
-  "$HOME/.local/bin/mbx" gc >"$root/gc.log" 2>&1 7<&- && touch "$MBX_CACHE_DIR/swept"
+# Here, because everything the run leaves in the background ends with it. It cleans down to three quarters of the limit, as
+# more comes before the next cleaning; a run that left that much by itself does not wait for that one.
+if [ -n "$shims" ]; then
+  # What is locked is left out, and this run needs its own target directory no longer.
+  exec 6>&-
+  quarter=$((${MBX_GC_MAX_TOTAL_SIZE%GiB} / 4)) left=$(du -sDk target 2>/dev/null | cut -f 1)
+  if [ -z "$(find "$MBX_CACHE_DIR/swept" -mmin -10 2>/dev/null)" ] || [ "${left:-0}" -ge $((quarter << 20)) ]; then
+    MBX_GC_MAX_TOTAL_SIZE=$((quarter * 3))GiB MBX_TARGET_MAX_AGE=2d MBX_GC_INCREMENTAL_MAX_AGE=2d \
+      "$HOME/.local/bin/mbx" gc >"$root/gc.log" 2>&1 7<&- && touch "$MBX_CACHE_DIR/swept"
+  fi
 fi
 exit $code
 REMOTE
@@ -275,28 +318,30 @@ script=$(printf %s "$remote" | base64 | tr -d '\n')
 slice=sentinelverify.slice
 bounds="bound() {
   $as_root systemctl set-property --runtime $slice CPUWeight=10 $memory \"\$@\" &&
-  $as_root systemctl set-property --runtime user-\$(id -u $user).slice CPUWeight=10 MemoryHigh=20% MemoryMax=25% \"\$@\"
+  $as_root systemctl set-property --runtime user-\$(id -u $user).slice CPUWeight=10 $containers \"\$@\"
 }"
 # Named processors leave whole cores to the services. A measurement chooses its own, so it gets as much time as a quota,
-# and the memory that its jobs are given.
+# and the memory that its jobs are given, but not where a worker is on the machine.
 ordinary="bound AllowedCPUs=$processors CPUQuota=$([ -n "$processors" ] || echo "$quota") IOWriteBandwidthMax="
 # It holds from when the measurement has the machine to itself until it ends. A run that comes to wait meanwhile leaves it.
 if [ $lock = -x ]; then
-  before="$as_root rm -f /var/tmp/sv/$name/alone; { until [ -e /var/tmp/sv/$name/alone ]; do sleep 1; done; bound AllowedCPUs= CPUQuota=$quota MemoryHigh=45% MemoryMax=50% IOWriteBandwidthMax=; } & lift=\$!"
+  before="$as_root rm -f /var/tmp/sv/$name/alone; { until [ -e /var/tmp/sv/$name/alone ]; do sleep 1; done; bound AllowedCPUs= CPUQuota=$quota $(case $host in reference | arm64) ;; *) echo MemoryHigh=45% MemoryMax=50% ;; esac) IOWriteBandwidthMax=; } & lift=\$!"
   after="kill \$lift 2>/dev/null; $ordinary"
 else
   before="{ [ -e /var/tmp/sentinel-verify.lock ] && ! (flock -n -s 9) 9</var/tmp/sentinel-verify.lock; } || $ordinary || exit 90"
   after=:
 fi
 run_on_host() {
-  git bundle create -q "$work/bundle" "refs/verify/$name" "$@"
-  on_host "if systemctl -q is-active $unit; then echo '$name is still running a command: use another name, or end it with -k $name' >&2; exit 75; fi; \
+  git bundle create -q "$work/bundle" "$ref" "$@"
+  # Two that start at once both find no unit, so the first also holds a lock.
+  on_host "one=/var/tmp/sentinel-verify.name.$name; [ -e \$one ] || (umask 0; : >\$one); exec 4<\$one || exit 92; \
+    if ! flock -n 4 || systemctl -q is-active $unit; then echo '$name is still running a command: use another name, or end it with -k $name' >&2; exit 75; fi; \
     $bounds; $before; \
     $as_root systemd-run -q --pipe --wait --collect --unit=$unit --description=$unit --slice=$slice \
     -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p 'TemporaryFileSystem=/dev/shm:mode=1777 /tmp:mode=1777' -p WorkingDirectory=/var/tmp \
     -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryHigh=35% -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=12h -p TimeoutStopSec=5 \
     -p 'ExecStopPost=-/bin/bash /var/tmp/sv/$name/clean-up /var/tmp/sv/$name' \
-    /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $plain '$runs' $encoded; code=\$?; $after; exit \$code" <"$work/bundle"
+    /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $plain '$runs' $encoded $ref $snapshot $(printf %s "$tested" | base64 | tr -d '\n') '$room'; code=\$?; $after; flock -u 4; exit \$code" <"$work/bundle"
 }
 # What the host has already stays here.
 sent=refs/verify-sent/$host code=0
