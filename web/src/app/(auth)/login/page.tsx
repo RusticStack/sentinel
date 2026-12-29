@@ -5,6 +5,7 @@ import type { SetupStatus, SignInWays } from "@/api/types";
 import { Problem } from "@/components/page/load";
 import { Note } from "@/components/page/note";
 import { HelpLink, SignedOut } from "@/components/page/signed-out";
+import { ForgetOrganization } from "@/components/shell/forget";
 import { signInStart, signInWays } from "@/lib/github-app";
 import { sameOriginPath } from "@/lib/path";
 import { read } from "@/server/controller";
@@ -56,6 +57,7 @@ export default async function LoginPage({ searchParams }: PageProps<"/login">) {
         </>
       }
     >
+      <ForgetOrganization />
       {ways.ok ? <SignIn next={destination} github={signInStart(ways.value.github)} /> : <Problem fault={ways.error} what="the sign-in options" inside />}
     </SignedOut>
   );

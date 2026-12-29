@@ -1,5 +1,9 @@
 import AxeBuilder from "@axe-core/playwright";
 import { FAILED, FAILED_ATTEMPT, LIVE, LIVE_ATTEMPT } from "../fake/data.ts";
+import { spawn } from "node:child_process";
+import { connect } from "node:net";
+import path from "node:path";
+import { freePort } from "../serving.ts";
 import { expect, shiftOf, test } from "./base.ts";
 
 const PAGES = { runs: "/runs", repository: "/repositories/repo_app", run: `/runs/${FAILED}`, "live run": `/runs/${LIVE}`, log: `/runs/${FAILED}?attempt=${FAILED_ATTEMPT}&seq=25`, "live log": `/runs/${LIVE}?attempt=${LIVE_ATTEMPT}`, summary: `/runs/${FAILED}/summary`, "live summary": `/runs/${LIVE}/summary`, "not found": "/nowhere" };
@@ -54,6 +58,26 @@ test("a page is one reader's own and is never kept", async ({ page, request }) =
   }
   const aggregate = await request.get(`/aggregate/run/${FAILED}`, { headers: { cookie: "__Host-sentinel_session=fake" } });
   expect(aggregate.headers()["cache-control"]).toBe("private, no-store");
+});
+
+test("a request for another protocol is answered like any other, not left open", async () => {
+  const port = await freePort();
+  // Itself, not behind the proxy of these tests: that one passes no such request on.
+  const server = spawn(process.execPath, [path.join(import.meta.dirname, "../../.next/standalone/server.mjs")], { stdio: "ignore", env: { ...process.env, PORT: String(port), HOST: "127.0.0.1" } });
+  const ask = () =>
+    new Promise<string>((resolve) => {
+      const socket = connect(port, "127.0.0.1", () => socket.write("GET /_next/webpack-hmr HTTP/1.1\r\nHost: ci.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n"));
+      const end = (answer: string) => (socket.destroy(), resolve(answer));
+      socket.setTimeout(5000, () => end("no answer"));
+      socket.on("data", (bytes) => end(String(bytes)));
+      socket.on("error", () => end("not up"));
+    });
+  try {
+    await expect.poll(ask, { timeout: 30_000 }).not.toBe("not up");
+    expect(await ask()).toMatch(/^HTTP\/1\.1 404 /);
+  } finally {
+    server.kill();
+  }
 });
 
 test("a script without the page's nonce does not run", async ({ page, pageErrors }) => {
