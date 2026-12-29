@@ -151,7 +151,7 @@ export function LogView({ opens, nonce, store, label, steps, stepAddress, runnin
       role="region"
       aria-label={label}
       aria-describedby="log-keys"
-      onScroll={(event) => store.scrolled(event.currentTarget.scrollTop)}
+      onScroll={({ currentTarget: at }) => store.scrolled(at.scrollTop, at.scrollTop + at.clientHeight >= at.scrollHeight - 1)}
       onKeyDown={key}
       onClick={press}
       onMouseDown={(event) => event.shiftKey && (event.target as Element).closest(".log-number") && event.preventDefault()}

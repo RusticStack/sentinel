@@ -279,11 +279,13 @@ export class LogStore {
     return { from, to, step: top?.section.step ?? null };
   }
 
-  scrolled(top: number) {
+  /** `end`: nothing is below. */
+  scrolled(top: number, end = false) {
     if (Math.abs(top - this.top) > 1) {
       const up = top < this.top;
       this.top = top;
-      if (this.following && up) {
+      // A window that grows moves the end up, and nobody scrolled.
+      if (this.following && up && !end) {
         this.following = false;
         this.#emit();
       } else if (!this.following && !this.complete && !up && top >= this.#bottom() - ROW && this.doc.sections.some(({ tail }) => tail)) {
@@ -380,7 +382,10 @@ export class LogStore {
       },
       () => section.top,
     );
+    this.#aim = section.window ? null : { step, jump: this.#jump };
   }
+  /** A step to go to once more when its first lines are there: before, too little stood below its head to bring it to the top. */
+  #aim: { step: number; jump: number } | null = null;
 
   /** Goes to the newest line, and stays there while the log is still written. */
   async toEnd() {
@@ -655,6 +660,8 @@ export class LogStore {
     }
     if (signal.aborted) return;
     if (section.turn !== turn) return this.#pump();
+    const aimed = this.#aim?.step === section.step && this.#aim.jump === this.#jump;
+    if (aimed) this.#aim = null;
     this.change(() => {
       if (take) take();
       else if (this.complete || !this.#absent) section.failed = this.#error;
@@ -664,7 +671,7 @@ export class LogStore {
         section.begun = section.tail = true;
       }
       this.#release(section);
-    });
+    }, aimed ? () => section.top : undefined);
   }
 
   async #begin(section: Section) {

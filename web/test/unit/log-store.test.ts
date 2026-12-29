@@ -122,6 +122,19 @@ test("only what is open is read, and a folded step is let go of", async () => {
   store.stop();
 });
 
+test("a step that has yet to be read is at the top once it is there", async () => {
+  const long = Array.from({ length: 90 }, (_, i) => `line ${i}\n`).join("");
+  const { store } = over(new GrowingLog().add(0, "a\n").add(1, long).finish(), { steps: [0, 1].map((index) => ({ index, id: String(index) })) });
+  store.sized(400, Number.POSITIVE_INFINITY);
+  store.start();
+  store.toStep(1);
+  // The browser cannot scroll that far yet.
+  store.scrolled(0, true);
+  await settle();
+  assert.equal(store.top, store.doc.of(1).top);
+  store.stop();
+});
+
 test("a followed log goes from step to step without losing or repeating a line", async () => {
   const log = threeSteps();
   const { store, texts } = over(log, { start: "end" });
