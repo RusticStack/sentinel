@@ -69,7 +69,7 @@ The script ships the working tree, uncommitted changes included, and runs the co
 | `kvm` (default) | x86_64 with KVM: everything, microVMs included |
 | `reference` | x86_64 without KVM |
 | `arm64` | arm64 without KVM |
-| `local` | A machine of your own, over SSH or a WSL 2 distribution with systemd on Windows |
+| `local` | A machine of your own, over SSH or a WSL 2 distribution with systemd on Windows. In WSL nothing starts while the drive of the distribution or of `TEMP` has less than 15 GB free |
 
 [`bench/hosts/align-toolchain.sh`](../bench/hosts/align-toolchain.sh) prepares a host.
 
