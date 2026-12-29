@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use std::{
-    fs,
+    assert_matches, fs,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -78,11 +78,11 @@ fn heads_and_tags_are_advertised_with_annotated_peels() {
 fn advertisement_budgets_and_failures_are_explicit() {
     let repo = repository();
     let remote = repo.path.to_str().unwrap();
-    assert!(matches!(
+    assert_matches!(
         ls_remote(repo.work.path(), remote, None, 1, Duration::from_secs(30)),
         Err(Error::TooLarge("git ls-remote"))
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         ls_remote(
             repo.work.path(),
             repo.work.path().to_str().unwrap(),
@@ -91,7 +91,7 @@ fn advertisement_budgets_and_failures_are_explicit() {
             Duration::from_secs(30)
         ),
         Err(Error::Remote { .. })
-    ));
+    );
     // Nothing listens there: worth asking again, unlike everything a remote answers.
     let unreachable = ls_remote(
         repo.work.path(),
@@ -100,17 +100,14 @@ fn advertisement_budgets_and_failures_are_explicit() {
         64,
         Duration::from_secs(30),
     );
-    assert!(
-        matches!(
-            unreachable,
-            Err(Error::Remote {
-                cause: Cause::Network,
-                ..
-            })
-        ),
-        "{unreachable:?}"
+    assert_matches!(
+        unreachable,
+        Err(Error::Remote {
+            cause: Cause::Network,
+            ..
+        })
     );
-    assert!(matches!(
+    assert_matches!(
         ls_remote(
             repo.work.path(),
             "--upload-pack=x",
@@ -119,7 +116,7 @@ fn advertisement_budgets_and_failures_are_explicit() {
             Duration::from_secs(1)
         ),
         Err(Error::Preparation(_))
-    ));
+    );
     let started = std::time::Instant::now();
     let _ = ls_remote(
         repo.work.path(),

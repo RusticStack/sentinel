@@ -147,6 +147,8 @@ fn pin_with(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn v4(s: &str) -> IpAddr {
@@ -182,7 +184,7 @@ mod tests {
             };
             assert_eq!(message, UNREACHABLE);
         }
-        assert!(matches!(pin("/srv/repo.git", deadline), Ok(None)));
+        assert_matches!(pin("/srv/repo.git", deadline), Ok(None));
     }
 
     fn refusal_message(result: Result<Option<String>>) -> String {
