@@ -7,7 +7,7 @@ use std::{
         Arc, Mutex, MutexGuard,
         mpsc::{self, Receiver as Channel, RecvTimeoutError},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use sentinel_cache::remote::{Chunk, End, Grant, Need, Refusal, Refused, Upload};
@@ -49,6 +49,8 @@ impl Answer for sentinel_protocol::handoff::Part {
 }
 
 const ANSWER_QUEUE: usize = 64;
+/// A controller that takes copies gives credit many times a second, and the attempt's place on the worker waits for it.
+const CREDIT_WAIT: Duration = Duration::from_secs(60);
 
 /// The transfers in flight, one per attempt, each on the connection it was asked for on.
 pub(super) struct Router<A>(Mutex<Transfers<A>>);
@@ -551,7 +553,7 @@ impl sentinel_cache::remote::Remote for LinkRemote {
                 break;
             }
             while credit == 0 {
-                match wait_answer(&answers, deadline)? {
+                match wait_answer(&answers, deadline.min(Instant::now() + CREDIT_WAIT))? {
                     CacheAnswer::Credit(frames) => credit = frames,
                     CacheAnswer::Refused(refused) => {
                         claim.terminal = true;

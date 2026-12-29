@@ -1491,11 +1491,15 @@ impl Pace {
         }
     }
 
+    /// How long so many bytes take when nothing else is written.
+    pub fn takes(&self, bytes: u64) -> Duration {
+        Duration::from_secs_f64(bytes as f64 / self.bytes_per_sec.max(1) as f64)
+    }
+
     /// Returns once `bytes` may follow what was written before.
     pub fn wait(&self, bytes: u64) {
         let now = Instant::now();
-        let took =
-            Duration::from_nanos(bytes.saturating_mul(1_000_000_000) / self.bytes_per_sec.max(1));
+        let took = self.takes(bytes);
         let from = {
             let mut free_at = self.free_at.lock().unwrap_or_else(|p| p.into_inner());
             let from = free_at.map_or(now, |at| at.max(now));
@@ -1567,15 +1571,15 @@ impl Receiving {
         })
     }
 
-    /// Returns once the disk has what was pushed, without a commit of the file system.
-    pub fn write_back(&mut self) {
+    /// Returns once the disk has what was pushed, without a commit of the file system. Refuses the rest when other writers
+    /// have taken the room it needs.
+    pub fn write_back(&mut self) -> Result<(), Refusal> {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
             let range = |at: u64| i64::try_from(at).unwrap_or(i64::MAX);
             // SAFETY: the descriptor is open for as long as `self.file` is borrowed, and the call takes no pointers.
-            // Where it is not supported, the pages wait for the sync at the end.
-            unsafe {
+            let failed = unsafe {
                 libc::sync_file_range(
                     self.file.as_raw_fd(),
                     range(self.written),
@@ -1583,10 +1587,24 @@ impl Receiving {
                     libc::SYNC_FILE_RANGE_WAIT_BEFORE
                         | libc::SYNC_FILE_RANGE_WRITE
                         | libc::SYNC_FILE_RANGE_WAIT_AFTER,
-                );
+                ) != 0
+            };
+            // The kernel tells a descriptor of a failed write once, so the sync at the end would succeed after this one.
+            // Where the call is not supported, the pages wait for that sync.
+            if failed
+                && !matches!(
+                    io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ENOSYS | libc::EINVAL | libc::ESPIPE | libc::EOPNOTSUPP)
+                )
+            {
+                return Err(Refusal::Store);
             }
         }
         self.written = self.offset;
+        if publish::short_of_space(publish::free_bytes(&self.entry), self.total - self.offset) {
+            return Err(Refusal::TooLarge);
+        }
+        Ok(())
     }
 
     pub fn grant(&self, upload: &Upload) -> Grant {

@@ -10,10 +10,10 @@ use std::{
         mpsc::{Receiver as Queue, RecvTimeoutError, SyncSender, sync_channel},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use sentinel_cache::remote::{End, Pace, Push, Receiving, Refusal, Upload};
+use sentinel_cache::remote::{End, OFFER_BUDGET, Pace, Push, Receiving, Refusal, Upload};
 use sentinel_core::AttemptId;
 
 use super::{
@@ -27,6 +27,8 @@ use crate::{Error, Result};
 pub(super) const COPY_WINDOW: u32 = 64;
 /// How many frames become one write to the disk, which is also what is written without a pause.
 const WRITE_FRAMES: u32 = COPY_WINDOW / 4;
+/// What a worker can have sent that is not read yet: its frames, the end, and a cancellation after that.
+const QUEUE: usize = COPY_WINDOW as usize + 2;
 const IDLE: Duration = Duration::from_secs(60);
 
 enum Piece {
@@ -71,12 +73,15 @@ impl Copies {
         budget: u64,
     ) -> Result<()> {
         let raw = upload.attempt;
+        // Its worker would give up before the end, and the next one that asks would have it begun again.
+        if self.pace.takes(upload.total) > OFFER_BUDGET {
+            return send_cache_refused(&self.sender, raw, Refusal::TooLarge);
+        }
         let receiving = match Receiving::begin(root, upload, budget) {
             Ok(receiving) => receiving,
             Err(code) => return send_cache_refused(&self.sender, raw, code),
         };
-        // One more for the end or the cancellation, which need no credit.
-        let (pieces, queue) = sync_channel(COPY_WINDOW as usize + 1);
+        let (pieces, queue) = sync_channel(QUEUE);
         let over = Arc::new(AtomicBool::new(false));
         let writer = Writer {
             attempt: raw,
@@ -149,7 +154,9 @@ impl Writer {
         queue: &Queue<Piece>,
     ) -> std::result::Result<[u8; 32], Refusal> {
         let (mut frames, mut bytes) = (0, 0);
-        loop {
+        // No worker sends for longer. One that does must not keep the lock on the entry.
+        let until = Instant::now() + OFFER_BUDGET;
+        while Instant::now() < until {
             match queue.recv_timeout(IDLE) {
                 Ok(Piece::Data(push)) => {
                     receiving.push(push.offset, &push.bytes)?;
@@ -163,7 +170,7 @@ impl Writer {
                 }
             }
             if frames == WRITE_FRAMES {
-                receiving.write_back();
+                receiving.write_back()?;
                 self.pace.wait(bytes);
                 self.sender
                     .send(&ServerMessage::CacheCredit {
@@ -174,5 +181,67 @@ impl Writer {
                 (frames, bytes) = (0, 0);
             }
         }
+        Err(Refusal::Aborted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::tests::tls_pair;
+
+    fn slow() -> Arc<Pace> {
+        Arc::new(Pace::new(1))
+    }
+
+    #[test]
+    fn a_worker_may_end_and_cancel_a_copy_nobody_has_read_yet_but_not_send_past_its_credit() {
+        let (sender, _peer) = tls_pair();
+        let mut copies = Copies::new(sender, slow());
+        let attempt = AttemptId::new();
+        let (pieces, _unread) = sync_channel(QUEUE);
+        let over = Arc::default();
+        copies.open.insert(attempt, Copy { pieces, over });
+        let frame = |offset| Push {
+            attempt: *attempt.as_bytes(),
+            offset,
+            bytes: vec![0],
+        };
+        for offset in 0..u64::from(COPY_WINDOW) {
+            copies.push(attempt, frame(offset)).unwrap();
+        }
+        copies.end(attempt, [0; 32]).unwrap();
+        copies.cancel(attempt).unwrap();
+        copies.push(attempt, frame(0)).unwrap_err();
+    }
+
+    #[test]
+    fn a_copy_that_would_outlast_its_worker_is_not_begun() {
+        let (sender, mut peer) = tls_pair();
+        let mut copies = Copies::new(sender, slow());
+        let store = tempfile::tempdir().unwrap();
+        let attempt = AttemptId::new();
+        let upload = Upload {
+            attempt: *attempt.as_bytes(),
+            tenant: [1; 16],
+            repo: [1; 16],
+            class: 0,
+            trust: 0,
+            os: sentinel_cache::remote::OS_LINUX,
+            arch: sentinel_cache::remote::ARCH_X86_64,
+            toolchain: [0; 32],
+            name: "deps".into(),
+            key: "key".into(),
+            total: OFFER_BUDGET.as_secs() + 1,
+        };
+        copies
+            .start(attempt, store.path(), &upload, 1 << 40)
+            .unwrap();
+        let ServerMessage::CacheRefused(refused) = peer.recv(Duration::from_secs(10)).unwrap()
+        else {
+            panic!("it was begun");
+        };
+        assert_eq!(refused.code, Refusal::TooLarge.code());
+        assert!(copies.room(attempt));
     }
 }
