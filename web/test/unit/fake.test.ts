@@ -20,8 +20,10 @@ for (const [name, change] of Object.entries(SCENES)) {
     change(state, books);
     const running = [...state.runs.values()].flatMap(({ run }) => run.jobs.filter(({ timestamps }) => timestamps.leased_ms && !timestamps.terminal_ms).map(() => run.repository.tenant));
     const whole = books.workers.map((worker) => wholeWorker(state, books, worker));
+    // What a worker is said to have run belongs to no job of a run.
+    const said = Object.values(books.ran).flat().filter(({ to_ms }) => to_ms === null).length;
     const elsewhere = Object.values(books.elsewhere).flat().length;
-    assert.equal(whole.reduce((sum, { held_attempts }) => sum + held_attempts, 0), running.length + elsewhere);
+    assert.equal(whole.reduce((sum, { held_attempts }) => sum + held_attempts, 0), running.length + said + elsewhere);
     for (const [i, { name, connected, held, held_attempts, capacity }] of whole.entries()) {
       assert.equal(held.cpu_millis > 0, held_attempts > 0, name);
       if (!connected) assert.equal(held_attempts, 0, name);
