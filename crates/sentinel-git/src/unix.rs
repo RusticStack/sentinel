@@ -870,6 +870,21 @@ pub fn file_at(
     Ok(FetchedFile { commit, bytes })
 }
 
+/// The file as the first parent of `commit` has it, which `work` was left with. For the merge of a pull request that is
+/// the base branch it was merged into.
+pub fn file_at_parent(
+    work: &Path,
+    remote: &str,
+    access: Option<&Access>,
+    commit: &str,
+    path: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<FetchedFile> {
+    let parent = first_parent(work, commit, Instant::now() + timeout)?;
+    file_at(work, remote, access, &parent, path, max_bytes, timeout)
+}
+
 /// The remote's default branch now. `None` for a repository without a commit.
 pub fn overview(
     work: &Path,

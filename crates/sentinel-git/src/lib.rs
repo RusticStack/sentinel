@@ -25,8 +25,8 @@ pub use submodules::{
 pub use unix::{
     CHECKOUT_TIMEOUT, Checkout, Credential, ExitWatch, FetchedFile, MAX_PATH_BYTES, Output,
     SHALLOW, branches, cancel_scope, changed_files, checkout, checkout_at, checkout_authorized,
-    checkout_authorized_at, die_with_parent, file_at, file_at_merge, head, is_ancestor, ls_remote,
-    ls_remote_ref, overview, run, wait_step,
+    checkout_authorized_at, die_with_parent, file_at, file_at_merge, file_at_parent, head,
+    is_ancestor, ls_remote, ls_remote_ref, overview, run, wait_step,
 };
 
 #[cfg(not(unix))]
@@ -36,7 +36,7 @@ mod stub;
 pub use stub::{
     CHECKOUT_TIMEOUT, Checkout, Credential, FetchedFile, Output, SHALLOW, branches, cancel_scope,
     changed_files, checkout, checkout_at, checkout_authorized, checkout_authorized_at, file_at,
-    file_at_merge, head, is_ancestor, ls_remote, ls_remote_ref, overview, run,
+    file_at_merge, file_at_parent, head, is_ancestor, ls_remote, ls_remote_ref, overview, run,
 };
 
 use std::fmt;

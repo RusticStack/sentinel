@@ -910,6 +910,7 @@ fn pr_terms<'a>(head_repo: u64, merge: Option<&'a str>) -> intake::PrTerms<'a> {
         base_ref: "main",
         base_sha: SHA_B,
         merge_sha: merge,
+        updated: None,
     }
 }
 
@@ -1067,7 +1068,7 @@ fn the_duplicate_and_reordered_policy_compares_within_one_stream() {
     let first = dispatch_ready(&mut f, "a", SHA_A, SHA_B, SHA_B, NOW);
     let second = dispatch_ready(&mut f, "b", SHA_B, SHA_C, SHA_C, UnixMillis(NOW.0 + 10));
     assert_eq!(
-        intake::last_dispatched(&f.conn, f.tenant, f.repo, REF, false)
+        intake::last_dispatched(&f.conn, f.tenant, f.repo, REF)
             .unwrap()
             .unwrap()
             .id,
@@ -1076,7 +1077,7 @@ fn the_duplicate_and_reordered_policy_compares_within_one_stream() {
     assert_ne!(first, second);
     let pr = accept_pr(&mut f, "pr-1", &pr_terms(GITHUB_REPO_ID, Some(SHA_A))).unwrap();
     assert_eq!(
-        intake::last_dispatched(&f.conn, f.tenant, f.repo, REF, true)
+        intake::last_dispatched_pull(&f.conn, f.tenant, f.repo, 7)
             .unwrap()
             .map(|d| d.id),
         None
@@ -1109,14 +1110,14 @@ fn the_duplicate_and_reordered_policy_compares_within_one_stream() {
     intake::dispatch(&tx, &delivery, &run_spec, &images, &provenance, NOW).unwrap();
     tx.commit().unwrap();
     assert_eq!(
-        intake::last_dispatched(&f.conn, f.tenant, f.repo, REF, true)
+        intake::last_dispatched_pull(&f.conn, f.tenant, f.repo, 7)
             .unwrap()
             .unwrap()
             .id,
         pr.id()
     );
     assert_eq!(
-        intake::last_dispatched(&f.conn, f.tenant, f.repo, REF, false)
+        intake::last_dispatched(&f.conn, f.tenant, f.repo, REF)
             .unwrap()
             .unwrap()
             .id,
