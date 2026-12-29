@@ -1,7 +1,7 @@
-import { cache, type ReactNode, Suspense } from "react";
+import { type ReactNode, Suspense } from "react";
 import type { RepositoryGrants } from "@/api/administration";
 import type { Fault } from "@/api/loaded";
-import type { BoundSource, Deliveries, Installations, PipelineState, Source } from "@/api/sources";
+import type { BoundSource, Deliveries, Installations, PipelineState } from "@/api/sources";
 import { WithRail } from "@/components/page/layouts";
 import { Problem, sentence } from "@/components/page/load";
 import { Note } from "@/components/page/note";
@@ -15,11 +15,12 @@ import { Link } from "@/components/ui/link";
 import { Skeleton } from "@/components/ui/skeleton";
 import { count } from "@/lib/format";
 import { addRepositoriesHref } from "@/lib/places";
-import { feedHref, runHref } from "@/lib/routes";
-import { read, required } from "@/server/controller";
+import { repositoryHref, runHref } from "@/lib/routes";
+import { read } from "@/server/controller";
 import { syncOf } from "@/server/exchange";
 import { membersOf, organization, repositoryPath, standing, tenantPath } from "@/server/organizations";
 import { readAll } from "@/server/pages";
+import { sourceOf } from "@/server/repositories";
 import { DeliveryTable } from "./deliveries";
 import { FirstPipeline } from "./first-pipeline";
 import { ReasonField } from "./reason";
@@ -31,18 +32,15 @@ import { every, refsSentence } from "./source-words";
 /** Events shown. Older ones have their run in the list of runs. */
 const SHOWN = 20;
 
-/** Read once per page render: its heading names it too. */
-export const sourceOf = cache(async (slug: string, name: string) => required(await read<Source>(`${repositoryPath(slug, name)}/source`)));
-
 /** Where a repository's code comes from, what starts its runs, and who may use it. Needs the organization's `ReasonKeeper` around it. */
-export async function RepositorySettings({ slug, name }: { slug: string; name: string }) {
+export async function RepositorySettings({ id, slug, name }: { id: string; slug: string; name: string }) {
   const [{ admin, platform }, found] = await Promise.all([standing(slug), sourceOf(slug, name)]);
   const source = found.ok && found.value.bound ? found.value : null;
   return (
     <>
       {source ? <Trouble source={source} slug={slug} admin={admin} /> : null}
       <Suspense fallback={null}>
-        <Refused slug={slug} name={name} admin={admin} />
+        <Refused id={id} slug={slug} name={name} admin={admin} />
       </Suspense>
       <WithRail
         rail={
@@ -144,7 +142,7 @@ function Trouble({ source, slug, admin }: { source: BoundSource; slug: string; a
 }
 
 /** What GitHub did not take of late, and what its installation lacks where that is why. */
-async function Refused({ slug, name, admin }: { slug: string; name: string; admin: boolean }) {
+async function Refused({ id, slug, name, admin }: { id: string; slug: string; name: string; admin: boolean }) {
   const sync = await syncOf(slug);
   const of = sync?.of.get(name);
   if (!sync || !of?.refused) return null;
@@ -189,7 +187,7 @@ async function Refused({ slug, name, admin }: { slug: string; name: string; admi
             </>
           ) : refusals.length ? null : (
             <>
-              <Link href={feedHref({ repo: `${slug}/${name}` })} className={link}>
+              <Link href={repositoryHref(id)} className={link}>
                 Compare its runs
               </Link>{" "}
               with the commits on GitHub.
@@ -210,7 +208,7 @@ async function Refused({ slug, name, admin }: { slug: string; name: string; admi
   );
 }
 
-function SourceFacts({ source: { kind, remote, polling, hook_token_ms, allowed_refs, pipeline_path, trust_pinned, revoked } }: { source: BoundSource }) {
+function SourceFacts({ source: { kind, remote, polling, hook_token_ms, allowed_refs, pipeline_path, write_refs, trust_pinned, revoked } }: { source: BoundSource }) {
   return (
     <Facts>
       <Fact label="From">{kind === "github" ? "GitHub" : remote.startsWith("ssh:") ? "Git over SSH" : "Git over HTTPS"}</Fact>
@@ -231,6 +229,7 @@ function SourceFacts({ source: { kind, remote, polling, hook_token_ms, allowed_r
         </Fact>
       ) : null}
       <Fact label="May build">{refsSentence(allowed_refs)}</Fact>
+      {write_refs ? <Fact label="Jobs may write from">{write_refs.refs.length ? refsSentence(write_refs.refs) : "Nowhere"}</Fact> : null}
       <Fact label="Pipeline file" mono>
         {pipeline_path}
       </Fact>

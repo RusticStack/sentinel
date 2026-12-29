@@ -124,7 +124,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 
 | Route | Who | |
 |---|---|---|
-| `GET /runs?tenant&repository&state&branch&mine&include&after&limit` | signed in | The newest runs you may read → `{runs, next}`. `tenant=acme` keeps to one organization (`not_found` when you have no part in it), `repository=acme/app` to one repository; `state` is `pending`, `active`, `passed`, `failed`, `infra_failed`, `timed_out`, `canceled` or `skipped`; `branch` is the base branch for pull requests; `mine=1` instead of it: those you caused. `include=jobs` adds each job's times, `include=failure` why it failed (needs `logs:read`). `limit` to 500 |
+| `GET /runs?tenant&repository&state&branch&mine&event&author&include&after&limit` | signed in | The newest runs you may read → `{runs, next}`. `tenant=acme` keeps to one organization (`not_found` when you have no part in it), `repository=acme/app` to one repository; `state` is `pending`, `active`, `passed`, `failed`, `infra_failed`, `timed_out`, `canceled` or `skipped`; `branch` is the base branch for pull requests; `mine=1` instead of it: those you caused; `event` is the run's `trigger`, and `author` its `author`, both exactly. `include=jobs` adds each job's times, `include=failure` why it failed (needs `logs:read`). `limit` to 500 |
 | `GET /tenants/{slug}/repos/{name}/runs?ref\|pr\|sha&after&limit` | read | The same for one repository, by one of a ref, a pull request number or the start of a commit (7 digits or more) |
 | `POST /tenants/{slug}/repos/{name}/runs` | run, `runs:write` | Start a run: `{pipeline, source: {repo, sha, ref}, name?, inputs?, fresh?}` → `201` and the run. `name` picks one of several pipelines; `fresh` reuses no [results](cache.md#reuse-the-result-of-a-whole-job). The pipeline must not use secrets (`manual_run_secrets`) |
 | `GET /runs/{id}` | read | The run and its jobs, [below](#a-run) |
@@ -143,13 +143,13 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 ```json
 {
   "id": "run_...", "repository": { "tenant": "acme", "name": "app" },
-  "sha": "4f1c...", "ref": "refs/heads/main", "head_ref": null, "pr": null,
+  "number": 128, "sha": "4f1c...", "ref": "refs/heads/main", "head_ref": null, "pr": null,
   "subject": "Fix the parser", "author": "Alice", "trigger": "push", "pipeline": null,
   "state": "failed", "cancel_requested": false,
   "created_ms": 1767000000000, "queued_ms": 1767000000000, "started_ms": 1767000001200,
   "finished_ms": 1767000093000, "usual_ms": 88000,
   "jobs": [{
-    "id": "job_...", "name": "test", "state": "failed", "terminal": true, "failure_class": "command_failed",
+    "id": "job_...", "name": "test", "state": "failed", "terminal": true, "failure_class": "command_failed", "skip_reason": null,
     "attempt": "att_...", "fence": 1, "log_state": "complete", "worker": { "id": "wrk_...", "name": "build-1" },
     "timestamps": { "queued_ms": 1767000000000, "leased_ms": 1767000001200, "running_ms": 1767000003000,
                     "terminal_ms": 1767000093000 },
@@ -161,7 +161,9 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 }
 ```
 
-A job goes from `blocked` (waits for others) or `queued` through `offered`, `leased`, `preparing`, `running` and `finalizing` to its end. A rerun gives it a new `attempt` and raises `fence`. `lost` lists the attempts that an infrastructure fault ended and that the job [ran again after by itself](pipeline-schema.md#running-again-after-a-fault-repeatable), as `{attempt, failure_class}`. `usual_ms` is the median of the last passed runs of the kind. `subject`, `author` and the failure are text from outside. `actor` is there on runs a Sentinel account started.
+`number` counts the runs of the repository from 1, and is never given twice.
+
+A job goes from `blocked` (waits for others) or `queued` through `offered`, `leased`, `preparing`, `running` and `finalizing` to its end. A rerun gives it a new `attempt` and raises `fence`. `skip_reason` says why a skipped job did not run: `paths` (no file changed that it is about), `condition` (its `if` was false), `dependency` (a job it needs did not pass) or `canceled`. `lost` lists the attempts that an infrastructure fault ended and that the job [ran again after by itself](pipeline-schema.md#running-again-after-a-fault-repeatable), as `{attempt, failure_class}`. `usual_ms` is the median of the last passed runs of the kind. `subject`, `author` and the failure are text from outside. `actor` is there on runs a Sentinel account started.
 
 `failure` is a short account of why the job failed; `failure_pending` is true for the moment until the log was read. `kind` is `values` (compared values are known), `message` (an error was recognized) or `output` (only the log is there). `log_line` is the line that states the error, counted from 1, and null when no line does; `end_line` is where the step's output stopped. A line counts as the error only when it has a form that shells, compilers and build tools use for one, among the last 20 lines of a step that failed by its exit code. `group` is equal for failures that look the same. `no_network` is null, or a sentence that says the job had no network and what to write to give it one: when a step failed by its exit code on a worker without network for jobs, and one of its last 20 lines says that a name or a network could not be reached. It is a hint beside the failure and changes nothing else. `GET /attempts/{id}/failure` and `…/evidence` have it at the top level, and the command line prints it.
 
@@ -199,6 +201,7 @@ The secrets a job was given are blanked in every log. The bundle also blanks tex
 | `GET /tenants/{slug}/repos/{name}/flakes?days&limit` | read | [Flaky tests](flaky-tests.md), worst first |
 | `GET /runs/histogram?tenant&since_ms&buckets&repository` | signed in | How many runs were created over time, by state; at most 7 days. `tenant` and `repository` as in `GET /runs` |
 | `GET /repositories/summary?tenant&limit` | signed in | The repositories with the newest runs: state of the default branch, recent results, usual duration. `tenant` as in `GET /runs` |
+| `GET /repositories/{id}` | read | One of them |
 
 ### Artifacts
 
@@ -233,7 +236,7 @@ To add files to a run, upload each one, then name them. Needs run access, `runs:
 | `GET /tenants/{slug}/repos?after&limit` | member | The repositories you may read |
 | `POST /tenants/{slug}/repos` | org admin; step-up with `source` | `{name, source?}` → `201 {id, name}`. `source` is `{remote, credential?, trust?, allowed_refs?, pipeline_path?, polling?}`, with `credential` `{kind: "https", username, secret}` or `{kind: "ssh", private_key}`. `destination_not_allowed` names the server that a platform admin has to allow first |
 | `GET /tenants/{slug}/repos/{name}/source` | read | Where it is fetched from, or `{bound: false}`; no credential |
-| `PUT /tenants/{slug}/repos/{name}/source` | org admin, step-up | `{version, …}` changes what is named and keeps the rest. A GitHub repository can change only its refs and path |
+| `PUT /tenants/{slug}/repos/{name}/source` | org admin, step-up | `{version, …}` changes what is named and keeps the rest. A GitHub repository can change only its refs, its path and `write_refs`, the refs [where jobs may write](sources.md#where-jobs-may-write); `null` is the default |
 | `DELETE /tenants/{slug}/repos/{name}/source` | org admin | Remove the repository: nothing builds any more, its runs stay |
 | `POST\|DELETE /tenants/{slug}/repos/{name}/source/hook-token` | org admin; step-up to make one | A new [hook secret](intake.md#hook-secrets), shown once → `{token, url}`. The old one stops working |
 | `GET /tenants/{slug}/repos/{name}/pipeline` | org admin | The pipeline on the default branch now: `state` is `valid`, `invalid` (with `error`), `missing` (with `starters` that fit) or `empty` |
@@ -276,8 +279,10 @@ For browser sessions, unless marked. Changes need the `x-sentinel-csrf` header.
 
 | Route | |
 |---|---|
-| `GET /me` | Who this credential is: account, scopes, expiry, `changes` for the [event stream](#follow-a-run), and `csrf` for a session. Any credential |
+| `GET /me` | Who this credential is: account with its `display_name`, scopes, expiry, `changes` for the [event stream](#follow-a-run), and `csrf` for a session. Any credential |
 | `GET /tenants` | Your organizations and your role in each. Any credential with `runs:read` |
+| `GET /me/sessions` | The browsers you are signed in with, this one first → `{sessions: [{id, created_ms, last_seen_ms, address, agent, current}]}`, at most 50. `last_seen_ms` can be 5 minutes behind; `address` and `agent` ("Firefox on Linux") are `null` when unknown |
+| `DELETE /me/sessions/{ses}` | Sign that browser out → `{ok, signed_out}`. `signed_out` when it was this one. Another one takes the [service tokens](accounts.md#service-accounts-and-tokens) made in it with it |
 | `GET /me/security` | Password, second factor and linked accounts, as yes or no; `github_links`, through whose [App](github-app.md#whose-app) GitHub can be linked (`organization` null for the shared one); and `organization`, if this session [opens only one](accounts.md#sign-in). In such a session the changes below are refused with the reason `organization_session` |
 | `POST /login` | `{username, password}`, or a proven address as `username` → the cookie and `{user, csrf}` |
 | `POST /logout` | |
@@ -300,7 +305,7 @@ Without a sign-in, JSON only, and from a browser only from this deployment's own
 | `POST /register` | `{email, password, display_name?, invitation?}` → `202`, the same for a known address. Reasons: `registration_closed`, `invitation_required`, `invitation_unusable` |
 | `POST /email/verify` | `{token, password?}`; needs the account's password or session (`not_owner`) |
 | `POST /email/resend` | `{email, password}`; always `202` |
-| `GET /sign-in?organization` | `{github}`: where signing in with GitHub starts at this address, or null. An organization that does not exist is answered like one without an App |
+| `GET /sign-in?organization` | `{github}`: where signing in with GitHub starts at the [address](accounts.md#sign-in) with this code, or null. Any other text, a name included, is answered like the address without one |
 | `GET /setup` | `{open, mail_configured}` |
 | `POST /setup` | [First administrator](accounts.md#the-first-administrator): `{token, email, password, registration, instance_name, display_name?, base_url?, personal_namespace?, organization?}` |
 | `POST /setup/mail-test` | `{token, to}` → `{sent, failure?, reason?}` |
@@ -317,7 +322,7 @@ Org admin, unless marked.
 | `PUT\|DELETE /tenants/{slug}/members/{user}` | `{role}`: `reader`, `operator` or `admin` (step-up). `{user}` is a `usr_` id, or the name of somebody who is a member already |
 | `PUT /tenants/{slug}/membership-source` | `{source: "github"}` or `"app"`: [follow GitHub](accounts.md#take-the-members-from-github). Step-up |
 | `GET /tenants/{slug}/invitations` | |
-| `POST /tenants/{slug}/invitations` | `{email, role?, expires_in_secs?}`; the answer has a `token` to pass on when no mail is sent. Step-up for `admin` |
+| `POST /tenants/{slug}/invitations` | `{email, role?, expires_in_secs?}`; the answer has a `token` to pass on when no mail is sent, and `sign_in_code` for `/invitations/accept?organization={sign_in_code}#token={token}`, null without an App of its own. Step-up for `admin` |
 | `DELETE /tenants/{slug}/invitations/{inv}` | |
 | `POST /tenants/{slug}/service-accounts` | `{name, role?}` → `{user, name, role}`. Step-up |
 | `PUT /tenants/{slug}/service-accounts/{usr}/repos/{name}` | `{access}`, any of `read`, `run` and `secrets` → `{user, repo, access}`. Step-up |
@@ -328,8 +333,9 @@ Org admin, unless marked.
 | `GET /tenants/{slug}/runner-mode` | Member: `{enabled, classes, missing}` |
 | `POST /tenants/{slug}/runner-mode` | `{enabled}` → `{enabled, refused}`: repositories that are not private. `409` with `missing` permissions, `not_configured` or `no_private_repository` |
 | `GET /tenants/{slug}/github/app` | Member: the [GitHub App](github-app.md#http-contract) the organization speaks through |
-| `POST /tenants/{slug}/github/app/manifest` | `{owner, public?}` → what to send to GitHub for an App of its own. Step-up |
+| `POST /tenants/{slug}/github/app/manifest` | `{owner, public?, jobs_write?}` → what to send to GitHub for an App of its own. Step-up |
 | `DELETE /tenants/{slug}/github/app` | Forget its own App. Step-up |
+| `POST /tenants/{slug}/github/app/sign-in-address` | Renew the address at which its people sign in with GitHub. Step-up |
 | `POST /tenants/{slug}/github/installation-url` | → `{install_url, expires_ms}`, for a browser session |
 
 ### Workers and queue
@@ -400,7 +406,7 @@ Platform admin.
 |---|---|
 | `GET /github/apps` | Every App and its organization |
 | `GET\|DELETE /github/app` | The shared one. `DELETE`: step-up |
-| `POST /github/app/manifest` | `{owner, public?}` → what to send to GitHub for a shared App. Step-up |
+| `POST /github/app/manifest` | `{owner, public?, jobs_write?}` → what to send to GitHub for a shared App. Step-up |
 | `POST /github/app/conversion` | `{code, state}` on the way back. Any session that started it |
 | `POST /github/app/installation` | `{installation_id, state, setup_action}`: connect an installation to an organization. Any session that started it |
 

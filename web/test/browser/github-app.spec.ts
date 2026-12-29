@@ -48,11 +48,18 @@ test("an organization gets an App of its own, installs it, and removes it knowin
   await page.getByRole("dialog").getByLabel("Your password").fill(PASSWORD);
   await page.keyboard.press("Enter");
   await expect.poll(() => posted).toBe(`https://github.com/organizations/acme-inc/settings/apps/new?state=${GITHUB_STATE} {"name":"Acme CI 7f3a","public":false}`);
+  // The next navigation would otherwise race the one the form started.
+  await expect(page.getByRole("heading", { name: "GitHub", exact: true })).toBeVisible();
 
   await page.goto(`/setup/github/created?code=abc&state=${GITHUB_STATE}`);
   await expect(page.getByRole("link", { name: "Install it on GitHub" })).toHaveAttribute("href", `${OWN.install_url}?state=${GITHUB_STATE}`);
   await page.goto("/organizations/dana/github");
-  await expect(page.getByRole("region", { name: "The App" })).toContainText("https://ci.example.test/login?organization=dana");
+  const address = page.getByRole("region", { name: "Sign-in address" });
+  await expect(address).toContainText(OWN.sign_in_url!);
+  await expect(address.getByRole("button", { name: "Copy the address" })).toBeVisible();
+  await address.getByRole("button", { name: "Renew it" }).click();
+  await page.getByRole("alertdialog", { name: "Renew the sign-in address?" }).getByRole("button", { name: "Renew", exact: true }).click();
+  await expect(address).toContainText(`organization=${"6f".repeat(16)}`);
   await page.getByRole("button", { name: "Remove the App" }).click();
   const question = page.getByRole("alertdialog", { name: "Remove Acme CI 7f3a?" });
   await expect(question).toContainText("The repositories of dana that came through it stop building at once");
@@ -106,7 +113,7 @@ test("a connected organization leads to its repositories, and one that GitHub ho
   await fake("office", { admin: true, platform: true });
   await fake("account", { app: APP });
   await page.goto("/setup/github");
-  const acme = page.getByRole("listitem").filter({ hasText: "acme on GitHub" });
+  const acme = page.getByRole("main").getByRole("listitem").filter({ has: page.getByRole("link", { name: "Add repositories to acme" }) });
   await expect(page.getByRole("button", { name: "Install on GitHub for dana" })).toBeVisible();
   await expect(acme).toContainText("2 repositories added");
   await expect(acme.getByRole("link", { name: "Add repositories to acme" })).toHaveAttribute("href", "/organizations/acme/add-repositories");

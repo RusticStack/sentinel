@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { attemptId, BULK_ATTEMPT, EARLIER_ATTEMPT, FAILED, FAILED_ATTEMPT, LIVE, LIVE_ATTEMPT, PASSED, runId } from "../fake/data.ts";
+import { attemptId, BULK_ATTEMPT, EARLIER_ATTEMPT, FAILED, FAILED_ATTEMPT, jobId, LIVE, LIVE_ATTEMPT, PASSED, runId } from "../fake/data.ts";
 import { bulkLine } from "../fake/log.ts";
 import { expect, test } from "./base.ts";
 
@@ -25,7 +25,7 @@ async function heldLines(page: Page): Promise<string[]> {
 }
 
 test("a live log is followed, and scrolling up lets go", async ({ page, fake }) => {
-  await page.goto(`/runs/${LIVE}/logs/${LIVE_ATTEMPT}`);
+  await page.goto(`/runs/${LIVE}?attempt=${LIVE_ATTEMPT}`);
   await expect(page.getByRole("button", { name: "Following" })).toBeVisible();
   await fake("log", { attempt: LIVE_ATTEMPT, lines: lines(1, 100) });
   await expect(log(page).getByText("live line 0100")).toBeInViewport();
@@ -44,7 +44,7 @@ test("a live log is followed, and scrolling up lets go", async ({ page, fake }) 
 
 test("a link to a line of a live log shows that line and still receives what comes", async ({ page, fake }) => {
   await fake("log", { attempt: LIVE_ATTEMPT, lines: lines(1, 80) });
-  await page.goto(`/runs/${LIVE}/logs/${LIVE_ATTEMPT}?seq=20`);
+  await page.goto(`/runs/${LIVE}?attempt=${LIVE_ATTEMPT}&seq=20`);
   await expect(selected(page)).toContainText("Line 20");
   await expect(log(page).locator("[aria-current]")).toContainText("case_019");
   await expect(page.getByRole("button", { name: "Follow", exact: true })).toBeVisible();
@@ -56,7 +56,7 @@ test("a link to a line of a live log shows that line and still receives what com
 });
 
 test("outages neither repeat nor lose a line", async ({ page, fake }) => {
-  await page.goto(`/runs/${LIVE}/logs/${LIVE_ATTEMPT}`);
+  await page.goto(`/runs/${LIVE}?attempt=${LIVE_ATTEMPT}`);
   await fake("log", { attempt: LIVE_ATTEMPT, lines: lines(1, 20) });
   await expect(log(page).getByText("live line 0020")).toBeVisible();
   // The connection dies, then the controller answers with errors, then it asks for patience.
@@ -75,8 +75,8 @@ test("outages neither repeat nor lose a line", async ({ page, fake }) => {
 });
 
 test("a log that has not begun is waited for", async ({ page, fake }) => {
-  await page.goto(`/runs/${LIVE}/logs/${attemptId(13)}`);
-  await expect(page.getByRole("heading", { level: 1 })).toContainText("Log of build");
+  await page.goto(`/runs/${LIVE}?attempt=${attemptId(13)}`);
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Keep deliveries in order when GitHub sends them twice");
   await expect(page.getByText("The job has not written anything yet.")).toBeVisible();
   await fake("log", { attempt: attemptId(13), step: 0, lines: ["first words"] });
   await expect(log(page).getByText("first words")).toBeVisible();
@@ -84,21 +84,21 @@ test("a log that has not begun is waited for", async ({ page, fake }) => {
 });
 
 test("a log without its end, with a gap, or past its time says which", async ({ page }) => {
-  await page.goto(`/runs/${runId(5)}/logs/${attemptId(51)}`);
+  await page.goto(`/runs/${runId(5)}?attempt=${attemptId(51)}`);
   await expect(log(page).getByText("store::case_009")).toBeVisible();
   await expect(page.getByText("The worker was lost. Its log has no end.")).toBeVisible();
   // Its last line is not what went wrong.
   await expect(page.getByRole("button", { name: "Jump to the error" })).toHaveCount(0);
-  await page.goto(`/runs/${runId(8)}/logs/${attemptId(81)}`);
+  await page.goto(`/runs/${runId(8)}?attempt=${attemptId(81)}`);
   await expect(page.getByText("Some of it was lost")).toBeVisible();
   await expect(log(page).getByText("Frames 10 to 13 were lost")).toBeVisible();
-  await page.goto(`/runs/${runId(63)}/logs/${attemptId(631)}`);
+  await page.goto(`/runs/${runId(63)}?attempt=${attemptId(631)}`);
   await expect(page.getByText("This log was removed")).toBeVisible();
 });
 
 test("a hidden log lets go of the controller and goes on when it is seen again", async ({ page, fake }) => {
   test.setTimeout(60_000);
-  await page.goto(`/runs/${LIVE}/logs/${LIVE_ATTEMPT}`);
+  await page.goto(`/runs/${LIVE}?attempt=${LIVE_ATTEMPT}`);
   await expect(log(page).getByText("case_030")).toBeVisible();
   const turn = (state: string) =>
     page.evaluate((state) => {
@@ -119,7 +119,7 @@ test("a hidden log lets go of the controller and goes on when it is seen again",
 
 test("256 MiB of log are read end to end in bounded memory", async ({ page }) => {
   test.setTimeout(240_000);
-  await page.goto(`/runs/${PASSED}/logs/${BULK_ATTEMPT}`);
+  await page.goto(`/runs/${PASSED}?attempt=${BULK_ATTEMPT}`);
   await head(page, "prepare").click();
   await expect(log(page).getByText(bulkLine(1))).toBeVisible();
   await head(page, "unit tests").click();
@@ -161,7 +161,7 @@ test("256 MiB of log are read end to end in bounded memory", async ({ page }) =>
 });
 
 test("reading backwards reaches earlier lines without a jump", async ({ page }) => {
-  await page.goto(`/runs/${PASSED}/logs/${BULK_ATTEMPT}?seq=1200`);
+  await page.goto(`/runs/${PASSED}?attempt=${BULK_ATTEMPT}&seq=1200`);
   await expect(log(page).locator("[aria-current]")).toContainText(bulkLine(1199 * 200 + 1));
   // Each look must find lines from before the last one: the view never jumps while it grows at the top.
   const jumps = await log(page).evaluate(async (port) => {
@@ -190,7 +190,7 @@ test("reading backwards reaches earlier lines without a jump", async ({ page }) 
 });
 
 test("a search finds, steps through and says how many there are", async ({ page }) => {
-  await page.goto(`/runs/${FAILED}/logs/${FAILED_ATTEMPT}`);
+  await page.goto(`/runs/${FAILED}?attempt=${FAILED_ATTEMPT}`);
   await expect(log(page).getByText("case_019")).toBeVisible();
   await page.keyboard.press("/");
   await page.keyboard.type("case_01");
@@ -211,7 +211,7 @@ test("a search finds, steps through and says how many there are", async ({ page 
 });
 
 test("a match in a folded step opens it", async ({ page }) => {
-  await page.goto(`/runs/${FAILED}/logs/${FAILED_ATTEMPT}`);
+  await page.goto(`/runs/${FAILED}?attempt=${FAILED_ATTEMPT}`);
   await expect(head(page, "prepare")).toHaveAttribute("aria-expanded", "false");
   await page.getByRole("searchbox").fill("rustc 1.97");
   await expect(log(page).getByText("rustc 1.97.0")).toBeInViewport();
@@ -219,7 +219,7 @@ test("a match in a folded step opens it", async ({ page }) => {
 });
 
 test("a failed search says so instead of finding nothing", async ({ page, fake }) => {
-  await page.goto(`/runs/${FAILED}/logs/${FAILED_ATTEMPT}`);
+  await page.goto(`/runs/${FAILED}?attempt=${FAILED_ATTEMPT}`);
   await fake("break", { match: "/logs/search", times: 1 });
   await page.getByRole("searchbox").fill("case");
   await expect(page.getByText("The search stopped: the store is unavailable")).toBeVisible();
@@ -227,10 +227,11 @@ test("a failed search says so instead of finding nothing", async ({ page, fake }
 
 test("lines are selected by hand or by keyboard, and the address follows", async ({ page, context }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
-  await page.goto(`/runs/${FAILED}/logs/${FAILED_ATTEMPT}`);
+  await page.goto(`/runs/${FAILED}?attempt=${FAILED_ATTEMPT}`);
   await log(page).getByRole("link", { name: "24", exact: true }).click();
   await expect(selected(page)).toContainText("Line 24");
   const address = page.url();
+  expect(address).toMatch(new RegExp(`/runs/${FAILED}/jobs/${jobId(22)}\\?attempt=${FAILED_ATTEMPT}#24$`));
   await page.reload();
   await expect(selected(page)).toContainText("Line 24");
   await expect(log(page).locator("[aria-current]")).toHaveCount(1);
@@ -252,12 +253,12 @@ test("lines are selected by hand or by keyboard, and the address follows", async
   await expect(selected(page)).toContainText("25 to 26, 2 lines");
   await page.keyboard.press("Escape");
   await expect(selected(page)).toBeHidden();
-  await expect(page).toHaveURL(new RegExp(`${FAILED_ATTEMPT}$`));
+  await expect(page).toHaveURL(new RegExp(`/runs/${FAILED}/jobs/${jobId(22)}\\?attempt=${FAILED_ATTEMPT}$`));
 });
 
 test("text that is marked with the pointer is copied without the numbers", async ({ page, context }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
-  await page.goto(`/runs/${FAILED}/logs/${FAILED_ATTEMPT}`);
+  await page.goto(`/runs/${FAILED}?attempt=${FAILED_ATTEMPT}`);
   await expect(log(page).getByText("case_018")).toBeVisible();
   await log(page).evaluate((port) => {
     const of = (text: string) => [...port.querySelectorAll(".log-text")].find((each) => each.textContent!.includes(text))!;
@@ -268,7 +269,7 @@ test("text that is marked with the pointer is copied without the numbers", async
 });
 
 test("the page opens at the error and goes back to it", async ({ page }) => {
-  await page.goto(`/runs/${FAILED}/logs/${FAILED_ATTEMPT}`);
+  await page.goto(`/runs/${FAILED}?attempt=${FAILED_ATTEMPT}`);
   const error = log(page).getByText("a retried delivery must not start a second run");
   await expect(error).toBeInViewport();
   await expect(selected(page)).toBeHidden();
@@ -279,10 +280,11 @@ test("the page opens at the error and goes back to it", async ({ page }) => {
 });
 
 test("a folded step keeps its place, and wrapping keeps the line that is read", async ({ page }) => {
-  await page.goto(`/runs/${PASSED}/logs/${BULK_ATTEMPT}?seq=1200`);
+  await page.goto(`/runs/${PASSED}?attempt=${BULK_ATTEMPT}&seq=1200`);
   const line = log(page).locator("[aria-current]");
   await expect(line).toContainText(bulkLine(1199 * 200 + 1));
-  const top = async () => (await line.boundingBox())!.y;
+  // Within the log: what stands above it may take more lines when the window is narrower.
+  const top = async () => (await line.boundingBox())!.y - (await log(page).boundingBox())!.y;
   const before = await top();
   await page.getByRole("button", { name: "Wrap long lines" }).click();
   await page.setViewportSize({ width: 800, height: 800 });
@@ -298,26 +300,27 @@ test("a folded step keeps its place, and wrapping keeps the line that is read", 
 
 test("the line is on the screen before the page listens", async ({ page }) => {
   await page.route("**/*.js", (route) => route.abort());
-  await page.goto(`/runs/${FAILED}/logs/${FAILED_ATTEMPT}`);
+  await page.goto(`/runs/${FAILED}?attempt=${FAILED_ATTEMPT}`);
   await expect(log(page).getByText("a retried delivery must not start a second run")).toBeInViewport();
-  await page.goto(`/runs/${PASSED}/logs/${BULK_ATTEMPT}?seq=1200`);
+  await page.goto(`/runs/${PASSED}?attempt=${BULK_ATTEMPT}&seq=1200`);
   await expect(log(page).getByText(bulkLine(1199 * 200 + 1))).toBeInViewport();
 });
 
 test("an earlier attempt comes with the lines of the step that failed", async ({ page }) => {
   await page.route("**/*.js", (route) => route.abort());
-  await page.goto(`/runs/${FAILED}/logs/${EARLIER_ATTEMPT}`);
+  await page.goto(`/runs/${FAILED}?attempt=${EARLIER_ATTEMPT}`);
   await expect(log(page).getByText("a retried delivery must not start a second run")).toBeVisible();
 });
 
 test("steps are reached from their list", async ({ page }) => {
-  await page.goto(`/runs/${PASSED}/logs/${BULK_ATTEMPT}`);
-  await page.getByRole("region", { name: "Steps" }).getByRole("button", { name: /unit tests/ }).click();
+  await page.goto(`/runs/${PASSED}?attempt=${BULK_ATTEMPT}`);
+  await page.getByRole("button", { name: "Steps" }).click();
+  await page.getByRole("menuitem", { name: /unit tests/ }).click();
   await expect(log(page).getByText(bulkLine(401))).toBeInViewport();
 });
 
 test("the whole log can be saved", async ({ page }) => {
-  await page.goto(`/runs/${FAILED}/logs/${FAILED_ATTEMPT}`);
+  await page.goto(`/runs/${FAILED}?attempt=${FAILED_ATTEMPT}`);
   const saving = page.waitForEvent("download");
   await page.getByRole("link", { name: "Download the log" }).click();
   const chunks: Buffer[] = [];
@@ -334,7 +337,7 @@ test("nothing moves while the log loads, and nothing is asked for at rest", asyn
       for (const entry of list.getEntries()) (window as unknown as { shifts: number }).shifts += (entry as unknown as { value: number }).value;
     }).observe({ type: "layout-shift", buffered: true });
   });
-  await page.goto(`/runs/${LIVE}/logs/${LIVE_ATTEMPT}`);
+  await page.goto(`/runs/${LIVE}?attempt=${LIVE_ATTEMPT}`);
   await expect(log(page).getByText("case_030")).toBeVisible();
   await page.waitForTimeout(1000);
   expect(await page.evaluate(() => (window as unknown as { shifts: number }).shifts)).toBeLessThan(0.02);
@@ -344,8 +347,9 @@ test("nothing moves while the log loads, and nothing is asked for at rest", asyn
 });
 
 test("an earlier attempt keeps its job's name and is called what it is", async ({ page }) => {
-  await page.goto(`/runs/${FAILED}/logs/${EARLIER_ATTEMPT}`);
-  await expect(page.getByRole("heading", { level: 1 })).toContainText("Log of test");
+  await page.goto(`/runs/${FAILED}?attempt=${EARLIER_ATTEMPT}`);
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Retry deliveries without starting a second run");
+  await expect(log(page)).toHaveAccessibleName("Log of test");
   await expect(page.getByText("An earlier attempt")).toBeVisible();
   await head(page, "prepare").click();
   await expect(log(page).getByText("Fetching the toolchain")).toBeVisible();

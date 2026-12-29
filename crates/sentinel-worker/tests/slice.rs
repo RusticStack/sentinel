@@ -580,14 +580,14 @@ fn the_vertical_slice_survives_cancel_network_loss_and_controller_restart() {
         "the worker kept its container {:?} past a lease of 30 s",
         lost.elapsed()
     );
-    assert!(
-        notices
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|n| n.starts_with("LeaseLost")),
-        "{:?}",
-        notices.lock().unwrap()
+    // Said once the sandboxes are gone.
+    eventually_described(
+        "the worker says that it lost the lease",
+        || {
+            let notices = notices.lock().unwrap();
+            notices.iter().any(|n| n.starts_with("LeaseLost"))
+        },
+        || format!("notices={:?}", notices.lock().unwrap()),
     );
     // The controller writes the last lease it granted, and it may have renewed after the worker's own
     // deadline. Reconciliation rightly leaves an attempt whose lease still holds alone, so the restart

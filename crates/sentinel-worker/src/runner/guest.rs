@@ -155,6 +155,7 @@ impl Plan {
         let command = StepCommand {
             argv: vec![START.to_owned()],
             env: self.environment(),
+            values: Vec::new(),
             secrets: Vec::new(),
             secret_files: Vec::new(),
             workdir: None,

@@ -1,4 +1,4 @@
-// Package route is the run page's aggregate.
+// Package route is the run page's aggregate: the run, its plan, and the job the page opens at.
 package route
 
 import (

@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { INVITATION, PASSWORD, VERIFICATION } from "../fake/account.ts";
+import { INVITATION, OWN, PASSWORD, SIGN_IN_CODE, VERIFICATION } from "../fake/account.ts";
 import { FAILED } from "../fake/data.ts";
 import { audit } from "./audit.ts";
 import { expect, test } from "./base.ts";
@@ -125,6 +125,13 @@ test.describe("signed out", () => {
     await page.getByRole("link", { name: "Sign in with GitHub" }).click();
     await page.getByRole("link", { name: "Approve" }).click();
     await expect(page.getByRole("button", { name: "Accept the invitation" })).toBeVisible();
+  });
+
+  test("an invitation offers the way in through the organization's own App", async ({ page, fake }) => {
+    await fake("account", { own: { acme: OWN }, github: "nowhere" });
+    await page.goto(`/invitations/accept?organization=${SIGN_IN_CODE}#token=${INVITATION}`);
+    await press(page, "I already have an account");
+    await expect(page.getByRole("link", { name: "Sign in with GitHub" })).toHaveAttribute("href", `/auth/github/start?organization=${SIGN_IN_CODE}`);
   });
 
   test("GitHub sign-in goes on to the page that was wanted", async ({ page }) => {

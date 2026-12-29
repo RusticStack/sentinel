@@ -1,3 +1,6 @@
+#[path = "support/cold.rs"]
+mod cold;
+
 #[path = "support/web_fixture.rs"]
 mod fixture;
 
@@ -911,6 +914,7 @@ fn a_platform_administrator_joins_a_tenant_only_through_the_audited_override() {
     assert_eq!(reply["details"]["step_up"], true);
 
     let root = session(&f, "root");
+    cold::forget_proof(&f.store, &root.0);
     let (status, reply) = send(&f, "PUT", &path, Some(body.clone()), &root);
     assert_eq!(status, 403, "{reply}");
     assert_eq!(reply["details"]["step_up"], true);

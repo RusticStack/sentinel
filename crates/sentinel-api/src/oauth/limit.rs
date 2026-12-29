@@ -207,6 +207,18 @@ fn forwarded_client(
         .map_or(Hop::Proxy(peer), |ip| Hop::Client(canonical(ip)))
 }
 
+/// The client's address, where it is known: a trusted proxy that names nobody is not one.
+pub(crate) fn client_address(
+    peer: Option<IpAddr>,
+    forwarded_for: Option<&str>,
+    trusted: &[TrustedProxy],
+) -> Option<IpAddr> {
+    match forwarded_client(peer.map(canonical), forwarded_for, trusted) {
+        Hop::Client(ip) => Some(ip),
+        Hop::Proxy(_) | Hop::Unknown => None,
+    }
+}
+
 fn address_key(client: Option<IpAddr>) -> u128 {
     match client {
         None => 0,

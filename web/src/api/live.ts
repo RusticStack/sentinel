@@ -46,13 +46,95 @@ export async function* runChanges(id: RunId, since: string, options: LiveOptions
 /** What the pages about work are made of. */
 export type Topic = "runs" | "queue" | "workers" | "repositories";
 
+const TOPICS: Topic[] = ["runs", "queue", "workers", "repositories"];
+
+/** What the tabs of one browser tell each other: a tab that comes asks, the one that holds the connection answers. */
+type Word = { ask: true } | { at: string; link: Link | null } | { at: string; of: Topic[] } | { link: Link };
+
 /**
  * What changed after `position`, for one organization or all of the reader's. Without a position it begins with the
  * next change.
+ *
+ * The visible tabs of a browser that ask the same share one connection: without HTTP/2 there are six for all of them.
+ * Whoever has the lock holds it and passes on what it says; when that tab closes or is hidden, the next one goes on
+ * from the last event that it heard. A refusal is not passed on: the next tab asks for itself, perhaps with a newer
+ * session. `reader` keeps apart what belongs to different accounts.
  */
-export async function* changes(tenant: string | null, position: string | null, options: LiveOptions): AsyncGenerator<Topic[]> {
-  for await (const { name, data } of follow(`/api/v1/events${tenant ? `?tenant=${encodeURIComponent(tenant)}` : ""}`, position ?? "", options)) {
-    if (name === "changed") yield (JSON.parse(data) as { of: Topic[] }).of;
+export async function* changes(reader: string, tenant: string | null, position: string | null, { signal, onLink }: LiveOptions): AsyncGenerator<Topic[]> {
+  const path = `/api/v1/events${tenant ? `?tenant=${encodeURIComponent(tenant)}` : ""}`;
+  const name = `sentinel ${reader} ${path}`;
+  const tabs = new BroadcastChannel(name);
+  const heard: Topic[][] = [];
+  let wake = () => {};
+  let last = position ?? "";
+  let holds = false;
+  let link: Link | null = null;
+  const say = (word: Word) => tabs.postMessage(word);
+  const tell = (at: string, of: Topic[]) => {
+    last = at;
+    heard.push(of);
+    wake();
+  };
+  tabs.onmessage = ({ data }: MessageEvent<Word>) => {
+    if ("ask" in data) return void (holds && say({ at: last, link }));
+    if (holds) return;
+    if ("link" in data && data.link) onLink?.(data.link);
+    if ("of" in data) tell(data.at, data.of);
+    // Two positions do not say which is the older one, so whatever lies between them is read again.
+    else if ("at" in data && data.at !== last) {
+      if (last) tell(data.at, TOPICS);
+      else last = data.at;
+    }
+  };
+
+  async function hold() {
+    for (;;) {
+      await visible(signal);
+      say({ ask: true });
+      const shift = new AbortController();
+      const stopWatching = whenHidden(HIDDEN_MS, () => shift.abort());
+      const both = AbortSignal.any([signal, shift.signal]);
+      try {
+        await navigator.locks.request(name, { signal: both }, async () => {
+          holds = true;
+          const events = follow(path, last, {
+            signal: both,
+            onLink(now) {
+              link = now;
+              say({ link: now });
+              onLink?.(now);
+            },
+          });
+          for await (const event of events) {
+            if (event.name !== "changed") continue;
+            const { of } = JSON.parse(event.data) as { of: Topic[] };
+            tell(event.id ?? last, of);
+            say({ at: last, of });
+          }
+        });
+      } catch (error) {
+        signal.throwIfAborted();
+        if (!shift.signal.aborted) throw error;
+      } finally {
+        holds = false;
+        stopWatching();
+      }
+    }
+  }
+
+  let over: { why: unknown } | null = null;
+  void hold().catch((why: unknown) => {
+    over = { why };
+    wake();
+  });
+  try {
+    for (;;) {
+      while (heard.length) yield heard.shift()!;
+      if (over) throw (over as { why: unknown }).why;
+      await new Promise<void>((resolve) => (wake = resolve));
+    }
+  } finally {
+    tabs.close();
   }
 }
 

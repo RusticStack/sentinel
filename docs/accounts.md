@@ -141,7 +141,7 @@ Open a shared pool to an organization on the pools page. What organizations that
 
 **With a password.** Use the username or a proven address. Passwords have 12 to 256 bytes and no other rules. After ten wrong attempts the client that made them is refused for 15 minutes; the account's owner can still sign in from elsewhere. Forty, from any number of clients, lock the account for as long. Changing a password signs out everywhere, clients authorized with `sentinel auth login` included.
 
-**With GitHub.** GitHub's page names the [App](github-app.md#whose-app) a person signs in through, so a sign-in belongs to an organization. One with an App of its own has its own sign-in address, `/login?organization=acme`; give it to your members. The general page has the button only if there is a shared App, and lists no organizations. An address of an organization that does not exist looks like that of one without an App.
+**With GitHub.** GitHub's page names the [App](github-app.md#whose-app) a person signs in through, so a sign-in belongs to an organization. One with an App of its own has its own sign-in address, `/login?organization=` and 32 random characters. Its administrators find it on the organization's GitHub page and give it to their members; invitations lead there by themselves. If it got to somebody it was not for, renew it there: the old one stops working, and nobody is signed out. The general page has the button only if there is a shared App. It does not say which organizations there are, and the name of one in place of the characters is answered like any other text.
 
 Sentinel reads only the numeric account id, asks for no permission and keeps no GitHub token. It signs in an account that is already linked, or one an invitation names. An existing account links GitHub on its account page, separately for each App. No command can do that, because whoever could type an id could sign in as anybody. Unlinking is done on the machine:
 
@@ -152,7 +152,7 @@ sudo sentinel admin identity unlink --user alice --provider github
 
 **What an organization's sign-in opens.** An organization controls its own App, so its word counts for that organization and no other. A session from its address reaches that organization alone, even if the person belongs to several or administers the platform, and shows nothing of the others. It stays one account. In such a session the account's password, address, second factor and GitHub links cannot be changed. To reach everything, sign in with a password or through a shared App; to reach another organization, use its address.
 
-A session ends after 8 hours without use, and after 7 days in any case.
+A session ends after 8 hours without use, and after 7 days in any case. The account page lists the browsers you are signed in with, with their address and when they were last seen, and signs any of them out.
 
 ## Second factor
 
@@ -168,7 +168,7 @@ sudo sentinel admin mfa disable --user alice
 
 ### Confirm it is you
 
-Changes that decide who gets in ask for a fresh code, or for the password if the account has no second factor. It counts for 10 minutes. A token can never confirm, so a stolen one cannot make these changes.
+Changes that decide who gets in ask for a fresh code, or for the password if the account has no second factor. It counts for 10 minutes. The password you just signed in with, or set in the first-run setup, counts as given; the code of a second factor is still asked for. After a sign-in with GitHub nothing counts yet. A token can never confirm, so a stolen one cannot make these changes.
 
 | Who | Change |
 |---|---|

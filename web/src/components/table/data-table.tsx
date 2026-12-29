@@ -1,6 +1,9 @@
+import type { Route } from "next";
 import { Fragment, type ReactNode } from "react";
+import { Link } from "@/components/ui/link";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
+import { OPENS } from "./opens";
 
 export interface Column<T> {
   /** Also its key. */
@@ -39,6 +42,8 @@ interface DataTableProps<T> {
   /** A sign of 16 px before the first column. The second line on a phone stands under the text beside it. */
   mark?: (row: T) => ReactNode;
   selected?: (row: T) => boolean;
+  /** The page that a press anywhere in a row opens. Its first column holds the `RowLink` to it. Null for a row without one. */
+  opens?: (row: T) => Route | null;
   /** Over the whole width under a row, and part of it. Null where there is nothing. */
   below?: (row: T) => ReactNode;
 }
@@ -57,7 +62,7 @@ const LEAVES = {
  * The one table. On a phone a row is two lines: the first column with what stands beside it, then the rest. The roles are
  * written out because that form takes the table layout away, and with it what browsers tell assistive technology.
  */
-export function DataTable<T>({ label, columns, groups, rowKey, mark, selected, below }: DataTableProps<T>) {
+export function DataTable<T>({ label, columns, groups, rowKey, mark, selected, opens, below }: DataTableProps<T>) {
   const [first, ...others] = columns;
   if (!first) return null;
   const line = "max-md:h-auto! max-md:border-0 max-md:p-0!";
@@ -87,12 +92,13 @@ export function DataTable<T>({ label, columns, groups, rowKey, mark, selected, b
           const cells = others.map((column) => ({ column, content: column.cell(row) }));
           const last = cells.findLast(({ column, content }) => !column.phone && content !== null);
           const under = below?.(row) ?? null;
+          const page = opens?.(row) ?? null;
           return (
             <Fragment key={rowKey(row)}>
             <TableRow
               role="row"
               aria-selected={selected?.(row) || undefined}
-              className={cn(under !== null && "border-b-0! *:border-b-0!", "max-md:relative max-md:flex max-md:min-h-13 max-md:flex-wrap max-md:content-center max-md:items-center max-md:gap-x-1 max-md:border-b max-md:px-(--gutter) max-md:py-2 max-md:after:order-1 max-md:after:h-0 max-md:after:basis-full max-md:after:content-[''] max-md:has-data-[phone=menu]:pr-15", mark && "max-md:pl-[calc(var(--gutter)+1.625rem)]")}
+              className={cn(page && OPENS, under !== null && "border-b-0! *:border-b-0! has-[+tr:hover]:bg-muted", "max-md:relative max-md:flex max-md:min-h-13 max-md:flex-wrap max-md:content-center max-md:items-center max-md:gap-x-1 max-md:border-b max-md:px-(--gutter) max-md:py-2 max-md:after:order-1 max-md:after:h-0 max-md:after:basis-full max-md:after:content-[''] max-md:has-data-[phone=menu]:pr-15", mark && "max-md:pl-[calc(var(--gutter)+1.625rem)]")}
             >
               <TableCell role="rowheader" className={cn(line, "font-medium max-md:min-w-0 max-md:grow max-md:basis-12", mark && "max-md:-ml-6.5")}>
                 {mark ? (
@@ -128,9 +134,11 @@ export function DataTable<T>({ label, columns, groups, rowKey, mark, selected, b
               ))}
             </TableRow>
             {under === null ? null : (
-              <tr role="row" className="max-md:block">
-                <td role="cell" colSpan={columns.length} className="border-b px-(--gutter) pb-3 max-md:block">
-                  {under}
+              <tr role="row" className="transition-colors max-md:block [tr:hover+&]:bg-muted hover:bg-muted">
+                <td role="cell" colSpan={columns.length} className="relative border-b px-(--gutter) pb-3 max-md:block">
+                  {/* The area of the row's own link ends with its first line. */}
+                  {page ? <Link href={page} tabIndex={-1} aria-hidden="true" className="absolute inset-0" /> : null}
+                  <div className={page ? "pointer-events-none relative [&_a]:pointer-events-auto" : undefined}>{under}</div>
                 </td>
               </tr>
             )}

@@ -12,6 +12,7 @@ pub(crate) fn run_json(view: &RunStatus, logs: bool) -> impl Serialize {
     Run {
         id: Id(view.id),
         tenant: Id(view.tenant),
+        number: view.number,
         repo: Id(view.repo),
         repository: Repository {
             tenant: &view.tenant_slug,
@@ -48,6 +49,7 @@ fn job_json(job: &JobStatus, logs: bool) -> Job<'_> {
         state: job.state.as_str(),
         terminal: matches!(job.state, JobState::Terminal(_)),
         failure_class: job.failure_class.map(|class| class.as_str()),
+        skip_reason: job.skip_reason.map(|reason| reason.as_str()),
         cancel_requested: job.cancel_requested,
         attempt: job.attempt.map(Id),
         log_state: job.log_state.map(|state| state.as_str()),
@@ -131,6 +133,7 @@ struct Run<'a> {
     tenant: Id<TenantId>,
     repo: Id<RepoId>,
     repository: Repository<'a>,
+    number: i64,
     sha: &'a str,
     #[serde(rename = "ref")]
     ref_name: Option<&'a str>,
@@ -171,6 +174,7 @@ struct Job<'a> {
     state: &'static str,
     terminal: bool,
     failure_class: Option<&'static str>,
+    skip_reason: Option<&'static str>,
     cancel_requested: bool,
     attempt: Option<Id<AttemptId>>,
     log_state: Option<&'static str>,

@@ -23,6 +23,9 @@ use sentinel_store::{
 };
 use serde_json::{Value, json};
 
+#[path = "support/cold.rs"]
+mod cold;
+
 pub const PASSWORD: &str = "correct horse battery staple";
 
 pub struct Deployment {
@@ -553,6 +556,7 @@ fn only_tenant_administrators_with_the_scope_manage_service_accounts() {
         .unwrap()
         .to_owned();
     let csrf = login.body["csrf"].as_str().unwrap().to_owned();
+    cold::forget_proof(&d.store, &cookie);
     let cold = send(
         &d,
         "POST",
@@ -775,6 +779,7 @@ fn withdrawing_a_service_accounts_repository_access_needs_a_stepped_up_session()
         .unwrap()
         .to_owned();
     let csrf = login.body["csrf"].as_str().unwrap().to_owned();
+    cold::forget_proof(&d.store, &cookie);
     let cold = send(
         &d,
         "PUT",

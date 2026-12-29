@@ -10,6 +10,8 @@ export const CODE = "123456";
 export const VERIFICATION = "ab".repeat(32);
 export const INVITATION = `sntl_${"cd".repeat(32)}`;
 export const SETUP_TOKEN = "ef".repeat(32);
+/** The random part of the sign-in address of an organization with an App of its own. */
+export const SIGN_IN_CODE = "5e".repeat(16);
 export const GITHUB_STATE = "s".repeat(43);
 const KEY = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
 const CODES = Array.from({ length: 10 }, (_, i) => `K7WM${i}-9QXT${i}`);
@@ -81,6 +83,7 @@ export const APP: GithubApp = {
   app: { id: "gha_019b4c7e-0001-7000-8000-000000000001", github_id: 4242, slug: "acme-ci-7f3a", name: "Acme CI 7f3a", html_url: "https://github.com/apps/acme-ci-7f3a", owner: "acme", shared: true, usable: true },
   public_url: "https://ci.example.test",
   webhook_url: "https://ci.example.test/api/v1/hooks/github",
+  sign_in_url: null,
   webhook_reachable: true,
   reason: null,
   can_create: false,
@@ -91,13 +94,13 @@ export const APP: GithubApp = {
 export const NO_APP: GithubApp = { ...APP, app: null, webhook_url: null, can_create: true, create_refusal: null, install_url: null };
 
 /** The same App, registered by an organization for itself. */
-export const OWN: GithubApp = { ...APP, app: { ...APP.app!, shared: false } };
+export const OWN: GithubApp = { ...APP, app: { ...APP.app!, shared: false }, sign_in_url: `https://ci.example.test/login?organization=${SIGN_IN_CODE}` };
 
 /** What an organization's page is told: its own App, or the shared one without the address of its events. */
 function appOf({ account, tenants, me }: World, slug: string): GithubApp {
   const admin = me.super_admin || tenants.find((tenant) => tenant.slug === slug)?.role === "admin";
   const { webhook_url, can_create, create_refusal, ...app } = account.own[slug] ?? { ...account.app, webhook_url: null, can_create: account.app.app !== null || account.app.can_create, create_refusal: account.app.app ? null : account.app.create_refusal };
-  return admin ? { ...app, webhook_url, can_create, create_refusal } : { ...app, public_url: null, webhook_url: null, can_create: false, create_refusal: "forbidden" };
+  return admin ? { ...app, webhook_url, can_create, create_refusal } : { ...app, public_url: null, webhook_url: null, sign_in_url: null, can_create: false, create_refusal: "forbidden" };
 }
 
 export interface Answer {
@@ -124,7 +127,7 @@ export function publicRoute(state: World, key: string, url: URL, input: any, sig
       if (input.token !== SETUP_TOKEN) return refuse(403, "forbidden", "setup token refused", { reason: "setup_token" });
       if (input.organization === "taken") return refuse(409, "conflict", "that address or name is already taken");
       account.setup = { open: false, mail_configured: false };
-      Object.assign(state.me, { username: "user-1f2e3d4c5b6a", email: input.email, super_admin: true, mfa: false });
+      Object.assign(state.me, { username: "user-1f2e3d4c5b6a", display_name: input.display_name ?? input.email.split("@")[0], email: input.email, super_admin: true, mfa: false, stepped_up: true });
       state.tenants = [input.organization, input.personal_namespace].filter(Boolean).map((slug) => ({ slug, role: "admin", kind: slug === input.organization ? "organization" : "personal", membership: "app" }));
       state.repositories = Object.fromEntries(state.tenants.map(({ slug }) => [slug, []]));
       state.signedIn = true;
@@ -154,9 +157,9 @@ export function publicRoute(state: World, key: string, url: URL, input: any, sig
       return answer(200, { verified: true, joined: link.joins });
     }
     case "GET /api/v1/sign-in": {
-      const slug = url.searchParams.get("organization");
-      if (!slug) return answer(200, { github: account.github === "nowhere" ? null : "/auth/github/start" });
-      return answer(200, { github: account.own[slug] ? `/auth/github/start?organization=${slug}` : null });
+      const code = url.searchParams.get("organization");
+      if (code && Object.values(account.own).some((own) => own.sign_in_url?.endsWith(`=${code}`))) return answer(200, { github: `/auth/github/start?organization=${code}` });
+      return answer(200, { github: account.github === "nowhere" ? null : "/auth/github/start" });
     }
     case "GET /auth/github/start":
       return page(200, `<p><a href="/auth/github/finish">Approve</a></p>`);
@@ -247,7 +250,7 @@ export function accountRoute(state: World, key: string, input: any): Answer | nu
     case "POST /api/v1/github/app/conversion":
       if (input.state !== GITHUB_STATE) return refuse(404, "not_found", "this GitHub setup link is not valid any more");
       if (account.creating) {
-        account.own[account.creating] = OWN;
+        account.own[account.creating] = { ...OWN };
         account.creating = null;
         return answer(200, { app: OWN.app, install_url: `${OWN.install_url}?state=${GITHUB_STATE}` });
       }
@@ -274,13 +277,19 @@ export function accountRoute(state: World, key: string, input: any): Answer | nu
     grant.revoked = true;
     return answer(200, { grant: grant.id, revoked: true });
   }
-  const [, verb, slug = "", rest] = key.match(/^(\w+) \/api\/v1\/tenants\/([^/]+)\/github\/app(\/manifest)?$/) ?? [];
+  const [, verb, slug = "", rest] = key.match(/^(\w+) \/api\/v1\/tenants\/([^/]+)\/github\/app(\/manifest|\/sign-in-address)?$/) ?? [];
   if (verb) {
     const role = state.tenants.find((tenant) => tenant.slug === slug)?.role;
     if (!role && !me.super_admin) return refuse(404, "not_found", "not found");
     if (verb === "GET") return answer(200, appOf(state, slug));
     if (role !== "admin" && !me.super_admin) return refuse(403, "forbidden", "not permitted");
     if (cold()) return cold();
+    if (rest === "/sign-in-address") {
+      const own = account.own[slug];
+      if (!own) return refuse(404, "not_found", "not found");
+      own.sign_in_url = `https://ci.example.test/login?organization=${"6f".repeat(16)}`;
+      return answer(200, own);
+    }
     if (rest) return manifest(slug, input);
     const { app } = account.own[slug] ?? NO_APP;
     delete account.own[slug];

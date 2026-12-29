@@ -32,6 +32,8 @@ use serde_json::{Value, json};
 
 #[path = "support/access.rs"]
 mod access;
+#[path = "support/cold.rs"]
+mod cold;
 #[path = "support/served.rs"]
 mod served;
 
@@ -124,6 +126,7 @@ fn camp(
     let user = local_user(store, username);
     let (org, home) = (TenantId::new(), TenantId::new());
     let (pool, worker) = (PoolId::new(), WorkerId::new());
+    let repo_id = RepoId::new();
     let now = UnixMillis::now();
     store
         .writer()
@@ -146,7 +149,7 @@ fn camp(
                 now,
             )?;
             auth::set_membership(tx, admin, org, user, Role::TenantAdmin)?;
-            auth::create_repo(tx, admin, org, RepoId::new(), repo, now)?;
+            auth::create_repo(tx, admin, org, repo_id, repo, now)?;
             auth::create_repo(tx, admin, home, RepoId::new(), home_repo, now)?;
             tenancy::create_pool(
                 tx,
@@ -205,6 +208,7 @@ fn camp(
             user: user.to_string(),
             worker: worker.to_string(),
             pool: pool.to_string(),
+            repo_id: repo_id.to_string(),
         },
     }
 }
@@ -473,6 +477,7 @@ fn probes(t: &Target) -> Vec<Probe> {
             "/tenants/{}/repos/{}/runs",
             t.home, t.home_repo
         ))),
+        get(v1(&format!("/repositories/{}", t.repo_id))),
         get(v1(&format!("/runs/{}", t.run))),
         get(v1(&format!("/runs/{}/pipeline", t.run))),
         get(v1(&format!("/runs/{}/wait?timeout_ms=1", t.run))),
@@ -1340,6 +1345,9 @@ fn every_route_has_an_access_rule_and_keeps_it() {
     let member = session(&d, "reader");
     let owner = session(&d, d.owner.username);
     let root = session_with(&d, "root", "an operator password, long enough");
+    for (cookie, _) in [&outsider, &member, &owner, &root] {
+        cold::forget_proof(&d.store, cookie);
+    }
     let ask = |route: &str, t: &Target, who: Option<&(String, String)>| {
         let (method, _) = route.split_once(' ').unwrap();
         let expected = if route.ends_with("/import") {

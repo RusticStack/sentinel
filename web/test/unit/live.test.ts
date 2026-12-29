@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, mock, test } from "node:test";
-import { type Link, logChunks, Refused, retryDelay, runChanges } from "../../src/api/live.ts";
+import { changes, type Link, logChunks, Refused, retryDelay, runChanges } from "../../src/api/live.ts";
 
 const fault = (retry_after_ms?: number) => ({ status: 429, code: "rate_limited", message: "", retry_after_ms });
 
@@ -181,4 +181,77 @@ test("a connection without a sign of life is given up", async () => {
   } finally {
     mock.timers.reset();
   }
+});
+
+/* The tabs of one browser: Node has its channels, and the locks are these. */
+
+function lockOneAtATime() {
+  const waiting: (() => void)[] = [];
+  let held = false;
+  const request = async (_: string, { signal }: { signal: AbortSignal }, work: () => Promise<void>) => {
+    if (held)
+      await new Promise<void>((resolve, reject) => {
+        waiting.push(resolve);
+        signal.addEventListener("abort", () => {
+          waiting.splice(waiting.indexOf(resolve) >>> 0, 1);
+          reject(signal.reason);
+        });
+      });
+    held = true;
+    try {
+      await work();
+    } finally {
+      held = false;
+      waiting.shift()?.();
+    }
+  };
+  Object.defineProperty(globalThis, "navigator", { value: { locks: { request } }, configurable: true });
+}
+
+const changed = (id: string, ...of: string[]) => event("changed", { of }, id);
+const told = async (tab: AsyncGenerator<string[]>) => (await tab.next()).value;
+
+test("the tabs of a browser share one connection, and the next one goes on where the last one stopped", async () => {
+  lockOneAtATime();
+  const [first, second] = [new AbortController(), new AbortController()];
+  let send = (_: string) => {};
+  mock.method(globalThis, "fetch", async (path: string, { headers, signal }: { headers: Record<string, string>; signal: AbortSignal }) => {
+    asked.push({ path, from: headers["last-event-id"]! });
+    return new Response(
+      new ReadableStream({
+        start(controller) {
+          send = (text) => controller.enqueue(new TextEncoder().encode(text));
+          signal.addEventListener("abort", () => controller.error(signal.reason));
+          send(live);
+        },
+      }),
+    );
+  });
+  const open = (from: string, { signal }: AbortController) => changes("usr_1", "acme", from, { signal, onLink: (link) => void links.push(link) });
+  const one = open("p0", first);
+  const heard = told(one);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  send(changed("p1", "runs"));
+  assert.deepEqual(await heard, ["runs"]);
+
+  // It was read before the other tab's last event, so what lies between is read again.
+  const two = open("p0", second);
+  assert.deepEqual(await told(two), ["runs", "queue", "workers", "repositories"]);
+  const both = [told(one), told(two)];
+  send(changed("p2", "queue"));
+  assert.deepEqual(await Promise.all(both), [["queue"], ["queue"]]);
+  assert.deepEqual(asked, [{ path: "/api/v1/events?tenant=acme", from: "p0" }]);
+  assert.deepEqual(links, ["live", "live"]);
+
+  const next = told(two);
+  const ended = assert.rejects(told(one));
+  first.abort();
+  await ended;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(asked.at(-1)!.from, "p2");
+  send(changed("p3", "workers"));
+  assert.deepEqual(await next, ["workers"]);
+  const over = assert.rejects(told(two));
+  second.abort();
+  await over;
 });

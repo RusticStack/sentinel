@@ -325,13 +325,17 @@ def cached_exact(rng, p):
 
 
 def cached_make(rng, p):
-    """A class that is found with old content, and a tool that rebuilds what is older than its source, as make does."""
-    declared = {"name": "made", "class": "compiler", "key": "made-${{ hash_files('input') }}", "paths": ["/cache/made"]}
-    body = ("if [ -e /cache/made/out ] && ! [ input -nt /cache/made/out ]; then echo fresh; else sha256sum < input > /cache/made/out; echo built; fi\n"
-            "cat /cache/made/out")
-    one = job("cache", "made", [body], [["{state}", "{digest}"]], cache=[declared])
-    one.wants = [variant(one.wants[0], "{state}", word, trait) for word, trait in (("fresh", "kept build"), ("built", "rebuild"))]
-    return Piece({"made": one})
+    """Caches that are found with old content, and a tool that rebuilds what is older than its source, as make does. It
+    writes late, so that a run beside it has checked out by then."""
+    jobs = {}
+    for name, kind, key in (("made", "compiler", "made-${{ hash_files('input') }}"), ("kept", "dependencies", "kept-1")):
+        out = f"/cache/{name}/out"
+        body = (f"if [ -e {out} ] && ! [ input -nt {out} ]; then echo fresh; else sleep 2; sha256sum < input > {out}; echo built; fi\n"
+                f"cat {out}")
+        one = job("cache", name, [body], [["{state}", "{digest}"]], cache=[{"name": name, "class": kind, "key": key, "paths": [f"/cache/{name}"]}])
+        one.wants = [variant(one.wants[0], "{state}", word, trait) for word, trait in (("fresh", "kept build"), ("built", "rebuild"))]
+        jobs[name] = one
+    return Piece(jobs)
 
 
 def reused(rng, p):
@@ -421,6 +425,8 @@ def cancel_late(rng, p):
             return attempt and f"end {p} 1" in log_of(d, attempt)
         if not (yield from until(run, ended)):
             return
+        due = time.monotonic() + 2  # the line is there before the step has ended
+        yield from until(run, lambda: time.monotonic() > due)
         run.said[p] = post(d, f"/jobs/{run.job(p)['id']}/cancel")
         one.wants = [full, *(Want("canceled", "canceled", steps, full.log, trait="canceled late")
                              for steps in (full.steps, [*full.steps[:-1], ("signaled", 0)]))]
@@ -502,16 +508,17 @@ MIX_OF = [  # (piece, how often in a hundred)
     (passes, 7), (long_pass, 5), (exit_code, 14), (signal_death, 6), (out_of_memory, 5), (time_out, 5), (dependencies, 4), (matrix, 4), (service, 5),
     (large_log, 4), (artifacts, 4), (outputs, 3), (finalizer, 3), (locked, 3), (cached_exact, 5), (cached_make, 6), (reused, 6),
     (cancel_before, 3), (cancel_during, 4), (cancel_late, 3), (cancel_after, 2), (cancel_run, 2), (rerun, 3), (group, 4)]
+CACHES = [(cached_exact, 3), (cached_make, 3)]  # runs beside each other that change the input of the same caches
 ONCE_A_RUN = {cached_exact, cached_make, reused}  # their names are fixed
 
 
-def deal(seed, jobs):
+def deal(seed, jobs, mix=MIX_OF):
     """The pieces of each run, at least `jobs` jobs in all."""
     rng = random.Random(seed)
     runs, open_, count = [], [], 0
     while count < jobs:
         # Every piece in every round, so a short run has all of them too.
-        round_ = [make for make, share in MIX_OF for _ in range(max(1, share // 3))]
+        round_ = [make for make, share in mix for _ in range(max(1, share // 3))]
         rng.shuffle(round_)
         for make in round_:
             made = make(rng, f"p{len(runs)}-{len(open_)}")

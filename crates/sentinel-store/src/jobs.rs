@@ -44,21 +44,25 @@ pub fn insert_run(
     source_sha: &str,
     now: UnixMillis,
 ) -> Result<()> {
-    let n = tx
+    let number: i64 = tx
         .prepare_cached(
-            "INSERT INTO runs(id, tenant_id, repo_id, source_sha, created_ms)
-         SELECT ?1, ?2, id, ?4, ?5 FROM repos WHERE id = ?3 AND tenant_id = ?2",
+            "UPDATE repos SET last_run = last_run + 1 WHERE id = ?1 AND tenant_id = ?2 RETURNING last_run",
         )?
-        .execute(params![
-            id.as_bytes(),
-            tenant.as_bytes(),
-            repo.as_bytes(),
-            source_sha,
-            now.0
-        ])?;
-    if n == 0 {
-        return Err(Error::NotFound);
-    }
+        .query_row([repo.as_bytes(), tenant.as_bytes()], |r| r.get(0))
+        .optional()?
+        .ok_or(Error::NotFound)?;
+    tx.prepare_cached(
+        "INSERT INTO runs(id, tenant_id, repo_id, source_sha, created_ms, number)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?
+    .execute(params![
+        id.as_bytes(),
+        tenant.as_bytes(),
+        repo.as_bytes(),
+        source_sha,
+        now.0,
+        number
+    ])?;
     Ok(())
 }
 

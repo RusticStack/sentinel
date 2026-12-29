@@ -118,6 +118,18 @@ pub fn overview(
     Err(Error::UnsupportedPlatform)
 }
 
+pub fn changed_files(
+    _: &Path,
+    _: &str,
+    _: Option<&Access>,
+    _: Option<&str>,
+    _: &str,
+    _: usize,
+    _: Duration,
+) -> Result<Vec<String>> {
+    Err(Error::UnsupportedPlatform)
+}
+
 pub fn file_at_merge(
     _: &Path,
     _: &str,

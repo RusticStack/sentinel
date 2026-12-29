@@ -71,10 +71,9 @@ pub fn deploy(dir: &Path, archive: &[u8], address: Option<&str>) -> Deployment {
         format!("{}  {name}\n", sha256(archive)),
     )
     .unwrap();
-    // The API's address goes into the script it serves, so it is chosen before the API starts.
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let listen = free.local_addr().unwrap();
-    drop(free);
+    // The API's address goes into the script it serves, so its socket is open before the API starts.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = listener.local_addr().unwrap();
     let url = format!("http://{listen}");
     let setup = WorkerSetup::new(WorkerSetupSettings {
         public_url: Some(url.clone()),
@@ -86,7 +85,8 @@ pub fn deploy(dir: &Path, archive: &[u8], address: Option<&str>) -> Deployment {
     });
     let setup = Arc::new(setup);
     assert!(setup.problems().is_empty(), "{:?}", setup.problems());
-    let api = sentinel_api::Server::start_with(
+    let api = sentinel_api::Server::start_on(
+        listener,
         sentinel_api::Config {
             listen,
             store: Arc::clone(&store),

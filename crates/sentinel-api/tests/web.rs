@@ -1,3 +1,6 @@
+#[path = "support/cold.rs"]
+mod cold;
+
 #[path = "support/web_fixture.rs"]
 mod fixture;
 
@@ -461,6 +464,7 @@ fn tenant_members_are_administered_and_the_last_admin_keeps_the_role() {
         "a bearer credential makes no administrator: {body}"
     );
     let admin = session(&f, "root");
+    cold::forget_proof(&f.store, &admin.0);
     let (status, _) = with_session(&f, "PUT", &path, promote.clone(), &admin);
     assert_eq!(status, 403);
     let (status, _) = with_session(
@@ -576,6 +580,7 @@ fn platform_administration_needs_the_platform_and_privileged_changes_a_step_up()
     assert_eq!(status, 400, "{body}");
 
     let root = session(&f, "root");
+    cold::forget_proof(&f.store, &root.0);
     let (status, body) = with_session(
         &f,
         "POST",

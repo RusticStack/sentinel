@@ -109,7 +109,7 @@ def g2(pilots, github):
 
 def g3(a):
     stamped = stamp(a.source, a.binary)
-    runs, inputs = verdicts.deal(a.seed, a.jobs)
+    runs, inputs = verdicts.deal(a.seed, a.jobs, verdicts.CACHES if a.caches else verdicts.MIX_OF)
     runs = [verdicts.Run(pieces, n, a.seed, text) for n, (pieces, text) in enumerate(zip(runs, inputs))]
     say(f"seed {a.seed}: {sum(len(r.want) for r in runs)} jobs in {len(runs)} runs")
     # Every run starts from nothing, so a verdict can only come from this run.
@@ -165,7 +165,7 @@ def g3(a):
     for w in wrong[:40]:
         say(f"  {w}")
     emit(record("g3", stamped, params={"jobs": a.jobs, "workers": len(workers), "machines": len(workers) if a.fleet else 1, "seed": a.seed,
-                                       "fault_every_s": a.fault_every, "runs_at_once": a.at_once},
+                                       "fault_every_s": a.fault_every, "runs_at_once": a.at_once, "caches": a.caches},
                 result={"seconds": round(took), "attempts_by_worker": by_worker, "faults": by_kind, "met": dict(traits),
                         "kinds": {k: dict(c) for k, c in rows.items()}, **{k: total[k] for k in ("right", "infra", "wrong")},
                         "problems": wrong}), a.out)
@@ -178,7 +178,7 @@ def g3(a):
     if faults.error:
         missing.append(f"the fault injector stopped: {faults.error}")
     missing += [f"no fault of the kind '{k}' struck" for k in faults.KINDS if k not in by_kind]
-    missing += [f"no job met: {t}" for t in verdicts.TRAITS if t not in traits]
+    missing += [f"no job met: {t}" for t in verdicts.TRAITS[:4 if a.caches else None] if t not in traits]
     failed = [f"{len(wrong)} wrong verdicts"] if wrong else []
     code = report("G3 right verdicts under faults", missing, failed)
     # Nothing excuses a wrong verdict, not even a run too short to pass.
@@ -200,6 +200,7 @@ def main():
     three.add_argument("--jobs", type=int, default=GATES["g3"]["jobs"])
     three.add_argument("--at-once", type=int, default=6, help="runs in flight")
     three.add_argument("--fault-every", type=float, default=15, help="seconds between one fault's end and the next, 0 for none")
+    three.add_argument("--caches", action="store_true", help="only jobs whose input changes under the same caches")
     three.add_argument("--arch", default="amd64", choices=["amd64", "arm64"], help="of the jobs")
     three.add_argument("--patience", type=float, default=900, help="seconds to wait for the last runs")
     three.add_argument("--seed", type=int, default=1)

@@ -2,6 +2,9 @@
 //! opened as a pull request, and a compile error read where the person looks. GitHub is the double whose answers have the
 //! shape of its recorded ones; the Git server is a table of what each remote holds.
 
+#[path = "support/cold.rs"]
+mod cold;
+
 #[path = "../../sentinel-intake/tests/registry/mod.rs"]
 mod registry;
 
@@ -402,10 +405,9 @@ impl Deployment {
         let none = [("cookie", ""), ("x-sentinel-csrf", "")];
         let (status, cookie, body) = self.exchange(none, "POST", "/api/v1/login", &login);
         assert_eq!(status, 200, "{body}");
-        Session(
-            cookie.unwrap().split(';').next().unwrap().to_owned(),
-            body["csrf"].as_str().unwrap().to_owned(),
-        )
+        let cookie = cookie.unwrap().split(';').next().unwrap().to_owned();
+        cold::forget_proof(&self.store, &cookie);
+        Session(cookie, body["csrf"].as_str().unwrap().to_owned())
     }
 
     fn step_up(&self, who: &Session) {
@@ -715,6 +717,9 @@ fn a_repository_of_any_git_server_is_added_with_a_credential_nobody_reads_back()
     assert_eq!(held["polling"]["interval_ms"], 60_000);
     assert_eq!(held["allowed_refs"], json!(["refs/heads/*", "refs/tags/*"]));
 
+    // Only a repository of a GitHub App has tokens for its jobs.
+    assert!(held["write_refs"].is_null());
+
     // The stored credential stays through a change, except to another server.
     let change = json!({"version": 1, "allowed_refs": ["refs/heads/main"], "polling": null});
     let (status, held) = d.call(&who, "PUT", &source, change.clone());
@@ -869,4 +874,33 @@ fn an_organization_whose_git_server_stalls_leaves_a_lookup_to_the_others() {
         assert_eq!(theirs.0, 200, "{}", theirs.1);
         assert_eq!(theirs.1["starters"][0]["id"], "go");
     });
+}
+
+#[test]
+fn an_administrator_chooses_where_jobs_may_write() {
+    let d = deployment();
+    let who = d.sign_in();
+    d.add(&who, &[91]);
+    d.step_up(&who);
+    let source = format!("{TENANT}/repos/widget/source");
+    let put = |change: Value| d.call(&who, "PUT", &source, change);
+    let (_, held) = d.get(&who, &source);
+    assert_eq!(held["write_refs"]["chosen"], false, "{held}");
+    let version = &held["version"];
+    let (status, held) = put(json!({"version": version, "write_refs": ["refs/heads/release/*"]}));
+    assert_eq!(
+        (status, &held["write_refs"]),
+        (
+            200,
+            &json!({"refs": ["refs/heads/release/*"], "chosen": true})
+        ),
+        "{held}"
+    );
+    // What is not named stays.
+    let (_, held) = put(json!({"version": held["version"], "pipeline_path": "ci.yml"}));
+    assert_eq!(held["write_refs"]["chosen"], true, "{held}");
+    let (status, refused) = put(json!({"version": held["version"], "write_refs": ["main"]}));
+    assert_eq!(status, 400, "{refused}");
+    let (_, held) = put(json!({"version": held["version"], "write_refs": null}));
+    assert_eq!(held["write_refs"]["chosen"], false, "{held}");
 }

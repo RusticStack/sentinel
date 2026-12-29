@@ -13,7 +13,7 @@ use sentinel_core::{AttemptId, WorkerId};
 use sentinel_pipeline::run::StepCommand;
 use sentinel_protocol::agent::{HOST_NAME, HOSTS};
 
-use crate::{Error, Result, process};
+use crate::{Error, Result, process, step_files::StepFiles};
 
 pub const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 pub const CONTAINER_START_TIMEOUT: Duration = Duration::from_secs(60);
@@ -668,6 +668,8 @@ pub struct Container {
     store: Store,
     /// The OOM kills counted when a timeout stopped the container, whose cgroup goes with it.
     oom_at_stop: OnceLock<u64>,
+    /// Where its steps' files are put. Absent in a handle that only removes.
+    steps: Option<StepFiles>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -858,6 +860,7 @@ impl Container {
 
     #[allow(clippy::too_many_arguments)]
     pub fn start(
+        root: &Path,
         worker: WorkerId,
         attempt: AttemptId,
         image: &str,
@@ -868,6 +871,7 @@ impl Container {
         network: Network,
     ) -> Result<Container> {
         Self::start_canceled(
+            root,
             worker,
             attempt,
             image,
@@ -880,8 +884,10 @@ impl Container {
         )
     }
 
+    /// `root` is the worker's data directory, whose private runtime holds the steps' files.
     #[allow(clippy::too_many_arguments)]
     pub fn start_canceled(
+        root: &Path,
         worker: WorkerId,
         attempt: AttemptId,
         image: &str,
@@ -895,6 +901,7 @@ impl Container {
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Error::Preparation("container create canceled".into()));
         }
+        let steps = StepFiles::create(root, attempt)?;
         let name = format!("{NAME_PREFIX}{attempt}");
         let mut cmd = podman_in(store);
         cmd.args(["create", "--name", &name])
@@ -956,7 +963,7 @@ impl Container {
             cmd.arg("--ulimit")
                 .arg(format!("fsize={0}:{0}", limits.disk_bytes));
         }
-        for mount in mounts {
+        for mount in mounts.iter().chain([&steps.mount()]) {
             if let Some(overlay) = &mount.overlay {
                 std::fs::create_dir_all(shown(overlay))?;
             }
@@ -993,6 +1000,7 @@ impl Container {
             init_pid: None,
             store: store.clone(),
             oom_at_stop: OnceLock::new(),
+            steps: Some(steps),
         };
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
             let _ = container.remove();
@@ -1038,17 +1046,15 @@ impl Container {
         sink: Option<process::Sink>,
     ) -> Result<Exit> {
         let mut cmd = podman_in(&self.store);
-        cmd.args(["exec", "--workdir"]);
-        cmd.arg(match &step.workdir {
-            Some(dir) => format!("{WORKSPACE_MOUNT}/{dir}"),
-            None => WORKSPACE_MOUNT.to_owned(),
-        });
-        // The worker's variables come last and win, so a pipeline cannot spoof them. No secret may come this way:
-        // Podman writes the environment of an exec to disk.
-        for (k, v) in step.env.iter().chain(extra) {
-            cmd.arg("--env").arg(format!("{k}={v}"));
-        }
-        cmd.arg("--").arg(&self.name).args(&step.argv);
+        let steps = self
+            .steps
+            .as_ref()
+            .ok_or_else(|| Error::Runtime("no place for the step's files".into()))?;
+        let (launcher, _staged) = steps.stage(step, extra)?;
+        // Constants only: Podman writes what an exec is given to disk, and the host's process list shows it.
+        cmd.args(["exec", "--workdir", WORKSPACE_MOUNT, "--"])
+            .arg(&self.name)
+            .args(["/bin/sh", &launcher]);
         kill_before_keepalive(&mut cmd);
         let timeout = Duration::from_secs(step.timeout_secs.max(1));
         match process::run_with(cmd, deadline(timeout), "step", sink) {
@@ -1332,6 +1338,7 @@ pub fn remove_named(name: &str, store: &Store) -> Result<()> {
         init_pid: None,
         store: store.clone(),
         oom_at_stop: OnceLock::new(),
+        steps: None,
     };
     match container.remove() {
         Err(_) if container.is_gone() => Ok(()),

@@ -4,6 +4,9 @@
 
 use std::sync::{Arc, Mutex};
 
+#[path = "support/cold.rs"]
+mod cold;
+
 #[path = "support/github_app.rs"]
 mod support;
 use support::{CLIENT_SECRET, WEBHOOK_SECRET, test_key};
@@ -287,6 +290,7 @@ impl Deployment {
             .find(|(n, _)| n == "set-cookie")
             .map(|(_, v)| v.split(';').next().unwrap().to_owned())
             .unwrap();
+        cold::forget_proof(&self.store, &cookie);
         Session {
             cookie,
             csrf: body["csrf"].as_str().unwrap().to_owned(),
@@ -944,8 +948,20 @@ impl Deployment {
         }
     }
 
+    /// The random part of the sign-in address, as an administrator of the organization reads it.
+    fn code(&self, s: &Session, slug: &str) -> String {
+        let (status, view) = self.get(s, &format!("/api/v1/tenants/{slug}/github/app"));
+        assert_eq!(status, 200, "{view}");
+        let address = view["sign_in_url"].as_str().unwrap();
+        let code = address
+            .strip_prefix("https://ci.example.com/login?organization=")
+            .unwrap();
+        assert!(code.len() == 32 && code.bytes().all(|b| b.is_ascii_hexdigit()));
+        code.to_owned()
+    }
+
     /// Everything a browser does from the sign-in address of `organization` on.
-    fn through_github(&self, organization: &str, account: u64) -> (u16, Option<Session>, String) {
+    fn through_github(&self, code: &str, account: u64) -> (u16, Option<Session>, String) {
         self.github.sign_in_as(Some(Account {
             id: account,
             login: format!("gh-{account}"),
@@ -953,7 +969,7 @@ impl Deployment {
         }));
         let (status, headers, page) = self.call(
             "GET",
-            &format!("/auth/github/start?organization={organization}&return_to=%2F"),
+            &format!("/auth/github/start?organization={code}&return_to=%2F"),
             None,
             &[],
         );
@@ -1116,17 +1132,51 @@ fn two_organizations_have_an_app_each_and_neither_sees_the_other() {
     assert_eq!(ask(""), json!({ "github": null }));
     assert_eq!(ask("?organization=acme"), json!({ "github": null }));
     assert_eq!(ask("?organization=nobody-here"), json!({ "github": null }));
+    // Nor does the name of one that has an App: only its address does.
+    assert_eq!(ask("?organization=beta"), json!({ "github": null }));
+    let code = d.code(&alice, "beta");
+    let at = |code: &str| ask(&format!("?organization={code}"))["github"].clone();
     assert_eq!(
-        ask("?organization=beta")["github"],
-        "https://ci.example.com/auth/github/start?organization=beta"
+        at(&code),
+        format!("https://ci.example.com/auth/github/start?organization={code}")
     );
-    let start = |slug: &str| {
-        let path = format!("/auth/github/start?organization={slug}");
+    let start = |at: &str| {
+        let path = format!("/auth/github/start?organization={at}");
         let (status, _, page) = d.call("GET", &path, None, &[]);
         (status, page)
     };
     assert_eq!(start("acme").0, 404);
     assert_eq!(start("acme"), start("nobody-here"));
+    assert_eq!(start("beta"), start("nobody-here"));
+    assert_eq!(start(&code).0, 303);
+    // Somebody with an account cannot ask by name either, unless they are a member.
+    let link = |s: &Session, slug: &str| {
+        let body = json!({ "organization": slug });
+        d.post(s, "/api/v1/identities/github/link", body)
+    };
+    assert_eq!(link(&bob, "beta"), link(&bob, "nobody-here"));
+    assert_eq!(link(&bob, "beta").0, 404);
+    assert_eq!(link(&alice, "beta").0, 200);
+
+    // Invitations lead there.
+    let invited = d.post(
+        &alice,
+        "/api/v1/tenants/beta/invitations",
+        json!({ "email": "new@example.com" }),
+    );
+    assert_eq!(invited.1["sign_in_code"], code, "{}", invited.1);
+
+    // An administrator renews it, and the one before is like one that never was.
+    let renew = "/api/v1/tenants/beta/github/app/sign-in-address";
+    assert_eq!(d.post(&bob, renew, json!({})).0, 404);
+    let (status, view) = d.post(&alice, renew, json!({}));
+    assert_eq!(status, 200, "{view}");
+    let renewed = d.code(&alice, "beta");
+    assert!(view["sign_in_url"].as_str().unwrap().ends_with(&renewed));
+    assert_ne!(renewed, code);
+    assert_eq!(at(&code), Value::Null);
+    assert_eq!(start(&code), start("nobody-here"));
+    assert_eq!(start(&renewed).0, 303);
     let (_, _, health) = d.call("GET", "/api/v1/health", None, &[]);
     assert_eq!(health["github_sign_in"], false);
 
@@ -1159,7 +1209,8 @@ fn two_organizations_have_an_app_each_and_neither_sees_the_other() {
     let (status, removed) = d.delete(&alice, "/api/v1/tenants/beta/github/app");
     assert_eq!(status, 200, "{removed}");
     assert_eq!(d.hook(&beta.app, beta.secret.as_bytes(), PING), crossed);
-    assert_eq!(ask("?organization=beta"), json!({ "github": null }));
+    assert_eq!(at(&renewed), Value::Null);
+    assert_eq!(d.post(&alice, renew, json!({})).0, 404);
     assert_eq!(d.hook(&gamma.app, gamma.secret.as_bytes(), PING).0, 200);
 }
 
@@ -1191,8 +1242,12 @@ fn a_person_in_two_organizations_is_one_account_and_each_sign_in_opens_one() {
     d.link(&carol, "beta", 7100);
     d.link(&carol, "gamma", 7100);
 
-    for (slug, other) in [("beta", "gamma"), ("gamma", "beta")] {
-        let (status, session, page) = d.through_github(slug, 7100);
+    // Who is no administrator is not told the address.
+    let (_, seen) = d.get(&carol, "/api/v1/tenants/gamma/github/app");
+    assert_eq!(seen["sign_in_url"], Value::Null);
+
+    for (admin, slug, other) in [(&alice, "beta", "gamma"), (&bob, "gamma", "beta")] {
+        let (status, session, page) = d.through_github(&d.code(admin, slug), 7100);
         assert_eq!(status, 200, "{page}");
         let mut session = session.unwrap();
         session.csrf = d.get(&session, "/api/v1/me").1["csrf"]

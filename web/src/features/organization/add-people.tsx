@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { emailProblem } from "@/lib/fields";
+import { invitationLink } from "@/lib/github-app";
 import { ReasonQuestion, useAccessChange } from "./reason";
 import { invitationsPath, memberPath, ROLES } from "./words";
 
@@ -37,10 +38,10 @@ export default function AddPeopleDialog({ slug, invites, onClose }: { slug: stri
     if (!invites) return { who: "This is not a user ID. It starts with usr_ and is on the person's account page." };
     const wrong = emailProblem(text);
     if (wrong) return { who: text.includes("@") ? wrong : "Enter a whole email address or a user ID. A name is not enough, because Sentinel does not tell who has an account." };
-    const result = await send<{ delivery: "email" | "link"; token?: string }>("add", invitationsPath(slug), { body: { email: text, role, expires_in_secs: DAYS * 86_400 } });
+    const result = await send<{ delivery: "email" | "link"; token?: string; sign_in_code?: string | null }>("add", invitationsPath(slug), { body: { email: text, role, expires_in_secs: DAYS * 86_400 } });
     if (!result.ok) return { form: why(result.error) };
-    const { delivery, token } = result.value;
-    if (delivery === "link" && token) return setLink({ email: text, url: `${location.origin}/invitations/accept#token=${token}` });
+    const { delivery, token, sign_in_code } = result.value;
+    if (delivery === "link" && token) return setLink({ email: text, url: invitationLink(location.origin, token, sign_in_code) });
     toast("done", `An invitation is on its way to ${text}. It works for ${DAYS} days.`);
     onClose();
   });

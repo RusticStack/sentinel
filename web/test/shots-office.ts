@@ -13,6 +13,7 @@ interface Shot {
 export function officeShots(fake: (what: string, body?: object) => Promise<unknown>): Record<string, Shot> {
   const admin = () => fake("office", { admin: true });
   const platform = () => fake("office", { admin: true, platform: true });
+  const past = () => fake("history");
   const press = (name: string | RegExp) => (page: Page) => page.getByRole("button", { name }).first().click();
   const whole = true;
   const org = (section: string, before = admin, then?: Shot["then"]): Shot => ({ path: `/organizations/acme${section}`, whole, before, then });
@@ -41,9 +42,11 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
       },
     },
     "worker-add-unready": { path: "/workers/add", before: async () => (await platform(), fake("office", { set: { setup: { ready: false, problems: [{ code: "address", message: "the worker link listens on this machine only: set listen to an address workers can reach, such as 0.0.0.0:7443" }] } } })) },
-    history: { path: "/history?repo=acme/app", whole },
-    "history-choose": { path: "/history" },
-    "history-job": { path: "/history?repo=acme/app&job=test", whole },
+    history: { path: "/history", whole },
+    "history-speed": { path: "/history?repo=acme/app", whole, before: past },
+    "history-job": { path: "/history?repo=acme/app&job=test", whole, before: past },
+    "history-failures": { path: "/history/failures?repo=acme/app", whole, before: past },
+    "history-waits": { path: "/history/waits?repo=acme/app", whole, before: past },
     "history-compare": { path: `/history/compare?repo=acme/app&base=${attemptId(31)}&head=${FAILED_ATTEMPT}`, whole },
     "history-search": { path: "/history/search?repo=acme/app&q=panicked", whole },
     "history-flaky": { path: "/history/flaky?repo=acme/app", whole },
@@ -63,8 +66,8 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
       },
     },
     "org-repositories": org("/repositories"),
-    "org-repository": org("/repositories/app"),
-    "org-repository-errors": org("/repositories/app", admin, press("Set access")),
+    "org-repository": { ...org(""), path: "/repositories/repo_app/settings" },
+    "org-repository-errors": { ...org("", admin, press("Set access")), path: "/repositories/repo_app/settings" },
     "org-secrets": org("/secrets"),
     "org-secrets-repository": org("/secrets?repo=app"),
     "org-secrets-allow": { path: "/organizations/acme/secrets", before: admin, then: press("More about NPM_TOKEN") },
@@ -76,7 +79,7 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
     "org-runner-jobs": org("/runner?repo=app"),
     "org-repositories-add": org("/add-repositories"),
     "org-repositories-add-git": org("/add-repositories/git"),
-    "org-repository-new": org("/repositories/infrastructure"),
+    "org-repository-new": { ...org(""), path: "/repositories/repo_infra/settings" },
     "org-activity": org("/activity"),
     "org-broken": org("/members", async () => (await admin(), fake("break", { match: "/members", times: 9 }))),
     "step-up": {

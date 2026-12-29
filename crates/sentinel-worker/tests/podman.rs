@@ -53,6 +53,7 @@ fn sh(script: &str, timeout_secs: u64) -> StepCommand {
     StepCommand {
         argv: vec!["/bin/sh".into(), "-e".into(), "-c".into(), script.into()],
         env: Vec::new(),
+        values: Vec::new(),
         secrets: Vec::new(),
         secret_files: Vec::new(),
         workdir: None,
@@ -90,6 +91,7 @@ fn a_container_is_limited_unprivileged_offline_read_only_and_owned() {
     let (worker, attempt) = (WorkerId::new(), AttemptId::new());
     let ws = Workspace::create(temp.path(), attempt).unwrap();
     let container = Container::start(
+        temp.path(),
         worker,
         attempt,
         IMAGE,
@@ -231,6 +233,7 @@ fn recovery_removes_the_job_and_the_runner_container_of_a_dead_worker() {
     let (worker, attempt) = (WorkerId::new(), AttemptId::new());
     let ws = Workspace::create(temp.path(), attempt).unwrap();
     let job = Container::start(
+        temp.path(),
         worker,
         attempt,
         IMAGE,
@@ -315,6 +318,7 @@ fn a_step_is_killed_for_memory_before_the_process_that_holds_the_container() {
     let attempt = AttemptId::new();
     let ws = Workspace::create(temp.path(), attempt).unwrap();
     let container = Container::start(
+        temp.path(),
         WorkerId::new(),
         attempt,
         IMAGE,
@@ -385,6 +389,7 @@ fn a_step_in_a_nested_cgroup_is_found_and_terminated() {
     let (worker, attempt) = (WorkerId::new(), AttemptId::new());
     let ws = Workspace::create(temp.path(), attempt).unwrap();
     let container = Container::start(
+        temp.path(),
         worker,
         attempt,
         IMAGE,
@@ -423,6 +428,7 @@ fn a_step_in_a_nested_cgroup_is_found_and_terminated() {
             let sleep = StepCommand {
                 argv: vec!["sleep".into(), "300".into()],
                 env: Vec::new(),
+                values: Vec::new(),
                 secrets: Vec::new(),
                 secret_files: Vec::new(),
                 workdir: None,
@@ -498,6 +504,7 @@ fn a_keepalive_of_a_dash_image_is_no_step_and_outlives_a_full_process_table() {
     let attempt = AttemptId::new();
     let ws = Workspace::create(temp.path(), attempt).unwrap();
     let container = Container::start(
+        temp.path(),
         WorkerId::new(),
         attempt,
         DEBIAN,
@@ -630,6 +637,7 @@ fn a_granted_egress_container_has_a_route_out_but_cannot_reach_the_hosts_loopbac
     let (worker, attempt) = (WorkerId::new(), AttemptId::new());
     let ws = Workspace::create(temp.path(), attempt).unwrap();
     let container = Container::start(
+        temp.path(),
         worker,
         attempt,
         IMAGE,
@@ -690,6 +698,7 @@ fn a_mounted_cache_is_seen_where_declared_and_never_under_the_workspace() {
     fs::create_dir_all(&cache).unwrap();
     fs::write(cache.join("restored.go"), "package cached\n").unwrap();
     let container = Container::start(
+        temp.path(),
         worker,
         attempt,
         IMAGE,
@@ -740,6 +749,7 @@ fn started_sandbox(
     let attempt = AttemptId::new();
     let ws = Workspace::create(temp, attempt).unwrap();
     let container = Container::start(
+        temp,
         WorkerId::new(),
         attempt,
         IMAGE,
@@ -782,6 +792,7 @@ fn start_with_tmp(
         overlay: None,
     };
     let container = Container::start(
+        root,
         worker,
         ws.attempt(),
         IMAGE,
@@ -1066,4 +1077,133 @@ fn a_tree_another_in_namespace_user_owns_is_counted_by_the_guard_and_removed_wit
             .count(),
         0
     );
+}
+
+/// Whether `needle` is in a file below one of `dirs`, read with the rights of the user namespace: what a job or
+/// Podman wrote there can belong to an account the test is not.
+fn found_below(needle: &str, dirs: &[&std::path::Path]) -> String {
+    let output = std::process::Command::new("podman")
+        .args(["unshare", "grep", "-rlaF", "-e", needle, "--"])
+        .args(dirs.iter().filter(|dir| dir.exists()))
+        .output()
+        .unwrap();
+    // Podman's journal files come and go while the search runs; anything else it could not read is no answer.
+    let unread = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        unread
+            .lines()
+            .all(|line| line.ends_with("No such file or directory")),
+        "{unread}"
+    );
+    String::from_utf8_lossy_owned(output.stdout)
+}
+
+fn process_arguments_with(needle: &str) -> Vec<String> {
+    fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| fs::read(entry.path().join("cmdline")).ok())
+        .map(String::from_utf8_lossy_owned)
+        .filter(|line| line.contains(needle))
+        .collect()
+}
+
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn what_a_step_runs_is_in_no_process_argument_and_nothing_podman_keeps() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    // A store of its own, so that every byte Podman writes for this container lies below `temp`.
+    let store = podman::Store::private(temp.path(), [7; 16]).unwrap();
+    let podman::Store::Private { graph, run } = &store else {
+        panic!("a private store");
+    };
+    podman::pull(
+        IMAGE,
+        &authfile(temp.path()),
+        &store,
+        Duration::from_secs(600),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    let (worker, attempt) = (WorkerId::new(), AttemptId::new());
+    let ws = Workspace::create(temp.path(), attempt).unwrap();
+    let mark = format!("marked{}", attempt.to_string().replace(['_', '-'], ""));
+    let workdir = format!("dir-{mark}");
+    fs::create_dir(ws.path().join(&workdir)).unwrap();
+    let container = Container::start(
+        temp.path(),
+        worker,
+        attempt,
+        IMAGE,
+        Limits {
+            cpu_millis: 1000,
+            memory_bytes: 64 << 20,
+            pids: 32,
+            disk_bytes: 0,
+            lifetime_secs: 0,
+        },
+        ws.path(),
+        &[],
+        &store,
+        podman::Network::None,
+    )
+    .unwrap();
+    // Below a store of its own nothing else would find it when an assertion fails.
+    let _on_failure = std::mem::DropGuard::new(container.name().to_owned(), |name| {
+        let _ = podman::remove_named(&name, &store);
+    });
+    let mut step = sh(
+        &format!(
+            ": {mark}; touch /workspace/running; while [ ! -e /workspace/go ]; do sleep 0.05; done; \
+             pwd; printf '%s' \"$VALUE\""
+        ),
+        60,
+    );
+    let value = format!("{mark} it's \"$HOME\" `id`\\\n\tsecond line");
+    step.env = vec![
+        ("VALUE".into(), value.clone()),
+        // The shell's own in bash, an ordinary variable elsewhere.
+        ("UID".into(), "7".into()),
+    ];
+    step.workdir = Some(workdir.clone());
+    let runtime = sentinel_worker::step_files::root(temp.path()).join(attempt.to_string());
+    let exit = std::thread::scope(|scope| {
+        let running = scope.spawn(|| container.exec(&step, &[("EXTRA".into(), mark.clone())]));
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while !ws.path().join("running").exists() {
+            assert!(std::time::Instant::now() < until, "the step never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let seen = (
+            process_arguments_with(&mark),
+            found_below(&mark, &[graph, run]),
+        );
+        // The search finds what is there: the step's own files, for as long as it runs.
+        let staged = found_below(&mark, &[&runtime]);
+        fs::write(ws.path().join("go"), "").unwrap();
+        let exit = running.join().unwrap().unwrap();
+        assert_eq!(seen, (Vec::new(), String::new()));
+        assert_eq!(staged.lines().count(), 2, "{staged}");
+        exit
+    });
+    assert_eq!(exit.code, Some(0), "{}", exit.stderr_excerpt());
+    assert_eq!(
+        String::from_utf8_lossy(&exit.stdout),
+        format!("/workspace/{workdir}\n{value}")
+    );
+    assert_eq!(
+        found_below(&mark, &[&runtime, graph, run]),
+        "",
+        "after the step"
+    );
+    container.destroy().unwrap();
+    ws.destroy().unwrap();
+    assert!(!runtime.exists());
+    assert_eq!(found_below(&mark, &[temp.path()]), "", "after the job");
+    // Its layers belong to the user namespace, which the temporary directory's own removal is not in.
+    let _ = std::process::Command::new("podman")
+        .args(["unshare", "rm", "-rf", "--"])
+        .args([graph, run])
+        .status();
 }

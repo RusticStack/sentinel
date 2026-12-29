@@ -3,6 +3,8 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_core::{DeliveryId, RepoId, RunId, TenantId, UnixMillis, UserId};
 
+use sentinel_pipeline::EventValues;
+
 use crate::{Error, Result};
 
 pub struct Provenance {
@@ -83,9 +85,10 @@ pub fn insert_with_actor(
     provenance.check()?;
     tx.prepare_cached("INSERT INTO run_provenance(run_id, tenant_id, repo_id, trigger, delivery_id, provider,
             ref_name, old_sha, new_sha, head_sha, base_sha, merge_sha, pipeline_sha,
-            pipeline_path, pipeline_digest, pr_number, created_ms, actor_user_id, group_ref, sender_id)
+            pipeline_path, pipeline_digest, pr_number, created_ms, actor_user_id, group_ref, sender_id, author)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19,
-            (SELECT sender_id FROM webhook_deliveries WHERE id = ?5))")?.execute(
+            (SELECT sender_id FROM webhook_deliveries WHERE id = ?5),
+            (SELECT author FROM webhook_deliveries WHERE id = ?5))")?.execute(
         params![
             run.as_bytes(),
             provenance.tenant.as_bytes(),
@@ -133,88 +136,102 @@ pub struct RunProvenance {
     pub group_ref: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EventFacts {
-    pub name: String,
-    pub ref_name: String,
-    pub base_ref: Option<String>,
-    pub pr_number: Option<u64>,
-    pub key: String,
+/// The columns of one run's provenance that its `event.*` values are made of.
+#[derive(Default)]
+struct EventRow {
+    trigger: String,
+    ref_name: Option<String>,
+    pr_number: Option<u64>,
+    group_ref: Option<String>,
+    old_sha: Option<String>,
+    base_sha: Option<String>,
+    head_ref: Option<String>,
+    actor: Option<String>,
 }
 
-impl EventFacts {
-    fn of(
-        trigger: &str,
-        ref_name: Option<&str>,
-        pr_number: Option<u64>,
-        group_ref: Option<&str>,
-    ) -> EventFacts {
-        let ref_name = ref_name.unwrap_or_default().to_owned();
-        let short = ref_name
-            .strip_prefix("refs/heads/")
-            .or_else(|| ref_name.strip_prefix("refs/tags/"))
-            .map(str::to_owned);
-        match trigger {
-            // The run was built from the queue branch, so that ref is what the
-            // pipeline sees — exactly as a pull request sees its merge ref — and
-            // the base branch is the one whose required checks it satisfies.
-            "merge_group" => {
-                let group = group_ref.unwrap_or_default().to_owned();
-                EventFacts {
-                    name: trigger.to_owned(),
-                    key: group
-                        .strip_prefix("refs/heads/")
-                        .unwrap_or(&group)
-                        .to_owned(),
-                    ref_name: group,
-                    base_ref: short,
-                    pr_number: None,
-                }
+fn event_values(row: EventRow) -> EventValues {
+    let ref_name = row.ref_name.unwrap_or_default();
+    let branch = ref_name.strip_prefix("refs/heads/").map(str::to_owned);
+    let tag = ref_name.strip_prefix("refs/tags/").map(str::to_owned);
+    let name = row.trigger;
+    match name.as_str() {
+        // The run was built from the queue branch, so that ref is what the pipeline sees, as a pull request sees its
+        // merge ref, and the base branch is the one whose required checks it satisfies.
+        "merge_group" => {
+            let group = row.group_ref.unwrap_or_default();
+            EventValues {
+                name,
+                key: group.trim_prefix("refs/heads/").to_owned(),
+                ref_name: group,
+                base_ref: branch,
+                base_sha: row.base_sha,
+                ..EventValues::default()
             }
-            "pull_request" => {
-                let number = pr_number;
-                EventFacts {
-                    name: trigger.to_owned(),
-                    ref_name: number
-                        .map(|n| format!("refs/pull/{n}/merge"))
-                        .unwrap_or_else(|| "refs/pull/unknown/merge".to_owned()),
-                    base_ref: short,
-                    pr_number: number,
-                    key: number
-                        .map(|n| format!("pr-{n}"))
-                        .unwrap_or_else(|| "pr".to_owned()),
-                }
-            }
-            other => EventFacts {
-                name: other.to_owned(),
-                ref_name,
-                base_ref: None,
-                pr_number: None,
-                key: short.unwrap_or_else(|| other.to_owned()),
-            },
         }
+        "pull_request" => {
+            let number = row.pr_number;
+            EventValues {
+                name,
+                ref_name: number.map_or_else(
+                    || "refs/pull/unknown/merge".to_owned(),
+                    |n| format!("refs/pull/{n}/merge"),
+                ),
+                key: number.map_or_else(|| "pr".to_owned(), |n| format!("pr-{n}")),
+                base_ref: branch,
+                pr_number: number,
+                base_sha: row.base_sha,
+                head_ref: row.head_ref,
+                ..EventValues::default()
+            }
+        }
+        _ => EventValues {
+            key: branch.as_ref().or(tag.as_ref()).unwrap_or(&name).clone(),
+            // Git writes a branch that did not exist before as the zero id.
+            previous_sha: row
+                .old_sha
+                .filter(|sha| branch.is_some() && !sentinel_protocol::intake::is_zero_sha(sha)),
+            ref_name,
+            branch,
+            tag,
+            actor: row.actor,
+            name,
+            ..EventValues::default()
+        },
     }
 }
 
-pub fn event_facts(conn: &Connection, run: RunId) -> Result<EventFacts> {
-    type Row = (String, Option<String>, Option<i64>, Option<String>);
-    let row: Option<Row> = conn
+/// What a run's expressions read as `event.*`, in one keyed probe of `run_provenance` and by primary key of its pull
+/// request and its actor. The actor's name is given only while the account is a member of the run's tenant.
+pub fn event_facts(conn: &Connection, run: RunId) -> Result<EventValues> {
+    let row = conn
         .prepare_cached(
-            "SELECT trigger, ref_name, pr_number, group_ref FROM run_provenance WHERE run_id = ?1",
+            "SELECT p.trigger, p.ref_name, p.pr_number, p.group_ref, p.old_sha, p.base_sha, q.head_ref,
+                    u.display_name
+             FROM run_provenance p
+             LEFT JOIN pr_deliveries q ON q.delivery_id = p.delivery_id
+             LEFT JOIN memberships m ON m.tenant_id = p.tenant_id AND m.user_id = p.actor_user_id
+             LEFT JOIN users u ON u.id = m.user_id
+             WHERE p.run_id = ?1",
         )?
         .query_row([run.as_bytes()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok(EventRow {
+                trigger: r.get(0)?,
+                ref_name: r.get(1)?,
+                pr_number: r
+                    .get::<_, Option<i64>>(2)?
+                    .and_then(|n| u64::try_from(n).ok()),
+                group_ref: r.get(3)?,
+                old_sha: r.get(4)?,
+                base_sha: r.get(5)?,
+                head_ref: r.get(6)?,
+                actor: r.get(7)?,
+            })
         })
         .optional()?;
-    Ok(match row {
-        Some((trigger, ref_name, number, group_ref)) => EventFacts::of(
-            &trigger,
-            ref_name.as_deref(),
-            number.and_then(|n| u64::try_from(n).ok()),
-            group_ref.as_deref(),
-        ),
-        None => EventFacts::of("manual", None, None, None),
-    })
+    Ok(event_values(row.unwrap_or_else(|| EventRow {
+        trigger: "manual".to_owned(),
+        ..EventRow::default()
+    })))
 }
 
 pub fn cache_trust(
@@ -261,6 +278,20 @@ pub fn may_receive_secrets(conn: &Connection, run: RunId) -> Result<bool> {
     Ok(conn
         .prepare_cached(
             "SELECT p.trigger != 'manual' AND d.authentication IN (1, 2)
+             FROM run_provenance p JOIN webhook_deliveries d ON d.id = p.delivery_id
+             WHERE p.run_id = ?1",
+        )?
+        .query_row([run.as_bytes()], |r| r.get(0))
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// Whether the forge itself signed the event the run was made for, so that its ref and commit are the forge's word. A hook
+/// secret proves only that its holder sent them.
+pub fn signed(conn: &Connection, run: RunId) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT d.authentication = 2
              FROM run_provenance p JOIN webhook_deliveries d ON d.id = p.delivery_id
              WHERE p.run_id = ?1",
         )?
