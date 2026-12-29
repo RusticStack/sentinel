@@ -1385,6 +1385,12 @@ fn prepare(
                     cancel,
                 )?;
                 summary.guest_image = Some(vm.guest_image().clone());
+                if let Some(why) = &vm.start_report().fallback {
+                    add_note(
+                        &mut summary.detail,
+                        &format!("the machine booted cold: {why}"),
+                    );
+                }
                 if let Some(checkout) = &mut checkout {
                     checkout.recheck(workspace.path());
                     vm.note_sources()?;
@@ -1414,6 +1420,12 @@ fn prepare(
                 )?;
                 // The digest the guest ran is the one it was built and checked against.
                 summary.guest_image = Some(vm.guest_image().clone());
+                if let Some(why) = &vm.start_report().fallback {
+                    add_note(
+                        &mut summary.detail,
+                        &format!("the machine booted cold: {why}"),
+                    );
+                }
                 if let Some(checkout) = &mut checkout {
                     checkout.recheck(workspace.path());
                     vm.note_sources()?;
