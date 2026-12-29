@@ -345,3 +345,13 @@ test("backups made more often reach back less far, which asks like fewer of them
   await expect(page.getByText("Saved. It holds from now on.")).toBeVisible();
   expect((await fake("changes")).at(-1).body).toEqual({ backup: { interval_secs: 3600 }, proof: { confirm: "platform", password: "correct horse" } });
 });
+
+test("the service log has what went wrong, how often and since when", async ({ page, fake }) => {
+  await page.goto("/platform/log");
+  const table = page.getByRole("table", { name: "Warnings and errors, newest first" });
+  await expect(table.getByRole("row", { name: /poll_failed/ })).toContainText("118, first");
+  await expect(table.getByRole("row", { name: /github_app_credentials_unreadable/ })).toContainText("Error:");
+  await fake("office", { set: { serviceLog: { started_ms: 1, most: 256, entries: [] } } });
+  await page.reload();
+  await expect(page.getByText("No warnings and no errors since then")).toBeVisible();
+});

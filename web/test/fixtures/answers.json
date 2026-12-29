@@ -2951,6 +2951,25 @@
   },
   {
     "answer": {
+      "entries": [
+        {
+          "event": "poll_failed",
+          "first_ms": 2,
+          "last_ms": 3,
+          "level": "warning",
+          "text": "outcome=refused",
+          "times": 2
+        }
+      ],
+      "most": 256,
+      "started_ms": 1
+    },
+    "module": "administration",
+    "request": "/admin/service-log",
+    "type": "ServiceLog"
+  },
+  {
+    "answer": {
       "allowed_refs": [
         "refs/heads/*"
       ],

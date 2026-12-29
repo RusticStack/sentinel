@@ -519,6 +519,7 @@ fn platform_administration_needs_the_platform_and_privileged_changes_a_step_up()
         "/api/v1/admin/registrations",
         "/api/v1/admin/pools",
         "/api/v1/admin/audit",
+        "/api/v1/admin/service-log",
         "/api/v1/admin/policy",
     ] {
         assert_eq!(get(&f, path, &dana).0, 403, "{path}");

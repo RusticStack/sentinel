@@ -2,6 +2,7 @@
 
 use std::{fs, net::TcpListener, path::Path, sync::Arc, time::Duration};
 
+use sentinel_core::service_log::ServiceLog;
 use sentinel_store::{METADATA_FILE, Store, objects::Objects, settings, space};
 
 use super::{
@@ -68,7 +69,7 @@ impl Checked {
     }
 }
 
-pub fn run(checked: Checked, supervisor: &Supervisor) -> Result<(), Error> {
+pub fn run(checked: Checked, supervisor: &Supervisor, log: Arc<ServiceLog>) -> Result<(), Error> {
     // Both addresses are claimed before the database is opened: a port another program has must not leave a migrated
     // database behind.
     let config = &checked.config;
@@ -77,7 +78,7 @@ pub fn run(checked: Checked, supervisor: &Supervisor) -> Result<(), Error> {
     let link = sentinel_link::controller::bind(config.listen).map_err(cannot(config.listen))?;
     let api = TcpListener::bind(config.api_listen).map_err(cannot(config.api_listen))?;
     supervisor.status("opening the database");
-    let running = start(checked, link, api)?;
+    let running = start(checked, link, api, log)?;
     supervisor.ready("serving");
     let reason = supervisor.wait();
     stop(running)?;
@@ -186,7 +187,12 @@ fn open_data(
     Ok((Arc::new(logs), objects))
 }
 
-fn start(checked: Checked, link: TcpListener, api: TcpListener) -> Result<Running, Error> {
+fn start(
+    checked: Checked,
+    link: TcpListener,
+    api: TcpListener,
+    log: Arc<ServiceLog>,
+) -> Result<Running, Error> {
     let Checked { config, mail } = checked;
     let data_dir = &config.common.data_dir;
     let store = Arc::new(open_store(data_dir)?);
@@ -330,6 +336,7 @@ fn start(checked: Checked, link: TcpListener, api: TcpListener) -> Result<Runnin
             notices_every: None,
             outcomes_every: None,
             sources: Some(sentinel_api::Sources(resolver)),
+            service_log: Some(log),
         },
     )
     .map_err(|error| Error::runtime(format!("cannot start the API: {error}")))?;

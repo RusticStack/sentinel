@@ -29,6 +29,8 @@ For whoever keeps Sentinel running: is it healthy, what to watch, how much it st
 
 Both services write to the journal: `journalctl -u sentinel-server`, `journalctl -u sentinel-worker`. Every line has an `event` that does not change with the wording. `log_format = "json"` and `log_level` are in the [configuration](configuration.md). The log names no secret, no address of a person and no output of a job; job output is on the run's page.
 
+**Platform > Service log** shows the last 256 warnings and errors of the controller without a login on the machine. It is held in memory, so a restart empties it, and it has no lines of the web interface or the workers. It leaves out what `log_level` leaves out, and the setup token.
+
 | Event | Meaning | Do |
 |---|---|---|
 | `service_initialized`, `api_listening`, `link_listening` | The controller is up | |
