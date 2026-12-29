@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Checks on-host.sh against a host: all of a command's output arrives, with its exit code, a run that was ended is no
-# success, and of two worktrees that use a name at once one is refused and the other tests its own files.
+# success, of two worktrees that use a name at once one is refused and the other tests its own files, and a name that is
+# removed takes what it has built with it.
 #
 #   scripts/verify/on-host-test.sh [-H kvm|reference|arm64|local]
 set -euo pipefail
@@ -54,5 +55,9 @@ scripts/verify/on-host.sh "$@" -k $name
 code=0
 wait $! || code=$?
 check "exit code of a run that was ended" $code 143
+run "$@" -f $name 'touch target/on-host-test'
+scripts/verify/on-host.sh "$@" -d $name
+run "$@" -f $name 'ls target/on-host-test 2>/dev/null | wc -l'
+check "build results of a removed name" "$(xargs <"$work/out")" 0
 scripts/verify/on-host.sh "$@" -d $name
 exit $failed
