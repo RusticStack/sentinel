@@ -255,9 +255,9 @@ export function read(state: World, books: Office, { method, parts, query, body, 
     const count = (of: RepositorySummary[]) => ({ failing: of.filter((each) => rank(each) === 0).length, not_failing: of.filter((each) => rank(each) === 1).length, none: of.filter((each) => rank(each) === 2).length, unread: 0 });
     // The controller's marks where a repository stands; here the number of those before it will do.
     const from = Number(query.get("after") ?? 0);
-    const to = from + Math.min(100, Number(query.get("limit") ?? 12));
+    const to = from + Math.min(500, Number(query.get("limit") ?? 12));
     return ok({
-      repositories: found.slice(from, to),
+      repositories: query.get("brief") === "true" ? found.slice(from, to).map(({ results: _, days: __, change_ms: ___, unstarted: ____, ...rest }) => rest as RepositorySummary) : found.slice(from, to),
       total: found.length,
       next: to < found.length ? String(to) : null,
       ...(byStanding ? { standing: count(found), organizations: Object.keys(state.repositories).sort().map((tenant) => ({ tenant, ...count(every.filter(({ repository }) => repository.tenant === tenant)) })) } : null),

@@ -50,6 +50,14 @@ test("a failed run opens at its error: the job, the step and the line", async ({
   await expect(log(page).getByRole("button", { name: /unit tests/ })).toHaveAttribute("aria-expanded", "true");
 });
 
+test("the commit, the branch and the pull request lead to where the source is", async ({ page }) => {
+  await page.goto(summary(FAILED));
+  const change = page.getByRole("complementary", { name: "About this run" }).getByRole("region", { name: "Change" });
+  await expect(change.getByRole("link")).toHaveCount(2);
+  await expect(change.getByRole("link").first()).toHaveAttribute("href", /^https:\/\/github\.com\/acme\/app\/(pull\/\d+|tree\/.+)$|\/commit\/[0-9a-f]{40}$/);
+  await expect(page.getByRole("banner").or(page.locator("header")).getByRole("link", { name: /^[0-9a-f]{7}$/ })).toHaveAttribute("href", /^https:\/\/github\.com\/acme\/app\/commit\/[0-9a-f]{40}$/);
+});
+
 test("the summary holds what there is about the run as a whole", async ({ page }) => {
   await page.goto(summary(FAILED));
   const why = page.getByRole("region", { name: "Why it failed" });
@@ -237,8 +245,12 @@ test("the failed jobs run again together, and the run comes back to life", async
 });
 
 test("one job runs again by itself, from its page and from the timeline", async ({ page, fake }) => {
+  // The only one that failed goes again with the button of the run, and a second one would say the same.
   await page.goto(`/runs/${FAILED}`);
-  await opens(page.getByRole("button", { name: "Run job again" }), page.getByText("test runs again."));
+  await expect(page.getByRole("button", { name: "Run failed jobs again" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Run job again" })).toHaveCount(0);
+  await jobs(page).getByRole("link", { name: /lint/ }).click();
+  await opens(page.getByRole("button", { name: "Run job again" }), page.getByText("lint runs again."));
   await fake("reset");
   await page.goto(summary(FAILED));
   await row(page, /^Failed test/).hover();

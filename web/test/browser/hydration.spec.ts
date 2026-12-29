@@ -68,6 +68,9 @@ const WORLDS: { name: string; pages: string[]; signedIn?: false; prepare?: (fake
   },
 ];
 
+/** Twenty times slower than an idle machine, a page still takes 13 s to be taken over. */
+const BUSY = { timeout: 30_000 };
+
 // The server knows neither the width nor, at the first visit, the zone and the language of the reader.
 test.use({ timezoneId: "Asia/Kolkata", locale: "de-DE" });
 
@@ -77,21 +80,38 @@ for (const viewport of [{ width: 390, height: 844 }, { width: 1440, height: 900 
       test.use({ viewport, signedIn });
       // A page that the browser draws otherwise than the server is an error of the page, which `pageErrors` collects.
       test(`server and browser draw the same at ${viewport.width}: ${name}`, async ({ page, fake }) => {
-        test.setTimeout(180_000);
+        test.setTimeout(600_000);
         await prepare?.(fake);
         for (const address of pages) {
           // Two addresses that differ in the hash alone are one document.
           const answer = await page.goto(address);
           expect(answer!.status(), address).toBe(200);
           expect(new URL(page.url()).pathname, "nothing else was opened").toBe(address.split(/[?#]/)[0]);
-          await expect(page.getByRole("heading", { level: 1 }).first()).toBeVisible();
+          await expect(page.getByRole("heading", { level: 1 }).first(), address).toBeVisible(BUSY);
           // React has taken over everything that can be pressed, and every line of a log. What a job wrote in Markdown stays text.
-          await expect.poll(() => page.evaluate(() => [...document.querySelectorAll("h1, a:not([rel~=nofollow]), button, input, [data-spot]")].filter((each) => !Object.keys(each).some((key) => key.startsWith("__react"))).map((each) => each.outerHTML.slice(0, 200))), { message: address }).toEqual([]);
+          await expect.poll(() => page.evaluate(() => [...document.querySelectorAll("h1, a:not([rel~=nofollow]), button, input, [data-spot]")].filter((each) => !Object.keys(each).some((key) => key.startsWith("__react"))).map((each) => each.outerHTML.slice(0, 200))), { message: address, ...BUSY }).toEqual([]);
         }
       });
     });
   }
 }
+
+test("a page that is taken over late counts from the time it was drawn at", async ({ page }) => {
+  // The script of the page finds five seconds gone, in which a job begins to be one that waits.
+  await page.addInitScript(() => {
+    const [now, since] = [Date.now, performance.now.bind(performance)];
+    Date.now = () => now() + 5000;
+    performance.now = () => since() + 5000;
+  });
+  await page.goto("/account");
+  const run = await page.evaluate(async () => {
+    const { csrf } = await (await fetch("/api/v1/me")).json();
+    const body = JSON.stringify({ name: "deploy", source: { sha: "41f0c2e9".repeat(5), ref: "refs/heads/main" }, inputs: {} });
+    return (await (await fetch("/api/v1/tenants/acme/repos/app/runs", { method: "POST", headers: { "content-type": "application/json", "x-sentinel-csrf": csrf }, body })).json()).id as string;
+  });
+  await page.goto(`/runs/${run}/summary`);
+  await expect(page.getByRole("region", { name: "Why build waits" })).toBeVisible();
+});
 
 test("no page is missing above", () => {
   const app = path.join(import.meta.dirname, "../../src/app");

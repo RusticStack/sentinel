@@ -660,6 +660,10 @@ fn an_administrator_reads_and_replaces_a_workers_host_policy_and_requests_its_un
     assert_eq!(body["reported"]["cpu_millis"], 16_000);
     assert_eq!(body["effective"]["cpu_millis"], 4000);
     assert_eq!(body["effective"]["memory_bytes"], 64u64 << 30);
+    assert_eq!(
+        body["usual_job"]["cpu_millis"], 2000,
+        "a job that names none"
+    );
     // Nothing is running, so nothing is reserved and the host is within its cap.
     assert_eq!(body["reserved"]["cpu_millis"], 0);
     assert_eq!(body["over_cap"]["over"], false);

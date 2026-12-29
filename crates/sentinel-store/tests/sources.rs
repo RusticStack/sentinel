@@ -566,3 +566,47 @@ fn a_source_manifest_row_is_bounded_and_names_a_commit() {
     tx.commit().unwrap();
     assert!(sources::manifest(&f.conn, tenant, run).unwrap().is_empty());
 }
+
+#[test]
+fn a_repository_has_a_page_only_where_the_server_is_known() {
+    use sources::{Forge, WebPage};
+    let page = |remote| WebPage::of(remote).map(|page| (page.forge, page.url));
+    let at = |forge, url: &str| Some((forge, url.to_owned()));
+    assert_eq!(
+        page("https://github.com/acme/app.git"),
+        at(Forge::GitHub, "https://github.com/acme/app")
+    );
+    assert_eq!(
+        page("ssh://git@github.com/acme/app.git"),
+        at(Forge::GitHub, "https://github.com/acme/app")
+    );
+    assert_eq!(
+        page("https://gitlab.com/acme/tools/app"),
+        at(Forge::GitLab, "https://gitlab.com/acme/tools/app")
+    );
+    assert_eq!(
+        page("https://codeberg.org/acme/app.git"),
+        at(Forge::Gitea, "https://codeberg.org/acme/app")
+    );
+    for unknown in [
+        "https://git.example/acme/app.git",
+        "https://github.com.example/acme/app.git",
+        "https://github.com:8443/acme/app.git",
+        "https://github.com/acme/app/more",
+        "https://github.com/app.git",
+    ] {
+        assert_eq!(page(unknown), None, "{unknown}");
+    }
+}
+
+#[test]
+fn a_run_names_the_page_of_its_source_as_it_is_bound() {
+    let mut f = fixture();
+    assert_eq!(sources::web_page(&f.conn, f.repo).unwrap(), None);
+    bind(&mut f, 0).unwrap();
+    assert_eq!(
+        sources::web_page(&f.conn, f.repo).unwrap(),
+        None,
+        "a server of one's own does not say what it runs"
+    );
+}
