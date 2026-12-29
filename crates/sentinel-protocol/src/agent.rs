@@ -13,7 +13,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Bumped on any change to these types; the agent states its own in [`Reply::Ready`].
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 
 /// The word on the guest's kernel command line that says its third drive has a Docker engine, which the agent starts.
 pub const ENGINE_ARG: &str = "sentinel.engine";
@@ -113,6 +113,16 @@ pub enum Request {
     /// `Failed` when the guest kernel has no memory cgroups. Version 3.
     MemoryLimit {
         bytes: u64,
+    },
+    /// Notes how everything below `root`, an absolute guest path, looks now, so that `Touched` can tell what was written
+    /// since. Answers `Done` or `Failed`. Before the first step: a change that came earlier is not seen.
+    Note {
+        root: String,
+    },
+    /// Sends back, as `Data` frames ended by `End`, the path below `root` of everything noted there that has been written,
+    /// replaced or removed since, each ended by a NUL byte; that of `root` itself is empty. `Failed` when nothing was noted.
+    Touched {
+        root: String,
     },
 }
 

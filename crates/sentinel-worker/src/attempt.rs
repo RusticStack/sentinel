@@ -1249,9 +1249,7 @@ fn prepare(
             job.runtime.overlays && matches!(isolation, Isolation::Container),
             cancel,
         );
-        if matches!(isolation, Isolation::Container) {
-            checkout = date_sources(&job.caches, workspace.path());
-        }
+        checkout = date_sources(&job.caches, workspace.path());
         renew_sources(
             &job.caches,
             workspace.path(),
@@ -1359,6 +1357,10 @@ fn prepare(
                 )?;
                 // The digest the guest ran is the one it was built and checked against.
                 summary.guest_image = Some(vm.guest_image().clone());
+                if let Some(checkout) = &mut checkout {
+                    checkout.recheck(workspace.path());
+                    vm.note_sources()?;
+                }
                 Sandbox::Vm(Box::new(vm))
             }
         };
@@ -2613,7 +2615,7 @@ struct PreparedExecution {
     outputs: Option<OutputExchange>,
     /// Absent for a microVM.
     summaries: Option<SummaryDirectory>,
-    /// Kept when the job declares a compiler cache and builds in this very checkout.
+    /// Kept when the job declares a compiler cache.
     checkout: Option<Checkout>,
 }
 
@@ -2673,6 +2675,11 @@ fn settle(
     {
         report.cleanup_failed(job.attempt, "sandbox", &error.to_string());
     }
+    // Asked before the guest stops. Without an answer every source counts as new.
+    let touched = sandbox
+        .as_ref()
+        .filter(|_| keeps_caches && sources.is_some())
+        .and_then(Sandbox::touched_sources);
     let synced = match &sandbox {
         Some(sandbox) if keeps_caches => {
             bring_caches(job, verdict, report, sandbox, workspace.path(), cancel)
@@ -2684,7 +2691,14 @@ fn settle(
     let sealed = if synced {
         let sources = sources
             .filter(|_| cache_worthy(verdict, Class::Compiler))
-            .map(|checkout| checkout.finish(workspace.path()));
+            .and_then(|checkout| match touched {
+                None => Some(checkout.finish(workspace.path())),
+                Some(names) => {
+                    let names = names.ok()?;
+                    let names = names.split(|byte| *byte == 0);
+                    Some(checkout.finish_without(&names.collect()))
+                }
+            });
         publish_caches(root, job, verdict, sources, report, cancel)
     } else {
         Vec::new()

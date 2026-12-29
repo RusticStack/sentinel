@@ -1200,6 +1200,7 @@ dependencies = [
  "libc",
  "sentinel-protocol",
  "tar",
+ "tempfile",
 ]
 
 [[package]]

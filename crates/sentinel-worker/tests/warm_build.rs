@@ -230,9 +230,7 @@ fn a_cached_cargo_build_runs_the_program_the_sources_say() {
 
     let unchanged = run(&first);
     assert!(unchanged.contains("program says old"), "{unchanged}");
-    if !isolation::microvm() {
-        assert!(!unchanged.contains("Compiling"), "{unchanged}");
-    }
+    assert!(!unchanged.contains("Compiling"), "{unchanged}");
 
     let edited = commit(
         &origin,
@@ -249,6 +247,70 @@ fn a_cached_cargo_build_runs_the_program_the_sources_say() {
     );
     let back = run(&reverted);
     assert!(back.contains("program says old"), "{back}");
+}
+
+/// The first job builds from a source it changed itself, and hides that from the file's own time.
+const PATCHING_PIPELINE: &str = r#"
+schema: 1
+on: [push]
+jobs:
+  build:
+    image: docker.io/library/rust:1-alpine
+    resources: { cpu: 2, memory: 1GiB }
+    timeout: 10m
+    cache:
+      - { name: target, class: compiler, key: "cc-${{ hash_files('Cargo.toml') }}", paths: [target] }
+    steps:
+      - id: patch
+        run: |
+          [ ! -e target/patched ] || exit 0
+          mkdir -p target
+          touch target/patched
+          sed -i s/committed/patched/ src/main.rs
+          touch -r Cargo.toml src/main.rs
+      - { id: run, run: cargo run --offline }
+"#;
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn a_source_that_the_job_before_changed_is_built_again_as_it_was_committed() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let (origin, worker) = (temp.path().join("origin"), temp.path().join("worker"));
+    let sha = commit(
+        &origin,
+        &[
+            (".gitignore", "target/\n"),
+            (
+                "Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+            ),
+            (
+                "Cargo.lock",
+                "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "src/main.rs",
+                "fn main() { println!(\"says committed\"); }\n",
+            ),
+        ],
+    );
+    let recipe = Recipe {
+        digest: DIGEST,
+        pipeline: PATCHING_PIPELINE,
+        hold: None,
+    };
+    let repo = RepoId::new();
+    let run = || build(&recipe, &worker, &origin, &sha, repo);
+    let first = run();
+    assert!(first.contains("says patched"), "{first}");
+    let second = run();
+    assert!(second.contains("says committed"), "{second}");
+    let third = run();
+    assert!(
+        third.contains("says committed") && !third.contains("Compiling"),
+        "{third}"
+    );
 }
 
 const GO_DIGEST: &str = "sha256:af1bfc2614ebb1dbd31af514b78740fd678850e76498762b425ecee4c5c6ea80";
@@ -322,11 +384,9 @@ fn a_cached_go_test_is_run_again_when_anything_it_read_changed() {
         cold.contains("word=one entries=1") && !cached(&cold),
         "{cold}"
     );
-    // The host cannot see whether a job in a microVM changed a source, so there every checkout is new.
-    let kept = !isolation::microvm();
     let same = run(&first);
     assert!(
-        same.contains("word=one entries=1") && cached(&same) == kept,
+        same.contains("word=one entries=1") && cached(&same),
         "{same}"
     );
 
@@ -351,7 +411,7 @@ fn a_cached_go_test_is_run_again_when_anything_it_read_changed() {
     let before = run(&settled);
     let again = run(&settled);
     assert!(
-        again.contains("entries=2") && cached(&again) == kept,
+        again.contains("entries=2") && cached(&again),
         "{before}\n{again}"
     );
 }
@@ -385,7 +445,7 @@ out/%.o: src/%
 /// The property behind every tool that compares times: after any sequence of commits, building over the last job's
 /// output gives what a clean build of the same commit would.
 #[test]
-#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn a_build_over_a_cache_is_the_build_of_the_sources_whatever_changed() {
     isolation::require();
     let temp = tempfile::tempdir().unwrap();

@@ -3,7 +3,7 @@
 //! output was built from gets the time it had then; every other file is made newer than anything restored, which may be
 //! younger than the checkout. A directory counts as one more thing a tool may have looked at: it gets its old time only when
 //! what the checkout put in it is the same, file for file, and nothing else had touched it by the end of the job that
-//! recorded it. Only container jobs can use this: a microVM changes its own copy of the files.
+//! recorded it. A microVM changes its own copy of the files, so there the agent says what the job touched.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -46,7 +46,8 @@ impl Stamp {
 struct Tracked {
     path: Range<usize>,
     id: [u8; 20],
-    stamp: Stamp,
+    /// `None` once something other than the checkout has written it.
+    stamp: Option<Stamp>,
     /// Where its directory is in `Checkout::dirs`.
     dir: usize,
     /// It has the time it had when what is restored was built from it.
@@ -131,11 +132,11 @@ impl Checkout {
                     id,
                     dir,
                     unchanged: false,
-                    stamp: Stamp {
+                    stamp: Some(Stamp {
                         ctime: (word(at)?.into(), word(at + 4)?.into()),
                         mtime: (word(at + 8)?.into(), word(at + 12)?.into()),
                         size: word(at + 36)?.into(),
-                    },
+                    }),
                 });
             }
             // Entries are padded with one to eight NUL bytes to a multiple of eight.
@@ -204,11 +205,11 @@ impl Checkout {
             let tracked = &self.files[file];
             let path = workspace.join(self.path(&tracked.path));
             if tracked.unchanged
-                || !fs::symlink_metadata(&path).is_ok_and(|m| Stamp::of(&m) == tracked.stamp)
+                || !fs::symlink_metadata(&path).is_ok_and(|m| Some(Stamp::of(&m)) == tracked.stamp)
             {
                 continue;
             }
-            self.files[file].stamp = renew(&path, at)?;
+            self.files[file].stamp = Some(renew(&path, at)?);
         }
         for dir in 0..self.dirs.len() {
             let path = workspace.join(self.path(&self.dirs[dir].path));
@@ -236,7 +237,9 @@ impl Checkout {
             return false;
         };
         // A cache or a handoff may have replaced it since the checkout.
-        if open.metadata().map(|m| Stamp::of(&m)).ok() != Some(file.stamp)
+        if !open
+            .metadata()
+            .is_ok_and(|m| Some(Stamp::of(&m)) == file.stamp)
             || open.set_modified(time).is_err()
         {
             return false;
@@ -244,42 +247,53 @@ impl Checkout {
         let Ok(meta) = open.metadata() else {
             return false;
         };
-        self.files[at].stamp = Stamp::of(&meta);
+        self.files[at].stamp = Some(Stamp::of(&meta));
         self.files[at].unchanged = true;
         true
     }
 
-    /// What the job's outputs were built from. What was written since matches no later checkout.
-    pub(crate) fn finish(self, workspace: &Path) -> Sources {
-        let now = |path| {
-            fs::symlink_metadata(workspace.join(self.path(path)))
+    /// Forgets what something else has written since it was looked at last.
+    pub(crate) fn recheck(&mut self, workspace: &Path) {
+        let now = |index: &[u8], path: &Range<usize>| {
+            let path: &std::ffi::OsStr =
+                std::os::unix::ffi::OsStrExt::from_bytes(&index[path.clone()]);
+            fs::symlink_metadata(workspace.join(path))
                 .map(|meta| Stamp::of(&meta))
                 .ok()
         };
-        let files = self
-            .files
-            .iter()
-            .map(|file| match now(&file.path) {
-                Some(stamp) if stamp == file.stamp => Source {
-                    id: file.id,
-                    mtime: stamp.mtime_ns(),
-                },
-                _ => Source::default(),
-            })
-            .collect();
-        let dirs = self
-            .dirs
-            .iter()
-            .map(|dir| {
-                dir.stamp
-                    .filter(|then| now(&dir.path) == Some(*then))
-                    .map(|then| then.mtime_ns())
-            })
-            .collect();
+        for file in &mut self.files {
+            file.stamp = file
+                .stamp
+                .filter(|then| now(&self.index, &file.path) == Some(*then));
+        }
+        for dir in &mut self.dirs {
+            dir.stamp = dir
+                .stamp
+                .filter(|then| now(&self.index, &dir.path) == Some(*then));
+        }
+    }
+
+    /// What the job's outputs were built from. What was written since matches no later checkout.
+    pub(crate) fn finish(mut self, workspace: &Path) -> Sources {
+        self.recheck(workspace);
+        self.finish_without(&HashSet::new())
+    }
+
+    /// The same for a job that had a copy of the workspace, which `recheck` saw as it was sent: `touched` names what is
+    /// no longer in that copy as it arrived, the workspace itself by the empty name.
+    pub(crate) fn finish_without(self, touched: &HashSet<&[u8]>) -> Sources {
+        let kept = |path: &Range<usize>, stamp: Option<Stamp>| {
+            let mtime = stamp?.mtime_ns();
+            (!touched.contains(&self.index[path.clone()])).then_some(mtime)
+        };
+        let files = self.files.iter().map(|file| {
+            kept(&file.path, file.stamp).map_or_default(|mtime| Source { id: file.id, mtime })
+        });
+        let dirs = self.dirs.iter().map(|dir| kept(&dir.path, dir.stamp));
         Sources {
             tree: self.tree,
-            files,
-            dirs,
+            files: files.collect(),
+            dirs: dirs.collect(),
         }
     }
 }
@@ -445,6 +459,26 @@ mod tests {
         Checkout::read(&third).unwrap().date(&third, &[&again]);
         for rel in [same, "src/lib.rs", "src/main.rs"] {
             assert_eq!(mtime(&third, rel), mtime(&second, rel), "{rel}");
+        }
+    }
+
+    #[test]
+    fn what_a_guest_touched_in_its_copy_stays_new() {
+        let repo = Repo::new();
+        let first = repo.checkout("first");
+        let mut built = Checkout::read(&first).unwrap();
+        built.date(&first, &[]);
+        // Replaced on the host before the copy was made.
+        fs::write(first.join("src/lib.rs"), "two").unwrap();
+        built.recheck(&first);
+        let touched: HashSet<&[u8]> = [&b"src/main.rs"[..], b"src", b"src/not-tracked"].into();
+        let built = built.finish_without(&touched);
+        let second = repo.checkout("second");
+        Checkout::read(&second).unwrap().date(&second, &[&built]);
+        let same = "a-name-as-long-as-the-padding-needs/x";
+        assert_eq!(mtime(&second, same), mtime(&first, same));
+        for rel in ["src/lib.rs", "src/main.rs", "src"] {
+            assert!(mtime(&second, rel) > mtime(&first, same), "{rel} is new");
         }
     }
 

@@ -1028,6 +1028,21 @@ impl Client {
         }
     }
 
+    /// What was written below `guest_root` since [`Request::Note`], as NUL-ended paths; at most `max` bytes of them.
+    fn touched(&self, guest_root: &str, max: usize) -> Result<Vec<u8>> {
+        let request = Request::Touched {
+            root: guest_root.to_owned(),
+        };
+        self.receive(guest_root, &request, |stream| {
+            let mut names = Vec::new();
+            stream.take(max as u64 + 1).read_to_end(&mut names)?;
+            if names.len() > max || names.last().is_some_and(|last| *last != 0) {
+                return Err(io::Error::other("not a list of names"));
+            }
+            Ok(names)
+        })
+    }
+
     /// Streams a host directory into the guest as a tar archive under `guest_root`.
     fn put_dir(&self, host: &Path, guest_root: &str, skip: &[&str]) -> Result<()> {
         self.put(guest_root, |packer| {
@@ -1105,10 +1120,21 @@ impl Client {
         paths: Vec<String>,
         read: impl FnOnce(&mut DataIn<'_>) -> io::Result<T>,
     ) -> Result<T> {
-        self.send(&Request::Get {
+        let request = Request::Get {
             root: guest_root.to_owned(),
             paths,
-        })?;
+        };
+        self.receive(guest_root, &request, read)
+    }
+
+    /// Sends a request that a stream answers and hands that to `read`.
+    fn receive<T>(
+        &self,
+        guest_root: &str,
+        request: &Request,
+        read: impl FnOnce(&mut DataIn<'_>) -> io::Result<T>,
+    ) -> Result<T> {
+        self.send(request)?;
         let replies = self
             .replies
             .lock()
@@ -1126,7 +1152,7 @@ impl Client {
             self.close();
         }
         if let Some(message) = input.failed {
-            return Err(Error::Runtime(format!("get {guest_root}: {message}")));
+            return Err(Error::Runtime(format!("{guest_root}: {message}")));
         }
         outcome.map_err(Error::Io)
     }
@@ -1266,6 +1292,9 @@ fn stream_budget(scratch_bytes: u64) -> u64 {
         .saturating_add(scratch_bytes / 8 * 3)
         .saturating_add(STREAM_SLACK)
 }
+
+/// The names a guest may list as touched; past it every source counts as new.
+const MAX_TOUCHED_BYTES: usize = 64 << 20;
 
 const STREAM_EXCEEDED: &str = "the guest streamed more than its declared disk";
 
@@ -2243,6 +2272,21 @@ impl Vm {
         let patterns: Vec<&str> = workspace_paths.iter().map(String::as_str).collect();
         self.pull_workspace(workspace, &patterns)?;
         Ok(ended)
+    }
+
+    /// Has the guest note how its workspace looks, for [`Vm::touched_sources`]. Before the first step.
+    pub fn note_sources(&self) -> Result<()> {
+        self.client.send(&Request::Note {
+            root: guest_path(WORKSPACE_MOUNT),
+        })?;
+        self.client.expect_done("note")
+    }
+
+    /// The paths in the workspace, each ended by a NUL byte, that the job has written since. The word of a guest: a false
+    /// one can only spoil what its own tenant's next build is given.
+    pub fn touched_sources(&self) -> Result<Vec<u8>> {
+        self.client
+            .touched(&guest_path(WORKSPACE_MOUNT), MAX_TOUCHED_BYTES)
     }
 
     /// Replaces the host's copy of each of `caches` by the guest's, so that a file the job deleted is gone.

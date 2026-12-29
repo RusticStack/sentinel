@@ -24,6 +24,7 @@ use sentinel_protocol::{
 };
 
 mod engine;
+mod touched;
 
 /// The job's root: the image under the overlay. Steps are chrooted here.
 const JOB_ROOT: &str = "/job";
@@ -576,8 +577,35 @@ fn serve(conn: File, children: &Arc<Mutex<Children>>) -> io::Result<()> {
             kernel: kernel.trim().to_owned(),
         },
     )?;
+    let mut noted = HashMap::new();
     while let Some(request) = agent::read::<Request>(&mut reader)? {
         match request {
+            Request::Note { root } => {
+                let reply = match touched::Noted::take(Path::new(&root)) {
+                    Ok(now) => {
+                        noted.insert(root, now);
+                        Reply::Done
+                    }
+                    Err(e) => Reply::Failed {
+                        message: format!("note {root}: {e}"),
+                    },
+                };
+                send(&writer, &reply)?;
+            }
+            Request::Touched { root } => {
+                let Some(before) = noted.get(&root) else {
+                    let message = format!("touched {root}: nothing was noted");
+                    send(&writer, &Reply::Failed { message })?;
+                    continue;
+                };
+                let mut out = DataOut {
+                    writer: &writer,
+                    buf: Vec::with_capacity(agent::CHUNK),
+                };
+                before.write_touched(Path::new(&root), &mut out)?;
+                out.flush()?;
+                send(&writer, &Reply::End)?;
+            }
             Request::Put { root } => {
                 let reply = match put(&mut reader, &root) {
                     Ok(()) => Reply::Done,
