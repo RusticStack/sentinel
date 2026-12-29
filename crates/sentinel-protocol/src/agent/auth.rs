@@ -20,7 +20,8 @@ fn refused(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, why)
 }
 
-fn random() -> io::Result<Key> {
+/// 32 bytes nobody can guess: a new key, or the number one end contributes to a proof.
+pub fn random() -> io::Result<Key> {
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes).map_err(io::Error::other)?;
     Ok(bytes)

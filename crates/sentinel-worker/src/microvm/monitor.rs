@@ -13,7 +13,7 @@ use std::{
 use super::{
     CONTROL_TIMEOUT, CPU_CONFIG, GUEST_CID, JAIL_API, JAIL_CPU_CONFIG, JAIL_ENGINE, JAIL_IMAGE,
     JAIL_INITRD, JAIL_KERNEL, JAIL_SCRATCH, JAIL_SNAPSHOT, JAIL_VSOCK, RESTORE_TIMEOUT,
-    SNAPSHOT_TIMEOUT, fcapi, net,
+    SNAPSHOT_TIMEOUT, System, fcapi, net,
     snapshot::{self, Shape},
 };
 use crate::Result;
@@ -41,6 +41,15 @@ impl Monitor {
         match self {
             Monitor::Firecracker(_) => "firecracker",
             Monitor::CloudHypervisor(_) => "cloud-hypervisor",
+        }
+    }
+
+    /// The devices it opens, beside `/dev/kvm` and the one a network needs.
+    pub(super) fn devices(&self) -> &'static [&'static str] {
+        match self {
+            Monitor::Firecracker(_) => &[],
+            // What its guests' source of random numbers reads.
+            Monitor::CloudHypervisor(_) => &["/dev/urandom"],
         }
     }
 
@@ -74,10 +83,7 @@ impl Monitor {
                 )?;
                 strings(&["--api-sock", JAIL_API, "--config-file", JAIL_CONFIG])
             }
-            Monitor::CloudHypervisor(_) => {
-                net::allow_random(dir)?;
-                cloud_hypervisor_args(shape, &self.boot_args(shape))
-            }
+            Monitor::CloudHypervisor(_) => cloud_hypervisor_args(shape, &self.boot_args(shape)),
         };
         Ok(args)
     }
@@ -120,15 +126,14 @@ impl Monitor {
         }
     }
 
-    /// Prepares `dir` for a restore, and returns the arguments of a program that waits for [`Self::load`].
-    pub(super) fn wait(&self, dir: &Path) -> io::Result<Vec<OsString>> {
+    /// The arguments of a program that waits for [`Self::load`].
+    pub(super) fn wait(&self) -> Vec<OsString> {
         match self {
-            Monitor::Firecracker(_) => Ok(strings(&["--api-sock", JAIL_API])),
+            Monitor::Firecracker(_) => strings(&["--api-sock", JAIL_API]),
             Monitor::CloudHypervisor(_) => {
-                net::allow_random(dir)?;
                 let mut args = strings(&["--api-socket", JAIL_API]);
                 args.extend(ends_with_the_guest());
-                Ok(args)
+                args
             }
         }
     }
@@ -207,24 +212,41 @@ fn ends_with_the_guest() -> Vec<OsString> {
 
 /// The same machine for Cloud Hypervisor. What it would add by itself is switched off or harmless: a console, and a source
 /// of random numbers that reads the host's.
+///
+/// Windows finds its firmware where a Linux guest has its kernel, and its disk where a Linux guest has its scratch disk.
 fn cloud_hypervisor_args(shape: &Shape, boot_args: &str) -> Vec<OsString> {
-    let mut args = strings(&["--api-socket", JAIL_API, "--kernel", JAIL_KERNEL]);
+    let windows = shape.system == System::Windows;
+    let mut args = strings(&["--api-socket", JAIL_API]);
     let mut add = |name: &str, value: String| args.extend([name.into(), value.into()]);
-    add("--initramfs", JAIL_INITRD.into());
-    add("--cmdline", boot_args.into());
-    // Without `nested=off` the guest would see the hardware's virtualization.
-    add("--cpus", format!("boot={},nested=off", shape.vcpus));
+    if windows {
+        add("--firmware", JAIL_KERNEL.into());
+    } else {
+        add("--kernel", JAIL_KERNEL.into());
+        add("--initramfs", JAIL_INITRD.into());
+        add("--cmdline", boot_args.into());
+        add("--vsock", format!("cid={GUEST_CID},socket={JAIL_VSOCK}"));
+    }
+    // Without `nested=off` the guest would see the hardware's virtualization. Windows keeps its time and its spin locks by
+    // the interfaces of Hyper-V.
+    let hyperv = if windows { ",kvm_hyperv=on" } else { "" };
+    add("--cpus", format!("boot={},nested=off{hyperv}", shape.vcpus));
     add("--memory", format!("size={}M", shape.mib));
     add("--serial", "tty".into());
     add("--console", "off".into());
     add("--rng", "src=/dev/urandom".into());
-    add("--vsock", format!("cid={GUEST_CID},socket={JAIL_VSOCK}"));
     if shape.net {
         add("--net", format!("tap={},mac={}", net::TAP, net::GUEST_MAC));
     }
     args.extend(ends_with_the_guest());
     // One option with several values, in the order in which the guest names its disks.
     args.push("--disk".into());
+    if windows {
+        // More queues than one do not work with files below the disk.
+        args.push(
+            format!("path={JAIL_SCRATCH},image_type=qcow2,backing_files=on,num_queues=1").into(),
+        );
+        return args;
+    }
     args.push(format!("path={JAIL_IMAGE},readonly=on,image_type=raw").into());
     args.push(format!("path={JAIL_SCRATCH},image_type=raw").into());
     if shape.engine {
@@ -249,6 +271,7 @@ mod tests {
     #[test]
     fn the_guest_is_given_no_way_to_nest_virtualization() {
         let mut shape = Shape {
+            system: System::Linux,
             vcpus: 2,
             mib: 512,
             scratch_bytes: 1 << 30,
@@ -337,6 +360,7 @@ mod tests {
     #[test]
     fn cloud_hypervisor_gets_the_same_machine() {
         let mut shape = Shape {
+            system: System::Linux,
             vcpus: 2,
             mib: 512,
             scratch_bytes: 1 << 30,
@@ -392,5 +416,25 @@ mod tests {
                 .unwrap()
                 .starts_with("path=/engine.ext4,readonly=on")
         );
+
+        shape.system = System::Windows;
+        shape.engine = false;
+        let windows = args(&shape);
+        assert_eq!(
+            names(&windows),
+            [
+                "--api-socket",
+                "--console",
+                "--cpus",
+                "--disk",
+                "--firmware",
+                "--guest-reset-action",
+                "--memory",
+                "--net",
+                "--rng",
+                "--serial"
+            ]
+        );
+        assert!(windows.contains(&"boot=2,nested=off,kvm_hyperv=on".to_owned()));
     }
 }

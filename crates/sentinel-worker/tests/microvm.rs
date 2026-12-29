@@ -48,6 +48,14 @@ fn setup() -> Setup {
     setup
 }
 
+/// The names of a snapshot's files: the state and the memory.
+fn saved(setup: &Setup) -> (&'static str, &'static str) {
+    match setup.monitor {
+        microvm::Monitor::Firecracker(_) => ("state", "mem"),
+        microvm::Monitor::CloudHypervisor(_) => ("state.json", "memory-ranges"),
+    }
+}
+
 fn pull() {
     // The image is pinned by digest, so a copy in the store is the image: the registry is asked only once.
     let present = std::process::Command::new("podman")
@@ -1432,10 +1440,8 @@ fn a_snapshot_that_cannot_be_restored_falls_back_to_a_cold_boot_and_is_rebuilt()
     first.destroy().unwrap();
     let snap = snapshots(root.path()).remove(0);
     // Damage the saved VM state in a way the marker and the sizes do not show.
-    let state = match &setup.monitor {
-        microvm::Monitor::Firecracker(_) => snap.join("state"),
-        microvm::Monitor::CloudHypervisor(_) => snap.join("state.json"),
-    };
+    let (state, _) = saved(&setup);
+    let state = snap.join(state);
     let len = fs::metadata(&state).unwrap().len() as usize;
     fs::write(&state, vec![0xA5u8; len]).unwrap();
 
@@ -1577,8 +1583,11 @@ fn digest_of(path: &std::path::Path) -> String {
 }
 
 /// The files that make a snapshot and what is in them.
-fn snapshot_digests(snapshot: &std::path::Path) -> Vec<(&'static str, String)> {
-    ["state", "mem", "scratch.ext4"]
+fn snapshot_digests(
+    files: [&'static str; 3],
+    snapshot: &std::path::Path,
+) -> Vec<(&'static str, String)> {
+    files
         .into_iter()
         .map(|file| (file, digest_of(&snapshot.join(file))))
         .collect()
@@ -1595,7 +1604,9 @@ fn two_restored_attempts_share_no_writable_state_and_no_secrets() {
     let (a_id, a) = start_net(root.path(), &setup, wa.path(), Network::None);
     assert_eq!(a.start_report().mode, microvm::Start::Restored);
     let snapshot = snapshots(root.path()).remove(0);
-    let pristine = snapshot_digests(&snapshot);
+    let (state, memory) = saved(&setup);
+    let parts = [state, memory, "scratch.ext4"];
+    let pristine = snapshot_digests(parts, &snapshot);
     let (b_id, b) = start_net(root.path(), &setup, wb.path(), Network::None);
     assert_eq!(b.start_report().mode, microvm::Start::Restored);
     assert!(!b.start_report().snapshot_built && b.start_report().fallback.is_none());
@@ -1679,8 +1690,8 @@ fn two_restored_attempts_share_no_writable_state_and_no_secrets() {
 
     // While A still holds the secret in its memory, the snapshot's files are what they were: the guest memory
     // is a private mapping, so no page A dirtied went back to the file, and the disk A writes is a clone.
-    assert_eq!(snapshot_digests(&snapshot), pristine);
-    for file in ["state", "mem", "scratch.ext4"] {
+    assert_eq!(snapshot_digests(parts, &snapshot), pristine);
+    for file in parts {
         assert!(
             !file_holds(&snapshot.join(file), secret.as_bytes()),
             "A's secret is in the snapshot's {file}"
@@ -1708,7 +1719,7 @@ fn two_restored_attempts_share_no_writable_state_and_no_secrets() {
         .unwrap();
     assert_eq!(text(&fresh.stdout), "clean", "{}", text(&fresh.stderr));
     c.destroy().unwrap();
-    assert_eq!(snapshot_digests(&snapshot), pristine);
+    assert_eq!(snapshot_digests(parts, &snapshot), pristine);
     nothing_left(root.path(), &[a_id, b_id, c_id]);
 }
 

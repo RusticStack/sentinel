@@ -17,6 +17,7 @@
 
 use std::{
     collections::BTreeSet,
+    ffi::OsStr,
     fmt::Write as _,
     fs, io,
     net::{Ipv4Addr, SocketAddr},
@@ -103,6 +104,10 @@ pub struct Guard {
 pub struct Policy {
     nets: BTreeSet<(u32, u8)>,
     endpoints: BTreeSet<(u32, u16)>,
+    /// The worker reaches the guest's agent over this network and not over vsock.
+    agent: bool,
+    /// Whether the guest gets out at all.
+    egress: bool,
 }
 
 impl Policy {
@@ -112,6 +117,24 @@ impl Policy {
         Policy {
             nets: denied_nets(host_addresses, [VM_NET]),
             endpoints: denied_endpoints(guard),
+            agent: false,
+            egress: true,
+        }
+    }
+
+    /// Lets the answers of the guest's agent in, and still nothing that the guest begins.
+    pub fn with_agent(self) -> Policy {
+        Policy {
+            agent: true,
+            ..self
+        }
+    }
+
+    /// A network that leads nowhere: for a guest without egress whose agent is on it.
+    pub fn without_egress(self) -> Policy {
+        Policy {
+            egress: false,
+            ..self
         }
     }
 
@@ -151,6 +174,13 @@ impl Policy {
             out,
             "\t\ttype filter hook input priority filter; policy accept;"
         );
+        if self.agent {
+            let _ = writeln!(
+                out,
+                "\t\tiifname \"{TAP}\" ip saddr {GUEST} tcp sport {} ct state established ct direction reply accept",
+                sentinel_protocol::agent::PORT
+            );
+        }
         let _ = writeln!(out, "\t\tiifname \"{TAP}\" drop");
         let _ = writeln!(out, "\t}}");
         // Forwarding is closed unless a rule below opens it, and the guest speaks only as its own address.
@@ -159,21 +189,23 @@ impl Policy {
             out,
             "\t\ttype filter hook forward priority filter; policy drop;"
         );
-        let _ = writeln!(out, "\t\tct state established,related accept");
-        let _ = writeln!(
-            out,
-            "\t\tiifname \"{TAP}\" ip saddr {GUEST} ip daddr {DNS} meta l4proto {{ udp, tcp }} th dport 53 accept"
-        );
-        // The first verdict ends the chain, so the refusals have to come before the accept that lets the rest out.
-        let _ = writeln!(out, "\t\tiifname \"{TAP}\" ip daddr @denied_nets drop");
-        let _ = writeln!(
-            out,
-            "\t\tiifname \"{TAP}\" ip daddr . th dport @denied_endpoints drop"
-        );
-        let _ = writeln!(
-            out,
-            "\t\tiifname \"{TAP}\" oifname != \"{TAP}\" ip saddr {GUEST} accept"
-        );
+        if self.egress {
+            let _ = writeln!(out, "\t\tct state established,related accept");
+            let _ = writeln!(
+                out,
+                "\t\tiifname \"{TAP}\" ip saddr {GUEST} ip daddr {DNS} meta l4proto {{ udp, tcp }} th dport 53 accept"
+            );
+            // The first verdict ends the chain, so the refusals have to come before the accept that lets the rest out.
+            let _ = writeln!(out, "\t\tiifname \"{TAP}\" ip daddr @denied_nets drop");
+            let _ = writeln!(
+                out,
+                "\t\tiifname \"{TAP}\" ip daddr . th dport @denied_endpoints drop"
+            );
+            let _ = writeln!(
+                out,
+                "\t\tiifname \"{TAP}\" oifname != \"{TAP}\" ip saddr {GUEST} accept"
+            );
+        }
         let _ = writeln!(out, "\t}}");
         let _ = writeln!(out, "\tchain postrouting {{");
         let _ = writeln!(
@@ -285,23 +317,16 @@ pub fn interface() -> serde_json::Value {
 /// joins; that user namespace's mount namespace is shared by every `podman unshare` of the account, so the VMM
 /// takes a mount namespace of its own or its bind mounts would be every other VM's): builds the tap and loads the
 /// rules when the VM has a network, then puts the VMM in a chroot that is the VM's directory and becomes it.
-/// The chroot holds exactly what the VMM opens, as bind mounts made in this mount namespace: the VMM binary,
-/// the guest kernel and initramfs, the guest image, `/dev/kvm`, `/dev/net/tun` (a VM with a network), `/dev/urandom` (a VMM that
-/// reads it) and, for a restore, the snapshot's directory at `/snap`; the VM's own files (scratch disk, sockets, configuration) are
-/// the directory itself. Every path a snapshot saves is therefore the same in every VM and independent of where
-/// the worker's data directory is.
-/// Arguments: the VM directory, the kernel, the initramfs, the guest image, the Docker engine's image and the
-/// snapshot directory (each or `-`),
-/// then the VMM binary and its arguments.
+/// The chroot holds exactly what the VMM opens, as bind mounts made in this mount namespace ([`Bind`]); the VM's own
+/// files (scratch disk, sockets, configuration) are the directory itself. Every path a snapshot saves is therefore the
+/// same in every VM and independent of where the worker's data directory is.
+///
+/// A guest without vsock is reached over its network, from a [`RELAY`] that runs in the same chroot.
+/// Arguments: the VM directory, the binds as three words each, `--`, then the arguments of the VMM.
 const NETNS_SCRIPT: &str = r#"#!/bin/sh
 set -eu
 dir=$1
-kernel=$2
-initrd=$3
-image=$4
-engine=$5
-snap=$6
-shift 6
+shift
 PATH="$PATH:/usr/sbin:/sbin"
 if [ -f "$dir/egress.nft" ]; then
 	echo "$$" > "$dir/netns.pid.tmp"
@@ -313,38 +338,65 @@ if [ -f "$dir/egress.nft" ]; then
 	echo 1 > /proc/sys/net/ipv4/ip_forward
 	nft -f "$dir/egress.nft"
 fi
-jail_file() {
-	: > "$dir/$2"
-	mount --bind "$1" "$dir/$2"
-}
-vmm=$1
-shift
-jail_file "$vmm" firecracker
-jail_file "$kernel" kernel
-jail_file "$initrd" initrd
-jail_file "$image" image.ext4
-mount -o remount,bind,ro "$dir/image.ext4" 2>/dev/null || true
-if [ "$engine" != "-" ]; then
-	jail_file "$engine" engine.ext4
-	mount -o remount,bind,ro "$dir/engine.ext4" 2>/dev/null || true
-fi
 # Plain mkdir: a VM directory removed under this script (a worker killed during the start, then recovered) must
 # stay removed, and mkdir -p would make it again.
 mkdir "$dir/dev" "$dir/dev/net"
-jail_file /dev/kvm dev/kvm
-if [ -f "$dir/egress.nft" ]; then
-	jail_file /dev/net/tun dev/net/tun
+while [ "$1" != -- ]; do
+	if [ "$1" = directory ]; then
+		mkdir "$dir/$3"
+	else
+		: > "$dir/$3"
+	fi
+	mount --bind "$2" "$dir/$3"
+	if [ "$1" != file ]; then
+		mount -o remount,bind,ro "$dir/$3" 2>/dev/null || true
+	fi
+	shift 3
+done
+shift
+if [ -f "$dir/relay" ]; then
+	chroot "$dir" /relay relay /vsock.sock 10.211.0.2 &
 fi
-if [ "$snap" != "-" ]; then
-	mkdir "$dir/snap"
-	mount --bind "$snap" "$dir/snap"
-	mount -o remount,bind,ro "$dir/snap" 2>/dev/null || true
-fi
-if [ -f "$dir/random" ]; then
-	jail_file /dev/urandom dev/urandom
-fi
-exec chroot "$dir" /firecracker "$@"
+exec chroot "$dir" /vmm "$@"
 "#;
+
+/// The names of the VMM and of the way to the agent of a guest without vsock, in the chroot.
+pub(super) const VMM: &str = "vmm";
+pub(super) const RELAY: &str = "relay";
+
+/// One thing of the host that the VMM finds in its chroot.
+pub(super) struct Bind<'a> {
+    kind: &'static str,
+    from: &'a Path,
+    name: &'static str,
+}
+
+impl<'a> Bind<'a> {
+    pub(super) fn file(from: &'a Path, name: &'static str) -> Self {
+        let kind = "file";
+        Bind { kind, from, name }
+    }
+
+    pub(super) fn read_only(from: &'a Path, name: &'static str) -> Self {
+        let kind = "read-only";
+        Bind { kind, from, name }
+    }
+
+    /// A directory, read-only.
+    pub(super) fn directory(from: &'a Path, name: &'static str) -> Self {
+        let kind = "directory";
+        Bind { kind, from, name }
+    }
+
+    pub(super) fn device(path: &'static str) -> Bind<'static> {
+        Bind::file(Path::new(path), path.trim_prefix("/"))
+    }
+
+    /// As the launch script takes it.
+    pub(super) fn words(&self) -> [&'a OsStr; 3] {
+        [self.kind.as_ref(), self.from.as_ref(), self.name.as_ref()]
+    }
+}
 
 /// Runs in the VM's systemd scope as the worker account: starts the namespaces and the VMM, and when the VM
 /// has an uplink attaches `pasta` to the new network namespace once its first process has said its pid.
@@ -408,11 +460,6 @@ pub fn install(dir: &Path, rules: Option<&str>, uplink: bool) -> io::Result<()> 
         fs::write(dir.join("uplink"), b"")?;
     }
     Ok(())
-}
-
-/// Lets the VMM of `dir` read `/dev/urandom` in its chroot.
-pub(super) fn allow_random(dir: &Path) -> io::Result<()> {
-    fs::write(dir.join("random"), b"")
 }
 
 #[cfg(test)]
@@ -526,6 +573,26 @@ mod tests {
         let v6 = rules.split("table ip6 sentinel_vm6").nth(1).unwrap();
         assert!(v6.contains("hook forward priority filter; policy drop;"));
         assert!(!v6.contains("accept\n\t\tiifname"));
+    }
+
+    #[test]
+    fn an_agent_on_the_network_may_answer_and_not_begin() {
+        let closed = policy().rules();
+        assert!(!closed.contains("sport"));
+        let open = policy().with_agent().rules();
+        let input = open.split("chain input").nth(1).unwrap();
+        let answers = input.find("sport 1024 ct state established ct direction reply accept");
+        assert!(answers.unwrap() < input.find("iifname \"vmtap\" drop").unwrap());
+        assert_eq!(open.lines().count(), closed.lines().count() + 1);
+    }
+
+    #[test]
+    fn a_network_without_egress_forwards_nothing() {
+        let rules = policy().with_agent().without_egress().rules();
+        let forward = rules.split("chain forward").nth(1).unwrap();
+        let forward = forward.split("chain postrouting").next().unwrap();
+        assert!(forward.contains("policy drop;"));
+        assert!(!forward.contains("accept"), "{forward}");
     }
 
     #[test]

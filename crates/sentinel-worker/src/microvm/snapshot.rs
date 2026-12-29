@@ -54,6 +54,7 @@ pub(super) fn dir(root: &Path) -> PathBuf {
 /// What a snapshot's guest is configured with; all of it is baked into the saved state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Shape {
+    pub system: super::System,
     pub vcpus: u64,
     pub mib: u64,
     pub scratch_bytes: u64,
@@ -121,7 +122,8 @@ pub(super) fn name(
     boot_args: &str,
 ) -> io::Result<String> {
     let text = format!(
-        "{FORMAT}\0{rootfs}\0{boot_args}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
+        "{FORMAT}\0{rootfs}\0{boot_args}\0{:?}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
+        shape.system,
         super::CPU_CONFIG,
         initrd.file_name().and_then(|n| n.to_str()).unwrap_or(""),
         file_identity(kernel)?,
@@ -457,6 +459,7 @@ mod tests {
 
     fn shape() -> Shape {
         Shape {
+            system: crate::microvm::System::Linux,
             vcpus: 2,
             mib: 512,
             scratch_bytes: 1 << 30,

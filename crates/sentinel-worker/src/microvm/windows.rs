@@ -1,0 +1,367 @@
+//! Windows machines: the images an operator had built, whether one may take jobs, and how a job's machine starts from one.
+//!
+//! An image is a directory below `microvm/windows` with the installed disk, which is never written again, and `image.json`,
+//! which is written last. A machine is a Cloud Hypervisor one like a Linux guest's, with a disk that holds only what differs
+//! from the image; its snapshots are those of [`snapshot`], one for each shape.
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
+    time::Duration,
+};
+
+use sentinel_core::{AttemptId, UnixMillis};
+use sentinel_protocol::summary::GuestImageRecord;
+
+use super::{
+    DIR, GuestImage, ImageLease, Monitor, Mount, Network, Setup, System, Vm, canceled_start, door,
+    net, qcow2, snapshot, vm_dir,
+};
+use crate::{Error, Result, podman::Limits};
+
+/// The name of an image's disk and of what is known about it.
+const DISK: &str = "disk.raw";
+const META: &str = "image.json";
+const META_FORMAT: u64 = 1;
+const MAX_META_BYTES: u64 = 64 << 10;
+/// What Windows itself needs beside the steps, which have the reservation for themselves.
+const OVERHEAD_MIB: u64 = 1024;
+/// An evaluation shuts machines down once it has ended, so an image stops taking jobs some time before.
+const TRIAL_MARGIN: Duration = Duration::from_secs(24 * 3600);
+
+/// The operator's `[microvm.windows]`.
+#[derive(Clone, Debug)]
+pub struct Windows {
+    pub cloud_hypervisor: PathBuf,
+    /// The UEFI firmware (`CLOUDHV.fd`).
+    pub firmware: PathBuf,
+    pub agent: PathBuf,
+    /// The image jobs get.
+    pub image: String,
+    /// Whether an evaluation may take jobs: only the operator can say that they are a trial.
+    pub trial: bool,
+    pub guard: net::Guard,
+}
+
+/// The right to use an image, as its build found it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Licence {
+    /// Microsoft's evaluation, until it ends.
+    Trial {
+        ends: UnixMillis,
+    },
+    Activated,
+    /// Windows was not activated, for this reason.
+    Refused {
+        reason: String,
+    },
+}
+
+/// An image that is complete.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    pub name: String,
+    pub disk: PathBuf,
+    /// A new one for every build, in the form of a digest.
+    pub id: String,
+    /// The size of the disk as a machine sees it.
+    pub bytes: u64,
+    pub licence: Licence,
+}
+
+fn dir(root: &Path) -> PathBuf {
+    root.join(DIR).join("windows")
+}
+
+fn is_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+impl Licence {
+    fn to_json(&self) -> serde_json::Value {
+        match self {
+            Licence::Trial { ends } => serde_json::json!({ "trial_ends": ends.0 }),
+            Licence::Activated => serde_json::json!({ "activated": true }),
+            Licence::Refused { reason } => serde_json::json!({ "refused": reason }),
+        }
+    }
+
+    fn parse(value: &serde_json::Value) -> Option<Licence> {
+        let (kind, value) = match value.as_object()?.iter().collect::<Vec<_>>()[..] {
+            [only] => only,
+            _ => return None,
+        };
+        Some(match kind.as_str() {
+            "trial_ends" => Licence::Trial {
+                ends: UnixMillis(value.as_i64()?),
+            },
+            "activated" if value.as_bool()? => Licence::Activated,
+            "refused" => Licence::Refused {
+                reason: value.as_str()?.to_owned(),
+            },
+            _ => return None,
+        })
+    }
+}
+
+impl Image {
+    pub fn open(root: &Path, name: &str) -> std::result::Result<Image, String> {
+        let missing = |why: &str| format!("Windows image {name}: {why}");
+        if !is_name(name) {
+            return Err(missing("not a name of an image"));
+        }
+        let dir = dir(root).join(name);
+        let meta = dir.join(META);
+        if !fs::metadata(&meta).is_ok_and(|m| m.is_file() && m.len() <= MAX_META_BYTES) {
+            return Err(missing("this worker has built none of that name"));
+        }
+        let image = fs::read(meta)
+            .ok()
+            .and_then(|text| Image::parse(name, dir.join(DISK), &text))
+            .ok_or_else(|| missing("its record cannot be read"))?;
+        match fs::metadata(&image.disk) {
+            Ok(disk) if disk.is_file() && disk.len() == image.bytes => Ok(image),
+            _ => Err(missing("its disk is gone or was changed")),
+        }
+    }
+
+    fn parse(name: &str, disk: PathBuf, text: &[u8]) -> Option<Image> {
+        let value: serde_json::Value = serde_json::from_slice(text).ok()?;
+        if value.get("format")?.as_u64()? != META_FORMAT {
+            return None;
+        }
+        Some(Image {
+            name: name.to_owned(),
+            disk,
+            id: value.get("id")?.as_str()?.to_owned(),
+            bytes: value.get("bytes")?.as_u64().filter(|bytes| *bytes > 0)?,
+            licence: Licence::parse(value.get("licence")?)?,
+        })
+    }
+
+    /// Completes an image whose disk is in place.
+    pub fn publish(&self, root: &Path) -> io::Result<()> {
+        if !is_name(&self.name) || self.disk != dir(root).join(&self.name).join(DISK) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let meta = self.disk.with_file_name(META);
+        let staged = self.disk.with_file_name(".image.json");
+        let text = serde_json::json!({
+            "format": META_FORMAT,
+            "id": self.id,
+            "bytes": self.bytes,
+            "licence": self.licence.to_json(),
+        });
+        fs::write(&staged, text.to_string())?;
+        fs::rename(staged, meta)
+    }
+
+    /// Why the image takes no jobs at `now`, if it does not. Neither a passed nor a failed job may come from a Windows that
+    /// was about to stop working.
+    pub fn refusal(&self, trial: bool, now: UnixMillis) -> Option<String> {
+        let name = &self.name;
+        match &self.licence {
+            Licence::Activated => None,
+            Licence::Trial { .. } if !trial => Some(format!(
+                "Windows image {name} is an evaluation, which takes jobs only where [microvm.windows] says trial = true"
+            )),
+            Licence::Trial { ends } => {
+                let margin = i64::try_from(TRIAL_MARGIN.as_millis()).unwrap_or(i64::MAX);
+                (now.0.saturating_add(margin) >= ends.0).then(|| {
+                    format!("the evaluation in Windows image {name} has ended or ends within a day")
+                })
+            }
+            Licence::Refused { reason } => {
+                Some(format!("Windows image {name} is not activated: {reason}"))
+            }
+        }
+    }
+
+    /// The part of its snapshots' names that says whose they are.
+    fn key(&self) -> String {
+        blake3::hash(format!("windows\0{}\0{}", self.name, self.id).as_bytes()).to_hex()[..32]
+            .to_owned()
+    }
+}
+
+/// The keys of all complete images, whose snapshots are kept.
+pub(super) fn keys(root: &Path) -> Vec<String> {
+    let entries = fs::read_dir(dir(root)).into_iter().flatten().flatten();
+    entries
+        .filter_map(|entry| Image::open(root, entry.file_name().to_str()?).ok())
+        .map(|image| image.key())
+        .collect()
+}
+
+impl Windows {
+    fn setup(&self) -> Setup {
+        Setup {
+            monitor: Monitor::CloudHypervisor(self.cloud_hypervisor.clone()),
+            kernel: self.firmware.clone(),
+            agent: self.agent.clone(),
+            snapshots: true,
+            guard: self.guard.clone(),
+        }
+    }
+
+    /// Whether this worker can take a Windows job now, or why not.
+    pub fn check(&self, root: &Path, now: UnixMillis) -> std::result::Result<Image, String> {
+        self.setup().check()?;
+        let image = Image::open(root, &self.image)?;
+        match image.refusal(self.trial, now) {
+            Some(why) => Err(why),
+            None => Ok(image),
+        }
+    }
+}
+
+/// Starts the machine of a Windows job. `cancel` ends it as it ends a Linux guest's start.
+#[allow(clippy::too_many_arguments)]
+pub fn start(
+    root: &Path,
+    windows: &Windows,
+    attempt: AttemptId,
+    limits: Limits,
+    workspace: &Path,
+    mounts: &[Mount],
+    network: Network,
+    cancel: &AtomicBool,
+) -> Result<Vm> {
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(canceled_start());
+    }
+    let image = windows
+        .check(root, UnixMillis::now())
+        .map_err(Error::Preparation)?;
+    let shape = snapshot::Shape {
+        system: System::Windows,
+        vcpus: u64::from(limits.cpu_millis.div_ceil(1000).max(1)),
+        mib: (limits.memory_bytes >> 20) + OVERHEAD_MIB,
+        scratch_bytes: image.bytes.min(qcow2::MAX_BYTES),
+        // Its agent is on it.
+        net: true,
+        engine: false,
+    };
+    let guest = GuestImage {
+        record: GuestImageRecord {
+            digest: image.id.clone(),
+            rootfs_bytes: image.bytes,
+            built: false,
+            build_ns: None,
+        },
+        lease: ImageLease::take(&image.disk),
+        rootfs: image.disk.clone(),
+        env: Vec::new(),
+        user: String::new(),
+    };
+    let dir = vm_dir(root, attempt);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    let started = Vm::boot(
+        root,
+        &windows.setup(),
+        attempt,
+        &image.key(),
+        guest,
+        None,
+        None,
+        shape,
+        limits,
+        workspace,
+        mounts,
+        network,
+        cancel,
+        &dir,
+    );
+    if started.is_err() {
+        door::close(&dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+    started
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DAY: i64 = 24 * 3600 * 1000;
+
+    fn image(root: &Path, licence: Licence) -> Image {
+        let disk = dir(root).join("server").join(DISK);
+        fs::create_dir_all(disk.parent().unwrap()).unwrap();
+        fs::write(&disk, [1; 4096]).unwrap();
+        Image {
+            name: "server".into(),
+            disk,
+            id: "one".into(),
+            bytes: 4096,
+            licence,
+        }
+    }
+
+    #[test]
+    fn only_a_complete_image_opens_and_it_is_the_one_that_was_built() {
+        let root = tempfile::tempdir().unwrap();
+        for licence in [
+            Licence::Trial {
+                ends: UnixMillis(7 * DAY),
+            },
+            Licence::Activated,
+            Licence::Refused {
+                reason: "0xC004F050".into(),
+            },
+        ] {
+            let built = image(root.path(), licence);
+            let _ = fs::remove_file(built.disk.with_file_name(META));
+            assert!(Image::open(root.path(), "server").is_err());
+            assert!(keys(root.path()).is_empty());
+            built.publish(root.path()).unwrap();
+            assert_eq!(Image::open(root.path(), "server").unwrap(), built);
+            assert_eq!(keys(root.path()), [built.key()]);
+        }
+        fs::write(dir(root.path()).join("server").join(DISK), [1; 10]).unwrap();
+        let why = Image::open(root.path(), "server").unwrap_err();
+        assert!(why.contains("changed"), "{why}");
+        for name in ["", "..", "../server", "a/b", ".hidden"] {
+            assert!(Image::open(root.path(), name).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_image_that_would_stop_working_takes_no_jobs() {
+        let root = tempfile::tempdir().unwrap();
+        let trial = image(
+            root.path(),
+            Licence::Trial {
+                ends: UnixMillis(10 * DAY),
+            },
+        );
+        let refusal = |image: &Image, trial, day: i64| image.refusal(trial, UnixMillis(day * DAY));
+        assert_eq!(refusal(&trial, true, 1), None);
+        assert!(refusal(&trial, false, 1).unwrap().contains("trial = true"));
+        assert!(
+            refusal(&trial, true, 9)
+                .unwrap()
+                .contains("ends within a day")
+        );
+        assert!(refusal(&trial, true, 20).unwrap().contains("ended"));
+        let bought = image(root.path(), Licence::Activated);
+        assert_eq!(refusal(&bought, false, 2000), None);
+        let refused = image(
+            root.path(),
+            Licence::Refused {
+                reason: "no more activations".into(),
+            },
+        );
+        assert!(
+            refusal(&refused, true, 1)
+                .unwrap()
+                .contains("no more activations")
+        );
+    }
+}
