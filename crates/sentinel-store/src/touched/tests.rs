@@ -177,6 +177,7 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
             "created_ms",
             "last_run",
             "write_refs",
+            "hold_percent",
             "pushed_ms",
         ],
     ),
@@ -342,7 +343,14 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
     ),
     (
         "pools",
-        &["id", "name", "kind", "owner_tenant_id", "created_ms"],
+        &[
+            "id",
+            "name",
+            "kind",
+            "owner_tenant_id",
+            "created_ms",
+            "hold_percent",
+        ],
     ),
     (
         "pool_grants",

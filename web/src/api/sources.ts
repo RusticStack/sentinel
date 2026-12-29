@@ -73,6 +73,13 @@ export interface BoundSource {
   version: number;
 }
 
+/** What a repository's jobs may hold together of each worker. */
+export interface RepositoryBound {
+  /** Its own value; null where it has what its pools say. */
+  percent: number | null;
+  pools: { name: string; percent: number }[];
+}
+
 export type Credential = { kind: "none" } | { kind: "https"; username: string; secret: string } | { kind: "ssh"; private_key: string };
 
 export type Source = { bound: false } | BoundSource;

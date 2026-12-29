@@ -17,7 +17,7 @@ use sentinel_store::{
     Connection, Error as StoreError, Transaction,
     auth::{self as authz, Authority},
     forge_repos::{self, Seen},
-    github_app, intake, job_tokens, lookup, on_github, poll, sources,
+    github_app, intake, job_tokens, lookup, on_github, poll, sources, tenancy,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -83,6 +83,12 @@ pub(crate) fn route(
         }
         ("PUT", ["api", "v1", "tenants", slug, "repos", name, "source"]) => {
             change(state, request, slug, name)
+        }
+        ("GET", ["api", "v1", "tenants", slug, "repos", name, "bound"]) => {
+            bound(state, request, slug, name)
+        }
+        ("PUT", ["api", "v1", "tenants", slug, "repos", name, "bound"]) => {
+            set_bound(state, request, slug, name)
         }
         ("DELETE", ["api", "v1", "tenants", slug, "repos", name, "source"]) => {
             remove(state, request, slug, name)
@@ -750,6 +756,66 @@ fn change(state: &State, request: &mut Request, slug: &str, name: &str) -> Route
             source_json(tx, repo)
         })
         .map_err(source_error(&remote))?;
+    ok(changed)
+}
+
+/// `GET /tenants/{slug}/repos/{name}/bound`
+fn bound(state: &State, request: &Request, slug: &str, name: &str) -> Route {
+    let who = identify(state, request, false)?;
+    auth::require_scope(&who, Scopes::RUNS_READ)?;
+    let found = state
+        .store
+        .read(|c| {
+            let tenant = authz::member_tenant_by_slug(c, who.principal, slug)?;
+            let repo = lookup::repo_by_name(c, tenant, name)?;
+            authz::require_repo(c, who.principal, repo, Permissions::READ)?;
+            bound_json(c, &who, tenant, repo)
+        })
+        .map_err(store_error)?;
+    ok(found)
+}
+
+/// The pools are those that the organization's jobs reach.
+fn bound_json(
+    c: &Connection,
+    who: &Identity,
+    tenant: TenantId,
+    repo: RepoId,
+) -> Result<Value, StoreError> {
+    let pools = tenancy::pools_for_tenant(c, who.authority(), tenant)?;
+    Ok(json!({
+        "percent": tenancy::repository_bound(c, repo)?,
+        "pools": pools.iter().map(|pool| json!({
+            "name": pool.name,
+            "percent": pool.hold_percent,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoundBody {
+    /// `null` goes back to what the pools say.
+    percent: Option<i64>,
+}
+
+/// `PUT /tenants/{slug}/repos/{name}/bound`
+fn set_bound(state: &State, request: &mut Request, slug: &str, name: &str) -> Route {
+    let who = administrator(state, request, true)?;
+    let BoundBody { percent } = parse(&body_limit(request, MAX_SOURCE_BYTES)?)?;
+    let (slug, name) = (slug.to_owned(), name.to_owned());
+    let changed = state
+        .store
+        .writer()
+        .write(move |tx| {
+            let tenant = tenant_of(tx, &who, &slug)?;
+            let repo = repo_of(tx, &who, &slug, &name)?;
+            tenancy::bound_repository(tx, who.authority(), repo, percent, UnixMillis::now())?;
+            bound_json(tx, &who, tenant, repo)
+        })
+        .map_err(store_error)?;
+    // What waited for the bound may start now.
+    state.controller.wake();
     ok(changed)
 }
 

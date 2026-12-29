@@ -6,6 +6,7 @@
 use sentinel_protocol::limits::MAX_LIST_ITEMS;
 
 mod attempts;
+mod bound;
 mod capacity;
 mod context;
 mod endings;
@@ -46,7 +47,7 @@ pub use prefetch::{
 };
 pub use queue::{Fault, QueuePage, QueuedJob, list_queue, never_fits, wait_reason};
 pub use release::release_dependents;
-pub use waiting::{First, Machine, Machines, NETWORK_LABEL, WaitReason, runtime_names};
+pub use waiting::{Bound, First, Machine, Machines, NETWORK_LABEL, WaitReason, runtime_names};
 
 /// Workers time their own lease from their heartbeat, never by comparing wall clocks.
 pub const DEFAULT_LEASE_MS: i64 = sentinel_protocol::limits::LEASE_MS;
@@ -71,6 +72,7 @@ mod tests {
 
     use super::*;
     use super::{
+        bound::{HELD_BY_REPO_SQL, OTHERS_LATELY_SQL},
         capacity::{
             FREE_CAPACITY_SQL, HELD_BY_TENANT_SQL, HELD_BY_WORKER_SQL, RESERVED_ON_HOST_SQL,
         },
@@ -78,7 +80,7 @@ mod tests {
         placing::{
             ANY_HELD_SQL, ANY_QUEUED_SQL, CANDIDATES_SQL, DISK_WANTED_SQL, LARGE_WAITING_SQL,
             OVERDUE_SQL, PAGE, PR_CANDIDATES_SQL, PR_WAITING_SQL, READY_REPOS_SQL,
-            READY_TENANTS_SQL, REPO_HELD_SQL, TENANT_HELD_SQL,
+            READY_TENANTS_SQL, REPO_HELD_SQL, REPO_PR_WAITING_SQL, TENANT_HELD_SQL,
         },
         prefetch::PREFETCH_HEAD_SQL,
         queue::{
@@ -105,6 +107,16 @@ mod tests {
             "jobs_ready_pr",
         ),
         ("large-job probe", LARGE_WAITING_SQL, "jobs_ready_large"),
+        (
+            "pull-request probe of a repository",
+            REPO_PR_WAITING_SQL,
+            "jobs_ready_pr",
+        ),
+        (
+            "other repositories lately",
+            OTHERS_LATELY_SQL,
+            "runs_by_repo",
+        ),
         ("pull-request probe", PR_WAITING_SQL, "jobs_ready_pr"),
         (
             "overdue probe",
@@ -186,6 +198,11 @@ mod tests {
         let conn = migrated();
         for (name, sql, index) in [
             ("tenant held", TENANT_HELD_SQL, "attempts_held_by_repo"),
+            (
+                "held by a repository",
+                HELD_BY_REPO_SQL,
+                "attempts_held_by_repo",
+            ),
             ("repository held", REPO_HELD_SQL, "attempts_held_by_repo"),
             ("held count", HELD_COUNT_SQL, "attempts_held_by_"),
             (
@@ -363,6 +380,11 @@ mod tests {
             ":path_disk": 0i64,
             ":overdue": 0i64,
             ":pr_reserve": 0i64,
+            ":room_cpu": i64::MAX,
+            ":own_since": i64::MAX,
+            ":own_cpu": 0i64,
+            ":own_memory": 0i64,
+            ":own_vm_memory": 0i64,
             ":exclusive": 0i64,
             ":far_cpu": 0i64,
             ":far_memory": 0i64,
@@ -410,7 +432,7 @@ mod tests {
             .iter()
             .copied()
             .filter(|(name, _)| {
-                !["after", "path", "pr_", "excl", "far"]
+                !["after", "path", "pr_", "excl", "far", "room", "own"]
                     .iter()
                     .any(|part| name[1..].starts_with(part))
                     && *name != ":overdue"
@@ -421,7 +443,15 @@ mod tests {
             ])
             .collect();
         assert_eq!(run("overdue probe", OVERDUE_SQL, &overdue), 1);
-        assert_eq!(run("pull-request probe", PR_WAITING_SQL, bounds), 1);
+        assert_eq!(run("pull-request probe", PR_WAITING_SQL, bounds), 0);
+        let (id, lately) = (worker.as_bytes().to_vec(), 0i64);
+        let held: &[(&str, &dyn rusqlite::ToSql)] = &[("?1", &id), ("?2", &t), ("?3", &repo)];
+        assert_eq!(run("held by a repository", HELD_BY_REPO_SQL, held), 1);
+        let others: &[(&str, &dyn rusqlite::ToSql)] = &[("?1", &t), ("?2", &repo), ("?3", &lately)];
+        assert_eq!(
+            run("other repositories lately", OTHERS_LATELY_SQL, others),
+            1
+        );
         assert_eq!(
             run(
                 "ready tenants",

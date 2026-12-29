@@ -166,6 +166,11 @@ const READS: &[(&str, &str, &str)] = &[
     ),
     (
         "sources",
+        "RepositoryBound",
+        "/tenants/acme/repos/{repository}/bound",
+    ),
+    (
+        "sources",
         "Deliveries",
         "/tenants/acme/repos/{repository}/deliveries?limit=5",
     ),

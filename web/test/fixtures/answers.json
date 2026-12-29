@@ -2682,6 +2682,7 @@
       "pools": [
         {
           "grants": [],
+          "hold_percent": 67,
           "id": "pol_badab21f-c643-4e5d-867d-0051717ccd5e",
           "kind": "dedicated",
           "name": "builders",
@@ -2990,6 +2991,20 @@
     "module": "sources",
     "request": "/tenants/acme/repos/{repository}/source",
     "type": "Source"
+  },
+  {
+    "answer": {
+      "percent": null,
+      "pools": [
+        {
+          "name": "builders",
+          "percent": 67
+        }
+      ]
+    },
+    "module": "sources",
+    "request": "/tenants/acme/repos/{repository}/bound",
+    "type": "RepositoryBound"
   },
   {
     "answer": {

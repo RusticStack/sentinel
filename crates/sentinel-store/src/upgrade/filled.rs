@@ -131,6 +131,7 @@ fn fill(store: &Store, dir: &std::path::Path) {
             let local = auth::Authority::HostLocal;
             let kind = tenancy::PoolKind::Dedicated(tenant);
             tenancy::create_pool(tx, local, pool, "own", kind, NOW)?;
+            tenancy::bound_repository(tx, local, repo, Some(50), NOW)?;
             let issued = workers::issue_enrollment(tx, local, pool, 60_000, NOW)?;
             let mut token = String::new();
             issued.secret.expose(&mut token);

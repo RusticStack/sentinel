@@ -27,7 +27,7 @@ const MOST_WORKERS = 10;
 const FEW_WORKERS = 3;
 const TOPICS: readonly Topic[] = ["queue", "workers"];
 const PARTS: (keyof Work)[] = ["queue", "workers"];
-const ABOUT_WORKERS = ["no_worker", "arch_mismatch", "label_missing", "runtime_missing", "no_matching_worker", "disk_short", "worker_offline", "capacity", "free_worker", "own_jobs", "drain", "held_off", "fairness_hold", "own_first", "locality_wait", "ready"];
+const ABOUT_WORKERS = ["no_worker", "arch_mismatch", "label_missing", "runtime_missing", "no_matching_worker", "disk_short", "worker_offline", "capacity", "free_worker", "own_jobs", "repository_bound", "organization_bound", "drain", "held_off", "fairness_hold", "own_first", "locality_wait", "ready"];
 
 const needsOf = (parts: string[]) => (parts.length > 1 ? `${parts.slice(0, -1).join(", ")}, and ${parts.at(-1)}` : parts[0]);
 

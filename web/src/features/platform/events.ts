@@ -29,6 +29,7 @@ const EVENTS: Record<string, string> = {
   "membership-removed": "Removed from an organization",
   "grant-changed": "Access to a repository changed",
   "pool-granted": "Pool opened to an organization",
+  "pool-bounded": "What one repository may use of a pool changed",
   "pool-grant-revoked": "Pool withdrawn from an organization",
   "namespace-created": "Organization created",
   "worker-enrollment-issued": "Command for a worker created",

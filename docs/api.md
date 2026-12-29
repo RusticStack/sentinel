@@ -256,6 +256,8 @@ To add files to a run, upload each one, then name them. Needs run access, `runs:
 | `PUT /tenants/{slug}/repos/{name}/source` | org admin, step-up | `{version, …}` changes what is named and keeps the rest. A GitHub repository can change only its refs, its path and `write_refs`, the refs [where jobs may write](sources.md#where-jobs-may-write); `null` is the default |
 | `DELETE /tenants/{slug}/repos/{name}/source` | org admin | `{proof}` with the repository's name ([last step](#the-last-step)): remove it. Nothing builds any more, its runs stay |
 | `POST\|DELETE /tenants/{slug}/repos/{name}/source/hook-token` | org admin; step-up to make one | A new [hook secret](intake.md#hook-secrets), shown once → `{token, url}`. The old one stops working |
+| `GET /tenants/{slug}/repos/{name}/bound` | read | How much of each worker its jobs [may hold together](tenancy.md#what-one-repository-may-hold) → `{percent, pools: [{name, percent}]}`. `percent` is null where the pools' holds |
+| `PUT /tenants/{slug}/repos/{name}/bound` | org admin | `{percent}`, 1 to 100, or null for the pools' |
 | `GET /tenants/{slug}/repos/{name}/pipeline` | org admin | The pipeline on the default branch now: `state` is `valid`, `invalid` (with `error`), `missing` (with `starters` that fit) or `empty` |
 | `POST /tenants/{slug}/repos/{name}/pipeline/pull-request` | org admin, step-up | `{text}` → the pull request that adds it. `409` reasons: `permissions`, `not_github`, `exists`, `branch_changed` |
 | `GET /tenants/{slug}/repos/{name}/deliveries?limit` | read | What became of each push or webhook, with the reason when it started nothing |
@@ -376,7 +378,7 @@ Org admin, unless marked.
 | `POST /workers/{wrk}/drain` | platform admin | Give it no new jobs |
 | `POST /workers/{wrk}/undrain` | platform admin | Give it jobs again, also when it was held off |
 
-Reasons a job waits: `dependency`, `policy`, `concurrency_limit`, `resource_lock` (held by another job), `drain`, `worker_offline`, `runs_again` (a fault ended its last attempt and it rests for a moment), `held_off` (the machines [lost several jobs in a row](workers.md#a-worker-that-loses-jobs)), `own_jobs` (its organization's own jobs use the machines that could run it), `own_first` (there is room, and [another job of its organization goes first](workers.md#which-job-goes-first)), `free_worker` (it waits for a free one). Every reason has `text`, the same in words.
+Reasons a job waits: `dependency`, `policy`, `concurrency_limit`, `resource_lock` (held by another job), `drain`, `worker_offline`, `runs_again` (a fault ended its last attempt and it rests for a moment), `held_off` (the machines [lost several jobs in a row](workers.md#a-worker-that-loses-jobs)), `own_jobs` (its organization's own jobs use the machines that could run it), `repository_bound` and `organization_bound` (it [holds as much of the workers as it may](tenancy.md#what-one-repository-may-hold)), `own_first` (there is room, and [another job of its organization goes first](workers.md#which-job-goes-first)), `free_worker` (it waits for a free one). Every reason has `text`, the same in words.
 
 Platform admins get the exact reason instead of the last three: `capacity`, `fairness_hold` ([others go first](workers.md#which-job-goes-first)), `locality_wait` (a machine with its caches is about to be free), `storage` (the controller's disk is too full; also as `placement_paused`), and `ready` when it starts next. They get `held_off` for every machine; others only for machines nobody else uses, and `free_worker` otherwise. To anybody else these would tell of [other organizations](tenancy.md).
 
@@ -424,6 +426,7 @@ Platform admin.
 | `GET /admin/pools` | `shares` has the share of each organization that has one |
 | `POST /admin/pools` | `{name, kind: "shared"}` or `{name, kind: "dedicated", tenant}` |
 | `PUT\|DELETE /admin/pools/{pool}/grants/{slug}` | Open a shared pool to an organization, or close it. `PUT` takes `{cpu_millis, memory_bytes, disk_bytes}` for a [share](tenancy.md#give-each-a-share), or `{}` |
+| `PUT /admin/pools/{pool}/bound` | `{percent}`, 1 to 100: how much of each worker [one repository may hold](tenancy.md#what-one-repository-may-hold). `GET` has it as `hold_percent` |
 | `PUT /admin/pools/{pool}/shares` | `{shares: {"{slug}": {cpu_millis, memory_bytes, disk_bytes}}}` gives every organization of the pool its share at once. It names all of them; `{}` takes all shares away |
 | `GET /admin/workers?pool` | Every machine with its limits, size and version. `missing_images`: what it needs for Docker or for runners and could not fetch or prepare |
 | `GET /admin/workers/{wrk}/policy` | Limits you set, what it reports, what it is offered |

@@ -262,6 +262,7 @@ impl Live {
                 )?;
                 if shared {
                     tenancy::grant_pool(tx, Authority::HostLocal, pool, tenant, UnixMillis(1))?;
+                    tenancy::bound_pool(tx, Authority::HostLocal, pool, 100)?;
                 }
                 Ok(())
             })

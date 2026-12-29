@@ -5,6 +5,7 @@ import { type Column, DataTable } from "@/components/table/data-table";
 import { Button } from "@/components/ui/button";
 import { count } from "@/lib/format";
 import { later } from "@/lib/later";
+import { BoundButton } from "../workers/bound";
 import { shareWords } from "./shares";
 
 const load = () => import("./pool-dialogs");
@@ -62,6 +63,16 @@ export function PoolTable({ pools }: { pools: Pool[] }) {
         ),
     },
     {
+      head: "One repository, at most",
+      width: "md:w-44",
+      cell: ({ id, name, hold_percent }) => (
+        <>
+          <span className="md:hidden">one repository: </span>
+          <BoundButton path={`/api/v1/admin/pools/${id}/bound`} name={name} percent={hold_percent} value={hold_percent >= 100 ? "No bound" : `${hold_percent}%`} />
+        </>
+      ),
+    },
+    {
       head: "Actions",
       silent: true,
       width: "md:w-28",
@@ -78,6 +89,7 @@ export function PoolTable({ pools }: { pools: Pool[] }) {
   return (
     <>
       <DataTable label="Pools" columns={columns} groups={[{ key: "all", rows: pools }]} rowKey={({ id }) => id} />
+      <p className="border-b px-(--gutter) py-3 text-xs text-muted-foreground">So much of each worker the jobs of one repository hold together. The rest stays idle while nobody else needs it; set 100 to switch that off.</p>
       {chosen ? <UsersDialog pool={chosen} onClose={() => setChanging(null)} /> : null}
     </>
   );
