@@ -1384,20 +1384,28 @@ fn renew_sources(
         .map_err(|e| Error::Preparation(format!("file times: {e}")))
 }
 
-/// Whether the command never ran. Exit codes 125-127 also come from the shell, so the runtime's `Error:` line decides. Podman
-/// answers 255 when the OCI runtime failed with a code of its own, and then says so.
+/// Whether the runtime failed and not the command. Podman answers 125 to 127 for that, or 255 when the OCI runtime failed
+/// with a code of its own, and its last line begins with `Error:`. A command can end the same way, so one that has printed
+/// anything has run, unless the line is one of Podman's own.
 fn runtime_failure(exit: &podman::Exit) -> bool {
-    let text = String::from_utf8_lossy(&exit.stderr);
-    let last = text
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("");
-    match exit.code {
-        Some(125..=127) => last.starts_with("Error:"),
-        Some(255) => last.starts_with("Error: OCI runtime error:"),
-        _ => false,
+    const OWN: [&str; 6] = [
+        "OCI runtime ",
+        "OCI permission ",
+        "crun: ",
+        "runc: ",
+        "no container with ",
+        "can only create exec sessions ",
+    ];
+    if !matches!(exit.code, Some(125..=127 | 255)) {
+        return false;
     }
+    let text = String::from_utf8_lossy(&exit.stderr);
+    let mut lines = text.lines().rev().filter(|l| !l.trim().is_empty());
+    let Some(error) = lines.next().and_then(|last| last.strip_prefix("Error: ")) else {
+        return false;
+    };
+    OWN.iter().any(|own| error.starts_with(own))
+        || exit.code != Some(255) && exit.stdout.is_empty() && lines.next().is_none()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2360,15 +2368,16 @@ mod tests {
 
     #[test]
     fn a_step_that_the_runtime_could_not_start_did_not_fail_by_itself() {
-        let failed = |code, stderr: &str| {
+        let ended = |code, stdout: &str, stderr: &str| {
             runtime_failure(&podman::Exit {
                 code: Some(code),
                 signal: None,
                 timed_out: false,
-                stdout: Vec::new(),
+                stdout: stdout.into(),
                 stderr: stderr.into(),
             })
         };
+        let failed = |code, stderr| ended(code, "", stderr);
         // Recorded with Podman 5.7.0 and runc 1.5.1.
         let killed = "Error: OCI runtime error: runc: exec failed: unable to start container process: error copying \
             bootstrap data to pipe: write init-p: broken pipe\n";
@@ -2380,6 +2389,11 @@ mod tests {
         assert!(!failed(255, "Error: it broke\n"));
         assert!(!failed(255, ""));
         assert!(!failed(1, killed));
+        assert!(failed(125, "Error: database is locked\n"));
+        // What a command that ran prints is its own, unless Podman lost it on the way.
+        assert!(!ended(125, "compiling\n", "Error: it broke\n"));
+        assert!(!failed(127, "a warning\nError: it broke\n"));
+        assert!(ended(255, "compiling\n", killed));
     }
 
     #[test]
