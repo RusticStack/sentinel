@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import { Suspense } from "react";
 import { TableSkeleton } from "@/components/table/skeleton";
 import { Flaky, WINDOWS as DAYS } from "@/features/history/flaky";
 import { textOf, windowOf } from "@/features/history/query";
@@ -7,6 +6,7 @@ import { Speed, WINDOWS as RUNS } from "@/features/history/speed";
 import { Pace } from "@/features/repository/pace";
 import { repositoryHref } from "@/lib/routes";
 import { repositoryOf } from "@/server/repositories";
+import { Soon } from "@/server/soon";
 
 export const metadata: Metadata = { title: "Insights" };
 
@@ -21,13 +21,9 @@ export default async function InsightsPage({ params, searchParams }: PageProps<"
   return (
     <>
       <Pace of={found.value} />
-      <Suspense fallback={<TableSkeleton label="Reading the runs" rows={6} />}>
-        <Speed where={where} runs={windowOf(raw, "runs", RUNS, "100")} job={textOf(raw, "job", 128)} pipeline={typeof raw.pipeline === "string" ? raw.pipeline : null} inside={inside} />
-      </Suspense>
+      <Soon fallback={<TableSkeleton label="Reading the runs" rows={6} />}>{() => Speed({ where, runs: windowOf(raw, "runs", RUNS, "100"), job: textOf(raw, "job", 128), pipeline: typeof raw.pipeline === "string" ? raw.pipeline : null, inside })}</Soon>
       <div className="mt-6 border-t">
-        <Suspense fallback={<TableSkeleton label="Reading the flaky tests" rows={4} />}>
-          <Flaky where={where} days={windowOf(raw, "days", DAYS, "30")} inside={inside} />
-        </Suspense>
+        <Soon fallback={<TableSkeleton label="Reading the flaky tests" rows={4} />}>{() => Flaky({ where, days: windowOf(raw, "days", DAYS, "30"), inside })}</Soon>
       </div>
     </>
   );

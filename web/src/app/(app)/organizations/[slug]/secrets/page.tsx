@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { cache, Suspense } from "react";
+import { cache } from "react";
 import type { AllowedRepositories, SecretBindings, Secrets } from "@/api/administration";
 import { type Loaded, loaded } from "@/api/loaded";
 import type { Source } from "@/api/sources";
@@ -18,6 +18,7 @@ import { namedRepositoryHref } from "@/lib/routes";
 import { read, required } from "@/server/controller";
 import { readAll } from "@/server/pages";
 import { repositoriesOf, repositoryPath, standing, tenantPath } from "@/server/organizations";
+import { Soon } from "@/server/soon";
 
 export const metadata: Metadata = { title: "Secrets" };
 
@@ -54,29 +55,29 @@ export default async function SecretsPage({ params, searchParams }: PageProps<"/
       facts="Values go in and never come out: not here, not over the API."
       actions={
         any ? (
-          <Suspense fallback={null}>
-            <Add slug={slug} repo={repo} />
-          </Suspense>
+          <Soon fallback={null}>{() => Add({ slug, repo })}</Soon>
         ) : null
       }
       skeleton={<TableSkeleton label="Reading the secrets" rows={6} columns={4} />}
     >
-      {any ? (
-        <>
-          <div className="border-t px-(--gutter) py-3">
-            <SecretScope slug={slug} repo={repo} repositories={repositories.map(({ name }) => name)} whole={admin} />
-          </div>
-          <WithRail rail={<Rules slug={slug} repo={repo} />}>
-            <div className="-mt-px max-xl:-mb-px">
-              <List slug={slug} repo={repo} />
+      {async () =>
+        any ? (
+          <>
+            <div className="border-t px-(--gutter) py-3">
+              <SecretScope slug={slug} repo={repo} repositories={repositories.map(({ name }) => name)} whole={admin} />
             </div>
-          </WithRail>
-        </>
-      ) : (
-        <Empty title="You were given no repository yet" className="border-t">
-          An administrator of {slug} gives access, repository by repository. Then you see here what its jobs can use.
-        </Empty>
-      )}
+            <WithRail rail={<Rules slug={slug} repo={repo} />}>
+              <div className="-mt-px max-xl:-mb-px">
+                {await List({ slug, repo })}
+              </div>
+            </WithRail>
+          </>
+        ) : (
+          <Empty title="You were given no repository yet" className="border-t">
+            An administrator of {slug} gives access, repository by repository. Then you see here what its jobs can use.
+          </Empty>
+        )
+      }
     </OrganizationPage>
   );
 }
@@ -123,9 +124,7 @@ function Rules({ slug, repo }: { slug: string; repo: string | null }) {
           ))}
         </ul>
         {repo ? (
-          <Suspense fallback={null}>
-            <Polled slug={slug} repo={repo} />
-          </Suspense>
+          <Soon fallback={null}>{() => Polled({ slug, repo })}</Soon>
         ) : null}
       </Section>
       <Section title="Keep in mind">

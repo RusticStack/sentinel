@@ -189,7 +189,7 @@ fn a_compiler_namespace_persists_across_attempts_and_the_tool_decides_staleness(
         matches!(sealed, Published::Sealed { files: 2, .. }),
         "{sealed:?}"
     );
-    c1.destroy().unwrap();
+    c1.destroy_within(podman::PATIENT_REMOVE_TIMEOUT).unwrap();
     drop(a1);
 
     let ws2 = tmp.path().join("ws2");
@@ -225,7 +225,7 @@ fn a_compiler_namespace_persists_across_attempts_and_the_tool_decides_staleness(
         matches!(sealed, Published::Sealed { files: 3, .. }),
         "{sealed:?}"
     );
-    c2.destroy().unwrap();
+    c2.destroy_within(podman::PATIENT_REMOVE_TIMEOUT).unwrap();
     drop(a2);
 
     let ws3 = tmp.path().join("ws3");

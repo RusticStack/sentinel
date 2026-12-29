@@ -1038,7 +1038,8 @@ fn every_step_has_the_job_s_token_and_nothing_else_does() {
     std::io::BufReader::new(server.stdout.take().unwrap())
         .read_line(&mut port)
         .unwrap();
-    let remote = format!("https://127.0.0.1:{}/origin", port.trim());
+    let port: u16 = port.trim().parse().expect("fixtures/git_https.py started");
+    let remote = format!("https://127.0.0.1:{port}/origin");
 
     // The scripts are arguments of their shells, so they put the value together themselves.
     let halves = format!("t={}; t=${{t}}{}", &TOKEN[..12], &TOKEN[12..]);

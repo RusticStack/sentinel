@@ -23,7 +23,7 @@ setup     https://ci.example.com/setup
 token     5f0e…   (works for an hour; a restart of the service writes a new one to /var/lib/sentinel/setup-token)
 ```
 
-`--with-packages` installs what the machine lacks of Git, an SSH client, libatomic (which Node needs) and Caddy; without it, the installer names what is missing and stops. Leave `--caddy` out if you have a reverse proxy already: the installer then prints what to put into it. [Deployment](deployment.md) says what is on the machine and what the options are.
+`--with-packages` installs what the machine lacks of Git, an SSH client, libatomic (which Node needs) and Caddy; without it, the installer names what is missing and stops. Leave `--caddy` out if you have a reverse proxy already: the installer then prints what to put into it ([behind Coolify](coolify.md)). [Deployment](deployment.md) says what is on the machine and what the options are.
 
 ## 2. Set it up
 

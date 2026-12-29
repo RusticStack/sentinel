@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import { Suspense } from "react";
 import type { GithubRepositories as Shown, Installations } from "@/api/sources";
 import type { GithubApp } from "@/api/types";
 import { Problem } from "@/components/page/load";
@@ -9,6 +8,7 @@ import { AddFrame } from "@/features/organization/add-frame";
 import { GithubRepositories } from "@/features/organization/github-repositories";
 import { read, required } from "@/server/controller";
 import { tenantPath } from "@/server/organizations";
+import { Soon } from "@/server/soon";
 
 export const metadata: Metadata = { title: "Add repositories" };
 
@@ -16,9 +16,7 @@ export default async function AddRepositoriesPage({ params }: PageProps<"/organi
   const { slug } = await params;
   return (
     <AddFrame slug={slug}>
-      <Suspense fallback={<TableSkeleton label="Asking GitHub for its repositories" rows={8} columns={3} />}>
-        <FromGithub slug={slug} />
-      </Suspense>
+      <Soon fallback={<TableSkeleton label="Asking GitHub for its repositories" rows={8} columns={3} />}>{() => FromGithub({ slug })}</Soon>
     </AddFrame>
   );
 }

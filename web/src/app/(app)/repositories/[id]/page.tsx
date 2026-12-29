@@ -1,4 +1,3 @@
-import { Suspense } from "react";
 import { parseRunsFilter } from "@/features/feed/query";
 import { runs } from "@/features/feed/runs";
 import { RunsSkeleton } from "@/features/feed/skeleton";
@@ -13,10 +12,6 @@ export default async function RepositoryRunsPage({ params, searchParams }: PageP
   // The frame has said so.
   if (!found.ok) return null;
   const { tenant, name } = found.value.repository;
-  const none = (
-    <Suspense fallback={<NoRunYet />}>
-      <NeverRan id={id} slug={tenant} name={name} />
-    </Suspense>
-  );
-  return <Soon fallback={<RunsSkeleton />}>{runs({ filter: { ...parseRunsFilter(raw), repository: `${tenant}/${name}` }, page: repositoryHref(id), none })}</Soon>;
+  const none = <Soon fallback={<NoRunYet />}>{() => NeverRan({ id, slug: tenant, name })}</Soon>;
+  return <Soon fallback={<RunsSkeleton />}>{() => runs({ filter: { ...parseRunsFilter(raw), repository: `${tenant}/${name}` }, page: repositoryHref(id), none })}</Soon>;
 }

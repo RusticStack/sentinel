@@ -11,9 +11,10 @@ import { say, toast } from "@/components/form/messages";
 import { useShortcut } from "@/components/shell/keys";
 import { TopBar } from "@/components/shell/top-bar";
 import { NotLive } from "@/components/time/elapsed";
-import { Button } from "@/components/ui/button";
-import { RotateCcwIcon } from "@/components/ui/icons";
+import { Button, buttonVariants } from "@/components/ui/button";
+import { EllipsisIcon, RotateCcwIcon } from "@/components/ui/icons";
 import { Kbd } from "@/components/ui/kbd";
+import { MenuButton } from "@/components/ui/menu-button";
 import type { LogLook } from "@/features/logs/store";
 import { failureGroups } from "@/features/runs/failures";
 import { placeOf, titleOf } from "@/features/runs/names";
@@ -31,7 +32,7 @@ const Confirm = lazy(() => import("@/components/form/confirm"));
 // Whoever comes for an error does not wait for the charts.
 const RunSummary = dynamic(() => import("./run-summary"));
 
-type Question = { ask: "cancel"; job: Job | null } | { ask: "rerun" };
+type Question = { ask: "cancel"; job: Job | null } | { ask: "rerun"; jobs: "failed" | "all" };
 
 export interface RunViewProps {
   initial: RunEvent;
@@ -83,8 +84,8 @@ export function RunView({ initial, pipeline: planned, first, details: given, loo
     if (finished && !initial.finished) say(`The run has finished: ${label}.`);
   }, [finished, initial.finished, label]);
 
-  async function rerunFailed() {
-    const result = await post<Rerun>(`/api/v1/runs/${run.id}/rerun`, { jobs: "failed" });
+  async function rerunJobs(jobs: "failed" | "all") {
+    const result = await post<Rerun>(`/api/v1/runs/${run.id}/rerun`, { jobs });
     if (!result.ok) return toast("failed", `Nothing was run again. ${explain(result.error)}`);
     const again = result.value.jobs.length;
     toast("done", again === 1 ? `${run.jobs.find(({ id }) => id === result.value.jobs[0]!.id)?.name ?? "The job"} runs again.` : `${again} jobs run again.`);
@@ -99,7 +100,7 @@ export function RunView({ initial, pipeline: planned, first, details: given, loo
   async function confirmed(): Promise<string | null> {
     if (!question) return null;
     if (question.ask === "rerun") {
-      await rerunFailed();
+      await rerunJobs(question.jobs);
       return null;
     }
     const result = await post(question.job ? `/api/v1/jobs/${question.job.id}/cancel` : `/api/v1/runs/${run.id}/cancel`);
@@ -109,24 +110,37 @@ export function RunView({ initial, pipeline: planned, first, details: given, loo
   }
 
   const again = finished && groups.some(({ state }) => isFailure(state));
+  // Without the jobs that were canceled it would be a part of the run.
+  const whole = finished && run.state !== "skipped" && !run.jobs.some(({ cancel_requested }) => cancel_requested);
   // A key is pressed by accident more easily than a button, and what is on a branch may deploy.
-  useShortcut("r", "Run failed jobs again", () => (run.pr === null ? setQuestion({ ask: "rerun" }) : void rerunFailed()), { on: again });
+  useShortcut("r", "Run failed jobs again", () => (run.pr === null ? setQuestion({ ask: "rerun", jobs: "failed" }) : void rerunJobs("failed")), { on: again });
   const worst = groups[0]?.jobs[0];
   // Where a failed job is open, the key belongs to its log.
   useShortcut("e", "Open the error", () => choose(jobHref(run.id, worst!.id)), { on: worst !== undefined && !opened?.error });
 
+  const all = () => setQuestion({ ask: "rerun", jobs: "all" });
   const stale = "refused" in link || link.since !== null;
   return (
     <Choose value={choose}>
       {/* biome-ignore lint/a11y/noStaticElementInteractions lint/a11y/useKeyWithClickEvents: links inside it are followed */}
-      <div data-stale={!finished && stale ? "" : undefined} onClickCapture={follow} className="flex flex-col md:h-[calc(100dvh-1rem)] md:min-h-120">
+      <div data-wide data-stale={!finished && stale ? "" : undefined} onClickCapture={follow} className="flex flex-col md:h-[calc(100dvh-1rem)] md:min-h-120">
         <TopBar trail={[{ label: placeOf(run), href: repositoryHref(run.repo) }]} page={`#${run.number}`}>
           {again ? (
-            <Button size="sm" onClick={() => void rerunFailed()} aria-keyshortcuts="r">
+            <Button size="sm" onClick={() => void rerunJobs("failed")} aria-keyshortcuts="r">
               <RotateCcwIcon className="size-3.5 sm:hidden" />
               <span className="max-sm:sr-only">Run failed jobs again</span>
               <Kbd className="-mr-1 ml-0.5">R</Kbd>
             </Button>
+          ) : whole ? (
+            <Button size="sm" onClick={all}>
+              <RotateCcwIcon className="size-3.5 sm:hidden" />
+              <span className="max-sm:sr-only">Run again</span>
+            </Button>
+          ) : null}
+          {again && whole ? (
+            <MenuButton items={[{ label: "Run all jobs again", icon: <RotateCcwIcon />, onSelect: all }]} aria-label="More" className={buttonVariants({ variant: "ghost", size: "icon-sm" })}>
+              <EllipsisIcon className="size-4" />
+            </MenuButton>
           ) : null}
           {finished ? null : (
             <Button size="sm" disabled={run.cancel_requested} onClick={() => setQuestion({ ask: "cancel", job: null })}>
@@ -150,14 +164,16 @@ export function RunView({ initial, pipeline: planned, first, details: given, loo
         <Suspense fallback={null}>
           {question ? (
             <Confirm
-              title={question.ask === "rerun" ? "Run the failed jobs again?" : question.job ? `Cancel ${question.job.name}?` : "Cancel this run?"}
-              action={question.ask === "rerun" ? "Run failed jobs again" : question.job ? "Cancel job" : "Cancel run"}
+              title={question.ask === "rerun" ? (question.jobs === "all" ? "Run every job again?" : "Run the failed jobs again?") : question.job ? `Cancel ${question.job.name}?` : "Cancel this run?"}
+              action={question.ask === "rerun" ? (question.jobs === "all" ? "Run again" : "Run failed jobs again") : question.job ? "Cancel job" : "Cancel run"}
               keep={question.ask === "rerun" ? "Not now" : "Keep running"}
               onConfirm={confirmed}
               onClose={() => setQuestion(null)}
             >
               <p>
-                {question.ask === "rerun"
+                {question.ask === "rerun" && question.jobs === "all"
+                  ? "The same commit, pipeline and inputs. What the jobs did outside, such as a deployment, they do again."
+                  : question.ask === "rerun"
                   ? "This run belongs to a branch. Jobs that were skipped because of a failure, such as a deployment, run after the ones they need."
                   : `${question.job ? "The job is stopped, and jobs that need it will not run." : "Every unfinished job is stopped."} What they wrote to their logs stays.`}
               </p>

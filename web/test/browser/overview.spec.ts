@@ -209,3 +209,18 @@ test("a queue that could not be read is named and the others are shown", async (
   await expect(page.getByText("Nothing waits")).toHaveCount(0);
 });
 
+test("on a very wide screen a page keeps to the middle, a log takes all of it, and the runs stay beside their name", async ({ page }) => {
+  await page.setViewportSize({ width: 2560, height: 1400 });
+  const box = async (selector: string) => (await page.locator(selector).first().boundingBox())!;
+  await page.goto("/repositories");
+  const main = await box("#main");
+  expect(main.width).toBe(1680);
+  expect(Math.abs(main.x - 232 - (2560 - 8 - main.x - main.width))).toBeLessThan(2);
+  const frame = await box(".shell-frame");
+  expect([frame.x, frame.width]).toEqual([main.x, main.width]);
+  const [name, runs] = [(await page.locator("#main li a").first().locator("span").first().boundingBox())!, (await page.locator("#main li svg[role=img][viewBox='0 0 600 28']").first().boundingBox())!];
+  expect(runs.x - name.x).toBeLessThan(320);
+  expect(runs.width).toBeLessThanOrEqual(352);
+  await page.goto(`/runs/${FAILED}`);
+  expect((await box("#main")).width).toBe(2560 - 232 - 8);
+});

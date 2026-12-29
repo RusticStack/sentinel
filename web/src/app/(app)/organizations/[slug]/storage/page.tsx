@@ -43,7 +43,7 @@ export default async function StoragePage({ params, searchParams }: PageProps<"/
       slug={slug}
       section="storage"
       title={one ? `Limits of ${one}` : "Storage"}
-      facts={one ? "They can only be lower than the organization's." : <Kept slug={slug} />}
+      facts={one ? "They can only be lower than the organization's." : () => Kept({ slug })}
       actions={
         one ? (
           <Link href={organizationHref(slug, "storage")} className={buttonVariants({ size: "sm" })}>
@@ -53,7 +53,7 @@ export default async function StoragePage({ params, searchParams }: PageProps<"/
       }
       skeleton={<TableSkeleton label="Reading the storage" rows={8} columns={4} />}
     >
-      {one ? <OfRepository slug={slug} name={one} /> : <OfAll slug={slug} />}
+      {() => (one ? OfRepository({ slug, name: one }) : OfAll({ slug }))}
     </OrganizationPage>
   );
 }

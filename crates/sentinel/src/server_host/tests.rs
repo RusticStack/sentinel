@@ -140,6 +140,23 @@ fn an_installation_is_complete_and_uninstall_takes_all_of_it_away() {
     assert_eq!(caddy, "old.example.com {\n}\nimport sentinel.caddyfile\n");
     let nginx = fs::read_to_string(layout.conf.join("proxy/nginx.conf")).unwrap();
     assert!(nginx.contains("server_name ci.example.com;"), "{nginx}");
+    let coolify =
+        |name: &str| fs::read_to_string(layout.conf.join("proxy/coolify").join(name)).unwrap();
+    let (traefik, caddy) = (coolify("sentinel.yaml"), coolify("sentinel.caddy"));
+    let socket = coolify("sentinel-bridge@.socket");
+    let listens = socket.split_once("ListenStream=").unwrap().1;
+    let gateway = listens.split_once(':').unwrap().0;
+    for port in [7080, 3000] {
+        assert!(
+            traefik.contains(&format!("url: http://{gateway}:{port}")),
+            "{traefik}"
+        );
+        assert!(
+            caddy.contains(&format!("reverse_proxy {gateway}:{port}")),
+            "{caddy}"
+        );
+    }
+    assert!(!caddy.contains("127.0.0.1"), "{caddy}");
 
     let again = install(&layout, &mut up(), &source, &args(true)).unwrap_err();
     assert_eq!(again.code, 2);

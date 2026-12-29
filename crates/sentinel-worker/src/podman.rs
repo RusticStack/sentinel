@@ -31,7 +31,7 @@ pub const CONTAINER_START_TIMEOUT: Duration = Duration::from_secs(60);
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// For a removal nobody waits for, and for one that decides whether the job's processes are gone: on a busy machine Podman
 /// can queue behind its own lock for longer than [`STOP_TIMEOUT`], and one cut off each time would never finish.
-pub(crate) const PATIENT_REMOVE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const PATIENT_REMOVE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_PIDS_LIMIT: u32 = 4096;
 pub const WORKSPACE_MOUNT: &str = "/workspace";
 pub const LABEL_WORKER: &str = "io.sentinel.worker";
@@ -173,6 +173,16 @@ const PODMAN_ENV: [&str; 12] = [
     "CONTAINERS_REGISTRIES_CONF",
 ];
 
+/// The unit tests get `false`, a runtime that holds nothing and starts nothing: they sweep and remove, and would do it to
+/// the images and containers of whoever runs them. Those that ask for Podman by `SENTINEL_PODMAN_TESTS` get it.
+fn program() -> &'static str {
+    if cfg!(test) && std::env::var_os("SENTINEL_PODMAN_TESTS").is_none() {
+        "false"
+    } else {
+        "podman"
+    }
+}
+
 /// Before every subcommand. Podman would write each pull and start, with the image's address, to the journal or a file
 /// of its own, where it outlives the job; nothing here reads those events.
 pub(crate) const GLOBAL: [&str; 2] = ["--log-level=error", "--events-backend=none"];
@@ -181,7 +191,7 @@ pub(crate) const GLOBAL: [&str; 2] = ["--log-level=error", "--events-backend=non
 /// (a host without a systemd user session makes podman warn about its cgroup manager on every invocation). Errors
 /// still print, and the worker's own diagnostics are read from the command it ran, never from the job's stream.
 fn podman() -> Command {
-    let mut cmd = Command::new("podman");
+    let mut cmd = Command::new(program());
     cmd.args(GLOBAL);
     cmd.env_clear();
     cmd.envs(
@@ -237,7 +247,7 @@ fn podman_executable() -> Result<std::path::PathBuf> {
         ));
     };
     for dir in std::env::split_paths(&path) {
-        let candidate = dir.join("podman");
+        let candidate = dir.join(program());
         let Ok(metadata) = std::fs::metadata(&candidate) else {
             continue;
         };
@@ -1220,7 +1230,11 @@ impl Container {
     /// storage guard's stop removes it by name before the attempt's own teardown) is a clean outcome, not a leak:
     /// a failure is reported only while the runtime still knows the container.
     pub fn destroy(self) -> Result<()> {
-        self.remove_known(STOP_TIMEOUT)
+        self.destroy_within(STOP_TIMEOUT)
+    }
+
+    pub fn destroy_within(self, limit: Duration) -> Result<()> {
+        self.remove_known(limit)
     }
 
     fn remove_known(&self, limit: Duration) -> Result<()> {
@@ -1374,7 +1388,7 @@ pub fn remove_named(name: &str, store: &Store) -> Result<()> {
     remove_named_within(name, store, STOP_TIMEOUT)
 }
 
-pub(crate) fn remove_named_within(name: &str, store: &Store, limit: Duration) -> Result<()> {
+pub fn remove_named_within(name: &str, store: &Store, limit: Duration) -> Result<()> {
     let container = Container {
         name: name.to_owned(),
         attempt: AttemptId::new(),

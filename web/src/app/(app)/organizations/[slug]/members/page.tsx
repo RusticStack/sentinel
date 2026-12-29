@@ -21,13 +21,17 @@ export default async function MembersPage({ params, searchParams }: PageProps<"/
       slug={slug}
       section="members"
       title="Members"
-      facts={admin ? <MemberFacts slug={slug} /> : null}
+      facts={admin ? () => MemberFacts({ slug }) : null}
       actions={own ? <AddPeople slug={slug} invites={found.ok && !found.value.github_installation} /> : null}
       skeleton={<TableSkeleton label="Reading the members" rows={8} columns={3} />}
     >
-      <ReasonField />
-      {admin && found.ok && found.value.kind === "organization" ? <Joining slug={slug} membership={found.value.membership} connected={found.value.github_installation} domains={found.value.auto_join?.applies ? found.value.auto_join.domains : []} platform={platform} /> : null}
-      <MemberList slug={slug} q={typeof query.q === "string" ? query.q : ""} />
+      {async () => (
+        <>
+          <ReasonField />
+          {admin && found.ok && found.value.kind === "organization" ? <Joining slug={slug} membership={found.value.membership} connected={found.value.github_installation} domains={found.value.auto_join?.applies ? found.value.auto_join.domains : []} platform={platform} /> : null}
+          {await MemberList({ slug, q: typeof query.q === "string" ? query.q : "" })}
+        </>
+      )}
     </OrganizationPage>
   );
 }

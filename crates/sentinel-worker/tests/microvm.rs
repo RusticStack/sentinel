@@ -2035,7 +2035,9 @@ fn the_container_and_the_microvm_job_networks_agree() {
             port,
             &egress,
         );
-        container.destroy().unwrap();
+        container
+            .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
+            .unwrap();
 
         // The guest, with the host's addresses guarded as a worker would.
         let root = tempfile::tempdir().unwrap();

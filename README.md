@@ -49,7 +49,7 @@ cargo run -p sentinel -- pipeline validate fixtures/pipelines/valid/minimal.yml
 
 ## Documentation
 
-- **Run it:** [onboarding](docs/onboarding.md), [deployment](docs/deployment.md), [configuration](docs/configuration.md), [workers](docs/workers.md), [accounts](docs/accounts.md), [several organizations](docs/tenancy.md), [GitHub App](docs/github-app.md), [operate it](docs/operate.md)
+- **Run it:** [onboarding](docs/onboarding.md), [deployment](docs/deployment.md), [behind Coolify](docs/coolify.md), [configuration](docs/configuration.md), [workers](docs/workers.md), [accounts](docs/accounts.md), [several organizations](docs/tenancy.md), [GitHub App](docs/github-app.md), [operate it](docs/operate.md)
 - **Write pipelines:** [reference](docs/pipeline-schema.md), [what a job runs in](docs/jobs.md), [recipes](docs/recipes.md), [caches](docs/cache.md), [secrets](docs/secrets.md), [schedules](docs/schedules.md), [flaky tests](docs/flaky-tests.md)
 - **Integrate:** [CLI](docs/cli.md), [HTTP API](docs/api.md), [MCP](docs/mcp.md)
 - **Contribute:** [architecture](docs/architecture.md), [development](docs/development.md), [open work](TODO.md)
