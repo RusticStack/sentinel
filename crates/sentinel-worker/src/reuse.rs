@@ -317,7 +317,7 @@ mod tests {
             reuse_fresh: false,
             cache_budget_bytes: sentinel_cache::gc::DEFAULT_BUDGET_BYTES,
             mirrors: None,
-            prepare_hold: std::time::Duration::ZERO,
+            prepare_hold: None,
             network: Network::None,
             runtime: Default::default(),
             secret_bundle: sentinel_protocol::secrets::DeliveryBundle::empty(),

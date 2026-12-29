@@ -54,6 +54,8 @@ export const TONE: Record<Look, string> = {
 };
 
 export const isFailure = (state: string) => ["failed", "timed-out", "infra"].includes(lookOf(state));
+/** Something in it failed, also when the pipeline allows that: there is an error to show. */
+export const hasError = (state: string) => isFailure(state) || lookOf(state) === "allowed";
 export const isLive = (state: string) => ["preparing", "running"].includes(lookOf(state));
 /** Nothing will happen to it any more. */
 export const isOver = (state: string) => ["passed", "allowed_failure", "failed", "timed_out", "infra_failed", "canceled", "skipped"].includes(state);

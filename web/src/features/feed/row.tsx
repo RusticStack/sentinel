@@ -39,7 +39,7 @@ export function RunTime({ run, first, className }: { run: RunSummary; /** When t
   );
 }
 
-const TONE: Record<string, string> = { failed: "text-fail", timed_out: "text-fail", infra_failed: "text-warn" };
+const TONE: Record<string, string> = { failed: "text-fail", timed_out: "text-fail", infra_failed: "text-warn", allowed_failure: "text-warn" };
 
 interface RunRowProps {
   run: RunSummary;

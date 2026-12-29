@@ -778,8 +778,8 @@ fn a_repeatable_job_of_a_killed_worker_runs_again_on_another_and_only_that_one_c
         .store
         .read(|c| sentinel_store::status::run(c, tenant, run))
         .unwrap();
-    let lost_attempts: Vec<_> = run.jobs[0].lost.iter().map(|(id, _)| *id).collect();
-    assert_eq!(lost_attempts, [lost], "the run shows both");
+    let earlier: Vec<_> = run.jobs[0].earlier.iter().map(|e| e.attempt).collect();
+    assert_eq!(earlier, [lost], "the run shows both");
     runner.stop();
 }
 
