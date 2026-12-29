@@ -131,6 +131,15 @@ fn create_run(f: &mut Fixture, at: UnixMillis) -> (RunId, Vec<JobId>) {
 }
 
 fn create_run_on(f: &mut Fixture, at: UnixMillis, reference: &str) -> (RunId, Vec<JobId>) {
+    create_run_for(f, at, reference, None)
+}
+
+fn create_run_for(
+    f: &mut Fixture,
+    at: UnixMillis,
+    reference: &str,
+    pull: Option<u64>,
+) -> (RunId, Vec<JobId>) {
     let (tenant, repo) = (f.tenant, f.repo);
     let run = RunId::new();
     let spec = spec_at(reference);
@@ -141,19 +150,19 @@ fn create_run_on(f: &mut Fixture, at: UnixMillis, reference: &str) -> (RunId, Ve
         &Provenance {
             tenant,
             repo,
-            trigger: "push".into(),
+            trigger: pull.map_or("push", |_| "pull_request").into(),
             delivery: None,
             provider: None,
             ref_name: Some(reference.into()),
             old_sha: None,
             new_sha: Some(SHA_B.into()),
-            head_sha: None,
+            head_sha: pull.map(|_| SHA_B.into()),
             base_sha: None,
             merge_sha: None,
             pipeline_sha: SHA_B.into(),
             pipeline_path: Some(".sentinel.yml".into()),
             pipeline_digest: spec.pipeline.digest.to_le_bytes(),
-            pr_number: None,
+            pr_number: pull,
             group_ref: None,
         },
         run,
@@ -278,6 +287,74 @@ fn a_receipt_replays_identically_and_a_changed_body_conflicts() {
         Err(Error::Conflict)
     );
     tx.rollback().unwrap();
+}
+
+/// A run that passed, and a newer one that decides what its check says. Re-run starts what failed there only where that
+/// is of a pull request as well, not a run of another branch.
+#[test]
+fn a_rerequest_of_a_check_that_another_run_decides_starts_only_one_of_its_kind() {
+    for (number, outcome) in [(None, "decided_elsewhere"), (Some(8), "rerequested")] {
+        let mut f = fixture();
+        let (clicked, jobs) = match number {
+            None => create_run(&mut f, NOW),
+            some => create_run_for(&mut f, NOW, REF, some),
+        };
+        let other = match number {
+            None => (RELEASE, None),
+            Some(_) => (REF, Some(7)),
+        };
+        let (pull, pull_jobs) = create_run_for(&mut f, UnixMillis(NOW.0 + 1), other.0, other.1);
+        let worker = Actor::Worker(Fence(1));
+        for (actor, event) in [
+            (Actor::Controller, JobEvent::Leased(Fence(1))),
+            (worker, JobEvent::PreparationStarted),
+            (worker, JobEvent::StepsStarted),
+            (worker, JobEvent::FinalizationStarted),
+            (worker, JobEvent::Passed),
+        ] {
+            let tx = f.conn.transaction().unwrap();
+            sentinel_store::jobs::transition(&tx, f.tenant, jobs[0], actor, event, NOW).unwrap();
+            tx.commit().unwrap();
+        }
+        finish(&mut f, &pull_jobs);
+        let shown = checks::of_run(&f.conn, f.tenant, clicked)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.scope == jobs[0].to_string())
+            .unwrap();
+        assert!(
+            shown.summary.starts_with(match number {
+                None => "Decided by a newer run",
+                Some(_) => "Decided by pull request #7",
+            }),
+            "{shown:?}"
+        );
+        let tx = f.conn.transaction().unwrap();
+        checks::create_started(&tx, shown.id, shown.seq, NOW).unwrap();
+        checks::published(
+            &tx,
+            shown.id,
+            shown.seq,
+            4242,
+            Some(9001),
+            NOW,
+            shown.status,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let before = states(&f, clicked, &jobs);
+        let event = Event::Rerequest {
+            installation: INSTALLATION,
+            repository: GITHUB_REPO_ID,
+            head: SHA_B.into(),
+            check: Some((4242, checks::create_identity(&shown.external_id, shown.seq))),
+            suite: 9001,
+        };
+        assert_eq!(accept(&mut f, "d-other", 1, &event).0, outcome);
+        let started = states(&f, pull, &pull_jobs) == [JobState::Queued, JobState::Blocked];
+        assert_eq!(started, number.is_some());
+        assert_eq!(states(&f, clicked, &jobs), before);
+    }
 }
 
 #[test]
@@ -967,7 +1044,7 @@ fn the_rerequest_lookups_are_index_ranges() {
         &[&id.as_slice(), &SHA_B, &Some(1i64), &"x", &1i64],
     );
     assert!(
-        candidates.contains("check_publications_head"),
+        candidates.contains("check_publications_name"),
         "a rerequest finds a head's runs on its index: {candidates}"
     );
     assert!(
@@ -1232,4 +1309,41 @@ fn the_checks_of_a_run_are_an_index_range() {
         .collect::<Result<_, _>>()
         .unwrap();
     assert!(!plan.iter().any(|step| step.contains("SCAN")), "{plan:?}");
+}
+
+/// Both failed: the check that is clicked is as bad as the verdict, so its own run is the one to start.
+#[test]
+fn a_check_that_shows_its_own_failure_runs_its_own_run_again() {
+    let mut f = fixture();
+    let (_, push_jobs) = create_run(&mut f, NOW);
+    let (pull, pull_jobs) = create_run_for(&mut f, UnixMillis(NOW.0 + 1), REF, Some(7));
+    finish(&mut f, &push_jobs);
+    finish(&mut f, &pull_jobs);
+    let shown = checks::of_run(&f.conn, f.tenant, pull)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.scope == pull_jobs[0].to_string())
+        .unwrap();
+    let tx = f.conn.transaction().unwrap();
+    checks::create_started(&tx, shown.id, shown.seq, NOW).unwrap();
+    checks::published(
+        &tx,
+        shown.id,
+        shown.seq,
+        4242,
+        Some(9001),
+        NOW,
+        shown.status,
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let event = Event::Rerequest {
+        installation: INSTALLATION,
+        repository: GITHUB_REPO_ID,
+        head: SHA_B.into(),
+        check: Some((4242, checks::create_identity(&shown.external_id, shown.seq))),
+        suite: 9001,
+    };
+    accept(&mut f, "d-own", 1, &event);
+    assert_eq!(states(&f, pull, &pull_jobs)[0], JobState::Queued);
 }

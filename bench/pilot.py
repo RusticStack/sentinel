@@ -2,7 +2,7 @@
 """Runs a pilot lane through Sentinel: a real project's required check, on a worker with granted egress.
 
     SENTINEL_BENCH_HOST_LABEL=kvm-host python3 bench/pilot.py cli --clone FORK_URL --binary target/release/sentinel \\
-        [--condition warm|small-edit|cold] [--samples 20] [--test-cache] [--cpus 0-5,12-17] [--root DIR] [--out FILE]
+        [--condition warm|small-edit|cold] [--isolation container|microvm] [--samples 20] [--test-cache] [--cpus 0-5,12-17] [--root DIR] [--out FILE]
 
 FORK_URL is a fork you control that has the lane's commit (bench/pilots.json); nothing is pushed to it. Prints one record.
 
@@ -10,7 +10,8 @@ FORK_URL is a fork you control that has the lane's commit (bench/pilots.json); n
   small-edit  one line added to a source of the main package, the caches of the run before
   cold        the worker's caches removed first; the job downloads its dependencies as a fresh machine would
 
-Every test runs in every sample. --test-cache leaves Go's own test cache on, as the project's workflow does; such a
+Jobs run in containers, or with --isolation microvm in microVMs: that needs /dev/kvm, SENTINEL_FIRECRACKER and
+SENTINEL_GUEST_KERNEL. Every test runs in every sample. --test-cache leaves Go's own test cache on, as the project's workflow does; such a
 series is a record of its own and never enters a gate. A sample with a job that did not pass ends the run.
 """
 import argparse
@@ -81,6 +82,7 @@ def main():
     p.add_argument("--binary", required=True)
     p.add_argument("--source", default=os.path.join(HERE, ".."), help="the checkout it was built from")
     p.add_argument("--condition", choices=("warm", "small-edit", "cold"), default="warm")
+    p.add_argument("--isolation", choices=("container", "microvm"), default="container")
     p.add_argument("--samples", type=int, default=20)
     p.add_argument("--test-cache", action="store_true")
     p.add_argument("--cpus", default=LANES["allocation"]["sentinel_cpus"], help="what the worker and its jobs may run on; '' for all")
@@ -97,9 +99,12 @@ def main():
         if not off:
             raise SystemExit(f"{a.lane}'s tools keep no test results; --test-cache would change nothing")
         pipeline = re.sub(rf"\n *{re.escape(off)}(?=\n)", "", pipeline)
-    # Podman, as the contract says; a KVM host would otherwise be free to boot a microVM.
-    worker = Worker("w1", {"job_network": "egress", "isolation": "container"}, cpus=a.cpus)
-    root = a.root or os.path.join(tempfile.gettempdir(), f"bench-pilot-{a.lane}{'-test-cache' if a.test_cache else ''}")
+    # Stated, because a KVM host is free to choose.
+    config = {"job_network": "egress", "isolation": a.isolation}
+    if a.isolation == "microvm":
+        config |= {"microvm.firecracker": os.environ["SENTINEL_FIRECRACKER"], "microvm.kernel": os.environ["SENTINEL_GUEST_KERNEL"]}
+    worker = Worker("w1", config, cpus=a.cpus)
+    root = a.root or os.path.join(tempfile.gettempdir(), f"bench-pilot-{a.lane}-{a.isolation}{'-test-cache' if a.test_cache else ''}")
     d = Deployment(root, a.binary, [worker])
     if d.seed(a.clone, lane["commit"]):
         d.publish({lane["branch"]: pipeline})
@@ -112,7 +117,7 @@ def main():
                 samples.append(sample)
     where = [phases(s) for s in samples]
     emit(record("pilot", stamped, params={
-        "lane": a.lane, "commit": lane["commit"], "condition": a.condition, "fresh_tests": not a.test_cache, "cpus": a.cpus,
+        "lane": a.lane, "commit": lane["commit"], "condition": a.condition, "fresh_tests": not a.test_cache, "isolation": a.isolation, "cpus": a.cpus,
         "quiet_pressure": a.quiet, "nice": os.getpriority(os.PRIO_PROCESS, 0), "podman": run(["podman", "--version"]).split()[-1]},
         result={"wall_p50_s": rank([s["wall_s"] for s in samples], 0.5), "wall_p95_s": rank([s["wall_s"] for s in samples], 0.95),
                 "overhead_p50_s": round(rank([overhead(s) for s in samples], 0.5), 2), "overhead_p95_s": round(rank([overhead(s) for s in samples], 0.95), 2),
