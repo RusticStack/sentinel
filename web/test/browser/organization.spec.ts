@@ -342,6 +342,17 @@ test.describe("as an administrator", () => {
     expect((await fake("changes")).at(-1).body).toEqual({ repositories: "chosen", keep: true });
   });
 
+  test("the page of secrets says which runs get them", async ({ page }) => {
+    await page.goto(org("/secrets?repo=app"));
+    const run = (name: string) => page.getByRole("listitem").filter({ hasText: name }).filter({ visible: true });
+    for (const name of ["Push, tag, merge queue", "Pull request from a branch", "On a schedule", "Started by hand or by an agent"]) {
+      await expect(run(name).getByLabel("Gets them", { exact: true })).toBeVisible();
+    }
+    for (const name of ["Started with a pipeline sent along", "Pull request from a fork"]) {
+      await expect(run(name).getByLabel("Never gets them")).toBeVisible();
+    }
+  });
+
   test("a secret only for jobs that somebody approved", async ({ page, fake }) => {
     await page.goto(org("/secrets?repo=app"));
     const row = page.getByRole("row", { name: /^DEPLOY_KEY/ });
