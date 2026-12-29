@@ -90,7 +90,7 @@ job_private_networks = ["10.20.0.0/16", "192.168.7.20/32"]
 
 At most 16, each inside one of the four ranges and written with its first address; anything else stops the worker at its start. **Every job on this worker** can then reach them, whoever's it is. The addresses of the worker itself, the controller's port for workers and cloud metadata stay closed in any case. A worker that had `egress` before private networks were closed needs the line too, if its jobs use one.
 
-Every address the machine itself holds is closed too. A job therefore cannot call a site that runs beside its worker, by its public name either.
+A job reaches no site on its own machine either, not even by its public name, because every address the machine holds is closed. A job that checks or triggers such a site belongs on a worker elsewhere, which also sees the site as the world does.
 
 ## What is on the machine
 
