@@ -124,6 +124,8 @@ Artifact classes: `debug` is kept at most 7 days, `standard` 30, `evidence` and 
 
 A changed retention also applies to what is stored: logs follow it in both directions, artifacts only get shorter. Expired content goes within minutes. The storage page shows what was removed.
 
+**Who takes it.** The page Storage and backups of the platform lists the organizations by what they take, the largest first, and each opens its repositories: artifacts, logs and shared cache. An organization's administrators see their own repositories on its storage page. The size of the database and of the backups stands beside it; backups are measured each time one is made.
+
 The database grows with every run and never shrinks. Watch `sentinel_storage_metadata_bytes`: each backup copies it whole, and the reserve grows with it.
 
 ## Back up

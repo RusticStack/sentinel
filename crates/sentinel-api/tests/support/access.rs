@@ -365,6 +365,7 @@ pub const ACCESS: &[(Who, &[&str])] = &[
             "GET /api/v1/admin/settings",
             "GET /api/v1/admin/audit",
             "GET /api/v1/admin/storage",
+            "GET /api/v1/admin/storage/usage",
             "GET /api/v1/admin/backups",
             "POST /api/v1/admin/backups",
             "GET /api/v1/admin/diagnostics",

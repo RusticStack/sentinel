@@ -473,6 +473,18 @@ fn pruning_keeps_the_newest_and_exactly_what_they_name() {
     let pruned = backup::prune(&f.target(), 2).unwrap();
     assert_eq!(pruned.backups, vec![one.id]);
     assert_eq!(pruned.objects, 1, "the first object had no other backup");
+    fn walk(dir: &std::path::Path) -> u64 {
+        let bytes = |entry: fs::DirEntry| match entry.metadata().unwrap() {
+            meta if meta.is_dir() => walk(&entry.path()),
+            meta => meta.len(),
+        };
+        fs::read_dir(dir).unwrap().map(|e| bytes(e.unwrap())).sum()
+    }
+    let left = walk(&f.target());
+    assert_eq!(
+        pruned.kept_bytes, left,
+        "what is left in the target is measured on the way"
+    );
     assert_eq!(
         backup::list(&f.target()).unwrap(),
         vec![two.id.clone(), three.id]

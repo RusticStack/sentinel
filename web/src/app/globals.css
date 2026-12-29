@@ -310,7 +310,7 @@
   opacity: 0;
   pointer-events: none;
 }
-/* Stopped before its end. */
+/* Stopped before its end, or kept only while there is room. */
 @utility hatch {
   background-image: repeating-linear-gradient(135deg, var(--trace) 0 1px, transparent 1px 3px);
 }

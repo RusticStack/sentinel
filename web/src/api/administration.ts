@@ -183,7 +183,8 @@ export interface Storage {
   repos: {
     id: string;
     name: string;
-    usage: { artifact_bytes: number; log_bytes: number };
+    /** Null in the shared cache: not measured since the controller started. */
+    usage: { artifact_bytes: number; log_bytes: number; shared_cache_bytes: number | null };
     policy: StoragePolicy;
     effective: StorageLimits;
   }[];
@@ -309,6 +310,9 @@ export interface PlatformStorage {
     log_floor_bytes: number;
   } | null;
   stored_bytes: number;
+  classes: StorageClasses;
+  /** Null when none are configured. The size is null until the first backup since the start, the disk where it cannot be told. */
+  backups: { bytes: number | null; same_disk: boolean | null } | null;
   removed: { artifacts: number; logs: number; objects: number; bytes: number };
   quota_bytes: number;
   tenant_quota_bytes: number;
@@ -321,6 +325,17 @@ export interface PlatformStorage {
   artifact_classes: { default_class: string; classes: { name: string; max_age_ms: number; weight: number }[] };
 }
 
+/** What takes the room on the controller, the largest first. */
+export interface StorageUsers {
+  /** Organizations that store something and are not listed. */
+  more: number;
+  tenants: { id: string; slug: string; kind: Tenant["kind"]; active: boolean; logs: number; artifacts: number; uploads: number; shared_cache: number }[];
+}
+
+export interface StorageOfRepositories {
+  repos: { id: string; name: string; logs: number; artifacts: number; shared_cache: number | null }[];
+}
+
 export interface Backups {
   configured: boolean;
   scheduler?: {
@@ -328,6 +343,8 @@ export interface Backups {
     interval_secs: number;
     keep: number;
     running: boolean;
+    stored_bytes: number | null;
+    same_disk: boolean | null;
     last_success_ms: number | null;
     last_backup: {
       id: string;
