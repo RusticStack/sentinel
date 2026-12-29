@@ -252,17 +252,33 @@ fn podman_executable() -> Result<std::path::PathBuf> {
     ))
 }
 
+/// How a pull reaches a registry through a proxy or an authority of the owner's. Together with [`PODMAN_ENV`] this is all
+/// it gets: Podman 4.9 crashes in a quiet pull when it is given a service's notify socket.
+const PULL_ENV: [&str; 8] = [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
 fn podman_for_pull() -> Result<Command> {
     // Resolved before PATH is cleared: the credential-helper lookup uses PATH, so a host-wide helper could authorize a tenant's pull.
     let mut cmd = Command::new(podman_executable()?);
     cmd.args(GLOBAL);
-    cmd.env_remove("DOCKER_HOST");
-    cmd.env_remove("REGISTRY_AUTH_FILE");
-    cmd.env_remove("DOCKER_CONFIG");
-    // An ambient registries.conf in the worker process's environment could send a pull to a registry
-    // the operator never configured: the host's own configuration is the only one.
-    cmd.env_remove("CONTAINERS_REGISTRIES_CONF");
-    cmd.env_remove("CONTAINERS_REGISTRIES_CONF_DIR");
+    cmd.env_clear();
+    cmd.envs(
+        PODMAN_ENV
+            .iter()
+            // An ambient registries.conf in the worker process's environment could send a pull to a registry
+            // the operator never configured: the host's own configuration is the only one.
+            .filter(|name| **name != "CONTAINERS_REGISTRIES_CONF")
+            .chain(&PULL_ENV)
+            .filter_map(|name| Some((name, std::env::var_os(name)?))),
+    );
     cmd.env("PATH", "");
     Ok(cmd)
 }
@@ -1437,10 +1453,16 @@ mod tests {
             env.get("PATH").copied().flatten(),
             Some(std::ffi::OsStr::new(""))
         );
-        assert_eq!(env.get("REGISTRY_AUTH_FILE"), Some(&None));
-        assert_eq!(env.get("DOCKER_CONFIG"), Some(&None));
-        assert_eq!(env.get("CONTAINERS_REGISTRIES_CONF"), Some(&None));
-        assert_eq!(env.get("DOCKER_HOST"), Some(&None));
+        for name in env.keys() {
+            assert!(
+                *name != "CONTAINERS_REGISTRIES_CONF"
+                    && (PODMAN_ENV.contains(&&**name) || PULL_ENV.contains(&&**name)),
+                "{name}"
+            );
+        }
+        assert!(!PODMAN_ENV.contains(&"NOTIFY_SOCKET") && !PULL_ENV.contains(&"NOTIFY_SOCKET"));
+        // Cleared: nothing is taken over that is not named.
+        assert!(format!("{cmd:?}").contains("env -i"));
         let args: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy()).collect();
         assert!(
             args.windows(2)
