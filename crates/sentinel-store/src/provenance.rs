@@ -271,22 +271,6 @@ pub fn cache_trust(
     Ok(Trust::derive(&trigger, verified, exact))
 }
 
-/// A run may receive secrets only when its provenance names a stored delivery that was authenticated at intake (a
-/// verified webhook signature or the repository's hook secret). The fact is read from the delivery row, which only the
-/// ingest adapter writes, never from the trigger text the run's provenance carries. A manual run (no delivery), a polled
-/// transition (observed, never authenticated) and a run without provenance fail closed.
-pub fn may_receive_secrets(conn: &Connection, run: RunId) -> Result<bool> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT p.trigger != 'manual' AND d.authentication IN (1, 2)
-             FROM run_provenance p JOIN webhook_deliveries d ON d.id = p.delivery_id
-             WHERE p.run_id = ?1",
-        )?
-        .query_row([run.as_bytes()], |r| r.get(0))
-        .optional()?
-        .unwrap_or(false))
-}
-
 /// Whose word it is that a run's commit is on its ref and its pipeline is the file of that commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Word {
@@ -296,6 +280,14 @@ pub enum Word {
     HookSecret,
     /// The Git server's: it signed the event, or the controller read both from it with the repository's own access.
     Server,
+}
+
+impl Word {
+    /// Whether the run's code is the repository's, which is what its jobs need to get stored secrets and a GitHub token.
+    /// Nobody but whoever started the run vouches for a pipeline that came along with it.
+    pub fn of_repository(self) -> bool {
+        self != Word::Caller
+    }
 }
 
 /// What a run was made from, as far as it decides what its jobs may do.

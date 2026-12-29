@@ -625,20 +625,16 @@ fn a_refused_delivery_is_explained_and_audited() {
 }
 
 #[test]
-fn only_a_run_from_an_authenticated_delivery_receives_secrets() {
+fn only_a_run_of_the_repositorys_own_pipeline_receives_secrets() {
     // (provenance trigger, authentication of the delivery it names, expected to receive)
     let cases = [
         (Some("push"), Some(Authentication::SignedWebhook), true),
         (Some("push"), Some(Authentication::HookToken), true),
-        // A polled transition is the controller's own observation, never an authenticated delivery.
-        (Some("push"), Some(Authentication::Observed), false),
-        // A provenance row that merely says "push" without a stored delivery proves nothing.
-        (Some("push"), None, false),
-        (Some("tag"), None, false),
-        (Some("pull_request"), None, false),
+        // The controller read these from the Git server itself.
+        (Some("push"), Some(Authentication::Observed), true),
+        (Some("schedule"), None, true),
+        // The pipeline came from whoever started the run.
         (Some("manual"), None, false),
-        // Even a signed delivery cannot make a run a manual one.
-        (Some("manual"), Some(Authentication::SignedWebhook), false),
         (None, None, false),
     ];
     for (trigger, authentication, receives) in cases {
@@ -668,11 +664,12 @@ fn only_a_run_from_an_authenticated_delivery_receives_secrets() {
         }
         assert!(
             matches!(delivered, Err(Error::Forbidden)),
-            "{label}: delivered without a verified delivery"
+            "{label}: delivered to a pipeline of the caller's"
         );
         assert_eq!(
             refusal.expect("an explanation").detail,
-            "secret OCI_AUTH: withheld from a run without a verified webhook delivery",
+            "secret OCI_AUTH: withheld from a run whose pipeline was sent along with it; start the run without one, \
+             and it takes the file of the commit",
             "{label}"
         );
         assert_eq!(

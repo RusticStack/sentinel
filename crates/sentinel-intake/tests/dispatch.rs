@@ -1041,7 +1041,7 @@ impl Fetch for Text {
 }
 
 #[test]
-fn a_private_image_is_resolved_with_the_job_s_credential_for_an_authenticated_event_only() {
+fn a_private_image_is_resolved_with_the_job_s_credential_however_the_event_came() {
     prerequisites();
     let f = fixture();
     let digest = format!("sha256:{}", "c".repeat(64));
@@ -1122,16 +1122,7 @@ fn a_private_image_is_resolved_with_the_job_s_credential_for_an_authenticated_ev
         resolver.resolve(&delivery, UnixMillis::now()).unwrap()
     };
     let outcome = resolve("polled-1", 0, false);
-    assert!(
-        matches!(
-            outcome,
-            Outcome::Failed {
-                reason: "image_unresolved",
-                ..
-            }
-        ),
-        "{outcome:?}"
-    );
+    assert!(matches!(outcome, Outcome::Dispatched { .. }), "{outcome:?}");
     let outcome = resolve("signed-1", 1, true);
     assert!(matches!(outcome, Outcome::Dispatched { .. }), "{outcome:?}");
     let used: Vec<(String, String, bool)> = f
@@ -1144,7 +1135,8 @@ fn a_private_image_is_resolved_with_the_job_s_credential_for_an_authenticated_ev
             Ok(rows.collect::<Result<_, _>>()?)
         })
         .unwrap();
-    assert_eq!(used, [("use".to_owned(), "ok".to_owned(), true)]);
+    let one = ("use".to_owned(), "ok".to_owned(), true);
+    assert_eq!(used, [one.clone(), one]);
 }
 
 #[test]

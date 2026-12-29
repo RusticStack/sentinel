@@ -1628,19 +1628,11 @@ fn resolve_tags(
     request: &Request,
     who: &auth::Identity,
     (slug, name): (&str, &str),
+    from: Option<&Committed>,
     spec: &mut RunSpec,
 ) -> Result<(), ApiError> {
     use sentinel_intake::images::{Error as Image, Wanted};
-    let mut wanted: Vec<Wanted> = Vec::new();
-    for image in spec.images.iter().filter(|image| !image.is_pinned()) {
-        if !wanted.iter().any(|known| known.image == *image) {
-            wanted.push(Wanted {
-                image: image.clone(),
-                auth: None,
-            });
-        }
-    }
-    if wanted.is_empty() {
+    if spec.images.iter().all(|image| image.is_pinned()) {
         return Ok(());
     }
     // Judged again with the run: this one only decides whether to ask a registry for the caller.
@@ -1652,16 +1644,42 @@ fn resolve_tags(
             authz::require_repo(c, who.principal, repo, Permissions::RUN)
         })
         .map_err(store_error)?;
+    let mut wanted: Vec<Wanted> = Vec::new();
+    // For each job whose image is asked for, its position and that of the question.
+    let mut asked: Vec<(usize, usize)> = Vec::new();
+    for (index, (image, job)) in spec.images.iter().zip(&spec.pipeline.jobs).enumerate() {
+        if image.is_pinned() {
+            continue;
+        }
+        let auth = match (from, &state.sources, &job.spec.registry_auth) {
+            (Some(from), Some(sources), Some(secret)) => sources
+                .0
+                .registry_auth(from.repo, &job.name, secret)
+                .map_err(store_error)?,
+            _ => None,
+        };
+        let same = wanted
+            .iter()
+            .position(|known| known.image == *image && known.auth == auth);
+        asked.push((
+            index,
+            same.unwrap_or_else(|| {
+                wanted.push(Wanted {
+                    image: image.clone(),
+                    auth,
+                });
+                wanted.len() - 1
+            }),
+        ));
+    }
     let slot = crate::repositories::lookup(state, tenant)?;
     request.yield_handler();
     let answers = state.images.digests(&wanted);
     drop(slot);
     request.resume_handler();
-    for (image, job) in spec.images.iter_mut().zip(&spec.pipeline.jobs) {
-        let Some(at) = wanted.iter().position(|known| known.image == *image) else {
-            continue;
-        };
-        match &answers[at] {
+    for (index, answer) in asked {
+        let (image, job) = (&mut spec.images[index], &spec.pipeline.jobs[index]);
+        match &answers[answer] {
             Ok(digest) => image
                 .pin(digest)
                 .map_err(|_| err(ErrorCode::Internal, "controller fault"))?,
@@ -1731,29 +1749,19 @@ fn dispatch_run(state: &State, request: &mut Request, slug: &str, name: &str) ->
     }
     // A value the declaration does not allow is refused here, before any run exists.
     let inputs = resolve_inputs(&compiled, &dispatch.inputs)?;
-    if compiled
-        .jobs
-        .iter()
-        .any(|job| !job.spec.secrets.is_empty() || job.spec.registry_auth.is_some())
-    {
-        return Err(err(
-            ErrorCode::Forbidden,
-            "a run started by hand cannot use secrets; push the commit",
-        )
-        .with_detail("reason", "manual_run_secrets"));
-    }
     if committed.is_none()
-        && compiled
-            .jobs
-            .iter()
-            .any(|job| !job.spec.permissions.is_empty())
+        && compiled.jobs.iter().any(|job| {
+            !job.spec.secrets.is_empty()
+                || job.spec.registry_auth.is_some()
+                || !job.spec.permissions.is_empty()
+        })
     {
         return Err(err(
             ErrorCode::Forbidden,
-            "a pipeline that is sent along gets no GitHub token; start the run without `pipeline`, \
+            "a pipeline that is sent along gets no secrets and no GitHub token; start the run without `pipeline`, \
              and it takes the file of the commit",
         )
-        .with_detail("reason", "token_withheld"));
+        .with_detail("reason", "pipeline_sent_along"));
     }
     // A class the deployment does not define is refused here too, not only when the artifact is
     // recorded: a manual run that could never publish its artifacts should not be created.
@@ -1795,7 +1803,14 @@ fn dispatch_run(state: &State, request: &mut Request, slug: &str, name: &str) ->
     if let Some(from) = &committed {
         require_tokens(state, request, &who, from, &spec)?;
     }
-    resolve_tags(state, request, &who, (slug, name), &mut spec)?;
+    resolve_tags(
+        state,
+        request,
+        &who,
+        (slug, name),
+        committed.as_ref(),
+        &mut spec,
+    )?;
     let images = runs::pinned_images(&spec).map_err(store_error)?;
     let digest = spec.pipeline.digest.to_le_bytes();
     let pipeline_sha = spec.source.sha.clone();

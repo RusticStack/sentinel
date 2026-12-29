@@ -8,7 +8,7 @@ Every event is stored before it is acknowledged. Sentinel then reads the pipelin
 |---|---|---|---|
 | [GitHub App](github-app.md) | Signed webhook | yes | yes |
 | [Git hook](#the-git-hook) on your own server | `POST /api/v1/intake/{repo}` with the repository's hook secret | no | yes |
-| [Polling](#ref-polling) | Sentinel asks the server | no | no |
+| [Polling](#ref-polling) | Sentinel asks the server | no | yes |
 
 An event delivered twice makes one run. Deleting a branch or tag starts nothing.
 
@@ -79,7 +79,6 @@ Where no hook can be installed, Sentinel can ask the Git server which branches a
 
 - The first look only records where everything stands. After that, each new, moved or deleted ref is an event like any other.
 - A push that is overtaken by another before the next look is never seen.
-- Runs from polling get no secrets, because nobody proved who pushed.
 - A server that lists more than 4,096 refs is refused.
 - After a failure the interval doubles, up to 15 minutes, until a look succeeds. The repository's source shows the last error.
 
