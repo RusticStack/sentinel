@@ -740,16 +740,18 @@ fn a_log_that_moves_during_a_backup_keeps_every_segment_its_index_names() {
     index(&live, FINISHED);
 
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let moves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mirrored = f.target().join(live.strip_prefix(&f.data).unwrap());
     let controller = {
         let (live, done, mirrored) = (live.clone(), Arc::clone(&done), mirrored.clone());
+        let moves = Arc::clone(&moves);
         std::thread::spawn(move || {
             while !mirrored.exists() {
                 std::thread::yield_now();
             }
             for n in 1.. {
                 if done.load(std::sync::atomic::Ordering::Relaxed) {
-                    return n;
+                    return;
                 }
                 fs::write(plain(&live, FINISHED + n), "a new segment").unwrap();
                 index(&live, FINISHED + n);
@@ -757,16 +759,21 @@ fn a_log_that_moves_during_a_backup_keeps_every_segment_its_index_names() {
                 fs::write(old.with_extension("z.tmp"), "compressed").unwrap();
                 fs::rename(old.with_extension("z.tmp"), old.with_extension("z")).unwrap();
                 fs::remove_file(old).unwrap();
+                moves.store(n, std::sync::atomic::Ordering::Relaxed);
             }
-            unreachable!()
         })
     };
-    f.backup();
+    // On a slow disk the log hardly moves while one backup runs.
+    let moved = || moves.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        let before = moved();
+        f.backup();
+        if moved() - before > 10 {
+            break;
+        }
+    }
     done.store(true, std::sync::atomic::Ordering::Relaxed);
-    assert!(
-        controller.join().unwrap() > 10,
-        "the log moved during the backup"
-    );
+    controller.join().unwrap();
     let named: usize = fs::read_to_string(mirrored.join("index"))
         .unwrap()
         .parse()
