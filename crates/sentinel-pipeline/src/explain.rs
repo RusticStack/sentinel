@@ -88,6 +88,17 @@ pub struct JobExplanation {
     pub lfs: bool,
     /// The task-result reuse declaration, when the job opted in: what a served result covers and restores.
     pub reuse: Option<ReuseExplanation>,
+    /// The containers that run beside the job, by the name it reaches them by.
+    pub services: Vec<ServiceExplanation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ServiceExplanation {
+    pub name: String,
+    pub image: String,
+    pub image_pinned: bool,
+    pub ready: Option<String>,
+    pub timeout_secs: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -330,7 +341,25 @@ impl Explanation {
             for name in s.repositories() {
                 push_unique(&mut requires.repositories, name);
             }
+            let services = s
+                .services
+                .iter()
+                .map(|service| {
+                    let image_pinned = ImageRef::parse(&service.image).is_ok_and(|r| r.is_pinned());
+                    if !image_pinned {
+                        push_unique(&mut requires.unpinned_images, &service.image);
+                    }
+                    ServiceExplanation {
+                        name: service.name.clone(),
+                        image: service.image.clone(),
+                        image_pinned,
+                        ready: service.ready.clone(),
+                        timeout_secs: service.timeout_secs,
+                    }
+                })
+                .collect();
             jobs.push(JobExplanation {
+                services,
                 name: j.name.clone(),
                 needs: j
                     .needs
@@ -496,6 +525,22 @@ impl Explanation {
                     " (unpinned: resolved at first pull)"
                 }
             );
+            for service in &j.services {
+                let _ = writeln!(
+                    s,
+                    "  service {}: {}{}",
+                    service.name,
+                    service.image,
+                    match &service.ready {
+                        Some(check) => format!(
+                            "; ready when `{}` succeeds, within {} s",
+                            check.trim(),
+                            service.timeout_secs
+                        ),
+                        None => "; ready when it has started".to_owned(),
+                    }
+                );
+            }
             if let Some(c) = &j.condition {
                 let _ = writeln!(s, "  if: {c}");
             }
