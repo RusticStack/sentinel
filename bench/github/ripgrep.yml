@@ -1,0 +1,28 @@
+# ci.yml of BurntSushi/ripgrep, its row `test (stable)`, without what the pipeline of the lane leaves out too: the packages
+# that ci/ubuntu-install-packages installs as root, and the zsh completions that need them. The compiler is the pipeline's.
+name: bench
+on: {push: {branches: [sentinel-bench]}}
+permissions: {contents: read}
+jobs:
+  test:
+    runs-on: [self-hosted, bench-ripgrep]
+    env: {RUST_BACKTRACE: 1}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+      - name: Build ripgrep and all crates
+        run: cargo build --verbose --workspace
+      - name: Build ripgrep with PCRE2
+        run: cargo build --verbose --workspace --features pcre2
+      - name: Run tests with indexing enabled
+        run: cargo test --verbose --workspace --features unstable-index
+      - name: Run tests with PCRE2 (sans cross)
+        run: cargo test --verbose --workspace --features pcre2
+      - name: Print hostname detected by grep-cli crate
+        run: cargo test --manifest-path crates/cli/Cargo.toml --lib print_hostname -- --nocapture
+      - name: Print available short flags
+        run: cargo test --bin rg flags::defs::tests::available_shorts -- --nocapture

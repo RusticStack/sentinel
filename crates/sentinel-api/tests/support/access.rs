@@ -308,6 +308,8 @@ pub const ACCESS: &[(Who, &[&str])] = &[
             "GET /api/v1/tenants/{}/github/repositories",
             "POST /api/v1/tenants/{}/github/repositories",
             "POST /api/v1/tenants/{}/github/installation-url",
+            "GET /api/v1/tenants/{}/github/app/installation",
+            "POST /api/v1/tenants/{}/github/app/installation",
             "GET /api/v1/tenants/{}/members",
             "GET /api/v1/tenants/{}/members/{}/access",
             "GET /api/v1/tenants/{}/repos/{}/grants",

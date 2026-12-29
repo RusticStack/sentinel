@@ -4,7 +4,7 @@
  *
  *     node test/deployment.ts <path of the sentinel binary>      # KEEP=1 leaves it running at the end
  *
- * It needs the built interface, Playwright's Chromium, rootless Podman, git, ssh-keygen, curl and /usr/sbin/sshd, and
+ * It needs the step agent of docs/development.md in SENTINEL_AGENT or beside the binary, the built interface, Playwright's Chromium, rootless Podman, git, ssh-keygen, curl and /usr/sbin/sshd, and
  * the registry of BUSYBOX. It is no part of the suite: docs/development.md says when it is run.
  */
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
@@ -17,6 +17,8 @@ import { freePort, serving } from "./serving.ts";
 
 const binary = path.resolve(process.argv[2] ?? "");
 if (!process.argv[2] || !existsSync(binary)) throw new Error("usage: node test/deployment.ts <path of the sentinel binary>");
+// Without it the worker connects, and no job ever starts.
+if (!existsSync(process.env.SENTINEL_AGENT ?? path.join(path.dirname(binary), "sentinel-agent"))) throw new Error("no sentinel-agent: docs/development.md says how to build it");
 const BUSYBOX = "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
 const PASSWORD = "correct horse battery staple";
 const ROOT = "root@example.invalid";

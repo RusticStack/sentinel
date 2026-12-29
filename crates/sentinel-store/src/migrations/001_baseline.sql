@@ -277,6 +277,13 @@ CREATE TRIGGER audit_undeletable BEFORE DELETE ON auth_audit BEGIN
     SELECT RAISE(ABORT, 'audit records are append-only');
 END;
 
+-- How many events auth_audit had no room for, because strangers cause them at will.
+CREATE TABLE audit_dropped(
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    events INTEGER NOT NULL CHECK(events >= 0)
+);
+INSERT INTO audit_dropped(id, events) VALUES (1, 0);
+
 -- ==========================================
 -- Tenants, repositories and who may use them
 -- ==========================================
