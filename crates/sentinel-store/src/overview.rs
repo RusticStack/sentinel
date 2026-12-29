@@ -32,8 +32,9 @@ const KEPT_DAYS: i64 = 30;
 pub struct Day {
     /// Days since 1970, UTC.
     pub day: i64,
-    /// Of the passed runs, with enough of them.
+    /// Of the runs in `passed`, with enough of them.
     pub median_ms: Option<i64>,
+    /// With those whose only failures are allowed.
     pub passed: u32,
     pub failed: u32,
 }
@@ -706,7 +707,7 @@ pub fn day_of_all(conn: &Connection, day: i64) -> Result<Vec<RepoDay>> {
         while let Some(r) = rows.next()? {
             let state = decode_run_state(r.get(1)?).ok_or(Error::Corrupt("run state"))?;
             let of = match state {
-                RunState::Terminal(Outcome::Passed) => 0,
+                RunState::Terminal(Outcome::Passed | Outcome::AllowedFailure) => 0,
                 RunState::Terminal(Outcome::Failed | Outcome::TimedOut) => 1,
                 _ => continue,
             };
