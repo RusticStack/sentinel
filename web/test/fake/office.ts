@@ -379,7 +379,7 @@ export function office(now = Date.now()): Office {
     backups: {
       configured: true,
       scheduler: { target: "/mnt/backup/sentinel", interval_secs: 21_600, keep: 14, running: false, stored_bytes: 96 * GIB, same_disk: false, last_success_ms: now - 3 * HOUR, last_backup: { id: "2026-12-24T0600Z", took_ms: 41_000, metadata_bytes: 1.4 * GIB, objects: 48_112, objects_copied: 611, object_bytes_copied: 3.1 * GIB, objects_corrupt: 0, objects_missing: 0, log_bytes_copied: 0.2 * GIB, target_open_to_others: false }, last_failure_ms: null, last_failure: null },
-      backups: [0, 1, 2].map((n) => ({ id: `2026-12-2${4 - n}T0600Z`, started_ms: now - (3 + n * 6) * HOUR, took_ms: 41_000 + n * 900, schema: 1, version: "0.2.0", metadata_bytes: 1.4 * GIB, objects: 48_112 - n * 400, key_required: true, key_ids: [1] })),
+      backups: [0, 0.4, 1, 2].map((n) => ({ by_hand: n === 0.4, id: `2026-12-2${4 - Math.ceil(n)}T0${n === 0.4 ? 9 : 6}00Z`, started_ms: now - (3 + n * 6) * HOUR, took_ms: 41_000 + n * 900, schema: 1, version: "0.2.0", metadata_bytes: 1.4 * GIB, objects: 48_112 - n * 400, key_required: true, key_ids: [1] })),
     },
     serviceLog: {
       started_ms: now - 3 * DAY,
@@ -455,7 +455,7 @@ export interface Asked {
 }
 
 /** Changes the controller makes only for somebody who proved again that it is them. */
-const PRIVILEGED = [/\/service-accounts/, /worker-enrollments/, /\/admin\/workers\//, /\/(suspend|reactivate)$/, /\/admin\/(policy|settings)$/, /\/github\/installations\//, /\/source(\/hook-token)?$/, /\/(pipeline|workflows)\/pull-request$/];
+const PRIVILEGED = [/\/service-accounts/, /worker-enrollments/, /\/admin\/workers\//, /\/(suspend|reactivate)$/, /\/admin\/(policy|settings|backups)$/, /\/github\/installations\//, /\/source(\/hook-token)?$/, /\/(pipeline|workflows)\/pull-request$/];
 
 /** Answers a request about this part, or says that it is not for it. */
 export function handle(state: World, it: Office, { method, parts, query, body, headers, send, refuse }: Asked): boolean {

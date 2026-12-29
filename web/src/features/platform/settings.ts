@@ -36,7 +36,7 @@ export const STORAGE_ROWS: AmountRow[] = [
 
 export const BACKUP_ROWS: AmountRow[] = [
   { key: "backup.interval_secs", label: "Make one every", unit: 60, after: "min", least: 300, most: 604_800, time: true },
-  { key: "backup.keep", label: "Keep the newest", hint: "Older ones are deleted after each backup.", unit: 1, after: "", least: 1, most: 1000, whole: true },
+  { key: "backup.keep", label: "Keep the newest", hint: "Older ones are deleted after each backup. Of those made by hand the newest 3 stay as well.", unit: 1, after: "", least: 1, most: 1000, whole: true },
 ];
 
 export const GROUP_ROWS: AmountRow[] = [{ key: "runners.group_id", label: "Runner group at GitHub", hint: "The number of the group in which the runners appear. One that admits public repositories gets none.", unit: 1, after: "", least: 1, whole: true }];

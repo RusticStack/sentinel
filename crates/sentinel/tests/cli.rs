@@ -1399,19 +1399,30 @@ mod linux {
         };
         let first = wait_for(1);
         assert_eq!(first["backups"][0]["key_required"], false);
-        let mut started = agent
+        let mut refused = agent
             .post(&format!("{base}/api/v1/admin/backups"))
             .header("authorization", &auth)
             .header("content-type", "application/json")
             .send(b"{}".as_slice())
             .unwrap();
-        assert_eq!(
-            started.status().as_u16(),
-            202,
-            "{}",
-            started.body_mut().read_to_string().unwrap()
-        );
-        let listed = wait_for(2);
+        let said = refused.body_mut().read_to_string().unwrap();
+        assert_eq!(refused.status().as_u16(), 403, "{said}");
+        assert!(said.contains("step-up required"), "{said}");
+        // The running controller carries these out, and counts them apart from its own.
+        for removed in [0, 0, 0, 1] {
+            let to = backups.to_str().unwrap();
+            let report: serde_json::Value =
+                serde_json::from_str(&admin(&["backup", "create", "--to", to], &data)).unwrap();
+            assert_eq!(report["removed"].as_array().unwrap().len(), removed);
+        }
+        let listed = wait_for(4);
+        let by_hand: Vec<_> = listed["backups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["by_hand"].as_bool().unwrap())
+            .collect();
+        assert_eq!(by_hand, [true, true, true, false], "the newest first");
         assert_eq!(listed["configured"], true);
         assert_eq!(listed["backups"][0]["key_required"], false);
         assert!(listed["scheduler"]["last_failure"].is_null(), "{listed}");
