@@ -17,19 +17,21 @@ use sentinel_protocol::handoff::{self, Entry};
 use crate::{Error, Result};
 
 const IN_GIT_DIR: &str = "a handoff writes nothing in a `.git` directory";
+const IN_THE_WAY: &str =
+    "something that is not a file, or a link on the way to it, is where one of its files belongs";
 
 /// The directory an entry's path is created under, refusing a symlink anywhere on the way: the workspace is the
 /// job's own, so a link it planted must not redirect a write out of it.
 pub fn create(root: &Path, into: &str) -> Result<PathBuf> {
     if handoff::in_git_dir(into) {
-        return Err(Error::Preparation(IN_GIT_DIR.into()));
+        return Err(Error::Repository(IN_GIT_DIR.into()));
     }
     let mut path = root.to_path_buf();
     for segment in into.split('/') {
         path.push(segment);
         match std::fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                return Err(Error::Preparation(format!(
+                return Err(Error::Repository(format!(
                     "the handoff directory `{into}` is not a directory"
                 )));
             }
@@ -51,7 +53,7 @@ pub struct Writer {
     entries: u32,
     bytes: u64,
     current: Option<EntryWriter>,
-    /// Why an entry was refused, where that says more than that it was.
+    /// Why an entry was refused, when that is the doing of the job or of its repository.
     refused: Option<&'static str>,
 }
 
@@ -99,13 +101,21 @@ impl Writer {
             None => self.root.clone(),
             Some(parent) => match create(&self.root, parent) {
                 Ok(dir) => dir,
-                Err(_) => return false,
+                Err(e) => {
+                    if matches!(e, Error::Repository(_)) {
+                        self.refused = Some(IN_THE_WAY);
+                    }
+                    return false;
+                }
             },
         };
         let path = dir.join(name);
         // A file of the checkout gives way as a whole, its mode included.
         match std::fs::symlink_metadata(&path) {
-            Ok(meta) if !meta.is_file() => return false,
+            Ok(meta) if !meta.is_file() => {
+                self.refused = Some(IN_THE_WAY);
+                return false;
+            }
             Ok(_) if std::fs::remove_file(&path).is_err() => return false,
             Ok(_) | Err(_) => {}
         }
@@ -189,6 +199,8 @@ impl HandoffSink for Writer {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn entry(path: &str, body: &[u8]) -> Entry {
@@ -296,7 +308,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         std::fs::create_dir(temp.path().join("real")).unwrap();
         std::os::unix::fs::symlink(temp.path().join("real"), temp.path().join("link")).unwrap();
-        assert!(create(temp.path(), "link").is_err());
+        assert_matches!(create(temp.path(), "link"), Err(Error::Repository(_)));
+        let mut writer = Writer::new(temp.path().to_owned());
+        assert!(writer.begin(1, 1));
+        assert!(!writer.entry(&entry("link/app", b"x")));
+        assert_eq!(writer.refused(), Some(IN_THE_WAY));
     }
 
     #[test]

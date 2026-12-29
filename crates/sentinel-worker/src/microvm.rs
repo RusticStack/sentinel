@@ -2077,9 +2077,6 @@ impl Vm {
                         stderr: stderr.into_bytes(),
                     });
                 }
-                Ok(Reply::Failed { message }) => {
-                    return Err(Error::Runtime(format!("guest exec: {message}")));
-                }
                 Ok(_) => continue,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     drop(replies);
@@ -2232,6 +2229,8 @@ impl Vm {
         workspace_paths: &[String],
         replaced: &[String],
     ) -> Result<()> {
+        // What a step left running would change the files under the copy. A guest that does not end it still answers.
+        let _ = self.clear_strays();
         // One budget for the whole sync: all of it comes off the guest's one disk.
         let mut left = self.stream_budget;
         let patterns: Vec<&str> = workspace_paths.iter().map(String::as_str).collect();
@@ -2257,8 +2256,8 @@ impl Vm {
         Ok(())
     }
 
-    /// Brings the guest workspace's files matching `patterns` (globs, as artifacts and `hash_files` state
-    /// them) back over the host copy. The agent returns literal paths, so each pattern is fetched as the
+    /// Makes the host copy of the files matching `patterns` (globs, as artifacts and `hash_files` state them) what
+    /// the guest has: a file of the checkout that a step removed goes here too. The agent returns literal paths, so each pattern is fetched as the
     /// directory it starts from and the host applies the glob to what arrived.
     pub fn pull_workspace(&self, workspace: &Path, patterns: &[&str]) -> Result<()> {
         let mut left = self.stream_budget;
@@ -2274,6 +2273,9 @@ impl Vm {
         let roots = fetch_roots(patterns);
         if roots.is_empty() {
             return Ok(());
+        }
+        for root in &roots {
+            clear_path(workspace, root)?;
         }
         self.client
             .get_into(&guest_path(WORKSPACE_MOUNT), roots, workspace, budget)
@@ -2510,6 +2512,31 @@ fn clear_view(workspace: &Path, rel: &str) -> Result<bool> {
         }
         None => Ok(false),
     }
+}
+
+/// Removes what stands at `rel` in `workspace`, whatever it is, or the first link or file on the way to it.
+fn clear_path(workspace: &Path, rel: &str) -> Result<()> {
+    let mut held = open_dir(workspace)?;
+    let mut parts = rel.split('/').filter(|part| *part != ".").peekable();
+    if parts.peek().is_none() {
+        return clear_held(&held);
+    }
+    while let Some(name) = parts.next() {
+        let path = through(&held).join(name);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        if !meta.is_dir() {
+            return Ok(fs::remove_file(&path)?);
+        }
+        if parts.peek().is_none() {
+            return crate::workspace::remove_tree(&path);
+        }
+        held = open_dir(&path)?;
+    }
+    Ok(())
 }
 
 fn scratch_disk(path: &Path, bytes: u64) -> Result<()> {
@@ -4136,11 +4163,34 @@ mod tests {
     }
 
     #[test]
-    fn a_fifo_of_the_guest_does_not_become_a_file_of_the_host() {
+    fn a_fifo_of_the_guest_is_no_file_on_the_host_either() {
+        use std::os::unix::fs::FileTypeExt;
         let host = tempfile::tempdir().unwrap();
         let fifo = archive(tar::EntryType::Fifo, 0, io::empty());
         unpack_bounded(io::Cursor::new(fifo), host.path(), &mut (1 << 20)).unwrap();
-        assert_eq!(fs::read_dir(host.path()).unwrap().count(), 0);
+        let left = fs::symlink_metadata(host.path().join("step.out")).unwrap();
+        assert!(left.file_type().is_fifo());
+    }
+
+    #[test]
+    fn what_a_step_removed_or_replaced_does_not_stay_on_the_host() {
+        let (_temp, workspace, outside) = planted();
+        for dir in ["out/deep", "kept"] {
+            fs::create_dir_all(workspace.join(dir)).unwrap();
+            fs::write(workspace.join(dir).join("old"), "checkout").unwrap();
+        }
+        clear_path(&workspace, "out/deep/old").unwrap();
+        assert!(!workspace.join("out/deep/old").exists());
+        clear_path(&workspace, "out").unwrap();
+        assert!(!workspace.join("out").exists());
+        clear_path(&workspace, "none/at/all").unwrap();
+        // The link goes, and nothing behind it.
+        clear_path(&workspace, "link/sub/keep").unwrap();
+        assert!(fs::symlink_metadata(workspace.join("link")).is_err());
+        assert!(outside.join("sub/keep").exists());
+        assert!(workspace.join("kept/old").exists());
+        clear_path(&workspace, ".").unwrap();
+        assert_eq!(fs::read_dir(&workspace).unwrap().count(), 0);
     }
 
     #[test]
