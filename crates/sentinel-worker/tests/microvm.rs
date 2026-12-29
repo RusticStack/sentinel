@@ -190,6 +190,32 @@ fn what_a_guest_writes_to_its_console_takes_no_disk_of_the_worker() {
     vm.destroy().unwrap();
 }
 
+/// A build tool that reads a directory in another order than the job before may take it for changed.
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn a_directory_is_read_in_the_same_order_in_every_guest() {
+    // Guests restored from one snapshot share its disk.
+    let setup = Setup {
+        snapshots: false,
+        ..setup()
+    };
+    pull();
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    for name in 0..40 {
+        fs::write(workspace.path().join(format!("file-{name}")), "").unwrap();
+    }
+    let read = || {
+        let (_, vm) = start(root.path(), &setup, workspace.path(), &[]);
+        let order = vm.exec(&sh("find .", 60), &[]).unwrap();
+        vm.destroy().unwrap();
+        text(&order.stdout)
+    };
+    let first = read();
+    assert_eq!(first.lines().count(), 41);
+    assert_eq!(read(), first);
+}
+
 /// What is large goes in over several connections, and arrives as if it had come over one.
 #[test]
 #[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]

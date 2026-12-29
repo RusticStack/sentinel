@@ -2727,6 +2727,10 @@ fn clear_path(workspace: &Path, rel: &str) -> Result<()> {
     Ok(())
 }
 
+/// The seed decides the order in which a directory is read. Cargo takes the first of the newest files for the one to
+/// remember, so with a seed of its own in every guest it builds again what nobody changed.
+const SCRATCH_OPTIONS: &str = "root_owner=0:0,hash_seed=5ca1ab1e-0000-4000-8000-000000000001";
+
 fn scratch_disk(path: &Path, bytes: u64) -> Result<()> {
     fs::OpenOptions::new()
         .create_new(true)
@@ -2743,7 +2747,7 @@ fn scratch_disk(path: &Path, bytes: u64) -> Result<()> {
         "-L",
         "sentinel-scratch",
         "-E",
-        "root_owner=0:0",
+        SCRATCH_OPTIONS,
     ])
     .arg(path);
     let out = process::run(mkfs, Instant::now() + Duration::from_secs(60), "mkfs.ext4")?;
