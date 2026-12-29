@@ -809,6 +809,75 @@ pipelines:
 }
 
 #[test]
+fn a_push_to_the_default_branch_keeps_which_pipelines_it_starts() {
+    prerequisites();
+    let f = fixture();
+    let repo_git = Repo {
+        git: f.dir.path().join("repo"),
+    };
+    let repo = f.repo;
+    let known = || {
+        f.store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT pushed_ref, pushed_pipelines FROM repos WHERE id = ?1",
+                    [repo.as_bytes()],
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                        ))
+                    },
+                )?)
+            })
+            .unwrap()
+    };
+    let file = |pipelines: &[(&str, &str)]| {
+        let mut text = pipeline("[push]") + "pipelines:\n";
+        for (name, on) in pipelines {
+            text += &format!(
+                "  {name}:\n    on: {on}\n    jobs:\n      j: {{ image: {IMAGE}, steps: [{{ id: s, run: 'true' }}] }}\n"
+            );
+        }
+        text
+    };
+    let mut tip = repo_git.rev("HEAD");
+    let mut push = |id: &str, on: &str, text: Option<&str>| {
+        let new = match text {
+            Some(text) => repo_git.commit(id, &[(".sentinel.yml", text)]),
+            None => {
+                run(Command::new("git")
+                    .args(["rm", "-q", ".sentinel.yml"])
+                    .current_dir(&repo_git.git));
+                repo_git.commit(id, &[("src/gone.txt", "gone\n")])
+            }
+        };
+        let accepted = f.accept_push(id, on, &tip, &new);
+        let _ = f.validate(accepted);
+        tip = new;
+        f.resolve(accepted).0
+    };
+    f.store
+        .writer()
+        .write(move |tx| sentinel_store::forge_repos::set_default_branch(tx, repo, Some("main")))
+        .unwrap();
+    assert_eq!(known(), (None, None));
+    let two = file(&[("tests", "[push]"), ("review", "[pull_request]")]);
+    let is = |names: &str| (Some(REF.to_owned()), Some(names.to_owned()));
+    push("start", REF, Some(&two));
+    assert_eq!(known(), is(r#"[null,"tests"]"#));
+    let renamed = file(&[("unit", "[push]")]);
+    push("beside", "refs/heads/release/1", Some(&renamed));
+    assert_eq!(known(), is(r#"[null,"tests"]"#), "of another branch");
+    push("broken", REF, Some("schema: 1\njobs: []\n"));
+    assert_eq!(known(), is(r#"[null,"tests"]"#), "nobody can read the file");
+    push("renamed", REF, Some(&renamed));
+    assert_eq!(known(), is(r#"[null,"unit"]"#));
+    push("none", REF, None);
+    assert_eq!(known(), is("[]"));
+}
+
+#[test]
 fn a_pipeline_that_cannot_run_does_not_stop_the_others_of_its_document() {
     prerequisites();
     let f = fixture();

@@ -167,7 +167,14 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
     ),
     (
         "repos",
-        &["id", "tenant_id", "created_ms", "last_run", "write_refs"],
+        &[
+            "id",
+            "tenant_id",
+            "created_ms",
+            "last_run",
+            "write_refs",
+            "pushed_ms",
+        ],
     ),
     (
         "repo_grants",
