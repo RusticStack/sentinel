@@ -83,6 +83,8 @@ fn watch(cgroup: &Path, high: u64, stopped: &OwnedFd) {
     let bound = cgroup.join("memory.high");
     let stalled = stalled(cgroup).ok();
     let mut lifted = false;
+    // A worker short of descriptors fails here for a moment. Giving up would leave the job slowed down for good.
+    let mut failed = false;
     loop {
         let mut wait = [
             (stopped.as_raw_fd(), libc::POLLIN),
@@ -93,16 +95,20 @@ fn watch(cgroup: &Path, high: u64, stopped: &OwnedFd) {
             events,
             revents: 0,
         });
-        let limit = (lifted || stalled.is_none()).then_some(LOOK);
+        let limit = (lifted || failed || stalled.is_none()).then_some(LOOK);
         if crate::step_agent::poll(&mut wait, limit).is_err()
             || wait[0].revents != 0
             || wait[1].revents & libc::POLLERR != 0
         {
             return;
         }
-        // The cgroup is gone once its files are.
-        let Ok(stat) = fs::read_to_string(cgroup.join("memory.stat")) else {
-            return;
+        let stat = match fs::read_to_string(cgroup.join("memory.stat")) {
+            Ok(stat) => stat,
+            Err(error) if gone(&error) => return,
+            Err(_) => {
+                failed = true;
+                continue;
+            }
         };
         let needed = needed(&stat);
         let exceeded = needed > high;
@@ -112,12 +118,22 @@ fn watch(cgroup: &Path, high: u64, stopped: &OwnedFd) {
             } else {
                 high.to_string()
             };
-            if fs::write(&bound, value).is_err() {
-                return;
+            match fs::write(&bound, value) {
+                Ok(()) => lifted = exceeded,
+                Err(error) if gone(&error) => return,
+                Err(_) => {
+                    failed = true;
+                    continue;
+                }
             }
-            lifted = exceeded;
         }
+        failed = false;
     }
+}
+
+/// Whether the cgroup was removed, before its file was opened or after.
+fn gone(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ENODEV)
 }
 
 /// Readable by `POLLPRI` each time the cgroup's tasks were [`STALLED`], for as long as it is open.
@@ -140,7 +156,8 @@ fn needed(stat: &str) -> u64 {
         found.and_then(|(_, bytes)| bytes.parse().ok()).unwrap_or(0)
     };
     let kernel = u64::saturating_sub(of("kernel"), of("slab_reclaimable"));
-    of("anon") + of("shmem") + kernel
+    // What waits in sockets is in none of the others.
+    of("anon") + of("shmem") + of("sock") + kernel
 }
 
 #[cfg(test)]
@@ -163,7 +180,27 @@ mod tests {
 
     #[test]
     fn files_that_can_be_written_out_are_not_needed() {
-        let stat = "anon 650\nfile 350\nkernel 40\nshmem 50\nfile_writeback 200\ninactive_file 50\nactive_file 50\nslab_reclaimable 10\n";
-        assert_eq!(needed(stat), 730);
+        let stat = "anon 650\nfile 350\nkernel 40\nshmem 50\nsock 5\nfile_writeback 200\ninactive_file 50\nactive_file 50\nslab_reclaimable 10\n";
+        assert_eq!(needed(stat), 735);
+    }
+
+    #[test]
+    fn a_job_is_still_relieved_after_its_memory_could_not_be_read_once() {
+        let cgroup = tempfile::tempdir().unwrap();
+        let [stat, bound] = ["memory.stat", "memory.high"].map(|file| cgroup.path().join(file));
+        fs::create_dir(&stat).unwrap();
+        fs::write(&bound, "100").unwrap();
+        let (stopped, stop) = io::pipe().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| watch(cgroup.path(), 100, &stopped.into()));
+            std::thread::sleep(LOOK * 3 / 2);
+            fs::remove_dir(&stat).unwrap();
+            // Renamed into place: an empty file would say that nothing is needed.
+            fs::write(cgroup.path().join("new"), "anon 101\n").unwrap();
+            fs::rename(cgroup.path().join("new"), &stat).unwrap();
+            std::thread::sleep(LOOK * 5 / 2);
+            drop(stop);
+        });
+        assert_eq!(fs::read_to_string(bound).unwrap(), "max");
     }
 }

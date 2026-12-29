@@ -131,7 +131,7 @@ The controller decides how much of a machine it uses. A machine reports its size
 
 A lower limit never stops running work: the machine gets nothing new until what it holds fits. By default the machine expected to finish first gets the job. With `placement_order` set to `priority` in the [settings](configuration.md#settings) a higher priority goes first. Neither gives a job to a machine that lacks its architecture, isolation, labels, pool or room. `GET /api/v1/admin/placement` shows the order and what decided it.
 
-**Memory.** A job may hold as much as it declared, and ends if it needs more. Linux after 6.8, seen on 7.0, also ends jobs that only write files faster than the disk takes them. There the worker lets the kernel write a job's files out at the limit instead, and a job reaches at most 64 MiB more than it declared: while files are being written, or in the seconds before it ends. Those 64 MiB are not reserved. They come out of what the worker leaves to the machine, and a limit on all jobs together ([below](#beside-other-services)) counts them.
+**Memory.** A job may hold as much as it declared, and ends if it needs more. Linux after 6.8, seen on 7.0, also ends jobs that only write files faster than the disk takes them. There the worker lets the kernel write a job's files out at the limit instead, and a job reaches at most 64 MiB more than it declared: while files are being written, or in the seconds before it ends. Those 64 MiB are not reserved. They come out of what the worker leaves to the machine, and a limit on all jobs together ([below](#beside-other-services)) counts them. If the whole machine runs out of memory nevertheless, the kernel ends jobs before other programs.
 
 ## Beside other services
 
