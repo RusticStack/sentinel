@@ -34,6 +34,8 @@ pub struct Recovered {
     pub leftovers: Vec<(AttemptId, Fence)>,
     pub containers_removed: usize,
     pub workspaces_removed: usize,
+    /// Why what containers of the boot before left on the disk is still there.
+    pub layers_kept: Option<String>,
 }
 
 fn marker_path(root: &Path, attempt: AttemptId) -> PathBuf {
@@ -121,7 +123,9 @@ pub fn recover(root: &Path, worker: WorkerId) -> Result<(Recovered, Vec<Leftover
         }
         podman::remove_damaged_images(&store)?;
         // They take room and nothing else, so jobs do not wait for a start at which it works.
-        let _ = podman::remove_lost_layers(&store);
+        if let Err(error) = podman::remove_lost_layers(&store) {
+            done.layers_kept = Some(error.to_string());
+        }
     }
     if let Some(error) = stuck {
         return Err(error);

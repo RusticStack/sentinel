@@ -26,7 +26,10 @@ fx_err() { printf '%s\n' "$*" >&2; }
 fx_die() { fx_err "$*"; exit 3; }
 fx_usage() { printf 'usage: %s up|down|status\n' "${0##*/}" >&2; exit 2; }
 
-fx_rt() { "$FX_RUNTIME" "$@"; }
+# Podman without --transient-store takes the image from containers of a worker that are just starting.
+fx_rt() {
+    if [ "$FX_RUNTIME" = podman ]; then podman --transient-store "$@"; else "$FX_RUNTIME" "$@"; fi
+}
 
 # A tag would drift and re-pull; the digest either is in the store or is pulled once, here.
 fx_image() { # IMAGE

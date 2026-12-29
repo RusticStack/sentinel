@@ -30,10 +30,15 @@ fi
 
 # Podman without --transient-store, beside the tests, takes the image from containers that are just starting ("no /bin/sh").
 # The first worker to start does call it so when a build from before left its database, which only matters here, where other
-# tests run meanwhile.
+# tests run meanwhile. So the database is read without Podman, which would do the same.
 database=$(podman --transient-store info --format '{{.Store.GraphRoot}}')/db.sql || exit 1
 if [ -e "$database" ]; then
-  if [ -n "$(podman --transient-store=false ps -aq; podman --transient-store=false pod ps -q; podman --transient-store=false volume ls -q)" ]; then
+  if ! python3 -I - "$database" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+sys.exit(any(db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() for table in ("ContainerConfig", "PodConfig", "VolumeConfig")))
+PY
+  then
     echo "Podman has containers, pods or volumes in $database: remove them first (podman --transient-store=false ps -a)" >&2
     exit 1
   fi

@@ -449,6 +449,15 @@ pub trait Executor: Send + Sync {
     fn ready(&self) -> bool {
         true
     }
+    /// What jobs that the controller counts no longer still take of this machine. The session that begins states the rest
+    /// as its capacity.
+    fn withhold(&self) -> Capacity {
+        Capacity::default()
+    }
+    /// Whether [`Executor::withhold`] would answer something else now. It ends the session, and the next one states it.
+    fn withholds_otherwise(&self) -> bool {
+        false
+    }
     fn accepted(&self, _attempt: AttemptId) {}
     fn offered(&self, offer: &Offer) -> bool;
     fn stop(&self, attempt: AttemptId);

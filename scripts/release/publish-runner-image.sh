@@ -30,7 +30,7 @@
 #
 # After it prints the digest, the sandbox suite becomes a real gate rather than a skip:
 #
-#   podman pull <reference>
+#   podman --transient-store pull <reference>
 #   SENTINEL_PODMAN_TESTS=1 SENTINEL_RUNNER_IMAGE=<reference> \
 #     cargo nextest run --locked -p sentinel-worker --all-features --test runner_sandbox --run-ignored all
 set -euo pipefail
@@ -63,25 +63,25 @@ case $flavor in
   runner)
     # Deliberately unquoted: the variable carries flags, and an empty value must expand to nothing.
     # shellcheck disable=SC2086
-    podman build ${PODMAN_BUILD_OPTIONS:-} -f "$containerfile" -t "$tag" .
+    podman --transient-store build ${PODMAN_BUILD_OPTIONS:-} -f "$containerfile" -t "$tag" .
     ;;
   ubuntu-2404 | guest)
     base="localhost/sentinel-runner-base:$version"
     # shellcheck disable=SC2086
-    podman build ${PODMAN_BUILD_OPTIONS:-} -f "$containerfile" -t "$base" .
+    podman --transient-store build ${PODMAN_BUILD_OPTIONS:-} -f "$containerfile" -t "$base" .
     tools=$tag
     [ "$flavor" = ubuntu-2404 ] || tools=localhost/sentinel-runner-ubuntu-2404:$version
     # shellcheck disable=SC2086
-    podman build ${PODMAN_BUILD_OPTIONS:-} -f examples/Containerfile.runner-ubuntu-2404 --build-arg "RUNNER=$base" -t "$tools" .
+    podman --transient-store build ${PODMAN_BUILD_OPTIONS:-} -f examples/Containerfile.runner-ubuntu-2404 --build-arg "RUNNER=$base" -t "$tools" .
     # shellcheck disable=SC2086
-    [ "$flavor" = ubuntu-2404 ] || podman build ${PODMAN_BUILD_OPTIONS:-} -f examples/Containerfile.runner-guest --build-arg "RUNNER=$tools" -t "$tag" .
+    [ "$flavor" = ubuntu-2404 ] || podman --transient-store build ${PODMAN_BUILD_OPTIONS:-} -f examples/Containerfile.runner-guest --build-arg "RUNNER=$tools" -t "$tag" .
     ;;
   *)
     echo "RUNNER_IMAGE is '$flavor': runner, ubuntu-2404 or guest" >&2
     exit 2
     ;;
 esac >&2 # stdout is the line a worker pins and nothing else: callers write it into release notes
-built=$(podman inspect --format '{{index .Config.Labels "io.sentinel.runner.version"}}' "$tag")
+built=$(podman --transient-store inspect --format '{{index .Config.Labels "io.sentinel.runner.version"}}' "$tag")
 [ "$built" = "$version" ] || {
   echo "the image states runner $built, the Containerfile pins $version" >&2
   exit 1
@@ -92,7 +92,7 @@ if [ "${PUBLISH:-1}" = 0 ]; then
   exit 0
 fi
 
-podman push --digestfile "$digestfile" "$@" "$tag" >&2
+podman --transient-store push --digestfile "$digestfile" "$@" "$tag" >&2
 digest=$(cat "$digestfile")
 case $digest in sha256:?*) ;; *) echo "podman push wrote no digest" >&2; exit 1 ;; esac
 reference="$repository@$digest"
