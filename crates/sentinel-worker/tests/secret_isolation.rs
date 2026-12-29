@@ -36,8 +36,10 @@ use sentinel_core::{
 };
 use sentinel_protocol::{negotiate::Capabilities, summary::AttemptSummary};
 use sentinel_store::{
+    auth::Authority,
     dispatch,
     secrets::{self, Binding, Scope},
+    workers,
 };
 use sentinel_worker::{
     executor::Executor,
@@ -541,22 +543,49 @@ jobs:
         secret_files: {{ CERT: tls/cert.pem }}
 "
     );
-    let (_, jobs) = live.enqueue_with(&yaml, &private_digest, Some("push"));
-    let private_job = settled(&live, jobs[0]);
-    assert_eq!(
-        private_job.state,
-        JobState::Terminal(Outcome::Passed),
-        "{:?}: {}",
-        private_job.failure_class,
-        detail(&live, jobs[0])
-    );
+    let run_private = || {
+        let (_, jobs) = live.enqueue_with(&yaml, &private_digest, Some("push"));
+        let job = settled(&live, jobs[0]);
+        assert_eq!(
+            job.state,
+            JobState::Terminal(Outcome::Passed),
+            "{:?}: {}",
+            job.failure_class,
+            detail(&live, jobs[0])
+        );
+    };
+    run_private();
     assert!(
         !exists_in(&Store::Shared, &private),
         "never in the shared store"
     );
     let tenant_store = Store::private(&live.worker_dir, &live.storage).unwrap();
     assert!(exists_in(&tenant_store, &private));
-    drop_store(&tenant_store);
+
+    // Where others have root the store is wiped, and from then on goes with the tenant's last job.
+    let Store::Private { graph, .. } = &tenant_store else {
+        panic!("a private store");
+    };
+    let kept = graph.parent().unwrap();
+    let marked = live.worker;
+    live.store
+        .writer()
+        .write(move |tx| workers::set_exposed(tx, Authority::HostLocal, marked, true))
+        .unwrap();
+    live.controller().wake();
+    for _ in 0..2 {
+        eventually(
+            "the private images are gone",
+            Duration::from_secs(60),
+            || !kept.exists(),
+        );
+        run_private();
+    }
+    eventually(
+        "the private images are gone",
+        Duration::from_secs(60),
+        || !kept.exists(),
+    );
     let runtime = sentinel_worker::runtime_dir(&live.worker_dir);
     let (worker, worker_dir) = (live.worker, live.worker_dir.clone());
     live.stop();

@@ -62,6 +62,17 @@ End to end on one host, from [`latency.jsonl`](../bench/records/latency.jsonl). 
 
 One `fdatasync` takes 9 ms on this host's disk (below), which is most of every single-digit figure.
 
+### Docker engine of a job
+
+From a job's microVM being asked for to its first step, on `kvm-host` while other work ran beside it, with the images already converted. One series each, with `cargo nextest run` on `an_engine_is_ready_when_the_first_step_starts`:
+
+| Start | n | Without an engine | With one that answers |
+|---|---|---|---|
+| From a snapshot, median | 10 | 70 ms | 118 ms |
+| Cold | 1 | 281 ms | 609 ms |
+
+The first job of an image on a worker also makes the snapshot: 3.5 s without an engine, 4.0 s with one.
+
 ### Micro benches
 
 From [`micro.jsonl`](../bench/records/micro.jsonl), taken on 2026-12-27 at commit `04f461dc`.

@@ -17,7 +17,7 @@ export interface Fit {
 const ARCHS: Record<string, string> = { aarch64: "arm64", x86_64: "amd64" };
 const archOf = (arch: string) => ARCHS[arch] ?? arch;
 const RUNTIME = { container: " in a container", microvm: " in a microVM", native: " without isolation" };
-const runtimeOf = ({ os, isolation }: WaitReason) => `${os === "windows" ? "Windows" : "Linux"}${RUNTIME[isolation as keyof typeof RUNTIME] ?? ""}`;
+const runtimeOf = ({ os, isolation, docker }: WaitReason) => docker ? "a Docker engine" : `${os === "windows" ? "Windows" : "Linux"}${RUNTIME[isolation as keyof typeof RUNTIME] ?? ""}`;
 const both = (names: string[]) => names.join(", ").replace(/, ([^,]*)$/, " and $1");
 
 /** What a job asks for beyond its size, as far as its reason speaks of it. */

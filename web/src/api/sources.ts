@@ -119,6 +119,8 @@ export interface Delivery {
   run: string | null;
   received_ms: number;
   settled_ms: number | null;
+  /** When an open one is looked at again. */
+  next_attempt_ms: number | null;
 }
 
 export interface Deliveries {

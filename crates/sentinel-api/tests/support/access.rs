@@ -387,6 +387,7 @@ pub const ACCESS: &[(Who, &[&str])] = &[
             "PUT /api/v1/admin/policy",
             "PATCH /api/v1/admin/settings",
             "PUT /api/v1/admin/workers/{}/policy",
+            "PUT /api/v1/admin/workers/{}/exposed",
             "POST /api/v1/admin/workers/{}/uninstall",
             "POST /api/v1/admin/worker-enrollments",
             "POST /api/v1/github/app/manifest",
@@ -500,6 +501,7 @@ pub fn accepted_body(route: &str) -> Body {
             json!({ "name": "planted", "scope": "runs:read" })
         }
         "/tenants/{}/runner-mode" => json!({ "enabled": true }),
+        "/admin/workers/{}/exposed" => json!({ "exposed": true }),
         "/admin/policy" => json!({
             "registration": "closed",
             "installation_binding": "super_admin_only",

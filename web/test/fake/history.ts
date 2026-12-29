@@ -72,7 +72,7 @@ const SAID: Record<string, Partial<FailureReason> & { log: string }> = {
 function tell(state: World, { attempt, name }: HeldJob) {
   const { log, ...reason } = SAID[name]!;
   state.logs.set(attempt!, new GrowingLog().add(reason.step!.index, log).finish());
-  state.reasons.set(attempt!, { attempt: attempt!, kind: "message", step: null, message: null, test: null, path: null, line: null, values: [], log_seq: 1, log_line: 2, end_line: 2, no_network: null, group: name, ...reason });
+  state.reasons.set(attempt!, { attempt: attempt!, kind: "message", step: null, message: null, test: null, path: null, line: null, values: [], log_seq: 1, log_line: 2, end_line: 2, hint: null, group: name, ...reason });
 }
 
 const phasesOf = ({ timestamps: { leased_ms, running_ms, finalizing_ms, terminal_ms } }: HeldJob): Partial<Record<Phase, number>> | null => {

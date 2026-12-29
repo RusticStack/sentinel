@@ -193,6 +193,8 @@ pub struct Job {
     /// A failure of the job does not fail the run. Kept as `locks` are: only the store reads it.
     #[serde(skip)]
     pub may_fail: bool,
+    /// The job has a Docker engine of its own. It then runs in a microVM: `runs_on` says so whatever the document did.
+    pub docker: bool,
     /// Values never appear in YAML; the worker injects a secret only if the repository was granted it.
     pub secrets: Vec<String>,
     /// Never exposed to a step: it authorizes only this job's image pull.
@@ -2093,7 +2095,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
         None => None,
     };
     let paths = paths(&mut map)?;
-    let runs_on = match map.take("runs_on") {
+    let mut runs_on = match map.take("runs_on") {
         None => RunsOn::default(),
         Some(n) => runs_on(&map.child("runs_on"), n)?,
     };
@@ -2155,6 +2157,27 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
         None => false,
         Some(n) => expect_bool(&map.child("may_fail"), n)?,
     };
+    let docker = match map.take("docker") {
+        None => false,
+        Some(n) => expect_bool(&map.child("docker"), n)?,
+    };
+    if docker {
+        let linux = runs_on.os.is_none_or(|os| os == Os::Linux);
+        let amd64 = runs_on.arch.is_none_or(|arch| arch == Arch::Amd64);
+        let vm = runs_on
+            .isolation
+            .is_none_or(|stated| stated == Isolation::Microvm);
+        if !(linux && amd64 && vm) {
+            return Err(err(
+                &map.child("docker"),
+                SchemaErrorKind::Invalid(
+                    "a Docker engine controls the machine it runs on, so a job has one only in a virtual machine of its own: leave out `isolation`, or say `isolation: microvm`; this needs an x86_64 Linux worker with KVM"
+                        .into(),
+                ),
+            ));
+        }
+        runs_on.isolation = Some(Isolation::Microvm);
+    }
     let registry_auth = match map.take("registry_auth") {
         None => None,
         Some(n) => {
@@ -2318,6 +2341,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
                     artifacts: &artifacts,
                     secrets: &secrets,
                     permissions: &permissions,
+                    docker,
                 },
             )?;
             Some(declared)
@@ -2341,6 +2365,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
             locks,
             repeatable,
             may_fail,
+            docker,
             secrets,
             registry_auth,
             permissions,
@@ -2378,6 +2403,7 @@ struct Shapes<'a> {
     artifacts: &'a [Artifact],
     secrets: &'a [String],
     permissions: &'a [Permission],
+    docker: bool,
 }
 
 fn reuse(path: &str, node: &Node, shapes: &Shapes<'_>) -> Result<Reuse> {
@@ -2438,6 +2464,15 @@ fn reuse(path: &str, node: &Node, shapes: &Shapes<'_>) -> Result<Reuse> {
             path,
             SchemaErrorKind::Invalid(
                 "a job that opts into reuse cannot declare permissions: what it does with a token is not in its result"
+                    .into(),
+            ),
+        ));
+    }
+    if shapes.docker {
+        return Err(err(
+            path,
+            SchemaErrorKind::Invalid(
+                "a job that opts into reuse cannot have `docker`: the images it pulls are not in the key"
                     .into(),
             ),
         ));

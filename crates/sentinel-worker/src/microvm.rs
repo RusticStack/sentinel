@@ -66,6 +66,10 @@ const GUEST_CID: u32 = 3;
 const JAIL_KERNEL: &str = "/kernel";
 const JAIL_INITRD: &str = "/initrd";
 const JAIL_IMAGE: &str = "/image.ext4";
+/// The Docker engine of the jobs that ask for one, with the client, Buildx and Compose: the official `docker:29.10.2-dind`,
+/// from the mirror that does not limit anonymous pulls by address as Docker Hub does. The digest decides what it is.
+pub const ENGINE_IMAGE: &str = "public.ecr.aws/docker/library/docker@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c";
+const JAIL_ENGINE: &str = "/engine.ext4";
 const JAIL_SCRATCH: &str = "/scratch.ext4";
 const JAIL_VSOCK: &str = "/vsock.sock";
 const JAIL_CPU_CONFIG: &str = "/cpu.json";
@@ -75,6 +79,8 @@ const JAIL_CONFIG: &str = "/vm.json";
 const JAIL_SNAPSHOT: &str = "/snap";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(60);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longer than the agent waits for the engine, so that its own answer says what went wrong.
+const ENGINE_TIMEOUT: Duration = Duration::from_secs(70);
 /// Bytes a guest has to stream for a second more of the worker's patience. A disk it can use streams many times that.
 const LEAST_STREAM_RATE: u64 = 256 << 10;
 const IMAGE_BUILD_TIMEOUT: Duration = Duration::from_secs(900);
@@ -364,7 +370,27 @@ fn images_dir(root: &Path) -> PathBuf {
 /// The name both of an image's files share, one per (store, image): a tenant's private store never shares a
 /// root file system with the shared one.
 fn image_key(store: &Store, image: &str) -> String {
-    blake3::hash(format!("{store:?}\0{}", store.image(image)).as_bytes()).to_hex()[..32].to_owned()
+    let image = blake3::hash(store.image(image).as_bytes()).to_hex();
+    format!("{}{}", store_key(store), &image[..16])
+}
+
+/// What the keys of a store's images begin with.
+fn store_key(store: &Store) -> String {
+    let place = match store {
+        Store::Shared => &b"shared"[..],
+        Store::Private { graph, .. } => graph.as_os_str().as_encoded_bytes(),
+    };
+    blake3::hash(place).to_hex()[..16].to_owned()
+}
+
+/// Removes every root file system and snapshot that was made from images of this store.
+pub(crate) fn remove_images_of(root: &Path, store: &Store) {
+    let of = store_key(store);
+    for image in guest_images(root) {
+        if image.key.starts_with(&of) {
+            remove_guest_image(root, &image.key);
+        }
+    }
 }
 
 fn is_image_key(text: &str) -> bool {
@@ -387,6 +413,12 @@ fn pinned_digest(image: &str) -> Result<&str> {
 /// The image's root file system as a read-only ext4 file, built once per (store, pinned digest) and reused.
 pub fn guest_image(root: &Path, image: &str, store: &Store) -> Result<GuestImage> {
     guest_image_canceled(root, image, store, &AtomicBool::new(false))
+}
+
+/// Whether the guest image of `image` is there, so that nobody needs the image itself.
+pub fn has_guest_image(root: &Path, image: &str, store: &Store) -> bool {
+    let key = image_key(store, image);
+    images_dir(root).join(format!("{key}.json")).is_file()
 }
 
 /// As [`guest_image`]; a build under way ends when `cancel` is set.
@@ -1344,7 +1376,7 @@ pub struct Vm {
     /// What one sync may take from the guest's stream ([`stream_budget`]).
     stream_budget: u64,
     /// Keeps image GC off this VM's root file system until the VM is gone.
-    _image: Arc<ImageLease>,
+    _images: [Option<Arc<ImageLease>>; 2],
     /// Set once the scope is confirmed stopped.
     stopped: AtomicBool,
     /// Set once the directory is removed too, so dropping the handle is then a no-op.
@@ -1360,12 +1392,15 @@ impl std::fmt::Debug for Vm {
 }
 
 /// The kernel command line of a guest.
-fn boot_args(net: bool) -> String {
+fn boot_args(shape: &snapshot::Shape) -> String {
     let mut args = String::from(
         "console=ttyS0 reboot=k panic=1 pci=off i8042.noaux i8042.nomux i8042.dumbkbd quiet",
     );
-    if net {
+    if shape.net {
         args.push_str(&net::boot_args());
+    }
+    if shape.engine {
+        args.push_str(&format!(" {}=1", agent::ENGINE_ARG));
     }
     args
 }
@@ -1375,6 +1410,8 @@ struct Plan<'a> {
     root: &'a Path,
     setup: &'a Setup,
     guest: &'a GuestImage,
+    /// The Docker engine's image, for a job that asks for one.
+    engine: Option<&'a GuestImage>,
     initrd: &'a Path,
     limits: Limits,
     shape: snapshot::Shape,
@@ -1432,6 +1469,10 @@ impl Plan<'_> {
             .arg(&self.setup.kernel)
             .arg(self.initrd)
             .arg(&self.guest.rootfs)
+            .arg(
+                self.engine
+                    .map_or(OsStr::new("-"), |engine| engine.rootfs.as_os_str()),
+            )
             .arg(snapshot.map_or(OsStr::new("-"), Path::as_os_str))
             .arg(&self.setup.firecracker)
             .args(args)
@@ -1460,6 +1501,15 @@ impl Plan<'_> {
         })
     }
 
+    /// Waits until the guest's Docker engine answers, when it has one.
+    fn await_engine(&self, client: &Client) -> Result<()> {
+        if self.engine.is_none() {
+            return Ok(());
+        }
+        client.send(&Request::Engine)?;
+        client.expect_done_within("Docker engine", ENGINE_TIMEOUT)
+    }
+
     /// The cold boot: the pinned kernel, the initramfs, the image and a fresh scratch disk.
     fn cold(&self) -> Result<(Vmm, Client)> {
         scratch_disk(&self.dir.join("scratch.ext4"), self.shape.scratch_bytes)?;
@@ -1479,6 +1529,10 @@ impl Plan<'_> {
             ],
         )?;
         let client = self.await_agent(&mut vmm, self.dir, self.unit)?;
+        if let Err(e) = self.await_engine(&client) {
+            kill_vmm(&mut vmm.child, self.unit);
+            return Err(e);
+        }
         Ok((vmm, client))
     }
 
@@ -1495,7 +1549,10 @@ impl Plan<'_> {
     /// The warm start. `Ok(None)` when no snapshot is usable right now and the VM should boot cold without
     /// it being a failure (another attempt is building the snapshot, or a build failed lately).
     fn warm(&self, report: &mut StartReport) -> Result<Option<(Vmm, Client)>> {
-        let rootfs_id = snapshot::file_identity(&self.guest.rootfs)?;
+        let mut rootfs_id = snapshot::file_identity(&self.guest.rootfs)?;
+        if let Some(engine) = self.engine {
+            rootfs_id = format!("{rootfs_id}+{}", snapshot::file_identity(&engine.rootfs)?);
+        }
         let image_key = self
             .guest
             .rootfs
@@ -1509,7 +1566,7 @@ impl Plan<'_> {
             &self.setup.kernel,
             &self.setup.firecracker,
             &self.shape,
-            &boot_args(self.shape.net),
+            &boot_args(&self.shape),
         )?;
         let snap = match snapshot::open(self.root, &name) {
             Some(snap) => snap,
@@ -1624,6 +1681,8 @@ impl Plan<'_> {
         )?;
         let saved = (|| -> Result<()> {
             let client = self.await_agent(&mut vmm, dir, unit)?;
+            // A restored guest then has an engine that runs already.
+            self.await_engine(&client)?;
             // The snapshot holds no connection: the host side closes its own and the guest sees the end.
             client.close();
             thread::sleep(Duration::from_millis(20));
@@ -1702,6 +1761,8 @@ impl Plan<'_> {
                 realtime_ns: u64::try_from(now.as_nanos()).unwrap_or(u64::MAX),
             })?;
             client.expect_done("resume")?;
+            // From here on, an engine that does not answer is the job's doing.
+            self.await_engine(&client)?;
             Ok(client)
         })();
         match resumed {
@@ -1765,6 +1826,7 @@ impl Vm {
             worker,
             attempt,
             image,
+            None,
             limits,
             workspace,
             mounts,
@@ -1783,6 +1845,7 @@ impl Vm {
         _worker: WorkerId,
         attempt: AttemptId,
         image: &str,
+        engine: Option<&str>,
         limits: Limits,
         workspace: &Path,
         mounts: &[Mount],
@@ -1799,7 +1862,8 @@ impl Vm {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)?;
         let started = Vm::boot(
-            root, setup, attempt, image, limits, workspace, mounts, store, network, cancel, &dir,
+            root, setup, attempt, image, engine, limits, workspace, mounts, store, network, cancel,
+            &dir,
         );
         if started.is_err() {
             let _ = fs::remove_dir_all(&dir);
@@ -1813,6 +1877,7 @@ impl Vm {
         setup: &Setup,
         attempt: AttemptId,
         image: &str,
+        engine: Option<&str>,
         limits: Limits,
         workspace: &Path,
         mounts: &[Mount],
@@ -1822,6 +1887,10 @@ impl Vm {
         dir: &Path,
     ) -> Result<Vm> {
         let guest = guest_image_canceled(root, image, store, cancel)?;
+        // Public, so it is in the store every tenant shares, wherever the job's own image is.
+        let engine = engine
+            .map(|engine| guest_image_canceled(root, engine, &Store::Shared, cancel))
+            .transpose()?;
         let initrd = initramfs(root, setup)?;
         if cancel.load(Ordering::Acquire) {
             return Err(canceled_start());
@@ -1831,6 +1900,7 @@ impl Vm {
             root,
             setup,
             guest: &guest,
+            engine: engine.as_ref(),
             initrd: &initrd,
             limits,
             shape: snapshot::Shape {
@@ -1838,6 +1908,7 @@ impl Vm {
                 mib: ((limits.memory_bytes >> 20) + GUEST_OVERHEAD_MIB).max(128),
                 scratch_bytes: limits.disk_bytes.max(1 << 30),
                 net: network == Network::Egress,
+                engine: engine.is_some(),
             },
             dir,
             unit: &unit,
@@ -1888,7 +1959,7 @@ impl Vm {
             next_id: AtomicU32::new(1),
             writable: Vec::new(),
             stream_budget: stream_budget(limits.disk_bytes.max(1 << 30)),
-            _image: guest.lease,
+            _images: [Some(guest.lease), engine.map(|engine| engine.lease)],
             stopped: AtomicBool::new(false),
             gone: AtomicBool::new(false),
         };
@@ -2301,7 +2372,7 @@ fn vm_config(shape: &snapshot::Shape) -> serde_json::Value {
         "boot-source": {
             "kernel_image_path": JAIL_KERNEL,
             "initrd_path": JAIL_INITRD,
-            "boot_args": boot_args(shape.net),
+            "boot_args": boot_args(shape),
         },
         "drives": [
             { "drive_id": "image", "path_on_host": JAIL_IMAGE, "is_root_device": false, "is_read_only": true },
@@ -2311,6 +2382,13 @@ fn vm_config(shape: &snapshot::Shape) -> serde_json::Value {
         "cpu-config": JAIL_CPU_CONFIG,
         "vsock": { "guest_cid": GUEST_CID, "uds_path": JAIL_VSOCK },
     });
+    if shape.engine
+        && let Some(drives) = config["drives"].as_array_mut()
+    {
+        drives.push(serde_json::json!({
+            "drive_id": "engine", "path_on_host": JAIL_ENGINE, "is_root_device": false, "is_read_only": true
+        }));
+    }
     if shape.net {
         config["network-interfaces"] = net::interface();
     }
@@ -3578,6 +3656,7 @@ mod tests {
             mib: 512,
             scratch_bytes: 1 << 30,
             net: false,
+            engine: false,
         };
         let config = vm_config(&shape);
         // A new top-level section (a device could carry /dev/kvm) must be reviewed against the isolation
@@ -4302,6 +4381,7 @@ mod tests {
                 WorkerId::new(),
                 attempt,
                 image,
+                None,
                 limits,
                 temp.path(),
                 &[],

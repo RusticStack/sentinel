@@ -1,5 +1,6 @@
 //! Why a job waits, on the wire: a `code`, the facts that belong to it, and the same in words as `text`.
 
+use sentinel_protocol::negotiate::Capabilities as C;
 use sentinel_store::dispatch::{Machine, Machines, WaitReason, runtime_names};
 use serde_json::{Value, json};
 
@@ -67,6 +68,7 @@ pub(super) fn wait_reason_json(reason: &WaitReason) -> Value {
                 "code": "runtime_missing",
                 "os": os,
                 "isolation": isolation.first(),
+                "docker": C(*runtime as u64).contains(C::DOCKER),
                 "have": have.iter().map(|runtime| {
                     let (os, isolation) = runtime_names(*runtime);
                     json!({ "os": os, "isolation": isolation })
@@ -105,7 +107,6 @@ fn of_machines(code: &str, machines: &Machines) -> Value {
 #[cfg(test)]
 mod tests {
     use sentinel_core::WorkerId;
-    use sentinel_protocol::negotiate::Capabilities as C;
 
     use super::*;
 
@@ -228,7 +229,7 @@ mod tests {
                     have: vec![container],
                 },
                 json!({
-                    "code": "runtime_missing", "os": "linux", "isolation": "microvm",
+                    "code": "runtime_missing", "os": "linux", "isolation": "microvm", "docker": false,
                     "have": [{ "os": "linux", "isolation": ["container"] }],
                     "text": "no worker runs Linux in a microVM; there is Linux in a container",
                 }),
@@ -239,7 +240,7 @@ mod tests {
                     have: vec![],
                 },
                 json!({
-                    "code": "runtime_missing", "os": "windows", "isolation": null, "have": [],
+                    "code": "runtime_missing", "os": "windows", "isolation": null, "docker": false, "have": [],
                     "text": "no worker runs Windows",
                 }),
             ),

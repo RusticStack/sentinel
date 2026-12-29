@@ -38,6 +38,12 @@ pub const LABEL_WORKER: &str = "io.sentinel.worker";
 pub const LABEL_ATTEMPT: &str = "io.sentinel.attempt";
 const NAME_PREFIX: &str = "sentinel-";
 
+/// GNU tar, run as root, gives every file the owner the archive names. Without the capability for that it unpacks
+/// everything and then fails, which most archives of other people's releases bring about. BusyBox does not read this.
+fn tar_options() -> (String, String) {
+    ("TAR_OPTIONS".into(), "--no-same-owner".into())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Runtime {
     pub version: String,
@@ -65,11 +71,12 @@ pub const STORES_DIR: &str = "image-stores";
 const IMAGE_HOST: &str = "image.invalid";
 
 impl Store {
+    pub(crate) fn private_path(root: &Path, names: &StorageKey) -> std::path::PathBuf {
+        root.join(STORES_DIR).join(names.name(&[b"image store"]))
+    }
+
     pub fn private(root: &Path, names: &StorageKey) -> Result<Store> {
-        let graph = root
-            .join(STORES_DIR)
-            .join(names.name(&[b"image store"]))
-            .join("graph");
+        let graph = Store::private_path(root, names).join("graph");
         let store = Store::Private {
             run: run_root(&graph),
             graph,
@@ -128,6 +135,17 @@ impl Store {
             cmd.arg("--root").arg(graph).arg("--runroot").arg(run);
         }
     }
+}
+
+/// Removes a tenant's store with everything in it. Nothing may run from it.
+pub(crate) fn remove_store(store: &Store) -> Result<()> {
+    let Store::Private { graph, run, .. } = store else {
+        return Err(Error::Preparation("the shared image store stays".into()));
+    };
+    let dir = graph.parent().unwrap_or(graph);
+    // Its layers belong to the ids of the user namespace.
+    remove_in_namespace(dir)?;
+    remove_in_namespace(run)
 }
 
 fn run_root(graph: &Path) -> std::path::PathBuf {
@@ -1110,7 +1128,11 @@ impl Container {
             Step {
                 argv,
                 // The worker's variables come last and win, so a pipeline cannot spoof them.
-                env: step.env.iter().chain(extra).cloned().collect(),
+                env: std::iter::once(&tar_options())
+                    .chain(&step.env)
+                    .chain(extra)
+                    .cloned()
+                    .collect(),
                 workdir,
                 input: None,
                 deadline: deadline(Duration::from_secs(step.timeout_secs.max(1))),
