@@ -1,13 +1,13 @@
 "use client";
 import { useState } from "react";
-import { explain, post } from "@/api/browser";
+import { explain } from "@/api/browser";
 import type { Installation } from "@/api/sources";
 import type { Tenant } from "@/api/types";
 import { BusyButton } from "@/components/form/busy-button";
 import { FormProblem } from "@/components/form/form-problem";
-import { withStepUp } from "@/components/form/step-up";
 import { buttonVariants } from "@/components/ui/button";
 import { Link } from "@/components/ui/link";
+import { useAccessChange } from "@/features/organization/reason";
 import { count, tooMany } from "@/lib/format";
 import { INSTALL_REFUSAL, isGithubUrl } from "@/lib/github-app";
 import { addRepositoriesHref } from "@/lib/places";
@@ -20,13 +20,14 @@ export interface Connectable {
 }
 
 export function Install({ organizations }: { organizations: Connectable[] }) {
+  const { send } = useAccessChange();
   const [going, setGoing] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
 
   async function install(slug: string) {
     setGoing(slug);
     setProblem(null);
-    const result = await withStepUp(() => post<{ install_url: string }>(`/api/v1/tenants/${encodeURIComponent(slug)}/github/installation-url`));
+    const result = await send<{ install_url: string }>("install", `/api/v1/tenants/${encodeURIComponent(slug)}/github/installation-url`, { method: "POST" });
     if (result.ok && isGithubUrl(result.value.install_url)) return location.assign(result.value.install_url);
     setGoing(null);
     if (result.ok) return setProblem("The controller gave an address that is not GitHub's.");
@@ -42,11 +43,11 @@ export function Install({ organizations }: { organizations: Connectable[] }) {
         {organizations.map(({ slug, kind, installations }, i) => {
           const connected = installations?.length;
           return (
-            <li key={slug} className="flex flex-wrap items-center gap-x-6 gap-y-2 border-b py-2.5">
-              <div className="min-w-0 flex-1 basis-56">
+            <li key={slug} className="flex flex-wrap items-center gap-x-6 gap-y-2 py-2.5 not-first:border-t">
+              <div className="min-w-0 flex-1 basis-48">
                 <p className="font-medium wrap-anywhere">{slug}</p>
                 {connected ? (
-                  installations.map((each) => <State key={each.id} of={each} />)
+                  installations.map((each) => <State key={each.id} of={each} slug={slug} />)
                 ) : (
                   <p className="text-muted-foreground">{installations ? (kind === "personal" ? "Your own namespace, for your GitHub account" : "Not connected") : "Its connections could not be read"}</p>
                 )}
@@ -71,11 +72,12 @@ export function Install({ organizations }: { organizations: Connectable[] }) {
   );
 }
 
-function State({ of: { account, state, repositories, settings_url } }: { of: Installation }) {
+function State({ of: { account, state, repositories, settings_url }, slug }: { of: Installation; /** Whose name stands above it. */ slug: string }) {
   if (state === "active") {
     return (
       <p className="text-muted-foreground">
-        {account} on GitHub, {repositories ? `${count(repositories, "repository", "repositories")} added` : "no repository added yet"}
+        {account === slug ? (repositories ? "" : "Connected, ") : `${account} on GitHub, `}
+        {repositories ? `${count(repositories, "repository", "repositories")} added` : "no repository added yet"}
       </p>
     );
   }

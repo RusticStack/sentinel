@@ -38,8 +38,15 @@ test("a day is written without a zone", () => assert.equal(day("2026-02-03"), "3
 test("times", () => {
   const now = Date.UTC(2026, 6, 14, 12);
   assert.equal(ago(now + 5000, now), "just now");
-  assert.equal(ago(now - 42_000, now), "42 s ago");
-  assert.equal(ago(now - 23 * 3_600_000, now), "23 h ago");
+  assert.equal(ago(now - 59_000, now), "just now");
+  assert.equal(ago(now - 23.9 * 60_000, now), "23 min ago");
+  assert.equal(ago(now - 11 * 3_600_000, now), "11 h ago");
+  assert.equal(ago(now - 22 * 3_600_000, now), "yesterday 14:00");
+  // Two hours east of Greenwich both its day and its time are others.
+  assert.equal(ago(now - 13 * 3_600_000, now, -120), "13 h ago");
+  assert.equal(ago(now - 22 * 3_600_000, now, -120), "yesterday 16:00");
+  // A few hours are said as hours also when midnight lies between.
+  assert.equal(ago(now - 14 * 3_600_000, now - 11 * 3_600_000), "3 h ago");
   assert.equal(ago(now - 48 * 3_600_000, now), "12 Jul, 12:00");
   assert.equal(ago(now - 400 * 86_400_000, now), "9 Jun 2025");
 });

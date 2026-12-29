@@ -95,7 +95,7 @@ pub fn collect(conn: &Connection, now_ms: i64, integrity: bool) -> Result<Value>
             "runs": count(conn, "SELECT COUNT(*) FROM runs"),
             "jobs_by_state": by_state("jobs", "state_code"),
             "attempts": count(conn, "SELECT COUNT(*) FROM attempts"),
-            "attempts_held": count(conn, "SELECT COUNT(*) FROM attempts WHERE released_ms IS NULL"),
+            "attempts_held": count(conn, crate::dispatch::HELD_COUNT_SQL),
             "objects": count(conn, "SELECT COUNT(*) FROM objects"),
             "manifests": count(conn, "SELECT COUNT(*) FROM manifests"),
             "artifacts_by_state": by_state("artifacts", "state_code"),

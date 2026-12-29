@@ -10,6 +10,7 @@ use crate::{
         InputKind, InputSpec, InputValue, Inputs, MAX_CHOICE_BYTES, MAX_CHOICE_VALUES,
         MAX_INPUT_STRING_BYTES, MAX_INPUTS, valid_input_name,
     },
+    paths::{MAX_PATH_PATTERN_BYTES, MAX_PATH_PATTERNS},
     policy::{MAX_REF_PATTERN_BYTES, MAX_REF_PATTERNS, RefFilter, Triggers, valid_pattern},
     yaml::Node,
 };
@@ -76,6 +77,8 @@ pub struct Pipeline {
     pub on: Triggers,
     pub concurrency: Option<Concurrency>,
     pub inputs: Inputs,
+    /// The files whose change this pipeline is about; empty means any.
+    pub paths: Vec<String>,
     pub jobs: Vec<(String, DeclaredJob)>,
 }
 
@@ -134,10 +137,12 @@ pub struct Job {
     pub image: String,
     pub needs: Vec<String>,
     pub condition: Option<Expr>,
+    /// The files whose change this job is about; empty means any.
+    pub paths: Vec<String>,
     pub runs_on: RunsOn,
     pub resources: Resources,
     pub timeout_secs: u64,
-    pub env: Vec<(String, String)>,
+    pub env: Vec<(String, Template)>,
     pub workdir: Option<String>,
     pub steps: Vec<Step>,
     pub cache: Vec<Cache>,
@@ -146,6 +151,10 @@ pub struct Job {
     /// one `job_locks` row per resource when it creates the run, and no worker has to understand a lock.
     #[serde(skip)]
     pub locks: Vec<Lock>,
+    /// The steps may run again after an infrastructure fault cut them off or lost their result. Kept as `locks` are:
+    /// only the store reads it.
+    #[serde(skip)]
+    pub repeatable: bool,
     /// Values never appear in YAML; the worker injects a secret only if the repository was granted it.
     pub secrets: Vec<String>,
     /// Never exposed to a step: it authorizes only this job's image pull.
@@ -220,6 +229,20 @@ pub struct Checkout {
 }
 
 impl Job {
+    /// Every variable the job declares, for itself, for a step and for its finalizer.
+    pub fn declared_env(&self) -> impl Iterator<Item = &(String, Template)> {
+        self.env
+            .iter()
+            .chain(self.steps.iter().flat_map(|step| &step.env))
+            .chain(self.finalize.iter().flat_map(|finalize| &finalize.env))
+    }
+
+    /// Whether a variable of the job takes its value from the run.
+    pub fn reads_run_values(&self) -> bool {
+        self.declared_env()
+            .any(|(_, value)| value.literal().is_none())
+    }
+
     pub fn requires_secret_delivery(&self) -> bool {
         self.registry_auth.is_some()
             || self
@@ -299,7 +322,7 @@ pub struct Step {
     pub run: String,
     pub condition: Option<Expr>,
     pub shell: Shell,
-    pub env: Vec<(String, String)>,
+    pub env: Vec<(String, Template)>,
     pub secrets: Vec<String>,
     pub secret_files: Vec<SecretFile>,
     pub workdir: Option<String>,
@@ -314,7 +337,7 @@ pub struct Step {
 pub struct Finalize {
     pub run: String,
     pub shell: Shell,
-    pub env: Vec<(String, String)>,
+    pub env: Vec<(String, Template)>,
     pub workdir: Option<String>,
     pub timeout_secs: u64,
 }
@@ -877,7 +900,14 @@ fn timeout(path: &str, node: &Node) -> Result<u64> {
     }
 }
 
-fn env(path: &str, node: &Node) -> Result<Vec<(String, String)>> {
+/// A value may hold expressions, which is how a job says which facts of its run it reads: only those are set and only
+/// those are part of its reuse key.
+fn env(
+    path: &str,
+    node: &Node,
+    inputs: &Inputs,
+    matrix: &[MatrixAxis],
+) -> Result<Vec<(String, Template)>> {
     let mut map = Map::new(path, node)?;
     if map.entries.len() > MAX_ENV_VARS {
         return Err(err(
@@ -902,9 +932,16 @@ fn env(path: &str, node: &Node) -> Result<Vec<(String, String)>> {
             ));
         }
         let value = match v {
-            Node::Str(s) => s.clone(),
-            Node::Int(i) => i.to_string(),
-            Node::Bool(b) => b.to_string(),
+            Node::Str(s) if s.contains("${{") => {
+                let invalid = |m| err(&child, SchemaErrorKind::Invalid(m));
+                let value =
+                    Template::parse(s).map_err(|e| invalid(format!("invalid template {e}")))?;
+                value.check_variable(inputs, matrix).map_err(invalid)?;
+                value
+            }
+            Node::Str(s) => s.as_str().into(),
+            Node::Int(i) => i.to_string().into(),
+            Node::Bool(b) => b.to_string().into(),
             other => {
                 return Err(err(
                     &child,
@@ -1041,7 +1078,7 @@ fn step(path: &str, node: &Node, inputs: &Inputs, matrix: &[MatrixAxis]) -> Resu
         },
     };
     let env = match map.take("env") {
-        Some(n) => env(&map.child("env"), n)?,
+        Some(n) => env(&map.child("env"), n, inputs, matrix)?,
         None => Vec::new(),
     };
     let secrets = match map.take("secrets") {
@@ -1124,7 +1161,7 @@ fn output_names(path: &str, node: &Node, max: usize) -> Result<Vec<String>> {
 
 /// The finalizer a job states: `run` and nothing the verdict could come from. It takes no outputs, no secrets and
 /// no `if`: what it does is an annotation, so it declares nothing a later step or job could read.
-fn finalize(path: &str, node: &Node) -> Result<Finalize> {
+fn finalize(path: &str, node: &Node, inputs: &Inputs, matrix: &[MatrixAxis]) -> Result<Finalize> {
     let mut map = Map::new(path, node)?;
     let run_path = map.child("run");
     let run = map
@@ -1146,7 +1183,7 @@ fn finalize(path: &str, node: &Node) -> Result<Finalize> {
         },
     };
     let env = match map.take("env") {
-        Some(n) => env(&map.child("env"), n)?,
+        Some(n) => env(&map.child("env"), n, inputs, matrix)?,
         None => Vec::new(),
     };
     let workdir = match map.take("workdir") {
@@ -1791,6 +1828,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
         Some(n) => Some(condition(&map.child("if"), n, inputs, &matrix)?),
         None => None,
     };
+    let paths = paths(&mut map)?;
     let runs_on = match map.take("runs_on") {
         None => RunsOn::default(),
         Some(n) => runs_on(&map.child("runs_on"), n)?,
@@ -1801,7 +1839,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
         Some(n) => timeout(&map.child("timeout"), n)?,
     };
     let env = match map.take("env") {
-        Some(n) => env(&map.child("env"), n)?,
+        Some(n) => env(&map.child("env"), n, inputs, &matrix)?,
         None => Vec::new(),
     };
     let workdir = match map.take("workdir") {
@@ -1839,6 +1877,10 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
     let locks = match map.take("locks") {
         None => Vec::new(),
         Some(n) => locks(&map.child("locks"), n)?,
+    };
+    let repeatable = match map.take("repeatable") {
+        None => false,
+        Some(n) => expect_bool(&map.child("repeatable"), n)?,
     };
     let registry_auth = match map.take("registry_auth") {
         None => None,
@@ -1959,7 +2001,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
     };
     let finalize = match map.take("finalize") {
         None => None,
-        Some(n) => Some(finalize(&map.child("finalize"), n)?),
+        Some(n) => Some(finalize(&map.child("finalize"), n, inputs, &matrix)?),
     };
     let handoff = match map.take("handoff") {
         None => Vec::new(),
@@ -1992,6 +2034,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
             image: image.to_owned(),
             needs,
             condition,
+            paths,
             runs_on,
             resources,
             timeout_secs,
@@ -2001,6 +2044,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
             cache,
             artifacts,
             locks,
+            repeatable,
             secrets,
             registry_auth,
             outputs,
@@ -2262,7 +2306,7 @@ fn valid_lock_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-' | b'/'))
 }
 
-fn job_env_has_name(env: &[(String, String)], name: &str) -> bool {
+fn job_env_has_name(env: &[(String, Template)], name: &str) -> bool {
     env.iter().any(|(env_name, _)| env_name == name)
 }
 
@@ -2432,7 +2476,20 @@ fn expect_literal_int(path: &str, node: &Node) -> Result<i64> {
     }
 }
 
-/// The `on`, `concurrency`, `inputs` and `jobs` of one pipeline, at the document's root or under
+/// The patterns themselves are judged by the compiler, once matrix values are in them.
+fn paths(map: &mut Map<'_>) -> Result<Vec<String>> {
+    let Some(node) = map.take("paths") else {
+        return Ok(Vec::new());
+    };
+    let path = map.child("paths");
+    let patterns = string_list(&path, node, MAX_PATH_PATTERNS, MAX_PATH_PATTERN_BYTES)?;
+    if patterns.is_empty() {
+        return Err(err(&path, SchemaErrorKind::Empty));
+    }
+    Ok(patterns)
+}
+
+/// The `on`, `concurrency`, `inputs`, `paths` and `jobs` of one pipeline, at the document's root or under
 /// `pipelines.<name>`.
 fn pipeline(map: &mut Map<'_>, policy: &ResourcePolicy) -> Result<Pipeline> {
     let on = match map.take("on") {
@@ -2472,6 +2529,7 @@ fn pipeline(map: &mut Map<'_>, policy: &ResourcePolicy) -> Result<Pipeline> {
         None => Inputs::default(),
         Some(n) => inputs(&map.child("inputs"), n)?,
     };
+    let paths = paths(map)?;
     let jobs = match map.take("jobs") {
         None => return Err(err(&map.child("jobs"), SchemaErrorKind::Missing)),
         Some(n) => {
@@ -2507,6 +2565,7 @@ fn pipeline(map: &mut Map<'_>, policy: &ResourcePolicy) -> Result<Pipeline> {
         on,
         concurrency,
         inputs,
+        paths,
         jobs,
     })
 }
@@ -2566,10 +2625,12 @@ pub fn decode(root: &Node, policy: &ResourcePolicy) -> Result<Document> {
     };
     // The unnamed pipeline of schema 1: absent only when the document declares named ones. Any of
     // its keys means the root is that pipeline, and `pipeline` reports whichever one is missing.
-    let has_default = map
-        .entries
-        .iter()
-        .any(|(key, _)| matches!(key.as_str(), "on" | "concurrency" | "inputs" | "jobs"));
+    let has_default = map.entries.iter().any(|(key, _)| {
+        matches!(
+            key.as_str(),
+            "on" | "concurrency" | "inputs" | "paths" | "jobs"
+        )
+    });
     let default = if has_default {
         Some(pipeline(&mut map, policy)?)
     } else {

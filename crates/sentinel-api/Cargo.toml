@@ -37,6 +37,7 @@ libc.workspace = true
 rustix = { workspace = true, features = ["event", "net"] }
 
 [dev-dependencies]
+rusqlite.workspace = true
 sentinel-link = { path = "../sentinel-link", features = ["testing"] }
 sentinel-github = { path = "../sentinel-github", features = ["fake"] }
 sentinel-mail = { path = "../sentinel-mail", features = ["test-endpoint"] }

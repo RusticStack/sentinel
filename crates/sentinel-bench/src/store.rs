@@ -128,7 +128,7 @@ fn world(path: &Path) -> Result<World, String> {
             };
             let released = place(released_run, &released_spec)?;
             tx.execute(
-                "UPDATE attempts SET released_ms = ?2 WHERE id = ?1",
+                "UPDATE attempts SET released_ms = ?2, freed_ms = ?2 WHERE id = ?1",
                 rusqlite::params![released.as_bytes().as_slice(), NOW.0],
             )?;
             place(live_run, &live_spec)?;
@@ -341,8 +341,7 @@ fn reader_cycle(
     black_box(status::run(conn, tenant, run)?);
     let readable = feed::Filter {
         repo: Some(repo),
-        state: None,
-        by: None,
+        ..feed::Filter::default()
     };
     let reader = Principal::new(w.root, P::ALL, None, None);
     black_box(feed::page(conn, reader, &readable, None, 16)?);
@@ -350,7 +349,7 @@ fn reader_cycle(
     black_box(provenance::of_run(conn, run)?);
     black_box(schedule::of_repo(conn, repo)?);
     black_box(poll::of_repo(conn, repo)?);
-    black_box(views::worker_load(conn, worker)?);
+    black_box(views::worker_load(conn, worker, None)?);
     Ok(started.elapsed().as_nanos() as u64)
 }
 

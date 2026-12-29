@@ -20,6 +20,7 @@ const NAMES: Record<string, string> = {
   live: LIVE_ATTEMPT,
   artifact: world().artifacts.get(FAILED)![0]!.id,
   repository: "app",
+  repository_id: "repo_app",
   secret: "NPM_TOKEN",
   member: "usr_1",
 };
@@ -34,10 +35,13 @@ const SELDOM = [
   "RunHistogram.buckets[]",
   "Queue.jobs[].reason",
   "Workers.pools[].workers[].draining_since_ms",
+  "Durations.jobs[].phases.checkout_",
   "Comparison.base",
   "Comparison.head",
   "Comparison.delta_ns",
   "Backups.scheduler",
+  "Durations.jobs[].phases.checkout_fetch",
+  "Durations.jobs[].phases.checkout_materialize",
 ];
 
 const { server } = fakeController();

@@ -644,9 +644,6 @@ pub enum PolicyCommand {
         /// closed, invite-only or approval-required
         #[arg(long)]
         registration: Option<String>,
-        /// super-admin-only or approved-users (personal namespaces)
-        #[arg(long)]
-        tenant_creation: Option<String>,
         /// super-admin-only or tenant-admins
         #[arg(long)]
         installation_binding: Option<String>,

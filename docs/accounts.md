@@ -49,14 +49,13 @@ sudo sentinel admin account promote --user bob     # signs bob out; demote withd
 | Registration | `invite-only` | An account needs an invitation, which is also the approval |
 | | `approval-required` | Anybody may apply. Without an invitation the account waits for a platform administrator |
 | | `closed` | No new accounts, not even with an invitation. Existing ones keep working |
-| Organizations | `super-admin-only`, `approved-users` | Who may create an organization or a personal namespace |
 | GitHub installations | `tenant-admins`, `super-admin-only` | Who may connect a GitHub App installation to an organization |
 
 Change them on the registration page or on the machine:
 
 ```sh
 sudo sentinel admin policy show
-sudo sentinel admin policy set --registration approval-required --tenant-creation approved-users
+sudo sentinel admin policy set --registration approval-required
 ```
 
 A waiting account can do nothing. Approving lets it sign in. Rejecting is final: the name and the identity stay taken, so the same person cannot apply again. To keep somebody out for a while, [suspend](#shut-somebody-out) them.
@@ -98,7 +97,7 @@ sudo sentinel admin account email-verify --user alice       # you vouch for the 
 
 ## Organizations
 
-A platform administrator creates organizations. Under `approved-users` everybody with an account can: 3 an hour, 10 in all, and the creator administers it. Names are 2 to 63 lower-case letters, digits and hyphens and cannot be changed. The name of a GitHub organization that has the App installed is kept for it; one that has not installed the App is unknown to Sentinel, so create the names that matter first.
+Only platform administrators create organizations, for others too. A name is used once in a deployment, so whoever could choose one would learn from "taken" [which others there are](tenancy.md). Names are 2 to 63 lower-case letters, digits and hyphens and cannot be changed.
 
 ```sh
 sudo sentinel admin tenant create --slug acme
@@ -136,13 +135,13 @@ sudo sentinel admin pool create --name shared-linux
 sudo sentinel admin pool create --name acme-builders --tenant acme
 ```
 
-Open a shared pool to an organization on the pools page.
+Open a shared pool to an organization on the pools page. What organizations that share machines can notice of each other, and how to give each a fixed share, is in [several organizations](tenancy.md).
 
 ## Sign in
 
 **With a password.** Use the username or a proven address. Passwords have 12 to 256 bytes and no other rules. After ten wrong attempts the client that made them is refused for 15 minutes; the account's owner can still sign in from elsewhere. Forty, from any number of clients, lock the account for as long. Changing a password signs out everywhere, clients authorized with `sentinel auth login` included.
 
-**With GitHub.** GitHub's page names the [App](github-app.md#whose-app) a person signs in through, so a sign-in belongs to an organization. One with an App of its own has its own sign-in address, `/login?organization=acme`; give it to your members. The general page has the button only if there is a shared App, and lists no organizations. An address of an organization that does not exist looks like that of one without an App.
+**With GitHub.** GitHub's page names the [App](github-app.md#whose-app) a person signs in through, so a sign-in belongs to an organization. One with an App of its own has its own sign-in address, `/login?organization=` and 32 random characters. Its administrators find it on the organization's GitHub page and give it to their members; invitations lead there by themselves. If it got to somebody it was not for, renew it there: the old one stops working, and nobody is signed out. The general page has the button only if there is a shared App. It does not say which organizations there are, and the name of one in place of the characters is answered like any other text.
 
 Sentinel reads only the numeric account id, asks for no permission and keeps no GitHub token. It signs in an account that is already linked, or one an invitation names. An existing account links GitHub on its account page, separately for each App. No command can do that, because whoever could type an id could sign in as anybody. Unlinking is done on the machine:
 
@@ -153,7 +152,7 @@ sudo sentinel admin identity unlink --user alice --provider github
 
 **What an organization's sign-in opens.** An organization controls its own App, so its word counts for that organization and no other. A session from its address reaches that organization alone, even if the person belongs to several or administers the platform, and shows nothing of the others. It stays one account. In such a session the account's password, address, second factor and GitHub links cannot be changed. To reach everything, sign in with a password or through a shared App; to reach another organization, use its address.
 
-A session ends after 8 hours without use, and after 7 days in any case.
+A session ends after 8 hours without use, and after 7 days in any case. The account page lists the browsers you are signed in with, with their address and when they were last seen, and signs any of them out.
 
 ## Second factor
 
@@ -169,7 +168,7 @@ sudo sentinel admin mfa disable --user alice
 
 ### Confirm it is you
 
-Changes that decide who gets in ask for a fresh code, or for the password if the account has no second factor. It counts for 10 minutes. A token can never confirm, so a stolen one cannot make these changes.
+Changes that decide who gets in ask for a fresh code, or for the password if the account has no second factor. It counts for 10 minutes. The password you just signed in with, or set in the first-run setup, counts as given; the code of a second factor is still asked for. After a sign-in with GitHub nothing counts yet. A token can never confirm, so a stolen one cannot make these changes.
 
 | Who | Change |
 |---|---|

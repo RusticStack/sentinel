@@ -1,13 +1,15 @@
 //! Argon2id runs on the caller's thread, never inside the writer: the writer transaction rechecks the
 //! verified credential, so a password change or lockout committed in between cannot be overtaken.
 
+use std::net::IpAddr;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_auth::{
     password::{self, Verdict},
     secret::{Digest, Secret},
 };
 use sentinel_core::{
-    SessionId, TenantId, UnixMillis, UserId,
+    PoolId, SessionId, TenantId, UnixMillis, UserId, WorkerId,
     auth::{Permissions, Principal},
 };
 
@@ -121,6 +123,7 @@ pub enum Event {
     GithubAppReplaced = 100,
     GithubAppRemoved = 101,
     InstallationRefused = 102,
+    SignInAddressRenewed = 103,
 }
 
 impl Event {
@@ -205,6 +208,7 @@ impl Event {
             Event::GithubAppReplaced => "github-app-replaced",
             Event::GithubAppRemoved => "github-app-removed",
             Event::InstallationRefused => "installation-refused",
+            Event::SignInAddressRenewed => "sign-in-address-renewed",
         }
     }
 
@@ -289,9 +293,18 @@ impl Event {
             100 => Event::GithubAppReplaced,
             101 => Event::GithubAppRemoved,
             102 => Event::InstallationRefused,
+            103 => Event::SignInAddressRenewed,
             _ => return None,
         })
     }
+}
+
+/// Where a sign-in comes from, for its owner to recognize it by.
+#[derive(Clone, Debug, Default)]
+pub struct Client {
+    pub address: Option<IpAddr>,
+    /// A short name of the browser, never what it sent.
+    pub agent: Option<String>,
 }
 
 #[derive(Debug)]
@@ -317,6 +330,8 @@ pub struct Session {
     pub idle_deadline: UnixMillis,
     pub absolute_deadline: UnixMillis,
     pub created: UnixMillis,
+    /// When it was last extended.
+    pub seen: UnixMillis,
     pub stepped_up: Option<UnixMillis>,
     /// The one organization this session reaches: it was opened through that organization's own GitHub App, whose
     /// owner's word counts there and nowhere else.
@@ -395,6 +410,69 @@ pub(crate) fn audit(
         subject.as_ref().map(UserId::as_bytes),
         host_local,
         detail.map(bounded_detail)
+    ])?;
+    Ok(())
+}
+
+/// What an event that concerns no account is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum About {
+    Tenant(TenantId),
+    Pool(PoolId),
+    Worker(WorkerId),
+}
+
+impl About {
+    fn code(&self) -> (u8, &[u8; 16]) {
+        match self {
+            About::Tenant(id) => (0, id.as_bytes()),
+            About::Pool(id) => (1, id.as_bytes()),
+            About::Worker(id) => (2, id.as_bytes()),
+        }
+    }
+
+    fn from_code(kind: u8, id: [u8; 16]) -> Option<Self> {
+        match kind {
+            0 => TenantId::from_bytes(id).ok().map(About::Tenant),
+            1 => PoolId::from_bytes(id).ok().map(About::Pool),
+            2 => WorkerId::from_bytes(id).ok().map(About::Worker),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for About {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            About::Tenant(id) => id.fmt(f),
+            About::Pool(id) => id.fmt(f),
+            About::Worker(id) => id.fmt(f),
+        }
+    }
+}
+
+/// [`audit`] for an event about an organization, a pool or a worker.
+pub(crate) fn audit_about(
+    tx: &Transaction<'_>,
+    event: Event,
+    actor: Option<UserId>,
+    about: About,
+    host_local: bool,
+    detail: Option<&str>,
+) -> Result<()> {
+    let (kind, id) = about.code();
+    tx.prepare_cached(
+        "INSERT INTO auth_audit(at_ms, event, actor_user_id, host_local, detail, about_kind, about_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?
+    .execute(params![
+        UnixMillis::now().0,
+        event as u8,
+        actor.as_ref().map(UserId::as_bytes),
+        host_local,
+        detail.map(bounded_detail),
+        kind,
+        id
     ])?;
     Ok(())
 }
@@ -512,6 +590,12 @@ pub fn username_of(conn: &Connection, user: UserId) -> Result<Option<String>> {
         .optional()?)
 }
 
+pub fn display_name_of(conn: &Connection, user: UserId) -> Result<String> {
+    Ok(conn
+        .prepare_cached("SELECT display_name FROM users WHERE id = ?1")?
+        .query_row([user.as_bytes()], |r| r.get(0))?)
+}
+
 pub fn bootstrap_available(conn: &Connection) -> Result<bool> {
     bootstrap_complete(conn).map(|done| !done)
 }
@@ -594,6 +678,24 @@ pub fn login(
     policy: Policy,
     now: UnixMillis,
 ) -> Result<Login> {
+    login_from(
+        store,
+        login_name,
+        password_bytes,
+        Client::default(),
+        policy,
+        now,
+    )
+}
+
+pub fn login_from(
+    store: &Store,
+    login_name: &str,
+    password_bytes: &[u8],
+    client: Client,
+    policy: Policy,
+    now: UnixMillis,
+) -> Result<Login> {
     let (found, detail) = if login_name.contains('@') {
         let found = match crate::email::normalize(login_name) {
             Ok(email) => store.read(|conn| candidate_by_email(conn, &email))?,
@@ -656,7 +758,7 @@ pub fn login(
              WHERE user_id = ?1",
             params![user.as_bytes(), upgraded, now.0],
         )?;
-        let issued = issue_session(tx, user, policy, now)?;
+        let issued = begin_session(tx, user, &client, None, true, policy, now)?;
         audit(
             tx,
             Event::LoginAccepted,
@@ -727,6 +829,32 @@ pub(crate) fn password_stands(
         .query_row(params![user.as_bytes(), phc, now.0], |r| r.get(0))?)
 }
 
+/// The session of a sign-in. A password given for it is the proof a step-up would ask for, unless the account has a
+/// second factor: signing in does not ask for its code, so the first change that needs one does.
+pub(crate) fn begin_session(
+    tx: &Transaction<'_>,
+    user: UserId,
+    client: &Client,
+    tenant: Option<TenantId>,
+    password_given: bool,
+    policy: Policy,
+    now: UnixMillis,
+) -> Result<Issued> {
+    let issued = issue_session_in(tx, user, tenant, policy, now)?;
+    let proven = password_given && !crate::mfa::enrolled(tx, user)?;
+    tx.execute(
+        "UPDATE sessions SET address = ?2, agent = ?3, stepped_up_ms = COALESCE(?4, stepped_up_ms)
+         WHERE token_digest = ?1",
+        params![
+            issued.session.digest().0,
+            client.address.map(|address| address.to_string()),
+            client.agent,
+            proven.then_some(now.0),
+        ],
+    )?;
+    Ok(issued)
+}
+
 pub fn issue_session(
     tx: &Transaction<'_>,
     user: UserId,
@@ -750,8 +878,8 @@ pub(crate) fn issue_session_in(
     let absolute = now.0.saturating_add(policy.absolute_ms);
     tx.execute(
         "INSERT INTO sessions(token_digest, user_id, csrf_digest, created_ms,
-            idle_deadline_ms, absolute_deadline_ms, id, tenant_id, stepped_up_ms)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, CASE WHEN ?8 IS NOT NULL
+            idle_deadline_ms, absolute_deadline_ms, id, tenant_id, seen_ms, stepped_up_ms)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?4, CASE WHEN ?8 IS NOT NULL
              AND NOT EXISTS(SELECT 1 FROM local_credentials WHERE user_id = ?2)
              AND NOT EXISTS(SELECT 1 FROM mfa_totp WHERE user_id = ?2 AND confirmed_ms IS NOT NULL)
              THEN ?4 END",
@@ -766,7 +894,6 @@ pub(crate) fn issue_session_in(
             tenant.as_ref().map(TenantId::as_bytes)
         ],
     )?;
-    here(tx, user, now)?;
     crate::github_members::enqueue_user(tx, user, now)?;
     crate::auto_join::apply_if_due(tx, user, now)?;
     Ok(Issued {
@@ -782,7 +909,8 @@ pub fn authenticate(conn: &Connection, presented: &Secret, now: UnixMillis) -> R
     let row = conn
         .prepare_cached(
             "SELECT s.user_id, s.csrf_digest, s.idle_deadline_ms, s.absolute_deadline_ms,
-                    u.super_admin AND s.tenant_id IS NULL, s.id, s.stepped_up_ms, s.created_ms, s.tenant_id
+                    u.super_admin AND s.tenant_id IS NULL, s.id, s.stepped_up_ms, s.created_ms, s.tenant_id,
+                    s.seen_ms
              FROM sessions s JOIN users u ON u.id = s.user_id
              WHERE s.token_digest = ?1 AND s.revoked_ms IS NULL
              AND s.idle_deadline_ms > ?2 AND s.absolute_deadline_ms > ?2
@@ -799,6 +927,7 @@ pub fn authenticate(conn: &Connection, presented: &Secret, now: UnixMillis) -> R
                 r.get::<_, Option<i64>>(6)?,
                 r.get::<_, i64>(7)?,
                 r.get::<_, Option<[u8; 16]>>(8)?,
+                r.get::<_, i64>(9)?,
             ))
         })
         .optional()?
@@ -815,42 +944,64 @@ pub fn authenticate(conn: &Connection, presented: &Secret, now: UnixMillis) -> R
         idle_deadline: UnixMillis(row.2),
         absolute_deadline: UnixMillis(row.3),
         created: UnixMillis(row.7),
+        seen: UnixMillis(row.9),
         stepped_up: row.6.map(UnixMillis),
     })
 }
 
 pub fn refresh_due(session: &Session, policy: Policy, now: UnixMillis) -> bool {
-    session.idle_deadline.0.saturating_sub(now.0) <= policy.idle_ms - policy.refresh_after_ms
-        && session.idle_deadline < session.absolute_deadline
+    now.0.saturating_sub(session.seen.0) >= policy.refresh_after_ms
 }
 
-pub fn refresh(store: &Store, presented: &Secret, policy: Policy, now: UnixMillis) -> Result<()> {
+/// Extends the session and notes the use. An unknown `address` leaves the last known one.
+pub fn refresh(
+    store: &Store,
+    presented: &Secret,
+    address: Option<IpAddr>,
+    policy: Policy,
+    now: UnixMillis,
+) -> Result<()> {
     let digest = presented.digest();
     store.writer().write(move |tx| {
-        let user: Option<[u8; 16]> = tx
-            .prepare_cached(
-                "UPDATE sessions SET idle_deadline_ms = MIN(?2 + ?3, absolute_deadline_ms)
-                 WHERE token_digest = ?1 AND revoked_ms IS NULL AND idle_deadline_ms > ?2
-                 RETURNING user_id",
-            )?
-            .query_row(params![digest.0, now.0, policy.idle_ms], |r| r.get(0))
-            .optional()?;
-        if let Some(user) = user {
-            let user = UserId::from_bytes(user).map_err(|_| Error::Corrupt("user_id"))?;
-            here(tx, user, now)?;
-        }
+        tx.prepare_cached(
+            "UPDATE sessions SET idle_deadline_ms = MIN(?2 + ?3, absolute_deadline_ms),
+                 seen_ms = MAX(seen_ms, ?2), address = COALESCE(?4, address)
+             WHERE token_digest = ?1 AND revoked_ms IS NULL AND idle_deadline_ms > ?2",
+        )?
+        .execute(params![
+            digest.0,
+            now.0,
+            policy.idle_ms,
+            address.map(|address| address.to_string())
+        ])?;
         Ok(())
     })
 }
 
-/// Notes the day in a write the session needs anyway, and changes the row at most once a day.
-fn here(tx: &Transaction<'_>, user: UserId, now: UnixMillis) -> Result<()> {
-    tx.prepare_cached(
-        "UPDATE users SET last_here_day = ?2
-         WHERE id = ?1 AND (last_here_day IS NULL OR last_here_day < ?2)",
-    )?
-    .execute(params![user.as_bytes(), now.0.div_euclid(86_400_000)])?;
-    Ok(())
+/// Notes that a person looked at the organization that day. It writes once a day for each of an organization's members, and
+/// never for anybody else, whatever name they ask for.
+pub fn here(store: &Store, user: UserId, slug: &str, day: i64) -> Result<()> {
+    let new: bool = store.read(|c| {
+        Ok(c.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM tenants t JOIN memberships m ON m.tenant_id = t.id
+             WHERE t.slug = ?1 AND m.user_id = ?2
+               AND (m.last_here_day IS NULL OR m.last_here_day < ?3))",
+        )?
+        .query_row(params![slug, user.as_bytes(), day], |r| r.get(0))?)
+    })?;
+    if !new {
+        return Ok(());
+    }
+    let slug = slug.to_owned();
+    store.writer().write(move |tx| {
+        tx.prepare_cached(
+            "UPDATE memberships SET last_here_day = ?3
+             WHERE user_id = ?2 AND tenant_id = (SELECT id FROM tenants WHERE slug = ?1)
+               AND (last_here_day IS NULL OR last_here_day < ?3)",
+        )?
+        .execute(params![slug, user.as_bytes(), day])?;
+        Ok(())
+    })
 }
 
 pub fn logout(store: &Store, presented: &Secret, now: UnixMillis) -> Result<()> {
@@ -1101,6 +1252,60 @@ pub struct SessionRecord {
     pub revoked: bool,
 }
 
+/// One browser an account is signed in with.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SignedIn {
+    pub id: SessionId,
+    pub created: UnixMillis,
+    pub seen: UnixMillis,
+    pub address: Option<String>,
+    pub agent: Option<String>,
+}
+
+pub const MOST_SIGNED_IN: usize = 50;
+
+/// Served by `sessions_by_user`; the plan is asserted in `tests/local_auth.rs`.
+#[doc(hidden)]
+pub const SIGNED_IN: &str = "SELECT id, created_ms, seen_ms, address, agent FROM sessions
+     WHERE user_id = ?1 AND revoked_ms IS NULL AND idle_deadline_ms > ?3
+     AND (?5 IS NULL OR tenant_id = ?5)
+     ORDER BY id = ?2 DESC, seen_ms DESC, id LIMIT ?4";
+
+/// The live sessions of an account that `current` may see, itself first and then the most recently used, at most
+/// `MOST_SIGNED_IN`.
+pub fn signed_in(conn: &Connection, current: &Session, now: UnixMillis) -> Result<Vec<SignedIn>> {
+    let mut stmt = conn.prepare_cached(SIGNED_IN)?;
+    let rows = stmt.query_map(
+        params![
+            current.user.as_bytes(),
+            current.id.as_bytes(),
+            now.0,
+            MOST_SIGNED_IN as i64,
+            current.tenant.as_ref().map(TenantId::as_bytes)
+        ],
+        |r| {
+            Ok((
+                r.get::<_, [u8; 16]>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get(3)?,
+                r.get(4)?,
+            ))
+        },
+    )?;
+    rows.map(|row| {
+        let (id, created, seen, address, agent) = row?;
+        Ok(SignedIn {
+            id: SessionId::from_bytes(id).map_err(|_| Error::Corrupt("session id"))?,
+            created: UnixMillis(created),
+            seen: UnixMillis(seen),
+            address,
+            agent,
+        })
+    })
+    .collect()
+}
+
 /// The organization whose sessions `authority` may see and end; `None` for all of the account's.
 fn may_administer(
     conn: &Connection,
@@ -1226,10 +1431,27 @@ pub struct AuditRecord {
     pub at: UnixMillis,
     pub event: Event,
     pub actor: Option<UserId>,
+    pub actor_name: Option<String>,
     pub subject: Option<UserId>,
+    /// Never beside a `subject`.
+    pub about: Option<About>,
+    /// The name now of the `subject`, or of what it is `about`. `None` where that is gone.
+    pub subject_name: Option<String>,
     pub host_local: bool,
     pub detail: Option<String>,
 }
+
+const AUDIT_PAGE: &str =
+    "SELECT a.seq, a.at_ms, a.event, a.actor_user_id, a.subject_user_id, a.host_local, a.detail,
+            a.about_kind, a.about_id, actor.display_name,
+            COALESCE(subject.display_name, t.slug, p.name, w.name)
+     FROM auth_audit a
+     LEFT JOIN users actor ON actor.id = a.actor_user_id
+     LEFT JOIN users subject ON subject.id = a.subject_user_id
+     LEFT JOIN tenants t ON a.about_kind = 0 AND t.id = a.about_id
+     LEFT JOIN pools p ON a.about_kind = 1 AND p.id = a.about_id
+     LEFT JOIN workers w ON a.about_kind = 2 AND w.id = a.about_id
+     WHERE a.seq < ?1 ORDER BY a.seq DESC LIMIT ?2";
 
 pub fn recent_audit(conn: &Connection, limit: u16) -> Result<Vec<AuditRecord>> {
     audit_page(conn, None, limit)
@@ -1239,10 +1461,7 @@ pub fn audit_page(conn: &Connection, before: Option<i64>, limit: u16) -> Result<
     if !(1..=100).contains(&limit) {
         return Err(Error::InvalidInput("page size"));
     }
-    let mut stmt = conn.prepare_cached(
-        "SELECT seq, at_ms, event, actor_user_id, subject_user_id, host_local, detail
-         FROM auth_audit WHERE seq < ?1 ORDER BY seq DESC LIMIT ?2",
-    )?;
+    let mut stmt = conn.prepare_cached(AUDIT_PAGE)?;
     let rows = stmt.query_map(params![before.unwrap_or(i64::MAX), limit], |r| {
         Ok((
             r.get::<_, i64>(0)?,
@@ -1252,6 +1471,10 @@ pub fn audit_page(conn: &Connection, before: Option<i64>, limit: u16) -> Result<
             r.get::<_, Option<[u8; 16]>>(4)?,
             r.get::<_, bool>(5)?,
             r.get::<_, Option<String>>(6)?,
+            r.get::<_, Option<u8>>(7)?
+                .zip(r.get::<_, Option<[u8; 16]>>(8)?),
+            r.get::<_, Option<String>>(9)?,
+            r.get::<_, Option<String>>(10)?,
         ))
     })?;
     let id = |bytes: Option<[u8; 16]>| match bytes {
@@ -1267,7 +1490,15 @@ pub fn audit_page(conn: &Connection, before: Option<i64>, limit: u16) -> Result<
             at: UnixMillis(row.1),
             event: Event::from_code(row.2).ok_or(Error::Corrupt("auth_audit.event"))?,
             actor: id(row.3)?,
+            actor_name: row.8,
             subject: id(row.4)?,
+            about: row
+                .7
+                .map(|(kind, id)| {
+                    About::from_code(kind, id).ok_or(Error::Corrupt("auth_audit.about"))
+                })
+                .transpose()?,
+            subject_name: row.9,
             host_local: row.5,
             detail: row.6,
         })
@@ -1292,19 +1523,20 @@ mod tests {
                 assert!(names.insert(event.name()), "name {} reused", event.name());
             }
         }
-        // 62 contiguous codes, then 70..=77, 90, 91, 93, 94 and 98..=102; a new event must be added to `from_code` too.
-        assert_eq!(known, 62 + 8 + 9, "an event is missing from from_code");
+        // 62 contiguous codes, then 70..=77, 90, 91, 93, 94 and 98..=103; a new event must be added to `from_code` too.
+        assert_eq!(known, 62 + 8 + 10, "an event is missing from from_code");
         assert!(Event::from_code(0).is_none() && Event::from_code(63).is_none());
     }
 
     #[test]
-    fn purges_find_their_rows_by_index() {
+    fn purges_and_the_audit_find_their_rows_by_index() {
         let mut conn = Connection::open_in_memory().unwrap();
         crate::migrate(&mut conn).unwrap();
         for sql in [
             super::PURGE_SESSIONS,
             crate::tokens::PURGE_TOKENS,
             crate::sign_in::PURGE_STATES,
+            super::AUDIT_PAGE,
         ] {
             let plans: Vec<String> = conn
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))

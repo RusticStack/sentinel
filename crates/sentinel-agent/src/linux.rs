@@ -599,9 +599,13 @@ fn serve(conn: File, children: &Arc<Mutex<Children>>) -> io::Result<()> {
                 send(&writer, &Reply::Done)?;
             }
             Request::KillStrays => {
-                // SAFETY: as above.
-                unsafe { libc::kill(-1, libc::SIGKILL) };
-                send(&writer, &Reply::Done)?;
+                let reply = match kill_strays() {
+                    Ok(()) => Reply::Done,
+                    Err(e) => Reply::Failed {
+                        message: format!("processes left by earlier steps: {e}"),
+                    },
+                };
+                send(&writer, &reply)?;
             }
             Request::OomKills => send(&writer, &Reply::OomKills(oom_kills()))?,
             Request::Resume {
@@ -654,6 +658,42 @@ fn serve(conn: File, children: &Arc<Mutex<Children>>) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// How long killed processes may take to be gone.
+const CLEAR_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Kills every process but this one, and returns once they are gone: until then one of them could still read what the
+/// next step is given. Whatever loses its parent becomes a child of PID 1, so without a child there is no process left.
+fn kill_strays() -> io::Result<()> {
+    let deadline = Instant::now() + CLEAR_TIMEOUT;
+    loop {
+        // SAFETY: plain syscall. From PID 1 it reaches every process except the caller.
+        unsafe { libc::kill(-1, libc::SIGKILL) };
+        // SAFETY: `info` is a writable `siginfo_t`, for which all zeroes is a value. `WNOWAIT` leaves a dead child to
+        // the reaper.
+        let rc = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_ALL,
+                0,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc < 0 {
+            let error = io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::ECHILD) => return Ok(()),
+                Some(libc::EINTR) => {}
+                _ => return Err(error),
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::other("they would not end"));
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// Empties each directory (see [`Request::Wipe`]): the job root's own, never the guest's.

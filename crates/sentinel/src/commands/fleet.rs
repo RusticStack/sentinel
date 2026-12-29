@@ -27,7 +27,7 @@ pub(super) fn workers(
     let mut list = List::new(output);
     for pool in view["pools"].as_array().into_iter().flatten() {
         list.item(pool.clone(), || {
-            let mut out = format!("pool {} ({})\n", text(pool, "name"), text(pool, "kind"));
+            let mut out = client::pool_line(pool);
             for worker in pool["workers"].as_array().into_iter().flatten() {
                 client::push_worker_line(&mut out, worker);
             }

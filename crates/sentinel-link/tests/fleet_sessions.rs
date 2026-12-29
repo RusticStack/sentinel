@@ -376,13 +376,11 @@ fn one_hundred_sessions_connect_and_take_their_share_of_the_burst() {
             panic!("session {index} ended badly: {error:?}");
         });
     }
-    eventually("an empty fleet", Duration::from_secs(15), || {
-        d.controller().connected().is_empty()
+    // A session is counted after it has left the fleet.
+    eventually("every session ended", Duration::from_secs(15), || {
+        d.controller().stats().sessions_ended.load(Ordering::SeqCst) == SESSIONS as u64
     });
-    assert_eq!(
-        d.controller().stats().sessions_ended.load(Ordering::SeqCst),
-        SESSIONS as u64
-    );
+    assert!(d.controller().connected().is_empty());
     assert!(
         d.controller
             .take()

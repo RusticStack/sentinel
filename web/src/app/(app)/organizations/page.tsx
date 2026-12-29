@@ -5,9 +5,8 @@ import type { RepositoriesSummary, Tenant } from "@/api/types";
 import { PageHead } from "@/components/page/page-head";
 import { TopBar } from "@/components/shell/top-bar";
 import { type Column, DataTable } from "@/components/table/data-table";
+import { RowLink } from "@/components/table/opens";
 import { Empty } from "@/components/ui/empty";
-import { Link } from "@/components/ui/link";
-import { CreateOrganization } from "@/features/organization/create";
 import { roleName } from "@/features/organization/words";
 import { count } from "@/lib/format";
 import { organizationHref } from "@/lib/places";
@@ -31,9 +30,9 @@ export default async function OrganizationsPage() {
       width: "md:w-[32%]",
       cell: ({ slug, kind }) => (
         <span className="flex min-w-0 gap-2">
-          <Link href={organizationHref(slug)} title={slug} className="-my-1 truncate py-1 underline decoration-line-strong hover:decoration-current">
+          <RowLink href={organizationHref(slug)} title={slug} className="-my-1 truncate py-1">
             {slug}
-          </Link>
+          </RowLink>
           {kind === "personal" ? <span className="shrink-0 font-normal text-faint">your own space</span> : null}
         </span>
       ),
@@ -49,15 +48,13 @@ export default async function OrganizationsPage() {
   ];
   return (
     <>
-      <TopBar page="Organizations">
-        <CreateOrganization size="sm" />
-      </TopBar>
+      <TopBar page="Organizations" />
       <PageHead title="Organizations" facts={tenants.length ? (shared ? `You belong to ${count(shared, "organization")}.` : "Only your own space so far.") : null} />
       {tenants.length ? (
-        <DataTable label="Your organizations" columns={columns} groups={[{ key: "all", rows: tenants }]} rowKey={({ slug }) => slug} />
+        <DataTable label="Your organizations" columns={columns} groups={[{ key: "all", rows: tenants }]} rowKey={({ slug }) => slug} opens={({ slug }) => organizationHref(slug)} />
       ) : (
-        <Empty title="You are not in an organization yet" className="border-t" action={<CreateOrganization />}>
-          Open the link in an invitation, ask an administrator to add you, or create one.
+        <Empty title="You are not in an organization yet" className="border-t">
+          Open the link in an invitation, or ask a platform administrator to create an organization for you.
         </Empty>
       )}
       <p className="max-w-[72ch] px-(--gutter) py-4 text-xs text-muted-foreground">One that takes its members from GitHub appears once GitHub confirms that you belong to it. Sentinel asks at every sign-in.</p>

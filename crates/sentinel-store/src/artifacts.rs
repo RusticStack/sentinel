@@ -629,6 +629,8 @@ pub fn for_link(conn: &Connection, tenant: TenantId, id: ArtifactId) -> Result<R
     .and_then(decode)
 }
 
+/// What `job_name` published in the attempt that ended it. A job that ran again answers for nothing an earlier attempt
+/// left, as with its outputs.
 pub fn captured(
     conn: &Connection,
     tenant: TenantId,
@@ -642,12 +644,12 @@ pub fn captured(
                 a.manifest_version, a.entries, a.bytes, a.class, a.charged_bytes,
                 a.retain_until_ms, a.pinned_ms, a.created_ms, a.failure
          FROM artifacts a
-         JOIN jobs j ON j.id = a.job_id
+         JOIN jobs j ON j.id = a.job_id AND j.leased_ms IS NOT NULL
+         JOIN attempts t ON t.id = a.attempt_id AND t.fence = j.fence
          LEFT JOIN memberships m ON m.tenant_id = a.tenant_id AND m.user_id = a.uploader_id
          LEFT JOIN users u ON u.id = m.user_id
          WHERE a.tenant_id = ?1 AND a.run_id = ?2 AND j.name = ?3 AND a.name = ?4
-           AND a.state_code = 0
-         ORDER BY a.created_ms DESC",
+           AND a.state_code = 0",
     )?
     .query_row(
         params![

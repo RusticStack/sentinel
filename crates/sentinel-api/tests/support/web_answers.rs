@@ -16,6 +16,9 @@ const READS: &[(&str, &str, &str)] = &[
     ("types", "Health", "/health"),
     ("types", "Grants", "/grants"),
     ("types", "SetupStatus", "/setup"),
+    ("types", "SignInWays", "/sign-in"),
+    ("types", "GithubApp", "/github/app"),
+    ("types", "GithubApp", "/tenants/acme/github/app"),
     ("types", "Repositories", "/tenants/acme/repos"),
     ("types", "RunPage", "/runs?limit=50&include=jobs,failure"),
     (
@@ -32,6 +35,11 @@ const READS: &[(&str, &str, &str)] = &[
         "types",
         "RepositoriesSummary",
         "/repositories/summary?limit=100",
+    ),
+    (
+        "types",
+        "RepositorySummary",
+        "/repositories/{repository_id}",
     ),
     ("types", "Artifacts", "/runs/{run}/artifacts"),
     (
@@ -305,6 +313,7 @@ fn the_web_interface_is_tested_with_answers_of_this_shape() {
         ("{worker}", w.f.worker.to_string()),
         ("{member}", w.f.dana.to_string()),
         ("{repository}", "app".to_owned()),
+        ("{repository_id}", w.f.app.to_string()),
         ("{secret}", "NPM_TOKEN".to_owned()),
     ];
 

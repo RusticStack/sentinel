@@ -43,6 +43,7 @@ use sentinel_core::{
     AttemptId, Event, FailureClass, Fence, JobId, Outcome, RepoId, RunId, RunnerLeaseId, TenantId,
     UnixMillis, WorkerId,
 };
+use sentinel_pipeline::EventValues;
 use sentinel_protocol::{
     bytes::Borrowed,
     cache::Trust,
@@ -238,6 +239,21 @@ pub enum ClientMessage {
     RunnerHeld {
         leases: Vec<[u8; 16]>,
     },
+    /// The job's outcome, from a worker that still has to put away what the job left. The attempt's reservation stays
+    /// until `Settled`, or until a heartbeat does not name the attempt.
+    Verdict {
+        attempt: [u8; 16],
+        fence: u64,
+        event: WireEvent,
+        summary: Option<Vec<u8>>,
+    },
+    /// Nothing of an attempt whose verdict was sent is left on this worker. `settlement` is an encoded
+    /// `summary::Settlement`.
+    Settled {
+        attempt: [u8; 16],
+        fence: u64,
+        settlement: Option<Vec<u8>>,
+    },
 }
 
 struct LogRef<'a> {
@@ -386,7 +402,7 @@ pub enum ServerMessage {
     NoSpec {
         attempt: [u8; 16],
     },
-    Context(WireContext),
+    Context(Box<WireContext>),
     /// Some of the outputs that belong to the context sent just before, by producing job and name: all of them need
     /// not fit one frame. They are plain text and public within the tenant, so nothing redacts them.
     ContextOutputs {
@@ -642,20 +658,7 @@ pub struct WireContext {
     /// The run asked for fresh execution of every reusable task.
     pub reuse_fresh: bool,
     pub needs: Vec<(String, u8)>,
-    pub event: String,
-    pub event_ref: String,
-    pub base_ref: Option<String>,
-    pub pr_number: Option<u64>,
-    pub event_key: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EventContext {
-    pub name: String,
-    pub ref_name: String,
-    pub base_ref: Option<String>,
-    pub pr_number: Option<u64>,
-    pub key: String,
+    pub event: EventValues,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -672,7 +675,7 @@ pub struct JobContext {
     pub job: JobId,
     pub job_name: String,
     pub sha: String,
-    pub event: EventContext,
+    pub event: EventValues,
     pub cancelled: bool,
     pub needs: Vec<(String, Outcome)>,
     pub tenant: TenantId,
@@ -773,11 +776,7 @@ impl JobContext {
                 .iter()
                 .map(|(name, outcome)| (name.clone(), outcome_code(*outcome)))
                 .collect(),
-            event: self.event.name.clone(),
-            event_ref: self.event.ref_name.clone(),
-            base_ref: self.event.base_ref.clone(),
-            pr_number: self.event.pr_number,
-            event_key: self.event.key.clone(),
+            event: self.event.clone(),
         }
     }
 
@@ -794,13 +793,7 @@ impl JobContext {
                 job: JobId::from_bytes(wire.job).map_err(|_| Error::Protocol("id"))?,
                 job_name: wire.job_name,
                 sha: wire.sha,
-                event: EventContext {
-                    name: wire.event,
-                    ref_name: wire.event_ref,
-                    base_ref: wire.base_ref,
-                    pr_number: wire.pr_number,
-                    key: wire.event_key,
-                },
+                event: wire.event,
                 cancelled: wire.cancelled,
                 needs: decode_needs(wire.needs)?,
                 tenant: TenantId::from_bytes(wire.tenant).map_err(|_| Error::Protocol("id"))?,
@@ -850,7 +843,7 @@ fn decode_needs(wire: Vec<(String, u8)>) -> Result<Vec<(String, Outcome)>> {
 /// Sends a job's context, its outputs in as many frames as they need: a job that depends on many others can be owed
 /// more of them than one frame holds.
 pub fn send_context(sender: &Sender, context: &mut JobContext, attempt: AttemptId) -> Result<()> {
-    sender.send(&ServerMessage::Context(context.to_wire(attempt)))?;
+    sender.send(&ServerMessage::Context(Box::new(context.to_wire(attempt))))?;
     let mut outputs = std::mem::take(&mut context.outputs).into_iter().peekable();
     while outputs.peek().is_some() {
         let mut batch = Vec::new();
@@ -1056,6 +1049,26 @@ pub trait SessionHandler: Send + Sync {
         LogVerdict::Refused
     }
     fn abandoned(&self, worker: WorkerId, attempt: AttemptId, fence: Fence);
+    /// The attempt ended, and the worker still holds what it reserved.
+    fn verdict(
+        &self,
+        worker: WorkerId,
+        attempt: AttemptId,
+        fence: Fence,
+        event: Event,
+        summary: Option<Vec<u8>>,
+    ) {
+        self.reported(worker, attempt, fence, event, summary);
+    }
+    /// The worker is done with an attempt whose verdict it sent.
+    fn settled(
+        &self,
+        _worker: WorkerId,
+        _attempt: AttemptId,
+        _fence: Fence,
+        _settlement: Option<Vec<u8>>,
+    ) {
+    }
     /// The worker's answer to a runner lease: it can host the runner, or it cannot.
     fn runner_acked(&self, _worker: WorkerId, _lease: RunnerLeaseId, _accepted: bool) {}
     /// Nothing of the lease is left on the worker.
@@ -2606,6 +2619,34 @@ fn serve_connection(
                 let summary = summary.filter(|s| s.len() <= MAX_SUMMARY_BYTES);
                 handler.reported(worker, attempt, Fence(fence), event.to_event()?, summary);
             }
+            ClientMessage::Verdict {
+                attempt,
+                fence,
+                event,
+                summary,
+            } => {
+                if !control {
+                    return Err(Error::Protocol("control message on bulk"));
+                }
+                let event = event.to_event()?;
+                if !matches!(event, Event::Passed | Event::Failed(_)) {
+                    return Err(Error::Protocol("a verdict that ends nothing"));
+                }
+                let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
+                let summary = summary.filter(|s| s.len() <= MAX_SUMMARY_BYTES);
+                handler.verdict(worker, attempt, Fence(fence), event, summary);
+            }
+            ClientMessage::Settled {
+                attempt,
+                fence,
+                settlement,
+            } => {
+                if !control {
+                    return Err(Error::Protocol("control message on bulk"));
+                }
+                let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
+                handler.settled(worker, attempt, Fence(fence), settlement);
+            }
             ClientMessage::NeedSpec { attempt } => {
                 let id = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
                 handler.spec_requested(worker, id, tx.clone());
@@ -3567,6 +3608,36 @@ impl Reporter {
         })
     }
 
+    /// The outcome of an attempt this worker is not done with yet; [`Reporter::settled`] follows.
+    pub fn verdict(
+        &self,
+        attempt: AttemptId,
+        fence: Fence,
+        event: Event,
+        summary: Option<Vec<u8>>,
+    ) -> Result<()> {
+        let event = WireEvent::from_event(event).ok_or(Error::Protocol("not a worker event"))?;
+        self.control.send(&ClientMessage::Verdict {
+            attempt: *attempt.as_bytes(),
+            fence: fence.0,
+            event,
+            summary,
+        })
+    }
+
+    pub fn settled(
+        &self,
+        attempt: AttemptId,
+        fence: Fence,
+        settlement: Option<Vec<u8>>,
+    ) -> Result<()> {
+        self.control.send(&ClientMessage::Settled {
+            attempt: *attempt.as_bytes(),
+            fence: fence.0,
+            settlement,
+        })
+    }
+
     pub fn need_spec(&self, attempt: AttemptId) -> Result<()> {
         self.bulk_class(&ClientMessage::NeedSpec {
             attempt: *attempt.as_bytes(),
@@ -4211,7 +4282,7 @@ fn handle_bulk_message(
             }
         }
         ServerMessage::Context(wire) => {
-            let (attempt, context) = JobContext::from_wire(wire)?;
+            let (attempt, context) = JobContext::from_wire(*wire)?;
             state.contexts.insert(attempt, context);
         }
         ServerMessage::ContextOutputs { attempt, outputs } => {
@@ -4974,12 +5045,14 @@ mod tests {
             job: JobId::new(),
             job_name: "test".to_string(),
             sha: "0".repeat(40),
-            event: EventContext {
-                name: "push".to_string(),
-                ref_name: "refs/heads/main".to_string(),
-                base_ref: None,
-                pr_number: None,
-                key: "main".to_string(),
+            event: EventValues {
+                name: "pull_request".to_string(),
+                ref_name: "refs/pull/7/merge".to_string(),
+                key: "pr-7".to_string(),
+                pr_number: Some(7),
+                head_ref: Some("topic".to_string()),
+                base_sha: Some("1".repeat(40)),
+                ..EventValues::default()
             },
             cancelled: false,
             needs: vec![("build".to_string(), Outcome::Passed)],
@@ -5001,11 +5074,11 @@ mod tests {
                 outputs: vec![("build".into(), "version".into(), "1.2.3".into())],
                 ..expected.clone()
             };
-            let bytes = encoded(&ServerMessage::Context(sent.to_wire(attempt))).unwrap();
+            let bytes = encoded(&ServerMessage::Context(Box::new(sent.to_wire(attempt)))).unwrap();
             let ServerMessage::Context(wire) = codec::decode(&bytes).unwrap() else {
                 panic!("a context decodes as one");
             };
-            assert_eq!(JobContext::from_wire(wire).unwrap(), (attempt, expected));
+            assert_eq!(JobContext::from_wire(*wire).unwrap(), (attempt, expected));
         }
     }
 
@@ -5092,7 +5165,7 @@ mod tests {
         };
         let payload = bundle.encode().unwrap();
         vec![
-            ServerMessage::Context(context(Trust::Protected).to_wire(attempt)),
+            ServerMessage::Context(Box::new(context(Trust::Protected).to_wire(attempt))),
             ServerMessage::SecretBegin {
                 attempt: *attempt.as_bytes(),
                 fence,

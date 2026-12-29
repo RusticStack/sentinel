@@ -9,6 +9,7 @@
 mod isolation;
 
 use std::{
+    collections::BTreeMap,
     fs,
     path::Path,
     process::Command,
@@ -17,15 +18,22 @@ use std::{
 };
 
 use sentinel_core::{AttemptId, Event, Fence, JobId, RepoId, RunId, WorkerId};
-use sentinel_link::session::{EventContext, JobContext};
+use sentinel_link::session::JobContext;
+use sentinel_pipeline::EventValues;
 use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
 use sentinel_protocol::{cache::Trust, logs::Stream};
 use sentinel_worker::{
     artifacts::NoSink,
-    attempt::{self, Job, Output, Report, Verdict},
+    attempt::{self, Job, Output, Report, Runtime, Verdict},
     images::Images,
-    podman::{Network, Store},
+    podman::{self, Network, Store},
 };
+
+/// A job built from what an earlier one left behind, and how to run it.
+struct Recipe {
+    digest: &'static str,
+    pipeline: &'static str,
+}
 
 const DIGEST: &str = "sha256:1716b3aa042d735f4566d14dc54e8037de9d69556e2d5dd58131d93a613d173d";
 const PIPELINE: &str = r#"
@@ -97,7 +105,7 @@ impl Report for Silent {
 }
 
 /// What one passing attempt at `sha` printed.
-fn build(worker_dir: &Path, repo_dir: &Path, sha: &str, repo: RepoId) -> String {
+fn build(recipe: &Recipe, worker_dir: &Path, repo_dir: &Path, sha: &str, repo: RepoId) -> String {
     fs::create_dir_all(worker_dir).unwrap();
     let source = PinnedSource::new(repo_dir.to_str().unwrap(), sha, Some("main")).unwrap();
     let mut job = Job {
@@ -105,8 +113,8 @@ fn build(worker_dir: &Path, repo_dir: &Path, sha: &str, repo: RepoId) -> String 
         attempt: AttemptId::new(),
         fence: Fence(1),
         job_index: 0,
-        digest: DIGEST.to_owned(),
-        spec: RunSpec::new(source, compile_str(PIPELINE).unwrap()).unwrap(),
+        digest: recipe.digest.to_owned(),
+        spec: RunSpec::new(source, compile_str(recipe.pipeline).unwrap()).unwrap(),
         context: JobContext {
             source: None,
             source_valid_until: None,
@@ -116,12 +124,11 @@ fn build(worker_dir: &Path, repo_dir: &Path, sha: &str, repo: RepoId) -> String 
             job: JobId::new(),
             job_name: "build".to_owned(),
             sha: sha.to_owned(),
-            event: EventContext {
+            event: EventValues {
                 name: "push".into(),
                 ref_name: "refs/heads/main".into(),
-                base_ref: None,
-                pr_number: None,
                 key: "main".into(),
+                ..Default::default()
             },
             cancelled: false,
             needs: Vec::new(),
@@ -140,7 +147,10 @@ fn build(worker_dir: &Path, repo_dir: &Path, sha: &str, repo: RepoId) -> String 
         mirrors: None,
         prepare_hold: Duration::ZERO,
         network: Network::None,
-        runtime: isolation::runtime().unwrap_or_default(),
+        runtime: isolation::runtime().unwrap_or_else(|| Runtime {
+            overlays: podman::mounts_overlays(worker_dir),
+            ..Runtime::default()
+        }),
         store: Store::Shared,
     };
     let printed = Arc::new(Printed::default());
@@ -155,6 +165,16 @@ fn build(worker_dir: &Path, repo_dir: &Path, sha: &str, repo: RepoId) -> String 
         &cancel,
     );
     let text = String::from_utf8_lossy(&printed.0.lock().unwrap()).into_owned();
+    // Shown when the test fails: whether a cold build had no cache, or had one that was no use.
+    for cache in &job.caches {
+        eprintln!(
+            "{} {}: {:?} {:?}",
+            &sha[..8],
+            cache.name,
+            cache.outcome,
+            cache.stats
+        );
+    }
     assert_eq!(verdict, Verdict::Passed, "{}\n{text}", summary.detail);
     text
 }
@@ -190,7 +210,11 @@ fn a_cached_cargo_build_runs_the_program_the_sources_say() {
             ),
         ],
     );
-    let run = |sha: &str| build(&worker, &origin, sha, repo);
+    let cargo = Recipe {
+        digest: DIGEST,
+        pipeline: PIPELINE,
+    };
+    let run = |sha: &str| build(&cargo, &worker, &origin, sha, repo);
 
     let cold = run(&first);
     assert!(cold.contains("Compiling words") && cold.contains("program says old"));
@@ -216,4 +240,212 @@ fn a_cached_cargo_build_runs_the_program_the_sources_say() {
     );
     let back = run(&reverted);
     assert!(back.contains("program says old"), "{back}");
+}
+
+const GO_DIGEST: &str = "sha256:8aa2821993207ae840ce09e4223217efcd14e01f71525db734faf4232bd59999";
+const GO_PIPELINE: &str = r#"
+schema: 1
+on: [push]
+jobs:
+  test:
+    image: docker.io/library/golang:1.27.3-trixie
+    resources: { cpu: 2, memory: 2GiB }
+    timeout: 10m
+    # With this Go says why it did not take a cached result.
+    env: { GOFLAGS: -mod=mod, GOTOOLCHAIN: local, GOCACHE: /cache/go, GOPATH: /tmp/go, HOME: /tmp, GODEBUG: gocachetest=1 }
+    cache:
+      - { name: go, class: compiler, key: "go-${{ hash_files('go.mod') }}", paths: [/cache/go] }
+    steps:
+      - { id: test, run: go test -v ./... }
+"#;
+
+/// The tests read a file, list a directory and resolve a path, and print what they found.
+const GO_TEST: &str = r#"package words
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestWords(t *testing.T) {
+	word, err := os.ReadFile("testdata/word")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir("testdata")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := filepath.EvalSymlinks("/workspace/testdata/word"); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Printf("word=%s entries=%d\n", word, len(entries))
+}
+"#;
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn a_cached_go_test_is_run_again_when_anything_it_read_changed() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let (origin, worker) = (temp.path().join("origin"), temp.path().join("worker"));
+    let repo = RepoId::new();
+    let go = Recipe {
+        digest: GO_DIGEST,
+        pipeline: GO_PIPELINE,
+    };
+    let files = [
+        ("go.mod", "module example.test/words\n\ngo 1.27\n"),
+        ("words.go", "package words\n"),
+        ("words_test.go", GO_TEST),
+        ("testdata/word", "one"),
+        ("README", "one"),
+    ];
+    let first = commit(&origin, &files);
+    let run = |sha: &str| build(&go, &worker, &origin, sha, repo);
+    let cached = |out: &str| out.contains("(cached)");
+
+    let cold = run(&first);
+    assert!(
+        cold.contains("word=one entries=1") && !cached(&cold),
+        "{cold}"
+    );
+    // The host cannot see whether a job in a microVM changed a source, so there every checkout is new.
+    let kept = !isolation::microvm();
+    let same = run(&first);
+    assert!(
+        same.contains("word=one entries=1") && cached(&same) == kept,
+        "{same}"
+    );
+
+    // As long as before, so only its time tells Go that it changed.
+    let edited = run(&commit(&origin, &[("testdata/word", "two")]));
+    assert!(
+        edited.contains("word=two entries=1") && !cached(&edited),
+        "{edited}"
+    );
+    let reverted = run(&commit(&origin, &[("testdata/word", "one")]));
+    assert!(reverted.contains("word=one"), "{reverted}");
+    let added = run(&commit(&origin, &[("testdata/more", "x")]));
+    assert!(
+        added.contains("word=one entries=2") && !cached(&added),
+        "{added}"
+    );
+
+    // A file beside them that the test does not read leaves its result valid.
+    let settled = commit(&origin, &[]);
+    run(&settled);
+    let again = run(&settled);
+    assert!(
+        again.contains("entries=2") && cached(&again) == kept,
+        "{again}"
+    );
+}
+
+const MAKE_PIPELINE: &str = r#"
+schema: 1
+on: [push]
+jobs:
+  build:
+    image: docker.io/library/golang:1.27.3-trixie
+    resources: { cpu: 1, memory: 512MiB }
+    timeout: 10m
+    cache:
+      - { name: out, class: compiler, key: "out-1", paths: [out, /cache/abs] }
+    steps:
+      - { id: make, run: make -s && cat out/all /cache/abs/list }
+"#;
+
+/// Rules that depend on files, on directories, and on both; every output says exactly what it was made from.
+const MAKEFILE: &str = "FILES := $(sort $(shell find src -type f))
+DIRS := $(shell find src -type d)
+all: out/all /cache/abs/list
+out/all: $(FILES:src/%=out/%.o) $(DIRS)
+\tfor f in $(FILES:src/%=out/%.o); do cat $$f; done > $@
+out/%.o: src/%
+\tmkdir -p $(@D) && echo \"$* $$(cat $<)\" > $@
+/cache/abs/list: $(DIRS)
+\tfind src -type f | sort > $@
+";
+
+/// The property behind every tool that compares times: after any sequence of commits, building over the last job's
+/// output gives what a clean build of the same commit would.
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
+fn a_build_over_a_cache_is_the_build_of_the_sources_whatever_changed() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let (origin, worker) = (temp.path().join("origin"), temp.path().join("worker"));
+    let repo = RepoId::new();
+    let make = Recipe {
+        digest: GO_DIGEST,
+        pipeline: MAKE_PIPELINE,
+    };
+    let mut tree: BTreeMap<String, String> = ["a", "b", "d/x", "d/y", "d/e/z"]
+        .into_iter()
+        .map(|name| (name.to_owned(), "0".to_owned()))
+        .collect();
+    commit(&origin, &[("Makefile", MAKEFILE), (".gitignore", "out/\n")]);
+    // Values repeat, so content comes back to what an older output was made from.
+    let mut seed = 0x9e37_79b9_u32;
+    let mut random = |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as usize % below
+    };
+    let mut history = Vec::new();
+    for round in 0..24 {
+        let names: Vec<String> = tree.keys().cloned().collect();
+        let pick = names[random(names.len())].clone();
+        let did = match random(7) {
+            _ if round == 0 => "start".to_owned(),
+            0 => {
+                let name = format!("d/new{}", random(3));
+                tree.insert(name.clone(), "0".into());
+                format!("add {name}")
+            }
+            1 if tree.len() > 3 => {
+                tree.remove(&pick);
+                format!("remove {pick}")
+            }
+            2 => {
+                let other = names[random(names.len())].clone();
+                let (one, two) = (tree[&pick].clone(), tree[&other].clone());
+                tree.insert(pick.clone(), two);
+                tree.insert(other.clone(), one);
+                format!("swap {pick} {other}")
+            }
+            3 => "nothing".to_owned(),
+            _ => {
+                let value = random(3).to_string();
+                tree.insert(pick.clone(), value.clone());
+                format!("edit {pick} = {value}")
+            }
+        };
+        history.push(did);
+        let src = origin.join("src");
+        let _ = fs::remove_dir_all(&src);
+        let files: Vec<(String, &str)> = tree
+            .iter()
+            .map(|(name, value)| (format!("src/{name}"), value.as_str()))
+            .collect();
+        let files: Vec<(&str, &str)> = files.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+        let sha = commit(&origin, &files);
+        // Make lists the outputs in the order of its sorted names, as `sort` does the paths.
+        let mut expected = String::new();
+        for (name, value) in &tree {
+            expected += &format!("{name} {value}\n");
+        }
+        for name in tree.keys() {
+            expected += &format!("src/{name}\n");
+        }
+        assert_eq!(
+            build(&make, &worker, &origin, &sha, repo),
+            expected,
+            "{history:#?}"
+        );
+    }
 }

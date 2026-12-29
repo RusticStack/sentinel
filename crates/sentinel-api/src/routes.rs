@@ -37,7 +37,7 @@ use crate::{
     LOG_WAIT, MAX_UPLOAD_CHUNK, Share, State,
     archive::{Archive, Format},
     auth::{self, Identity, Refusal, Via},
-    download_link,
+    browser, download_link,
 };
 
 pub(crate) mod account;
@@ -372,15 +372,26 @@ pub(crate) fn identify(
     if let Some(identity) = request.trusted_identity() {
         return Ok(identity);
     }
+    let now = UnixMillis::now();
     auth::identify(
         &state.store,
         state.sessions,
-        header_value(request, "authorization"),
-        header_value(request, "cookie"),
-        header_value(request, cookie::CSRF_HEADER),
+        auth::Headers {
+            authorization: header_value(request, "authorization"),
+            cookie: header_value(request, "cookie"),
+            csrf: header_value(request, cookie::CSRF_HEADER),
+        },
         mutation,
-        UnixMillis::now(),
+        || crate::oauth::address_of(state, request),
+        now,
     )
+    .inspect(|who| {
+        if who.via == auth::Via::Session {
+            state
+                .visits
+                .note(&state.store, who.user, request.url(), now);
+        }
+    })
     .map_err(|refusal| match refusal {
         Refusal::Unauthenticated => err(
             ErrorCode::Unauthenticated,
@@ -482,7 +493,7 @@ pub(crate) fn route(
                 Vec::new(),
             ))
         }
-        ("GET", ["api", "v1", "ready"]) => ready(state),
+        ("GET", ["api", "v1", "ready"]) => ready(state, request),
         ("POST", ["mcp"]) => crate::mcp::post(state, request),
         ("GET", ["mcp"]) => crate::mcp::get(state, request),
         ("DELETE", ["mcp"]) => crate::mcp::delete(state, request),
@@ -492,11 +503,12 @@ pub(crate) fn route(
         ("POST", ["api", "v1", "logout"]) => logout(state, request),
         ("GET", ["api", "v1", "me"]) => {
             let who = identify(state, request, false)?;
-            let (username, address) = state
+            let (username, display_name, address) = state
                 .store
                 .read(|c| {
                     Ok((
                         local_auth::username_of(c, who.user)?,
+                        local_auth::display_name_of(c, who.user)?,
                         sentinel_store::email::account_email(c, who.user)?,
                     ))
                 })
@@ -504,6 +516,7 @@ pub(crate) fn route(
             let mut reply = json!({
                 "user": who.user.to_string(),
                 "username": username,
+                "display_name": display_name,
                 "email": address.as_ref().map(|(email, _)| email),
                 "email_verified": address.as_ref().is_some_and(|(_, verified)| *verified),
                 "super_admin": who.super_admin,
@@ -647,6 +660,9 @@ pub(crate) fn route(
         ("GET", ["api", "v1", "runs", "histogram"]) => overview::histogram(state, request, query),
         ("GET", ["api", "v1", "repositories", "summary"]) => {
             overview::repositories(state, request, query)
+        }
+        ("GET", ["api", "v1", "repositories", repository]) => {
+            overview::repository(state, request, repository)
         }
         ("POST", ["api", "v1", "runs", run, "rerun"]) => overview::rerun(state, request, run),
         ("GET", ["api", "v1", "workers", worker, "jobs"]) => {
@@ -925,18 +941,22 @@ pub(crate) fn route(
                 .to_owned();
             let limit = page_size(query_param(query, "limit").and_then(|v| v.parse().ok()));
             let connected = state.controller.connected();
-            let page = state
+            let (platform, page) = state
                 .store
                 .read(|c| {
                     let tenant = lookup::tenant_by_slug(c, &slug)?;
                     authz::require_tenant_member(c, who.principal, tenant, false)?;
-                    dispatch::list_queue(c, who.principal, tenant, &connected, limit)
+                    Ok((
+                        sentinel_store::auth::is_platform_admin(c, who.principal)?,
+                        dispatch::list_queue(c, who.principal, tenant, &connected, limit)?,
+                    ))
                 })
                 .map_err(store_error)?;
+            // The disk is everybody's, so its state would tell a member of the others.
             let storage = state
                 .objects
                 .admission()
-                .filter(|a| !a.is_open())
+                .filter(|a| platform && !a.is_open())
                 .map(|_| "disk_below_watermark");
             ok(json!({
                 "jobs": page.jobs.iter().map(|row| {
@@ -1139,7 +1159,6 @@ fn parse_run_state(name: &str) -> Option<RunState> {
         .find(|state| run_state(*state) == name)
 }
 
-/// `logs`: the reader may read logs, and with them why a job failed.
 #[derive(Deserialize)]
 struct LoginBody {
     username: String,
@@ -1200,10 +1219,11 @@ fn login(state: &State, request: &mut Request) -> Route {
     if !state.logins.allowed(client, &creds.username, now) {
         return Err(err(ErrorCode::Unauthenticated, "sign-in refused"));
     }
-    let outcome = local_auth::login(
+    let outcome = local_auth::login_from(
         &state.store,
         &creds.username,
         creds.password.as_bytes(),
+        browser::client(state, request),
         account_policy(state),
         UnixMillis::now(),
     )
@@ -1707,20 +1727,13 @@ fn subscriber(state: &State, user: UserId, tenant: TenantId) -> Result<crate::Se
     state
         .subscribers
         .take(user, Some(tenant))
-        .map_err(|refusal| no_seat("parked subscribers", refusal))
+        .map_err(|_| no_seat("parked subscribers"))
 }
 
-fn no_seat(what: &str, refusal: crate::SeatRefusal) -> ApiError {
-    let whose = match refusal {
-        crate::SeatRefusal::Full => "",
-        crate::SeatRefusal::UserFull => " for this user",
-        crate::SeatRefusal::TenantFull => " for this organization",
-    };
-    err(
-        ErrorCode::RateLimited,
-        format!("too many {what}{whose}; retry"),
-    )
-    .with_detail("retry_after_ms", SUBSCRIBER_RETRY_MS)
+/// The same answer whoever holds the seats: which limit it was would tell of others. The metrics tell the operator.
+fn no_seat(what: &str) -> ApiError {
+    err(ErrorCode::RateLimited, format!("too many {what}; retry"))
+        .with_detail("retry_after_ms", SUBSCRIBER_RETRY_MS)
 }
 
 fn attempt_log(
@@ -1960,7 +1973,7 @@ fn attempt_logs(state: &State, request: &mut Request, attempt: &str, query: &str
     ok(body)
 }
 
-fn ready(state: &State) -> Route {
+fn ready(state: &State, request: &Request) -> Route {
     let stopping = state.stop.load(Ordering::Acquire);
     let reads = state
         .store
@@ -1970,6 +1983,14 @@ fn ready(state: &State) -> Route {
         })
         .is_ok();
     let commits = !stopping && state.store.writer().write(|_| Ok(())).is_ok();
+    // Whether any worker is connected or the disk is full depends on every organization, so only a platform administrator
+    // is told.
+    let platform = identify(state, request, false).is_ok_and(|who| {
+        state
+            .store
+            .read(|c| sentinel_store::auth::is_platform_admin(c, who.principal))
+            .unwrap_or(false)
+    });
     let mut degraded: Vec<&str> = Vec::new();
     if let Some(a) = state.objects.admission()
         && !a.is_open()
@@ -1990,18 +2011,21 @@ fn ready(state: &State) -> Route {
     }
     let ended = sentinel_core::vital::ended();
     let ready = !stopping && reads && commits && ended.is_none();
+    let mut answer = json!({
+        "ready": ready,
+        "checks": {
+            "stopping": stopping,
+            "store_reads": reads,
+            "store_commits": commits,
+            "ended_thread": ended,
+        },
+    });
+    if platform {
+        answer["degraded"] = json!(degraded);
+    }
     Ok(Reply::Json(
         if ready { 200 } else { 503 },
-        json!({
-            "ready": ready,
-            "checks": {
-                "stopping": stopping,
-                "store_reads": reads,
-                "store_commits": commits,
-                "ended_thread": ended,
-            },
-            "degraded": degraded,
-        }),
+        answer,
         Vec::new(),
     ))
 }
@@ -2048,7 +2072,7 @@ fn events(
             who.principal.user,
             subject.tenant().or(who.principal.tenant),
         )
-        .map_err(|refusal| no_seat("open streams", refusal))?;
+        .map_err(|_| no_seat("open streams"))?;
     Ok(Reply::Events(Box::new(Opening {
         _seat: seat,
         who: presented,

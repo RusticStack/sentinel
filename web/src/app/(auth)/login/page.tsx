@@ -1,10 +1,11 @@
 import type { Metadata } from "next";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
-import type { Health, SetupStatus } from "@/api/types";
+import type { SetupStatus, SignInWays } from "@/api/types";
 import { Problem } from "@/components/page/load";
 import { Note } from "@/components/page/note";
 import { HelpLink, SignedOut } from "@/components/page/signed-out";
+import { signInStart, signInWays } from "@/lib/github-app";
 import { sameOriginPath } from "@/lib/path";
 import { read } from "@/server/controller";
 import { SignIn } from "./sign-in";
@@ -19,10 +20,10 @@ const REASONS: Record<string, string> = {
 };
 
 export default async function LoginPage({ searchParams }: PageProps<"/login">) {
-  const { next, reason } = await searchParams;
-  const [me, health, setup, incoming] = await Promise.all([
+  const { next, reason, organization } = await searchParams;
+  const [me, ways, setup, incoming] = await Promise.all([
     read("/api/v1/me"),
-    read<Health>("/api/v1/health"),
+    read<SignInWays>(signInWays(organization)),
     read<SetupStatus>("/api/v1/setup"),
     headers(),
   ]);
@@ -55,7 +56,7 @@ export default async function LoginPage({ searchParams }: PageProps<"/login">) {
         </>
       }
     >
-      {health.ok ? <SignIn next={destination} github={health.value.github_sign_in} /> : <Problem fault={health.error} what="the sign-in options" inside />}
+      {ways.ok ? <SignIn next={destination} github={signInStart(ways.value.github)} /> : <Problem fault={ways.error} what="the sign-in options" inside />}
     </SignedOut>
   );
 }

@@ -13,7 +13,8 @@ import { SearchIcon } from "@/components/ui/icons";
 import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { Link } from "@/components/ui/link";
 import { count } from "@/lib/format";
-import { organizationHref, repositoryHref } from "@/lib/places";
+import { organizationHref } from "@/lib/places";
+import { namedRepositoryHref, repositoryHref } from "@/lib/routes";
 
 const Confirm = lazy(() => import("@/components/form/confirm"));
 
@@ -65,7 +66,7 @@ export function GithubRepositories({ slug, installations, repositories }: { slug
     const [first] = added;
     if (!first) return;
     toast("done", added.length === 1 ? `${first.name} is added.` : `${added.length} repositories are added. Their next push starts a run where there is a pipeline.`);
-    router.push(added.length === 1 ? repositoryHref(slug, first.name) : organizationHref(slug, "repositories"));
+    router.push(added.length === 1 ? repositoryHref(first.repository, "settings") : organizationHref(slug, "repositories"));
   }
 
   return (
@@ -185,7 +186,7 @@ function Rows({ slug, account, repositories, filtered, chosen, onChoose }: { slu
                 </span>
                 <span className="shrink-0 text-right text-xs text-muted-foreground">
                   {added ? (
-                    <Link href={repositoryHref(slug, added)} className="underline decoration-line-strong hover:text-foreground">
+                    <Link href={namedRepositoryHref(slug, added, "settings")} className="underline decoration-line-strong hover:text-foreground">
                       Added{added === name ? "" : ` as ${added}`}
                       <span className="sr-only">: {name}</span>
                     </Link>

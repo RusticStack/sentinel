@@ -46,7 +46,11 @@ impl OutputExchange {
 
     /// Puts `values` where the next step reads them and gives it an empty file to write, so a step never reads an
     /// earlier step's outputs as its own.
-    pub(super) fn prepare(&self, sandbox: &Sandbox, values: &[(String, String)]) -> Result<()> {
+    pub(super) fn prepare(
+        &self,
+        sandbox: &Sandbox,
+        values: &[(String, Option<String>)],
+    ) -> Result<()> {
         match (self, sandbox) {
             (OutputExchange::Host(directory), _) => directory.prepare(values),
             (OutputExchange::Guest, Sandbox::Vm(vm)) => vm.put_outputs(&outputs::script(values)),
@@ -108,16 +112,18 @@ impl OutputDirectory {
                 host: self.steps_dir(),
                 container: outputs::MOUNT.into(),
                 read_only: false,
+                overlay: None,
             },
             Mount {
                 host: self.base.join("values"),
                 container: outputs::VALUES_MOUNT.into(),
                 read_only: true,
+                overlay: None,
             },
         ]
     }
 
-    pub(super) fn prepare(&self, values: &[(String, String)]) -> Result<()> {
+    pub(super) fn prepare(&self, values: &[(String, Option<String>)]) -> Result<()> {
         if !values.is_empty() {
             let script = outputs::script(values);
             self.values.set_len(0)?;

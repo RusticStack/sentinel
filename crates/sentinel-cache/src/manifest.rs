@@ -70,8 +70,7 @@ pub struct FileEntry {
     pub size: u64,
     pub digest: [u8; 32],
     pub mode: u32,
-    /// Modification time in nanoseconds since the epoch. The listing is its only record: generations share
-    /// payload files by hard link, so the payload's own times belong to no one generation.
+    /// Modification time in nanoseconds since the epoch, which the payload file carries too.
     pub mtime: i64,
 }
 
@@ -96,6 +95,8 @@ pub struct Sources {
     /// Covers every tracked path and mode, so `files` lines up with another checkout only when it is equal.
     pub tree: [u8; 32],
     pub files: Vec<Source>,
+    /// The times of the directories that hold tracked entries, the root first; none for one the job wrote in.
+    pub dirs: Vec<Option<i64>>,
 }
 
 /// Another cache entry whose files were in the workspace a compiler generation was built in.
@@ -388,7 +389,11 @@ impl FilesBlob {
         }
         let blob: FilesBlob =
             postcard::from_bytes(&bytes[HEAD_BYTES..]).map_err(|_| Miss::Corrupt)?;
-        let sources = blob.basis.sources.as_ref().map_or(0, |s| s.files.len());
+        let sources = blob
+            .basis
+            .sources
+            .as_ref()
+            .map_or(0, |s| s.files.len().saturating_add(s.dirs.len()));
         if blob.entries.len() + blob.dirs.len() > MAX_FILE_ENTRIES as usize
             || sources > MAX_FILE_ENTRIES as usize
         {
@@ -775,6 +780,7 @@ mod tests {
                         id: [4; 20],
                         mtime: 9,
                     }],
+                    dirs: vec![Some(3), None],
                 }),
                 beside: vec![Beside {
                     listing: [6; 32],

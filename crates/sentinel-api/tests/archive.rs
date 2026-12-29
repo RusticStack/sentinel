@@ -270,19 +270,22 @@ fn publish(d: &Deployment, name: &str, bodies: &[(&str, Vec<u8>)], retain_ms: i6
         staged.push(one);
     }
     let listed = entries.clone();
+    // Synced to disk before the transaction: a write to the store waits for its answer only so long.
+    let manifest = objects
+        .stage_manifest(
+            tenant,
+            Kind::Artifact,
+            &artifacts::manifest_name(job, &name),
+            &listed,
+        )
+        .unwrap();
     let artifact = store
         .writer()
         .write(move |tx| {
             for one in &staged {
                 objects.commit(tx, one)?;
             }
-            let version = objects.commit_manifest(
-                tx,
-                tenant,
-                Kind::Artifact,
-                &artifacts::manifest_name(job, &name),
-                &listed,
-            )?;
+            let version = objects.commit_staged_manifest(tx, manifest)?;
             artifacts::record(
                 tx,
                 tenant,
@@ -1065,6 +1068,7 @@ fn retention_is_rechecked_when_the_archive_is_requested() {
 }
 
 #[test]
+#[ignore = "measures latency: needs a verification host to itself (on-host.sh -x)"]
 fn local_entry_time_to_first_byte_p95_is_under_a_hundred_milliseconds() {
     let d = deployment();
     let bodies: Vec<(&str, Vec<u8>)> = (0..8)
@@ -1125,7 +1129,9 @@ fn a_four_gib_archive_is_served_with_controller_rss_growth_under_64_mib() {
     if std::env::var_os("SENTINEL_ARCHIVE_SERVE").is_some() {
         serve_four_gib();
     }
-    let scratch = tempfile::tempdir().unwrap();
+    // On a disk: the archive is larger than a temporary directory in memory may be.
+    let disk = std::env::var_os("SENTINEL_TEST_DISK").map_or_else(std::env::temp_dir, Into::into);
+    let scratch = tempfile::tempdir_in(disk).unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",

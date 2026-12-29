@@ -62,6 +62,7 @@ pub fn runtime() -> Option<Runtime> {
     Some(Runtime {
         default: Some(Isolation::Microvm),
         microvm: Some(setup()?),
+        overlays: false,
     })
 }
 
@@ -119,6 +120,7 @@ pub fn start_sandbox(
         )),
         None => Sandbox::Container(
             podman::Container::start(
+                worker_dir,
                 worker,
                 attempt,
                 image,

@@ -1,4 +1,5 @@
-import { test as base } from "@playwright/test";
+import { test as base, type Page } from "@playwright/test";
+import { freePort, serving } from "../serving.ts";
 
 export { expect } from "@playwright/test";
 
@@ -15,7 +16,17 @@ interface Fixtures {
   pageErrors: string[];
 }
 
-export const test = base.extend<Fixtures>({
+export const test = base.extend<Fixtures, { origin: string }>({
+  // A test changes what the controller answers, so no two may share one.
+  origin: [
+    async ({}, use) => {
+      const { origin, stop } = await serving(await freePort(), { NODE_OPTIONS: "--max-old-space-size=80" });
+      await use(origin);
+      stop();
+    },
+    { scope: "worker" },
+  ],
+  baseURL: ({ origin }, use) => use(origin),
   signedIn: [true, { option: true }],
   fake: [
     async ({ request, context, signedIn, baseURL }, use) => {
@@ -42,3 +53,26 @@ export const test = base.extend<Fixtures>({
     { auto: true },
   ],
 });
+
+/** How far things have moved since the page began, not counting what the reader set off, and which they were. */
+export const shiftOf = (page: Page) =>
+  page.evaluate(
+    () =>
+      new Promise<{ total: number; moved: string }>((resolve) => {
+        interface Shift extends PerformanceEntry {
+          value: number;
+          hadRecentInput: boolean;
+          sources: { node: Node | null; previousRect: DOMRect; currentRect: DOMRect }[];
+        }
+        let total = 0;
+        const moved: string[] = [];
+        new PerformanceObserver((list) => {
+          for (const { value, hadRecentInput, sources } of list.getEntries() as Shift[]) {
+            if (hadRecentInput) continue;
+            total += value;
+            for (const { node, previousRect: from, currentRect: to } of sources) moved.push(`${node?.nodeName} "${node?.textContent?.slice(0, 40)}" from ${from.x},${from.y} to ${to.x},${to.y}`);
+          }
+        }).observe({ type: "layout-shift", buffered: true });
+        setTimeout(() => resolve({ total, moved: moved.join("; ") }), 100);
+      }),
+  );

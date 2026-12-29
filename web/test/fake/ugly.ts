@@ -233,7 +233,6 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
   const id = (n: number) => `wrk_019b4c7e-${String(500 + n).padStart(4, "0")}-4000-8000-${String((500 + n) * 6151).padStart(12, "0")}`;
   books.workers = Array.from({ length: workers }, (_, n) => {
     const cores = sizes[n % sizes.length]!;
-    const busy = n % 7 === 3 ? 0 : Math.round(cores * (((n * 29) % 90) / 100 + 0.1));
     const [offline, draining] = [n % 17 === 9, n % 11 === 3];
     const part = (cpu: number) => ({ cpu_millis: cpu * 1000, memory_bytes: cpu * 4 * GIB, disk_bytes: cpu * 10 * GIB });
     return {
@@ -241,16 +240,23 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
       ...{ id: id(n), name: ["build", "arm", "machine-room-2-dedicated-builder", "home-nuc"][n % 4]! + `-${n + 1}`, pool: n % 3 ? "pool_shared" : "pool_acme", arch: n % 4 === 1 ? "aarch64" : "x86_64" },
       ...{ connected: !offline, draining, software: n % 13 === 5 ? "sentinel 0.1.9" : like.software, last_seen_ms: offline ? now - 5 * 3_600_000 : now - 2000, transport: offline ? null : like.transport },
       ...(draining ? { draining_since_ms: now - 20 * MINUTE } : null),
-      ...{ held_attempts: offline ? 0 : Math.ceil(busy / 4), held: part(offline ? 0 : busy), free: part(offline ? 0 : cores - busy), capacity: part(cores) },
+      ...{ capacity: part(cores) },
     };
   });
-  for (const worker of books.workers) if (worker.capacity!.cpu_millis === 128_000 && worker.connected && worker.held.cpu_millis < 12_000) Object.assign(worker, { held: { cpu_millis: 32_000, memory_bytes: 128 * GIB, disk_bytes: 320 * GIB }, free: { cpu_millis: 96_000, memory_bytes: 384 * GIB, disk_bytes: 960 * GIB } });
+  books.elsewhere = Object.fromEntries(
+    books.workers.map(({ id, connected, capacity }, n) => {
+      const cores = capacity!.cpu_millis / 1000;
+      const busy = !connected || n % 7 === 3 ? 0 : Math.max(cores === 128 ? 32 : 0, Math.round(cores * (((n * 29) % 90) / 100 + 0.1)));
+      // In jobs of four cores, and one of the rest.
+      return [id, Array.from({ length: Math.ceil(busy / 4) }, (_, i) => ({ cpu_millis: Math.min(4, busy - i * 4) * 1000, memory_bytes: Math.min(4, busy - i * 4) * 4 * GIB }))];
+    }),
+  );
   books.hosts = books.workers.map((worker): Host => {
     const size = { cpu_millis: worker.capacity!.cpu_millis, memory_bytes: worker.capacity!.memory_bytes, disk_bytes: worker.capacity!.disk_bytes! };
     return {
       ...twin,
       ...{ id: worker.id, pool: worker.pool, name: worker.name, arch: worker.arch, software: worker.software, connected: worker.connected, ready: worker.connected, last_seen_ms: worker.last_seen_ms, outdated: worker.software !== like.software },
-      host: { ...twin.host!, reported: size, effective: size, reserved: { cpu_millis: worker.held.cpu_millis, memory_bytes: worker.held.memory_bytes, disk_bytes: worker.held.disk_bytes! } },
+      host: { ...twin.host!, reported: size, effective: size },
     };
   });
   const waiting = state.runs.get(UGLY.waiting)!.run;

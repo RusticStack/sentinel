@@ -44,21 +44,25 @@ pub fn insert_run(
     source_sha: &str,
     now: UnixMillis,
 ) -> Result<()> {
-    let n = tx
+    let number: i64 = tx
         .prepare_cached(
-            "INSERT INTO runs(id, tenant_id, repo_id, source_sha, created_ms)
-         SELECT ?1, ?2, id, ?4, ?5 FROM repos WHERE id = ?3 AND tenant_id = ?2",
+            "UPDATE repos SET last_run = last_run + 1 WHERE id = ?1 AND tenant_id = ?2 RETURNING last_run",
         )?
-        .execute(params![
-            id.as_bytes(),
-            tenant.as_bytes(),
-            repo.as_bytes(),
-            source_sha,
-            now.0
-        ])?;
-    if n == 0 {
-        return Err(Error::NotFound);
-    }
+        .query_row([repo.as_bytes(), tenant.as_bytes()], |r| r.get(0))
+        .optional()?
+        .ok_or(Error::NotFound)?;
+    tx.prepare_cached(
+        "INSERT INTO runs(id, tenant_id, repo_id, source_sha, created_ms, number)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?
+    .execute(params![
+        id.as_bytes(),
+        tenant.as_bytes(),
+        repo.as_bytes(),
+        source_sha,
+        now.0,
+        number
+    ])?;
     Ok(())
 }
 
@@ -142,6 +146,21 @@ fn decode_job((code, fence, cancel, class, timestamps, locks): RawJob) -> Result
     })
 }
 
+/// The failure an event records, when it is one.
+pub(crate) const fn failure_of(event: Event) -> Option<FailureClass> {
+    Some(match event {
+        Event::Failed(class) => class,
+        Event::LeaseExpired => FailureClass::LeaseExpired,
+        Event::WorkerLost => FailureClass::WorkerLost,
+        Event::Reconciled => FailureClass::Reconciled,
+        Event::ConditionFailed => FailureClass::Preparation,
+        Event::CancelBeforeStart => FailureClass::Canceled,
+        Event::QueueTimedOut => FailureClass::QueueTimeout,
+        Event::LockTimedOut => FailureClass::ResourceLock,
+        _ => return None,
+    })
+}
+
 fn read_job(conn: &Connection, tenant: TenantId, job: JobId) -> Result<JobRow> {
     conn.prepare_cached(
         "SELECT state_code, fence, cancel_requested, failure_class,
@@ -214,17 +233,7 @@ fn transition_from(
         JobState::Terminal(_) => UPDATE_TERMINAL,
         JobState::Blocked => unreachable!("no event enters Blocked"),
     };
-    let failure = match event {
-        Event::Failed(class) => Some(encode_failure(class)),
-        Event::LeaseExpired => Some(encode_failure(FailureClass::LeaseExpired)),
-        Event::WorkerLost => Some(encode_failure(FailureClass::WorkerLost)),
-        Event::Reconciled => Some(encode_failure(FailureClass::Reconciled)),
-        Event::ConditionFailed => Some(encode_failure(FailureClass::Preparation)),
-        Event::CancelBeforeStart => Some(encode_failure(FailureClass::Canceled)),
-        Event::QueueTimedOut => Some(encode_failure(FailureClass::QueueTimeout)),
-        Event::LockTimedOut => Some(encode_failure(FailureClass::ResourceLock)),
-        _ => None,
-    };
+    let failure = failure_of(event).map(encode_failure);
     let mut stmt = tx.prepare_cached(sql)?;
     let changed = stmt.execute(params![
         encode_state(next),

@@ -3,9 +3,7 @@
 use sentinel_core::{TenantId, UnixMillis, WorkerId};
 use sentinel_store::{
     lookup, oauth,
-    registration::{
-        self, Authority, DeploymentPolicy, InstallationBinding, Registration, TenantCreation,
-    },
+    registration::{self, Authority, DeploymentPolicy, InstallationBinding, Registration},
     settings,
     tenancy::{self, PoolKind},
     tokens, workers,
@@ -59,11 +57,6 @@ pub fn policy(host: &Host, args: &PolicyArgs, now: UnixMillis) -> Result<(), Err
             );
             out!(
                 host,
-                "tenant creation: {}",
-                tenant_creation_name(policy.tenant_creation)
-            );
-            out!(
-                host,
                 "installation binding: {}",
                 installation_binding_name(policy.installation_binding)
             );
@@ -74,7 +67,6 @@ pub fn policy(host: &Host, args: &PolicyArgs, now: UnixMillis) -> Result<(), Err
         }
         PolicyCommand::Set {
             registration: wanted,
-            tenant_creation,
             installation_binding,
             oauth_client_registration,
         } => {
@@ -101,16 +93,6 @@ pub fn policy(host: &Host, args: &PolicyArgs, now: UnixMillis) -> Result<(), Err
                     Some(other) => {
                         return Err(fail(format!(
                             "unknown registration mode {other}; use closed, invite-only or approval-required"
-                        )));
-                    }
-                },
-                tenant_creation: match tenant_creation.as_deref() {
-                    None => current.tenant_creation,
-                    Some("super-admin-only") => TenantCreation::SuperAdminOnly,
-                    Some("approved-users") => TenantCreation::ApprovedUsers,
-                    Some(other) => {
-                        return Err(fail(format!(
-                            "unknown tenant creation mode {other}; use super-admin-only or approved-users"
                         )));
                     }
                 },
@@ -142,9 +124,8 @@ pub fn policy(host: &Host, args: &PolicyArgs, now: UnixMillis) -> Result<(), Err
             }
             note!(
                 host,
-                "registration={} tenants={} installations={}",
+                "registration={} installations={}",
                 registration_name(policy.registration),
-                tenant_creation_name(policy.tenant_creation),
                 installation_binding_name(policy.installation_binding)
             );
         }
@@ -157,13 +138,6 @@ const fn registration_name(value: Registration) -> &'static str {
         Registration::Closed => "closed",
         Registration::InviteOnly => "invite-only",
         Registration::ApprovalRequired => "approval-required",
-    }
-}
-
-const fn tenant_creation_name(value: TenantCreation) -> &'static str {
-    match value {
-        TenantCreation::SuperAdminOnly => "super-admin-only",
-        TenantCreation::ApprovedUsers => "approved-users",
     }
 }
 

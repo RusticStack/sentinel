@@ -97,7 +97,6 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
             "email",
             "email_verified_ms",
             "auto_join_gen",
-            "last_here_day",
         ],
     ),
     (
@@ -113,6 +112,9 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
             "id",
             "stepped_up_ms",
             "step_up_failures",
+            "seen_ms",
+            "address",
+            "agent",
         ],
     ),
     (
@@ -125,12 +127,14 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
             "owner_user_id",
             "authz_epoch",
             "membership_source",
-            "created_by",
             "runner_mode",
         ],
     ),
-    ("memberships", &["tenant_id", "user_id", "synced_ms"]),
-    ("repos", &["id", "tenant_id", "created_ms"]),
+    (
+        "memberships",
+        &["tenant_id", "user_id", "synced_ms", "last_here_day"],
+    ),
+    ("repos", &["id", "tenant_id", "created_ms", "last_run"]),
     (
         "repo_grants",
         &["tenant_id", "repo_id", "user_id", "synced_ms"],
@@ -185,11 +189,13 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
             "source_sha",
             "created_ms",
             "reuse_fresh",
+            "number",
         ],
     ),
     (
         "run_provenance",
         &[
+            "author",
             "run_id",
             "tenant_id",
             "repo_id",
@@ -238,6 +244,9 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
             "runtime",
             "outputs",
             "locks",
+            "repeatable",
+            "lost_reruns",
+            "lost_worker",
         ],
     ),
     (
@@ -260,6 +269,7 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
             "log_bytes",
             "log_expires_ms",
             "log_expired_ms",
+            "failure_class",
         ],
     ),
     ("attempt_failures", &["run_id", "attempt_id", "tenant_id"]),
@@ -270,7 +280,15 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
     ),
     (
         "pool_grants",
-        &["pool_id", "tenant_id", "granted_by", "granted_ms"],
+        &[
+            "pool_id",
+            "tenant_id",
+            "granted_by",
+            "granted_ms",
+            "share_cpu_millis",
+            "share_memory_bytes",
+            "share_disk_bytes",
+        ],
     ),
     (
         "workers",
@@ -286,6 +304,9 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
             "reported_cpu_millis",
             "reported_memory_bytes",
             "reported_disk_bytes",
+            "faults",
+            "fault_ms",
+            "fault_tenant",
         ],
     ),
     (
@@ -444,7 +465,7 @@ fn only_what_was_committed_and_differs_is_a_change() {
     let generation = fx.store.touched().changes().generation();
     let undone: Result<()> = fx.store.writer().write(move |tx| {
         branch(tx, "main")?;
-        Err(Error::NotFound)
+        Err(crate::Error::NotFound)
     });
     assert!(undone.is_err());
     // What a write that failed had noted must not come with the next one either.
@@ -493,6 +514,15 @@ fn a_job_is_told_by_its_repository_and_its_lease_renewal_is_not() {
     assert_eq!(marks, [(here, ALL), (Scope::Load, WORKERS)]);
     fx.write(move |tx| quiet(tx, attempt));
     assert_eq!(fx.marks(), []);
+    // The job has ended, and its worker is free only once it has put away what the job left.
+    for free in ["released_ms", "freed_ms"] {
+        fx.write(move |tx| {
+            let update = format!("UPDATE attempts SET {free} = 3 WHERE id = ?1");
+            Ok(tx.execute(&update, [attempt.as_bytes()])?)
+        });
+        let marks = fx.marks();
+        assert!(marks.contains(&(Scope::Load, WORKERS)), "{free}: {marks:?}");
+    }
 }
 
 fn quiet(tx: &Transaction<'_>, attempt: AttemptId) -> Result<()> {
@@ -539,7 +569,7 @@ fn a_position_stands_until_something_its_reader_sees_changes() {
 
     let restarted = Touched::default();
     for _ in 0..3 {
-        restarted.record([(Scope::Everyone, QUEUE)].into_iter());
+        restarted.record([(Scope::Load, QUEUE)].into_iter());
     }
     assert!(!restarted.is_current(&position, &all, restarted.print(&all)));
     for text in [
@@ -586,7 +616,6 @@ fn what_a_reader_may_know_of_is_what_they_may_read() {
     assert!(!of.sees(&Scope::Repo(*web.as_bytes())));
     assert!(!of.sees(&Scope::Load));
     assert!(!of.sees(&Scope::Access));
-    assert!(of.sees(&Scope::Everyone));
     assert!(reach(reader, Some(other)).repos.is_empty());
     let narrowed = Principal::new(root.user, Permissions::ALL, None, Some(web));
     let of = reach(narrowed, None);

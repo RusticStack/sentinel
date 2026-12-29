@@ -45,7 +45,6 @@ pub(crate) enum Budget {
     Mail,
     Setup,
     SetupStatus,
-    Organization,
     Enrollment,
     Download,
     HostPolicy,
@@ -70,8 +69,6 @@ const SETUP_CLIENT: Rate = Rate::new(std::time::Duration::from_secs(10), 5);
 const SETUP_CEILING: Rate = Rate::per_sec(1, 5);
 const SETUP_STATUS_CLIENT: Rate = Rate::new(std::time::Duration::from_secs(2), 10);
 const SETUP_STATUS_CEILING: Rate = Rate::per_sec(20, 40);
-const ORGANIZATION_CLIENT: Rate = Rate::new(std::time::Duration::from_secs(10), 5);
-const ORGANIZATION_CEILING: Rate = Rate::per_sec(2, 10);
 // Per platform administrator, not per address: one enrollment per 6 s sustained, 5 in a burst; 1 a second overall.
 const ENROLLMENT_ACTOR: Rate = Rate::new(std::time::Duration::from_secs(6), 5);
 const ENROLLMENT_CEILING: Rate = Rate::per_sec(1, 5);
@@ -107,7 +104,6 @@ pub(crate) struct OAuthState {
     pub mail_budget: Mutex<Limiter>,
     pub setup_budget: Mutex<Limiter>,
     pub setup_status_budget: Mutex<Limiter>,
-    pub organization_budget: Mutex<Limiter>,
     pub enrollment_budget: Mutex<Limiter>,
     pub download_budget: Mutex<Limiter>,
     pub host_policy_budget: Mutex<Limiter>,
@@ -159,11 +155,6 @@ impl OAuthState {
             setup_status_budget: Mutex::new(Limiter::new(
                 SETUP_STATUS_CLIENT,
                 Some(SETUP_STATUS_CEILING),
-                now,
-            )),
-            organization_budget: Mutex::new(Limiter::new(
-                ORGANIZATION_CLIENT,
-                Some(ORGANIZATION_CEILING),
                 now,
             )),
             enrollment_budget: Mutex::new(Limiter::new(
@@ -370,7 +361,6 @@ pub(crate) fn admitted_as(state: &State, client: u128, budget: Budget) -> bool {
         Budget::Mail => take(&oauth.mail_budget),
         Budget::Setup => take(&oauth.setup_budget),
         Budget::SetupStatus => take(&oauth.setup_status_budget),
-        Budget::Organization => take(&oauth.organization_budget),
         Budget::Enrollment => take(&oauth.enrollment_budget),
         Budget::Download => take(&oauth.download_budget),
         Budget::HostPolicy => take(&oauth.host_policy_budget),
@@ -383,6 +373,14 @@ pub(crate) fn admitted_as(state: &State, client: u128, budget: Budget) -> bool {
 pub(crate) fn client_of(state: &State, request: &Request) -> u128 {
     limit::connection_key(
         request.peer_addr(),
+        routes::header_value(request, "x-forwarded-for"),
+        &state.trusted_proxies,
+    )
+}
+
+pub(crate) fn address_of(state: &State, request: &Request) -> Option<std::net::IpAddr> {
+    limit::client_address(
+        request.peer(),
         routes::header_value(request, "x-forwarded-for"),
         &state.trusted_proxies,
     )

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Settings } from "../../src/api/administration.ts";
-import { destinationProblem, domainProblem, joinOf, readRows, refusedField, STORAGE_ROWS, typedOf } from "../../src/features/platform/settings.ts";
+import { BACKUP_ROWS, destinationProblem, domainProblem, inWords, joinOf, readRows, refusedField, rowOf, STORAGE_ROWS, typedOf } from "../../src/features/platform/settings.ts";
 import { GIB } from "../../src/lib/amounts.ts";
 
 const defaults: Settings["defaults"] = {
@@ -44,6 +44,17 @@ test("a chosen limit needs an amount, and the warning comes before the refusal",
   all["storage.quota_bytes"] = { choice: "own", text: "" };
   all["storage.hard_percent"]!.text = "70";
   assert.deepEqual(Object.keys(readRows(STORAGE_ROWS, all, settings).problems).sort(), ["storage.quota_bytes", "storage.soft_percent"]);
+});
+
+test("whole hours are shown as hours, and what applies without a value says its unit", () => {
+  const settings: Settings = { ...of(), settings: { ...defaults, backup: { interval_secs: 21_600, keep: 24 } } };
+  const row = rowOf(BACKUP_ROWS[0]!, settings);
+  assert.deepEqual([row.after, typedOf(row, settings).text], ["h", "6"]);
+  assert.equal(inWords(row, defaults.backup.interval_secs), "50 min");
+  const read = (text: string) => readRows([row], { [row.key]: { choice: "own", text } }, settings);
+  assert.deepEqual(read("0.5").patch, { backup: { interval_secs: 1800 } });
+  assert.equal(read("0.01").problems[row.key], "The least is 5 min.");
+  assert.equal(rowOf(BACKUP_ROWS[0]!, of()).after, "min");
 });
 
 test("a refusal finds its field", () => {

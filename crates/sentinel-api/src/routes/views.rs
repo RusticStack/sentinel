@@ -106,6 +106,7 @@ fn page_json(
     for r in &page.runs {
         let mut run = json!({
             "id": r.id.to_string(),
+            "number": r.number,
             "repository": { "tenant": r.tenant, "name": r.repository },
             "sha": r.sha,
             "ref": r.ref_name,
@@ -205,6 +206,7 @@ pub(super) fn feed(state: &State, request: &crate::http::Request, query: &str) -
         }
         (_, Some(_)) => return Err(err(ErrorCode::InvalidRequest, "mine is 1 or 0")),
     };
+    let (event, author) = (decoded(query, "event")?, decoded(query, "author")?);
     let page = state
         .store
         .read(|c| {
@@ -212,6 +214,8 @@ pub(super) fn feed(state: &State, request: &crate::http::Request, query: &str) -
             let filter = feed::Filter {
                 repo: readable(c, principal, repository.as_ref())?,
                 state: run_state,
+                event: event.as_deref(),
+                author: author.as_deref(),
                 by,
             };
             let page = feed::page(c, principal, &filter, after, limit)?;
@@ -265,8 +269,8 @@ pub(super) fn runs(
             authz::require_repo(c, who.principal, repo, Permissions::READ)?;
             let filter = feed::Filter {
                 repo: Some(repo),
-                state: None,
                 by,
+                ..feed::Filter::default()
             };
             let page = feed::page(c, who.principal, &filter, after, limit)?;
             page_json(c, &page, include)
@@ -316,6 +320,7 @@ pub(super) fn attempt_steps(state: &State, request: &crate::http::Request, attem
         ("container_start", summary.container_start_ns),
         ("steps", summary.steps_ns),
         ("finalize", summary.finalize_ns),
+        ("settle", summary.settle_ns),
     ] {
         if let Some(ns) = value {
             timings.insert(name.to_owned(), json!(ns));
@@ -363,28 +368,35 @@ pub(super) fn workers_view(state: &State, request: &crate::http::Request, query:
         .ok_or_else(|| err(ErrorCode::InvalidRequest, "tenant query parameter required"))?
         .to_owned();
     let connected = state.controller.connected();
-    let pools = state
+    let (platform, pools) = state
         .store
         .read(|c| {
             let tenant = lookup::tenant_by_slug(c, &slug)?;
             let authority = Authority::credential(who.principal);
+            let platform = sentinel_store::auth::is_platform_admin(c, who.principal)?;
             let pools = tenancy::pools_for_tenant(c, authority, tenant)?;
             let mut out = Vec::with_capacity(pools.len());
             for pool in pools {
                 let live = workers::in_pool(c, authority, pool.id)?;
                 let mut loads = Vec::with_capacity(live.len());
                 for worker in &live {
-                    loads.push(views::worker_load(c, worker.id)?);
+                    let member = (!platform).then_some((tenant, pool.share));
+                    loads.push(views::worker_load(c, worker.id, member)?);
                 }
-                out.push((pool, live, loads));
+                let share = !platform
+                    && pool.share.is_some()
+                    && tenancy::has_another_share(c, who.principal, pool.id, tenant)?;
+                out.push((pool, live, loads, share));
             }
-            Ok(out)
+            Ok((platform, out))
         })
         .map_err(store_error)?;
     ok(json!({
-        "pools": pools.iter().map(|(pool, live, loads)| json!({
+        "pools": pools.iter().map(|(pool, live, loads, share)| {
+            // The disk is what the machine measures, whoever fills it. That it is there for a share only would tell of one.
+            let disk = platform;
+            let mut out = json!({
             "id": pool.id.to_string(), "name": pool.name,
-            "kind": match pool.kind { tenancy::PoolKind::Shared => "shared", tenancy::PoolKind::Dedicated(_) => "dedicated" },
             "workers": live.iter().zip(loads).map(|(w, load)| {
                 let mut worker = json!({
                     "id": w.id.to_string(), "name": w.name,
@@ -393,19 +405,25 @@ pub(super) fn workers_view(state: &State, request: &crate::http::Request, query:
                     "last_seen_ms": w.last_seen.map(|t| t.0),
                     "protocol": w.negotiated.protocol.0,
                     "software": w.software,
-                    "transport": state.controller.transport(w.id).map(|t| super::transport_json(&t)),
                     "draining": load.draining_since.is_some(),
                     "labels": load.labels,
                     "held_attempts": load.held_attempts,
                     "held": capacity_json(&load.held, false),
-                    "free": capacity_json(&load.free, true),
+                    "free": capacity_json(&load.free, disk),
                 });
+                if platform {
+                    worker["transport"] =
+                        json!(state.controller.transport(w.id).map(|t| super::transport_json(&t)));
+                }
                 // A capacity the worker never reported is absent, not zero.
                 if load.capacity.cpu_millis > 0 || load.capacity.memory_bytes > 0 {
-                    worker["capacity"] = capacity_json(&load.capacity, true);
+                    worker["capacity"] = capacity_json(&load.capacity, disk);
                 }
                 if let Some(since) = load.draining_since {
                     worker["draining_since_ms"] = json!(since);
+                }
+                if let Some(until) = load.held_off_until {
+                    worker["held_off_until_ms"] = json!(until);
                 }
                 if let Some(bytes) = load.cache_bytes {
                     worker["cache_bytes"] = json!(bytes);
@@ -415,7 +433,19 @@ pub(super) fn workers_view(state: &State, request: &crate::http::Request, query:
                 }
                 worker
             }).collect::<Vec<_>>(),
-        })).collect::<Vec<_>>()
+            });
+            if *share {
+                out["share"] = json!(true);
+            }
+            // Who else uses the pool is not a member's to know, nor that somebody does.
+            if platform {
+                out["kind"] = json!(match pool.kind {
+                    tenancy::PoolKind::Shared => "shared",
+                    tenancy::PoolKind::Dedicated(_) => "dedicated",
+                });
+            }
+            out
+        }).collect::<Vec<_>>()
     }))
 }
 

@@ -77,6 +77,7 @@ fn env<'a>(root: &'a Path, ws: &'a Path) -> Context<'a> {
         backend: clone::detect(root),
         checkout_began: std::time::SystemTime::now(),
         compiled: &[],
+        overlay: None,
     }
 }
 
@@ -88,6 +89,7 @@ fn mounts_of(a: &sentinel_cache::attach::Attached) -> Vec<Mount> {
             host: t.dir.clone(),
             container: t.container.clone(),
             read_only: false,
+            overlay: None,
         })
         .collect()
 }
@@ -96,6 +98,7 @@ fn sh(script: &str) -> StepCommand {
     StepCommand {
         argv: vec!["/bin/sh".into(), "-e".into(), "-c".into(), script.into()],
         env: Vec::new(),
+        values: Vec::new(),
         secrets: Vec::new(),
         secret_files: Vec::new(),
         workdir: None,
@@ -162,6 +165,7 @@ fn a_compiler_namespace_persists_across_attempts_and_the_tool_decides_staleness(
     assert_eq!(mounts.len(), 1);
     assert_eq!(mounts[0].container, "/cc-cache");
     let c1 = Container::start(
+        tmp.path(),
         WorkerId::new(),
         AttemptId::new(),
         IMAGE,
@@ -200,6 +204,7 @@ fn a_compiler_namespace_persists_across_attempts_and_the_tool_decides_staleness(
     assert!(a2.outcome.is_hit(), "{:?}", a2.outcome);
     assert_eq!(fs::read_dir(&a2.targets[0].dir).unwrap().count(), 2);
     let c2 = Container::start(
+        tmp.path(),
         WorkerId::new(),
         AttemptId::new(),
         IMAGE,

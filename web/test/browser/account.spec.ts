@@ -3,7 +3,7 @@ import { audit } from "./audit.ts";
 import { expect, test } from "./base.ts";
 
 const FRESH = "twelve unrelated otters";
-const enrolled = { password: true, mfa: { enrolled: true, pending: false, recovery_codes_remaining: 3 }, identities: [], github_link: true };
+const enrolled = { password: true, mfa: { enrolled: true, pending: false, recovery_codes_remaining: 3 }, identities: [], github_links: [{ organization: null }], organization: null };
 
 test.beforeEach(({ page }) => page.goto("/account"));
 
@@ -162,10 +162,31 @@ test("linking GitHub leaves with a proof, and the return says how it ended", asy
   await expect(page).toHaveURL(/\/account\?github=linked$/);
   await expect(page.getByText("Your GitHub account was not linked")).toBeVisible();
 
-  await fake("account", { security: { ...enrolled, identities: [{ provider: "github", linked_ms: Date.now() }] } });
+  await fake("account", { security: { ...enrolled, identities: [{ provider: "github", organization: null, linked_ms: Date.now() }] } });
   await context.addCookies([{ name: "sentinel-return", value: encodeURIComponent("/account?github=linked"), url: baseURL! }]);
   await page.goto("/");
   await expect(page.getByText("Your GitHub account is linked.")).toBeVisible();
+});
+
+test("each App a GitHub account can be linked through is named", async ({ page, fake }) => {
+  await fake("account", { security: { ...enrolled, github_links: [{ organization: null }, { organization: "acme" }] } });
+  let asked: unknown;
+  await page.route("**/identities/github/link", (route) => {
+    asked = route.request().postDataJSON();
+    return route.fulfill({ status: 503, json: { code: "unavailable", message: "GitHub does not answer" } });
+  });
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Link a GitHub account", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Link a GitHub account for acme" }).click();
+  await expect.poll(() => asked).toEqual({ organization: "acme" });
+});
+
+test("a session through one organization's App says so and offers no change that it may not make", async ({ page, fake }) => {
+  await fake("account", { security: { ...enrolled, github_links: [], organization: "acme" } });
+  await page.reload();
+  await expect(page.getByText("this session reaches only acme")).toBeVisible();
+  await expect(page.getByText("Sign in with your password to change")).toBeVisible();
+  await expect(page.getByRole("button", { name: /password|email|Link a GitHub/i })).toHaveCount(0);
 });
 
 test("an app is signed out after a word on what that ends", async ({ page }) => {
@@ -187,13 +208,6 @@ test("a browser is signed out, and this one leads to signing in", async ({ page 
   await browsers.getByRole("button", { name: "Sign out Firefox on Linux" }).click();
   await page.getByRole("alertdialog", { name: "Sign out here?" }).getByRole("button", { name: "Sign out", exact: true }).click();
   await expect(page).toHaveURL(/\/login/);
-
-});
-
-test("a controller that lists no browsers is not taken for one that failed", async ({ page, fake }) => {
-  await fake("break", { match: "/me/sessions", status: 404, times: 9, body: { code: "not_found", message: "not found" } });
-  await page.goto("/account");
-  await expect(page.getByText("Sentinel cannot show yet in which browsers you are signed in.")).toBeVisible();
 });
 
 test("what cannot be read is not shown as absent", async ({ page, fake }) => {

@@ -335,6 +335,14 @@ fn a_manual_runs_actor_round_trips_and_a_webhook_runs_is_none() {
         })
     );
     assert_eq!(view(manual).trigger.as_deref(), Some("manual"));
+    let named = |run| {
+        f.store
+            .read(|c| provenance::event_facts(c, run))
+            .unwrap()
+            .actor
+    };
+    assert_eq!(named(manual).as_deref(), Some("Alice Example"));
+    assert_eq!(named(former_run), None);
     assert_eq!(
         view(former_run).actor,
         Some(RunActor {

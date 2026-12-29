@@ -115,14 +115,24 @@ pub fn prepare(
     }
     let compiled = &job.spec.pipeline.jobs[job.job_index].spec;
     let toolchain = Scope::toolchain_digest(image.as_bytes());
-    let key = sentinel_pipeline::reuse::key(&Declared {
+    let key = match sentinel_pipeline::reuse::key(&Declared {
         job: compiled,
         image: &job.digest,
         toolchain: &toolchain,
         isolation: schema_isolation(isolation),
         platform: &platform.component(),
         inputs: &inputs,
-    });
+        run: &context,
+    }) {
+        Ok(key) => key,
+        // The first step that needs the variable fails the job and says why.
+        Err(_) => {
+            return Ok(Decision::Execute {
+                seal: None,
+                note: Note::Undecidable("env_unresolved"),
+            });
+        }
+    };
     let tenant = job.context.tenant;
     let name = entry_id(&job.context.job_name);
     let Ok(scope) = Scope::new(
@@ -159,6 +169,7 @@ pub fn prepare(
         backend: sentinel_cache::clone::detect(&cache_root),
         checkout_began: std::time::SystemTime::now(),
         compiled: &[],
+        overlay: None,
     };
     let started = std::time::Instant::now();
     let attached = restore::restore(
@@ -227,7 +238,8 @@ mod tests {
     use std::{fs, sync::atomic::AtomicBool};
 
     use sentinel_core::{AttemptId, Fence, JobId, RepoId, RunId, TenantId, WorkerId};
-    use sentinel_link::session::{EventContext, JobContext};
+    use sentinel_link::session::JobContext;
+    use sentinel_pipeline::EventValues;
     use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
     use sentinel_protocol::cache::Trust;
 
@@ -283,12 +295,11 @@ mod tests {
                 job: JobId::new(),
                 job_name: "build".into(),
                 sha: SHA.into(),
-                event: EventContext {
+                event: EventValues {
                     name: "push".into(),
                     ref_name: "refs/heads/main".into(),
-                    base_ref: None,
-                    pr_number: None,
                     key: "main".into(),
+                    ..Default::default()
                 },
                 cancelled: false,
                 needs: Vec::new(),

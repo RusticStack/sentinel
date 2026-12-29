@@ -16,6 +16,7 @@ import type {
   Organization,
   OrganizationAudit,
   PlatformAudit,
+  Share,
   PlatformSettings,
   PlatformStorage,
   PlatformTenant,
@@ -38,11 +39,13 @@ import type { Workflows } from "../../src/api/sources.ts";
 import type { Grant } from "../../src/api/types.ts";
 import type { Comparison, Durations, FlakyTests, JobDurations, QueuedJob, RepositoryMatch, RepositorySync, Sample, Sync, Worker, WorkerJob } from "../../src/api/work.ts";
 import { attemptId, FAILED, FAILED_ATTEMPT, LIVE, PASSED, runId, type World } from "./data.ts";
-import { ownPart } from "./reads.ts";
+import { comparisonOf, durationsOf } from "./history.ts";
+import { hostOf, ownPart, wholeWorker } from "./reads.ts";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const GIB = 2 ** 30;
+const NOTHING = { cpu_millis: 0, memory_bytes: 0, disk_bytes: 0 };
 const id = (prefix: string, n: number) => `${prefix}_019b4c7e-${String(n).padStart(4, "0")}-4000-8000-${String(n * 6151).padStart(12, "0")}`;
 
 export const REMOTE_WORKER = id("wrk", 1);
@@ -88,13 +91,14 @@ export interface Office {
   platformStorage: PlatformStorage;
   backups: Backups;
   audit: PlatformAudit["events"];
-  durations: Durations;
   flaky: FlakyTests;
   matches: RepositoryMatch[];
   /** What the newest enrollment says about the network of jobs. */
   network: JobNetwork;
   /** What a worker ran, where a test says so. */
   ran: Record<string, WorkerJob[]>;
+  /** What jobs of organizations that the reader does not belong to hold on each worker. */
+  elsewhere: Record<string, { cpu_millis: number; memory_bytes: number }[]>;
   /** Bodies of changes in the order they came, for tests to look at. */
   changes: { method: string; path: string; body: unknown; headers: Record<string, string | undefined> }[];
 }
@@ -137,7 +141,8 @@ export function office(now = Date.now()): Office {
     last_used_ms: active ? now - n * 5 * 3_600_000 : null,
   });
   const waits = (n: number, name: string, run: string, repo: string, seconds: number, reason: QueuedJob["reason"]): QueuedJob => ({ job: id("job", n), name, run, repo, age_ms: seconds * 1000, reason });
-  const worker = (n: number, name: string, pool: string, cpu: [number, number], memory: [number, number], extra: Partial<Worker> = {}): Worker & { pool: string } => ({
+  // What a worker holds and has free is worked out from its jobs, when it is read.
+  const worker = (n: number, name: string, pool: string, cpu: number, memory: number, extra: Partial<Worker> = {}): Worker & { pool: string } => ({
     id: id("wrk", n),
     name,
     pool,
@@ -149,14 +154,13 @@ export function office(now = Date.now()): Office {
     transport: { reconnects: 1, bytes_in: 4.1 * GIB, bytes_out: 22.7 * GIB, rtt_ns: 18_400_000 },
     draining: false,
     labels: ["linux", "large"],
-    held_attempts: cpu[0] ? Math.ceil(cpu[0] / 4) : 0,
-    held: { cpu_millis: cpu[0] * 1000, memory_bytes: memory[0] * GIB, disk_bytes: cpu[0] * 5 * GIB },
-    free: { cpu_millis: (cpu[1] - cpu[0]) * 1000, memory_bytes: (memory[1] - memory[0]) * GIB, disk_bytes: 200 * GIB },
-    capacity: { cpu_millis: cpu[1] * 1000, memory_bytes: memory[1] * GIB, disk_bytes: 400 * GIB },
+    held_attempts: 0,
+    held: NOTHING,
+    capacity: { cpu_millis: cpu * 1000, memory_bytes: memory * GIB, disk_bytes: 400 * GIB },
     cache_bytes: 61 * GIB,
     ...extra,
   });
-  const host = (from: { id: string; name: string; arch: string; software: string | null; connected: boolean; last_seen_ms: number | null }, pool: string, cpu: number, memory: number, held: number, extra: Partial<Host> = {}): Host => {
+  const host = (from: { id: string; name: string; arch: string; software: string | null; connected: boolean; last_seen_ms: number | null }, pool: string, cpu: number, memory: number, extra: Partial<Host> = {}): Host => {
     const size = { cpu_millis: cpu * 1000, memory_bytes: memory * GIB, disk_bytes: 400 * GIB };
     return {
       id: from.id,
@@ -176,44 +180,18 @@ export function office(now = Date.now()): Office {
         approved: { cpu_millis: null, memory_bytes: null, disk_bytes: null, priority: 0 },
         reported: size,
         effective: size,
-        reserved: { cpu_millis: held * 1000, memory_bytes: held * 2 * GIB, disk_bytes: held * 5 * GIB },
+        reserved: NOTHING,
         over_cap: { over: false, cpu_millis: 0, memory_bytes: 0, disk_bytes: 0 },
       },
       ...extra,
     };
   };
   const workers = [
-    worker(1, "build-1", "pool_shared", [12, 16], [24, 64]),
-    worker(2, "build-2", "pool_shared", [4, 16], [8, 64], { draining: true, draining_since_ms: now - HOUR }),
-    worker(3, "arm-1", "pool_acme", [0, 8], [0, 16], { arch: "aarch64", connected: false, last_seen_ms: now - 5 * HOUR, transport: null, labels: [], software: "sentinel 0.1.9" }),
+    worker(1, "build-1", "pool_shared", 16, 64),
+    worker(2, "build-2", "pool_shared", 16, 64, { draining: true, draining_since_ms: now - HOUR }),
+    worker(3, "arm-1", "pool_acme", 8, 16, { arch: "aarch64", connected: false, last_seen_ms: now - 5 * HOUR, transport: null, labels: [], software: "sentinel 0.1.9" }),
   ];
   const hidden = { id: id("wrk", 4), name: "spare-1", arch: "x86_64", software: "sentinel 0.1.9", connected: true, last_seen_ms: now - 2000 };
-
-  const percentiles = (seconds: number, count = 41) => ({ count, p50_ns: seconds * 1e9, p95_ns: seconds * 1.9e9 });
-  const timings = (scale: number): Sample["timings_ns"] => ({
-    checkout: 2.4e9 * scale,
-    checkout_fetch: 1.5e9 * scale,
-    checkout_materialize: 0.9e9 * scale,
-    image_pull: 0.02e9,
-    container_start: 0.7e9,
-    steps: 62e9 * scale,
-    finalize: 1.1e9,
-  });
-  const sample = (n: number, run: string, attempt: string, days: number, scale: number, fence = 1): Sample => ({
-    run,
-    attempt,
-    fence,
-    created_ms: now - days * DAY,
-    timings_ns: timings(scale),
-    total_ns: 66e9 * scale + n * 1e8,
-  });
-  const job = (name: string, seconds: number, attempts: number, samples: Sample[]): JobDurations => ({
-    job: name,
-    attempts,
-    total: percentiles(seconds, attempts),
-    phases: { checkout: percentiles(2.4), image_pull: percentiles(0.02), container_start: percentiles(0.7), steps: percentiles(seconds - 4), finalize: percentiles(1.1) },
-    samples,
-  });
 
   const classes: StorageClasses = { artifacts: 61 * GIB, uploads: 0.4 * GIB, logs: 9.2 * GIB, remote_cache: 12 * GIB, worker_cache: 61 * GIB, counted: ["artifacts", "uploads", "logs"] };
   const tenant = (slug: string, kind: PlatformTenant["kind"], members: number, used: number, extra: Partial<PlatformTenant> = {}): PlatformTenant => ({
@@ -252,14 +230,14 @@ export function office(now = Date.now()): Office {
       dana: { jobs: [], total: 0, paused: null },
     },
     pools: [
-      { id: "pool_shared", name: "default", kind: "shared", owner: null, grants: ["acme", "dana"], workers: 2 },
-      { id: "pool_acme", name: "acme-arm", kind: "dedicated", owner: "acme", grants: [], workers: 1 },
-      { id: "pool_spare", name: "spare", kind: "shared", owner: null, grants: [], workers: 1 },
+      { id: "pool_shared", name: "default", kind: "shared", owner: null, grants: ["acme", "dana"], shares: {}, workers: 2 },
+      { id: "pool_acme", name: "acme-arm", kind: "dedicated", owner: "acme", grants: [], shares: {}, workers: 1 },
+      { id: "pool_spare", name: "spare", kind: "shared", owner: null, grants: [], shares: {}, workers: 1 },
     ],
     workers,
     hosts: [
-      ...workers.map((each) => host(each, each.pool, each.capacity!.cpu_millis / 1000, each.capacity!.memory_bytes / GIB, each.held.cpu_millis / 1000)),
-      host(hidden, "pool_spare", 32, 128, 0, { outdated: true, isolation: ["container"] }),
+      ...workers.map((each) => host(each, each.pool, each.capacity!.cpu_millis / 1000, each.capacity!.memory_bytes / GIB)),
+      host(hidden, "pool_spare", 32, 128, { outdated: true, isolation: ["container"] }),
     ],
     setup: { ready: true, problems: [], address: "ci.example.test:7443", private: false, version: "0.2.0", archs: ["x86_64", "aarch64"], listen: "0.0.0.0:7443", script: null, upgrade_command: "sudo sentinel-worker upgrade", addresses: [{ address: "100.101.7.2", interface: "tailscale0", network: "tailscale" }, { address: "203.0.113.5", interface: "eth0", network: "public" }] },
     enrollments: [],
@@ -330,7 +308,7 @@ export function office(now = Date.now()): Office {
       at_ms: now - i * 7 * HOUR,
       action: i % 3 ? "rerun_job" : "cancel_run",
       target: i % 3 ? id("job", 22) : FAILED,
-      actor: i % 4 === 3 ? null : i % 2 ? id("usr", 2) : "usr_1",
+      actor: i % 4 === 3 ? null : i % 8 === 5 ? id("usr", 99) : i % 2 ? id("usr", 2) : "usr_1",
       via: i % 4 === 3 ? "host_local" : "session",
       client: null,
     })),
@@ -345,7 +323,7 @@ export function office(now = Date.now()): Office {
       { user: id("usr", 51), display_name: "Ines Carvalho", email: "ines@example.test", email_verified: true, applied_ms: now - 2 * DAY },
       { user: id("usr", 52), display_name: "Somebody Unknown", email: "ceo@example.test", email_verified: false, applied_ms: now - 3 * HOUR },
     ],
-    policy: { registration: "invite_only", tenant_creation: "super_admin_only", installation_binding: "super_admin_only" },
+    policy: { registration: "invite_only", installation_binding: "super_admin_only" },
     deployment: {
       ...DEFAULTS,
       auto_join: ["example.test=acme", "partner.example"],
@@ -381,20 +359,12 @@ export function office(now = Date.now()): Office {
       at_ms: now - i * 3 * HOUR,
       event: ["session-created", "membership-set", "platform-override", "step-up-failed", "worker-enrollment-issued"][i % 5]!,
       actor: i % 6 === 5 ? null : "usr_1",
-      subject: i % 5 === 1 ? id("usr", 2) : null,
+      actor_name: i % 6 === 5 ? null : "Dana Okafor",
+      subject: [null, id("usr", 2), "ten_1", null, i % 2 ? "pool_shared" : "pool_gone"][i % 5]!,
+      subject_name: [null, "Mina Park", "acme", null, i % 2 ? "default" : null][i % 5]!,
       host_local: i % 6 === 5,
       detail: i % 5 === 2 ? "covering for the administrator on leave" : null,
     })),
-    durations: {
-      window: { requested: 100, runs: 41, oldest_ms: now - 33 * DAY, newest_ms: now - 95_000 },
-      jobs: [
-        job("lint", 38, 41, [sample(1, FAILED, attemptId(21), 0.02, 0.5)]),
-        job("test", 66, 40, [sample(1, FAILED, FAILED_ATTEMPT, 0.02, 1.31, 2), sample(2, PASSED, attemptId(31), 0.13, 1), sample(3, runId(9), attemptId(91), 0.3, 0.97)]),
-        { job: "deploy-to-staging-environment", attempts: 2, total: null, phases: { checkout: percentiles(2.1, 2) }, samples: [] },
-      ],
-      truncated: false,
-      unreadable: 1,
-    },
     flaky: {
       repository: "app",
       window: { days: 14, since_ms: now - 14 * DAY, rows: 9120, oldest_ms: now - 14 * DAY, newest_ms: now - HOUR },
@@ -416,6 +386,7 @@ export function office(now = Date.now()): Office {
     })),
     network: "none",
     ran: {},
+    elsewhere: { [REMOTE_WORKER]: [{ cpu_millis: 4000, memory_bytes: 8 * GIB }] },
     changes: [],
   };
 }
@@ -472,7 +443,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (area === "queue") {
       const { jobs, total, paused } = it.queue[slug]!;
       // To a member these would tell of other organizations.
-      const vague = new Set(["capacity", "fairness_hold", "locality_wait", "storage", "ready"]);
+      const vague = new Set(["capacity", "fairness_hold", "locality_wait", "storage", "ready", "held_off"]);
       const told = state.me.super_admin ? jobs : jobs.map((job) => (vague.has(job.reason.code) ? { ...job, reason: { code: "free_worker", text: "waiting for a free worker" } } : job));
       return ok({ jobs: told, total, truncated: total > jobs.length, placement_paused: paused });
     }
@@ -481,10 +452,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     return ok({
       pools: pools.map(({ id, name, kind }) => ({
         ...{ id, name, ...(all ? { kind } : {}) },
-        workers: it.workers.filter(({ pool }) => pool === id).map((each) => {
-          const { pool: _, ...worker } = each;
-          return all ? worker : ownPart(state, it, each, slug);
-        }),
+        workers: it.workers.filter(({ pool }) => pool === id).map((each) => (all ? wholeWorker(state, it, each) : ownPart(state, it, each, slug))),
       })),
     });
   }
@@ -493,17 +461,8 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     const worker = it.workers.find((each) => each.id === a);
     if (!worker) return missing();
     worker.draining = b === "drain";
+    if (!worker.draining) delete worker.held_off_until_ms;
     return ok({ worker: a, draining: worker.draining });
-  }
-  if (area === "orgs" && change) {
-    if (it.policy.tenant_creation === "super_admin_only" && !state.me.super_admin) return denied();
-    if (state.tenants.some(({ slug }) => slug === body.slug)) return refuse(409, "conflict", "slug already taken"), true;
-    state.tenants.push({ slug: body.slug, role: "admin", kind: "organization", membership: "app" });
-    state.repositories[body.slug] = [];
-    it.members[body.slug] = [];
-    it.settings[body.slug] = { ...it.settings.acme!, slug: body.slug, created_ms: now };
-    it.queue[body.slug] = { jobs: [], total: 0, paused: null };
-    return ok({ slug: body.slug, role: "admin" }, 201);
   }
   if (area === "grants" && method === "DELETE") {
     const grant = Object.values(it.grants).flat().find((each) => each.id === a);
@@ -627,18 +586,10 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       repo.effective = { ...repo.effective, repo_quota_bytes: body.quota_bytes ?? 0 };
       return ok({ policy: repo.policy, effective: repo.effective });
     }
-    if (d === "durations") {
-      const { jobs, ...rest } = it.durations;
-      const wanted = query.get("job");
-      return ok({ ...rest, window: { ...rest.window, requested: Number(query.get("runs")) }, jobs: wanted ? jobs.filter(({ job }) => job === wanted) : jobs.map(({ samples: _, ...job }) => job) });
-    }
+    if (d === "durations") return ok(durationsOf(state, `${a}/${c}`, Number(query.get("runs") ?? 100), query.get("job")));
     if (d === "compare") {
-      const samples = it.durations.jobs.flatMap(({ job, samples }) => (samples ?? []).map((sample) => ({ job, sample })));
-      const [base, head] = ["base", "head"].map((side) => samples.find(({ sample }) => sample.attempt === query.get(side)));
-      if (!base || !head) return missing();
-      const side = ({ sample }: typeof base) => ({ ...sample, present: true });
-      const delta = Object.fromEntries(Object.entries(head.sample.timings_ns).map(([phase, ns]) => [phase, ns - base.sample.timings_ns[phase as "steps"]!]));
-      return ok({ job: base.job, base: side(base), head: side(head), delta_ns: { ...delta, total: head.sample.total_ns! - base.sample.total_ns! } } satisfies Comparison);
+      const compared = comparisonOf(state, query.get("base"), query.get("head"));
+      return compared ? ok(compared) : missing();
     }
     if (d === "flakes") return ok(it.flaky);
     if (d === "logs") {
@@ -741,16 +692,29 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       if (!b && !change) return ok({ pools: it.pools });
       if (!b) {
         if (it.pools.some(({ name }) => name === body.name)) return refuse(409, "conflict", "pool name already taken"), true;
-        it.pools.push({ id: `pool_${body.name}`, name: body.name, kind: body.kind, owner: body.tenant ?? null, grants: [], workers: 0 });
+        it.pools.push({ id: `pool_${body.name}`, name: body.name, kind: body.kind, owner: body.tenant ?? null, grants: [], shares: {}, workers: 0 });
         return ok({ id: `pool_${body.name}`, name: body.name }, 201);
       }
       const pool = it.pools.find((each) => each.id === b)!;
       if (!it.tenants.some(({ slug, active }) => slug === d && active)) return missing();
-      pool.grants = method === "PUT" ? [...pool.grants, d] : pool.grants.filter((slug) => slug !== d);
+      const others = pool.grants.filter((slug) => slug !== d);
+      const share: Share | null = method === "PUT" && body?.cpu_millis ? body : null;
+      const held = others.flatMap((slug) => pool.shares[slug] ?? []);
+      // The three refusals of `grant_pool_share`.
+      if (method === "PUT") {
+        if (others.length && held.length > 0 !== (share !== null)) return invalid("share: every organization of a pool has one, or none has");
+        if (share && !(share.memory_bytes > 0 && share.disk_bytes > 0)) return invalid("share");
+        const sizes = it.hosts.filter((host) => host.pool === b).map(({ host }) => host.effective);
+        const wanted = (key: keyof Share) => [...held, share!].reduce((sum, each) => sum + each[key], 0);
+        if (share && sizes.some((size) => size.cpu_millis < wanted("cpu_millis") || size.memory_bytes < wanted("memory_bytes") || (size.disk_bytes > 0 && size.disk_bytes < wanted("disk_bytes")))) return invalid("share: together they are larger than the smallest worker");
+      }
+      pool.grants = method === "PUT" ? [...others, d].sort() : others;
+      delete pool.shares[d];
+      if (share) pool.shares[d] = share;
       return ok({ pool: b, granted: method === "PUT" });
     }
     if (a === "workers") {
-      if (!b) return ok({ workers: it.hosts, upgrade_command: "sudo sentinel-worker upgrade" });
+      if (!b) return ok({ workers: it.hosts.map((host) => hostOf(state, it, host)), upgrade_command: "sudo sentinel-worker upgrade" });
       const host = it.hosts.find((each) => each.id === b);
       if (!host) return missing();
       if (c === "uninstall") {
@@ -862,10 +826,8 @@ export function arrange(state: World, it: Office, input: Arrangement) {
       const host = it.hosts.at(-1)!;
       host.connected = input.enroll !== "enrolled";
       host.ready = input.enroll === "connected";
-      Object.assign(host.host, { reserved: { cpu_millis: 0, memory_bytes: 0, disk_bytes: 0 } });
       it.ran[host.id] ??= [];
-      const nothing = { cpu_millis: 0, memory_bytes: 0, disk_bytes: 0 };
-      if (host.connected && !it.workers.some((worker) => worker.id === host.id)) it.workers.push({ ...structuredClone(it.workers[0]!), id: host.id, name: host.name, pool: host.pool, labels: it.network === "egress" ? ["egress"] : [], held_attempts: 0, held: nothing, free: it.workers[0]!.capacity! });
+      if (host.connected && !it.workers.some((worker) => worker.id === host.id)) it.workers.push({ ...structuredClone(it.workers[0]!), id: host.id, name: host.name, pool: host.pool, labels: it.network === "egress" ? ["egress"] : [] });
     }
   }
 }
@@ -885,6 +847,8 @@ function everything(it: Office, now = Date.now()) {
     { code: "dependency", text: "other jobs of the run have to end first" },
     { code: "capacity", text: "the workers that could run it are busy" },
     { code: "drain", workers: [{ id: id("wrk", 1), name: "build-1" }], more: 0, text: "the workers that could run it are draining: build-1" },
+    { code: "runs_again", text: "a fault ended its last attempt, and it runs again in a moment" },
+    { code: "held_off", workers: [{ id: id("wrk", 25), name: "flaky-machine-1" }], more: 0, text: "the workers that could run it have lost several jobs in a row and are held off: flaky-machine-1" },
     { code: "concurrency_limit", text: "its concurrency group is full" },
     { code: "fairness_hold", text: "other work goes first, so that everybody gets a share" },
     { code: "locality_wait", text: "a worker that holds its caches is about to be free" },
@@ -903,10 +867,13 @@ function everything(it: Office, now = Date.now()) {
   const capped = structuredClone(host.host);
   capped.approved = { cpu_millis: 8000, memory_bytes: 32 * GIB, disk_bytes: 100 * GIB, priority: 10 };
   capped.effective = { cpu_millis: 8000, memory_bytes: 32 * GIB, disk_bytes: 100 * GIB };
-  capped.over_cap = { over: true, cpu_millis: 4000, memory_bytes: 0, disk_bytes: 0 };
-  add(20, "unfit-1", { held_attempts: 0 }, { ready: false, isolation: [] });
+  const small = (n: number) => Array.from({ length: n }, () => ({ cpu_millis: 4000, memory_bytes: 8 * GIB }));
+  add(20, "unfit-1", {}, { ready: false, isolation: [] });
   add(21, "leaving-1", { draining: true, draining_since_ms: now - HOUR }, { uninstall_requested_ms: now - 5 * 60_000 });
+  it.elsewhere[id("wrk", 21)] = small(2);
   add(22, "capped-1", {}, { host: capped });
+  it.elsewhere[id("wrk", 22)] = small(3);
+  add(25, "flaky-machine-1", { held_off_until_ms: Date.now() + 47_000 });
   add(23, "older-1", { software: "sentinel 0.1.7" }, { outdated: true });
-  add(24, "silent-1", { connected: false, last_seen_ms: null, transport: null, capacity: undefined, cache_bytes: undefined, held_attempts: 0 }, { ready: false, source: null });
+  add(24, "silent-1", { connected: false, last_seen_ms: null, transport: null, capacity: undefined, cache_bytes: undefined }, { ready: false, source: null });
 }

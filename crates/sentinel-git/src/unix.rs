@@ -623,24 +623,14 @@ fn read_path(
     deadline: Instant,
     secrets: &[String],
 ) -> Result<Vec<u8>> {
-    let object = format!("{commit}:{path}");
-    let mut size = git(work);
-    // Whatever the path names was fetched above; only Git's own refusal may mean it does not exist.
-    size.env("GIT_NO_LAZY_FETCH", "1");
-    size.args(["cat-file", "-s", &object]);
-    let output = answered(run(size, deadline, "git cat-file")?, secrets)?;
-    let bytes: usize = match trim(&output.stdout).parse() {
-        Ok(bytes) => bytes,
-        Err(_) => return Err(Error::Missing),
-    };
-    if bytes > max_bytes {
-        return Err(Error::TooLarge("the file at that revision"));
-    }
-
     let mut cat = git(work);
+    // Whatever the path names was fetched above; only Git's own refusal may mean it does not exist.
     cat.env("GIT_NO_LAZY_FETCH", "1");
-    cat.args(["cat-file", "blob", &object]);
-    let output = run_capped(cat, deadline, "git cat-file", Some(max_bytes))?;
+    cat.args(["cat-file", "blob", &format!("{commit}:{path}")]);
+    let output = match run_capped(cat, deadline, "git cat-file", Some(max_bytes)) {
+        Err(Error::TooLarge(_)) => return Err(Error::TooLarge("the file at that revision")),
+        output => output?,
+    };
     Ok(answered(output, secrets)?.stdout)
 }
 
@@ -802,21 +792,20 @@ pub fn file_at(
         return Err(Error::Preparation("source access refused".into()));
     }
     let deadline = Instant::now() + timeout;
-    init(work, deadline)?;
+    scratch(work, remote)?;
     let private = access.map(|a| Private::install(work, a)).transpose()?;
     let secrets = private.as_ref().map(|p| p.secrets()).unwrap_or_default();
-    let filtered = partial_origin(work, remote, deadline).is_ok()
-        && fetch_with(
-            work,
-            PARTIAL_REMOTE,
-            sha,
-            private.as_ref(),
-            None,
-            None,
-            &["--depth", "1", "--filter=blob:none"],
-            deadline,
-        )
-        .is_ok();
+    let filtered = fetch_with(
+        work,
+        PARTIAL_REMOTE,
+        sha,
+        private.as_ref(),
+        None,
+        None,
+        &["--depth", "1", "--filter=blob:none"],
+        deadline,
+    )
+    .is_ok();
     if !filtered {
         fetch(
             work,
@@ -917,6 +906,97 @@ pub fn overview(
     }))
 }
 
+/// The files that differ between `base` and `commit`, which `file_at` or `file_at_merge` left in `work`: both names of a
+/// moved one, and in no particular order. Without a `base`, against the first parent, which for a merge GitHub made is the
+/// tip of the branch it goes into. More than `max_files` is an error, and so is a name that is not UTF-8.
+pub fn changed_files(
+    work: &Path,
+    remote: &str,
+    access: Option<&Access>,
+    base: Option<&str>,
+    commit: &str,
+    max_files: usize,
+    timeout: Duration,
+) -> Result<Vec<String>> {
+    if let Some(access) = access
+        && (!access.validate(UnixMillis::now().0) || access.binding.remote != remote)
+    {
+        return Err(Error::Preparation("source access refused".into()));
+    }
+    let deadline = Instant::now() + timeout;
+    let base = match base {
+        Some(base) => base.to_owned(),
+        None => first_parent(work, commit, deadline)?,
+    };
+    if !valid_sha(&base) || !valid_sha(commit) {
+        return Err(Error::Preparation(
+            "revision is not a full object id".into(),
+        ));
+    }
+    if base == commit {
+        return Ok(Vec::new());
+    }
+    if !object_present(work, &base, deadline) {
+        let private = access.map(|a| Private::install(work, a)).transpose()?;
+        fetch_with(
+            work,
+            PARTIAL_REMOTE,
+            &base,
+            private.as_ref(),
+            None,
+            None,
+            &["--depth", "1", "--filter=blob:none"],
+            deadline,
+        )?;
+    }
+    let mut diff = git(work);
+    // Names come from the trees alone, so no file has to be fetched for them.
+    diff.env("GIT_NO_LAZY_FETCH", "1");
+    diff.args(["diff-tree", "-r", "-z", "--name-only", "--no-renames"]);
+    diff.args([base.as_str(), commit, "--"]);
+    let output = run_capped(
+        diff,
+        deadline,
+        "git diff-tree",
+        Some(max_files.saturating_mul(256)),
+    )?;
+    if !output.success() {
+        return Err(Error::Preparation("git diff-tree failed".into()));
+    }
+    let mut files = Vec::new();
+    for name in output.stdout.split(|&b| b == 0).filter(|n| !n.is_empty()) {
+        if files.len() == max_files {
+            return Err(Error::TooLarge("the list of changed files"));
+        }
+        let name = std::str::from_utf8(name)
+            .map_err(|_| Error::Preparation("a file name is not UTF-8".into()))?;
+        files.push(name.to_owned());
+    }
+    Ok(files)
+}
+
+/// Read from the commit itself: a shallow fetch hides parents from every other command.
+fn first_parent(work: &Path, commit: &str, deadline: Instant) -> Result<String> {
+    if !valid_sha(commit) {
+        return Err(Error::Preparation(
+            "revision is not a full object id".into(),
+        ));
+    }
+    let mut object = git(work);
+    object.args(["cat-file", "commit", commit]);
+    let output = run_capped(object, deadline, "git cat-file", Some(64 * 1024))?;
+    if !output.success() {
+        return Err(Error::Preparation("git cat-file failed".into()));
+    }
+    output
+        .stdout
+        .split(|&b| b == b'\n')
+        .take_while(|line| !line.is_empty())
+        .find_map(|line| line.strip_prefix(b"parent "))
+        .map(|sha| String::from_utf8_lossy(sha).into_owned())
+        .ok_or(Error::Missing)
+}
+
 /// The names of a root directory; one with more than this is no source tree.
 const MAX_ROOT_BYTES: usize = 1 << 20;
 
@@ -939,21 +1019,32 @@ fn parse_head(text: &str) -> Option<(Option<String>, String)> {
 
 const PARTIAL_REMOTE: &str = "origin";
 
-fn partial_origin(work: &Path, remote: &str, deadline: Instant) -> Result<()> {
+/// A repository to fetch from `remote` into and throw away, laid out here because `git init` and one
+/// `git config` per key cost more processes than the fetch that follows.
+fn scratch(work: &Path, remote: &str) -> Result<()> {
     if remote.starts_with('-') {
         return Err(Error::Preparation("repository looks like an option".into()));
     }
-    for (key, value) in [
-        ("core.repositoryformatversion", "1"),
-        ("extensions.partialclone", PARTIAL_REMOTE),
-        ("remote.origin.url", remote),
-        ("remote.origin.promisor", "true"),
-        ("remote.origin.partialclonefilter", "blob:none"),
-    ] {
-        let mut config = git(work);
-        config.args(["config", "--", key, value]);
-        step(config, deadline, "git config", &[])?;
+    if remote.contains(char::is_control) {
+        return Err(Error::Preparation(
+            "repository holds a control character".into(),
+        ));
     }
+    let url = remote.replace('\\', r"\\").replace('"', r#"\""#);
+    let dir = work.join(".git");
+    for name in ["objects", "refs"] {
+        fs::create_dir_all(dir.join(name))?;
+    }
+    fs::write(dir.join("HEAD"), "ref: refs/heads/main\n")?;
+    fs::write(
+        dir.join("config"),
+        format!(
+            "[core]\n\trepositoryformatversion = 1\n\tbare = false\n\
+             [extensions]\n\tpartialclone = {PARTIAL_REMOTE}\n\
+             [remote \"{PARTIAL_REMOTE}\"]\n\turl = \"{url}\"\n\tpromisor = true\n\
+             \tpartialclonefilter = blob:none\n"
+        ),
+    )?;
     Ok(())
 }
 
@@ -1015,14 +1106,11 @@ pub fn file_at_merge(
         return Err(Error::Preparation("source access refused".into()));
     }
     let deadline = Instant::now() + timeout;
-    init(work, deadline)?;
+    scratch(work, remote)?;
     let private = access.map(|a| Private::install(work, a)).transpose()?;
     let secrets = private.as_ref().map(|p| p.secrets()).unwrap_or_default();
-    if remote.starts_with('-') {
-        return Err(Error::Preparation("repository looks like an option".into()));
-    }
     // Blob-less like `file_at`; a failed partial step re-fetches the ref whole and re-checks its head.
-    let mut partial = partial_origin(work, remote, deadline).is_ok();
+    let mut partial = true;
     let commit = loop {
         let fetched = if partial {
             fetch_with(
@@ -1126,12 +1214,9 @@ pub fn is_ancestor(
         return Ok(true);
     }
     let deadline = Instant::now() + timeout;
-    init(work, deadline)?;
+    scratch(work, remote)?;
     let private = access.map(|a| Private::install(work, a)).transpose()?;
     let secrets = private.as_ref().map(|p| p.secrets()).unwrap_or_default();
-    let mut name = git(work);
-    name.args(["config", "--local", "remote.origin.url", remote]);
-    step(name, deadline, "git config", &secrets)?;
     let mut fetch = git(work);
     transport(&mut fetch, private.as_ref());
     let depth_arg = depth.to_string();
@@ -1142,7 +1227,7 @@ pub fn is_ancestor(
         "--filter=tree:0",
         "--depth",
         &depth_arg,
-        "origin",
+        PARTIAL_REMOTE,
         tip,
     ]);
     let output = run(fetch, deadline, "git fetch")?;

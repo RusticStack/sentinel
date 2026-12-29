@@ -13,7 +13,7 @@ const LIMIT = 178_600;
 const SIGNED_OUT = 162_900;
 /** The pages that stay open all day, in a world of ordinary size. They are held to a size of document too. */
 /** @type {Record<string, number>} */
-const LIMITS = { overview: 181_300, queue: 175 * 1024, workers: 175 * 1024, worker: 175 * 1024, runs: 200 * 1024, "run page": 200 * 1024, "log page": 200 * 1024 };
+const LIMITS = { overview: 176_300, queue: 175 * 1024, workers: 175 * 1024, worker: 175 * 1024, runs: 173_200, repository: 173_200, "run page": 200 * 1024, "run summary": 200 * 1024 };
 const SETUP = 171_200;
 const DOCUMENT = { bytes: 60 * 1024, elements: 1_500 };
 const web = path.join(import.meta.dirname, "..");
@@ -32,17 +32,24 @@ try {
     workers: "/workers",
     worker: "/workers/wrk_019b4c7e-0001-4000-8000-000000006151",
     "add worker": "/workers/add",
-    durations: "/history?repo=acme/app&job=test",
+    history: "/history",
+    speed: "/history?repo=acme/app",
+    "speed of a job": "/history?repo=acme/app&job=test",
+    failures: "/history/failures?repo=acme/app",
+    waiting: "/history/waits?repo=acme/app",
     comparison: `/history/compare?repo=acme/app&base=att_019b4c7e-0031-7000-8000-000000245489&head=${attempt}`,
     "log search": "/history/search?repo=acme/app&q=panicked",
     "flaky tests": "/history/flaky?repo=acme/app",
+    repositories: "/repositories",
+    "repository insights": "/repositories/repo_app/insights",
+    "repository settings": "/repositories/repo_app/settings",
     organizations: "/organizations",
-    ...Object.fromEntries(["", "/members", "/invitations", "/repositories", "/add-repositories", "/add-repositories/git", "/repositories/app", "/repositories/infrastructure", "/secrets?repo=app", "/service-accounts", "/service-accounts/usr_019b4c7e-0007-4000-8000-000000043057", "/storage", "/runner", "/runner?repo=app", "/activity"].map((section) => [`organization${section.replace(/usr_.*/, "one")}`, org + section])),
+    ...Object.fromEntries(["", "/members", "/invitations", "/repositories", "/add-repositories", "/add-repositories/git", "/secrets?repo=app", "/service-accounts", "/service-accounts/usr_019b4c7e-0007-4000-8000-000000043057", "/storage", "/runner", "/runner?repo=app", "/activity", "/github"].map((section) => [`organization${section.replace(/usr_.*/, "one")}`, org + section])),
     ...Object.fromEntries(["", "/applications", "/registration", "/pools", "/servers", "/storage", "/audit"].map((section) => [`platform${section}`, `/platform${section}`])),
   };
-  const pages = { "run page": `/runs/${run}`, "log page": `/runs/${run}/logs/${attempt}`, overview: "/", runs: "/runs", "sign-in": "/login", "sign-up": "/register", "confirm address": "/verify-email", invitation: "/invitations/accept", account: "/account", "GitHub App": "/setup/github", "from GitHub": "/setup/github/created", ...office, setup: "/setup" };
+  const pages = { "run page": `/runs/${run}`, "run summary": `/runs/${run}/summary`, overview: "/", runs: "/runs", repository: "/repositories/repo_app", "sign-in": "/login", "sign-up": "/register", "confirm address": "/verify-email", invitation: "/invitations/accept", account: "/account", "GitHub App": "/setup/github", "from GitHub": "/setup/github/created", ...office, setup: "/setup" };
   const signedOut = ["sign-in", "sign-up", "confirm address", "invitation", "setup"];
-  let over = false;
+  const over = [];
   for (const [name, address] of Object.entries(pages)) {
     // Setup is the last page here: while it is open, sign-in leads to it.
     if (name === "setup") await ask(`/__fake/account`, { method: "POST", body: JSON.stringify({ setup: { open: true, mail_configured: true } }) });
@@ -64,10 +71,10 @@ try {
     // What stands in scripts is text until it is drawn.
     const elements = html.replace(/<script[^>]*>[^]*?<\/script>/g, "").match(/<[a-z]/g)?.length ?? 0;
     console.log(`${name}: ${bytes} bytes in ${files.size} files, document ${sent} bytes, ${elements} elements`);
-    over ||= bytes > (LIMITS[name] ?? (name === "setup" ? SETUP : signedOut.includes(name) ? SIGNED_OUT : LIMIT)) || (name in LIMITS && (sent > DOCUMENT.bytes || elements > DOCUMENT.elements));
+    if (bytes > (LIMITS[name] ?? (name === "setup" ? SETUP : signedOut.includes(name) ? SIGNED_OUT : LIMIT)) || (name in LIMITS && (sent > DOCUMENT.bytes || elements > DOCUMENT.elements))) over.push(name);
   }
-  if (over) {
-    console.error("over a limit");
+  if (over.length) {
+    console.error(`over a limit: ${over.join(", ")}`);
     process.exitCode = 1;
   }
 } finally {

@@ -80,10 +80,12 @@ export function job(n: number, name: string, state: JobState, start: number, mar
     state,
     terminal,
     failure_class: null,
+    skip_reason: state === "skipped" ? "dependency" : null,
     cancel_requested: false,
     attempt: marks.length > 1 ? attemptId(n) : null,
     log_state: marks.length > 1 ? (terminal ? "complete" : "pending") : null,
     fence: 1,
+    lost: [],
     outputs: {},
     lock_wait: null,
     timestamps: { ...NO_TIMES, queued_ms: at(0), leased_ms: at(1), preparing_ms: at(1), running_ms: at(2), finalizing_ms: at(3), terminal_ms: at(4) },
@@ -107,6 +109,8 @@ export function run(n: number, repo: string, state: RunState, created: number, o
   const repository = PLACES[repo]!;
   return {
     id: runId(n),
+    // Counted up, and the higher `n`, the older.
+    number: 900 - n,
     tenant: repository.tenant === "acme" ? "ten_1" : "ten_2",
     repo,
     repository,
@@ -434,6 +438,7 @@ export function world(now = Date.now()): World {
     me: {
       user: "usr_1",
       username: "dana",
+      display_name: "dana",
       email: "dana@example.test",
       email_verified: true,
       super_admin: false,

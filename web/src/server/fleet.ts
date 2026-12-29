@@ -13,10 +13,10 @@ import { scope } from "./scope";
 export async function readFleet(everywhere = false): Promise<Loaded<{ fleet: Fleet; about: About; platform: boolean; at: number }>> {
   const [{ all: tenants, chosen, narrow }, current] = await Promise.all([scope(), session()]);
   const platform = current.ok && current.value.me.super_admin;
-  const about: About = everywhere || platform ? { one: null, slugs: tenants.map(({ slug }) => slug) } : { one: narrow, slugs: chosen };
+  const about: About = everywhere || platform ? { one: null, slugs: tenants.map(({ slug }) => slug), platform } : { one: narrow, slugs: chosen };
   const at = Date.now();
   const [work, hosts, pools] = await Promise.all([
-    about.slugs.length ? readAggregate<Work>(workPath(FLEET_PARTS, about)).then(required) : null,
+    about.slugs.length || platform ? readAggregate<Work>(workPath(FLEET_PARTS, about)).then(required) : null,
     platform ? read<Hosts>("/api/v1/admin/workers") : null,
     platform ? read<Pools>("/api/v1/admin/pools") : null,
   ]);

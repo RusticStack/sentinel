@@ -726,6 +726,13 @@ pub fn jobs_text(run: &Value) -> String {
                 .map(|a| format!(" {a}"))
                 .unwrap_or_default()
         ));
+        for lost in job["lost"].as_array().into_iter().flatten() {
+            out.push_str(&format!(
+                "    ran again after a fault ({}) ended {}\n",
+                text(lost, "failure_class"),
+                text(lost, "attempt")
+            ));
+        }
         if let Some(hint) = job["failure"]["no_network"].as_str() {
             out.push_str(&format!("    {hint}\n"));
         }
@@ -754,6 +761,19 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 3, "{text}");
         assert_eq!(lines[1], "    This job had no network.");
+    }
+
+    #[test]
+    fn a_job_that_ran_again_by_itself_names_the_attempts_before() {
+        let run = serde_json::json!({ "jobs": [
+            { "name": "test", "state": "passed", "failure_class": null, "attempt": "att_2",
+              "lost": [{ "attempt": "att_1", "failure_class": "lease_expired" }] },
+        ] });
+        let text = jobs_text(&run);
+        assert!(
+            text.ends_with("    ran again after a fault (lease_expired) ended att_1\n"),
+            "{text}"
+        );
     }
 
     #[test]

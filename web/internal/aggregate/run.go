@@ -35,7 +35,6 @@ type runDocument struct {
 }
 
 type runDetails struct {
-	Pipeline  Raw           `json:"pipeline"`
 	Artifacts Raw           `json:"artifacts"`
 	Steps     []attemptPart `json:"steps"`
 	Caches    []attemptPart `json:"caches"`
@@ -53,18 +52,18 @@ type attemptPart struct {
 	Part    Raw    `json:"part"`
 }
 
-// Run answers with everything the run page shows beside the run itself.
-func (s *Server) Run(w http.ResponseWriter, r *http.Request) {
+// Details answers with everything the summary of a run shows beside the run and its plan.
+func (s *Server) Details(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	s.answer(w, r, func(read *reader) (any, *Fault) {
 		if !runID.MatchString(id) {
-			return nil, &Fault{http.StatusNotFound, "not_found", "There is no such run."}
+			return nil, noRun
 		}
-		return read.run(id)
+		return read.details(id)
 	})
 }
 
-func (r *reader) run(id string) (any, *Fault) {
+func (r *reader) details(id string) (any, *Fault) {
 	run, fault := get[runDocument](r, "/api/v1/runs/"+id)
 	if fault != nil {
 		return nil, fault
@@ -93,7 +92,6 @@ func (r *reader) run(id string) (any, *Fault) {
 	slug := url.QueryEscape(run.Repository.Tenant + "/" + run.Repository.Name)
 
 	var group sync.WaitGroup
-	group.Go(func() { out.Pipeline = r.raw("/api/v1/runs/" + id + "/pipeline") })
 	group.Go(func() { out.Artifacts = r.raw("/api/v1/runs/" + id + "/artifacts") })
 	group.Go(func() {
 		var of string

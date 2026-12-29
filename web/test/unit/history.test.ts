@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { RepositoryMatches } from "../../src/api/work.ts";
-import { around, covered, joined, searchPath } from "../../src/features/history/matches.ts";
+import { around, covered, foundSentence, joined, searchPath } from "../../src/features/history/matches.ts";
 import { changeOf, nanos } from "../../src/features/history/phases.ts";
 import { attemptOf, repositoryOf, textOf, windowOf } from "../../src/features/history/query.ts";
 
@@ -38,6 +38,8 @@ test("a search goes on where the last answer stopped", () => {
 });
 
 test("logs that could not be searched are named", () => {
+  assert.equal(foundSentence(found()), "No line found");
+  assert.equal(foundSentence(found({ complete: false })), "No line found yet");
   assert.equal(covered(found()), "Searched all 10 logs (1.0 KiB) of the newest 5 runs.");
   assert.match(covered(found({ complete: false, expired_attempts: 1 })), /^So far searched 9 logs .* 1 log could not be searched/);
 });
