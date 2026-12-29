@@ -835,9 +835,16 @@ fn a_job_of_any_size_starts_although_smaller_ones_keep_coming() {
     }
 }
 
-/// The path of a job that waits for one that takes hours is not kept all the time.
+/// The path of a job that waits for one that takes hours is not kept all the time, nor is it when a second one came later
+/// and would keep room in the pauses of the first.
 #[test]
-fn an_old_job_holds_a_worker_up_for_half_of_the_time() {
+fn old_jobs_hold_a_worker_up_for_half_of_the_time() {
+    for second in [false, true] {
+        old_jobs_hold_a_worker_up(second);
+    }
+}
+
+fn old_jobs_hold_a_worker_up(second: bool) {
     let f = fixture();
     let (other, other_repo) = other_tenant(&f, "beta");
     let w = worker(&f, f.pool, 8_000, 16 << 30, 20 << 30, &[], None, &[]);
@@ -858,12 +865,17 @@ fn an_old_job_holds_a_worker_up_for_half_of_the_time() {
         &single_job(7, "2GiB", "2GiB"),
         at(2_000),
     );
+    if second {
+        let repo = another_repo(&f, third, "second");
+        let job = single_job(7, "2GiB", "2GiB");
+        run(&f, third, repo, &job, at(2_000 + 2 * MINUTE - 1));
+    }
     let small = single_job(1, "1GiB", "1GiB");
     for (minute, starts) in [(3, false), (4, false), (5, true), (7, false), (10, true)] {
         let now = 2_000 + minute * MINUTE;
         let (_, job) = run(&f, other, other_repo, &small, at(now - 1_000));
         let offer = place(&f, w, f.pool, at(now));
-        assert_eq!(offer.is_some(), starts, "after {minute} minutes");
+        assert_eq!(offer.is_some(), starts, "after {minute} minutes, {second}");
         match offer {
             Some(offer) => finish(&f, w, &offer, at(now + 100)),
             None => cancel_job(&f, other, job[0], at(now + 100)),

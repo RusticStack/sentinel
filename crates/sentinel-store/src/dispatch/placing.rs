@@ -391,10 +391,11 @@ fn keeps_path(age_ms: i64) -> bool {
 /// The repositories with a waiting job in the order in which they are served, each with the path that jobs of it have to
 /// leave. A repository's oldest overdue job keeps one from the jobs behind it: those of its own repository, and those of
 /// repositories whose turn comes later. Whoever holds less goes before it all the same, so a long backlog has no more of
-/// the workers than its turns.
+/// the workers than its turns. Of several such jobs the oldest alone decides whether room is kept now: if each had its own
+/// spells, a few that came at different times would together keep a worker idle without a pause.
 struct Turns<'a> {
     left: std::slice::Iter<'a, Stream>,
-    path: Option<Path>,
+    oldest: Option<Path>,
 }
 
 struct Turn<'a> {
@@ -402,7 +403,7 @@ struct Turn<'a> {
     path: Option<Path>,
     /// A job of the repository waits for longer than [`PATIENCE_MS`] and could run here.
     overdue: Option<JobId>,
-    /// The path without that job's.
+    /// The oldest such job of the repositories before it.
     others: Option<Path>,
 }
 
@@ -410,7 +411,7 @@ impl<'a> Turns<'a> {
     fn new(streams: &'a [Stream]) -> Turns<'a> {
         Turns {
             left: streams.iter(),
-            path: None,
+            oldest: None,
         }
     }
 
@@ -426,23 +427,27 @@ impl<'a> Turns<'a> {
         let Some(stream) = self.left.next() else {
             return Ok(None);
         };
-        let others = self.path;
-        let mut oldest = None;
+        let others = self.oldest;
+        let mut own = None;
         if stream.key.queued <= fairness.overdue {
-            oldest = overdue(conn, worker, facts, size, fairness, stream, now)?;
+            own = overdue(conn, worker, facts, size, fairness, stream, now)?;
         }
-        let kept = oldest.filter(|path| keeps_path(now.0.saturating_sub(path.since - 1)));
-        self.path = [others, kept]
+        self.oldest = [others, own]
             .into_iter()
             .flatten()
             .min_by_key(|path| path.since);
         Ok(Some(Turn {
             stream,
-            path: self.path,
-            overdue: oldest.map(|path| path.job),
+            path: kept(self.oldest, now),
+            overdue: own.map(|path| path.job),
             others,
         }))
     }
+}
+
+/// The path of an overdue job while room is kept for it.
+fn kept(oldest: Option<Path>, now: UnixMillis) -> Option<Path> {
+    oldest.filter(|path| keeps_path(now.0.saturating_sub(path.since - 1)))
 }
 
 fn overdue(
@@ -915,8 +920,8 @@ impl Placement<'_, '_> {
                     Err(e) if e.is_row_specific() => {
                         crate::skipped::note_blob("jobs", job.as_bytes());
                         if turn.overdue == Some(job) {
-                            turn.path = turn.others;
-                            turns.path = turn.others;
+                            turn.path = kept(turn.others, self.now);
+                            turns.oldest = turn.others;
                         }
                     }
                     Err(e) => return Err(e),
