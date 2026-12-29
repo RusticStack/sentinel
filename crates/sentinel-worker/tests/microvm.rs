@@ -164,6 +164,26 @@ fn a_guest_may_change_its_system_and_the_owner_of_a_file() {
     vm.destroy().unwrap();
 }
 
+/// What `find -xdev`, `du -x` and tools that link instead of copy go by.
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn files_and_directories_of_a_guest_are_on_one_device() {
+    let setup = setup();
+    pull();
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (_, vm) = start(root.path(), &setup, workspace.path(), &[]);
+    let script = "mkdir q; echo x > q/f; echo x >> /etc/group; \
+                  stat -c '%d %n' / /etc /etc/passwd /etc/group /var /workspace q q/f";
+    let exit = vm.exec(&sh(script, 60), &[]).unwrap();
+    let said = text(&exit.stdout);
+    let mut devices: Vec<&str> = said.lines().filter_map(|l| l.split(' ').next()).collect();
+    assert_eq!(devices.len(), 8, "{said} {}", text(&exit.stderr));
+    devices.dedup();
+    assert_eq!(devices.len(), 1, "{said}");
+    vm.destroy().unwrap();
+}
+
 #[test]
 #[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn what_a_guest_writes_to_its_console_takes_no_disk_of_the_worker() {

@@ -226,12 +226,14 @@ fn boot() -> io::Result<()> {
     mount("/dev/vdb", "/scratch", "ext4", libc::MS_NOATIME, "")?;
     std::fs::create_dir_all("/scratch/upper")?;
     std::fs::create_dir_all("/scratch/work")?;
+    // Two file systems lie below it. Without `xino` a file would name another device than its directory, which programs take
+    // for the edge of a mount.
     mount(
         "overlay",
         JOB_ROOT,
         "overlay",
         0,
-        "lowerdir=/lower,upperdir=/scratch/upper,workdir=/scratch/work",
+        "lowerdir=/lower,upperdir=/scratch/upper,workdir=/scratch/work,xino=on",
     )?;
     let nodev = libc::MS_NOSUID | libc::MS_NODEV;
     mount("proc", "/job/proc", "proc", nodev | libc::MS_NOEXEC, "")?;
