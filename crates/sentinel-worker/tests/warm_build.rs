@@ -33,6 +33,8 @@ use sentinel_worker::{
 struct Recipe {
     digest: &'static str,
     pipeline: &'static str,
+    /// How long the job waits between its checkout and its caches.
+    hold: Duration,
 }
 
 const DIGEST: &str = "sha256:1716b3aa042d735f4566d14dc54e8037de9d69556e2d5dd58131d93a613d173d";
@@ -145,7 +147,7 @@ fn build(recipe: &Recipe, worker_dir: &Path, repo_dir: &Path, sha: &str, repo: R
         reuse_fresh: false,
         cache_budget_bytes: sentinel_cache::gc::DEFAULT_BUDGET_BYTES,
         mirrors: None,
-        prepare_hold: Duration::ZERO,
+        prepare_hold: recipe.hold,
         network: Network::None,
         runtime: isolation::runtime().unwrap_or_else(|| Runtime {
             overlays: podman::mounts_overlays(worker_dir),
@@ -213,6 +215,7 @@ fn a_cached_cargo_build_runs_the_program_the_sources_say() {
     let cargo = Recipe {
         digest: DIGEST,
         pipeline: PIPELINE,
+        hold: Duration::ZERO,
     };
     let run = |sha: &str| build(&cargo, &worker, &origin, sha, repo);
 
@@ -295,6 +298,7 @@ fn a_cached_go_test_is_run_again_when_anything_it_read_changed() {
     let go = Recipe {
         digest: GO_DIGEST,
         pipeline: GO_PIPELINE,
+        hold: Duration::ZERO,
     };
     let files = [
         ("go.mod", "module example.test/words\n\ngo 1.27\n"),
@@ -382,6 +386,7 @@ fn a_build_over_a_cache_is_the_build_of_the_sources_whatever_changed() {
     let make = Recipe {
         digest: GO_DIGEST,
         pipeline: MAKE_PIPELINE,
+        hold: Duration::ZERO,
     };
     let mut tree: BTreeMap<String, String> = ["a", "b", "d/x", "d/y", "d/e/z"]
         .into_iter()
@@ -448,4 +453,100 @@ fn a_build_over_a_cache_is_the_build_of_the_sources_whatever_changed() {
             "{history:#?}"
         );
     }
+}
+
+/// Cargo's output under the class whose files were never compared with the checkout.
+const CARGO_AS_DEPENDENCIES: &str = r#"
+schema: 1
+on: [push]
+jobs:
+  build:
+    image: docker.io/library/rust:1-alpine
+    resources: { cpu: 2, memory: 1GiB }
+    timeout: 10m
+    cache:
+      - { name: target, class: dependencies, key: "cc-${{ hash_files('Cargo.toml') }}", paths: [target] }
+    steps:
+      - { id: run, run: cargo run --offline }
+"#;
+
+const MAKE_AS_DEPENDENCIES: &str = r#"
+schema: 1
+on: [push]
+jobs:
+  build:
+    image: docker.io/library/golang:1.27.3-trixie
+    resources: { cpu: 1, memory: 512MiB }
+    timeout: 10m
+    cache:
+      - { name: out, class: dependencies, key: "out-1", paths: [out, /cache/abs] }
+    steps:
+      - { id: make, run: make -s && cat out/all /cache/abs/list }
+"#;
+
+/// The older commit is built while the newer one is already checked out, so what it leaves is younger than every
+/// source of the newer one.
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn output_of_a_build_that_ran_beside_the_checkout_does_not_hide_a_change() {
+    isolation::require();
+    const HOLD: Duration = Duration::from_secs(25);
+    let cargo = [
+        (".gitignore", "target/\n"),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+        ),
+        (
+            "Cargo.lock",
+            "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/main.rs", "fn main() { println!(\"says old\"); }\n"),
+    ];
+    let make = [
+        ("Makefile", MAKEFILE),
+        (".gitignore", "out/\n"),
+        ("src/a", "says old"),
+    ];
+    let cases: [(_, _, &[_], _); 3] = [
+        (
+            DIGEST,
+            CARGO_AS_DEPENDENCIES,
+            &cargo,
+            ("src/main.rs", "fn main() { println!(\"says new\"); }\n"),
+        ),
+        (
+            GO_DIGEST,
+            MAKE_AS_DEPENDENCIES,
+            &make,
+            ("src/a", "says new"),
+        ),
+        (GO_DIGEST, MAKE_PIPELINE, &make, ("src/a", "says new")),
+    ];
+    std::thread::scope(|scope| {
+        for (digest, pipeline, files, edit) in cases {
+            scope.spawn(move || {
+                let temp = tempfile::tempdir().unwrap();
+                let (origin, worker) = (temp.path().join("origin"), temp.path().join("worker"));
+                let repo = RepoId::new();
+                let recipe = |hold| Recipe {
+                    digest,
+                    pipeline,
+                    hold,
+                };
+                let old = commit(&origin, files);
+                let new = commit(&origin, &[edit]);
+                std::thread::scope(|scope| {
+                    let held = scope.spawn(|| build(&recipe(HOLD), &worker, &origin, &new, repo));
+                    let started = std::time::Instant::now();
+                    std::thread::sleep(Duration::from_secs(2));
+                    let first = build(&recipe(Duration::ZERO), &worker, &origin, &old, repo);
+                    assert!(started.elapsed() < HOLD, "the newer build did not wait");
+                    assert!(first.contains("says old"), "{first}");
+                    let second = held.join().unwrap();
+                    assert!(second.contains("says new"), "{pipeline}\n{second}");
+                });
+            });
+        }
+    });
 }
