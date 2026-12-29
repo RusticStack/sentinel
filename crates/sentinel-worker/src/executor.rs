@@ -3091,6 +3091,8 @@ impl Drop for ReapDone<'_> {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        // Its threads hold the images, and through them whoever is told of a failed pull.
+        self.prefetch.stop();
         for live in self.state().live.values() {
             live.cancel.store(true, Ordering::Release);
         }
@@ -3594,6 +3596,35 @@ mod bookkeeping_tests {
         let notices = notices.lock().unwrap();
         let failed = notices.iter().filter(|n| n.contains("WipeFailed")).count();
         assert!((2..=4).contains(&failed), "{failed}: {:?}", notices.first());
+    }
+
+    #[test]
+    fn an_executor_that_is_gone_leaves_no_thread_that_fetches_images() {
+        const SOON: Duration = Duration::from_secs(10);
+        let dir = tempfile::tempdir().unwrap();
+        let held = Arc::new(());
+        let inside = Arc::clone(&held);
+        let images = Images::with_download(move |_, _, _, _, _| {
+            let _ = &inside;
+            Ok(false)
+        });
+        let prefetch = crate::prefetch::Prefetcher::new(
+            images.clone(),
+            crate::prefetch::Bounds::default(),
+            crate::prefetch::PodmanProbe::new(),
+        );
+        let executor = Executor::assemble(
+            dir.path().to_path_buf(),
+            sentinel_core::WorkerId::new(),
+            images,
+            prefetch,
+            None,
+            Box::new(|_| {}),
+        );
+        executor.prefetch(&[format!("{}@{}", super::live::IMAGE, super::live::DIGEST)]);
+        assert!(Arc::strong_count(&held) > 1);
+        drop(executor);
+        super::live::eventually("the thread is gone", SOON, || Arc::strong_count(&held) == 1);
     }
 
     #[test]
