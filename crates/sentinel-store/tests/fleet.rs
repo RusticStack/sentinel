@@ -1857,6 +1857,37 @@ jobs:
 }
 
 #[test]
+fn a_linux_worker_with_windows_machines_takes_the_jobs_of_both_and_no_native_one() {
+    let f = fixture();
+    let both = Capabilities::OS_LINUX
+        .union(Capabilities::OS_WINDOWS)
+        .union(Capabilities::ISOLATION_CONTAINER)
+        .union(Capabilities::ISOLATION_MICROVM);
+    let w = runtime_worker(&f, both);
+    let job = |runs_on: &str| {
+        let line = format!("    runs_on: {{ {runs_on} }}\n");
+        run(&f, f.tenant, f.repo, &n_jobs(1, "1", &line), at(2_000)).1[0]
+    };
+    let taken = [
+        "os: windows",
+        "os: windows, isolation: microvm",
+        "os: linux, isolation: microvm",
+        "isolation: container",
+    ];
+    for runs_on in taken {
+        let job = job(runs_on);
+        assert_eq!(reason(&f, job, &[w]), WaitReason::Ready, "{runs_on}");
+        assert_eq!(place(&f, w, f.pool, at(3_000)).unwrap().job, job);
+    }
+    let native = job("os: windows, isolation: native");
+    assert!(place(&f, w, f.pool, at(3_000)).is_none());
+    assert_eq!(
+        reason(&f, native, &[w]).text(),
+        "no worker runs Windows without isolation; there is Linux in a container, Linux in a microVM and Windows in a microVM"
+    );
+}
+
+#[test]
 fn a_docker_job_waits_for_a_worker_that_can_give_it_an_engine_and_says_so() {
     let f = fixture();
     let docker = "    docker: true\n";

@@ -9,11 +9,13 @@ pub mod backup;
 pub mod bundle;
 pub mod checks;
 pub mod classes;
+pub mod cleanup;
 pub mod codec;
 pub mod dispatch;
 pub mod email;
 pub mod failures;
 pub mod feed;
+pub mod forecast;
 pub mod forge_repos;
 pub mod github_app;
 pub mod github_events;
@@ -758,9 +760,31 @@ impl Store {
         &self.writer.touched
     }
 
+    /// [`Store::read`] for what can take seconds: it is given up as soon as `unwanted` says that nobody waits for it, and then
+    /// fails like any broken read. Asked every few milliseconds, on this thread.
+    pub fn read_unless<T>(
+        &self,
+        unwanted: impl FnMut() -> bool + Send + 'static,
+        f: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
+        const STEPS: std::ffi::c_int = 100_000;
+        self.borrow(|conn| {
+            conn.progress_handler(STEPS, Some(unwanted))?;
+            // The connection goes on to others, also after a panic in `f`.
+            let conn = std::mem::DropGuard::new(conn, |conn| {
+                let _ = conn.progress_handler(STEPS, None::<fn() -> bool>);
+            });
+            f(&conn)
+        })
+    }
+
     pub fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let conn = self.admit()?;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&conn)));
+        self.borrow(|conn| f(conn))
+    }
+
+    fn borrow<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        let mut conn = self.admit()?;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut conn)));
         self.readers
             .lock()
             .unwrap_or_else(|p| p.into_inner())

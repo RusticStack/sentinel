@@ -144,6 +144,7 @@ fn select(config: &WorkerConfig, setup: Option<&Setup>) -> Result<Selection, Err
         virtualization,
         absent.as_ref(),
         microvm_ready,
+        false,
     )
     .map_err(Error::config)?;
     tracing::info!(

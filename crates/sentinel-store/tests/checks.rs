@@ -879,6 +879,7 @@ fn a_required_check_is_not_satisfied_by_what_nothing_tested() {
     for (n, reason, help) in [
         (1, "fork_pr", "push its branch to this repository"),
         (2, "merge_unavailable", "resolve the conflict"),
+        (7, "merge_unanswered", "GitHub did not say in time"),
     ] {
         let (conclusion, title, summary) = conclusion(n, reason).unwrap();
         assert_eq!(

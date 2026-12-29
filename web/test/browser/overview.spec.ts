@@ -197,6 +197,14 @@ test("the overview and the queue hold with awkward data", async ({ page, fake })
   expect(found).toEqual([]);
 });
 
+test("a machine without work of the reader's is not called idle to a member, for it may be busy for others", async ({ page, fake }) => {
+  await fake("me", { super_admin: false });
+  await page.goto("/");
+  const workers = page.locator("main").getByRole("region", { name: "Workers" });
+  await expect(workers.getByRole("listitem").first()).toBeVisible();
+  await expect(workers.getByText("Idle", { exact: true })).toHaveCount(0);
+});
+
 test("somebody who may only read is offered no new run", async ({ page, fake }) => {
   await page.goto("/");
   await expect(page.getByRole("button", { name: "Run failed jobs again" })).toBeVisible();

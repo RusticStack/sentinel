@@ -25,11 +25,10 @@ const SECTIONS: { label: string; section: OrganizationSection; for: "all" | "ope
 ];
 
 /** Why nobody is invited by email here, or null where people are. */
-export async function uninvited(slug: string): Promise<"personal" | "github" | "installed" | null> {
+export async function uninvited(slug: string): Promise<"personal" | "github" | null> {
   const found = await organization(slug);
   if (!found.ok || found.value.kind === "personal") return "personal";
-  if (found.value.membership === "github") return "github";
-  return found.value.github_installation ? "installed" : null;
+  return found.value.membership === "github" ? "github" : null;
 }
 
 export const invitationsOf = cache((slug: string) => read<Invitations>(`${tenantPath(slug)}/invitations`));

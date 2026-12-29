@@ -19,6 +19,9 @@ import type {
   Share,
   PlatformSettings,
   PlatformStorage,
+  CleanupPreview,
+  StorageOfRepositories,
+  StorageUsers,
   PlatformTenant,
   Pool,
   RepositoryGrants,
@@ -38,6 +41,7 @@ import { createFrom, installationRoute, type Reply, sourceRoute, type Sources, s
 import type { Workflows } from "../../src/api/sources.ts";
 import type { Grant } from "../../src/api/types.ts";
 import type { Comparison, Durations, FlakyTests, JobDurations, QueuedJob, RepositoryMatch, RepositorySync, Sample, Sync, Worker, WorkerJob } from "../../src/api/work.ts";
+import { CODE, PASSWORD } from "./account.ts";
 import { attemptId, FAILED, FAILED_ATTEMPT, jobId, LIVE, PASSED, runId, type World } from "./data.ts";
 import { comparisonOf, durationsOf } from "./history.ts";
 import { hostOf, ownPart, wholeWorker } from "./reads.ts";
@@ -284,6 +288,10 @@ export function office(now = Date.now()): Office {
     },
     given: { app: [{ user: BOT, access: ["read", "run"] }] },
     storage: {
+      cleanups: [
+        { id: id("cln", 1), kind: "logs", repo: null, before_ms: now - 41 * DAY, by: { name: "Dana Okafor", platform: false }, created_ms: now - 11 * DAY, starts_ms: now - 11 * DAY + 600_000, state: "done", items: 1840, bytes: 5.1 * GIB, ended_ms: now - 11 * DAY + 660_000 },
+        { id: id("cln", 2), kind: "artifacts", repo: "app", before_ms: now - 70 * DAY, by: { name: null, platform: true }, created_ms: now - 40 * DAY, starts_ms: now - 40 * DAY + 600_000, state: "called_off", items: 0, bytes: 0, ended_ms: now - 40 * DAY + 120_000 },
+      ],
       usage: { object_bytes: 61.4 * GIB, log_bytes: 9.2 * GIB },
       classes,
       policy: NOTHING_SET,
@@ -297,9 +305,9 @@ export function office(now = Date.now()): Office {
       expiring: { window_ms: 7 * DAY, artifact_bytes: 4.2 * GIB, artifacts: 18, log_bytes: 0.8 * GIB, logs: 211, soonest: [{ id: "artf_2", name: "browser-traces", class: "report", repo: "storefront-web", bytes: 1.1 * GIB, expires_ms: now + 3 * DAY, pinned: false }] },
       notice: null,
       repos: [
-        { id: "repo_app", name: "app", usage: { artifact_bytes: 40 * GIB, log_bytes: 7 * GIB }, policy: { ...NOTHING_SET, quota_bytes: 50 * GIB }, effective: limits({ repo_quota_bytes: 50 * GIB }) },
-        { id: "repo_web", name: "storefront-web", usage: { artifact_bytes: 21 * GIB, log_bytes: 2 * GIB }, policy: NOTHING_SET, effective: limits() },
-        { id: "repo_infra", name: "infrastructure", usage: { artifact_bytes: 0, log_bytes: 0.2 * GIB }, policy: NOTHING_SET, effective: limits() },
+        { id: "repo_app", name: "app", usage: { artifact_bytes: 40 * GIB, log_bytes: 7 * GIB, shared_cache_bytes: 6.2 * GIB }, policy: { ...NOTHING_SET, quota_bytes: 50 * GIB }, effective: limits({ repo_quota_bytes: 50 * GIB }) },
+        { id: "repo_web", name: "storefront-web", usage: { artifact_bytes: 21 * GIB, log_bytes: 2 * GIB, shared_cache_bytes: 1.9 * GIB }, policy: NOTHING_SET, effective: limits() },
+        { id: "repo_infra", name: "infrastructure", usage: { artifact_bytes: 0, log_bytes: 0.2 * GIB, shared_cache_bytes: 0 }, policy: NOTHING_SET, effective: limits() },
       ],
     },
     runner: { enabled: false, classes: ["sentinel-4vcpu-ubuntu-2404", "sentinel-8vcpu-ubuntu-2404-arm"], missing: [] },
@@ -344,7 +352,10 @@ export function office(now = Date.now()): Office {
       admission_open: true,
       inflight_bytes: 0,
       watermarks: { reserve_bytes: 5 * GIB, configured_reserve_bytes: 5 * GIB, low_watermark_bytes: 20 * GIB, high_watermark_bytes: 30 * GIB, log_floor_bytes: 2 * GIB },
+      forecast: { full_ms: now + 41.5 * DAY, bytes_per_day: 28 * GIB, since_ms: now - 7 * DAY },
       stored_bytes: 414 * GIB,
+      classes: { ...classes, artifacts: 352 * GIB, uploads: 0.6 * GIB, logs: 61.4 * GIB, remote_cache: 38 * GIB, worker_cache: 0 },
+      backups: { bytes: 96 * GIB, same_disk: false },
       removed: { artifacts: 1204, logs: 8810, objects: 9022, bytes: 188 * GIB },
       quota_bytes: 0,
       tenant_quota_bytes: 100 * GIB,
@@ -358,7 +369,7 @@ export function office(now = Date.now()): Office {
     },
     backups: {
       configured: true,
-      scheduler: { target: "/mnt/backup/sentinel", interval_secs: 21_600, keep: 14, running: false, last_success_ms: now - 3 * HOUR, last_backup: { id: "2026-12-24T0600Z", took_ms: 41_000, metadata_bytes: 1.4 * GIB, objects: 48_112, objects_copied: 611, object_bytes_copied: 3.1 * GIB, objects_corrupt: 0, objects_missing: 0, log_bytes_copied: 0.2 * GIB, target_open_to_others: false }, last_failure_ms: null, last_failure: null },
+      scheduler: { target: "/mnt/backup/sentinel", interval_secs: 21_600, keep: 14, running: false, stored_bytes: 96 * GIB, same_disk: false, last_success_ms: now - 3 * HOUR, last_backup: { id: "2026-12-24T0600Z", took_ms: 41_000, metadata_bytes: 1.4 * GIB, objects: 48_112, objects_copied: 611, object_bytes_copied: 3.1 * GIB, objects_corrupt: 0, objects_missing: 0, log_bytes_copied: 0.2 * GIB, target_open_to_others: false }, last_failure_ms: null, last_failure: null },
       backups: [0, 1, 2].map((n) => ({ id: `2026-12-2${4 - n}T0600Z`, started_ms: now - (3 + n * 6) * HOUR, took_ms: 41_000 + n * 900, schema: 1, version: "0.2.0", metadata_bytes: 1.4 * GIB, objects: 48_112 - n * 400, key_required: true, key_ids: [1] })),
     },
     audit: Array.from({ length: 70 }, (_, i) => ({
@@ -508,6 +519,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (b === "github" && c !== "installation-url") return !admin ? denied() : a !== "acme" ? ok({ installations: [], repositories: [], truncated: false }) : answer(installationRoute(it.sources, state.repositories[a]!, method, c, d, query, body));
     if (b === "secrets" || b === "secret-bindings") return secrets();
     if (!admin) return denied();
+    if (b === "storage" && c === "cleanups") return cleanups(d, false);
     if (b === "storage") return ok(it.storage);
     if (b === "audit") return page(it.activity);
     if (b === "members" && d === "access") {
@@ -676,6 +688,35 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     return ok({ tenant: "ten_1", secret: list.find(({ name }) => name === c) });
   }
 
+  function cleanups(which: string, forPlatform: boolean): boolean {
+    const { storage } = it;
+    const { password, mfa } = state.account.security;
+    if (method === "DELETE") {
+      const open = storage.cleanups.find((each) => each.id === which);
+      if (!open) return missing();
+      Object.assign(open, { state: "called_off", ended_ms: now });
+      return ok({ called_off: true });
+    }
+    if (method === "GET") {
+      const days = Number(query.get("older_than_days"));
+      const kind = query.get("kind") as "logs" | "artifacts";
+      const share = 20 / (days + 20);
+      const repos = storage.repos
+        .filter(({ name }) => !query.get("repo") || name === query.get("repo"))
+        .map(({ name, usage }) => ({ name, items: Math.round(410 * share), bytes: Math.round((kind === "logs" ? usage.log_bytes : usage.artifact_bytes) * share) }))
+        .filter((each) => each.bytes && days < 1000);
+      const items = repos.reduce((sum, each) => sum + each.items, 0);
+      return ok({ kind, before_ms: now - days * DAY, items, bytes: repos.reduce((sum, each) => sum + each.bytes, 0), runs: Math.ceil(items / 3), pinned: kind === "artifacts" ? 1 : 0, oldest_ms: items ? now - 90 * DAY : null, newest_ms: items ? now - days * DAY : null, repos, more_repos: 0 } satisfies CleanupPreview);
+    }
+    if (body.confirm !== (body.repo ?? a) && body.confirm !== (body.repo ?? b)) return invalid("confirm must be the name of what is cleaned up");
+    if (!password && !mfa.enrolled) return refuse(403, "forbidden", "step-up required", { step_up: true }), true;
+    if (password && body.password !== PASSWORD) return refuse(403, "forbidden", "that password was not accepted", { reason: "wrong_password" }), true;
+    if (mfa.enrolled && body.code !== CODE) return refuse(403, "forbidden", "that code was not accepted", { reason: "wrong_code" }), true;
+    const made = { id: id("cln", 10 + storage.cleanups.length), kind: body.kind, repo: body.repo ?? null, before_ms: body.before_ms, by: { name: state.me.display_name, platform: forPlatform }, created_ms: now, starts_ms: now + 600_000, state: "open" as const, items: 0, bytes: 0, ended_ms: null };
+    storage.cleanups.unshift(made);
+    return ok({ id: made.id, starts_ms: made.starts_ms });
+  }
+
   function platform(): boolean {
     if (a === "tenants") {
       if (!b && method === "GET") return ok({ tenants: it.tenants, next: null });
@@ -689,6 +730,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       }
       const tenant = it.tenants.find(({ slug }) => slug === b);
       if (!tenant) return missing();
+      if (c === "storage" && d === "cleanups") return cleanups(e, true);
       if (c === "storage") {
         it.storage.policy = policyOf(body);
         it.storage.effective = { ...it.storage.effective, tenant_quota_bytes: body.quota_bytes ?? 100 * GIB };
@@ -715,6 +757,14 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       return ok(shown());
     }
     if (a === "policy") return change ? ok((it.policy = body)) : ok(it.policy);
+    if (a === "storage" && b === "usage") {
+      const of = query.get("tenant");
+      if (of) return ok({ repos: it.storage.repos.map(({ id, name, usage }) => ({ id, name, logs: usage.log_bytes, artifacts: usage.artifact_bytes, shared_cache: usage.shared_cache_bytes })), cleanups: it.storage.cleanups } satisfies StorageOfRepositories);
+      const users = it.tenants
+        .filter(({ usage_bytes }) => usage_bytes)
+        .map(({ id, slug, kind, active, usage_bytes }) => ({ id, slug, kind, active, logs: usage_bytes * 0.13, artifacts: usage_bytes * 0.87, uploads: 0, shared_cache: usage_bytes * 0.09 }));
+      return ok({ more: 0, tenants: users.sort((x, y) => y.artifacts - x.artifacts) } satisfies StorageUsers);
+    }
     if (a === "storage") return ok(it.platformStorage);
     if (a === "backups") {
       if (change) it.backups.scheduler!.running = true;
@@ -838,6 +888,8 @@ interface Arrangement {
   enroll?: Enrollment["state"] | "unfit";
   /** With one processor and 2 GiB of memory. */
   tiny?: boolean;
+  /** Whole days until the controller's disk is full. */
+  full?: number;
   /** The machine of the newest enrollment got its first job, which runs or has passed. */
   first?: "running" | "passed";
   set?: Partial<Office>;
@@ -856,6 +908,7 @@ export function arrange(state: World, it: Office, input: Arrangement) {
   if (input.outside) state.tenants = state.tenants.filter(({ slug }) => slug !== "acme");
   if (input.everything) everything(it);
   if (input.set) Object.assign(it, input.set);
+  if (input.full) it.platformStorage.forecast!.full_ms = Date.now() + (input.full + 0.5) * DAY;
   if (input.first) {
     const from_ms = Date.now() - 41_000;
     it.ran[id("wrk", 9)] = [{ attempt: attemptId(1), job: id("job", 1), name: "build", run: LIVE, repository: { tenant: "acme", name: "app" }, state: input.first, cpu_millis: 4000, memory_bytes: 8 * GIB, from_ms, to_ms: input.first === "passed" ? from_ms + 38_000 : null }];

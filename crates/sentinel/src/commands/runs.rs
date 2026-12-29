@@ -98,17 +98,28 @@ pub(super) fn status(client: &Client, output: Output, run: &str) -> Result<(), E
             text(&view, "id"),
             text(&view, "state"),
             jobs_and_stakes_text(&view, open.as_ref()),
-            on_github_text(&view)
+            on_github_text(&view, sentinel_core::UnixMillis::now())
         )
     });
     Ok(())
 }
 
+/// After a day we no longer say that a check goes on. GitHub ends a job on its own machines after 6 hours. One on a
+/// machine of somebody's own may take 5 days, and until its end is heard that is not known either.
+const CHECK_MISSED_MS: i64 = 24 * 60 * 60 * 1000;
+
 /// How many checks of others ended how, in GitHub's words. They are not part of the run's state.
-fn on_github_text(run: &serde_json::Value) -> String {
+fn on_github_text(run: &serde_json::Value, now: sentinel_core::UnixMillis) -> String {
     let mut ends = std::collections::BTreeMap::new();
     for check in run["on_github"].as_array().into_iter().flatten() {
-        let end = check["conclusion"].as_str().unwrap_or("no result yet");
+        let open = check["started_ms"]
+            .as_i64()
+            .is_some_and(|started| now.0.saturating_sub(started) < CHECK_MISSED_MS);
+        let end = check["conclusion"].as_str().unwrap_or(if open {
+            "no result yet"
+        } else {
+            "not known"
+        });
         *ends.entry(end.replace('_', " ")).or_insert(0usize) += 1;
     }
     if ends.is_empty() {
@@ -394,14 +405,19 @@ mod tests {
 
     #[test]
     fn what_others_say_on_github_is_one_line_and_a_missing_result_is_no_success() {
-        let check = |conclusion: Option<&str>| serde_json::json!({ "conclusion": conclusion });
+        let check = |conclusion: Option<&str>, started: i64| serde_json::json!({ "conclusion": conclusion, "started_ms": started });
+        let now = sentinel_core::UnixMillis(10 * CHECK_MISSED_MS);
         let run = serde_json::json!({ "on_github": [
-            check(Some("success")), check(None), check(Some("timed_out")), check(Some("success")),
+            check(Some("success"), 1), check(None, now.0 - CHECK_MISSED_MS + 1), check(None, now.0 - CHECK_MISSED_MS),
+            check(Some("timed_out"), 1), check(Some("success"), 1),
         ]});
         assert_eq!(
-            on_github_text(&run),
-            "also on GitHub: 1 no result yet, 2 success, 1 timed out\n"
+            on_github_text(&run, now),
+            "also on GitHub: 1 no result yet, 1 not known, 2 success, 1 timed out\n"
         );
-        assert_eq!(on_github_text(&serde_json::json!({ "on_github": [] })), "");
+        assert_eq!(
+            on_github_text(&serde_json::json!({ "on_github": [] }), now),
+            ""
+        );
     }
 }

@@ -136,6 +136,11 @@ const READS: &[(&str, &str, &str)] = &[
         "/tenants/acme/secret-bindings?repo={repository}",
     ),
     ("administration", "Storage", "/tenants/acme/storage"),
+    (
+        "administration",
+        "CleanupPreview",
+        "/tenants/acme/storage/cleanups?kind=logs&older_than_days=1",
+    ),
     ("administration", "RunnerMode", "/tenants/acme/runner-mode"),
     ("administration", "OrganizationAudit", "/tenants/acme/audit"),
     ("administration", "PlatformTenants", "/admin/tenants"),
@@ -145,6 +150,12 @@ const READS: &[(&str, &str, &str)] = &[
     ("administration", "Hosts", "/admin/workers"),
     ("administration", "Enrollments", "/admin/worker-enrollments"),
     ("administration", "PlatformStorage", "/admin/storage"),
+    ("administration", "StorageUsers", "/admin/storage/usage"),
+    (
+        "administration",
+        "StorageOfRepositories",
+        "/admin/storage/usage?tenant=acme",
+    ),
     ("administration", "Backups", "/admin/backups"),
     ("administration", "PlatformAudit", "/admin/audit?limit=5"),
     (
@@ -277,6 +288,21 @@ impl World {
                         'https://github.com/account/widget/actions/runs/1/job/2', ?2
                      FROM runs r LEFT JOIN run_provenance p ON p.run_id = r.id WHERE r.id = ?1",
                     (shown.as_bytes(), now),
+                )?;
+                sentinel_store::cleanup::request(
+                    tx,
+                    &sentinel_store::registration::Authority::HostLocal,
+                    sentinel_store::cleanup::Asker {
+                        user: None,
+                        platform: true,
+                    },
+                    &sentinel_store::cleanup::Scope {
+                        tenant,
+                        repo: Some(web),
+                        kind: sentinel_store::cleanup::Kind::Logs,
+                        before: UnixMillis(now - 2 * 86_400_000),
+                    },
+                    UnixMillis(now),
                 )?;
                 Ok(())
             })

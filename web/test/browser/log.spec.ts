@@ -108,7 +108,7 @@ test("a log without its end, with a gap, or past its time says which", async ({ 
   await expect(page.getByText("Some of it was lost")).toBeVisible();
   await expect(log(page).getByText("Frames 10 to 13 were lost")).toBeVisible();
   await page.goto(`/runs/${runId(63)}?attempt=${attemptId(631)}`);
-  await expect(page.getByText("This log was removed")).toBeVisible();
+  await expect(page.getByText("This log was deleted")).toBeVisible();
 });
 
 test("a hidden log lets go of the controller and goes on when it is seen again", async ({ page, fake }) => {
@@ -323,6 +323,7 @@ test("a folded step keeps its place, and wrapping keeps the line that is read", 
 test("a log takes the whole window, and nothing under it is reached", async ({ page }) => {
   await page.goto(`/runs/${PASSED}?attempt=${BULK_ATTEMPT}&seq=1200`);
   await expect(log(page).locator("[aria-current]")).toBeInViewport();
+  await listening(page, '[aria-label="Full screen"]');
   await page.keyboard.press("z");
   const window = page.viewportSize()!;
   await expect.poll(async () => (await page.getByRole("toolbar", { name: "Log" }).boundingBox())).toMatchObject({ x: 0, y: 0, width: window.width });

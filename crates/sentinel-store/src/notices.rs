@@ -188,7 +188,7 @@ fn recipients(conn: &Connection, tenant: TenantId) -> Result<Vec<String>> {
     Ok(out)
 }
 
-fn bytes_text(bytes: u64) -> String {
+pub(crate) fn bytes_text(bytes: u64) -> String {
     for (unit, scale) in [("GiB", 1u64 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)] {
         if bytes >= scale {
             return format!("{} {unit}", bytes / scale);

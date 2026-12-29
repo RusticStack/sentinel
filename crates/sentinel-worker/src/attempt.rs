@@ -107,14 +107,22 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    /// The executor for a job: the isolation it states, else the worker's default (a container when unset).
-    pub fn for_job(&self, stated: Option<sentinel_pipeline::schema::Isolation>) -> Isolation {
-        match stated {
-            Some(sentinel_pipeline::schema::Isolation::Microvm) => Isolation::Microvm,
-            Some(sentinel_pipeline::schema::Isolation::Container) => Isolation::Container,
-            Some(sentinel_pipeline::schema::Isolation::Native) | None => {
-                self.default.unwrap_or(Isolation::Container)
-            }
+    /// The executor for a job: the isolation it states, else the worker's default (a container when unset). A Windows
+    /// job is refused: in a Linux sandbox its commands could pass without having run on Windows.
+    pub fn for_job(&self, runs_on: &sentinel_pipeline::schema::RunsOn) -> Result<Isolation> {
+        use sentinel_pipeline::schema::{Isolation as Stated, Os};
+        if runs_on.os == Some(Os::Windows) {
+            return Err(Error::Preparation(
+                "this worker has no Windows machines".into(),
+            ));
+        }
+        match runs_on.isolation {
+            Some(Stated::Microvm) => Ok(Isolation::Microvm),
+            Some(Stated::Container) => Ok(Isolation::Container),
+            Some(Stated::Native) => Err(Error::Preparation(
+                "this worker runs no job without isolation".into(),
+            )),
+            None => Ok(self.default.unwrap_or(Isolation::Container)),
         }
     }
 }
@@ -987,7 +995,7 @@ fn prepare(
     let (with_submodules, lfs) = (compiled.spec.submodules.is_some(), compiled.spec.lfs);
     let resources = compiled.spec.resources;
     let timeout_secs = compiled.spec.timeout_secs;
-    let stated_isolation = compiled.spec.runs_on.isolation;
+    let isolation = job.runtime.for_job(&compiled.spec.runs_on)?;
     let docker = compiled.spec.docker;
     let workspace = Workspace::create(root, job.attempt)?;
     let secret_directory = if job.secret_bundle.is_empty() {
@@ -1216,7 +1224,6 @@ fn prepare(
         checked_out.and(pulled)?;
         services_pulled?;
         take_handoffs(job, report, workspace.path(), cancel)?;
-        let isolation = job.runtime.for_job(stated_isolation);
         if services.is_some() && !matches!(isolation, Isolation::Container) {
             return Err(Error::Preparation(
                 "services run beside a job in a container only".into(),
@@ -2880,6 +2887,33 @@ mod tests {
     use sentinel_protocol::cache::Trust;
 
     use super::*;
+
+    #[test]
+    fn a_windows_job_never_falls_back_to_a_linux_sandbox() {
+        use sentinel_pipeline::schema::{Isolation as Stated, Os, RunsOn};
+
+        let runtime = Runtime {
+            default: Some(Isolation::Microvm),
+            ..Runtime::default()
+        };
+        let chosen = |os, isolation| {
+            runtime.for_job(&RunsOn {
+                os,
+                isolation,
+                ..RunsOn::default()
+            })
+        };
+        for isolation in [None, Some(Stated::Microvm), Some(Stated::Native)] {
+            let error = chosen(Some(Os::Windows), isolation).unwrap_err();
+            assert!(error.to_string().contains("Windows"), "{error}");
+        }
+        assert!(chosen(None, Some(Stated::Native)).is_err());
+        assert_eq!(chosen(Some(Os::Linux), None).unwrap(), Isolation::Microvm);
+        assert_eq!(
+            chosen(None, Some(Stated::Container)).unwrap(),
+            Isolation::Container
+        );
+    }
 
     #[test]
     fn delivered_env_and_files_live_outside_workspace_and_are_removed_after_step() {

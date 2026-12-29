@@ -50,7 +50,7 @@ The organization then sees machines of exactly that size. Its jobs are placed wi
 
 **In what the controller does for all**
 
-- Other people may have root on a machine of the pool. An administrator of the organization sees [which ones](workers.md#a-machine-where-others-have-root) on the workers page.
+- Other people may have root on a machine of the pool. Its members see [which ones](workers.md#a-machine-where-others-have-root) on the workers page.
 - Names are used once in a deployment. Only platform administrators create organizations, pools and workers, so nobody else is told that one is taken. The organization reads the names of its own pools and machines: do not call them after a customer, nor "shared".
 - When the controller's disk is short, placement stops and uploads are refused for everybody.
 - When too many requests, streams or messages wait at once, the controller answers "busy" or offers a link instead of a mail.

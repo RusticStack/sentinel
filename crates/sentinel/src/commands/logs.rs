@@ -355,8 +355,19 @@ struct End {
     /// All that was asked for is there.
     complete: bool,
     expired: bool,
+    /// Who had it deleted; null when its time was over.
+    deleted_by: Value,
     gaps: Value,
     after: u64,
+}
+
+fn gone(by: &Value) -> String {
+    match (by["name"].as_str(), by["platform"] == true) {
+        _ if by.is_null() => "this log was deleted because its time was over".into(),
+        (Some(name), _) => format!("this log was deleted by {name}"),
+        (None, true) => "this log was deleted by an administrator of the platform".into(),
+        (None, false) => "this log was deleted by somebody who has left".into(),
+    }
 }
 
 impl End {
@@ -368,7 +379,7 @@ impl End {
             );
         }
         if self.expired {
-            eprintln!("[sentinel: this log was removed because its storage time was over]");
+            eprintln!("[sentinel: {}]", gone(&self.deleted_by));
         } else if !self.complete {
             let hint = if may_follow {
                 "; use --follow to wait for the rest"
@@ -465,6 +476,7 @@ impl<'a> Log<'a> {
                 return Ok(End {
                     complete: complete && !capped,
                     expired: page["expired_ms"].is_i64(),
+                    deleted_by: page["deleted_by"].clone(),
                     gaps: page["gaps"].clone(),
                     after,
                 });

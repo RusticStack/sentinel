@@ -9,6 +9,7 @@ import { buttonVariants } from "@/components/ui/button";
 import { TriangleAlertIcon } from "@/components/ui/icons";
 import { Link } from "@/components/ui/link";
 import { OrganizationPage } from "@/features/organization/page";
+import { CleanUp } from "@/features/storage/clean-up";
 import { LimitsForm } from "@/features/storage/limits-form";
 import { Parts, StorageByRepository } from "@/features/storage/repositories";
 import { Trend } from "@/features/storage/trend";
@@ -96,7 +97,7 @@ async function OfRepository({ slug, name }: { slug: string; name: string }) {
 }
 
 async function OfAll({ slug }: { slug: string }) {
-  const { platform } = await standing(slug);
+  const { platform, outside } = await standing(slug);
   const [storage, defaults, found] = await Promise.all([
     storageOf(slug).then(required),
     // Only the platform sets an organization's own limits, and only it can read what they fall back to.
@@ -124,7 +125,10 @@ async function OfAll({ slug }: { slug: string }) {
             <Section title="Repositories" aside={value.repos.length ? <Parts /> : null}>
               {value.repos.length ? <StorageByRepository slug={slug} repos={value.repos} /> : <p className="px-(--gutter) pb-5 text-muted-foreground">There is no repository yet.</p>}
             </Section>
-            <Section title={`Limits of ${slug}`} className="border-t-0!">
+            <Section title="Clean up" className="border-t-0!">
+              <CleanUp slug={slug} path={`${outside ? `/api/v1/admin/tenants/${encodeURIComponent(slug)}` : tenantPath(slug)}/storage/cleanups`} platform={outside} repositories={value.repos.map(({ name }) => name)} cleanups={value.cleanups} />
+            </Section>
+            <Section title={`Limits of ${slug}`}>
               {defaults ? (
                 <Load of={defaults} what="the platform's own limits">
                   {(all) => <LimitsForm key={JSON.stringify(value.policy)} path={`/api/v1/admin/tenants/${encodeURIComponent(slug)}/storage`} subject={slug} policy={value.policy} above={limitsOf(all, personal)} effective={value.effective} />}

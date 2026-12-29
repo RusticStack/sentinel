@@ -254,6 +254,32 @@ test("Git servers and runner labels are added and removed one by one", async ({ 
   expect((await fake("changes")).at(-1).body.runners.classes.at(-1)).toBe("sentinel-16vcpu-ubuntu-2404");
 });
 
+test("what takes the space is listed by organization, and each opens its repositories", async ({ page }) => {
+  await page.goto("/platform/storage");
+  const users = page.getByRole("table", { name: "Organizations by what they take" });
+  await expect(users.getByRole("row").nth(1)).toContainText("research");
+  await expect(page.getByText(/96 GiB, on another disk/)).toBeVisible();
+  await users.getByRole("link", { name: "acme" }).click();
+  await expect(page.getByRole("heading", { name: "Storage of acme" })).toBeVisible();
+  const repositories = page.getByRole("table", { name: "Repositories of acme by what they take" });
+  await expect(repositories.getByRole("row").nth(1)).toContainText(/app.*53 GiB.*40 GiB.*7(\.0)? GiB.*6\.2 GiB/);
+  await page.getByRole("link", { name: "All organizations" }).click();
+  await expect(users).toBeVisible();
+});
+
+test("a disk that will soon be full is said in time, on the first page of the platform too", async ({ page, fake }) => {
+  await page.goto("/platform/storage");
+  await expect(page.getByText(/At the present rate it is full in 41 days\./)).toBeVisible();
+  await expect(page.getByRole("note")).toBeHidden();
+  await fake("office", { full: 5 });
+  await page.goto("/platform");
+  const note = page.getByRole("note");
+  await expect(note).toContainText("The controller's disk is full in 5 days at the present rate");
+  await note.getByRole("link", { name: "See what takes the space" }).click();
+  await expect(page.getByRole("heading", { name: "Storage and backups" })).toBeVisible();
+  await expect(note).toContainText("Open an organization below");
+});
+
 test("storage, backups and the audit", async ({ page, fake }) => {
   await page.goto("/platform/storage");
   await expect(page.getByRole("meter", { name: "Disk of the controller" })).toHaveAttribute("aria-valuetext", /of 1\.8 TiB used$/);
@@ -269,6 +295,8 @@ test("storage, backups and the audit", async ({ page, fake }) => {
     ["/registration", "/admin/policy", "the registration policy"],
     ["/pools", "/admin/pools", "the pools"],
     ["/storage", "/admin/storage", "the controller's disk"],
+    ["/storage", "/admin/storage/usage", "what takes the space"],
+    ["/storage?organization=acme", "/admin/storage/usage", "the storage of acme"],
     ["/storage", "/admin/backups", "the backups"],
     ["/storage", "/admin/settings", "the limits"],
     ["/servers", "/admin/settings", "the settings"],

@@ -1181,6 +1181,24 @@ pub struct Pruned {
     pub objects: u64,
     pub manifests: u64,
     pub log_files: u64,
+    /// What the target holds afterwards.
+    pub kept_bytes: u64,
+}
+
+fn tree_bytes(dir: &Path) -> u64 {
+    let Ok(read) = fs::read_dir(dir) else {
+        return 0;
+    };
+    read.flatten()
+        .filter_map(|entry| Some((entry.metadata().ok()?, entry)))
+        .map(|(meta, entry)| {
+            if meta.is_dir() {
+                tree_bytes(&entry.path())
+            } else {
+                meta.len()
+            }
+        })
+        .sum()
 }
 
 pub fn prune(target: &Path, keep: usize) -> Result<Pruned> {
@@ -1204,6 +1222,7 @@ pub fn prune(target: &Path, keep: usize) -> Result<Pruned> {
     let mut manifests = HashSet::new();
     let mut attempts = HashSet::new();
     for id in kept {
+        out.kept_bytes += tree_bytes(&target.join(id));
         let snapshot = open_snapshot(&target.join(id).join(METADATA))?;
         each_object_row(&snapshot, |row| {
             objects.insert(row.rel);
@@ -1227,10 +1246,12 @@ pub fn prune(target: &Path, keep: usize) -> Result<Pruned> {
         };
         for entry in read.flatten() {
             let path = entry.path();
-            if entry.metadata().is_ok_and(|m| m.is_dir()) {
+            let meta = entry.metadata().ok();
+            if meta.as_ref().is_some_and(fs::Metadata::is_dir) {
                 stack.push(path);
                 continue;
             }
+            let bytes = meta.map_or(0, |m| m.len());
             let rel = path
                 .strip_prefix(target)
                 .map_err(|_| Error::Corrupt("backup path"))?
@@ -1247,6 +1268,8 @@ pub fn prune(target: &Path, keep: usize) -> Result<Pruned> {
                 } else {
                     out.manifests += 1;
                 }
+            } else {
+                out.kept_bytes += bytes;
             }
         }
     }
@@ -1262,7 +1285,8 @@ pub fn prune(target: &Path, keep: usize) -> Result<Pruned> {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let attempt = name.trim_end_matches(".log").parse::<AttemptId>().ok();
                 let keep_here = keep || attempt.is_some_and(|a| attempts.contains(&a));
-                if entry.metadata().is_ok_and(|m| m.is_dir()) {
+                let meta = entry.metadata().ok();
+                if meta.as_ref().is_some_and(fs::Metadata::is_dir) {
                     if attempt.is_some() && !keep_here {
                         if let Ok(n) = fs::read_dir(&path).map(|r| r.count()) {
                             out.log_files += n as u64;
@@ -1273,6 +1297,8 @@ pub fn prune(target: &Path, keep: usize) -> Result<Pruned> {
                     }
                 } else if attempt.is_some() && !keep_here && fs::remove_file(&path).is_ok() {
                     out.log_files += 1;
+                } else {
+                    out.kept_bytes += meta.map_or(0, |m| m.len());
                 }
             }
         }
@@ -1322,6 +1348,7 @@ struct SchedulerState {
     requested: bool,
     stop: bool,
     last_success: Option<Report>,
+    stored_bytes: Option<u64>,
     last_success_ms: Option<i64>,
     last_failure: Option<String>,
     last_failure_ms: Option<i64>,
@@ -1373,7 +1400,8 @@ impl Scheduler {
             &self.version,
             &|| self.state().stop,
         )?;
-        prune(&self.target, store.settings().backup.keep)?;
+        let pruned = prune(&self.target, store.settings().backup.keep)?;
+        self.state().stored_bytes = Some(pruned.kept_bytes);
         Ok(report)
     }
 
@@ -1451,12 +1479,16 @@ impl Control for Scheduler {
 
     fn status(&self) -> Value {
         let schedule = self.schedule();
+        let same_disk = crate::space::same_disk(&self.target, &self.data_dir);
         let state = self.state();
         json!({
             "target": self.target.display().to_string(),
             "interval_secs": schedule.interval_secs,
             "keep": schedule.keep,
             "running": state.running || state.requested,
+            // Measured with each backup, so unknown from a start to the first one.
+            "stored_bytes": state.stored_bytes,
+            "same_disk": same_disk,
             "last_success_ms": state.last_success_ms,
             "last_backup": state.last_success.as_ref().map(|r| json!({
                 "id": r.id,

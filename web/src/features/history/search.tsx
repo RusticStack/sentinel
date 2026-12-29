@@ -1,7 +1,6 @@
 import type { RepositoryMatches } from "@/api/work";
 import { Problem } from "@/components/page/load";
 import { PageHead } from "@/components/page/page-head";
-import { Input } from "@/components/ui/input";
 import { searchLogsHref } from "@/lib/places";
 import { read, required } from "@/server/controller";
 import type { Where } from "@/server/history";
@@ -9,6 +8,7 @@ import { repositoryPath } from "@/server/organizations";
 import { Filters, WindowSelect } from "./frame";
 import { searchPath } from "./matches";
 import { Results } from "./results";
+import { SearchText } from "./search-text";
 
 export const WINDOWS = ["5", "10", "20", "50", "100"];
 
@@ -19,15 +19,16 @@ export async function Search({ where, runs, q, tooLong }: { where: Where; runs: 
   const filters = (
     <Filters action={searchLogsHref()} repo={where.repo} submit="Search">
       <WindowSelect name="runs" label="In how many runs" value={runs} options={WINDOWS} of="run" />
-      <Input key={q} name="q" type="search" aria-label="Text" placeholder="Text, exactly as it was printed" required defaultValue={q} autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={256} className="flex-1! min-w-48 max-w-96 font-mono" />
+      <SearchText q={q} />
     </Filters>
   );
-  if (found?.ok) return <Results key={`${where.repo} ${runs} ${q}`} repository={repository} q={q} runs={runs} first={found.value} filters={filters} />;
-  return (
-    <>
-      <PageHead title={found ? "The logs could not be searched" : "Search the logs of the newest runs"} facts={found ? null : tooLong ? <span className="text-fail">Use at most 256 bytes of text.</span> : "Such as an error message. Upper and lower case count, and only the newest attempt of each job is searched."} />
-      {filters}
-      {found && !found.ok ? <Problem fault={found.error} what="the search results" /> : <div className="border-t" />}
-    </>
-  );
+  if (found && !found.ok) {
+    return (
+      <Results of="" filters={filters} head={<PageHead title="The logs could not be searched" />}>
+        <Problem fault={found.error} what="the search results" />
+      </Results>
+    );
+  }
+  if (found) return <Results of={`${where.repo} ${runs} ${q}`} filters={filters} search={{ repository, q, runs, first: found.value }} />;
+  return <Results of="" filters={filters} head={<PageHead title="Search the logs of the newest runs" facts={tooLong ? <span className="text-fail">Use at most 256 bytes of text.</span> : "Such as an error message. Upper and lower case count, and only the newest attempt of each job is searched."} />} />;
 }

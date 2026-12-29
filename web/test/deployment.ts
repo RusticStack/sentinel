@@ -7,51 +7,17 @@
  * It needs the step agent of docs/development.md in SENTINEL_AGENT or beside the binary, the built interface, Playwright's Chromium, rootless Podman, git, ssh-keygen, curl and /usr/sbin/sshd, and
  * the registry of BUSYBOX. It is no part of the suite: docs/development.md says when it is run.
  */
-import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { chmodSync, copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir, userInfo } from "node:os";
+import { chmodSync, copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { chromium, expect, type Page } from "@playwright/test";
 import { type Answer, events, json, judge } from "./contract.ts";
-import { freePort, serving } from "./serving.ts";
+import { BUSYBOX, whole } from "./whole.ts";
 
-const binary = path.resolve(process.argv[2] ?? "");
-if (!process.argv[2] || !existsSync(binary)) throw new Error("usage: node test/deployment.ts <path of the sentinel binary>");
-// Without it the worker connects, and no job ever starts.
-if (!existsSync(process.env.SENTINEL_AGENT ?? path.join(path.dirname(binary), "sentinel-agent"))) throw new Error("no sentinel-agent: docs/development.md says how to build it");
-const BUSYBOX = "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
+const { dir, at, origin, admin, gitIn, repository, server, begin, worker, logs, stop } = await whole(process.argv[2]);
 const PASSWORD = "correct horse battery staple";
 const ROOT = "root@example.invalid";
 
-const dir = mkdtempSync(path.join(tmpdir(), "sentinel-web-"));
-const at = (...parts: string[]) => path.join(dir, ...parts);
-const [apiPort, linkPort, sshPort, webPort] = [await freePort(), await freePort(), await freePort(), await freePort()];
-const origin = `http://127.0.0.1:${webPort}`;
-const api = `http://127.0.0.1:${apiPort}`;
-const children: { name: string; process: ChildProcess }[] = [];
-let over = false;
-
-/** Runs until the end, and its log goes to a file that a failure shows the end of. */
-function start(name: string, command: string, args: string[]) {
-  const child = spawn(command, args, { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
-  const log = createWriteStream(at(`${name}.log`));
-  child.stdout.pipe(log);
-  child.stderr.pipe(log);
-  child.on("exit", (code) => over || console.error(`${name} ended early with ${code}`));
-  children.push({ name, process: child });
-}
-
-/** Ends once the process has written `text` to its log. */
-async function says(name: string, text: string) {
-  await expect.poll(() => (existsSync(at(`${name}.log`)) ? readFileSync(at(`${name}.log`), "utf8") : ""), { timeout: 60_000, message: `${name} never said ${text}` }).toContain(text);
-}
-
-const run = (command: string, args: string[], input?: string, env: Record<string, string> = {}) =>
-  execFileSync(command, args, { cwd: dir, encoding: "utf8", input, env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "inherit"], timeout: 120_000 }).trim();
-const admin = (...args: string[]) => run(binary, ["admin", ...args, "--data-dir", at("controller")]);
-
-const AUTHOR = { GIT_AUTHOR_NAME: "Rui Tanaka", GIT_AUTHOR_EMAIL: "rui@example.invalid", GIT_COMMITTER_NAME: "Rui Tanaka", GIT_COMMITTER_EMAIL: "rui@example.invalid", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
-const git = (...args: string[]) => run("git", ["-C", at("work"), ...args], undefined, AUTHOR);
+const git = (...args: string[]) => gitIn("work", ...args);
 
 /** Commits `files` to a branch made from main and pushes it. */
 function push(branch: string, subject: string, files: Record<string, string>) {
@@ -172,40 +138,12 @@ async function newest(branch: string): Promise<{ id: string; state: string }> {
 }
 const settled = (branch: string, state: string) => expect.poll(async () => (await newest(branch)).state, { timeout: 120_000, message: `the run of ${branch}` }).toBe(state);
 
-let web: Awaited<ReturnType<typeof serving>> | null = null;
 let failed = false;
 const asked: string[] = [];
 const watcher = await context.newPage();
 try {
-  mkdirSync(at("ssh"), { mode: 0o700 });
-  for (const name of ["host", "deploy"]) run("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "", "-f", at("ssh", name)]);
-  copyFileSync(at("ssh/deploy.pub"), at("ssh/authorized_keys"));
-  writeFileSync(
-    at("ssh/sshd_config"),
-    ["Port " + sshPort, "ListenAddress 127.0.0.1", "HostKey " + at("ssh/host"), "AuthorizedKeysFile " + at("ssh/authorized_keys"), "PidFile none", "PasswordAuthentication no", "KbdInteractiveAuthentication no", "UsePAM no", "StrictModes no", ""].join("\n"),
-  );
-  start("sshd", "/usr/sbin/sshd", ["-D", "-e", "-f", at("ssh/sshd_config")]);
-  run("git", ["init", "-q", "--bare", "--initial-branch=main", at("origin.git")]);
-  run("git", ["init", "-q", "--initial-branch=main", at("work")]);
-
-  mkdirSync(at("controller"), { mode: 0o700 });
-  writeFileSync(at("server.toml"), `data_dir = "${at("controller")}"
-log_format = "json"
-listen = "127.0.0.1:${linkPort}"
-api_listen = "127.0.0.1:${apiPort}"
-public_url = "${origin}"
-
-[workers]
-releases = "${at("releases")}"
-mirror = "https://downloads.example.invalid"
-`);
-  // Without a release to install nobody gets a command. This one is only named: the worker below is already here.
-  mkdirSync(at("releases"));
-  const [version] = run(binary, ["--version"]).match(/\d+\.\d+\.\d+[\w.-]*/)!;
-  writeFileSync(at("releases/SHA256SUMS"), ["x86_64", "aarch64"].map((arch) => `${"0".repeat(64)}  sentinel-${version}-${arch}-linux-worker.tar.gz\n`).join(""));
-  start("controller", binary, ["server", "--config", at("server.toml")]);
-  await says("controller", "api_listening");
-  web = await serving(webPort, { SENTINEL_API: api });
+  repository("origin", "work");
+  await begin();
 
   const next = () => page.getByRole("button", { name: "Next" }).click();
   await step("a new deployment is set up in the browser", async () => {
@@ -236,10 +174,10 @@ mirror = "https://downloads.example.invalid"
 
   await step("a repository on another Git server is added in the browser", async () => {
     await page.getByRole("link", { name: "Use another Git server" }).click();
-    await page.getByLabel("Address").fill(`ssh://${userInfo().username}@127.0.0.1:${sshPort}${at("origin.git")}`);
+    await page.getByLabel("Address").fill(server().remote("origin"));
     await page.getByLabel("Name here").fill("ledger");
-    await page.getByLabel("Deploy key").fill(readFileSync(at("ssh/deploy"), "utf8"));
-    await page.getByLabel("Host key").fill(`[127.0.0.1]:${sshPort} ${readFileSync(at("ssh/host.pub"), "utf8").trim()}`);
+    await page.getByLabel("Deploy key").fill(server().key);
+    await page.getByLabel("Host key").fill(server().trust);
     await page.getByLabel("Runs start").selectOption({ label: "When the Git server reports a push" });
     await page.getByRole("button", { name: "Add repository" }).click();
     // Nothing asks for the password that the setup was given a minute ago.
@@ -258,7 +196,6 @@ mirror = "https://downloads.example.invalid"
 
   await step("a worker that is added shows by itself", async () => {
     admin("pool", "create", "--name", "local", "--tenant", "acme");
-    mkdirSync(at("worker"), { mode: 0o700 });
     // Whoever has just added a machine looks at one of these two pages and loads neither again.
     const [list, adding] = [await context.newPage(), await context.newPage()];
     await list.goto("/workers");
@@ -267,9 +204,7 @@ mirror = "https://downloads.example.invalid"
     await adding.getByRole("button", { name: "Create command" }).click();
     await expect(heading(adding)).toHaveText("Run this command on the machine");
     const [, enrollment] = (await adding.getByRole("region", { name: "Command that adds the worker" }).innerText()).match(/<<'EOF'\n(.+)\nEOF/)!;
-    run(binary, ["worker", "enroll", "--controller-url", api, "--name", "local-1", "--config", at("worker.toml"), "--data-dir", at("worker")], enrollment);
-    start("worker", binary, ["worker", "--config", at("worker.toml"), "--log-format", "json"]);
-    await says("worker", "executor_ready");
+    await worker("local-1", enrollment!);
     await expect(heading(watcher)).toHaveText("One step to the first run", { timeout: 30_000 });
     await expect(watcher.getByText("local-1 is ready")).toBeVisible();
     await expect(list.getByRole("link", { name: "local-1" })).toBeVisible({ timeout: 10_000 });
@@ -328,7 +263,7 @@ mirror = "https://downloads.example.invalid"
     }
     await settled("beside", "passed");
     for (const each of [repository, list]) await expect(row(each).getByRole("img", { name: "Passed" })).toBeVisible({ timeout: 10_000 });
-    await expect(elsewhere.locator("main").getByText("No runs yet")).toBeVisible();
+    await expect(elsewhere.locator("main").getByText("No runs of northwind yet")).toBeVisible();
     await expect(elsewhere.locator("body")).not.toHaveText(/acme|ledger/, { useInnerText: true });
     until.abort();
     await listening;
@@ -548,33 +483,15 @@ mirror = "https://downloads.example.invalid"
   console.error(`The page was ${page.url()} and said:
 ${(await page.locator("body").innerText().catch(() => "")).slice(0, 3000)}`);
   if (errors.length) console.error("Errors of the pages:", errors);
-  for (const { name } of children) console.error(`--- the end of ${name}.log
-${readFileSync(at(`${name}.log`), "utf8").split("\n").slice(-12).map((line) => line.slice(0, 300)).join("\n")}`);
+  logs();
   await page.screenshot({ path: path.join(process.env.PICTURES ?? dir, "failed.png") }).catch(() => {});
 }
 if (process.env.KEEP && !failed) {
   console.log(`${origin}  (${ROOT}, ${PASSWORD}), until this is interrupted`);
   await new Promise((resolve) => process.once("SIGINT", resolve));
 }
-over = true;
 await browser.close();
-web?.stop();
-// The worker first: it ends its jobs and says so.
-for (const { process: child } of children.reverse()) {
-  if (child.exitCode !== null || child.signalCode !== null) continue;
-  const ended = new Promise((resolve) => child.once("exit", resolve));
-  child.kill("SIGTERM");
-  await Promise.race([ended, new Promise((resolve) => setTimeout(resolve, 30_000).unref())]);
-  child.kill("SIGKILL");
-}
-// Files that a job wrote belong to its own user ids, so only Podman can remove them.
-if (existsSync(dir)) {
-  try {
-    rmSync(dir, { recursive: true, force: true });
-  } catch {
-    run("podman", ["unshare", "rm", "-rf", dir]);
-  }
-}
+await stop();
 process.exit(failed ? 1 : 0);
 
 async function contract() {

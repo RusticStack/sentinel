@@ -19,7 +19,7 @@ use crate::{
 /// What each permission is for: `checks` publishes check runs, `contents` reads a repository at
 /// a revision (source tokens, reconciliation, the workflow inventory), `metadata` is GitHub's
 /// mandatory baseline and what the per-repository collaborator read needs, `pull_requests` delivers
-/// `pull_request` events, and the organization permission `members` reads membership for
+/// `pull_request` events and lets the controller ask for GitHub's test merge, and the organization permission `members` reads membership for
 /// GitHub-backed organizations. Runner mode adds `actions` read (it delivers `workflow_job`) and
 /// `organization_self_hosted_runners` write, or `administration` write inside a personal
 /// namespace, which has no organization to register a runner in. Sign-in reads only the account's
@@ -305,6 +305,17 @@ pub fn install_url(web: &str, slug: &str, state: Option<&str>) -> String {
         out.push_str("?state=");
         push_query_value(&mut out, state);
     }
+    out
+}
+
+/// The same page for one account. docs.github.com/en/apps/creating-github-apps/about-creating-github-apps/migrating-oauth-apps-to-github-apps:
+/// `suggested_target_id` is "the ID of the user or organization that is installing your GitHub App".
+pub fn install_url_on(web: &str, slug: &str, account: u64, state: &str) -> String {
+    let mut out = format!(
+        "{}/apps/{slug}/installations/new/permissions?suggested_target_id={account}&state=",
+        web.trim_end_matches('/')
+    );
+    push_query_value(&mut out, state);
     out
 }
 

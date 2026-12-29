@@ -106,6 +106,8 @@ test("an organization's sign-in address offers its own App, and a name looks lik
     return page.locator("main").innerText();
   };
   const nobody = await shown("0".repeat(32));
+  // Who comes to the general page by a link of a check has no other way to learn that there is one of their own.
+  expect(nobody).toContain("It has a sign-in address of its own.");
   expect(await shown("acme")).toBe(nobody);
   expect(await shown("nobody-has-this")).toBe(nobody);
 });

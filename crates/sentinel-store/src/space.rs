@@ -44,6 +44,20 @@ pub fn total_bytes(path: &Path) -> Result<u64> {
     Ok(st.f_blocks.saturating_mul(block))
 }
 
+/// Whether both lie on one filesystem. None where that cannot be told.
+pub fn same_disk(a: &Path, b: &Path) -> Option<bool> {
+    cfg_select! {
+        unix => {
+            use std::os::unix::fs::MetadataExt;
+            Some(a.metadata().ok()?.dev() == b.metadata().ok()?.dev())
+        }
+        _ => {
+            let _ = (a, b);
+            None
+        }
+    }
+}
+
 #[cfg(windows)]
 pub fn total_bytes(path: &Path) -> Result<u64> {
     use std::os::windows::ffi::OsStrExt;
@@ -178,6 +192,11 @@ impl Admission {
                 .load(Ordering::Relaxed)
                 .saturating_mul(METADATA_RESERVE_FACTOR),
         )
+    }
+
+    /// With no more than this free nothing new starts.
+    pub fn stops_at(&self) -> u64 {
+        self.reserve().saturating_add(self.marks.low)
     }
 
     // Unmeasurable filesystems admit: writes still fail honestly at ENOSPC.

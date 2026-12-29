@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_core::{ArtifactId, AttemptId, JobId, RepoId, RunId, TenantId, UnixMillis};
 
-use crate::{Error, Result, auth::Authority};
+use crate::{Error, Result, auth::Authority, cleanup};
 
 const DAY_MS: i64 = 24 * 3_600_000;
 
@@ -1343,35 +1343,50 @@ pub fn log_gone(conn: &Connection, attempt: AttemptId) -> Result<bool> {
     Ok(expired.unwrap_or(true))
 }
 
+/// When a log was deleted, and who asked for it; nobody when its time was over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gone {
+    pub at: UnixMillis,
+    pub by: Option<cleanup::By>,
+}
+
 /// Whether more of an attempt's log can still come.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogStanding {
     /// When the attempt ended, on the steady clock. Its worker may still be sending what it holds.
     pub released: Option<UnixMillis>,
-    pub expired: Option<UnixMillis>,
+    pub expired: Option<Gone>,
 }
 
 pub fn log_standing(conn: &Connection, attempt: AttemptId) -> Result<LogStanding> {
-    conn.prepare_cached("SELECT released_ms, log_expired_ms FROM attempts WHERE id = ?1")?
+    let (released, expired, cleanup): (Option<i64>, Option<i64>, Option<[u8; 16]>) = conn
+        .prepare_cached(
+            "SELECT released_ms, log_expired_ms, log_cleanup FROM attempts WHERE id = ?1",
+        )?
         .query_row([attempt.as_bytes().as_slice()], |r| {
-            Ok(LogStanding {
-                released: r.get::<_, Option<i64>>(0)?.map(UnixMillis),
-                expired: r.get::<_, Option<i64>>(1)?.map(UnixMillis),
-            })
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })
         .optional()?
-        .ok_or(Error::NotFound)
+        .ok_or(Error::NotFound)?;
+    let by = match cleanup {
+        Some(id) => cleanup::by(conn, &id)?,
+        None => None,
+    };
+    Ok(LogStanding {
+        released: released.map(UnixMillis),
+        expired: expired.map(|at| Gone {
+            at: UnixMillis(at),
+            by,
+        }),
+    })
 }
 
-pub fn log_expired(conn: &Connection, attempt: AttemptId) -> Result<Option<UnixMillis>> {
-    Ok(conn
-        .prepare_cached("SELECT log_expired_ms FROM attempts WHERE id = ?1")?
-        .query_row([attempt.as_bytes().as_slice()], |r| {
-            r.get::<_, Option<i64>>(0)
-        })
-        .optional()?
-        .flatten()
-        .map(UnixMillis))
+pub fn log_expired(conn: &Connection, attempt: AttemptId) -> Result<Option<Gone>> {
+    match log_standing(conn, attempt) {
+        Ok(standing) => Ok(standing.expired),
+        Err(Error::NotFound) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 pub const ABORTED_UPLOAD_KEEP_MS: i64 = 7 * DAY_MS;

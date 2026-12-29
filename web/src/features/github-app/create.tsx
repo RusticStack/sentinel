@@ -62,15 +62,6 @@ export function CreateApp({ organization }: { organization?: { slug: string; kin
             {(wiring) => <Input large {...wiring} name="login" autoComplete="off" autoCapitalize="none" spellCheck={false} className="max-w-80" />}
           </Field>
         ) : null}
-        {organization ? (
-          <label className="flex cursor-pointer items-start gap-2.5">
-            <Checkbox name="shared" className="mt-0.5" />
-            <span className="min-w-0">
-              <span className="block font-medium">Other GitHub accounts may install it</span>
-              <span className="block text-xs text-muted-foreground">Needed when the repositories of {organization.slug} are spread over several accounts. Without it, only the owner can install the App.</span>
-            </span>
-          </label>
-        ) : null}
         <label className="flex cursor-pointer items-start gap-2.5">
           <Checkbox name="writes" className="mt-0.5" />
           <span className="min-w-0">
@@ -78,6 +69,18 @@ export function CreateApp({ organization }: { organization?: { slug: string; kin
             <span className="block text-xs text-muted-foreground">Lets the App write releases, tags, packages, issues and comments. A job gets that only if its pipeline declares it, on the branches and tags an administrator allows.</span>
           </span>
         </label>
+        {organization ? (
+          <details>
+            <summary className="w-fit text-muted-foreground hover:text-foreground">Repositories in more than one GitHub account</summary>
+            <label className="mt-4 flex cursor-pointer items-start gap-2.5">
+              <Checkbox name="shared" className="mt-0.5" />
+              <span className="min-w-0">
+                <span className="block font-medium">Make the App public</span>
+                <span className="block text-xs text-muted-foreground">Any GitHub account can then install it, and GitHub asks you for the account each time. Leave it off when all repositories of {organization.slug} are in one account.</span>
+              </span>
+            </label>
+          </details>
+        ) : null}
         <FormProblem>{problems.form}</FormProblem>
         <BusyButton type="submit" variant="primary" size="lg" busy={busy || manifest !== null} className="self-start">
           {busy || manifest ? "Going to GitHub…" : "Create on GitHub"}

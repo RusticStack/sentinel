@@ -1,10 +1,11 @@
 import type { Metadata } from "next";
-import type { PlatformTenants } from "@/api/administration";
+import type { PlatformStorage, PlatformTenants } from "@/api/administration";
 import { Load } from "@/components/page/load";
 import { TableSkeleton } from "@/components/table/skeleton";
 import { buttonVariants } from "@/components/ui/button";
 import { Link } from "@/components/ui/link";
 import { CreateOrganization } from "@/features/organization/create";
+import { Filling } from "@/features/platform/filling";
 import { PlatformPage } from "@/features/platform/page";
 import { TenantTable } from "@/features/platform/tenants";
 import { platformHref } from "@/lib/places";
@@ -28,12 +29,13 @@ export default async function TenantsPage({ searchParams }: PageProps<"/platform
 }
 
 async function Tenants({ from }: { from: string | null }) {
-  const tenants = await required(await read<PlatformTenants>(`/api/v1/admin/tenants?limit=100${from ? `&after=${from}` : ""}`));
+  const [tenants, storage] = await Promise.all([read<PlatformTenants>(`/api/v1/admin/tenants?limit=100${from ? `&after=${from}` : ""}`).then(required), read<PlatformStorage>("/api/v1/admin/storage")]);
   const look = buttonVariants({ size: "sm" });
   return (
     <Load of={tenants} what="the organizations">
       {({ tenants: list, next }) => (
         <>
+          {storage.ok ? <Filling storage={storage.value} now={Date.now()} /> : null}
           {list.length ? <TenantTable tenants={list} /> : <p className="border-t px-(--gutter) py-4 text-muted-foreground">There is none yet.</p>}
           {next || from ? (
             <nav aria-label="Pages of the list" className="flex gap-2 px-(--gutter) py-3">
