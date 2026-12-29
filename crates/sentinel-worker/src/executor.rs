@@ -459,7 +459,8 @@ impl Word {
     fn ends_the_job(&self) -> bool {
         matches!(
             self,
-            Word::Report(Event::Passed | Event::Failed(_), _) | Word::Verdict(..)
+            Word::Report(Event::Passed | Event::AllowedFailure | Event::Failed(_), _)
+                | Word::Verdict(..)
         )
     }
 

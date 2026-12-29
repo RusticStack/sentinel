@@ -1005,7 +1005,7 @@ fn a_tag_becomes_the_digest_it_had_when_the_run_was_created() {
         .write(move |tx| {
             let job = sentinel_store::runs::run_jobs(tx, tenant, run)?[0].0;
             tx.execute(
-                "UPDATE jobs SET state_code = 18 WHERE id = ?1",
+                "UPDATE jobs SET state_code = 19 WHERE id = ?1",
                 [job.as_bytes()],
             )?;
             sentinel_store::runs::rerun_job(tx, tenant, job, UnixMillis::now())
@@ -2280,7 +2280,7 @@ fn a_push_leaves_out_what_did_not_change_since_the_last_good_run() {
         ],
         "a job that is left out waits for what it needs, and one behind it runs"
     );
-    f.end(docs, 18);
+    f.end(docs, 21);
     assert_eq!(
         f.jobs_of(docs)[3..5],
         [
@@ -2303,6 +2303,15 @@ fn a_push_leaves_out_what_did_not_change_since_the_last_good_run() {
     );
     f.end(after_green, 16);
 
+    let allowed = push("allowed", commit("allowed", &[("docs/a.md", "2")]));
+    f.end(allowed, 18);
+    let after_allowed = push("p5b", commit("p5b", &[("README", "4")]));
+    assert_eq!(
+        left_out(&f.jobs_of(after_allowed)),
+        ["server"],
+        "a failure that is allowed is not hidden by leaving its job out of the next run"
+    );
+
     let changed = text.replace("run: 'true'", "run: 'false'");
     let redefined = push("p6", commit("p6", &[(".sentinel.yml", &changed)]));
     assert_eq!(left_out(&f.jobs_of(redefined)), [""; 0]);
@@ -2319,7 +2328,7 @@ fn a_push_leaves_out_what_did_not_change_since_the_last_good_run() {
             Ok(())
         })
         .unwrap();
-    let unknown = push("p7", commit("p7", &[("README", "4")]));
+    let unknown = push("p7", commit("p7", &[("README", "5")]));
     assert_eq!(left_out(&f.jobs_of(unknown)), [""; 0]);
 }
 
@@ -2335,7 +2344,7 @@ fn a_rerun_keeps_the_decision_and_a_person_can_overrule_it() {
     f.end(first, 16);
     let next = git.commit("p2", &[("docs/a.md", "1")]);
     let run = f.push(&f.resolver, "p2", &base, &next);
-    f.end(run, 18);
+    f.end(run, 21);
     let tenant = f.tenant;
     let rerun = |name: &'static str| {
         f.store

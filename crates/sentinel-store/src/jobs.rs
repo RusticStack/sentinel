@@ -105,9 +105,10 @@ pub struct JobRow {
     pub timestamps: AttemptTimestamps,
     /// How many external resources the job declares; zero for every job that declares none.
     pub locks: i64,
+    pub may_fail: bool,
 }
 
-type RawJob = (i64, i64, i64, Option<i64>, AttemptTimestamps, i64);
+type RawJob = (i64, i64, i64, Option<i64>, AttemptTimestamps, i64, bool);
 
 fn raw_job(r: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<RawJob> {
     let ms = |i: usize| -> rusqlite::Result<Option<UnixMillis>> {
@@ -127,10 +128,11 @@ fn raw_job(r: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<RawJob> {
             terminal: ms(9)?,
         },
         r.get::<_, i64>(offset + 10)?,
+        r.get(offset + 11)?,
     ))
 }
 
-fn decode_job((code, fence, cancel, class, timestamps, locks): RawJob) -> Result<JobRow> {
+fn decode_job((code, fence, cancel, class, timestamps, locks, may_fail): RawJob) -> Result<JobRow> {
     Ok(JobRow {
         state: decode_state(code).ok_or(Error::Corrupt("state_code"))?,
         fence: decode_fence(fence).ok_or(Error::Corrupt("fence"))?,
@@ -143,6 +145,7 @@ fn decode_job((code, fence, cancel, class, timestamps, locks): RawJob) -> Result
         },
         timestamps,
         locks,
+        may_fail,
     })
 }
 
@@ -164,7 +167,7 @@ pub(crate) const fn failure_of(event: Event) -> Option<FailureClass> {
 fn read_job(conn: &Connection, tenant: TenantId, job: JobId) -> Result<JobRow> {
     conn.prepare_cached(
         "SELECT state_code, fence, cancel_requested, failure_class,
-                queued_ms, leased_ms, preparing_ms, running_ms, finalizing_ms, terminal_ms, locks
+                queued_ms, leased_ms, preparing_ms, running_ms, finalizing_ms, terminal_ms, locks, may_fail
          FROM jobs WHERE id = ?1 AND tenant_id = ?2",
     )?
     .query_row(params![job.as_bytes(), tenant.as_bytes()], |r| {
@@ -178,7 +181,7 @@ fn read_job(conn: &Connection, tenant: TenantId, job: JobId) -> Result<JobRow> {
 pub fn for_run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Vec<(JobId, JobRow)>> {
     let mut stmt = conn.prepare_cached(
         "SELECT id, state_code, fence, cancel_requested, failure_class,
-                queued_ms, leased_ms, preparing_ms, running_ms, finalizing_ms, terminal_ms, locks
+                queued_ms, leased_ms, preparing_ms, running_ms, finalizing_ms, terminal_ms, locks, may_fail
          FROM jobs WHERE run_id = ?1 AND tenant_id = ?2 ORDER BY spec_index",
     )?;
     let rows = stmt.query_map(params![run.as_bytes(), tenant.as_bytes()], |r| {
@@ -222,6 +225,7 @@ fn transition_from(
         state: row.state,
         fence: row.fence,
         cancel_requested: row.cancel_requested,
+        may_fail: row.may_fail,
     };
     let next = control.apply(actor, event)?;
     let sql = match next {

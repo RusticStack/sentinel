@@ -17,6 +17,8 @@ pub struct WorkerContext<'a> {
     /// Set when the steps run somewhere that does not share the host workspace (a microVM): called with the
     /// patterns before each `hash_files`, so a condition sees the files earlier steps wrote.
     refresh: Option<Refresh<'a>>,
+    /// What the status functions answer from: the jobs in `needs`, or for a step's condition the steps before it.
+    steps_failed: Option<&'a std::cell::Cell<bool>>,
 }
 
 impl<'a> WorkerContext<'a> {
@@ -26,7 +28,14 @@ impl<'a> WorkerContext<'a> {
             spec,
             workspace: workspace.to_path_buf(),
             refresh: None,
+            steps_failed: None,
         }
+    }
+
+    /// For the conditions of steps: whether one before it failed.
+    pub fn with_steps(mut self, failed: &'a std::cell::Cell<bool>) -> Self {
+        self.steps_failed = Some(failed);
+        self
     }
 
     pub fn with_refresh(mut self, refresh: Refresh<'a>) -> Self {
@@ -67,6 +76,12 @@ impl Context for WorkerContext<'_> {
     }
 
     fn dependency_summary(&self) -> Option<DependencySummary> {
+        if let Some(failed) = self.steps_failed {
+            return Some(DependencySummary {
+                all_succeeded: !failed.get(),
+                any_failed: failed.get(),
+            });
+        }
         Some(DependencySummary {
             all_succeeded: self.job.needs.iter().all(|(_, o)| o.is_success()),
             any_failed: self.job.needs.iter().any(|(_, o)| !o.is_success()),

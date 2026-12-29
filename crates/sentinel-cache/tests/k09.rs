@@ -82,6 +82,7 @@ fn attached(scope: Scope, d: &Cache, targets: Vec<Target>) -> Attached {
         refused: false,
         basis: Default::default(),
         at: None,
+        newest: None,
         targets,
         lease: None,
         stats: Stats::default(),
