@@ -869,7 +869,7 @@ services:
         issued = a.call("POST", "/api/v1/admin/worker-enrollments", {"pool": pools[0]["id"], "name": "build-1", "job_network": "egress"})
         code, text = w.run(issued["command"].replace(" --with-packages", ""))
         self.show("the worker names what is missing and changes nothing", code == 2 and w.files() == self.clean["build-1"], f"exit {code}: {text}")
-        code, text = w.run(issued["command"] + " --disk 20")
+        code, text = w.run(issued["command"].replace("--with-packages", "--with-packages --disk 20"))
         self.show("worker from the one pasted command", code == 0 and "is ready for jobs" in text and "20 GiB for jobs" in text, text)
         if code != 0:
             raise Failed("the worker is not ready")
