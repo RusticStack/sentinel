@@ -3955,6 +3955,18 @@ mod bookkeeping_tests {
     }
 
     #[test]
+    fn an_attempt_whose_lease_was_lost_is_not_named_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, _) = executor(dir.path());
+        let attempt = AttemptId::new();
+        live(&executor, attempt);
+        executor.state().lease_deadline = Some(Instant::now());
+        assert_eq!(executor.held(), [attempt]);
+        executor.0.watch_lease();
+        assert!(executor.held().is_empty());
+    }
+
+    #[test]
     fn a_job_that_does_not_end_is_left_out_of_the_capacity_and_nothing_else_is() {
         let dir = tempfile::tempdir().unwrap();
         let (executor, _) = executor(dir.path());
