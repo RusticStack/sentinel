@@ -3,6 +3,7 @@ pub mod hex;
 pub mod id;
 pub mod process;
 pub mod runner;
+pub mod service_log;
 pub mod state;
 pub mod text;
 pub mod time;

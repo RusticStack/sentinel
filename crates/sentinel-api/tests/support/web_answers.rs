@@ -158,6 +158,7 @@ const READS: &[(&str, &str, &str)] = &[
     ),
     ("administration", "Backups", "/admin/backups"),
     ("administration", "PlatformAudit", "/admin/audit?limit=5"),
+    ("administration", "ServiceLog", "/admin/service-log"),
     (
         "sources",
         "Source",

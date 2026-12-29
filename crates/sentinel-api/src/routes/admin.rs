@@ -173,6 +173,7 @@ pub(super) fn route(
             share_pool_out(state, request, pool)
         }
         ("GET", ["api", "v1", "admin", "audit"]) => audit(state, request, query),
+        ("GET", ["api", "v1", "admin", "service-log"]) => service_log(state, request),
         ("GET", ["api", "v1", "tenants", slug, "members"]) => members(state, request, slug, query),
         ("PUT" | "DELETE", ["api", "v1", "tenants", slug, "members", user]) => {
             set_member(state, request, slug, user, method == "PUT")
@@ -1324,6 +1325,30 @@ fn share_pool_out(state: &State, request: &mut Request, pool: &str) -> Route {
         .map_err(store_error)?;
     state.controller.wake();
     ok(json!({ "pool": pool.to_string(), "shares": given }))
+}
+
+fn service_log(state: &State, request: &Request) -> Route {
+    platform(state, request, false)?;
+    let log = &state.service_log;
+    let entries: Vec<_> = log
+        .entries()
+        .iter()
+        .map(|each| {
+            json!({
+                "level": if each.error { "error" } else { "warning" },
+                "event": each.event,
+                "text": each.text,
+                "first_ms": each.first.0,
+                "last_ms": each.last.0,
+                "times": each.times,
+            })
+        })
+        .collect();
+    ok(json!({
+        "started_ms": log.started().0,
+        "most": sentinel_core::service_log::KEPT,
+        "entries": entries,
+    }))
 }
 
 fn audit(state: &State, request: &Request, query: &str) -> Route {

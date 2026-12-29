@@ -16,6 +16,7 @@ import type {
   Organization,
   OrganizationAudit,
   PlatformAudit,
+  ServiceLog,
   Share,
   PlatformSettings,
   PlatformStorage,
@@ -99,6 +100,7 @@ export interface Office {
   platformStorage: PlatformStorage;
   backups: Backups;
   audit: PlatformAudit["events"];
+  serviceLog: ServiceLog;
   flaky: FlakyTests;
   matches: RepositoryMatch[];
   /** What the newest enrollment says about the network of jobs. */
@@ -378,6 +380,15 @@ export function office(now = Date.now()): Office {
       configured: true,
       scheduler: { target: "/mnt/backup/sentinel", interval_secs: 21_600, keep: 14, running: false, stored_bytes: 96 * GIB, same_disk: false, last_success_ms: now - 3 * HOUR, last_backup: { id: "2026-12-24T0600Z", took_ms: 41_000, metadata_bytes: 1.4 * GIB, objects: 48_112, objects_copied: 611, object_bytes_copied: 3.1 * GIB, objects_corrupt: 0, objects_missing: 0, log_bytes_copied: 0.2 * GIB, target_open_to_others: false }, last_failure_ms: null, last_failure: null },
       backups: [0, 1, 2].map((n) => ({ id: `2026-12-2${4 - n}T0600Z`, started_ms: now - (3 + n * 6) * HOUR, took_ms: 41_000 + n * 900, schema: 1, version: "0.2.0", metadata_bytes: 1.4 * GIB, objects: 48_112 - n * 400, key_required: true, key_ids: [1] })),
+    },
+    serviceLog: {
+      started_ms: now - 3 * DAY,
+      most: 256,
+      entries: [
+        { level: "warning", event: "poll_failed", text: `repo=${id("repo", 4)} outcome=the server did not answer within 30 s`, first_ms: now - 9 * HOUR, last_ms: now - 4 * 60_000, times: 118 },
+        { level: "warning", event: "mail_degraded", text: "queued mail is not moving; it waits until the fault is fixed or it expires (cause=sender_refused)", first_ms: now - 5 * HOUR, last_ms: now - 5 * HOUR, times: 1 },
+        { level: "error", event: "github_app_credentials_unreadable", text: "master.key does not open every credential of a GitHub App; give it new ones with sentinel admin github add (github_app=48213 key=false)", first_ms: now - 3 * DAY, last_ms: now - 3 * DAY, times: 1 },
+      ],
     },
     audit: Array.from({ length: 70 }, (_, i) => ({
       seq: 70 - i,
@@ -832,6 +843,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       return change ? ok({ started: true }, 202) : ok(it.backups);
     }
     if (a === "audit") return page(it.audit);
+    if (a === "service-log") return ok(it.serviceLog);
     if (a === "pools") {
       if (!b && !change) return ok({ pools: it.pools });
       if (!b) {

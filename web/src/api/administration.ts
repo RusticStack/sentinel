@@ -429,6 +429,14 @@ export interface Backups {
   }[];
 }
 
+/** The last warnings and errors of the controller's process, the newest first. A start empties it. */
+export interface ServiceLog {
+  started_ms: number;
+  /** Entries it keeps. */
+  most: number;
+  entries: { level: "error" | "warning"; event: string; text: string; first_ms: number; last_ms: number; times: number }[];
+}
+
 export interface PlatformAudit {
   events: { seq: number; at_ms: number; event: string; actor: string | null; /** Names are null once what they name is gone. */ actor_name: string | null; /** An account, an organization, a pool or a worker. */ subject: string | null; subject_name: string | null; host_local: boolean; detail: string | null }[];
   next: number | null;
