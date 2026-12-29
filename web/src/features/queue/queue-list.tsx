@@ -119,12 +119,13 @@ function Row({ of: { run, known, jobs, age_ms, stuck }, at }: { of: Waiting; at:
       end={<Elapsed since={at - age_ms} />}
     >
       <ul className="mt-1.5 flex max-w-3xl flex-col gap-1 text-xs">
-        {shown.map(({ reason, names, stuck: is }) => (
-          <li key={reason.text} className={cn("text-pretty wrap-anywhere", is ? "text-foreground" : "text-muted-foreground")}>
+        {shown.map(({ reason, names, stuck: is, fault, key }) => (
+          <li key={key} className={cn("text-pretty wrap-anywhere", is ? "text-foreground" : "text-muted-foreground")}>
             <span className="font-medium text-foreground">{listed(names)}</span>
             {": "}
             <ReasonText of={reason} />
-            {is ? <Remedy of={reason} className="text-muted-foreground before:content-['._']" /> : null}
+            {fault ? `. ${reason.code === "runs_again" ? "" : "A fault ended its last attempt: "}${fault}` : null}
+            {is ? <Remedy of={reason} className={cn("text-muted-foreground", fault ? "before:content-['_']" : "before:content-['._']")} /> : null}
           </li>
         ))}
         {rest ? <li className="text-faint">{count(rest, "more job")} for other reasons</li> : null}

@@ -143,6 +143,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 ```json
 {
   "id": "run_...", "repository": { "tenant": "acme", "name": "app" },
+  "web_page": { "forge": "github", "url": "https://github.com/acme/app" },
   "number": 128, "sha": "4f1c...", "ref": "refs/heads/main", "head_ref": null, "pr": null,
   "subject": "Fix the parser", "author": "Alice", "trigger": "push", "pipeline": null,
   "state": "failed", "cancel_requested": false,
@@ -164,6 +165,8 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 ```
 
 `number` counts the runs of the repository from 1, and is never given twice.
+
+`web_page` is where the source is read: `forge` is `github`, `gitlab` or `gitea` (Forgejo as well), which says how the addresses of a commit, a branch and a pull request go on. It is null where the server is not known: github.com, gitlab.com, codeberg.org and gitea.com are.
 
 `on_github` is what [other Apps' checks](checks.md#what-others-say-of-the-commit) say of the same commit, at most 100. It has no part in `state`. `status` is `queued`, `in_progress` or `completed`, and `conclusion` GitHub's own word, null until it completed. The times and `url` can be null. Name, App and address were chosen by whoever made the check.
 
@@ -353,7 +356,7 @@ Org admin, unless marked.
 |---|---|---|
 | `GET /workers?tenant` | member | The organization's pools and their machines: connected or not, size, labels, and what its own jobs hold and leave. With a [share](tenancy.md#give-each-a-share) the size is the share, and a pool says `share: true` to somebody who has another organization's share of it too, so that both can be added up. `held_off_until_ms` is there while a machine [has to prove itself](workers.md#a-worker-that-loses-jobs), if nobody else uses its pool. Platform admins get the whole machine: every job, its disk, `kind` of the pool, `transport`, `cache_bytes`, `host_workers` |
 | `GET /workers/{wrk}/jobs?since_ms` | member | What a machine ran in the last 30 minutes (at most 24 hours), as far as you may read it, and a total for the rest of your organizations |
-| `GET /queue?tenant&limit` | member | Waiting jobs, oldest first, each with a `reason` |
+| `GET /queue?tenant&limit` | member | Waiting jobs, oldest first, each with a `reason`. One that runs again by itself has a `fault` too, `{failure_class, failure}`: what ended its last attempt. `failure` has the form of a job's own and is null until it is known, and for a credential without `logs:read` |
 | `POST /workers/{wrk}/drain` | platform admin | Give it no new jobs |
 | `POST /workers/{wrk}/undrain` | platform admin | Give it jobs again, also when it was held off |
 

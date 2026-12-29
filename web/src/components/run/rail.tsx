@@ -14,10 +14,12 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { cacheLines } from "@/features/runs/cache-lines";
 import { branchOf, titleOf, tookOf, triggerOf } from "@/features/runs/names";
 import { causeOf, nameOf } from "@/features/runs/said";
+import { sourceOf } from "@/features/runs/web-page";
 import { bytes, clock, count, shortSha, words } from "@/lib/format";
 import { jobHref, runHref } from "@/lib/routes";
 import { stateLabel } from "@/lib/states";
 import { CopyButton } from "./copy-button";
+import { Outside } from "./outside";
 import { Fact, Section } from "./section";
 
 const LIST = "px-(--gutter) pb-3";
@@ -29,6 +31,7 @@ const EARLIER = 8;
 export function Rail({ run, details, failed, finished, onRetry, onOpen }: { run: Run; details: RunDetails | null; /** None of the details could be read. */ failed: Fault | null; finished: boolean; onRetry: () => void; onOpen: (artifact: Artifact) => void }) {
   const branch = branchOf(run);
   const trigger = triggerOf(run);
+  const source = sourceOf(run);
   const caches = details ? cacheLines(details.caches.flatMap(({ part }) => (part.ok ? [part.value] : []))) : [];
   const unread = details?.caches.find(({ part }) => !part.ok);
   return (
@@ -38,15 +41,16 @@ export function Rail({ run, details, failed, finished, onRetry, onOpen }: { run:
           {run.author ? <Fact label="Author">{run.author}</Fact> : null}
           {branch ? (
             <Fact label="Branch">
-              <span className="font-mono">{branch}</span>
+              <span className="font-mono"><Outside href={source.branch}>{branch}</Outside></span>
             </Fact>
           ) : null}
           <Fact label="Commit">
-            <CopyButton variant="ghost" size="sm" text={run.sha} className="-my-1.5 -mr-1.5 h-6! px-1.5! font-mono text-xs font-normal! text-foreground!">
-              {shortSha(run.sha)}
+            <span className="font-mono"><Outside href={source.commit}>{shortSha(run.sha)}</Outside></span>
+            <CopyButton variant="ghost" size="sm" text={run.sha} className="-my-1.5 -mr-1.5 ml-1 h-6! px-1.5! text-xs font-normal!">
+              Copy<span className="sr-only"> the commit</span>
             </CopyButton>
           </Fact>
-          {trigger ? <Fact label="Trigger">{trigger}</Fact> : null}
+          {trigger ? <Fact label="Trigger"><Outside href={source.pull}>{trigger}</Outside></Fact> : null}
           {run.actor ? <Fact label="Started by">{nameOf(run.actor)}</Fact> : null}
           <Fact label="Started">
             <Ago ms={run.created_ms} />
