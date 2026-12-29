@@ -720,20 +720,35 @@ pub fn sweep_expired_counted(
     now: UnixMillis,
     limit: i64,
 ) -> Result<(Vec<objects::Doomed>, usize)> {
-    type Due = (
-        Vec<u8>,
-        Vec<u8>,
-        Vec<u8>,
-        Option<Vec<u8>>,
-        String,
-        Option<i64>,
-    );
-    let due: Vec<Due> = tx
-        .prepare(
-            "SELECT id, tenant_id, run_id, job_id, name, manifest_version
-             FROM artifacts WHERE retain_until_ms <= ?1 AND pinned_ms IS NULL LIMIT ?2",
-        )?
-        .query_map(params![now.0, limit], |r| {
+    let due = due(
+        tx,
+        "retain_until_ms <= ?1 AND pinned_ms IS NULL LIMIT ?2",
+        params![now.0, limit],
+    )?;
+    let expired = due.len();
+    Ok((remove(tx, objects, due)?, expired))
+}
+
+pub(crate) type Due = (
+    Vec<u8>,
+    Vec<u8>,
+    Vec<u8>,
+    Option<Vec<u8>>,
+    String,
+    Option<i64>,
+);
+
+/// What [`remove`] needs of the rows that `filter` picks.
+pub(crate) fn due(
+    tx: &Transaction<'_>,
+    filter: &str,
+    values: impl rusqlite::Params,
+) -> Result<Vec<Due>> {
+    Ok(tx
+        .prepare_cached(&format!(
+            "SELECT id, tenant_id, run_id, job_id, name, manifest_version FROM artifacts WHERE {filter}"
+        ))?
+        .query_map(values, |r| {
             Ok((
                 r.get(0)?,
                 r.get(1)?,
@@ -743,8 +758,15 @@ pub fn sweep_expired_counted(
                 r.get(5)?,
             ))
         })?
-        .collect::<std::result::Result<_, _>>()?;
-    let expired = due.len();
+        .collect::<std::result::Result<_, _>>()?)
+}
+
+/// Deletes the rows. What only they held of the object store is left to its reclamation.
+pub(crate) fn remove(
+    tx: &Transaction<'_>,
+    objects: &Objects,
+    due: Vec<Due>,
+) -> Result<Vec<objects::Doomed>> {
     let mut paths = Vec::new();
     for (id, tenant, run, job, name, version) in due {
         // A row's manifest is retired under the name its origin stored it, and only a captured row
@@ -771,7 +793,7 @@ pub fn sweep_expired_counted(
         tx.prepare_cached("DELETE FROM artifacts WHERE id = ?1")?
             .execute(params![id.as_slice()])?;
     }
-    Ok((paths, expired))
+    Ok(paths)
 }
 
 #[cfg(test)]

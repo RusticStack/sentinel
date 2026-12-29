@@ -73,7 +73,7 @@ The App can be created anyway. Checks, source access and sign-in work, because t
 |---|---|---|
 | `checks` | write | Publishing checks |
 | `contents` | read | Reading pipelines and source code |
-| `pull_requests` | read | Pull request events |
+| `pull_requests` | read | Pull request events, and asking GitHub for the merge that is tested |
 | `metadata` | read | Required by GitHub |
 | `members` (organization) | read | Members of [GitHub-backed organizations](accounts.md#take-the-members-from-github), and the proof when an installation is bound |
 | `actions` | read | Runner mode: which jobs wait |

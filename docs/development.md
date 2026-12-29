@@ -62,7 +62,7 @@ Maintainers run tests on Linux verification hosts, not on their own machines:
 scripts/verify/on-host.sh NAME 'cargo nextest run --locked --all-features -p sentinel-store --test dispatch'
 ```
 
-The script ships the working tree, uncommitted changes included, and runs the command as an unprivileged account at idle priority. `NAME` keeps its own incremental build and takes what another name has compiled from a cache on the host ([mbx](https://mr-boxington.jdx.dev)), which has a fixed size. `-p` builds without the cache, for the suite before a merge; `-d NAME` removes what a name left behind. `-H` picks the host, `-x` waits for it alone, for measurements. The addresses are in `.env`, which Git ignores; [`.env.example`](../.env.example) lists the names. The hosts also run production services, so nothing on them is touched any other way.
+The script ships the working tree, uncommitted changes included, and runs the command as an unprivileged account at idle priority. `NAME` keeps its own incremental build and takes what another name has compiled from a cache on the host ([mbx](https://mr-boxington.jdx.dev)), which has a fixed size. `-p` builds without the cache, for the suite before a merge; `-d NAME` removes what a name left behind. `-H` picks the host, `-x` waits for it alone, for measurements. All runs of a host together have a bound: two thirds of its processors, and half of its memory; the host `kvm` takes one run at a time, with less than a third of its memory. The containers and microVMs of tests have bounds of their own beside that. Writes are not limited, because on a shared file system a limit holds up every database of the machine. They are kept few instead: development builds have no debug information unless the command sets `CARGO_PROFILE_DEV_DEBUG`. The addresses are in `.env`, which Git ignores; [`.env.example`](../.env.example) lists the names. The hosts also run production services, so nothing on them is touched any other way.
 
 | `-H` | Host |
 |---|---|
@@ -118,6 +118,17 @@ scripts/verify/on-host.sh NAME '
   pnpm -C web install --frozen-lockfile && pnpm -C web build
   TEXTS=1 cargo test --locked --all-features -p sentinel-api --test first_hour -- --ignored --nocapture'
 ```
+
+That one has no worker and no checks. The same way on a deployment as it is in use, with the binary itself, HTTPS under a public name, a worker that runs the job, the check on the commit, and the people who come in after the owner, needs what `deployment.ts` needs, and `openssl`:
+
+```sh
+scripts/verify/on-host.sh NAME '
+  pnpm -C web install --frozen-lockfile && pnpm -C web build
+  cargo build --release --locked -p sentinel-agent --target "$(uname -m)-unknown-linux-musl"
+  SENTINEL_AGENT=$PWD/target/$(uname -m)-unknown-linux-musl/release/sentinel-agent TEXTS=1 cargo test --locked --all-features -p sentinel --test first_green -- --ignored --nocapture'
+```
+
+After a change of what members see, walk through one deployment with three organizations that must not notice each other, with shared machines and an App for each. It is started like `deployment.ts`, as `web/test/three-worlds.ts`; `TEXTS=DIRECTORY` keeps what every page said to each person.
 
 There is no Chromium for Linux on arm64 that they could use.
 

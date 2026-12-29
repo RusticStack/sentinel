@@ -10,6 +10,7 @@ use sentinel_protocol::negotiate::{Arch, Capabilities, Negotiated, ProtocolVersi
 use sentinel_store::{
     Durability, Error, Store, artifacts,
     auth::{self, Authority, NamespaceKind, provisioning},
+    cleanup,
     dispatch::{self, Capacity},
     jobs,
     logs::LogStore,
@@ -600,13 +601,13 @@ fn released_logs_are_stamped_counted_and_expired_from_the_database() {
                 retention::tenant_usage(c, f.tenant)?,
                 retention::repo_usage(c, f.tenant, f.repo)?,
                 retention::log_gone(c, attempt)?,
-                retention::log_expired(c, attempt)?,
+                retention::log_expired(c, attempt)?.map(|gone| (gone.at, gone.by)),
             ))
         })
         .unwrap();
     assert_eq!((usage.log_bytes, repo.log_bytes), (0, 0));
     assert!(gone);
-    assert_eq!(when, Some(at));
+    assert_eq!(when, Some((at, None)));
     assert!(
         due(at.0 + DAY).is_empty(),
         "an expired log is not due again"
@@ -1815,4 +1816,104 @@ fn concurrent_uploads_at_the_boundary_exceed_the_limit_by_at_most_one_charge() {
         used + charge > d.tenant_quota_bytes,
         "the boundary was reached, not passed: {used}"
     );
+}
+
+#[test]
+fn a_clean_up_reads_what_the_organization_has_and_no_whole_table() {
+    let f = fixture();
+    for (name, sql) in sentinel_store::cleanup::statements() {
+        let plan = f
+            .store
+            .read(|c| {
+                let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let count = stmt.parameter_count();
+                for at in 1..=count {
+                    stmt.raw_bind_parameter(at, rusqlite::types::Null)?;
+                }
+                let mut rows = stmt.raw_query();
+                let mut out = Vec::new();
+                while let Some(row) = rows.next()? {
+                    out.push(row.get::<_, String>(3)?);
+                }
+                Ok(out)
+            })
+            .unwrap();
+        assert!(
+            plan.iter().all(|step| !step.starts_with("SCAN")),
+            "{name}: {plan:#?}"
+        );
+    }
+}
+
+#[test]
+fn an_organization_with_many_clean_ups_does_not_keep_anothers_waiting() {
+    let f = fixture();
+    let (root, acme, beta) = (f.root, f.tenant, TenantId::new());
+    let due = f
+        .store
+        .writer()
+        .write(move |tx| {
+            let platform = Principal::new(root, P::ALL, None, None);
+            let slug = Namespace::parse("beta").unwrap();
+            auth::create_namespace(tx, platform, beta, slug, NamespaceKind::Organization, NOW)?;
+            for (at, tenant) in [acme, acme, acme, beta].into_iter().enumerate() {
+                ask(tx, tenant, UnixMillis(NOW.0 + at as i64))?;
+            }
+            cleanup::due(tx, UnixMillis(NOW.0 + DAY), 2)
+        })
+        .unwrap();
+    let tenants: Vec<_> = due.iter().map(|(_, scope)| scope.tenant).collect();
+    assert_eq!(tenants, [acme, beta]);
+}
+
+#[test]
+fn an_artifact_that_cannot_be_read_does_not_keep_a_clean_up_from_the_others() {
+    let f = fixture();
+    let (tenant, repo, root) = (f.tenant, f.repo, f.root);
+    let objects = Arc::clone(&f.objects);
+    let (gone, left, open) = f
+        .store
+        .writer()
+        .write(move |tx| {
+            // No run of ours has the identifier zero.
+            for (at, run) in [[0; 16], *RunId::new().as_bytes()].into_iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO runs(id, tenant_id, repo_id, source_sha, created_ms, state) VALUES(?1, ?2, ?3, ?4, 1, 16)",
+                    rusqlite::params![run, tenant.as_bytes(), repo.as_bytes(), SHA],
+                )?;
+                tx.execute(
+                    "INSERT INTO artifacts(id, tenant_id, origin_code, run_id, uploader_id, name, state_code,
+                        manifest_version, entries, bytes, retain_until_ms, created_ms)
+                     VALUES(?1, ?2, 1, ?3, ?4, 'dist', 0, 1, 1, 7, ?5, 1)",
+                    rusqlite::params![[at as u8 + 1; 16], tenant.as_bytes(), run, root.as_bytes(), NOW.0],
+                )?;
+            }
+            let id = ask(tx, tenant, NOW)?;
+            let (_, scope) = cleanup::due(tx, UnixMillis(NOW.0 + DAY), 1)?.remove(0);
+            let batch = cleanup::batch(tx, &scope, [0; 16], 9)?;
+            let first = cleanup::take(tx, &objects, id, &batch, NOW)?.unwrap();
+            let left = tx.query_row("SELECT COUNT(*) FROM artifacts", [], |r| r.get::<_, i64>(0))?;
+            let open = cleanup::due(tx, UnixMillis(NOW.0 + DAY), 1)?.len();
+            Ok((first.artifacts, left, open))
+        })
+        .unwrap();
+    assert_eq!((gone, left, open), (1, 1, 0));
+}
+
+fn ask(
+    tx: &rusqlite::Transaction<'_>,
+    tenant: TenantId,
+    now: UnixMillis,
+) -> Result<sentinel_core::CleanupId, Error> {
+    let scope = cleanup::Scope {
+        tenant,
+        repo: None,
+        kind: cleanup::Kind::Artifacts,
+        before: UnixMillis(now.0 - DAY),
+    };
+    let asker = cleanup::Asker {
+        user: None,
+        platform: true,
+    };
+    cleanup::request(tx, &Authority::HostLocal, asker, &scope, now)
 }

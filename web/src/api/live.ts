@@ -8,7 +8,7 @@
  * Not `EventSource`: it hides why a request was refused and shows neither a refusal's status nor the heartbeats.
  */
 import { type Fault, faultOf, UNREACHABLE } from "./loaded.ts";
-import type { AttemptId, CompleteEvent, FramesEvent, LogFrame, RunEvent, RunId, StatusEvent } from "./types.ts";
+import type { AttemptId, CompleteEvent, DeletedBy, FramesEvent, LogFrame, RunEvent, RunId, StatusEvent } from "./types.ts";
 
 /**
  * How the source of the updates is doing. `busy`: the controller asked to wait. `offline`: it does not answer. Both
@@ -147,8 +147,9 @@ export interface LogChunk {
   gaps: [number, number][];
   /** Nothing follows. */
   complete: boolean;
-  /** When retention removed the log. */
+  /** Set once the log was deleted. */
   expired_ms?: number;
+  deleted_by?: DeletedBy | null;
 }
 
 /** The log after frame `after`, as it is written, ending with a `complete` chunk. */
@@ -156,8 +157,8 @@ export async function* logChunks(attempt: AttemptId, after: number, options: Liv
   for await (const { name, data } of follow(`/api/v1/attempts/${attempt}/logs/stream`, String(after), options)) {
     if (name === "frames") yield { ...(JSON.parse(data) as FramesEvent), complete: false };
     else if (name === "complete") {
-      const { gaps, expired_ms } = JSON.parse(data) as CompleteEvent;
-      yield { frames: [], first_line: null, gaps, complete: true, expired_ms };
+      const { gaps, expired_ms, deleted_by } = JSON.parse(data) as CompleteEvent;
+      yield { frames: [], first_line: null, gaps, complete: true, expired_ms, deleted_by };
       return;
     }
   }

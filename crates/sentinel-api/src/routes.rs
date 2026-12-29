@@ -38,6 +38,7 @@ use crate::{
 pub(crate) mod account;
 pub(crate) mod admin;
 mod approvals;
+pub(crate) mod cleanup;
 mod downloads;
 mod email;
 mod evidence;
@@ -455,6 +456,9 @@ pub(crate) fn route(
         return reply;
     }
     if let Some(reply) = email::route(state, request, method, &parts) {
+        return reply;
+    }
+    if let Some(reply) = cleanup::route(state, request, method, &parts, query) {
         return reply;
     }
     if let Some(reply) = admin::route(state, request, method, &parts, query) {

@@ -2,7 +2,7 @@
 use crate::{Error, Result, checks, forge_repos, intake, runs, sources_forge};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_core::{
-    GithubAppId, InstallationId, JobState, Outcome, RepoId, RunId, TenantId, UnixMillis,
+    DeliveryId, GithubAppId, InstallationId, JobState, Outcome, RepoId, RunId, TenantId, UnixMillis,
 };
 
 #[derive(Clone, Debug)]
@@ -237,6 +237,18 @@ pub const RERUN_STALE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM run_provenance p
        AND newer.trigger = p.trigger AND newer.ref_name IS p.ref_name AND newer.pr_number IS p.pr_number
      WHERE p.run_id = ?1)";
 
+/// The pull requests a rerequested check or suite may look at again: those whose newest event found no merge to test.
+pub const UNMERGED_SQL: &str = "SELECT DISTINCT c.delivery_id FROM check_publications c
+     JOIN check_pulls p INDEXED BY check_pulls_head
+        ON p.repo_id = c.repo_id AND p.head_sha = c.head_sha AND p.closed = 0 AND p.event = c.delivery_id
+     JOIN webhook_deliveries d ON d.id = c.delivery_id
+        AND d.state = 2 AND d.reason IN ('merge_unanswered', 'merge_unavailable')
+     WHERE c.repo_id = ?1 AND c.head_sha = ?2 AND c.run_id IS NULL
+       AND ((?3 IS NOT NULL AND c.check_run_id = ?3
+             AND ?4 = c.external_id || ':' || c.create_seq)
+            OR (?3 IS NULL AND (c.check_suite_id = ?5 OR c.check_suite_id IS NULL)))
+     LIMIT 32";
+
 #[expect(clippy::too_many_arguments, reason = "the fields of one event")]
 fn rerequest(
     tx: &Transaction<'_>,
@@ -260,24 +272,37 @@ fn rerequest(
         Err(Error::NotFound) => return Ok("access_removed".into()),
         Err(e) => return Err(e),
     }
-    let mut stmt = tx.prepare_cached(RERUN_CANDIDATES_SQL)?;
-    let mut ids = stmt
-        .query_map(
-            params![
-                repo.as_bytes(),
-                head,
-                check.map(|c| c.0),
-                check.map(|c| c.1.as_str()),
-                suite
-            ],
-            |r| r.get::<_, [u8; 16]>(0),
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let candidates = |sql: &str| -> Result<Vec<[u8; 16]>> {
+        Ok(tx
+            .prepare_cached(sql)?
+            .query_map(
+                params![
+                    repo.as_bytes(),
+                    head,
+                    check.map(|c| c.0),
+                    check.map(|c| c.1.as_str()),
+                    suite
+                ],
+                |r| r.get(0),
+            )?
+            .collect::<rusqlite::Result<_>>()?)
+    };
+    let mut ids = candidates(RERUN_CANDIDATES_SQL)?;
     if ids.len() > 64 {
         return Ok("rerequest_limit".into());
     }
+    let unmerged = candidates(UNMERGED_SQL)?;
+    for id in &unmerged {
+        let id = DeliveryId::from_bytes(*id).map_err(|_| Error::Corrupt("delivery"))?;
+        intake::accept_again(tx, id, now)?;
+    }
     if ids.is_empty() {
-        return Ok("unknown_check".into());
+        return Ok(if unmerged.is_empty() {
+            "unknown_check"
+        } else {
+            "rerequested"
+        }
+        .into());
     }
     // The check may show the verdict of another run.
     let mut only_failed = false;
@@ -291,7 +316,7 @@ fn rerequest(
             checks::Again::Elsewhere => return Ok("decided_elsewhere".into()),
         }
     }
-    let mut reran = false;
+    let mut reran = !unmerged.is_empty();
     let mut forbidden = false;
     for id in ids {
         let run = RunId::from_bytes(id).map_err(|_| Error::Corrupt("run"))?;

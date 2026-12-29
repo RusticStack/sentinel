@@ -212,6 +212,7 @@ fn unix_seconds(now: UnixMillis) -> u64 {
     now.0.max(0) as u64 / 1000
 }
 
+#[derive(Clone, Copy)]
 pub enum Proof<'a> {
     Totp(&'a str),
     Recovery(&'a str),
@@ -314,6 +315,63 @@ pub fn step_up(
         audit(tx, Event::SteppedUp, Some(user), Some(user), false, None)
     })?;
     Ok(true)
+}
+
+/// What was wrong with a proof for something that cannot be taken back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    Password,
+    Code,
+}
+
+/// Judges the proof for something that cannot be taken back. It is asked for every time, however recent the last one is: the
+/// password of an account that has one, and a code of one that has a second factor, both where there are both. An account with
+/// neither is refused with `StepUpRequired`.
+pub fn prove_again(
+    store: &Store,
+    key: &Key,
+    presented: &Secret,
+    session: &Session,
+    password: Option<&[u8]>,
+    code: Option<Proof<'_>>,
+    now: UnixMillis,
+) -> Result<Option<Refused>> {
+    let user = session.user;
+    let (enrolled, stored) = store.read(|conn| {
+        conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM mfa_totp
+                WHERE user_id = ?1 AND confirmed_ms IS NOT NULL),
+                (SELECT phc FROM local_credentials WHERE user_id = ?1)",
+        )?
+        .query_row([user.as_bytes()], |r| {
+            Ok((r.get::<_, bool>(0)?, r.get::<_, Option<String>>(1)?))
+        })
+        .map_err(Error::from)
+    })?;
+    if !enrolled && stored.is_none() {
+        return Err(Error::StepUpRequired);
+    }
+    if stored.is_some() && password.is_none() {
+        return Err(Error::InvalidInput("password: it is needed for this"));
+    }
+    if enrolled {
+        let (Some(code), false) = (code, matches!(code, Some(Proof::Password(_)))) else {
+            return Err(Error::InvalidInput(
+                "code: one of the second factor is needed for this",
+            ));
+        };
+        if let (Some(phc), Some(password)) = (&stored, password)
+            && password::verify(phc, password) != password::Verdict::Accepted
+        {
+            refuse_password(store, presented.digest().0, user, now)?;
+            return Ok(Some(Refused::Password));
+        }
+        let accepted = step_up(store, key, presented, session, code, now)?;
+        return Ok((!accepted).then_some(Refused::Code));
+    }
+    let proof = Proof::Password(password.unwrap_or_default());
+    let accepted = step_up(store, key, presented, session, proof, now)?;
+    Ok((!accepted).then_some(Refused::Password))
 }
 
 pub(crate) fn clear_factor_lockout(tx: &rusqlite::Transaction<'_>, user: UserId) -> Result<()> {

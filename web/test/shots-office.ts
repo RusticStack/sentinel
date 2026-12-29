@@ -99,6 +99,24 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
     "org-service-account": org(`/service-accounts/${BOT}`),
     "org-storage": org("/storage", platform),
     "org-storage-repository": org("/storage?edit=app"),
+    "org-storage-clean": {
+      path: "/organizations/acme/storage",
+      before: admin,
+      then: async (page) => {
+        await press("Delete old logs or artifacts")(page);
+        await page.getByText(/in \d+ runs/).waitFor();
+      },
+    },
+    "org-storage-clean-last": {
+      path: "/organizations/acme/storage",
+      before: admin,
+      then: async (page) => {
+        await press("Delete old logs or artifacts")(page);
+        await page.getByText(/in \d+ runs/).waitFor();
+        await press("Continue")(page);
+        await page.getByLabel("Your password").waitFor();
+      },
+    },
     "org-runner": org("/runner"),
     "org-runner-jobs": org("/runner?repo=app"),
     "org-repositories-add": org("/add-repositories"),
@@ -116,6 +134,7 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
       },
     },
     platform: { path: "/platform", whole, before: platform },
+    "platform-filling": { path: "/platform", whole, before: async () => (await platform(), fake("office", { full: 5 })) },
     "platform-applications": { path: "/platform/applications", whole, before: platform },
     "platform-registration": { path: "/platform/registration", whole, before: platform },
     "platform-pools": { path: "/platform/pools", whole, before: platform },
