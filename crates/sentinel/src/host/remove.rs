@@ -37,11 +37,23 @@ pub fn everything(
     }
     gone(&layout.command, &mut left);
     gone(&layout.conf, &mut left);
-    if !keep_data && state.get(State::ADOPTED_DATA).is_none() {
-        gone(&layout.data, &mut left);
-    } else {
+    let keeps = keep_data || state.get(State::ADOPTED_DATA).is_some();
+    if keeps {
         // Its account is gone, and another one may get that id one day.
         let _ = hand_over(&layout.data, Account { uid: 0, gid: 0 });
+    }
+    #[cfg(feature = "worker")]
+    if state.get(State::DISK).is_some() {
+        super::disk::unmount(layout, host, &mut left);
+        if keeps {
+            // Only where it was mounted: a directory that is not empty stays.
+            let _ = fs::remove_dir(&layout.data);
+        } else {
+            gone(&super::disk::image(layout), &mut left);
+        }
+    }
+    if !keeps {
+        gone(&layout.data, &mut left);
     }
     for entry in fs::read_dir(&layout.prefix).into_iter().flatten().flatten() {
         if entry.path() != layout.state() {

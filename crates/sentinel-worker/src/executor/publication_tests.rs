@@ -239,7 +239,6 @@ impl Bed {
         let image = format!("example.test/runner@sha256:{}", "0".repeat(64));
         self.executor.set_runner_policy(crate::runner::Policy {
             image: crate::runner::Image::parse(&image),
-            guard: crate::microvm::net::Guard::default(),
             sandbox: crate::runner::Sandbox::Container,
         });
         self.executor.ready.store(true, Ordering::Release);

@@ -90,7 +90,7 @@ Secret values are sealed with the master key, each bound to the row that owns it
 | Boundary | How |
 |---|---|
 | Job and worker host | A rootless container: no capabilities, a read-only root, bounds on CPU, memory and processes. Or, on a machine with KVM, a Firecracker microVM with its own kernel, which is the default there |
-| Job and network | No network, unless the operator grants it to that worker |
+| Job and network | No network, unless the operator grants it to that worker. Then the internet, and private networks only where the operator names them: rules in the job's own network namespace, loaded before anything of the job runs. If they cannot be loaded, the job does not start |
 | Job and the next job | Workspace and sandbox are new for each attempt and removed after it |
 | Job and shared caches | A job gets its own copy, by reflink where the file system can. Never a hard link, through which a job could write into the cache itself |
 | Pull request and protected branch | Caches are kept apart by trust: a pull request, a verified push to a branch that is allowed by its exact name, and everything else |
@@ -109,12 +109,12 @@ On a worker that several organizations share, a job sees no process, file, name 
 | Load, memory in use, disk activity and uptime of the machine (`/proc/loadavg`, `/proc/pressure`), and when another container starts, because all of them run the same file of Sentinel's agent and a job can watch it | yes | no, it has a kernel of its own |
 | Free space and files on the worker's disk | yes | no, its disk is its own |
 | Where the worker keeps its data and images, and the number of its account | yes | no |
-| The addresses of the machine and its name servers, with `egress` | yes | the address it goes out with |
+| The address the machine goes out with, with `egress` | yes | yes |
 | That an image without credentials is already there, because another job used it | yes | yes |
 | That the machine ran a job with `docker: true` in the same image and size before, and when: the engine's ID, its networks and the dates of its files are the ones of the snapshot that all of them start from | no such jobs | yes |
 | That it runs slower, or waits, because the machine is busy | yes | yes |
 
-`isolation = "microvm"` closes the first four, except for the address a job goes out with. The last three are not hidden on one machine: an engine of its own would start each such job half a second later. Images pulled without credentials are kept once for everybody, because a store for each organization would download and hold every image again; images pulled with credentials are kept apart. A pool of its own closes all three.
+`isolation = "microvm"` closes the first three. The last three are not hidden on one machine: an engine of its own would start each such job half a second later. Images pulled without credentials are kept once for everybody, because a store for each organization would download and hold every image again; images pulled with credentials are kept apart. A pool of its own closes all three.
 
 ## Caches
 

@@ -11,6 +11,8 @@ pub mod checkout;
 pub mod context;
 #[cfg(target_os = "linux")]
 pub mod executor;
+#[cfg(target_os = "linux")]
+mod fscrypt;
 pub mod handoff;
 pub mod host;
 #[cfg(target_os = "linux")]
@@ -59,9 +61,9 @@ pub mod step_agent;
 #[cfg(target_os = "linux")]
 pub mod step_files;
 #[cfg(target_os = "linux")]
-mod unwritten;
+pub mod tenants;
 #[cfg(target_os = "linux")]
-pub mod vault;
+mod unwritten;
 #[cfg(target_os = "linux")]
 pub mod workspace;
 

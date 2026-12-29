@@ -69,6 +69,7 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
     "org-overview": org("", async () => (await admin(), fake("office", { set: {} }))),
     "org-reader": org("", async () => fake("office", {})),
     "org-members": org("/members"),
+    "org-join": { path: "/organizations/acme", before: () => fake("office", { platform: true, outside: true }), then: press("Join acme") },
     "org-members-outside": org("/members", () => fake("office", { platform: true, outside: true })),
     "org-members-remove": { path: "/organizations/acme/members", before: admin, then: press("More about Rui Tavares") },
     "org-invitations": org("/invitations"),

@@ -45,6 +45,7 @@ It needs Linux on x86_64 or arm64 with systemd and cgroup v2, root for the insta
 download  sentinel worker 0.2.0, digest verified
 checked   Ubuntu 24.04, x86_64, Podman 4.9.3, cgroup v2, KVM available
 reach     ci.example.com:7443 answered with the expected identity (31 ms)
+disk      200 GiB for jobs, images and caches, in /var/lib/sentinel-worker.img
 enrolled  wrk_01J... in pool "default" as "build-1"
 started   sentinel-worker.service
 connected build-1 is ready for jobs (microVM and container isolation)
@@ -70,7 +71,7 @@ Until the machine is enrolled a failure costs nothing: the same command works ag
 
 ## Network of jobs
 
-Jobs have no network unless you allow it, and a pipeline that needs one asks for the label `egress` and waits until a worker has it. Allow it for code you trust: such a job reaches the internet and the networks of the machine ([jobs](jobs.md#network)).
+Jobs have no network unless you allow it, and a pipeline that needs one asks for the label `egress` and waits until a worker has it. Allow it for code you trust: such a job can send what it sees to the internet. It reaches neither the machine itself nor private networks ([jobs](jobs.md#network)).
 
 The command from the page carries the choice as `--job-network egress`, which whoever runs it as root can read and change. Without it there is none. The controller cannot change it later; the machine's owner can, at any time:
 
@@ -80,6 +81,20 @@ sudo sentinel-worker job-network egress --with-packages   # or none
 
 This restarts the worker, as an upgrade does, which [cuts off the jobs that run at that moment](#upgrade). If it then cannot run jobs, the old setting comes back. `egress` needs `ip`, `nft` and `pasta`; with `--with-packages` they are installed if they are missing. The same install command with another value also works on a machine that is a worker already.
 
+### Private networks
+
+Jobs with a network do not reach `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` and `100.64.0.0/10` (Tailscale), where other machines and the databases in Docker's networks are. If they need one, such as a registry in your own network, name it in `/etc/sentinel-worker/worker.toml` and restart the worker:
+
+```toml
+job_private_networks = ["10.20.0.0/16", "192.168.7.20/32"]
+```
+
+At most 16, each inside one of the four ranges and written with its first address; anything else stops the worker at its start. **Every job on this worker** can then reach them, whoever's it is. The addresses of the worker itself, the controller's port for workers and cloud metadata stay closed in any case. A worker that had `egress` before private networks were closed needs the line too, if its jobs use one.
+
+A job reaches no site on its own machine either, not even by its public name, because every address the machine holds is closed. A job that checks or triggers such a site belongs on a worker elsewhere, which also sees the site as the world does.
+
+Two things Sentinel cannot see. Some providers put a public address in front of the machine (1:1 NAT), and the machine itself holds only a private one. Where the provider's network leads such a connection back, a job reaches at the public address what the provider's firewall lets in, as any other machine on the internet does, except the controller's port for workers if the worker connects to it there. And the closed addresses are read when a job's container or microVM starts: one that the machine gets later, from a VPN for example, is open to that job until it ends, unless it is in a private network.
+
 ## What is on the machine
 
 | Path | Contents |
@@ -87,7 +102,8 @@ This restarts the worker, as an upgrade does, which [cuts off the jobs that run 
 | `/opt/sentinel-worker` | releases (`current`, `previous`), the files for microVMs, the record of what the installer made |
 | `/etc/sentinel-worker/worker.toml` | the [configuration](configuration.md) |
 | `/var/lib/sentinel-worker` | the machine's private key, caches, images and workspaces |
-| `/etc/systemd/system/sentinel-worker.service` | the service; change it with `systemctl edit` |
+| `/var/lib/sentinel-worker.img` | the [file system](#beside-other-services) that is mounted there |
+| `/etc/systemd/system/sentinel-worker.service` | the service; change it with `systemctl edit`. `sentinel-worker-disk.service` mounts the file system |
 
 It runs as the account `sentinel-worker`, which has no login, its own range of subordinate ids and, on a machine with `/dev/kvm`, that group. Firewalls, sysctls, Docker, sshd and other services are not touched.
 
@@ -116,22 +132,39 @@ A Git server that does not speak version 2 of Git's protocol gets one process wh
 
 Answer "Can other people get root on this machine?" with yes when you add it. The worker's page changes it later, and so does `sentinel admin worker others-have-root --id wrk_... yes` on the controller. The machine then finishes the jobs it has, wipes the caches, mirrors and private images it kept, and takes jobs again. Every member of an organization sees the answer on the workers page for the machines its jobs may use.
 
+**Not on the controller's machine.** On a machine that also runs the controller this answer protects nothing. Root there reads the controller's master key, makes the keys of every organization from it and finds a readable copy of the caches in the controller's own storage.
+
 On such a machine nothing of an organization stays readable once its last job there has ended:
 
-- Caches and Git mirrors are sealed with AES-256-GCM. The controller sends the key with each job, one for each organization and machine, and the worker keeps it in memory only. A sealed file that was changed or swapped does not open and counts as a cache miss.
-- What a job needs of them is opened once into `/var/lib/sentinel-worker/open` and removed with the organization's last running job. What changed is sealed first, which takes seconds for large caches. A worker that was killed removes it when it starts again.
+- Caches, Git mirrors and workspaces of an organization are in a directory of its own, which the file system encrypts (fscrypt, AES-256-XTS). The controller sends the key with each job, one for each organization and machine. The worker keeps it in memory only, gives it to the kernel with the organization's first job and takes it back after the last. Without it no file opens and names are unreadable.
+- Encryption does not notice a changed byte. Each time the directory is opened, a cache is read against its recorded digests before a job gets it, and one that differs counts as a miss. Git mirrors have only the checks Git makes itself.
 - Private images are removed with the organization's last job, so the next one pulls them again.
 - What Podman knows of containers is in memory only. Its database there is rebuilt after that job, so it no longer holds names, paths and images of containers that are gone.
 - The machine is not told which images to fetch ahead.
 
-This costs time on each job with a cache, and more for larger ones: about 5 % on a job of half a second with 4 MB of cache, and 60 % with 400 MB in 20,000 files, after which the machine sealed and removed for another second. Machines without the mark do none of this. GitHub runners keep nothing on any machine.
+This needs a file system that can encrypt. The [disk the installer makes](#beside-other-services) can. Without one the machine keeps no cache and no mirror for the next job, and the worker's journal says so (`storage_not_encrypted`). An ext4 file system that you made for the worker learns it while it is not mounted; `/var/lib/sentinel-worker.img` is the file or device it is in. Go on to the next command only when the one before it succeeded: `tune2fs` can damage a file system that is still mounted.
+
+```sh
+sudo systemctl stop sentinel-worker user@$(id -u sentinel-worker).service
+sudo umount /var/lib/sentinel-worker
+sudo tune2fs -O encrypt /var/lib/sentinel-worker.img
+sudo mount /var/lib/sentinel-worker
+sudo systemctl start sentinel-worker
+```
+
+Do not do this to the file system the machine starts from: some boot loaders cannot read it afterwards.
 
 Not covered:
 
 - Root sees everything of a job while it runs, and can change it.
-- An older sealed copy of the same cache or mirror that somebody puts back opens. A job then works with what an earlier one left.
+- Sizes, times and the number of files and directories stay visible.
+- An older encrypted copy of the same files that somebody puts back opens. A job then works with what an earlier one left.
+- Where the kernel refuses an organization's key, its directory is not encrypted and is removed with its last job. The worker writes `storage_key_refused` to the journal.
+- A file that a process still has open stays readable until it is closed. The worker tries again after every job, and writes `storage_still_readable` to the journal when that did not help either.
+- A worker that is killed and never starts again leaves the keys of the organizations that had a job in the kernel, until the file system is unmounted. The next start takes them back.
+- A job in a container can give the kernel keys of its own through the worker's account. It can use up what the account may have, which costs caches as above. It cannot see another organization's key or directory.
 - Podman's database keeps for some minutes or until the next job the random id of a container that is gone, when it ended and its exit code. Of a GitHub runner it also keeps its random name and the runner image, until a job of a pipeline ends there.
-- What is removed is not overwritten. Until the disk reuses the space, somebody who reads the raw disk can find parts of it. The opened files are on the disk and not in memory because they can be larger than the memory. Put `/var/lib/sentinel-worker` on a disk you encrypt if the machine may be taken away; it does not help against root while it is mounted.
+- What is removed is not overwritten. Until the disk reuses the space, somebody who reads the raw disk can find parts of it. That is so for private images, for what a container writes outside its workspace and its caches, and for a microVM's disks. All of these lie outside the encrypted directory and are removed with the job, private images with the organization's last one. Put `/var/lib/sentinel-worker` on a disk you encrypt if the machine may be taken away; it does not help against root while it is mounted.
 - Images that are pulled without credentials keep their public names.
 - While the controller cannot be reached, logs that it has not confirmed wait on the machine.
 - The machine knows the address of its controller and its own name.
@@ -144,53 +177,28 @@ A lower limit never stops running work: the machine gets nothing new until what 
 
 ## Beside other services
 
-On a machine that also runs other things, jobs share processors, memory and disk with them. Do both of the following: the [limits](#limits-and-priority) on the Workers page decide how many jobs the machine is offered, and the limits here hold whatever a job does.
+On a machine that also runs other things, jobs share processors, memory and disk with them. The [limits](#limits-and-priority) on the Workers page decide how many jobs the machine is offered. The limits here hold whatever a job does.
 
-**Processors and memory.** Give the worker's account a part of the machine, here 12 processors and 48 GiB, and put the worker's service into it. Then everything is inside, jobs with their services and microVMs as well as what the worker does itself: pulling images, building guests, Git and caches. The service then also refuses to start without the file system of the second part, so do both.
+**Disk.** The installer gives the worker an ext4 file system of its own, in the file `/var/lib/sentinel-worker.img`, which nothing jobs do can outgrow. It takes half of the free space, at most 200 GiB, and all of it at once. `--disk GIB` after `--with-packages` in the install command sets another size, and `--disk 0` makes none; then the worker leaves only 2 GiB of the machine's disk free. With less than 40 GiB free it makes none either, unless you name a size. To change it later, uninstall the worker and add it again. A file system that you mounted at `/var/lib/sentinel-worker` yourself, over `/etc/fstab`, is not the installer's: stop the worker, unmount it and take its line away before you uninstall.
+
+If the file system cannot be mounted one day, the machine starts without it and the worker does not: `systemctl status sentinel-worker` says `Dependency failed`. Jobs never fall back to the machine's own disk.
+
+**Processors and memory.** Give the worker's account a part of the machine, here 12 processors and 48 GiB, and put the worker's service into it. Then everything is inside, jobs with their services and microVMs as well as what the worker does itself: pulling images, building guests, Git and caches.
 
 ```sh
 slice=user-$(id -u sentinel-worker).slice
 sudo systemctl set-property $slice CPUQuota=1200% MemoryMax=48G MemorySwapMax=0
 sudo mkdir /etc/systemd/system/sentinel-worker.service.d
-sudo tee /etc/systemd/system/sentinel-worker.service.d/beside.conf <<END
-[Unit]
-RequiresMountsFor=/var/lib/sentinel-worker
-AssertPathIsMountPoint=/var/lib/sentinel-worker
-[Service]
-Slice=$slice
-END
-```
-
-It lasts, over restarts and upgrades, and holds from the start of the worker at the end of the next block. Set the limits of the worker on the page below that, for example 12 cores and 40 GiB, so that a job meets its own limit first.
-
-**Disk.** The worker leaves only 2 GiB free, and jobs and caches together can fill the rest. A file system of its own, here of 200 GiB, is a border nothing crosses. Make it when no job runs:
-
-```sh
-sudo systemctl stop sentinel-worker
-sudo fallocate -l 200G /var/lib/sentinel-worker.img
-sudo chmod 600 /var/lib/sentinel-worker.img
-sudo mkfs.ext4 -q -m 0 /var/lib/sentinel-worker.img
-sudo mkdir /var/lib/sentinel-worker.new
-sudo mount -o loop /var/lib/sentinel-worker.img /var/lib/sentinel-worker.new
-sudo cp -a /var/lib/sentinel-worker/. /var/lib/sentinel-worker.new/
-sudo umount /var/lib/sentinel-worker.new
-sudo rmdir /var/lib/sentinel-worker.new
-echo '/var/lib/sentinel-worker.img /var/lib/sentinel-worker ext4 loop,nofail,noatime 0 0' | sudo tee -a /etc/fstab
+printf '[Service]\nSlice=%s\n' $slice | sudo tee /etc/systemd/system/sentinel-worker.service.d/beside.conf
 sudo systemctl daemon-reload
-sudo mount /var/lib/sentinel-worker
-sudo systemctl start sentinel-worker
+sudo systemctl restart sentinel-worker
 ```
 
-If the file system cannot be mounted one day, the machine starts without it and the worker does not: `systemctl status sentinel-worker` says `Dependency failed` or `Assertion failed`. Jobs never fall back to the machine's own disk. Before you uninstall the worker, take both away:
+It lasts, over restarts and upgrades. Set the limits of the worker on the page below that, for example 12 cores and 40 GiB, so that a job meets its own limit first. Before you uninstall the worker, take it away:
 
 ```sh
-uid=$(id -u sentinel-worker)
-sudo systemctl stop sentinel-worker user@$uid.service
-sudo umount /var/lib/sentinel-worker
-sudo sed -i '\|^/var/lib/sentinel-worker.img |d' /etc/fstab
-sudo rm /var/lib/sentinel-worker.img
 sudo rm -r /etc/systemd/system/sentinel-worker.service.d
-sudo systemctl revert user-$uid.slice
+sudo systemctl revert user-$(id -u sentinel-worker).slice
 sudo systemctl daemon-reload
 ```
 
@@ -210,7 +218,7 @@ sudo sentinel-worker upgrade
 
 **Drain it first**, with *Drain* on the Workers page or `sentinel workers drain WORKER`, and wait until it has no job. New jobs wait or go to other workers. After the upgrade, choose *Take jobs again* or run `sentinel workers undrain WORKER`. An upgrade restarts the worker and cuts off the jobs that still run: those with [`repeatable: true`](pipeline-schema.md#running-again-after-a-fault-repeatable) run again, the others end as `infra_failed`.
 
-It downloads the controller's release over HTTPS, which also works when the two no longer understand each other on the link. A release that cannot run jobs is taken back by itself. `sudo sentinel-worker rollback` returns to the previous one.
+If jobs have the network and the machine lacks a program for it, the upgrade names the package and changes nothing. It downloads the controller's release over HTTPS, which also works when the two no longer understand each other on the link. A release that cannot run jobs is taken back by itself. `sudo sentinel-worker rollback` returns to the previous one.
 
 ## Remove
 
@@ -220,7 +228,7 @@ Choose **Remove** on the page: the worker takes no new jobs, finishes what it ha
 sudo sentinel-worker uninstall
 ```
 
-This removes the service, the account with its subordinate ids, and all files; `--keep-data` keeps the data directory. Packages the installer added stay and are listed.
+This removes the service, the account with its subordinate ids, and all files; `--keep-data` keeps the data, which is the `.img` file where the installer made one. Packages the installer added stay and are listed.
 
 ## Run a worker in a container
 

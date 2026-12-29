@@ -66,7 +66,6 @@ fn start(root: &std::path::Path, image: &str, snapshots: bool) -> Vm {
         kernel: path("SENTINEL_GUEST_KERNEL"),
         agent: path("SENTINEL_AGENT"),
         snapshots,
-        guard: Default::default(),
     };
     let workspace = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("source"), "checked out").unwrap();
@@ -87,7 +86,7 @@ fn start(root: &std::path::Path, image: &str, snapshots: bool) -> Vm {
         workspace.path(),
         &[],
         &Store::Shared,
-        Network::Egress,
+        Network::Egress(Default::default()),
         &AtomicBool::new(false),
     )
     .unwrap()

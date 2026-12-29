@@ -75,8 +75,8 @@ pub struct Job {
     pub reuse_fresh: bool,
     pub cache_budget_bytes: u64,
     pub mirrors: Option<checkout::Mirrors>,
-    /// On a machine where others have root: where this job's tenant has its caches and mirrors while it runs.
-    pub open: Option<Arc<crate::vault::Place>>,
+    /// On a machine where others have root: the directory of this job's tenant, open while it runs.
+    pub home: Option<Arc<crate::tenants::Place>>,
     pub prepare_hold: Option<Hold>,
     pub network: podman::Network,
     pub runtime: Runtime,
@@ -85,11 +85,13 @@ pub struct Job {
 }
 
 impl Job {
+    /// Where its workspace, caches and mirrors are.
+    pub(crate) fn home<'a>(&'a self, root: &'a Path) -> &'a Path {
+        self.home.as_ref().map_or(root, |home| home.dir())
+    }
+
     pub(crate) fn cache_root(&self, root: &Path) -> PathBuf {
-        match &self.open {
-            Some(open) => open.cache_root(),
-            None => root.join(sentinel_cache::CACHE_DIR),
-        }
+        self.home(root).join(sentinel_cache::CACHE_DIR)
     }
 }
 
@@ -631,7 +633,7 @@ pub fn run(
     report.event(job.attempt, job.fence, Event::PreparationStarted);
     let remote = report.remote();
     let mut summary = AttemptSummary {
-        network: Some(job.network == podman::Network::Egress),
+        network: Some(job.network.is_egress()),
         ..AttemptSummary::default()
     };
     let prepared = prepare(
@@ -998,7 +1000,7 @@ fn prepare(
     let timeout_secs = compiled.spec.timeout_secs;
     let isolation = job.runtime.for_job(&compiled.spec.runs_on)?;
     let docker = compiled.spec.docker;
-    let workspace = Workspace::create(root, job.attempt)?;
+    let workspace = Workspace::create(job.home(root), job.attempt)?;
     let secret_directory = if job.secret_bundle.is_empty() {
         None
     } else {
@@ -1058,7 +1060,7 @@ fn prepare(
                 attempt: job.attempt,
                 tenant: *job.context.tenant.as_bytes(),
                 store: job.store.clone(),
-                network: job.network,
+                network: job.network.clone(),
                 limits,
                 images: job.images.clone(),
                 authfile: authfile.clone(),
@@ -1080,7 +1082,7 @@ fn prepare(
                     .mirrors
                     .as_ref()
                     .map(|mirrors| mirrors.named_by(&job.context.storage));
-                let open = job.open.clone();
+                let home = job.home.clone();
                 let repo = job.context.repo;
                 let lease = job.attempt.to_string();
                 let declared = declared_checkouts;
@@ -1092,18 +1094,14 @@ fn prepare(
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .push(lease.clone());
+                    // The checkout may outlive an attempt that gives up on it.
+                    let _home = home;
                     let canceled = Arc::clone(&cancel);
                     sentinel_git::cancel_scope(cancel, || {
                         let started = Instant::now();
                         // One deadline covers the run's own checkout and every additional one, so a job can
                         // never fetch past the checkout budget by declaring more repositories.
                         let deadline = started + CHECKOUT_TIMEOUT;
-                        let open_mirror = |repo| {
-                            if let (Some(open), Some(mirrors)) = (&open, &mirrors) {
-                                open.open_mirror(mirrors, repo);
-                            }
-                        };
-                        open_mirror(&repo);
                         let outcome = checkout::checkout_mirrored(
                             &path,
                             mirrors.as_ref(),
@@ -1148,7 +1146,6 @@ fn prepare(
                                 Some(&declaration.ref_name),
                             )
                             .map_err(|_| Error::Preparation("checkout revision".into()))?;
-                            open_mirror(&extra.repo);
                             checkout::checkout_extra(
                                 &destination,
                                 mirrors.as_ref(),
@@ -1349,7 +1346,7 @@ fn prepare(
                 workspace.path(),
                 &mounts,
                 &store,
-                job.network,
+                job.network.clone(),
                 pod,
                 cancel,
             )?),
@@ -1371,7 +1368,7 @@ fn prepare(
                     workspace.path(),
                     &mounts,
                     &store,
-                    job.network,
+                    job.network.clone(),
                     cancel,
                 )?;
                 // The digest the guest ran is the one it was built and checked against.
@@ -1563,10 +1560,6 @@ fn restore_caches(
             let key = sentinel_cache::attach::entry_key(decl.class, key);
             scope.entry_dir(&cache_root, key)
         });
-        let unsealed = match (&job.open, &entry) {
-            (Some(open), Some(entry)) => open.open_cache(entry),
-            _ => None,
-        };
         if let (Some(seals), Some(entry)) = (seals, &entry) {
             let needs = job.context.needs.iter().map(|(name, _)| name.as_str());
             seals.wait(job.context.run, needs, entry, began, cancel);
@@ -1574,12 +1567,9 @@ fn restore_caches(
                 seals.wait_for_first(entry, began, cancel);
             }
         }
-        let mut attached =
-            sentinel_cache::restore::restore_remote(env, decl, key, scope, &owner, remote);
-        if let (Some(unsealed), Some(clone)) = (unsealed, &mut attached.stats.clone_ns) {
-            *clone += unsealed.as_nanos() as u64;
-        }
-        Some(attached)
+        Some(sentinel_cache::restore::restore_remote(
+            env, decl, key, scope, &owner, remote,
+        ))
     };
     // Compiler output first: it decides which times the dependencies beside it get.
     let of = |compiler: bool| {
@@ -3131,7 +3121,7 @@ mod tests {
             reuse_fresh: false,
             cache_budget_bytes: sentinel_cache::gc::DEFAULT_BUDGET_BYTES,
             mirrors: None,
-            open: None,
+            home: None,
             prepare_hold: None,
             network: podman::Network::None,
             runtime: Default::default(),

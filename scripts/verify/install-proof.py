@@ -870,8 +870,8 @@ services:
         issued = a.call("POST", "/api/v1/admin/worker-enrollments", {"pool": pools[0]["id"], "name": "build-1", "job_network": "egress"})
         code, text = w.run(issued["command"].replace(" --with-packages", ""))
         self.show("the worker names what is missing and changes nothing", code == 2 and w.files() == self.clean["build-1"], f"exit {code}: {text}")
-        code, text = w.run(issued["command"])
-        self.show("worker from the one pasted command", code == 0 and "is ready for jobs" in text, text)
+        code, text = w.run(issued["command"] + " --disk 12")
+        self.show("worker from the one pasted command", code == 0 and "is ready for jobs" in text and "12 GiB for jobs" in text, text)
         if code != 0:
             raise Failed("the worker is not ready")
         self.lap("worker ready")
@@ -1199,9 +1199,12 @@ for name, group in sorted(seen):
         """The limits of a worker that shares its machine, on a smaller machine than the page's."""
         w = self.worker
         section = (Path("/repo/docs/workers.md")).read_text().split("## Beside other services")[1].split("\n## ")[0]
-        limits, disk, self.apart = re.findall(r"^```sh\n(.*?)^```$", section, re.S | re.M)
+        encrypt = (Path("/repo/docs/workers.md")).read_text().split("### A machine where others have root")[1].split("```sh\n")[1].split("```")[0]
+        limits, self.apart = re.findall(r"^```sh\n(.*?)^```$", section, re.S | re.M)
         w.ok("set -e\n" + limits.replace("1200%", "150%").replace("48G", "4G"))
-        w.ok("set -e\n" + disk.replace("200G", "12G"))
+        w.ok("set -e\n" + encrypt.replace("sudo mount /var/lib/sentinel-worker", "sudo mount -o loop /var/lib/sentinel-worker.img /var/lib/sentinel-worker"))
+        # The installer's own way again.
+        w.ok("sudo systemctl stop sentinel-worker user@$(id -u sentinel-worker).service; sudo umount /var/lib/sentinel-worker; sudo systemctl restart sentinel-worker-disk && sudo systemctl start sentinel-worker")
 
         def connected():
             if "connected to" not in w.ok("systemctl show sentinel-worker -p StatusText"):
@@ -1225,9 +1228,9 @@ for name, group in sorted(seen):
         if w.run("test -c /dev/kvm")[0] == 0:
             work += [("a microVM, with its guest image", "microvm", self.EGRESS, small, burn), ("docker: true", "microvm", self.EGRESS, small + "    docker: true\n", "docker info >/dev/null && echo docker answers"),
                      ("a cache of a microVM", "microvm", "", cache, fill)]
-        sealed = [(f"{what}, sealed", *rest) for what, *rest in work if "cache" in what]
-        record = []
-        for at, (what, kind, labels, more, command) in enumerate(work + sealed):
+        marked = [(f"{what}, where others have root", *rest) for _ in range(2) for what, *rest in work if "cache" in what]
+        record, kept = [], []
+        for at, (what, kind, labels, more, command) in enumerate(work + marked):
             if at == len(work):
                 self.api.call("POST", "/api/v1/step-up", {"method": "password", "code": PASSWORD})
                 self.api.call("PUT", f"/api/v1/admin/workers/{worker}/exposed", {"exposed": True}, want=(200, 201, 202, 204))
@@ -1239,6 +1242,12 @@ for name, group in sorted(seen):
             outside = sorted({f"{name} in {group}" for name, group in seen if not group.startswith(slice_ + "/")})
             self.show(f"everything of {what} is in the worker's slice", run["state"] == "passed" and not outside and len(seen) > 3,
                       f"outside: {outside or 'nothing'}; inside: {', '.join(sorted({name for name, _ in seen}))}; {self.ended(run)}")
+            if at >= len(work):
+                caches = self.api.call("GET", f"/api/v1/attempts/{run['jobs'][0]['attempt']}/summary").get("caches") or []
+                kept.append(caches[0].get("outcome") if caches else None)
+                self.retry(lambda: w.ok("! sudo find /var/lib/sentinel-worker/tenants -name workspaces -o -name cache | grep ."), 60)
+        names = w.ok("sudo find /var/lib/sentinel-worker/tenants -mindepth 1 | head -n 12; sudo find /var/lib/sentinel-worker/tenants -type f | wc -l; sudo find /var/lib/sentinel-worker/tenants -type f | head -n 1 | sudo xargs cat 2>&1 | head -c 200")
+        self.show("where others have root nothing can be read between jobs, and the caches come back", "not available" in names and all(o in ("hit", "exact", "restored") for o in kept[len(kept) // 2:]), f"outcomes: {kept}; what root sees: {names}")
         (self.record / "slice").write_text("\n".join(record))
         self.api.call("PUT", f"/api/v1/admin/workers/{worker}/exposed", {"exposed": False}, want=(200, 201, 202, 204))
 

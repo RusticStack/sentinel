@@ -314,6 +314,9 @@ pub fn oauth_client(host: &Host, args: &OauthClientArgs, now: UnixMillis) -> Res
     Ok(())
 }
 
+const NOT_FOR_PLATFORM_ADMINS: &str =
+    "platform administrators cannot use it: they join on the page of the organization";
+
 fn invite_email(
     host: &Host,
     (tenant, wanted): (TenantId, Role),
@@ -353,6 +356,7 @@ fn invite_email(
             other => fail(format!("cannot create the invitation: {other}")),
         })?;
     let invitation = invited.invitation;
+    note!(host, "{NOT_FOR_PLATFORM_ADMINS}");
     if invited.queued {
         note!(
             host,
@@ -439,6 +443,9 @@ pub fn invite(host: &Host, args: &InviteArgs, now: UnixMillis) -> Result<(), Err
                 invitation.id,
                 invitation.expires.0
             );
+            if tenant.is_some() {
+                note!(host, "{NOT_FOR_PLATFORM_ADMINS}");
+            }
         }
         InviteCommand::List { tenant } => {
             let store = &host.store;

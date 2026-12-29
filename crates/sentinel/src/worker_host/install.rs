@@ -19,7 +19,8 @@ use super::{
 use crate::{
     cli::{InstallArgs, JobNetwork, UpgradeArgs},
     host::{
-        self, Account, Failure, Host, Layout, Result, State, at, directory, go_on, must, packages,
+        self, Account, Failure, Host, Layout, Result, State, at, directory, disk, go_on, must,
+        packages,
         release::{self, Service, Shown},
         remove, replace, say,
     },
@@ -81,6 +82,7 @@ pub fn install(layout: &Layout, host: &mut dyn Host, args: &InstallArgs) -> Resu
             must(host, &["usermod", "--append", "--groups", &group, ACCOUNT])?;
         }
         go_on(host)?;
+        disk::make(layout, host, &mut state, account, args.disk)?;
         directory(&layout.data, 0o700)?;
         directory(&layout.data.join("tmp"), 0o700)?;
         let worker = enrolled.insert(controller.redeem(&secret, &layout.data, &name)?);
@@ -459,6 +461,14 @@ pub fn upgrade(layout: &Layout, host: &mut dyn Host, args: &UpgradeArgs) -> Resu
     let Some(source) = &args.source else {
         return fetch(&state);
     };
+    // A release may need more for the network of jobs than the one before. Without it the worker starts and every job
+    // fails, so nothing would take the release back.
+    if job_network(&configuration(layout)?)? == JobNetwork::Egress {
+        let lacks = preflight::network_lacks(layout);
+        if !lacks.is_empty() {
+            return Err(Failure::refused(packages::lacking(layout, &lacks)));
+        }
+    }
     let new = release::place(layout, source, PACKAGE)?;
     release::upgrade(layout, host, &Worker, &new)
 }
@@ -605,6 +615,7 @@ mod tests {
             .map_err(|f| f.message)
             .unwrap();
         fs::write(layout.unit(SERVICE), "[Unit]\n# old\n").unwrap();
+        fs::write(super::super::config(&layout), "data_dir = \"/x\"\n").unwrap();
         let mut state = State::default();
         state
             .set(&layout, State::COMPLETE, "1")
@@ -663,6 +674,35 @@ mod tests {
             .unwrap();
         assert_eq!(layout.linked("current").as_deref(), Some("0.0.1-old"));
         assert_eq!(layout.linked("previous"), Some(new));
+    }
+
+    #[test]
+    fn an_upgrade_without_the_programs_of_the_network_is_refused_before_anything_is_exchanged() {
+        let (dir, layout, source) = machine();
+        fs::write(super::super::config(&layout), "job_network = \"egress\"\n").unwrap();
+        fs::write(dir.path().join("etc/os-release"), "ID=ubuntu\n").unwrap();
+        let bin = dir.path().join("usr/sbin");
+        fs::create_dir_all(&bin).unwrap();
+        for tool in ["ip", "pasta"] {
+            fs::write(bin.join(tool), "").unwrap();
+        }
+        let mut host = up();
+        let refused = upgrade_to(&layout, &mut host, &source).unwrap_err();
+        assert_eq!(refused.code, 2);
+        assert!(
+            refused.message.contains("this machine lacks nft")
+                && refused.message.ends_with("--no-remove nftables"),
+            "{}",
+            refused.message
+        );
+        assert!(!host.did("systemctl"));
+        assert_eq!(layout.linked("current").as_deref(), Some("0.0.1-old"));
+
+        fs::write(bin.join("nft"), "").unwrap();
+        upgrade_to(&layout, &mut up(), &source)
+            .map_err(|f| f.message)
+            .unwrap();
+        assert_ne!(layout.linked("current").as_deref(), Some("0.0.1-old"));
     }
 
     #[test]
