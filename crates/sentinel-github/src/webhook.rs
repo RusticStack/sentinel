@@ -518,7 +518,10 @@ pub fn parse_check_run(body: &[u8]) -> Result<Option<CheckRun>> {
         check[key]
             .as_str()
             .filter(|s| {
-                s.starts_with("https://")
+                // What stands before an `@` can pass for the host.
+                s.strip_prefix("https://")
+                    .and_then(|rest| rest.split(['/', '?', '#']).next())
+                    .is_some_and(|authority| !authority.is_empty() && !authority.contains('@'))
                     && s.len() <= MAX_CHECK_URL_LEN
                     && s.bytes().all(|b| b.is_ascii_graphic())
             })
