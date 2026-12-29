@@ -26,7 +26,7 @@ use crate::{
     },
 };
 
-const ACCOUNT: &str = "sentinel";
+const ACCOUNT: &str = "sentinel-server";
 const WEB_ACCOUNT: &str = "sentinel-web";
 const SERVICE: &str = "sentinel-server.service";
 const WEB_SERVICE: &str = "sentinel-web.service";
@@ -48,7 +48,7 @@ const PACKAGE: &[(&str, &str)] = &[
     ("workers", "workers"),
 ];
 const API: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7080);
-const WEB: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3000);
+const WEB: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7081);
 /// Seconds a start may take. An upgrade copies the database first and migrates it, which its size decides.
 const START_LIMIT: u32 = 1_800;
 const WEB_LIMIT: u32 = 60;
@@ -156,7 +156,7 @@ fn check(
             "this machine does not run systemd, which the services need",
         ));
     }
-    host::leftovers(layout, host, true)?;
+    let mut in_the_way = host::leftovers(layout, host, true)?;
     let mut lacks = Vec::new();
     if !packages::has(layout, "git") {
         lacks.push(Lack {
@@ -194,12 +194,12 @@ fn check(
     }
     for (address, purpose) in ports {
         if !host.free(address) {
-            return Err(Failure::refused(format!(
+            in_the_way.push(format!(
                 "{address} cannot be used on this machine, probably because another program has it; it is needed {purpose}"
-            )));
+            ));
         }
     }
-    let installed = packages::provide(layout, host, lacks, args.with_packages)?;
+    let installed = packages::provide(layout, host, lacks, args.with_packages, in_the_way)?;
     say(
         "checked",
         format_args!(

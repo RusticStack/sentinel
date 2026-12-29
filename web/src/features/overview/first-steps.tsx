@@ -2,15 +2,17 @@ import type { Route } from "next";
 import type { ReactNode } from "react";
 import type { Work } from "@/api/aggregate";
 import type { Installations, PipelineState } from "@/api/sources";
-import type { GithubApp, Tenant } from "@/api/types";
+import type { GithubApp, RepositorySummary, Tenant } from "@/api/types";
 import { PageHead } from "@/components/page/page-head";
 import { Refresh } from "@/components/shell/changes";
 import { StateGlyph } from "@/components/state";
+import { At } from "@/components/time/elapsed";
 import { buttonVariants } from "@/components/ui/button";
 import { Link } from "@/components/ui/link";
+import { outcomeOf } from "@/features/organization/source-words";
 import { standingOf } from "@/features/workers/machines";
 import { addRepositoriesHref, organizationHref, workerHref, workersHref } from "@/lib/places";
-import { namedRepositoryHref } from "@/lib/routes";
+import { namedRepositoryHref, repositoryHref } from "@/lib/routes";
 import { cn } from "@/lib/utils";
 import { read } from "@/server/controller";
 import { repositoryPath, tenantPath } from "@/server/organizations";
@@ -38,7 +40,9 @@ export async function FirstSteps({ work, tenants, platform, at }: { work: Work; 
   const github = own ? await read<GithubApp>(`${tenantPath(own)}/github/app`) : null;
   const installations = own && github?.ok && github.value.app ? await read<Installations>(`${tenantPath(own)}/github/installations`) : null;
   const uninstalled = installations?.ok === true && !installations.value.installations.length;
-  const repositories = (work.repositories?.ok ? work.repositories.value.repositories : []).map(({ repository }) => repository);
+  const summaries = work.repositories?.ok ? work.repositories.value.repositories : [];
+  const repositories = summaries.map(({ repository }) => repository);
+  const came = summaries.find(({ unstarted }) => unstarted);
   const steps = [repositoryStep({ github: github?.ok ? github.value : null, uninstalled, own, platform, repositories, tenants }), workerStep(work, platform)];
   const left = steps.filter(({ done }) => !done).length + 1;
   const undone = steps.findIndex(({ done }) => !done);
@@ -52,7 +56,9 @@ export async function FirstSteps({ work, tenants, platform, at }: { work: Work; 
         {steps.map((step, i) => (
           <Row key={step.title} step={step} number={i + 1} next={i === next} />
         ))}
-        {next < 0 && repositories.length ? (
+        {next < 0 && came ? (
+          <Row step={cameToNothing(came)} number={3} next />
+        ) : next < 0 && repositories.length ? (
           <Soon fallback={<Row step={{ ...PUSH, says: "Reading the default branch…", act: null }} number={3} next />}>{() => Pipeline({ repositories, tenants })}</Soon>
         ) : (
           <Row step={{ ...PUSH, says: "The file .sentinel.yml in the repository says what to run. Sentinel offers one that fits, and its push starts the first run.", act: null }} number={3} next={false} />
@@ -60,6 +66,23 @@ export async function FirstSteps({ work, tenants, platform, at }: { work: Work; 
       </ol>
     </>
   );
+}
+
+function cameToNothing({ id, repository, unstarted }: RepositorySummary): Step {
+  const { reason, detail, next_attempt_ms } = unstarted!;
+  const says = (
+    <>
+      {next_attempt_ms ? (
+        <>
+          The push to {nameOf(repository)} waits, and is tried again <At ms={next_attempt_ms} />.
+        </>
+      ) : (
+        `The push to ${nameOf(repository)} started no run. ${outcomeOf({ state: "failed", reason })}.`
+      )}{" "}
+      {detail}
+    </>
+  );
+  return { title: next_attempt_ms ? "Wait for the first run" : "Correct what stopped the push", done: false, says, act: { say: `Open ${repository.name}`, href: repositoryHref(id) } };
 }
 
 const PUSH = { title: "Push a pipeline", done: false };

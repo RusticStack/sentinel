@@ -22,7 +22,7 @@ use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
 use sentinel_protocol::{
     logs::{Frame, Stream},
     source::{Binding, Credential},
-    summary::{AttemptSummary, StepOutcome, StepRecord},
+    summary::{AttemptSummary, FinalizerRecord, StepOutcome, StepRecord},
 };
 use sentinel_store::{
     auth::{self as authz, Authority},
@@ -281,10 +281,30 @@ impl World {
     }
 
     fn end(&self, a: &Attempt, frames: u64, outcome: StepOutcome) {
-        self.end_with(a, frames, outcome, None);
+        self.end_with(a, frames, outcome, None, "");
     }
 
-    fn end_with(&self, a: &Attempt, frames: u64, outcome: StepOutcome, network: Option<bool>) {
+    fn end_with(
+        &self,
+        a: &Attempt,
+        frames: u64,
+        outcome: StepOutcome,
+        network: Option<bool>,
+        detail: &str,
+    ) {
+        self.end_as(
+            a,
+            frames,
+            outcome,
+            AttemptSummary {
+                network,
+                detail: detail.into(),
+                ..AttemptSummary::default()
+            },
+        );
+    }
+
+    fn end_as(&self, a: &Attempt, frames: u64, outcome: StepOutcome, summary: AttemptSummary) {
         let event = match outcome {
             StepOutcome::Passed => Event::Passed,
             StepOutcome::TimedOut => Event::Failed(FailureClass::ExecutionTimeout),
@@ -298,8 +318,7 @@ impl World {
                 allowed: false,
                 duration_ns: Some(1),
             }],
-            network,
-            ..AttemptSummary::default()
+            ..summary
         }
         .encode()
         .unwrap();
@@ -470,7 +489,13 @@ fn a_job_that_failed_for_want_of_the_network_is_told_how_to_get_it() {
         let attempt = w.lease(run, ids[0]);
         let line = b"curl: (6) Could not resolve host: example.com\n";
         let written = w.write(&attempt, &[(Stream::Stderr, line)]);
-        w.end_with(&attempt, written, StepOutcome::Failed { code: 6 }, network);
+        w.end_with(
+            &attempt,
+            written,
+            StepOutcome::Failed { code: 6 },
+            network,
+            "",
+        );
         let job = w.explained(run)["jobs"][0].clone();
         assert_eq!(job["state"], "failed");
         assert_eq!(job["failure_class"], "command_failed");
@@ -500,6 +525,35 @@ fn a_job_that_failed_for_want_of_the_network_is_told_how_to_get_it() {
             (none.clone(), none.clone(), none, group.clone())
         );
     }
+}
+
+#[test]
+fn what_a_service_wrote_below_a_failed_step_is_not_why_it_failed() {
+    let w = World::new();
+    let (run, ids) = w.run(w.f.app, &["test"]);
+    let attempt = w.lease(run, ids[0]);
+    // As the worker writes it: a line that names the service, and the last 50 of its own.
+    let services = format!(
+        "--- service postgres: running\n{}ERROR:  relation \"orders\" does not exist\n",
+        "LOG:  checkpoint complete\n".repeat(49)
+    );
+    let written = w.write(
+        &attempt,
+        &[
+            (Stream::Stdout, b"migrating\nError: quota reached\n"),
+            (Stream::Stderr, services.as_bytes()),
+        ],
+    );
+    let summary = AttemptSummary {
+        services_ns: Some(1),
+        ..AttemptSummary::default()
+    };
+    w.end_as(&attempt, written, StepOutcome::Failed { code: 1 }, summary);
+    let failure = &w.explained(run)["jobs"][0]["failure"];
+    assert_eq!(
+        (&failure["log_line"], &failure["end_line"]),
+        (&json!(2), &json!(2))
+    );
 }
 
 #[test]
@@ -554,6 +608,19 @@ fn a_failure_nobody_recognises_gives_the_step_and_where_its_output_ends() {
     assert_eq!(timed_out["log_line"], Value::Null);
     assert!(timed_out["end_line"].is_u64(), "{timed_out}");
 
+    // Ended by the worker: its words are the reason, whatever the log has.
+    let (run, ids) = w.run(w.f.app, &["test"]);
+    let over = w.lease(run, ids[0]);
+    let written = w.write(&over, &[(Stream::Stdout, CARGO.as_bytes())]);
+    let told = "step 0 exceeded the job's disk limit";
+    w.end_with(&over, written, StepOutcome::Failed { code: -1 }, None, told);
+    let over = w.explained(run)["jobs"][0]["failure"].clone();
+    assert_eq!(over["kind"], "message");
+    assert_eq!(over["message"], told);
+    assert_eq!(over["step"]["exit_code"], Value::Null);
+    assert_eq!(over["log_line"], Value::Null);
+    assert!(over["end_line"].is_u64(), "{over}");
+
     // Equal failures are equal; an exit code alone tells two others apart.
     let (_, again) = of(&[(Stream::Stdout, b"x\n")], StepOutcome::Failed { code: 3 });
     let (_, other) = of(&[(Stream::Stdout, b"x\n")], StepOutcome::Failed { code: 4 });
@@ -601,6 +668,11 @@ fn an_allowed_failure_has_a_state_of_its_own_and_still_says_what_failed() {
             step(0, "lint", StepOutcome::Failed { code: 127 }, true),
             step(1, "unit", StepOutcome::Passed, false),
         ],
+        finalizer: Some(FinalizerRecord {
+            outcome: StepOutcome::Failed { code: 3 },
+            duration_ns: Some(5),
+            annotation: "finalizer exited with 3".into(),
+        }),
         ..AttemptSummary::default()
     }
     .encode()
@@ -630,6 +702,10 @@ fn an_allowed_failure_has_a_state_of_its_own_and_still_says_what_failed() {
     assert_eq!(steps["steps"][0]["allowed"], "failed");
     assert_eq!(steps["steps"][0]["exit_code"], 127);
     assert_eq!(steps["steps"][1]["outcome"], "passed");
+    assert_eq!(
+        steps["finalizer"],
+        json!({"outcome": "failed", "duration_ns": 5, "annotation": "finalizer exited with 3"})
+    );
     let list = w.read("/runs?state=allowed_failure&include=failure");
     assert_eq!(list["runs"][0]["state"], "allowed_failure");
     assert_eq!(list["runs"][0]["failure"]["step"]["id"], "lint");

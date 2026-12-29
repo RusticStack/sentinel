@@ -1,7 +1,7 @@
 import type { Care, Work } from "@/api/aggregate.ts";
 import type { Loaded } from "@/api/loaded.ts";
 import type { Cause } from "@/components/shell/changes";
-import type { Place, RepositorySummary, RunSummary } from "@/api/types.ts";
+import type { Place, RepositorySummary, RunSummary, Unstarted } from "@/api/types.ts";
 import type { QueuedJob } from "@/api/work.ts";
 import { isStuck } from "../queue/stuck.ts";
 import { differs } from "../runs/compare.ts";
@@ -28,6 +28,7 @@ export type Need =
   | { kind: "outdated"; key: string; count: number }
   | { kind: "storage"; key: string; organization: string; care: Care }
   | { kind: "refused"; key: string; organization: string; count: number }
+  | { kind: "unstarted"; key: string; of: RepositorySummary; came: Unstarted }
   | { kind: "slower"; key: string; of: RepositorySummary };
 
 const valueOf = <T>(part: Loaded<T> | undefined): T | null => (part?.ok ? part.value : null);
@@ -58,6 +59,8 @@ export function needsOf(work: Work): Need[] {
     if (run) add(run, false);
     else needs.push({ kind: "failed", key: id, run: null, repository, branch, state, own: false });
   }
+
+  for (const of of repositories) if (of.unstarted) needs.push({ kind: "unstarted", key: `unstarted ${of.id}`, of, came: of.unstarted });
 
   const stuck = new Map<string, Extract<Need, { kind: "stuck" }>>();
   for (const { run, name, age_ms, reason } of queueOf(work)) {
@@ -108,11 +111,13 @@ export function sentenceOf(needs: Need[], running: { count: number; more: boolea
   const failed = needs.filter(({ kind }) => kind === "failed").length + unseen;
   const stuck = needs.filter((need) => need.kind === "stuck");
   const waiting = stuck.reduce((sum, { jobs }) => sum + jobs.length, 0);
-  const others = needs.length + unseen - failed - stuck.length;
+  const unstarted = needs.filter(({ kind }) => kind === "unstarted").length;
+  const others = needs.length + unseen - failed - stuck.length - unstarted;
   const said = [
     failed && `${inWords(failed)} ${failed === 1 ? "run" : "runs"} failed`,
     waiting && `${inWords(waiting)} ${waiting === 1 ? "job has" : "jobs have"} nowhere to run`,
-    !failed && !waiting && others && `${inWords(others)} ${others === 1 ? "thing needs" : "things need"} a look`,
+    unstarted && `${inWords(unstarted)} ${unstarted === 1 ? "push" : "pushes"} started no run`,
+    !failed && !waiting && !unstarted && others && `${inWords(others)} ${others === 1 ? "thing needs" : "things need"} a look`,
   ].filter((part) => typeof part === "string");
   if (unread) said.push("not everything could be read");
   else if (!said.length) said.push("nothing needs you");

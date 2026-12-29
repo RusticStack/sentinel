@@ -1,0 +1,68 @@
+{
+  "delivery": {
+    "action": "completed",
+    "check_run": {
+      "id": 128620228,
+      "node_id": "MDg6Q2hlY2tSdW4xMjg2MjAyMjg=",
+      "head_sha": "ec26c3e57ca3a959ca5aad62de7213c562f8c821",
+      "external_id": "",
+      "url": "https://api.github.com/repos/Codertocat/Hello-World/check-runs/128620228",
+      "html_url": "https://github.com/Codertocat/Hello-World/runs/128620228",
+      "details_url": "https://octocoders.io",
+      "status": "completed",
+      "conclusion": "success",
+      "started_at": "2019-05-15T15:21:12Z",
+      "completed_at": "2019-05-15T15:21:12Z",
+      "output": {
+        "title": null,
+        "summary": null,
+        "text": null,
+        "annotations_count": 0,
+        "annotations_url": "https://api.github.com/repos/Codertocat/Hello-World/check-runs/128620228/annotations"
+      },
+      "name": "Octocoders-linter",
+      "check_suite": {
+        "id": 118578147
+      },
+      "app": {
+        "id": 29310,
+        "name": "octocoders-linter"
+      },
+      "pull_requests": []
+    },
+    "repository": {
+      "id": 186853002,
+      "full_name": "Codertocat/Hello-World"
+    }
+  },
+  "actions": {
+    "id": 162222790961,
+    "name": "dispatch",
+    "node_id": "CR_kwDODKw3uc8AAAAlxTtZMQ",
+    "head_sha": "19a8e684264c8e5c7e89949c0363c4b9b86fbf06",
+    "external_id": "1cb926b7-09cb-5ed8-8ec7-c9a43ee52f25",
+    "url": "https://api.github.com/repos/account/widget/check-runs/162222790961",
+    "html_url": "https://github.com/account/widget/actions/runs/52440712353/job/162222790961",
+    "details_url": "https://github.com/account/widget/actions/runs/52440712353/job/162222790961",
+    "status": "completed",
+    "conclusion": "success",
+    "started_at": "2026-12-29T03:24:50Z",
+    "completed_at": "2026-12-29T03:24:57Z",
+    "output": {
+      "title": null,
+      "summary": null,
+      "text": null,
+      "annotations_count": 0,
+      "annotations_url": "https://api.github.com/repos/account/widget/check-runs/162222790961/annotations"
+    },
+    "check_suite": {
+      "id": 141806905942
+    },
+    "app": {
+      "id": 15368,
+      "slug": "github-actions",
+      "name": "GitHub Actions"
+    },
+    "pull_requests": []
+  }
+}

@@ -252,7 +252,7 @@ pub fn checkout_dir(workspace: &Path, relative: &str) -> Result<PathBuf> {
             }
         }
         dir = open_dir_nofollow(dir.as_raw_fd(), &name).ok_or_else(|| {
-            Error::Preparation(format!(
+            Error::Repository(format!(
                 "an additional checkout's path `{relative}` passes through something that is not a directory"
             ))
         })?;

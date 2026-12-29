@@ -1,3 +1,4 @@
+import { sources } from "../fake/sources.ts";
 import { expect, test } from "./base.ts";
 
 const LIST = "/organizations/acme/repositories";
@@ -29,8 +30,36 @@ test("only who may change a repository is offered its settings", async ({ page }
   expect((await page.goto(ADD))?.status()).toBe(404);
 });
 
+test("a push that no run came of is where somebody looks for its run", async ({ page, fake }) => {
+  const image = "jobs.test.image: registry-1.docker.io has no tag `0.0.0` of it";
+  await page.goto("/repositories?open=acme/app");
+  const band = page.getByRole("region", { name: "What did not start" });
+  await expect(page.locator("main li[data-run]").first()).toBeVisible();
+  await expect(band).toHaveCount(0);
+  // It comes without a reload.
+  await fake("unstarted", { id: "repo_app", of: { subject: "Take the newest image", reason: "image_unresolved", detail: image } });
+  await expect(band).toContainText("A push started no run: an image was not found.");
+  await expect(band).toContainText(image);
+  const limited = "jobs.test.image: registry-1.docker.io limits how often this controller's address may ask; a login in `registry_auth` has a limit of its own";
+  await fake("unstarted", { id: "repo_app", of: { detail: limited, next_attempt_ms: Date.now() + 600_000 } });
+  await expect(band).toContainText(/has not started yet.*tried again at \d\d:\d\d\. A login, or a mirror of your own/);
+  await page.goto("/");
+  await expect(page.locator("h1")).toContainText("one push started no run");
+  await expect(page.getByRole("list", { name: "Needs you" })).toContainText(/Tried again at \d\d:\d\d: jobs\.test\.image/);
+});
+
 test.describe("as an administrator", () => {
   test.beforeEach(({ fake }) => fake("office", { admin: true }));
+
+  test("events that GitHub could not deliver are told with what is in the way", async ({ page, fake }) => {
+    await page.goto(settings("app"));
+    await expect(page.getByRole("heading", { name: "Pushes and pull requests" })).toBeVisible();
+    await expect(page.getByText("GitHub could not deliver its last event")).toHaveCount(0);
+    await fake("office", { set: { sources: { ...sources(Date.now()), undelivered: { event: "push", at_ms: Date.now() - 60_000, status: "timed out", status_code: 504 } } } });
+    await page.reload();
+    await expect(page.getByText(/GitHub could not deliver its last event.*firewall/)).toBeVisible();
+    await expect(page.getByText(/It got: timed out, 504\./)).toBeVisible();
+  });
 
   test("what GitHub refused leads to why", async ({ page }) => {
     await page.goto(LIST);

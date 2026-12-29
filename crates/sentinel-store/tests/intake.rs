@@ -647,6 +647,7 @@ fn resolution_settles_every_case_with_an_explicit_reason() {
 
     let ready = accept(&mut f, "ready", REF, SHA_A, SHA_B).id();
     let deleted = accept(&mut f, "deleted", REF, SHA_B, SHA_ZERO).id();
+    let elsewhere = accept(&mut f, "elsewhere", "refs/heads/other", SHA_B, SHA_ZERO).id();
     let other = accept(&mut f, "other", "refs/heads/other", SHA_A, SHA_B).id();
     let tx = f.conn.transaction().unwrap();
     let settled = intake::resolve_due(&tx, NOW, 10).unwrap();
@@ -659,12 +660,17 @@ fn resolution_settles_every_case_with_an_explicit_reason() {
             .unwrap()
     };
     assert_eq!(reason(ready), Resolution::Ready);
-    assert_eq!(reason(deleted), Resolution::Ignored("ref_deleted"));
+    assert_eq!(
+        reason(deleted),
+        Resolution::Ready,
+        "the default branch says"
+    );
+    assert_eq!(reason(elsewhere), Resolution::Ignored("ref_deleted"));
     assert_eq!(reason(other), Resolution::Failed("ref_not_allowed"));
     assert_eq!(fetch(&f, ready).state, State::Ready);
     assert_eq!(fetch(&f, ready).settled, Some(NOW));
     assert_eq!(fetch(&f, ready).reason, None);
-    assert_eq!(fetch(&f, deleted).state, State::Ignored);
+    assert_eq!(fetch(&f, elsewhere).state, State::Ignored);
     assert_eq!(fetch(&f, other).reason.as_deref(), Some("ref_not_allowed"));
 
     let tx = f.conn.transaction().unwrap();

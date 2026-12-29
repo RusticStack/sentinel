@@ -538,7 +538,10 @@ jobs:
         unbound.failure_class,
         Some(sentinel_core::FailureClass::Preparation)
     );
-    assert_eq!(detail(&live, job("unbound")), "secret NEVER_BOUND: unbound");
+    assert_eq!(
+        detail(&live, job("unbound")),
+        "secret NEVER_BOUND: not set for this job"
+    );
 
     // Its image is pulled together with the job's, with the same credential.
     let service = if isolation::microvm() {

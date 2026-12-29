@@ -17,7 +17,7 @@ use sentinel_store::{
     Connection, Error as StoreError, Transaction,
     auth::{self as authz, Authority},
     forge_repos::{self, Seen},
-    intake, job_tokens, lookup, poll, sources,
+    github_app, intake, job_tokens, lookup, poll, sources,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -113,6 +113,9 @@ pub(crate) fn route(
         ) => forget_hook_token(state, request, slug, name),
         ("GET", ["api", "v1", "tenants", slug, "repos", name, "deliveries"]) => {
             deliveries(state, request, slug, name, query)
+        }
+        ("GET", ["api", "v1", "tenants", slug, "repos", name, "undelivered"]) => {
+            undelivered(state, request, slug, name)
         }
         _ => return None,
     })
@@ -836,4 +839,51 @@ fn deliveries(state: &State, request: &Request, slug: &str, name: &str, query: &
         })
         .collect();
     ok(json!({ "deliveries": rows }))
+}
+
+/// `GET /tenants/{slug}/repos/{name}/undelivered`: what GitHub says about the last webhook for the repository, if that
+/// did not get here. Nothing else can tell a repository without pushes from a controller that GitHub cannot reach.
+fn undelivered(state: &State, request: &Request, slug: &str, name: &str) -> Route {
+    let who = administrator(state, request, false)?;
+    let asked = state
+        .store
+        .read(|c| {
+            let tenant = tenant_of(c, &who, slug)?;
+            let source = match sources::load_metadata(c, lookup::repo_by_name(c, tenant, name)?) {
+                Ok(source) => source,
+                Err(StoreError::NotFound) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let Some((installation, repository)) = source.forge.filter(|_| !source.revoked) else {
+                return Ok(None);
+            };
+            let live = match forge_repos::live(c, tenant, installation) {
+                Ok(live) => live,
+                // Suspended: the page says so by itself.
+                Err(StoreError::Conflict) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            // The list is the App's. Of a shared one it is as long as what all organizations do, which only the
+            // platform's administrators may notice.
+            let own = github_app::owned(c, Some(tenant))?.is_some_and(|app| app.id == live.app);
+            Ok((own || authz::is_platform_admin(c, who.principal)?).then_some((live, repository)))
+        })
+        .map_err(store_error)?;
+    let Some((live, repository)) = asked else {
+        return ok(json!({ "undelivered": null }));
+    };
+    let app = state.github_app.app(live.app)?;
+    let _slot = lookup(state, live.tenant)?;
+    let away = request.away();
+    let last = app.last_delivery(live.external, repository, UnixMillis::now().0);
+    drop(away);
+    let last = last.map_err(crate::workflows::upstream)?;
+    ok(json!({
+        "undelivered": last.filter(|last| !last.arrived()).map(|last| json!({
+            "event": last.event,
+            "at_ms": last.delivered_ms,
+            "status": last.status,
+            "status_code": (last.status_code > 0).then_some(last.status_code),
+        })),
+    }))
 }

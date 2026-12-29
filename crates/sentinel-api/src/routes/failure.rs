@@ -399,10 +399,7 @@ pub(super) fn attempt_failure(
             "index": record.index,
             "id": record.id,
             "outcome": step_outcome_name(record.outcome),
-            "exit_code": match record.outcome {
-                StepOutcome::Failed { code } => Some(code),
-                _ => None,
-            },
+            "exit_code": record.outcome.exit_code(),
             "signal": match record.outcome {
                 StepOutcome::Signaled { signal } => Some(signal),
                 _ => None,

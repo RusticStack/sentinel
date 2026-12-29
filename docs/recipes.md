@@ -1,6 +1,6 @@
-# Cache recipes
+# Recipes
 
-How to set up caches for common toolchains. The complete, working examples are in [`fixtures/recipes`](../fixtures/recipes); every one compiles as it stands.
+How to set up caches for common toolchains, and servers for tests. The complete, working examples are in [`fixtures/recipes`](../fixtures/recipes); every one compiles as it stands.
 
 A container's root file system is read-only and nothing is kept between jobs, so a cache needs two things: a path under `cache`, and the variable that makes the tool write there.
 
@@ -106,6 +106,42 @@ steps:
 ```
 
 BuildKit decides itself which layers still fit. Writing to a new directory drops those that no longer do; in the same one they would pile up. It pays when making a layer takes longer than copying it: an image that only copies files is faster without.
+
+## Servers beside a job
+
+[`services`](pipeline-schema.md#services-services) start a server next to the job. The job reaches it by its name, and what makes it ready differs:
+
+| Image | `env` | `ready` |
+|---|---|---|
+| `postgres:18` | `POSTGRES_PASSWORD`, `POSTGRES_DB` | `pg_isready -h localhost` |
+| `mysql:9` | `MYSQL_ROOT_PASSWORD`, `MYSQL_DATABASE` | `mysqladmin ping -h 127.0.0.1 -pexample` |
+| `mariadb:12` | `MARIADB_ROOT_PASSWORD`, `MARIADB_DATABASE` | `healthcheck.sh --connect --innodb_initialized` |
+| `mongo:8` | | `mongosh --quiet --eval "db.runCommand({ping: 1})"` |
+| `redis:8` | | `redis-cli ping` |
+| `valkey/valkey:9` | | `valkey-cli ping` |
+| `rabbitmq:4` | | `test -s /var/lib/rabbitmq/.erlang.cookie && rabbitmq-diagnostics -q check_port_connectivity` |
+| `nats:2-alpine` | | `nc -z localhost 4222` |
+
+Name the host in the test's configuration, not `localhost`: `postgres://postgres:example@postgres/app`. Some test suites accept only `localhost` as a test database; let those read the host from a variable. An image without a shell, such as `nats:2`, cannot answer `ready`; take the variant that has one.
+
+## Compose and Testcontainers
+
+Take [`docker: true`](pipeline-schema.md#docker-docker) instead when the repository has its own Compose file, or when the tests start their containers themselves:
+
+```yaml
+integration:
+  image: golang:1
+  docker: true
+  runs_on: {labels: [egress]}
+  steps:
+    - id: test
+      run: |
+        trap 'docker compose logs --no-color --tail=100; docker compose down -v' EXIT
+        docker compose up -d --build --wait
+        go test ./...
+```
+
+`--wait` returns when every service is healthy, and fails when one is not. Ports that the file publishes are on `localhost`. Testcontainers needs no setting.
 
 ## Dependencies without a network
 

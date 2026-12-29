@@ -182,12 +182,16 @@ fn a_container_is_limited_unprivileged_offline_read_only_and_owned() {
     );
     let mut missing_workdir = sh("true", 30);
     missing_workdir.workdir = Some("does-not-exist".into());
-    let error = container.exec(&missing_workdir, &[]).unwrap_err();
-    assert!(error.to_string().contains("working directory"), "{error}");
+    let exit = container.exec(&missing_workdir, &[]).unwrap();
+    assert_eq!(exit.code, Some(127));
+    let said = exit.stderr_excerpt();
+    assert!(said.contains("working directory"), "{said}");
     let mut missing_program = sh("true", 30);
     missing_program.argv = vec!["no-such-program".into()];
-    let error = container.exec(&missing_program, &[]).unwrap_err();
-    assert!(error.to_string().contains("no-such-program"), "{error}");
+    let exit = container.exec(&missing_program, &[]).unwrap();
+    assert_eq!(exit.code, Some(127));
+    let said = exit.stderr_excerpt();
+    assert!(said.contains("no-such-program"), "{said}");
     assert_eq!(container.oom_kills().unwrap(), 0);
     // The pipeline's environment cannot override the worker's context.
     let mut cmd = sh("echo $SENTINEL_ATTEMPT", 30);
@@ -683,6 +687,9 @@ fn a_granted_egress_container_has_a_route_out_but_cannot_reach_the_hosts_loopbac
         host.accept().is_err(),
         "the host's loopback listener took a connection"
     );
+    container
+        .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
+        .unwrap();
 }
 
 #[test]
@@ -742,6 +749,9 @@ fn a_mounted_cache_is_seen_where_declared_and_never_under_the_workspace() {
         "{text}"
     );
     assert_eq!(fs::read_to_string(cache.join("new.go")).unwrap(), "built\n");
+    container
+        .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
+        .unwrap();
 }
 
 fn started_sandbox(
@@ -1431,7 +1441,9 @@ fn gnu_tar_unpacks_an_archive_of_another_user_unless_the_job_wants_its_owners() 
     assert_eq!(exit.code, Some(2));
     let said = String::from_utf8_lossy(&exit.stderr);
     assert!(said.contains("Cannot change ownership"), "{said}");
-    container.destroy().unwrap();
+    container
+        .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
+        .unwrap();
     ws.destroy().unwrap();
 }
 

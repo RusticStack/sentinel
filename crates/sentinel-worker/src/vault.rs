@@ -3,7 +3,7 @@
 //! Caches and Git mirrors lie sealed under the tenant's storage key, which comes with each job and is held in memory
 //! only. While a tenant has a job here, what the job asks for is opened once into a directory of the tenant, where the
 //! caches and mirrors work as on any other machine. When its last job ends, what changed is sealed and the directory
-//! goes, with the tenant's own image store. A sealed file that is damaged, moved or another tenant's does not open: it
+//! goes, with the tenant's own image store and what Podman's database still told of its containers. A sealed file that is damaged, moved or another tenant's does not open: it
 //! is removed and counts as a miss.
 //!
 //! A worker that is killed leaves the open directory; [`recover`] removes it before any job is taken.
@@ -204,6 +204,8 @@ impl Vault {
         if let Ok(gone) = gone {
             let _ = fs::remove_dir_all(gone);
         }
+        // Where that fails, the end of the next job does it.
+        let _ = podman::forget_removed();
     }
 
     /// Whether nothing is open and nothing is being closed.
@@ -247,6 +249,7 @@ impl Vault {
                     podman::remove_store(&store)?;
                 }
             }
+            let _ = podman::forget_removed();
         }
         for dir in self.foreign(exposed) {
             let entries = match fs::read_dir(&dir) {
@@ -343,8 +346,13 @@ fn age(now: SystemTime, meta: &fs::Metadata) -> Duration {
 /// What a worker that was killed left open.
 pub fn recover(root: &Path) -> io::Result<()> {
     match fs::remove_dir_all(root.join(OPEN_DIR)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+        // Only a marked machine has one.
+        Ok(()) => {
+            let _ = podman::forget_removed();
+            Ok(())
+        }
     }
 }
 

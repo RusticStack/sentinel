@@ -7,7 +7,7 @@
 
 use std::{
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{
@@ -24,8 +24,6 @@ use sentinel_protocol::agent::{self, Exec, Reply, Request};
 
 /// A step's standard input, output and error.
 const STEP_FILES: usize = 3;
-/// What is said of a step that could not start: it holds a path of the job's, so its length is the job's too.
-const MAX_REASON_CHARS: usize = 500;
 
 pub fn main() -> ! {
     std::process::exit(match serve() {
@@ -83,15 +81,24 @@ fn serve() -> io::Result<()> {
                 return Err(io::Error::other("unexpected request"));
             };
             let id = exec.id;
-            match start(exec, files, &score) {
+            let [stdin, stdout, stderr]: [OwnedFd; STEP_FILES] = files;
+            let mut said = File::from(stderr.try_clone()?);
+            match start(exec, [stdin, stdout, stderr], &score) {
                 // One that is still running was given up by the worker, which has killed it.
                 Ok(pid) => running = Some((pid, id)),
-                Err(e) => agent::write(
-                    &mut socket,
-                    &Reply::Failed {
-                        message: e.to_string().chars().take(MAX_REASON_CHARS).collect(),
-                    },
-                )?,
+                Err(e) => {
+                    let (code, why) = crate::not_started(&e);
+                    // The pipe is new and holds more than this. The worker may have closed its end.
+                    let _ = said.write_all(why.as_bytes());
+                    agent::write(
+                        &mut socket,
+                        &Reply::Exited {
+                            id,
+                            code: Some(code),
+                            signal: None,
+                        },
+                    )?;
+                }
             }
         }
     }
@@ -228,7 +235,10 @@ fn start(exec: Exec, files: [OwnedFd; STEP_FILES], score: &OomScore) -> io::Resu
         .split_first()
         .ok_or_else(|| io::Error::other("empty command"))?;
     if !Path::new(&exec.workdir).is_dir() {
-        return Err(io::Error::other("the working directory cannot be entered"));
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("its working directory {} is not there", exec.workdir),
+        ));
     }
     let [stdin, stdout, stderr] = files.map(Stdio::from);
     let mut command = Command::new(program);

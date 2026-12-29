@@ -1,5 +1,6 @@
 /** What the fake controller serves: one small company's day of runs, in the controller's own types. */
 import type {
+  GithubCheck,
   Artifact,
   ArtifactDetail,
   AttemptCaches,
@@ -17,8 +18,7 @@ import type {
   RunHistogram,
   RunState,
   RunTimes,
-  Tenant,
-} from "../../src/api/types.ts";
+  Tenant, Unstarted } from "../../src/api/types.ts";
 import { type AccountWorld, accountWorld } from "./account.ts";
 import { bulkLog, type FakeLog, GrowingLog } from "./log.ts";
 
@@ -38,7 +38,7 @@ export const BULK_BYTES = 256 << 20;
 
 /** What the world holds. `reads.ts` works out the rest of a run and its jobs. */
 export type HeldJob = Omit<Job, "worker" | "usual_ms" | "failure" | "failure_pending">;
-export type HeldRun = Omit<Run, "jobs" | keyof RunTimes> & Partial<RunTimes> & { jobs: HeldJob[] };
+export type HeldRun = Omit<Run, "jobs" | "on_github" | keyof RunTimes> & Partial<RunTimes> & { jobs: HeldJob[] };
 
 export interface World {
   me: Me;
@@ -48,6 +48,8 @@ export interface World {
   repositories: Record<string, { id: string; name: string }[]>;
   /** The feed is made of these, so whatever happens to a run shows in every place. */
   runs: Map<string, { run: HeldRun; version: number }>;
+  /** By run, what other Apps say of its commit. */
+  onGithub: Map<string, GithubCheck[]>;
   pipelines: Map<string, Pipeline>;
   artifacts: Map<string, ArtifactDetail[]>;
   steps: Map<string, AttemptSteps>;
@@ -62,6 +64,8 @@ export interface World {
   files: Map<string, string[]>;
   /** Attempts whose log is still being read for the reason. */
   unread: Set<string>;
+  /** By repository, what came last and started nothing. */
+  unstarted: Map<string, Unstarted>;
   /** Written out where the few runs of this world would give a poor picture. */
   summaries: RepositorySummary[] | null;
   histogram: RunHistogram["buckets"] | null;
@@ -137,6 +141,8 @@ export function run(n: number, repo: string, state: RunState, created: number, o
     ...extra,
   };
 }
+
+export const onGithub = (app: string, name: string, conclusion: string | null, started_ms: number, took = 0, url: string | null = "https://github.com/acme/app/actions/runs/52440712353/job/162222790961"): GithubCheck => ({ name, app, status: conclusion ? "completed" : "queued", conclusion, started_ms, completed_ms: conclusion ? started_ms + took : null, url });
 
 const sha = (n: number) => `${(n * 2654435761).toString(16).padStart(10, "0")}c41d7be09f35aa186e2dfb${String(n).padStart(8, "0")}`.slice(0, 40).padEnd(40, "0");
 
@@ -290,7 +296,7 @@ const file = (n: number, path: string, len: number, preview: "text" | "image" | 
 
 type Records = Pick<World, "logs" | "steps" | "caches" | "failures">;
 const settled = ({ steps }: Pick<World, "steps">, attempt: string, list: Extract<AttemptSteps, { present: true }>["steps"]) =>
-  steps.set(attempt, { attempt, present: true, timings_ns: { steps: 1e9 }, image_present: true, guest_image: null, services_ended: [], reuse: null, steps: list, detail: null });
+  steps.set(attempt, { attempt, present: true, timings_ns: { steps: 1e9 }, image_present: true, guest_image: null, services_ended: [], reuse: null, steps: list, finalizer: null, detail: null });
 const cached = ({ caches }: Pick<World, "caches">, attempt: string, outcome: string, bytes: number) =>
   caches.set(attempt, { attempt, present: true, image_present: true, caches: [{ name: "cargo", outcome, bytes }] });
 const LINTED = new GrowingLog().add(0, "    Checking intake v2.14.0\n    Finished `dev` profile in 31.88s\n").finish();
@@ -460,6 +466,7 @@ export function world(now = Date.now()): World {
     ]),
     files: new Map([["crates/intake/src/delivery.rs", excerpt]]),
     unread: new Set(),
+    unstarted: new Map(),
     summaries: null,
     histogram: null,
     account: accountWorld(now),
@@ -500,6 +507,18 @@ export function world(now = Date.now()): World {
       [LIVE, PLAN],
       [FAILED, PLAN],
       [PASSED, { jobs: [{ ...PLAN.jobs[1]!, needs: [] }] }],
+    ]),
+    onGithub: new Map([
+      [
+        FAILED,
+        [
+          onGithub("CodeRabbit", "review", "neutral", failedStart, 95_000, null),
+          onGithub("GitHub Actions", "check (windows-2025)", null, failedStart),
+          onGithub("GitHub Actions", "publish / sign the installer", "action_required", failedStart, 2_000),
+          onGithub("GitHub Actions", "test (macos-15)", "success", failedStart, 312_000),
+          onGithub("GitHub Actions", "test (windows-2025)", "failure", failedStart, 441_000),
+        ],
+      ],
     ]),
     artifacts: new Map([
       [LIVE, []],

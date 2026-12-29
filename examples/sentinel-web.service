@@ -17,7 +17,7 @@ User=sentinel-web
 Group=sentinel-web
 Environment=NODE_ENV=production
 Environment=HOST=127.0.0.1
-Environment=PORT=3000
+Environment=PORT=7081
 # The controller's api_listen, as reached from this host.
 Environment=SENTINEL_API=http://127.0.0.1:7080
 # The reverse proxy overwrites X-Forwarded-For, so the controller can limit each client on its own

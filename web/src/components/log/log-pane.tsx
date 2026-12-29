@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button";
 import { XIcon } from "@/components/ui/icons";
 import type { MenuEntry } from "@/components/ui/menu-button";
 import type { LogStep } from "@/features/logs/document";
+import { SERVICE_LOG } from "@/features/logs/services";
 import { type LogLook, LogStore, type Spot } from "@/features/logs/store";
 import { useSearch } from "@/features/logs/use-search";
 import { clock, count } from "@/lib/format";
@@ -28,6 +29,8 @@ export interface LogPaneProps {
   job: Job;
   /** What the job runs in, where the reader may see the pipeline. */
   image: string | undefined;
+  /** The names of the containers beside it, where the reader may see the pipeline. */
+  services: string[];
   attempt: AttemptId;
   /** What the log opens with. A later one, read once the job is over, knows more of its steps and its failure. */
   opened: Opened;
@@ -40,8 +43,8 @@ export interface LogPaneProps {
 }
 
 /** The steps of an attempt with what they wrote, in one document. */
-export function LogPane({ run, job, image, attempt, opened, reason, look, search: text, nonce }: LogPaneProps) {
-  const { steps, given, expired, findings, error, asked } = opened;
+export function LogPane({ run, job, image, services, attempt, opened, reason, look, search: text, nonce }: LogPaneProps) {
+  const { steps, given, expired, findings, error, asked, services_ended: ended } = opened;
   const live = !opened.earlier && job.attempt === attempt && !job.terminal;
   const start = opened.goal ?? (live ? "end" : "start");
   const [store] = useState(
@@ -121,8 +124,13 @@ export function LogPane({ run, job, image, attempt, opened, reason, look, search
   const errors = [...(error ? [error.seq] : []), ...others.flatMap(({ severity, seq }) => (severity === "error" ? [seq] : []))];
   const matches = useMemo(() => search.found?.matches.map(({ seq }) => seq) ?? [], [search.found]);
 
+  // The worker writes the end of a service's log below the step that failed, and that of one that ended early always.
+  const written = [...new Set([...(reason ? services : []), ...ended])];
+  const toService = (name: string) => search.setText(`${SERVICE_LOG}${name}:`);
+
   const menus: { label: string; items: MenuEntry[] }[] = [
     { label: "Steps", items: steps.length > 1 ? steps.map((step) => ({ label: step.id, icon: <StepMark step={step} running={running === step.index} />, hint: step.duration_ns === undefined ? undefined : clock(step.duration_ns / 1e6), onSelect: () => onStep(step.index) })) : [] },
+    { label: "Services", items: written.map((name) => ({ label: name, hint: ended.includes(name) ? "Ended early" : undefined, onSelect: () => toService(name) })) },
     { label: "Found", items: others.map(({ severity, message, seq }) => ({ label: message, icon: <StateGlyph state={severity === "error" ? "failed" : "warning"} size={12} />, onSelect: () => void store.show({ seq, row: 0 }) })) },
   ].filter(({ items }) => items.length);
 
@@ -137,6 +145,16 @@ export function LogPane({ run, job, image, attempt, opened, reason, look, search
   }
   return (
     <div data-stale={store.lostAt === null ? undefined : ""} className="relative flex min-h-0 min-w-0 flex-1 flex-col max-md:h-[calc(100dvh-3rem)] max-md:flex-none">
+      {ended.length && lookOf(job.state) !== "infra" ? (
+        <p className={cn("flex flex-wrap items-baseline gap-x-2 border-b px-(--gutter) py-2 text-xs [overflow-wrap:anywhere]", reason ? "bg-warn-tint" : "text-muted-foreground")}>
+          The {ended.length === 1 ? "service" : "services"} {both(ended)} ended before the job did.
+          {ended.map((name) => (
+            <button key={name} type="button" onClick={() => toService(name)} className="text-foreground underline decoration-line-strong underline-offset-3 hover:decoration-current">
+              {ended.length === 1 ? "See its log" : `See the log of ${name}`}
+            </button>
+          ))}
+        </p>
+      ) : null}
       <LogToolbar
         search={search}
         wrap={wrap}
@@ -170,7 +188,7 @@ export function LogPane({ run, job, image, attempt, opened, reason, look, search
           times={times}
           since={Number.isFinite(since) ? since : null}
           needle={search.found?.needle ?? ""}
-          foot={<Foot store={store} live={live} empty={empty} preparing={lookOf(job.state) === "preparing" ? { image, since: job.timestamps.leased_ms } : null} />}
+          foot={<Foot finalizer={opened.finalizer} store={store} live={live} empty={empty} preparing={lookOf(job.state) === "preparing" ? { image, since: job.timestamps.leased_ms } : null} />}
         />
         <LogMap store={store} since={Number.isFinite(since) ? since : 0} errors={errors} matches={matches} />
       </div>
@@ -205,8 +223,9 @@ const StepMark = ({ step, running }: { step: LogStep; running: boolean }) => (
 );
 
 /** Under the last line: whether there is more to come. */
-function Foot({ store, live, empty, preparing }: { store: LogStore; live: boolean; empty: boolean; preparing: { image: string | undefined; since: number | null } | null }): ReactNode {
+function Foot({ finalizer, store, live, empty, preparing }: { finalizer: string; store: LogStore; live: boolean; empty: boolean; preparing: { image: string | undefined; since: number | null } | null }): ReactNode {
   if (store.link === "overdue") return <span className="text-warn">The worker was lost. Its log has no end.</span>;
+  if (store.complete && finalizer) return <span className="[overflow-wrap:anywhere]">{`${finalizer.charAt(0).toUpperCase()}${finalizer.slice(1)}. That does not change the job's result.`}</span>;
   if (store.complete) return empty ? "The job wrote nothing." : store.gaps.length ? <span className="text-warn">End of the log. Some of it was lost; the log marks where.</span> : "End of the log.";
   if (!live) return null;
   if (!store.points.length && store.doc.sections.every(({ window }) => !window?.lines.length)) {
@@ -223,6 +242,8 @@ function Foot({ store, live, empty, preparing }: { store: LogStore; live: boolea
     </>
   ) : null;
 }
+
+const both = (names: string[]) => names.join(", ").replace(/, ([^,]*)$/, " and $1");
 
 const BAR = "absolute left-1/2 z-10 flex max-w-[calc(100%-2rem)] -translate-x-1/2 items-center rounded-lg bg-popover px-3 py-2 shadow-overlay";
 
