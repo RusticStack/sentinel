@@ -149,6 +149,8 @@ pub struct PullRequest {
     pub merge_sha: Option<String>,
     /// An `edited` event says the base branch is another one, not only the title or the text.
     pub retargeted: bool,
+    /// When the pull request last changed, in milliseconds. Events do not arrive in the order they happened.
+    pub updated_ms: Option<i64>,
     pub about: About,
 }
 
@@ -227,6 +229,10 @@ pub fn parse_pull_request(body: &[u8]) -> Result<PullRequest> {
         base_ref: text(base, "ref", 512)?,
         base_sha: text(base, "sha", 64)?,
         merge_sha,
+        updated_ms: pull
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .and_then(crate::app::unix_ms),
         retargeted: object
             .get("changes")
             .and_then(|changes| changes.get("base"))

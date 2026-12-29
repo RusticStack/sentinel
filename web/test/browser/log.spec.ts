@@ -42,6 +42,21 @@ test("a live log is followed, and scrolling up lets go", async ({ page, fake }) 
   await expect(log(page).getByText("live line 0200")).toBeInViewport();
 });
 
+test("a window that grows does not end the following", async ({ page, fake }) => {
+  await page.goto(`/runs/${LIVE}?attempt=${LIVE_ATTEMPT}`);
+  await fake("log", { attempt: LIVE_ATTEMPT, lines: lines(1, 100) });
+  await expect(log(page).getByText("live line 0100")).toBeInViewport();
+  // The browser may tell of the scroll before it tells of the size, which it does here.
+  await log(page).evaluate((port) => {
+    port.style.flex = "none";
+    port.style.height = `${port.clientHeight + 100}px`;
+    port.scrollTop += 1;
+    port.dispatchEvent(new Event("scroll"));
+  });
+  await page.waitForTimeout(300);
+  await expect(page.getByRole("button", { name: "Following" })).toBeVisible();
+});
+
 test("a link to a line of a live log shows that line and still receives what comes", async ({ page, fake }) => {
   await fake("log", { attempt: LIVE_ATTEMPT, lines: lines(1, 80) });
   await page.goto(`/runs/${LIVE}?attempt=${LIVE_ATTEMPT}&seq=20`);

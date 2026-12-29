@@ -416,6 +416,11 @@ fn supersede(
     let mut cancelled = 0;
     for old in live {
         let old = RunId::from_bytes(old).map_err(|_| Error::Corrupt("run_id"))?;
+        // One that a person canceled before stays theirs.
+        tx.prepare_cached(
+            "UPDATE runs SET replaced_by = ?3 WHERE id = ?1 AND tenant_id = ?2 AND cancel_requested = 0",
+        )?
+        .execute(params![old.as_bytes(), tenant.as_bytes(), run.as_bytes()])?;
         cancelled += dispatch::cancel_run(tx, tenant, old, now)?;
     }
     Ok(cancelled)
@@ -664,8 +669,13 @@ fn rerun(
     let skipped = JobState::Terminal(sentinel_core::Outcome::Skipped);
     let first = *chosen.first().ok_or(Error::InvalidInput("jobs"))?;
     // Only a job behind another one needs the pipeline to say so.
-    let moves =
-        |state: JobState| state == skipped || matches!(state, JobState::Blocked | JobState::Queued);
+    let moves = |state: JobState| {
+        state == skipped
+            || matches!(
+                state,
+                JobState::Blocked | JobState::Queued | JobState::Leased
+            )
+    };
     let spec = if chosen.len() > 1 || states[first + 1..].iter().any(|(_, s)| moves(*s)) {
         Some(get_run_spec(tx, tenant, run)?)
     } else {
@@ -714,6 +724,9 @@ fn rerun(
                 crate::checks::record_job(tx, tenant, job, now)?;
                 continue;
             }
+            if behind && state == JobState::Leased {
+                approvals::outdate_offered(tx, tenant, job)?;
+            }
             if state != skipped
                 || !behind
                 || revive.execute(params![
@@ -748,7 +761,7 @@ pub(crate) fn begin_again(
     now: UnixMillis,
 ) -> Result<()> {
     tx.prepare_cached(
-        "UPDATE runs SET rerun_ms = ?3 WHERE id = ?1 AND tenant_id = ?2 AND state >= ?4",
+        "UPDATE runs SET rerun_ms = ?3, replaced_by = NULL WHERE id = ?1 AND tenant_id = ?2 AND state >= ?4",
     )?
     .execute(params![
         run.as_bytes(),

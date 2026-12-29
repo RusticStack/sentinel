@@ -119,7 +119,7 @@ pub(crate) fn proceed(
         .prepare_cached(
             // An answer names its question by the time it was asked, so no two of a job have the same.
             "UPDATE approvals SET asked_ms = MAX(?3, COALESCE(asked_ms, 0) + 1), times_asked = times_asked + 1,
-                due_ms = ?3 + wait_ms, user_id = NULL, answered_ms = NULL, reason = NULL
+                due_ms = ?3 + wait_ms, outdated = 0, user_id = NULL, answered_ms = NULL, reason = NULL
              WHERE job_id = ?1 AND tenant_id = ?2",
         )?
         .execute(params![job.as_bytes(), tenant.as_bytes(), now.0])?;
@@ -159,10 +159,40 @@ pub(crate) fn withdraw_unused(tx: &Transaction<'_>, tenant: TenantId, job: JobId
     Ok(withdrawn)
 }
 
+/// A job before this one runs again while an offer of this one is out. If a worker begins with it, the answer
+/// stays; if the offer comes back, [`withdraw_outdated`] ends it.
+pub(crate) fn outdate_offered(tx: &Transaction<'_>, tenant: TenantId, job: JobId) -> Result<()> {
+    tx.prepare_cached(
+        "UPDATE approvals SET outdated = 1 WHERE job_id = ?1 AND tenant_id = ?2 AND EXISTS(
+             SELECT 1 FROM jobs WHERE id = ?1 AND approval = 3 AND state_code = ?3)",
+    )?
+    .execute(params![
+        job.as_bytes(),
+        tenant.as_bytes(),
+        encode_state(JobState::Leased)
+    ])?;
+    Ok(())
+}
+
+/// An offer of the job was not taken, and it is in the queue again: ends the answer if it was about something that no
+/// longer stands. Says whether it did.
+pub(crate) fn withdraw_outdated(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    job: JobId,
+) -> Result<bool> {
+    let outdated = tx
+        .prepare_cached(
+            "SELECT 1 FROM approvals WHERE job_id = ?1 AND tenant_id = ?2 AND outdated = 1",
+        )?
+        .exists(params![job.as_bytes(), tenant.as_bytes()])?;
+    Ok(outdated && withdraw_unused(tx, tenant, job)?)
+}
+
 /// The question is no longer open, and no answer to it counts.
 pub(crate) fn withdraw(tx: &Transaction<'_>, tenant: TenantId, job: JobId) -> Result<()> {
     tx.prepare_cached(
-        "UPDATE approvals SET due_ms = NULL, user_id = NULL, answered_ms = NULL, reason = NULL
+        "UPDATE approvals SET due_ms = NULL, outdated = 0, user_id = NULL, answered_ms = NULL, reason = NULL
          WHERE job_id = ?1 AND tenant_id = ?2",
     )?
     .execute(params![job.as_bytes(), tenant.as_bytes()])?;
@@ -452,6 +482,17 @@ pub fn any_due(conn: &Connection, now: UnixMillis) -> Result<bool> {
         .is_some())
 }
 
+const NEXT_DUE_SQL: &str =
+    "SELECT due_ms FROM approvals WHERE due_ms IS NOT NULL ORDER BY due_ms LIMIT 1";
+
+/// When the first unanswered question runs out.
+pub fn next_due(conn: &Connection) -> Result<Option<UnixMillis>> {
+    Ok(conn
+        .prepare_cached(NEXT_DUE_SQL)?
+        .query_row([], |r| r.get(0).map(UnixMillis))
+        .optional()?)
+}
+
 /// Ends the jobs nobody answered in time.
 pub fn sweep_due(tx: &Transaction<'_>, now: UnixMillis) -> Result<Swept> {
     let rows: Vec<([u8; 16], [u8; 16])> = tx
@@ -693,6 +734,8 @@ mod tests {
     fn questions_are_found_without_reading_other_jobs() {
         let due = plan(DUE_SQL);
         assert!(due.iter().all(|p| p.contains("approvals_due")), "{due:?}");
+        let next = plan(NEXT_DUE_SQL);
+        assert!(next.iter().all(|p| p.contains("approvals_due")), "{next:?}");
         let open = plan(OPEN_SQL);
         assert!(
             open.iter().any(|p| p.contains("jobs_to_approve"))

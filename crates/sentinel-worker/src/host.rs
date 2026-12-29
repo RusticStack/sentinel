@@ -132,16 +132,20 @@ impl Preference {
 pub struct Selection {
     pub default: Isolation,
     pub microvm: bool,
+    /// Windows jobs, each in a microVM of its own.
+    pub windows: bool,
     pub virtualization: Virtualization,
 }
 
 /// Applies the runtime-selection table. `microvm_ready` says whether the microVM executor is set up
-/// (VMM, guest kernel); an explicit `microvm` preference without it is a configuration error.
+/// (VMM, guest kernel); an explicit `microvm` preference without it is a configuration error. `windows_ready` says the
+/// same of Windows machines.
 pub fn select(
     preference: Preference,
     virtualization: Virtualization,
     absent: Option<&Absent>,
     microvm_ready: Result<(), String>,
+    windows_ready: bool,
 ) -> Result<Selection, String> {
     let microvm = match (&microvm_ready, virtualization.kvm) {
         (Ok(()), true) => Ok(()),
@@ -163,6 +167,9 @@ pub fn select(
     Ok(Selection {
         default,
         microvm: microvm.is_ok(),
+        // A worker states its isolations once for all its systems. Windows alone in microVMs would bring it the Linux
+        // jobs that ask for one.
+        windows: windows_ready && microvm.is_ok(),
         virtualization,
     })
 }
@@ -185,6 +192,9 @@ pub fn capabilities(selection: &Selection) -> sentinel_protocol::negotiate::Capa
         if cfg!(target_arch = "x86_64") {
             bits = bits.union(C::DOCKER);
         }
+    }
+    if selection.windows {
+        bits = bits.union(C::OS_WINDOWS);
     }
     bits
 }
@@ -217,9 +227,16 @@ mod tests {
 
     #[test]
     fn auto_prefers_a_microvm_only_where_one_can_run() {
-        let s = select(Preference::Auto, KVM, None, Ok(())).unwrap();
+        let s = select(Preference::Auto, KVM, None, Ok(()), false).unwrap();
         assert_eq!((s.default, s.microvm), (Isolation::Microvm, true));
-        let s = select(Preference::Auto, KVM, None, Err("no guest kernel".into())).unwrap();
+        let s = select(
+            Preference::Auto,
+            KVM,
+            None,
+            Err("no guest kernel".into()),
+            false,
+        )
+        .unwrap();
         assert_eq!((s.default, s.microvm), (Isolation::Container, false));
         let none = Absent("/dev/kvm: No such file or directory".into());
         let s = select(
@@ -227,6 +244,7 @@ mod tests {
             Virtualization::default(),
             Some(&none),
             Ok(()),
+            false,
         )
         .unwrap();
         assert_eq!((s.default, s.microvm), (Isolation::Container, false));
@@ -234,13 +252,13 @@ mod tests {
 
     #[test]
     fn an_operator_override_wins_and_an_impossible_one_is_refused() {
-        let s = select(Preference::Container, KVM, None, Ok(())).unwrap();
+        let s = select(Preference::Container, KVM, None, Ok(()), false).unwrap();
         assert_eq!(
             (s.default, s.microvm),
             (Isolation::Container, true),
             "still offered to jobs that ask"
         );
-        let s = select(Preference::Microvm, KVM, None, Ok(())).unwrap();
+        let s = select(Preference::Microvm, KVM, None, Ok(()), false).unwrap();
         assert_eq!(s.default, Isolation::Microvm);
         let none = Absent("/dev/kvm: Permission denied".into());
         let error = select(
@@ -248,6 +266,7 @@ mod tests {
             Virtualization::default(),
             Some(&none),
             Ok(()),
+            false,
         )
         .unwrap_err();
         assert!(error.contains("Permission denied"), "{error}");
@@ -256,6 +275,7 @@ mod tests {
             KVM,
             None,
             Err("no guest kernel".into()),
+            false,
         )
         .unwrap_err();
         assert!(error.contains("no guest kernel"), "{error}");
@@ -301,7 +321,7 @@ mod tests {
             kvm: true,
             nested: true,
         };
-        let s = select(Preference::Auto, KVM, None, Ok(())).unwrap();
+        let s = select(Preference::Auto, KVM, None, Ok(()), false).unwrap();
         assert_eq!(
             names(&s),
             [
@@ -311,7 +331,7 @@ mod tests {
                 "os.linux"
             ]
         );
-        let s = select(Preference::Auto, nested, None, Ok(())).unwrap();
+        let s = select(Preference::Auto, nested, None, Ok(()), false).unwrap();
         assert_eq!(
             names(&s),
             [
@@ -323,7 +343,14 @@ mod tests {
             ]
         );
         // KVM without a usable microVM executor: the host bit is stated, the isolation is not.
-        let s = select(Preference::Auto, KVM, None, Err("no guest kernel".into())).unwrap();
+        let s = select(
+            Preference::Auto,
+            KVM,
+            None,
+            Err("no guest kernel".into()),
+            false,
+        )
+        .unwrap();
         assert_eq!(names(&s), ["kvm", "isolation.container", "os.linux"]);
         // No KVM: containers only, never a microVM bit.
         let none = Absent("/dev/kvm: No such file or directory".into());
@@ -332,13 +359,14 @@ mod tests {
             Virtualization::default(),
             Some(&none),
             Ok(()),
+            false,
         )
         .unwrap();
         assert_eq!(names(&s), ["isolation.container", "os.linux"]);
         assert!(!capabilities(&s).contains(sentinel_protocol::negotiate::Capabilities::KVM));
-        // The windows and native bits are never stated by a Linux worker.
+        // Windows only where such machines are set up, and native never by a Linux worker.
         for v in [KVM, nested, Virtualization::default()] {
-            let s = select(Preference::Auto, v, None, Ok(())).unwrap();
+            let s = select(Preference::Auto, v, None, Ok(()), false).unwrap();
             let bits = capabilities(&s);
             assert!(!bits.contains(sentinel_protocol::negotiate::Capabilities::OS_WINDOWS));
             assert!(!bits.contains(sentinel_protocol::negotiate::Capabilities::ISOLATION_NATIVE));
@@ -348,7 +376,7 @@ mod tests {
     #[test]
     fn a_container_override_still_offers_the_microvm_bit_where_one_can_run() {
         // The override changes the default for jobs that state none, not what the host offers.
-        let s = select(Preference::Container, KVM, None, Ok(())).unwrap();
+        let s = select(Preference::Container, KVM, None, Ok(()), false).unwrap();
         assert_eq!(s.default, Isolation::Container);
         assert_eq!(
             names(&s),
@@ -363,7 +391,7 @@ mod tests {
 
     #[test]
     fn the_check_record_names_detection_default_and_bits() {
-        let s = select(Preference::Auto, KVM, None, Ok(())).unwrap();
+        let s = select(Preference::Auto, KVM, None, Ok(()), false).unwrap();
         let record = report(&s, None);
         assert_eq!(
             record.trim_end_matches(",docker"),
@@ -375,11 +403,24 @@ mod tests {
             Virtualization::default(),
             Some(&none),
             Ok(()),
+            false,
         )
         .unwrap();
         assert_eq!(
             report(&s, Some(&none)),
             "runtime: kvm=false nested=false default=container capabilities=isolation.container,os.linux kvm_absent=\"/dev/kvm: No such file or directory\""
         );
+    }
+
+    #[test]
+    fn windows_is_offered_beside_linux_microvms_and_never_without_them() {
+        use sentinel_protocol::negotiate::Capabilities as C;
+        let offered = |virtualization, microvm: Result<(), String>| {
+            let s = select(Preference::Auto, virtualization, None, microvm, true).unwrap();
+            capabilities(&s).contains(C::OS_WINDOWS)
+        };
+        assert!(offered(KVM, Ok(())));
+        assert!(!offered(KVM, Err("no guest kernel".into())));
+        assert!(!offered(Virtualization::default(), Ok(())));
     }
 }

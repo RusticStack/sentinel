@@ -37,7 +37,7 @@ const Operating = dynamic(() => import("./operating"), {
   // As high as it will be, since the rail stands under it on a phone.
   loading: () => <div className="h-[593px] max-md:h-[879px]" />,
 });
-const ISOLATION: Record<string, string> = { container: "containers", microvm: "microVMs", native: "none, on the machine itself" };
+const ISOLATION: Record<string, string> = { container: "containers", microvm: "microVMs", native: "directly on the machine" };
 const TRAIL = [{ label: "Workers", href: workersHref() }];
 const MOST_JOBS = 50;
 
@@ -267,7 +267,7 @@ function Rail({ of }: { of: Machine }) {
           <Facts>
             {host?.source ? <Fact label="From">{host.source}</Fact> : null}
             {transport?.rtt_ns ? <Fact label="Round trip">{Math.round(transport.rtt_ns / 1e5) / 10} ms</Fact> : null}
-            {transport ? <Fact label="Reconnects">{transport.reconnects}</Fact> : null}
+            {transport ? <Fact label="Reconnects">{transport.reconnects.toLocaleString("en")}</Fact> : null}
           </Facts>
         </Section>
       ) : null}

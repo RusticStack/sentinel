@@ -154,6 +154,7 @@ fn ingest(store: &Store, logs: &LogStore, objects: &Objects) -> sentinel_store::
             let waited = UnixMillis::now().0.saturating_sub(queued.at_ms);
             if (0..LOG_GRACE_MS).contains(&waited)
                 && !logs.has_end(queued.run, queued.job, queued.attempt)
+                && !never_began(store, &queued)?
             {
                 left += 1;
                 unready = true;
@@ -169,6 +170,15 @@ fn ingest(store: &Store, logs: &LogStore, objects: &Objects) -> sentinel_store::
         }
     }
     failed.map(|()| unready)
+}
+
+/// Whether the attempt ended before its first step with a reason of its own, as one does whose secret is refused: no
+/// log need come, and none would add to that.
+fn never_began(store: &Store, queued: &outcomes::Queued) -> sentinel_store::Result<bool> {
+    let summary = store.read(|c| dispatch::attempt_summary(c, queued.tenant, queued.attempt))?;
+    Ok(summary
+        .and_then(|summary| AttemptSummary::decode(&summary).ok())
+        .is_some_and(|summary| summary.steps.is_empty() && !summary.detail.trim().is_empty()))
 }
 
 /// What the attempt's list row says of its failure; `None` for one that did not fail.

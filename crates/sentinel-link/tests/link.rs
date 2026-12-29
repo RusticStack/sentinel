@@ -1066,6 +1066,69 @@ jobs:
 }
 
 #[test]
+fn a_dispatcher_with_nothing_to_watch_rests_until_the_store_changes() {
+    let d = deployment();
+    let passes = || d.controller().stats().passes.load(Ordering::SeqCst);
+    let during = |time: Duration| {
+        let before = passes();
+        thread::sleep(time);
+        passes() - before
+    };
+    eventually("the first pass", || passes() > 0);
+    // For what the start itself committed.
+    thread::sleep(RECONCILE_INTERVAL);
+    assert_eq!(during(RECONCILE_INTERVAL * 3), 0);
+
+    let before = passes();
+    d.store.changes().nudge();
+    let changed = Instant::now();
+    eventually("a pass for the change", || passes() > before);
+    assert!(changed.elapsed() < RECONCILE_INTERVAL);
+
+    let (_, ids) = d.run(
+        "schema: 1
+on: [push]
+jobs:
+  only:
+    image: alpine:3
+    resources: { cpu: 1, memory: 1GiB }
+    steps: [{ id: s, run: 'true' }]
+",
+    );
+    assert_eq!(d.state(ids[0]), JobState::Queued);
+    thread::sleep(RECONCILE_INTERVAL);
+    assert!(
+        during(RECONCILE_INTERVAL * 3) >= 2,
+        "a queued job can time out"
+    );
+}
+
+#[test]
+fn an_approval_runs_out_on_time_while_the_dispatcher_rests() {
+    let d = deployment();
+    let asked = Instant::now();
+    let (_, ids) = d.run(
+        "schema: 1
+on: [push]
+jobs:
+  only:
+    image: alpine:3
+    approval: { ask: 'Deploy?', timeout: 7s }
+    resources: { cpu: 1, memory: 1GiB }
+    steps: [{ id: s, run: 'true' }]
+",
+    );
+    assert_eq!(d.state(ids[0]), JobState::Blocked);
+    while !d.state(ids[0]).is_terminal() {
+        assert!(asked.elapsed() < Duration::from_secs(9), "late");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(asked.elapsed() >= Duration::from_millis(6_900));
+    let passes = d.controller().stats().passes.load(Ordering::SeqCst);
+    assert!(passes <= 4, "{passes} passes for one question");
+}
+
+#[test]
 fn an_unacknowledged_offer_lapses_and_the_late_acknowledgement_is_stale() {
     let d = deployment();
     let secret = d.enrollment(60_000);

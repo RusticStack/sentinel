@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     fs,
     io::{Read, Write},
     iter,
@@ -8,6 +9,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    slice,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -44,6 +46,54 @@ pub fn cancel_scope<T>(cancel: Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
     let out = f();
     CANCEL.with(|slot| *slot.borrow_mut() = previous);
     out
+}
+
+thread_local! {
+    static FETCH_LIMIT: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// While `f` runs, this thread's Git commands write no file above `bytes`, and a repository that is fetched into gets no
+/// more than that in packs. What needs more fails with [`Error::FetchLimit`].
+pub fn fetch_limit_scope<T>(bytes: u64, f: impl FnOnce() -> T) -> T {
+    let previous = FETCH_LIMIT.replace(Some(bytes));
+    let out = f();
+    FETCH_LIMIT.set(previous);
+    out
+}
+
+/// Git writes small files of its own beside a pack.
+const LEAST_ROOM: u64 = 1 << 20;
+
+/// The sizes of the files beside the packs in `work`, those of an interrupted fetch included.
+fn packed(work: &Path) -> Result<Vec<u64>> {
+    match fs::read_dir(work.join(".git/objects/pack")) {
+        Ok(entries) => entries.map(|entry| Ok(entry?.metadata()?.len())).collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The kernel ends whatever the command starts, too, once it writes past `bytes` in one file.
+fn limit_files(command: &mut Command, bytes: u64) {
+    // SAFETY: the closure runs in the forked child before `exec` and makes only the two system calls on a structure of
+    // its own stack; it allocates nothing and takes no lock.
+    unsafe {
+        command.pre_exec(move || {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            limit.rlim_max = limit.rlim_max.min(bytes);
+            limit.rlim_cur = limit.rlim_max;
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 }
 
 fn canceled() -> bool {
@@ -313,6 +363,9 @@ pub(crate) fn run_capped(
         .stderr(Stdio::piped())
         .process_group(0);
     die_with_parent(&mut command);
+    if let Some(bytes) = FETCH_LIMIT.get() {
+        limit_files(&mut command, bytes);
+    }
     let mut child = command.spawn().map_err(|error| {
         // A working directory that is gone fails with the same number.
         let program = error.kind() == std::io::ErrorKind::NotFound
@@ -429,11 +482,9 @@ fn remote_failure(output: &Output, what: &'static str, secrets: &[String]) -> Er
 /// Git says why only in words, which `LC_ALL=C` keeps the same everywhere. What is missing is looked for first and
 /// the connection last, because a server that refuses something also hangs up.
 fn cause(stderr: &str) -> Cause {
-    const SIGNS: [(Cause, &[&str]); 4] = [
-        (
-            Cause::ObjectMissing,
-            &["not our ref", "unadvertised object", "not a valid object"],
-        ),
+    const SIGNS: [(Cause, &[&str]); 5] = [
+        (Cause::Unadvertised, &["unadvertised object"]),
+        (Cause::ObjectMissing, &["not our ref", "not a valid object"]),
         (
             Cause::RefMissing,
             &["couldn't find remote ref", "no such remote ref"],
@@ -546,6 +597,85 @@ fn fetch(
     )
 }
 
+/// What to fetch for a commit whose ref nobody named. Git takes no pattern without a place for what it finds.
+pub(crate) const EVERY_REF: [&str; 2] = [
+    "+refs/heads/*:refs/sentinel/heads/*",
+    "+refs/tags/*:refs/sentinel/tags/*",
+];
+
+/// To Git, a depth without a limit; unlike the absence of one it also deepens what is shallow.
+const WHOLE: Option<u32> = Some(i32::MAX as u32);
+
+/// Fetches the commit `sha` by its id. A server that Git reaches over protocol version 0 gives out only what a ref names,
+/// unless `uploadpack.allowReachableSHA1InWant` is set, and an sshd that does not accept `GIT_PROTOCOL` always leads
+/// there. Then the commit comes with `refs`: with the newest commit of each if that is enough, and else with the whole
+/// history.
+#[allow(clippy::too_many_arguments)]
+fn fetch_commit(
+    work: &Path,
+    remote: &str,
+    sha: &str,
+    refs: &[&str],
+    private: Option<&Private>,
+    credential: Option<&Credential>,
+    pin: Option<&str>,
+    depth: Option<u32>,
+    deadline: Instant,
+) -> Result<()> {
+    let ask = |wants: &[&str], depth| {
+        fetch(
+            work, remote, wants, private, credential, pin, depth, deadline,
+        )
+    };
+    match ask(&[sha], depth) {
+        Err(Error::Remote {
+            cause: Cause::Unadvertised,
+            ..
+        }) => {}
+        done => return done,
+    }
+    if refs.is_empty() {
+        return Err(Error::Remote {
+            cause: Cause::Unadvertised,
+            what: format!(
+                "the server gives out only the newest commit of a branch or tag, and none is known for {sha}; name one, or put `AcceptEnv GIT_PROTOCOL` in the server's sshd_config"
+            ),
+        });
+    }
+    let gone = || {
+        let place = match refs {
+            [name] => name,
+            _ => "any branch or tag",
+        };
+        Err(Error::Remote {
+            cause: Cause::NotOnRef,
+            what: format!(
+                "the commit {sha} is no longer on {place}, and the server gives out no other"
+            ),
+        })
+    };
+    // Counted from the tip of a ref, any other depth would leave out some of the past that was asked for.
+    let first = (depth == SHALLOW).then_some(SHALLOW);
+    for depth in first.into_iter().chain([WHOLE]) {
+        match ask(refs, depth) {
+            Err(Error::Remote {
+                cause: Cause::RefMissing,
+                ..
+            }) => return gone(),
+            fetched => fetched?,
+        }
+        if object_present(work, sha, deadline) {
+            return Ok(());
+        }
+    }
+    gone()
+}
+
+/// `name`, if a server can be asked for it.
+fn fetchable(name: Option<&str>) -> Option<&str> {
+    name.filter(|name| advertised(name) && !name.contains([':', '*']))
+}
+
 /// `name` is what stands for `remote` in the arguments: [`given`], or a remote of the scratch repository.
 #[allow(clippy::too_many_arguments)]
 fn fetch_with(
@@ -573,11 +703,40 @@ fn fetch_with(
     if let Some(credential) = credential {
         remote::authenticate(&mut fetch, &credential.username, &credential.secret);
     }
+    let limit = FETCH_LIMIT.get();
+    if limit.is_some() {
+        // Few objects would become a file each, which the limit of one file does not bound together.
+        fetch.args(["-c", "fetch.unpackLimit=1"]);
+    }
     fetch.args(["fetch", "-q", "--no-tags"]);
     fetch.args(extra);
     fetch.args(["--", name]);
     fetch.args(wants);
-    remote_step(fetch, deadline, "git fetch", &secrets).map(|_| ())
+    let Some(limit) = limit else {
+        return remote_step(fetch, deadline, "git fetch", &secrets).map(|_| ());
+    };
+    let room = limit.saturating_sub(packed(work)?.iter().sum());
+    if room < LEAST_ROOM {
+        return Err(Error::FetchLimit(limit));
+    }
+    let output = fetch_limit_scope(room, || run(fetch, deadline, "git fetch"))?;
+    if output.success() {
+        Ok(())
+    } else if packed(work)?.contains(&room) {
+        // Git does not say what ended its `index-pack`; the kernel lets a file grow to the limit exactly.
+        Err(Error::FetchLimit(limit))
+    } else {
+        Err(remote_failure(&output, "git fetch", &secrets))
+    }
+}
+
+/// Whether a fetch that leaves files out worked. One of everything needs more, so the limit ends both.
+fn left_out(fetched: Result<()>) -> Result<bool> {
+    match fetched {
+        Ok(()) => Ok(true),
+        Err(error @ Error::FetchLimit(_)) => Err(error),
+        Err(_) => Ok(false),
+    }
 }
 
 pub(crate) fn transport(
@@ -746,10 +905,12 @@ fn checkout_inner(
     } else {
         None
     };
-    match fetch(
+    let named = fetchable(source.ref_name.as_deref());
+    match fetch_commit(
         workspace,
         &source.repo,
-        &[&source.sha],
+        &source.sha,
+        named.as_ref().map_or(&EVERY_REF[..], slice::from_ref),
         private.as_ref(),
         credential,
         pin.as_deref(),
@@ -766,7 +927,7 @@ fn checkout_inner(
 
     let post_started = Instant::now();
     let mut detach = git(workspace);
-    detach.args(["checkout", "-q", "--detach", "FETCH_HEAD"]);
+    detach.args(["checkout", "-q", "--detach", &source.sha]);
     step(detach, deadline, "git checkout", &[])?;
 
     let mut head = git(workspace);
@@ -785,11 +946,15 @@ fn checkout_inner(
     })
 }
 
+/// `ref_name` is the ref that `sha` is or was on, for a server that has to be asked for that instead. Without one such a
+/// server's refusal stands: every branch and tag is more than one file is worth.
+#[allow(clippy::too_many_arguments)]
 pub fn file_at(
     work: &Path,
     remote: &str,
     access: Option<&Access>,
     sha: &str,
+    ref_name: Option<&str>,
     path: &str,
     max_bytes: usize,
     timeout: Duration,
@@ -813,7 +978,8 @@ pub fn file_at(
     scratch(work, remote)?;
     let private = access.map(|a| Private::install(work, a)).transpose()?;
     let secrets = private.as_ref().map(|p| p.secrets()).unwrap_or_default();
-    let filtered = fetch_with(
+    let named = fetchable(ref_name);
+    let filtered = left_out(fetch_with(
         work,
         remote,
         PARTIAL_REMOTE,
@@ -823,13 +989,13 @@ pub fn file_at(
         None,
         &["--depth", "1", "--filter=blob:none"],
         deadline,
-    )
-    .is_ok();
+    ))?;
     if !filtered {
-        fetch(
+        fetch_commit(
             work,
             remote,
-            &[sha],
+            sha,
+            named.as_slice(),
             private.as_ref(),
             None,
             None,
@@ -837,11 +1003,11 @@ pub fn file_at(
             deadline,
         )?;
     }
-    let commit = fetch_head(work, deadline, &secrets)?;
+    let commit = commit_of(work, sha, deadline, &secrets)?;
     if filtered
         && let Some(blob) = path_blob(work, &commit, path, deadline, &secrets)?
         && !object_present(work, &blob, deadline)
-        && fetch_with(
+        && !left_out(fetch_with(
             work,
             remote,
             PARTIAL_REMOTE,
@@ -851,13 +1017,13 @@ pub fn file_at(
             None,
             &["--filter=blob:none"],
             deadline,
-        )
-        .is_err()
+        ))?
     {
-        fetch(
+        fetch_commit(
             work,
             remote,
-            &[sha],
+            sha,
+            named.as_slice(),
             private.as_ref(),
             None,
             None,
@@ -868,6 +1034,23 @@ pub fn file_at(
     drop(private);
     let bytes = read_path(work, &commit, path, max_bytes, deadline, &secrets)?;
     Ok(FetchedFile { commit, bytes })
+}
+
+/// The file as the first parent of `commit` has it, which `work` was left with. For the merge of a pull request that is
+/// the base branch it was merged into.
+pub fn file_at_parent(
+    work: &Path,
+    remote: &str,
+    access: Option<&Access>,
+    commit: &str,
+    path: &str,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<FetchedFile> {
+    let parent = first_parent(work, commit, Instant::now() + timeout)?;
+    file_at(
+        work, remote, access, &parent, None, path, max_bytes, timeout,
+    )
 }
 
 /// The remote's default branch now. `None` for a repository without a commit.
@@ -884,7 +1067,18 @@ pub fn overview(
         return Ok(None);
     };
     let left = deadline.saturating_duration_since(Instant::now());
-    let (commit, file) = match file_at(work, remote, access, &tip, path, max_bytes, left) {
+    let head = branch.as_ref().map(|name| format!("refs/heads/{name}"));
+    let read = file_at(
+        work,
+        remote,
+        access,
+        &tip,
+        head.as_deref(),
+        path,
+        max_bytes,
+        left,
+    );
+    let (commit, file) = match read {
         Ok(found) => (found.commit, Some(found.bytes)),
         Err(Error::Missing) => (tip, None),
         Err(error) => return Err(error),
@@ -1254,6 +1448,7 @@ pub fn file_at_merge(
                 cause: Cause::RefMissing,
                 ..
             }) => return Err(Error::Merge),
+            Err(error @ Error::FetchLimit(_)) => return Err(error),
             Err(_) if partial => {
                 partial = false;
                 continue;
@@ -1289,7 +1484,7 @@ pub fn file_at_merge(
         if partial
             && let Some(blob) = path_blob(work, &commit, path, deadline, &secrets)?
             && !object_present(work, &blob, deadline)
-            && fetch_with(
+            && !left_out(fetch_with(
                 work,
                 remote,
                 PARTIAL_REMOTE,
@@ -1299,8 +1494,7 @@ pub fn file_at_merge(
                 None,
                 &["--filter=blob:none"],
                 deadline,
-            )
-            .is_err()
+            ))?
         {
             partial = false;
             continue;
@@ -1339,30 +1533,24 @@ pub fn is_ancestor(
     let deadline = Instant::now() + timeout;
     scratch(work, remote)?;
     let private = access.map(|a| Private::install(work, a)).transpose()?;
-    let secrets = private.as_ref().map(|p| p.secrets()).unwrap_or_default();
-    let mut fetch = git(work);
-    transport(&mut fetch, remote, None, private.as_ref());
-    let depth_arg = depth.to_string();
-    fetch.args([
-        "fetch",
-        "-q",
-        "--no-tags",
-        "--filter=tree:0",
-        "--depth",
-        &depth_arg,
+    let fetched = fetch_with(
+        work,
+        remote,
         PARTIAL_REMOTE,
-        tip,
-    ]);
-    let output = run(fetch, deadline, "git fetch")?;
+        &[tip],
+        private.as_ref(),
+        None,
+        None,
+        &["--filter=tree:0", "--depth", &depth.to_string()],
+        deadline,
+    );
     drop(private);
-    if !output.success() {
-        return match remote_failure(&output, "git fetch", &secrets) {
-            Error::Remote {
-                cause: Cause::RefMissing | Cause::ObjectMissing,
-                ..
-            } => Ok(false),
-            error => Err(error),
-        };
+    match fetched {
+        Err(Error::Remote {
+            cause: Cause::RefMissing | Cause::ObjectMissing | Cause::Unadvertised,
+            ..
+        }) => return Ok(false),
+        fetched => fetched?,
     }
     let limit = (depth as usize).saturating_mul(8).min(1 << 16);
     let mut walk = git(work);
@@ -1808,7 +1996,7 @@ mod tests {
             ),
             (
                 "error: Server does not allow request for unadvertised object 0123",
-                Cause::ObjectMissing,
+                Cause::Unadvertised,
             ),
             (
                 "remote: Repository not found.\nfatal: repository 'https://github.com/o/r.git/' not found",

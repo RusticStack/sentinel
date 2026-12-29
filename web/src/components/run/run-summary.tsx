@@ -21,7 +21,7 @@ import { askingOf, lookOf } from "@/lib/states";
 import { ending } from "./error-panel";
 import { FailureContext } from "./failure-context";
 import { JobSummaries } from "./job-summaries";
-import { LastFault } from "./last-fault";
+import LastFault from "./last-fault";
 import { OnGithub } from "./on-github";
 import { PaneHead } from "./pane-head";
 import { Rail } from "./rail";

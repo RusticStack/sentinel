@@ -52,7 +52,7 @@ Without features the binary is the portable CLI. `server` and `worker` add the t
 6. **Run.** Steps run in order in one sandbox. Output is redacted, written to the worker's disk, sent, and acknowledged when it is on the controller's disk.
 7. **Finish.** Artifacts are uploaded while the sandbox's files exist, and a required one that is missing fails the job. The worker's report is applied in one transaction with all that follows from it: dependent jobs, released capacity and locks, the run's state, the check for GitHub.
 
-Whoever waits is woken by the commit: the dispatcher, event streams, long polls, the GitHub outbox. A pass every two seconds exists to catch what a wake missed; nothing depends on it for speed.
+Whoever waits is woken by the commit: the dispatcher, event streams, long polls, the GitHub outbox. While a job is queued or held, the dispatcher also looks every two seconds, for leases and waits that ran out. Otherwise it rests until the next commit or until the next approval runs out.
 
 ## The state of a job
 
@@ -136,7 +136,7 @@ The speed of a warm run comes from here: toolchain images, Git mirrors, dependen
 | Workers dial out, certificates are pinned | A machine behind NAT works without an open port, and no third party is in the path | A relay or VPN of our own; SSH from the controller, which would need a key to every machine |
 | Offers are pushed | A free worker starts within milliseconds of the commit | Workers that poll: slower, and busy when idle |
 | Rootless Podman and Firecracker | No daemon with root's rights; a microVM where the kernel must not be shared | Docker's socket, which is root on the host. QEMU, too heavy for one VM per job. Cloud Hypervisor, which booted Linux guests more slowly and took more memory. Firecracker's jailer, which needs root: a user namespace, a chroot, a systemd scope and seccomp stand in for it |
-| Files enter a microVM as a stream | Firecracker has no shared file system, and a rootless worker cannot build a disk image for each attempt cheaply | virtio block devices for the workspace |
+| Files enter a microVM as streams, several at once when there is much to send, and only what a job changed in a cache comes back | Firecracker has no shared file system, and a rootless worker cannot build a disk image for each attempt cheaply | virtio block devices for the workspace. A read-only drive with the archive of a cache, which was no faster and would hold every cache twice |
 | Our own pipeline language, strict | What it does not know is an error, so nothing is silently ignored. The compiler knows inputs, outputs and caches before anything runs | Interpreting GitHub's workflow syntax. A repository that wants to keep its workflows uses [runner mode](runner-mode.md), where GitHub's own runner reads them |
 | Results reach GitHub through an outbox | GitHub being slow or down delays a check, not a job | Calling GitHub from the path of a job |
 | No release, so no compatibility | Old formats cost code and tests for users who do not exist | Reading every format there ever was |

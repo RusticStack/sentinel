@@ -1,17 +1,18 @@
+import dynamic from "next/dynamic";
 import { useEffect, useRef, useState } from "react";
 import type { Opened } from "@/api/aggregate";
 import { get } from "@/api/browser";
 import type { Pipeline, Run } from "@/api/types";
 import { Link } from "@/components/ui/link";
 import { cellOf, endOf, errorLine, type FailureGroup, jobsOf } from "@/features/runs/failures";
-import { MACHINE } from "@/features/runs/fault";
-import { troubleOf } from "@/features/runs/trouble";
-import { duration, words } from "@/lib/format";
-import { organizationHref } from "@/lib/places";
+import { duration } from "@/lib/format";
 import { jobHref } from "@/lib/routes";
 import { lookOf } from "@/lib/states";
 import { cn } from "@/lib/utils";
 import { CopyButton } from "./copy-button";
+
+// Seldom, and drawn by the server as well.
+const BeforeSteps = dynamic(() => import("./before-steps"));
 
 /** From here on a message is body text: at the size of a heading it would push the log away. */
 const LONG = 160;
@@ -33,39 +34,34 @@ export function ending({ state, reason, pending, failure_class }: FailureGroup, 
   return "Nothing more is known about this failure";
 }
 
-/** Why a job failed: what was said, where in the repository, and what else failed so. The log below shows the line itself. */
-export function ErrorPanel({ run, group, job, pipeline, opened }: { run: Run; group: FailureGroup; job: string; pipeline: Pipeline | null; /** Null while it is read. */ opened: Opened | null }) {
+interface PanelProps {
+  run: Run;
+  group: FailureGroup;
+  job: string;
+  pipeline: Pipeline | null;
+  /** Null while it is read. */
+  opened: Opened | null;
+}
+
+/** Why a job failed. */
+export function ErrorPanel(props: PanelProps) {
+  const { run, group, pipeline } = props;
+  if (lookOf(group.state) === "infra") return <BeforeSteps run={run} group={group} title={ending(group, pipeline)} />;
+  // What a step wrote may read like a trouble Sentinel knows, so of a failure only one before the first step counts.
+  if (group.reason?.message && !group.reason.step) {
+    return (
+      <BeforeSteps run={run} group={group}>
+        <Said {...props} />
+      </BeforeSteps>
+    );
+  }
+  return <Said {...props} />;
+}
+
+/** What was said, where in the repository, and what else failed so. The log below shows the line itself. */
+function Said({ run, group, job, pipeline, opened }: PanelProps) {
   const { reason, pending, jobs, failure_class } = group;
   const own = jobs.find(({ id }) => id === job)!;
-  const infra = lookOf(group.state) === "infra";
-  // What a step wrote may read like it, so of a failure only one before the first step counts.
-  const trouble = infra || !reason?.step ? troubleOf(reason?.message) : null;
-  if (trouble) {
-    const { title, detail, remedy, secrets } = trouble;
-    return (
-      <section aria-label="Why it failed" className={cn("border-b px-(--gutter) py-3", infra ? "bg-warn-tint" : "border-fail-line bg-fail-tint")}>
-        <h3 className="text-lg [overflow-wrap:anywhere]">{title}</h3>
-        <p className="mt-0.5 text-muted-foreground">
-          {remedy}{" "}
-          {secrets ? (
-            <Link href={organizationHref(run.repository.tenant, "secrets", { repo: run.repository.name })} className="text-foreground underline decoration-line-strong underline-offset-3 hover:decoration-current">
-              Open the secrets
-            </Link>
-          ) : null}
-        </p>
-        {detail ? <p className="mt-1.5 line-clamp-6 font-mono text-xs leading-5 whitespace-pre-wrap text-muted-foreground [font-size-adjust:ch-width_0.6] [overflow-wrap:anywhere]">{detail}</p> : null}
-      </section>
-    );
-  }
-  if (infra) {
-    return (
-      <section aria-label="Why it failed" className="border-b bg-warn-tint px-(--gutter) py-3">
-        <h3 className="text-lg">{ending(group, pipeline)}</h3>
-        <p className="mt-0.5 text-muted-foreground">{(failure_class && MACHINE[failure_class]) ?? (failure_class ? `${words(failure_class)}.` : "Nothing more is known.")}</p>
-        {reason?.message ? <p className="mt-1.5 line-clamp-6 font-mono text-xs leading-5 whitespace-pre-wrap text-muted-foreground [font-size-adjust:ch-width_0.6] [overflow-wrap:anywhere]">{reason.message}</p> : null}
-      </section>
-    );
-  }
   const { step, test, path, line, values = [], hint } = reason ?? {};
   // The heading says it of a job that was stopped, and such a job did not end because of what it wrote.
   const stopped = lookOf(group.state) === "timed-out" || (step && step.outcome !== "failed");

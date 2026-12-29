@@ -14,7 +14,7 @@ v0.1 is released when all four pass on hardware the project owns. The thresholds
 
 | Gate | Passes when | State |
 |---|---|---|
-| G1 engine overhead | wall time less the job's own steps is at most 4 s at p95 on every pilot lane, 20 samples each | **Passes.** ripgrep 1.89 s; gson 2.05 s; cli 2.61 s. gson was measured on an earlier build than the other two |
+| G1 engine overhead | wall time less the job's own steps is at most 4 s at p95 on every pilot lane, 20 samples each | **Passes.** gson 1.42 s; ripgrep 2.30 s; cli 2.71 s |
 | G2 against a GitHub runner | every pilot lane takes at most 0.75x the time of a self-hosted GitHub Actions runner on the same host at the same commit, fresh tests forced on both sides | **No result.** The only GitHub series is two months older and has five samples; against it the lanes stand at 0.35 (ripgrep), 0.47 (gson) and 0.58 (cli) |
 | G3 right verdicts | 500 jobs on three workers, while workers and the controller are killed and links are cut, end with no wrong verdict | **Passes** with three worker processes on one host: none wrong in 2,585 ([below](#verdicts-under-faults)). Not run with three machines |
 | G4 first run | a fresh install reaches its first green run in 30 minutes by [the guide](onboarding.md) | Not measured |
@@ -42,21 +42,21 @@ The records are in [`gates.jsonl`](../bench/records/gates.jsonl), taken on 2026-
 
 ### Pilot lanes
 
-Warm: an unchanged tree and the caches of the run before, every test executed. The worker and its jobs were held to one six-core complex (`0-5,12-17`). Seconds, 20 samples a lane, from [`pilots.jsonl`](../bench/records/pilots.jsonl). cli and ripgrep were taken on 2026-12-28 at `6318b09b`, gson on 2026-12-27 at `5a583146`, with CPU pressure under 10 % at the start of each sample:
+Warm: an unchanged tree and the caches of the run before, every test executed. The worker and its jobs were held to one six-core complex (`0-5,12-17`). Seconds, 20 samples a lane, from [`pilots.jsonl`](../bench/records/pilots.jsonl). They were taken on 2026-12-29 at `5ee7e01f`, with CPU pressure under 10 % at the start of each sample:
 
 | Lane | Wall p50 | Wall p95 | Steps p50 | Overhead p50 | Overhead p95 |
 |---|---|---|---|---|---|
-| cli (Go) | 60.5 | 65.0 | 57.9 | 2.53 | 2.61 |
-| ripgrep (Rust) | 9.7 | 10.2 | 8.4 | 1.34 | 1.89 |
-| gson (Maven, three JDKs at once) | 38.2 | 38.8 | 36.6 | 1.47 | 2.05 |
+| cli (Go) | 59.0 | 63.6 | 57.0 | 2.04 | 2.71 |
+| ripgrep (Rust) | 8.3 | 10.0 | 7.2 | 1.07 | 2.30 |
+| gson (Maven, three JDKs at once) | 37.7 | 37.9 | 36.4 | 1.25 | 1.42 |
 
 Where the overhead goes, median seconds along the job that finished last:
 
 | Lane | Push to queued | Placement | Prepare | of which cache restore | After the last step | Report |
 |---|---|---|---|---|---|---|
-| cli | 0.27 | 0.98 | 1.09 | 0.11 | 0.16 | 0.02 |
-| ripgrep | 0.24 | 0.51 | 0.43 | 0.01 | 0.14 | 0.02 |
-| gson | 0.24 | 0.16 | 0.92 | 0.01 | 0.13 | 0.02 |
+| cli | 0.29 | 0.56 | 1.00 | 0.11 | 0.17 | 0.02 |
+| ripgrep | 0.26 | 0.28 | 0.36 | 0.01 | 0.15 | 0.02 |
+| gson | 0.25 | 0.16 | 0.66 | 0.01 | 0.14 | 0.02 |
 
 The caches (cli 1.85 GB in 40,000 files, ripgrep 1.49 GB, gson 0.17 to 0.19 GB a job) are laid under the job instead of copied, and the verdict does not wait until they are sealed again and the workspace is deleted. The placement of cli and ripgrep holds that work of the job before: the harness pushes again as soon as it has a verdict, and the job takes the whole worker.
 
@@ -105,25 +105,28 @@ The whole burst was placed in 3.4 s over seven waves.
 
 ### At rest, and per running job
 
-From [`rest.jsonl`](../bench/records/rest.jsonl), taken on 2026-12-28 on `reference-host` (AMD EPYC 9645, 12 threads, 30 GiB) at commit `65c88b43`: a controller and one worker, watched for a minute each with no job, one job and four jobs that only sleep.
+From [`rest.jsonl`](../bench/records/rest.jsonl), taken on 2026-12-29 on `kvm-host` at commit `5ee7e01f`: a controller, one worker and the web interface, watched for a minute each with no job, one job and four jobs that only sleep.
 
 | | No job | One job | Four jobs |
 |---|---|---|---|
-| Controller: resident memory, of it its own | 18.6 MiB, 6.1 | 23.2 MiB, 7.9 | 23.8 MiB, 8.5 |
-| Controller: wake-ups per second | 4.2 | 6.0 | 5.8 |
-| Controller: CPU time per minute | 30 ms | 40 ms | 40 ms |
-| Worker: resident memory, of it its own | 10.1 MiB, 1.5 | 12.1 MiB, 1.8 | 12.7 MiB, 2.4 |
+| Controller: resident memory, of it its own | 21.5 MiB, 6.5 | 24.9 MiB, 8.4 | 25.6 MiB, 9.1 |
+| Controller: wake-ups per second | 4.5 | 6.7 | 6.9 |
+| Controller: CPU time per minute | 10 ms | 30 ms | 30 ms |
+| Worker: resident memory, of it its own | 11.8 MiB, 1.1 | 12.8 MiB, 1.1 | 13.1 MiB, 1.5 |
 | Worker: wake-ups per second | 1.4 | 3.4 | 9.4 |
-| Worker: CPU time per minute | under 10 ms | 70 ms | 220 ms |
+| Worker: CPU time per minute | under 10 ms | 50 ms | 190 ms |
+| Web interface: resident memory, of it its own | 93.3 MiB, 42.8 | 93.3 MiB, 42.8 | 93.3 MiB, 42.8 |
+| Web interface: wake-ups per second | 0.1 | 0.1 | under 0.1 |
+| Web interface: CPU time per minute | under 10 ms | under 10 ms | under 10 ms |
 
-What is not a process's own memory is mostly pages of the executable, which the kernel can drop and read again. A job costs the worker little. The record is from before the agent that is now the first process of a container: it counts a Podman client for each running step instead, and neither the agent nor the containers' monitors.
+What is not a process's own memory is mostly pages of the executable, which the kernel can drop and read again. A job costs the worker little. The agent that is the first process of each container took 0.7 MiB for one job and 1.0 MiB for four together, with pages they share counted once. The containers' monitors are not counted, and nobody had the web interface open: one page was fetched before it was watched.
 
 ## How to run it
 
 From a committed checkout, one command takes each of the numbers that decide a release, on a [verification host](../scripts/verify/on-host.sh) that it waits to have to itself, and appends the record:
 
 ```sh
-bench/measure.sh g1      # the pilot lanes, then the gate: about 45 minutes
+bench/measure.sh g1      # the pilot lanes, then the gate: about 45 minutes; g1 microvm runs them in microVMs, beside the gate
 bench/measure.sh g2 cli=OWNER/REPO ripgrep=OWNER/REPO gson=OWNER/REPO
 bench/measure.sh rest    # at rest, and per running job
 ```
@@ -139,7 +142,7 @@ B=target/release
 
 python3 bench/latency.py --binary $B/sentinel
 python3 bench/micro.py --binary $B/sentinel-bench
-python3 bench/rest.py --binary $B/sentinel
+python3 bench/rest.py --binary $B/sentinel      # with --web web/.next/standalone/server.mjs also the web interface
 python3 bench/pilot.py cli --clone "$FORK_URL" --binary $B/sentinel       # also ripgrep, gson
 python3 bench/gates.py g1
 ```
@@ -182,7 +185,7 @@ The `ssh` command must open a shell without a prompt, as an account with rootles
 
 - G2 with a current GitHub series, G3 on three machines, G4.
 - The cli lane with Go's cached test results, now that they carry over from one job to the next.
-- The pilot lanes cold and after a small edit, and in microVMs instead of containers.
+- The pilot lanes cold and after a small edit, and a series of them in microVMs instead of containers.
 - A cache volume that can clone files (XFS, btrfs), where restore and publish would not copy.
-- `arm64-host`, and on `reference-host` anything but the use at rest.
-- Memory and CPU with many workers or a large store, sign-in and token checks, backup and restore times, microVM start with and without a Docker engine, the memory of the agent in a container, transfer between workers and the controller, and anything on Blacksmith.
+- `arm64-host`, and on `reference-host` anything but the verdicts under faults.
+- Memory and CPU with many workers or a large store, sign-in and token checks, backup and restore times, microVM start with and without a Docker engine, transfer between workers and the controller, and anything on Blacksmith.

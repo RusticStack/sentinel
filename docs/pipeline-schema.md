@@ -414,7 +414,7 @@ It asks when everything before it has ended and its `if` is true. Until somebody
 
 A run that asked has no usual time and does not count for that of others: its length is that of the answer. Its jobs keep theirs.
 
-A rerun of the job asks again, and so does one of a job before it: the question, or an approval with which the job has not begun yet, is withdrawn, and the job asks anew once that has ended. An answer is for the question that was shown and for no later one. When Sentinel itself runs the job again after a [fault](#running-again-after-a-fault-repeatable), the answer stays: it is the same job at the same commit. `${{ matrix.NAME }}` works in `ask`, and each job of the matrix asks for itself.
+A rerun of the job asks again, and so does one of a job before it: the question, or an approval with which no worker has begun yet, is withdrawn, and the job asks anew once that has ended. An answer is for the question that was shown and for no later one. When Sentinel itself runs the job again after a [fault](#running-again-after-a-fault-repeatable), the answer stays: it is the same job at the same commit. `${{ matrix.NAME }}` works in `ask`, and each job of the matrix asks for itself.
 
 Answer on the page of the run, with [`sentinel run approve`](cli.md#runs-jobs-and-logs) or over the [API](api.md#runs-and-jobs). A pull request from a fork never runs, so it cannot ask either.
 
@@ -481,6 +481,8 @@ cache:
     key: "crates-${{ hash_files('Cargo.lock') }}"
     paths: [/cache/cargo]           # at most 32
 ```
+
+The paths of a job's caches must not contain one another.
 
 The class decides when an entry may be used: `dependencies` only under exactly the same key, the other two also when the hash at the end of the key changed. [Recipes](recipes.md) says which to pick, [cache](cache.md) how it works.
 
@@ -617,7 +619,7 @@ pipelines:
     jobs: {}
 ```
 
-An event starts a run of every pipeline that wants it. The unnamed one publishes the checks `sentinel / ci` and `sentinel / JOB`, a named one `sentinel / NAME` and `sentinel / NAME / JOB`. A pipeline therefore cannot have the name of a job of the unnamed one. Concurrency groups are separate for each pipeline.
+An event starts a run of every pipeline that wants it. The unnamed one publishes the checks `sentinel / ci` and `sentinel / JOB`, a named one `sentinel / NAME` and `sentinel / NAME / JOB`; those of a push or a tag [begin with](checks.md#what-is-published) `sentinel (push)` or `sentinel (tag)`. A pipeline therefore cannot have the name of a job of the unnamed one. Concurrency groups are separate for each pipeline.
 
 ## Inputs
 

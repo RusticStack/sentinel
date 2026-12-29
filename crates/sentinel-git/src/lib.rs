@@ -25,8 +25,8 @@ pub use submodules::{
 pub use unix::{
     CHECKOUT_TIMEOUT, Checkout, Credential, ExitWatch, FetchedFile, MAX_PATH_BYTES, Output,
     SHALLOW, branches, cancel_scope, changed_files, checkout, checkout_at, checkout_authorized,
-    checkout_authorized_at, die_with_parent, file_at, file_at_merge, head, is_ancestor, ls_remote,
-    ls_remote_ref, overview, run, wait_step,
+    checkout_authorized_at, die_with_parent, fetch_limit_scope, file_at, file_at_merge,
+    file_at_parent, head, is_ancestor, ls_remote, ls_remote_ref, overview, run, wait_step,
 };
 
 #[cfg(not(unix))]
@@ -35,8 +35,9 @@ mod stub;
 #[cfg(not(unix))]
 pub use stub::{
     CHECKOUT_TIMEOUT, Checkout, Credential, FetchedFile, Output, SHALLOW, branches, cancel_scope,
-    changed_files, checkout, checkout_at, checkout_authorized, checkout_authorized_at, file_at,
-    file_at_merge, head, is_ancestor, ls_remote, ls_remote_ref, overview, run,
+    changed_files, checkout, checkout_at, checkout_authorized, checkout_authorized_at,
+    fetch_limit_scope, file_at, file_at_merge, file_at_parent, head, is_ancestor, ls_remote,
+    ls_remote_ref, overview, run,
 };
 
 use std::fmt;
@@ -100,6 +101,10 @@ pub enum Cause {
     Network,
     RefMissing,
     ObjectMissing,
+    /// The remote gives out only what a ref names, and no ref names this object. A ref's history may still hold it.
+    Unadvertised,
+    /// The same, and the whole history of the ref it was on does not hold the object: asking again changes nothing.
+    NotOnRef,
     Other,
 }
 
@@ -117,6 +122,8 @@ pub enum Error {
     Merge,
     Timeout(&'static str),
     TooLarge(&'static str),
+    /// A fetch needs more than the bytes [`fetch_limit_scope`] allows.
+    FetchLimit(u64),
     UnsupportedPlatform,
     Io(std::io::Error),
 }
@@ -130,6 +137,11 @@ impl fmt::Display for Error {
             Self::Merge => f.write_str("git: the tested merge is absent or names another head"),
             Self::Timeout(what) => write!(f, "{what} exceeded its deadline"),
             Self::TooLarge(what) => write!(f, "{what} produced too much output"),
+            Self::FetchLimit(bytes) => write!(
+                f,
+                "git: this takes more than the {} MiB the controller fetches for one commit (`storage.source_fetch_bytes`); on an SSH server of your own, `AcceptEnv GIT_PROTOCOL` in sshd_config saves fetching the history",
+                bytes >> 20
+            ),
             Self::UnsupportedPlatform => f.write_str("git access requires a Unix host"),
             Self::Io(e) => write!(f, "io: {e}"),
         }

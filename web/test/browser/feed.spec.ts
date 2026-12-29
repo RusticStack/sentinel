@@ -81,8 +81,11 @@ test("J and K move through the list and Enter opens", async ({ page }) => {
   await page.goto("/runs");
   await ready(page);
   const links = page.locator(`${rows} a`);
-  await page.keyboard.press("j");
-  await expect(links.first()).toBeFocused();
+  // The keys are taken an instant after the rows are.
+  await expect(async () => {
+    await page.keyboard.press("j");
+    await expect(links.first()).toBeFocused({ timeout: 500 });
+  }).toPass();
   await page.keyboard.press("j");
   await expect(links.nth(1)).toBeFocused();
   await page.keyboard.press("j");
@@ -125,6 +128,39 @@ test("filters are addresses", async ({ page }) => {
 
   await page.goto("/?repo=acme/app");
   await expect(page).toHaveURL("/runs?repository=acme%2Fapp");
+});
+
+test("what is typed while a search is answered stays, and narrows the list that comes", async ({ page, fake }) => {
+  await page.goto("/runs?repository=acme/app");
+  await ready(page);
+  const field = page.getByRole("searchbox", { name: "Search runs" });
+  await fake("slow", { match: "/api/v1/runs?", ms: 700 });
+  await field.fill("app#898");
+  await field.press("Enter");
+  await field.fill("nothing of this name");
+  await expect(page).toHaveURL(/q=app%23898/);
+  await expect(page.getByText("None of these runs matches “nothing of this name”.")).toBeVisible();
+  await expect(field).toHaveValue("nothing of this name");
+  await expect(field).toBeFocused();
+  // To an answer without a run and back to one with runs.
+  await field.press("Enter");
+  await field.fill("main");
+  await expect(page.getByText("No run matches")).toBeVisible();
+  await expect(field).toHaveValue("main");
+  await field.press("Enter");
+  await expect(page).toHaveURL(/q=main/);
+  await expect(page.locator(rows).first()).toBeVisible();
+  await expect(field).toHaveValue("main");
+  // What did not come from the field is put into it.
+  await page.getByRole("button", { name: "Clear the search" }).click();
+  await expect(page).not.toHaveURL(/q=/);
+  await expect(field).toHaveValue("");
+  await field.fill("app#898");
+  await field.press("Enter");
+  await expect(page).toHaveURL(/q=app%23898/);
+  await page.getByRole("link", { name: "Runs", exact: true }).first().click();
+  await expect(page).not.toHaveURL(/q=/);
+  await expect(field).toHaveValue("");
 });
 
 test("a search finds a number, a branch, and else says how far it looked", async ({ page }) => {

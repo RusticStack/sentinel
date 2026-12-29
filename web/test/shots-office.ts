@@ -120,6 +120,7 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
     "platform-registration": { path: "/platform/registration", whole, before: platform },
     "platform-pools": { path: "/platform/pools", whole, before: platform },
     "platform-storage": { path: "/platform/storage", whole, before: platform },
+    "platform-storage-organization": { path: "/platform/storage?organization=acme", whole, before: platform },
     "platform-servers": { path: "/platform/servers", whole, before: platform },
     "platform-audit": { path: "/platform/audit", before: platform },
   };

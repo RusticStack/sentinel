@@ -76,6 +76,9 @@ pub struct Attached {
     /// The latest time of anything restored. Every source that is not known to be unchanged has to be newer.
     pub newest: Option<i64>,
     pub targets: Vec<Target>,
+    /// Nothing can write to the targets any more and they are removed after the commit, so the generation may take their
+    /// files instead of copying them.
+    pub finished: bool,
     pub lease: Option<Lease>,
     pub stats: Stats,
 }
@@ -239,6 +242,7 @@ mod tests {
             at: None,
             newest: None,
             targets: Vec::new(),
+            finished: false,
             lease: None,
             stats: Stats::default(),
         }

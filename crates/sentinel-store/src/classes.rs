@@ -75,6 +75,11 @@ const TENANT: &str =
 const DEPLOYMENT: &str = "SELECT COALESCE(SUM(artifact_bytes), 0), COALESCE(SUM(upload_bytes), 0),
         COALESCE(SUM(MAX(log_bytes, 0)), 0), COALESCE(SUM(remote_cache_bytes), 0),
         COALESCE(SUM(worker_cache_bytes), 0) FROM tenant_usage";
+pub const BY_TENANT: &str = "SELECT v.artifact_bytes, v.upload_bytes, v.log_bytes, v.remote_cache_bytes,
+        v.worker_cache_bytes, t.id, t.slug, t.kind, t.active, COUNT(*) OVER ()
+        FROM tenant_usage v JOIN tenants t ON t.id = v.tenant_id
+        WHERE v.artifact_bytes + v.upload_bytes + MAX(v.log_bytes, 0) + v.remote_cache_bytes > 0
+        ORDER BY v.artifact_bytes + v.upload_bytes + MAX(v.log_bytes, 0) + v.remote_cache_bytes DESC, t.slug LIMIT ?1";
 const ARTIFACTS_RECOUNT: &str = "SELECT COALESCE(SUM(o.len), 0) FROM objects o WHERE o.tenant_id = ?1
         AND EXISTS(SELECT 1 FROM manifest_refs r WHERE r.tenant_id = o.tenant_id AND r.digest = o.digest)";
 const UNREFERENCED_RECOUNT: &str = "SELECT COALESCE(SUM(o.len), 0) FROM objects o WHERE o.tenant_id = ?1
@@ -153,6 +158,48 @@ pub fn deployment(conn: &Connection) -> Result<Classes> {
     Ok(conn
         .prepare_cached(DEPLOYMENT)?
         .query_row([], classes_row)?)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TenantUse {
+    pub tenant: TenantId,
+    pub slug: String,
+    pub personal: bool,
+    pub active: bool,
+    pub classes: Classes,
+}
+
+/// The tenants that take the most room on the controller, the largest first, and how many there are that store anything.
+/// One row per tenant is read, as `deployment` does. What lies on workers is not in the order: it is on other disks.
+pub fn by_tenant(conn: &Connection, limit: usize) -> Result<(Vec<TenantUse>, u64)> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(BY_TENANT)?;
+    let rows = stmt
+        .query_map([limit], |r| {
+            Ok((
+                classes_row(r)?,
+                r.get::<_, [u8; 16]>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, bool>(7)?,
+                r.get::<_, bool>(8)?,
+                r.get::<_, i64>(9)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let all = rows.first().map_or(0, |row| clamp(row.5));
+    let tenants = rows
+        .into_iter()
+        .map(|(classes, id, slug, personal, active, _)| {
+            Ok(TenantUse {
+                tenant: TenantId::from_bytes(id).map_err(|_| Error::Corrupt("tenant_id"))?,
+                slug,
+                personal,
+                active,
+                classes,
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok((tenants, all))
 }
 
 /// The audit: each database-held class summed from the rows that make it, walking the tenant's objects, open sessions,
