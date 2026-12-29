@@ -74,6 +74,14 @@ export function LogPane({ run, job, image, services, attempt, opened, reason, lo
   const port = useRef<HTMLDivElement>(null);
   const [wrap, setWrap] = useState(look.wrap ?? look.phone);
   const [times, setTimes] = useState(look.times);
+  const [full, setFull] = useState(false);
+  useEffect(() => {
+    if (!full) return;
+    // What Escape ends first, a menu, a search or a selection, has taken the key.
+    const leave = (event: KeyboardEvent) => event.key === "Escape" && !event.defaultPrevented && setFull(false);
+    document.addEventListener("keydown", leave);
+    return () => document.removeEventListener("keydown", leave);
+  }, [full]);
   useEffect(() => {
     if (look.wrap === null && matchMedia("(width < 48rem)").matches) setWrap(true);
   }, [look.wrap]);
@@ -144,7 +152,7 @@ export function LogPane({ run, job, image, services, attempt, opened, reason, lo
     );
   }
   return (
-    <div data-stale={store.lostAt === null ? undefined : ""} className="relative flex min-h-0 min-w-0 flex-1 flex-col max-md:h-[calc(100dvh-3rem)] max-md:flex-none">
+    <div data-stale={store.lostAt === null ? undefined : ""} data-full={full ? "" : undefined} className={cn("flex min-h-0 min-w-0 flex-col", full ? "fixed inset-0 z-50 bg-background" : "relative flex-1 max-md:h-[calc(100dvh-3rem)] max-md:flex-none")}>
       {ended.length && lookOf(job.state) !== "infra" ? (
         <p className={cn("flex flex-wrap items-baseline gap-x-2 border-b px-(--gutter) py-2 text-xs [overflow-wrap:anywhere]", reason ? "bg-warn-tint" : "text-muted-foreground")}>
           The {ended.length === 1 ? "service" : "services"} {both(ended)} ended before the job did.
@@ -165,7 +173,12 @@ export function LogPane({ run, job, image, services, attempt, opened, reason, lo
         times={times}
         onTimes={(on) => {
           setTimes(on);
-          remember(TIMES_COOKIE, on ? "1" : "");
+          remember(TIMES_COOKIE, on ?? "");
+        }}
+        full={full}
+        onFull={(on) => {
+          setFull(on);
+          port.current?.focus({ preventScroll: true });
         }}
         following={live && !store.complete ? store.following : null}
         onFollow={(on) => (on ? void store.toEnd() : store.unfollow())}

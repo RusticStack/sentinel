@@ -232,6 +232,8 @@ export interface Run extends RunTimes {
   tenant: string;
   repo: string;
   repository: Place;
+  /** Where its source is read. Null where the server is not known. */
+  web_page: WebPage | null;
   sha: string;
   ref: string | null;
   pr: number | null;
@@ -247,6 +249,11 @@ export interface Run extends RunTimes {
   jobs: Job[];
   /** What other Apps' checks on GitHub say of its commit. The state of the run does not depend on them. */
   on_github: GithubCheck[];
+}
+
+export interface WebPage {
+  forge: "github" | "gitlab" | "gitea";
+  url: string;
 }
 
 export interface GithubCheck {

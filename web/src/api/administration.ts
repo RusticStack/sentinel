@@ -383,6 +383,8 @@ export interface HostView {
   reported: HostSize;
   effective: HostSize;
   reserved: HostSize;
+  /** What a job asks for that names no resources. */
+  usual_job: HostSize;
   over_cap: HostSize & { over: boolean };
 }
 

@@ -189,7 +189,7 @@ test("the queue says in its rows why each job waits, and leads to the worker tha
   const stuck = page.getByRole("region", { name: "Need somebody" }).locator("li:has([data-opens])");
   await expect(stuck).toHaveCount(1);
   await expect(stuck).toContainText("lint: no worker is large enough for 32 cores and 16 GiB of memory; the closest, build-1, has 16 cores and 64 GiB");
-  await expect(stuck).toContainText("Add a larger worker, or let the job ask for less.");
+  await expect(stuck).toContainText("Add a larger worker, or give the job less under resources in the pipeline.");
   await stuck.getByRole("link", { name: "build-1" }).click();
   await expect(page).toHaveURL(/\/workers\/wrk_/);
 });
