@@ -313,6 +313,68 @@ fn procs(cgroup: &std::path::Path) -> Vec<i32> {
         .collect()
 }
 
+/// The harder case: what a job writes is still on its way to the disk when it needs the memory for something else.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_job_can_grow_to_nearly_its_limit_while_it_writes_files() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    podman::pull(
+        IMAGE,
+        &authfile(temp.path()),
+        &podman::Store::Shared,
+        Duration::from_secs(600),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    for (mib, held) in [(512, 445), (512, 445), (512, 445), (1024, 960)] {
+        let attempt = AttemptId::new();
+        let ws = Workspace::create(temp.path(), attempt).unwrap();
+        let container = Container::start(
+            temp.path(),
+            WorkerId::new(),
+            attempt,
+            IMAGE,
+            Limits {
+                cpu_millis: 2_000,
+                memory_bytes: mib << 20,
+                pids: 32,
+                disk_bytes: 0,
+                lifetime_secs: 0,
+            },
+            ws.path(),
+            &[],
+            &podman::Store::Shared,
+            sentinel_worker::podman::Network::None,
+        )
+        .unwrap();
+        let _outer = RemoveOnFailure(container.name().to_owned());
+        let exit = container
+            .exec(
+                &sh(
+                    &format!(
+                        "dd if=/dev/zero bs={held}M count=1 | {{ for n in $(seq 16); do \
+                         dd if=/dev/zero of=file$((n % 4)) bs=1M count=64; done; wc -c; }}"
+                    ),
+                    120,
+                ),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                String::from_utf8_lossy(&exit.stdout).trim(),
+                container.oom_kills().unwrap()
+            ),
+            (&*(held << 20_u64).to_string(), 0),
+            "{mib} MiB: {}",
+            String::from_utf8_lossy(&exit.stderr)
+        );
+        container.destroy().unwrap();
+        ws.destroy().unwrap();
+    }
+}
+
 /// Below its `memory.max` the kernel would slow it down for minutes.
 #[test]
 #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]

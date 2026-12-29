@@ -226,7 +226,7 @@ class Machine:
         command += ["-accel", "tcg,thread=multi", "-cpu", "max"] if tcg else ["-add-fd", f"fd={KVM},set=1", "-accel", "kvm,device=/dev/fdset/1", "-cpu", "host"]
         command += [
             "-smp", str(cpus), "-m", str(memory), "-display", "none", "-serial", f"file:{record / (name + '.console')}",
-            "-drive", f"file={disk},if=virtio,discard=unmap", "-drive", f"file={seed},if=virtio,format=raw,readonly=on",
+            "-drive", f"file={disk},if=virtio,discard=unmap,throttling.bps-write={80 << 20}", "-drive", f"file={seed},if=virtio,format=raw,readonly=on",
             "-netdev", f"user,id=out{forward}", "-device", f"virtio-net-pci,netdev=out,mac={mac}",
             "-device", "virtio-rng-pci", "-qmp", f"unix:{self.dir / 'qmp'},server=on,wait=off",
         ]
@@ -1223,9 +1223,9 @@ sudo ls /var/lib/sentinel-worker/workspaces""")
             return self.pipeline(kind, "", json.dumps(command)).replace("    steps:", size)
 
         writes = "for n in $(seq 16); do dd if=/dev/zero of=/{} bs=1M count=64 2>/dev/null || exit 1; done"
-        # What `dd` read stays in its memory until somebody takes it from the pipe.
+        # What `dd` read stays in its memory until somebody takes it from the pipe. One call reads at most 2 GiB.
         # It grows while the files are written, and only its size says that nobody ended it.
-        hold = "[ $(dd if=/dev/zero bs={0}M count=1 2>/dev/null | {{ " + writes.format("var/tmp/w$((n%4))") + "; wc -c; }}) = $(({0}<<20)) ]"
+        hold = "[ $({{ dd if=/dev/zero bs={0}M count=1 2>/dev/null & dd if=/dev/zero bs={0}M count=1 2>/dev/null; wait; }} | {{ " + writes.format("var/tmp/w$((n%4))") + "; wc -c; }}) = $(({0}<<21)) ]"
         service = f"    services:\n      web: {{image: {image}/busybox:1, command: httpd -f -p 8080, ready: nc -z localhost 8080}}\n      other:\n        image: {image}/busybox:1\n        command: [sh, -c, {json.dumps(writes.format('var/w$((n%4))') + '; sleep 60')}]\n"
         work = [("container", 512, "", 87), ("container", 2048, "", 87), ("container", 2048, "", 97), ("container", 4096, "", 87), ("container", 1024, service, 87)]
         if "microvm" in self.kinds():
@@ -1234,7 +1234,7 @@ sudo ls /var/lib/sentinel-worker/workspaces""")
         for kind, mib, more, share in work:
             held, ends, began = mib * share // 100, [], time.monotonic()
             for _ in range(5):
-                run = self.wait(self.push(job(kind, mib, "mkdir -p /var/tmp; " + hold.format(held), more), "near its limit"))
+                run = self.wait(self.push(job(kind, mib, "mkdir -p /var/tmp; " + hold.format(held // 2), more), "near its limit"))
                 ends.append(run["state"])
                 if ends[-1] != "passed":
                     ends.append(self.ended(run)[-600:])
@@ -1242,7 +1242,7 @@ sudo ls /var/lib/sentinel-worker/workspaces""")
             self.show(f"jobs of {mib} MiB that hold {held} and write 1 GiB, {kind}{' with services' if more else ''}", set(ends) == {"passed"}, f"{time.monotonic() - began:.0f} s: {'; '.join(ends)}")
         for kind, mib, more, _ in work:
             began = time.monotonic()
-            run = self.wait(self.push(job(kind, mib, "tail /dev/zero", more), "needs too much"))
+            run = self.wait(self.push(job(kind, mib, "for n in 1 2 3 4 5 6 7 8; do tail /dev/zero & done; wait; exit 1", more), "needs too much"))
             took, why = time.monotonic() - began, self.ended(run)
             self.show(f"a job that needs more than {mib} MiB fails for that soon, {kind}{' with services' if more else ''}", run["state"] == "failed" and "out_of_memory" in why and took < 30, f"after {took:.0f} s: {why[-300:]}")
 

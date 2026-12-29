@@ -9,7 +9,7 @@ use std::{
     fs::{self, File},
     io::{self, PipeWriter, Write},
     os::fd::{AsRawFd, OwnedFd},
-    path::{Path, PathBuf},
+    path::Path,
     sync::OnceLock,
     thread::JoinHandle,
     time::Duration,
@@ -101,7 +101,10 @@ fn watch(cgroup: &Path, high: u64, stopped: &OwnedFd) {
             return;
         }
         // The cgroup is gone once its files are.
-        let Ok(needed) = needed(cgroup) else { return };
+        let Ok(stat) = fs::read_to_string(cgroup.join("memory.stat")) else {
+            return;
+        };
+        let needed = needed(&stat);
         let exceeded = needed > high;
         if exceeded != lifted {
             let value = if exceeded {
@@ -127,22 +130,17 @@ fn stalled(cgroup: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// The bytes the job cannot do without: all but the files the kernel could write out and drop.
-fn needed(cgroup: &Path) -> io::Result<u64> {
-    let read = |file: &str| fs::read_to_string(PathBuf::from(cgroup).join(file));
-    let current = read("memory.current")?.trim().parse().unwrap_or(0);
-    Ok(unreclaimable(current, &read("memory.stat")?))
-}
-
-/// `inactive_file` and `active_file` lack the pages that are being written out: the kernel takes those off its lists.
-fn unreclaimable(current: u64, stat: &str) -> u64 {
+/// The bytes the job cannot do without: all but the files the kernel could write out and drop. `inactive_file` and
+/// `active_file` would not say how much those are, because the kernel takes what it is writing out off its lists, and
+/// neither would the difference to `memory.current`: the statistics lag behind it while a job grows.
+fn needed(stat: &str) -> u64 {
     let of = |name| {
         let mut entries = stat.lines().filter_map(|line| line.split_once(' '));
         let found = entries.find(|(key, _)| *key == name);
         found.and_then(|(_, bytes)| bytes.parse().ok()).unwrap_or(0)
     };
-    let files = u64::saturating_sub(of("file"), of("shmem"));
-    current.saturating_sub(files + of("slab_reclaimable"))
+    let kernel = u64::saturating_sub(of("kernel"), of("slab_reclaimable"));
+    of("anon") + of("shmem") + kernel
 }
 
 #[cfg(test)]
@@ -165,7 +163,7 @@ mod tests {
 
     #[test]
     fn files_that_can_be_written_out_are_not_needed() {
-        let stat = "anon 650\nfile 350\nshmem 50\nfile_writeback 200\ninactive_file 50\nactive_file 50\nslab_reclaimable 10\n";
-        assert_eq!(unreclaimable(1000, stat), 690);
+        let stat = "anon 650\nfile 350\nkernel 40\nshmem 50\nfile_writeback 200\ninactive_file 50\nactive_file 50\nslab_reclaimable 10\n";
+        assert_eq!(needed(stat), 730);
     }
 }
