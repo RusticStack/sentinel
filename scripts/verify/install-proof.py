@@ -1210,6 +1210,14 @@ print(json.dumps(seen))
         self.show("the old worker runs what waited, with the secret of before", ran["state"] == "passed" and "has 13 characters" in second(ran), f"{ran['state']}; {second(ran)}")
         self.api.call("PUT", "/api/v1/tenants/acme/secrets/PROOF_TOKEN/approval", {"approval": "admins"})
         ran = self.wait(self.push(self.two(), "has no approval"))
+
+        def explained():
+            seen = self.api.call("GET", f"/api/v1/runs/{ran['id']}")
+            if any(job["failure_pending"] for job in seen["jobs"]):
+                raise Failed("the reason is still to come")
+            return seen
+
+        ran = self.retry(explained)
         said = json.dumps(ran["jobs"][1].get("failure"))
         self.show("a job without an approval does not get a guarded secret", ran["state"] != "passed" and "given only to" in said, f"{ran['state']}; {said}")
         run = self.push(self.two("\n    approval: {ask: 'Go on?'}"), "asks")
