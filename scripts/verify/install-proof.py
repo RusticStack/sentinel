@@ -354,6 +354,7 @@ class Proof:
         self.shown: list[tuple[str, bool, str]] = []
         self.minutes: dict[str, float] = {}
         self.slow = 10 if args.tcg else 1
+        self.apart = ""
 
     def show(self, what: str, good: bool, seen: str):
         seen = " ".join(str(seen).split())
@@ -401,7 +402,7 @@ class Proof:
             self.worker = Machine(*both, "build-1", 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, memory=memory)
             try:
                 if self.step("start", self.start) and self.step("server", self.install_server) and self.step("worker", self.install_worker):
-                    for name in ("job", "journal", "coolify", "network", "microvm", "reboot", "weekly", "upgrade", "remove"):
+                    for name in ("job", "beside", "journal", "coolify", "network", "microvm", "reboot", "weekly", "upgrade", "remove"):
                         self.step(name, getattr(self, name))
             finally:
                 self.server.stop()
@@ -1026,6 +1027,37 @@ services:
 
         return self.retry(look, 120)
 
+    def beside(self):
+        """The limits of a worker that shares its machine, on a smaller machine than the page's."""
+        w = self.worker
+        section = (Path("/repo/docs/workers.md")).read_text().split("## Beside other services")[1].split("\n## ")[0]
+        slices, disk, self.apart = re.findall(r"```sh\n(.*?)```", section, re.S)
+        w.ok("set -e\n" + slices.replace("1200%", "150%").replace("48G", "3G"))
+        w.ok("set -e\n" + disk.replace("200G", "8G"))
+        self.retry(lambda: "connected to" in w.ok("systemctl show sentinel-worker -p StatusText") or 1 / 0, 120)
+        cgroup = "/sys/fs/cgroup/user.slice/user-$(id -u sentinel-worker).slice"
+        self.show("the worker's slice and its file system are set", True, w.ok(f"cat {cgroup}/cpu.max {cgroup}/memory.max; df -h --output=source,size,target /var/lib/sentinel-worker | tail -n 1"))
+        for kind in ("container", "microvm") if "KVM available" in w.ok("ls /dev/kvm >/dev/null 2>&1 && echo KVM available || echo none") else ("container",):
+            usage = f"sudo cat {cgroup}/cpu.stat | awk '$1 == \"usage_usec\" {{print $2}}'"
+            # The first microVM of an image is made ready before the job runs.
+            self.quick(kind)
+            run = self.push(self.pipeline(kind, "", "for i in 1 2 3 4; do timeout 25 yes >/dev/null & done; wait; echo burned").replace("    steps:", "    resources: {cpu: 3, memory: 1GiB, disk: 2GiB}\n    steps:"), f"burns {kind}")
+            self.wait(run, ("running",))
+            time.sleep(8)
+            used = int(w.ok(usage))
+            time.sleep(10)
+            cores = (int(w.ok(usage)) - used) / 10e6
+            ended = self.wait(run)
+            self.show(f"a job ({kind}) that takes all it can stays in the worker's share", 0.5 < cores < 1.65 and ended["state"] == "passed", f"{cores:.2f} processors of 1.5; {self.ended(ended)}")
+        host = "df --output=avail -BM / | tail -n 1 | tr -dc 0-9"
+        before = int(w.ok(host))
+        # As root of the worker's file system: whatever writes there, the machine's own disk does not notice.
+        w.run("sudo dd if=/dev/zero of=/var/lib/sentinel-worker/fill bs=1M 2>&1 | tail -n 1")
+        lost = before - int(w.ok(host))
+        full = w.ok("df --output=avail -BM /var/lib/sentinel-worker | tail -n 1; sudo rm /var/lib/sentinel-worker/fill")
+        ran = self.quick()
+        self.show("a worker whose disk is full takes nothing from the machine", lost < 100 and ran["state"] == "passed", f"worker had {full} left, the machine lost {lost} MiB; {self.ended(ran)}")
+
     def journal(self):
         """What both machines write by themselves, for a reader to judge."""
         time.sleep(self.args.idle * 60)
@@ -1136,6 +1168,8 @@ services:
     def remove(self):
         s, w = self.server, self.worker
         kept = self.quick()["id"]
+        if self.apart:
+            w.ok("set -e\n" + self.apart)
         text = w.ok("sudo sentinel-worker uninstall")
         left = [line for line in self.left(w) if "sentinel" in line]
         (self.record / "worker.left").write_text("\n".join(self.left(w)))

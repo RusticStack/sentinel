@@ -82,7 +82,7 @@ Then open `https://ci.example.com` and [set up](accounts.md#the-first-administra
 - **Client addresses.** Both proxies replace the `X-Forwarded-For` a client sends, and the controller believes loopback alone. If you gave Traefik `forwardedHeaders.trustedIPs`, for example because the name goes through Cloudflare, the controller sees the address of the last hop before Traefik, and everybody behind it shares one allowance.
 - **Slow uploads.** Traefik ends a request that takes more than 60 seconds to arrive. An upload is sent in chunks of 8 MiB, so a client below about 1.1 Mbit/s needs `--entrypoints.https.transport.respondingTimeouts.readTimeout=10m` among the commands of the proxy.
 - **`ufw` does not cover Docker.** Ports that containers publish are open whatever `ufw` says, that of Traefik's dashboard, 8080, included. Shut them at the hosting provider ([Coolify](https://coolify.io/docs/knowledge-base/server/firewall)).
-- **Workers on the same machine** share it with your applications; [cap what jobs may use](workers.md#limits-and-priority).
+- **Workers on the same machine** share it with your applications; [cap what jobs may use](workers.md#beside-other-services).
 
 ## When it does not answer
 

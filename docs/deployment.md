@@ -115,7 +115,7 @@ The [installer](workers.md) makes the account, writes the unit and starts it. If
 - a user manager, from `loginctl enable-linger`, because every job runs in a scope of its own there;
 - the group of `/dev/kvm`, for microVMs.
 
-The limits in the unit are for the worker itself. **Jobs are not in its cgroup:** they are held to their own limits and to those set [on the controller](workers.md#limits-and-priority). To cap the account as a whole, use `systemctl set-property user-<uid>.slice`.
+The limits in the unit are for the worker itself. **Jobs are not in its cgroup:** they are held to their own limits and to those set [on the controller](workers.md#limits-and-priority). To cap the account as a whole, see [beside other services](workers.md#beside-other-services).
 
 The sandbox is weaker than the controller's, because rootless Podman needs user namespaces and setuid helpers, and jobs would inherit a filter on system calls. A data directory below `/tmp` or `/var/tmp` does not work, since the unit has its own.
 
