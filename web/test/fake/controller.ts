@@ -448,7 +448,8 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       for (const { response, emit } of streams) void emit("status", { state: "stopping" }).then(() => response.end());
     } else if (what === "revoke") {
       for (const { response, emit } of streams) void emit("refused", refusal("not_found", "not found")).then(() => response.end());
-    } else if (what === "slow") slows.push(input);
+    } else if (what === "caches") state.caches.set(input.attempt, { attempt: input.attempt, present: true, image_present: true, caches: input.caches });
+    else if (what === "slow") slows.push(input);
     else if (what === "break") breaks.push({ times: 1, status: 500, ...input });
     else if (what === "mend") breaks = [];
     else if (what === "session") {
