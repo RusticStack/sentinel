@@ -249,8 +249,8 @@ mod imp {
     }
 
     /// Gives the file a job left another name at `to`, if from then on nobody but its owner can tell it from a copy: it
-    /// is this user's, it has no attributes that would come along, and `names` are all it has. One with a name elsewhere
-    /// could still be written through that.
+    /// is this user's, it has no attributes that would come along, it takes no more of the disk than its size says, and
+    /// `names` are all it has. One with a name elsewhere could still be written through that.
     pub(crate) fn take(file: &File, names: u64, to: &Path) -> bool {
         let Ok(stat) = rustix::fs::fstat(file) else {
             return false;
@@ -261,9 +261,20 @@ mod imp {
             clippy::unnecessary_cast,
             reason = "the field types differ per architecture"
         )]
-        let links = stat.st_nlink as u64;
+        let (links, size, stored, block) = (
+            stat.st_nlink as u64,
+            stat.st_size as u64,
+            (stat.st_blocks as u64).saturating_mul(512),
+            stat.st_blksize as u64,
+        );
+        // A job can reserve blocks past the end of a file, which nothing would count. What the file system keeps about
+        // the file itself is among its blocks too: one, and more only for one in many pieces.
+        let expected = size
+            .checked_next_multiple_of(block.max(512))
+            .and_then(|whole| whole.checked_add(block + size / 64));
         (stat.st_uid, stat.st_gid) == user
             && links == names
+            && expected.is_some_and(|expected| stored <= expected)
             && without_attributes(file)
             && rustix::fs::linkat(
                 CWD,

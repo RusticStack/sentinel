@@ -457,9 +457,24 @@ fn the_files_of_a_finished_job_are_taken_unless_something_of_it_stays_with_them(
     let inode = |path: PathBuf| fs::metadata(path).unwrap().ino();
     for finished in [false, true] {
         let view = tmp.path().join(format!("view-{finished}"));
-        for name in ["plain", "one", "outside", "marked", "copied-up", "run"] {
+        for name in [
+            "plain",
+            "one",
+            "outside",
+            "marked",
+            "copied-up",
+            "run",
+            "reserved",
+        ] {
             put(&view, name, name.as_bytes());
         }
+        let reserved = fs::File::options()
+            .write(true)
+            .open(view.join("reserved"))
+            .unwrap();
+        let past_the_end = rustix::fs::FallocateFlags::KEEP_SIZE;
+        rustix::fs::fallocate(&reserved, past_the_end, 0, 8 << 20).unwrap();
+        drop(reserved);
         fs::hard_link(view.join("one"), view.join("other")).unwrap();
         // Such as an object that a checkout shares with the mirror of its repository.
         let elsewhere = tmp.path().join(format!("elsewhere-{finished}"));
@@ -480,7 +495,7 @@ fn the_files_of_a_finished_job_are_taken_unless_something_of_it_stays_with_them(
         };
         let stored = entry_of(&root, &a).join(&generation);
         let (_, blob) = sealed(&entry_of(&root, &a), &generation);
-        assert_eq!(blob.entries.len(), 7);
+        assert_eq!(blob.entries.len(), 8);
         for file in &blob.entries {
             let path = stored.join(&file.path);
             let name = path.file_name().unwrap().to_str().unwrap();
@@ -499,7 +514,8 @@ fn the_files_of_a_finished_job_are_taken_unless_something_of_it_stays_with_them(
                 "{name}"
             );
             assert_eq!(ours.permissions().mode() & 0o7000, 0, "{name}");
-            let taken = finished && !["outside", "marked"].contains(&name);
+            assert!(ours.blocks() * 512 < 1 << 20, "{name} hides what it stores");
+            let taken = finished && !["outside", "marked", "reserved"].contains(&name);
             assert_eq!(ours.ino() == theirs.ino(), taken, "{name}");
         }
         let payload = stored.join("payload/0");

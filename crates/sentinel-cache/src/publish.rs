@@ -428,7 +428,8 @@ fn stage(
         return Ok(Published::Skipped(SkipReason::Unchanged));
     }
     plan.check(deadline, cancel)?;
-    if short_of_space(free_bytes(entry), plan.copy_bytes()) {
+    // Which files of a finished job have to be copied shows when each is taken, and the room for one is asked for then.
+    if !attached.finished && short_of_space(free_bytes(entry), plan.copy_bytes()) {
         return Err(PublishError::NoSpace.into());
     }
     phases.plan_ns = ns_since(planning);
@@ -871,6 +872,9 @@ fn materialize(
                     };
                     (digest, planned.size, file)
                 } else {
+                    if finished && short_of_space(free_bytes(staging), planned.size) {
+                        return Err(PublishError::NoSpace.into());
+                    }
                     copy_hashed(file, &dst, planned.size, sparse, plan.buf())?
                 };
                 if matches!(planned.content, Content::Sealed) && planned.digest != Some(digest) {
