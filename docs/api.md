@@ -397,12 +397,13 @@ Platform admin.
 | `GET /admin/workers?pool` | Every machine with its limits, size and version |
 | `GET /admin/workers/{wrk}/policy` | Limits you set, what it reports, what it is offered |
 | `PUT /admin/workers/{wrk}/policy` | `{cpu_millis?, memory_bytes?, disk_bytes?, priority?}` replaces all of it. Step-up |
+| `PUT /admin/workers/{wrk}/exposed` | `{exposed}`: whether [other people can get root](workers.md#a-machine-where-others-have-root) on it. Step-up |
 | `POST /admin/workers/{wrk}/uninstall` | Finish its jobs, then remove it. Step-up |
 | `GET /admin/placement` | Which machine gets the next job, and why |
 | `GET /admin/worker-setup` | Whether machines can be added, and what is missing |
 | `GET /admin/worker-enrollments?pool&before&limit` | |
 | `GET /admin/worker-enrollments/{tok}` | How far one is |
-| `POST /admin/worker-enrollments` | `{pool, name?, lifetime_ms?, cpu_millis?, memory_bytes?, disk_bytes?, priority?}` → the `command` to paste, with a `secret` shown once. Step-up |
+| `POST /admin/worker-enrollments` | `{pool, name?, lifetime_ms?, cpu_millis?, memory_bytes?, disk_bytes?, priority?, exposed?}` → the `command` to paste, with a `secret` shown once. Step-up |
 | `DELETE /admin/worker-enrollments/{tok}` | Withdraw an unused one |
 
 [GitHub Apps](github-app.md#http-contract) are made in a browser:

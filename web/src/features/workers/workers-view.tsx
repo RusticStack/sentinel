@@ -21,7 +21,7 @@ import { cn } from "@/lib/utils";
 import { useWorkerActions } from "./controls";
 import { FEW, troubleOf } from "./fleet";
 import { Bars, CoreLanes, LaneScale } from "./lanes";
-import { loadOf, type Machine, shareOf, standingOf, versionOf } from "./machines";
+import { isExposed, loadOf, type Machine, shareOf, standingOf, versionOf } from "./machines";
 import { sentenceOf } from "./sentence";
 import { Doing, EverythingShown, MachineMark } from "./standing";
 import { type FleetProps, useFleet } from "./use-fleet";
@@ -86,6 +86,7 @@ export function WorkersView(props: FleetProps) {
           <>
             <Doing of={machine} past={ran.past[machine.id]} />
             {trouble ? <span className="block text-xs text-warn">{trouble}</span> : null}
+            {isExposed(machine) ? <span className="block text-xs text-muted-foreground">Other people can get root on it</span> : null}
           </>
         );
       },

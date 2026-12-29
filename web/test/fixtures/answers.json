@@ -1720,6 +1720,7 @@
               },
               "connected": false,
               "draining": false,
+              "exposed": false,
               "free": {
                 "cpu_millis": 6000,
                 "disk_bytes": 96636764160,
@@ -2461,6 +2462,7 @@
               "disk_bytes": 107374182400,
               "memory_bytes": 17179869184
             },
+            "exposed": false,
             "over_cap": {
               "cpu_millis": 0,
               "disk_bytes": 0,

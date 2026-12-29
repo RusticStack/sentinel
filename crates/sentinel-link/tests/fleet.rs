@@ -252,6 +252,7 @@ impl Deployment {
             pool,
             lifetime_ms: 60_000,
             policy,
+            exposed: false,
         };
         self.store
             .writer()
@@ -423,6 +424,8 @@ struct Recorder {
     stopped: Mutex<Vec<AttemptId>>,
     renewed: AtomicI64,
     reporter: Mutex<Option<session::Reporter>>,
+    /// What the controller said of other people's root, and how many offers had come by then.
+    exposed: Mutex<Vec<(bool, usize)>>,
     /// Run once, just before the next heartbeat leaves.
     before_beat: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -436,6 +439,7 @@ impl Recorder {
             stopped: Mutex::new(Vec::new()),
             renewed: AtomicI64::new(0),
             reporter: Mutex::new(None),
+            exposed: Mutex::default(),
             before_beat: Mutex::new(None),
         })
     }
@@ -465,6 +469,10 @@ impl Executor for Recorder {
         self.release(attempt);
     }
     fn cancel(&self, _: AttemptId) {}
+    fn exposed(&self, exposed: bool) {
+        let offers = self.offers.lock().unwrap().len();
+        self.exposed.lock().unwrap().push((exposed, offers));
+    }
     fn held(&self) -> Vec<AttemptId> {
         if let Some(run) = self.before_beat.lock().unwrap().take() {
             run();
@@ -1495,6 +1503,52 @@ fn an_uninstalled_worker_finishes_its_attempt_then_is_revoked() {
     eventually("the session ended", || {
         d.controller().connected().is_empty()
     });
+    let _ = process.stop();
+    assert!(
+        d.controller
+            .take()
+            .unwrap()
+            .shutdown(Duration::from_secs(5))
+    );
+}
+
+#[test]
+fn a_worker_is_told_whether_others_have_root_before_its_first_offer_and_when_it_changes() {
+    let mut d = deployment();
+    let id = WorkerId::new();
+    let recorder = Recorder::new();
+    let first = d.runs(vec![(d.tenant_a, d.repo_a, one_job())])[0][0];
+    let process = WorkerProcess::start(
+        &d,
+        Identity::generate("exposed").unwrap(),
+        id,
+        d.enrollment(),
+        STANDARD,
+        profile(71, 128 << 30),
+        Arc::clone(&recorder),
+    );
+    eventually("the first job leased", || {
+        d.state(d.tenant_a, first) == JobState::Leased
+    });
+    assert_eq!(*recorder.exposed.lock().unwrap(), [(false, 0)]);
+
+    let mark = |exposed| {
+        d.store
+            .writer()
+            .write(move |tx| workers::set_exposed(tx, Authority::HostLocal, id, exposed))
+            .unwrap();
+        d.controller().wake();
+    };
+    for (exposed, told) in [(true, 2), (false, 3)] {
+        mark(exposed);
+        eventually("the change told", || {
+            recorder.exposed.lock().unwrap().len() == told
+        });
+        d.controller().wake();
+        thread::sleep(Duration::from_millis(100));
+        let seen = recorder.exposed.lock().unwrap();
+        assert_eq!((seen.len(), seen[told - 1].0), (told, exposed), "told once");
+    }
     let _ = process.stop();
     assert!(
         d.controller
