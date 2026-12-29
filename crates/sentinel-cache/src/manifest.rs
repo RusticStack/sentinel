@@ -359,6 +359,17 @@ pub fn lookup(generation_dir: &Path, want: &Request<'_>) -> Outcome {
 }
 
 impl FilesBlob {
+    /// The same files and directories, all with one time.
+    pub(crate) fn at(&self, at: i64) -> FilesBlob {
+        let entries = self.entries.iter().cloned();
+        let dirs = self.dirs.iter().cloned();
+        FilesBlob {
+            entries: entries.map(|e| FileEntry { mtime: at, ..e }).collect(),
+            dirs: dirs.map(|d| DirEntry { mtime: at, ..d }).collect(),
+            basis: Basis::default(),
+        }
+    }
+
     /// Writers sort by path: the manifest pins the digest of this encoding, so it must be stable.
     #[expect(
         clippy::expect_used,

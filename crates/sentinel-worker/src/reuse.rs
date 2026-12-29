@@ -168,7 +168,6 @@ pub fn prepare(
         workspace,
         workspace_mount: crate::podman::WORKSPACE_MOUNT,
         backend: sentinel_cache::clone::detect(&cache_root),
-        checkout_began: std::time::SystemTime::now(),
         compiled: &[],
         overlay: None,
     };

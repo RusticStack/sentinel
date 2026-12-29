@@ -73,6 +73,8 @@ pub struct Attached {
     pub basis: Basis,
     /// The one time every restored file was given, when that is not the time its listing records.
     pub at: Option<i64>,
+    /// Whether the files were copied only to give them that time, and the next job could be shown this copy instead.
+    pub keeps: bool,
     /// The latest time of anything restored. Every source that is not known to be unchanged has to be newer.
     pub newest: Option<i64>,
     pub targets: Vec<Target>,
@@ -240,6 +242,7 @@ mod tests {
             refused: false,
             basis: Basis::default(),
             at: None,
+            keeps: false,
             newest: None,
             targets: Vec::new(),
             finished: false,

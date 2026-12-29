@@ -7,7 +7,7 @@ use std::{
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use sentinel_cache::{
@@ -89,7 +89,6 @@ impl Bench {
             workspace: &ws,
             workspace_mount: podman::WORKSPACE_MOUNT,
             backend: Backend::Copy,
-            checkout_began: SystemTime::now(),
             compiled: &[],
             overlay: overlay.then_some(&scratch),
         };

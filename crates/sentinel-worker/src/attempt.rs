@@ -1292,7 +1292,6 @@ fn prepare(
             job,
             &declared,
             workspace.path(),
-            checkout_began,
             &image,
             remote,
             report.seals(),
@@ -1538,7 +1537,6 @@ fn restore_caches(
     job: &mut Job,
     declared: &[sentinel_pipeline::schema::Cache],
     workspace: &Path,
-    checkout_began: SystemTime,
     image: &str,
     remote: Option<&dyn sentinel_cache::remote::Remote>,
     seals: Option<&Seals>,
@@ -1570,7 +1568,6 @@ fn restore_caches(
         workspace,
         workspace_mount: podman::WORKSPACE_MOUNT,
         backend: sentinel_cache::clone::detect(&cache_root),
-        checkout_began,
         compiled: &[],
         overlay: overlay.as_deref(),
     };
@@ -3376,7 +3373,6 @@ mod tests {
             &mut job,
             &declared,
             &ws,
-            SystemTime::now(),
             &image,
             None,
             None,
@@ -3439,10 +3435,7 @@ mod tests {
         let restore = |job: &mut Job, seals: Option<&Seals>| {
             let began = Instant::now();
             let cancel = Cancel::default();
-            let now = SystemTime::now();
-            restore_caches(
-                &root, job, &declared, &ws, now, "i", None, seals, false, &cancel,
-            );
+            restore_caches(&root, job, &declared, &ws, "i", None, seals, false, &cancel);
             began.elapsed()
         };
         restore(&mut job, None);
@@ -3651,7 +3644,6 @@ mod tests {
             &mut job,
             &declared,
             &ws,
-            SystemTime::now(),
             &image,
             None,
             None,
@@ -3711,7 +3703,6 @@ mod tests {
                 job,
                 &declared,
                 ws,
-                SystemTime::now(),
                 &image,
                 None,
                 Some(&notes.seals),
@@ -3766,7 +3757,6 @@ mod tests {
             &mut job,
             &declared,
             &ws,
-            SystemTime::now(),
             &image,
             None,
             None,
@@ -3814,7 +3804,6 @@ mod tests {
             &mut job,
             &declared,
             &ws,
-            SystemTime::now(),
             &image,
             None,
             None,
@@ -3885,7 +3874,6 @@ mod tests {
             &mut job,
             &declared,
             &ws,
-            SystemTime::now(),
             &image,
             None,
             None,
@@ -3952,7 +3940,6 @@ mod tests {
                 &mut job,
                 &declared,
                 &ws,
-                SystemTime::now(),
                 &image,
                 Some(&source),
                 None,
@@ -4005,7 +3992,6 @@ mod tests {
             &mut job,
             &declared,
             &ws,
-            SystemTime::now(),
             "i",
             Some(&source),
             None,
@@ -4030,7 +4016,6 @@ mod tests {
             &mut job,
             &declared,
             &ws,
-            SystemTime::now(),
             &image,
             None,
             None,
@@ -4129,7 +4114,6 @@ mod tests {
                 &mut job,
                 &declared,
                 &ws,
-                began,
                 &image,
                 None,
                 None,
@@ -4204,9 +4188,7 @@ mod tests {
                 let image = format!("example.test/i@{}", job.digest);
                 let (notes, flag) = (Notes::default(), Cancel::default());
                 let restore = |job: &mut Job, ws: &Path, began| {
-                    restore_caches(
-                        &root, job, &declared, ws, began, &image, None, None, false, &flag,
-                    );
+                    restore_caches(&root, job, &declared, ws, &image, None, None, false, &flag);
                     let mut checkout = date_sources(&job.caches, ws);
                     renew_sources(&job.caches, ws, checkout.as_mut(), began).unwrap();
                     checkout
@@ -4278,7 +4260,6 @@ mod tests {
             &mut job,
             &declared,
             &ws,
-            SystemTime::now(),
             "example.test/i",
             None,
             None,
@@ -4310,13 +4291,11 @@ mod tests {
         let mut job = job(spec());
         let declared = job.spec.pipeline.jobs[0].spec.cache.clone();
         let image = format!("example.test/i@{}", job.digest);
-        let now = SystemTime::now();
         restore_caches(
             &root,
             &mut job,
             &declared,
             &ws,
-            now,
             &image,
             None,
             None,
@@ -4334,7 +4313,6 @@ mod tests {
             &mut job,
             &declared,
             &ws,
-            now,
             &image,
             None,
             None,
@@ -4361,7 +4339,6 @@ mod tests {
             &mut job,
             &declared,
             &ws,
-            SystemTime::now(),
             &image,
             None,
             None,
@@ -4519,6 +4496,7 @@ mod tests {
             refused: false,
             basis: Default::default(),
             at: None,
+            keeps: false,
             newest: None,
             targets: Vec::new(),
             finished: false,
@@ -4598,7 +4576,6 @@ mod tests {
             &mut job,
             &declared,
             &ws,
-            SystemTime::now(),
             &image,
             None,
             None,
