@@ -1,4 +1,4 @@
-use std::{fs, path::Path, time::Instant};
+use std::{assert_matches, fs, path::Path, time::Instant};
 
 use sentinel_pipeline::{compile_str, yaml};
 
@@ -158,29 +158,27 @@ fn a_reported_error_has_its_line_and_no_unvalidated_text() {
 #[test]
 fn hostile_documents_fail_fast_with_structured_errors() {
     let laughs = "a: &a [x, x]\nb: &b [*a, *a]\nc: &c [*b, *b]\nd: [*c, *c]\n";
-    assert!(matches!(
+    assert_matches!(
         yaml::load(laughs).unwrap_err().kind,
         yaml::YamlErrorKind::Anchor
-    ));
+    );
     let deep = format!("a: {}{}", "[".repeat(10_000), "]".repeat(10_000));
     let e = yaml::load(&deep).unwrap_err();
-    assert!(
-        matches!(
-            e.kind,
-            yaml::YamlErrorKind::TooDeep { .. } | yaml::YamlErrorKind::Syntax(_)
-        ),
+    assert_matches!(
+        e.kind,
+        yaml::YamlErrorKind::TooDeep { .. } | yaml::YamlErrorKind::Syntax(_),
         "{e}"
     );
     let moderately_deep = format!("a: {}1{}", "[".repeat(40), "]".repeat(40));
-    assert!(matches!(
+    assert_matches!(
         yaml::load(&moderately_deep).unwrap_err().kind,
         yaml::YamlErrorKind::TooDeep { .. }
-    ));
+    );
     let big = format!("schema: 1\nrun: {}\n", "x".repeat(200_000));
-    assert!(matches!(
+    assert_matches!(
         yaml::load(&big).unwrap_err().kind,
         yaml::YamlErrorKind::ScalarTooLong { .. }
-    ));
+    );
     for text in [
         "\u{feff}schema: 1\r\non: [push]\r\njobs: {}\r\n",
         "schema: 1\non: [push]\njobs: \0\n",
