@@ -709,7 +709,18 @@ fn require_approval(
             "goes only to jobs an administrator approved who did not cause the run",
         ),
     };
-    let answer = client.put(&path, &json!({ "approval": word }))?;
+    let answer = client
+        .put(&path, &json!({ "approval": word }))
+        .map_err(|mut error| {
+            if error
+                .api
+                .as_ref()
+                .is_some_and(|api| api["details"]["step_up"] == true)
+            {
+                error.message = "asking for less than now needs a fresh proof of who you are, which a token cannot give; change it on the secrets page of the interface".into();
+            }
+            error
+        })?;
     client::emit(output, &answer, || format!("{name} {says}\n"));
     Ok(())
 }

@@ -8,7 +8,10 @@ use sentinel_core::{
     Actor, Event, JobId, JobState, RepoId, RunId, TenantId, UnixMillis, UserId,
     auth::{Permissions, Principal},
 };
-use sentinel_pipeline::schema::{Approval, Approvers};
+use sentinel_pipeline::{
+    InputValue,
+    schema::{Approval, Approvers},
+};
 
 use crate::{
     Error, Result,
@@ -115,8 +118,8 @@ pub(crate) fn proceed(
     let asked = tx
         .prepare_cached(
             // An answer names its question by the time it was asked, so no two of a job have the same.
-            "UPDATE approvals SET asked_ms = MAX(?3, COALESCE(asked_ms, 0) + 1), due_ms = ?3 + wait_ms,
-                user_id = NULL, answered_ms = NULL, reason = NULL
+            "UPDATE approvals SET asked_ms = MAX(?3, COALESCE(asked_ms, 0) + 1), times_asked = times_asked + 1,
+                due_ms = ?3 + wait_ms, user_id = NULL, answered_ms = NULL, reason = NULL
              WHERE job_id = ?1 AND tenant_id = ?2",
         )?
         .execute(params![job.as_bytes(), tenant.as_bytes(), now.0])?;
@@ -174,12 +177,12 @@ macro_rules! cause {
     };
 }
 
-/// Whether no person is known behind the run although there may be one: a service account started it, an App pushed, or
-/// polling found the push. A schedule has nobody behind it.
+/// Whether no person is known behind the run: a schedule or a service account started it, an App pushed, or polling found
+/// the push. Whoever wrote what it runs could be anybody, also who answers.
 macro_rules! caused_by_a_machine {
     () => {
         "(d.sender_app IS NOT NULL OR causer.kind <> 0
-            OR p.sender_id IS NULL AND p.actor_user_id IS NULL AND p.trigger <> 'schedule')"
+            OR p.sender_id IS NULL AND p.actor_user_id IS NULL)"
     };
 }
 
@@ -210,6 +213,12 @@ const STANDING_SQL: &str = concat!(repo_query!(
     "JOIN jobs j ON j.repo_id = r.id AND j.tenant_id = r.tenant_id JOIN approvals a ON a.job_id = j.id",
     "AND j.id = ?5"
 ),);
+const CAUSED_BY_A_MACHINE_SQL: &str = concat!(
+    "SELECT COALESCE((SELECT ",
+    caused_by_a_machine!(),
+    cause!(),
+    "), 1) FROM jobs j WHERE j.id = ?1"
+);
 const AUTHOR_SQL: &str = concat!(
     "SELECT ",
     author!(),
@@ -349,6 +358,16 @@ pub(crate) fn withholds(
         Some((_, false, _)) if guard == Guard::NotAuthor => Some(
             "given only to a job that somebody else than its author approved, and the `approval` of this one lacks `not_author: true`",
         ),
+        Some(_)
+            if guard == Guard::NotAuthor
+                && conn
+                    .prepare_cached(CAUSED_BY_A_MACHINE_SQL)?
+                    .query_row([job.as_bytes()], |r| r.get::<_, bool>(0))? =>
+        {
+            Some(
+                "given only to a job that somebody else than its author approved, and no person is known to have caused this run",
+            )
+        }
         Some((.., true)) if standing == Some(Standing::Approved) => None,
         Some(_) => Some("given only to a job that was approved, and nobody has approved this one"),
     })
@@ -462,6 +481,8 @@ pub struct Question {
     /// It waits for somebody other than the author, and nobody can be told from them.
     pub author_unknown: bool,
     pub asked: Option<UnixMillis>,
+    /// Not for the first time, so somebody may still have an earlier question in mind.
+    pub asked_again: bool,
     /// While it waits: when it ends by itself.
     pub due: Option<UnixMillis>,
     pub answered: Option<UnixMillis>,
@@ -483,7 +504,7 @@ pub(crate) fn question(
                         (SELECT ",
             caused_by_a_machine!(),
             cause!(),
-            ") END
+            ") END, a.times_asked > 1
              FROM approvals a JOIN jobs j ON j.id = a.job_id
              LEFT JOIN memberships m ON m.tenant_id = a.tenant_id AND m.user_id = a.user_id
              LEFT JOIN users u ON u.id = m.user_id
@@ -499,6 +520,7 @@ pub(crate) fn question(
                     not_author: r.get(2)?,
                     author_unknown: r.get::<_, Option<bool>>(9)?.unwrap_or_default(),
                     asked: ms(3)?,
+                    asked_again: r.get(10)?,
                     due: ms(4)?,
                     answered: ms(5)?,
                     answered_by: None,
@@ -533,6 +555,55 @@ pub struct Open {
     pub ask: String,
     pub asked: UnixMillis,
     pub due: UnixMillis,
+    /// Only where one run was asked about.
+    pub stakes: Option<Stakes>,
+}
+
+/// What an approval lets go, beside the commit: neither can be seen in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stakes {
+    /// The secrets the job gets only because it was approved.
+    pub secrets: Vec<(String, Guard)>,
+    /// The inputs of the run by name, as text in which every character can be seen.
+    pub inputs: Vec<(String, String)>,
+}
+
+/// Adds the stakes to the questions of one run. The caller has seen that the reader may run its jobs.
+fn add_stakes(conn: &Connection, run: RunId, open: &mut [Open]) -> Result<()> {
+    if open.is_empty() {
+        return Ok(());
+    }
+    let (tenant, repo): ([u8; 16], [u8; 16]) = conn
+        .prepare_cached("SELECT tenant_id, repo_id FROM runs WHERE id = ?1")?
+        .query_row([run.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let tenant = TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant_id"))?;
+    let repo = RepoId::from_bytes(repo).map_err(|_| Error::Corrupt("repo_id"))?;
+    let spec = crate::runs::get_run_spec(conn, tenant, run)?;
+    let inputs: Vec<(String, String)> = spec
+        .inputs
+        .iter()
+        .map(|(name, value)| {
+            let value = match value {
+                InputValue::Str(text) => sentinel_core::text::spelled(text),
+                InputValue::Bool(value) => value.to_string(),
+                InputValue::Int(value) => value.to_string(),
+            };
+            (name.clone(), value)
+        })
+        .collect();
+    for one in open {
+        let compiled = spec
+            .pipeline
+            .jobs
+            .iter()
+            .find(|compiled| compiled.name == one.job_name)
+            .ok_or(Error::Corrupt("run_specs.spec"))?;
+        one.stakes = Some(Stakes {
+            secrets: crate::secrets::guarded(conn, repo, compiled)?,
+            inputs: inputs.clone(),
+        });
+    }
+    Ok(())
 }
 
 const OPEN_SQL: &str = concat!(
@@ -547,7 +618,8 @@ const OPEN_SQL: &str = concat!(
     " = 0) ORDER BY a.asked_ms, j.id LIMIT ?5"
 );
 
-/// What waits for an answer the reader may give, of one run or of all, the oldest first.
+/// What waits for an answer the reader may give, of one run or of all, the oldest first. Of one run it also says what an
+/// approval lets go, which takes the run's spec.
 pub fn open_to(
     conn: &Connection,
     principal: Principal,
@@ -557,7 +629,8 @@ pub fn open_to(
     if repo_scope(principal, Permissions::RUN).is_err() {
         return Ok(Vec::new());
     }
-    conn.prepare_cached(OPEN_SQL)?
+    let mut open: Vec<Open> = conn
+        .prepare_cached(OPEN_SQL)?
         .query_map(
             params![
                 principal.user.as_bytes(),
@@ -581,6 +654,7 @@ pub fn open_to(
                         ask: r.get(6)?,
                         asked: UnixMillis(r.get(7)?),
                         due: UnixMillis(r.get(8)?),
+                        stakes: None,
                     },
                 ))
             },
@@ -593,7 +667,11 @@ pub fn open_to(
                 ..open
             })
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    if let Some(run) = run {
+        add_stakes(conn, run, &mut open)?;
+    }
+    Ok(open)
 }
 
 #[cfg(test)]

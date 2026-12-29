@@ -4182,7 +4182,6 @@ fn secret_bindings_allowlists_and_revocation_are_served_over_http() {
     for (of, rule) in [
         ("SHARED/approval", "not_author"),
         ("OWN/approval?repo=app", "admins"),
-        ("OWN/approval?repo=app", "none"),
     ] {
         let (status, changed) = approval(of, format!(r#"{{"approval":"{rule}"}}"#).as_bytes());
         assert_eq!(
@@ -4190,6 +4189,9 @@ fn secret_bindings_allowlists_and_revocation_are_served_over_http() {
             (200, &rule.into())
         );
     }
+    // A token can ask for more, and never for less.
+    let (status, less) = approval("SHARED/approval", br#"{"approval":"admins"}"#);
+    assert_eq!((status, &less["details"]["step_up"]), (403, &true.into()));
     let listed = read("/api/v1/tenants/acme/secrets");
     assert_eq!(listed["secrets"][0]["approval"], "not_author");
     assert_eq!(

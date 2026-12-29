@@ -420,7 +420,13 @@ fn whoever_caused_the_run_may_confirm_unless_the_pipeline_says_not() {
         ("push", None, Some(7), Some(Author), Some(NotLinked)),
         ("push", None, Some(8), None, Some(NotLinked)),
         ("manual", Some(member), None, None, Some(Author)),
-        ("schedule", None, None, None, None),
+        (
+            "schedule",
+            None,
+            None,
+            Some(AuthorUnknown),
+            Some(AuthorUnknown),
+        ),
         ("push", None, None, Some(AuthorUnknown), Some(AuthorUnknown)),
     ] {
         for (who, denied) in [(w.admin, admin), (w.member, member)] {
@@ -601,6 +607,7 @@ fn a_job_before_it_that_runs_again_withdraws_the_question_and_an_old_answer_is_f
     );
     w.pass(run, ids[0], NOW);
     assert_eq!(w.state(ids[1]), WAITS);
+    assert!(!w.question(run, 1).asked_again);
     let first = w.asked(ids[1]).unwrap();
     let (tenant, member) = (w.tenant, w.member.user);
     w.tx(|tx| runs::rerun_job(tx, tenant, ids[0], member, NOW).unwrap());
@@ -618,6 +625,7 @@ fn a_job_before_it_that_runs_again_withdraws_the_question_and_an_old_answer_is_f
     // Within the same millisecond it is still another question.
     w.pass(run, ids[0], NOW);
     assert_eq!(w.state(ids[1]), WAITS);
+    assert!(w.question(run, 1).asked_again);
     for approve in [true, false] {
         assert_eq!(
             w.answer_to(w.admin, ids[1], first, approve, NOW).unwrap(),

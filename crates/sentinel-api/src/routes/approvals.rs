@@ -41,14 +41,25 @@ pub(super) fn open(state: &State, request: &Request, query: &str) -> Route {
         })
         .map_err(store_error)?;
     ok(json!({
-        "approvals": open.iter().map(|open| json!({
-            "job": { "id": open.job.to_string(), "name": open.job_name },
-            "run": { "id": open.run.to_string(), "number": open.number },
-            "repository": { "tenant": open.tenant, "name": open.repository },
-            "ask": open.ask,
-            "asked_ms": open.asked.0,
-            "expires_ms": open.due.0,
-        })).collect::<Vec<_>>(),
+        "approvals": open.iter().map(|open| {
+            let mut one = json!({
+                "job": { "id": open.job.to_string(), "name": open.job_name },
+                "run": { "id": open.run.to_string(), "number": open.number },
+                "repository": { "tenant": open.tenant, "name": open.repository },
+                "ask": open.ask,
+                "asked_ms": open.asked.0,
+                "expires_ms": open.due.0,
+            });
+            if let Some(stakes) = &open.stakes {
+                one["secrets"] = stakes.secrets.iter()
+                    .map(|(name, guard)| json!({ "name": name, "approval": guard.as_str() }))
+                    .collect();
+                one["inputs"] = stakes.inputs.iter()
+                    .map(|(name, value)| json!({ "name": name, "value": value }))
+                    .collect();
+            }
+            one
+        }).collect::<Vec<_>>(),
     }))
 }
 
@@ -134,7 +145,7 @@ pub(super) fn answer(state: &State, request: &mut Request, job: &str, approve: b
                 ),
                 Denied::AuthorUnknown => (
                     ErrorCode::Forbidden,
-                    "a machine caused this run, so nobody can be told from its author; start a new run by hand, whose author you then are, and somebody else can answer, or leave not_author out of the pipeline",
+                    "no person is known to have caused this run, so nobody can be told from its author; start a new run by hand, whose author you then are, and somebody else can answer, or leave not_author out of the pipeline",
                 ),
                 Denied::NotWaiting => {
                     (ErrorCode::Conflict, "the job does not wait for an approval")
@@ -158,6 +169,7 @@ pub(super) struct Approval<'a> {
     not_author: bool,
     author_unknown: bool,
     asked_ms: Option<i64>,
+    asked_again: bool,
     expires_ms: Option<i64>,
     answered_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -178,6 +190,7 @@ impl<'a> From<&'a Question> for Approval<'a> {
             not_author: question.not_author,
             author_unknown: question.author_unknown,
             asked_ms: question.asked.map(|at| at.0),
+            asked_again: question.asked_again,
             expires_ms: question.due.map(|at| at.0),
             answered_ms: question.answered.map(|at| at.0),
             answered_by: super::run::named(question.answered_by.as_ref()),

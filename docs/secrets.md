@@ -65,17 +65,17 @@ A secret of the organization goes to chosen repositories, or to all of them. On 
 A pipeline can make a job wait for an [approval](pipeline-schema.md#approvals-approval), but whoever can push can take that out again. So the secret can ask for it:
 
 ```sh
-sentinel secret approval DEPLOY_TOKEN admins --tenant acme --repo app       # or not-author, or none
+sentinel secret approval DEPLOY_TOKEN admins --tenant acme --repo app       # or not-author
 ```
 
 | | The job gets it when |
 |---|---|
 | `admins` | its `approval` is `by: admins`, and an administrator of the organization approved it |
-| `not-author` | it also has `not_author: true`, so the administrator did not cause the run |
+| `not-author` | it also has `not_author: true`, so the administrator did not cause the run. In a run that no person is known to have caused, such as a schedule's, no job gets it: [start one by hand](pipeline-schema.md#who-counts-as-the-author) |
 
 - Any other job that names the secret fails before its first step with `secret NAME: given only to …`, and the value is not read. An approval `by: members` is not enough, even when an administrator gave it.
 - An approval is for one job of one run. Each job of a matrix needs its own, and a rerun asks again.
-- Whoever may write the secret can ask for more. Only an administrator of the organization can ask for less. A new value keeps the rule; a secret that is deleted and set again starts without one.
+- Whoever may write the secret can ask for more. Only an administrator of the organization can ask for less, in the interface, after [confirming who they are](accounts.md#confirm-it-is-you). A token cannot. A new value keeps the rule; a secret that is deleted and set again starts without one.
 - A login for `registry_auth` can have the rule when the images are named by digest: what a tag means is looked up when the run is made, before anybody could approve.
 
 An approved job can do with the value what its file says, so look at the commit before you approve.

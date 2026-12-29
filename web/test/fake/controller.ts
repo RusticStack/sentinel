@@ -301,7 +301,7 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       approvals: [...state.runs.values()].flatMap(({ run }) =>
         run.jobs.flatMap(({ id, name, approval }) =>
           state.answers && mine(run) && approval?.state === "waiting"
-            ? [{ job: { id, name }, run: { id: run.id, number: run.number }, repository: run.repository, ask: approval.ask, asked_ms: approval.asked_ms!, expires_ms: approval.expires_ms! }]
+            ? [{ job: { id, name }, run: { id: run.id, number: run.number }, repository: run.repository, ask: approval.ask, asked_ms: approval.asked_ms!, expires_ms: approval.expires_ms!, ...(query.has("run") ? state.stakes : {}) }]
             : [],
         ),
       ),
@@ -427,11 +427,12 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       const { run } = state.runs.get(LIVE)!;
       const now = Date.now();
       const asking = run.jobs.at(-1)!;
-      asking.approval = { state: "waiting", ask: input.ask ?? "Deploy to production?", by: input.by ?? "admins", not_author: input.not_author ?? false, author_unknown: input.author_unknown ?? false, asked_ms: now - 4 * 60_000, expires_ms: now + 7 * 86_400_000, answered_ms: null, reason: null };
+      asking.approval = { state: "waiting", ask: input.ask ?? "Deploy to production?", by: input.by ?? "admins", not_author: input.not_author ?? false, author_unknown: input.author_unknown ?? false, asked_ms: now - 4 * 60_000, asked_again: false, expires_ms: now + 7 * 86_400_000, answered_ms: null, reason: null };
       if (input.rests) {
         for (const job of run.jobs.filter((job) => job !== asking && !job.terminal)) Object.assign(job, { state: "passed", terminal: true, log_state: "complete", timestamps: { ...job.timestamps, running_ms: job.timestamps.leased_ms, finalizing_ms: now, terminal_ms: now } });
       }
       state.answers = input.may ?? true;
+      state.stakes = { secrets: input.secrets ?? [], inputs: input.inputs ?? [] };
       touch();
     } else if (what === "history") {
       addPast(state, input);

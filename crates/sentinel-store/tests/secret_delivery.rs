@@ -638,8 +638,8 @@ fn guard(f: &Fixture, name: &'static str, guard: Guard) {
     f.store
         .writer()
         .write(move |tx| {
-            let root = Principal::new(root, Permissions::ALL, None, None);
-            secrets::require_approval(tx, root, Scope::Repo(repo), name, guard, NOW)
+            let root = Authority::credential(Principal::new(root, Permissions::ALL, None, None));
+            secrets::require_approval(tx, &root, Scope::Repo(repo), name, guard, NOW)
         })
         .unwrap();
 }
@@ -687,6 +687,126 @@ fn state(f: &Fixture, job: JobId) -> JobState {
 
 const PUSH: Option<Authentication> = Some(Authentication::SignedWebhook);
 
+fn second_admin(f: &Fixture) -> UserId {
+    let (root, tenant, second) = (f.root, f.tenant, UserId::new());
+    f.store
+        .writer()
+        .write(move |tx| {
+            provisioning::insert_human(tx, second, "second", false, NOW)?;
+            let root = Principal::new(root, Permissions::ALL, None, None);
+            auth::set_membership(tx, root, tenant, second, Role::TenantAdmin)
+        })
+        .unwrap();
+    second
+}
+
+/// As intake records a run that somebody started with the file of the commit.
+fn started_by(f: &Fixture, run: RunId, who: UserId) {
+    f.store
+        .writer()
+        .write(move |tx| {
+            tx.execute_batch("DROP TRIGGER IF EXISTS provenance_immutable")?;
+            tx.execute(
+                "UPDATE run_provenance SET pipeline_path = '.sentinel.yml', actor_user_id = ?2
+                 WHERE run_id = ?1",
+                rusqlite::params![run.as_bytes(), who.as_bytes()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_run_of_a_schedule_opens_no_secret_that_wants_somebody_else_than_its_author() {
+    let f = fixture();
+    guard(&f, "TOKEN", Guard::NotAuthor);
+    let (_, job) = create_run_of(
+        &f,
+        UnixMillis(2_000),
+        Some("schedule"),
+        None,
+        &asking("{ ask: 'Deploy?', not_author: true }"),
+        "refs/heads/main",
+    );
+    assert_eq!(
+        approve(&f, f.root, job, UnixMillis(2_020)),
+        Err(approvals::Denied::AuthorUnknown)
+    );
+    // An answer that was let through some other way opens it no more than that.
+    let root = f.root;
+    f.store
+        .writer()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE approvals SET due_ms = NULL, answered_ms = 2030, user_id = ?1",
+                [root.as_bytes()],
+            )?;
+            tx.execute(
+                "UPDATE jobs SET approval = 3, state_code = 1, queued_ms = 2030",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let offer = next_offer(&f, UnixMillis(2_100));
+    acknowledge(&f, &offer, UnixMillis(2_120));
+    let refusal = refuse(&f, &offer).expect("a refusal");
+    assert!(
+        refusal.detail.contains("no person is known"),
+        "{}",
+        refusal.detail
+    );
+}
+
+#[test]
+fn whoever_may_answer_sees_the_guarded_secrets_and_the_inputs_of_the_run() {
+    let f = fixture();
+    guard(&f, "TOKEN", Guard::NotAuthor);
+    guard(&f, "OCI_AUTH", Guard::Admins);
+    let spec_of = asking("{ ask: 'Deploy?' }");
+    let (tenant, repo, run) = (f.tenant, f.repo, RunId::new());
+    let mut spec = RunSpec::new(
+        PinnedSource::new("https://example.test/acme/app.git", SHA, Some("main")).unwrap(),
+        compile_str(&spec_of).unwrap(),
+    )
+    .unwrap();
+    spec.inputs = vec![
+        (
+            "target".into(),
+            sentinel_pipeline::InputValue::Str("eu\u{202e}\nx".into()),
+        ),
+        ("dry".into(), sentinel_pipeline::InputValue::Bool(false)),
+    ];
+    f.store
+        .writer()
+        .write(move |tx| runs::create_run(tx, tenant, repo, run, &spec, UnixMillis(2_000)))
+        .unwrap();
+    let listed = |who: UserId, run| {
+        let who = Principal::new(who, Permissions::ALL, None, None);
+        f.store
+            .read(|c| approvals::open_to(c, who, run, 50))
+            .unwrap()
+    };
+    let open = listed(f.root, Some(run));
+    let stakes = open[0].stakes.as_ref().unwrap();
+    assert_eq!(
+        stakes.secrets,
+        [
+            ("OCI_AUTH".to_owned(), Guard::Admins),
+            ("TOKEN".to_owned(), Guard::NotAuthor)
+        ]
+    );
+    assert_eq!(
+        stakes.inputs,
+        [
+            ("target".to_owned(), r"eu\u{202e}\nx".to_owned()),
+            ("dry".to_owned(), "false".to_owned())
+        ]
+    );
+    assert_eq!(listed(f.root, None)[0].stakes, None);
+    assert_eq!(listed(UserId::new(), Some(run)), []);
+}
+
 #[test]
 fn a_secret_for_approved_jobs_is_withheld_from_a_job_whose_file_asks_for_less() {
     let cases = [
@@ -715,14 +835,15 @@ fn a_secret_for_approved_jobs_is_withheld_from_a_job_whose_file_asks_for_less() 
             let f = fixture();
             guard(&f, name, rule);
             let yaml = approval.map_or_else(|| YAML.to_owned(), asking);
-            let (_, job) = create_run_of(
+            let (run, job) = create_run_of(
                 &f,
                 UnixMillis(2_000),
-                Some("schedule"),
+                Some("manual"),
                 None,
                 &yaml,
                 "refs/heads/main",
             );
+            started_by(&f, run, second_admin(&f));
             if approval.is_some() {
                 assert!(offered(&f, UnixMillis(2_010)).is_none(), "{label}");
                 let given = approve(&f, f.root, job, UnixMillis(2_020));
@@ -983,22 +1104,8 @@ fn whoever_starts_a_run_by_hand_cannot_open_a_secret_that_wants_another_person()
         &asking("{ ask: 'Deploy?', not_author: true }"),
         "refs/heads/main",
     );
-    let (root, tenant, second) = (f.root, f.tenant, UserId::new());
-    f.store
-        .writer()
-        .write(move |tx| {
-            // As intake records a run that somebody started with the file of the commit.
-            tx.execute_batch("DROP TRIGGER provenance_immutable")?;
-            tx.execute(
-                "UPDATE run_provenance SET pipeline_path = '.sentinel.yml', actor_user_id = ?2
-                 WHERE run_id = ?1",
-                rusqlite::params![run.as_bytes(), root.as_bytes()],
-            )?;
-            provisioning::insert_human(tx, second, "second", false, NOW)?;
-            let root = Principal::new(root, Permissions::ALL, None, None);
-            auth::set_membership(tx, root, tenant, second, Role::TenantAdmin)
-        })
-        .unwrap();
+    let second = second_admin(&f);
+    started_by(&f, run, f.root);
     assert_eq!(
         approve(&f, f.root, job, UnixMillis(2_020)),
         Err(approvals::Denied::Author)

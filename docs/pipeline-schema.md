@@ -420,11 +420,11 @@ Answer on the page of the run, with [`sentinel run approve`](cli.md#runs-jobs-an
 
 An answer needs no fresh sign-in, and a personal token or an app that may start runs for somebody can answer for them. Give such a token only the access it needs.
 
-An approval is part of the file, so whoever can push can also remove it. To hold against that, keep what the job needs from it: a secret can be [given only to approved jobs](secrets.md#only-for-jobs-that-somebody-approved), and then a job without the approval fails before its first step. The question is text of the file too, so look at the commit before you answer.
+An approval is part of the file, so whoever can push can also remove it. To hold against that, keep what the job needs from it: a secret can be [given only to approved jobs](secrets.md#only-for-jobs-that-somebody-approved), and then a job without the approval fails before its first step. The question is text of the file too, so look at the commit before you answer. Beside it whoever may answer sees what the commit does not say: which secrets only approved jobs get, and the [inputs](#inputs) of the run.
 
 ### Who counts as the author
 
-For `not_author`, whoever started a run by hand is its author, and for a run from GitHub the person whose push or pull request it is. Sentinel knows that person by the GitHub account linked to theirs, so only somebody whose link is older than the run can answer. An account linked later counts for later runs. Of somebody with two GitHub accounts Sentinel knows only what is linked: a push with the other one looks like somebody else's. A schedule has no author. A run that a service account started, an App's bot pushed or [polling](intake.md#ref-polling) found has one that Sentinel cannot name, so nobody can answer it. Start a new run by hand, whose author you then are, and somebody else answers, or leave `not_author` out.
+For `not_author`, whoever started a run by hand is its author, and for a run from GitHub the person whose push or pull request it is. Sentinel knows that person by the GitHub account linked to theirs, so only somebody whose link is older than the run can answer. An account linked later counts for later runs. Of somebody with two GitHub accounts Sentinel knows only what is linked: a push with the other one looks like somebody else's. A run that a [schedule](schedules.md) or a service account started, an App's bot pushed or [polling](intake.md#ref-polling) found has no person Sentinel could name, and whoever answers may have written what it runs. So nobody can answer it. Start a new run by hand, whose author you then are, and somebody else answers, or leave `not_author` out.
 
 ## Concurrency
 

@@ -36,12 +36,13 @@ export function Approvals({ run, first }: { run: Run; /** What the server read, 
   const [refusing, setRefusing] = useState<Job | null>(null);
   if (!asking.length) return null;
   // Where that could not be read, the buttons are there and the controller decides.
-  const mayAnswer = (job: Job) => open !== null && (!open.ok || open.value.approvals.some((each) => each.job.id === job.id));
+  const listed = (job: Job) => (open?.ok ? open.value.approvals.find((each) => each.job.id === job.id) : undefined);
+  const mayAnswer = (job: Job) => open !== null && (!open.ok || listed(job) !== undefined);
   return (
     <section aria-label="Waits for approval" className="max-h-[40vh] shrink-0 overflow-y-auto border-b bg-warn-tint">
       <ul className="divide-y">
         {asking.map((job) => (
-          <Asking key={job.id} run={run} job={job} approval={job.approval!} may={mayAnswer(job)} onRefuse={() => setRefusing(job)} />
+          <Asking key={job.id} run={run} job={job} approval={job.approval!} may={mayAnswer(job)} stakes={listed(job)} onRefuse={() => setRefusing(job)} />
         ))}
       </ul>
       {refusing ? <Refuse job={refusing} onClose={() => setRefusing(null)} /> : null}
@@ -49,7 +50,7 @@ export function Approvals({ run, first }: { run: Run; /** What the server read, 
   );
 }
 
-function Asking({ run, job, approval, may, onRefuse }: { run: Run; job: Job; approval: Approval; may: boolean; onRefuse: () => void }) {
+function Asking({ run, job, approval, may, stakes, onRefuse }: { run: Run; job: Job; approval: Approval; may: boolean; stakes: Open["approvals"][number] | undefined; onRefuse: () => void }) {
   const zone = useZone();
   const [busy, setBusy] = useState(false);
   async function approve() {
@@ -72,9 +73,24 @@ function Asking({ run, job, approval, may, onRefuse }: { run: Run; job: Job; app
             <Link href={jobHref(run.id, job.id)} className="text-foreground underline decoration-line-strong underline-offset-3 hover:decoration-current">
               {job.name}
             </Link>{" "}
-            waits until {who} approves it{approval.not_author ? ", other than who caused the run" : ""}.{approval.author_unknown ? " A machine caused this run, so nobody can be told from its author. Start a new run by hand, which makes you its author, and somebody else can approve that one." : null}{approval.asked_ms === null ? null : <> Asked <Ago ms={approval.asked_ms} />.</>}
+            waits until {who} approves it{approval.not_author ? ", other than who caused the run" : ""}.{approval.author_unknown ? " No person is known to have caused this run, so nobody can be told from its author. Start a new run by hand, which makes you its author, and somebody else can approve that one." : null}{approval.asked_ms === null ? null : <> Asked <Ago ms={approval.asked_ms} />.</>}
             {approval.expires_ms === null ? null : <span suppressHydrationWarning> Without an answer it is canceled on {exactly(approval.expires_ms, zone).replace(/:\d\d$/, "")}.</span>}
           </p>
+          {stakes?.secrets?.length ? (
+            <p className="mt-1 text-xs [overflow-wrap:anywhere]">
+              Approved, it gets <span className="font-mono">{stakes.secrets.map(({ name }) => name).join(", ")}</span>, which other jobs do not get.
+            </p>
+          ) : null}
+          {stakes?.inputs?.length ? (
+            <dl aria-label="Inputs of the run" className="mt-1 text-xs [overflow-wrap:anywhere]">
+              {stakes.inputs.map(({ name, value }) => (
+                <div key={name}>
+                  <dt className="inline text-muted-foreground">Input {name}: </dt>
+                  <dd className="inline font-mono whitespace-pre-wrap">{value}</dd>
+                </div>
+              ))}
+            </dl>
+          ) : null}
         </div>
       </div>
       {may ? (

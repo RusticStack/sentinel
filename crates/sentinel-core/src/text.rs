@@ -30,6 +30,19 @@ pub fn line(text: &str, max_chars: usize) -> Option<String> {
     (!line.is_empty()).then(|| line.to_owned())
 }
 
+/// The whole text with the characters written out that nobody would see, for where somebody decides by it.
+pub fn spelled(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() || misleads(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// The text as Markdown that shows it as it is: no link, picture, heading or HTML comes of it.
 pub fn escape_markdown(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 8);
@@ -65,6 +78,11 @@ mod tests {
         for empty in ["", " \n ", "\u{200b}\u{2066}"] {
             assert_eq!(line(empty, 80), None, "{empty:?}");
         }
+    }
+
+    #[test]
+    fn what_nobody_would_see_is_written_out() {
+        assert_eq!(spelled("a\nb\u{202e}c\u{1b} é"), r"a\nb\u{202e}c\u{1b} é");
     }
 
     #[test]

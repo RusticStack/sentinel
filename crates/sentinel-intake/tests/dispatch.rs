@@ -1379,7 +1379,8 @@ fn a_private_image_is_resolved_with_the_job_s_credential_however_the_event_came(
             use sentinel_store::secrets::{self, Guard, Scope};
             let principal = Principal::new(owner, Permissions::ALL, None, None);
             let (scope, now) = (Scope::Repo(repo), UnixMillis::now());
-            secrets::require_approval(tx, principal, scope, "REGISTRY", Guard::Admins, now)
+            let owner = sentinel_store::auth::Authority::credential(principal);
+            secrets::require_approval(tx, &owner, scope, "REGISTRY", Guard::Admins, now)
         })
         .unwrap();
     let outcome = format!("{:?}", resolve("signed-2", 2, true));

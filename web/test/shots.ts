@@ -76,7 +76,7 @@ const SHOTS: Record<string, Shot> = {
   "run-failed": { path: `/runs/${FAILED}`, whole: true },
   "run-live": { path: `/runs/${LIVE}`, whole: true },
   "run-asks": { path: `/runs/${LIVE}`, before: () => fake("approval", { rests: true }) },
-  "run-asks-long": { path: `/runs/${LIVE}`, before: () => fake("approval", { ask: "Deploy_".repeat(28), not_author: true }) },
+  "run-asks-long": { path: `/runs/${LIVE}`, before: () => fake("approval", { ask: "Deploy_".repeat(28), not_author: true, secrets: [{ name: "DEPLOY_KEY", approval: "admins" }], inputs: [{ name: "target", value: "eu" }, { name: "note", value: "long_".repeat(200) }] }) },
   "run-refuse": { path: `/runs/${LIVE}`, before: () => fake("approval"), then: (page) => page.getByRole("button", { name: /^Refuse/ }).click() },
   "overview-asks": { path: "/", before: () => fake("approval", { rests: true }) },
   "run-files": {

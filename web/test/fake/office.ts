@@ -640,7 +640,9 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       const secret = list.find(({ name, active }) => name === c && active);
       if (!secret) return missing();
       const strict = ["none", "admins", "not_author"];
-      if (!admin && strict.indexOf(body.approval) < strict.indexOf(secret.approval)) return denied();
+      const less = strict.indexOf(body.approval) < strict.indexOf(secret.approval);
+      if (less && !admin) return denied();
+      if (less && !state.me.stepped_up) return refuse(403, "forbidden", "step-up required", { step_up: true }), true;
       secret.approval = body.approval;
       return ok({ tenant: "ten_1", secret });
     }

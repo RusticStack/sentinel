@@ -620,11 +620,21 @@ fn who_must_approve_is_kept_by_the_secret_and_only_an_administrator_asks_for_les
     let admin = principal(s.admin, P::ALL);
     let writer = principal(s.writer, P::WRITE_SECRETS);
     let own = Scope::Repo(s.repo_a);
-    let ask = |who: Principal, guard: Guard| {
+    let with = |authority: Authority, guard: Guard| {
         s.store
             .writer()
-            .write(move |tx| secrets::require_approval(tx, who, own, "OWN", guard, NOW))
+            .write(move |tx| secrets::require_approval(tx, &authority, own, "OWN", guard, NOW))
             .map(|meta| meta.guard)
+    };
+    let ask = |principal: Principal, guard: Guard| {
+        let stepped_up = true;
+        with(
+            Authority::Credential {
+                principal,
+                stepped_up,
+            },
+            guard,
+        )
     };
     assert!(matches!(ask(writer, Guard::Admins), Err(Error::NotFound)));
     put_as(&s, writer, own, "OWN").unwrap();
@@ -647,8 +657,15 @@ fn who_must_approve_is_kept_by_the_secret_and_only_an_administrator_asks_for_les
         .unwrap()
     };
     assert_eq!(put(1).guard, Guard::NotAuthor, "a new value keeps the rule");
+    for less in [Guard::Admins, Guard::None] {
+        assert_matches!(
+            with(Authority::credential(admin), less),
+            Err(Error::StepUpRequired)
+        );
+    }
     assert_eq!(ask(admin, Guard::None).unwrap(), Guard::None);
-    assert_eq!(ask(writer, Guard::Admins).unwrap(), Guard::Admins);
+    let more = with(Authority::credential(writer), Guard::Admins);
+    assert_eq!(more.unwrap(), Guard::Admins);
     s.store
         .writer()
         .write(move |tx| secrets::delete(tx, writer, own, "OWN", 2, NOW))

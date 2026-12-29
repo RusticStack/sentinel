@@ -742,6 +742,17 @@ test("who may not answer sees what the run waits for, and no buttons", async ({ 
   await expect(asks.getByRole("button")).toHaveCount(0);
 });
 
+test("whoever answers sees the guarded secrets and the inputs of the run", async ({ page, fake }) => {
+  await fake("approval", { secrets: [{ name: "DEPLOY_KEY", approval: "admins" }], inputs: [{ name: "target", value: "eu\\u{202e} <b>" }, { name: "note", value: "long_".repeat(200) }] });
+  await sized(page, 390);
+  await page.goto(`/runs/${LIVE}`);
+  const asks = page.getByRole("region", { name: "Waits for approval" });
+  await expect(asks).toContainText("Approved, it gets DEPLOY_KEY, which other jobs do not get.");
+  await expect(asks).toContainText("target: eu\\u{202e} <b>");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  expect(await audit(page, "stakes")).toEqual([]);
+});
+
 test("a run that a machine caused says why nobody can approve it", async ({ page, fake }) => {
   await fake("approval", { may: false, not_author: true, author_unknown: true });
   await page.goto(`/runs/${LIVE}`);

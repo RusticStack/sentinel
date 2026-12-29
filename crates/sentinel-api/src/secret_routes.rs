@@ -658,7 +658,7 @@ fn approval(state: &State, request: &mut Request, slug: &str, name: &str, query:
         .writer()
         .write(move |tx| {
             let (tenant, scope) = resolve(tx, &who, &slug, repo.as_deref())?;
-            let meta = secrets::require_approval(tx, who.principal, scope, &name, guard, now)?;
+            let meta = secrets::require_approval(tx, &who.authority(), scope, &name, guard, now)?;
             Ok(json!({"tenant": tenant.to_string(), "secret": metadata(&meta)}))
         })
         .map_err(store_error)?;

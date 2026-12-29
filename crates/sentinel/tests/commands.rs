@@ -1060,7 +1060,7 @@ fn a_waiting_job_is_approved_or_refused_by_the_name_of_its_run() {
     let job = "{ image: 'busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662', approval: { ask: 'Deploy?' }, steps: [{ id: s, run: 'true' }] }";
     std::fs::write(
         &file,
-        format!("schema: 1\non: [push]\njobs:\n  eu: {job}\n  us: {job}\n"),
+        format!("schema: 1\non: [push]\ninputs: {{ target: {{ type: string, max_length: 40, default: here }} }}\njobs:\n  eu: {job}\n  us: {job}\n"),
     )
     .unwrap();
     let out = cli(
@@ -1084,8 +1084,10 @@ fn a_waiting_job_is_approved_or_refused_by_the_name_of_its_run() {
     );
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let run: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let us = run["jobs"][1]["id"].as_str().unwrap();
     let run = run["id"].as_str().unwrap();
     let out = cli(&d, &["run", "status", run]);
+    assert_eq!(stdout(&out).matches("input target = here").count(), 2);
     assert_eq!(
         stdout(&out)
             .matches("waits for an approval: Deploy?")
@@ -1122,6 +1124,18 @@ fn a_waiting_job_is_approved_or_refused_by_the_name_of_its_run() {
         shown.contains(": not today") && shown.contains("approved by "),
         "{shown}"
     );
+
+    // What it asks now may not be what somebody has in mind.
+    let out = cli(&d, &["job", "rerun", us]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let out = cli(&d, &["run", "approve", run]);
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
+    let told = stderr(&out);
+    assert!(told.contains("asked more than once"), "{told}");
+    let (_, asked) = told.split_once("--asked ").unwrap();
+    let asked: String = asked.chars().take_while(char::is_ascii_digit).collect();
+    let out = cli(&d, &["run", "approve", run, "--asked", &asked]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
 }
 
 #[test]

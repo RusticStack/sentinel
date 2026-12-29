@@ -207,6 +207,8 @@ export interface Approval {
   author_unknown: boolean;
   /** Names the question: an answer is for the one asked then. */
   asked_ms: number | null;
+  /** Not for the first time. */
+  asked_again: boolean;
   /** While it waits. */
   expires_ms: number | null;
   answered_ms: number | null;
@@ -224,6 +226,10 @@ export interface Approvals {
     ask: string;
     asked_ms: number;
     expires_ms: number;
+    /** What goes only to approved jobs and this one names. Only when asked about one run, like the next. */
+    secrets?: { name: string; approval: "admins" | "not_author" }[];
+    /** Of the run. Characters that nobody would see are written out. */
+    inputs?: { name: string; value: string }[];
   }[];
 }
 

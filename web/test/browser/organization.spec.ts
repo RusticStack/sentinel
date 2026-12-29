@@ -354,6 +354,7 @@ test.describe("as an administrator", () => {
   });
 
   test("a secret only for jobs that somebody approved", async ({ page, fake }) => {
+    await fake("office", { admin: true, proven: false });
     await page.goto(org("/secrets?repo=app"));
     const row = page.getByRole("row", { name: /^DEPLOY_KEY/ });
     const ask = async () => {
@@ -371,6 +372,15 @@ test.describe("as an administrator", () => {
     expect((await fake("changes")).at(-1).body).toEqual({ approval: "not_author" });
     await ask();
     await expect(dialog.getByRole("radio", { name: /who did not cause the run/ })).toBeChecked();
+
+    // More took no proof; less takes one.
+    await dialog.getByRole("radio", { name: /^Every job/ }).check();
+    await dialog.getByRole("button", { name: "Save" }).click();
+    const proof = page.getByRole("dialog", { name: "Confirm that it is you" });
+    await expect(proof).toBeVisible();
+    await proof.getByLabel("Your password").press("Escape");
+    await expect(dialog.getByText("Nothing was changed, because you did not confirm that it is you.")).toBeVisible();
+    await expect(row).toContainText("Only jobs approved by an administrator who did not cause the run");
   });
 
   test("the list of a secret is whole with more repositories than one answer holds", async ({ page, fake }) => {

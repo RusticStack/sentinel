@@ -747,15 +747,16 @@ pub fn allow_all(
 }
 
 /// Says who must have approved a job before it gets the secret. Whoever may write the secret can ask for more; only an
-/// administrator of the organization can ask for less.
+/// administrator of the organization can ask for less, with a fresh proof of who they are.
 pub fn require_approval(
     tx: &Transaction<'_>,
-    principal: Principal,
+    authority: &auth::Authority,
     scope: Scope,
     name: &str,
     guard: Guard,
     now: UnixMillis,
 ) -> Result<Metadata> {
+    let principal = authority.principal().ok_or(Error::Forbidden)?;
     let (tenant, repo) = scope_owner(tx, principal, scope, true)?;
     if !name_valid(name) {
         return Err(Error::InvalidInput("secret name"));
@@ -772,6 +773,7 @@ pub fn require_approval(
             Error::NotFound => Error::Forbidden,
             e => e,
         })?;
+        authority.require_fresh(tx)?;
     }
     tx.prepare_cached("UPDATE secrets SET approval=?2 WHERE id=?1")?
         .execute(params![meta.id.as_bytes(), guard as u8])?;
@@ -1735,6 +1737,28 @@ fn declared_targets(
                 .chain(step.secret_files.iter().map(|file| &file.name))
                 .map(|name| (step.id.as_str(), name.as_str()))
         }))
+}
+
+/// The secrets the job names that go only to an approved one, each once, with the strictest rule it meets.
+pub(crate) fn guarded(
+    conn: &Connection,
+    repo: RepoId,
+    compiled: &sentinel_pipeline::CompiledJob,
+) -> Result<Vec<(String, Guard)>> {
+    let mut found: Vec<(String, Guard)> = Vec::new();
+    for (step, name) in declared_targets(compiled) {
+        let Ok(resolved) = resolve_detail(conn, repo, &compiled.name, step, name)? else {
+            continue;
+        };
+        if resolved.guard == Guard::None {
+            continue;
+        }
+        match found.iter_mut().find(|(known, _)| known == name) {
+            Some((_, guard)) => *guard = resolved.guard.max(*guard),
+            None => found.push((name.to_owned(), resolved.guard)),
+        }
+    }
+    Ok(found)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

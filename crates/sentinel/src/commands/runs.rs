@@ -6,7 +6,8 @@ use std::{
 use serde_json::{Map, Value, json};
 
 use super::{
-    List, PAGE, Paging, busy_backoff, jobs_text, parse_duration, passed, segment, tenant, text,
+    List, PAGE, Paging, busy_backoff, jobs_and_stakes_text, jobs_text, parse_duration, passed,
+    segment, tenant, text,
 };
 use crate::client::{self, Client, Error, Exit, Output};
 
@@ -80,12 +81,23 @@ pub(super) fn dispatch(client: &Client, output: Output, args: &Dispatch) -> Resu
 pub(super) fn status(client: &Client, output: Output, run: &str) -> Result<(), Error> {
     let run = segment("run", run)?;
     let view = client.get(&format!("/api/v1/runs/{run}"))?;
+    let asks = view["jobs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|job| job["approval"]["state"] == "waiting");
+    // Listed only for who may answer.
+    let open = if asks && output == Output::Text {
+        Some(client.get(&format!("/api/v1/approvals?run={run}"))?)
+    } else {
+        None
+    };
     client::emit(output, &view, || {
         format!(
             "{} {}\n{}{}",
             text(&view, "id"),
             text(&view, "state"),
-            jobs_text(&view),
+            jobs_and_stakes_text(&view, open.as_ref()),
             on_github_text(&view)
         )
     });
@@ -245,6 +257,13 @@ pub(super) fn answer(
     };
     let id = segment("job", text(chosen, "id"))?;
     let approval = &chosen["approval"];
+    if refusal.is_none() && asked.is_none() && approval["asked_again"] == true {
+        return Err(Error::usage(format!(
+            "job {name} has asked more than once; read what it asks now with `sentinel run status {run}` and approve that with --job {name} --asked {}",
+            approval["asked_ms"],
+            name = text(chosen, "name"),
+        )));
+    }
     let asked = asked.map_or_else(|| approval["asked_ms"].clone(), Value::from);
     let result = match refusal {
         None => client.post(

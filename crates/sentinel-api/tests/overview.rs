@@ -894,7 +894,8 @@ fn a_job_waits_until_somebody_approves_it_and_says_who_refused() {
             "/tenants/acme/repos/app/runs",
             &json!({
                 "source": { "repo": REMOTE, "sha": SHA, "ref": "refs/heads/main" },
-                "pipeline": "schema: 1\non: [push]\njobs:\n  ship:\n    image: alpine@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662\n    approval: { ask: \"De\\u202Eploy\\u200B?\" }\n    steps: [{ id: s, run: 'true' }]\n",
+                "inputs": { "target": "eu\u{202e}" },
+                "pipeline": "schema: 1\non: [push]\ninputs: { target: { type: string, max_length: 40, default: us } }\njobs:\n  ship:\n    image: alpine@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662\n    approval: { ask: \"De\\u202Eploy\\u200B?\" }\n    steps: [{ id: s, run: 'true' }]\n",
             }),
         );
         assert_eq!(status, 201, "{run}");
@@ -942,6 +943,19 @@ fn a_job_waits_until_somebody_approves_it_and_says_who_refused() {
         w.get(&w.outsider(), "/approvals").1,
         json!({ "approvals": [] })
     );
+    // Whoever decides about one run also sees what goes with it.
+    let of_run = w.read(&format!("/approvals?run={run}"));
+    assert_eq!(
+        (
+            &of_run["approvals"][0]["inputs"],
+            &of_run["approvals"][0]["secrets"]
+        ),
+        (
+            &json!([{ "name": "target", "value": r"eu\u{202e}" }]),
+            &json!([])
+        )
+    );
+    assert!(w.read("/approvals")["approvals"][0].get("inputs").is_none());
     let approve = format!("/jobs/{job}/approve");
     let this = json!({ "asked_ms": asked(&run) });
     assert_eq!(w.post(&w.outsider(), &approve, &this).0, 404);

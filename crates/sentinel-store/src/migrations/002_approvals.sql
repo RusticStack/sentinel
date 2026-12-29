@@ -14,6 +14,7 @@ CREATE TABLE approvals(
     not_author INTEGER NOT NULL CHECK(not_author IN (0, 1)),
     wait_ms INTEGER NOT NULL CHECK(wait_ms > 0),
     asked_ms INTEGER,
+    times_asked INTEGER NOT NULL DEFAULT 0 CHECK(times_asked >= 0),
     due_ms INTEGER,
     user_id BLOB CHECK(user_id IS NULL OR length(user_id) = 16),
     answered_ms INTEGER,
