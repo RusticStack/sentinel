@@ -184,7 +184,7 @@ def g3(a):
     if faults.error:
         missing.append(f"the fault injector stopped: {faults.error}")
     missing += [f"no fault of the kind '{k}' struck" for k in faults.KINDS if k not in by_kind]
-    missing += [f"no job met: {t}" for t in (verdicts.CACHE_TRAITS if a.caches else verdicts.TRAITS + verdicts.TAKEN[a.isolation]) if t not in traits]
+    missing += [f"no job met: {t}" for t in verdicts.needed(a.isolation, a.caches) if t not in traits]
     failed = [f"{len(wrong)} wrong verdicts"] if wrong else []
     code = report("G3 right verdicts under faults", missing, failed)
     # Nothing excuses a wrong verdict, not even a run too short to pass.

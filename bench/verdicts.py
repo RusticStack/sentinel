@@ -1060,3 +1060,9 @@ CACHE_TRAITS = ("cache hit", "cache miss", "kept build", "rebuild")
 TRAITS = (*CACHE_TRAITS, "served result", "canceled", "canceled before", "passed on a rerun", "service serves", "service step fails",
           "service never ready", "service ends")
 TAKEN = {"container": ("agent killed", "container removed"), "microvm": ("guest killed",)}
+
+
+def needed(isolation, caches):
+    """What the jobs of a run must have met. In a microVM the sources always count as new (docs/cache.md), so no build is kept there."""
+    traits = CACHE_TRAITS if caches else TRAITS + TAKEN[isolation]
+    return [t for t in traits if isolation != "microvm" or t != "kept build"]
