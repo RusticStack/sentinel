@@ -657,6 +657,7 @@ fn validate_pinned_reference(image: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use std::{
+        assert_matches,
         sync::{
             Barrier,
             atomic::{AtomicBool, AtomicUsize},
@@ -946,10 +947,10 @@ mod tests {
             images.attempt_pulls() == 1
         });
         // A follower whose own deadline passes drops the leader's slot, as it must.
-        assert!(matches!(
+        assert_matches!(
             images.pull(IMAGE, Duration::from_millis(100), &cancel()),
             Err(Error::Timeout("image pull"))
-        ));
+        );
         assert_eq!(images.attempt_pulls(), 0);
         let second = {
             let (images, cancel) = (images.clone(), cancel());
@@ -1325,10 +1326,7 @@ mod tests {
                 &cancel,
             ),
         ] {
-            assert!(matches!(
-                result,
-                Err(Error::Preparation(ref why)) if why == "image is not pinned by digest"
-            ));
+            assert_matches!(result, Err(Error::Preparation(ref why)) if why == "image is not pinned by digest");
         }
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert_eq!(images.in_flight(), 0);

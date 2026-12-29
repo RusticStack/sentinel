@@ -198,7 +198,7 @@ pub fn run_while(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{assert_matches, time::Duration};
 
     use super::*;
 
@@ -236,7 +236,7 @@ mod tests {
             Some(&cancel),
         );
         setter.join().unwrap();
-        assert!(matches!(outcome, Err(Error::Preparation(_))));
+        assert_matches!(outcome, Err(Error::Preparation(_)));
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 

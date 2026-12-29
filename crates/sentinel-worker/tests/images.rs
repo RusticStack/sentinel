@@ -4,7 +4,7 @@
 mod shim_dir;
 
 use std::{
-    fs,
+    assert_matches, fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
@@ -188,13 +188,13 @@ fn the_pull_overlaps_the_checkout() {
         Verdict::Failed(FailureClass::Preparation, _) => {}
         other => panic!("expected a preparation failure, got {other:?}"),
     }
-    assert!(matches!(
+    assert_matches!(
         rec.events.lock().unwrap().as_slice(),
         [
             Event::PreparationStarted,
             Event::Failed(FailureClass::Preparation)
         ]
-    ));
+    );
     assert!(rec.summary.lock().unwrap().is_some());
 }
 
