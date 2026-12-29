@@ -95,7 +95,10 @@ impl Drop for Tail {
     }
 }
 
-fn drain(mut stream: impl Read + Send + 'static) -> std::io::Result<thread::JoinHandle<Vec<u8>>> {
+fn drain(
+    mut stream: impl Read + Send + 'static,
+    mut hear: impl FnMut(&[u8]) + Send + 'static,
+) -> std::io::Result<thread::JoinHandle<Vec<u8>>> {
     thread::Builder::new()
         .name("sentinel-helper-out".into())
         .spawn(move || {
@@ -105,6 +108,7 @@ fn drain(mut stream: impl Read + Send + 'static) -> std::io::Result<thread::Join
                 match stream.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        hear(&chunk[..n]);
                         tail.push(&chunk[..n]);
                         chunk[..n].fill(0);
                     }
@@ -140,10 +144,22 @@ pub fn run_canceled(
 /// Like [`run_canceled`], and ends the command as at its deadline once `worthwhile`, asked with its process id at every
 /// look at `cancel`, says no.
 pub fn run_while(
+    command: Command,
+    deadline: Instant,
+    what: &'static str,
+    cancel: Option<&AtomicBool>,
+    worthwhile: impl FnMut(u32) -> bool,
+) -> Result<Output> {
+    run_heard(command, deadline, what, cancel, |_| {}, worthwhile)
+}
+
+/// Like [`run_while`], and `hear` gets the command's standard output as it comes.
+pub fn run_heard(
     mut command: Command,
     deadline: Instant,
     what: &'static str,
     cancel: Option<&AtomicBool>,
+    hear: impl FnMut(&[u8]) + Send + 'static,
     mut worthwhile: impl FnMut(u32) -> bool,
 ) -> Result<Output> {
     command
@@ -154,8 +170,8 @@ pub fn run_while(
     // A worker that dies takes its helpers with it instead of leaving them to run to their deadlines.
     sentinel_git::die_with_parent(&mut command);
     let mut child = command.spawn()?;
-    let readers = drain(child.stdout.take().expect("piped")).and_then(|stdout| {
-        drain(child.stderr.take().expect("piped")).map(|stderr| (stdout, stderr))
+    let readers = drain(child.stdout.take().expect("piped"), hear).and_then(|stdout| {
+        drain(child.stderr.take().expect("piped"), |_| {}).map(|stderr| (stdout, stderr))
     });
     let (stdout, stderr) = match readers {
         Ok(readers) => readers,

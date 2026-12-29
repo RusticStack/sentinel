@@ -19,6 +19,7 @@ use std::{
 use live::{DIGEST, IMAGE, Live, eventually, require_podman};
 use sentinel_core::{AttemptId, JobState, Outcome, UnixMillis};
 use sentinel_link::session::{ArtifactCode, Executor as LinkExecutor, JobContext, Offer, Reporter};
+use sentinel_protocol::negotiate::Capabilities;
 use sentinel_store::dispatch;
 use sentinel_worker::{
     executor::{Executor, Notice},
@@ -50,6 +51,11 @@ once() { rm "$dir/$1" 2>/dev/null; }
 case "$sub $after" in
   "run "*)
     if once fail-run; then REAL "$@"; exit 125; fi ;;
+  "start "*)
+    if once fail-start; then echo "Error: database is locked" >&2; exit 125; fi ;;
+  "exec "*)
+    if once fail-exec; then echo "Error: database is locked" >&2; exit 125; fi
+    if [ -e "$dir/slow-exec" ]; then sleep "$(cat "$dir/slow-exec")"; fi ;;
   "pod rm")
     if [ -e "$dir/slow-rm" ]; then sleep "$(cat "$dir/slow-rm")"; fi ;;
   "create "*)
@@ -620,7 +626,76 @@ fn a_cache_is_there_for_the_next_job_before_the_container_that_filled_it_is_gone
     live.stop();
 }
 
+fn job_with_service(service: &str, steps: &str) -> String {
+    format!(
+        "{}    services: {{ db: {{ image: {IMAGE}@{DIGEST}, command: sleep 600, {service} }} }}\n",
+        one_job(steps)
+    )
+}
+
+/// Services need a container, and only a worker that states it gets such a job.
+fn live_with_services() -> (Live, Arc<Probe>) {
+    let able = Capabilities::OS_LINUX.union(Capabilities::ISOLATION_CONTAINER);
+    Live::start_with(
+        |dir, worker| Probe::start(dir, worker, 0),
+        5,
+        Capabilities::REQUIRED.union(able),
+        None,
+    )
+}
+
 const ECHO: &str = "      - id: work\n        run: 'echo done'\n";
+
+/// Podman gives up with 125 and these words when others hold its database for too long. No step ran.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_job_whose_service_podman_could_not_start_or_ask_runs_again_by_itself() {
+    require_podman();
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let fail = ["fail-start", "fail-exec"].map(|name| shim().join(name));
+    let (live, probe) = live_with_services();
+    for once in &fail {
+        fs::write(once, "").unwrap();
+    }
+    let (_, jobs) = live.enqueue(&job_with_service("ready: 'true'", ECHO));
+    eventually("the job ended", Duration::from_secs(180), || {
+        matches!(live.job(jobs[0]).state, JobState::Terminal(_))
+    });
+    assert!(!fail.iter().any(|once| once.exists()), "nothing failed");
+    assert_eq!(
+        live.job(jobs[0]).state,
+        JobState::Terminal(Outcome::Passed),
+        "{:?}",
+        live.job(jobs[0]).failure_class
+    );
+    assert_eq!(probe.offers.lock().unwrap().len(), 3);
+    live.stop();
+}
+
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn what_podman_takes_to_ask_a_service_is_not_the_services_time() {
+    require_podman();
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let slow = shim().join("slow-exec");
+    let (live, probe) = live_with_services();
+    fs::write(&slow, "8").unwrap();
+    let _fast = std::mem::DropGuard::new((), |()| {
+        let _ = fs::remove_file(&slow);
+    });
+    let (_, jobs) = live.enqueue(&job_with_service("ready: 'true', timeout: 3s", ECHO));
+    eventually("the job ended", Duration::from_secs(120), || {
+        matches!(live.job(jobs[0]).state, JobState::Terminal(_))
+    });
+    assert_eq!(
+        live.job(jobs[0]).state,
+        JobState::Terminal(Outcome::Passed),
+        "{:?}",
+        live.job(jobs[0]).failure_class
+    );
+    assert_eq!(probe.offers.lock().unwrap().len(), 1);
+    live.stop();
+}
 
 /// Podman made the container and then failed, and so did its removal.
 #[test]
