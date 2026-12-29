@@ -45,8 +45,15 @@ use std::fmt;
 pub struct Merge<'a> {
     pub r#ref: &'a str,
     pub head: &'a str,
-    /// The commit it has to be merged into, where a merge for another base may still be there.
-    pub base: Option<&'a str>,
+    /// What it has to be merged into, where a merge for another base may still be there.
+    pub base: Option<Base<'a>>,
+}
+
+/// A base branch and the commit the event named as its tip. The branch may have moved on before the merge was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Base<'a> {
+    pub r#ref: &'a str,
+    pub sha: &'a str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

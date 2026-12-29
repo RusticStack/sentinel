@@ -1,6 +1,7 @@
 use std::{
     fs,
     io::{Read, Write},
+    iter,
     os::unix::{
         fs::{DirBuilderExt, OpenOptionsExt},
         process::CommandExt,
@@ -17,7 +18,10 @@ use std::{
 
 use sentinel_core::UnixMillis;
 use sentinel_pipeline::PinnedSource;
-use sentinel_protocol::source::{Access, Credential as SourceCredential};
+use sentinel_protocol::{
+    intake::valid_ref,
+    source::{Access, Credential as SourceCredential},
+};
 
 use crate::{
     Cause, Error, Merge, Result, destination,
@@ -516,7 +520,7 @@ pub(crate) fn init(work: &Path, deadline: Instant) -> Result<()> {
 fn fetch(
     work: &Path,
     remote: &str,
-    sha: &str,
+    wants: &[&str],
     private: Option<&Private>,
     credential: Option<&Credential>,
     pin: Option<&str>,
@@ -533,7 +537,7 @@ fn fetch(
         work,
         remote,
         given(remote),
-        sha,
+        wants,
         private,
         credential,
         pin,
@@ -548,7 +552,7 @@ fn fetch_with(
     work: &Path,
     remote: &str,
     name: &str,
-    sha: &str,
+    wants: &[&str],
     private: Option<&Private>,
     credential: Option<&Credential>,
     pin: Option<&str>,
@@ -571,7 +575,8 @@ fn fetch_with(
     }
     fetch.args(["fetch", "-q", "--no-tags"]);
     fetch.args(extra);
-    fetch.args(["--", name, sha]);
+    fetch.args(["--", name]);
+    fetch.args(wants);
     remote_step(fetch, deadline, "git fetch", &secrets).map(|_| ())
 }
 
@@ -612,8 +617,12 @@ pub(crate) fn valid_ref_name(name: &str) -> bool {
 }
 
 fn fetch_head(work: &Path, deadline: Instant, secrets: &[String]) -> Result<String> {
+    commit_of(work, "FETCH_HEAD", deadline, secrets)
+}
+
+fn commit_of(work: &Path, name: &str, deadline: Instant, secrets: &[String]) -> Result<String> {
     let mut peel = git(work);
-    peel.args(["rev-parse", "--verify", "FETCH_HEAD^{commit}"]);
+    peel.args(["rev-parse", "--verify", &format!("{name}^{{commit}}")]);
     let output = step(peel, deadline, "git rev-parse", secrets)?;
     let commit = trim(&output.stdout);
     if !valid_sha(&commit) {
@@ -740,7 +749,7 @@ fn checkout_inner(
     match fetch(
         workspace,
         &source.repo,
-        &source.sha,
+        &[&source.sha],
         private.as_ref(),
         credential,
         pin.as_deref(),
@@ -808,7 +817,7 @@ pub fn file_at(
         work,
         remote,
         PARTIAL_REMOTE,
-        sha,
+        &[sha],
         private.as_ref(),
         None,
         None,
@@ -820,7 +829,7 @@ pub fn file_at(
         fetch(
             work,
             remote,
-            sha,
+            &[sha],
             private.as_ref(),
             None,
             None,
@@ -836,7 +845,7 @@ pub fn file_at(
             work,
             remote,
             PARTIAL_REMOTE,
-            &blob,
+            &[&blob],
             private.as_ref(),
             None,
             None,
@@ -848,7 +857,7 @@ pub fn file_at(
         fetch(
             work,
             remote,
-            sha,
+            &[sha],
             private.as_ref(),
             None,
             None,
@@ -1034,7 +1043,7 @@ pub fn changed_files(
             work,
             remote,
             PARTIAL_REMOTE,
-            &base,
+            &[&base],
             private.as_ref(),
             None,
             None,
@@ -1112,6 +1121,9 @@ fn parse_head(text: &str) -> Option<(Option<String>, String)> {
 
 const PARTIAL_REMOTE: &str = "origin";
 
+/// Where the scratch repository keeps the tip of a pull request's base branch.
+const BASE_TIP: &str = "refs/sentinel/base";
+
 /// A repository to fetch from `remote` into and throw away, laid out here because `git init` and one
 /// `git config` per key cost more processes than the fetch that follows.
 fn scratch(work: &Path, remote: &str) -> Result<()> {
@@ -1186,7 +1198,10 @@ pub fn file_at_merge(
         head,
         base,
     } = merge;
-    if !valid_ref_name(merge_ref) || !valid_sha(head) || base.is_some_and(|sha| !valid_sha(sha)) {
+    if !valid_ref_name(merge_ref)
+        || !valid_sha(head)
+        || base.is_some_and(|base| !valid_ref(base.r#ref) || !valid_sha(base.sha))
+    {
         return Err(Error::Preparation("merge revision is not usable".into()));
     }
     if !valid_path(path) {
@@ -1203,6 +1218,9 @@ pub fn file_at_merge(
     scratch(work, remote)?;
     let private = access.map(|a| Private::install(work, a)).transpose()?;
     let secrets = private.as_ref().map(|p| p.secrets()).unwrap_or_default();
+    // `FETCH_HEAD` names what was asked for first.
+    let tip = base.map(|base| format!("+{}:{BASE_TIP}", base.r#ref));
+    let wants: Vec<&str> = iter::once(merge_ref).chain(tip.as_deref()).collect();
     // Blob-less like `file_at`; a failed partial step re-fetches the ref whole and re-checks its head.
     let mut partial = true;
     let commit = loop {
@@ -1211,7 +1229,7 @@ pub fn file_at_merge(
                 work,
                 remote,
                 PARTIAL_REMOTE,
-                merge_ref,
+                &wants,
                 private.as_ref(),
                 None,
                 None,
@@ -1222,7 +1240,7 @@ pub fn file_at_merge(
             fetch(
                 work,
                 remote,
-                merge_ref,
+                &wants,
                 private.as_ref(),
                 None,
                 None,
@@ -1257,8 +1275,13 @@ pub fn file_at_merge(
             .take_while(|line| !line.is_empty())
             .filter_map(|line| line.strip_prefix(b"parent "))
             .collect();
-        if !parents.contains(&head.as_bytes())
-            || base.is_some_and(|base| parents.first() != Some(&base.as_bytes()))
+        if !parents.contains(&head.as_bytes()) {
+            return Err(Error::Merge);
+        }
+        // Only a tip will do: with stacked pull requests the old base contains the new one.
+        if let Some(base) = base
+            && parents.first() != Some(&base.sha.as_bytes())
+            && parents.first() != Some(&commit_of(work, BASE_TIP, deadline, &secrets)?.as_bytes())
         {
             return Err(Error::Merge);
         }
@@ -1270,7 +1293,7 @@ pub fn file_at_merge(
                 work,
                 remote,
                 PARTIAL_REMOTE,
-                &blob,
+                &[&blob],
                 private.as_ref(),
                 None,
                 None,

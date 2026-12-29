@@ -1561,7 +1561,13 @@ impl Fetch for FakeFetch {
     ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
         assert_eq!(request.merge_ref, "refs/pull/7/merge");
         assert_eq!(request.head, self.head, "the merge's required parent");
-        assert_eq!(request.base, self.base.as_deref());
+        assert_eq!(
+            request.base,
+            self.base.as_deref().map(|sha| sentinel_git::Base {
+                r#ref: "refs/heads/main",
+                sha,
+            })
+        );
         Ok(sentinel_git::FetchedFile {
             commit: self.merge.clone(),
             bytes: self.pipeline.as_bytes().to_vec(),

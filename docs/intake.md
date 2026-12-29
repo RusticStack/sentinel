@@ -121,6 +121,8 @@ GitHub sends a webhook for what a job does with its [GitHub token](pipeline-sche
 
 With the default refs this means: a commit or tag that a job pushes to the default branch runs nothing, and a pull request that a job opens is tested. Publish from the job that makes the tag, not from a pipeline that waits for it. The rule goes by the App's bot account, so it holds for all tokens of the App and for nobody else's.
 
+Where jobs of pull requests may write, it also holds for a pull request that a job gives another base branch: nothing runs again, and the checks on its head stay the ones for the old base until somebody pushes to it.
+
 A push that [polling](#ref-polling) found names no author. If one of its jobs has `contents: write` on such a ref, Sentinel asks GitHub who pushed. For tags GitHub does not say, so the pipeline is refused as `pusher_unknown`.
 
 ### Why did nothing run?

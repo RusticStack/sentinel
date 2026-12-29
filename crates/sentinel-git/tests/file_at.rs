@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use sentinel_git::{Error, Merge, branches, file_at, file_at_merge, overview};
+use sentinel_git::{Base, Error, Merge, branches, file_at, file_at_merge, overview};
 use sentinel_protocol::source::{Access, Binding, Credential};
 
 struct Repo {
@@ -239,7 +239,7 @@ fn a_merge_ref_is_read_only_when_it_names_the_delivered_head() {
     assert_eq!(fetched.bytes, b"the head's change\n");
 
     // The first parent is what it was merged into, and a new base branch leaves the old merge there for a while.
-    let into = |name: &str, base: &str| {
+    let into = |name: &str, branch: &str, sha: &str| {
         file_at_merge(
             &work(&repo, name),
             remote,
@@ -247,7 +247,10 @@ fn a_merge_ref_is_read_only_when_it_names_the_delivered_head() {
             Merge {
                 r#ref: "refs/pull/7/merge",
                 head: &head,
-                base: Some(base),
+                base: Some(Base {
+                    r#ref: &format!("refs/heads/{branch}"),
+                    sha,
+                }),
             },
             "feature.txt",
             64 * 1024,
@@ -255,9 +258,27 @@ fn a_merge_ref_is_read_only_when_it_names_the_delivered_head() {
         )
     };
     let base = git(&repo.path, &["rev-parse", "main^1"]);
-    assert_eq!(into("its-base", &base).unwrap().commit, merge);
-    for (name, other) in [("other-base", &*"d".repeat(40)), ("head-as-base", &*head)] {
-        assert!(matches!(into(name, other), Err(Error::Merge)), "{name}");
+    let before = git(&repo.path, &["rev-parse", "main^1^"]);
+    // `lower` is the branch it was merged into and `trunk` the one that branch is stacked on.
+    git(&repo.path, &["branch", "lower", &base]);
+    git(&repo.path, &["branch", "trunk", &before]);
+    assert_eq!(into("its-base", "trunk", &base).unwrap().commit, merge);
+    assert_eq!(
+        into("base-moved-after-the-event", "lower", &before)
+            .unwrap()
+            .commit,
+        merge
+    );
+    for (name, branch, sha) in [
+        ("old-merge-of-a-stack", "trunk", &*before),
+        ("other-base", "trunk", &*"d".repeat(40)),
+        ("head-as-base", "feature", &*head),
+        ("no-such-branch", "gone", &*before),
+    ] {
+        assert!(
+            matches!(into(name, branch, sha), Err(Error::Merge)),
+            "{name}"
+        );
     }
 
     // A merge ref must name the delivered head: it may still hold a merge computed for an older head.
