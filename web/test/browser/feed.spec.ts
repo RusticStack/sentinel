@@ -305,7 +305,7 @@ test("new runs are announced while a pointer moves over the list, and come in on
 });
 
 test("no row of the overview or the queue moves away from a moving pointer", async ({ page, fake }) => {
-  for (const [address, list] of [["/", "main ul[aria-label='Needs you'] > li"], ["/queue", "main li"]] as const) {
+  for (const [address, list] of [["/", "main ul[aria-label='Needs you'] > li"], ["/queue", "main section > ul > li"]] as const) {
     await fake("reset");
     await page.goto(address);
     const first = page.locator(list).first();
