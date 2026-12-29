@@ -1,4 +1,5 @@
 use std::{
+    assert_matches,
     sync::{Arc, Barrier},
     thread,
     time::Duration,
@@ -4940,12 +4941,14 @@ fn the_serializers_always_emit_the_fields_the_web_types_mark_optional() {
     assert_eq!(status, 200, "{tenants}");
     let tenants = tenants["tenants"].as_array().unwrap();
     for choice in tenants {
-        assert!(
-            matches!(choice["kind"].as_str(), Some("personal" | "organization")),
+        assert_matches!(
+            choice["kind"].as_str(),
+            Some("personal" | "organization"),
             "TenantChoice.kind: {choice}"
         );
-        assert!(
-            matches!(choice["membership"].as_str(), Some("app" | "github")),
+        assert_matches!(
+            choice["membership"].as_str(),
+            Some("app" | "github"),
             "TenantChoice.membership: {choice}"
         );
         assert!(choice["role"].is_string() && choice["slug"].is_string());
@@ -4965,8 +4968,9 @@ fn the_serializers_always_emit_the_fields_the_web_types_mark_optional() {
     assert!(!rows.is_empty(), "{members}");
     for row in rows {
         let row = row.as_object().unwrap();
-        assert!(
-            matches!(row["source"].as_str(), Some("app" | "github")),
+        assert_matches!(
+            row["source"].as_str(),
+            Some("app" | "github"),
             "Member.source: {row:?}"
         );
         assert!(
