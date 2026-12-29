@@ -267,6 +267,19 @@ test("what takes the space is listed by organization, and each opens its reposit
   await expect(users).toBeVisible();
 });
 
+test("a disk that will soon be full is said in time, on the first page of the platform too", async ({ page, fake }) => {
+  await page.goto("/platform/storage");
+  await expect(page.getByText(/At the present rate it is full in 41 days\./)).toBeVisible();
+  await expect(page.getByRole("note")).toBeHidden();
+  await fake("office", { full: 5 });
+  await page.goto("/platform");
+  const note = page.getByRole("note");
+  await expect(note).toContainText("The controller's disk is full in 5 days at the present rate");
+  await note.getByRole("link", { name: "See what takes the space" }).click();
+  await expect(page.getByRole("heading", { name: "Storage and backups" })).toBeVisible();
+  await expect(note).toContainText("Open an organization below");
+});
+
 test("storage, backups and the audit", async ({ page, fake }) => {
   await page.goto("/platform/storage");
   await expect(page.getByRole("meter", { name: "Disk of the controller" })).toHaveAttribute("aria-valuetext", /of 1\.8 TiB used$/);

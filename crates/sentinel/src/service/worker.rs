@@ -427,6 +427,9 @@ fn executor(
             Notice::ImagesReclaimed(removed) => {
                 tracing::info!(event = "images_reclaimed", removed);
             }
+            Notice::ImagesUnread(why) => {
+                tracing::warn!(event = "images_unread", reason = %without_addresses(&why), "how much the images take is not known; none is removed until it is");
+            }
             Notice::CostlyCacheHit {
                 attempt,
                 name: _,

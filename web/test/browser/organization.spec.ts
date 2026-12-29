@@ -613,6 +613,44 @@ test.describe("as an administrator", () => {
     expect((await fake("changes"))[0].body).toEqual({ quota_bytes: 25 * 2 ** 30, log_retention_secs: 7 * 86_400, artifact_retention_secs: null });
   });
 
+  test("old logs are deleted after a preview, the typed name and the password, and can be called off", async ({ page, fake }) => {
+    await page.goto(org("/storage"));
+    const open = page.getByRole("button", { name: "Delete old logs or artifacts" });
+    await open.click();
+    const first = page.getByRole("dialog", { name: "Delete old logs or artifacts" });
+    await expect(first.getByText(/GiB in \d+ runs/)).toBeVisible();
+    await first.getByLabel("Older than, in days").fill("0");
+    await expect(first.getByLabel("Older than, in days")).toHaveAccessibleDescription(/From 1 to 3650/);
+    await expect(first.getByRole("button", { name: "Continue" })).toBeDisabled();
+    await first.getByLabel("Older than, in days").fill("2000");
+    await expect(first.getByText(/Nothing is that old/)).toBeVisible();
+    await expect(first.getByRole("button", { name: "Continue" })).toBeDisabled();
+    await first.getByLabel("Older than, in days").fill("60");
+    await first.getByLabel("Repository").selectOption("app");
+    await expect(first.getByText("1.8 GiB in 35 runs")).toBeVisible();
+    await first.getByRole("button", { name: "Continue" }).click();
+
+    const last = page.getByRole("dialog", { name: "Delete 103 logs of app for good?" });
+    const go = last.getByRole("button", { name: "Delete them for good" });
+    await expect(last.getByLabel("Type app to confirm")).toBeFocused();
+    await last.getByLabel("Your password").fill("correct horse");
+    await last.getByLabel("Type app to confirm").fill("acme");
+    await go.click();
+    await expect(last.getByLabel("Type app to confirm")).toHaveAccessibleDescription(/exactly like that/);
+    await last.getByLabel("Type app to confirm").fill("app");
+    await last.getByLabel("Your password").fill("not it");
+    await go.click();
+    await expect(last.getByLabel("Your password")).toHaveAccessibleDescription(/not accepted/);
+    await last.getByLabel("Your password").fill("correct horse");
+    await go.click();
+    await expect(page.getByText(/The logs of app are deleted from \d\d:\d\d on/)).toBeVisible();
+    expect((await fake("changes")).at(-1).body).toMatchObject({ kind: "logs", repo: "app", confirm: "app", password: "correct horse" });
+    const list = page.getByRole("list", { name: "Clean-ups of acme" });
+    await expect(list.getByRole("listitem").first()).toContainText(/Begins at/);
+    await list.getByRole("button", { name: "Call off" }).click();
+    await expect(list.getByRole("listitem").first()).toContainText("Called off, nothing was deleted");
+  });
+
   test("storage that runs out is said on the first page", async ({ page, fake }) => {
     const storage = await (await page.request.get("/api/v1/tenants/acme/storage", { headers: { cookie: "__Host-sentinel_session=fake" } })).json();
     storage.thresholds.state = "soft";
@@ -688,4 +726,32 @@ test("a platform administrator from outside gives a reason first", async ({ page
   await proof.getByRole("button", { name: "Confirm" }).click();
   await expect(page.getByRole("row", { name: /Rui Tavares/ })).toHaveCount(0);
   expect((await fake("changes")).at(-1).body).toEqual({ reason: "their account was taken over" });
+});
+
+test("a platform administrator who is no member joins with a reason and a proof", async ({ page, fake }) => {
+  await fake("office", { platform: true, outside: true, proven: false });
+  await page.goto(org(""));
+  await expect(page.getByText("You see it as a platform administrator, and are not a member.")).toBeVisible();
+  await page.getByRole("button", { name: "Join acme" }).click();
+  const dialog = page.getByRole("dialog", { name: "Join acme?" });
+  await dialog.getByRole("button", { name: "Join", exact: true }).click();
+  await expect(dialog.getByText("Give your reason first.")).toBeVisible();
+  expect(await fake("changes")).toEqual([]);
+  await dialog.getByLabel("Your reason").fill("I set it up");
+  await dialog.getByRole("button", { name: "Join", exact: true }).click();
+  const proof = page.getByRole("dialog", { name: "Confirm that it is you" });
+  await proof.getByLabel("Your password").fill("correct horse");
+  await proof.getByRole("button", { name: "Confirm" }).click();
+  await expect(page.getByText("You are an administrator here.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Join acme" })).toHaveCount(0);
+  const made = (await fake("changes")).at(-1);
+  expect(made.path).toMatch(/\/tenants\/acme\/members\/usr_1$/);
+  expect(made.body).toEqual({ role: "admin", reason: "I set it up" });
+});
+
+test("a platform administrator who is a member is not offered to join", async ({ page, fake }) => {
+  await fake("office", { platform: true, admin: true });
+  await page.goto(org("/members"));
+  await expect(page.getByRole("button", { name: "Add people" })).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Join/ })).toHaveCount(0);
 });

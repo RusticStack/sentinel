@@ -2532,7 +2532,8 @@ fn a_job_that_never_began_runs_again_elsewhere_first_and_at_most_twice() {
             .unwrap();
     }
     assert_ne!(version(), before);
-    assert_eq!(fault(&told()), [Some("{\"a\":2}".to_owned()), None]);
+    let both = [2, 1].map(|n| Some(format!("{{\"a\":{n}}}")));
+    assert_eq!(fault(&told()), both);
     let reader = Principal::new(f.root, P::ALL, None, None);
     let root = f.root;
     f.store
@@ -2571,11 +2572,7 @@ fn a_job_that_never_began_runs_again_elsewhere_first_and_at_most_twice() {
         (ended.attempt, ended.attempt_number, ended.earlier.len()),
         (Some(third.attempt), 3, 2)
     );
-    assert_eq!(
-        fault(&ended),
-        [None, None],
-        "the job has a failure of its own"
-    );
+    assert_eq!(fault(&ended), both, "beside the job's own failure");
 
     // Somebody who asks for a rerun starts the count over.
     let (job, who) = (jobs[0], sentinel_core::UserId::new());

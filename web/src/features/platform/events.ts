@@ -58,6 +58,8 @@ const EVENTS: Record<string, string> = {
   "sign-in-address-renewed": "Sign-in address renewed",
   "runner-mode-changed": "Runners for GitHub Actions switched",
   "storage-threshold-notified": "Warned about storage",
+  "storage-cleanup": "Had logs or artifacts deleted",
+  "storage-cleanup-called-off": "Called a clean-up off",
 };
 
 export function eventWords(event: string): string {

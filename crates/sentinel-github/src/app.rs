@@ -149,6 +149,18 @@ pub struct Mover {
     pub app: Option<String>,
 }
 
+/// A pull request as GitHub has it now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pull {
+    pub open: bool,
+    pub head: String,
+    /// The name of its base branch.
+    pub base: String,
+    pub updated_ms: Option<i64>,
+    /// `Some(true)` once the test merge exists. `None` while GitHub is still working it out.
+    pub mergeable: Option<bool>,
+}
+
 pub struct Token {
     pub secret: String,
     pub expires_ms: i64,
@@ -715,6 +727,46 @@ impl App {
             }))
     }
 
+    /// Asks for a pull request, which is also what makes GitHub merge it for a test. From its REST documentation, "Get a
+    /// pull request": "When you get, create, or edit a pull request, GitHub creates a merge commit to test whether the
+    /// pull request can be automatically merged into the base branch." And: "The value of the `mergeable` attribute can be
+    /// `true`, `false`, or `null`. If the value is `null`, then GitHub has started a background job to compute the
+    /// mergeability. After giving the job time to complete, resubmit the request." "If `mergeable` is `true`, then
+    /// `merge_commit_sha` will be the SHA of the _test_ merge commit." A push is not among what creates it, so without
+    /// this request `refs/pull/N/merge` can stay as it was for ever.
+    ///
+    /// [`Error::Refused`]: the App may not read it.
+    pub fn pull(
+        &self,
+        installation: u64,
+        account: u64,
+        repo: u64,
+        number: u64,
+        now_ms: i64,
+    ) -> Result<Pull> {
+        let read = [("pull_requests", "read")];
+        let installed = self.installation(installation, now_ms)?;
+        if !installed.grants("pull_requests", "read") {
+            return Err(Error::Refused("the App lacks a permission"));
+        }
+        let token = self.token_of(&installed, account, Some(repo), now_ms, &read)?;
+        // Its description alone may have 65,536 characters.
+        let reply = self.http.send_json_bounded(
+            "GET",
+            &format!("{}/repositories/{repo}/pulls/{number}", self.endpoint),
+            &token.secret,
+            None,
+            2 * 1024 * 1024,
+        )?;
+        match reply.status {
+            200 => parse_pull(&reply.body, repo, number),
+            403 | 404 if reply.rate_limit().is_none() => {
+                Err(Error::Refused("the pull request cannot be read"))
+            }
+            _ => Err(reply.failure()),
+        }
+    }
+
     /// Ends an installation token. One that GitHub no longer knows has ended already.
     pub fn revoke(&self, token: &str) -> Result<()> {
         let reply = self.http.send_json(
@@ -782,6 +834,17 @@ impl App {
         permissions: &[(&str, &str)],
     ) -> Result<Token> {
         let installed = self.installation(installation, now_ms)?;
+        self.token_of(&installed, account, repository, now_ms, permissions)
+    }
+
+    fn token_of(
+        &self,
+        installed: &Installation,
+        account: u64,
+        repository: Option<u64>,
+        now_ms: i64,
+        permissions: &[(&str, &str)],
+    ) -> Result<Token> {
         if installed.suspended || !installed.permissions_valid || installed.account_id != account {
             return Err(Error::Response("installation access refused"));
         }
@@ -795,14 +858,40 @@ impl App {
         };
         let value = self.http.post_authenticated(
             &format!(
-                "{}/app/installations/{installation}/access_tokens",
-                self.endpoint
+                "{}/app/installations/{}/access_tokens",
+                self.endpoint, installed.id
             ),
             &self.jwt(now_ms)?,
             &body,
         )?;
         parse_token(&value, now_ms, permissions)
     }
+}
+
+fn parse_pull(v: &Value, repo: u64, number: u64) -> Result<Pull> {
+    if v["number"].as_u64() != Some(number) || v["base"]["repo"]["id"].as_u64() != Some(repo) {
+        return Err(Error::Response("pull request identity"));
+    }
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .filter(|text| valid_text(text, 512))
+            .map(str::to_owned)
+            .ok_or(Error::Response("pull request"))
+    };
+    Ok(Pull {
+        open: match v["state"].as_str() {
+            Some("open") => true,
+            Some("closed") => false,
+            _ => return Err(Error::Response("pull request state")),
+        },
+        head: text(&v["head"]["sha"])?,
+        base: text(&v["base"]["ref"])?,
+        updated_ms: v["updated_at"].as_str().and_then(unix_ms),
+        mergeable: v["mergeable"]
+            .as_bool()
+            .filter(|mergeable| !mergeable || v["merge_commit_sha"].is_string()),
+    })
 }
 
 fn parse_listed(repo: &Value) -> Result<InstallationRepo> {

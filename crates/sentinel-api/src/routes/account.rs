@@ -103,7 +103,7 @@ fn optional_body<T: for<'de> Deserialize<'de> + Default>(
     }
 }
 
-fn admit(state: &State, request: &Request) -> Result<(), ApiError> {
+pub(super) fn admit(state: &State, request: &Request) -> Result<(), ApiError> {
     if crate::oauth::admitted(state, request, crate::oauth::Budget::Login) {
         Ok(())
     } else {

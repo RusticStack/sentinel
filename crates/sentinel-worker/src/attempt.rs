@@ -980,6 +980,7 @@ fn prepare(
     summary: &mut AttemptSummary,
     remote: Option<&dyn sentinel_cache::remote::Remote>,
 ) -> Result<Prepared> {
+    let _preparing = podman::preparing();
     let compiled = job
         .spec
         .pipeline
@@ -1332,8 +1333,8 @@ fn prepare(
             None => None,
         };
         // A guest does not start in the store, and building its image first can take minutes.
-        let _turn = podman::turn(&store, cancel, &waits)?
-            .filter(|_| matches!(isolation, Isolation::Container));
+        let turn = podman::turn(&store, cancel, &waits)?;
+        let _turn = matches!(isolation, Isolation::Container).then_some(turn);
         let sandbox = match isolation {
             Isolation::Container => Sandbox::Container(Container::start_canceled(
                 root,

@@ -259,6 +259,52 @@ pub enum AdminCommand {
     Pool(PoolArgs),
     /// Enroll a machine, or cut one off at once
     Worker(WorkerArgs),
+    /// Show what takes the space, and delete logs or artifacts before their time
+    Storage(StorageArgs),
+}
+
+#[derive(Args)]
+pub struct StorageArgs {
+    #[command(subcommand)]
+    pub command: StorageCommand,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum CleanKind {
+    Logs,
+    Artifacts,
+}
+
+#[derive(Subcommand)]
+pub enum StorageCommand {
+    /// Organizations by the space they take, or the repositories of one
+    Usage {
+        #[arg(long, value_name = "SLUG")]
+        tenant: Option<String>,
+    },
+    /// Delete logs or artifacts of runs that have ended; without --confirm it only says what would go
+    Clean {
+        #[arg(long, value_name = "SLUG")]
+        tenant: String,
+        /// Only of this repository
+        #[arg(long, value_name = "NAME")]
+        repo: Option<String>,
+        #[arg(long)]
+        kind: CleanKind,
+        /// Such as 30d, at least 1d
+        #[arg(long, value_name = "DURATION")]
+        older_than: String,
+        /// The name of the repository, or of the organization without --repo
+        #[arg(long, value_name = "NAME")]
+        confirm: Option<String>,
+    },
+    /// Stop a clean-up that waits or runs
+    CallOff {
+        #[arg(long, value_name = "SLUG")]
+        tenant: String,
+        #[arg(value_name = "ID")]
+        id: String,
+    },
 }
 
 #[derive(Args)]

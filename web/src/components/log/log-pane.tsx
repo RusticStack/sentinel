@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button";
 import { XIcon } from "@/components/ui/icons";
 import type { MenuEntry } from "@/components/ui/menu-button";
 import type { LogStep } from "@/features/logs/document";
+import { goneWords } from "@/features/logs/gone";
 import { SERVICE_LOG } from "@/features/logs/services";
 import { type LogLook, LogStore, type Spot } from "@/features/logs/store";
 import { useSearch } from "@/features/logs/use-search";
@@ -149,8 +150,8 @@ export function LogPane({ run, job, image, services, attempt, opened, reason, lo
     { label: "Found", items: others.map(({ severity, message, seq }) => ({ label: message, icon: <StateGlyph state={severity === "error" ? "failed" : "warning"} size={12} />, onSelect: () => void store.show({ seq, row: 0 }) })) },
   ].filter(({ items }) => items.length);
 
-  const removed = expired ?? store.expiredAt;
-  if (removed !== null) return <Nothing title="This log was removed">Its storage time was over on {new Date(removed).toISOString().slice(0, 10)}. The run and its results stay.</Nothing>;
+  const gone = expired ?? store.gone;
+  if (gone) return <Nothing title="This log was deleted">{goneWords(gone)} The run and its results stay.</Nothing>;
   if (store.refused) {
     return (
       <Nothing title={store.refused.status === 404 ? "This job has no log" : "Reading has stopped"}>

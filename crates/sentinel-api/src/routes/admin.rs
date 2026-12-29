@@ -7,14 +7,15 @@ use sentinel_protocol::{
     limits::page_size,
 };
 use sentinel_store::{
-    auth as authz, classes, local_auth, lookup, mfa, notices, operations,
+    auth as authz, classes, cleanup as store_cleanup, forecast, local_auth, lookup, mfa, notices,
+    operations,
     registration::{self, DeploymentPolicy, InstallationBinding, Registration},
     retention, settings, tenancy, views,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Reply, Route, body, err, id, identify, ok, parse, query_param, store_error};
+use super::{Reply, Route, body, cleanup, err, id, identify, ok, parse, query_param, store_error};
 use crate::{State, auth, auth::Identity, http::Request};
 
 /// Checks live platform rows, not the credential's claims, so a revoked super admin is refused at once.
@@ -201,6 +202,31 @@ pub(crate) fn prove(
     request: &Request,
     proof: mfa::Proof<'_>,
 ) -> Result<bool, ApiError> {
+    let (key, presented, session) = proving(state, request)?;
+    let now = UnixMillis::now();
+    mfa::step_up(&state.store, key, &presented, &session, proof, now).map_err(store_error)
+}
+
+/// The same for something that cannot be taken back: the whole proof, however recent the last one is.
+pub(super) fn prove_again(
+    state: &State,
+    request: &Request,
+    password: Option<&[u8]>,
+    code: Option<mfa::Proof<'_>>,
+) -> Result<Option<mfa::Refused>, ApiError> {
+    let (key, presented, session) = proving(state, request)?;
+    let now = UnixMillis::now();
+    mfa::prove_again(&state.store, key, &presented, &session, password, code, now)
+        .map_err(store_error)
+}
+
+type Proving<'a> = (
+    &'a sentinel_auth::sealed::Key,
+    sentinel_auth::secret::Secret,
+    local_auth::Session,
+);
+
+fn proving<'a>(state: &'a State, request: &Request) -> Result<Proving<'a>, ApiError> {
     let Some(key) = state.secret_key.as_deref() else {
         return Err(err(
             ErrorCode::Forbidden,
@@ -215,7 +241,7 @@ pub(crate) fn prove(
         .store
         .read(|c| local_auth::authenticate(c, &presented, now))
         .map_err(|_| err(ErrorCode::Unauthenticated, "sign in"))?;
-    mfa::step_up(&state.store, key, &presented, &session, proof, now).map_err(store_error)
+    Ok((key, presented, session))
 }
 
 fn step_up(state: &State, request: &mut Request) -> Route {
@@ -583,6 +609,7 @@ struct StorageReport {
     trend: Vec<classes::Snapshot>,
     largest: Vec<classes::Item>,
     expiring: classes::Expiry,
+    cleanups: Vec<store_cleanup::Cleanup>,
 }
 
 fn tenant_storage(state: &State, request: &Request, slug: &str, query: &str) -> Route {
@@ -622,6 +649,7 @@ fn tenant_storage(state: &State, request: &Request, slug: &str, query: &str) -> 
                 trend: classes::snapshots(c, tenant, days)?,
                 largest: classes::largest(c, tenant, LARGEST_LISTED)?,
                 expiring: classes::expiring(c, tenant, until, SOONEST_LISTED)?,
+                cleanups: store_cleanup::recent(c, tenant, cleanup::LISTED)?,
             })
         })
         .map_err(store_error)?;
@@ -636,6 +664,7 @@ fn tenant_storage(state: &State, request: &Request, slug: &str, query: &str) -> 
         trend,
         largest,
         expiring,
+        cleanups,
     } = report;
     let shared = state.objects.shared_cache();
     ok(json!({
@@ -654,6 +683,7 @@ fn tenant_storage(state: &State, request: &Request, slug: &str, query: &str) -> 
             "logs": expiring.logs,
             "soonest": items_json(&expiring.items),
         },
+        "cleanups": cleanup::list_json(&cleanups),
         "notice": notice.map(|n| json!({
             "threshold_percent": n.threshold_percent,
             "used_bytes": n.used_bytes,
@@ -684,13 +714,19 @@ fn deployment_storage(state: &State, request: &Request) -> Route {
     use std::sync::atomic::Ordering::Relaxed;
     platform(state, request, false)?;
     let d = state.objects.deployment();
-    let (stored, classes, by_class) = state
+    let admission = state.objects.admission();
+    let (stored, classes, by_class, forecast) = state
         .store
         .read(|c| {
+            let forecast = admission
+                .map(|a| forecast::forecast(c, a.free(), a.stops_at(), UnixMillis::now()))
+                .transpose()?
+                .flatten();
             Ok((
                 retention::deployment_usage(c)?,
                 retention::classes(c)?,
                 classes::deployment(c)?,
+                forecast,
             ))
         })
         .map_err(store_error)?;
@@ -699,7 +735,6 @@ fn deployment_storage(state: &State, request: &Request) -> Route {
         json!({ "bytes": status["stored_bytes"], "same_disk": status["same_disk"] })
     });
     let total = sentinel_store::space::total_bytes(state.objects.root()).ok();
-    let admission = state.objects.admission();
     // What the maintenance pass removed since start, so a lowered retention or a passed deadline is
     // something an operator reads rather than something nobody sees.
     let stats = state.controller.stats();
@@ -725,6 +760,11 @@ fn deployment_storage(state: &State, request: &Request) -> Route {
                 "log_floor_bytes": m.floor,
             })
         }),
+        "forecast": forecast.map(|f| json!({
+            "full_ms": f.full.0,
+            "bytes_per_day": f.bytes_per_day,
+            "since_ms": f.since.0,
+        })),
         "stored_bytes": stored,
         "classes": classes_json(&by_class),
         "backups": backups,
@@ -757,11 +797,14 @@ fn storage_usage(state: &State, request: &Request, query: &str) -> Route {
     if let Some(slug) = query_param(query, "tenant") {
         let authority = who.authority();
         let slug = slug.to_owned();
-        let mut repos = state
+        let (mut repos, cleanups) = state
             .store
             .read(move |c| {
                 let tenant = views::tenant_for_platform(c, authority, &slug)?;
-                retention::repos(c, tenant)
+                Ok((
+                    retention::repos(c, tenant)?,
+                    store_cleanup::recent(c, tenant, cleanup::LISTED)?,
+                ))
             })
             .map_err(store_error)?;
         let shared = state.objects.shared_cache();
@@ -778,6 +821,7 @@ fn storage_usage(state: &State, request: &Request, query: &str) -> Route {
             )
         });
         return ok(json!({
+            "cleanups": cleanup::list_json(&cleanups),
             "repos": repos.iter().map(|r| json!({
                 "id": r.repo.to_string(),
                 "name": r.name,

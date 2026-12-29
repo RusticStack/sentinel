@@ -19,7 +19,7 @@ use crate::{
 /// What each permission is for: `checks` publishes check runs, `contents` reads a repository at
 /// a revision (source tokens, reconciliation, the workflow inventory), `metadata` is GitHub's
 /// mandatory baseline and what the per-repository collaborator read needs, `pull_requests` delivers
-/// `pull_request` events, and the organization permission `members` reads membership for
+/// `pull_request` events and lets the controller ask for GitHub's test merge, and the organization permission `members` reads membership for
 /// GitHub-backed organizations. Runner mode adds `actions` read (it delivers `workflow_job`) and
 /// `organization_self_hosted_runners` write, or `administration` write inside a personal
 /// namespace, which has no organization to register a runner in. Sign-in reads only the account's

@@ -173,7 +173,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 
 `on_github` is what [other Apps' checks](checks.md#what-others-say-of-the-commit) say of the same commit, at most 100. It has no part in `state`. `status` is `queued`, `in_progress` or `completed`, and `conclusion` GitHub's own word, null until it completed. The times and `url` can be null. Name, App and address were chosen by whoever made the check.
 
-A job goes from `blocked` (waits for others) or `queued` through `offered`, `leased`, `preparing`, `running` and `finalizing` to its end. `allowed_failure` is the end of a job or a run in which something failed that [may](pipeline-schema.md#allowed-failures); with a `failure_class` the job itself failed, without one a step did. `attempt` is the one a worker holds or that ended the job, and null while the job waits. A rerun gives it a new one and raises `fence`, and so does an infrastructure fault that the job [ran again after by itself](pipeline-schema.md#running-again-after-a-fault-repeatable). `attempt_number` counts from 1; while the job waits it is the number the next attempt will have. `earlier` lists the attempts before it, newest first and at most 20, as `{attempt, number, state, failure_class, started_ms, finished_ms, started_by}`. `started_by` is there, for a job and for an earlier attempt, when an account ran the job again to get that attempt: `{user_id, display_name}`, without a name once the account has left the organization. While a job runs again by itself, the newest of `earlier` has a `failure` as well, in the form of the job's own: what the fault was. `skip_reason` says why a skipped job did not run: `paths` (no file changed that it is about), `condition` (its `if` was false), `dependency` (a job it needs did not pass) or `canceled`. `usual_ms` is the median of the last passed runs of the kind. `subject`, `author` and the failure are text from outside. `actor` is there on runs a Sentinel account started.
+A job goes from `blocked` (waits for others) or `queued` through `offered`, `leased`, `preparing`, `running` and `finalizing` to its end. `allowed_failure` is the end of a job or a run in which something failed that [may](pipeline-schema.md#allowed-failures); with a `failure_class` the job itself failed, without one a step did. `attempt` is the one a worker holds or that ended the job, and null while the job waits. A rerun gives it a new one and raises `fence`, and so does an infrastructure fault that the job [ran again after by itself](pipeline-schema.md#running-again-after-a-fault-repeatable). `attempt_number` counts from 1; while the job waits it is the number the next attempt will have. `earlier` lists the attempts before it, newest first and at most 20, as `{attempt, number, state, failure_class, started_ms, finished_ms, started_by}`. `started_by` is there, for a job and for an earlier attempt, when an account ran the job again to get that attempt: `{user_id, display_name}`, without a name once the account has left the organization. One that a fault of the machine ended has a `failure` as well, in the form of the job's own. `skip_reason` says why a skipped job did not run: `paths` (no file changed that it is about), `condition` (its `if` was false), `dependency` (a job it needs did not pass) or `canceled`. `usual_ms` is the median of the last passed runs of the kind. `subject`, `author` and the failure are text from outside. `actor` is there on runs a Sentinel account started.
 
 `approval` is what a job [asks before it goes on](pipeline-schema.md#approvals-approval), null when it asks nothing: `{state, ask, by, not_author, author_unknown, asked_ms, asked_again, expires_ms, answered_ms, answered_by, reason}`. `state` is `unasked` (its turn has not come, or it ended before anybody answered), `waiting`, `approved`, `refused` or `expired`; `by` is `members` or `admins`. With `author_unknown` it waits for somebody other than the author, and [nobody can be told from them](pipeline-schema.md#who-counts-as-the-author). While it waits the job is `blocked`. The run says nothing about whether you may answer: `GET /approvals` does.
 
@@ -189,13 +189,13 @@ These need `logs:read` and read access.
 | `GET /attempts/{id}/logs/stream?after` | Event stream |
 | `GET /attempts/{id}/logs/search?q&after&carry&limit` | Lines with this exact text, 4 MiB of log per request. While `complete` is false, continue with `next_after` as `after` and `next_carry` as `carry` |
 | `GET /attempts/{id}/logs/outline?points` | How the log grew over time, for a scroll bar → `points: [[seq, line, bytes, at_ms, step]]` |
-| `GET /attempts/{id}/failure?budget&limit&after\|cursor` | Why it failed, in at most 8 KiB unless `budget` says otherwise (to 64 KiB): the failed step, errors found in the output and in report files, the end of the log (`sentinel.failure/1`). Report files need `artifacts:read` too |
+| `GET /attempts/{id}/failure?budget&limit&after\|cursor` | Why it failed, in at most 8 KiB unless `budget` says otherwise (to 64 KiB): `failure` as in the run, null until the log was read, the failed step, errors found in the output and in report files, the end of the log (`sentinel.failure/1`). Report files need `artifacts:read` too |
 | `GET /runs/{id}/summaries?job&format&budget` | What the steps [wrote about themselves](pipeline-schema.md#summaries) → `{jobs: [{job, name, attempt, bytes, steps: [{index, id, bytes, markdown}]}]}`, of each job its last attempt. `format=html` gives `html` instead, which has no element or address the job could use against its reader. One answer has at most `budget` bytes of Markdown (512 KiB, which is also the most one job may write). A job that does not fit has `steps: null`: ask for it with `job` |
 | `GET /attempts/{id}/evidence?budget` | The same for a coding agent, in [one safe document](#the-evidence-bundle) (`sentinel.evidence/1`) |
 | `GET /attempts/{id}/source` | The lines of code around the place where it failed, at that commit |
 | `GET /tenants/{slug}/repos/{name}/logs/search?q&runs&limit&run&attempt&after&carry` | The same search over the newest runs of a repository (20, at most 100). `next` has the parameters to continue with. `expired_attempts` and `missing_logs` count the jobs it could not search |
 
-A log that retention removed answers with `expired_ms` and no frames.
+A log that was deleted answers with `expired_ms`, which is when, and no frames. `deleted_by` is `{name, platform}` when [somebody had it deleted](operate.md#storage), and null when its time was over. The name is null for whoever is no member.
 
 #### The evidence bundle
 
@@ -310,7 +310,7 @@ For browser sessions, unless marked. Changes need the `x-sentinel-csrf` header.
 | `POST /identities/github/link` | `{organization?}` → `{authorize_url}` to open. Step-up |
 | `POST /me/email` | `{email}`: add or change the address. Always `202` |
 | `POST /me/email/resend` | |
-| `POST /invitations/accept` | `{token}` → joined, or `202` while the address has to be proven |
+| `POST /invitations/accept` | `{token}` → joined, or `202` while the address has to be proven. `not_found` whatever is wrong with it; only a platform administrator with an invitation made on the machine gets `403` with the reason `platform_administrator` and its `tenant` |
 | `GET /grants` | Clients and tokens you authorized. A token without `tenant:admin` sees only itself |
 | `DELETE /grants/{grt}` | Withdraw one. Also its organization's admin for a service account's, and any token for itself |
 
@@ -344,7 +344,10 @@ Org admin, unless marked.
 | `PUT /tenants/{slug}/service-accounts/{usr}/repos/{name}` | `{access}`, any of `read`, `run`, `publish` and `secrets` → `{user, repo, access}`. Step-up |
 | `POST /tenants/{slug}/service-accounts/{usr}/grants` | `{name, scope, repo?, expires_in_ms?}` → `{grant, refresh_token, expires_ms, scope}`, the token once. Step-up |
 | `GET /tenants/{slug}/service-accounts/{usr}/grants` | |
-| `GET /tenants/{slug}/storage?days` | Use against the quota, by kind and repository, over time, what is largest and what expires soon |
+| `GET /tenants/{slug}/storage?days` | Use against the quota, by kind and repository, over time, what is largest, what expires soon, and the last 10 `cleanups` |
+| `GET /tenants/{slug}/storage/cleanups?kind&older_than_days&repo` | What a clean-up of `logs` or `artifacts` would delete now → `{kind, before_ms, items, bytes, runs, pinned, oldest_ms, newest_ms, repos, more_repos}`. `pinned` are the ones that stay if they are still pinned when it begins. One count runs for each organization and two in all; `rate_limited` while another does. The bytes of artifacts are the most that can come free |
+| `POST /tenants/{slug}/storage/cleanups` | `{kind, before_ms, confirm, repo?, password?, code?, method?}` → `{id, starts_ms}`. `before_ms` is that of the preview, at least a day ago. `confirm` repeats the name of the repository, or of the organization without one. The proof is in the request and is asked for each time, however recent the last step-up is: the password of an account that has one, and a `code` (`method` `totp` or `recovery`) of one with a second factor, both where there are both. An account with neither, and a token, get `step_up`. `details.reason` is `wrong_password` or `wrong_code`. `conflict` when 8 have not ended |
+| `DELETE /tenants/{slug}/storage/cleanups/{id}` | Calls it off; what is deleted by then stays deleted. Those of the platform only the platform calls off |
 | `GET /tenants/{slug}/audit?before&limit` | Who canceled, reran, approved and refused what |
 | `GET /tenants/{slug}/runner-mode` | Member: `{enabled, classes, missing}` |
 | `POST /tenants/{slug}/runner-mode` | `{enabled}` → `{enabled, refused}`: repositories that are not private. `409` with `missing` permissions, `not_configured` or `no_private_repository` |
@@ -394,13 +397,15 @@ Platform admin.
 | `POST /admin/tenants/{slug}/suspend\|reactivate` | Step-up |
 | `PUT\|DELETE /admin/tenants/{slug}/quota` | `{bytes}`, 0 for unlimited; `DELETE` returns to the default |
 | `PUT /admin/tenants/{slug}/storage` | `{quota_bytes?, soft_percent?, hard_percent?, log_retention_secs?, artifact_retention_secs?}` replaces all of it; what is left out follows the deployment |
+| `GET\|POST /admin/tenants/{slug}/storage/cleanups` | Like [those of an organization](#members-and-organization), for any of them |
+| `DELETE /admin/tenants/{slug}/storage/cleanups/{id}` | |
 | `GET /admin/registrations?limit` | Accounts that wait for approval |
 | `POST /admin/registrations/{usr}/approve\|reject` | Rejecting an approved account needs step-up |
 | `GET\|PUT /admin/policy` | `{registration, installation_binding}`. `PUT`: step-up |
 | `GET\|PATCH /admin/settings` | The [settings](configuration.md#settings), their defaults, and what follows from the disk. `PATCH` takes what to change; `null` returns one to its default. Step-up |
 | `GET /admin/audit?before&limit` | `subject` is the account, organization, pool or worker an event is about. `actor_name` and `subject_name` are what these are called now, null once they are gone |
-| `GET /admin/storage` | The disk, what is stored, the size of the backups as of the last one since the start, the limits, and what was removed since the start |
-| `GET /admin/storage/usage?tenant` | What takes the room on the controller, the largest first: up to 200 organizations and how many `more`, or the repositories of one. `shared_cache` of a repository is null until the controller has walked that cache once |
+| `GET /admin/storage` | The disk, what is stored, the size of the backups as of the last one since the start, `forecast` (`{full_ms, bytes_per_day, since_ms}`: when nothing new starts any more at the rate of the last week; null beyond 90 days or without a day of figures), the limits, and what was removed since the start |
+| `GET /admin/storage/usage?tenant` | What takes the room on the controller, the largest first: up to 200 organizations and how many `more`, or the repositories of one with its `cleanups`. `shared_cache` of a repository is null until the controller has walked that cache once |
 | `GET /admin/backups` | |
 | `POST /admin/backups` | Back up now → `202`; `conflict` while one runs or when none is configured |
 | `GET /admin/diagnostics?integrity` | A [bundle](operate.md#ask-for-help) for a report |
