@@ -542,7 +542,7 @@ def deal(seed, jobs, mix=MIX_OF):
         runs.append([x for x, _ in open_])
     for one in (one for pieces in runs for piece in pieces for one in piece.jobs.values()):
         one.repeatable = rng.random() < 0.5
-        if one.kind not in ("cache", "reuse", "matrix", "rerun"):  # those look for what an earlier job left, wherever it ran
+        if mix is CACHES or one.kind not in ("cache", "reuse", "matrix", "rerun"):  # those look for what an earlier job left, wherever it ran
             one.worker = rng.choice([None, 0, 1, 2])
     return runs, [rng.choice(INPUTS) for _ in runs]
 
