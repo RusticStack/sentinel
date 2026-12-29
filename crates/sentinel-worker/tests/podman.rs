@@ -1239,7 +1239,7 @@ fn a_job_cannot_reach_the_agent_or_answer_for_a_later_step() {
             &sh(
                 "ls /proc/self/fd | tr '\\n' ' '; echo; \
                  for f in fd/3 mem environ; do head -c 1 /proc/1/$f >/dev/null 2>&1 && echo READ $f; done; \
-                 readlink /proc/1/fd/3; \
+                 readlink /proc/1/fd/3 || true; \
                  kill -9 1; kill -STOP 1; kill -SEGV 1; \
                  (while :; do for p in /proc/[0-9]*/fd/*; do echo forged > $p; done; sleep 0.01; done) >/dev/null 2>&1 & \
                  echo done",

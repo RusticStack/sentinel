@@ -112,6 +112,8 @@ The harnesses need Linux, Python 3.12, rootless Podman, `openssl` and Git, and t
 
 ```sh
 cargo build --release --locked --all-features -p sentinel -p sentinel-bench
+cargo build --release --locked -p sentinel-agent --target "$(uname -m)-unknown-linux-musl"
+export SENTINEL_AGENT=$PWD/target/$(uname -m)-unknown-linux-musl/release/sentinel-agent
 export SENTINEL_BENCH_HOST_LABEL=kvm-host
 B=target/release
 
