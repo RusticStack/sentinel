@@ -86,6 +86,15 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
     "org-secrets": org("/secrets"),
     "org-secrets-repository": org("/secrets?repo=app"),
     "org-secrets-allow": { path: "/organizations/acme/secrets", before: admin, then: press("More about NPM_TOKEN") },
+    "org-secrets-approval": {
+      path: "/organizations/acme/secrets?repo=app",
+      before: admin,
+      then: async (page) => {
+        await press("More about DEPLOY_KEY")(page);
+        await page.getByRole("menuitem", { name: "Require an approval" }).click();
+        await page.getByRole("radio", { name: /who did not cause/ }).check();
+      },
+    },
     "org-service-accounts": org("/service-accounts"),
     "org-service-account": org(`/service-accounts/${BOT}`),
     "org-storage": org("/storage", platform),

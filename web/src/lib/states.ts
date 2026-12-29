@@ -1,10 +1,11 @@
-import type { JobState, RunState, StepOutcome } from "@/api/types.ts";
+import type { Job, JobState, RunState, StepOutcome } from "@/api/types.ts";
 import { words } from "./format.ts";
 
 /** What a state looks like, everywhere: its mark, its colour and its bar. `warning` is a finding and not a state. */
-export type Look = "waiting" | "queued" | "preparing" | "running" | "passed" | "failed" | "timed-out" | "infra" | "canceled" | "skipped" | "allowed" | "warning";
+export type Look = "waiting" | "queued" | "preparing" | "running" | "passed" | "failed" | "timed-out" | "infra" | "canceled" | "skipped" | "allowed" | "approval" | "warning";
 
-type AnyState = RunState | JobState | StepOutcome;
+/** `approval` is a blocked job that asks. */
+type AnyState = RunState | JobState | StepOutcome | "approval";
 
 const STATES: Record<AnyState, [look: Look, label?: string]> = {
   passed: ["passed"],
@@ -24,6 +25,7 @@ const STATES: Record<AnyState, [look: Look, label?: string]> = {
   queued: ["queued"],
   pending: ["queued", "Queued"],
   blocked: ["waiting", "Waits for other jobs"],
+  approval: ["approval", "Waits for approval"],
   canceled: ["canceled"],
   skipped: ["skipped"],
   not_run: ["skipped"],
@@ -52,9 +54,12 @@ export const TONE: Record<Look, string> = {
   canceled: "text-muted-foreground",
   skipped: "text-faint",
   allowed: "text-warn",
+  approval: "text-warn",
   warning: "text-warn",
 };
 
+/** The state as it is shown: a blocked job that asks waits for a person and not for other jobs. */
+export const shownState = ({ state, approval }: Pick<Job, "state" | "approval">) => (approval?.state === "waiting" ? "approval" : state);
 /** The branch that `state` of a repository is of: the default one, or while nobody knows that, the one that `instead` tells of. */
 export const judgedBranch = ({ branch, instead }: { branch: string | null; instead: { branch: string } | null }) => branch ?? instead?.branch ?? null;
 /** Of a repository without a known default branch: which branch fails, or that one of them passed, which says nothing of the repository. */
@@ -69,5 +74,9 @@ export const isFailure = (state: string) => ["failed", "timed-out", "infra"].inc
 /** Something in it failed, also when the pipeline allows that: there is an error to show. */
 export const hasError = (state: string) => isFailure(state) || lookOf(state) === "allowed";
 export const isLive = (state: string) => ["preparing", "running"].includes(lookOf(state));
+/** It goes on without anybody doing something. */
+export const isMoving = (state: string) => ["queued", "preparing", "running"].includes(lookOf(state));
+/** The jobs of a run that wait for a person, where nothing else of it goes on. */
+export const askingOf = <J extends Pick<Job, "state" | "approval">>(jobs: J[]) => (jobs.some(({ state }) => isMoving(state)) ? [] : jobs.filter(({ approval }) => approval?.state === "waiting"));
 /** Nothing will happen to it any more. */
 export const isOver = (state: string) => ["passed", "allowed_failure", "failed", "timed_out", "infra_failed", "canceled", "skipped"].includes(state);

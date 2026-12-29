@@ -1,7 +1,9 @@
 //! Receipt, revocation and rerequest commit together; network refreshes never run on the writer.
 use crate::{Error, Result, checks, forge_repos, intake, runs, sources_forge};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use sentinel_core::{GithubAppId, InstallationId, JobState, RepoId, RunId, TenantId, UnixMillis};
+use sentinel_core::{
+    GithubAppId, InstallationId, JobState, Outcome, RepoId, RunId, TenantId, UnixMillis,
+};
 
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -277,11 +279,17 @@ fn rerequest(
     if ids.is_empty() {
         return Ok("unknown_check".into());
     }
-    // The check may show the verdict of another run: that is the one to run again.
-    if let Some((check, _)) = check
-        && let Some(run) = checks::decided_by(tx, repo, head, *check)?
-    {
-        ids = vec![*run.as_bytes()];
+    // The check may show the verdict of another run.
+    let mut only_failed = false;
+    if let Some((check, _)) = check {
+        match checks::again(tx, repo, head, *check)? {
+            checks::Again::Own => {}
+            checks::Again::Decider(run) => {
+                ids = vec![*run.as_bytes()];
+                only_failed = true;
+            }
+            checks::Again::Elsewhere => return Ok("decided_elsewhere".into()),
+        }
     }
     let mut reran = false;
     let mut forbidden = false;
@@ -321,7 +329,19 @@ fn rerequest(
         // Queued on the steady clock that queue timeouts are judged against, not `now`.
         let queued = UnixMillis::steady();
         runs::begin_again(tx, tenant, run, queued)?;
-        for ((job, row), compiled) in jobs.iter().zip(&spec.pipeline.jobs) {
+        let mut chosen = vec![false; jobs.len()];
+        for (at, ((job, row), compiled)) in jobs.iter().zip(&spec.pipeline.jobs).enumerate() {
+            chosen[at] = !only_failed
+                || matches!(row.state, JobState::Terminal(outcome) if !matches!(
+                    outcome,
+                    Outcome::Passed | Outcome::AllowedFailure | Outcome::Skipped
+                ))
+                // What was skipped because of one of them.
+                || (row.state == JobState::Terminal(Outcome::Skipped)
+                    && compiled.needs.iter().any(|need| chosen[usize::from(*need)]));
+            if !chosen[at] {
+                continue;
+            }
             let ready = compiled.needs.is_empty() && compiled.spec.condition.is_none();
             let state = if ready {
                 JobState::Queued

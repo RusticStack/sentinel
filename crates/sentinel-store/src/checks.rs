@@ -3,11 +3,11 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_core::{CheckId, DeliveryId, JobId, RepoId, RunId, TenantId, UnixMillis};
 
-use crate::{Error, Result, runs::SkipReason};
+use crate::{Error, Result, approvals::Standing, runs::SkipReason};
 
 mod slot;
-use slot::Content;
-pub(crate) use slot::decided_by;
+pub(crate) use slot::{Again, again};
+use slot::{Content, Refuses};
 
 pub const AGGREGATE_SCOPE: &str = "aggregate";
 pub const AGGREGATE_NAME: &str = "sentinel / ci";
@@ -238,6 +238,7 @@ fn job_content(
     class: Option<sentinel_core::FailureClass>,
     skip: Option<SkipReason>,
     lost: bool,
+    asks: &Asks,
     job: &str,
 ) -> Content {
     use sentinel_core::JobState as S;
@@ -247,6 +248,19 @@ fn job_content(
             None,
             RUNNING_AGAIN,
             format!("job {job}: an infrastructure fault ended it, and it runs again by itself"),
+        ),
+        S::Blocked if asks.standing == Some(Standing::Waiting) => (
+            Status::Queued,
+            None,
+            WAITS_FOR_APPROVAL,
+            match &asks.ask {
+                // The summary is Markdown, and the question is whatever the pipeline says.
+                Some(ask) => format!(
+                    "job {job} waits until somebody approves it: {}",
+                    sentinel_core::text::escape_markdown(ask)
+                ),
+                None => format!("job {job} waits until somebody approves it"),
+            },
         ),
         S::Blocked | S::Queued => (
             Status::Queued,
@@ -292,6 +306,13 @@ fn job_content(
                     }
                     .to_owned(),
                 ),
+                // Who refused stays in Sentinel: the check may be public.
+                (O::Canceled, _) if asks.standing == Some(Standing::Refused) => {
+                    ("Refused", "somebody refused to let it go on".to_owned())
+                }
+                (O::Canceled, _) if asks.standing == Some(Standing::Expired) => {
+                    ("Not approved", "nobody approved it in time".to_owned())
+                }
                 (O::Canceled, _) => ("Cancelled", "cancellation was requested".to_owned()),
                 (O::TimedOut, "queue_timeout") => {
                     ("Timed out", "waited too long for a worker".to_owned())
@@ -339,6 +360,14 @@ fn job_content(
 
 /// The title while a job runs again after a fault, or is about to.
 pub const RUNNING_AGAIN: &str = "Running again";
+
+pub const WAITS_FOR_APPROVAL: &str = "Waiting for approval";
+
+/// How the question of a job stands, and what it asks while it is open.
+struct Asks {
+    standing: Option<Standing>,
+    ask: Option<String>,
+}
 
 pub const NO_WORKER_FITS: &str = "No worker fits";
 
@@ -391,14 +420,18 @@ pub fn waits_said(
 }
 
 fn aggregate_content(
-    states: impl Iterator<Item = (sentinel_core::JobState, bool)>,
+    states: impl Iterator<Item = (sentinel_core::JobState, bool, bool)>,
 ) -> Result<Content> {
     use sentinel_core::{JobState, Outcome as O};
     let (mut total, mut passed, mut failed, mut skipped, mut cancelled) = (0usize, 0, 0, 0, 0);
     let mut allowed = 0usize;
     let mut again = false;
-    let state = sentinel_core::aggregate(states.map(|(state, lost)| {
+    // Blocked jobs besides those that ask wait for others, so they move only once somebody answers.
+    let (mut asking, mut moving) = (0usize, false);
+    let state = sentinel_core::aggregate(states.map(|(state, lost, asks)| {
         total += 1;
+        asking += usize::from(asks);
+        moving |= !state.is_terminal() && state != JobState::Blocked;
         again |= lost && !state.is_terminal();
         if let JobState::Terminal(outcome) = state {
             match outcome {
@@ -421,7 +454,17 @@ fn aggregate_content(
     if allowed > 0 {
         summary.push_str(&format!(" · {allowed} with allowed failures"));
     }
+    let stopped = asking > 0 && !moving;
+    if stopped {
+        summary.push_str(&format!(" · {asking} waiting for approval"));
+    }
     let (status, conclusion, title, summary) = match state {
+        sentinel_core::RunState::Pending if stopped => {
+            (Status::Queued, None, WAITS_FOR_APPROVAL, summary)
+        }
+        sentinel_core::RunState::Active if stopped => {
+            (Status::InProgress, None, WAITS_FOR_APPROVAL, summary)
+        }
         sentinel_core::RunState::Pending if again => {
             (Status::InProgress, None, RUNNING_AGAIN, summary)
         }
@@ -463,24 +506,34 @@ struct RunFacts {
     head_sha: String,
     /// The named pipeline the run belongs to; `None` is the document's unnamed one.
     pipeline: Option<String>,
+    /// A newer run of its concurrency group took its place.
+    replaced: bool,
 }
 
 fn run_facts(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Option<RunFacts>> {
-    /// `(head sha, repository, forge association, trigger, pipeline)`.
-    type Row = (String, [u8; 16], i64, Option<String>, Option<String>);
+    /// `(head sha, repository, forge association, trigger, pipeline, replaced)`.
+    type Row = (String, [u8; 16], i64, Option<String>, Option<String>, bool);
     let row: Option<Row> = conn
         .prepare_cached(
-            "SELECT COALESCE(p.head_sha, r.source_sha), r.repo_id, (b.installation_id IS NOT NULL), p.trigger, r.pipeline
+            "SELECT COALESCE(p.head_sha, r.source_sha), r.repo_id, (b.installation_id IS NOT NULL), p.trigger, r.pipeline,
+                r.replaced
              FROM runs r
              LEFT JOIN source_bindings b ON b.repo_id = r.repo_id AND b.revoked = 0
              LEFT JOIN run_provenance p ON p.run_id = r.id
              WHERE r.id = ?1 AND r.tenant_id = ?2",
         )?
         .query_row(params![run.as_bytes(), tenant.as_bytes()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
         })
         .optional()?;
-    let Some((head_sha, repo, forge, trigger, pipeline)) = row else {
+    let Some((head_sha, repo, forge, trigger, pipeline, replaced)) = row else {
         return Ok(None);
     };
     let event_driven = matches!(
@@ -494,8 +547,19 @@ fn run_facts(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Option<R
         repo: RepoId::from_bytes(repo).map_err(|_| Error::Corrupt("repo_id"))?,
         head_sha,
         pipeline,
+        replaced,
     }))
 }
+
+/// The branch, tag, merge group or pull request a run is about, when that happened, and the event itself.
+const EVENT_OF_RUN_SQL: &str =
+    "SELECT CASE p.trigger WHEN 'pull_request' THEN 'pull:' || p.pr_number
+            WHEN 'merge_group' THEN 'group:' || COALESCE(p.group_ref, p.ref_name, '')
+            ELSE 'ref:' || COALESCE(p.ref_name, '') END,
+        COALESCE(w.updated_ms, d.received_ms, p.created_ms), COALESCE(p.delivery_id, p.run_id)
+     FROM run_provenance p
+     LEFT JOIN webhook_deliveries d ON d.id = p.delivery_id
+     LEFT JOIN pr_deliveries w ON w.delivery_id = d.id WHERE p.run_id = ?1";
 
 struct Draft<'a> {
     tenant: TenantId,
@@ -507,49 +571,114 @@ struct Draft<'a> {
     head_sha: &'a str,
     external: String,
     content: Content,
+    /// It says nothing where another event speaks.
+    yields: bool,
 }
 
 /// Records what a run, a job or an event has to say, and with it what every check of that name on the commit says.
-fn publish(tx: &Transaction<'_>, draft: Draft<'_>, now: UnixMillis) -> Result<()> {
+/// `true`: the check is new, and its event has still to be recorded ([`arrived`]).
+fn publish(tx: &Transaction<'_>, draft: Draft<'_>, now: UnixMillis) -> Result<bool> {
     let known: Option<[u8; 16]> = match (draft.run, draft.delivery) {
         (Some(run), _) => tx
             .prepare_cached("SELECT id FROM check_publications WHERE run_id = ?1 AND scope = ?2")?
             .query_row(params![run.as_bytes(), draft.scope], |r| r.get(0)),
         (None, delivery) => tx
-            .prepare_cached("SELECT id FROM check_publications WHERE delivery_id = ?1")?
-            .query_row([delivery.map(|d| d.as_bytes().to_vec())], |r| r.get(0)),
+            .prepare_cached(
+                "SELECT id FROM check_publications WHERE delivery_id = ?1 AND name = ?2",
+            )?
+            .query_row(
+                params![delivery.map(|d| d.as_bytes().to_vec()), draft.name],
+                |r| r.get(0),
+            ),
     }
     .optional()?;
-    let id = match known {
-        Some(id) => id,
-        None => {
-            let id = CheckId::new();
-            tx.prepare_cached(
-                "INSERT INTO check_publications(id, tenant_id, repo_id, run_id, delivery_id, scope, name,
-                    head_sha, external_id, status, conclusion, title, summary, seq, state, created_ms, updated_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, 0, ?14, ?14)",
-            )?
-            .execute(params![
-                id.as_bytes(),
-                draft.tenant.as_bytes(),
-                draft.repo.as_bytes(),
-                draft.run.map(|r| r.as_bytes().to_vec()),
-                draft.delivery.map(|d| d.as_bytes().to_vec()),
-                draft.scope,
-                draft.name,
-                draft.head_sha,
-                draft.external,
-                draft.content.status.as_str(),
-                draft.content.conclusion.map(Conclusion::as_str),
-                draft.content.title,
-                draft.content.summary,
-                now.0
-            ])?;
-            *id.as_bytes()
-        }
+    if let Some(id) = known {
+        let news = slot::News {
+            id: CheckId::from_bytes(id).map_err(|_| Error::Corrupt("check id"))?,
+            own: draft.content,
+            yields: draft.yields,
+        };
+        let slot = slot::Slot {
+            repo: draft.repo,
+            head: draft.head_sha,
+            name: draft.name,
+        };
+        slot::settle(tx, slot, Some(&news), false, now)?;
+        return Ok(false);
+    }
+    tx.prepare_cached(
+        "INSERT INTO check_publications(id, tenant_id, repo_id, run_id, delivery_id, scope, name,
+            head_sha, external_id, status, conclusion, title, summary, seq, state, created_ms, updated_ms,
+            yields, event)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, 0, ?14, ?14, ?15,
+            COALESCE(?5, (SELECT COALESCE(delivery_id, run_id) FROM run_provenance WHERE run_id = ?4)))",
+    )?
+    .execute(params![
+        CheckId::new().as_bytes(),
+        draft.tenant.as_bytes(),
+        draft.repo.as_bytes(),
+        draft.run.map(|r| r.as_bytes().to_vec()),
+        draft.delivery.map(|d| d.as_bytes().to_vec()),
+        draft.scope,
+        draft.name,
+        draft.head_sha,
+        draft.external,
+        draft.content.status.as_str(),
+        draft.content.conclusion.map(Conclusion::as_str),
+        draft.content.title,
+        draft.content.summary,
+        now.0,
+        draft.yields
+    ])?;
+    Ok(true)
+}
+
+/// Records that the event of a run is the newest of its source, now that all its checks are there.
+fn arrived(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    run: RunId,
+    facts: &RunFacts,
+    now: UnixMillis,
+) -> Result<()> {
+    let (source, at, id): (String, i64, [u8; 16]) = tx
+        .prepare_cached(EVENT_OF_RUN_SQL)?
+        .query_row([run.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let event = slot::Event {
+        tenant,
+        repo: facts.repo,
+        head: &facts.head_sha,
+        source: &source,
+        id,
+        at,
+        refuses: Refuses::Nothing,
     };
-    let changed = Some((id, draft.content));
-    slot::settle(tx, draft.repo, draft.head_sha, draft.name, changed, now)
+    let left = slot::came(tx, &event)?;
+    slot::settle_head(tx, facts.repo, &facts.head_sha, false, now)?;
+    settle_left(tx, facts.repo, &left, now)
+}
+
+fn settle_left(
+    tx: &Transaction<'_>,
+    repo: RepoId,
+    heads: &[String],
+    now: UnixMillis,
+) -> Result<()> {
+    for head in heads {
+        slot::settle_head(tx, repo, head, false, now)?;
+    }
+    Ok(())
+}
+
+/// A branch or tag was deleted: what ran for it no longer counts where it was.
+pub(crate) fn ref_gone(
+    tx: &Transaction<'_>,
+    repo: RepoId,
+    reference: &str,
+    now: UnixMillis,
+) -> Result<()> {
+    let left = slot::gone(tx, repo, &format!("ref:{reference}"), now.0)?;
+    settle_left(tx, repo, &left, now)
 }
 
 fn external_id(run: RunId, scope: &str) -> String {
@@ -567,7 +696,8 @@ pub fn record_run(
     };
     let rows = tx
         .prepare_cached(
-            "SELECT id, name, state_code, failure_class, skip, lost_reruns > 0 FROM jobs
+            "SELECT id, name, state_code, failure_class, skip, lost_reruns > 0, approval,
+                CASE approval WHEN 2 THEN (SELECT ask FROM approvals WHERE job_id = jobs.id) END FROM jobs
              WHERE run_id = ?1 AND tenant_id = ?2 ORDER BY spec_index",
         )?
         .query_map(params![run.as_bytes(), tenant.as_bytes()], |r| {
@@ -575,13 +705,17 @@ pub fn record_run(
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut written = 0;
+    let mut new = false;
     for (job, row) in rows {
         let job = JobId::from_bytes(job).map_err(|_| Error::Corrupt("job_id"))?;
-        upsert_job(tx, tenant, run, job, &facts, row, now)?;
+        new |= upsert_job(tx, tenant, run, job, &facts, row, now)?;
         written += 1;
     }
-    written += record_aggregate(tx, tenant, run, &facts, now)?;
-    Ok(written)
+    new |= record_aggregate(tx, tenant, run, &facts, now)?;
+    if new {
+        arrived(tx, tenant, run, &facts, now)?;
+    }
+    Ok(written + 1)
 }
 
 pub fn qualified_name(job: &str) -> String {
@@ -602,18 +736,26 @@ pub fn aggregate_name(pipeline: Option<&str>) -> String {
     sentinel_pipeline::compile::aggregate_check_name(pipeline)
 }
 
-fn state_and_lost(row: &rusqlite::Row<'_>) -> Result<(sentinel_core::JobState, bool)> {
+/// The state of a job, whether it was lost before, and whether it waits for an approval.
+fn standing(row: &rusqlite::Row<'_>) -> Result<(sentinel_core::JobState, bool, bool)> {
     let state = crate::codec::decode_state(row.get(0)?).ok_or(Error::Corrupt("state_code"))?;
-    Ok((state, row.get(1)?))
+    Ok((state, row.get(1)?, row.get(2)?))
 }
 
-fn aggregate_of(conn: &Connection, run: RunId) -> Result<Content> {
-    let mut stmt =
-        conn.prepare_cached("SELECT state_code, lost_reruns > 0 FROM jobs WHERE run_id = ?1")?;
-    let mut rows = stmt.query([run.as_bytes()])?;
+fn record_aggregate(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    run: RunId,
+    facts: &RunFacts,
+    now: UnixMillis,
+) -> Result<bool> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT state_code, lost_reruns > 0, approval = 2 FROM jobs WHERE run_id = ?1 AND tenant_id = ?2",
+    )?;
+    let mut rows = stmt.query(params![run.as_bytes(), tenant.as_bytes()])?;
     let mut fault = None;
     let content = aggregate_content(std::iter::from_fn(|| match rows.next() {
-        Ok(Some(row)) => match state_and_lost(row) {
+        Ok(Some(row)) => match standing(row) {
             Ok(job) => Some(job),
             Err(e) => {
                 fault = Some(e);
@@ -626,20 +768,10 @@ fn aggregate_of(conn: &Connection, run: RunId) -> Result<Content> {
             None
         }
     }));
-    match fault {
-        Some(e) => Err(e),
-        None => content,
+    if let Some(e) = fault {
+        return Err(e);
     }
-}
-
-fn record_aggregate(
-    tx: &Transaction<'_>,
-    tenant: TenantId,
-    run: RunId,
-    facts: &RunFacts,
-    now: UnixMillis,
-) -> Result<usize> {
-    let content = aggregate_of(tx, run)?;
+    let content = content?;
     let name = aggregate_name(facts.pipeline.as_deref());
     publish(
         tx,
@@ -652,15 +784,24 @@ fn record_aggregate(
             name: &name,
             head_sha: &facts.head_sha,
             external: external_id(run, AGGREGATE_SCOPE),
+            yields: facts.replaced && content.conclusion == Some(Conclusion::Cancelled),
             content,
         },
         now,
-    )?;
-    Ok(1)
+    )
 }
 
-/// The name, state, failure class and skip reason of a job, and whether it was lost before, from column `at` on.
-type JobRow = (String, i64, Option<i64>, Option<i64>, bool);
+/// The name, state, failure class and skip reason of a job, whether it was lost before, how its approval stands and what
+/// it asks, from column `at` on.
+type JobRow = (
+    String,
+    i64,
+    Option<i64>,
+    Option<i64>,
+    bool,
+    i64,
+    Option<String>,
+);
 
 fn job_row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<JobRow> {
     Ok((
@@ -669,6 +810,8 @@ fn job_row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<JobRow> {
         r.get(at + 2)?,
         r.get(at + 3)?,
         r.get(at + 4)?,
+        r.get(at + 5)?,
+        r.get(at + 6)?,
     ))
 }
 
@@ -678,14 +821,18 @@ fn upsert_job(
     run: RunId,
     job: JobId,
     facts: &RunFacts,
-    (name, state, class, skip, lost): JobRow,
+    (name, state, class, skip, lost, approval, ask): JobRow,
     now: UnixMillis,
-) -> Result<()> {
+) -> Result<bool> {
     let state = crate::codec::decode_state(state).ok_or(Error::Corrupt("state_code"))?;
     let class = class
         .map(|code| crate::codec::decode_failure(code).ok_or(Error::Corrupt("failure_class")))
         .transpose()?;
-    let content = job_content(state, class, SkipReason::decode(skip)?, lost, &name);
+    let asks = Asks {
+        standing: Standing::decode(approval)?,
+        ask,
+    };
+    let content = job_content(state, class, SkipReason::decode(skip)?, lost, &asks, &name);
     let scope = job.to_string();
     publish(
         tx,
@@ -698,6 +845,7 @@ fn upsert_job(
             name: &qualified_name_for(facts.pipeline.as_deref(), &name),
             head_sha: &facts.head_sha,
             external: external_id(run, &scope),
+            yields: facts.replaced && content.conclusion == Some(Conclusion::Cancelled),
             content,
         },
         now,
@@ -712,7 +860,8 @@ pub fn record_job(
 ) -> Result<()> {
     let row = tx
         .prepare_cached(
-            "SELECT run_id, name, state_code, failure_class, skip, lost_reruns > 0 FROM jobs
+            "SELECT run_id, name, state_code, failure_class, skip, lost_reruns > 0, approval,
+                CASE approval WHEN 2 THEN (SELECT ask FROM approvals WHERE job_id = jobs.id) END FROM jobs
              WHERE id = ?1 AND tenant_id = ?2",
         )?
         .query_row(params![job.as_bytes(), tenant.as_bytes()], |r| {
@@ -726,24 +875,28 @@ pub fn record_job(
     let Some(facts) = run_facts(tx, tenant, run)? else {
         return Ok(());
     };
-    upsert_job(tx, tenant, run, job, &facts, row, now)?;
-    record_aggregate(tx, tenant, run, &facts, now)?;
+    let new = upsert_job(tx, tenant, run, job, &facts, row, now)?;
+    if record_aggregate(tx, tenant, run, &facts, now)? || new {
+        arrived(tx, tenant, run, &facts, now)?;
+    }
     Ok(())
 }
 
 /// The bound the table puts on a summary, in characters.
 const MAX_SUMMARY_CHARS: usize = 1024;
 
-/// The check a delivery owes when it, or a pipeline it matched, did not run. `name` is the aggregate
-/// check of that pipeline; without one the outcome is the whole delivery's.
-pub fn record_delivery(
-    tx: &Transaction<'_>,
-    delivery: DeliveryId,
-    name: Option<&str>,
-    reason: &str,
-    detail: Option<&str>,
-    now: UnixMillis,
-) -> Result<()> {
+/// What a delivery is about, where a check can be owed for it.
+struct Delivered {
+    tenant: TenantId,
+    repo: RepoId,
+    head_sha: String,
+    reference: Option<String>,
+    source: String,
+    at: i64,
+    push: bool,
+}
+
+fn delivered(conn: &Connection, delivery: DeliveryId) -> Result<Option<Delivered>> {
     type Row = (
         [u8; 16],
         [u8; 16],
@@ -752,17 +905,22 @@ pub fn record_delivery(
         Option<i64>,
         Option<i64>,
         bool,
-        Option<bool>,
+        String,
+        i64,
     );
     // A runner-mode delivery publishes no Sentinel check at all: GitHub reports that job
     // under the workflow's own name, so no outcome here is Sentinel's to report.
-    let row: Option<Row> = tx
+    let row: Option<Row> = conn
         .prepare_cached(
             "SELECT d.tenant_id, d.repo_id, COALESCE(p.head_sha, d.new_sha), d.ref_name,
                     (b.installation_id IS NOT NULL), b.revoked, d.event IN ('push', 'ref_update'),
-                    p.action IN ('closed', 'reopened')
+                    CASE WHEN p.number IS NOT NULL THEN 'pull:' || p.number
+                        WHEN m.head_ref IS NOT NULL THEN 'group:' || m.head_ref
+                        ELSE 'ref:' || COALESCE(d.ref_name, '') END,
+                    COALESCE(p.updated_ms, d.received_ms)
              FROM webhook_deliveries d
              LEFT JOIN pr_deliveries p ON p.delivery_id = d.id
+             LEFT JOIN merge_deliveries m ON m.delivery_id = d.id
              LEFT JOIN source_bindings b ON b.repo_id = d.repo_id
              WHERE d.id = ?1 AND d.event <> 'workflow_job'",
         )?
@@ -776,57 +934,190 @@ pub fn record_delivery(
                 r.get(5)?,
                 r.get(6)?,
                 r.get(7)?,
+                r.get(8)?,
             ))
         })
         .optional()?;
-    let Some((tenant, repo, new_sha, ref_name, forge, revoked, push, turned)) = row else {
-        return Ok(());
+    let Some((tenant, repo, head_sha, reference, forge, revoked, push, source, at)) = row else {
+        return Ok(None);
     };
     // A deletion has no commit that a check could stand on.
-    if forge != Some(1) || revoked == Some(1) || sentinel_protocol::intake::is_zero_sha(&new_sha) {
+    if forge != Some(1) || revoked == Some(1) || sentinel_protocol::intake::is_zero_sha(&head_sha) {
+        return Ok(None);
+    }
+    Ok(Some(Delivered {
+        tenant: TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant_id"))?,
+        repo: RepoId::from_bytes(repo).map_err(|_| Error::Corrupt("repo_id"))?,
+        head_sha,
+        reference,
+        source,
+        at,
+        push,
+    }))
+}
+
+/// Records what a delivery that did not run says of its commit: with a check of its own, or by where its branch or pull
+/// request is now.
+pub fn record_delivery(
+    tx: &Transaction<'_>,
+    delivery: DeliveryId,
+    reason: &str,
+    detail: Option<&str>,
+    now: UnixMillis,
+) -> Result<()> {
+    // Told late, or of a group that is known: nothing is where it was not before.
+    if matches!(
+        reason,
+        "superseded" | "merge_group_duplicate" | "merge_group_merged" | "merge_group_destroyed"
+    ) {
         return Ok(());
     }
-    if ref_name
+    let Some(about) = delivered(tx, delivery)? else {
+        return Ok(());
+    };
+    let Delivered { repo, head_sha, .. } = &about;
+    let conclusion = Conclusion::of_reason(reason).filter(|_| {
+        about
+            .reference
+            .as_deref()
+            .is_none_or(|r| !r.starts_with("refs/tags/"))
+    });
+    // Whoever may open a pull request from a fork must not be able to hold up what is tested here, nor to fill it.
+    if reason == "fork_pr" {
+        if !shown(tx, &about, true)? {
+            publish_refusal(tx, &about, delivery, 0, AGGREGATE_NAME, reason, detail, now)?;
+        }
+        return Ok(());
+    }
+    // The push of a branch comes with the event of its pull request, which may be yet to come.
+    let silent = reason == "no_trigger" && (about.push || shown(tx, &about, false)?);
+    let conclusion = conclusion.filter(|_| !silent);
+    let event = slot::Event {
+        tenant: about.tenant,
+        repo: *repo,
+        head: head_sha,
+        source: &about.source,
+        id: *delivery.as_bytes(),
+        at: about.at,
+        refuses: match conclusion {
+            None | Some(Conclusion::Neutral) => Refuses::Nothing,
+            Some(_) => Refuses::Everything,
+        },
+    };
+    let left = match reason {
+        // A tag has no check to say it with, and a commit can have many of them.
+        _ if about.source.starts_with("ref:refs/tags/") && reason != "duplicate" => {
+            slot::leave(tx, &event)?
+        }
+        "pr_closed" => match slot::closed(tx, &event)? {
+            Some(left) => left,
+            None => return Ok(()),
+        },
+        "duplicate" => slot::came_back(tx, &event)?,
+        _ => {
+            if conclusion.is_some() {
+                publish_refusal(tx, &about, delivery, 0, AGGREGATE_NAME, reason, detail, now)?;
+            }
+            slot::came(tx, &event)?
+        }
+    };
+    slot::settle_head(tx, *repo, head_sha, true, now)?;
+    settle_left(tx, *repo, &left, now)
+}
+
+/// The checks of the pipelines a delivery matched that could not run. Others of the same delivery may have.
+pub(crate) fn record_refusals(
+    tx: &Transaction<'_>,
+    delivery: DeliveryId,
+    refused: &[crate::intake::Refusal],
+    now: UnixMillis,
+) -> Result<()> {
+    let Some(about) = delivered(tx, delivery)? else {
+        return Ok(());
+    };
+    if about
+        .reference
         .as_deref()
         .is_some_and(|r| r.starts_with("refs/tags/"))
     {
         return Ok(());
     }
-    let tenant = TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant_id"))?;
-    let repo = RepoId::from_bytes(repo).map_err(|_| Error::Corrupt("repo_id"))?;
-    let Some(conclusion) = Conclusion::of_reason(reason) else {
-        // A pull request that was closed no longer counts for its commit, and one that was opened again does.
-        if turned == Some(true) {
-            slot::settle_head(tx, repo, &new_sha, now)?;
-        }
-        return Ok(());
-    };
-    let name = name.unwrap_or(AGGREGATE_NAME);
-    // Where a run speaks for the commit, these have nothing to add; the push of a branch comes with the event of its
-    // pull request, which may be yet to come.
-    let silent = match reason {
-        "no_trigger" => push || slot::spoken_for(tx, repo, &new_sha, name)?,
-        "fork_pr" => slot::spoken_for(tx, repo, &new_sha, name)?,
-        _ => false,
-    };
-    if silent {
-        return Ok(());
+    for (at, refusal) in refused.iter().enumerate() {
+        let name = aggregate_name(refusal.pipeline.as_deref());
+        let detail = crate::intake::describe_refusals(std::slice::from_ref(refusal));
+        publish_refusal(
+            tx,
+            &about,
+            delivery,
+            at,
+            &name,
+            refusal.reason,
+            Some(&detail),
+            now,
+        )?;
     }
+    let left = slot::came(
+        tx,
+        &slot::Event {
+            tenant: about.tenant,
+            repo: about.repo,
+            head: &about.head_sha,
+            source: &about.source,
+            id: *delivery.as_bytes(),
+            at: about.at,
+            refuses: Refuses::Pipelines,
+        },
+    )?;
+    slot::settle_head(tx, about.repo, &about.head_sha, true, now)?;
+    settle_left(tx, about.repo, &left, now)
+}
+
+/// Whether the commit has a check for the whole pipeline, `forks`: those of pull requests from forks too.
+fn shown(conn: &Connection, about: &Delivered, forks: bool) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM check_publications c LEFT JOIN webhook_deliveries d ON d.id = c.delivery_id
+             WHERE c.repo_id = ?1 AND c.head_sha = ?2 AND c.name = ?3 AND (?4 OR d.reason IS NOT 'fork_pr'))",
+        )?
+        .query_row(
+            params![about.repo.as_bytes(), about.head_sha, AGGREGATE_NAME, forks],
+            |r| r.get(0),
+        )?)
+}
+
+#[expect(clippy::too_many_arguments, reason = "the fields of one check")]
+fn publish_refusal(
+    tx: &Transaction<'_>,
+    about: &Delivered,
+    delivery: DeliveryId,
+    at: usize,
+    name: &str,
+    reason: &str,
+    detail: Option<&str>,
+    now: UnixMillis,
+) -> Result<()> {
+    let conclusion = Conclusion::of_reason(reason).unwrap_or(Conclusion::Failure);
+    let external = match at {
+        0 => format!("{EXTERNAL_PREFIX}dlv:{delivery}"),
+        at => format!("{EXTERNAL_PREFIX}dlv:{delivery}/{at}"),
+    };
     publish(
         tx,
         Draft {
-            tenant,
-            repo,
+            tenant: about.tenant,
+            repo: about.repo,
             run: None,
             delivery: Some(delivery),
             scope: AGGREGATE_SCOPE,
             name,
-            head_sha: &new_sha,
-            external: format!("{EXTERNAL_PREFIX}dlv:{delivery}"),
-            content: delivery_content(conclusion, reason, ref_name.as_deref(), detail),
+            head_sha: &about.head_sha,
+            external,
+            content: delivery_content(conclusion, reason, about.reference.as_deref(), detail),
+            yields: matches!(reason, "no_trigger" | "fork_pr"),
         },
         now,
-    )
+    )?;
+    Ok(())
 }
 
 /// What the check of an event says that did not run.
@@ -887,7 +1178,7 @@ fn delivery_content(
         _ => ("Not run", "the event did not produce a run"),
     };
     let mut summary = match ref_name {
-        Some(reference) => format!("{why} ({reason}): {reference}"),
+        Some(reference) => format!("{why} ({reason}): {}", slot::quoted(reference)),
         None => format!("{why} ({reason})"),
     };
     if let Some(detail) = detail {
@@ -966,7 +1257,7 @@ pub fn of_run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Vec<Pub
 pub fn of_delivery(conn: &Connection, delivery: DeliveryId) -> Result<Option<Publication>> {
     let row = conn
         .prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM check_publications WHERE delivery_id = ?1"
+            "SELECT {COLUMNS} FROM check_publications WHERE delivery_id = ?1 ORDER BY name LIMIT 1"
         ))?
         .query_row([delivery.as_bytes()], decode_row)
         .optional()?;
@@ -1299,8 +1590,12 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         crate::migrate(&mut conn).unwrap();
         for (sql, index) in [
-            (slot::SLOT_SQL, "check_publications_head"),
-            (slot::CLOSED_SQL, "pr_deliveries_head"),
+            (slot::OF_EVENT_SQL, "check_publications_head"),
+            (slot::OPEN_SQL, "check_publications_open"),
+            (slot::SOURCES_SQL, "PRIMARY KEY"),
+            (slot::LATEST_SQL, "check_sources_of"),
+            (slot::LEAVE_SQL, "check_sources_here"),
+            (crate::intake::LAST_OF_PULL_SQL, "pr_deliveries_by_number"),
         ] {
             let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             let values = vec![rusqlite::types::Value::Null; stmt.parameter_count()];

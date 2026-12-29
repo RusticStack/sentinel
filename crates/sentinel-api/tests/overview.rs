@@ -886,6 +886,142 @@ fn an_excerpt_shows_the_place_of_the_failure_and_only_to_a_reader_of_the_reposit
 }
 
 #[test]
+fn a_job_waits_until_somebody_approves_it_and_says_who_refused() {
+    let w = World::new();
+    let start = || {
+        let (status, run) = w.post(
+            &w.f.auth,
+            "/tenants/acme/repos/app/runs",
+            &json!({
+                "source": { "repo": REMOTE, "sha": SHA, "ref": "refs/heads/main" },
+                "inputs": { "target": "eu\u{202e}" },
+                "pipeline": "schema: 1\non: [push]\ninputs: { target: { type: string, max_length: 40, default: us } }\njobs:\n  ship:\n    image: alpine@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662\n    approval: { ask: \"De\\u202Eploy\\u200B?\" }\n    steps: [{ id: s, run: 'true' }]\n",
+            }),
+        );
+        assert_eq!(status, 201, "{run}");
+        let of = |value: &Value| value["id"].as_str().unwrap().to_owned();
+        (of(&run), of(&run["jobs"][0]))
+    };
+    let asked = |run: &str| {
+        w.read(&format!("/runs/{run}"))["jobs"][0]["approval"]["asked_ms"]
+            .as_i64()
+            .unwrap()
+    };
+    let (run, job) = start();
+    let shown = &w.read(&format!("/runs/{run}"))["jobs"][0];
+    assert_eq!(shown["state"], "blocked");
+    let approval = &shown["approval"];
+    assert_eq!(
+        json!([
+            approval["state"],
+            approval["ask"],
+            approval["by"],
+            approval["not_author"]
+        ]),
+        json!(["waiting", "Deploy?", "admins", false])
+    );
+    let week = approval["expires_ms"].as_i64().unwrap() - approval["asked_ms"].as_i64().unwrap();
+    assert_eq!(week, 7 * 86_400_000);
+    assert_eq!(
+        w.read("/runs?limit=1")["runs"][0]["waits_for_approval"],
+        true
+    );
+    for path in [
+        "/approvals".to_owned(),
+        format!("/approvals?run={run}&tenant=acme"),
+    ] {
+        let open = w.read(&path);
+        let one = &open["approvals"][0];
+        assert_eq!(one["job"], json!({ "id": job, "name": "ship" }), "{open}");
+        assert_eq!(one["run"]["id"], json!(run));
+        assert_eq!(
+            one["repository"],
+            json!({ "tenant": "acme", "name": "app" })
+        );
+    }
+    assert_eq!(
+        w.get(&w.outsider(), "/approvals").1,
+        json!({ "approvals": [] })
+    );
+    // Whoever decides about one run also sees what goes with it.
+    let of_run = w.read(&format!("/approvals?run={run}"));
+    assert_eq!(
+        (
+            &of_run["approvals"][0]["inputs"],
+            &of_run["approvals"][0]["secrets"]
+        ),
+        (
+            &json!([{ "name": "target", "value": r"eu\u{202e}" }]),
+            &json!([])
+        )
+    );
+    assert!(w.read("/approvals")["approvals"][0].get("inputs").is_none());
+    let approve = format!("/jobs/{job}/approve");
+    let this = json!({ "asked_ms": asked(&run) });
+    assert_eq!(w.post(&w.outsider(), &approve, &this).0, 404);
+    assert_eq!(w.post(&w.oauth(Scopes::RUNS_READ), &approve, &this).0, 403);
+    assert_eq!(w.post(&w.f.auth, &approve, &json!({})).0, 400);
+    let (status, stale) = w.post(&w.f.auth, &approve, &json!({ "asked_ms": asked(&run) - 1 }));
+    assert_eq!(
+        (status, &stale["details"]["reason"]),
+        (409, &json!("not_waiting"))
+    );
+    assert!(stale.to_string().contains("asked again"), "{stale}");
+    let (status, given) = w.post(&w.f.auth, &approve, &this);
+    assert_eq!(
+        (status, &given["state"]),
+        (200, &json!("queued")),
+        "{given}"
+    );
+    let (status, again) = w.post(&w.f.auth, &approve, &this);
+    assert_eq!(
+        (status, &again["details"]["reason"]),
+        (409, &json!("not_waiting"))
+    );
+    assert_eq!(w.read("/approvals"), json!({ "approvals": [] }));
+    assert_eq!(
+        w.read("/runs?limit=1")["runs"][0]["waits_for_approval"],
+        false
+    );
+    let shown = w.read(&format!("/runs/{run}"));
+    let approval = &shown["jobs"][0]["approval"];
+    assert_eq!(approval["state"], "approved");
+    assert!(approval["answered_by"]["display_name"].is_string());
+
+    let (run, job) = start();
+    let refuse = format!("/jobs/{job}/refuse");
+    for bad in [
+        json!({ "asked_ms": asked(&run) }),
+        json!({ "reason": "not today" }),
+        json!({ "asked_ms": asked(&run), "reason": " \n\u{200b}" }),
+        json!({ "asked_ms": asked(&run), "reason": "x".repeat(501) }),
+    ] {
+        assert_eq!(w.post(&w.f.auth, &refuse, &bad).0, 400, "{bad}");
+    }
+    let (status, given) = w.post(
+        &w.f.auth,
+        &refuse,
+        &json!({ "asked_ms": asked(&run), "reason": "not\n\u{1b}[31m to\u{202e}day" }),
+    );
+    assert_eq!(
+        (status, &given["state"]),
+        (200, &json!("canceled")),
+        "{given}"
+    );
+    let shown = w.read(&format!("/runs/{run}"));
+    assert_eq!(shown["state"], "canceled");
+    assert_eq!(shown["jobs"][0]["approval"]["reason"], "not [31m today");
+    let audit = w.read("/tenants/acme/audit?limit=10");
+    let actions: Vec<&str> = audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|event| event["action"].as_str())
+        .collect();
+    assert_eq!(actions[..2], ["refuse_job", "approve_job"], "{audit}");
+}
+
+#[test]
 fn all_failed_jobs_run_again_in_one_request() {
     let w = World::new();
     let (run, ids) = w.run(w.f.app, &["a", "b", "c"]);

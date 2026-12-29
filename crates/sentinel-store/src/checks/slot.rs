@@ -1,37 +1,60 @@
-//! The checks of one name on one commit. Several events can be about a commit: the push of a branch, a tag, the pull
-//! requests that offer it. Each run has a check run of its own on GitHub, and GitHub does not say which of several with
+//! The check runs of one name on one commit.
+//!
+//! Several events can be about one commit: its push, and each pull request with that head. All of them publish under the
 //! one name a branch rule goes by. So none may be better than the worst verdict that counts: once that is final, all of
-//! them say it.
+//! them say it. GitHub does not write down which of two check runs with one name a rule takes, and the order they are
+//! sent in is not ours to choose.
+//!
+//! `check_sources` says where the newest event of each branch, tag, merge group and pull request is. Only the checks of
+//! that event count, so nothing but its rows has to be read, however often a commit was built. What a check would say by
+//! itself stands in the `own_` columns while it says something else.
 
 use std::borrow::Cow;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use sentinel_core::{DeliveryId, JobId, RepoId, RunId, UnixMillis};
+use sentinel_core::{CheckId, RepoId, RunId, TenantId, UnixMillis};
 
-use super::{
-    AGGREGATE_SCOPE, Conclusion, MAX_SUMMARY_CHARS, Status, aggregate_of, delivery_content,
-    job_content,
-};
-use crate::{Error, Result, runs::SkipReason};
+use super::{AGGREGATE_NAME, AGGREGATE_SCOPE, Conclusion, JOB_PREFIX, MAX_SUMMARY_CHARS, Status};
+use crate::Result;
 
-/// Checks of one name on one commit that are looked at. A commit with more gets no verdict that lets it through.
-pub(super) const MOST: usize = 256;
+/// The most branches, tags and open pull requests with one commit that are told apart. Only who may write to the
+/// repository adds one: a pull request from a fork is none of them.
+const MOST: usize = 32;
 
-pub(super) const SLOT_SQL: &str =
-    "SELECT c.id, c.run_id, c.delivery_id, c.scope, c.status, c.conclusion, c.state,
-        COALESCE(p.pr_number, w.number), COALESCE(p.trigger, d.event) = 'merge_group',
-        COALESCE(p.ref_name, d.ref_name), COALESCE(d.received_ms, p.created_ms, c.created_ms),
-        COALESCE(d.id, c.run_id), d.reason, d.detail, c.title, c.summary
-     FROM check_publications c
-     LEFT JOIN run_provenance p ON p.run_id = c.run_id
-     LEFT JOIN webhook_deliveries d ON d.id = COALESCE(c.delivery_id, p.delivery_id)
-     LEFT JOIN pr_deliveries w ON w.delivery_id = d.id
-     WHERE c.repo_id = ?1 AND c.head_sha = ?2 AND c.name = ?3 LIMIT 257";
+macro_rules! row {
+    ($filter:literal) => {
+        concat!(
+            "SELECT id, run_id, delivery_id, status, conclusion, title, summary, state,
+                own_status, own_conclusion, own_title, own_summary, yields, name
+             FROM check_publications WHERE ",
+            $filter
+        )
+    };
+}
+const BY_ID_SQL: &str = row!("id = ?1");
+pub(super) const OF_EVENT_SQL: &str =
+    row!("repo_id = ?1 AND head_sha = ?2 AND name = ?3 AND event = ?4");
+/// Those GitHub does not have in their final form. What it has is older than what comes now.
+pub(super) const OPEN_SQL: &str =
+    row!("repo_id = ?1 AND head_sha = ?2 AND name = ?3 AND (state != 1 OR status != 'completed')");
+const REFUSED_SQL: &str = row!("delivery_id = ?1 ORDER BY name");
+const PASSED_SQL: &str = row!(
+    "repo_id = ?1 AND head_sha = ?2 AND name = ?3 AND state = 1
+     AND conclusion IN ('success', 'neutral', 'skipped') ORDER BY settled_ms DESC LIMIT 1"
+);
+pub(super) const SOURCES_SQL: &str = "SELECT source, event, refuses FROM check_sources
+     WHERE repo_id = ?1 AND head_sha = ?2 AND state = ?3 LIMIT 33";
+pub(super) const LATEST_SQL: &str =
+    "SELECT MAX(at_ms) FROM check_sources WHERE repo_id = ?1 AND source = ?2";
+pub(super) const LEAVE_SQL: &str =
+    "UPDATE check_sources INDEXED BY check_sources_here SET state = 1, at_ms = MAX(at_ms, ?5)
+     WHERE repo_id = ?1 AND source = ?2 AND state = 2 AND at_ms < ?3 AND head_sha IS NOT ?4
+     RETURNING head_sha";
 
-pub(super) const CLOSED_SQL: &str = "SELECT w.action = 'closed' FROM pr_deliveries w
-     JOIN webhook_deliveries d ON d.id = w.delivery_id
-     WHERE w.repo_id = ?1 AND w.head_sha = ?2 AND w.number = ?3
-     ORDER BY d.received_ms DESC, d.id DESC LIMIT 1";
+/// The states of a row of `check_sources`.
+const CLOSED: i64 = 0;
+const MOVED_ON: i64 = 1;
+const HERE: i64 = 2;
 
 /// What a check says.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,199 +80,381 @@ impl Content {
             Some(Conclusion::Success) => 7,
         }
     }
-}
 
-/// Whose word a check is. Of each only the newest event counts.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Source {
-    Pull(i64),
-    Group(Option<String>),
-    Ref(Option<String>),
-}
-
-impl std::fmt::Display for Source {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Pull(number) => write!(f, "pull request #{number}"),
-            Self::Group(_) => f.write_str("the merge group"),
-            Self::Ref(Some(name)) => match name.strip_prefix("refs/tags/") {
-                Some(tag) => write!(f, "the tag {tag}"),
-                None => write!(f, "the push to {}", name.trim_prefix("refs/heads/")),
-            },
-            Self::Ref(None) => f.write_str("another event"),
-        }
+    fn passes(&self) -> bool {
+        self.rank() > 4
     }
 }
 
-#[derive(Debug)]
+/// What a source is to a reader. In the database it is `pull:7`, `group:refs/heads/...` or `ref:refs/heads/main`.
+fn told(source: &str) -> String {
+    if let Some(number) = source.strip_prefix("pull:") {
+        return format!("pull request #{number}");
+    }
+    let Some(name) = source.strip_prefix("ref:") else {
+        return "the merge group".into();
+    };
+    match name.strip_prefix("refs/tags/") {
+        Some(tag) => format!("the tag {}", quoted(tag)),
+        None => format!("the push to {}", quoted(name.trim_prefix("refs/heads/"))),
+    }
+}
+
+/// A name that others chose, in the Markdown of a summary.
+pub(super) fn quoted(name: &str) -> String {
+    format!("`{}`", name.replace('`', "'"))
+}
+
+/// An event that says something, or nothing, about a commit.
+pub(super) struct Event<'a> {
+    pub tenant: TenantId,
+    pub repo: RepoId,
+    pub head: &'a str,
+    pub source: &'a str,
+    /// The delivery, or the run where there was none.
+    pub id: [u8; 16],
+    /// When it happened: events arrive, and are worked on, in any order.
+    pub at: i64,
+    pub refuses: Refuses,
+}
+
+/// Of what an event's own check speaks besides its own name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Refuses {
+    Nothing = 0,
+    /// The jobs of the pipelines whose checks it has.
+    Pipelines = 1,
+    /// Whatever the commit is tested for.
+    Everything = 2,
+}
+
+/// Records where the source of an event is now, and answers the commits it left. An event that came late moves nothing.
+pub(super) fn came(tx: &Transaction<'_>, event: &Event<'_>) -> Result<Vec<String>> {
+    let key = params![event.repo.as_bytes(), event.source];
+    let latest: Option<i64> = tx
+        .prepare_cached(LATEST_SQL)?
+        .query_row(key, |r| r.get(0))?;
+    let late = latest.is_some_and(|latest| latest > event.at);
+    let left = if late { Vec::new() } else { leave(tx, event)? };
+    tx.prepare_cached(
+        "INSERT INTO check_sources(tenant_id, repo_id, head_sha, source, event, at_ms, state, refuses)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(repo_id, head_sha, source) DO UPDATE SET
+            refuses = CASE WHEN event = excluded.event THEN MAX(refuses, excluded.refuses)
+                ELSE excluded.refuses END,
+            event = excluded.event, at_ms = excluded.at_ms, state = excluded.state
+         WHERE excluded.at_ms >= at_ms",
+    )?
+    .execute(params![
+        event.tenant.as_bytes(),
+        event.repo.as_bytes(),
+        event.head,
+        event.source,
+        event.id,
+        event.at,
+        if late { MOVED_ON } else { HERE },
+        event.refuses as i64
+    ])?;
+    Ok(left)
+}
+
+/// The source is at the commit again, and what it said there before is still what it says.
+pub(super) fn came_back(tx: &Transaction<'_>, event: &Event<'_>) -> Result<Vec<String>> {
+    let latest: Option<i64> = tx
+        .prepare_cached(LATEST_SQL)?
+        .query_row(params![event.repo.as_bytes(), event.source], |r| r.get(0))?;
+    if latest.is_some_and(|latest| latest > event.at) {
+        return Ok(Vec::new());
+    }
+    let known = tx
+        .prepare_cached(
+            "UPDATE check_sources SET state = ?4, at_ms = ?5
+             WHERE repo_id = ?1 AND head_sha = ?2 AND source = ?3",
+        )?
+        .execute(params![
+            event.repo.as_bytes(),
+            event.head,
+            event.source,
+            HERE,
+            event.at
+        ])?;
+    if known == 0 {
+        return came(tx, event);
+    }
+    leave(tx, event)
+}
+
+/// Records that a pull request was closed, and answers the other commits it was at. `None`: something newer is known of it. Of two events
+/// in one second it stays open.
+pub(super) fn closed(tx: &Transaction<'_>, event: &Event<'_>) -> Result<Option<Vec<String>>> {
+    let latest: Option<i64> = tx
+        .prepare_cached(LATEST_SQL)?
+        .query_row(params![event.repo.as_bytes(), event.source], |r| r.get(0))?;
+    if latest.is_some_and(|latest| latest >= event.at) {
+        return Ok(None);
+    }
+    let left = leave(tx, event)?;
+    // Kept without a check too: an event from before it can still be on its way.
+    tx.prepare_cached(
+        "INSERT INTO check_sources(tenant_id, repo_id, head_sha, source, event, at_ms, state, refuses)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)
+         ON CONFLICT(repo_id, head_sha, source) DO UPDATE SET at_ms = excluded.at_ms, state = excluded.state",
+    )?
+    .execute(params![
+        event.tenant.as_bytes(),
+        event.repo.as_bytes(),
+        event.head,
+        event.source,
+        event.id,
+        event.at,
+        CLOSED
+    ])?;
+    Ok(Some(left))
+}
+
+/// Takes the source away from every other commit, and answers those. GitHub's times are whole seconds: of two events in
+/// one second it is not known which was the last, and then both commits have it.
+pub(super) fn leave(tx: &Transaction<'_>, event: &Event<'_>) -> Result<Vec<String>> {
+    Ok(tx
+        .prepare_cached(LEAVE_SQL)?
+        .query_map(
+            params![event.repo.as_bytes(), event.source, event.at, event.head, 0],
+            |r| r.get(0),
+        )?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// The branch or tag is gone. What was before that and comes late does not bring it back.
+pub(super) fn gone(
+    tx: &Transaction<'_>,
+    repo: RepoId,
+    source: &str,
+    at: i64,
+) -> Result<Vec<String>> {
+    Ok(tx
+        .prepare_cached(LEAVE_SQL)?
+        .query_map(
+            params![repo.as_bytes(), source, at, None::<&str>, at],
+            |r| r.get(0),
+        )?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+#[derive(Clone, Debug)]
 struct Row {
     id: [u8; 16],
     run: Option<RunId>,
-    delivery: Option<DeliveryId>,
-    scope: String,
-    status: Status,
-    conclusion: Option<Conclusion>,
-    /// GitHub has what the row says.
-    settled: bool,
-    source: Source,
-    /// Events of a source in the order they arrived: a rerun of an older run does not make it the newest.
-    event: (i64, [u8; 16]),
-    reference: Option<String>,
-    reason: Option<String>,
-    detail: Option<String>,
-    title: String,
-    summary: String,
+    shown: Content,
+    /// What it has to say itself.
+    own: Content,
+    /// It says nothing where another event speaks: the pipeline does not want the event, it comes from a fork, or a newer
+    /// run took the place of this one.
+    yields: bool,
+    /// GitHub has what the row shows.
+    sent: bool,
+    refused: bool,
 }
 
-fn load(conn: &Connection, repo: RepoId, head: &str, name: &str) -> Result<Vec<Row>> {
-    let mut stmt = conn.prepare_cached(SLOT_SQL)?;
-    let mut rows = stmt.query(params![repo.as_bytes(), head, name])?;
-    let mut found = Vec::new();
-    while let Some(r) = rows.next()? {
-        // What cannot be read is as if it were never sent, and is written again. It must not keep a job from ending.
-        let status = Status::parse(&r.get::<_, String>(4)?);
-        let conclusion: Option<String> = r.get(5)?;
-        let (number, group): (Option<i64>, Option<bool>) = (r.get(7)?, r.get(8)?);
-        let reference: Option<String> = r.get(9)?;
-        found.push(Row {
-            id: r.get(0)?,
-            run: r
-                .get::<_, Option<[u8; 16]>>(1)?
-                .map(|b| RunId::from_bytes(b).map_err(|_| Error::Corrupt("run_id")))
-                .transpose()?,
-            delivery: r
-                .get::<_, Option<[u8; 16]>>(2)?
-                .map(|b| DeliveryId::from_bytes(b).map_err(|_| Error::Corrupt("delivery_id")))
-                .transpose()?,
-            scope: r.get(3)?,
-            status: status.unwrap_or(Status::Queued),
-            conclusion: conclusion.as_deref().and_then(Conclusion::parse),
-            settled: r.get::<_, i64>(6)? == 1,
-            source: match number {
-                Some(number) => Source::Pull(number),
-                None if group == Some(true) => Source::Group(reference.clone()),
-                None => Source::Ref(reference.clone()),
+fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
+    // What cannot be read lets nothing through, and does not keep the others from ending.
+    let content = |at: usize| -> rusqlite::Result<Option<Content>> {
+        let Some(status) = r.get::<_, Option<String>>(at)? else {
+            return Ok(None);
+        };
+        let conclusion: Option<String> = r.get(at + 1)?;
+        let status = Status::parse(&status);
+        let known = conclusion.as_deref().map(Conclusion::parse);
+        Ok(Some(match (status, known) {
+            (Some(Status::Completed), Some(Some(conclusion))) => Content {
+                status: Status::Completed,
+                conclusion: Some(conclusion),
+                title: r.get::<_, String>(at + 2)?.into(),
+                summary: r.get(at + 3)?,
             },
-            reference,
-            event: (r.get(10)?, r.get(11)?),
-            reason: r.get(12)?,
-            detail: r.get(13)?,
-            title: r.get(14)?,
-            summary: r.get(15)?,
-        });
+            (Some(status @ (Status::Queued | Status::InProgress)), None) => Content {
+                status,
+                conclusion: None,
+                title: r.get::<_, String>(at + 2)?.into(),
+                summary: r.get(at + 3)?,
+            },
+            _ => Content {
+                status: Status::Completed,
+                conclusion: Some(Conclusion::Failure),
+                title: "Not readable".into(),
+                summary: "the result of this run cannot be read".into(),
+            },
+        }))
+    };
+    let shown = content(3)?.ok_or(rusqlite::Error::InvalidQuery)?;
+    let own = content(8)?;
+    let state: i64 = r.get(7)?;
+    Ok(Row {
+        id: r.get(0)?,
+        run: r
+            .get::<_, Option<[u8; 16]>>(1)?
+            .and_then(|id| RunId::from_bytes(id).ok()),
+        own: own.unwrap_or_else(|| shown.clone()),
+        shown,
+        yields: r.get(12)?,
+        sent: state == 1,
+        refused: state == 2,
+    })
+}
+
+/// One name on one commit.
+#[derive(Clone, Copy)]
+pub(super) struct Slot<'a> {
+    pub repo: RepoId,
+    pub head: &'a str,
+    pub name: &'a str,
+}
+
+/// What a row has to say itself from now on.
+pub(super) struct News {
+    pub id: CheckId,
+    pub own: Content,
+    pub yields: bool,
+}
+
+/// What one source says of the name.
+struct Word {
+    source: String,
+    run: Option<RunId>,
+    said: Content,
+    yields: bool,
+}
+
+struct Spoken {
+    words: Vec<Word>,
+    /// The checks of the sources that count.
+    rows: Vec<Row>,
+    /// There are more sources than can be told apart.
+    too_many: bool,
+    /// None of them is at the commit any more: these are those that were.
+    past: bool,
+}
+
+fn sources(
+    conn: &Connection,
+    repo: RepoId,
+    head: &str,
+    state: i64,
+) -> Result<Vec<(String, [u8; 16], i64)>> {
+    Ok(conn
+        .prepare_cached(SOURCES_SQL)?
+        .query_map(params![repo.as_bytes(), head, state], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn spoken(conn: &Connection, slot: Slot<'_>, news: Option<&News>) -> Result<Spoken> {
+    let Slot { repo, head, name } = slot;
+    let mut found = sources(conn, repo, head, HERE)?;
+    let past = found.is_empty();
+    if past {
+        found = sources(conn, repo, head, MOVED_ON)?;
     }
+    let mut out = Spoken {
+        words: Vec::with_capacity(found.len()),
+        rows: Vec::with_capacity(found.len()),
+        too_many: found.len() > MOST,
+        past,
+    };
+    if out.too_many {
+        return Ok(out);
+    }
+    let mut of_event = conn.prepare_cached(OF_EVENT_SQL)?;
+    let mut pipeline = None;
+    for (source, event, refuses) in found {
+        let first = out.rows.len();
+        let mut rows = of_event.query(params![repo.as_bytes(), head, name, event])?;
+        while let Some(r) = rows.next()? {
+            let mut row = row(r)?;
+            if let Some(news) = news.filter(|news| *news.id.as_bytes() == row.id) {
+                row.own = news.own.clone();
+                row.yields = news.yields;
+            }
+            out.words.push(Word {
+                source: source.clone(),
+                run: row.run,
+                said: row.own.clone(),
+                yields: row.yields,
+            });
+            out.rows.push(row);
+        }
+        if first == out.rows.len()
+            && refuses != Refuses::Nothing as i64
+            && let Some(said) = refusal(conn, slot, event, refuses, &mut pipeline)?
+        {
+            out.words.push(Word {
+                source,
+                run: None,
+                said,
+                yields: false,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// What an event that did not run, or not all of it, says of a name it has no check for.
+fn refusal(
+    conn: &Connection,
+    slot: Slot<'_>,
+    event: [u8; 16],
+    refuses: i64,
+    pipeline: &mut Option<bool>,
+) -> Result<Option<Content>> {
+    let mut stmt = conn.prepare_cached(REFUSED_SQL)?;
+    let mut rows = stmt.query([event])?;
+    while let Some(r) = rows.next()? {
+        let refused: String = r.get(13)?;
+        let covers = refuses == Refuses::Everything as i64
+            || slot
+                .name
+                .strip_prefix(refused.as_str())
+                .is_some_and(|rest| rest.starts_with(" / "))
+            || (refused == AGGREGATE_NAME
+                && slot
+                    .name
+                    .strip_prefix(JOB_PREFIX)
+                    .is_some_and(|job| !job.contains(" / "))
+                && !names_a_pipeline(conn, slot, pipeline)?);
+        if covers {
+            return Ok(Some(row(r)?.own));
+        }
+    }
+    Ok(None)
+}
+
+/// `sentinel / lint` can be a job of the unnamed pipeline and a pipeline.
+fn names_a_pipeline(conn: &Connection, slot: Slot<'_>, known: &mut Option<bool>) -> Result<bool> {
+    if let Some(known) = known {
+        return Ok(*known);
+    }
+    let found = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM check_publications
+             WHERE repo_id = ?1 AND head_sha = ?2 AND name = ?3 AND scope = ?4)",
+        )?
+        .query_row(
+            params![slot.repo.as_bytes(), slot.head, slot.name, AGGREGATE_SCOPE],
+            |r| r.get(0),
+        )?;
+    *known = Some(found);
     Ok(found)
 }
 
-/// What the row itself has to say, whatever it says now for the sake of others.
-fn own(conn: &Connection, row: &Row) -> Result<Content> {
-    if let Some(run) = row.run {
-        if row.scope == AGGREGATE_SCOPE {
-            return aggregate_of(conn, run);
-        }
-        let job: JobId = row
-            .scope
-            .parse()
-            .map_err(|_| Error::Corrupt("check scope"))?;
-        type Job = (String, i64, Option<i64>, Option<i64>, bool);
-        let (name, state, class, skip, lost): Job = conn
-            .prepare_cached(
-                "SELECT name, state_code, failure_class, skip, lost_reruns > 0 FROM jobs WHERE id = ?1",
-            )?
-            .query_row([job.as_bytes()], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })
-            .optional()?
-            .ok_or(Error::Corrupt("job"))?;
-        let state = crate::codec::decode_state(state).ok_or(Error::Corrupt("state_code"))?;
-        let class = class
-            .map(|code| crate::codec::decode_failure(code).ok_or(Error::Corrupt("failure_class")))
-            .transpose()?;
-        return Ok(job_content(
-            state,
-            class,
-            SkipReason::decode(skip)?,
-            lost,
-            &name,
-        ));
-    }
-    let reason = row.reason.as_deref().unwrap_or_default();
-    let conclusion = Conclusion::of_reason(reason).unwrap_or(Conclusion::Failure);
-    if row.conclusion == Some(conclusion) {
-        return Ok(Content {
-            status: Status::Completed,
-            conclusion: Some(conclusion),
-            title: row.title.clone().into(),
-            summary: row.summary.clone(),
-        });
-    }
-    let (reference, detail) = (row.reference.as_deref(), row.detail.as_deref());
-    Ok(delivery_content(conclusion, reason, reference, detail))
-}
-
-/// An event that says nothing about the commit where another one does: the pipeline does not want it, or it comes from a
-/// fork, which must not be able to hold up what others test here.
-fn yields(row: &Row) -> bool {
-    row.delivery.is_some() && matches!(row.reason.as_deref(), Some("no_trigger" | "fork_pr"))
-}
-
-/// Which rows count, and which are the newest of their source. One that was closed is such a one and does not count.
-struct Standing {
-    newest: Vec<bool>,
-    counts: Vec<bool>,
-}
-
-fn standing(conn: &Connection, repo: RepoId, head: &str, rows: &[Row]) -> Result<Standing> {
-    let newest: Vec<bool> = rows
+/// The worst of what counts, by its place.
+fn verdict(words: &[Word]) -> Option<usize> {
+    let speaks = words.iter().any(|word| !word.yields);
+    words
         .iter()
-        .map(|row| {
-            !rows
-                .iter()
-                .any(|other| other.source == row.source && other.event > row.event)
-        })
-        .collect();
-    let mut open = Vec::with_capacity(rows.len());
-    for (row, newest) in rows.iter().zip(&newest) {
-        let closed = match row.source {
-            Source::Pull(number) if *newest => conn
-                .prepare_cached(CLOSED_SQL)?
-                .query_row(params![repo.as_bytes(), head, number], |r| r.get(0))
-                .optional()?
-                .unwrap_or(false),
-            _ => false,
-        };
-        open.push(*newest && !closed);
-    }
-    let speaks = rows
-        .iter()
-        .zip(&open)
-        .any(|(row, open)| *open && !yields(row));
-    let counts = rows
-        .iter()
-        .zip(open)
-        .map(|(row, open)| open && (!speaks || !yields(row)))
-        .collect();
-    Ok(Standing { newest, counts })
-}
-
-/// Whether an event other than a yielding one already speaks for the name on the commit.
-pub(super) fn spoken_for(conn: &Connection, repo: RepoId, head: &str, name: &str) -> Result<bool> {
-    let rows = load(conn, repo, head, name)?;
-    let counts = standing(conn, repo, head, &rows)?.counts;
-    Ok(rows
-        .iter()
-        .zip(counts)
-        .any(|(row, counts)| counts && !yields(row)))
-}
-
-/// The worst of what counts, and the place of the row that says it.
-fn verdict(owns: &[Option<Content>], counts: &[bool]) -> Option<(usize, Content)> {
-    owns.iter()
-        .zip(counts)
         .enumerate()
-        .filter_map(|(at, (own, counts))| own.as_ref().filter(|_| *counts).map(|own| (at, own)))
-        .min_by_key(|(_, own)| own.rank())
-        .map(|(at, own)| (at, own.clone()))
+        .filter(|(_, word)| !speaks || !word.yields)
+        .min_by_key(|(_, word)| word.said.rank())
+        .map(|(at, _)| at)
 }
 
 fn bounded(mut text: String) -> String {
@@ -259,156 +464,239 @@ fn bounded(mut text: String) -> String {
     text
 }
 
-/// Writes what the checks of `name` on `head` have to say now. `changed` is the row that brought news, with what it has
-/// to say itself; without one, which rows count has changed.
+/// Writes what the checks of the name have to say now. `news` is what one of them has to say itself. `again`: an event
+/// that has no check of its own for the name changed what counts, so one of the others has to carry the verdict.
 pub(super) fn settle(
     tx: &Transaction<'_>,
-    repo: RepoId,
-    head: &str,
-    name: &str,
-    changed: Option<([u8; 16], Content)>,
+    slot: Slot<'_>,
+    news: Option<&News>,
+    again: bool,
     now: UnixMillis,
 ) -> Result<()> {
-    let rows = load(tx, repo, head, name)?;
-    if let ([_], Some((id, own))) = (rows.as_slice(), &changed) {
-        return write(tx, *id, own, true, now);
+    let Slot { repo, head, name } = slot;
+    let Spoken {
+        words,
+        mut rows,
+        too_many,
+        past,
+    } = spoken(tx, slot, news)?;
+    // The last verdict of a commit that nothing is at any more stays.
+    if past && news.is_none() {
+        return Ok(());
     }
-    if rows.len() > MOST {
-        let Some((id, _)) = changed else {
-            return Ok(());
-        };
+    if let Some(news) = news
+        && !rows.iter().any(|row| row.id == *news.id.as_bytes())
+        && let Some(mut row) = tx
+            .prepare_cached(BY_ID_SQL)?
+            .query_row([news.id.as_bytes()], row)
+            .optional()?
+    {
+        row.own = news.own.clone();
+        row.yields = news.yields;
+        rows.push(row);
+    }
+    let is_news = |row: &Row| news.is_some_and(|news| *news.id.as_bytes() == row.id);
+    if too_many {
         let content = Content {
             status: Status::Completed,
             conclusion: Some(Conclusion::ActionRequired),
-            title: "Too many runs of this commit".into(),
+            title: "Too many events of this commit".into(),
             summary: format!(
-                "more than {MOST} events are about this commit, and their results can no longer be told apart; push a new commit"
+                "more than {MOST} branches, tags and pull requests are at this commit, and their results can no longer be told apart; push a new commit"
             ),
         };
-        return write(tx, id, &content, true, now);
+        for row in &rows {
+            write(tx, row, &content, is_news(row), now)?;
+        }
+        return Ok(());
     }
-    let Standing { newest, counts } = standing(tx, repo, head, &rows)?;
-    let is_changed = |row: &Row| changed.as_ref().is_some_and(|(id, _)| *id == row.id);
-    // A row that was overtaken and is finished on GitHub is older than what overtook it, by any clock.
-    let touched =
-        |at: usize| newest[at] || !rows[at].settled || rows[at].status != Status::Completed;
-    let mut owns = Vec::with_capacity(rows.len());
-    for (at, row) in rows.iter().enumerate() {
-        owns.push(match &changed {
-            Some((id, own)) if *id == row.id => Some(own.clone()),
-            _ if touched(at) => Some(match own(tx, row) {
-                // One that cannot be read lets nothing through, and does not keep the others from ending.
-                Err(Error::Corrupt(_)) => Content {
-                    status: Status::Completed,
-                    conclusion: Some(Conclusion::Failure),
-                    title: "Not readable".into(),
-                    summary: "the result of this run cannot be read".into(),
-                },
-                content => content?,
-            }),
-            _ => None,
-        });
-    }
-    let Some((decides, said)) = verdict(&owns, &counts) else {
-        // Everything that was about the commit is closed. What the other checks say stays.
-        return match changed {
-            Some((id, own)) => write(tx, id, &own, true, now),
-            None => Ok(()),
-        };
+    let Some(at) = verdict(&words) else {
+        // No event of a source has a check here: each speaks for itself.
+        for row in rows.iter().filter(|row| is_news(row)) {
+            write(tx, row, &row.own, true, now)?;
+        }
+        return Ok(());
     };
-    let by = |at: usize| {
-        if rows[decides].source == rows[at].source {
+    let more = |sql: &str, rows: &mut Vec<Row>| -> Result<()> {
+        let mut stmt = tx.prepare_cached(sql)?;
+        let mut found = stmt.query(params![repo.as_bytes(), head, name])?;
+        while let Some(r) = found.next()? {
+            let row = row(r)?;
+            if !rows.iter().any(|known| known.id == row.id) {
+                rows.push(row);
+            }
+        }
+        Ok(())
+    };
+    more(OPEN_SQL, &mut rows)?;
+    let Word {
+        source, run, said, ..
+    } = &words[at];
+    if again && !said.passes() {
+        more(PASSED_SQL, &mut rows)?;
+    }
+    let own_event: Vec<bool> = rows
+        .iter()
+        .map(|row| {
+            row.run.is_some()
+                && words
+                    .iter()
+                    .any(|word| word.source == *source && word.run == row.run)
+        })
+        .collect();
+    let by = |same: bool| {
+        if same && run.is_some() {
             "Decided by another run".to_owned()
         } else {
-            format!("Decided by {}", rows[decides].source)
+            format!("Decided by {}", told(source))
         }
     };
-    for (at, (row, own)) in rows.iter().zip(&owns).enumerate() {
-        let Some(own) = own else { continue };
+    for (row, same) in rows.iter().zip(own_event) {
+        let own = &row.own;
         let content = if own.conclusion == said.conclusion
             || (said.status != Status::Completed && own.status != Status::Completed)
         {
-            own.clone()
+            Cow::Borrowed(own)
         } else if said.status != Status::Completed {
-            // The run that is not over has the newer check on GitHub: a finished one is left as it is. That does not
-            // hold where a run begins to count again.
-            if row.status == Status::Completed
-                && row.settled
-                && changed.is_some()
-                && !is_changed(row)
-            {
+            // The run that is not over has the newer check on GitHub: one that passed is left as it is.
+            if row.shown.passes() && row.sent && !again && !is_news(row) {
+                keep_own(tx, row)?;
                 continue;
             }
-            Content {
+            Cow::Owned(Content {
                 status: Status::InProgress,
                 conclusion: None,
                 title: "Waiting for another run".into(),
                 summary: bounded(format!(
                     "{}, which is not over. This one: {}",
-                    by(at),
+                    by(same),
                     own.title
                 )),
-            }
+            })
         } else {
-            Content {
+            Cow::Owned(Content {
                 status: said.status,
                 conclusion: said.conclusion,
                 title: said.title.clone(),
                 summary: bounded(format!(
                     "{}: {}. This one: {}",
-                    by(at),
+                    by(same),
                     said.title,
                     own.title
                 )),
-            }
+            })
         };
-        write(tx, row.id, &content, is_changed(row), now)?;
+        write(tx, row, &content, is_news(row), now)?;
     }
     Ok(())
 }
 
-/// Every name on the commit again, because an event changed which of its runs count.
+/// Every name on the commit again, because an event changed what counts.
 pub(super) fn settle_head(
     tx: &Transaction<'_>,
     repo: RepoId,
     head: &str,
+    again: bool,
     now: UnixMillis,
 ) -> Result<()> {
+    if sources(tx, repo, head, HERE)?.is_empty() {
+        return Ok(());
+    }
     let names: Vec<String> = tx
         .prepare_cached(
             "SELECT DISTINCT name FROM check_publications WHERE repo_id = ?1 AND head_sha = ?2",
         )?
         .query_map(params![repo.as_bytes(), head], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    for name in names {
-        settle(tx, repo, head, &name, None, now)?;
+    for name in &names {
+        settle(tx, Slot { repo, head, name }, None, again, now)?;
     }
     Ok(())
 }
 
-/// The run whose verdict the check `check_run_id` shows, where it is another than its own.
-pub(crate) fn decided_by(
+/// What a person who runs a check again on GitHub asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Again {
+    /// The run of the check.
+    Own,
+    /// The failed jobs of the run whose verdict it shows.
+    Decider(RunId),
+    /// Another branch, a tag or an event without a run decides. Nobody asked for that one.
+    Elsewhere,
+}
+
+pub(crate) fn again(
     conn: &Connection,
     repo: RepoId,
     head: &str,
     check_run_id: i64,
-) -> Result<Option<RunId>> {
-    let name: Option<String> = conn
-        .prepare_cached(
-            "SELECT name FROM check_publications WHERE repo_id = ?1 AND head_sha = ?2 AND check_run_id = ?3",
-        )?
-        .query_row(params![repo.as_bytes(), head, check_run_id], |r| r.get(0))
+) -> Result<Again> {
+    let found = conn
+        .prepare_cached(row!("repo_id = ?1 AND head_sha = ?2 AND check_run_id = ?3"))?
+        .query_row(params![repo.as_bytes(), head, check_run_id], |r| {
+            Ok((row(r)?, r.get::<_, String>(13)?))
+        })
         .optional()?;
-    let Some(name) = name else { return Ok(None) };
-    let rows = load(conn, repo, head, &name)?;
-    let counts = standing(conn, repo, head, &rows)?.counts;
-    let mut owns = Vec::with_capacity(rows.len());
-    for (row, counts) in rows.iter().zip(&counts) {
-        owns.push(if *counts { Some(own(conn, row)?) } else { None });
+    let Some((clicked, name)) = found else {
+        return Ok(Again::Own);
+    };
+    let words = spoken(
+        conn,
+        Slot {
+            repo,
+            head,
+            name: &name,
+        },
+        None,
+    )?
+    .words;
+    let Some(at) = verdict(&words) else {
+        return Ok(Again::Own);
+    };
+    let decides = &words[at];
+    if decides.said.status != Status::Completed
+        || decides.run == clicked.run
+        || clicked.own.rank() <= decides.said.rank()
+    {
+        return Ok(Again::Own);
     }
-    Ok(verdict(&owns, &counts)
-        .filter(|(_, said)| said.status == Status::Completed)
-        .and_then(|(at, _)| rows[at].run))
+    let source: Option<String> = match clicked.run {
+        Some(run) => conn
+            .prepare_cached(super::EVENT_OF_RUN_SQL)?
+            .query_row([run.as_bytes()], |r| r.get(0))
+            .optional()?,
+        None => None,
+    };
+    let same_kind = source.is_some_and(|source| {
+        source == decides.source
+            || (source.starts_with("pull:") && decides.source.starts_with("pull:"))
+    });
+    Ok(match decides.run {
+        Some(run) if same_kind => Again::Decider(run),
+        // Its own run failed as well, which the person can do something about.
+        _ if clicked.own.rank() < 4 => Again::Own,
+        _ => Again::Elsewhere,
+    })
+}
+
+const KEEP_OWN: &str =
+    "UPDATE check_publications SET own_status = ?2, own_conclusion = ?3, own_title = ?4,
+        own_summary = ?5, yields = ?6
+     WHERE id = ?1 AND (own_status IS NOT ?2 OR own_conclusion IS NOT ?3 OR own_title IS NOT ?4
+        OR own_summary IS NOT ?5 OR yields != ?6)";
+
+fn keep_own(tx: &Transaction<'_>, row: &Row) -> Result<()> {
+    // Nothing where the check says just that.
+    let own = (row.own != row.shown).then_some(&row.own);
+    tx.prepare_cached(KEEP_OWN)?.execute(params![
+        row.id,
+        own.map(|own| own.status.as_str()),
+        own.and_then(|own| own.conclusion).map(Conclusion::as_str),
+        own.map(|own| own.title.as_ref()),
+        own.map(|own| own.summary.as_str()),
+        row.yields
+    ])?;
+    Ok(())
 }
 
 /// GitHub keeps a completed run completed, so a run that may have been sent as completed is never named again: the
@@ -419,11 +707,15 @@ pub(crate) fn decided_by(
 /// `news`: something happened to the row itself, which gives one that GitHub refused another chance.
 fn write(
     tx: &Transaction<'_>,
-    id: [u8; 16],
+    row: &Row,
     content: &Content,
     news: bool,
     now: UnixMillis,
 ) -> Result<()> {
+    if row.shown == *content && !(news && row.refused) {
+        return keep_own(tx, row);
+    }
+    let own = (row.own != *content).then_some(&row.own);
     tx.prepare_cached(
         "UPDATE check_publications SET
             status = ?2, conclusion = ?3, title = ?4, summary = ?5,
@@ -432,18 +724,22 @@ fn write(
             create_seq = CASE WHEN status = 'completed' AND seq IN (published_seq, create_seq)
                 THEN NULL ELSE create_seq END,
             seq = seq + 1, state = 0, reason = NULL, attempts = 0,
-            next_attempt_ms = NULL, settled_ms = NULL, waits = NULL, updated_ms = ?6
-         WHERE id = ?1 AND ((?7 AND state = 2)
-            OR status IS NOT ?2 OR conclusion IS NOT ?3 OR title IS NOT ?4 OR summary IS NOT ?5)",
+            next_attempt_ms = NULL, settled_ms = NULL, waits = NULL, updated_ms = ?6,
+            own_status = ?7, own_conclusion = ?8, own_title = ?9, own_summary = ?10, yields = ?11
+         WHERE id = ?1",
     )?
     .execute(params![
-        id,
+        row.id,
         content.status.as_str(),
         content.conclusion.map(Conclusion::as_str),
         content.title,
         content.summary,
         now.0,
-        news
+        own.map(|own| own.status.as_str()),
+        own.and_then(|own| own.conclusion).map(Conclusion::as_str),
+        own.map(|own| own.title.as_ref()),
+        own.map(|own| own.summary.as_str()),
+        row.yields
     ])?;
     Ok(())
 }

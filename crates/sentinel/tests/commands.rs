@@ -1054,6 +1054,91 @@ fn not_found_and_conflict_keep_their_exits_and_json_failures_touch_stderr_only()
 }
 
 #[test]
+fn a_waiting_job_is_approved_or_refused_by_the_name_of_its_run() {
+    let d = deployment();
+    let file = d.dir.path().join("ask.yml");
+    let job = "{ image: 'busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662', approval: { ask: 'Deploy?' }, steps: [{ id: s, run: 'true' }] }";
+    std::fs::write(
+        &file,
+        format!("schema: 1\non: [push]\ninputs: {{ target: {{ type: string, max_length: 40, default: here }} }}\njobs:\n  eu: {job}\n  us: {job}\n"),
+    )
+    .unwrap();
+    let out = cli(
+        &d,
+        &[
+            "run",
+            "dispatch",
+            "--tenant",
+            "acme",
+            "--repo",
+            "app",
+            "--pipeline",
+            file.to_str().unwrap(),
+            "--source",
+            "https://github.com/o/r.git",
+            "--sha",
+            "0123456789abcdef0123456789abcdef01234567",
+            "--output",
+            "json",
+        ],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let run: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let us = run["jobs"][1]["id"].as_str().unwrap();
+    let run = run["id"].as_str().unwrap();
+    let out = cli(&d, &["run", "status", run]);
+    assert_eq!(stdout(&out).matches("input target = here").count(), 2);
+    assert_eq!(
+        stdout(&out)
+            .matches("waits for an approval: Deploy?")
+            .count(),
+        2
+    );
+    let out = cli(&d, &["run", "approve", run]);
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
+    assert!(stderr(&out).contains("eu, us"), "{}", stderr(&out));
+    let stale = ["run", "approve", run, "--job", "eu", "--asked", "1"];
+    let out = cli(&d, &stale);
+    assert_ne!(code(&out), 0);
+    assert!(stderr(&out).contains("asked again"), "{}", stderr(&out));
+    let shown = stdout(&cli(&d, &["run", "status", run]));
+    let (_, asked) = shown.split_once("--job eu --asked ").unwrap();
+    let asked = asked.lines().next().unwrap();
+    let out = cli(
+        &d,
+        &["run", "approve", run, "--job", "eu", "--asked", asked],
+    );
+    assert_eq!(
+        (code(&out), stdout(&out).as_str()),
+        (0, "eu: approved: Deploy?\n")
+    );
+    let out = cli(&d, &["run", "refuse", run, "--reason", "not today"]);
+    assert_eq!(
+        (code(&out), stdout(&out).as_str()),
+        (0, "us: refused: Deploy?\n")
+    );
+    let out = cli(&d, &["run", "approve", run]);
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
+    let shown = stdout(&cli(&d, &["run", "status", run]));
+    assert!(
+        shown.contains(": not today") && shown.contains("approved by "),
+        "{shown}"
+    );
+
+    // What it asks now may not be what somebody has in mind.
+    let out = cli(&d, &["job", "rerun", us]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let out = cli(&d, &["run", "approve", run]);
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
+    let told = stderr(&out);
+    assert!(told.contains("asked more than once"), "{told}");
+    let (_, asked) = told.split_once("--asked ").unwrap();
+    let asked: String = asked.chars().take_while(char::is_ascii_digit).collect();
+    let out = cli(&d, &["run", "approve", run, "--asked", &asked]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+}
+
+#[test]
 fn pipeline_explain_json_failures_are_one_error_document_on_stderr() {
     let dir = tempfile::tempdir().unwrap();
     let bad = dir.path().join("bad.yml");

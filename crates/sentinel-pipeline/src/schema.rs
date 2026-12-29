@@ -49,6 +49,10 @@ pub const MAX_MATRIX_VALUE_BYTES: usize = 64;
 /// The services one job may have beside it, and how long one may take to answer its health check.
 pub const MAX_SERVICES: usize = 8;
 pub const MAX_SERVICE_ARGUMENTS: usize = 64;
+/// What a job may ask before it goes on, and how long it waits for the answer.
+pub const MAX_ASK_BYTES: usize = 200;
+pub const DEFAULT_APPROVAL_SECS: u64 = 7 * 24 * 60 * 60;
+pub const MAX_APPROVAL_SECS: u64 = 30 * 24 * 60 * 60;
 pub const MAX_SERVICE_SECS: u64 = 10 * 60;
 pub const DEFAULT_SERVICE_SECS: u64 = 60;
 pub const MAX_REUSE_INPUTS: usize = 16;
@@ -199,6 +203,9 @@ pub struct Job {
     /// A failure of the job does not fail the run. Kept as `locks` are: only the store reads it.
     #[serde(skip)]
     pub may_fail: bool,
+    /// Somebody has to let the job go on before it is queued. Kept as `locks` are: only the store reads it.
+    #[serde(skip)]
+    pub approval: Option<Approval>,
     /// The job has a Docker engine of its own. It then runs in a microVM: `runs_on` says so whatever the document did.
     pub docker: bool,
     /// Values never appear in YAML; the worker injects a secret only if the repository was granted it.
@@ -224,6 +231,33 @@ pub struct Job {
     pub reuse: Option<Reuse>,
     /// Containers that run beside the job, reached by name. A job with any states container isolation.
     pub services: Vec<Service>,
+}
+
+/// The question a job waits on until a person answers it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Approval {
+    pub ask: String,
+    pub by: Approvers,
+    /// Whoever caused the run may not answer.
+    pub not_author: bool,
+    /// How long it may stay without an answer before the job ends.
+    pub timeout_secs: u64,
+}
+
+/// Who may answer: everybody who may run the repository's jobs, or of those only the organization's administrators.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Approvers {
+    Members,
+    Admins,
+}
+
+impl Approvers {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Members => "members",
+            Self::Admins => "admins",
+        }
+    }
 }
 
 /// A server a job needs while it runs, such as a database, in a container of its own.
@@ -940,11 +974,12 @@ pub fn parse_duration_secs(s: &str) -> Option<u64> {
                 num = num.checked_mul(10)?.checked_add((c - b'0') as u64)?;
                 have_digit = true;
             }
-            b's' | b'm' | b'h' if have_digit => {
+            b's' | b'm' | b'h' | b'd' if have_digit => {
                 let mult = match c {
                     b's' => 1,
                     b'm' => 60,
-                    _ => 3600,
+                    b'h' => 3600,
+                    _ => 86400,
                 };
                 total = total.checked_add(num.checked_mul(mult)?)?;
                 num = 0;
@@ -1367,6 +1402,64 @@ fn valid_host_label(s: &str) -> bool {
         && edge(s.as_bytes().last())
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn approval(path: &str, node: &Node) -> Result<Approval> {
+    let mut map = Map::new(path, node)?;
+    let ask_path = map.child("ask");
+    let ask = map
+        .take("ask")
+        .ok_or_else(|| err(&ask_path, SchemaErrorKind::Missing))
+        .and_then(|n| expect_str(&ask_path, n, MAX_ASK_BYTES))?
+        .trim();
+    let ask = Some(ask)
+        .filter(|ask| !ask.contains(char::is_control))
+        .and_then(|ask| sentinel_core::text::line(ask, MAX_ASK_BYTES))
+        .ok_or_else(|| {
+            err(
+                &ask_path,
+                SchemaErrorKind::Invalid("expected one line that asks whether to go on".into()),
+            )
+        })?;
+    let by = match map.take("by") {
+        None => Approvers::Admins,
+        Some(n) => match expect_str(&map.child("by"), n, 16)? {
+            "members" => Approvers::Members,
+            "admins" => Approvers::Admins,
+            _ => {
+                return Err(err(
+                    &map.child("by"),
+                    SchemaErrorKind::Invalid("expected members or admins".into()),
+                ));
+            }
+        },
+    };
+    let not_author = match map.take("not_author") {
+        None => false,
+        Some(n) => expect_bool(&map.child("not_author"), n)?,
+    };
+    let timeout_secs = match map.take("timeout") {
+        None => DEFAULT_APPROVAL_SECS,
+        Some(n) => expect_str(&map.child("timeout"), n, 32)
+            .ok()
+            .and_then(parse_duration_secs)
+            .filter(|secs| (1..=MAX_APPROVAL_SECS).contains(secs))
+            .ok_or_else(|| {
+                err(
+                    &map.child("timeout"),
+                    SchemaErrorKind::Invalid(
+                        "expected a duration such as 12h or 7d, at most 30d".into(),
+                    ),
+                )
+            })?,
+    };
+    map.finish()?;
+    Ok(Approval {
+        ask,
+        by,
+        not_author,
+        timeout_secs,
+    })
 }
 
 fn services(path: &str, node: &Node) -> Result<Vec<Service>> {
@@ -2363,6 +2456,10 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
         None => false,
         Some(n) => expect_bool(&map.child("may_fail"), n)?,
     };
+    let approval = match map.take("approval") {
+        None => None,
+        Some(n) => Some(approval(&map.child("approval"), n)?),
+    };
     let docker = match map.take("docker") {
         None => false,
         Some(n) => expect_bool(&map.child("docker"), n)?,
@@ -2607,6 +2704,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
             locks,
             repeatable,
             may_fail,
+            approval,
             docker,
             secrets,
             registry_auth,
@@ -3453,7 +3551,7 @@ mod tests {
         assert_eq!(parse_duration_secs("90s"), Some(90));
         assert_eq!(parse_duration_secs("20"), None);
         assert_eq!(parse_duration_secs("m"), None);
-        assert_eq!(parse_duration_secs("1d"), None);
+        assert_eq!(parse_duration_secs("1d"), Some(86_400));
         assert_eq!(parse_duration_secs(""), None);
         assert_eq!(parse_bytes("8GiB"), Some(8 << 30));
         assert_eq!(parse_bytes("512MiB"), Some(512 << 20));

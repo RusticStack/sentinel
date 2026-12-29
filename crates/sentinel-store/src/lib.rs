@@ -1,6 +1,7 @@
 //! The controller's metadata: SQLite in WAL mode, one thread that owns the only write connection and a small pool of
 //! read-only connections.
 
+pub mod approvals;
 pub mod artifacts;
 pub mod auth;
 pub mod auto_join;

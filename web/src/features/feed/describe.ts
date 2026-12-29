@@ -1,5 +1,5 @@
 import type { RunSummary } from "@/api/types.ts";
-import { isFailure } from "../../lib/states.ts";
+import { isFailure, isMoving } from "../../lib/states.ts";
 import { refName } from "../../lib/format.ts";
 import { logHref } from "../../lib/routes.ts";
 import { reasonLine } from "../runs/failures.ts";
@@ -14,11 +14,15 @@ export const refOf = ({ pr, ref }: Pick<Row, "pr" | "ref">) => (pr !== null ? `#
 
 export const isUnderWay = ({ state }: Pick<Row, "state">) => state === "active" || state === "pending";
 
+/** It goes on only once somebody has approved a job of it. */
+export const restsOnApproval = ({ waits_for_approval, jobs }: Pick<Row, "waits_for_approval" | "jobs">) => waits_for_approval && jobs !== undefined && !jobs.some(([, state]) => isMoving(state));
+
 const listed = (names: string[]) => (names.length > 3 ? `${names.slice(0, 2).join(", ")} and ${names.length - 2} more` : names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0]);
 
 /** The line under the title of a run that did not simply pass or runs: why, as far as the controller knows. */
 export function noteOf(run: Row, wait: string | undefined): string | null {
   const jobs = run.jobs ?? [];
+  if (run.waits_for_approval) return "Waits for approval";
   if (run.state === "pending") return wait ?? null;
   if (run.state === "canceled") {
     const begun = jobs.filter(([, state, , start]) => state === "canceled" && start !== null).map(([name]) => name);

@@ -6,7 +6,8 @@ use std::{
 use serde_json::{Map, Value, json};
 
 use super::{
-    List, PAGE, Paging, busy_backoff, jobs_text, parse_duration, passed, segment, tenant, text,
+    List, PAGE, Paging, busy_backoff, jobs_and_stakes_text, jobs_text, parse_duration, passed,
+    segment, tenant, text,
 };
 use crate::client::{self, Client, Error, Exit, Output};
 
@@ -80,12 +81,23 @@ pub(super) fn dispatch(client: &Client, output: Output, args: &Dispatch) -> Resu
 pub(super) fn status(client: &Client, output: Output, run: &str) -> Result<(), Error> {
     let run = segment("run", run)?;
     let view = client.get(&format!("/api/v1/runs/{run}"))?;
+    let asks = view["jobs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|job| job["approval"]["state"] == "waiting");
+    // Listed only for who may answer.
+    let open = if asks && output == Output::Text {
+        Some(client.get(&format!("/api/v1/approvals?run={run}"))?)
+    } else {
+        None
+    };
     client::emit(output, &view, || {
         format!(
             "{} {}\n{}{}",
             text(&view, "id"),
             text(&view, "state"),
-            jobs_text(&view),
+            jobs_and_stakes_text(&view, open.as_ref()),
             on_github_text(&view)
         )
     });
@@ -208,6 +220,74 @@ pub(super) fn cancel(client: &Client, output: Output, run: &str) -> Result<(), E
     let result = client.post(&format!("/api/v1/runs/{run}/cancel"), &json!({}), None)?;
     client::emit(output, &result, || {
         format!("{run}: cancellation recorded\n")
+    });
+    Ok(())
+}
+
+/// Approves the waiting job of a run, or refuses it when a reason is given.
+pub(super) fn answer(
+    client: &Client,
+    output: Output,
+    run: &str,
+    job: Option<&str>,
+    asked: Option<i64>,
+    refusal: Option<&str>,
+) -> Result<(), Error> {
+    let run = segment("run", run)?;
+    let view = client.get(&format!("/api/v1/runs/{run}"))?;
+    let waiting: Vec<&Value> = view["jobs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|one| one["approval"]["state"] == "waiting")
+        .filter(|one| job.is_none_or(|name| text(one, "name") == name))
+        .collect();
+    let [chosen] = waiting[..] else {
+        if waiting.is_empty() {
+            return Err(Error::usage(match job {
+                Some(name) => format!("job {name} of run {run} does not wait for an approval"),
+                None => format!("no job of run {run} waits for an approval"),
+            }));
+        }
+        let names: Vec<&str> = waiting.iter().map(|one| text(one, "name")).collect();
+        return Err(Error::usage(format!(
+            "several jobs wait for an approval; name one with --job: {}",
+            names.join(", ")
+        )));
+    };
+    let id = segment("job", text(chosen, "id"))?;
+    let approval = &chosen["approval"];
+    if refusal.is_none() && asked.is_none() && approval["asked_again"] == true {
+        return Err(Error::usage(format!(
+            "job {name} has asked more than once; read what it asks now with `sentinel run status {run}` and approve that with --job {name} --asked {}",
+            approval["asked_ms"],
+            name = text(chosen, "name"),
+        )));
+    }
+    let asked = asked.map_or_else(|| approval["asked_ms"].clone(), Value::from);
+    let result = match refusal {
+        None => client.post(
+            &format!("/api/v1/jobs/{id}/approve"),
+            &json!({ "asked_ms": asked }),
+            None,
+        )?,
+        Some(reason) => client.post(
+            &format!("/api/v1/jobs/{id}/refuse"),
+            &json!({ "asked_ms": asked, "reason": reason }),
+            None,
+        )?,
+    };
+    client::emit(output, &result, || {
+        format!(
+            "{}: {}: {}\n",
+            text(chosen, "name"),
+            if refusal.is_some() {
+                "refused"
+            } else {
+                "approved"
+            },
+            text(approval, "ask")
+        )
     });
     Ok(())
 }

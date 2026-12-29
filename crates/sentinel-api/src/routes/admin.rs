@@ -1460,6 +1460,8 @@ fn tenant_audit(state: &State, request: &Request, slug: &str, query: &str) -> Ro
                     operations::Action::CancelRun => "cancel_run",
                     operations::Action::CancelJob => "cancel_job",
                     operations::Action::RerunJob => "rerun_job",
+                    operations::Action::ApproveJob => "approve_job",
+                    operations::Action::RefuseJob => "refuse_job",
                 },
                 "target": target,
                 "actor": actor.map(|u| u.to_string()),

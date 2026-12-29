@@ -115,7 +115,7 @@ Deliveries are handled oldest first, eight at a time, at most two of one tenant 
 
 **Faults.** When a Git server or GitHub does not answer, the delivery is tried again with growing pauses, eight times, and then fails as `resolution_attempts`. For an image registry that does not answer or limits requests it waits up to 6 hours ([images](pipeline-schema.md#images)); a schedule does too, until its next occurrence takes over. `detail` says what it waits for, `next_attempt_ms` when it is looked at again.
 
-**Several pipelines.** Each [named pipeline](pipeline-schema.md#named-pipelines) that wants the event gets its own run. If some cannot run, the others do; the delivery is dispatched with the reason `pipelines_refused` and one failed check names those that were refused.
+**Several pipelines.** Each [named pipeline](pipeline-schema.md#named-pipelines) that wants the event gets its own run. If some cannot run, the others do; the delivery is dispatched with the reason `pipelines_refused` and each of those that were refused has a failed check.
 
 ### What a job does with its token
 

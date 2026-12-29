@@ -104,6 +104,29 @@ pub enum RunCommand {
     },
     /// Record cancellation for a run
     Cancel { run: String },
+    /// Let a job go on that waits for an approval
+    Approve {
+        run: String,
+        /// Which job, when several of the run wait
+        #[arg(long, value_name = "NAME")]
+        job: Option<String>,
+        /// Which question, as `run status` shows it. Needed once the job has asked more than once
+        #[arg(long, value_name = "MS")]
+        asked: Option<i64>,
+    },
+    /// Refuse a job that waits for an approval: it ends canceled
+    Refuse {
+        run: String,
+        /// Which job, when several of the run wait
+        #[arg(long, value_name = "NAME")]
+        job: Option<String>,
+        /// Only the question asked then, as `run status` shows it. Without it, what the job asks now
+        #[arg(long, value_name = "MS")]
+        asked: Option<i64>,
+        /// Why; everybody who may see the run reads it
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+    },
     /// Wait until a run finishes: exit 0 passed, 8 not passed, 7 deadline
     Wait {
         run: String,
@@ -452,6 +475,15 @@ pub enum SecretCommand {
         #[arg(long, value_name = "SLUG")]
         tenant: Option<String>,
     },
+    /// Give a secret only to jobs that somebody approved, whatever their pipeline says
+    Approval {
+        name: String,
+        /// Whose approval a job needs; not-author is an administrator who did not cause the run
+        #[arg(value_enum)]
+        by: SecretApproval,
+        #[command(flatten)]
+        scope: SecretScopeArgs,
+    },
     /// Permanently revoke one version; the current version number is unchanged
     RevokeVersion {
         name: String,
@@ -461,6 +493,13 @@ pub enum SecretCommand {
         #[command(flatten)]
         scope: SecretScopeArgs,
     },
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum SecretApproval {
+    None,
+    Admins,
+    NotAuthor,
 }
 
 #[derive(Args, Clone, Debug, Default)]
@@ -523,6 +562,15 @@ pub fn run(invocation: Invocation) -> Result<(), client::Error> {
                     runs::summary(&client, output, &run, job.as_deref())
                 }
                 RunCommand::Cancel { run } => runs::cancel(&client, output, &run),
+                RunCommand::Approve { run, job, asked } => {
+                    runs::answer(&client, output, &run, job.as_deref(), asked, None)
+                }
+                RunCommand::Refuse {
+                    run,
+                    job,
+                    asked,
+                    reason,
+                } => runs::answer(&client, output, &run, job.as_deref(), asked, Some(&reason)),
                 RunCommand::Wait { run, timeout } => {
                     runs::wait(&client, output, &run, timeout.as_deref())
                 }
@@ -758,6 +806,11 @@ impl List {
 
 /// The jobs of a run, one a line, and below a job what would have kept it from failing.
 pub fn jobs_text(run: &Value) -> String {
+    jobs_and_stakes_text(run, None)
+}
+
+/// The same, and below a question what an approval lets go, from what `GET /approvals` lists for the run.
+fn jobs_and_stakes_text(run: &Value, open: Option<&Value>) -> String {
     let mut out = String::new();
     for job in run["jobs"].as_array().into_iter().flatten() {
         out.push_str(&format!(
@@ -778,6 +831,56 @@ pub fn jobs_text(run: &Value) -> String {
                 text(before, "failure_class"),
                 text(before, "attempt")
             ));
+        }
+        let approval = &job["approval"];
+        let by = match approval["answered_by"]["display_name"].as_str() {
+            Some(name) => format!(" by {name}"),
+            None => String::new(),
+        };
+        match text(approval, "state") {
+            "waiting" => {
+                out.push_str(&format!(
+                    "    waits for an approval: {}\n",
+                    text(approval, "ask")
+                ));
+                let one = open
+                    .and_then(|open| open["approvals"].as_array())
+                    .into_iter()
+                    .flatten()
+                    .find(|one| one["job"]["id"] == job["id"]);
+                for secret in one
+                    .iter()
+                    .flat_map(|one| one["secrets"].as_array())
+                    .flatten()
+                {
+                    out.push_str(&format!(
+                        "    approved, it gets the secret {}, which other jobs do not get\n",
+                        text(secret, "name")
+                    ));
+                }
+                for input in one
+                    .iter()
+                    .flat_map(|one| one["inputs"].as_array())
+                    .flatten()
+                {
+                    out.push_str(&format!(
+                        "    input {} = {}\n",
+                        text(input, "name"),
+                        text(input, "value")
+                    ));
+                }
+                out.push_str(&format!(
+                    "    to answer: --job {} --asked {}\n",
+                    text(job, "name"),
+                    approval["asked_ms"]
+                ));
+            }
+            "approved" => out.push_str(&format!("    approved{by}\n")),
+            "refused" => {
+                out.push_str(&format!("    refused{by}: {}\n", text(approval, "reason")));
+            }
+            "expired" => out.push_str("    nobody approved it in time\n"),
+            _ => {}
         }
         if let Some(hint) = job["failure"]["hint"].as_str() {
             out.push_str(&format!("    {hint}\n"));
@@ -807,6 +910,27 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 3, "{text}");
         assert_eq!(lines[1], "    This job had no network.");
+    }
+
+    #[test]
+    fn beside_a_question_stands_what_an_approval_lets_go() {
+        let approval = serde_json::json!({ "state": "waiting", "ask": "Deploy?", "asked_ms": 7 });
+        let run = serde_json::json!({ "jobs": [
+            { "id": "job_1", "name": "eu", "state": "blocked", "approval": approval },
+            { "id": "job_2", "name": "us", "state": "blocked", "approval": approval },
+        ] });
+        let open = serde_json::json!({ "approvals": [{
+            "job": { "id": "job_2", "name": "us" },
+            "secrets": [{ "name": "DEPLOY_KEY", "approval": "admins" }],
+            "inputs": [{ "name": "target", "value": "x" }],
+        }] });
+        let text = jobs_and_stakes_text(&run, Some(&open));
+        let (eu, us) = text.split_once("--job eu --asked 7\n").unwrap();
+        assert!(
+            !eu.contains("DEPLOY_KEY") && !eu.contains("target"),
+            "{text}"
+        );
+        assert!(us.contains("the secret DEPLOY_KEY") && us.contains("input target = x"));
     }
 
     #[test]

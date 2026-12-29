@@ -76,21 +76,8 @@ impl About {
     }
 }
 
-/// The first line of a text, cut to length, without the characters that would move or reorder what is shown around it.
 fn line(value: Option<&Value>, max_chars: usize) -> Option<String> {
-    let text: String = value?
-        .as_str()?
-        .trim_start()
-        .lines()
-        .next()?
-        .trim_end()
-        .chars()
-        .filter(|c| {
-            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
-        .take(max_chars)
-        .collect();
-    (!text.is_empty()).then_some(text)
+    sentinel_core::text::line(value?.as_str()?, max_chars)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,6 +149,8 @@ pub struct PullRequest {
     pub merge_sha: Option<String>,
     /// An `edited` event says the base branch is another one, not only the title or the text.
     pub retargeted: bool,
+    /// When the pull request last changed, in milliseconds. Events do not arrive in the order they happened.
+    pub updated_ms: Option<i64>,
     pub about: About,
 }
 
@@ -240,6 +229,10 @@ pub fn parse_pull_request(body: &[u8]) -> Result<PullRequest> {
         base_ref: text(base, "ref", 512)?,
         base_sha: text(base, "sha", 64)?,
         merge_sha,
+        updated_ms: pull
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .and_then(crate::app::unix_ms),
         retargeted: object
             .get("changes")
             .and_then(|changes| changes.get("base"))

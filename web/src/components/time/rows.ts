@@ -92,6 +92,10 @@ function skipped({ skip_reason }: Job, held: string[]): string {
 /** Why a job has not begun, or never will. */
 export function noteOf(job: Job, bar: Bar, run: Run, pipeline: Pipeline | null): string | null {
   if (bar.start !== null) return null;
+  const asked = job.approval?.state;
+  if (asked === "waiting") return "Waits for approval";
+  if (asked === "refused") return `Refused by ${job.approval?.answered_by?.display_name ?? "somebody whose account is gone"}`;
+  if (asked === "expired") return "Nobody approved it in time";
   const held = heldBy(job, run, pipeline);
   if (job.state === "blocked") return held.length ? `Waits for ${listed(held)}` : "Waits for other jobs";
   if (job.state === "skipped") return skipped(job, held);

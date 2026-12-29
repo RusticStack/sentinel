@@ -41,6 +41,8 @@ impl Machines {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WaitReason {
     Dependency,
+    /// Somebody has to let it go on.
+    Approval,
     Policy(&'static str),
     /// The organization's jobs reach no worker at all, through this many pools.
     NoWorker {
@@ -201,6 +203,7 @@ impl WaitReason {
     pub fn public_text(&self) -> String {
         match self {
             Self::Dependency => "other jobs of the run have to end first".into(),
+            Self::Approval => "somebody has to approve it".into(),
             Self::Policy("condition") => "its condition is decided when the run goes on".into(),
             Self::Policy("cancel requested") => "it is being canceled".into(),
             Self::Policy("image unresolved") => "its image is being looked up".into(),

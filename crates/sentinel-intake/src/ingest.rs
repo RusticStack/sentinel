@@ -340,6 +340,7 @@ fn pull_request(
         base_ref: &pr.base_ref,
         base_sha: &pr.base_sha,
         merge_sha: pr.merge_sha.as_deref(),
+        updated: pr.updated_ms.map(UnixMillis),
     };
     accept(
         store,
@@ -542,6 +543,7 @@ fn accept(
         base_ref: pr.base_ref.to_owned(),
         base_sha: pr.base_sha.to_owned(),
         merge_sha: pr.merge_sha.map(str::to_owned),
+        updated: pr.updated,
     });
     let accepted = store.writer().write(move |tx| {
         let merge_terms = merge.as_ref().map(|merge| intake::MergeTerms {
@@ -563,6 +565,7 @@ fn accept(
             base_ref: &pr.base_ref,
             base_sha: &pr.base_sha,
             merge_sha: pr.merge_sha.as_deref(),
+            updated: pr.updated,
         });
         let delivery = intake::NewDelivery {
             authentication: delivery.authentication,
@@ -616,6 +619,7 @@ struct OwnedPr {
     base_ref: String,
     base_sha: String,
     merge_sha: Option<String>,
+    updated: Option<UnixMillis>,
 }
 
 struct OwnedMerge {

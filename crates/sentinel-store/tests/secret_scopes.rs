@@ -614,6 +614,92 @@ fn a_deleted_name_is_set_again_with_the_next_version_and_no_old_access() {
 }
 
 #[test]
+fn who_must_approve_is_kept_by_the_secret_and_only_an_administrator_asks_for_less() {
+    use secrets::Guard;
+    let s = scoped();
+    let admin = principal(s.admin, P::ALL);
+    let writer = principal(s.writer, P::WRITE_SECRETS);
+    let own = Scope::Repo(s.repo_a);
+    let with = |authority: Authority, guard: Guard| {
+        s.store
+            .writer()
+            .write(move |tx| secrets::require_approval(tx, &authority, own, "OWN", guard, NOW))
+            .map(|meta| meta.guard)
+    };
+    let ask = |principal: Principal, guard: Guard| {
+        let stepped_up = true;
+        with(
+            Authority::Credential {
+                principal,
+                stepped_up,
+            },
+            guard,
+        )
+    };
+    assert!(matches!(ask(writer, Guard::Admins), Err(Error::NotFound)));
+    put_as(&s, writer, own, "OWN").unwrap();
+    for guard in [Guard::Admins, Guard::NotAuthor, Guard::NotAuthor] {
+        assert_eq!(ask(writer, guard).unwrap(), guard);
+    }
+    for less in [Guard::Admins, Guard::None] {
+        assert!(matches!(ask(writer, less), Err(Error::Forbidden)));
+    }
+    let put = |expected| {
+        put_with(
+            &s.store,
+            s.key.clone(),
+            writer,
+            own,
+            "OWN",
+            expected,
+            b"next",
+        )
+        .unwrap()
+    };
+    assert_eq!(put(1).guard, Guard::NotAuthor, "a new value keeps the rule");
+    for less in [Guard::Admins, Guard::None] {
+        assert_matches!(
+            with(Authority::credential(admin), less),
+            Err(Error::StepUpRequired)
+        );
+    }
+    assert_eq!(ask(admin, Guard::None).unwrap(), Guard::None);
+    let more = with(Authority::credential(writer), Guard::Admins);
+    assert_eq!(more.unwrap(), Guard::Admins);
+    s.store
+        .writer()
+        .write(move |tx| secrets::delete(tx, writer, own, "OWN", 2, NOW))
+        .unwrap();
+    assert!(matches!(ask(admin, Guard::None), Err(Error::NotFound)));
+    assert_eq!(put(0).guard, Guard::None, "it is another secret");
+    let said = s
+        .store
+        .read(|c| secrets::describe(c, admin, own, "OWN"))
+        .unwrap();
+    assert_eq!(said.guard, Guard::None);
+    let actions: Vec<String> = s
+        .store
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT action FROM secret_audit WHERE action LIKE 'approval-%' ORDER BY seq",
+            )?;
+            Ok(stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?)
+        })
+        .unwrap();
+    assert_eq!(
+        actions,
+        [
+            "approval-admins",
+            "approval-not-author",
+            "approval-none",
+            "approval-admins"
+        ]
+    );
+}
+
+#[test]
 fn a_secret_for_all_repositories_reaches_those_added_later_and_no_other_organization() {
     let s = scoped();
     let admin = principal(s.admin, P::ALL);

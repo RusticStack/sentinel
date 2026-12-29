@@ -482,7 +482,7 @@ impl Fixture {
             .writer()
             .write(move |tx| {
                 let terms = PrTerms {
-                    number: 7,
+                    number: if id.contains("twin") { 8 } else { 7 },
                     action,
                     draft: false,
                     head_ref: "feature",
@@ -491,6 +491,7 @@ impl Fixture {
                     base_ref: "main",
                     base_sha: &base_sha,
                     merge_sha: merge.as_deref(),
+                    updated: None,
                 };
                 intake::accept(
                     tx,
@@ -1382,6 +1383,30 @@ fn a_private_image_is_resolved_with_the_job_s_credential_however_the_event_came(
         .unwrap();
     let one = ("use".to_owned(), "ok".to_owned(), true);
     assert_eq!(used, [one.clone(), one]);
+
+    f.store
+        .writer()
+        .write(move |tx| {
+            use sentinel_store::secrets::{self, Guard, Scope};
+            let principal = Principal::new(owner, Permissions::ALL, None, None);
+            let (scope, now) = (Scope::Repo(repo), UnixMillis::now());
+            let owner = sentinel_store::auth::Authority::credential(principal);
+            secrets::require_approval(tx, &owner, scope, "REGISTRY", Guard::Admins, now)
+        })
+        .unwrap();
+    let outcome = format!("{:?}", resolve("signed-2", 2, true));
+    assert!(
+        outcome.contains("REGISTRY is given only to a job that was approved"),
+        "{outcome}"
+    );
+    let uses: i64 = f
+        .store
+        .read(|c| {
+            let sql = "SELECT COUNT(*) FROM secret_audit WHERE action = 'use'";
+            Ok(c.query_row(sql, [], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(uses, 2, "it was not read");
 }
 
 #[test]
@@ -1559,7 +1584,7 @@ impl Fetch for FakeFetch {
         &self,
         request: sentinel_intake::resolve::MergeRequest<'_>,
     ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
-        assert_eq!(request.merge_ref, "refs/pull/7/merge");
+        assert_matches!(request.merge_ref, "refs/pull/7/merge" | "refs/pull/8/merge");
         assert_eq!(request.head, self.head, "the merge's required parent");
         assert_eq!(
             request.base,
@@ -2044,6 +2069,7 @@ fn a_generic_binding_without_an_app_association_cannot_claim_a_pull_request() {
                 base_ref: "main",
                 base_sha: &base_sha,
                 merge_sha: Some(&merge),
+                updated: None,
             };
             intake::accept(
                 tx,
@@ -3094,4 +3120,24 @@ fn what_a_job_pushes_starts_no_run_when_polling_finds_it() {
         }
     );
     assert_eq!(f.runs(), 0);
+}
+
+/// Two pull requests can have one head and one base. Each has a merge and a verdict of its own.
+#[test]
+fn a_second_pull_request_of_the_same_commit_and_base_is_no_duplicate() {
+    prerequisites();
+    let f = fixture();
+    for id in ["first", "twin"] {
+        let fetch = Arc::new(FakeFetch {
+            pipeline: pipeline("[pull_request]"),
+            merge: "e".repeat(40),
+            head: "c".repeat(40),
+            base: None,
+        });
+        let (resolver, _stub) = app_resolver(&f, id, fetch);
+        let accepted = f.accept_pr_as(id, "opened", GITHUB_REPO_ID, None);
+        let _ = f.validate(accepted);
+        f.resolve_with(&resolver, accepted);
+    }
+    assert_eq!(f.runs(), 2);
 }

@@ -153,18 +153,30 @@ fn create_run_for(
     repo: RepoId,
     about: Option<Option<u64>>,
 ) -> (RunId, Vec<JobId>) {
-    let before: i64 = f
-        .conn
-        .query_row("SELECT count(*) FROM runs", [], |r| r.get(0))
-        .unwrap();
-    let run = RunId::new();
     let remote = sources::metadata_trusted(&f.conn, repo)
         .unwrap()
         .binding
         .remote;
-    let spec = spec(&remote);
+    create_run_of(f, repo, about, &spec(&remote))
+}
+
+fn create_run_of(
+    f: &mut Fixture,
+    repo: RepoId,
+    about: Option<Option<u64>>,
+    spec: &RunSpec,
+) -> (RunId, Vec<JobId>) {
+    let before: i64 = f
+        .conn
+        .query_row(
+            "SELECT (SELECT count(*) FROM runs) + (SELECT count(*) FROM webhook_deliveries)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let run = RunId::new();
     let tx = f.conn.transaction().unwrap();
-    let jobs = runs::create_run(&tx, f.tenant, repo, run, &spec, NOW).unwrap();
+    let jobs = runs::create_run(&tx, f.tenant, repo, run, spec, NOW).unwrap();
     if let Some(pull) = about {
         provenance::insert(
             &tx,
@@ -275,6 +287,7 @@ fn accept_pull_as(
             base_ref: "main",
             base_sha: SHA_A,
             merge_sha: Some(&merge),
+            updated: Some(at),
         }),
         at,
     )
@@ -1104,13 +1117,12 @@ fn a_job_with_the_name_of_the_runs_check_shares_its_verdict() {
     assert_eq!(job.conclusion, None, "{job:?}");
 }
 
-/// A tag can be pushed as often as somebody likes.
 #[test]
-fn a_commit_with_more_runs_than_are_looked_at_is_not_let_through() {
+fn a_commit_with_more_sources_than_are_told_apart_is_not_let_through() {
     let mut f = fixture();
     let repo = f.repo;
     let (run, jobs) = create_run_for(&mut f, repo, Some(None));
-    for number in 1..=256 {
+    for number in 1..=32 {
         create_run_for(&mut f, repo, Some(Some(number)));
     }
     finish(&mut f, jobs[0], 1, Event::Passed);
@@ -1121,6 +1133,253 @@ fn a_commit_with_more_runs_than_are_looked_at_is_not_let_through() {
         "{}",
         shown.summary
     );
+}
+
+/// One pull request can have any number of events, and a stranger can send them from a fork.
+#[test]
+fn neither_forks_nor_one_pull_request_over_and_over_fill_a_commit() {
+    let mut f = fixture();
+    let mut hub = Hub::default();
+    let repo = f.repo;
+    for n in 1..=300 {
+        let number = 100 + u64::try_from(n).unwrap();
+        pull_event(
+            &mut f,
+            &format!("fork{n}"),
+            "opened",
+            number,
+            n,
+            Ignored("fork_pr"),
+        );
+    }
+    let checks = checks::due(&f.conn, UnixMillis(i64::MAX), 1000).unwrap();
+    assert_eq!(checks.publications.len(), 1, "one for all of them");
+    for _ in 0..60 {
+        create_run_for(&mut f, repo, Some(Some(7)));
+    }
+    let (_, pull) = create_run_for(&mut f, repo, Some(Some(7)));
+    finish(&mut f, pull[0], 1, Event::Passed);
+    let (_, push) = create_run_for(&mut f, repo, Some(None));
+    finish(&mut f, push[0], 1, Event::Passed);
+    while !checks::due(&f.conn, UnixMillis(i64::MAX), 100)
+        .unwrap()
+        .publications
+        .is_empty()
+    {
+        hub.deliver(&mut f, BUILD);
+    }
+    assert_eq!(hub.deliver(&mut f, BUILD), (true, true));
+}
+
+use intake::Resolution::{Failed, Ignored};
+
+/// An event of a pull request that starts no run. `at` is when it happened.
+fn pull_event(
+    f: &mut Fixture,
+    id: &str,
+    action: &str,
+    number: u64,
+    at: i64,
+    resolution: intake::Resolution,
+) -> DeliveryId {
+    let delivery = accept_pull_as(f, id, action, number, SHA_B, UnixMillis(NOW.0 + at));
+    settle(f, delivery, resolution);
+    delivery
+}
+
+fn green_push_red_pull(f: &mut Fixture, hub: &mut Hub) {
+    let repo = f.repo;
+    let (_, push) = create_run_for(f, repo, Some(None));
+    finish(f, push[0], 1, Event::Passed);
+    let (_, pull) = create_run_for(f, repo, Some(Some(7)));
+    finish(f, pull[0], 1, FAILED);
+    assert_eq!(hub.deliver(f, BUILD), (false, false));
+}
+
+#[test]
+fn another_pull_request_of_the_commit_keeps_it_red_when_the_first_is_closed() {
+    let mut f = fixture();
+    let mut hub = Hub::default();
+    let repo = f.repo;
+    green_push_red_pull(&mut f, &mut hub);
+    let (_, twin) = create_run_for(&mut f, repo, Some(Some(8)));
+    finish(&mut f, twin[0], 1, FAILED);
+    pull_event(&mut f, "closed", "closed", 7, 11, Ignored("pr_closed"));
+    assert_eq!(hub.deliver(&mut f, BUILD), (false, false));
+}
+
+#[test]
+fn a_pull_request_that_comes_back_to_a_commit_counts_there_again() {
+    let mut f = fixture();
+    let mut hub = Hub::default();
+    green_push_red_pull(&mut f, &mut hub);
+    pull_event(&mut f, "closed", "closed", 7, 11, Ignored("pr_closed"));
+    assert_eq!(hub.deliver(&mut f, BUILD), (true, true));
+    // Opened again elsewhere, and pushed back.
+    pull_event(&mut f, "back", "synchronize", 7, 12, Ignored("duplicate"));
+    assert_eq!(hub.deliver(&mut f, BUILD), (false, false));
+}
+
+/// "Troubleshooting webhooks": "GitHub may deliver webhooks in a different order than the order in which the events took
+/// place", and "you should use the timestamps that are included in the delivery payload".
+#[test]
+fn a_closing_that_is_told_after_the_reopening_does_not_hide_a_failure() {
+    let mut f = fixture();
+    let mut hub = Hub::default();
+    green_push_red_pull(&mut f, &mut hub);
+    pull_event(&mut f, "again", "reopened", 7, 12, Ignored("duplicate"));
+    for (id, at) in [("closed", 11), ("same-second", 12)] {
+        pull_event(&mut f, id, "closed", 7, at, Ignored("pr_closed"));
+        assert_eq!(hub.deliver(&mut f, BUILD), (false, false), "{id}");
+    }
+}
+
+#[test]
+fn an_event_that_could_not_run_counts_for_every_name_of_the_commit() {
+    for (resolution, id) in [
+        (Failed("pipeline_invalid"), "invalid"),
+        (Ignored("merge_unavailable"), "conflict"),
+        (Ignored("pull_request_dropped"), "dropped"),
+    ] {
+        let mut f = fixture();
+        let mut hub = Hub::default();
+        let repo = f.repo;
+        let (_, push) = create_run_for(&mut f, repo, Some(None));
+        finish(&mut f, push[0], 1, Event::Passed);
+        // The pull request passed before its base branch changed.
+        let (_, pull) = create_run_for(&mut f, repo, Some(Some(7)));
+        finish(&mut f, pull[0], 1, Event::Passed);
+        assert_eq!(hub.deliver(&mut f, BUILD), (true, true));
+        pull_event(&mut f, id, "edited", 7, 10, resolution);
+        let ci = hub.deliver(&mut f, checks::AGGREGATE_NAME);
+        assert_eq!(ci, (false, false), "{id}");
+        assert_eq!(hub.deliver(&mut f, BUILD), (false, false), "{id}");
+        pull_event(&mut f, "closed", "closed", 7, 11, Ignored("pr_closed"));
+        assert_eq!(hub.deliver(&mut f, BUILD), (true, true), "{id}");
+    }
+}
+
+#[test]
+fn every_refused_pipeline_has_a_check_and_counts_for_its_jobs() {
+    let mut f = fixture();
+    let delivery = accept_pull_as(&mut f, "two", "opened", 7, SHA_B, NOW);
+    let refusal = |name: &str| intake::Refusal {
+        pipeline: Some(name.into()),
+        reason: "pull_request_dropped",
+        detail: "x".into(),
+    };
+    let tx = f.conn.transaction().unwrap();
+    intake::settle_refused(&tx, delivery, &[refusal("lint"), refusal("test")], NOW).unwrap();
+    tx.commit().unwrap();
+    let mut rows = checks::due(&f.conn, UnixMillis(i64::MAX), 100)
+        .unwrap()
+        .publications;
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    let names: Vec<&str> = rows.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["sentinel / lint", "sentinel / test"]);
+    assert_ne!(rows[0].external_id, rows[1].external_id);
+    let repo = f.repo;
+    let remote = sources::metadata_trusted(&f.conn, repo)
+        .unwrap()
+        .binding
+        .remote;
+    for (pipeline, expected) in [("lint", Some(Conclusion::ActionRequired)), ("lint2", None)] {
+        let mut spec = spec(&remote);
+        spec.pipeline.name = Some(pipeline.into());
+        let (run, jobs) = create_run_of(&mut f, repo, Some(None), &spec);
+        let shown = publication(&f, run, &jobs[0].to_string());
+        assert_eq!(shown.conclusion, expected, "{}", shown.name);
+    }
+}
+
+#[test]
+fn a_source_counts_only_where_it_is_unless_nothing_else_does() {
+    let mut f = fixture();
+    let mut hub = Hub::default();
+    green_push_red_pull(&mut f, &mut hub);
+    let next = "d".repeat(40);
+    let moved = accept_pull_as(
+        &mut f,
+        "moved",
+        "synchronize",
+        7,
+        &next,
+        UnixMillis(NOW.0 + 9),
+    );
+    settle(&mut f, moved, Ignored("duplicate"));
+    assert_eq!(hub.deliver(&mut f, BUILD), (true, true));
+
+    // Only a pull request, which moves on: its verdict stays.
+    let mut f = fixture();
+    let mut hub = Hub::default();
+    let repo = f.repo;
+    let (_, pull) = create_run_for(&mut f, repo, Some(Some(7)));
+    finish(&mut f, pull[0], 1, FAILED);
+    let moved = accept_pull_as(
+        &mut f,
+        "moved",
+        "synchronize",
+        7,
+        &next,
+        UnixMillis(NOW.0 + 9),
+    );
+    settle(&mut f, moved, Ignored("duplicate"));
+    assert_eq!(hub.deliver(&mut f, BUILD), (false, false));
+}
+
+#[test]
+fn a_run_that_another_took_the_place_of_does_not_count_and_one_that_a_person_canceled_does() {
+    for replaced in [true, false] {
+        let mut f = fixture();
+        let mut hub = Hub::default();
+        let repo = f.repo;
+        let remote = sources::metadata_trusted(&f.conn, repo)
+            .unwrap()
+            .binding
+            .remote;
+        let group = if replaced {
+            "concurrency: { group: one, cancel_in_progress: true }\n"
+        } else {
+            ""
+        };
+        let yaml = format!(
+            "schema: 1\non: [push, pull_request]\n{group}jobs:\n  build:\n    image: {IMAGE}\n    steps: [{{ id: s, run: 'true' }}]\n"
+        );
+        let spec = RunSpec::new(
+            PinnedSource::new(&remote, SHA_B, Some(REF)).unwrap(),
+            compile_str(&yaml).unwrap(),
+        )
+        .unwrap();
+        let (push, _) = create_run_of(&mut f, repo, Some(None), &spec);
+        if !replaced {
+            let tx = f.conn.transaction().unwrap();
+            sentinel_store::dispatch::cancel_run(&tx, f.tenant, push, NOW).unwrap();
+            tx.commit().unwrap();
+        }
+        let (_, pull) = create_run_of(&mut f, repo, Some(Some(7)), &spec);
+        finish(&mut f, pull[0], 1, Event::Passed);
+        let passes = hub.deliver(&mut f, BUILD);
+        assert_eq!(passes, (replaced, replaced));
+    }
+}
+
+#[test]
+fn a_closing_is_still_known_when_its_event_is_deleted() {
+    let mut f = fixture();
+    let mut hub = Hub::default();
+    green_push_red_pull(&mut f, &mut hub);
+    pull_event(&mut f, "closed", "closed", 7, 11, Ignored("pr_closed"));
+    assert_eq!(hub.deliver(&mut f, BUILD), (true, true));
+    let tx = f.conn.transaction().unwrap();
+    assert_eq!(
+        intake::purge_settled(&tx, UnixMillis(i64::MAX), 100).unwrap(),
+        1
+    );
+    tx.commit().unwrap();
+    let repo = f.repo;
+    let (_, other) = create_run_for(&mut f, repo, Some(Some(9)));
+    finish(&mut f, other[0], 1, Event::Passed);
+    assert_eq!(hub.deliver(&mut f, BUILD), (true, true));
 }
 
 #[test]
@@ -1766,5 +2025,376 @@ fn a_failure_that_is_allowed_is_neutral_on_github_and_says_what_happened() {
         assert_eq!(check.conclusion, Some(Conclusion::Neutral));
         assert_eq!(check.title, title);
         assert!(check.summary.contains(says), "{}", check.summary);
+    }
+}
+
+#[test]
+fn a_check_says_that_its_job_waits_for_an_approval_and_not_who_refused() {
+    let mut f = fixture();
+    let yaml = format!(
+        "schema: 1\non: [push]\njobs:\n  ship:\n    image: {IMAGE}\n    approval: {{ ask: '[Deploy](https://a.example) to production?' }}\n    steps: [{{ id: s, run: 'true' }}]\n"
+    );
+    let remote = sources::metadata_trusted(&f.conn, f.repo)
+        .unwrap()
+        .binding
+        .remote;
+    let spec = RunSpec::new(
+        PinnedSource::new(&remote, SHA_B, Some(REF)).unwrap(),
+        compile_str(&yaml).unwrap(),
+    )
+    .unwrap();
+    let repo = f.repo;
+    for (approve, title) in [(Some(false), "Refused"), (None, "Not approved")] {
+        let (run, jobs) = create_run_of(&mut f, repo, Some(None), &spec);
+        let scope = jobs[0].to_string();
+        for scope in [scope.as_str(), checks::AGGREGATE_SCOPE] {
+            let check = publication(&f, run, scope);
+            assert_eq!(check.status, checks::Status::Queued);
+            assert_eq!(check.title, checks::WAITS_FOR_APPROVAL);
+        }
+        let check = publication(&f, run, &scope);
+        assert!(
+            check
+                .summary
+                .contains(r"\[Deploy\]\(https\://a\.example\) to production?"),
+            "{check:?}"
+        );
+        assert_eq!(checks::why(&f.conn, &check).unwrap(), None);
+        let tx = f.conn.transaction().unwrap();
+        match approve {
+            Some(approve) => {
+                let answer = Some("the secret plan");
+                let asked: i64 = tx
+                    .query_row(
+                        "SELECT asked_ms FROM approvals WHERE job_id = ?1",
+                        [jobs[0].as_bytes()],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                sentinel_store::approvals::answer(
+                    &tx,
+                    f.alice,
+                    jobs[0],
+                    UnixMillis(asked),
+                    approve,
+                    answer,
+                    UnixMillis(asked + 1),
+                )
+                .unwrap()
+                .unwrap();
+            }
+            None => {
+                sentinel_store::approvals::sweep_due(&tx, UnixMillis(i64::MAX)).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        let check = publication(&f, run, &scope);
+        assert_eq!(
+            (check.title.as_str(), check.conclusion),
+            (title, Some(Conclusion::Cancelled))
+        );
+        assert!(!check.summary.contains("alice") && !check.summary.contains("secret plan"));
+    }
+}
+
+/// Sends with lost answers, sends overtaken by a change, and any order of rows.
+#[derive(Default)]
+struct Wild {
+    runs: Vec<(String, String, Option<Conclusion>, usize)>,
+    clock: usize,
+}
+impl Wild {
+    fn send(
+        &mut self,
+        f: &mut Fixture,
+        id: sentinel_core::CheckId,
+        lose: bool,
+        between: impl FnOnce(&mut Fixture),
+    ) {
+        let Some(row) = checks::get(&f.conn, id).unwrap() else {
+            return;
+        };
+        let mut identity = row.forge_identity();
+        let existing = row.check_run_id.map(|i| i as usize - 1).or_else(|| {
+            row.create_seq
+                .and_then(|_| self.runs.iter().position(|r| r.1 == identity))
+        });
+        let done = row.status == Status::Completed;
+        if existing.is_none() || (done && row.create_seq != Some(row.seq)) {
+            let tx = f.conn.transaction().unwrap();
+            match existing {
+                Some(r) => checks::completion_started(&tx, id, row.seq, r as i64 + 1, NOW).unwrap(),
+                None => checks::create_started(&tx, id, row.seq, NOW).unwrap(),
+            }
+            tx.commit().unwrap();
+            identity = checks::create_identity(&row.external_id, row.seq);
+        }
+        between(f);
+        self.clock += 1;
+        let at = match existing {
+            Some(at) => {
+                if self.runs[at].2.is_some() {
+                    assert_eq!(self.runs[at].2, row.conclusion, "completed is reopened");
+                }
+                self.runs[at].1 = identity;
+                self.runs[at].2 = row.conclusion;
+                self.runs[at].3 = self.clock;
+                at
+            }
+            None => {
+                self.runs
+                    .push((row.name.clone(), identity, row.conclusion, self.clock));
+                self.runs.len() - 1
+            }
+        };
+        if lose {
+            return;
+        }
+        let tx = f.conn.transaction().unwrap();
+        checks::published(&tx, id, row.seq, at as i64 + 1, None, NOW, row.status).unwrap();
+        tx.commit().unwrap();
+    }
+    fn passes(&self, name: &str) -> (bool, bool) {
+        let ok = |c: Option<Conclusion>| {
+            matches!(
+                c,
+                Some(Conclusion::Success | Conclusion::Skipped | Conclusion::Neutral)
+            )
+        };
+        let named = || self.runs.iter().filter(|r| r.0 == name);
+        (
+            named().next_back().is_some_and(|r| ok(r.2)),
+            named()
+                .filter(|r| r.2.is_some())
+                .max_by_key(|r| r.3)
+                .is_some_and(|r| ok(r.2)),
+        )
+    }
+}
+
+#[test]
+fn no_order_of_sending_and_no_lost_answer_hides_a_failure() {
+    let mut bad = std::collections::BTreeMap::<&str, (u64, u64)>::new();
+    for seed in 0..1500u64 {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut roll = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) % n
+        };
+        let mut f = fixture();
+        let repo = f.repo;
+        let mut hub = Wild::default();
+        // source, job, state (0 waiting, 1 failed, 2 passed), fence
+        let mut runs: Vec<(u64, JobId, u8, u64)> = Vec::new();
+        let mut gone = [false; 3];
+        let mut events = 0;
+        for op in 0..25 {
+            match roll(8) {
+                0 | 1 if runs.len() < 6 => {
+                    let s = roll(3);
+                    if gone[s as usize] {
+                        continue;
+                    }
+                    let (_, j) = create_run_for(&mut f, repo, Some((s > 0).then_some(s)));
+                    runs.push((s, j[0], 0, 1));
+                }
+                2 | 3 if !runs.is_empty() => {
+                    let i = roll(runs.len() as u64) as usize;
+                    let (_, j, state, fence) = runs[i];
+                    if state == 0 {
+                        let fails = roll(2) == 0;
+                        finish(&mut f, j, fence, if fails { FAILED } else { Event::Passed });
+                        runs[i].2 = if fails { 1 } else { 2 };
+                    } else if state == 1 {
+                        let tx = f.conn.transaction().unwrap();
+                        sentinel_store::runs::rerun_job(&tx, f.tenant, j, f.alice.user, NOW)
+                            .unwrap();
+                        tx.commit().unwrap();
+                        runs[i].2 = 0;
+                        runs[i].3 += 1;
+                    }
+                }
+                4 => {
+                    let s = 1 + roll(2);
+                    if !runs.iter().any(|r| r.0 == s) {
+                        continue;
+                    }
+                    let was = gone[s as usize];
+                    let at = i64::try_from(runs.len()).unwrap() + events;
+                    events += 1;
+                    let id = format!("e{op}");
+                    if !was && roll(2) == 0 {
+                        // It moves on to another commit.
+                        let next = "d".repeat(40);
+                        let at = UnixMillis(NOW.0 + at);
+                        let moved = accept_pull_as(&mut f, &id, "synchronize", s, &next, at);
+                        settle(&mut f, moved, Ignored("duplicate"));
+                    } else {
+                        pull_event(
+                            &mut f,
+                            &id,
+                            if was { "reopened" } else { "closed" },
+                            s,
+                            at,
+                            Ignored(if was { "duplicate" } else { "pr_closed" }),
+                        );
+                    }
+                    gone[s as usize] = !was;
+                }
+                _ => {
+                    let due = checks::due(&f.conn, UnixMillis(i64::MAX), 100)
+                        .unwrap()
+                        .publications;
+                    if due.is_empty() {
+                        continue;
+                    }
+                    let id = due[roll(due.len() as u64) as usize].id;
+                    let lose = roll(3) == 0;
+                    let waiting: Vec<usize> = (0..runs.len()).filter(|i| runs[*i].2 == 0).collect();
+                    let during = (roll(3) == 0 && !waiting.is_empty())
+                        .then(|| (waiting[roll(waiting.len() as u64) as usize], roll(2) == 0));
+                    let picked = during.map(|(i, fails)| (runs[i].1, runs[i].3, fails));
+                    hub.send(&mut f, id, lose, |f| {
+                        if let Some((j, fence, fails)) = picked {
+                            finish(f, j, fence, if fails { FAILED } else { Event::Passed })
+                        }
+                    });
+                    if let Some((i, fails)) = during {
+                        runs[i].2 = if fails { 1 } else { 2 };
+                    }
+                }
+            }
+        }
+        loop {
+            let due = checks::due(&f.conn, UnixMillis(i64::MAX), 100)
+                .unwrap()
+                .publications;
+            if due.is_empty() {
+                break;
+            }
+            let id = due[roll(due.len() as u64) as usize].id;
+            hub.send(&mut f, id, false, |_| ());
+        }
+        let latest: Vec<u8> = (0..3u64)
+            .filter(|s| !gone[*s as usize])
+            .filter_map(|s| runs.iter().rev().find(|r| r.0 == s))
+            .map(|r| r.2)
+            .collect();
+        if latest.is_empty() {
+            continue;
+        }
+        let (created, completed) = hub.passes(BUILD);
+        let (kind, wrong) = if latest.contains(&1) {
+            ("failed", created || completed)
+        } else if latest.contains(&0) {
+            ("pending", created)
+        } else {
+            ("passed", !(created && completed))
+        };
+        let entry = bad.entry(kind).or_default();
+        entry.0 += 1;
+        if wrong {
+            entry.1 += 1;
+            if entry.1 < 4 {
+                println!(
+                    "{kind} seed {seed}: created {created} completed {completed} gone {gone:?} runs {:?} hub {:?}",
+                    runs.iter().map(|r| (r.0, r.2)).collect::<Vec<_>>(),
+                    hub.runs
+                        .iter()
+                        .filter(|r| r.0 == BUILD)
+                        .map(|r| (r.2, r.3))
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+    println!("(cases, wrong) {bad:?}");
+    assert!(bad.values().all(|v| v.1 == 0));
+}
+
+#[test]
+fn probe_11_cost() {
+    for (runs_n, jobs_n) in [
+        (1u64, 2usize),
+        (64, 2),
+        (32, 2),
+        (1000, 2),
+        (1, 20),
+        (64, 20),
+        (200, 20),
+    ] {
+        let mut f = fixture();
+        let repo = f.repo;
+        let mut yaml = String::from("schema: 1\non: [push]\njobs:\n");
+        for j in 0..jobs_n {
+            yaml.push_str(&format!(
+                "  j{j}:\n    image: {IMAGE}\n    steps: [{{ id: s, run: 'true' }}]\n"
+            ));
+        }
+        let remote = sources::metadata_trusted(&f.conn, repo)
+            .unwrap()
+            .binding
+            .remote;
+        let spec = RunSpec::new(
+            PinnedSource::new(&remote, SHA_B, Some(REF)).unwrap(),
+            compile_str(&yaml).unwrap(),
+        )
+        .unwrap();
+        let mut last = Vec::new();
+        let mut create = std::time::Duration::ZERO;
+        for n in 1..=runs_n {
+            let run = RunId::new();
+            let tx = f.conn.transaction().unwrap();
+            let jobs = runs::create_run(&tx, f.tenant, repo, run, &spec, NOW).unwrap();
+            provenance::insert(
+                &tx,
+                &Provenance {
+                    tenant: f.tenant,
+                    repo,
+                    trigger: "pull_request".into(),
+                    delivery: None,
+                    provider: None,
+                    ref_name: Some(REF.into()),
+                    old_sha: Some(SHA_A.into()),
+                    new_sha: Some(SHA_B.into()),
+                    head_sha: Some(SHA_B.into()),
+                    base_sha: Some(SHA_A.into()),
+                    merge_sha: Some("c".repeat(40)),
+                    pipeline_sha: SHA_B.into(),
+                    pipeline_path: Some(".sentinel.yml".into()),
+                    pipeline_digest: spec.pipeline.digest.to_le_bytes(),
+                    pr_number: Some(n),
+                    group_ref: None,
+                },
+                run,
+                UnixMillis(NOW.0 + n as i64),
+            )
+            .unwrap();
+            let t = std::time::Instant::now();
+            checks::record_run(&tx, f.tenant, run, NOW).unwrap();
+            create = t.elapsed();
+            tx.commit().unwrap();
+            last = jobs;
+        }
+        let mut each = Vec::new();
+        for event in [
+            Event::Leased(Fence(1)),
+            Event::PreparationStarted,
+            Event::StepsStarted,
+            Event::FinalizationStarted,
+            FAILED,
+        ] {
+            let actor = if matches!(event, Event::Leased(_)) {
+                Actor::Controller
+            } else {
+                Actor::Worker(Fence(1))
+            };
+            let t = std::time::Instant::now();
+            step_as(&mut f, last[0], actor, event, NOW.0 + 1);
+            each.push(t.elapsed());
+        }
+        println!("COST runs {runs_n} jobs {jobs_n}: record_run {create:?}, steps {each:?}");
     }
 }
