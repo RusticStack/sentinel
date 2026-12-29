@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    fs,
+    fs::{self, TryLockError},
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
@@ -184,49 +184,43 @@ impl Drop for Lease {
 
 pub const WRITE_LOCK_NAME: &str = ".lock";
 
+/// The one writer of an entry. The kernel holds the lock for the open file, so it ends with the process that took it: a
+/// killed writer keeps nobody out, however recently it wrote.
 pub struct WriteLock {
     file: PathBuf,
+    _held: fs::File,
 }
 
 impl WriteLock {
-    pub fn acquire(entry: &Path, owner: &str) -> Result<Option<WriteLock>, LeaseError> {
-        if !valid_owner(owner) {
-            return Err(LeaseError::BadOwner);
-        }
+    /// `None` while another writer has it.
+    pub fn acquire(entry: &Path) -> Result<Option<WriteLock>, LeaseError> {
         let dir = entry.join(WRITING_NAME);
         let file = dir.join(WRITE_LOCK_NAME);
-        for _ in 0..DIR_RACE_TURNS {
-            match fs::File::create_new(&file) {
-                Ok(mut f) => {
-                    use std::io::Write;
-                    let expires = unix_ms() + MAX_TTL.as_millis() as i64;
-                    f.write_all(format!("{expires} {owner}").as_bytes())?;
-                    f.sync_data()?;
-                    return Ok(Some(WriteLock { file }));
-                }
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    if live(&file, unix_ms()) {
-                        return Ok(None);
-                    }
-                    let dead = dir.join(format!("{WRITE_LOCK_NAME}.{:08x}.dead", rand_u32()));
-                    match fs::rename(&file, &dead) {
-                        Ok(()) => {
-                            if live(&dead, unix_ms()) {
-                                let _ = fs::hard_link(&dead, &file);
-                                let _ = fs::remove_file(&dead);
-                                return Ok(None);
-                            }
-                            let _ = fs::remove_file(&dead);
-                        }
-                        Err(e) if e.kind() == ErrorKind::NotFound => {}
-                        Err(e) => return Err(e.into()),
-                    }
-                }
+        for turn in 1..=DIR_RACE_TURNS {
+            let mut open = fs::OpenOptions::new();
+            let held = match open.write(true).create(true).truncate(false).open(&file) {
+                Ok(held) => held,
                 Err(e) if e.kind() == ErrorKind::NotFound => {
                     make_dir(&dir)?;
+                    continue;
                 }
                 Err(e) => return Err(e.into()),
+            };
+            match held.try_lock() {
+                Ok(()) => {}
+                // It may be only somebody who looks (`writing_lock_live`).
+                Err(TryLockError::WouldBlock) if turn < DIR_RACE_TURNS => {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(e)) => return Err(e.into()),
             }
+            // The writer before this one removes the file it locked, and may have done so after it was opened here.
+            if !is_at(&held, &file) {
+                continue;
+            }
+            return Ok(Some(WriteLock { file, _held: held }));
         }
         Err(LeaseError::Io(std::io::Error::new(
             ErrorKind::AlreadyExists,
@@ -239,8 +233,25 @@ impl WriteLock {
     }
 }
 
+/// Whether `path` still names the open `file`.
+fn is_at(file: &fs::File, path: &Path) -> bool {
+    cfg_select! {
+        unix => {
+            use std::os::unix::fs::MetadataExt;
+            let id = |m: fs::Metadata| (m.dev(), m.ino());
+            let there = fs::symlink_metadata(path).map(id).ok();
+            there.is_some() && there == file.metadata().map(id).ok()
+        }
+        _ => {
+            let _ = file;
+            path.exists()
+        }
+    }
+}
+
 impl Drop for WriteLock {
     fn drop(&mut self) {
+        // Before the lock goes with the open file: whoever locks this file after that sees that it is not the one there.
         let _ = fs::remove_file(&self.file);
         if let Some(dir) = self.file.parent() {
             let _ = fs::remove_dir(dir);
@@ -248,8 +259,12 @@ impl Drop for WriteLock {
     }
 }
 
-pub fn writing_lock_live(entry: &Path, now_ms: i64) -> bool {
-    live(&entry.join(WRITING_NAME).join(WRITE_LOCK_NAME), now_ms)
+/// Whether somebody writes to the entry. What cannot be told counts as a writer.
+pub fn writing_lock_live(entry: &Path) -> bool {
+    match fs::File::open(entry.join(WRITING_NAME).join(WRITE_LOCK_NAME)) {
+        Ok(file) => file.try_lock_shared().is_err(),
+        Err(e) => !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -404,17 +419,32 @@ mod tests {
     }
 
     #[test]
-    fn a_racing_reaper_never_deletes_a_fresh_marker() {
+    fn one_writer_at_a_time_holds_an_entry() {
         let dir = tempfile::tempdir().unwrap();
         let entry = dir.path();
-        let held = WriteLock::acquire(entry, "writer-b").unwrap().unwrap();
-        assert!(WriteLock::acquire(entry, "writer-c").unwrap().is_none());
-        assert!(held.path().is_file(), "B's claim survives");
-        let leftovers: Vec<_> = fs::read_dir(entry.join(WRITING_NAME))
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(leftovers.len(), 1, "no reaped copies linger: {leftovers:?}");
+        assert!(!writing_lock_live(entry));
+        let held = WriteLock::acquire(entry).unwrap().unwrap();
+        assert!(WriteLock::acquire(entry).unwrap().is_none());
+        assert!(held.path().is_file() && writing_lock_live(entry));
+        drop(held);
+        assert!(!writing_lock_live(entry));
+        assert!(!entry.join(WRITING_NAME).exists());
+
+        let writers = std::sync::atomic::AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..200 {
+                        if let Ok(Some(_held)) = WriteLock::acquire(entry) {
+                            use std::sync::atomic::Ordering::SeqCst;
+                            assert_eq!(writers.fetch_add(1, SeqCst), 0);
+                            std::thread::yield_now();
+                            writers.fetch_sub(1, SeqCst);
+                        }
+                    }
+                });
+            }
+        });
     }
 
     #[test]

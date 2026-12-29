@@ -1,5 +1,7 @@
 //! Admission waits for a durable, write-once image resolution.
 
+use std::assert_matches;
+
 use sentinel_core::{Actor, Event, RepoId, RunId, TenantId, UnixMillis, WorkerId};
 use sentinel_pipeline::{
     compile_str,
@@ -69,11 +71,11 @@ fn try_lease(f: &Fixture) -> Result<(), Error> {
 #[test]
 fn a_tag_only_image_is_not_executable_until_resolved_and_resolution_is_written_once() {
     let f = fixture("ghcr.io/o/i:v1");
-    assert!(matches!(
+    assert_matches!(
         f.store.read(|c| runs::resolved_image(c, f.tenant, f.job)),
         Err(Error::Unresolved)
-    ));
-    assert!(matches!(try_lease(&f), Err(Error::Unresolved)));
+    );
+    assert_matches!(try_lease(&f), Err(Error::Unresolved));
     assert_eq!(
         f.store
             .read(|c| jobs::get_job(c, f.tenant, f.job))
@@ -93,10 +95,7 @@ fn a_tag_only_image_is_not_executable_until_resolved_and_resolution_is_written_o
             .store
             .writer()
             .write(move |tx| runs::resolve_image(tx, tenant, job, digest, platform));
-        assert!(
-            matches!(refused, Err(Error::InvalidInput(_))),
-            "{digest} {platform}"
-        );
+        assert_matches!(refused, Err(Error::InvalidInput(_)), "{digest} {platform}");
     }
     f.store
         .writer()
@@ -117,7 +116,7 @@ fn a_tag_only_image_is_not_executable_until_resolved_and_resolution_is_written_o
         .store
         .writer()
         .write(move |tx| runs::resolve_image(tx, tenant, job, OTHER, "linux/amd64"));
-    assert!(matches!(refused, Err(Error::Conflict)));
+    assert_matches!(refused, Err(Error::Conflict));
     let raw = f.store.writer().write(move |tx| {
         tx.execute(
             "UPDATE jobs SET image_digest = ?1 WHERE id = ?2",
@@ -125,7 +124,7 @@ fn a_tag_only_image_is_not_executable_until_resolved_and_resolution_is_written_o
         )?;
         Ok(())
     });
-    assert!(matches!(raw, Err(Error::Sqlite(_))));
+    assert_matches!(raw, Err(Error::Sqlite(_)));
     // A rerun keeps the same bytes: the resolution is on the job, not the attempt.
     let (tenant, job) = (f.tenant, f.job);
     f.store
@@ -179,13 +178,13 @@ fn a_tag_only_image_is_not_executable_until_resolved_and_resolution_is_written_o
 #[test]
 fn a_digest_pinned_spec_prefills_the_digest_but_still_needs_a_platform() {
     let f = fixture(&format!("ghcr.io/o/i:v1@{DIGEST}"));
-    assert!(matches!(try_lease(&f), Err(Error::Unresolved)));
+    assert_matches!(try_lease(&f), Err(Error::Unresolved));
     let (tenant, job) = (f.tenant, f.job);
     let refused = f
         .store
         .writer()
         .write(move |tx| runs::resolve_image(tx, tenant, job, OTHER, "linux/arm64"));
-    assert!(matches!(refused, Err(Error::Conflict)));
+    assert_matches!(refused, Err(Error::Conflict));
     f.store
         .writer()
         .write(move |tx| runs::resolve_image(tx, tenant, job, DIGEST, "linux/arm64"))
@@ -195,8 +194,9 @@ fn a_digest_pinned_spec_prefills_the_digest_but_still_needs_a_platform() {
         .store
         .writer()
         .write(move |tx| runs::resolve_image(tx, tenant, job, DIGEST, "linux/amd64"));
-    assert!(
-        matches!(refused, Err(Error::Conflict)),
+    assert_matches!(
+        refused,
+        Err(Error::Conflict),
         "platform is written once too"
     );
 }
@@ -205,10 +205,10 @@ fn a_digest_pinned_spec_prefills_the_digest_but_still_needs_a_platform() {
 fn pinned_images_is_the_only_digest_source_and_never_resolves_a_tag() {
     // No registry is contacted anywhere in the controller or worker to turn a tag into a digest:
     // a tag-only spec yields `Unresolved` (it stays unexecutable), a digest-pinned one yields its digest.
-    assert!(matches!(
+    assert_matches!(
         runs::pinned_images(&spec("ghcr.io/o/i:v1")),
         Err(Error::Unresolved)
-    ));
+    );
     assert_eq!(
         runs::pinned_images(&spec(&format!("ghcr.io/o/i@{DIGEST}"))).unwrap(),
         [(DIGEST.to_owned(), "linux/amd64".to_owned())]
@@ -220,6 +220,6 @@ fn pinned_images_is_the_only_digest_source_and_never_resolves_a_tag() {
         let source = PinnedSource::new("https://github.com/o/r.git", SHA, Some("main")).unwrap();
         runs::pinned_images(&RunSpec::new(source, compile_str(&yaml).unwrap()).unwrap())
     };
-    assert!(matches!(beside("redis:7"), Err(Error::Unresolved)));
+    assert_matches!(beside("redis:7"), Err(Error::Unresolved));
     assert_eq!(beside(&format!("redis@{DIGEST}")).unwrap().len(), 1);
 }

@@ -2,6 +2,8 @@
 //! cap, an authorization code, the grant it is exchanged for, the refresh chain that renews it, a
 //! device authorization requested and approved at that width, and the access token that carries it.
 
+use std::assert_matches;
+
 use sentinel_auth::{oauth::pkce, secret::Secret};
 use sentinel_core::{
     RepoId, TenantId, UnixMillis, UserId,
@@ -216,8 +218,9 @@ fn a_client_capped_one_bit_narrower_is_refused_artifacts_write() {
         },
         NOW,
     );
-    assert!(
-        matches!(refused, Err(sentinel_store::Error::InvalidInput("scope"))),
+    assert_matches!(
+        refused,
+        Err(sentinel_store::Error::InvalidInput("scope")),
         "a cap without the bit refuses the code"
     );
 

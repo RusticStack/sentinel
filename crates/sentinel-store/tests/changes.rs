@@ -1,4 +1,5 @@
 use std::{
+    assert_matches,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -268,10 +269,10 @@ fn the_run_version_moves_with_every_visible_change() {
     let ended = version();
     assert_ne!(ended.version, cancelled.version);
     assert!(ended.finished);
-    assert!(matches!(
+    assert_matches!(
         store.read(|c| status::run_version(c, TenantId::new(), run)),
         Err(sentinel_store::Error::NotFound)
-    ));
+    );
 }
 
 #[test]
@@ -379,10 +380,10 @@ fn log_search_finds_literals_across_segments_within_its_byte_bound() {
         )
         .unwrap();
     assert!(none.matches.is_empty() && none.complete);
-    assert!(matches!(
+    assert_matches!(
         logs.search(run, job, AttemptId::new(), query(0, 1, 1)),
         Err(sentinel_store::Error::NotFound)
-    ));
+    );
 }
 
 #[test]

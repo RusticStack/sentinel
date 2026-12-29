@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use rusqlite::params;
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
@@ -81,10 +83,10 @@ fn setup_creates_the_administrator_policy_and_session_in_one_commit() {
     assert_eq!(session.stepped_up, Some(at(2_000)));
     assert_eq!(count(&store, "SELECT COUNT(*) FROM bootstrap"), 1);
     assert_eq!(count(&store, "SELECT COUNT(*) FROM setup_token"), 0);
-    assert!(matches!(
+    assert_matches!(
         local_auth::bootstrap(&store, "root", "Root", b"an operator password", at(3_000)),
         Err(Error::Forbidden)
-    ));
+    );
 
     let (address, verified) = store
         .read(|c| email::account_email(c, done.user))
@@ -158,10 +160,7 @@ fn a_token_works_once_and_setup_after_it_is_closed() {
     assert!(matches!(again, Err(Error::NotFound)));
     assert_eq!(count(&store, "SELECT COUNT(*) FROM users"), 1);
     assert!(setup::issue(&store, at(3)).unwrap().is_none());
-    assert!(matches!(
-        setup::verify(&store, &token, at(4)),
-        Err(Error::NotFound)
-    ));
+    assert_matches!(setup::verify(&store, &token, at(4)), Err(Error::NotFound));
 }
 
 #[test]
@@ -193,10 +192,7 @@ fn an_expired_token_is_refused_and_nothing_is_written() {
     setup::verify(&store, &token, at(setup::TOKEN_TTL_MS - 1000)).unwrap();
     setup::purge(&store, late, 64).unwrap();
     assert_eq!(count(&store, "SELECT COUNT(*) FROM setup_token"), 0);
-    assert!(matches!(
-        setup::verify(&store, &token, late),
-        Err(Error::Forbidden)
-    ));
+    assert_matches!(setup::verify(&store, &token, late), Err(Error::Forbidden));
 }
 
 #[test]
@@ -204,10 +200,7 @@ fn issuing_again_voids_the_earlier_token() {
     let (_dir, store) = open();
     let first = setup::issue(&store, at(0)).unwrap().unwrap();
     let second = setup::issue(&store, at(10)).unwrap().unwrap();
-    assert!(matches!(
-        setup::verify(&store, &first, at(20)),
-        Err(Error::Forbidden)
-    ));
+    assert_matches!(setup::verify(&store, &first, at(20)), Err(Error::Forbidden));
     setup::verify(&store, &second, at(20)).unwrap();
 }
 
@@ -389,7 +382,7 @@ fn concurrent_setups_admit_exactly_one_administrator() {
     let winners = outcomes.iter().filter(|o| o.is_ok()).count();
     assert_eq!(winners, 1, "{} succeeded", winners);
     for loser in outcomes.iter().filter_map(|o| o.as_ref().err()) {
-        assert!(matches!(loser, Error::NotFound | Error::Forbidden));
+        assert_matches!(loser, Error::NotFound | Error::Forbidden);
     }
     assert_eq!(count(&store, "SELECT COUNT(*) FROM bootstrap"), 1);
     assert_eq!(
@@ -511,7 +504,7 @@ fn settings_are_not_found_for_a_stranger_and_hide_nothing_by_guessing() {
     w.create(ada, "acme");
     for slug in ["acme", "no-such-org"] {
         let outcome = w.store.read(|c| organizations::settings(c, bob, slug));
-        assert!(matches!(outcome, Err(Error::NotFound)), "{slug}");
+        assert_matches!(outcome, Err(Error::NotFound), "{slug}");
     }
 }
 
@@ -574,8 +567,8 @@ fn settings_report_only_the_callers_own_github_standing() {
     assert_eq!(settings.github_confirmed_ms, Some(5000));
     assert_eq!(settings.github_check_failures, Some(3));
     assert_eq!(settings.github_check_next_ms, Some(0));
-    assert!(matches!(
+    assert_matches!(
         w.store.read(|c| organizations::settings(c, bob, "acme")),
         Err(Error::NotFound)
-    ));
+    );
 }

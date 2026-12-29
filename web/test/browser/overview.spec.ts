@@ -18,13 +18,52 @@ test("the overview counts every failing branch, and leads to those it does not l
   await fake("ugly");
   await page.goto("/");
   await page.getByRole("button", { name: /^\d+ more$/ }).click();
-  const all = page.getByRole("link", { name: /^All \d+ repositories whose default branch fails$/ });
+  const all = page.getByRole("link", { name: /^All \d+ failing repositories$/ });
   const failing = Number((await all.textContent())!.match(/\d+/)![0]);
   expect(failing).toBeGreaterThan(12);
   const said = Number((await page.locator(heading).first().textContent())!.match(/^\d+/)![0]);
   expect(said).toBeGreaterThanOrEqual(failing);
   await all.click();
-  await expect(page.getByRole("heading", { name: `Failing on the default branch ${failing}` })).toBeVisible();
+  await expect(page.getByRole("heading", { name: `Failing ${failing}`, exact: true })).toBeVisible();
+});
+
+test("a repository whose default branch nobody knows is never shown as passed", async ({ page, fake }) => {
+  await fake("ugly");
+  await page.goto("/repositories?show=500");
+  const unnamed = page.getByRole("list", { name: "Default branch not known" }).getByRole("listitem");
+  await expect(unnamed.first()).toContainText("newest run passed on feature/");
+  await expect(unnamed.getByRole("img", { name: "Passed" })).toHaveCount(0);
+  await expect(page.getByRole("list", { name: "Failing", exact: true }).getByText("on feature/").first()).toBeVisible();
+  await unnamed.first().getByRole("link").click();
+  await expect(page.getByText(/^Default branch not known, newest run passed on feature\//)).toBeVisible();
+});
+
+test("on a phone the branch of a repository without a known default branch is read whole", async ({ page, fake }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await fake("ugly");
+  for (const [path, text] of [["/repositories?show=500", /^newest run passed on feature\//], ["/", /^failed on feature\//]] as const) {
+    await page.goto(path);
+    const words = page.locator("main").getByText(text).first();
+    await words.scrollIntoViewIfNeeded();
+    await expect(words).toBeVisible();
+    expect(await words.evaluate((each) => each.scrollHeight <= each.clientHeight && each.scrollWidth <= each.clientWidth), path).toBe(true);
+  }
+});
+
+test("a scheduled run that fails is called that, and leads to that run", async ({ page, fake }) => {
+  await fake("ugly");
+  await page.goto("/repositories?show=500");
+  const rows = page.getByRole("list", { name: "Failing", exact: true }).getByRole("listitem");
+  const row = rows.filter({ hasText: /(main|trunk): the scheduled run timed out/ }).first();
+  await expect(row).toBeVisible();
+  await expect(page.getByText(/(main|trunk), started by hand/).first()).toBeVisible();
+  await row.getByRole("link").click();
+  const words = page.locator("main").getByRole("link", { name: "the scheduled run timed out", exact: true });
+  await expect(words).toHaveAttribute("href", /^\/runs\/run_u\d+$/);
+  await page.goto("/");
+  const needs = page.getByRole("list", { name: "Needs you" });
+  await page.getByRole("button", { name: /^\d+ more$/ }).click();
+  await expect(needs.getByRole("listitem").filter({ hasText: "the scheduled run timed out" }).first().getByRole("link").first()).toHaveAttribute("href", /^\/runs\/run_u\d+$/);
 });
 
 test("a big screen has the repositories beside the runs, and the page begins at the sidebar", async ({ page }) => {
@@ -178,7 +217,7 @@ test("the queue says in its rows why each job waits, and leads to the worker tha
   const stuck = page.getByRole("region", { name: "Need somebody" }).locator("li:has([data-opens])");
   await expect(stuck).toHaveCount(1);
   await expect(stuck).toContainText("lint: no worker is large enough for 32 cores and 16 GiB of memory; the closest, build-1, has 16 cores and 64 GiB");
-  await expect(stuck).toContainText("Add a larger worker, or let the job ask for less.");
+  await expect(stuck).toContainText("Add a larger worker, or give the job less under resources in the pipeline.");
   await stuck.getByRole("link", { name: "build-1" }).click();
   await expect(page).toHaveURL(/\/workers\/wrk_/);
 });

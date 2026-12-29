@@ -52,6 +52,7 @@ use crate::{
     outputs::{Contents, Unread, Violation},
     podman::{Exit, Limits, Mount, Network, Store, Terminated, WORKSPACE_MOUNT},
     process,
+    sandbox::Caches,
 };
 
 /// Under the worker's data root.
@@ -1268,6 +1269,21 @@ fn stream_budget(scratch_bytes: u64) -> u64 {
 
 const STREAM_EXCEEDED: &str = "the guest streamed more than its declared disk";
 
+/// A stream that ends with an error once `cancel` is set.
+struct Cancelable<'a, R> {
+    stream: R,
+    cancel: &'a AtomicBool,
+}
+
+impl<R: Read> Read for Cancelable<'_, R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(io::Error::other("canceled"));
+        }
+        self.stream.read(out)
+    }
+}
+
 /// A reader that fails once more than `left` bytes have come through it.
 struct Capped<R> {
     inner: R,
@@ -2219,57 +2235,52 @@ impl Vm {
         self.client.expect_done("retract secrets")
     }
 
-    /// Brings back what the host reads after the steps: `workspace_paths` (relative to the workspace, the
-    /// artifacts), the workspace directories in `replaced` (the cache views declared by relative paths), whose
-    /// host copy is replaced by the guest's so a file the job deleted is gone, and every writable mount, whose
-    /// host directory is replaced the same way.
-    pub fn sync_out(
+    /// Ends what the steps left running and brings back `workspace_paths` (relative to the workspace, the artifacts).
+    /// Answers whether nothing of the job runs any more: nothing in the guest starts a process after this, but one that
+    /// does not end would change the files under a later copy. Such a guest still answers.
+    pub fn sync_out(&self, workspace: &Path, workspace_paths: &[String]) -> Result<bool> {
+        let ended = self.clear_strays().is_ok();
+        let patterns: Vec<&str> = workspace_paths.iter().map(String::as_str).collect();
+        self.pull_workspace(workspace, &patterns)?;
+        Ok(ended)
+    }
+
+    /// Replaces the host's copy of each of `caches` by the guest's, so that a file the job deleted is gone.
+    pub fn bring_caches(
         &self,
         workspace: &Path,
-        workspace_paths: &[String],
-        replaced: &[String],
+        caches: &Caches,
+        cancel: &AtomicBool,
     ) -> Result<()> {
-        // What a step left running would change the files under the copy. A guest that does not end it still answers.
-        let _ = self.clear_strays();
-        // One budget for the whole sync: all of it comes off the guest's one disk.
+        // One budget for all: they come off the guest's one disk.
         let mut left = self.stream_budget;
-        let patterns: Vec<&str> = workspace_paths.iter().map(String::as_str).collect();
-        self.pull_workspace_within(workspace, &patterns, &mut left)?;
-        for rel in replaced {
+        let mut bring = |root: &str, path: &str, host: &Path| {
+            self.client.get(root, vec![path.to_owned()], |stream| {
+                let stream = Cancelable { stream, cancel };
+                unpack_bounded(stream, host, &mut left)
+            })
+        };
+        for rel in &caches.views {
             // Only a real directory is replaced: a path the job's checkout made a link or a file, or one that
             // lies behind such a link, is left to publication, which resolves it without following links.
-            if !clear_view(workspace, rel)? {
-                continue;
+            if clear_view(workspace, rel)? {
+                bring(&guest_path(WORKSPACE_MOUNT), rel, workspace)?;
             }
-            self.client.get_into(
-                &guest_path(WORKSPACE_MOUNT),
-                vec![rel.clone()],
-                workspace,
-                &mut left,
-            )?;
         }
         for (guest, host) in &self.writable {
-            clear_dir(host)?;
-            self.client
-                .get_into(guest, vec![".".into()], host, &mut left)?;
+            if caches.mounts.contains(host) {
+                clear_dir(host)?;
+                bring(guest, ".", host)?;
+            }
         }
         Ok(())
     }
 
     /// Makes the host copy of the files matching `patterns` (globs, as artifacts and `hash_files` state them) what
-    /// the guest has: a file of the checkout that a step removed goes here too. The agent returns literal paths, so each pattern is fetched as the
-    /// directory it starts from and the host applies the glob to what arrived.
+    /// the guest has: a file of the checkout that a step removed goes here too. The agent returns literal paths, so each
+    /// pattern is fetched as the directory it starts from and the host applies the glob to what arrived.
     pub fn pull_workspace(&self, workspace: &Path, patterns: &[&str]) -> Result<()> {
         let mut left = self.stream_budget;
-        self.pull_workspace_within(workspace, patterns, &mut left)
-    }
-
-    fn pull_workspace_within(
-        &self,
-        workspace: &Path,
-        patterns: &[&str],
-        budget: &mut u64,
-    ) -> Result<()> {
         let roots = fetch_roots(patterns);
         if roots.is_empty() {
             return Ok(());
@@ -2278,7 +2289,7 @@ impl Vm {
             clear_path(workspace, root)?;
         }
         self.client
-            .get_into(&guest_path(WORKSPACE_MOUNT), roots, workspace, budget)
+            .get_into(&guest_path(WORKSPACE_MOUNT), roots, workspace, &mut left)
     }
 
     pub fn destroy(self) -> Result<()> {

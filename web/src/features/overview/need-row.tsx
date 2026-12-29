@@ -14,7 +14,7 @@ import { bytes, clock, count, duration, percent, refName, words } from "@/lib/fo
 import { capital, inWords } from "@/lib/in-words";
 import { organizationHref, workerHref, workersHref } from "@/lib/places";
 import { repositoryHref, runHref } from "@/lib/routes";
-import { stateLabel } from "@/lib/states";
+import { standsWords, stateLabel } from "@/lib/states";
 import { by } from "./by";
 import type { Need } from "./needs";
 
@@ -38,8 +38,9 @@ interface Line {
 function lineOf(need: Exclude<Need, { kind: "failed"; run: RunSummary }>, at: number): Line {
   switch (need.kind) {
     case "failed": {
-      const { key, repository, branch, state } = need;
-      return { mark: state, title: `${repository.tenant}/${repository.name}`, line: `${branch ?? "Its newest run"}: ${stateLabel(state).toLowerCase()}`, href: repositoryHref(key) };
+      const { key, repository, branch, state, by } = need;
+      const said = standsWords(state, by);
+      return { mark: state, title: `${repository.tenant}/${repository.name}`, line: `${branch ?? "Its newest run"}${said.startsWith(":") ? said : `: ${stateLabel(state).toLowerCase()}${said}`}`, href: by ? runHref(by.run) : repositoryHref(key) };
     }
     case "stuck":
       return {

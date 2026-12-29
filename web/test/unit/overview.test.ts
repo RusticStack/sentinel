@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Work } from "../../src/api/aggregate.ts";
 import { firstOf, isSlower, type Need, needsOf, sentenceOf, unseenOf } from "../../src/features/overview/needs.ts";
+import { insteadWords, standsWords } from "../../src/lib/states.ts";
 
 let clock = 0;
 const run = (id: string, state: string, branch: string, extra = {}) => ({
@@ -9,7 +10,7 @@ const run = (id: string, state: string, branch: string, extra = {}) => ({
 });
 const page = (...runs: object[]) => ({ ok: true, value: { runs, next: null } });
 const work = (parts: object) => parts as unknown as Work;
-const repository = (id: string, extra: object) => ({ id, repository: { tenant: "acme", name: "app" }, branch: "main", state: "passed", usual_ms: null, change_ms: null, ...extra });
+const repository = (id: string, extra: object) => ({ id, repository: { tenant: "acme", name: "app" }, branch: "main", state: "passed", instead: null, by: null, usual_ms: null, change_ms: null, ...extra });
 const kinds = (needs: Need[]) => needs.map(({ kind }) => kind);
 
 test("of my branches only the newest run counts, and none while another goes on", () => {
@@ -20,15 +21,39 @@ test("of my branches only the newest run counts, and none while another goes on"
 
 test("a main branch that is red is listed once, also when its run is not in hand", () => {
   const red = run("a", "failed", "main");
-  const repositories = { ok: true, value: { repositories: [repository("r", { state: "failed" })], total: 1 } };
+  const repositories = { ok: true, value: { repositories: [repository("r", { state: "failed", by: { run: "a", trigger: "push" } })], total: 1 } };
   const both = needsOf(work({ mine: page(red), failed: [page(red)], repositories }));
   assert.deepEqual(both.map(({ key }) => key), ["a"]);
   assert.deepEqual(needsOf(work({ repositories })).map((need) => need.kind === "failed" && need.run), [null]);
 });
 
+test("a repository without a known default branch is told of the branch that fails, and of no pass", () => {
+  const beside = run("b", "failed", "beside");
+  const unnamed = (state: string | null, instead: object, by = "b") => needsOf(work({ failed: [page(beside)], repositories: { ok: true, value: { repositories: [repository("r", { branch: null, state, instead, by: { run: by, trigger: "push" } })], total: 1 } } }));
+  const [need] = unnamed("failed", { branch: "trunk", state: "failed" }, "t");
+  assert.deepEqual(need && need.kind === "failed" && [need.run, need.branch], [null, "trunk"]);
+  assert.deepEqual(unnamed("failed", { branch: "beside", state: "failed" }).map(({ key }) => key), ["b"]);
+  assert.deepEqual(unnamed(null, { branch: "beside", state: "passed" }), []);
+  assert.equal(insteadWords({ branch: "trunk", state: "failed" }, { trigger: "push" }), "failed on trunk");
+  assert.equal(insteadWords({ branch: "beside", state: "passed" }, null), "newest run passed on beside");
+  assert.equal(insteadWords({ branch: "trunk", state: "failed" }, { trigger: "schedule" }), "the scheduled run failed on trunk");
+  assert.equal(insteadWords({ branch: "trunk", state: "passed" }, { trigger: "manual" }), "newest run passed on trunk, started by hand");
+});
+
+test("a red main branch leads to the run that decides, not to the newest that failed there", () => {
+  const byHand = run("m", "failed", "main", { trigger: "manual" });
+  const nightly = run("n", "failed", "main", { trigger: "schedule" });
+  const of = (failed: object[], trigger: string) => needsOf(work({ failed: [page(...failed)], repositories: { ok: true, value: { repositories: [repository("r", { state: "failed", by: { run: "n", trigger } })], total: 1 } } }));
+  assert.deepEqual(of([byHand, nightly], "schedule").map(({ key }) => key), ["n"]);
+  assert.deepEqual(of([byHand], "schedule").map((need) => need.kind === "failed" && [need.run, need.by]), [[null, { run: "n", trigger: "schedule" }]]);
+  assert.equal(standsWords("failed", { trigger: "schedule" }), ": the scheduled run failed");
+  assert.equal(standsWords("passed", { trigger: "manual" }), ", started by hand");
+  assert.equal(standsWords("failed", { trigger: "push" }), "");
+});
+
 test("the sentence counts every branch that is red, also those whose rows are not in hand", () => {
   const red = ["a", "b"].map((id) => repository(id, { state: "failed", repository: { tenant: "acme", name: id } }));
-  const of = work({ repositories: { ok: true, value: { repositories: red, total: 90, next: null, standing: { failing: 30, not_failing: 60, none: 0, unread: 0 } } } });
+  const of = work({ repositories: { ok: true, value: { repositories: red, total: 90, next: null, standing: { failing: 30, not_failing: 60, unnamed: 0, none: 0, unread: 0 } } } });
   assert.equal(unseenOf(of), 28);
   assert.equal(sentenceOf(needsOf(of), null, false, unseenOf(of)), "30 runs failed");
 });

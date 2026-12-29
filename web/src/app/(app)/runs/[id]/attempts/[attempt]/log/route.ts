@@ -1,6 +1,6 @@
 import type { NextRequest } from "next/server";
 import type { LogPage } from "@/api/types";
-import { read } from "@/server/controller";
+import { reader } from "@/server/controller";
 
 const FRAMES = 500;
 
@@ -8,6 +8,7 @@ const FRAMES = 500;
 export async function GET(request: NextRequest, { params }: RouteContext<"/runs/[id]/attempts/[attempt]/log">) {
   const { attempt } = await params;
   if (!/^att_[0-9a-f-]{36}$/.test(attempt)) return new Response("Not found", { status: 404 });
+  const read = await reader();
   const pageAt = (after: number) => read<LogPage>(`/api/v1/attempts/${attempt}/logs?after=${after}&limit=${FRAMES}`);
   const first = await pageAt(0);
   if (!first.ok) return new Response(first.error.message, { status: first.error.status || 502 });

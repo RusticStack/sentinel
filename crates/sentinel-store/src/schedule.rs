@@ -29,6 +29,8 @@ pub const CLAIM_TTL_MS: i64 = 120_000;
 /// Times one occurrence is claimed before it is given up. The count is taken with the claim, before
 /// the work, so an occurrence that kills the controller is counted like one that fails.
 pub const MAX_ATTEMPTS: u32 = 8;
+/// The `reason` of a dispatched occurrence whose every pipeline got its run. Without it one may have been refused.
+pub const COMPLETE: &str = "complete";
 /// What a claimed occurrence's `reason` holds while it is being retried.
 const ATTEMPT_PREFIX: &str = "attempt:";
 /// Schedules one pass claims. The rest stay due and are claimed by the next pass.
@@ -662,11 +664,13 @@ pub fn settle(
 
 /// Turn a claimed occurrence into the runs of every pipeline it matches, in the same transaction
 /// that records the occurrence, so a crash leaves neither a run without its occurrence nor an
-/// occurrence that claims a run it never created. The occurrence names the first run.
+/// occurrence that claims a run it never created. The occurrence names the first run, and says whether the runs are
+/// `complete`: those of every pipeline that is scheduled.
 pub fn dispatch_all(
     tx: &Transaction<'_>,
     claim: &Claim,
     parts: &[crate::intake::Part<'_>],
+    complete: bool,
     now: UnixMillis,
 ) -> Result<RunId> {
     let changed = tx
@@ -700,10 +704,15 @@ pub fn dispatch_all(
     ))?;
     let changed = tx
         .prepare_cached(
-            "UPDATE schedule_occurrences SET state = 2, run_id = ?3, reason = NULL
+            "UPDATE schedule_occurrences SET state = 2, run_id = ?3, reason = ?4
          WHERE schedule_id = ?1 AND at_ms = ?2 AND state = 1",
         )?
-        .execute(params![repo.as_bytes(), claim.at_ms, run.as_bytes()])?;
+        .execute(params![
+            repo.as_bytes(),
+            claim.at_ms,
+            run.as_bytes(),
+            complete.then_some(COMPLETE)
+        ])?;
     if changed != 1 {
         return Err(Error::Conflict);
     }
@@ -732,6 +741,7 @@ pub fn dispatch(
             provenance,
             left_out: &[],
         }],
+        true,
         now,
     )
 }

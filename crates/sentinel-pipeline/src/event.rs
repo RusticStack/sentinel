@@ -10,7 +10,7 @@ use crate::expr::Value;
 pub struct EventValues {
     pub name: String,
     pub ref_name: String,
-    /// A short name for the event's stream: the branch, the tag, `pr-7`, `manual`.
+    /// A short name for the event's stream: the branch, `tag:v1`, `pr-7`, `manual`. No branch can have a colon in its name.
     pub key: String,
     /// The branch whose own commit is built. Not set for a pull request, whose head may carry any branch's name.
     pub branch: Option<String>,

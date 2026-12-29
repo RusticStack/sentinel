@@ -9,7 +9,7 @@
 //! [`Plan`] pulls never. The others build an image whose runner is a script of the test.
 
 use std::{
-    fs,
+    assert_matches, fs,
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, atomic::AtomicBool},
@@ -127,7 +127,7 @@ fn inspect(name: &str, format: &str) -> String {
         .args(["inspect", "--format", format, "--", name])
         .output()
         .expect("podman inspect runs");
-    String::from_utf8_lossy(&output.stdout).into_owned()
+    String::from_utf8_lossy_owned(output.stdout)
 }
 
 /// Whether any file below `dir` holds `needle`: the whole lease directory is one sink, and a file the
@@ -216,10 +216,7 @@ fn a_runner_sandbox_runs_once_and_leaves_nothing_behind() {
     // does not exist until the sandbox's lifetime ends it.
     let exit = outcome.expect("the runner sandbox starts and its runner ends");
     assert!(!exit.canceled, "{exit:?}");
-    assert!(
-        matches!(exit.code, Some(code) if code != 0),
-        "the runner did not end with a failure of its own: {exit:?}"
-    );
+    assert_matches!(exit.code, Some(code) if code != 0, "the runner did not end with a failure of its own: {exit:?}");
 
     // `--rm` removed it with the runner, so nothing outlives the lease.
     assert!(!present(plan.name()), "the container outlived its runner");

@@ -12,7 +12,7 @@ import path from "node:path";
 import { fakeController } from "./fake/controller.ts";
 import { front } from "./fake/front.ts";
 import { uglyFrom } from "./fake/ugly.ts";
-import { freePort } from "./serving.ts";
+import { freePort, said } from "./serving.ts";
 
 const port = Number(process.env.PORT ?? 4310);
 const listen = (server: Server, at: number) =>
@@ -23,7 +23,7 @@ if (!controller) controller = await listen(fakeController({ ugly: uglyFrom(proce
 
 const webPort = await freePort();
 const web = spawn(process.execPath, [path.join(import.meta.dirname, "../.next/standalone/server.mjs")], {
-  stdio: ["ignore", "inherit", "inherit"],
+  stdio: ["ignore", "pipe", "inherit"],
   env: {
     ...process.env,
     NODE_ENV: "production",
@@ -40,17 +40,12 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.exit(0);
   });
 }
-const deadline = Date.now() + 30_000;
-for (;;) {
-  if (Date.now() > deadline) {
-    console.error("the web server did not answer within 30 s");
-    web.kill();
-    process.exit(1);
-  }
-  const up = await fetch(`http://127.0.0.1:${webPort}/healthz`).then((response) => response.ok, () => false);
-  if (up) break;
-  await new Promise((resolve) => setTimeout(resolve, 100));
-}
+const late = setTimeout(() => {
+  console.error("the web server was not ready within 30 s");
+  web.kill();
+}, 30_000);
+await said(web.stdout, "Ready in");
+clearTimeout(late);
 // Killed from outside without a signal it could handle, this process would leave the server behind; a caller that may
 // do so holds its standard input open instead and closes it when it is done.
 if (process.env.SERVE_UNTIL_EOF) {

@@ -304,7 +304,7 @@ pub(crate) fn hydrate(
     }
     let entry_key = attach::entry_key(attached.scope.class, &attached.key);
     let entry = attached.scope.entry_dir(env.cache_root, entry_key);
-    let Ok(Some(_staging)) = lease::WriteLock::acquire(&entry, owner) else {
+    let Ok(Some(_staging)) = lease::WriteLock::acquire(&entry) else {
         return Hydro::Nothing;
     };
     let Ok(lease) = Lease::acquire(&entry, owner, lease::DEFAULT_TTL) else {
@@ -1476,9 +1476,7 @@ impl Receiving {
         if publish::short_of_space(publish::free_bytes(store_root), upload.total) {
             return Err(Refusal::TooLarge);
         }
-        let Some(lock) =
-            lease::WriteLock::acquire(&entry, "remote-offer").map_err(|_| Refusal::Store)?
-        else {
+        let Some(lock) = lease::WriteLock::acquire(&entry).map_err(|_| Refusal::Store)? else {
             return Err(Refusal::Busy);
         };
         let name = format!("offer-{:032x}.part", u128::from_be_bytes(upload.attempt));
@@ -1579,7 +1577,7 @@ pub fn sweep_store(root: &Path, budget_bytes: u64, max_entries: u64, now_ms: i64
         }
         if depth == ENTRY_DEPTH {
             out.entries += 1;
-            if lease::writing_lock_live(&dir, now_ms) {
+            if lease::writing_lock_live(&dir) {
                 continue;
             }
             if let Some(entry) = sweep_entry(&dir, now_ms, &mut out) {
@@ -1627,7 +1625,7 @@ pub fn sweep_store(root: &Path, budget_bytes: u64, max_entries: u64, now_ms: i64
             if total <= budget_bytes {
                 break;
             }
-            if lease::writing_lock_live(&entry, now_ms) {
+            if lease::writing_lock_live(&entry) {
                 continue;
             }
             match fs::remove_dir_all(&entry) {
@@ -1668,13 +1666,7 @@ pub struct Evicted {
 /// under it, and removing them would fail a worker's transfer mid-stream. A serve is not a pin — a reader holds
 /// the bundle's descriptor open, so unlinking the directory takes the entry out of the store while the transfer
 /// that already opened it finishes from its own descriptor.
-pub fn evict_repos(
-    root: &Path,
-    repos: &[RepoId],
-    keep_bytes: u64,
-    max_entries: u64,
-    now_ms: i64,
-) -> Evicted {
+pub fn evict_repos(root: &Path, repos: &[RepoId], keep_bytes: u64, max_entries: u64) -> Evicted {
     let mut out = Evicted {
         complete: true,
         ..Evicted::default()
@@ -1688,7 +1680,7 @@ pub fn evict_repos(
                 break;
             }
             if depth == ENTRY_DEPTH {
-                if lease::writing_lock_live(&dir, now_ms) {
+                if lease::writing_lock_live(&dir) {
                     continue;
                 }
                 let Some(id) = read_current(&dir) else {
@@ -1727,7 +1719,7 @@ pub fn evict_repos(
         if held <= keep_bytes {
             break;
         }
-        if lease::writing_lock_live(&entry, now_ms) {
+        if lease::writing_lock_live(&entry) {
             continue;
         }
         match fs::remove_dir_all(&entry) {

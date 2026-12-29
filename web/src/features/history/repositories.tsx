@@ -63,7 +63,7 @@ export async function Repositories() {
   const slower = repositories.filter(isSlower).sort((a, b) => b.change_ms! / b.usual_ms! - a.change_ms! / a.usual_ms!);
   return (
     <>
-      <PageHead title={capital(repositoriesSentence(repositories, total, slower))} facts="From when a run was queued until its last job ended, on each repository's default branch. Open one to see which job it is." />
+      <PageHead title={capital(repositoriesSentence(repositories, total, slower))} facts={`From when a run was queued until its last job ended, on each repository's default branch${repositories.some(({ branch, results }) => !branch && results.length) ? ", or on every branch where that is not known" : ""}. Open one to see which job it is.`} />
       <DataTable label="Repositories, slower ones first" columns={COLUMNS} rowKey={({ id }) => id} groups={[{ key: "all", rows: [...slower, ...repositories.filter((of) => !slower.includes(of) && of.usual_ms !== null), ...repositories.filter((of) => of.usual_ms === null)] }]} />
       {total > repositories.length ? <p className="px-(--gutter) py-3 text-xs text-muted-foreground">The {count(repositories.length, "repository", "repositories")} that ran last are listed.</p> : null}
     </>

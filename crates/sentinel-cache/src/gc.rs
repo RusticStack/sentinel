@@ -324,7 +324,7 @@ impl Gc {
         if !meta.is_dir() || !self.tick() {
             return;
         }
-        if lease::writing_lock_live(entry, self.now_ms) {
+        if lease::writing_lock_live(entry) {
             return;
         }
         if self.fresh(&meta) {
@@ -420,7 +420,7 @@ impl Gc {
             }
             Err(_) => true,
         };
-        !pinned && !lease::writing_lock_live(entry, self.now_ms)
+        !pinned && !lease::writing_lock_live(entry)
     }
 
     fn remove_entry(&mut self, stale: Stale) -> bool {

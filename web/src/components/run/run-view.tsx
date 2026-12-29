@@ -12,15 +12,15 @@ import { useShortcut } from "@/components/shell/keys";
 import { TopBar } from "@/components/shell/top-bar";
 import { NotLive } from "@/components/time/elapsed";
 import { Button, buttonVariants } from "@/components/ui/button";
-import { EllipsisIcon, RotateCcwIcon } from "@/components/ui/icons";
+import { DownloadIcon, EllipsisIcon, RotateCcwIcon } from "@/components/ui/icons";
 import { Kbd } from "@/components/ui/kbd";
-import { MenuButton } from "@/components/ui/menu-button";
+import { MenuButton, type MenuEntry } from "@/components/ui/menu-button";
 import type { LogLook } from "@/features/logs/store";
 import { failureGroups } from "@/features/runs/failures";
 import { placeOf, titleOf } from "@/features/runs/names";
 import { type RunLink, useDetails, useOpened, useRun } from "@/features/runs/use-run";
 import { later } from "@/lib/later";
-import { jobHref, repositoryHref } from "@/lib/routes";
+import { jobHref, repositoryHref, runTextHref } from "@/lib/routes";
 import { isFailure, lookOf, stateLabel } from "@/lib/states";
 import { cn } from "@/lib/utils";
 import type { Late } from "@/server/late";
@@ -119,7 +119,13 @@ export function RunView({ initial, pipeline: planned, first, details: given, loo
   // Where a failed job is open, the key belongs to its log.
   useShortcut("e", "Open the error", () => choose(jobHref(run.id, worst!.id)), { on: worst !== undefined && !opened?.error });
 
+  // The button above does the same.
+  const alone = again && job !== null && isFailure(job.state) && run.jobs.filter(({ state }) => isFailure(state)).length === 1;
   const all = () => setQuestion({ ask: "rerun", jobs: "all" });
+  const more: MenuEntry[] = [
+    ...(run.jobs.some(({ attempt }) => attempt) ? [{ label: "Download all logs", icon: <DownloadIcon />, onSelect: () => location.assign(runTextHref(run.id)) }] : []),
+    ...(again && whole ? [{ label: "Run all jobs again", icon: <RotateCcwIcon />, onSelect: all }] : []),
+  ];
   const stale = "refused" in link || link.since !== null;
   return (
     <Choose value={choose}>
@@ -128,26 +134,25 @@ export function RunView({ initial, pipeline: planned, first, details: given, loo
         <TopBar trail={[{ label: placeOf(run), href: repositoryHref(run.repo) }]} page={`#${run.number}`}>
           {again ? (
             <Button size="sm" onClick={() => void rerunJobs("failed")} aria-keyshortcuts="r">
-              <RotateCcwIcon className="size-3.5 sm:hidden" />
-              <span className="max-sm:sr-only">Run failed jobs again</span>
+              <span className="sm:hidden">Run again</span>
+              <span className="max-sm:hidden">Run failed jobs again</span>
               <Kbd className="-mr-1 ml-0.5">R</Kbd>
             </Button>
           ) : whole ? (
             <Button size="sm" onClick={all}>
-              <RotateCcwIcon className="size-3.5 sm:hidden" />
-              <span className="max-sm:sr-only">Run again</span>
+              Run again
             </Button>
-          ) : null}
-          {again && whole ? (
-            <MenuButton items={[{ label: "Run all jobs again", icon: <RotateCcwIcon />, onSelect: all }]} aria-label="More" className={buttonVariants({ variant: "ghost", size: "icon-sm" })}>
-              <EllipsisIcon className="size-4" />
-            </MenuButton>
           ) : null}
           {finished ? null : (
             <Button size="sm" disabled={run.cancel_requested} onClick={() => setQuestion({ ask: "cancel", job: null })}>
               {run.cancel_requested ? "Canceling…" : "Cancel run"}
             </Button>
           )}
+          {more.length ? (
+            <MenuButton items={more} aria-label="More" className={buttonVariants({ variant: "ghost", size: "icon-sm" })}>
+              <EllipsisIcon className="size-4" />
+            </MenuButton>
+          ) : null}
         </TopBar>
         <div className={cn("shrink-0 border-b", finished && lookOf(run.state) === "passed" ? "bg-pass-tint" : "")}>
           <RunHeader run={run} pipeline={pipeline} finished={finished} notice={outage(link, finished)} />
@@ -156,7 +161,7 @@ export function RunView({ initial, pipeline: planned, first, details: given, loo
           <JobColumn run={run} job={job} onNear={want} />
           <section aria-label={job?.name ?? "Summary"} className="flex min-w-0 flex-1 flex-col">
             {job ? (
-              <JobPane key={job.id} run={run} job={job} attempt={attempt} pipeline={pipeline} opened={opened} fault={fault} onRetry={retry} onRerun={() => void rerun(job)} onCancel={() => setQuestion({ ask: "cancel", job })} look={look} search={opened === first ? search : ""} nonce={nonce} />
+              <JobPane key={job.id} run={run} job={job} attempt={attempt} pipeline={pipeline} opened={opened} fault={fault} onRetry={retry} onRerun={alone ? null : () => void rerun(job)} onCancel={() => setQuestion({ ask: "cancel", job })} look={look} search={opened === first ? search : ""} nonce={nonce} />
             ) : (
               <RunSummary run={run} finished={finished} pipeline={planned} details={details} onReread={reread} groups={groups} onRerun={(which) => void rerun(which)} onCancel={(which) => setQuestion({ ask: "cancel", job: which })} onJob={(which) => choose(jobHref(run.id, which.id))} />
             )}

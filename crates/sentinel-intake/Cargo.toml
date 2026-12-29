@@ -10,7 +10,7 @@ publish.workspace = true
 
 [dependencies]
 sentinel-auth = { path = "../sentinel-auth" }
-sentinel-core = { path = "../sentinel-core" }
+sentinel-core = { path = "../sentinel-core", features = ["trust"] }
 sentinel-git = { path = "../sentinel-git" }
 sentinel-github = { path = "../sentinel-github" }
 sentinel-pipeline = { path = "../sentinel-pipeline" }

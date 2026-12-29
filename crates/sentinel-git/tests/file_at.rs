@@ -1,13 +1,13 @@
 #![cfg(unix)]
 
 use std::{
-    fs,
+    assert_matches, fs,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
 };
 
-use sentinel_git::{Error, Merge, branches, file_at, file_at_merge, overview};
+use sentinel_git::{Base, Error, Merge, branches, file_at, file_at_merge, overview};
 use sentinel_protocol::source::{Access, Binding, Credential};
 
 struct Repo {
@@ -127,7 +127,7 @@ fn missing_oversized_and_unsafe_inputs_are_refused_explicitly() {
     let remote = repo.path.to_str().unwrap();
     let timeout = Duration::from_secs(30);
 
-    assert!(matches!(
+    assert_matches!(
         file_at(
             &work(&repo, "missing"),
             remote,
@@ -138,8 +138,8 @@ fn missing_oversized_and_unsafe_inputs_are_refused_explicitly() {
             timeout
         ),
         Err(Error::Missing)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         file_at(
             &work(&repo, "big"),
             remote,
@@ -150,7 +150,7 @@ fn missing_oversized_and_unsafe_inputs_are_refused_explicitly() {
             timeout
         ),
         Err(Error::TooLarge(_))
-    ));
+    );
     for (index, path) in [
         "",
         "/etc/passwd",
@@ -163,23 +163,21 @@ fn missing_oversized_and_unsafe_inputs_are_refused_explicitly() {
     .into_iter()
     .enumerate()
     {
-        assert!(
-            matches!(
-                file_at(
-                    &work(&repo, &format!("path-{index}")),
-                    remote,
-                    None,
-                    &repo.second,
-                    path,
-                    4096,
-                    timeout
-                ),
-                Err(Error::Preparation(_))
+        assert_matches!(
+            file_at(
+                &work(&repo, &format!("path-{index}")),
+                remote,
+                None,
+                &repo.second,
+                path,
+                4096,
+                timeout
             ),
+            Err(Error::Preparation(_)),
             "{path:?}"
         );
     }
-    assert!(matches!(
+    assert_matches!(
         file_at(
             &work(&repo, "sha"),
             remote,
@@ -190,8 +188,8 @@ fn missing_oversized_and_unsafe_inputs_are_refused_explicitly() {
             timeout
         ),
         Err(Error::Preparation(_))
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         file_at(
             &work(&repo, "remote"),
             "-oProxyCommand=true",
@@ -202,7 +200,7 @@ fn missing_oversized_and_unsafe_inputs_are_refused_explicitly() {
             timeout
         ),
         Err(Error::Preparation(_))
-    ));
+    );
 }
 
 #[test]
@@ -230,6 +228,7 @@ fn a_merge_ref_is_read_only_when_it_names_the_delivered_head() {
         Merge {
             r#ref: "refs/pull/7/merge",
             head: &head,
+            base: None,
         },
         "feature.txt",
         64 * 1024,
@@ -239,8 +238,51 @@ fn a_merge_ref_is_read_only_when_it_names_the_delivered_head() {
     assert_eq!(fetched.commit, merge);
     assert_eq!(fetched.bytes, b"the head's change\n");
 
+    // The first parent is what it was merged into, and a new base branch leaves the old merge there for a while.
+    let into = |name: &str, branch: &str, sha: &str| {
+        file_at_merge(
+            &work(&repo, name),
+            remote,
+            None,
+            Merge {
+                r#ref: "refs/pull/7/merge",
+                head: &head,
+                base: Some(Base {
+                    r#ref: &format!("refs/heads/{branch}"),
+                    sha,
+                }),
+            },
+            "feature.txt",
+            64 * 1024,
+            timeout,
+        )
+    };
+    let base = git(&repo.path, &["rev-parse", "main^1"]);
+    let before = git(&repo.path, &["rev-parse", "main^1^"]);
+    // `lower` is the branch it was merged into and `trunk` the one that branch is stacked on.
+    git(&repo.path, &["branch", "lower", &base]);
+    git(&repo.path, &["branch", "trunk", &before]);
+    assert_eq!(into("its-base", "trunk", &base).unwrap().commit, merge);
+    assert_eq!(
+        into("base-moved-after-the-event", "lower", &before)
+            .unwrap()
+            .commit,
+        merge
+    );
+    for (name, branch, sha) in [
+        ("old-merge-of-a-stack", "trunk", &*before),
+        ("other-base", "trunk", &*"d".repeat(40)),
+        ("head-as-base", "feature", &*head),
+        ("no-such-branch", "gone", &*before),
+    ] {
+        assert!(
+            matches!(into(name, branch, sha), Err(Error::Merge)),
+            "{name}"
+        );
+    }
+
     // A merge ref must name the delivered head: it may still hold a merge computed for an older head.
-    assert!(matches!(
+    assert_matches!(
         file_at_merge(
             &work(&repo, "stale"),
             remote,
@@ -248,14 +290,15 @@ fn a_merge_ref_is_read_only_when_it_names_the_delivered_head() {
             Merge {
                 r#ref: "refs/pull/7/merge",
                 head: &repo.second,
+                base: None,
             },
             ".sentinel.yml",
             64 * 1024,
             timeout,
         ),
         Err(Error::Merge)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         file_at_merge(
             &work(&repo, "absent"),
             remote,
@@ -263,18 +306,19 @@ fn a_merge_ref_is_read_only_when_it_names_the_delivered_head() {
             Merge {
                 r#ref: "refs/pull/9/merge",
                 head: &head,
+                base: None,
             },
             ".sentinel.yml",
             64 * 1024,
             timeout,
         ),
         Err(Error::Merge)
-    ));
+    );
     for (index, (merge_ref, head_sha)) in [("pull/7/merge", &*head), ("refs/pull/7/merge", "main")]
         .into_iter()
         .enumerate()
     {
-        assert!(matches!(
+        assert_matches!(
             file_at_merge(
                 &work(&repo, &format!("unsafe-{index}")),
                 remote,
@@ -282,13 +326,14 @@ fn a_merge_ref_is_read_only_when_it_names_the_delivered_head() {
                 Merge {
                     r#ref: merge_ref,
                     head: head_sha,
+                    base: None,
                 },
                 ".sentinel.yml",
                 64 * 1024,
                 timeout,
             ),
             Err(Error::Preparation(_))
-        ));
+        );
     }
 }
 
@@ -307,7 +352,7 @@ fn a_source_access_must_match_the_remote_it_is_used_for() {
         expires_ms: sentinel_core::UnixMillis::now().0 + 60_000,
         credential: Credential::Public,
     };
-    assert!(matches!(
+    assert_matches!(
         file_at(
             &work(&repo, "access"),
             remote,
@@ -318,10 +363,10 @@ fn a_source_access_must_match_the_remote_it_is_used_for() {
             Duration::from_secs(30)
         ),
         Err(Error::Preparation(_))
-    ));
+    );
     access.binding.remote = remote.to_owned();
     access.expires_ms = sentinel_core::UnixMillis::now().0 - 1;
-    assert!(matches!(
+    assert_matches!(
         file_at(
             &work(&repo, "expired"),
             remote,
@@ -332,7 +377,7 @@ fn a_source_access_must_match_the_remote_it_is_used_for() {
             Duration::from_secs(30)
         ),
         Err(Error::Preparation(_))
-    ));
+    );
 }
 
 #[test]
@@ -397,6 +442,7 @@ fn a_filtering_server_sends_only_the_pipeline_blob_of_a_merge_ref() {
         Merge {
             r#ref: "refs/pull/7/merge",
             head: &head,
+            base: None,
         },
         ".sentinel.yml",
         64 * 1024,
@@ -441,7 +487,7 @@ fn a_repository_whose_path_git_would_quote_is_read() {
         64 * 1024,
         Duration::from_secs(30),
     );
-    assert!(matches!(refused, Err(Error::Preparation(_))), "{refused:?}");
+    assert_matches!(refused, Err(Error::Preparation(_)));
 }
 
 #[test]
@@ -460,10 +506,7 @@ fn the_default_branch_is_shown_with_its_pipeline_and_the_names_beside_it() {
 
     let found = look("absent", "ci/pipeline.yml", 1024).unwrap().unwrap();
     assert_eq!((found.file, found.root.len()), (None, 2));
-    assert!(matches!(
-        look("large", "big.yml", 1024),
-        Err(Error::TooLarge(_))
-    ));
+    assert_matches!(look("large", "big.yml", 1024), Err(Error::TooLarge(_)));
 
     git(&repo.path, &["checkout", "-qb", "trunk/next"]);
     let found = look("other", ".sentinel.yml", 1024).unwrap().unwrap();
@@ -475,7 +518,7 @@ fn the_default_branch_is_shown_with_its_pipeline_and_the_names_beside_it() {
     let dir = work(&repo, "none");
     let remote = empty.to_str().unwrap();
     let found = overview(&dir, remote, None, "x", 1, Duration::from_secs(30));
-    assert!(matches!(found, Ok(None)), "{found:?}");
+    assert_matches!(found, Ok(None));
 }
 
 #[test]
@@ -532,7 +575,7 @@ fn a_link_is_never_followed_inside_the_repository_or_out_of_it() {
     };
     assert_eq!(read("file", "src/kept.rs").unwrap().bytes, b"kept\n");
     for (name, path) in [("host", "host/passwd"), ("inside", "inside/kept.rs")] {
-        assert!(matches!(read(name, path), Err(Error::Missing)), "{path}");
+        assert_matches!(read(name, path), Err(Error::Missing), "{path}");
     }
     // The link itself is a file whose text is where it points.
     assert_eq!(read("link", "passwd").unwrap().bytes, b"/etc/passwd");

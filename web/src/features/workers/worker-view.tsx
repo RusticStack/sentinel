@@ -1,5 +1,6 @@
 "use client";
-import { lazy, type ReactNode, Suspense } from "react";
+import dynamic from "next/dynamic";
+import type { ReactNode } from "react";
 import type { Host } from "@/api/administration";
 import type { WorkerJob, WorkerJobs } from "@/api/work";
 import { WithRail } from "@/components/page/layouts";
@@ -13,7 +14,7 @@ import { OPENS, RowLink } from "@/components/table/opens";
 import { CoreTicks } from "@/components/time/core-ticks";
 import { Ago, Elapsed, NotLive } from "@/components/time/elapsed";
 import { buttonVariants } from "@/components/ui/button";
-import { EllipsisIcon, TriangleAlertIcon } from "@/components/ui/icons";
+import { EllipsisIcon } from "@/components/ui/icons";
 import { Link } from "@/components/ui/link";
 import { MenuButton } from "@/components/ui/menu-button";
 import { cores } from "@/lib/amounts";
@@ -26,11 +27,16 @@ import { useWorkerActions } from "./controls";
 import { troubleOf } from "./fleet";
 import { CoreLanes, LaneScale } from "./lanes";
 import { hasNetwork, isExposed, loadOf, type Machine, shareOf, standingOf, versionOf } from "./machines";
+import { Note, SmallNote } from "./note";
 import { Doing, EverythingShown } from "./standing";
 import { type FleetProps, useFleet } from "./use-fleet";
+import { tooSmall } from "./usual-job";
 
 /** Below everything else, and for administrators: its script comes after the page's. */
-const Operating = lazy(() => import("./operating"));
+const Operating = dynamic(() => import("./operating"), {
+  // As high as it will be, since the rail stands under it on a phone.
+  loading: () => <div className="h-[593px] max-md:h-[879px]" />,
+});
 const ISOLATION: Record<string, string> = { container: "containers", microvm: "microVMs", native: "none, on the machine itself" };
 const TRAIL = [{ label: "Workers", href: workersHref() }];
 const MOST_JOBS = 50;
@@ -113,10 +119,7 @@ export function WorkerView({ id, ...props }: FleetProps & { id: string }) {
           <p className="px-(--gutter) py-4 text-muted-foreground">{work ? "What it ran of late could not be read." : "Its jobs can be seen by members of an organization that may use it."}</p>
         )}
         {host ? (
-          // As high as it will be, since the rail stands under it on a phone.
-          <Suspense fallback={<div className="h-[593px] max-md:h-[879px]" />}>
-            <Operating of={machine} host={host} onSaved={reread} />
-          </Suspense>
+          <Operating of={machine} host={host} onSaved={reread} />
         ) : null}
       </WithRail>
       {dialog}
@@ -156,18 +159,6 @@ function Row({ of: { name, repository, run, state, cpu_millis, from_ms, to_ms } 
   );
 }
 
-function Note({ title, children }: { title: string; children: ReactNode }) {
-  return (
-    <div className="flex items-start gap-2.5 border-t bg-warn-tint px-(--gutter) py-3">
-      <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-warn" />
-      <div className="min-w-0 max-w-[72ch]">
-        <p className="font-medium">{title}</p>
-        <div className="text-muted-foreground">{children}</div>
-      </div>
-    </div>
-  );
-}
-
 /** What it still gets while it is held off. */
 function Rest({ until }: { until: number }) {
   const left = until - useNow();
@@ -177,6 +168,7 @@ function Rest({ until }: { until: number }) {
 
 function Notes({ host, upgrade, trouble, offline, heldOff }: { host: Host | null; upgrade: string | null; trouble: string | null; offline: boolean; /** Until when. */ heldOff: number | null }) {
   const over = host?.host.over_cap;
+  const small = host ? tooSmall(host.host) : null;
   const removing = Boolean(host?.uninstall_requested_ms);
   const excess = over ? [over.cpu_millis > 0 && cores(over.cpu_millis), over.memory_bytes > 0 && `${bytes(over.memory_bytes)} of memory`, over.disk_bytes > 0 && `${bytes(over.disk_bytes)} of disk`].filter(Boolean).join(" and ") : "";
   return (
@@ -216,6 +208,7 @@ function Notes({ host, upgrade, trouble, offline, heldOff }: { host: Host | null
           <Command text={upgrade} />
         </Note>
       ) : null}
+      {small && !removing ? <SmallNote of={small} /> : null}
       {heldOff ? (
         <Note title="It lost several jobs in a row">
           Other workers then ran them, so the fault is likely here. <Rest until={heldOff} />

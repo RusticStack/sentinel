@@ -612,6 +612,8 @@ pub(crate) fn line_of(text: &str, path: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn span<'a>(spans: &'a [ValueSpan], path: &str) -> &'a ValueSpan {
@@ -727,7 +729,7 @@ mod tests {
         assert_eq!(kind("[1, 2]: x\n"), YamlErrorKind::NonStringKey);
         assert_eq!(kind("1: x\n"), YamlErrorKind::NonStringKey);
         assert_eq!(kind(""), YamlErrorKind::EmptyDocument);
-        assert!(matches!(kind("a: [1, 2\n"), YamlErrorKind::Syntax(_)));
+        assert_matches!(kind("a: [1, 2\n"), YamlErrorKind::Syntax(_));
     }
 
     #[test]
@@ -763,7 +765,7 @@ mod tests {
             }
         );
         let big = "# ".to_owned() + &"x".repeat(MAX_PIPELINE_FILE_BYTES);
-        assert!(matches!(kind(&big), YamlErrorKind::TooLarge { .. }));
+        assert_matches!(kind(&big), YamlErrorKind::TooLarge { .. });
     }
 
     #[test]

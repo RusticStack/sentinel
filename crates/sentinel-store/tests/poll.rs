@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use rusqlite::Connection;
 use sentinel_auth::sealed::Key;
 use sentinel_core::{
@@ -144,10 +146,10 @@ fn deliveries(f: &Fixture) -> Vec<(String, String, String, String, String)> {
 fn polling_is_opt_in_tenant_owned_and_requires_a_binding() {
     let mut f = fixture();
     let (alice, bob) = (f.alice, f.bob);
-    assert!(matches!(
+    assert_matches!(
         configure(&mut f, Authority::credential(alice), &[MAIN]),
         Err(Error::NotFound)
-    ));
+    );
     bind(&mut f);
     assert!(configure(&mut f, Authority::credential(bob), &[MAIN]).is_err());
     configure(&mut f, Authority::credential(alice), &[MAIN]).unwrap();
@@ -174,10 +176,10 @@ fn polling_is_opt_in_tenant_owned_and_requires_a_binding() {
         },
     ] {
         let tx = f.conn.transaction().unwrap();
-        assert!(matches!(
+        assert_matches!(
             poll::configure(&tx, Authority::HostLocal, None, f.repo, &bad, NOW),
             Err(Error::InvalidInput("poll spec"))
-        ));
+        );
         tx.rollback().unwrap();
     }
 }
@@ -356,10 +358,10 @@ fn reconfigure_rebind_and_revoke_reset_or_remove_poll_state() {
     tx.commit().unwrap();
     assert!(poll::of_repo(&f.conn, f.repo).unwrap().is_none());
     let tx = f.conn.transaction().unwrap();
-    assert!(matches!(
+    assert_matches!(
         poll::configure(&tx, Authority::HostLocal, None, f.repo, &spec(&[MAIN]), NOW),
         Err(Error::NotFound)
-    ));
+    );
     tx.rollback().unwrap();
 }
 

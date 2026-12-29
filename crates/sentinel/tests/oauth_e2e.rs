@@ -2,6 +2,7 @@
 //! The server's clock cannot move, so grace-window cases call the store with a clock 61 s ahead.
 
 use std::{
+    assert_matches,
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     path::{Path, PathBuf},
@@ -1530,7 +1531,7 @@ fn a_lost_refresh_response_is_recovered_inside_the_grace_window_and_replayed_out
         None,
         UnixMillis(UnixMillis::now().0 + oauth::ROTATION_GRACE_MS + 1_000),
     );
-    assert!(matches!(late, Err(RefreshError::Replay)));
+    assert_matches!(late, Err(RefreshError::Replay));
     assert!(grant_revoked(&d, minted.grant));
     assert_eq!(me(&d, &access).status, 401);
     assert_eq!(refresh_http(&d, &latest).body["error"], "invalid_grant");
@@ -1593,7 +1594,7 @@ fn removed_membership_and_suspension_stop_the_cli_with_actionable_exits() {
         })
         .unwrap();
     let out = run_list(&m, "p");
-    assert!(matches!(out.code, 3 | 4), "{out:?}");
+    assert_matches!(out.code, 3 | 4, "{out:?}");
     assert!(out.stdout.is_empty());
 
     let d = deployment();

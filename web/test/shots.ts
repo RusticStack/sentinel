@@ -5,14 +5,14 @@
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { chromium, type Page } from "@playwright/test";
-import { FAILED, FAILED_ATTEMPT, LIVE } from "./fake/data.ts";
+import { FAILED, FAILED_ATTEMPT, LIVE, LIVE_ATTEMPT } from "./fake/data.ts";
 import { UGLY } from "./fake/ugly.ts";
 import { officeShots } from "./shots-office.ts";
 import { accountShots } from "./shots-account.ts";
-import { freePort, serving } from "./serving.ts";
+import { serving } from "./serving.ts";
 
 const [out = "shots", only = "", widths = "390,1440"] = process.argv.slice(2);
-const { origin, stop } = await serving(await freePort());
+const { origin, stop } = await serving();
 const fake = (what: string, body: object = {}) => fetch(`${origin}/__fake/${what}`, { method: "POST", body: JSON.stringify(body) });
 
 export interface Shot {
@@ -98,6 +98,17 @@ const SHOTS: Record<string, Shot> = {
       await page.getByRole("searchbox").press("Enter");
     },
   },
+  "log-groups": {
+    path: `/runs/${LIVE}?attempt=${LIVE_ATTEMPT}`,
+    cookies: { "sentinel-log-times": "clock" },
+    then: async (page) => {
+      await fake("log", { attempt: LIVE_ATTEMPT, lines: ["::group::Install the packages", "one", "two", "::endgroup::", "::group::Build", "compiled", "::endgroup::", "done"] });
+      await page.getByText("Install the packages").waitFor();
+      await page.keyboard.press("z");
+    },
+  },
+  "log-step": { path: `/runs/${FAILED}?attempt=${FAILED_ATTEMPT}#step-unit%20tests`, then: (page) => page.locator(".log-head").nth(1).hover() },
+  "run-more": { path: `/runs/${FAILED}`, then: (page) => page.getByRole("button", { name: "More", exact: true }).click() },
   "not-found": { path: "/runs/run_00000000-0000-0000-0000-000000000000" },
   ...officeShots(fake),
   ...accountShots(fake),

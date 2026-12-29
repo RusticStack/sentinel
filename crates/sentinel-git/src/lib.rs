@@ -25,7 +25,7 @@ pub use submodules::{
 pub use unix::{
     CHECKOUT_TIMEOUT, Checkout, Credential, ExitWatch, FetchedFile, MAX_PATH_BYTES, Output,
     SHALLOW, branches, cancel_scope, changed_files, checkout, checkout_at, checkout_authorized,
-    checkout_authorized_at, die_with_parent, file_at, file_at_merge, is_ancestor, ls_remote,
+    checkout_authorized_at, die_with_parent, file_at, file_at_merge, head, is_ancestor, ls_remote,
     ls_remote_ref, overview, run, wait_step,
 };
 
@@ -36,7 +36,7 @@ mod stub;
 pub use stub::{
     CHECKOUT_TIMEOUT, Checkout, Credential, FetchedFile, Output, SHALLOW, branches, cancel_scope,
     changed_files, checkout, checkout_at, checkout_authorized, checkout_authorized_at, file_at,
-    file_at_merge, is_ancestor, ls_remote, ls_remote_ref, overview, run,
+    file_at_merge, head, is_ancestor, ls_remote, ls_remote_ref, overview, run,
 };
 
 use std::fmt;
@@ -45,6 +45,15 @@ use std::fmt;
 pub struct Merge<'a> {
     pub r#ref: &'a str,
     pub head: &'a str,
+    /// What it has to be merged into, where a merge for another base may still be there.
+    pub base: Option<Base<'a>>,
+}
+
+/// A base branch and the commit the event named as its tip. The branch may have moved on before the merge was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Base<'a> {
+    pub r#ref: &'a str,
+    pub sha: &'a str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +61,15 @@ pub struct RefTip {
     pub name: String,
     pub oid: String,
     pub peeled: Option<String>,
+}
+
+/// What a remote says of one ref, and beside it which branch is its default one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Asked {
+    /// `None` when the remote has no such ref.
+    pub tip: Option<RefTip>,
+    /// Without `refs/heads/`; `None` when the remote's HEAD is no branch.
+    pub default: Option<String>,
 }
 
 /// What a repository's default branch holds: one file, and the names in its root directory.

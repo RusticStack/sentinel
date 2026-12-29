@@ -1,4 +1,5 @@
 use std::{
+    assert_matches,
     collections::HashSet,
     path::PathBuf,
     sync::{
@@ -688,10 +689,7 @@ fn a_mixed_fleet_places_a_two_tenant_burst_by_capacity_then_survives_a_partition
         .store
         .read(|c| dispatch::wait_reason(c, d.tenant_b, huge, &connected))
         .unwrap();
-    assert!(
-        matches!(reason, dispatch::WaitReason::NoMatchingWorker { .. }),
-        "{reason:?}"
-    );
+    assert_matches!(reason, dispatch::WaitReason::NoMatchingWorker { .. });
     assert!(
         recorders
             .iter()
@@ -1058,10 +1056,7 @@ fn revoking_a_connected_worker_ends_its_session_and_fences_its_work() {
     // The worker redials after its shortest back-off and is told why it is refused, not just that it is. The
     // controller's count does not show that: it has the worker's bulk connection as well.
     let outcome = processes.pop().unwrap().ended();
-    assert!(
-        matches!(outcome, Err(Error::Rejected(session::Rejection::Revoked))),
-        "{outcome:?}"
-    );
+    assert_matches!(outcome, Err(Error::Rejected(session::Rejection::Revoked)));
     drop(recorders);
     assert!(
         d.controller
@@ -1095,10 +1090,7 @@ fn a_revocation_the_heartbeat_meets_first_is_counted() {
     );
     let stats = d.controller().stats();
     let outcome = process.ended();
-    assert!(
-        matches!(outcome, Err(Error::Rejected(session::Rejection::Revoked))),
-        "{outcome:?}"
-    );
+    assert_matches!(outcome, Err(Error::Rejected(session::Rejection::Revoked)));
     eventually("the session counted", || {
         stats.revoked_sessions.load(Ordering::SeqCst) == 1
     });
@@ -1957,10 +1949,7 @@ fn priority_cannot_lend_a_host_the_kvm_architecture_or_os_it_lacks() {
     let asked = Capabilities::OS_WINDOWS
         .union(Capabilities::ISOLATION_MICROVM)
         .0 as i64;
-    assert!(
-        matches!(reason, dispatch::WaitReason::RuntimeMissing { runtime, .. } if runtime == asked),
-        "{reason:?}"
-    );
+    assert_matches!(reason, dispatch::WaitReason::RuntimeMissing { runtime, .. } if runtime == asked);
     finish(d, processes);
 }
 

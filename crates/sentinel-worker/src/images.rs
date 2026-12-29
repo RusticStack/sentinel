@@ -212,12 +212,20 @@ pub struct Images {
 
 impl Images {
     pub fn new(anonymous_authfile: PathBuf) -> Self {
+        Self::telling(anonymous_authfile, |_| {})
+    }
+
+    /// `tell` gets what Podman says of every pull that fails, in words that are not for the job.
+    pub fn telling(
+        anonymous_authfile: PathBuf,
+        tell: impl Fn(String) + Send + Sync + 'static,
+    ) -> Self {
         let anonymous = anonymous_authfile.clone();
         Self::with_authfile_and_download(
             anonymous_authfile,
             move |image, authfile, store, timeout, cancel| {
                 let recheck = podman::registry_check_needed(authfile == anonymous, store);
-                podman::pull_checked(image, authfile, store, timeout, cancel, recheck)
+                podman::pull_checked(image, authfile, store, timeout, cancel, recheck, &tell)
             },
         )
     }
@@ -657,6 +665,7 @@ fn validate_pinned_reference(image: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use std::{
+        assert_matches,
         sync::{
             Barrier,
             atomic::{AtomicBool, AtomicUsize},
@@ -946,10 +955,10 @@ mod tests {
             images.attempt_pulls() == 1
         });
         // A follower whose own deadline passes drops the leader's slot, as it must.
-        assert!(matches!(
+        assert_matches!(
             images.pull(IMAGE, Duration::from_millis(100), &cancel()),
             Err(Error::Timeout("image pull"))
-        ));
+        );
         assert_eq!(images.attempt_pulls(), 0);
         let second = {
             let (images, cancel) = (images.clone(), cancel());
@@ -1325,10 +1334,7 @@ mod tests {
                 &cancel,
             ),
         ] {
-            assert!(matches!(
-                result,
-                Err(Error::Preparation(ref why)) if why == "image is not pinned by digest"
-            ));
+            assert_matches!(result, Err(Error::Preparation(ref why)) if why == "image is not pinned by digest");
         }
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert_eq!(images.in_flight(), 0);

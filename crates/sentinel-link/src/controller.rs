@@ -2265,7 +2265,6 @@ impl Inner {
             &repos,
             0,
             sentinel_cache::gc::DEFAULT_PASS_WORK,
-            UnixMillis::now().0,
         );
         if evicted.entries > 0 || evicted.errors > 0 {
             self.stats
@@ -3594,9 +3593,9 @@ fn resolve_checkout(
     let _ = std::fs::remove_dir_all(&dir);
     match asked {
         // An annotated tag is peeled: the commit is what a run builds, not the tag object.
-        Ok(Some(tip)) => Ok(tip.peeled.unwrap_or(tip.oid)),
+        Ok(sentinel_git::Asked { tip: Some(tip), .. }) => Ok(tip.peeled.unwrap_or(tip.oid)),
         // The ref the pipeline names no longer exists at its remote: nothing to substitute, so refuse.
-        Ok(None) => Err(SpecFault::Refused),
+        Ok(_) => Err(SpecFault::Refused),
         Err(error) => Err(checkout_fault(&error)),
     }
 }

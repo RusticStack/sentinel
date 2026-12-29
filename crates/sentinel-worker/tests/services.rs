@@ -22,7 +22,7 @@ use sentinel_worker::{
     artifacts::NoSink,
     attempt::{self, Job, Output, Report, Verdict},
     images::{Images, prepare_anonymous_authfile},
-    podman::{self, Limits, Network, Store},
+    podman::{self, Container, Limits, Network, Store},
     recovery,
     services::{self, Services, Setting, Wanted},
 };
@@ -436,6 +436,131 @@ fn a_job_and_its_services_share_the_jobs_memory_and_the_failed_step_shows_their_
     assert_eq!(ran.steps.last(), Some(&1), "under the step that failed");
 }
 
+/// An image made of Redis' and `more`. No layer runs anything, so it needs no network once Redis is there.
+fn image_with(name: &str, more: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("Containerfile"),
+        format!("FROM {REDIS}\nENTRYPOINT []\n{more}\n"),
+    )
+    .unwrap();
+    let podman = |args: &[&str]| {
+        let output = Command::new("podman")
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    // The format of OCI has no health check.
+    podman(&["build", "-q", "--format", "docker", "-t", name, "."]);
+    let digest = podman(&["image", "inspect", "--format", "{{.Digest}}", name]);
+    format!("{name}@{digest}")
+}
+
+const LIMITS: Limits = Limits {
+    cpu_millis: 1_000,
+    memory_bytes: 256 << 20,
+    pids: 256,
+    disk_bytes: 0,
+    lifetime_secs: 300,
+};
+
+fn setting(
+    root: &Path,
+    worker: WorkerId,
+    attempt: AttemptId,
+    workspace: &Path,
+    wanted: &[Wanted],
+) -> Setting {
+    Setting {
+        worker,
+        attempt,
+        tenant: [0; 16],
+        store: Store::Shared,
+        network: Network::None,
+        limits: LIMITS,
+        images: Images::for_worker_data_dir(root).unwrap(),
+        authfile: prepare_anonymous_authfile(root).unwrap(),
+        credential: [0; 32],
+        hosts: services::hosts_mount(workspace, wanted).unwrap(),
+    }
+}
+
+fn inspect(container: &str, format: &str) -> String {
+    let output = Command::new("podman")
+        .args(["inspect", "--format", format, container])
+        .output()
+        .unwrap();
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
+fn all_that_a_service_makes_podman_do_is_below_the_jobs_limits() {
+    require();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (worker, attempt) = (WorkerId::new(), AttemptId::new());
+    let workspace = root.join("workspaces").join(attempt.to_string());
+    fs::create_dir_all(&workspace).unwrap();
+    let image = image_with(
+        "localhost/sentinel-services-noisy",
+        "HEALTHCHECK --interval=1s CMD true\n\
+         CMD [\"/bin/sh\", \"-c\", \"exec yes ''\"]",
+    );
+    let wanted = vec![Wanted {
+        name: "noisy".into(),
+        image: image.clone(),
+        env: Vec::new(),
+        command: Vec::new(),
+        ready: Some("true".into()),
+        timeout: Duration::from_secs(60),
+    }];
+    let started =
+        Services::start(setting(root, worker, attempt, &workspace, &wanted), wanted).unwrap();
+    started
+        .ready(&AtomicBool::new(false), Duration::from_secs(120))
+        .unwrap();
+    let names = podman::names_in(worker, &Store::Shared).unwrap();
+    let service = names.iter().find(|name| name.contains("service")).unwrap();
+    let cgroup = |field: &str| {
+        let pid = inspect(service, field);
+        fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap()
+    };
+    let (own, monitor) = (cgroup("{{.State.Pid}}"), cgroup("{{.State.ConmonPid}}"));
+    assert_eq!(
+        Path::new(own.trim()).parent(),
+        Path::new(monitor.trim()).parent(),
+        "what passes the log on is not beside the service"
+    );
+    // Podman runs a health check from outside the container.
+    let job = Container::start(
+        root,
+        worker,
+        AttemptId::new(),
+        &image,
+        LIMITS,
+        &workspace,
+        &[],
+        &Store::Shared,
+        Network::None,
+    )
+    .unwrap();
+    for container in [service, job.name()] {
+        let check = inspect(container, "{{json .Config.Healthcheck}}");
+        assert!(!check.contains("true"), "{container}: {check}");
+    }
+    job.destroy().unwrap();
+    started.destroy().unwrap();
+    assert_eq!(podman::names_in(worker, &Store::Shared).unwrap(), [""; 0]);
+}
+
 #[test]
 #[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
 fn a_restarted_worker_removes_the_services_a_killed_one_left() {
@@ -453,28 +578,8 @@ fn a_restarted_worker_removes_the_services_a_killed_one_left() {
         ready: Some("redis-cli ping".into()),
         timeout: Duration::from_secs(60),
     }];
-    let started = Services::start(
-        Setting {
-            worker,
-            attempt,
-            tenant: [0; 16],
-            store: Store::Shared,
-            network: Network::None,
-            limits: Limits {
-                cpu_millis: 1_000,
-                memory_bytes: 256 << 20,
-                pids: 256,
-                disk_bytes: 0,
-                lifetime_secs: 300,
-            },
-            images: Images::for_worker_data_dir(root).unwrap(),
-            authfile: prepare_anonymous_authfile(root).unwrap(),
-            credential: [0; 32],
-            hosts: services::hosts_mount(&workspace, &wanted).unwrap(),
-        },
-        wanted,
-    )
-    .unwrap();
+    let started =
+        Services::start(setting(root, worker, attempt, &workspace, &wanted), wanted).unwrap();
     started
         .ready(&AtomicBool::new(false), Duration::from_secs(120))
         .unwrap();

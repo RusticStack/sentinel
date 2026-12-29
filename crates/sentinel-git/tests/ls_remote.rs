@@ -1,13 +1,13 @@
 #![cfg(unix)]
 
 use std::{
-    fs,
+    assert_matches, fs,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
 };
 
-use sentinel_git::{Cause, Error, ls_remote, ls_remote_ref};
+use sentinel_git::{Asked, Cause, Error, head, ls_remote, ls_remote_ref};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -78,11 +78,11 @@ fn heads_and_tags_are_advertised_with_annotated_peels() {
 fn advertisement_budgets_and_failures_are_explicit() {
     let repo = repository();
     let remote = repo.path.to_str().unwrap();
-    assert!(matches!(
+    assert_matches!(
         ls_remote(repo.work.path(), remote, None, 1, Duration::from_secs(30)),
         Err(Error::TooLarge("git ls-remote"))
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         ls_remote(
             repo.work.path(),
             repo.work.path().to_str().unwrap(),
@@ -91,7 +91,7 @@ fn advertisement_budgets_and_failures_are_explicit() {
             Duration::from_secs(30)
         ),
         Err(Error::Remote { .. })
-    ));
+    );
     // Nothing listens there: worth asking again, unlike everything a remote answers.
     let unreachable = ls_remote(
         repo.work.path(),
@@ -100,17 +100,14 @@ fn advertisement_budgets_and_failures_are_explicit() {
         64,
         Duration::from_secs(30),
     );
-    assert!(
-        matches!(
-            unreachable,
-            Err(Error::Remote {
-                cause: Cause::Network,
-                ..
-            })
-        ),
-        "{unreachable:?}"
+    assert_matches!(
+        unreachable,
+        Err(Error::Remote {
+            cause: Cause::Network,
+            ..
+        })
     );
-    assert!(matches!(
+    assert_matches!(
         ls_remote(
             repo.work.path(),
             "--upload-pack=x",
@@ -119,7 +116,7 @@ fn advertisement_budgets_and_failures_are_explicit() {
             Duration::from_secs(1)
         ),
         Err(Error::Preparation(_))
-    ));
+    );
     let started = std::time::Instant::now();
     let _ = ls_remote(
         repo.work.path(),
@@ -149,6 +146,7 @@ fn one_ref_is_answered_exactly_and_an_annotated_tag_with_its_commit() {
             Duration::from_secs(30),
         )
         .unwrap()
+        .tip
     };
     let v1 = ask("refs/tags/v1").unwrap();
     assert_eq!(v1.name, "refs/tags/v1");
@@ -158,4 +156,39 @@ fn one_ref_is_answered_exactly_and_an_annotated_tag_with_its_commit() {
     assert_eq!((light.oid, light.peeled), (repo.main.clone(), None));
     assert_eq!(ask("refs/heads/main").unwrap().oid, repo.main);
     assert_eq!(ask("refs/tags/absent"), None);
+}
+
+#[test]
+fn the_default_branch_comes_with_a_ref_or_alone_and_follows_head() {
+    let repo = repository();
+    let remote = repo.path.to_str().unwrap();
+    let budget = Duration::from_secs(30);
+    let ask = |name| ls_remote_ref(repo.work.path(), remote, None, name, budget).unwrap();
+    let alone = || head(repo.work.path(), remote, None, budget).unwrap();
+    let is = |name: Option<&str>| {
+        assert_eq!(ask("refs/tags/v1").default.as_deref(), name);
+        assert_eq!(alone().as_deref(), name);
+    };
+    is(Some("main"));
+    // Neither answers to HEAD's name, though Git lists both beside it, and says that the second is a symbolic ref.
+    git(&repo.path, &["update-ref", "refs/heads/HEAD", &repo.main]);
+    git(
+        &repo.path,
+        &["symbolic-ref", "refs/remotes/x/HEAD", "refs/heads/HEAD"],
+    );
+    is(Some("main"));
+    git(&repo.path, &["branch", "a/trunk"]);
+    git(&repo.path, &["symbolic-ref", "HEAD", "refs/heads/a/trunk"]);
+    is(Some("a/trunk"));
+    assert_eq!(
+        ask("refs/heads/absent"),
+        Asked {
+            tip: None,
+            default: Some("a/trunk".into())
+        }
+    );
+    git(&repo.path, &["checkout", "-q", "--detach"]);
+    is(None);
+    git(&repo.path, &["symbolic-ref", "HEAD", "refs/heads/unborn"]);
+    is(None);
 }

@@ -122,6 +122,7 @@ impl std::fmt::Debug for Resend {
 
 fn agent(https_only: bool, total: Duration) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
+        .tls_config(sentinel_core::trust::machine())
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .timeout_global(Some(total))
         .max_redirects(0)

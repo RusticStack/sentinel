@@ -160,6 +160,8 @@ pub struct PullRequest {
     pub base_ref: String,
     pub base_sha: String,
     pub merge_sha: Option<String>,
+    /// An `edited` event says the base branch is another one, not only the title or the text.
+    pub retargeted: bool,
     pub about: About,
 }
 
@@ -238,6 +240,10 @@ pub fn parse_pull_request(body: &[u8]) -> Result<PullRequest> {
         base_ref: text(base, "ref", 512)?,
         base_sha: text(base, "sha", 64)?,
         merge_sha,
+        retargeted: object
+            .get("changes")
+            .and_then(|changes| changes.get("base"))
+            .is_some_and(Value::is_object),
         about: About {
             subject: line(pull.get("title"), MAX_SUBJECT_CHARS),
             author: line(
@@ -250,9 +256,9 @@ pub fn parse_pull_request(body: &[u8]) -> Result<PullRequest> {
     })
 }
 
-/// A merge-queue group: the commits GitHub merged into its own queue branch. The
-/// queue branch names the group — GitHub builds it for the base commit it merged
-/// onto — so the pair identifies it for a redelivery.
+/// A merge-queue group: the commits GitHub merged into its own queue branch. The branch
+/// and its head commit identify the group; the branch and the base do not, because a pull
+/// request queued again on the same base gets the same branch name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MergeGroup {
     pub installation: u64,
@@ -518,7 +524,10 @@ pub fn parse_check_run(body: &[u8]) -> Result<Option<CheckRun>> {
         check[key]
             .as_str()
             .filter(|s| {
-                s.starts_with("https://")
+                // What stands before an `@` can pass for the host.
+                s.strip_prefix("https://")
+                    .and_then(|rest| rest.split(['/', '?', '#']).next())
+                    .is_some_and(|authority| !authority.is_empty() && !authority.contains('@'))
                     && s.len() <= MAX_CHECK_URL_LEN
                     && s.bytes().all(|b| b.is_ascii_graphic())
             })
@@ -715,6 +724,8 @@ pub fn control_digest(event: &str, body: &[u8]) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn sign(secret: &[u8], body: &[u8]) -> String {
@@ -865,7 +876,7 @@ mod tests {
         };
         assert!(without("installation").is_err(), "app deliveries only");
         assert!(without("repository").is_err());
-        assert!(matches!(without("ref"), Err(Error::Response("ref"))));
+        assert_matches!(without("ref"), Err(Error::Response("ref")));
 
         let mut oversize = body.clone();
         oversize["ref"] = Value::String(format!("refs/heads/{}", "x".repeat(2000)));
@@ -1147,14 +1158,14 @@ mod tests {
         let parsed = parse_control("check_suite", &serde_json::to_vec(&suite_event).unwrap())
             .unwrap()
             .unwrap();
-        assert!(matches!(
+        assert_matches!(
             parsed,
             Control::Rerequest {
                 check: None,
                 suite: 9001,
                 ..
             }
-        ));
+        );
         run["check_run"]["external_id"] = Value::from("other:123");
         assert!(parse_control("check_run", &serde_json::to_vec(&run).unwrap()).is_err());
         let edited = base("edited");
@@ -1187,10 +1198,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-            assert!(
-                matches!(parsed, Control::Installation { installation: 42, disable: d } if d == disable),
-                "{action}"
-            );
+            assert_matches!(parsed, Control::Installation { installation: 42, disable: d } if d == disable, "{action}");
         }
         let removed = serde_json::json!({
             "action": "removed",
@@ -1203,21 +1211,15 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(matches!(
-            parsed,
-            Control::Repositories { installation: 42, ref removed } if *removed == vec![91, 92]
-        ));
+        assert_matches!(parsed, Control::Repositories { installation: 42, ref removed } if *removed == vec![91, 92]);
         let added = serde_json::json!({
             "action": "added",
             "installation": {"id": 42},
             "repositories_added": [{"id": 91}],
         });
-        assert!(matches!(
-            parse_control("installation_repositories", &serde_json::to_vec(&added).unwrap())
+        assert_matches!(parse_control("installation_repositories", &serde_json::to_vec(&added).unwrap())
                 .unwrap()
-                .unwrap(),
-            Control::Repositories { ref removed, .. } if removed.is_empty()
-        ));
+                .unwrap(), Control::Repositories { ref removed, .. } if removed.is_empty());
         for (action, lost) in [
             ("renamed", false),
             ("unarchived", false),
@@ -1230,16 +1232,13 @@ mod tests {
                 "installation": {"id": 42},
                 "repository": {"id": 91},
             });
-            assert!(matches!(
-                parse_control("repository", &serde_json::to_vec(&body).unwrap())
+            assert_matches!(parse_control("repository", &serde_json::to_vec(&body).unwrap())
                     .unwrap()
-                    .unwrap(),
-                Control::Repository {
+                    .unwrap(), Control::Repository {
                     installation: 42,
                     repository: 91,
                     gone,
-                } if gone == lost
-            ));
+                } if gone == lost);
         }
         for (action, public) in [("publicized", true), ("privatized", false)] {
             let body = serde_json::json!({
@@ -1264,13 +1263,13 @@ mod tests {
             "installation": {"id": 42},
             "repositories_removed": vec![serde_json::json!({"id": 1}); 1025],
         });
-        assert!(matches!(
+        assert_matches!(
             parse_control(
                 "installation_repositories",
                 &serde_json::to_vec(&over).unwrap()
             ),
             Err(Error::Response("repository limit"))
-        ));
+        );
     }
 
     #[test]
@@ -1290,13 +1289,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-            assert!(
-                matches!(
-                    parsed,
-                    Control::Members { installation: 42, user: Some(1001), removed: r } if r == removed
-                ),
-                "{action}"
-            );
+            assert_matches!(parsed, Control::Members { installation: 42, user: Some(1001), removed: r } if r == removed, "{action}");
         }
         assert!(
             parse_control(
@@ -1312,7 +1305,7 @@ mod tests {
                 "installation": {"id": 42},
                 "member": {"id": 2002},
             });
-            assert!(matches!(
+            assert_matches!(
                 parse_control(event, &serde_json::to_vec(&body).unwrap())
                     .unwrap()
                     .unwrap(),
@@ -1321,10 +1314,10 @@ mod tests {
                     removed: false,
                     ..
                 }
-            ));
+            );
         }
         let team = serde_json::json!({"action": "edited", "installation": {"id": 42}});
-        assert!(matches!(
+        assert_matches!(
             parse_control("team", &serde_json::to_vec(&team).unwrap())
                 .unwrap()
                 .unwrap(),
@@ -1333,7 +1326,7 @@ mod tests {
                 removed: false,
                 ..
             }
-        ));
+        );
         for broken in [
             serde_json::json!({"action":"member_removed","installation":{"id":42},"membership":{"user":{"login":"someone"}}}),
             serde_json::json!({"action":"member_removed","installation":{"id":42},"membership":{"user":{"id":0}}}),

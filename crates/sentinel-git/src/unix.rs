@@ -1,6 +1,7 @@
 use std::{
     fs,
     io::{Read, Write},
+    iter,
     os::unix::{
         fs::{DirBuilderExt, OpenOptionsExt},
         process::CommandExt,
@@ -17,7 +18,10 @@ use std::{
 
 use sentinel_core::UnixMillis;
 use sentinel_pipeline::PinnedSource;
-use sentinel_protocol::source::{Access, Credential as SourceCredential};
+use sentinel_protocol::{
+    intake::valid_ref,
+    source::{Access, Credential as SourceCredential},
+};
 
 use crate::{
     Cause, Error, Merge, Result, destination,
@@ -516,7 +520,7 @@ pub(crate) fn init(work: &Path, deadline: Instant) -> Result<()> {
 fn fetch(
     work: &Path,
     remote: &str,
-    sha: &str,
+    wants: &[&str],
     private: Option<&Private>,
     credential: Option<&Credential>,
     pin: Option<&str>,
@@ -533,7 +537,7 @@ fn fetch(
         work,
         remote,
         given(remote),
-        sha,
+        wants,
         private,
         credential,
         pin,
@@ -548,7 +552,7 @@ fn fetch_with(
     work: &Path,
     remote: &str,
     name: &str,
-    sha: &str,
+    wants: &[&str],
     private: Option<&Private>,
     credential: Option<&Credential>,
     pin: Option<&str>,
@@ -571,7 +575,8 @@ fn fetch_with(
     }
     fetch.args(["fetch", "-q", "--no-tags"]);
     fetch.args(extra);
-    fetch.args(["--", name, sha]);
+    fetch.args(["--", name]);
+    fetch.args(wants);
     remote_step(fetch, deadline, "git fetch", &secrets).map(|_| ())
 }
 
@@ -612,8 +617,12 @@ pub(crate) fn valid_ref_name(name: &str) -> bool {
 }
 
 fn fetch_head(work: &Path, deadline: Instant, secrets: &[String]) -> Result<String> {
+    commit_of(work, "FETCH_HEAD", deadline, secrets)
+}
+
+fn commit_of(work: &Path, name: &str, deadline: Instant, secrets: &[String]) -> Result<String> {
     let mut peel = git(work);
-    peel.args(["rev-parse", "--verify", "FETCH_HEAD^{commit}"]);
+    peel.args(["rev-parse", "--verify", &format!("{name}^{{commit}}")]);
     let output = step(peel, deadline, "git rev-parse", secrets)?;
     let commit = trim(&output.stdout);
     if !valid_sha(&commit) {
@@ -740,7 +749,7 @@ fn checkout_inner(
     match fetch(
         workspace,
         &source.repo,
-        &source.sha,
+        &[&source.sha],
         private.as_ref(),
         credential,
         pin.as_deref(),
@@ -808,7 +817,7 @@ pub fn file_at(
         work,
         remote,
         PARTIAL_REMOTE,
-        sha,
+        &[sha],
         private.as_ref(),
         None,
         None,
@@ -820,7 +829,7 @@ pub fn file_at(
         fetch(
             work,
             remote,
-            sha,
+            &[sha],
             private.as_ref(),
             None,
             None,
@@ -836,7 +845,7 @@ pub fn file_at(
             work,
             remote,
             PARTIAL_REMOTE,
-            &blob,
+            &[&blob],
             private.as_ref(),
             None,
             None,
@@ -848,7 +857,7 @@ pub fn file_at(
         fetch(
             work,
             remote,
-            sha,
+            &[sha],
             private.as_ref(),
             None,
             None,
@@ -871,25 +880,7 @@ pub fn overview(
     timeout: Duration,
 ) -> Result<Option<crate::Overview>> {
     let deadline = Instant::now() + timeout;
-    if remote.starts_with('-') {
-        return Err(Error::Preparation("repository looks like an option".into()));
-    }
-    if let Some(access) = access
-        && (!access.validate(UnixMillis::now().0) || access.binding.remote != remote)
-    {
-        return Err(Error::Preparation("source access refused".into()));
-    }
-    let private = access.map(|a| Private::install(work, a)).transpose()?;
-    let secrets = private.as_ref().map(|p| p.secrets()).unwrap_or_default();
-    let mut ask = git(work);
-    transport(&mut ask, remote, None, private.as_ref());
-    ask.args(["ls-remote", "--symref", "--", given(remote), "HEAD"]);
-    let output = run_capped(ask, deadline, "git ls-remote", Some(64 * 1024))?;
-    drop(private);
-    if !output.success() {
-        return Err(remote_failure(&output, "git ls-remote", &secrets));
-    }
-    let Some((branch, tip)) = parse_head(&String::from_utf8_lossy(&output.stdout)) else {
+    let Some((branch, tip)) = ask_head(work, remote, access, deadline)? else {
         return Ok(None);
     };
     let left = deadline.saturating_duration_since(Instant::now());
@@ -915,6 +906,46 @@ pub fn overview(
         file,
         root,
     }))
+}
+
+/// The remote's default branch by name. `None` when its HEAD is no branch, or a branch without a commit.
+pub fn head(
+    dir: &Path,
+    remote: &str,
+    access: Option<&Access>,
+    timeout: Duration,
+) -> Result<Option<String>> {
+    fs::create_dir_all(dir)?;
+    let found = ask_head(dir, remote, access, Instant::now() + timeout)?;
+    Ok(found.and_then(|(branch, _)| branch))
+}
+
+/// The branch that HEAD is, when it is one, and the commit.
+fn ask_head(
+    dir: &Path,
+    remote: &str,
+    access: Option<&Access>,
+    deadline: Instant,
+) -> Result<Option<(Option<String>, String)>> {
+    if remote.starts_with('-') {
+        return Err(Error::Preparation("repository looks like an option".into()));
+    }
+    if let Some(access) = access
+        && (!access.validate(UnixMillis::now().0) || access.binding.remote != remote)
+    {
+        return Err(Error::Preparation("source access refused".into()));
+    }
+    let private = access.map(|a| Private::install(dir, a)).transpose()?;
+    let secrets = private.as_ref().map(|p| p.secrets()).unwrap_or_default();
+    let mut ask = git(dir);
+    transport(&mut ask, remote, None, private.as_ref());
+    ask.args(["ls-remote", "--symref", "--", given(remote), "HEAD"]);
+    let output = run_capped(ask, deadline, "git ls-remote", Some(64 * 1024))?;
+    drop(private);
+    if !output.success() {
+        return Err(remote_failure(&output, "git ls-remote", &secrets));
+    }
+    Ok(parse_head(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// Every branch of the remote and which one is the default, in one round trip. A name that Git allows and no run could carry
@@ -1012,7 +1043,7 @@ pub fn changed_files(
             work,
             remote,
             PARTIAL_REMOTE,
-            &base,
+            &[&base],
             private.as_ref(),
             None,
             None,
@@ -1090,6 +1121,9 @@ fn parse_head(text: &str) -> Option<(Option<String>, String)> {
 
 const PARTIAL_REMOTE: &str = "origin";
 
+/// Where the scratch repository keeps the tip of a pull request's base branch.
+const BASE_TIP: &str = "refs/sentinel/base";
+
 /// A repository to fetch from `remote` into and throw away, laid out here because `git init` and one
 /// `git config` per key cost more processes than the fetch that follows.
 fn scratch(work: &Path, remote: &str) -> Result<()> {
@@ -1162,8 +1196,12 @@ pub fn file_at_merge(
     let Merge {
         r#ref: merge_ref,
         head,
+        base,
     } = merge;
-    if !valid_ref_name(merge_ref) || !valid_sha(head) {
+    if !valid_ref_name(merge_ref)
+        || !valid_sha(head)
+        || base.is_some_and(|base| !valid_ref(base.r#ref) || !valid_sha(base.sha))
+    {
         return Err(Error::Preparation("merge revision is not usable".into()));
     }
     if !valid_path(path) {
@@ -1180,6 +1218,9 @@ pub fn file_at_merge(
     scratch(work, remote)?;
     let private = access.map(|a| Private::install(work, a)).transpose()?;
     let secrets = private.as_ref().map(|p| p.secrets()).unwrap_or_default();
+    // `FETCH_HEAD` names what was asked for first.
+    let tip = base.map(|base| format!("+{}:{BASE_TIP}", base.r#ref));
+    let wants: Vec<&str> = iter::once(merge_ref).chain(tip.as_deref()).collect();
     // Blob-less like `file_at`; a failed partial step re-fetches the ref whole and re-checks its head.
     let mut partial = true;
     let commit = loop {
@@ -1188,7 +1229,7 @@ pub fn file_at_merge(
                 work,
                 remote,
                 PARTIAL_REMOTE,
-                merge_ref,
+                &wants,
                 private.as_ref(),
                 None,
                 None,
@@ -1199,7 +1240,7 @@ pub fn file_at_merge(
             fetch(
                 work,
                 remote,
-                merge_ref,
+                &wants,
                 private.as_ref(),
                 None,
                 None,
@@ -1221,18 +1262,27 @@ pub fn file_at_merge(
         }
         let commit = fetch_head(work, deadline, &secrets)?;
 
-        // A merge computed for an earlier head would test the wrong change.
+        // A merge computed for an earlier head or another base would test the wrong change.
         let mut object = git(work);
         object.args(["cat-file", "-p", &commit]);
         let output = run_capped(object, deadline, "git cat-file", Some(64 * 1024))?;
         if !output.success() {
             return Err(Error::Preparation("git cat-file failed".into()));
         }
-        let parents = output.stdout.split(|&b| b == b'\n').filter(|line| {
-            line.strip_prefix(b"parent ")
-                .is_some_and(|sha| sha == head.as_bytes())
-        });
-        if parents.count() == 0 {
+        let parents: Vec<&[u8]> = output
+            .stdout
+            .split(|&b| b == b'\n')
+            .take_while(|line| !line.is_empty())
+            .filter_map(|line| line.strip_prefix(b"parent "))
+            .collect();
+        if !parents.contains(&head.as_bytes()) {
+            return Err(Error::Merge);
+        }
+        // Only a tip will do: with stacked pull requests the old base contains the new one.
+        if let Some(base) = base
+            && parents.first() != Some(&base.sha.as_bytes())
+            && parents.first() != Some(&commit_of(work, BASE_TIP, deadline, &secrets)?.as_bytes())
+        {
             return Err(Error::Merge);
         }
 
@@ -1243,7 +1293,7 @@ pub fn file_at_merge(
                 work,
                 remote,
                 PARTIAL_REMOTE,
-                &blob,
+                &[&blob],
                 private.as_ref(),
                 None,
                 None,
@@ -1339,10 +1389,11 @@ pub fn ls_remote(
     max_refs: usize,
     timeout: Duration,
 ) -> Result<Vec<crate::RefTip>> {
-    ls_remote_asking(dir, remote, access, max_refs, None, timeout)
+    Ok(ls_remote_asking(dir, remote, access, max_refs, None, timeout)?.0)
 }
 
-/// One ref's tip. Git lists the peeled commit of an annotated tag only when it is asked for by name,
+/// One ref's tip, and which branch HEAD is: a remote is sent names to look for, so one more costs no
+/// round trip. Git lists the peeled commit of an annotated tag only when it is asked for by name,
 /// and matches each name against the tail of a ref, so both are asked for and only exact ones kept.
 pub fn ls_remote_ref(
     dir: &Path,
@@ -1350,11 +1401,11 @@ pub fn ls_remote_ref(
     access: Option<&Access>,
     ref_name: &str,
     timeout: Duration,
-) -> Result<Option<crate::RefTip>> {
+) -> Result<crate::Asked> {
     if !advertised(ref_name) || ref_name.contains(['*', '?', '[', '\\', ',']) {
         return Err(Error::Preparation("ref name looks like an option".into()));
     }
-    let tips = ls_remote_asking(
+    let (tips, default) = ls_remote_asking(
         dir,
         remote,
         access,
@@ -1362,7 +1413,10 @@ pub fn ls_remote_ref(
         Some(ref_name),
         timeout,
     )?;
-    Ok(tips.into_iter().next())
+    Ok(crate::Asked {
+        tip: tips.into_iter().next(),
+        default,
+    })
 }
 
 /// Refs of one repository that end in another ref's whole name; none do unless someone made them.
@@ -1375,7 +1429,7 @@ fn ls_remote_asking(
     max_refs: usize,
     ref_name: Option<&str>,
     timeout: Duration,
-) -> Result<Vec<crate::RefTip>> {
+) -> Result<(Vec<crate::RefTip>, Option<String>)> {
     if remote.starts_with('-') {
         return Err(Error::Preparation("repository looks like an option".into()));
     }
@@ -1393,8 +1447,10 @@ fn ls_remote_asking(
     match ref_name {
         Some(ref_name) => cmd.args([
             "ls-remote",
+            "--symref",
             "--",
             given(remote),
+            "HEAD",
             ref_name,
             &format!("{ref_name}^{{}}"),
         ]),
@@ -1406,7 +1462,9 @@ fn ls_remote_asking(
     if !output.success() {
         return Err(remote_failure(&output, "git ls-remote", &secrets));
     }
-    parse_tips(&output.stdout, max_refs, ref_name)
+    let head = ref_name.and_then(|_| parse_head(&String::from_utf8_lossy(&output.stdout)));
+    let tips = parse_tips(&output.stdout, max_refs, ref_name)?;
+    Ok((tips, head.and_then(|(branch, _)| branch)))
 }
 
 fn parse_tips(out: &[u8], max_refs: usize, only: Option<&str>) -> Result<Vec<crate::RefTip>> {
@@ -1422,6 +1480,10 @@ fn parse_tips(out: &[u8], max_refs: usize, only: Option<&str>) -> Result<Vec<cra
         let Some((oid, name)) = line.split_once('\t') else {
             return Err(Error::Preparation("unexpected ls-remote output".into()));
         };
+        // Asked for one ref, Git also says what each symbolic one it lists points at.
+        if only.is_some() && oid.starts_with("ref: ") {
+            continue;
+        }
         if !valid_sha(oid) {
             return Err(Error::Preparation("unexpected ls-remote output".into()));
         }
@@ -1564,6 +1626,8 @@ impl Drop for Private {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::cause;
     use crate::Cause;
 
@@ -1667,10 +1731,7 @@ mod tests {
                 "capped",
                 Some(16_384),
             );
-            assert!(
-                matches!(result, Err(crate::Error::TooLarge("capped"))),
-                "{result:?}"
-            );
+            assert_matches!(result, Err(crate::Error::TooLarge("capped")));
         }
     }
 
@@ -1701,7 +1762,7 @@ mod tests {
             super::read_path(work.path(), commit, "ci.yml", 1024, deadline, &[])
         };
         let absent = read(&"a".repeat(40), soon());
-        assert!(matches!(absent, Err(crate::Error::Missing)), "{absent:?}");
+        assert_matches!(absent, Err(crate::Error::Missing));
 
         // Git waits for good to open an object that is a pipe nobody writes to.
         let dir = work.path().join(".git/objects/bb");
@@ -1711,10 +1772,7 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
         let expired = read(&"b".repeat(40), deadline);
-        assert!(
-            matches!(expired, Err(crate::Error::Timeout(_))),
-            "{expired:?}"
-        );
+        assert_matches!(expired, Err(crate::Error::Timeout(_)));
     }
 
     #[test]

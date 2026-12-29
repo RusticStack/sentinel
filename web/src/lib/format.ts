@@ -94,9 +94,9 @@ export function exactly(ms: number, zone: number): string {
 export const timeOfDay = (ms: number, zone: number) => exactly(ms, zone).slice(-8, -3);
 
 /** For a refusal that says when to come back. */
-export function tooMany({ retry_after_ms = 5000 }: { retry_after_ms?: number }): string {
+export function tooMany({ retry_after_ms = 5000 }: { retry_after_ms?: number }, what = "attempts"): string {
   const seconds = Math.max(1, Math.ceil(retry_after_ms / 1000));
-  return `Too many attempts. Try again in ${seconds < 100 ? count(seconds, "second") : count(Math.ceil(seconds / 60), "minute")}.`;
+  return `Too many ${what}. Try again in ${seconds < 100 ? count(seconds, "second") : count(Math.ceil(seconds / 60), "minute")}.`;
 }
 
 /** `87 %`, with a space that does not break. */

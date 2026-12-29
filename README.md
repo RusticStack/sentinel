@@ -4,26 +4,26 @@ Sentinel is a self-hosted CI engine built for speed on machines you own. One con
 
 It needs no database server, message broker or hosted account. It works with GitHub (App, pull requests, checks) and with any Git server reachable over HTTPS or SSH.
 
-> **Status: pre-release.** There is no tagged version yet, and configuration, APIs and stored data can change without an upgrade path. Do not run it for work you cannot afford to lose.
+> **Status: pre-release.** There is no tagged version yet. Commands, configuration and the HTTP API can still change without a way back; stored data is [carried along](docs/compatibility.md) by upgrades. Do not run it for work you cannot afford to lose.
 
 ## What it does
 
 | | |
 |---|---|
 | **Pipelines** | Job graphs, conditions, matrices, typed inputs, schedules, caches, artifacts, secrets, concurrency groups |
-| **Triggers** | GitHub webhooks, a `post-receive` hook, polling, schedules, manual runs |
-| **Execution** | Rootless Podman on Linux x86_64 and arm64, or a microVM per job on hosts with KVM. A job has no network unless the worker's operator allows it |
+| **Triggers** | Pushes, tags, pull requests, merge queues and deleted branches, from GitHub webhooks, or without pull requests and merge queues from a `post-receive` hook or polling; schedules; manual runs |
+| **Execution** | Rootless Podman on Linux x86_64 and arm64, or a microVM per job on x86_64 hosts with KVM. A job has no network unless the worker's operator allows it |
 | **Workers** | Added with one pasted command. They dial out to the controller, so they work behind NAT without a VPN or an open port |
 | **Interfaces** | Web, CLI, HTTP API with live event streams, an MCP server for coding agents, GitHub checks |
 | **Accounts** | Organizations, invitations, second factors, GitHub sign-in, scoped tokens |
 
-Built, but not proven outside its tests: the worker installer on real machines, and [running GitHub Actions jobs](docs/runner-mode.md) of private repositories on Sentinel workers.
+Built, but not proven outside its tests: the installers anywhere but in x86_64 virtual machines, and [running GitHub Actions jobs](docs/runner-mode.md) of private repositories on Sentinel workers.
 
-Not available: jobs on Windows or macOS, runs for pull requests from forks, more than one active controller. [Ideas](docs/ideas.md) says what they would take, and [Security](SECURITY.md) what is protected and what is not.
+Not available: jobs on Windows or macOS, runs for pull requests from forks, more than one active controller. [Ideas](docs/ideas.md) says what most of them would take, and [Security](SECURITY.md) what is protected and what is not.
 
 ## How fast it is
 
-[Performance](docs/performance.md) lists every measured number, how to repeat it, and the four gates the first release has to pass. Not all of them pass today, and the page says which.
+[Performance](docs/performance.md) lists every measured number, how to repeat it, and the four gates the first release has to pass. Two of the four have no result yet: the comparison with a GitHub runner on the same machine, and the time from a fresh machine to the first run.
 
 ## A pipeline
 

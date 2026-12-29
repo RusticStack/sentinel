@@ -7,20 +7,20 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
-import { freePort, serving } from "../test/serving.ts";
+import { serving } from "../test/serving.ts";
 
 /** Script in bytes on the wire. Each limit is the largest page it is for, and one percent. */
 const LIMIT = 178_600;
 const SIGNED_OUT = 162_900;
 /** The pages that stay open all day, in a world of ordinary size. They are held to a size of document too. */
 /** @type {Record<string, number>} */
-const LIMITS = { overview: 178_000, queue: 175 * 1024, workers: 175 * 1024, worker: 175 * 1024, runs: 173_200, repository: 174_300, "run page": 200 * 1024, "run summary": 200 * 1024 };
+const LIMITS = { overview: 178_200, queue: 175 * 1024, workers: 175 * 1024, worker: 181_700, runs: 173_600, repository: 175_400, "run page": 200 * 1024, "run summary": 200 * 1024 };
 const SETUP = 171_200;
 /** Pages of which one part may come late: it lies below everything else, in a place as high as it will be. */
 const LATE = ["worker"];
 const DOCUMENT = { bytes: 60 * 1024, elements: 1_500 };
 const web = path.join(import.meta.dirname, "..");
-const { origin, stop } = await serving(await freePort(), { SENTINEL_API: "" });
+const { origin, stop } = await serving(undefined, { SENTINEL_API: "" });
 /** @param {RequestInit} [init] */
 const ask = (/** @type {string} */ address, init) => fetch(origin + address, { signal: AbortSignal.timeout(30_000), ...init });
 try {

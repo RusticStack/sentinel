@@ -118,7 +118,7 @@ impl Script {
     ///
     /// `network` is only written into the command: what jobs may reach is for whoever runs it as root to decide.
     pub fn command(&self, secret: &str, name: Option<&str>, network: Option<JobNetwork>) -> String {
-        let name = name.map_or_else(String::new, |name| format!(" --name {name}"));
+        let name = name.map_or_default(|name| format!(" --name {name}"));
         let network = network.map_or("", |network| match network {
             JobNetwork::None => " --job-network none",
             JobNetwork::Egress => " --job-network egress",

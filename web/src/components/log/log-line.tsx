@@ -1,8 +1,9 @@
 import { type CSSProperties, Fragment, memo, type ReactNode } from "react";
+import { ChevronRightIcon } from "@/components/ui/icons";
 import { SHOWN } from "@/features/logs/document";
 import { plain, settled, spans } from "@/features/logs/ansi";
 import { SERVICE_LOG } from "@/features/logs/services";
-import type { Line } from "@/features/logs/window";
+import { GROUP, type Line } from "@/features/logs/window";
 import { mayBreak, rowEnds } from "@/features/logs/wrap";
 import { cn } from "@/lib/utils";
 
@@ -21,13 +22,16 @@ export interface LogLineProps {
   time: string | null;
   /** Has to be measured once it is drawn. */
   unsure: boolean;
+  /** It is the head of a group of lines. */
+  group: "folded" | "open" | null;
   onWhole: (line: Line) => void;
+  onGroup: (line: Line) => void;
 }
 
 const NUMBER = "log-number sticky left-0 z-1 w-(--number) shrink-0 pr-3 text-right select-none";
 
 /** One line: text nodes and colours, nothing else. What a job wrote is never markup. */
-export const LogLine = memo(function LogLine({ line, wrap, columns, whole, selected, marked, time, unsure, onWhole }: LogLineProps) {
+export const LogLine = memo(function LogLine({ line, wrap, columns, whole, selected, marked, time, unsure, group, onWhole, onGroup }: LogLineProps) {
   if (line.kind === "gap") {
     return (
       <div className="log-row flex min-h-5 bg-warn-tint">
@@ -54,6 +58,12 @@ export const LogLine = memo(function LogLine({ line, wrap, columns, whole, selec
         {line.number}
       </span>
       {time === null ? null : <span className="log-time w-(--time) shrink-0 text-faint select-none">{time}</span>}
+      {group ? (
+        <button type="button" aria-expanded={group === "open"} onClick={() => onGroup(line)} className="flex h-5 min-w-0 items-center gap-1 pr-4 pl-2 text-left text-foreground -outline-offset-2! hover:underline">
+          <ChevronRightIcon className={cn("size-3.5 shrink-0 text-faint", group === "open" ? "rotate-90" : "")} />
+          <span className={cn("log-text", wrap ? "truncate" : "whitespace-pre")}>{plain(raw).slice(GROUP.length) || "Group"}</span>
+        </button>
+      ) : (
       <span className={cn("log-text pr-4", line.kind === "stderr" && raw.startsWith(SERVICE_LOG) ? "font-medium text-foreground" : "", line.kind === "stderr" ? "pl-2" : "pl-2", wrap ? "min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]" : "whitespace-pre")} style={TABS}>
         {wrap ? wrapped(parts, columns) : inks(parts)}
         {more > 0 ? (
@@ -62,6 +72,7 @@ export const LogLine = memo(function LogLine({ line, wrap, columns, whole, selec
           </button>
         ) : null}
       </span>
+      )}
     </div>
   );
 });

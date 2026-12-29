@@ -232,6 +232,8 @@ export interface Run extends RunTimes {
   tenant: string;
   repo: string;
   repository: Place;
+  /** Where its source is read. Null where the server is not known. */
+  web_page: WebPage | null;
   sha: string;
   ref: string | null;
   pr: number | null;
@@ -247,6 +249,11 @@ export interface Run extends RunTimes {
   jobs: Job[];
   /** What other Apps' checks on GitHub say of its commit. The state of the run does not depend on them. */
   on_github: GithubCheck[];
+}
+
+export interface WebPage {
+  forge: "github" | "gitlab" | "gitea";
+  url: string;
 }
 
 export interface GithubCheck {
@@ -567,12 +574,16 @@ export interface RunHistogram {
 export interface RepositorySummary {
   id: string;
   repository: Place;
-  /** Null until GitHub has named it; the row is then about every run of the repository. */
+  /** Null while nobody knows it; the row is then about every run of the repository. */
   branch: string | null;
   /** The pipeline that `usual_ms`, `days` and `change_ms` are about. */
   pipeline: string | null;
-  /** Of the newest commit with a verdict; null when none has one. */
+  /** Of the newest commit with a verdict; null when none has one. Without a `branch` it is only ever a failure. */
   state: Outcome | null;
+  /** Only without a `branch`: the one that `state` is of, or else the one with the newest verdict. */
+  instead: { branch: string; state: Outcome } | null;
+  /** The run that `state`, or else `instead`, is of. One started by hand decides only where no push and no schedule does. */
+  by: { run: RunId; trigger: "push" | "schedule" | "manual" } | null;
   last_run_ms: number | null;
   usual_ms: number | null;
   /** The last 60 finished runs, oldest first. */
@@ -597,6 +608,11 @@ export interface Unstarted {
   next_attempt_ms: number | null;
 }
 
+/** With `brief=true`: without what a list of names does not draw. */
+export interface RepositoriesBrief extends Omit<RepositoriesSummary, "repositories"> {
+  repositories: Omit<RepositorySummary, "results" | "days" | "change_ms" | "unstarted">[];
+}
+
 export interface RepositoriesSummary {
   /** The newest run first; asked for by standing, what fails before the others. */
   repositories: RepositorySummary[];
@@ -612,8 +628,11 @@ export interface RepositoriesSummary {
 
 /** How many default branches are in which state. */
 export interface Standings {
+  /** With those whose default branch is not known and that have another one failing. */
   failing: number;
   not_failing: number;
+  /** Their default branch is not known, and no branch is seen failing. */
+  unnamed: number;
   /** Without a finished run. */
   none: number;
   /** Behind the 2,000 last used, which are not looked at. */

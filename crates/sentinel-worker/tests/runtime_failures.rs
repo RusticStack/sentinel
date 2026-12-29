@@ -6,7 +6,7 @@
 mod shim_dir;
 
 use std::{
-    fs,
+    assert_matches, fs,
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::{
@@ -366,11 +366,7 @@ fn a_worker_whose_recovery_failed_takes_no_work_until_a_retry_succeeds() {
     .unwrap();
     assert!(!LinkExecutor::ready(&executor));
     assert_eq!(executor.leftovers_pending(), 0);
-    assert!(
-        matches!(&notices.lock().unwrap()[..], [Notice::NotReady { error, .. }] if error.contains("cannot remove")),
-        "{:?}",
-        notices.lock().unwrap()
-    );
+    assert_matches!(&notices.lock().unwrap()[..], [Notice::NotReady { error, .. }] if error.contains("cannot remove"), "{:?}", notices.lock().unwrap());
 
     fs::remove_file(dir.join(format!("fail-rm-{name}"))).unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);

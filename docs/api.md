@@ -143,6 +143,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 ```json
 {
   "id": "run_...", "repository": { "tenant": "acme", "name": "app" },
+  "web_page": { "forge": "github", "url": "https://github.com/acme/app" },
   "number": 128, "sha": "4f1c...", "ref": "refs/heads/main", "head_ref": null, "pr": null,
   "subject": "Fix the parser", "author": "Alice", "trigger": "push", "pipeline": null,
   "state": "failed", "cancel_requested": false,
@@ -164,6 +165,8 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 ```
 
 `number` counts the runs of the repository from 1, and is never given twice.
+
+`web_page` is where the source is read: `forge` is `github`, `gitlab` or `gitea` (Forgejo as well), which says how the addresses of a commit, a branch and a pull request go on. It is null where the server is not known: github.com, gitlab.com, codeberg.org and gitea.com are.
 
 `on_github` is what [other Apps' checks](checks.md#what-others-say-of-the-commit) say of the same commit, at most 100. It has no part in `state`. `status` is `queued`, `in_progress` or `completed`, and `conclusion` GitHub's own word, null until it completed. The times and `url` can be null. Name, App and address were chosen by whoever made the check.
 
@@ -205,7 +208,7 @@ The secrets a job was given are blanked in every log. The bundle also blanks tex
 | `GET /tenants/{slug}/repos/{name}/compare?base&head` | read | Two attempts of the same job side by side, and the difference |
 | `GET /tenants/{slug}/repos/{name}/flakes?days&limit` | read | [Flaky tests](flaky-tests.md), worst first |
 | `GET /runs/histogram?tenant&since_ms&buckets&repository` | signed in | How many runs were created over time, by state; at most 7 days. `tenant` and `repository` as in `GET /runs` |
-| `GET /repositories/summary?tenant&q&order&after&limit` | signed in | The repositories: state of the default branch, recent results, usual duration → `{repositories, total, next}`. Those with the newest runs come first; `limit` is 12, at most 100, and `next` goes back as `after`. `unstarted` is a push or pull request of the last 24 hours that no run came of, the newest whose branch has not started one since, `{event, ref, subject, reason, detail, received_ms, next_attempt_ms}`, else `null`; one with `next_attempt_ms` waits for a server and is tried again then. `q` is a part of `organization/name`. `tenant` as in `GET /runs`. With `order=standing` those whose default branch fails come first, and the answer counts all of them: `standing` those that were asked for, `organizations` every organization of the reader, each `{failing, not_failing, none, unread}`. `none` has no finished run, `unread` are those behind the 2,000 last used |
+| `GET /repositories/summary?tenant&q&order&brief&after&limit` | signed in | The repositories: state of the default branch, recent results, usual duration → `{repositories, total, next}`. Those with the newest runs come first; `limit` is 12, at most 500, and `next` goes back as `after`. `brief=true` leaves out `results`, `days`, `change_ms` and `unstarted`, most of the answer. `unstarted` is a push or pull request of the last 24 hours that no run came of, the newest whose branch has not started one since, `{event, ref, subject, reason, detail, received_ms, next_attempt_ms}`, else `null`; one with `next_attempt_ms` waits for a server and is tried again then. `q` is a part of `organization/name`. `tenant` as in `GET /runs`. While nobody knows the default branch, `branch` is `null` and `state` is a failure or `null`, never a pass: a branch that passed may stand beside the one that broke. `instead` is then `{branch, state}` of a branch that fails and was run in the last 7 days, else of the newest run with a verdict; it is `null` when `branch` is known. Pushes and the [schedule](schedules.md#how-it-counts) are judged apart, and `state` is the worst of the two: a scheduled run that passed hides no failed push. A run started by hand counts only for a branch where neither has a verdict; a rerun counts as the run it repeats. `by` is the run that `state`, or else `instead`, is of, `{run, trigger}`, where `trigger` is `push`, `schedule` or `manual`; it is `null` without a verdict. With `order=standing` those that fail come first, and the answer counts all of them: `standing` those that were asked for, `organizations` every organization of the reader, each `{failing, not_failing, unnamed, none, unread}`. `unnamed` has no known default branch and none seen failing, `none` has no finished run, `unread` are those behind the 2,000 last used |
 | `GET /repositories/{id}` | read | One of them |
 
 ### Artifacts
@@ -329,7 +332,7 @@ Org admin, unless marked.
 | `PUT\|DELETE /tenants/{slug}/members/{user}` | `{role}`: `reader`, `operator` or `admin` (step-up). `{user}` is a `usr_` id, or the name of somebody who is a member already |
 | `PUT /tenants/{slug}/membership-source` | `{source: "github"}` or `"app"`: [follow GitHub](accounts.md#take-the-members-from-github). Step-up |
 | `GET /tenants/{slug}/invitations` | `repositories` says what it opens: `{all, count, names, access}`, with the first five names, or null |
-| `POST /tenants/{slug}/invitations` | `{email, role?, repositories?, access?, expires_in_secs?}`; `repositories` is `"all"`, which means all there are when the person joins, or up to 1,000 names, and `access` what they may do there, `["read"]` unless stated; the answer has a `token` to pass on when no mail is sent, and `sign_in_code` for `/invitations/accept?organization={sign_in_code}#token={token}`, null without an App of its own. Step-up for `admin` |
+| `POST /tenants/{slug}/invitations` | `{email, role?, repositories?, access?, expires_in_secs?}`; `repositories` is `"all"`, which means all there are when the person joins, or up to 1,000 names, and `access` what they may do there, `["read"]` unless stated; the answer has a `token` to pass on when no mail is sent, and `sign_in_code` for `/invitations/accept?organization={sign_in_code}#token={token}`, null without an App of its own. Step-up for `admin`. An organization can send 50 an hour, then `429` with the reason `invitation_limit` and `retry_after_ms` |
 | `DELETE /tenants/{slug}/invitations/{inv}` | |
 | `POST /tenants/{slug}/service-accounts` | `{name, role?}` → `{user, name, role}`. Step-up |
 | `PUT /tenants/{slug}/service-accounts/{usr}/repos/{name}` | `{access}`, any of `read`, `run`, `publish` and `secrets` → `{user, repo, access}`. Step-up |
@@ -353,7 +356,7 @@ Org admin, unless marked.
 |---|---|---|
 | `GET /workers?tenant` | member | The organization's pools and their machines: connected or not, size, labels, and what its own jobs hold and leave. With a [share](tenancy.md#give-each-a-share) the size is the share, and a pool says `share: true` to somebody who has another organization's share of it too, so that both can be added up. `held_off_until_ms` is there while a machine [has to prove itself](workers.md#a-worker-that-loses-jobs), if nobody else uses its pool. Platform admins get the whole machine: every job, its disk, `kind` of the pool, `transport`, `cache_bytes`, `host_workers` |
 | `GET /workers/{wrk}/jobs?since_ms` | member | What a machine ran in the last 30 minutes (at most 24 hours), as far as you may read it, and a total for the rest of your organizations |
-| `GET /queue?tenant&limit` | member | Waiting jobs, oldest first, each with a `reason` |
+| `GET /queue?tenant&limit` | member | Waiting jobs, oldest first, each with a `reason`. One that runs again by itself has a `fault` too, `{failure_class, failure}`: what ended its last attempt. `failure` has the form of a job's own and is null until it is known, and for a credential without `logs:read` |
 | `POST /workers/{wrk}/drain` | platform admin | Give it no new jobs |
 | `POST /workers/{wrk}/undrain` | platform admin | Give it jobs again, also when it was held off |
 

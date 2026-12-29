@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use sentinel_auth::{mfa::Seed, sealed::Key, secret::Secret};
 use sentinel_core::{SessionId, UnixMillis, UserId};
 use sentinel_store::{
@@ -134,7 +136,7 @@ fn privileged_changes_need_a_fresh_second_factor_not_just_a_session() {
             )
         }
     });
-    assert!(matches!(refused, Err(Error::StepUpRequired)), "{refused:?}");
+    assert_matches!(refused, Err(Error::StepUpRequired));
     let target = UserId::new();
     f.store
         .writer()
@@ -144,12 +146,12 @@ fn privileged_changes_need_a_fresh_second_factor_not_just_a_session() {
         let authority = f.authority(now);
         move |tx| local_auth::set_active(tx, authority, target, false, now)
     });
-    assert!(matches!(refused, Err(Error::StepUpRequired)));
+    assert_matches!(refused, Err(Error::StepUpRequired));
     let refused = f.store.writer().write({
         let authority = f.authority(now);
         move |tx| local_auth::set_super_admin(tx, authority, target, true, now)
     });
-    assert!(matches!(refused, Err(Error::StepUpRequired)));
+    assert_matches!(refused, Err(Error::StepUpRequired));
 
     assert!(
         !mfa::step_up(
@@ -189,7 +191,7 @@ fn privileged_changes_need_a_fresh_second_factor_not_just_a_session() {
         let authority = f.authority(later);
         move |tx| local_auth::set_super_admin(tx, authority, target, false, later)
     });
-    assert!(matches!(refused, Err(Error::StepUpRequired)));
+    assert_matches!(refused, Err(Error::StepUpRequired));
     // Host-local authority needs no step-up: holding the file is stronger.
     f.store
         .writer()
@@ -219,10 +221,10 @@ fn enrollment_is_confirmed_by_a_code_and_the_seed_is_stored_only_sealed() {
     let seed = seed_from_uri(&enrollment.provisioning_uri);
 
     assert!(!f.store.read(|c| mfa::enrolled(c, f.root)).unwrap());
-    assert!(matches!(
+    assert_matches!(
         mfa::confirm_enrollment(&f.store, &f.key, &f.cookie, &f.session(now), "000000", now),
         Err(Error::Forbidden)
-    ));
+    );
     let code = f.code_for(&seed, now);
     let codes =
         mfa::confirm_enrollment(&f.store, &f.key, &f.cookie, &f.session(now), &code, now).unwrap();
@@ -343,7 +345,7 @@ fn a_totp_code_steps_up_once_and_the_password_no_longer_can() {
         tx.execute("UPDATE mfa_totp SET last_step = last_step - 1", [])?;
         Ok(())
     });
-    assert!(matches!(rewind, Err(Error::Sqlite(_))));
+    assert_matches!(rewind, Err(Error::Sqlite(_)));
 
     let events: Vec<Event> = f
         .store
@@ -415,7 +417,7 @@ fn recovery_codes_are_one_use_and_a_reissue_invalidates_the_old_set() {
         tx.execute("UPDATE mfa_recovery_codes SET used_ms = NULL", [])?;
         Ok(())
     });
-    assert!(matches!(unspend, Err(Error::Sqlite(_))));
+    assert_matches!(unspend, Err(Error::Sqlite(_)));
 
     let fresh =
         mfa::reissue_recovery_codes(&f.store, &f.session(later), Policy::default(), later).unwrap();
@@ -448,10 +450,10 @@ fn recovery_codes_are_one_use_and_a_reissue_invalidates_the_old_set() {
         .unwrap()
     );
     let stale = at(later.0 + 2 * Policy::default().step_up_ms);
-    assert!(matches!(
+    assert_matches!(
         mfa::reissue_recovery_codes(&f.store, &f.session(stale), Policy::default(), stale),
         Err(Error::StepUpRequired)
-    ));
+    );
 }
 
 #[test]
@@ -460,10 +462,10 @@ fn removing_a_factor_host_locally_ends_every_session() {
     let now = at(T0 + 10);
     f.enroll(now);
     let later = at(T0 + 10 + 2 * Policy::default().step_up_ms);
-    assert!(matches!(
+    assert_matches!(
         mfa::disable_host_local(&f.store, UserId::new(), later),
         Err(Error::NotFound)
-    ));
+    );
     mfa::disable_host_local(&f.store, f.root, later).unwrap();
     assert!(!f.store.read(|c| mfa::enrolled(c, f.root)).unwrap());
     assert_eq!(
@@ -472,11 +474,11 @@ fn removing_a_factor_host_locally_ends_every_session() {
             .unwrap(),
         0
     );
-    assert!(matches!(
+    assert_matches!(
         f.store
             .read(|c| local_auth::authenticate(c, &f.cookie, later)),
         Err(Error::NotFound)
-    ));
+    );
 
     let record = f
         .store
@@ -529,16 +531,16 @@ fn sessions_are_listed_and_revoked_by_name_without_exposing_a_secret() {
         None,
         None,
     ));
-    assert!(matches!(
+    assert_matches!(
         f.store
             .read(|c| local_auth::sessions(c, theirs, f.root, 10)),
         Err(Error::NotFound)
-    ));
+    );
     let refused = f.store.writer().write({
         let root = f.root;
         move |tx| local_auth::revoke_session(tx, theirs, root, second_id, now)
     });
-    assert!(matches!(refused, Err(Error::NotFound)));
+    assert_matches!(refused, Err(Error::NotFound));
 
     f.store
         .writer()
@@ -548,34 +550,34 @@ fn sessions_are_listed_and_revoked_by_name_without_exposing_a_secret() {
             move |tx| local_auth::revoke_session(tx, authority, root, second_id, now)
         })
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         f.store
             .read(|c| local_auth::authenticate(c, &second.session, now)),
         Err(Error::NotFound)
-    ));
+    );
     assert!(
         f.store
             .read(|c| local_auth::authenticate(c, &f.cookie, now))
             .is_ok()
     );
-    assert!(matches!(
+    assert_matches!(
         f.store.writer().write({
             let root = f.root;
             let authority = Authority::credential(mine.principal());
             move |tx| local_auth::revoke_session(tx, authority, root, SessionId::new(), now)
         }),
         Err(Error::NotFound)
-    ));
+    );
 
     assert_eq!(
         local_auth::revoke_all_host_local(&f.store, f.root, now).unwrap(),
         1
     );
-    assert!(matches!(
+    assert_matches!(
         f.store
             .read(|c| local_auth::authenticate(c, &f.cookie, now)),
         Err(Error::NotFound)
-    ));
+    );
     assert!(
         f.store
             .read(|c| local_auth::recent_audit(c, 100))
@@ -605,13 +607,13 @@ fn step_up_freshness_cannot_be_forged_or_rewound() {
         tx.execute("UPDATE sessions SET stepped_up_ms = stepped_up_ms - 1", [])?;
         Ok(())
     });
-    assert!(matches!(rewind, Err(Error::Sqlite(_))));
+    assert_matches!(rewind, Err(Error::Sqlite(_)));
     local_auth::logout(&f.store, &f.cookie, now).unwrap();
     let forge = f.store.writer().write(move |tx| {
         tx.execute("UPDATE sessions SET stepped_up_ms = ?1", [now.0 + 1])?;
         Ok(())
     });
-    assert!(matches!(forge, Err(Error::Sqlite(_))));
+    assert_matches!(forge, Err(Error::Sqlite(_)));
     let earlier = at(T0 + 5);
     let issued = f
         .store
@@ -702,11 +704,11 @@ fn repeated_failed_step_ups_revoke_the_session_and_a_success_forgives_them() {
             later,
         );
     }
-    assert!(matches!(
+    assert_matches!(
         f.store
             .read(|c| local_auth::authenticate(c, &f.cookie, later)),
         Err(Error::NotFound)
-    ));
+    );
     let revoked = f
         .store
         .read(|c| local_auth::recent_audit(c, 100))
@@ -722,10 +724,10 @@ fn linking_an_identity_and_provisioning_a_password_are_authentication_changes() 
     let f = fixture();
     let now = at(T0 + 10);
     let session = f.session(now);
-    assert!(matches!(
+    assert_matches!(
         sentinel_store::sign_in::link(&f.store, f.authority(now), "github", "4242", None, now),
         Err(Error::StepUpRequired)
-    ));
+    );
     let target = UserId::new();
     let phc = sentinel_auth::password::hash(PASSWORD).unwrap();
     f.store
@@ -737,7 +739,7 @@ fn linking_an_identity_and_provisioning_a_password_are_authentication_changes() 
         let phc = phc.clone();
         move |tx| local_auth::provision_credential(tx, authority, target, "target", &phc, now)
     });
-    assert!(matches!(refused, Err(Error::StepUpRequired)));
+    assert_matches!(refused, Err(Error::StepUpRequired));
 
     assert!(
         mfa::step_up(
@@ -763,7 +765,7 @@ fn linking_an_identity_and_provisioning_a_password_are_authentication_changes() 
         let bearer = Authority::credential(session.principal());
         move |tx| local_auth::set_super_admin(tx, bearer, target, true, now)
     });
-    assert!(matches!(refused, Err(Error::StepUpRequired)));
+    assert_matches!(refused, Err(Error::StepUpRequired));
 }
 
 fn sign_in(f: &Fixture, now: UnixMillis) -> (Secret, Session) {
@@ -945,7 +947,7 @@ fn a_password_change_with_a_factor_needs_step_up_and_a_wrong_password_never_coun
     let new_password = b"a brand new password";
 
     let (cookie, session) = sign_in(&f, later);
-    assert!(matches!(
+    assert_matches!(
         local_auth::change_password(
             &f.store,
             &cookie,
@@ -956,7 +958,7 @@ fn a_password_change_with_a_factor_needs_step_up_and_a_wrong_password_never_coun
             later
         ),
         Err(Error::StepUpRequired)
-    ));
+    );
     let code = f.code_for(&seed, later);
     let used_step = sentinel_auth::mfa::check(&seed, &code, later.0 as u64 / 1000).unwrap();
     assert!(
@@ -989,11 +991,11 @@ fn a_password_change_with_a_factor_needs_step_up_and_a_wrong_password_never_coun
             .unwrap()
         );
     }
-    assert!(matches!(
+    assert_matches!(
         f.store
             .read(|c| local_auth::authenticate(c, &cookie, later)),
         Err(Error::NotFound)
-    ));
+    );
     assert_eq!(failures_of(&f), 0);
     assert!(!factor_locked(&f, later));
 
@@ -1017,10 +1019,10 @@ fn a_password_change_with_a_factor_needs_step_up_and_a_wrong_password_never_coun
         )
         .unwrap()
     );
-    assert!(matches!(
+    assert_matches!(
         f.store.read(|c| local_auth::authenticate(c, &cookie, t2)),
         Err(Error::NotFound)
-    ));
+    );
     assert!(matches!(
         local_auth::login(&f.store, "root", new_password, policy, t2).unwrap(),
         local_auth::Login::Accepted(_)
@@ -1046,10 +1048,10 @@ fn host_local_enrollment_needs_the_code_marks_the_audit_and_leaves_sessions_alon
 
     assert!(!f.store.read(|c| mfa::enrolled(c, f.root)).unwrap());
     let wrong = wrong_codes(&seed, now, 1);
-    assert!(matches!(
+    assert_matches!(
         mfa::confirm_enrollment_host_local(&f.store, &f.key, f.root, &wrong[0], now),
         Err(Error::Forbidden)
-    ));
+    );
     assert!(!f.store.read(|c| mfa::enrolled(c, f.root)).unwrap());
 
     let code = f.code_for(&seed, now);
@@ -1124,16 +1126,16 @@ fn wrong_confirmation_codes_count_against_the_session_and_never_lock_a_pending_f
             .is_ok();
         assert!(alive, "revoked before the limit, at guess {n}");
         let session = f.session(now);
-        assert!(matches!(
+        assert_matches!(
             mfa::confirm_enrollment(&f.store, &f.key, &f.cookie, &session, code, now),
             Err(Error::Forbidden)
-        ));
+        );
     }
-    assert!(matches!(
+    assert_matches!(
         f.store
             .read(|c| local_auth::authenticate(c, &f.cookie, now)),
         Err(Error::NotFound)
-    ));
+    );
     assert!(!factor_locked_pending(&f, now));
     let failed = f
         .store
@@ -1182,14 +1184,14 @@ fn enrollment_and_reissue_refuse_an_account_that_cannot_hold_a_factor() {
         mfa::begin_enrollment_host_local(&f.store, &f.key, UserId::new(), "Sentinel", "x", now),
         Err(Error::NotFound)
     ));
-    assert!(matches!(
+    assert_matches!(
         mfa::reissue_recovery_codes_host_local(&f.store, f.root, now),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         mfa::reissue_recovery_codes(&f.store, &f.session(now), Policy::default(), now),
         Err(Error::StepUpRequired)
-    ));
+    );
 }
 
 #[test]

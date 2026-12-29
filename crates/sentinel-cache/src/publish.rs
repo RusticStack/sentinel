@@ -235,7 +235,7 @@ pub fn commit_profiled_with_budget(
     let mut turns = 3;
     let (_pin, _lock) = loop {
         let pin = Lease::acquire(&entry, "publish", crate::lease::DEFAULT_TTL)?;
-        let Some(lock) = WriteLock::acquire(&entry, "publish")? else {
+        let Some(lock) = WriteLock::acquire(&entry)? else {
             return Ok(Published::Skipped(SkipReason::Busy));
         };
         if pin.path().is_file() {
@@ -253,7 +253,14 @@ pub fn commit_profiled_with_budget(
     };
     phases.lock_ns = ns_since(locking);
     let generation = scope::gen_name(now.0, rand_u32());
-    let staging = entry.join(scope::WRITING_NAME).join(&generation);
+    let writing = entry.join(scope::WRITING_NAME);
+    // Under the lock, a generation in here is one whose writer died. A partial transfer beside it can still go on.
+    for left in fs::read_dir(&writing)?.flatten() {
+        if left.file_name().to_string_lossy().starts_with("gen-") {
+            let _ = fs::remove_dir_all(left.path());
+        }
+    }
+    let staging = writing.join(&generation);
     let out = match stage(
         &entry,
         &staging,

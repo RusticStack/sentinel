@@ -22,7 +22,7 @@ interface ConfirmProps {
   children: ReactNode;
 }
 
-/** Asks before something that cannot be undone. Load it with `lazy`: most readers of a page never see it. */
+/** Asks before something that cannot be undone. Load it with `later`: most readers of a page never see it. */
 export default function Confirm({ title, action, keep = "Keep it", onConfirm, onClose, leaves, question, children }: ConfirmProps) {
   const [busy, setBusy] = useState(false);
   const done = useRef(false);

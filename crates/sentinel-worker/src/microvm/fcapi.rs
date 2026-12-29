@@ -143,7 +143,7 @@ mod tests {
                 }
             }
             conn.write_all(reply.as_bytes()).unwrap();
-            String::from_utf8_lossy(&seen).into_owned()
+            String::from_utf8_lossy_owned(seen)
         });
         (path, handle)
     }

@@ -15,6 +15,10 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
   const platform = () => fake("office", { admin: true, platform: true });
   const past = () => fake("history");
   const press = (name: string | RegExp) => (page: Page) => page.getByRole("button", { name }).first().click();
+  const command = async (page: Page) => {
+    await page.getByRole("radio", { name: /^Yes/ }).first().check();
+    await press("Create command")(page);
+  };
   const whole = true;
   const org = (section: string, before = admin, then?: Shot["then"]): Shot => ({ path: `/organizations/acme${section}`, whole, before, then });
   return {
@@ -29,16 +33,27 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
     "worker-outdated": { path: `/workers/${HIDDEN_WORKER}`, whole, before: platform },
     "worker-remove": { path: `/workers/${REMOTE_WORKER}`, before: platform, then: press("Remove") },
     "worker-add": { path: "/workers/add", whole, before: platform, then: (page) => page.getByText("Limits, priority and expiry").click() },
-    "worker-add-command": { path: "/workers/add", whole, before: platform, then: press("Create the command") },
+    "worker-add-command": { path: "/workers/add", whole, before: platform, then: command },
+    "worker-add-small": {
+      path: "/workers/add",
+      whole,
+      before: platform,
+      then: async (page) => {
+        await command(page);
+        await page.getByText("Waiting for the machine.").waitFor();
+        await fake("office", { enroll: "connected", tiny: true });
+        await page.getByRole("heading", { name: /only for small jobs/ }).waitFor();
+      },
+    },
     "worker-add-connected": {
       path: "/workers/add",
       whole,
       before: platform,
       then: async (page) => {
-        await press("Create the command")(page);
-        await page.getByText("Waiting for you").waitFor();
+        await command(page);
+        await page.getByText("Waiting for the machine.").waitFor();
         await fake("office", { enroll: "connected" });
-        await page.getByText("is ready for jobs").waitFor();
+        await page.getByRole("heading", { name: /is ready/ }).waitFor();
       },
     },
     "worker-add-unready": { path: "/workers/add", before: async () => (await platform(), fake("office", { set: { setup: { ready: false, problems: [{ code: "address", message: "the worker link listens on this machine only: set listen to an address workers can reach, such as 0.0.0.0:7443" }] } } })) },

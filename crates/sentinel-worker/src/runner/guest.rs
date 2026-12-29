@@ -216,6 +216,8 @@ impl Plan {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use crate::microvm::net;
 
@@ -286,10 +288,10 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let booted = std::cell::Cell::new(false);
         for config in [Vec::new(), vec![b'x'; MAX_CONFIG_BYTES + 1]] {
-            assert!(matches!(
+            assert_matches!(
                 plan.start(&config, &cancel, &|_| booted.set(true)),
                 Err(Error::Preparation(_))
-            ));
+            );
         }
         assert!(!booted.get());
         assert!(!plan.dir().exists());
