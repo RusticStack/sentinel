@@ -8,7 +8,7 @@ import { say } from "@/components/form/messages";
 import { CopyButton } from "@/components/run/copy-button";
 import { LOG_TIMES_COOKIE as TIMES_COOKIE, LOG_WRAP_COOKIE as WRAP_COOKIE, remember } from "@/components/shell/cookies";
 import { StateGlyph } from "@/components/state";
-import { NotLive } from "@/components/time/elapsed";
+import { Elapsed, NotLive } from "@/components/time/elapsed";
 import { Button } from "@/components/ui/button";
 import { XIcon } from "@/components/ui/icons";
 import type { MenuEntry } from "@/components/ui/menu-button";
@@ -17,7 +17,7 @@ import { type LogLook, LogStore, type Spot } from "@/features/logs/store";
 import { useSearch } from "@/features/logs/use-search";
 import { clock, count } from "@/lib/format";
 import { jobHref, logTextHref } from "@/lib/routes";
-import { stateLabel } from "@/lib/states";
+import { lookOf, stateLabel } from "@/lib/states";
 import { cn } from "@/lib/utils";
 import { LogMap } from "./log-map";
 import { LogToolbar } from "./log-toolbar";
@@ -26,6 +26,8 @@ import { LogView } from "./log-view";
 export interface LogPaneProps {
   run: string;
   job: Job;
+  /** What the job runs in, where the reader may see the pipeline. */
+  image: string | undefined;
   attempt: AttemptId;
   /** What the log opens with. A later one, read once the job is over, knows more of its steps and its failure. */
   opened: Opened;
@@ -38,7 +40,7 @@ export interface LogPaneProps {
 }
 
 /** The steps of an attempt with what they wrote, in one document. */
-export function LogPane({ run, job, attempt, opened, reason, look, search: text, nonce }: LogPaneProps) {
+export function LogPane({ run, job, image, attempt, opened, reason, look, search: text, nonce }: LogPaneProps) {
   const { steps, given, expired, findings, error, asked } = opened;
   const live = !opened.earlier && job.attempt === attempt && !job.terminal;
   const start = opened.goal ?? (live ? "end" : "start");
@@ -168,7 +170,7 @@ export function LogPane({ run, job, attempt, opened, reason, look, search: text,
           times={times}
           since={Number.isFinite(since) ? since : null}
           needle={search.found?.needle ?? ""}
-          foot={<Foot store={store} live={live} empty={empty} />}
+          foot={<Foot store={store} live={live} empty={empty} preparing={lookOf(job.state) === "preparing" ? { image, since: job.timestamps.leased_ms } : null} />}
         />
         <LogMap store={store} since={Number.isFinite(since) ? since : 0} errors={errors} matches={matches} />
       </div>
@@ -203,11 +205,18 @@ const StepMark = ({ step, running }: { step: LogStep; running: boolean }) => (
 );
 
 /** Under the last line: whether there is more to come. */
-function Foot({ store, live, empty }: { store: LogStore; live: boolean; empty: boolean }): ReactNode {
+function Foot({ store, live, empty, preparing }: { store: LogStore; live: boolean; empty: boolean; preparing: { image: string | undefined; since: number | null } | null }): ReactNode {
   if (store.link === "overdue") return <span className="text-warn">The worker was lost. Its log has no end.</span>;
   if (store.complete) return empty ? "The job wrote nothing." : store.gaps.length ? <span className="text-warn">End of the log. Some of it was lost; the log marks where.</span> : "End of the log.";
   if (!live) return null;
-  if (!store.points.length && store.doc.sections.every(({ window }) => !window?.lines.length)) return "The job has not written anything yet.";
+  if (!store.points.length && store.doc.sections.every(({ window }) => !window?.lines.length)) {
+    if (!preparing) return "The job has not written anything yet.";
+    return (
+      <span className="[overflow-wrap:anywhere]">
+        The job is being set up{preparing.since !== null ? <>, for <Elapsed since={preparing.since} words /> now</> : null}: its code, the image{preparing.image ? ` ${preparing.image.split("@")[0]}` : ""} and its caches.
+      </span>
+    );
+  }
   return store.doc.sections.some(({ tail }) => tail) ? (
     <>
       <StateGlyph state="running" size={12} className="mt-0.75" /> New lines appear here.
