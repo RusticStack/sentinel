@@ -1959,8 +1959,17 @@ impl Container {
         if pod.is_none() {
             network.confine(init_pid, Some(cancel)).map_err(undone)?;
         }
-        if let Some(pid) = init_pid {
-            has_its_image(pid).map_err(undone)?;
+        if let Some(pid) = init_pid
+            && let Err(error) = has_its_image(pid)
+        {
+            // Podman would say that it removed the container and leave its layer on the disk for ever.
+            if let Ok(layer) = writable_layer(&name, store) {
+                if let Some(cgroup) = &cgroup {
+                    end_all(cgroup, STOP_TIMEOUT);
+                }
+                ran_without_image(&layer);
+            }
+            return Err(undone(error));
         }
         let layer = match init_pid.and_then(layer_of) {
             Some(layer) => layer,

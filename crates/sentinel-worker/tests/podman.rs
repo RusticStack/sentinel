@@ -1026,6 +1026,15 @@ fn a_container_that_lost_its_image_as_it_started_is_a_fault_of_the_machine_and_r
     let podman::Store::Private { graph, run, .. } = &*store else {
         unreachable!("a private store")
     };
+    let layers = || -> std::collections::BTreeSet<_> {
+        fs::read_dir(graph.join("overlay"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            // Podman keeps directories of its own beside them.
+            .filter(|name| name.len() == 64)
+            .collect()
+    };
+    let before = layers();
     let done = std::sync::atomic::AtomicBool::new(false);
     let mut lost = 0;
     std::thread::scope(|threads| {
@@ -1078,6 +1087,7 @@ fn a_container_that_lost_its_image_as_it_started_is_a_fault_of_the_machine_and_r
         }
     });
     assert!(lost > 0, "it never happened");
+    assert_eq!(layers(), before, "left on the disk");
 }
 
 #[test]
