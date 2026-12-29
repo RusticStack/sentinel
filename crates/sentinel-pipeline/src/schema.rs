@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sentinel_protocol::cache::Class;
 
 use crate::{
-    expr::{Expr, Phase, Template, Value},
+    expr::{Expr, Part, Phase, Template, Value},
     input::{
         InputKind, InputSpec, InputValue, Inputs, MAX_CHOICE_BYTES, MAX_CHOICE_VALUES,
         MAX_INPUT_STRING_BYTES, MAX_INPUTS, valid_input_name,
@@ -22,6 +22,7 @@ pub const MAX_JOBS: usize = 64;
 pub const MAX_STEPS_PER_JOB: usize = 64;
 pub const MAX_NEEDS: usize = 32;
 pub const MAX_ENV_VARS: usize = 64;
+pub const MAX_SERVICE_VARIABLE_BYTES: usize = 32 << 10;
 pub const MAX_CACHES: usize = 8;
 pub const MAX_ARTIFACTS: usize = 8;
 pub const MAX_PATHS: usize = 32;
@@ -947,12 +948,24 @@ fn service_env(path: &str, node: &Node) -> Result<Vec<(String, String)>> {
             Part::Expr(Expr::Path(p)) => p.len() == 2 && p[0] == "matrix",
             Part::Expr(_) => false,
         });
-        if known {
-            Ok(s.to_owned())
-        } else {
-            Err("a service's variables take no expression but `${{ matrix.NAME }}`".to_owned())
+        if !known {
+            return Err(
+                "a service's variables take no expression but `${{ matrix.NAME }}`".to_owned(),
+            );
         }
+        one_line(s)?;
+        Ok(s.to_owned())
     })
+}
+
+/// Podman reads a service's variables from a file with one in each line, and no longer lines than this.
+pub(crate) fn one_line(value: &str) -> std::result::Result<(), String> {
+    if value.len() > MAX_SERVICE_VARIABLE_BYTES || value.contains(['\n', '\r', '\0']) {
+        return Err(format!(
+            "a service's variable is one line of at most {MAX_SERVICE_VARIABLE_BYTES} bytes"
+        ));
+    }
+    Ok(())
 }
 
 fn variables<T>(

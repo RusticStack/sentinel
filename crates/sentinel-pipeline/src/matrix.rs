@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use crate::{
     compile::CompileError,
     expr::{Expr, Template, Value, value_text},
-    schema::{DeclaredJob, Job, MAX_CELLS_PER_JOB, MAX_JOBS},
+    schema::{DeclaredJob, Job, MAX_CELLS_PER_JOB, MAX_JOBS, one_line},
 };
 
 /// One cell's values: the axis names in declaration order, paired with the value this cell takes.
@@ -202,7 +202,9 @@ fn substitute(name: &str, mut job: Job, cell: &Cell) -> Result<Job, CompileError
         let at = |field: &str| at(&format!("services.{}.{field}", service.name));
         service.image = render_text(&at("image"), &service.image, cell)?;
         for (key, value) in &mut service.env {
-            *value = render_text(&at(&format!("env.{key}")), value, cell)?;
+            let path = at(&format!("env.{key}"));
+            *value = render_text(&path, value, cell)?;
+            one_line(value).map_err(|message| CompileError::Matrix { path, message })?;
         }
     }
     let lookup = |axis: &str| cell.iter().find(|(n, _)| n == axis).map(|(_, v)| v.clone());

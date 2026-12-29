@@ -13,6 +13,7 @@ use std::{
 };
 
 use sentinel_core::{AttemptId, WorkerId};
+use sentinel_protocol::agent::HOST_NAME;
 
 use crate::{
     Error, Result,
@@ -29,8 +30,7 @@ const LOG_LINES: &str = "50";
 /// What one service keeps of its log on the worker's disk.
 const LOG_BYTES: &str = "max-size=1mb";
 /// Runs the health check until it succeeds. Not every image has a `sleep` that takes fractions.
-const UNTIL_READY: &str =
-    r#"until (eval "$0") </dev/null >/dev/null 2>&1; do sleep 0.05 2>/dev/null || sleep 1; done"#;
+const UNTIL_READY: &str = r#"until (eval "$check") </dev/null >/dev/null 2>&1; do sleep 0.05 2>/dev/null || sleep 1; done"#;
 
 /// One service as the worker runs it.
 #[derive(Clone, Debug)]
@@ -104,6 +104,22 @@ pub fn hosts_mount(workspace: &Path, wanted: &[Wanted]) -> Result<Mount> {
         read_only: true,
         overlay: None,
     })
+}
+
+/// The variables of a service in a file for Podman, whose arguments every account of the machine can read.
+fn env_file(path: &Path, env: &[(String, String)]) -> Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let mut text = String::new();
+    for (key, value) in env {
+        text.extend([key, "=", value, "\n"]);
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(text.as_bytes())?;
+    Ok(())
 }
 
 impl Services {
@@ -359,6 +375,11 @@ impl Shared {
         self.update(|state| state.pulling -= 1);
         self.wait(&self.stop, |state| state.pod)?;
         let name = podman::service_name(setting.attempt, index);
+        let env = setting
+            .hosts
+            .host
+            .with_file_name(format!("service{index}.env"));
+        env_file(&env, &service.env)?;
         self.podman(
             |cmd| {
                 cmd.args(["create", "--name", &name, "--pod", &self.pod])
@@ -366,7 +387,9 @@ impl Shared {
                     .args(setting.limits.cgroup_arguments())
                     .arg("--pids-limit")
                     .arg(setting.limits.pids.to_string())
-                    .args(["--hostname", &service.name, "--no-hosts"])
+                    .args(["--hostname", HOST_NAME, "--no-hosts"])
+                    .arg("--env-file")
+                    .arg(&env)
                     .args(["--read-only", "--image-volume", "tmpfs"])
                     .args(["--cap-drop", "ALL"])
                     // What an entry point needs to hand its data directory to the server's user and become that user.
@@ -379,13 +402,11 @@ impl Shared {
                     .args(["--pull", "never"])
                     .arg("--volume")
                     .arg(setting.hosts.volume());
-                for (key, value) in &service.env {
-                    cmd.arg("--env").arg(format!("{key}={value}"));
-                }
-                cmd.arg("--").arg(&service.image);
+                cmd.arg("--").arg(&*setting.store.image(&service.image));
             },
             "podman create",
         )?;
+        std::fs::remove_file(&env)?;
         self.podman(
             |cmd| {
                 cmd.args(["start", "--", &name]);
@@ -401,12 +422,13 @@ impl Shared {
 
     fn await_ready(&self, container: &str, check: &str, timeout: Duration) -> Result<()> {
         let mut cmd = podman::podman_in(&self.setting.store);
-        cmd.args(["exec", "--", container, "/bin/sh", "-c", UNTIL_READY, check]);
-        let answer = process::run_canceled(
+        cmd.args(["exec", "--interactive", "--", container, "/bin/sh"]);
+        let script = format!("check='{}'\n{UNTIL_READY}", check.replace('\'', r"'\''"));
+        let answer = process::run_canceled_input(
             cmd,
             Instant::now() + timeout,
             "health check",
-            None,
+            script.as_bytes(),
             Some(&self.stop),
         );
         match answer {

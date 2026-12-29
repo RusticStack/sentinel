@@ -540,9 +540,11 @@ pub fn pull_checked(
     let opaque = store.image(image);
     let _address = match opaque.split_once('@') {
         Some((opaque, _)) if opaque.starts_with(IMAGE_HOST) => {
-            let registries = authfile.with_extension("registries");
+            // By image: those of a job and its services are pulled at the same time with one `authfile`.
+            let name = opaque.rsplit('/').next().unwrap_or_default();
+            let registries = authfile.with_extension(format!("{name}.registries"));
             // Podman also notes in its data directory which registry and repository each layer came from.
-            let data = authfile.with_extension("data");
+            let data = authfile.with_extension(format!("{name}.data"));
             let repository = image.split_once('@').map_or(image, |(name, _)| name);
             crate::registries::write(&registries, opaque, repository)?;
             cmd.env("CONTAINERS_REGISTRIES_CONF", &registries);
