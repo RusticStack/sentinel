@@ -792,9 +792,18 @@ impl Resolver {
         } else {
             let stream = plan.policy_ref.clone();
             let (tenant, repo, number) = (delivery.tenant, delivery.repo, plan.pr_number);
-            let previous = self.store.read(move |c| match number {
-                Some(number) => intake::last_dispatched_pull(c, tenant, repo, number),
-                None => intake::last_dispatched(c, tenant, repo, &stream),
+            let head = pr.as_ref().map(|pr| pr.head_sha.clone());
+            let previous = self.store.read(move |c| {
+                let Some(number) = number else {
+                    return intake::last_dispatched(c, tenant, repo, &stream);
+                };
+                let last = intake::last_dispatched_pull(c, tenant, repo, number)?;
+                // The event of a push can still name the merge of the head before it, and then nothing in the delivery
+                // itself is new.
+                Ok(match &last {
+                    Some(last) if intake::pr_for(c, last.id)?.map(|pr| pr.head_sha) != head => None,
+                    _ => last,
+                })
             })?;
             match order(delivery, previous.as_ref(), plan.kind) {
                 Order::Settle(outcome) => return self.settle(delivery, outcome, now),
