@@ -186,6 +186,7 @@ export function office(now = Date.now()): Office {
         reported: size,
         effective: size,
         reserved: NOTHING,
+        usual_job: { cpu_millis: 2000, memory_bytes: 4 * GIB, disk_bytes: 10 * GIB },
         over_cap: { over: false, cpu_millis: 0, memory_bytes: 0, disk_bytes: 0 },
       },
       ...extra,
@@ -382,6 +383,7 @@ export function office(now = Date.now()): Office {
     },
     matches: Array.from({ length: 6 }, (_, i) => ({
       run: i < 4 ? FAILED : runId(9),
+      number: i < 4 ? 898 : 891,
       job: "test",
       attempt: i < 4 ? FAILED_ATTEMPT : attemptId(91),
       seq: 20 + i,
@@ -823,6 +825,8 @@ interface Arrangement {
   everything?: boolean;
   /** Moves the newest enrollment on. `unfit`: it is connected, but its sandbox does not work. */
   enroll?: Enrollment["state"] | "unfit";
+  /** With one processor and 2 GiB of memory. */
+  tiny?: boolean;
   /** The machine of the newest enrollment got its first job, which runs or has passed. */
   first?: "running" | "passed";
   set?: Partial<Office>;
@@ -856,6 +860,7 @@ export function arrange(state: World, it: Office, input: Arrangement) {
       const host = it.hosts.at(-1)!;
       host.connected = input.enroll !== "enrolled";
       host.ready = input.enroll === "connected";
+      if (input.tiny) host.host.effective = { ...host.host.effective, cpu_millis: 1000, memory_bytes: 2 * GIB };
       it.ran[host.id] ??= [];
       if (host.connected && !it.workers.some((worker) => worker.id === host.id)) it.workers.push({ ...structuredClone(it.workers[0]!), id: host.id, name: host.name, pool: host.pool, labels: it.network === "egress" ? ["egress"] : [] });
     }
@@ -883,8 +888,9 @@ function everything(it: Office, now = Date.now()) {
     { code: "fairness_hold", text: "other work goes first, so that everybody gets a share" },
     { code: "locality_wait", text: "a worker that holds its caches is about to be free" },
     { code: "ready", text: "it starts next" },
+    { code: "runtime_missing", os: "linux", isolation: "microvm", docker: true, have: [{ os: "linux", isolation: ["container", "microvm"] }], text: "no worker can give a job a Docker engine, which takes KVM on an amd64 machine" },
   ];
-  const jobs = reasons.map((reason, i): QueuedJob => ({ job: id("job", 100 + i), name: `job-${i + 1}`, run: runId(i < 10 ? 4 : 1), repo: i < 10 ? "repo_web" : "repo_app", age_ms: (reasons.length - i) * 61_000, reason }));
+  const jobs = reasons.map((reason, i): QueuedJob => ({ job: id("job", 100 + i), name: `job-${i + 1}`, run: runId(i < 10 ? 4 : 1), repo: i < 10 ? "repo_web" : "repo_app", age_ms: (reasons.length - i) * 61_000, reason, ...(reason.code === "runs_again" ? { fault: { failure_class: "worker_lost", failure: null } } : null) }));
   it.queue.acme = { jobs, total: 340, paused: "disk_below_watermark" };
 
   const [worker, host] = [it.workers[0]!, it.hosts[0]!];

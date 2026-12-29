@@ -5,9 +5,12 @@ export const runHref = (run: string) => `/runs/${run}` as Route;
 /** What there is about a run beside its jobs' logs. */
 export const summaryHref = (run: string) => `/runs/${run}/summary` as Route;
 
+/** The part of a job's address that names a step. */
+export const stepHash = (step: string) => `#step-${encodeURIComponent(step)}`;
+
 /** A job with its log: its newest attempt, or the one that is named. `lines` are counted from 1 in the whole log. */
-export function jobHref(run: string, job: string, { attempt, lines }: { attempt?: string | null; lines?: readonly [first: number, last: number] } = {}): Route {
-  const hash = lines ? `#${lines[0]}${lines[1] === lines[0] ? "" : `-${lines[1]}`}` : "";
+export function jobHref(run: string, job: string, { attempt, lines, step }: { attempt?: string | null; lines?: readonly [first: number, last: number]; step?: string } = {}): Route {
+  const hash = step !== undefined ? stepHash(step) : lines ? `#${lines[0]}${lines[1] === lines[0] ? "" : `-${lines[1]}`}` : "";
   return `/runs/${run}/jobs/${job}${attempt ? `?attempt=${attempt}` : ""}${hash}` as Route;
 }
 
@@ -29,12 +32,16 @@ export function logHref(run: string, attempt: string, spot?: LogSpot): Route {
 
 /** The whole log as text: a file, or `raw` to read in the browser. */
 export const logTextHref = (run: string, attempt: string, raw = false) => `/runs/${run}/attempts/${attempt}/log${raw ? "?raw" : ""}`;
+/** The logs of all jobs, as one file. */
+export const runTextHref = (run: string) => `/runs/${run}/log`;
 
 export interface RunsFilter {
   /** `organization/repository`. */
   repository?: string;
   /** The base branch for pull requests. */
   branch?: string;
+  /** The name of the one that ran. */
+  pipeline?: string;
   state?: string;
   /** What started them, as the controller names it. */
   event?: string;
@@ -50,9 +57,9 @@ export interface RunsFilter {
 const ALL_RUNS = "/runs" as Route;
 
 /** `at`: the page of the one repository that the list is about, which its address then does not name again. */
-export function runsHref({ repository, branch, state, event, author, mine, q, after }: RunsFilter = {}, at: Route = ALL_RUNS): Route {
+export function runsHref({ repository, branch, pipeline, state, event, author, mine, q, after }: RunsFilter = {}, at: Route = ALL_RUNS): Route {
   const query = new URLSearchParams();
-  const named = { repository: at === ALL_RUNS ? repository : undefined, branch, state, event, author, mine: mine && "1", q, after };
+  const named = { repository: at === ALL_RUNS ? repository : undefined, branch, pipeline, state, event, author, mine: mine && "1", q, after };
   for (const [name, value] of Object.entries(named)) if (value) query.set(name, value);
   return (query.size ? `${at}?${query}` : at) as Route;
 }

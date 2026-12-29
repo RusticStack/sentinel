@@ -285,6 +285,53 @@ mirror = "https://downloads.example.invalid"
     await picture("overview-calm");
   });
 
+  await step("pages of one organization follow it while another is chosen, and those of the other hear nothing", async () => {
+    // By the same calls as the dialogs of the platform and of the members, which have tests of their own.
+    const { user, csrf } = (await json(context, "/api/v1/me")) as { user: string; csrf: string };
+    const headers = { "x-sentinel-csrf": csrf, origin };
+    for (const [method, address, data] of [
+      ["POST", "/api/v1/admin/tenants", { slug: "northwind" }],
+      ["PUT", `/api/v1/tenants/northwind/members/${user}`, { role: "admin", reason: "their first administrator" }],
+    ] as const) {
+      const answer = await context.request.fetch(address, { method, headers, data });
+      if (!answer.ok()) throw new Error(`${method} ${address}: ${answer.status()} ${await answer.text()}`);
+    }
+    const other = await browser.newContext({ baseURL: origin, storageState: await context.storageState() });
+    await other.addCookies([{ name: "sentinel-scope", value: "northwind", url: origin }]);
+    const [repository, list, elsewhere] = [await other.newPage(), await other.newPage(), await other.newPage()];
+    await repository.goto("/repositories?open=acme/ledger");
+    await list.goto("/runs?repository=acme/ledger");
+    await elsewhere.goto("/runs");
+    await expect(repository.getByRole("button", { name: "northwind choose an organization" })).toBeVisible();
+    const heard: string[] = [];
+    const cookie = (await other.cookies()).map(({ name, value }) => `${name}=${value}`).join("; ");
+    const until = new AbortController();
+    const stream = await fetch(`${origin}/api/v1/events?tenant=northwind`, { headers: { cookie }, signal: until.signal });
+    expect(stream.status).toBe(200);
+    const listening = (async () => {
+      for await (const piece of stream.body!.pipeThrough(new TextDecoderStream())) heard.push(piece);
+    })().catch((error) => until.signal.aborted || Promise.reject(error));
+    await page.waitForTimeout(1_000);
+    const before = heard.join("");
+    push("beside", "Build beside another organization", { ".sentinel.yml": PASSES, "beside.txt": "beside\n" });
+    const row = (of: Page) => of.locator("main [data-run]").filter({ hasText: "Push to beside" });
+    for (const each of [repository, list]) {
+      // A page behind another one lets go of its stream.
+      await each.bringToFront();
+      await expect(row(each)).toBeVisible({ timeout: 30_000 });
+    }
+    await settled("beside", "passed");
+    for (const each of [repository, list]) await expect(row(each).getByRole("img", { name: "Passed" })).toBeVisible({ timeout: 10_000 });
+    await expect(elsewhere.locator("main").getByText("No runs yet")).toBeVisible();
+    await expect(elsewhere.locator("body")).not.toHaveText(/acme|ledger/, { useInnerText: true });
+    until.abort();
+    await listening;
+    // Only the signs of life, which come without anything having happened.
+    const news = heard.join("").slice(before.length);
+    expect(news.split("\n").filter((line) => line && !line.startsWith(":"))).toEqual([]);
+    await other.close();
+  });
+
   await step("the list of runs follows a push from its start to its failure", async () => {
     await page.goto("/runs");
     await expect(page.getByRole("link", { name: "Push to main" }).first()).toBeVisible();
@@ -307,6 +354,23 @@ mirror = "https://downloads.example.invalid"
     await page.getByRole("link", { name: "Summary" }).click();
     await expect(page.getByRole("treegrid")).toBeVisible();
     await picture("run-summary");
+  });
+
+  await step("the logs of a run are one text, and a step has an address", async () => {
+    const { id } = await newest("round-totals");
+    const file = await context.request.get(`${origin}/runs/${id}/log`);
+    expect(file.status()).toBe(200);
+    const text = await file.text();
+    expect(text).toMatch(/#\d+: Failed\n/);
+    expect(text).toMatch(/\n===== .*: Failed, took .* =====\n/);
+    expect(text).toMatch(/\n--- .*: Failed, exit code \d+ ---\n/);
+    expect(text).toContain("test total::tests::rounds_up ... FAILED");
+    const { jobs } = (await json(context, `/api/v1/runs/${id}`)) as { jobs: { id: string; attempt: string; state: string }[] };
+    const job = jobs.find(({ state }) => state === "failed")!;
+    const { steps } = (await json(context, `/api/v1/attempts/${job.attempt}/steps`)) as { steps: { id: string; outcome: string }[] };
+    const wrong = steps.find(({ outcome }) => outcome === "failed")!.id;
+    await page.goto(`/runs/${id}/jobs/${job.id}?attempt=${job.attempt}#step-${wrong}`);
+    await expect(page.locator(".log-head > [aria-expanded=true]").filter({ hasText: wrong })).toBeInViewport();
   });
 
   await step("a live log is followed, and its run is canceled from its page", async () => {
@@ -340,8 +404,8 @@ mirror = "https://downloads.example.invalid"
     await expect(page.locator("main").getByText(/no worker has the label/).first()).toBeVisible();
     await picture("queue");
     await page.goto("/");
-    await expect(heading(page)).toHaveText(/failed, one job has nowhere to run/);
-    await expect(heading(watcher)).toHaveText(/failed, one job has nowhere to run/, { timeout: 30_000 });
+    await expect(heading(page)).toHaveText(/^One job has nowhere to run/);
+    await expect(heading(watcher)).toHaveText(/^One job has nowhere to run/, { timeout: 30_000 });
     await picture("overview");
   });
 
@@ -428,6 +492,23 @@ mirror = "https://downloads.example.invalid"
   });
 
   await step("every response has the shape its type says", contract);
+
+  // The last, because the others read the runs of a default branch that passes.
+  await step("a pass on another branch does not hide that the default branch fails", async () => {
+    // No hook names the default branch: the controller asked the Git server.
+    const stands = async () => {
+      const { repositories } = (await json(context, "/api/v1/repositories/summary?tenant=acme")) as { repositories: { branch: string | null; state: string | null }[] };
+      return repositories.map(({ branch, state }) => [branch, state]);
+    };
+    await expect.poll(stands, { timeout: 30_000 }).toEqual([["main", "passed"]]);
+    push("main", "Break the default branch", { ".sentinel.yml": FAILS });
+    await settled("main", "failed");
+    push("beside-it", "Pass beside it", { ".sentinel.yml": PASSES, "beside.txt": "again\n" });
+    await settled("beside-it", "passed");
+    expect(await stands()).toEqual([["main", "failed"]]);
+    await page.goto("/");
+    await expect(page.getByRole("complementary").getByRole("img", { name: "main: failed" }).or(page.getByRole("navigation").getByRole("img", { name: "main: failed" })).first()).toBeVisible();
+  });
   expect(errors).toEqual([]);
 } catch (error) {
   failed = true;

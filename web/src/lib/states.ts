@@ -55,6 +55,11 @@ export const TONE: Record<Look, string> = {
   warning: "text-warn",
 };
 
+/** The branch that `state` of a repository is of: the default one, or while nobody knows that, the one that `instead` tells of. */
+export const judgedBranch = ({ branch, instead }: { branch: string | null; instead: { branch: string } | null }) => branch ?? instead?.branch ?? null;
+/** Of a repository without a known default branch: which branch fails, or that one of them passed, which says nothing of the repository. */
+export const insteadWords = ({ branch, state }: { branch: string; state: string }) => `${isFailure(state) ? "" : "newest run "}${stateLabel(state).toLowerCase()} on ${branch}`;
+
 export const isFailure = (state: string) => ["failed", "timed-out", "infra"].includes(lookOf(state));
 /** Something in it failed, also when the pipeline allows that: there is an error to show. */
 export const hasError = (state: string) => isFailure(state) || lookOf(state) === "allowed";

@@ -36,6 +36,7 @@ fn queue_ref(head: &str) -> String {
     format!("refs/heads/gh-readonly-queue/main/pr-7-{}", &head[..16])
 }
 const GITHUB_REPO_ID: u64 = 91;
+const GONE: &str = "0000000000000000000000000000000000000000";
 const IMAGE: &str = "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
 
 fn pipeline(on: &str) -> String {
@@ -444,7 +445,7 @@ impl Fixture {
                         external_id: &id,
                         event: "push",
                         ref_name: &reference,
-                        old_sha: &"0".repeat(40),
+                        old_sha: &(if head == GONE { "c" } else { "0" }).repeat(40),
                         new_sha: &head,
                     },
                     None,
@@ -899,6 +900,187 @@ fn the_policy_refuses_branches_it_does_not_declare() {
     assert_eq!(row.reason.as_deref(), Some("no_trigger"));
 }
 
+/// The deleted branch's own pipeline wanted nothing to do with deletions; the default branch's is the one that counts.
+#[test]
+fn a_deletion_runs_the_default_branch_for_whoever_declares_it() {
+    prerequisites();
+    let f = fixture();
+    let git = Repo {
+        git: f.dir.path().join("repo"),
+    };
+    let topic = "refs/heads/feature/a";
+    let old = f.commits[2].clone();
+    let ignored = |id: &str, reference: &str| {
+        let accepted = f.accept_push(id, reference, &old, GONE);
+        assert_eq!(f.validate(accepted).state, State::Ready, "{id}");
+        assert_eq!(
+            f.resolve(accepted).0,
+            Outcome::Ignored("ref_deleted"),
+            "{id}"
+        );
+    };
+    ignored("no-file", topic);
+    git.commit("push only", &[(".sentinel.yml", &pipeline("[push]"))]);
+    ignored("not-declared", topic);
+    assert_eq!(f.runs(), 0);
+
+    let on = "{push: {}, delete: {branches: [\"feature/*\"]}}";
+    let tip = git.commit("cleanup", &[(".sentinel.yml", &pipeline(on))]);
+    ignored("other-branch", "refs/heads/dev");
+    ignored("tag", "refs/tags/v1");
+
+    let deleted = |id: &str| {
+        let accepted = f.accept_push(id, topic, &old, GONE);
+        let _ = f.validate(accepted);
+        let (outcome, _) = f.resolve(accepted);
+        let Outcome::Dispatched { run, .. } = outcome else {
+            panic!("{id}: {outcome:?}");
+        };
+        run
+    };
+    let run = deleted("wanted");
+    let spec = f.spec_of(run);
+    assert_eq!(spec.source.sha, tip);
+    assert_eq!(spec.source.ref_name.as_deref(), Some(REF));
+    let recorded = f.provenance_of(run);
+    assert_eq!(recorded.trigger, "delete");
+    assert_eq!(recorded.ref_name.as_deref(), Some(REF));
+    assert_eq!(recorded.new_sha.as_deref(), Some(&*tip));
+    let facts = f
+        .store
+        .read(move |c| provenance::event_facts(c, run))
+        .unwrap();
+    assert_eq!(facts.name, "delete");
+    assert_eq!(facts.deleted_ref.as_deref(), Some(topic));
+    assert_eq!(facts.previous_sha.as_deref(), Some(&*old));
+    assert_eq!(
+        facts.key, "feature/a",
+        "a group by key leaves main's runs alone"
+    );
+    assert_eq!(facts.branch.as_deref(), Some("main"));
+    assert!(f.checks_of(run).is_empty());
+
+    // Made again at the same commit and deleted again: that is a second deletion.
+    assert_ne!(deleted("again"), run);
+    assert_eq!(f.runs(), 2);
+
+    // A push that was on its way when the branch went comes too late.
+    let late = f.accept_push("late", topic, &f.commits[1], &old);
+    let _ = f.validate(late);
+    assert_eq!(f.resolve(late).0, Outcome::Ignored("superseded"));
+
+    // Polling tells of the same deletion.
+    let (repo, before) = (f.repo, old.clone());
+    let polled = f
+        .store
+        .writer()
+        .write(move |tx| {
+            let delivery = NewDelivery {
+                authentication: sentinel_store::intake::Authentication::Observed,
+                provider: "poll",
+                external_id: "polled",
+                event: "ref_update",
+                ref_name: topic,
+                old_sha: &before,
+                new_sha: GONE,
+            };
+            intake::accept(tx, repo, &delivery, None, UnixMillis::now()).map(|a| a.id())
+        })
+        .unwrap();
+    let _ = f.validate(polled);
+    assert_eq!(f.resolve(polled).0, Outcome::Ignored("duplicate"));
+}
+
+/// No hook of a plain Git server names it, and without it a pass on any branch would stand for the repository.
+#[test]
+fn a_git_server_that_only_sends_hooks_is_asked_for_its_default_branch() {
+    prerequisites();
+    let f = fixture();
+    let named = |repo| {
+        f.store
+            .read(|c| sentinel_store::forge_repos::default_branch(c, repo))
+            .unwrap()
+    };
+    let head = |to: &[&str]| {
+        run(Command::new("git")
+            .args(to)
+            .current_dir(f.dir.path().join("repo")));
+    };
+    let push = |id: &str, old: usize, new: usize| {
+        let accepted = f.accept_push(id, REF, &f.commits[old], &f.commits[new]);
+        let _ = f.validate(accepted);
+        f.resolve(accepted).0
+    };
+    assert_eq!(named(f.repo), None);
+    assert!(matches!(push("one", 5, 0), Outcome::Dispatched { .. }));
+    assert_eq!(named(f.repo).as_deref(), Some("main"));
+
+    // Within the day only an answer that is read anyway tells of the change.
+    head(&["symbolic-ref", "HEAD", "refs/heads/dev"]);
+    assert!(matches!(push("two", 0, 1), Outcome::Dispatched { .. }));
+    assert_eq!(named(f.repo).as_deref(), Some("main"));
+    let gone = f.accept_push("gone", "refs/heads/feature/a", &f.commits[2], GONE);
+    let _ = f.validate(gone);
+    assert_eq!(f.resolve(gone).0, Outcome::Ignored("ref_deleted"));
+    assert_eq!(named(f.repo).as_deref(), Some("dev"));
+
+    let binding = f.resolver.source(f.repo).unwrap().unwrap();
+    let budget = Duration::from_secs(30);
+    head(&["symbolic-ref", "HEAD", REF]);
+    f.resolver
+        .committed(&binding, "refs/heads/dev", None, budget)
+        .unwrap();
+    assert_eq!(named(f.repo).as_deref(), Some("main"));
+    head(&["update-ref", "--no-deref", "HEAD", &f.commits[2]]);
+    f.resolver.branches(&binding, budget).unwrap();
+    assert_eq!(named(f.repo), None, "a detached HEAD is no branch");
+    head(&["symbolic-ref", "HEAD", REF]);
+    f.resolver.overview(&binding, budget).unwrap();
+    assert_eq!(named(f.repo).as_deref(), Some("main"));
+}
+
+/// GitHub sends what an App's token does to that App as well, a deletion included.
+#[test]
+fn what_a_job_deletes_starts_no_run() {
+    prerequisites();
+    let f = fixture();
+    for (name, app, runs) in [
+        ("own", Some("shared"), false),
+        ("other-app", Some("renovate"), true),
+        ("person", None, true),
+    ] {
+        let (resolver, _stub) = app_resolver(&f, name, MergeFetch::new(pipeline("[delete]")));
+        // Jobs may not write to this ref, and yet the run is one of main, where they may.
+        let accepted = f.accept_github_push(name, "refs/heads/topic", GONE, app);
+        let _ = f.validate(accepted);
+        let (outcome, _) = f.resolve_with(&resolver, accepted);
+        if runs {
+            let Outcome::Dispatched { run, .. } = outcome else {
+                panic!("{name}: {outcome:?}");
+            };
+            assert!(f.checks_of(run).is_empty(), "{name}");
+        } else {
+            assert_eq!(outcome, Outcome::Ignored("own_token"), "{name}");
+        }
+    }
+    // A failure has no commit to stand on either.
+    let (resolver, _stub) = app_resolver(&f, "broken", MergeFetch::new("jobs: []".into()));
+    let accepted = f.accept_github_push("broken", "refs/heads/topic", GONE, None);
+    let _ = f.validate(accepted);
+    assert_matches!(
+        f.resolve_with(&resolver, accepted).0,
+        Outcome::Failed {
+            reason: "pipeline_invalid",
+            ..
+        }
+    );
+    let checks: i64 = f
+        .store
+        .read(|c| Ok(c.query_row("SELECT count(*) FROM check_publications", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(checks, 0);
+}
+
 #[test]
 fn tags_are_peeled_to_their_commit_for_checkout() {
     prerequisites();
@@ -1314,6 +1496,18 @@ impl MergeFetch {
 }
 
 impl Fetch for MergeFetch {
+    fn overview(
+        &self,
+        _: FileRequest<'_>,
+    ) -> Result<Option<sentinel_git::Overview>, sentinel_git::Error> {
+        Ok(Some(sentinel_git::Overview {
+            branch: Some("main".into()),
+            commit: "d".repeat(40),
+            file: Some(self.pipeline.as_bytes().to_vec()),
+            root: Vec::new(),
+        }))
+    }
+
     fn file_at(
         &self,
         request: sentinel_intake::resolve::FileRequest<'_>,
@@ -2614,7 +2808,7 @@ fn what_a_job_pushes_starts_no_run_when_polling_finds_it() {
         })
         .unwrap();
     let polled = |name: &str, reference: &str, n: usize| {
-        let on = "{push: {}, tag: {}}";
+        let on = "{push: {}, tag: {}, delete: {}}";
         let text = declaring("write").replace("[push, pull_request]", on);
         let (resolver, _stub) = app_resolver(&f, name, MergeFetch::new(text));
         let (id, reference) = (name.to_owned(), reference.to_owned());
@@ -2628,7 +2822,7 @@ fn what_a_job_pushes_starts_no_run_when_polling_finds_it() {
                     external_id: &id,
                     event: "ref_update",
                     ref_name: &reference,
-                    old_sha: &"0".repeat(40),
+                    old_sha: &(if n == 0 { "c" } else { "0" }).repeat(40),
                     new_sha: &format!("{n:x}").repeat(40),
                 };
                 intake::accept(tx, repo, &delivery, None, UnixMillis::now()).map(|a| a.id())
@@ -2663,6 +2857,14 @@ fn what_a_job_pushes_starts_no_run_when_polling_finds_it() {
         panic!("a tag that nobody signed for ran");
     };
     assert!(detail.contains("start the run by hand"), "{detail}");
+    let Outcome::Failed {
+        reason: "pusher_unknown",
+        detail: Some(detail),
+    } = polled("gone", "refs/heads/topic", 0)
+    else {
+        panic!("a deletion that nobody signed for ran");
+    };
+    assert!(detail.contains("was deleted: refs/heads/topic"), "{detail}");
     // Jobs cannot write there, so the chain ends by itself.
     assert_matches!(
         polled("topic", "refs/heads/topic", 6),

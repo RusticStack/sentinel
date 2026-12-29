@@ -5,8 +5,9 @@
 import type { Link, LogChunk } from "../../api/live.ts";
 import type { Fault, Loaded } from "../../api/loaded.ts";
 import type { AttemptId, LogFrame, LogPage } from "../../api/types.ts";
+import type { LogTimes } from "../../components/shell/cookies.ts";
 import { plain, settled } from "./ansi.ts";
-import { type Anchor, HEAD, leadOf, LogDocument, type LogStep, ROW, SPARE, type Section } from "./document.ts";
+import { type Anchor, HEAD, HIDDEN, leadOf, LogDocument, type LogStep, ROW, SPARE, type Section } from "./document.ts";
 import { addPoint, beforeStep, frameAt, type Points } from "./outline.ts";
 import { type Line, LIMITS, LogWindow, type Stretch } from "./window.ts";
 
@@ -31,7 +32,7 @@ export interface Given {
 /** What the reader has chosen before. Without a choice lines are wrapped on a phone. */
 export interface LogLook {
   wrap: boolean | null;
-  times: boolean;
+  times: LogTimes;
   phone: boolean;
 }
 
@@ -121,6 +122,8 @@ export class LogStore {
   /** Where the browser has the port now. It tells of scrolling only a moment after it did it. */
   placed: (() => number) | null = null;
   viewport = 900;
+  /** Known with the size of the port. Until then the place is worked out as on the server, which knows no width: the first drawing in the browser has to have the same lines. */
+  #phone = false;
   /** Text in the port is marked. */
   marking = false;
 
@@ -148,6 +151,7 @@ export class LogStore {
     this.selection = selection;
     if (given) this.#adopt([given.page], given.after, given.step);
     if (start === "end" && options.live) this.following = true;
+    this.doc.settle(given && typeof start === "object" ? { step: given.step, line: start } : null);
     this.doc.layout();
     if (given) this.goal = this.top = this.#home();
   }
@@ -159,7 +163,7 @@ export class LogStore {
     const found = typeof start === "object" ? this.#find(start) : null;
     return found ? Math.min(this.#bottom() + this.#spare, this.#before(found.section, found.index)) : 0;
   }
-  #before = (section: Section, index: number) => Math.max(0, Math.round(this.doc.topOf(section, index) - leadOf(this.viewport)));
+  #before = (section: Section, index: number) => Math.max(0, Math.round(this.doc.topOf(section, index) - leadOf(this.viewport, this.#phone)));
 
   subscribe = (listener: () => void) => {
     this.#listeners.add(listener);
@@ -204,7 +208,7 @@ export class LogStore {
 
   /** Room below the last line, which the view draws where the log opens at a line: see `SPARE`. */
   get #spare() {
-    return typeof this.#o.start === "object" && globalThis.innerWidth < 768 ? Math.round(globalThis.innerHeight * SPARE) : 0;
+    return typeof this.#o.start === "object" && this.#phone ? Math.round(globalThis.innerHeight * SPARE) : 0;
   }
   #bottom = () => Math.max(0, this.height - this.viewport);
 
@@ -222,6 +226,7 @@ export class LogStore {
     if (now !== undefined && now < this.top - 1) this.top = now;
     const anchor: Anchor | null = this.doc.anchor(this.top, this.viewport);
     work();
+    this.doc.settle(this.following ? null : anchor);
     this.doc.layout();
     if (to) this.#go(to());
     else if (this.following) this.#go(Number.POSITIVE_INFINITY);
@@ -295,7 +300,8 @@ export class LogStore {
 
   /** The port has a size, or another one. */
   sized(viewport: number, columns: number) {
-    if (viewport === this.viewport && columns === this.doc.columns) return;
+    const phone = globalThis.innerWidth < 768;
+    if (viewport === this.viewport && columns === this.doc.columns && phone === this.#phone) return;
     // Every line above may take another height: what the reader has chosen stays where it is, if it is on the screen.
     const spot = this.selection?.to ?? this.current;
     const found = spot && this.#find(spot);
@@ -304,6 +310,7 @@ export class LogStore {
     this.change(
       () => {
         this.viewport = viewport;
+        this.#phone = phone;
         this.doc.columns = columns;
       },
       !this.#started ? () => this.#home() : held ? () => this.doc.topOf(found.section, found.index) - Math.min(y, viewport - 2 * ROW) : undefined,
@@ -313,6 +320,11 @@ export class LogStore {
   /** What was drawn is higher than it was worked out to be. */
   measured(sizes: [Line, number][]) {
     if (sizes.length) this.change(() => sizes.forEach(([line, rows]) => this.doc.measured(line, rows)));
+  }
+
+  /** Opens or folds the group that a line is the head of. */
+  toggleGroup(line: Line) {
+    this.change(() => this.doc.toggleGroup(line));
   }
 
   whole(line: Line) {
@@ -437,6 +449,7 @@ export class LogStore {
     }
     const line = lines[index];
     if (!line) return this.#o.say("That line is not in the stored log.");
+    this.doc.reveal(section!, index);
     const y = this.doc.topOf(section!, index);
     const inside = y >= this.top + HEAD + ROW && y <= this.top + this.viewport - 3 * ROW;
     this.change(
@@ -472,7 +485,7 @@ export class LogStore {
     else at = this.doc.at(this.top + HEAD + ROW);
     if (!at) return;
     let line = at.section.window?.lines[at.index];
-    while (line && !isOutput(line)) line = at.section.window?.lines[(at.index += by)];
+    while (line && (!isOutput(line) || at.section.marks?.[at.index] === HIDDEN)) line = at.section.window?.lines[(at.index += by)];
     if (!line) return;
     this.select(line, extend);
     const y = this.doc.topOf(at.section, at.index);

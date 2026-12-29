@@ -31,7 +31,7 @@ try {
   const summary = (await (await page.request.get("/api/v1/repositories/summary?tenant=acme&order=standing&limit=1")).json()) as { total: number; standing: Record<string, number> };
   expect(summary.total).toBeGreaterThanOrEqual(config.repositories);
   await step("the list of repositories begins with what fails, and goes on to the last one", async () => {
-    await expect(page.locator("main h2").first()).toHaveText(`Failing on the default branch${summary.standing.failing}`);
+    await expect(page.locator("main h2").first()).toHaveText(`Failing${summary.standing.failing}`);
     for (let shown = 50; shown < summary.total; shown += 100) {
       await expect(page.getByText(`${shown} of ${summary.total}`)).toBeVisible();
       await page.getByRole("button", { name: /^Show \d+ more$/ }).click();

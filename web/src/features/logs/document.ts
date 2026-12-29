@@ -4,7 +4,7 @@
  */
 import { plain, settled } from "./ansi.ts";
 import { rowEnds, widthAt } from "./wrap.ts";
-import type { Line, LogWindow } from "./window.ts";
+import { GROUP, GROUP_END, type Line, type LogWindow } from "./window.ts";
 
 export const ROW = 20;
 export const HEAD = 36;
@@ -12,7 +12,7 @@ export const HEAD = 36;
 export const LEAD = `innerWidth<768?${HEAD + ROW}:Math.max(${HEAD + ROW},p.clientHeight/3)`;
 /** On a phone the part of the screen left empty below the log: an error in its last lines can still come to the top, where the page shows it. */
 export const SPARE = 0.7;
-export const leadOf = (viewport: number) => (globalThis.innerWidth < 768 ? HEAD + ROW : Math.max(HEAD + ROW, viewport / 3));
+export const leadOf = (viewport: number, phone: boolean) => (phone ? HEAD + ROW : Math.max(HEAD + ROW, viewport / 3));
 /** A longer line is cut there until somebody asks for the rest. */
 export const SHOWN = 2000;
 
@@ -47,6 +47,8 @@ export class Section {
   height = HEAD;
   /** Rows before each line; null while every line has one. */
   rows: Uint32Array | null = null;
+  /** What each line is to a group of lines; null while there is no group. */
+  marks: Uint8Array | null = null;
 
   constructor(step: number) {
     this.step = step;
@@ -65,6 +67,33 @@ export class Section {
     this.at = window?.to ?? 0;
   }
 }
+
+/** Of a line: not drawn, or the head of a group that is folded or open. */
+export const HIDDEN = 1;
+export const FOLDED = 2;
+export const UNFOLDED = 3;
+
+/** A group and the lines in it, by their index. It has no end while that is not read. */
+interface Group {
+  head: number;
+  end: number | null;
+}
+
+/** There are none within others: the next one ends the one before, as on GitHub. */
+function groupsOf(lines: Line[]): Group[] {
+  const groups: Group[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const { text } = lines[i]!;
+    const begins = text.startsWith(GROUP);
+    if (!begins && !text.startsWith(GROUP_END)) continue;
+    const last = groups.at(-1);
+    if (last && last.end === null) last.end = begins ? i - 1 : i;
+    if (begins) groups.push({ head: i, end: null });
+  }
+  return groups;
+}
+
+const isAfter = (a: { seq: number; row: number }, b: { seq: number; row: number }) => a.seq > b.seq || (a.seq === b.seq && a.row > b.row);
 
 /** A place that stays where it is on the screen while lines come and go above it. */
 export interface Anchor {
@@ -105,6 +134,8 @@ export class LogDocument {
   #sizes = new WeakMap<Line, Size>();
   /** Long lines that somebody opened. */
   #whole = new WeakSet<Line>();
+  /** By its first line, whether a group is open. One that is not here is, until its end has been read. */
+  #groups = new WeakMap<Line, boolean>();
 
   of(step: number): Section {
     const at = this.sections.findIndex((section) => section.step >= step);
@@ -117,6 +148,45 @@ export class LogDocument {
   isWhole = (line: Line) => this.#whole.has(line);
   makeWhole(line: Line) {
     this.#whole.add(line);
+  }
+
+  /** Folds the groups whose end has been read since, but not over the line that somebody looks at. */
+  settle(at: { step: number; line: { seq: number; row: number } | null } | null) {
+    for (const { step, window } of this.sections) {
+      if (!window?.grouped) continue;
+      for (const { head, end } of groupsOf(window.lines)) {
+        const first = window.lines[head]!;
+        if (end === null || this.#groups.has(first)) continue;
+        const line = at?.step === step ? at.line : null;
+        this.#groups.set(first, line !== null && isAfter(line, first) && !isAfter(line, window.lines[end]!));
+      }
+    }
+  }
+
+  toggleGroup(line: Line) {
+    this.#groups.set(line, this.#groups.get(line) === false);
+  }
+
+  /** Opens the group that hides a line. Says whether there was one: then everything has another place. */
+  reveal(section: Section, index: number): boolean {
+    if (section.marks?.[index] !== HIDDEN) return false;
+    const { lines } = section.window!;
+    const group = groupsOf(lines).findLast(({ head }) => head < index);
+    if (!group || (group.end !== null && group.end < index)) return false;
+    this.#groups.set(lines[group.head]!, true);
+    this.layout();
+    return true;
+  }
+
+  #marksOf(lines: Line[]): Uint8Array {
+    const marks = new Uint8Array(lines.length);
+    lines.forEach(({ text }, i) => text.startsWith(GROUP_END) && (marks[i] = HIDDEN));
+    for (const { head, end } of groupsOf(lines)) {
+      const open = this.#groups.get(lines[head]!) !== false;
+      marks[head] = open ? UNFOLDED : FOLDED;
+      if (!open) marks.fill(HIDDEN, head + 1, (end ?? lines.length - 1) + 1);
+    }
+    return marks;
   }
 
   #size(line: Line): Size {
@@ -158,17 +228,19 @@ export class LogDocument {
     let top = 0;
     for (const section of this.sections) {
       section.top = top;
-      section.rows = null;
+      section.rows = section.marks = null;
       let rows = 0;
       if (section.open) {
         const lines = section.window?.lines ?? [];
         rows = lines.length;
-        if (this.columns !== Number.POSITIVE_INFINITY && lines.length) {
+        if (section.window?.grouped) section.marks = this.#marksOf(lines);
+        if ((section.marks || this.columns !== Number.POSITIVE_INFINITY) && lines.length) {
           section.rows = new Uint32Array(lines.length);
           rows = 0;
           for (let i = 0; i < lines.length; i++) {
             section.rows[i] = rows;
-            rows += this.rowsOf(lines[i]!);
+            const mark = section.marks?.[i];
+            rows += mark === HIDDEN ? 0 : mark ? 1 : this.rowsOf(lines[i]!);
           }
         }
         // One more says that lines are missing, or that there are none.

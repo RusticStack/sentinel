@@ -18,8 +18,9 @@ use sentinel_store::{
 };
 
 use crate::{
+    head::{self, Heads},
     images::{self, Images, Wanted},
-    poll::{Lister, TipRequest},
+    poll::{ListRequest, Lister, TipRequest},
     source,
 };
 
@@ -159,6 +160,9 @@ pub trait Fetch: Send + Sync {
     }
 }
 
+/// Longest that asking for a default branch holds a place of the lane.
+const HEAD_BUDGET: Duration = Duration::from_secs(20);
+
 /// A commit's pipeline file.
 pub struct Committed {
     pub commit: String,
@@ -271,6 +275,7 @@ pub struct Resolver {
     apps: Apps,
     fetch: Arc<dyn Fetch>,
     lister: Arc<dyn Lister>,
+    heads: Heads,
     images: Arc<Images>,
     work_root: PathBuf,
     config: Config,
@@ -298,6 +303,7 @@ impl Resolver {
             apps,
             fetch,
             lister,
+            heads: Heads::default(),
             images: Arc::new(Images::of_store(Arc::clone(&store))),
             store,
             work_root,
@@ -357,14 +363,15 @@ impl Resolver {
         self.reading(binding, |work, access| {
             let remote = &*binding.metadata.binding.remote;
             let access = Some(access);
-            let Some(tip) = self.lister.tip(&TipRequest {
+            let asked = self.lister.tip(&TipRequest {
                 dir: work,
                 remote,
                 access,
                 ref_name,
                 budget,
-            })?
-            else {
+            })?;
+            self.heard(binding, asked.default.as_deref());
+            let Some(tip) = asked.tip else {
                 return Ok(Err(Uncommitted::NoRef));
             };
             let tip = tip.peeled.unwrap_or(tip.oid);
@@ -421,7 +428,7 @@ impl Resolver {
         budget: Duration,
     ) -> Result<Option<sentinel_git::Overview>, sentinel_git::Error> {
         self.reading(binding, |work, access| {
-            self.fetch.overview(FileRequest {
+            let found = self.fetch.overview(FileRequest {
                 work,
                 remote: &binding.metadata.binding.remote,
                 access: Some(access),
@@ -429,7 +436,9 @@ impl Resolver {
                 path: &binding.metadata.binding.pipeline_path,
                 max_bytes: self.config.max_pipeline_bytes,
                 budget,
-            })
+            })?;
+            self.heard(binding, found.as_ref().and_then(|of| of.branch.as_deref()));
+            Ok(found)
         })
     }
 
@@ -440,7 +449,7 @@ impl Resolver {
         budget: Duration,
     ) -> Result<sentinel_git::Branches, sentinel_git::Error> {
         self.reading(binding, |work, access| {
-            self.fetch.branches(FileRequest {
+            let found = self.fetch.branches(FileRequest {
                 work,
                 remote: &binding.metadata.binding.remote,
                 access: Some(access),
@@ -448,8 +457,42 @@ impl Resolver {
                 path: "",
                 max_bytes: 0,
                 budget,
-            })
+            })?;
+            self.heard(binding, found.default.as_deref());
+            Ok(found)
         })
+    }
+
+    /// Keeps the default branch a remote named beside what it was asked for. That a write failed is no reason to refuse
+    /// the answer: whoever hears it next writes it.
+    fn heard(&self, binding: &source::Binding, branch: Option<&str>) {
+        let _ = head::heard(&self.store, binding, branch);
+    }
+
+    /// Asks a Git server that only sends hooks for its default branch, which no hook names.
+    fn ask_head(&self, delivery: &Delivery) -> Result<(), StoreError> {
+        if delivery.provider != "generic" || !self.heads.due(delivery.repo) {
+            return Ok(());
+        }
+        let Some(binding) = self.source(delivery.repo)? else {
+            return Ok(());
+        };
+        let asked = self.reading(&binding, |work, access| {
+            self.lister.head(&ListRequest {
+                dir: work,
+                remote: &binding.metadata.binding.remote,
+                access: Some(access),
+                max_refs: 0,
+                budget: self.config.budget.min(HEAD_BUDGET),
+            })
+        });
+        match asked {
+            Ok(branch) => head::heard(&self.store, &binding, branch.as_deref()),
+            Err(_) => {
+                self.heads.failed(delivery.repo);
+                Ok(())
+            }
+        }
     }
 
     /// Reads a source with its own credential, in a directory that goes afterwards.
@@ -490,6 +533,15 @@ impl Resolver {
     }
 
     pub fn resolve(&self, delivery: &Delivery, now: UnixMillis) -> Result<Outcome, StoreError> {
+        let outcome = self.settled(delivery, now)?;
+        // Behind the run, which does not wait for it, and only once the server answered.
+        if !matches!(outcome, Outcome::Retried { .. } | Outcome::Skipped) {
+            let _ = self.ask_head(delivery);
+        }
+        Ok(outcome)
+    }
+
+    fn settled(&self, delivery: &Delivery, now: UnixMillis) -> Result<Outcome, StoreError> {
         if delivery.state != intake::State::Ready {
             return Ok(Outcome::Skipped);
         }
@@ -547,7 +599,7 @@ impl Resolver {
         {
             return Ok(outcome);
         }
-        let plan = match self.plan(delivery, pr.as_ref(), merge.as_ref(), &binding) {
+        let mut plan = match self.plan(delivery, pr.as_ref(), merge.as_ref(), &binding) {
             Ok(plan) => plan,
             Err(outcome) => return self.settle(delivery, outcome, now),
         };
@@ -658,6 +710,37 @@ impl Resolver {
         let _scratch = Scratch(work.clone());
         fs::create_dir(&work)?;
         let fetched = match &plan.source {
+            Revision::Default => {
+                let found = self.fetch.overview(FileRequest {
+                    work: &work,
+                    remote: &binding.metadata.binding.remote,
+                    access: Some(&access),
+                    sha: "",
+                    path: &binding.metadata.binding.pipeline_path,
+                    max_bytes: self.config.max_pipeline_bytes,
+                    budget: self.config.budget,
+                });
+                if let Ok(found) = &found {
+                    self.heard(&binding, found.as_ref().and_then(|of| of.branch.as_deref()));
+                }
+                match found {
+                    Ok(Some(sentinel_git::Overview {
+                        branch: Some(branch),
+                        commit,
+                        file: Some(bytes),
+                        ..
+                    })) if binding
+                        .metadata
+                        .binding
+                        .allows(&format!("refs/heads/{branch}")) =>
+                    {
+                        plan.checkout_ref = format!("refs/heads/{branch}");
+                        Ok(sentinel_git::FetchedFile { commit, bytes })
+                    }
+                    Ok(_) => return self.settle(delivery, Outcome::Ignored("ref_deleted"), now),
+                    Err(error) => Err(error),
+                }
+            }
             Revision::Commit(sha) => self.fetch.file_at(FileRequest {
                 work: &work,
                 remote: &binding.metadata.binding.remote,
@@ -762,6 +845,10 @@ impl Resolver {
                     now,
                 );
             }
+            // Most deletions are of no interest to anybody, which is no fault of the pipeline.
+            Err(Outcome::Ignored("no_trigger")) if plan.kind == EventKind::Delete => {
+                return self.settle(delivery, Outcome::Ignored("ref_deleted"), now);
+            }
             Err(outcome) => return self.settle(delivery, outcome, now),
         };
         let left_out = self.left_out(
@@ -848,7 +935,9 @@ impl Resolver {
                     }
                     good
                 }
-                EventKind::Tag | EventKind::Manual | EventKind::Schedule => continue,
+                EventKind::Tag | EventKind::Delete | EventKind::Manual | EventKind::Schedule => {
+                    continue;
+                }
             };
             if plan.kind == EventKind::MergeGroup && base.is_none() {
                 continue;
@@ -988,10 +1077,11 @@ impl Resolver {
             let own = slug == Some(&*sender)
                 || sentinel_store::github_app::facts(conn, app)?
                     .is_some_and(|app| app.slug == sender);
-            Ok(
-                own && sentinel_store::job_tokens::write_refs(conn, delivery.repo)?
-                    .allow(reference),
-            )
+            // What a deletion starts builds the default branch, whatever ref is gone.
+            Ok(own
+                && (event.kind == EventKind::Delete
+                    || sentinel_store::job_tokens::write_refs(conn, delivery.repo)?
+                        .allow(reference)))
         })
     }
 
@@ -1021,7 +1111,8 @@ impl Resolver {
         let (id, repo) = (delivery.id, delivery.repo);
         let (writable, own) = self.store.read(|conn| {
             let asks = intake::observed(conn, id)?
-                && sentinel_store::job_tokens::write_refs(conn, repo)?.allow(event.ref_name);
+                && (event.kind == EventKind::Delete
+                    || sentinel_store::job_tokens::write_refs(conn, repo)?.allow(event.ref_name));
             Ok((asks, sentinel_store::github_app::facts(conn, grant.app)?))
         })?;
         if !writable || specs.iter().all(|spec| pushes(spec).is_none()) {
@@ -1033,7 +1124,8 @@ impl Resolver {
                 detail: None,
             }));
         };
-        let mover = if event.ref_name.starts_with("refs/heads/") {
+        let mover = if event.kind != EventKind::Delete && event.ref_name.starts_with("refs/heads/")
+        {
             match app.mover(
                 grant.installation,
                 grant.account,
@@ -1073,6 +1165,11 @@ impl Resolver {
                 Ok(Vec::new())
             });
         }
+        let (found, unknown) = if event.kind == EventKind::Delete {
+            ("that this was deleted: ", "who deletes a branch or tag")
+        } else {
+            ("", "who made a tag")
+        };
         let mut refused = Vec::new();
         specs.retain(|spec| {
             let Some(job) = pushes(spec) else {
@@ -1082,7 +1179,7 @@ impl Resolver {
                 pipeline: spec.pipeline.name.clone(),
                 reason: "pusher_unknown",
                 detail: format!(
-                    "jobs.{job}.permissions: polling found {}, and GitHub does not tell who made a tag, so a job with `contents: write` could start itself for ever. Let GitHub send its events to this controller, or start the run by hand",
+                    "jobs.{job}.permissions: polling found {found}{}, and GitHub does not tell {unknown}, so a job with `contents: write` could start itself for ever. Let GitHub send its events to this controller, or start the run by hand",
                     event.ref_name
                 ),
             });
@@ -1353,13 +1450,17 @@ impl Resolver {
             .join(format!("{}-{}", repo, claim.at_ms.div_euclid(60_000)));
         let _scratch = Scratch(work.clone());
         fs::create_dir(&work)?;
-        let tip = match self.lister.tip(&TipRequest {
+        let asked = self.lister.tip(&TipRequest {
             dir: &work,
             remote: &binding.metadata.binding.remote,
             access: Some(&access),
             ref_name: &claim.schedule.ref_name,
             budget: self.config.budget,
-        }) {
+        });
+        if let Ok(asked) = &asked {
+            self.heard(&binding, asked.default.as_deref());
+        }
+        let tip = match asked.map(|asked| asked.tip) {
             Ok(Some(tip)) => tip.peeled.unwrap_or(tip.oid),
             Ok(None) => return self.settle_scheduled(claim, "ref_missing", now),
             Err(sentinel_git::Error::UnsupportedPlatform) => {
@@ -1608,10 +1709,20 @@ impl Resolver {
         let (Some(ref_name), Some(new_sha)) = (&delivery.ref_name, &delivery.new_sha) else {
             return Err(Outcome::Ignored("no_ref"));
         };
-        if sentinel_protocol::intake::is_zero_sha(new_sha) {
-            return Err(Outcome::Ignored("ref_deleted"));
-        }
+        let gone = sentinel_protocol::intake::is_zero_sha(new_sha);
         match delivery.event.as_str() {
+            "push" | "ref_update" if gone => Ok(Plan {
+                kind: EventKind::Delete,
+                policy_ref: ref_name.clone(),
+                source: Revision::Default,
+                // Known once the default branch is read.
+                checkout_ref: String::new(),
+                head_sha: None,
+                base_sha: None,
+                pr_number: None,
+                group_ref: None,
+            }),
+            _ if gone => Err(Outcome::Ignored("ref_deleted")),
             "push" | "ref_update" => {
                 let kind = if ref_name.starts_with("refs/tags/") {
                     EventKind::Tag
@@ -1871,6 +1982,11 @@ fn order(delivery: &Delivery, previous: Option<&Delivery>, kind: EventKind) -> O
         return Order::New;
     };
     let (old, new) = (delivery.old_sha.as_deref(), delivery.new_sha.as_deref());
+    // A ref can be made again at the same commit and deleted again, and nothing need have run in between. Only what both
+    // polling and an event tell is one deletion told twice.
+    if kind == EventKind::Delete && previous.provider == delivery.provider {
+        return Order::New;
+    }
     if previous.old_sha.as_deref() == old && previous.new_sha.as_deref() == new {
         return Order::Settle(Outcome::Ignored("duplicate"));
     }
@@ -1891,8 +2007,13 @@ fn order(delivery: &Delivery, previous: Option<&Delivery>, kind: EventKind) -> O
 }
 
 enum Revision {
+    /// The default branch as it is when the delivery is resolved.
+    Default,
     Commit(String),
-    Merge { merge_ref: String, head: String },
+    Merge {
+        merge_ref: String,
+        head: String,
+    },
 }
 
 struct Plan {
@@ -1913,6 +2034,7 @@ impl Plan {
             EventKind::Tag => Event::tag(&self.policy_ref),
             EventKind::PullRequest => Event::pull_request(&self.policy_ref),
             EventKind::MergeGroup => Event::merge_group(&self.policy_ref),
+            EventKind::Delete => Event::delete(&self.policy_ref),
             EventKind::Manual => Event::manual(),
             // A delivery never carries this kind: a schedule resolves its occurrence directly.
             EventKind::Schedule => Event::schedule(&self.policy_ref),
@@ -1926,20 +2048,25 @@ impl Plan {
         spec: &RunSpec,
         commit: &str,
     ) -> Provenance {
+        // Permissions, secrets and caches go by the ref of the run, which is the one whose code it builds.
+        let (ref_name, new_sha) = match self.source {
+            Revision::Default => (Some(self.checkout_ref.clone()), Some(commit.to_owned())),
+            _ => (delivery.ref_name.clone(), delivery.new_sha.clone()),
+        };
         Provenance {
             tenant: delivery.tenant,
             repo: delivery.repo,
             trigger: self.kind.as_str().to_owned(),
             delivery: Some(delivery.id),
             provider: Some(delivery.provider.clone()),
-            ref_name: delivery.ref_name.clone(),
+            ref_name,
             old_sha: delivery.old_sha.clone(),
-            new_sha: delivery.new_sha.clone(),
+            new_sha,
             head_sha: self.head_sha.clone(),
             base_sha: self.base_sha.clone(),
             merge_sha: match &self.source {
                 Revision::Merge { .. } => Some(commit.to_owned()),
-                Revision::Commit(_) => None,
+                Revision::Commit(_) | Revision::Default => None,
             },
             pipeline_sha: commit.to_owned(),
             pipeline_path: Some(binding.metadata.binding.pipeline_path.clone()),

@@ -189,6 +189,8 @@ export interface EarlierAttempt {
   finished_ms: number;
   /** Absent of the first one, and of one that followed a fault by itself. */
   started_by?: Actor;
+  /** Of the newest one, while the job runs again by itself because of it. It comes a moment after the end. */
+  failure?: FailureReason;
 }
 
 export interface Job {
@@ -230,6 +232,8 @@ export interface Run extends RunTimes {
   tenant: string;
   repo: string;
   repository: Place;
+  /** Where its source is read. Null where the server is not known. */
+  web_page: WebPage | null;
   sha: string;
   ref: string | null;
   pr: number | null;
@@ -245,6 +249,11 @@ export interface Run extends RunTimes {
   jobs: Job[];
   /** What other Apps' checks on GitHub say of its commit. The state of the run does not depend on them. */
   on_github: GithubCheck[];
+}
+
+export interface WebPage {
+  forge: "github" | "gitlab" | "gitea";
+  url: string;
 }
 
 export interface GithubCheck {
@@ -366,6 +375,13 @@ export interface StepRecord {
   duration_ns?: number;
 }
 
+export interface Finalizer {
+  outcome: StepOutcome;
+  duration_ns: number | null;
+  /** One line that says what went wrong; empty when nothing did. */
+  annotation: string;
+}
+
 /** What a settled attempt reported about its steps; absent until it settles. */
 export type AttemptSteps =
   | { attempt: AttemptId; present: false }
@@ -380,6 +396,8 @@ export type AttemptSteps =
       services_ended: string[];
       reuse: unknown;
       steps: StepRecord[];
+      /** What `finalize` did, which never changes the result. */
+      finalizer: Finalizer | null;
       detail: string | null;
     };
 
@@ -556,17 +574,19 @@ export interface RunHistogram {
 export interface RepositorySummary {
   id: string;
   repository: Place;
-  /** Null until GitHub has named it; the row is then about every run of the repository. */
+  /** Null while nobody knows it; the row is then about every run of the repository. */
   branch: string | null;
   /** The pipeline that `usual_ms`, `days` and `change_ms` are about. */
   pipeline: string | null;
-  /** Of the newest commit with a verdict; null when none has one. */
+  /** Of the newest commit with a verdict; null when none has one. Without a `branch` it is only ever a failure. */
   state: Outcome | null;
+  /** Only without a `branch`: the one that `state` is of, or else the one with the newest verdict. */
+  instead: { branch: string; state: Outcome } | null;
   last_run_ms: number | null;
   usual_ms: number | null;
   /** The last 60 finished runs, oldest first. */
   results: [state: Outcome, ms: number | null][];
-  /** The last 14 whole UTC days on which a run finished, oldest first. */
+  /** The last 14 whole UTC days on which a run finished, oldest first. A run with nothing but allowed failures counts as passed. */
   days: { day_ms: number; median_ms: number | null; passed: number; failed: number }[];
   change_ms: number | null;
   /** The newest push or pull request within a day that no run came of, unless its branch has started one since. */
@@ -586,6 +606,11 @@ export interface Unstarted {
   next_attempt_ms: number | null;
 }
 
+/** With `brief=true`: without what a list of names does not draw. */
+export interface RepositoriesBrief extends Omit<RepositoriesSummary, "repositories"> {
+  repositories: Omit<RepositorySummary, "results" | "days" | "change_ms" | "unstarted">[];
+}
+
 export interface RepositoriesSummary {
   /** The newest run first; asked for by standing, what fails before the others. */
   repositories: RepositorySummary[];
@@ -601,8 +626,11 @@ export interface RepositoriesSummary {
 
 /** How many default branches are in which state. */
 export interface Standings {
+  /** With those whose default branch is not known and that have another one failing. */
   failing: number;
   not_failing: number;
+  /** Their default branch is not known, and no branch is seen failing. */
+  unnamed: number;
   /** Without a finished run. */
   none: number;
   /** Behind the 2,000 last used, which are not looked at. */

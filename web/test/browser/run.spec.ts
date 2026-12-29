@@ -47,7 +47,15 @@ test("a failed run opens at its error: the job, the step and the line", async ({
   await expect(why.getByText("crates/intake/src/delivery.rs:214")).toBeVisible();
   await expect(why.getByRole("button")).toHaveText(["Copy", "Copy for an agent"]);
   await expect(log(page).getByText(REASON)).toBeInViewport();
-  await expect(log(page).getByRole("button", { name: /unit tests/ })).toHaveAttribute("aria-expanded", "true");
+  await expect(log(page).getByRole("button", { name: /unit tests/, expanded: true })).toHaveAttribute("aria-expanded", "true");
+});
+
+test("the commit, the branch and the pull request lead to where the source is", async ({ page }) => {
+  await page.goto(summary(FAILED));
+  const change = page.getByRole("complementary", { name: "About this run" }).getByRole("region", { name: "Change" });
+  await expect(change.getByRole("link")).toHaveCount(2);
+  await expect(change.getByRole("link").first()).toHaveAttribute("href", /^https:\/\/github\.com\/acme\/app\/(pull\/\d+|tree\/.+)$|\/commit\/[0-9a-f]{40}$/);
+  await expect(page.getByRole("banner").or(page.locator("header")).getByRole("link", { name: /^[0-9a-f]{7}$/ })).toHaveAttribute("href", /^https:\/\/github\.com\/acme\/app\/commit\/[0-9a-f]{40}$/);
 });
 
 test("the summary holds what there is about the run as a whole", async ({ page }) => {
@@ -67,6 +75,15 @@ test("the summary holds what there is about the run as a whole", async ({ page }
   const written = page.getByRole("region", { name: "Written by the jobs" });
   await expect(written.getByRole("row", { name: "intake 140 1" })).toBeVisible();
   await expect(written.getByRole("link", { name: "Full report" })).toHaveAttribute("rel", /noopener/);
+});
+
+test("beside the jobs only the summary scrolls, and not the page around it", async ({ page, fake }) => {
+  await fake("ugly", { workers: 1 });
+  await page.goto(`/runs/${UGLY.uneven}/summary`);
+  const section = page.getByRole("region", { name: "Also on GitHub" });
+  await section.scrollIntoViewIfNeeded();
+  await expect(section).toBeInViewport();
+  await expect(page.getByRole("heading", { level: 1 })).toBeInViewport({ ratio: 1 });
 });
 
 test("what a run opens at follows from its state", async ({ page, fake }) => {
@@ -177,22 +194,21 @@ test("a job that somebody runs again waits as a new attempt, and keeps those bef
   await expect(earlier.getByRole("link").last()).toHaveAttribute("href", `${TEST}?attempt=${EARLIER_ATTEMPT}`);
 });
 
-test("on a phone the line of the error is on the first screen, also between the bars of a browser", async ({ browser, baseURL, page: other, fake }) => {
-  const session = (await other.context().storageState()).cookies;
-  const context = await browser.newContext({ baseURL, viewport: { width: 390, height: 664 }, hasTouch: true, isMobile: true });
-  await context.addCookies(session);
-  const page = await context.newPage();
-  await fake("ugly", { workers: 1 });
-  for (const run of [FAILED, UGLY.matrix]) {
-    await context.addCookies([{ name: LOG_WRAP_COOKIE, value: "1", url: "http://127.0.0.1" }]);
-    await page.goto(`/runs/${run}`);
-    const line = log(page).locator(".log-row.bg-fail-tint");
-    await expect(line).toBeVisible();
-    const { y, height } = (await line.boundingBox())!;
-    expect(y + height, run).toBeLessThanOrEqual(664);
-    expect(await page.evaluate(() => scrollY)).toBe(0);
-  }
-  await context.close();
+test.describe("on a phone", () => {
+  test.use({ viewport: { width: 390, height: 664 }, hasTouch: true, isMobile: true });
+
+  test("the line of the error is on the first screen, also between the bars of a browser", async ({ page, context, fake }) => {
+    await fake("ugly", { workers: 1 });
+    for (const run of [FAILED, UGLY.matrix]) {
+      await context.addCookies([{ name: LOG_WRAP_COOKIE, value: "1", url: "http://127.0.0.1" }]);
+      await page.goto(`/runs/${run}`);
+      const line = log(page).locator(".log-row.bg-fail-tint");
+      await expect(line).toBeVisible();
+      const { y, height } = (await line.boundingBox())!;
+      expect(y + height, run).toBeLessThanOrEqual(664);
+      expect(await page.evaluate(() => scrollY)).toBe(0);
+    }
+  });
 });
 
 test("on a phone the jobs are a menu", async ({ page }) => {
@@ -238,8 +254,12 @@ test("the failed jobs run again together, and the run comes back to life", async
 });
 
 test("one job runs again by itself, from its page and from the timeline", async ({ page, fake }) => {
+  // The only one that failed goes again with the button of the run, and a second one would say the same.
   await page.goto(`/runs/${FAILED}`);
-  await opens(page.getByRole("button", { name: "Run job again" }), page.getByText("test runs again."));
+  await expect(page.getByRole("button", { name: "Run failed jobs again" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Run job again" })).toHaveCount(0);
+  await jobs(page).getByRole("link", { name: /lint/ }).click();
+  await opens(page.getByRole("button", { name: "Run job again" }), page.getByText("lint runs again."));
   await fake("reset");
   await page.goto(summary(FAILED));
   await row(page, /^Failed test/).hover();
@@ -315,7 +335,7 @@ test("a failure that nobody recognised is named by its line of the log", async (
   await expect(page.getByRole("heading", { name: /Stopped after its limit of 10 min/ })).toBeVisible();
   await page.goto(`/runs/${UGLY.workerLost}`);
   await expect(page.getByRole("heading", { name: "The worker failed, not your change." })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Copy" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Copy", exact: true })).toHaveCount(0);
 });
 
 test("a job that could not begin says what is missing and who can add it", async ({ page, fake }) => {
@@ -498,7 +518,7 @@ test("an allowed failure says how it ended", async ({ page, fake }) => {
   await fake("settle", { run: FAILED, jobs: { test: "allowed_failure", "deploy-to-staging-environment": "passed" }, state: "allowed_failure", how: "out_of_memory" });
   await page.goto(`/runs/${FAILED}`);
   await expect(page.getByRole("region", { name: "test", exact: true }).getByText("Out of memory, allowed").first()).toBeVisible();
-  await expect(log(page).getByRole("button", { name: /unit tests/ })).toContainText("Out of memory, allowed");
+  await expect(log(page).getByRole("button", { name: /unit tests/, expanded: true })).toContainText("Out of memory, allowed");
 });
 
 test("a job without the artifact it had to make names it and where it was looked for", async ({ page, fake }) => {
@@ -526,6 +546,25 @@ test("a job that waits names the workers that could take it", async ({ page }) =
   await jobs(page).getByRole("link", { name: /lint/ }).click();
   await expect(page.getByText(/^Waits for a worker for/)).toBeVisible();
   await expect(page.getByRole("region", { name: "Workers for lint" })).toBeVisible();
+});
+
+test("a job that runs again by itself names the fault that ended its last attempt", async ({ page, fake }) => {
+  const fault = page.getByRole("region", { name: "Its last fault" });
+  await page.goto(`/runs/${runId(4)}`);
+  await jobs(page).getByRole("link", { name: /lint/ }).click();
+  await expect(page.getByText(/^Waits for a worker for/)).toBeVisible();
+  await expect(fault).toHaveCount(0);
+  await fake("lose", { run: runId(4), job: "lint", attempts: [EARLIER_ATTEMPT], message: "image pull: registry-1.docker.io sent nothing for 30 s" });
+  await expect(fault).toContainText("Attempt 1 ended by a fault. The worker could not get the image from the registry.");
+  await expect(fault).toContainText("registry-1.docker.io sent nothing for 30 s");
+  await page.goto(summary(runId(4)));
+  await expect(page.getByRole("region", { name: "Why lint waits" })).toContainText("The worker could not get the image from the registry.");
+
+  // Also while it runs, and where the machine can no longer say what happened.
+  await fake("lose", { run: LIVE, job: "test", attempts: [EARLIER_ATTEMPT] });
+  await page.goto(`/runs/${LIVE}`);
+  await expect(fault).toContainText("Attempt 1 ended by a fault. The worker was lost while the job ran.");
+  await expect(log(page)).toBeVisible();
 });
 
 test("a run that waits says why before anybody opens a job", async ({ page, fake }) => {

@@ -7,7 +7,7 @@ export const placeOf = ({ repository }: Pick<Named, "repository">) => `${reposit
 /** The branch the change is on. */
 export const branchOf = ({ head_ref, ref, pr }: Pick<Named, "head_ref" | "ref" | "pr">) => head_ref ?? (pr === null && ref !== null ? refName(ref) : null);
 
-const STARTS: Record<string, string> = { push: "Push to", poll: "New commit on", schedule: "Scheduled run of", merge_group: "Merge queue of", tag: "Tag", manual: "Started by hand on" };
+const STARTS: Record<string, string> = { push: "Push to", poll: "New commit on", schedule: "Scheduled run of", merge_group: "Merge queue of", tag: "Tag", delete: "After a deletion, on", manual: "Started by hand on" };
 
 /**
  * What a run is called everywhere. A scheduled one is known by the pipeline that is scheduled, any other by what its
@@ -24,7 +24,7 @@ export const refOf = (run: Named & Pick<RunSummary, "sha">) => (run.pr !== null 
 /** "test, build and 3 more". */
 export const listed = (names: string[]) => (names.length > 3 ? `${names.slice(0, 2).join(", ")} and ${names.length - 2} more` : names.join(", ").replace(/, ([^,]*)$/, " and $1"));
 
-const TRIGGERS: Record<string, string> = { push: "Push", pull_request: "Pull request", merge_group: "Merge queue", schedule: "Schedule", manual: "By hand", poll: "New commit" };
+const TRIGGERS: Record<string, string> = { push: "Push", pull_request: "Pull request", merge_group: "Merge queue", schedule: "Schedule", delete: "Deletion", manual: "By hand", poll: "New commit" };
 /** What started a run, in the middle of a line. */
 export const eventName = (trigger: string) => TRIGGERS[trigger] ?? words(trigger).replace(/^./, (first) => first.toUpperCase());
 /** The same within a sentence. */

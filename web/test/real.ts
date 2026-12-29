@@ -5,10 +5,10 @@
  * fixture works: a log that is still written, one with a gap, a very large one, and changes the controller may refuse.
  * `deployment.ts` has the rest, with real jobs.
  */
-import { createHmac } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { chromium, expect } from "@playwright/test";
 import { type Answer, events, json, judge } from "./contract.ts";
+import { totp } from "./totp.ts";
 
 interface Config {
   origin: string;
@@ -189,7 +189,7 @@ try {
   await step("a machine's command is given out, followed and withdrawn", async () => {
     await page.goto("/workers/add");
     await page.getByLabel("Name").fill("build-9");
-    await page.getByRole("radio", { name: /^No/ }).check();
+    await page.getByRole("group", { name: "May jobs on this machine use the network?" }).getByRole("radio", { name: /^No/ }).check();
     const [answer] = await Promise.all([
       page.waitForResponse((response) => response.request().method() === "POST" && response.url().endsWith("/admin/worker-enrollments")),
       page.getByRole("button", { name: "Create command" }).click(),
@@ -220,15 +220,6 @@ try {
   throw error;
 } finally {
   await browser.close();
-}
-
-/** The code an authenticator app shows for `key` now (RFC 6238: SHA-1, 30 s, 6 digits). */
-function totp(key: string): string {
-  const bits = [...key].map((letter) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(letter).toString(2).padStart(5, "0")).join("");
-  const counter = Buffer.alloc(8);
-  counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30_000)));
-  const mac = createHmac("sha1", Buffer.from(bits.match(/.{8}/g)!.map((byte) => Number.parseInt(byte, 2)))).update(counter).digest();
-  return String((mac.readUInt32BE(mac.at(-1)! & 15) & 0x7fffffff) % 1_000_000).padStart(6, "0");
 }
 
 async function contract() {

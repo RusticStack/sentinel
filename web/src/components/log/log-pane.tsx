@@ -1,5 +1,5 @@
 "use client";
-import { type ReactNode, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { type ReactNode, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { Finding, Opened } from "@/api/aggregate";
 import { get } from "@/api/browser";
 import { logChunks } from "@/api/live";
@@ -17,7 +17,7 @@ import { SERVICE_LOG } from "@/features/logs/services";
 import { type LogLook, LogStore, type Spot } from "@/features/logs/store";
 import { useSearch } from "@/features/logs/use-search";
 import { clock, count } from "@/lib/format";
-import { jobHref, logTextHref } from "@/lib/routes";
+import { jobHref, logTextHref, stepHash } from "@/lib/routes";
 import { lookOf, stateLabel } from "@/lib/states";
 import { cn } from "@/lib/utils";
 import { LogMap } from "./log-map";
@@ -74,6 +74,14 @@ export function LogPane({ run, job, image, services, attempt, opened, reason, lo
   const port = useRef<HTMLDivElement>(null);
   const [wrap, setWrap] = useState(look.wrap ?? look.phone);
   const [times, setTimes] = useState(look.times);
+  const [full, setFull] = useState(false);
+  useEffect(() => {
+    if (!full) return;
+    // What Escape ends first, a menu, a search or a selection, has taken the key.
+    const leave = (event: KeyboardEvent) => event.key === "Escape" && !event.defaultPrevented && setFull(false);
+    document.addEventListener("keydown", leave);
+    return () => document.removeEventListener("keydown", leave);
+  }, [full]);
   useEffect(() => {
     if (look.wrap === null && matchMedia("(width < 48rem)").matches) setWrap(true);
   }, [look.wrap]);
@@ -89,13 +97,18 @@ export function LogPane({ run, job, image, services, attempt, opened, reason, lo
     if (seq) void store.show({ seq, row: row! });
   }, [store, goal]);
 
-  // The browser alone knows the part of the address that names lines.
+  // The browser alone knows the part of the address that names lines or a step.
+  const go = useEffectEvent(() => {
+    const step = steps.find(({ id }) => stepHash(id) === location.hash);
+    if (step) store.toStep(step.index);
+    else void linesOf(location.hash, attempt).then((lines) => lines && store.show(lines.from, { select: lines }));
+  });
   useEffect(() => {
     if (expired !== null) return;
-    const go = () => void linesOf(location.hash, attempt).then((lines) => lines && store.show(lines.from, { select: lines }));
-    go();
-    addEventListener("hashchange", go);
-    return () => removeEventListener("hashchange", go);
+    const follow = () => go();
+    follow();
+    addEventListener("hashchange", follow);
+    return () => removeEventListener("hashchange", follow);
   }, [store, attempt, expired]);
 
   // The address always names the selected lines, without a history entry for each. A line belongs to one attempt, so
@@ -114,8 +127,10 @@ export function LogPane({ run, job, image, services, attempt, opened, reason, lo
   const leased = job.attempt === attempt ? job.timestamps.leased_ms : null;
   const since = Math.min(leased ?? Number.POSITIVE_INFINITY, store.points[0]?.[3] ?? Number.POSITIVE_INFINITY);
   const empty = store.complete && !store.points.length && store.doc.sections.every(({ window }) => !window?.lines.length);
-  const onStep = (step: number) => {
-    store.toStep(step);
+  const stepAddress = (step: string) => jobHref(run, job.id, { attempt, step });
+  const onStep = ({ index, id }: LogStep) => {
+    store.toStep(index);
+    if (!chosen) history.replaceState(null, "", stepAddress(id));
     port.current?.focus({ preventScroll: true });
   };
   /** The failure itself: its own reason knows its line better. */
@@ -129,7 +144,7 @@ export function LogPane({ run, job, image, services, attempt, opened, reason, lo
   const toService = (name: string) => search.setText(`${SERVICE_LOG}${name}:`);
 
   const menus: { label: string; items: MenuEntry[] }[] = [
-    { label: "Steps", items: steps.length > 1 ? steps.map((step) => ({ label: step.id, icon: <StepMark step={step} running={running === step.index} />, hint: step.duration_ns === undefined ? undefined : clock(step.duration_ns / 1e6), onSelect: () => onStep(step.index) })) : [] },
+    { label: "Steps", items: steps.length > 1 ? steps.map((step) => ({ label: step.id, icon: <StepMark step={step} running={running === step.index} />, hint: step.duration_ns === undefined ? undefined : clock(step.duration_ns / 1e6), onSelect: () => onStep(step) })) : [] },
     { label: "Services", items: written.map((name) => ({ label: name, hint: ended.includes(name) ? "Ended early" : undefined, onSelect: () => toService(name) })) },
     { label: "Found", items: others.map(({ severity, message, seq }) => ({ label: message, icon: <StateGlyph state={severity === "error" ? "failed" : "warning"} size={12} />, onSelect: () => void store.show({ seq, row: 0 }) })) },
   ].filter(({ items }) => items.length);
@@ -144,7 +159,7 @@ export function LogPane({ run, job, image, services, attempt, opened, reason, lo
     );
   }
   return (
-    <div data-stale={store.lostAt === null ? undefined : ""} className="relative flex min-h-0 min-w-0 flex-1 flex-col max-md:h-[calc(100dvh-3rem)] max-md:flex-none">
+    <div data-stale={store.lostAt === null ? undefined : ""} data-full={full ? "" : undefined} className={cn("flex min-h-0 min-w-0 flex-col", full ? "fixed inset-0 z-50 bg-background" : "relative flex-1 max-md:h-[calc(100dvh-3rem)] max-md:flex-none")}>
       {ended.length && lookOf(job.state) !== "infra" ? (
         <p className={cn("flex flex-wrap items-baseline gap-x-2 border-b px-(--gutter) py-2 text-xs [overflow-wrap:anywhere]", reason ? "bg-warn-tint" : "text-muted-foreground")}>
           The {ended.length === 1 ? "service" : "services"} {both(ended)} ended before the job did.
@@ -165,7 +180,12 @@ export function LogPane({ run, job, image, services, attempt, opened, reason, lo
         times={times}
         onTimes={(on) => {
           setTimes(on);
-          remember(TIMES_COOKIE, on ? "1" : "");
+          remember(TIMES_COOKIE, on ?? "");
+        }}
+        full={full}
+        onFull={(on) => {
+          setFull(on);
+          port.current?.focus({ preventScroll: true });
         }}
         following={live && !store.complete ? store.following : null}
         onFollow={(on) => (on ? void store.toEnd() : store.unfollow())}
@@ -174,7 +194,7 @@ export function LogPane({ run, job, image, services, attempt, opened, reason, lo
         menus={menus}
         onLeave={() => port.current?.focus({ preventScroll: true })}
       />
-      <div className="flex min-h-0 flex-1">
+      <div className="log-frame relative flex min-h-0 flex-1">
         <LogView
           ref={port}
           store={store}
@@ -182,13 +202,14 @@ export function LogPane({ run, job, image, services, attempt, opened, reason, lo
           nonce={nonce}
           label={`Log of ${job.name}`}
           steps={steps}
+          stepAddress={stepAddress}
           running={running}
           error={error && reason ? reason.log_line : null}
           wrap={wrap}
           times={times}
           since={Number.isFinite(since) ? since : null}
           needle={search.found?.needle ?? ""}
-          foot={<Foot store={store} live={live} empty={empty} preparing={lookOf(job.state) === "preparing" ? { image, since: job.timestamps.leased_ms } : null} />}
+          foot={<Foot finalizer={opened.finalizer} store={store} live={live} empty={empty} preparing={lookOf(job.state) === "preparing" ? { image, since: job.timestamps.leased_ms } : null} />}
         />
         <LogMap store={store} since={Number.isFinite(since) ? since : 0} errors={errors} matches={matches} />
       </div>
@@ -223,8 +244,9 @@ const StepMark = ({ step, running }: { step: LogStep; running: boolean }) => (
 );
 
 /** Under the last line: whether there is more to come. */
-function Foot({ store, live, empty, preparing }: { store: LogStore; live: boolean; empty: boolean; preparing: { image: string | undefined; since: number | null } | null }): ReactNode {
+function Foot({ finalizer, store, live, empty, preparing }: { finalizer: string; store: LogStore; live: boolean; empty: boolean; preparing: { image: string | undefined; since: number | null } | null }): ReactNode {
   if (store.link === "overdue") return <span className="text-warn">The worker was lost. Its log has no end.</span>;
+  if (store.complete && finalizer) return <span className="[overflow-wrap:anywhere]">{`${finalizer.charAt(0).toUpperCase()}${finalizer.slice(1)}. That does not change the job's result.`}</span>;
   if (store.complete) return empty ? "The job wrote nothing." : store.gaps.length ? <span className="text-warn">End of the log. Some of it was lost; the log marks where.</span> : "End of the log.";
   if (!live) return null;
   if (!store.points.length && store.doc.sections.every(({ window }) => !window?.lines.length)) {

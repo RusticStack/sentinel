@@ -60,16 +60,11 @@ impl Sandbox {
     }
 
     /// Makes what the verdict needs current on the host: a container shares the host's directories already; a VM
-    /// ends the job's processes and copies the artifact paths. `views` are the caches in the workspace.
-    pub fn sync_out(
-        &self,
-        workspace: &Path,
-        artifact_paths: &[String],
-        views: &[String],
-    ) -> Result<()> {
+    /// ends the job's processes, copies the artifact paths and answers whether all those processes have ended.
+    pub fn sync_out(&self, workspace: &Path, artifact_paths: &[String]) -> Result<bool> {
         match self {
-            Sandbox::Container(_) => Ok(()),
-            Sandbox::Vm(vm) => vm.sync_out(workspace, artifact_paths, views),
+            Sandbox::Container(_) => Ok(true),
+            Sandbox::Vm(vm) => vm.sync_out(workspace, artifact_paths),
         }
     }
 

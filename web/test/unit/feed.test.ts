@@ -3,7 +3,7 @@ import { test } from "node:test";
 import type { Loaded } from "../../src/api/loaded.ts";
 import type { RunSummary } from "../../src/api/types.ts";
 import { noteOf } from "../../src/features/feed/describe.ts";
-import { isMatch, parseRunsFilter, searchOf } from "../../src/features/feed/query.ts";
+import { byNumber, isMatch, parseRunsFilter, searchOf } from "../../src/features/feed/query.ts";
 import { readRuns } from "../../src/features/feed/read.ts";
 
 const row = (extra: Partial<RunSummary> = {}): RunSummary => ({
@@ -24,23 +24,40 @@ function asked(...answers: { runs: RunSummary[]; next?: string | null }[]) {
 }
 
 test("the filter of the address keeps only what makes sense", () => {
-  assert.deepEqual(JSON.parse(JSON.stringify(parseRunsFilter({ repository: "acme/app", state: "failed", q: " #12 ", mine: "1", event: "merge_group", branch: "release/2" }))), { repository: "acme/app", state: "failed", branch: "release/2", event: "merge_group", q: "#12", mine: true });
+  assert.deepEqual(JSON.parse(JSON.stringify(parseRunsFilter({ repository: "acme/app", state: "failed", q: " #12 ", mine: "1", event: "merge_group", branch: "release/2", pipeline: "nightly" }))), { repository: "acme/app", state: "failed", branch: "release/2", pipeline: "nightly", event: "merge_group", q: "#12", mine: true });
   assert.deepEqual(JSON.parse(JSON.stringify(parseRunsFilter({ repository: "../../etc", state: "green", after: "../../me", q: "  ", run: "x", mine: "yes" }))), { mine: false });
   assert.equal(parseRunsFilter({ repository: ["a/b", "c/d"] }).repository, undefined);
 });
 
 test("a search is a number, a commit or text", () => {
-  assert.deepEqual(searchOf("#482"), { by: "pr", number: 482 });
+  assert.deepEqual(searchOf("#482"), { by: "number", number: 482 });
+  assert.deepEqual(searchOf("app#482"), { by: "number", number: 482, repository: "app" });
+  assert.deepEqual(searchOf("acme/app #482"), { by: "number", number: 482, repository: "acme/app" });
+  const id = "run_019b4c7e-0001-7000-8000-000000007919";
+  for (const said of [id, `https://ci.example.test/runs/${id}`, `http://localhost:3000/runs/${id}/jobs/job_1?attempt=att_1#24-31`]) assert.deepEqual(searchOf(said), { by: "run", id });
+  assert.deepEqual(searchOf(`https://ci.example.test/runs/../${id.slice(0, 20)}`).by, "text");
   assert.deepEqual(searchOf("013C6EF"), { by: "sha", prefix: "013c6ef" });
   assert.deepEqual(searchOf("482"), { by: "text", text: "482" });
   assert.ok(isMatch(row({ pr: 482 }), "#482") && !isMatch(row({ pr: 4820 }), "#482"));
+  assert.ok(isMatch(row({ number: 482 }), "App#482") && isMatch(row({ number: 482 }), "acme/app#482") && !isMatch(row({ number: 482 }), "web#482"));
+  assert.deepEqual(byNumber([row({ id: "run_2", pr: 482 }), row({ id: "run_1", number: 482 })], "#482")?.map(({ title, runs }) => [title, runs[0]!.id]), [["Run #482", "run_1"], ["Pull request #482", "run_2"]]);
   assert.ok(isMatch(row(), "priya retry") && !isMatch(row(), "priya cache"));
 });
 
+test("a pipeline is asked for by its name, and looked for where the controller cannot", async () => {
+  const list = asked({ runs: [] });
+  await readRuns(list.read, { pipeline: "nightly" }, "acme");
+  assert.deepEqual(list.paths, ["/api/v1/runs?limit=50&include=jobs%2Cfailure&pipeline=nightly&tenant=acme"]);
+  const number = asked({ runs: [] }, { runs: [row({ pr: 12 }), row({ id: "run_2", pr: 12, pipeline: "nightly" })] });
+  const found = await readRuns(number.read, { repository: "acme/app", q: "#12", pipeline: "nightly" }, null);
+  assert.deepEqual(found.ok && found.value.runs.map(({ id }) => id), ["run_2"]);
+});
+
 test("a search goes to the list that knows it, and says when it only saw the newest runs", async () => {
-  const number = asked({ runs: [row({ pr: 12 })] });
+  const number = asked({ runs: [row({ id: "run_2", number: 12 })] }, { runs: [row({ pr: 12 })] });
   const found = await readRuns(number.read, { repository: "acme/app", q: "#12" }, null);
-  assert.deepEqual(number.paths, ["/api/v1/tenants/acme/repos/app/runs?limit=50&include=jobs%2Cfailure&pr=12"]);
+  assert.deepEqual(number.paths, ["/api/v1/runs?limit=50&include=jobs%2Cfailure&number=12&repository=acme%2Fapp", "/api/v1/runs?limit=50&include=jobs%2Cfailure&pr=12&repository=acme%2Fapp"]);
+  assert.deepEqual(found.ok && found.value.runs.map(({ id }) => id), ["run_2", "run_1"]);
   assert.ok(found.ok && found.value.among === null);
 
   const branch = asked({ runs: [row()] });

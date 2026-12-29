@@ -33,5 +33,5 @@ What a job prints, uploads or names is treated as hostile everywhere else: in th
 - **Redaction is a net, not a guarantee.** Exact values and their common encodings are removed from logs. A job that transforms a secret can print it, and files it uploads are not searched.
 - **Sharing a worker pool shares machines,** and a job can tell that a machine has other work, though not whose ([what it can tell](docs/architecture.md#what-a-job-can-tell-about-its-neighbours)). Give an organization its own pool when that matters.
 - **An operator can read everything.** Sentinel separates organizations from each other, not from whoever runs it.
-- **Downloads are not signed.** The checksums protect against damage, not against a replaced download site.
+- **The installers do not check who built a download.** The checksums protect against damage. For a release, [`gh attestation verify`](docs/releasing.md#verifying-a-download) says whether it comes from this repository's workflow; do that before you install the controller.
 - **`sentinel server` speaks plain HTTP.** It expects a reverse proxy with TLS in front ([deployment](docs/deployment.md)).

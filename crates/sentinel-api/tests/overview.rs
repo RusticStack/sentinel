@@ -22,7 +22,7 @@ use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
 use sentinel_protocol::{
     logs::{Frame, Stream},
     source::{Binding, Credential},
-    summary::{AttemptSummary, StepOutcome, StepRecord},
+    summary::{AttemptSummary, FinalizerRecord, StepOutcome, StepRecord},
 };
 use sentinel_store::{
     auth::{self as authz, Authority},
@@ -668,6 +668,11 @@ fn an_allowed_failure_has_a_state_of_its_own_and_still_says_what_failed() {
             step(0, "lint", StepOutcome::Failed { code: 127 }, true),
             step(1, "unit", StepOutcome::Passed, false),
         ],
+        finalizer: Some(FinalizerRecord {
+            outcome: StepOutcome::Failed { code: 3 },
+            duration_ns: Some(5),
+            annotation: "finalizer exited with 3".into(),
+        }),
         ..AttemptSummary::default()
     }
     .encode()
@@ -697,6 +702,10 @@ fn an_allowed_failure_has_a_state_of_its_own_and_still_says_what_failed() {
     assert_eq!(steps["steps"][0]["allowed"], "failed");
     assert_eq!(steps["steps"][0]["exit_code"], 127);
     assert_eq!(steps["steps"][1]["outcome"], "passed");
+    assert_eq!(
+        steps["finalizer"],
+        json!({"outcome": "failed", "duration_ns": 5, "annotation": "finalizer exited with 3"})
+    );
     let list = w.read("/runs?state=allowed_failure&include=failure");
     assert_eq!(list["runs"][0]["state"], "allowed_failure");
     assert_eq!(list["runs"][0]["failure"]["step"]["id"], "lint");
@@ -1018,12 +1027,72 @@ fn a_home_page_covers_what_its_reader_may_read_and_nothing_else() {
     assert_eq!(listed("repository=acme/app&event=manual"), json!([]));
     assert_eq!(listed("event=schedule"), json!([]));
     assert_eq!(listed("event=manual&author=nobody"), json!([]));
+    assert_eq!(listed("pipeline=nowhere"), json!([]));
+    // A number is one run of each repository, and nothing tells of one that the reader may not see.
+    let numbered = listed("number=1");
+    let numbered = numbered.as_array().unwrap();
+    assert!(numbered.iter().all(|run| run["number"] == 1));
+    assert_eq!(
+        listed("repository=acme/app&number=1")
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let (status, theirs) = w.get(&outsider, "/runs?number=1");
+    let seen = theirs["runs"].as_array().unwrap();
+    assert_eq!(status, 200);
+    assert!(seen.iter().all(|run| run["repository"]["tenant"] != "acme"));
+    assert_eq!(listed("pr=4711"), json!([]));
+    for wrong in [
+        "number=1&pr=1",
+        "number=1&mine=1",
+        "number=1&branch=main",
+        "mine=1&branch=main",
+        "number=x",
+        "number=0",
+    ] {
+        assert_eq!(
+            w.get(&w.f.auth, &format!("/runs?{wrong}")).0,
+            400,
+            "{wrong}"
+        );
+    }
+    let id: RunId = runs[0]["id"].as_str().unwrap().parse().unwrap();
+    w.f.store
+        .writer()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE runs SET pipeline = 'nightly' WHERE id = ?1",
+                [id.as_bytes()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let nightly = listed("pipeline=nightly");
+    assert_eq!(nightly[0]["id"], runs[0]["id"]);
+    assert_eq!(nightly.as_array().unwrap().len(), 1);
+    assert_eq!(nightly, listed("pipeline=nightly&tenant=acme"));
+    let (status, theirs) = w.get(&outsider, "/runs?pipeline=nightly");
+    assert_eq!((status, &theirs["runs"]), (200, &json!([])));
     let (status, none) = w.get(&outsider, "/repositories/summary");
     assert_eq!(
         (status, none),
         (200, json!({ "repositories": [], "total": 0, "next": null }))
     );
-    assert_eq!(w.get(&w.f.auth, "/repositories/summary?limit=101").0, 400);
+    assert_eq!(w.get(&w.f.auth, "/repositories/summary?limit=501").0, 400);
+    let brief = w.read("/repositories/summary?brief=true&limit=500&order=standing");
+    for of in w.read("/repositories/summary")["repositories"]
+        .as_array()
+        .unwrap()
+    {
+        let mut same = of.clone();
+        for left_out in ["results", "days", "change_ms", "unstarted"] {
+            same.as_object_mut().unwrap().remove(left_out).unwrap();
+        }
+        let rows = brief["repositories"].as_array().unwrap();
+        assert!(rows.contains(&same), "{same} in {rows:?}");
+    }
     let mut seen = Vec::new();
     let mut path = "/repositories/summary?order=standing&limit=1".to_owned();
     loop {

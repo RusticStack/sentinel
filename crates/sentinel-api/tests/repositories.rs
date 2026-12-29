@@ -149,12 +149,20 @@ impl Lister for Main {
         Ok(Vec::new())
     }
 
-    fn tip(&self, request: &TipRequest<'_>) -> Result<Option<RefTip>, GitError> {
-        Ok((request.ref_name == "refs/heads/main").then(|| RefTip {
+    fn tip(&self, request: &TipRequest<'_>) -> Result<sentinel_git::Asked, GitError> {
+        let tip = (request.ref_name == "refs/heads/main").then(|| RefTip {
             name: request.ref_name.to_owned(),
             oid: COMMIT.to_owned(),
             peeled: None,
-        }))
+        });
+        Ok(sentinel_git::Asked {
+            tip,
+            default: Some("main".into()),
+        })
+    }
+
+    fn head(&self, _: &ListRequest<'_>) -> Result<Option<String>, GitError> {
+        Ok(Some("main".into()))
     }
 }
 

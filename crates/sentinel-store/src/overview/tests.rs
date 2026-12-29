@@ -772,12 +772,71 @@ fn a_branch_stands_as_its_newest_judged_commit_and_no_pull_request_counts() {
     w.finished(&made(70, &b, None), 100, 16);
     assert_eq!(row(&w).state, passed);
 
-    // Until a webhook names the branch the row is about every run.
+    // While nobody has named the branch the results are those of every run.
     w.conn
         .execute("UPDATE repos SET default_branch = NULL", [])
         .unwrap();
     assert_eq!(row(&w).branch, None);
     assert_eq!(row(&w).results.len(), 9 - 1);
+}
+
+#[test]
+fn without_a_known_default_branch_a_pass_never_stands_for_the_repository_and_a_failure_does() {
+    let mut w = world();
+    w.conn
+        .execute("UPDATE repos SET default_branch = NULL", [])
+        .unwrap();
+    let made = |at, sha, branch| Made {
+        at,
+        sha,
+        branch,
+        ..PUSH
+    };
+    let shas = ["a", "b", "c", "d", "e"].map(|sha| sha.repeat(40));
+    let instead = |branch: &str, outcome| {
+        Some(Instead {
+            branch: branch.to_owned(),
+            state: RunState::Terminal(outcome),
+        })
+    };
+    let failed = Some(RunState::Terminal(Outcome::Failed));
+    let standing = |w: &World| {
+        let asked = Asked {
+            by_standing: true,
+            ..Asked::newest(10)
+        };
+        let now = UnixMillis(NOON + 5 * HOUR);
+        let page = summary(&w.conn, w.admin, asked, now).unwrap();
+        assert_eq!(page.repositories[0].state, row(w).state);
+        page.counts.unwrap().0.standing
+    };
+    assert_eq!((row(&w).state, row(&w).instead), (None, None));
+    assert_eq!(standing(&w), [0, 0, 0, 1, 0]);
+
+    w.finished(&made(NOON - 20 * DAY_MS, &shas[0], "main"), 100, 16);
+    assert_eq!(row(&w).state, None);
+    assert_eq!(row(&w).instead, instead("main", Outcome::Passed));
+    assert_eq!(standing(&w), [0, 0, 1, 0, 0]);
+
+    // The trunk breaks, and then a branch beside it passes.
+    w.finished(&made(NOON + 1, &shas[1], "trunk"), 100, 21);
+    w.finished(&made(NOON + 2, &shas[2], "beside"), 100, 16);
+    assert_eq!(row(&w).state, failed);
+    assert_eq!(row(&w).instead, instead("trunk", Outcome::Failed));
+    assert_eq!(standing(&w), [1, 0, 0, 0, 0]);
+
+    w.finished(&made(NOON + 3, &shas[3], "trunk"), 100, 16);
+    assert_eq!(row(&w).state, None);
+    assert_eq!(row(&w).instead, instead("trunk", Outcome::Passed));
+
+    // Named, the one branch speaks alone.
+    w.finished(&made(NOON + 4, &shas[4], "beside"), 100, 21);
+    let tx = w.conn.transaction().unwrap();
+    crate::forge_repos::set_default_branch(&tx, w.repo, Some("trunk")).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(row(&w).branch.as_deref(), Some("trunk"));
+    assert_eq!(row(&w).state, Some(RunState::Terminal(Outcome::Passed)));
+    assert_eq!(row(&w).instead, None);
 }
 
 #[test]
@@ -801,6 +860,11 @@ fn days_are_written_once_and_medians_need_three_runs() {
         ..PUSH
     };
     w.finished(&lone, 70_000, 21);
+    let allowed = Made {
+        at: NOON - DAY_MS + 3 * HOUR,
+        ..PUSH
+    };
+    w.finished(&allowed, 1_010, 18);
     let pr = Made {
         at: NOON - DAY_MS,
         trigger: "pull_request",
@@ -835,9 +899,10 @@ fn days_are_written_once_and_medians_need_three_runs() {
         Day {
             day: today - 1,
             median_ms: Some(1_010),
-            passed: 3,
+            passed: 4,
             failed: 0
-        }
+        },
+        "an allowed failure is not a failure"
     );
     assert_eq!(
         row.pipeline, None,
@@ -1022,7 +1087,7 @@ fn a_list_of_many_repositories_goes_on_and_is_counted_by_how_they_stand() {
     assert!(by_standing[3..7].is_sorted_by(|a, b| a.2 >= b.2));
     assert!(by_standing[7..].iter().all(|row| row.2.is_none()));
     let (all, organizations) = counts.unwrap();
-    assert_eq!(all.standing, [3, 4, 3, 0]);
+    assert_eq!(all.standing, [3, 4, 0, 3, 0]);
     assert_eq!(organizations.keys().collect::<Vec<_>>(), ["acme"]);
 
     let searched = Asked {
@@ -1032,10 +1097,10 @@ fn a_list_of_many_repositories_goes_on_and_is_counted_by_how_they_stand() {
     let (seen, total, _, counts) = walk(searched);
     assert_eq!((seen.len(), total), (9, 9));
     let (found, organizations) = counts.unwrap();
-    assert_eq!(found.standing, [3, 3, 3, 0]);
+    assert_eq!(found.standing, [3, 3, 0, 3, 0]);
     assert_eq!(
         organizations["acme"].standing,
-        [3, 4, 3, 0],
+        [3, 4, 0, 3, 0],
         "an organization is counted whole"
     );
     let wildcard = Asked {
@@ -1075,7 +1140,14 @@ fn every_new_read_goes_through_an_index() {
         ("branch", BRANCH_NEWEST_SQL, &["provenance_by_branch"]),
         ("repository", REPO_NEWEST_SQL, &["runs_by_repo"]),
         ("commit of a branch", BRANCH_COMMIT_SQL, &["runs_by_sha"]),
-        ("commit of a repository", REPO_COMMIT_SQL, &["runs_by_sha"]),
+        (
+            "branches of a repository",
+            RECENT_BRANCHES_SQL,
+            &[
+                "runs_by_repo (tenant_id=? AND repo_id=?)",
+                "p USING PRIMARY KEY (run_id=?)",
+            ],
+        ),
         ("branch day", BRANCH_DAY_SQL, &["provenance_by_branch"]),
         ("repository day", REPO_DAY_SQL, &["runs_by_repo"]),
         (
@@ -1127,7 +1199,7 @@ fn every_new_read_goes_through_an_index() {
             assert!(text.contains(index), "{name}: {index}\n{text}");
         }
         let own = [
-            "visible", "every", "v", "s", "h", "held", "states", "constant", "came",
+            "visible", "every", "v", "s", "h", "held", "states", "constant", "came", "recent",
         ];
         for step in plan.iter().filter_map(|step| step.strip_prefix("SCAN ")) {
             let table = step.split(' ').next().unwrap_or_default();

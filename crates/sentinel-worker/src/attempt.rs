@@ -3,6 +3,7 @@
 //! so the controller knows every artifact's fate when the attempt ends.
 
 use std::{
+    cell::RefCell,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -243,12 +244,11 @@ fn take_handoffs(job: &Job, report: &dyn Report, workspace: &Path, cancel: &Canc
                 &mut sink,
             )
             .map_err(|e| {
-                Error::Preparation(format!(
-                    "handoff `{}/{}`: {}",
-                    declaration.from,
-                    declaration.artifact,
-                    sink.refused().unwrap_or(e.reason())
-                ))
+                let named = format!("handoff `{}/{}`", declaration.from, declaration.artifact);
+                match sink.refused() {
+                    Some(why) => Error::Repository(format!("{named}: {why}")),
+                    None => Error::Preparation(format!("{named}: {}", e.reason())),
+                }
             })?;
     }
     Ok(())
@@ -661,7 +661,11 @@ pub fn run(
             let verdict = if cancel.load(Ordering::Acquire) {
                 Verdict::Failed(FailureClass::Canceled, "canceled during preparation".into())
             } else {
-                Verdict::Failed(FailureClass::Preparation, e.to_string())
+                let class = match e {
+                    Error::Repository(_) => FailureClass::CommandFailed,
+                    _ => FailureClass::Preparation,
+                };
+                Verdict::Failed(class, e.to_string())
             };
             (verdict, None)
         }
@@ -759,6 +763,7 @@ pub fn run(
             // A step-triggered publication reads the workspace, so it is joined before either the sync-out or
             // the sandbox teardown can move what it is reading.
             let mut running = false;
+            let mut lost_caches = false;
             let step_failure = publications.settle(
                 declared,
                 &job.spec.pipeline.jobs[job.job_index].spec.steps,
@@ -770,18 +775,23 @@ pub fn run(
                     .filter(|decl| artifacts::due(decl, verdict.completed()))
                     .flat_map(|a| a.paths.iter().cloned())
                     .collect();
-                let (views, stored) = (cache_views(job), stored_caches(job, &verdict));
-                if let Err(e) = sandbox.sync_out(workspace, &paths, &views) {
-                    remains.synced = false;
-                    add_note(
-                        &mut summary.detail,
-                        &format!("copying results out of the microVM: {e}"),
-                    );
+                match sandbox.sync_out(workspace, &paths) {
+                    Ok(ended) if sandbox.keeps(&stored_caches(job, &verdict)) => {
+                        remains.keeps_caches = ended;
+                        lost_caches = !ended;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        remains.synced = false;
+                        add_note(
+                            &mut summary.detail,
+                            &format!("copying results out of the microVM: {e}"),
+                        );
+                    }
                 }
                 // From here nothing of the job runs: what is published is what its last step left, and a verdict
                 // never overtakes a process that could still act for the job. A VM that has caches to hand over is
                 // already without one, and goes on for the copy alone, which the verdict does not wait for.
-                remains.keeps_caches = remains.synced && sandbox.keeps(&stored);
                 if !remains.keeps_caches
                     && let Err(error) = sandbox.halt()
                 {
@@ -800,6 +810,13 @@ pub fn run(
                     artifacts::withhold(decl, &*sink, job.attempt)
                 })
             };
+            if lost_caches {
+                remains.synced = false;
+                add_note(
+                    &mut summary.detail,
+                    "its caches are not stored: a process of the job did not end",
+                );
+            }
             if !written.is_empty()
                 && !matches!(
                     step_summaries::publish(workspace, &written, &*sink, job.attempt),
@@ -1683,12 +1700,14 @@ fn execute(
     // A VM works on its own copy of the workspace: before `hash_files` reads one, bring back what the steps
     // that already ran changed there. Nothing ran before the first step, and a container shares the directory.
     let ran = AtomicBool::new(false);
+    let publications = RefCell::new(publications);
     let refresh = |patterns: &[&str]| {
-        if ran.load(Ordering::Acquire) {
-            container.pull_workspace(workspace, patterns)
-        } else {
-            Ok(())
+        if !ran.load(Ordering::Acquire) || matches!(container, Sandbox::Container(_)) {
+            return Ok(());
         }
+        // The files are replaced, and an upload may still be reading them.
+        publications.borrow_mut().wait();
+        container.pull_workspace(workspace, patterns)
     };
     let failed = std::cell::Cell::new(false);
     let context = WorkerContext::new(&job.context, &job.spec, workspace)
@@ -1774,17 +1793,14 @@ fn execute(
                 Ok(None) => {
                     summary.steps.push(record);
                     course.fail((
-                        FailureClass::Preparation,
+                        FailureClass::CommandFailed,
                         format!("step {index} `if` did not evaluate to a boolean"),
                     ));
                     continue;
                 }
                 Err(e) => {
                     summary.steps.push(record);
-                    course.fail((
-                        FailureClass::Preparation,
-                        format!("step {index} `if`: {}", describe(&e)),
-                    ));
+                    course.fail((class_of(&e), format!("step {index} `if`: {}", describe(&e))));
                     continue;
                 }
             }
@@ -1802,7 +1818,7 @@ fn execute(
             Ok(values) => values,
             Err(e) => {
                 summary.steps.push(record);
-                course.fail((FailureClass::Preparation, format!("step {index} {e}")));
+                course.fail((class_of(&e.error), format!("step {index} {e}")));
                 continue;
             }
         };
@@ -2066,7 +2082,7 @@ fn execute(
                 step,
                 workspace,
                 sink,
-                publications,
+                &publications,
                 &refresh,
             );
             if let Err(e) = published {
@@ -2272,7 +2288,7 @@ fn publish_step_artifacts(
     step: u8,
     workspace: &Path,
     sink: &Arc<dyn artifacts::Sink>,
-    publications: &mut artifacts::StepPublications,
+    publications: &RefCell<&mut artifacts::StepPublications>,
     pull: &dyn Fn(&[&str]) -> Result<()>,
 ) -> Result<()> {
     // Two passes over at most `MAX_ARTIFACTS` declarations: the pull needs every path first, because one upload
@@ -2287,6 +2303,7 @@ fn publish_step_artifacts(
         return Ok(());
     }
     let pulled = pull(&patterns);
+    let mut publications = publications.borrow_mut();
     for (index, decl) in compiled.artifacts.iter().enumerate() {
         if decl.when.step() == Some(step) {
             match &pulled {
@@ -2347,6 +2364,14 @@ fn too_deep(step: usize) -> String {
     )
 }
 
+/// What the pipeline or the files at hand make impossible is the job's own failure, as a command's is.
+fn class_of(error: &EvalError) -> FailureClass {
+    match error {
+        EvalError::HashFiles(e) if !e.is_of_the_files() => FailureClass::Preparation,
+        _ => FailureClass::CommandFailed,
+    }
+}
+
 fn describe(error: &EvalError) -> String {
     match error {
         EvalError::Unresolved { needs, .. } => {
@@ -2355,7 +2380,7 @@ fn describe(error: &EvalError) -> String {
         EvalError::TypeMismatch { expected, found } => {
             format!("expected {expected}, found {found}")
         }
-        EvalError::HashFiles(e) => format!("hash_files: {e:?}"),
+        EvalError::HashFiles(e) => format!("hash_files: {e}"),
     }
 }
 
@@ -2389,12 +2414,6 @@ fn view(target: &sentinel_cache::attach::Target) -> Option<String> {
     let rel = target.dir.strip_prefix(&target.root).ok();
     let rel = rel.and_then(Path::to_str).filter(|rel| !rel.is_empty())?;
     (!target.mount).then(|| rel.to_owned())
-}
-
-fn cache_views(job: &Job) -> Vec<String> {
-    attached(job)
-        .flat_map(|attached| attached.targets.iter().filter_map(view))
-        .collect()
 }
 
 /// What this verdict stores.
@@ -3707,7 +3726,6 @@ mod tests {
             }
         );
         assert_eq!(stored_caches(&job, &failed), Caches::default());
-        assert_eq!(cache_views(&job), ["vendor"]);
         // What its tools check themselves is stored after a failed command too.
         job.caches[0].scope.class = Class::Compiler;
         assert_eq!(stored_caches(&job, &failed).mounts, [mounted]);

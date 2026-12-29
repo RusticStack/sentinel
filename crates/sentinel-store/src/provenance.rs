@@ -148,6 +148,7 @@ struct EventRow {
     base_sha: Option<String>,
     head_ref: Option<String>,
     actor: Option<String>,
+    delivered_ref: Option<String>,
 }
 
 fn event_values(row: EventRow) -> EventValues {
@@ -185,6 +186,25 @@ fn event_values(row: EventRow) -> EventValues {
                 ..EventValues::default()
             }
         }
+        // Built from the default branch, about a ref that is gone. The stream is that ref's, so that the run replaces what
+        // still builds it and leaves the default branch's own runs alone.
+        "delete" => {
+            let gone = row.delivered_ref;
+            let short = gone.as_deref().map(|r| {
+                r.strip_prefix("refs/heads/")
+                    .or_else(|| r.strip_prefix("refs/tags/"))
+                    .unwrap_or(r)
+            });
+            EventValues {
+                key: short.unwrap_or(&name).to_owned(),
+                previous_sha: row.old_sha,
+                deleted_ref: gone,
+                ref_name,
+                branch,
+                name,
+                ..EventValues::default()
+            }
+        }
         _ => EventValues {
             key: branch.as_ref().or(tag.as_ref()).unwrap_or(&name).clone(),
             // Git writes a branch that did not exist before as the zero id.
@@ -207,9 +227,10 @@ pub fn event_facts(conn: &Connection, run: RunId) -> Result<EventValues> {
     let row = conn
         .prepare_cached(
             "SELECT p.trigger, p.ref_name, p.pr_number, p.group_ref, p.old_sha, p.base_sha, q.head_ref,
-                    u.display_name
+                    u.display_name, d.ref_name
              FROM run_provenance p
              LEFT JOIN pr_deliveries q ON q.delivery_id = p.delivery_id
+             LEFT JOIN webhook_deliveries d ON d.id = p.delivery_id AND p.trigger = 'delete'
              LEFT JOIN memberships m ON m.tenant_id = p.tenant_id AND m.user_id = p.actor_user_id
              LEFT JOIN users u ON u.id = m.user_id
              WHERE p.run_id = ?1",
@@ -226,6 +247,7 @@ pub fn event_facts(conn: &Connection, run: RunId) -> Result<EventValues> {
                 base_sha: r.get(5)?,
                 head_ref: r.get(6)?,
                 actor: r.get(7)?,
+                delivered_ref: r.get(8)?,
             })
         })
         .optional()?;

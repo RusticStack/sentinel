@@ -5,7 +5,7 @@ import type { RunsFilter } from "@/lib/routes.ts";
 import { isStuck } from "../queue/stuck.ts";
 import { isMatch, isWithin, searchOf, statesOf } from "./query.ts";
 
-type Read = <T>(path: string) => Promise<Loaded<T>>;
+export type Read = <T>(path: string) => Promise<Loaded<T>>;
 
 export interface Feed {
   runs: RunSummary[];
@@ -25,12 +25,12 @@ const WIDE = 100;
  * one cursor, because a cursor is a moment and holds in every list. `narrow` is the organization of the scope.
  */
 export async function readRuns(read: Read, filter: RunsFilter, narrow: string | null): Promise<Loaded<Feed>> {
-  const { repository, state, event, author, mine, q, after } = filter;
+  const { repository, pipeline, state, event, author, mine, q, after } = filter;
   const list = async (limit: number, branch = filter.branch): Promise<Loaded<RunPage>> => {
     const pages = await Promise.all(
       statesOf(state).map((each) => {
         const query = new URLSearchParams({ limit: String(limit), include: "jobs,failure" });
-        for (const [name, value] of Object.entries({ after, repository, state: each, mine: mine && "1", branch, event, author, tenant: repository ? null : narrow })) if (value) query.set(name, value);
+        for (const [name, value] of Object.entries({ after, repository, state: each, mine: mine && "1", branch, pipeline, event, author, tenant: repository ? null : narrow })) if (value) query.set(name, value);
         return read<RunPage>(`/api/v1/runs?${query}`);
       }),
     );
@@ -40,11 +40,14 @@ export async function readRuns(read: Read, filter: RunsFilter, narrow: string | 
   let page: Loaded<RunPage>;
   let among: number | null = null;
   const search = q ? searchOf(q) : null;
-  if (search && search.by !== "text" && repository) {
+  if (search?.by === "run" || (search?.by === "number" && !mine)) {
+    // Fetched when somebody looks for one: every list of runs would carry it otherwise.
+    page = await (await import("./named.ts")).readNamed(read, search, filter, narrow);
+  } else if (search?.by === "sha" && repository) {
     const [tenant = "", name = ""] = repository.split("/", 2);
-    const query = new URLSearchParams({ limit: String(PAGE), include: "jobs,failure", ...(search.by === "pr" ? { pr: String(search.number) } : { sha: search.prefix }), ...(after ? { after } : null) });
+    const query = new URLSearchParams({ limit: String(PAGE), include: "jobs,failure", sha: search.prefix, ...(after ? { after } : null) });
     page = await read<RunPage>(`/api/v1/tenants/${encodeURIComponent(tenant)}/repos/${encodeURIComponent(name)}/runs?${query}`);
-    // The controller combines neither with anything else.
+    // The controller combines it with nothing else.
     if (page.ok) page = { ok: true, value: { ...page.value, runs: page.value.runs.filter((run) => isWithin(run, filter)) } };
   } else if (search) {
     // A branch is found by its whole name, among all runs.
@@ -62,7 +65,7 @@ export async function readRuns(read: Read, filter: RunsFilter, narrow: string | 
   return { ok: true, value: { ...page.value, among, waits: await waitsOf(read, page.value.runs) } };
 }
 
-function merged(pages: Loaded<RunPage>[], limit: number): Loaded<RunPage> {
+export function merged(pages: Loaded<RunPage>[], limit: number): Loaded<RunPage> {
   const broken = pages.find((page) => !page.ok);
   if (broken) return broken;
   const values = pages.flatMap((page) => (page.ok ? [page.value] : []));

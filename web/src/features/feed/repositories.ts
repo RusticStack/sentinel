@@ -1,6 +1,6 @@
 "use client";
 import { get } from "@/api/browser";
-import type { Repositories, RepositoriesSummary, Tenants } from "@/api/types";
+import type { Repositories, RepositoriesBrief, Tenants } from "@/api/types";
 
 export interface Known {
   id: string;
@@ -21,7 +21,7 @@ export function knownRepositories(): Promise<Known[]> {
 }
 
 async function ask(): Promise<Known[]> {
-  const [summary, tenants] = await Promise.all([get<RepositoriesSummary>("/api/v1/repositories/summary?limit=100"), get<Tenants>("/api/v1/tenants")]);
+  const [summary, tenants] = await Promise.all([get<RepositoriesBrief>("/api/v1/repositories/summary?brief=true&limit=500"), get<Tenants>("/api/v1/tenants")]);
   const recent = summary.ok ? summary.value.repositories.map(({ id, repository, state }) => ({ id, name: `${repository.tenant}/${repository.name}`, state })) : [];
   if (summary.ok && summary.value.total <= recent.length) return recent;
   const names = await Promise.all(

@@ -66,6 +66,12 @@ pub fn insert_run(
     Ok(())
 }
 
+/// More than a run has jobs, so that no two jobs of a repository have the same `created_seq`.
+const JOBS_PER_RUN: i64 = 1024;
+const _: () = assert!(sentinel_pipeline::schema::MAX_JOBS < JOBS_PER_RUN as usize);
+
+/// `index` is the job's place in its run. Runs of one push are queued in the same millisecond; the number of the run
+/// keeps their jobs in order, and the cursor over the queue from passing one over.
 pub fn insert_job(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -73,13 +79,13 @@ pub fn insert_job(
     id: JobId,
     name: &str,
     priority: u8,
-    created_seq: i64,
+    index: i64,
 ) -> Result<()> {
     let n = tx
         .prepare_cached(
             "INSERT INTO jobs(
              id, tenant_id, run_id, name, state_code, priority, created_seq, repo_id)
-         SELECT ?1, ?2, id, ?4, ?5, ?6, ?7, repo_id FROM runs WHERE id = ?3 AND tenant_id = ?2",
+         SELECT ?1, ?2, id, ?4, ?5, ?6, number * ?8 + ?7, repo_id FROM runs WHERE id = ?3 AND tenant_id = ?2",
         )?
         .execute(params![
             id.as_bytes(),
@@ -88,7 +94,8 @@ pub fn insert_job(
             name,
             encode_state(JobState::Blocked),
             priority as i64,
-            created_seq
+            index,
+            JOBS_PER_RUN
         ])?;
     if n == 0 {
         return Err(Error::NotFound);

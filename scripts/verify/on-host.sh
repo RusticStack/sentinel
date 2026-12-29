@@ -171,9 +171,14 @@ exec 8</var/tmp/sentinel-verify.turn || exit 92
 set -e
 flock -x 8
 # So many runs share the machine, and the next one waits with the turn in its hand: more of them only make
-# every test that measures time fail.
+# every test that measures time fail. A run that itself waits holds its place all the same, so a machine that has been
+# idle for a while takes one more. The pause is what the pressure needs to show what the last one brought.
+idle() {
+  [ "$(sed -n 's/^some avg10=\([0-9]*\).*/\1/p' /proc/pressure/cpu)" -lt 15 ] &&
+    awk '/^MemTotal/ { all = $2 } /^MemAvailable/ { free = $2 } END { exit free < all * 0.4 }' /proc/meminfo
+}
 if [ "$lock" = -s ]; then
-  places=$((($(nproc) + 2) / 3))
+  places=$((($(nproc) + 2) / 3)) waited=0
   while :; do
     for place in $(seq "$places"); do
       place=/var/tmp/sentinel-verify.place.$place
@@ -181,10 +186,20 @@ if [ "$lock" = -s ]; then
       exec 7<"$place"
       ! flock -n -x 7 || break 2
     done
+    waited=$((waited + 1))
+    if [ $waited -gt 20 ] && idle; then
+      exec 7<&-
+      break
+    fi
     sleep 1
   done
 fi
-flock "$lock" 9
+# Whoever wants the machine alone gives the turn back when a long run is in the way: nobody else would get in meanwhile.
+until flock -w 180 "$lock" 9; do
+  flock -u 8
+  sleep 60
+  flock -x 8
+done
 exec 8<&-
 set +e
 # The cache's cleaning takes the target directory of a checkout once no build is on in it, though the command may still need

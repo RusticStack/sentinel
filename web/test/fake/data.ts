@@ -131,6 +131,7 @@ export function run(n: number, repo: string, state: RunState, created: number, o
     tenant: repository.tenant === "acme" ? "ten_1" : "ten_2",
     repo,
     repository,
+    web_page: { forge: "github", url: `https://github.com/${repository.tenant}/${repository.name}` },
     sha: sha(n),
     created_ms: created,
     cancel_requested: false,
@@ -296,7 +297,7 @@ const file = (n: number, path: string, len: number, preview: "text" | "image" | 
 
 type Records = Pick<World, "logs" | "steps" | "caches" | "failures">;
 const settled = ({ steps }: Pick<World, "steps">, attempt: string, list: Extract<AttemptSteps, { present: true }>["steps"]) =>
-  steps.set(attempt, { attempt, present: true, timings_ns: { steps: 1e9 }, image_present: true, guest_image: null, services_ended: [], reuse: null, steps: list, detail: null });
+  steps.set(attempt, { attempt, present: true, timings_ns: { steps: 1e9 }, image_present: true, guest_image: null, services_ended: [], reuse: null, steps: list, finalizer: null, detail: null });
 const cached = ({ caches }: Pick<World, "caches">, attempt: string, outcome: string, bytes: number) =>
   caches.set(attempt, { attempt, present: true, image_present: true, caches: [{ name: "cargo", outcome, bytes }] });
 const LINTED = new GrowingLog().add(0, "    Checking intake v2.14.0\n    Finished `dev` profile in 31.88s\n").finish();
@@ -370,7 +371,7 @@ export function world(now = Date.now()): World {
   const others = [
     usual(4, "repo_web", "pending", ago(0.5), push("checkout/one-page-with-saved-addresses", "Check out on one page, with saved addresses", "Ines Carvalho")),
     usual(12, "repo_infra", "pending", ago(0.7), push("main", "Give the staging database a second replica", "Rui Tavares")),
-    usual(5, "repo_infra", "infra_failed", ago(41), schedule),
+    { ...usual(5, "repo_infra", "infra_failed", ago(41), schedule), pipeline: "nightly" },
     usual(6, "repo_web", "passed", ago(58), push("main", "Fix the total when a voucher covers all of it", "Ines Carvalho"), 412),
     usual(7, "repo_dots", "canceled", ago(72), push("wip", "wip", "Dana Okafor"), 9),
     usual(8, "repo_infra", "timed_out", ago(95), pull(77, "terraform-upgrade", "Upgrade Terraform", "rui"), 3600),

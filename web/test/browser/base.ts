@@ -8,6 +8,9 @@ export interface Fake {
   (what: string, body?: object): Promise<any>;
 }
 
+/** Keys do something once the page's script runs, which is after the page is drawn. */
+export const listening = (page: Page) => page.waitForFunction(() => Object.keys(document.querySelector('[aria-keyshortcuts="["]') ?? {}).some((key) => key.startsWith("__react")));
+
 interface Fixtures {
   fake: Fake;
   /** Whether the browser starts with a session. */
@@ -42,7 +45,7 @@ export const test = base.extend<Fixtures, { origin: string }>({
   pageErrors: [
     async ({ page }, use) => {
       const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
+      page.on("pageerror", (error) => errors.push(`${page.url()}: ${error.message}`));
       page.on("console", (message) => {
         // Refused requests are part of the scenarios; a policy violation or a broken render never is.
         if (message.type() === "error" && !message.text().startsWith("Failed to load resource")) errors.push(`${page.url()}: ${message.text()}`);

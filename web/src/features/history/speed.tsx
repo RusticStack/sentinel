@@ -14,7 +14,7 @@ import { Empty } from "@/components/ui/empty";
 import { Link } from "@/components/ui/link";
 import { NativeSelect } from "@/components/ui/native-select";
 import { titleOf } from "@/features/runs/names";
-import { count, duration, NONE, shortSha } from "@/lib/format";
+import { count, duration, NONE } from "@/lib/format";
 import { compareHref, durationsHref } from "@/lib/places";
 import { logHref, runHref } from "@/lib/routes";
 import { read, required } from "@/server/controller";
@@ -118,8 +118,8 @@ function Change({ turn, points, children }: { turn: Turn; points: Point[]; child
       <Link href={runHref(run.id)} className="underline decoration-line-strong hover:decoration-current">
         {titleOf(run)}
       </Link>{" "}
-      (<span className="font-mono text-xs">{shortSha(run.sha)}</span>
-      {run.author ? `, ${run.author}` : null}){last ? <>, after <Link href={runHref(last.id)} title={titleOf(last)} className="font-mono text-xs underline decoration-line-strong hover:decoration-current">{shortSha(last.sha)}</Link></> : null}.
+      (#{run.number}
+      {run.author ? `, ${run.author}` : null}){last ? <>, after <Link href={runHref(last.id)} title={titleOf(last)} className="underline decoration-line-strong hover:decoration-current">#{last.number}</Link></> : null}.
     </span>
   );
 }
@@ -220,7 +220,7 @@ function Pick({ repo, samples, turn, passed }: { repo: string; samples: Sample[]
   const [base, head] = pairOf(samples, turn, passed);
   const near = samples.filter(({ attempt }, i) => i < MOST_ATTEMPTS || attempt === base || attempt === head);
   const several = samples.length > 1;
-  const nameOf = ({ run, fence }: Sample) => `the attempt ${dateOf(samples.find((each) => each.run === run)!.created_ms)}${fence > 1 ? `, number ${fence}` : ""}`;
+  const nameOf = ({ run, number, fence }: Sample) => `the attempt of #${number}, ${dateOf(samples.find((each) => each.run === run)!.created_ms)}${fence > 1 ? `, attempt ${fence}` : ""}`;
   const radio = (name: "base" | "head", label: string, chosen: string | undefined): Column<Sample> => ({
     head: label,
     width: "w-20",
@@ -233,7 +233,7 @@ function Pick({ repo, samples, turn, passed }: { repo: string; samples: Sample[]
     ),
   });
   const columns: Column<Sample>[] = [
-    { head: "Began", cell: (sample) => <Link href={logHref(sample.run, sample.attempt)} className="hover:underline"><Ago ms={sample.created_ms} />{sample.fence > 1 ? <span className="text-muted-foreground">, attempt {sample.fence}</span> : null}</Link> },
+    { head: "Run", cell: (sample) => <Link href={logHref(sample.run, sample.attempt)} className="hover:underline">#{sample.number}<span className="text-muted-foreground">, <Ago ms={sample.created_ms} /></span>{sample.fence > 1 ? <span className="text-muted-foreground">, attempt {sample.fence}</span> : null}</Link> },
     ...(several ? [radio("base", "Before", base), radio("head", "After", head)] : []),
     { head: "Took", width: "w-24", align: "end", cell: ({ total_ns }) => (total_ns === undefined ? NONE : nanos(total_ns)) },
     ...SHOWN.map(({ key, label }): Column<Sample> => ({ head: label, width: "w-24", align: "end", priority: 3, phone: "off", cell: ({ timings_ns }) => <span className="text-muted-foreground">{nanos(timings_ns[key])}</span> })),

@@ -4,6 +4,7 @@ import { get } from "@/api/browser";
 import type { Pipeline, Run } from "@/api/types";
 import { Link } from "@/components/ui/link";
 import { cellOf, endOf, errorLine, type FailureGroup, jobsOf } from "@/features/runs/failures";
+import { MACHINE } from "@/features/runs/fault";
 import { troubleOf } from "@/features/runs/trouble";
 import { duration, words } from "@/lib/format";
 import { organizationHref } from "@/lib/places";
@@ -16,17 +17,6 @@ import { CopyButton } from "./copy-button";
 const LONG = 160;
 /** Other jobs with the same failure that are named before the rest is only counted. */
 const OTHERS = 6;
-
-/** What went wrong with a machine, by `failure_class`. */
-export const MACHINE: Record<string, string> = {
-  worker_lost: "The worker was lost while the job ran.",
-  lease_expired: "The worker stopped answering while the job ran.",
-  reconciled: "The worker came back without the job.",
-  preparation: "The job could not be set up: its checkout, image or container.",
-  runtime: "The container or virtual machine failed.",
-  publication: "What the job made could not be stored.",
-  queue_timeout: "No worker took the job in time.",
-};
 
 /** What a job failed of when no line and no report says it. */
 export function ending({ state, reason, pending, failure_class }: FailureGroup, pipeline: Pipeline | null, job?: string): string {

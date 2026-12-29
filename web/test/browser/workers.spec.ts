@@ -223,13 +223,17 @@ test.describe("as a platform administrator", () => {
     await fake("office", { enroll: "unfit" });
     await expect(title).toHaveText("build-9 is connected, but cannot run jobs");
     await expect(page.locator("#main").getByText("systemctl status sentinel-worker")).toBeVisible();
-    await fake("office", { enroll: "connected" });
-    await expect(title).toHaveText("build-9 is ready for jobs");
+    await fake("office", { enroll: "connected", tiny: true });
+    await expect(title).toHaveText("build-9 is ready, but only for small jobs");
+    const small = page.getByText("Jobs that name no cpu and memory ask for 2 cores and 4.0 GiB of memory. This machine offers 1 core and 2.0 GiB of memory.");
+    await expect(small).toBeVisible();
+    await expect(small).toContainText("resources: {cpu: 1, memory: 2048MiB}");
     await expect(page.getByText("It takes the next job that fits")).toBeVisible();
     await fake("office", { first: "running" });
     await expect(page.getByText("build of acme/app is running")).toBeVisible();
     await page.getByRole("link", { name: "Open worker" }).click();
     await expect(title).toHaveText("build-9");
+    await expect(small).toBeVisible();
     await expect(page.getByRole("region", { name: "Network for jobs" })).toContainText("Allowed");
   });
 

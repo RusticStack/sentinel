@@ -21,6 +21,7 @@ import { lookOf } from "@/lib/states";
 import { ending } from "./error-panel";
 import { FailureContext } from "./failure-context";
 import { JobSummaries } from "./job-summaries";
+import { LastFault } from "./last-fault";
 import { OnGithub } from "./on-github";
 import { PaneHead } from "./pane-head";
 import { Rail } from "./rail";
@@ -61,10 +62,11 @@ export default function RunSummary({ run, finished, pipeline: planned, details: 
   return (
     <>
       <PaneHead run={run} job={null} />
-      {/* Beside the jobs this scrolls by itself, and nothing covers its top. */}
-      <div className="min-h-0 flex-1 md:overflow-y-auto md:[--sticky-top:0px]">
+      {/* Beside the jobs this scrolls by itself, and nothing covers its top. `relative`: what is absolute in it, such as text for screen readers alone, would otherwise make the page around it scroll too. */}
+      <div className="relative min-h-0 flex-1 md:overflow-y-auto md:[--sticky-top:0px]">
         {queued && waits ? (
           <Section id="waits" title={`Why ${queued.name} waits`}>
+            <LastFault job={queued} />
             <JobWait job={queued} tenant={run.repository.tenant} pipeline={pipeline} short />
           </Section>
         ) : null}

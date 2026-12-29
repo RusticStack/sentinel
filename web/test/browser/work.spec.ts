@@ -15,6 +15,7 @@ test("is it getting slower: the repository, its job, its phase, and the commit t
   // The two around the change are chosen already.
   await page.getByRole("button", { name: "Compare the two" }).click();
   await expect(page.locator("h1")).toHaveText(/^test took .*, \d+ s longer than before$/);
+  await expect(page.getByRole("link", { name: /^run #\d+$/ })).toHaveCount(2);
   await expect(page.getByRole("row").nth(1)).toContainText("Steps");
   await page.getByRole("link", { name: "Swap before and after" }).click();
   await expect(page.locator("h1")).toHaveText(/^test took .*, \d+ s shorter than before$/);
@@ -49,7 +50,7 @@ test("what fails most often, and since which commit", async ({ page, fake }) => 
   await page.goto("/history/failures?repo=acme/app");
   await expect(page.locator("h1")).toHaveText(/^\d+ of the last \d+ runs failed, most often in test$/);
   const failing = page.getByRole("row", { name: /linking with/ });
-  await expect(failing).toContainText("Fails on main since");
+  await expect(failing).toContainText(/Fails on main since #\d+ by/);
   await expect(failing).toContainText("Passed before in");
   await expect(page.getByRole("row", { name: /unused variable/ })).toContainText("Only in pull requests");
   await expect(page.getByRole("row", { name: /a retried delivery/ }).first()).toContainText("Comes and goes on main");
@@ -77,6 +78,7 @@ test("a log search goes on, opens the line, and says what it could not read", as
   await page.getByLabel("Text").fill("panicked");
   await page.getByRole("button", { name: "Search", exact: true }).click();
   await expect(page.locator("h1")).toHaveText("3 lines found in 1 run");
+  await expect(page.getByRole("region", { name: "test in run #898" }).getByRole("link", { name: "run #898" })).toBeVisible();
   await fake("break", { match: "after=0", times: 1 });
   await page.getByRole("button", { name: "Search further back" }).click();
   await expect(page.getByText("The search could not go on.")).toBeVisible();
@@ -124,6 +126,7 @@ test("every reason to wait and every state of a worker has words", async ({ page
   for (const words of ["is large enough", "200 GiB of scratch disk", "are offline: arm-1", "no worker is riscv64", "has the label gpu", "Linux in a microVM", "its organization has no worker", "its image is being looked up", "staging-database", "short of disk space"]) {
     await expect(page.getByRole("main").getByText(words).first()).toBeVisible();
   }
+  await expect(page.getByRole("main")).toContainText("it runs again in a moment. The worker was lost while the job ran.");
   await page.goto("/workers");
   for (const name of ["unfit-1", "leaving-1", "capped-1", "older-1", "silent-1"]) {
     await page.getByRole("link", { name, exact: true }).click();

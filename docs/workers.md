@@ -110,6 +110,7 @@ On such a machine nothing of an organization stays readable once its last job th
 - Caches and Git mirrors are sealed with AES-256-GCM. The controller sends the key with each job, one for each organization and machine, and the worker keeps it in memory only. A sealed file that was changed or swapped does not open and counts as a cache miss.
 - What a job needs of them is opened once into `/var/lib/sentinel-worker/open` and removed with the organization's last running job. What changed is sealed first, which takes seconds for large caches. A worker that was killed removes it when it starts again.
 - Private images are removed with the organization's last job, so the next one pulls them again.
+- Podman's database is rebuilt after that job, so it no longer holds names, paths and images of containers that are gone.
 - The machine is not told which images to fetch ahead.
 
 This costs time on each job with a cache, and more for larger ones: about 5 % on a job of half a second with 4 MB of cache, and 60 % with 400 MB in 20,000 files, after which the machine sealed and removed for another second. Machines without the mark do none of this. GitHub runners keep nothing on any machine.
@@ -118,7 +119,7 @@ Not covered:
 
 - Root sees everything of a job while it runs, and can change it.
 - An older sealed copy of the same cache or mirror that somebody puts back opens. A job then works with what an earlier one left.
-- Podman's own database keeps parts of the containers it removed until it needs the room: when they started, their random names, their public image and the cache paths of the job.
+- Podman's database keeps for some minutes or until the next job the random id of a container that is gone, when it ended and its exit code. Of a GitHub runner it also keeps its random name and the runner image, until a job of a pipeline ends there.
 - What is removed is not overwritten. Until the disk reuses the space, somebody who reads the raw disk can find parts of it. The opened files are on the disk and not in memory because they can be larger than the memory. Put `/var/lib/sentinel-worker` on a disk you encrypt if the machine may be taken away; it does not help against root while it is mounted.
 - Images that are pulled without credentials keep their public names.
 - While the controller cannot be reached, logs that it has not confirmed wait on the machine.
@@ -134,13 +135,22 @@ A lower limit never stops running work: the machine gets nothing new until what 
 
 On a machine that also runs other things, jobs share processors, memory and disk with them. Do both of the following: the [limits](#limits-and-priority) on the Workers page decide how many jobs the machine is offered, and the limits here hold whatever a job does.
 
-**Processors and memory.** Everything a job runs, microVMs and image builds included, is in the slice of the worker's account. Give it a part of the machine, here 12 processors and 48 GiB:
+**Processors and memory.** Give the worker's account a part of the machine, here 12 processors and 48 GiB, and put the worker's service into it. Then everything is inside, jobs with their services and microVMs as well as what the worker does itself: pulling images, building guests, Git and caches. The service then also refuses to start without the file system of the second part, so do both.
 
 ```sh
-sudo systemctl set-property user-$(id -u sentinel-worker).slice CPUQuota=1200% MemoryMax=48G MemorySwapMax=0
+slice=user-$(id -u sentinel-worker).slice
+sudo systemctl set-property $slice CPUQuota=1200% MemoryMax=48G MemorySwapMax=0
+sudo mkdir /etc/systemd/system/sentinel-worker.service.d
+sudo tee /etc/systemd/system/sentinel-worker.service.d/beside.conf <<END
+[Unit]
+RequiresMountsFor=/var/lib/sentinel-worker
+AssertPathIsMountPoint=/var/lib/sentinel-worker
+[Service]
+Slice=$slice
+END
 ```
 
-It takes effect at once and lasts. Set the limits of the worker on the page below that, for example 12 cores and 40 GiB, so that a job meets its own limit first.
+It lasts, over restarts and upgrades, and holds from the start of the worker at the end of the next block. Set the limits of the worker on the page below that, for example 12 cores and 40 GiB, so that a job meets its own limit first.
 
 **Disk.** The worker leaves only 2 GiB free, and jobs and caches together can fill the rest. A file system of its own, here of 200 GiB, is a border nothing crosses. Make it when no job runs:
 
@@ -160,7 +170,7 @@ sudo mount /var/lib/sentinel-worker
 sudo systemctl start sentinel-worker
 ```
 
-Without the file system the service does not start, so jobs never fall back to the machine's own disk. Before you uninstall the worker, take both away:
+If the file system cannot be mounted one day, the machine starts without it and the worker does not: `systemctl status sentinel-worker` says `Dependency failed` or `Assertion failed`. Jobs never fall back to the machine's own disk. Before you uninstall the worker, take both away:
 
 ```sh
 uid=$(id -u sentinel-worker)
@@ -168,6 +178,7 @@ sudo systemctl stop sentinel-worker user@$uid.service
 sudo umount /var/lib/sentinel-worker
 sudo sed -i '\|^/var/lib/sentinel-worker.img |d' /etc/fstab
 sudo rm /var/lib/sentinel-worker.img
+sudo rm -r /etc/systemd/system/sentinel-worker.service.d
 sudo systemctl revert user-$uid.slice
 sudo systemctl daemon-reload
 ```
