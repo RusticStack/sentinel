@@ -246,9 +246,19 @@ timeout -k 5 "$limit" bash -lc '
   }
   eval "$2"
 ' command "$runtime" "$command" "$shims" </dev/null >"$root/log" 2>&1 9<&- 7<&- 6>&- &
-tail -n +1 -f --pid=$! "$root/log" 9<&- 7<&- 6>&-
+# Not tail --pid: the one of uutils stops when the command does and leaves out what it had not read by then. Here every look
+# that finds the command gone is followed by one more read to the end.
+exec 5<"$root/log"
+lost= running=1
+while [ -n "$running" ]; do
+  kill -0 $! 2>/dev/null || running=
+  cat <&5 || lost=1
+  [ -z "$running" ] || sleep 0.2
+done
 wait $!
 code=$?
+# Nobody can tell from an output with a hole that all went well.
+[ -z "$lost" ] || [ $code != 0 ] || code=74
 [ "$plain" = 0 ] || rm -rf "${root:?}/src/target"
 # Here, because everything the run leaves in the background ends with it.
 if [ -n "$shims" ] && [ -z "$(find "$MBX_CACHE_DIR/swept" -mmin -30 2>/dev/null)" ]; then
