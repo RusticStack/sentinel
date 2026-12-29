@@ -19,7 +19,7 @@ use sentinel_pipeline::run::StepCommand;
 use sentinel_worker::{
     microvm::{self, Setup, Vm},
     podman::{self, Limits, Mount, Network, Store, Terminated},
-    sandbox::Caches,
+    sandbox::{Caches, NotCopied},
 };
 
 use neighbour::Neighbour;
@@ -419,9 +419,11 @@ fn a_guest_runs_steps_with_the_workspace_and_brings_back_what_the_host_reads() {
     );
     let brought =
         |until| vm.bring_caches(workspace.path(), &caches, &AtomicBool::new(false), until);
-    assert_eq!(brought(Instant::now()), 0);
+    let came = brought(Instant::now());
+    assert_eq!((came.whole, came.stopped), (0, Some(NotCopied::Late)));
     vm.yield_cpu();
-    assert_eq!(brought(Instant::now() + Duration::from_secs(60)), 2);
+    let came = brought(Instant::now() + Duration::from_secs(60));
+    assert_eq!((came.whole, came.stopped), (2, None));
     assert_eq!(
         fs::read_to_string(workspace.path().join("vendor/new")).unwrap(),
         "fresh\n"

@@ -53,7 +53,7 @@ use crate::{
     outputs::{Contents, Unread, Violation},
     podman::{Exit, Limits, Mount, Network, Store, Terminated, WORKSPACE_MOUNT},
     process,
-    sandbox::Caches,
+    sandbox::{Brought, Caches, NotCopied},
     unwritten,
 };
 
@@ -1265,7 +1265,7 @@ impl Read for DataIn<'_> {
                         reply_kind(&other)
                     )));
                 }
-                Err(_) => return Err(io::Error::other("the guest agent stopped sending")),
+                Err(_) => return Err(io::Error::other(STOPPED_SENDING)),
             }
         }
         Ok(self.copy(out))
@@ -1341,6 +1341,7 @@ fn walk(
 }
 
 const STREAM_EXCEEDED: &str = "the guest streamed more than its declared disk";
+const STOPPED_SENDING: &str = "the guest agent stopped sending";
 
 /// A stream that ends with an error once `cancel` is set.
 struct Cancelable<'a, R> {
@@ -1396,6 +1397,41 @@ impl<R: Read> Read for Capped<R> {
         let n = self.inner.read(&mut out[..want])?;
         self.left -= n as u64;
         Ok(n)
+    }
+}
+
+/// Why a cache did not come. Only words and the system's error number are taken from `error`: it can quote the guest.
+fn not_copied(error: &Error, late: bool) -> NotCopied {
+    if late {
+        return NotCopied::Late;
+    }
+    let error = match error {
+        // The guest agent says what its system told it at the end of its message.
+        Error::Runtime(message) => {
+            let number = message.rsplit_once("(os error ").and_then(|(_, rest)| {
+                let digits = rest.trim_end().strip_suffix(')')?;
+                digits.parse().ok()
+            });
+            return match message.starts_with(JOB_ROOT) {
+                true => NotCopied::Unread(number),
+                false => NotCopied::Lost,
+            };
+        }
+        Error::Io(error) => error,
+        _ => return NotCopied::Lost,
+    };
+    match error.kind() {
+        io::ErrorKind::FileTooLarge if error.to_string() == STREAM_EXCEEDED => {
+            return NotCopied::TooLarge;
+        }
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => return NotCopied::NoSpace,
+        _ => {}
+    }
+    let refused = error.get_ref().and_then(|e| e.downcast_ref());
+    match refused {
+        Some(archive::Refused { entry, .. }) => NotCopied::Refused(entry, error.kind()),
+        None if error.to_string() == STOPPED_SENDING => NotCopied::Lost,
+        None => NotCopied::Garbled,
     }
 }
 
@@ -2568,23 +2604,36 @@ impl Vm {
     }
 
     /// Replaces the host's copy of each of `caches` by the guest's, so that a file the job deleted is gone. Stops at the
-    /// first that does not come whole before `until`, and returns how many did.
+    /// first that does not come whole before `until`.
     pub fn bring_caches(
         &self,
         workspace: &Path,
         caches: &[Caches],
         cancel: &AtomicBool,
         until: Instant,
-    ) -> usize {
+    ) -> Brought {
         // One budget for all: they come off the guest's one disk.
         let mut left = self.stream_budget;
-        let failed = caches.iter().position(|one| {
-            Instant::now() >= until
-                || self
-                    .bring(workspace, one, &mut left, cancel, until)
-                    .is_err()
-        });
-        failed.unwrap_or(caches.len())
+        for (whole, one) in caches.iter().enumerate() {
+            let why = if Instant::now() >= until {
+                NotCopied::Late
+            } else if let Err(error) = self.bring(workspace, one, &mut left, cancel, until) {
+                match cancel.load(Ordering::Acquire) {
+                    true => NotCopied::Canceled,
+                    false => not_copied(&error, Instant::now() >= until),
+                }
+            } else {
+                continue;
+            };
+            return Brought {
+                whole,
+                stopped: Some(why),
+            };
+        }
+        Brought {
+            whole: caches.len(),
+            stopped: None,
+        }
     }
 
     fn bring(
@@ -4729,6 +4778,40 @@ mod tests {
         assert!(workspace.join("kept/old").exists());
         clear_path(&workspace, ".").unwrap();
         assert_eq!(fs::read_dir(&workspace).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn what_kept_a_cache_from_coming_is_said_without_the_guests_words() {
+        let host = tempfile::tempdir().unwrap();
+        let unpacked = |kind, name: &str, target: &str| {
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_size(0);
+            header.set_mode(0o644);
+            builder.append_link(&mut header, name, target).unwrap();
+            let archive = builder.into_inner().unwrap();
+            let mut left = 1 << 20;
+            unpack_bounded(archive.as_slice(), host.path(), &mut left, false)
+        };
+        let missing = unpacked(tar::EntryType::Link, "s3cret", "nowhere").unwrap_err();
+        let missing = not_copied(&Error::Io(missing), false);
+        assert_eq!(
+            missing.to_string(),
+            "not copied out of the microVM: the worker could not make a hard link (entity not found)"
+        );
+        let guest = |message: &str| not_copied(&Error::Runtime(message.into()), false);
+        let unread = guest("/job/cache/c: get /job/cache/c: s3cret: no (os error 5)");
+        assert_eq!(unread, NotCopied::Unread(Some(5)));
+        assert!(!unread.to_string().contains("s3cret"));
+        assert_eq!(guest("firecracker exited: s3cret"), NotCopied::Lost);
+        let io = |error| not_copied(&Error::Io(error), false);
+        assert_eq!(io(io::ErrorKind::StorageFull.into()), NotCopied::NoSpace);
+        let exceeded = io::Error::new(io::ErrorKind::FileTooLarge, STREAM_EXCEEDED);
+        assert_eq!(io(exceeded), NotCopied::TooLarge);
+        assert_eq!(io(io::Error::other(STOPPED_SENDING)), NotCopied::Lost);
+        assert_eq!(io(io::Error::other("s3cret")), NotCopied::Garbled);
+        assert_eq!(not_copied(&Error::Timeout("copy"), true), NotCopied::Late);
     }
 
     #[test]

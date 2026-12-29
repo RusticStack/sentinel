@@ -381,7 +381,7 @@ fn the_verdict_of_a_microvm_job_does_not_wait_for_its_caches() {
         assert_eq!(*probe.copied_at_verdict.lock().unwrap(), [false]);
         assert_eq!(probe.notes.lock().unwrap().len(), 1);
         let stored = summary.caches[0].publish.as_deref();
-        assert_eq!(stored, Some(if kill { "failed" } else { "sealed" }));
+        assert_eq!(stored, Some(if kill { "vm_lost" } else { "sealed" }));
         let current = entry_dir(&worker_dir, repo, Trust::Protected).join(scope::CURRENT_NAME);
         assert_eq!(current.exists(), !kill);
         assert!(!isolation::sandbox_exists(
