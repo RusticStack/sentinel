@@ -1945,6 +1945,39 @@ fn lost_by(ended: &str) -> Option<&'static str> {
     }
 }
 
+/// How the end of a VMM is told: from outside, or with the last it said.
+fn end_of(dir: &Path, console: &Console) -> String {
+    let lost = fs::read_to_string(dir.join("ended"))
+        .ok()
+        .and_then(|ended| lost_by(&ended));
+    lost.map_or_else(
+        || {
+            format!(
+                "the virtual machine around the job ended by itself; console: {}",
+                console.tail()
+            )
+        },
+        str::to_owned,
+    )
+}
+
+/// What went wrong over a connection to the guest. One that broke because the VMM ended says nothing of that, so its end
+/// is told instead.
+fn blamed(error: Error, vmm: &Mutex<Child>, dir: &Path, console: &Console) -> Error {
+    if !matches!(error, Error::Io(_) | Error::Runtime(_)) {
+        return error;
+    }
+    // The connection ends before the process does.
+    let until = Instant::now() + Duration::from_secs(1);
+    loop {
+        match vmm.lock().map(|mut vmm| vmm.try_wait()) {
+            Ok(Ok(Some(_))) => return Error::Runtime(end_of(dir, console)),
+            Ok(Ok(None)) if Instant::now() < until => thread::sleep(Duration::from_millis(20)),
+            _ => return error,
+        }
+    }
+}
+
 /// Ends a VMM that failed or finished its work: the process, then its scope.
 fn kill_vmm(child: &mut Child, unit: &str) {
     let _ = child.kill();
@@ -2157,6 +2190,10 @@ impl Vm {
             Ok(())
         })();
         if let Err(e) = prepared {
+            let e = match cancel.load(Ordering::Acquire) {
+                true => e,
+                false => vm.blamed(e),
+            };
             let _ = vm.remove();
             return Err(e);
         }
@@ -2358,6 +2395,14 @@ impl Vm {
         }
     }
 
+    /// See the function of this name. A VM that this worker stopped is not to blame for anything.
+    fn blamed(&self, error: Error) -> Error {
+        if self.stopped.load(Ordering::Acquire) {
+            return error;
+        }
+        blamed(error, &self.child, &self.dir, &self.console)
+    }
+
     /// Why the VM is gone when nobody here ended it: somebody or the kernel killed the VMM, which nothing inside the
     /// guest can do. `None` for a VM that runs or that ended by itself. For a step that could not be run.
     pub fn lost(&self) -> Option<&'static str> {
@@ -2529,10 +2574,15 @@ impl Vm {
                     links: true,
                 }
             };
-            self.client.receive(&root, &request, |stream| {
-                let stream = Cancelable { stream, cancel };
-                unpack_bounded(stream, host, &mut left, layer)
-            })
+            self.client
+                .receive(&root, &request, |stream| {
+                    let stream = Cancelable { stream, cancel };
+                    unpack_bounded(stream, host, &mut left, layer)
+                })
+                .map_err(|error| match cancel.load(Ordering::Acquire) {
+                    true => error,
+                    false => self.blamed(error),
+                })
         };
         for rel in &caches.views {
             // Only a real directory is replaced: a path the job's checkout made a link or a file, or one that
@@ -2567,6 +2617,7 @@ impl Vm {
         }
         self.client
             .get_into(&guest_path(WORKSPACE_MOUNT), roots, workspace, &mut left)
+            .map_err(|error| self.blamed(error))
     }
 
     pub fn destroy(self) -> Result<()> {
@@ -4105,6 +4156,38 @@ mod tests {
             fs::write(dir.join(file), b"x").unwrap();
         }
         dir
+    }
+
+    #[test]
+    fn a_stream_that_broke_with_its_vm_is_told_as_the_end_of_the_vm() {
+        let broken = || Error::Io(io::ErrorKind::BrokenPipe.into());
+        let told = |script: &str, error: Error| {
+            let dir = tempfile::tempdir().unwrap();
+            let (console, output) = Console::open().unwrap();
+            let vmm = Command::new("sh")
+                .args(["-c", script])
+                .current_dir(dir.path())
+                .stdin(std::process::Stdio::piped())
+                .stdout(output)
+                .spawn()
+                .unwrap();
+            let vmm = Mutex::new(vmm);
+            let told = blamed(error, &vmm, dir.path(), &console).to_string();
+            let mut vmm = vmm.into_inner().unwrap();
+            let _ = vmm.kill();
+            vmm.wait().unwrap();
+            told
+        };
+        let killed = told("sleep 0.1; echo 137 1 >ended", broken());
+        assert!(killed.contains("memory ran out"), "{killed}");
+        let crashed = told("echo 'Kernel panic - not syncing'", broken());
+        assert!(crashed.contains("Kernel panic"), "{crashed}");
+        let closed = || Error::Runtime("the guest agent closed the connection".into());
+        assert!(told("echo 137 1 >ended", closed()).contains("memory ran out"));
+        // One that still runs, and an error that no end of it can make.
+        assert_eq!(told("read -r _", broken()), broken().to_string());
+        let canceled = canceled_start().to_string();
+        assert_eq!(told("echo 137 1 >ended", canceled_start()), canceled);
     }
 
     #[test]
