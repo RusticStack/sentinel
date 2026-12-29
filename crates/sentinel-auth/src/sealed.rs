@@ -23,6 +23,7 @@ const TAG_LEN: usize = 16;
 const FINGERPRINT_CONTEXT: &str = "sentinel 2026-09-26 stored request fingerprint v1";
 /// Changing it ends every outstanding download link.
 const LINK_CONTEXT: &str = "sentinel 2026-11-19 short-lived download link v1";
+const STORAGE_CONTEXT: &str = "sentinel 2026-12-29 worker storage v1";
 
 /// The optional repository is flagged and the name has its length before it, so no two owners, names or versions share
 /// a context.
@@ -71,6 +72,7 @@ pub struct Key {
     keys: Vec<(u32, chacha20poly1305::Key)>,
     fingerprint_key: [u8; 32],
     link_key: [u8; 32],
+    storage_key: [u8; 32],
 }
 
 impl core::fmt::Debug for Key {
@@ -86,6 +88,7 @@ impl Drop for Key {
         }
         self.fingerprint_key.zeroize();
         self.link_key.zeroize();
+        self.storage_key.zeroize();
     }
 }
 
@@ -199,12 +202,14 @@ impl Key {
         material.copy_from_slice(active_key.as_slice());
         let fingerprint_key = blake3::derive_key(FINGERPRINT_CONTEXT, &material);
         let link_key = blake3::derive_key(LINK_CONTEXT, &material);
+        let storage_key = blake3::derive_key(STORAGE_CONTEXT, &material);
         material.zeroize();
         Self {
             active,
             keys,
             fingerprint_key,
             link_key,
+            storage_key,
         }
     }
 
@@ -348,6 +353,11 @@ impl Key {
     /// previous epoch minted, and the epoch in a token names the key that has to verify it.
     pub fn link_key(&self) -> &[u8; 32] {
         &self.link_key
+    }
+
+    /// What [`crate::storage::StorageKey`] is derived from. A rotation empties the workers' caches.
+    pub(crate) fn storage_key(&self) -> &[u8; 32] {
+        &self.storage_key
     }
 
     pub fn fingerprinter(&self) -> Fingerprinter {

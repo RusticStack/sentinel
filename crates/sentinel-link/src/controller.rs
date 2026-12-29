@@ -3605,6 +3605,11 @@ fn resolve_spec(
             trust: c.trust,
             outputs: c.outputs,
             reuse_fresh: c.reuse_fresh,
+            storage: sentinel_auth::storage::StorageKey::derive(
+                key.as_deref(),
+                worker.as_bytes(),
+                c.tenant.as_bytes(),
+            ),
         };
         let mut spec = sentinel_pipeline::RunSpec::decode(&bytes)
             .map_err(|_| StoreError::Corrupt("run spec"))?;

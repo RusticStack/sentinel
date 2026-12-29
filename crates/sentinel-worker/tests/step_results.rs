@@ -186,6 +186,7 @@ fn run_with(
             tenant: sentinel_core::TenantId::new(),
             trust: Trust::Protected,
             reuse_fresh: false,
+            storage: Default::default(),
         },
         images: images.unwrap_or_else(|| Images::for_worker_data_dir(&worker_dir).unwrap()),
         secret_bundle: sentinel_protocol::secrets::DeliveryBundle::empty(),

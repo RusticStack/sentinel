@@ -259,7 +259,7 @@ fn unknown_revisions_and_hung_fetches_are_preparation_failures() {
 }
 
 #[test]
-#[ignore = "needs root and sshd"]
+#[ignore = "needs sshd"]
 fn ssh_deploy_keys_use_pinned_host_trust_and_leave_no_private_files() {
     let sshd = std::env::var("SENTINEL_TEST_SSHD").unwrap_or_else(|_| {
         let local = concat!(
@@ -276,10 +276,9 @@ fn ssh_deploy_keys_use_pinned_host_trust_and_leave_no_private_files() {
         Path::new(&sshd).exists(),
         "SSH checkout verification requires sshd; set SENTINEL_TEST_SSHD"
     );
-    // sshd refuses to run as a non-root user; the controller host is expected
-    // to run the worker as a dedicated account in production.
-    // SAFETY: `geteuid` takes no arguments, has no preconditions and cannot fail.
-    assert_eq!(unsafe { libc::geteuid() }, 0, "the sshd fixture needs root");
+    // An sshd that is not root serves the account it runs as.
+    let whoami = Command::new("id").arg("-un").output().unwrap().stdout;
+    let user = String::from_utf8(whoami).unwrap().trim().to_owned();
     // The served path must be a real, visible directory: the source policy rejects hidden path segments, and temp dirs start with a dot.
     let root = std::path::PathBuf::from(format!("/tmp/sentinel-ssh-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
@@ -292,7 +291,7 @@ fn ssh_deploy_keys_use_pinned_host_trust_and_leave_no_private_files() {
     git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
     let visible = root.to_str().unwrap().to_owned();
     assert!(
-        sentinel_protocol::source::remote(&format!("ssh://root@127.0.0.1:22{visible}")).is_some()
+        sentinel_protocol::source::remote(&format!("ssh://{user}@127.0.0.1:22{visible}")).is_some()
     );
     let credentials = root.join("credentials");
     fs::create_dir(&credentials).unwrap();
@@ -313,7 +312,7 @@ fn ssh_deploy_keys_use_pinned_host_trust_and_leave_no_private_files() {
     keygen(&host_key);
     keygen(&deploy_key);
     let privsep = std::path::Path::new("/run/sshd");
-    if !privsep.exists() {
+    if user == "root" && !privsep.exists() {
         fs::create_dir(privsep).unwrap();
     }
     fs::write(
@@ -426,7 +425,7 @@ fn ssh_deploy_keys_use_pinned_host_trust_and_leave_no_private_files() {
     }
     assert!(!known_hosts.is_empty(), "ssh-keyscan produced no host key");
     let remote = format!(
-        "ssh://root@127.0.0.1:{port}/{}",
+        "ssh://{user}@127.0.0.1:{port}/{}",
         bare.display().to_string().trim_start_matches('/')
     );
     let source = PinnedSource::new(&remote, &first, Some("refs/heads/main")).unwrap();
@@ -456,6 +455,7 @@ fn ssh_deploy_keys_use_pinned_host_trust_and_leave_no_private_files() {
             .unwrap()
             .contains("PRIVATE KEY")
     );
+    assert_eq!(files_naming(ws.path(), &format!("127.0.0.1:{port}")), "");
     ws.destroy().unwrap();
     // The binding, not the run source, decides the authority: another host is refused before any transport starts.
     let mut wrong_host = access.clone();
@@ -486,7 +486,7 @@ fn ssh_deploy_keys_use_pinned_host_trust_and_leave_no_private_files() {
 }
 
 #[test]
-fn a_credential_is_delivered_through_askpass_and_removed_afterwards() {
+fn a_credential_stays_out_of_the_checkout() {
     let temp = tempfile::tempdir().unwrap();
     let (repo, first, _) = repository(temp.path());
     let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
@@ -506,6 +506,78 @@ fn a_credential_is_delivered_through_askpass_and_removed_afterwards() {
     let config = fs::read_to_string(ws.path().join(".git/config")).unwrap();
     assert!(!config.contains("ghs_do_not_leak"));
     assert!(!config.contains("x-access-token"));
+}
+
+fn files_naming(dir: &Path, needle: &str) -> String {
+    let found = Command::new("grep")
+        .args(["-rlaF", "-e", needle, "--"])
+        .arg(dir)
+        .output()
+        .unwrap();
+    String::from_utf8(found.stdout).unwrap()
+}
+
+/// Every user of the machine can read the arguments of every process, and a job its own `.git`.
+#[test]
+fn a_fetch_names_its_remote_in_no_argument_and_in_no_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let mirrors = checkout::Mirrors::open(&temp.path().join("mirrors")).unwrap();
+    for ssh in [false, true] {
+        let (listener, mut access) = silent_access();
+        let port = listener.local_addr().unwrap().port();
+        if ssh {
+            access.binding.remote = format!("ssh://git@127.0.0.1:{port}/team/repo.git");
+            access.binding.trust = "127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n".into();
+            access.credential = SourceCredential::Ssh {
+                private_key: "never read".into(),
+            };
+        }
+        let sha = "a".repeat(40);
+        let source =
+            PinnedSource::new(&access.binding.remote, &sha, Some("refs/heads/main")).unwrap();
+        for mirror in [None, Some(&mirrors)] {
+            let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
+            let timeout = Duration::from_secs(4);
+            std::thread::scope(|scope| {
+                let fetch = scope.spawn(|| match mirror {
+                    None => {
+                        checkout::checkout_authorized(ws.path(), &source, &access, None, timeout)
+                            .map(drop)
+                    }
+                    Some(mirrors) => mirrors
+                        .checkout_authorized(
+                            ws.path(),
+                            &sentinel_core::RepoId::new(),
+                            &source,
+                            &access,
+                            "lease",
+                            timeout,
+                        )
+                        .map(drop)
+                        .map_err(|e| Error::Preparation(e.to_string())),
+                });
+                let _connection = loop {
+                    if let Ok(connection) = listener.accept() {
+                        break connection;
+                    }
+                    assert!(!fetch.is_finished(), "{:?}", fetch.join());
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                let mut named = Vec::new();
+                for process in fs::read_dir("/proc").unwrap().flatten() {
+                    let line = fs::read(process.path().join("cmdline")).unwrap_or_default();
+                    let line = String::from_utf8_lossy(&line).replace('\0', " ");
+                    if line.contains(&port.to_string()) || line.contains("team/repo") {
+                        named.push(line);
+                    }
+                }
+                assert!(named.is_empty(), "{named:?}");
+                assert!(fetch.join().unwrap().is_err());
+            });
+            ws.destroy().unwrap();
+        }
+        assert_eq!(files_naming(temp.path(), "team/repo"), "");
+    }
 }
 
 /// A public HTTPS access to a local listener that never answers: any connection that reaches it is observable.

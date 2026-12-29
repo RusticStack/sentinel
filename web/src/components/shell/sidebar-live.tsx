@@ -1,12 +1,13 @@
 "use client";
 import { usePathname } from "next/navigation";
-import type { ReactNode } from "react";
+import { type ReactNode, type Ref, useRef } from "react";
 import { StateGlyph } from "@/components/state";
 import { FolderGit2Icon } from "@/components/ui/icons";
 import { Link } from "@/components/ui/link";
 import { Skeleton } from "@/components/ui/skeleton";
 import { isAt } from "@/lib/nav";
 import { ALL_REPOSITORIES, repositoryHref } from "@/lib/routes";
+import { useStill } from "@/components/table/use-still";
 import { useStanding } from "./live";
 
 export const ROW =
@@ -42,10 +43,11 @@ export function Count({ of }: { of: keyof typeof SAYS }) {
 
 /** Those with the newest runs. The mark is that of the default branch. */
 export function Repositories() {
-  const { repositories } = useStanding();
+  const group = useRef<HTMLDivElement>(null);
+  const { repositories } = useStill(group, useStanding());
   const path = usePathname();
   return (
-    <Group title="Repositories">
+    <Group title="Repositories" ref={group}>
       {repositories.map(({ id, name, full, branch, state }) => (
         <li key={id}>
           <Link href={repositoryHref(id)} data-tip={full} title={full} aria-current={isAt(repositoryHref(id), path) ? "page" : undefined} className={ROW}>
@@ -68,8 +70,8 @@ export function Repositories() {
 
 const WORD: Record<string, string> = { passed: "passed", failed: "failed", timed_out: "timed out", infra_failed: "infrastructure failed", canceled: "canceled", skipped: "skipped" };
 
-export const Group = ({ title, children }: { title: string; children: ReactNode }) => (
-  <div>
+export const Group = ({ title, ref, children }: { title: string; ref?: Ref<HTMLDivElement>; children: ReactNode }) => (
+  <div ref={ref}>
     <h2 className="flex h-7 items-center px-2 text-xs text-faint rail:sr-only">{title}</h2>
     <ul aria-label={title} className="flex flex-col rail:border-t rail:pt-2">
       {children}
