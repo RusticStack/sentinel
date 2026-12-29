@@ -51,6 +51,10 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: clippy (the portable CLI's default features)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: clippy (each package of a release alone)
+        run: |
+          cargo clippy --locked --package sentinel --features server -- -D warnings
+          cargo clippy --locked --package sentinel --features worker -- -D warnings
       - name: licences and the third-party inventory
         run: scripts/release/check-inventory.sh
       - name: documentation links

@@ -379,14 +379,13 @@ pub fn run_upload_exists(conn: &Connection, run: RunId, name: &str) -> Result<bo
         })?)
 }
 
-pub fn exists(conn: &Connection, attempt: AttemptId, name: &str) -> Result<bool> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM artifacts WHERE attempt_id = ?1 AND name = ?2)",
-        )?
-        .query_row(params![attempt.as_bytes().as_slice(), name], |r| {
-            r.get::<_, bool>(0)
-        })?)
+/// What is recorded of one artifact of an attempt.
+pub fn state(conn: &Connection, attempt: AttemptId, name: &str) -> Result<Option<State>> {
+    conn.prepare_cached("SELECT state_code FROM artifacts WHERE attempt_id = ?1 AND name = ?2")?
+        .query_row(params![attempt.as_bytes().as_slice(), name], |r| r.get(0))
+        .optional()?
+        .map(State::from_code)
+        .transpose()
 }
 
 pub fn for_attempt(conn: &Connection, attempt: AttemptId) -> Result<Vec<(String, State)>> {

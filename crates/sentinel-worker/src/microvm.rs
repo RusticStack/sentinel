@@ -1536,6 +1536,10 @@ impl Plan<'_> {
         if let Some(snap) = snapshot::open(self.root, name) {
             return Ok(Some(snap));
         }
+        if !snapshot::leaves_room(crate::spool::free_bytes(self.root), self.shape.mib) {
+            report.fallback = Some("a snapshot would take the disk space jobs need".into());
+            return Ok(None);
+        }
         match self.build_snapshot(name) {
             Ok(()) => {
                 report.snapshot_built = true;

@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex, mpsc},
 };
 
-use sentinel_core::AttemptId;
+use sentinel_core::{AttemptId, FailureClass};
 use sentinel_link::session::{ArtifactCode, Offered};
 use sentinel_pipeline::schema::{Artifact, ArtifactWhen};
 use sentinel_worker::artifacts::{self, Outcome, Sink};
@@ -256,9 +256,10 @@ fn a_required_step_artifact_is_reported_when_its_step_never_completed() {
     let declared = [decl("dist", &["out/**"], ArtifactWhen::Step(1), true)];
     let steps = [step("build"), step("package")];
     let mut publications = artifacts::StepPublications::default();
-    let failure = publications
+    let (class, failure) = publications
         .settle(&declared, &steps, true)
         .expect("a required artifact whose step never ran");
+    assert_eq!(class, FailureClass::ArtifactMissing);
     assert!(
         failure.contains("step `package` did not complete"),
         "{failure}"
@@ -282,9 +283,10 @@ fn a_failed_step_publication_of_a_required_artifact_is_reported() {
     let declared = [decl("dist", &["present.txt"], ArtifactWhen::Step(0), true)];
     let mut publications = artifacts::StepPublications::default();
     publications.publish(0, &declared[0], dir.path(), &sink, attempt_id());
-    let failure = publications
+    let (class, failure) = publications
         .settle(&declared, &[step("build")], true)
         .expect("a required artifact that did not publish");
+    assert_eq!(class, FailureClass::Publication);
     assert!(failure.contains("required artifact `dist`"), "{failure}");
 }
 
@@ -553,8 +555,30 @@ fn required_artifacts_gate_the_verdict_optional_ones_do_not() {
         true,
         &sink,
     );
+    // The job made no such file, which is its own failure and not the machine's.
     assert!(
-        failure.as_ref().is_some_and(|m| m.contains("must")),
+        failure.as_ref().is_some_and(
+            |(class, why)| *class == FailureClass::ArtifactMissing && why.contains("must")
+        ),
+        "{failure:?}"
+    );
+
+    let must = [decl("must", &["present.txt"], ArtifactWhen::Always, true)];
+    let refused = Scripted {
+        grant: Some(ArtifactCode::Store),
+        ..Scripted::stored()
+    };
+    let failure = sentinel_worker::attempt::capture_artifacts(
+        attempt_id(),
+        dir.path(),
+        &must,
+        true,
+        &refused,
+    );
+    assert!(
+        failure
+            .as_ref()
+            .is_some_and(|(class, _)| *class == FailureClass::Publication),
         "{failure:?}"
     );
 

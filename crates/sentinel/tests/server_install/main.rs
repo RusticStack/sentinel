@@ -89,7 +89,7 @@ fn machine() -> Machine {
             "sentinel-server-install-test",
             &format!(
                 "FROM {BASE}\n\
-                 RUN apt-get update && apt-get install -y --no-install-recommends curl git openssh-client caddy\n\
+                 RUN apt-get update && apt-get install -y --no-install-recommends curl git openssh-client caddy libatomic1\n\
                  COPY --chmod=0755 systemctl journalctl /usr/local/bin/\n\
                  RUN mkdir -p /run/systemd/system /etc/systemd/system /stub\n"
             ),

@@ -24,9 +24,9 @@
 #
 # The x86_64 worker package also carries microvm/: the pinned Firecracker and the guest
 # kernel (docs/releasing.md#microvm-assets). Their pinned digests are in scripts/release/pins.env.
-# The inputs are in --assets DIR (default <target dir>/release-assets): `fetch-assets` downloads
-# Firecracker and checks it against the pin; the kernel is built once by bench/microvm/build-kernel.sh,
-# whose vmlinux-<version>, .config and .build files go in the same directory. --skip-microvm builds an
+# The inputs are in --assets DIR (default <target dir>/release-assets): `fetch-assets` downloads Firecracker,
+# checks it against the pin, and builds the kernel with bench/microvm/build-kernel.sh in a container unless it is
+# there. --skip-microvm builds an
 # x86_64 worker without them (development).
 #
 # The server package carries the web interface, built with pnpm (web/package.json names the version) and Go, and the
@@ -250,22 +250,33 @@ stage_web() {
   rm -rf "$unpack"
 }
 
-# fetch-assets: download the pinned Node and Firecracker archives into $assets and check them.
+# fetch-assets: what a build needs and $assets lacks: the pinned Node and Firecracker, downloaded, and the guest kernel,
+# built in a container.
 fetch_assets() {
-  local node
+  local node name kernel
   node=$(node_archive)
   mkdir -p "$assets"
-  curl -fsSL -o "$assets/$node.part" "https://nodejs.org/dist/$NODE_VERSION/$node.tar.gz" || die "cannot download $node.tar.gz"
-  check_digest "$assets/$node.part" "$(node_pin TGZ_SHA256)" "$node.tar.gz"
-  mv "$assets/$node.part" "$assets/$node.tar.gz"
-  [ "$arch" = x86_64 ] || { echo "fetched $node.tar.gz into $assets"; return; }
-  local name=firecracker-$FIRECRACKER_VERSION-x86_64.tgz
-  curl -fsSL -o "$assets/$name.part" "https://github.com/firecracker-microvm/firecracker/releases/download/$FIRECRACKER_VERSION/$name" \
-    || die "cannot download $name"
-  check_digest "$assets/$name.part" "$FIRECRACKER_X86_64_TGZ_SHA256" "$name"
-  mv "$assets/$name.part" "$assets/$name"
-  echo "fetched $node.tar.gz and $name into $assets; the kernel comes from bench/microvm/build-kernel.sh (docs/releasing.md#microvm-assets)"
+  has "$node.tar.gz" "$(node_pin TGZ_SHA256)" || {
+    curl -fsSL -o "$assets/$node.part" "https://nodejs.org/dist/$NODE_VERSION/$node.tar.gz" || die "cannot download $node.tar.gz"
+    check_digest "$assets/$node.part" "$(node_pin TGZ_SHA256)" "$node.tar.gz"
+    mv "$assets/$node.part" "$assets/$node.tar.gz"
+  }
+  [ "$arch" = x86_64 ] && [ $skip_microvm = 0 ] || { echo "$assets has $node.tar.gz"; return; }
+  name=firecracker-$FIRECRACKER_VERSION-x86_64.tgz
+  has "$name" "$FIRECRACKER_X86_64_TGZ_SHA256" || {
+    curl -fsSL -o "$assets/$name.part" "https://github.com/firecracker-microvm/firecracker/releases/download/$FIRECRACKER_VERSION/$name" \
+      || die "cannot download $name"
+    check_digest "$assets/$name.part" "$FIRECRACKER_X86_64_TGZ_SHA256" "$name"
+    mv "$assets/$name.part" "$assets/$name"
+  }
+  kernel=vmlinux-$KERNEL_VERSION
+  has "$kernel" "$KERNEL_SHA256" || "$root/bench/microvm/build-kernel.sh" "$(realpath "$assets")"
+  check_digest "$assets/$kernel" "$KERNEL_SHA256" "the guest kernel"
+  echo "$assets has $node.tar.gz, $name and $kernel"
 }
+
+# has <file> <sha256>: whether $assets holds exactly that file.
+has() { [ -f "$assets/$1" ] && printf '%s  %s\n' "$2" "$assets/$1" | sha256sum --check --status; }
 
 # stage_microvm <top>: add microvm/ to the x86_64 worker package under <top>.
 stage_microvm() {
@@ -273,7 +284,7 @@ stage_microvm() {
   tgz=$assets/firecracker-$FIRECRACKER_VERSION-x86_64.tgz
   kernel=$assets/vmlinux-$KERNEL_VERSION
   for f in "$tgz" "$kernel" "$kernel.config" "$kernel.build"; do
-    [ -f "$f" ] || die "$f is missing; run package.sh fetch-assets and bench/microvm/build-kernel.sh (docs/releasing.md#microvm-assets), or pass --skip-microvm"
+    [ -f "$f" ] || die "$f is missing; run package.sh fetch-assets, or pass --skip-microvm"
   done
   check_digest "$tgz" "$FIRECRACKER_X86_64_TGZ_SHA256" "the Firecracker archive"
   check_digest "$kernel" "$KERNEL_SHA256" "the guest kernel"

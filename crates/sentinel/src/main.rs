@@ -7,7 +7,6 @@ compile_error!(
 mod admin;
 mod api;
 mod cli;
-#[cfg(all(target_os = "linux", feature = "server"))]
 #[cfg(all(target_os = "linux", any(feature = "server", feature = "worker")))]
 // Each role installs itself with its own part of it.
 #[cfg_attr(not(all(feature = "server", feature = "worker")), allow(dead_code))]
