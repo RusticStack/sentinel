@@ -319,6 +319,13 @@ impl FakeGithub {
         self.lock().git.facts(commit)
     }
 
+    /// Opens a pull request, as a person does, and answers its number.
+    pub fn open_pull_request(&self, owner: &str, repo: &str, branch: &str, base: &str) -> u64 {
+        self.lock()
+            .git
+            .open(&format!("{owner}/{repo}"), branch, base)
+    }
+
     /// The pull requests the fake holds, oldest first.
     pub fn pull_requests(&self) -> Vec<Published> {
         self.lock().git.pull_requests()
@@ -558,6 +565,28 @@ fn app_route(
                 Some(found) => (200, None, found.clone()),
                 None => not_found(),
             }
+        }
+        ["repositories", id, "pulls", number] if get => {
+            let Some((id, name)) = id.parse().ok().and_then(|id: u64| {
+                let body: serde_json::Value =
+                    serde_json::from_str(state.repositories.get(&id)?).ok()?;
+                Some((id, body["full_name"].as_str()?.to_owned()))
+            }) else {
+                return Some(not_found());
+            };
+            let permissions = authorization
+                .as_deref()
+                .and_then(|token| state.installation_tokens.get(token));
+            let request = git::Request {
+                method,
+                repository: name,
+                parts: &[],
+                query: HashMap::new(),
+                body: serde_json::Value::Null,
+                permissions: permissions.unwrap_or(&serde_json::Value::Null),
+                port,
+            };
+            state.git.read_pull(&request, number, id)
         }
         ["repos", owner, repo, rest @ ..] => {
             let permissions = authorization

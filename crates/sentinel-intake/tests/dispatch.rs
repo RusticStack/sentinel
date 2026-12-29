@@ -491,7 +491,10 @@ impl Fixture {
                     base_ref: "main",
                     base_sha: &base_sha,
                     merge_sha: merge.as_deref(),
-                    updated: None,
+                    // 2026-01-01T00:00:00Z
+                    updated: id
+                        .contains("dated")
+                        .then_some(UnixMillis(1_767_225_600_000)),
                 };
                 intake::accept(
                     tx,
@@ -1799,7 +1802,127 @@ impl Fetch for PendingMerge {
     }
 }
 
+/// One answer of GitHub to "Get a pull request".
+#[derive(Clone, Copy, Debug)]
+enum Told {
+    /// "If the value is `null`, then GitHub has started a background job to compute the mergeability."
+    Null,
+    Mergeable,
+    Conflict,
+    /// At another head, as of this time.
+    OtherHead(&'static str),
+    /// Merged into another base, as of this time.
+    OtherBase(&'static str),
+    Closed,
+    /// With this `Retry-After`.
+    Status(u16, Option<u32>),
+}
+
+/// The pull request at GitHub. From its REST documentation, "Get a pull request": "When you get, create, or edit a pull
+/// request, GitHub creates a merge commit to test whether the pull request can be automatically merged into the base
+/// branch." So a push makes none, and `refs/pull/N/merge` is of the head only once somebody asked.
+struct Pull {
+    /// The App has `pull_requests: read`.
+    granted: bool,
+    /// The last one is given again and again.
+    answers: Vec<Told>,
+    asked: usize,
+    made: bool,
+}
+
+impl Pull {
+    fn answer(&mut self, number: &str) -> (u16, Option<u32>, String) {
+        let told = self.answers[self.asked.min(self.answers.len() - 1)];
+        self.asked += 1;
+        let (mut head, mut state, mut mergeable) = ("c".repeat(40), "open", None);
+        let (mut updated, mut base) = ("2026-01-01T00:00:00Z", "main");
+        match told {
+            Told::Null => {}
+            Told::Mergeable => {
+                mergeable = Some(true);
+                self.made = true;
+            }
+            Told::Conflict => mergeable = Some(false),
+            Told::OtherHead(at) => (head, updated) = ("9".repeat(40), at),
+            Told::OtherBase(at) => {
+                (base, updated, mergeable) = ("release", at, Some(true));
+                self.made = true;
+            }
+            Told::Closed => state = "closed",
+            Told::Status(status, retry) => {
+                return (status, retry, r#"{"message":"Refused"}"#.to_owned());
+            }
+        }
+        let body = serde_json::json!({
+            "number": number.parse::<u64>().unwrap(), "state": state, "updated_at": updated,
+            "head": {"ref": "feature", "sha": head},
+            "base": {"ref": base, "sha": "d".repeat(40), "repo": {"id": 91}},
+            "mergeable": mergeable,
+            "merge_commit_sha": mergeable.unwrap_or(false).then(|| "e".repeat(40)),
+        });
+        (200, None, body.to_string())
+    }
+}
+
+/// A repository at GitHub, where the merge of a pull request can be fetched once GitHub made it.
+struct AtGithub {
+    inner: Arc<dyn Fetch>,
+    pull: Arc<std::sync::Mutex<Pull>>,
+}
+
+impl Fetch for AtGithub {
+    fn merge_at(
+        &self,
+        request: sentinel_intake::resolve::MergeRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        if !self.pull.lock().unwrap().made {
+            return Err(sentinel_git::Error::Merge);
+        }
+        self.inner.merge_at(request)
+    }
+
+    fn file_at(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        self.inner.file_at(request)
+    }
+
+    fn parent_file(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        self.inner.parent_file(request)
+    }
+
+    fn is_ancestor(&self, request: AncestryRequest<'_>) -> Result<bool, sentinel_git::Error> {
+        self.inner.is_ancestor(request)
+    }
+
+    fn changed(
+        &self,
+        request: sentinel_intake::resolve::ChangedRequest<'_>,
+    ) -> Result<Vec<String>, sentinel_git::Error> {
+        self.inner.changed(request)
+    }
+
+    fn overview(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<Option<sentinel_git::Overview>, sentinel_git::Error> {
+        self.inner.overview(request)
+    }
+
+    fn branches(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<sentinel_git::Branches, sentinel_git::Error> {
+        self.inner.branches(request)
+    }
+}
+
 struct GithubStub {
+    pull: Arc<std::sync::Mutex<Pull>>,
     addr: std::net::SocketAddr,
     stop: Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -1812,12 +1935,18 @@ impl GithubStub {
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pull = Arc::new(std::sync::Mutex::new(Pull {
+            granted: true,
+            answers: vec![Told::Mergeable],
+            asked: 0,
+            made: false,
+        }));
         let thread = {
-            let stop = Arc::clone(&stop);
+            let (stop, pull) = (Arc::clone(&stop), Arc::clone(&pull));
             std::thread::spawn(move || {
                 while !stop.load(std::sync::atomic::Ordering::Acquire) {
                     match listener.accept() {
-                        Ok((stream, _)) => serve_github(stream),
+                        Ok((stream, _)) => serve_github(stream, &pull),
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(10));
                         }
@@ -1827,6 +1956,7 @@ impl GithubStub {
             })
         };
         GithubStub {
+            pull,
             addr,
             stop,
             thread: Some(thread),
@@ -1835,6 +1965,15 @@ impl GithubStub {
 
     fn endpoint(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    fn answers(&self, answers: &[Told]) {
+        self.pull.lock().unwrap().answers = answers.to_vec();
+    }
+
+    /// How often it was asked for a pull request.
+    fn asked(&self) -> usize {
+        self.pull.lock().unwrap().asked
     }
 }
 
@@ -1847,7 +1986,7 @@ impl Drop for GithubStub {
     }
 }
 
-fn serve_github(mut stream: std::net::TcpStream) {
+fn serve_github(mut stream: std::net::TcpStream, pull: &std::sync::Mutex<Pull>) {
     use std::io::{Read, Write};
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut buffer = Vec::new();
@@ -1891,20 +2030,31 @@ fn serve_github(mut stream: std::net::TcpStream) {
     let expires = expires
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap();
+    let mut retry = None;
     let (status, body) = if request.starts_with("GET ") && request.contains("/app/installations/42")
     {
-        (
-            200,
-            "{\"id\":42,\"app_id\":1234,\"account\":{\"id\":73,\"login\":\"account\",\"type\":\"Organization\"},\"suspended_at\":null,\"permissions\":{\"contents\":\"read\",\"checks\":\"write\"}}"
-                .to_owned(),
-        )
+        let mut permissions = serde_json::json!({"contents": "read", "checks": "write"});
+        if pull.lock().unwrap().granted {
+            permissions["pull_requests"] = "read".into();
+        }
+        let installation = serde_json::json!({
+            "id": 42, "app_id": 1234, "suspended_at": null, "permissions": permissions,
+            "account": {"id": 73, "login": "account", "type": "Organization"},
+        });
+        (200, installation.to_string())
+    } else if let Some((_, number)) = request.split_once("/repositories/91/pulls/") {
+        let number = number.split(' ').next().unwrap();
+        let answer = pull.lock().unwrap().answer(number);
+        retry = answer.1;
+        (answer.0, answer.2)
     } else if request.starts_with("POST ") && request.contains("/access_tokens") {
-        (
-            201,
-            format!(
-                "{{\"token\":\"ghs_stub_token\",\"expires_at\":\"{expires}\",\"permissions\":{{\"contents\":\"read\",\"metadata\":\"read\"}}}}"
-            ),
-        )
+        let asked: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let mut permissions = asked["permissions"].clone();
+        permissions["metadata"] = "read".into();
+        let token = serde_json::json!({
+            "token": "ghs_stub_token", "expires_at": expires, "permissions": permissions,
+        });
+        (201, token.to_string())
     } else if request.starts_with("GET ") && request.contains("/repositories/91/activity?") {
         assert!(
             request.contains("ref=refs%2Fheads%2Fmain"),
@@ -1932,9 +2082,10 @@ fn serve_github(mut stream: std::net::TcpStream) {
     } else {
         (404, "{}".to_owned())
     };
+    let retry = retry.map_or_default(|s| format!("retry-after: {s}\r\n"));
     let _ = stream.write_all(
         format!(
-            "HTTP/1.1 {status} Ok\r\ncontent-length: {}\r\nconnection: close\r\ncontent-type: application/json\r\n\r\n{body}",
+            "HTTP/1.1 {status} Ok\r\n{retry}content-length: {}\r\nconnection: close\r\ncontent-type: application/json\r\n\r\n{body}",
             body.len()
         )
         .as_bytes(),
@@ -1958,7 +2109,10 @@ fn app_resolver(f: &Fixture, name: &str, fetch: Arc<dyn Fetch>) -> (Resolver, Gi
         Arc::clone(&f.store),
         None,
         sentinel_github::apps::Apps::only(sentinel_store::github_app::stand_in_id(), app),
-        fetch,
+        Arc::new(AtGithub {
+            inner: fetch,
+            pull: Arc::clone(&stub.pull),
+        }),
         Arc::new(sentinel_intake::GitLister),
         f.dir.path().join(format!("work-{name}")),
         Config {
@@ -2174,7 +2328,7 @@ fn a_pull_request_that_gets_another_base_is_built_again_on_that_base() {
 }
 
 #[test]
-fn a_fork_or_unmergeable_pull_request_is_refused_before_any_fetch() {
+fn a_fork_or_a_conflict_is_refused_before_any_fetch() {
     prerequisites();
     let f = fixture();
     let accepted = f.accept_pr("pr-fork", 999, Some(&"e".repeat(40)));
@@ -2182,36 +2336,190 @@ fn a_fork_or_unmergeable_pull_request_is_refused_before_any_fetch() {
     let (outcome, row) = f.resolve(accepted);
     assert_eq!(outcome, Outcome::Ignored("fork_pr"));
     assert_eq!(row.reason.as_deref(), Some("fork_pr"));
-    let (resolver, _stub) = app_resolver(&f, "pending", Arc::new(PendingMerge));
+    let (resolver, stub) = app_resolver(&f, "conflict", Arc::new(PendingMerge));
+    stub.answers(&[Told::Status(502, None), Told::Conflict]);
     let accepted = f.accept_pr("pr-unmergeable", GITHUB_REPO_ID, None);
     let _ = f.validate(accepted);
+    let (outcome, _) = f.resolve_with(&resolver, accepted);
+    assert_matches!(outcome, Outcome::Retried { detail: Some(met), .. } if met.contains("502"));
     let (outcome, row) = f.resolve_with(&resolver, accepted);
-    assert_matches!(
-        outcome,
-        Outcome::Retried {
-            reason: "merge_pending",
-            ..
-        }
-    );
-    assert_eq!(row.state, State::Ready);
-    loop {
-        let (outcome, row) = f.resolve_with(&resolver, accepted);
-        if !matches!(outcome, Outcome::Retried { .. }) {
-            assert_eq!(outcome, Outcome::Ignored("merge_unavailable"));
-            assert_eq!(row.state, State::Ignored);
-            assert_eq!(row.reason.as_deref(), Some("merge_unavailable"));
-            break;
-        }
-        assert!(
-            row.attempts <= intake::MAX_ATTEMPTS,
-            "the budget is bounded"
-        );
+    assert_eq!(outcome, Outcome::Ignored("merge_unavailable"));
+    assert_eq!(row.state, State::Ignored);
+    let said = f.check_of(accepted);
+    assert!(said.contains("resolve the conflict"), "{said}");
+    assert!(!said.contains("502"), "{said}");
+    assert_eq!((stub.asked(), f.runs()), (2, 0));
+}
+
+const PENDING: Outcome = Outcome::Retried {
+    reason: "merge_pending",
+    detail: None,
+    pause: None,
+};
+
+impl Fixture {
+    /// The summary of the check a delivery without a run left.
+    fn check_of(&self, id: DeliveryId) -> String {
+        let check = self
+            .store
+            .read(move |c| sentinel_store::checks::of_delivery(c, id))
+            .unwrap()
+            .expect("a check");
+        assert_eq!(check.conclusion.unwrap().as_str(), "action_required");
+        check.summary
     }
-    let runs: i64 = f
-        .store
-        .read(|c| Ok(c.query_row("SELECT count(*) FROM runs", [], |r| r.get(0))?))
-        .unwrap();
-    assert_eq!(runs, 0);
+
+    /// In how many milliseconds a delivery is looked at again.
+    fn rests(&self, id: DeliveryId) -> i64 {
+        let (tenant, repo) = (self.tenant, self.github_repo);
+        let records = self
+            .store
+            .read(move |c| intake::records(c, tenant, repo, 100))
+            .unwrap();
+        let record = records.iter().find(|r| r.delivery.id == id).unwrap();
+        record.next_attempt.unwrap().0 - UnixMillis::now().0
+    }
+}
+
+fn mergeable() -> Arc<FakeFetch> {
+    Arc::new(FakeFetch {
+        pipeline: pipeline("[pull_request]"),
+        merge: "e".repeat(40),
+        head: "c".repeat(40),
+        base: None,
+    })
+}
+
+#[test]
+fn a_pull_request_is_asked_for_until_github_has_merged_it() {
+    prerequisites();
+    let gone = Outcome::Ignored("superseded");
+    for (id, answers, waits, end) in [
+        (
+            "null-twice",
+            &[Told::Null, Told::Null, Told::Mergeable][..],
+            2,
+            None,
+        ),
+        // An answer from before the push that is being looked at, and one from after it.
+        (
+            "dated",
+            &[Told::OtherHead("2025-12-31T23:59:59Z"), Told::Mergeable],
+            1,
+            None,
+        ),
+        (
+            "dated-later",
+            &[Told::OtherHead("2026-01-01T00:00:01Z")],
+            0,
+            Some(&gone),
+        ),
+        (
+            "dated-base",
+            &[Told::OtherBase("2026-01-01T00:00:01Z")],
+            0,
+            Some(&gone),
+        ),
+        ("closed", &[Told::Closed], 0, Some(&gone)),
+    ] {
+        let f = fixture();
+        let (resolver, stub) = app_resolver(&f, id, mergeable());
+        stub.answers(answers);
+        let accepted = f.accept_pr(id, GITHUB_REPO_ID, None);
+        let _ = f.validate(accepted);
+        for _ in 0..waits {
+            assert_eq!(f.resolve_with(&resolver, accepted).0, PENDING, "{id}");
+        }
+        let (outcome, _) = f.resolve_with(&resolver, accepted);
+        match end {
+            Some(end) => assert_eq!(&outcome, end, "{id}"),
+            None => assert_matches!(outcome, Outcome::Dispatched { .. }, "{id}"),
+        }
+        assert_eq!(stub.asked(), waits + 1, "{id}");
+    }
+}
+
+#[test]
+fn a_merge_that_github_never_makes_is_not_called_a_conflict() {
+    prerequisites();
+    for (id, granted, answer, says) in [
+        ("null", true, Told::Null, "did not say in time"),
+        ("down", true, Told::Status(503, None), "status 503"),
+        (
+            "refused",
+            true,
+            Told::Status(403, None),
+            "Pull requests: read",
+        ),
+        ("lacking", false, Told::Null, "Pull requests: read"),
+    ] {
+        let f = fixture();
+        let (resolver, stub) = app_resolver(&f, id, mergeable());
+        stub.answers(&[answer]);
+        stub.pull.lock().unwrap().granted = granted;
+        let accepted = f.accept_pr(id, GITHUB_REPO_ID, None);
+        let _ = f.validate(accepted);
+        let mut rests = Vec::new();
+        let row = loop {
+            let (outcome, row) = f.resolve_with(&resolver, accepted);
+            if outcome == Outcome::Ignored("merge_unanswered") {
+                break row;
+            }
+            assert_matches!(
+                outcome,
+                Outcome::Retried {
+                    reason: "merge_pending",
+                    ..
+                },
+                "{id}"
+            );
+            rests.push(f.rests(accepted));
+        };
+        assert_eq!(row.reason.as_deref(), Some("merge_unanswered"));
+        assert!(rests.is_sorted() && rests.len() == 7, "{id}: {rests:?}");
+        let total: i64 = rests.iter().sum();
+        assert!((14 * 60_000..17 * 60_000).contains(&total), "{id}: {total}");
+        let said = f.check_of(accepted);
+        assert!(said.contains(says), "{id}: {said}");
+        assert!(!said.contains("conflict"), "{id}: {said}");
+        assert_eq!(stub.asked(), if granted { 8 } else { 0 }, "{id}");
+        assert_eq!(f.runs(), 0);
+    }
+}
+
+/// GitHub's "Rate limits for the REST API": "If the `retry-after` response header is present, you should not retry your
+/// request until after that many seconds has elapsed."
+#[test]
+fn a_rate_limit_is_waited_for_and_an_app_that_may_not_ask_still_finds_the_merge_by_git() {
+    prerequisites();
+    let f = fixture();
+    let (resolver, stub) = app_resolver(&f, "limited", mergeable());
+    stub.answers(&[Told::Status(403, Some(300)), Told::Mergeable]);
+    let accepted = f.accept_pr("limited", GITHUB_REPO_ID, None);
+    let _ = f.validate(accepted);
+    let (outcome, _) = f.resolve_with(&resolver, accepted);
+    assert_matches!(outcome, Outcome::Retried { detail: Some(met), .. } if met.contains("rate limited"));
+    let rests = f.rests(accepted);
+    assert!((290_000..=300_000).contains(&rests), "{rests}");
+    assert_matches!(
+        f.resolve_with(&resolver, accepted).0,
+        Outcome::Dispatched { .. }
+    );
+
+    let f = fixture();
+    let (resolver, stub) = app_resolver(&f, "lacking", mergeable());
+    {
+        let mut pull = stub.pull.lock().unwrap();
+        // Somebody looked at the pull request.
+        (pull.granted, pull.made) = (false, true);
+    }
+    let accepted = f.accept_pr("lacking", GITHUB_REPO_ID, None);
+    let _ = f.validate(accepted);
+    assert_matches!(
+        f.resolve_with(&resolver, accepted).0,
+        Outcome::Dispatched { .. }
+    );
+    assert_eq!(stub.asked(), 0);
 }
 
 #[test]
@@ -2275,13 +2583,14 @@ fn a_checks_requested_merge_group_dispatches_one_run_at_the_stated_commit() {
     let head = "e".repeat(40);
     let base = "d".repeat(40);
     let fetch = MergeFetch::new(pipeline("[merge_group, push]"));
-    let (resolver, _stub) = app_resolver(&f, "merge", Arc::clone(&fetch) as Arc<dyn Fetch>);
+    let (resolver, stub) = app_resolver(&f, "merge", Arc::clone(&fetch) as Arc<dyn Fetch>);
     let accepted = f.accept_merge_group("mg-1", "checks_requested", &head, &base);
     let _ = f.validate(accepted);
     let (outcome, row) = f.resolve_with(&resolver, accepted);
     let Outcome::Dispatched { run, .. } = outcome else {
         panic!("expected a merge-group dispatch, got {outcome:?}");
     };
+    assert_eq!(stub.asked(), 0, "the event names the commit");
     assert_eq!(
         fetch.seen(),
         vec![head.clone()],
