@@ -80,7 +80,10 @@ type plannedJob struct {
 	Image       string   `json:"image"`
 	CPUMillis   int64    `json:"cpu_millis"`
 	MemoryBytes int64    `json:"memory_bytes"`
-	Steps       []struct {
+	Services    []struct {
+		Name string `json:"name"`
+	} `json:"services"`
+	Steps []struct {
 		ID          string `json:"id"`
 		TimeoutSecs int64  `json:"timeout_secs"`
 	} `json:"steps"`

@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
 import type { RepositoryGrants } from "@/api/administration";
 import type { Fault } from "@/api/loaded";
-import type { BoundSource, Deliveries, Installations, PipelineState } from "@/api/sources";
+import type { BoundSource, Deliveries, Installations, PipelineState, Undelivered } from "@/api/sources";
+import type { GithubApp } from "@/api/types";
 import { WithRail } from "@/components/page/layouts";
 import { Problem, sentence } from "@/components/page/load";
 import { Note } from "@/components/page/note";
@@ -28,7 +29,7 @@ import { AccessTable, GiveAccess } from "./repository-access";
 import { settingsOf } from "./repository-links";
 import { SourceActions } from "./source-actions";
 import { WorkflowsHere } from "./workflows-here";
-import { every, refsSentence } from "./source-words";
+import { every, refsSentence, undeliveredBecause } from "./source-words";
 import { Soon } from "@/server/soon";
 
 /** Events shown. Older ones have their run in the list of runs. */
@@ -80,6 +81,7 @@ export async function RepositorySettings({ id, slug, name }: { id: string; slug:
         ) : null}
         {source ? (
           <Section title="Pushes and pull requests">
+            {admin && source.kind === "github" && !source.revoked ? <Soon fallback={null}>{() => NotArrived({ slug, name })}</Soon> : null}
             <Soon fallback={<TableSkeleton label="Reading what came" rows={5} columns={4} />}>{() => Arrived({ slug, name })}</Soon>
           </Section>
         ) : null}
@@ -291,6 +293,40 @@ async function Pipeline({ slug, name, platform }: { slug: string; name: string; 
 }
 
 const Said = ({ children }: { children: ReactNode }) => <p className="max-w-[72ch] px-(--gutter) pb-4 text-muted-foreground">{children}</p>;
+
+/** What only GitHub can tell: that it sends events and they do not get here. Says nothing where GitHub does not answer. */
+async function NotArrived({ slug, name }: { slug: string; name: string }) {
+  const found = await read<Undelivered>(`${repositoryPath(slug, name)}/undelivered`);
+  const last = found.ok ? found.value.undelivered : null;
+  if (!last) return null;
+  const app = await read<GithubApp>(`${tenantPath(slug)}/github/app`);
+  const { webhook_url: url = null, app: of = null } = app.ok ? app.value : {};
+  return (
+    <div id="undelivered" className="mb-4 flex items-start gap-2.5 border-y bg-warn-tint px-(--gutter) py-3 text-muted-foreground">
+      <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-warn" />
+      <div className="max-w-[96ch] min-w-0">
+        <p>
+          <strong className="font-medium text-foreground">GitHub could not deliver its last event</strong>
+          {last.at_ms ? (
+            <>
+              , <Ago ms={last.at_ms} />
+            </>
+          ) : null}
+          , so pushes start nothing. {undeliveredBecause(last.status, last.status_code)}
+        </p>
+        <p className="mt-1 break-words">
+          {url ? (
+            <>
+              It sends to <code className="font-mono text-xs text-foreground">{url}</code>.{" "}
+            </>
+          ) : null}
+          {last.status || last.status_code ? `It got: ${[last.status, last.status_code].filter(Boolean).join(", ")}. ` : null}
+          What was missed can be sent again{of ? <> in the settings of the App {of.name} on GitHub, under Advanced</> : null}.
+        </p>
+      </div>
+    </div>
+  );
+}
 
 async function Arrived({ slug, name }: { slug: string; name: string }) {
   const at = Date.now();
