@@ -1265,7 +1265,7 @@ impl Executor {
             let state = self.state();
             (
                 state.prepare_hold.clone(),
-                state.network,
+                state.network.clone(),
                 state.runtime.clone(),
                 state.exposed == Some(true),
             )
@@ -2329,16 +2329,8 @@ impl Inner {
         let policy = policy.ok_or_else(|| unusable("no policy"))?;
         let image = policy.image.as_ref().ok_or_else(|| unusable("no image"))?;
         match policy.sandbox {
-            Sandbox::Container => Plan::new(
-                &self.root,
-                self.worker,
-                lease,
-                image,
-                limits,
-                network,
-                &policy.guard,
-            )
-            .map(Sandboxed::Container),
+            Sandbox::Container => Plan::new(&self.root, self.worker, lease, image, limits, network)
+                .map(Sandboxed::Container),
             Sandbox::Microvm => {
                 let setup = setup.ok_or_else(|| unusable("no microVM setup"))?;
                 guest::Plan::new(
@@ -2637,7 +2629,7 @@ impl LinkExecutor for Executor {
         let cancel = Arc::new(AtomicBool::new(false));
         let planned = {
             let mut state = self.state();
-            let (network, setup) = (state.network, state.runtime.microvm.clone());
+            let (network, setup) = (state.network.clone(), state.runtime.microvm.clone());
             let draining = state.draining;
             match state.runners.get_mut(&lease) {
                 // Not held any more, or already spent: a second configuration starts nothing.

@@ -70,7 +70,7 @@ Until the machine is enrolled a failure costs nothing: the same command works ag
 
 ## Network of jobs
 
-Jobs have no network unless you allow it, and a pipeline that needs one asks for the label `egress` and waits until a worker has it. Allow it for code you trust: such a job reaches the internet and the networks of the machine ([jobs](jobs.md#network)).
+Jobs have no network unless you allow it, and a pipeline that needs one asks for the label `egress` and waits until a worker has it. Allow it for code you trust: such a job can send what it sees to the internet. It reaches neither the machine itself nor private networks ([jobs](jobs.md#network)).
 
 The command from the page carries the choice as `--job-network egress`, which whoever runs it as root can read and change. Without it there is none. The controller cannot change it later; the machine's owner can, at any time:
 
@@ -79,6 +79,20 @@ sudo sentinel-worker job-network egress --with-packages   # or none
 ```
 
 This restarts the worker, as an upgrade does, which [cuts off the jobs that run at that moment](#upgrade). If it then cannot run jobs, the old setting comes back. `egress` needs `ip`, `nft` and `pasta`; with `--with-packages` they are installed if they are missing. The same install command with another value also works on a machine that is a worker already.
+
+### Private networks
+
+Jobs with a network do not reach `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` and `100.64.0.0/10` (Tailscale), where other machines and the databases in Docker's networks are. If they need one, such as a registry in your own network, name it in `/etc/sentinel-worker/worker.toml` and restart the worker:
+
+```toml
+job_private_networks = ["10.20.0.0/16", "192.168.7.20/32"]
+```
+
+At most 16, each inside one of the four ranges and written with its first address; anything else stops the worker at its start. **Every job on this worker** can then reach them, whoever's it is. The addresses of the worker itself, the controller's port for workers and cloud metadata stay closed in any case. A worker that had `egress` before private networks were closed needs the line too, if its jobs use one.
+
+A job reaches no site on its own machine either, not even by its public name, because every address the machine holds is closed. A job that checks or triggers such a site belongs on a worker elsewhere, which also sees the site as the world does.
+
+Two things Sentinel cannot see. Some providers put a public address in front of the machine (1:1 NAT), and the machine itself holds only a private one. Where the provider's network leads such a connection back, a job reaches at the public address what the provider's firewall lets in, as any other machine on the internet does, except the controller's port for workers if the worker connects to it there. And the closed addresses are read when a job's container or microVM starts: one that the machine gets later, from a VPN for example, is open to that job until it ends, unless it is in a private network.
 
 ## What is on the machine
 
@@ -199,7 +213,7 @@ sudo sentinel-worker upgrade
 
 **Drain it first**, with *Drain* on the Workers page or `sentinel workers drain WORKER`, and wait until it has no job. New jobs wait or go to other workers. After the upgrade, choose *Take jobs again* or run `sentinel workers undrain WORKER`. An upgrade restarts the worker and cuts off the jobs that still run: those with [`repeatable: true`](pipeline-schema.md#running-again-after-a-fault-repeatable) run again, the others end as `infra_failed`.
 
-It downloads the controller's release over HTTPS, which also works when the two no longer understand each other on the link. A release that cannot run jobs is taken back by itself. `sudo sentinel-worker rollback` returns to the previous one.
+If jobs have the network and the machine lacks a program for it, the upgrade names the package and changes nothing. It downloads the controller's release over HTTPS, which also works when the two no longer understand each other on the link. A release that cannot run jobs is taken back by itself. `sudo sentinel-worker rollback` returns to the previous one.
 
 ## Remove
 

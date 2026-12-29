@@ -56,12 +56,12 @@ fn image() -> Image {
 }
 
 fn plan(root: &Path, image: &Image) -> Plan {
-    planned(root, image, Network::None, &net::Guard::default())
+    planned(root, image, Network::None)
 }
 
 const DISK_BYTES: u64 = 64 << 20;
 
-fn planned(root: &Path, image: &Image, network: Network, guard: &net::Guard) -> Plan {
+fn planned(root: &Path, image: &Image, network: Network) -> Plan {
     Plan::new(
         root,
         WorkerId::new(),
@@ -77,7 +77,6 @@ fn planned(root: &Path, image: &Image, network: Network, guard: &net::Guard) -> 
             lifetime_secs: 120,
         },
         network,
-        guard,
     )
     .expect("a runner sandbox is planned from a lease")
 }
@@ -330,22 +329,26 @@ fn results(plan: &Plan) -> std::collections::HashMap<String, String> {
 fn the_generated_rules_are_accepted_by_nft() {
     require_podman();
     let temp = tempfile::tempdir().unwrap();
-    let image = Image::parse(&format!("example.test/runner@sha256:{}", "0".repeat(64))).unwrap();
-    for link in [
-        Vec::new(),
-        vec![
-            "198.51.100.9:7443".parse().unwrap(),
-            "[2001:db8::1]:7443".parse().unwrap(),
-        ],
+    for (link, private) in [
+        (Vec::new(), Vec::new()),
+        (
+            vec![
+                "198.51.100.9:7443".parse().unwrap(),
+                "[2001:db8::1]:7443".parse().unwrap(),
+            ],
+            vec![
+                net::Net::private("10.0.0.0/8").unwrap(),
+                net::Net::private("10.20.0.0/16").unwrap(),
+            ],
+        ),
     ] {
-        let plan = planned(
-            temp.path(),
-            &image,
-            Network::Egress,
-            &net::Guard { link: link.into() },
-        );
-        plan.stage().unwrap();
-        let rules = plan.dir().join("egress.nft");
+        let guard = net::Guard {
+            link: link.into(),
+            private: private.into(),
+        };
+        let host = net::host_addresses().unwrap();
+        let rules = temp.path().join("rules.nft");
+        fs::write(&rules, net::Policy::new(&host, &guard).container_rules()).unwrap();
         let out = Command::new("podman")
             .args(["unshare", "unshare", "--net", "nft", "-c", "-f"])
             .arg(&rules)
@@ -396,8 +399,9 @@ fn a_granted_sandbox_reaches_github_and_nothing_of_the_host() {
     // A public address stands in for the controller's link: refused by address and port, and only that port.
     let guard = net::Guard {
         link: vec!["1.1.1.1:443".parse().unwrap()].into(),
+        ..Default::default()
     };
-    let found = results(&planned(temp.path(), &image.image, Network::Egress, &guard));
+    let found = results(&planned(temp.path(), &image.image, Network::Egress(guard)));
     let is = |what: &str| found.get(what).map(String::as_str);
     assert_eq!(is("dns"), Some("works"), "{found:?}");
     assert_eq!(is("github"), Some("open"), "{found:?}");
@@ -444,7 +448,6 @@ fn guest_setup() -> microvm::Setup {
         kernel: path("SENTINEL_GUEST_KERNEL"),
         agent: path("SENTINEL_AGENT"),
         snapshots: true,
-        guard: net::Guard::default(),
     }
 }
 
@@ -471,7 +474,6 @@ fn a_guest_runs_its_runner_once_and_leaves_nothing_behind() {
     let policy = Policy {
         image: Some(image.image.clone()),
         sandbox: Sandbox::Microvm,
-        ..Policy::default()
     };
     policy.prepare(temp.path(), WorkerId::new()).unwrap();
     assert_eq!(microvm::guest_images(temp.path()).len(), 1);
@@ -488,7 +490,7 @@ fn a_guest_runs_its_runner_once_and_leaves_nothing_behind() {
             disk_bytes: 1 << 30,
             lifetime_secs: 120,
         },
-        Network::Egress,
+        Network::Egress(net::Guard::default()),
     )
     .unwrap();
     let exit = plan.start(b"configuration", &AtomicBool::new(false), &|_| ());
@@ -572,7 +574,7 @@ exit 7
             disk_bytes: 8 << 30,
             lifetime_secs: 240,
         },
-        Network::Egress,
+        Network::Egress(net::Guard::default()),
     )
     .unwrap();
     let exit = plan.start(b"configuration", &AtomicBool::new(false), &|start| {

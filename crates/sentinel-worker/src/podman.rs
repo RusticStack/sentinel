@@ -4,7 +4,13 @@
 use std::{
     borrow::Cow,
     collections::HashMap,
+    fs::File,
+    io::{self, Seek as _, Write as _},
     mem::DropGuard,
+    os::{
+        fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
+        unix::process::CommandExt as _,
+    },
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -20,7 +26,9 @@ use sentinel_pipeline::run::StepCommand;
 use sentinel_protocol::agent::{HOST_NAME, HOSTS, container_args};
 
 use crate::{
-    Error, Result, process, pull_error,
+    Error, Result,
+    microvm::net,
+    process, pull_error,
     silence::Silence,
     step_agent::{self, End, Step, StepAgent},
     step_files::StepFiles,
@@ -926,25 +934,108 @@ pub fn pull_checked(
     }
 }
 
-/// A job container's network. `None` is loopback only. `Egress` is outbound through rootless pasta with the
-/// gateway-to-host mapping off, so the container cannot reach the worker host's loopback services; an
-/// operator grants it per worker (`job_network = "egress"`) for trusted code that fetches dependencies.
-/// Every other address the worker account can reach stays reachable, other hosts on its networks included. A microVM
-/// also refuses the host's own addresses and the controller's link ([`crate::microvm::net`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// A sandbox's network. `None` is loopback only. `Egress` is outbound, granted by the operator per worker
+/// (`job_network = "egress"`): the internet, and of private networks only those the guard names. The same refusals
+/// ([`net::Policy`]) hold in a container and in a microVM.
+#[derive(Clone, Debug, Default)]
 pub enum Network {
     #[default]
     None,
-    Egress,
+    Egress(net::Guard),
 }
 
 impl Network {
-    pub(crate) fn argument(self) -> &'static str {
+    pub fn is_egress(&self) -> bool {
+        matches!(self, Network::Egress(_))
+    }
+
+    /// What gives a container or a pod this network. With egress its resolver is a forwarder at an address of its own,
+    /// because the host's is usually one of the refused addresses, and it has no IPv6 at all, so a client falls back to
+    /// IPv4 at once instead of waiting on a drop. The refusals come from [`Network::confine`].
+    pub(crate) fn arguments(&self) -> Vec<String> {
         match self {
-            Network::None => "none",
-            Network::Egress => "pasta:--no-map-gw",
+            Network::None => vec!["--network".to_owned(), "none".to_owned()],
+            Network::Egress(_) => vec![
+                "--network".to_owned(),
+                format!("pasta:--no-map-gw,--ipv4-only,--dns-forward,{}", net::DNS),
+                "--dns".to_owned(),
+                net::DNS.to_string(),
+            ],
         }
     }
+
+    /// Loads the refusals of a container granted egress into the network namespace of `pid`, its first process. Whoever
+    /// starts one calls this before anything of the job runs in it, and gives the container up if it fails.
+    pub(crate) fn confine(&self, pid: Option<i32>, cancel: Option<&AtomicBool>) -> Result<()> {
+        let Network::Egress(guard) = self else {
+            return Ok(());
+        };
+        let failed = |why: &dyn std::fmt::Display| {
+            Error::Preparation(format!("the rules of the job's network: {why}"))
+        };
+        let pid = pid.ok_or_else(|| failed(&"the container's first process is not known"))?;
+        let host = net::host_addresses().map_err(|e| failed(&e))?;
+        let rules = net::Policy::new(&host, guard).container_rules();
+        let nft = nft_in(pid, rules.as_bytes()).map_err(|e| failed(&e))?;
+        let loaded = process::run_canceled(nft, deadline(CONTAINER_START_TIMEOUT), "nft", cancel)
+            .map_err(|e| match e {
+            Error::Io(ref e) if e.kind() == io::ErrorKind::NotFound => {
+                failed(&"nft is not installed on the worker")
+            }
+            e => e,
+        })?;
+        if !loaded.success() {
+            return Err(failed(&net::complaint(&loaded.stderr)));
+        }
+        Ok(())
+    }
+}
+
+/// `nft` with `rules` in the network namespace of `pid`. It joins the user namespace that owns the network by itself:
+/// `podman unshare` would do, and takes several times as long as nft.
+fn nft_in(pid: i32, rules: &[u8]) -> io::Result<Command> {
+    /// From linux/nsfs.h: the user namespace that owns a namespace.
+    const NS_GET_USERNS: libc::Ioctl = 0xb701;
+    const STDIN: libc::c_int = 0;
+
+    // Unbounded, unlike a pipe: a host can have any number of addresses.
+    // SAFETY: a plain call with a C string literal; the result is checked.
+    let fd = unsafe { libc::memfd_create(c"egress.nft".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just made and nothing else owns it.
+    let mut script = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    script.write_all(rules)?;
+    script.rewind()?;
+    let network = File::open(format!("/proc/{pid}/ns/net"))?;
+    let mut path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+    // Where distributions keep it, and an account's PATH often does not lead.
+    path.push(":/usr/sbin:/sbin");
+    let mut nft = Command::new("nft");
+    nft.args(["-f", "-"]).env_clear().env("PATH", path);
+    // SAFETY: only async-signal-safe calls between fork and exec, in a child that has one thread, as joining a user
+    // namespace demands. Both files live in the closure, so they are open until the command is dropped.
+    unsafe {
+        nft.pre_exec(move || {
+            let check = |rc: libc::c_int| match rc {
+                0.. => Ok(rc),
+                _ => Err(io::Error::last_os_error()),
+            };
+            let owner = check(libc::ioctl(network.as_raw_fd(), NS_GET_USERNS))?;
+            check(libc::setns(owner, libc::CLONE_NEWUSER))?;
+            check(libc::setns(network.as_raw_fd(), libc::CLONE_NEWNET))?;
+            check(libc::close(owner))?;
+            // The rights over the namespace survive the exec for its root only, and in a runner's this account is not
+            // root. Past libc, whose own call would look for the threads the parent has.
+            if libc::syscall(libc::SYS_setresuid, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            check(libc::dup2(script.as_raw_fd(), STDIN))?;
+            Ok(())
+        });
+    }
+    Ok(nft)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1332,8 +1423,8 @@ impl Container {
             .arg("--pids-limit")
             .arg(limits.pids.to_string())
             .args(match pod {
-                Some(pod) => ["--pod", pod],
-                None => ["--network", network.argument()],
+                Some(pod) => vec!["--pod".to_owned(), pod.to_owned()],
+                None => network.arguments(),
             })
             .args(["--hostname", HOST_NAME, "--no-hosts"])
             .args([
@@ -1408,6 +1499,10 @@ impl Container {
             )));
         }
         let (init_pid, cgroup) = started(&steps.pid_file(), &run.stdout).unzip();
+        // The agent does nothing before it is asked to, so no step runs without them. A pod's are there already.
+        if pod.is_none() {
+            network.confine(init_pid, Some(cancel)).map_err(undone)?;
+        }
         if let Some(pid) = init_pid {
             agent.watch(pid, cgroup.as_deref());
         }

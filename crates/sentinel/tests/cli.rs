@@ -427,6 +427,21 @@ mod linux {
                 "job_network = 'egress'\n[runner]\nimage = '{pinned}'"
             ));
             assert_eq!(code, Some(0), "{stderr}");
+            // What opens a private network has to be one, whole, and spelled as nothing else.
+            for (network, code) in [
+                ("10.20.0.0/16", 0),
+                ("10.20.0.1/16", 2),
+                ("8.8.8.0/24", 2),
+                ("0.0.0.0/0", 2),
+            ] {
+                for granted in ["none", "egress"] {
+                    let (got, stderr) = check(&format!(
+                        "job_network = '{granted}'\njob_private_networks = ['{network}']"
+                    ));
+                    assert_eq!(got, Some(code), "{network}: {stderr}");
+                    assert_eq!(code == 2, stderr.contains("job_private_networks must be"));
+                }
+            }
             // A runner's sandbox is one of two words, and a guest needs the kernel and agent it boots.
             let (code, stderr) = check(&format!(
                 "job_network = 'egress'\n[runner]\nimage = '{pinned}'\nsandbox = 'firecracker'"

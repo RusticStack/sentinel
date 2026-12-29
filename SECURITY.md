@@ -29,7 +29,7 @@ What a job prints, uploads or names is treated as hostile everywhere else: in th
 ## What does not
 
 - **A container is not a wall against an attacker.** It shares the kernel of the machine. Run code you do not trust in microVMs, or not at all. Pull requests from forks are not run.
-- **A worker with `job_network = "egress"` lets its jobs reach your network,** not only the internet. The worker's own loopback is closed to them; other hosts are not. Put a firewall around the worker's account. A microVM also cannot reach the worker's own addresses and cloud metadata.
+- **A worker with `job_network = "egress"` lets its jobs send anything they see to the internet.** The worker itself, private networks and cloud metadata are closed to them, except [networks you name](docs/workers.md#private-networks). Machines of yours at public addresses are open to a job as they are to everybody.
 - **Redaction is a net, not a guarantee.** Exact values and their common encodings are removed from logs. A job that transforms a secret can print it, and files it uploads are not searched.
 - **Sharing a worker pool shares machines,** and a job can tell that a machine has other work, though not whose ([what it can tell](docs/architecture.md#what-a-job-can-tell-about-its-neighbours)). Give an organization its own pool when that matters.
 - **An operator can read everything.** Sentinel separates organizations from each other, not from whoever runs it.
