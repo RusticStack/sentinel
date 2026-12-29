@@ -157,10 +157,12 @@ test.describe("as an administrator", () => {
     await page.getByRole("button", { name: "Change", exact: true }).click();
     const dialog = page.getByRole("dialog");
     await dialog.getByLabel("May build").fill("main, release/*, tags/v*");
+    await dialog.getByLabel("Jobs may write from").fill("none");
     await dialog.getByRole("button", { name: "Save" }).click();
     await expect(page.getByText("The source of app is changed.")).toBeVisible();
-    expect((await fake("changes"))[0].body).toEqual({ version: 3, allowed_refs: ["refs/heads/main", "refs/heads/release/*", "refs/tags/v*"], pipeline_path: ".sentinel.yml", polling: null });
+    expect((await fake("changes"))[0].body).toEqual({ version: 3, allowed_refs: ["refs/heads/main", "refs/heads/release/*", "refs/tags/v*"], pipeline_path: ".sentinel.yml", polling: null, write_refs: [] });
     await expect(page.getByText("main, release/*, tag v*")).toBeVisible();
+    await expect(page.getByText("Nowhere", { exact: true })).toBeVisible();
   });
 
   test("one that cannot be read says so, and a removed one stays readable", async ({ page }) => {
