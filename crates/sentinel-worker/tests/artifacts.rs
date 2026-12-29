@@ -556,11 +556,12 @@ fn required_artifacts_gate_the_verdict_optional_ones_do_not() {
         &sink,
     );
     // The job made no such file, which is its own failure and not the machine's.
-    assert!(
-        failure.as_ref().is_some_and(
-            |(class, why)| *class == FailureClass::ArtifactMissing && why.contains("must")
-        ),
-        "{failure:?}"
+    assert_eq!(
+        failure,
+        Some((
+            FailureClass::ArtifactMissing,
+            "required artifact `must` was not published: no file matches `missing/**`".to_owned()
+        ))
     );
 
     let must = [decl("must", &["present.txt"], ArtifactWhen::Always, true)];

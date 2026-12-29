@@ -199,7 +199,7 @@ async function linesOf(hash: string, attempt: AttemptId): Promise<{ from: Spot; 
 
 /** A step's own mark. While nothing has been reported about it, only that it runs is known. */
 const StepMark = ({ step, running }: { step: LogStep; running: boolean }) => (
-  <span className="flex w-3 shrink-0 justify-center">{step.outcome || running ? <StateGlyph state={step.outcome ?? "running"} size={12} label={step.outcome ? stateLabel(step.outcome) : "Running"} /> : <span className="size-1 rounded-full bg-trace" />}</span>
+  <span className="flex w-3 shrink-0 justify-center">{step.outcome || running ? <StateGlyph state={step.outcome ?? "running"} size={12} label={step.outcome ? stateLabel(step.outcome, step.allowed) : "Running"} /> : <span className="size-1 rounded-full bg-trace" />}</span>
 );
 
 /** Under the last line: whether there is more to come. */

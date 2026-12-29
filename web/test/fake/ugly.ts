@@ -39,6 +39,7 @@ export const UGLY = {
   workerLost: runId(212),
   unread: runId(213),
   manyFailures: runId(214),
+  noArtifact: runId(215),
 };
 export const LONG_TITLE =
   "Vollständige Wiederherstellungsübung für die Auftragsdatenbank mit Prüfsummenvergleich, Schlüsselwechsel und folgender Benachrichtigung aller Bereitschaftsgruppen, damit niemand im Januar noch einmal von Hand abgleichen muss, was die Maschine besser kann!!";
@@ -104,17 +105,19 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
       const made = job(n * 100 + i, name, outcome, created, marks, more);
       if (!made.attempt) return made;
       if (log) state.logs.set(made.attempt, log);
+      // No step failed: something else ended the job.
+      const after = reason?.step === null;
       const step = { index: 1, id: reason?.step?.id ?? "test", outcome: outcome === "timed_out" ? ("timed_out" as const) : ("failed" as const), exit_code: outcome === "timed_out" ? null : (reason?.step?.exit_code ?? 1), signal: null };
       if (reason) {
         const { step: _, ...rest } = reason;
-        state.reasons.set(made.attempt, { attempt: made.attempt, kind: "message", step, message: null, test: null, path: null, line: null, values: [], log_seq: log?.last() ?? null, log_line: log ? log.lineAt(log.last()) : null, end_line: log ? log.lineAt(log.last()) : null, no_network: null, group: `${n}-${i}`, ...rest });
+        state.reasons.set(made.attempt, { attempt: made.attempt, kind: "message", step: after ? null : step, message: null, test: null, path: null, line: null, values: [], log_seq: log?.last() ?? null, log_line: log ? log.lineAt(log.last()) : null, end_line: log ? log.lineAt(log.last()) : null, no_network: null, group: `${n}-${i}`, ...rest });
       }
       if (outcome === "failed" || outcome === "timed_out") {
         const known = state.failures.get(FAILED_ATTEMPT)!;
-        state.failures.set(made.attempt, { ...known, attempt: made.attempt, run: runId(n), job: made.id, authoritative: { current_attempt: true, job_state: outcome, failure_class: outcome }, failed_step: step, reports: [], tail: { frames: (log?.frames ?? []).slice(-3).map(({ seq, ...frame }) => ({ sequence: seq, ...frame })) } } satisfies Failure);
+        state.failures.set(made.attempt, { ...known, attempt: made.attempt, run: runId(n), job: made.id, authoritative: { current_attempt: true, job_state: outcome, failure_class: more?.failure_class ?? outcome }, failed_step: after ? null : step, reports: [], tail: { frames: (log?.frames ?? []).slice(-3).map(({ seq, ...frame }) => ({ sequence: seq, ...frame })) } } satisfies Failure);
       }
       if (made.terminal && outcome !== "infra_failed" && work !== undefined && end !== undefined) {
-        const bad = outcome !== "passed";
+        const bad = outcome !== "passed" && !after;
         state.steps.set(made.attempt, { attempt: made.attempt, present: true, timings_ns: { checkout: 2.1e9, image_pull: 0.4e9, steps: (end - work) * 1e9 }, image_present: true, guest_image: null, reuse: null, detail: null, steps: [
           { index: 0, id: "install", outcome: "passed", duration_ns: (end - work) * 0.1e9 },
           { index: 1, id: step.id, outcome: bad ? (outcome === "canceled" ? "signaled" : step.outcome) : "passed", ...(bad && step.exit_code !== null ? { exit_code: step.exit_code } : null), duration_ns: (end - work) * 0.9e9 },
@@ -194,6 +197,11 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
     marks: [0, 1 + i, 6 + i, 80 + i * 6],
     ...(i < 11 ? { log: long.log, reason: { step: { index: 1, id: "playwright", outcome: "failed", exit_code: 1, signal: null }, message: `expect(locator).toHaveText(expected) failed\nLocator: getByRole('status')\nTimeout: 5000ms`, test: `checkout › step ${i + 1}`, no_network: i === 4 ? "This job had no network. To give it one, let it run on a worker that allows it: runs_on: { labels: [egress] }" : null, path: `e2e/checkout-${i + 1}.spec.ts`, line: 88 + i, kind: "values" as const, values: [{ label: "Expected", value: "Paid" }, { label: "Received", value: i % 2 ? "Waiting for the bank" : "" }] } } : null),
   })));
+  // As the worker words it in `artifacts::required_missing`.
+  add(215, "repo_app", "failed", ago(75), push("main", "Build the installer in its own folder", "Mina Haddad"), 120, [
+    { name: "test", state: "passed", marks: [0, 0.4, 4, 60] },
+    { name: "package", state: "failed", marks: [0, 0.5, 5, 96], extra: { failure_class: "artifact_missing" }, reason: { step: null, message: "required artifact `installer` was not published: no file matches `dist/*.msi` or `dist/*.deb`", log_seq: null, log_line: null, end_line: null }, log: new GrowingLog().add(0, "Lockfile is up to date\n").add(1, "Built target/installer/sentinel.msi\n").add(2, "Done\n").finish() },
+  ]);
 
   state.logs.set(FAILED_ATTEMPT, long.log);
   Object.assign(state.reasons.get(FAILED_ATTEMPT)!, { log_seq: long.seq, log_line: long.line });

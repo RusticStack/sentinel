@@ -21,6 +21,8 @@ export interface LogStep {
   id: string;
   /** Known once the attempt has settled. */
   outcome?: string;
+  /** Of a failure that is allowed: how the step ended. */
+  allowed?: string;
   exit_code?: number;
   duration_ns?: number;
 }

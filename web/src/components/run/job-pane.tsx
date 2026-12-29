@@ -15,7 +15,7 @@ import { MenuButton, type MenuEntry } from "@/components/ui/menu-button";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { LogLook } from "@/features/logs/store";
 import { failureGroups } from "@/features/runs/failures";
-import { causeOf } from "@/features/runs/names";
+import { causeOf, endedAs } from "@/features/runs/said";
 import { clock } from "@/lib/format";
 import { jobHref } from "@/lib/routes";
 import { hasError, stateLabel } from "@/lib/states";
@@ -61,7 +61,7 @@ export function JobPane({ run, job, attempt, pipeline, opened, fault, onRetry, o
           )
         ) : (
           <span>
-            <StateWord state={job.state} /> <Took job={job} />
+            <StateWord state={job.state}>{stateLabel(job.state, endedAs(job))}</StateWord> <Took job={job} />
           </span>
         )}
         {job.earlier.length ? <Attempts run={run} job={job} attempt={attempt} /> : null}
