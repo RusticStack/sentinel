@@ -154,6 +154,8 @@ export interface Percentiles {
 
 export interface Sample {
   run: RunId;
+  /** The run's, counted in its repository. */
+  number: number;
   attempt: AttemptId;
   fence: number;
   created_ms: number;
@@ -180,6 +182,8 @@ export interface Durations {
 export interface ComparedAttempt {
   attempt: AttemptId;
   run: RunId;
+  /** The run's, counted in its repository. */
+  number: number;
   fence: number;
   created_ms: number;
   /** False until the attempt has reported its timings. */
@@ -222,6 +226,8 @@ export interface FlakyTests {
 
 export interface RepositoryMatch extends LogFrame {
   run: RunId;
+  /** The run's, counted in its repository. */
+  number: number;
   job: string;
   attempt: AttemptId;
 }
