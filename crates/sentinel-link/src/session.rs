@@ -37,6 +37,7 @@ mod serve;
 mod transport;
 
 pub use handoff::{EntryOpener, HandoffPlan};
+#[cfg(feature = "controller")]
 pub(crate) use link::disk_slack;
 pub use link::{
     BulkDialer, BulkLink, Executor, Link, LoadSource, Reporter, connect, host_id, host_id_from,

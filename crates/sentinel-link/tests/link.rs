@@ -916,7 +916,10 @@ fn queued_work_reaches_a_connected_worker_on_the_wake_and_completion_queues_depe
     eventually("abandoned", || {
         d.state(lint) == JobState::Terminal(Outcome::InfraFailed)
     });
-    assert_eq!(d.controller().stats().abandoned.load(Ordering::SeqCst), 1);
+    // Counted only after the change of state is stored.
+    eventually("abandon counted", || {
+        d.controller().stats().abandoned.load(Ordering::SeqCst) == 1
+    });
     recorder.release(lint_attempt);
 
     process.stop().unwrap();
