@@ -1224,7 +1224,8 @@ sudo ls /var/lib/sentinel-worker/workspaces""")
 
         writes = "for n in $(seq 16); do dd if=/dev/zero of=/{} bs=1M count=64 2>/dev/null || exit 1; done"
         # What `dd` read stays in its memory until somebody takes it from the pipe.
-        hold = "dd if=/dev/zero bs={}M count=1 2>/dev/null | {{ " + writes.format("var/tmp/w$((n%4))") + "; wc -c; }}"
+        # It grows while the files are written, and only its size says that nobody ended it.
+        hold = "[ $(dd if=/dev/zero bs={0}M count=1 2>/dev/null | {{ " + writes.format("var/tmp/w$((n%4))") + "; wc -c; }}) = $(({0}<<20)) ]"
         service = f"    services:\n      web: {{image: {image}/busybox:1, command: httpd -f -p 8080, ready: nc -z localhost 8080}}\n      other:\n        image: {image}/busybox:1\n        command: [sh, -c, {json.dumps(writes.format('var/w$((n%4))') + '; sleep 60')}]\n"
         work = [("container", 512, "", 87), ("container", 2048, "", 87), ("container", 2048, "", 97), ("container", 4096, "", 87), ("container", 1024, service, 87)]
         if "microvm" in self.kinds():
