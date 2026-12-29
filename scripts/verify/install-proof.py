@@ -799,6 +799,7 @@ services:
         # What the page sends.
         self.api.call("POST", "/api/v1/setup", {"token": token, "email": "owner@example.com", "password": PASSWORD, "registration": "invite-only",
                                                 "instance_name": "Example", "organization": "acme"})
+        self.set_up = int(self.server.ok("date +%s")) + 1
         self.show("setup from the page's own request", self.api.call("GET", "/api/v1/setup")["open"] is False, s.ok("sudo sentinel admin status"))
         self.lap("administrator and organization")
 
@@ -1020,7 +1021,7 @@ services:
         return self.server.ok("readlink /opt/sentinel/current").strip().rsplit("/", 1)[-1]
 
     def schema(self) -> str:
-        text = self.server.run("sudo runuser -u sentinel -- /opt/sentinel/current/bin/sentinel admin upgrade check --data-dir /var/lib/sentinel")[1]
+        text = self.server.run("sudo runuser -u sentinel-server -- /opt/sentinel/current/bin/sentinel admin upgrade check --data-dir /var/lib/sentinel")[1]
         return re.search(r'"schema":(\{[^}]*\})', text)[1]
 
     def intact(self, run: str) -> bool:
@@ -1067,7 +1068,9 @@ services:
             text = m.ok("sudo journalctl -b --no-pager -o short-iso --grep sentinel; sudo journalctl -b --no-pager -o short-iso -u 'sentinel*'")
             (self.record / f"{m.name}.journal").write_text(text)
             loud = m.run("sudo journalctl -b --no-pager -o cat -u 'sentinel*' | grep -E 'WARN|ERROR|\"level\":\"(warn|error)\"' | grep -v setup_required | tail -30; "
-                         "sudo journalctl -b --no-pager -o short-iso -p warning -u 'sentinel*' | tail -30")[1]
+                         "sudo journalctl -b --no-pager -o short-iso -p warning -u 'sentinel*' | tail -30; "
+                         # Intended until somebody has set the controller up, and not after that.
+                         f"sudo journalctl -b --no-pager -o short-iso --since @{self.set_up} -u 'sentinel*' | grep setup_required")[1]
             self.show(f"the journal of {m.name} after {self.args.idle} minutes without work has no warning", not loud.replace("-- No entries --", "").strip(), loud or "none")
 
     def weekly(self):
