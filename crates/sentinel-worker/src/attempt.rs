@@ -3,7 +3,7 @@
 //! so the controller knows every artifact's fate when the attempt ends.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -638,6 +638,7 @@ pub fn run(
         network: Some(job.network.is_egress()),
         ..AttemptSummary::default()
     };
+    let doing = Cell::new("making its workspace");
     let prepared = prepare(
         root,
         job,
@@ -646,7 +647,13 @@ pub fn run(
         cancel,
         &mut summary,
         remote.as_deref(),
-    );
+        &doing,
+    )
+    // What the system says alone leaves open what it was asked for.
+    .map_err(|error| match &error {
+        Error::Io(said) => Error::Preparation(format!("{}: {said}", doing.get())),
+        _ => error,
+    });
     // Judged once, before publication rewrites the carrier's stats, so the notice and the summary agree.
     let costly: Vec<Option<sentinel_cache::Costly>> = job
         .caches
@@ -973,6 +980,7 @@ fn failure_detail(why: &str, notes: &str) -> String {
 #[cfg(test)]
 static CHECKOUTS_STARTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+#[allow(clippy::too_many_arguments)]
 fn prepare(
     root: &Path,
     job: &mut Job,
@@ -981,6 +989,7 @@ fn prepare(
     cancel: &Cancel,
     summary: &mut AttemptSummary,
     remote: Option<&dyn sentinel_cache::remote::Remote>,
+    doing: &Cell<&'static str>,
 ) -> Result<Prepared> {
     let _preparing = podman::preparing();
     let compiled = job
@@ -1055,6 +1064,7 @@ fn prepare(
             lifetime_secs: timeout_secs.max(1),
         };
         let wanted = wanted_services(job)?;
+        doing.set("starting its services");
         if !wanted.is_empty() {
             let hosts = crate::services::hosts_mount(workspace.path(), &wanted)?;
             let setting = crate::services::Setting {
@@ -1073,6 +1083,7 @@ fn prepare(
             };
             services = Some((Services::start(setting, wanted)?, hosts));
         }
+        doing.set("checking out its source");
         let checkout_began = SystemTime::now();
         let spawned = std::thread::Builder::new()
             .name(format!("sentinel-checkout-{}", job.attempt))
@@ -1223,8 +1234,11 @@ fn prepare(
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Preparation("canceled".into()));
         }
-        checked_out.and(pulled)?;
+        checked_out?;
+        doing.set("fetching its image");
+        pulled?;
         services_pulled?;
+        doing.set("fetching the artifacts it takes");
         take_handoffs(job, report, workspace.path(), cancel)?;
         if services.is_some() && !matches!(isolation, Isolation::Container) {
             return Err(Error::Preparation(
@@ -1239,6 +1253,7 @@ fn prepare(
                 Arch::X86_64
             },
         };
+        doing.set("restoring its caches");
         // The result decision comes before a cache is restored or a container exists: a served result runs
         // nothing at all, and the job's own caches have nothing to feed it.
         match crate::reuse::prepare(root, job, workspace.path(), &image, isolation, platform)? {
@@ -1305,6 +1320,7 @@ fn prepare(
                 });
             }
         }
+        doing.set("making the files of its steps");
         let outputs = match isolation {
             _ if !exchanges_outputs => None,
             Isolation::Container => {
@@ -1336,6 +1352,7 @@ fn prepare(
             Some((services, _)) => Some(services.pod(cancel)?),
             None => None,
         };
+        doing.set("starting its sandbox");
         // A guest does not start in the store, and building its image first can take minutes.
         let turn = podman::turn(&store, cancel, &waits)?;
         let _turn = matches!(isolation, Isolation::Container).then_some(turn);
@@ -3302,6 +3319,7 @@ mod tests {
             &cancel,
             &mut summary,
             None,
+            &Cell::new(""),
         );
         assert!(prepared.is_err());
         assert!(
@@ -3313,6 +3331,28 @@ mod tests {
         );
         assert!(Workspace::leftovers(&root).unwrap().is_empty());
         assert!(!secret_root(&root).join(attempt.to_string()).exists());
+    }
+
+    #[test]
+    fn a_fault_of_the_machine_says_what_was_being_done() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("worker");
+        fs::write(&root, "").unwrap();
+        let (verdict, _) = run(
+            &root,
+            &mut job(spec()),
+            &Notes::default(),
+            Arc::new(NoOutput),
+            Arc::new(artifacts::NoSink),
+            &Cancel::default(),
+        );
+        let Verdict::Failed(FailureClass::Preparation, why) = verdict else {
+            panic!("{verdict:?}");
+        };
+        assert!(
+            why.starts_with("preparation: making its workspace: "),
+            "{why}"
+        );
     }
 
     #[test]

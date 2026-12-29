@@ -9,7 +9,10 @@ use sentinel_protocol::{
     error::{ApiError, ErrorCode},
     idempotency::{Fingerprint, IdempotencyKey},
 };
-use sentinel_store::{auth as authz, checks, idempotency, lookup, provenance, runs, status};
+use sentinel_store::{
+    Error as StoreError, auth as authz, checks, idempotency, lookup, provenance, runs, sources,
+    status,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -169,10 +172,7 @@ fn committed(
         .as_ref()
         .is_some_and(|repo| *repo != terms.remote)
     {
-        return Err(err(
-            ErrorCode::InvalidRequest,
-            "source.repo: not this repository's source; leave it out",
-        ));
+        return Err(another_source());
     }
     let ref_name = match (&wanted.ref_name, &default_branch) {
         (Some(name), _) if name.starts_with("refs/") => name.clone(),
@@ -189,13 +189,7 @@ fn committed(
         .iter()
         .any(|allowed| sentinel_protocol::source::ref_matches(allowed, &ref_name))
     {
-        return Err(refused(
-            "ref_not_allowed",
-            format!(
-                "{ref_name} is not a ref this repository builds; its source allows {}",
-                terms.allowed_refs.join(", ")
-            ),
-        ));
+        return Err(ref_not_allowed(&ref_name, terms));
     }
     let slot = crate::repositories::lookup(state, tenant)?;
     request.yield_handler();
@@ -251,6 +245,71 @@ fn committed(
         pipeline,
         binding,
     })
+}
+
+/// Where a run whose pipeline was sent along fetches its commit. What is wrong with the request is said only to somebody who
+/// may start runs of the repository; the run is judged again when it is made.
+fn sent_remote(
+    state: &State,
+    who: &auth::Identity,
+    (slug, name): (&str, &str),
+    wanted: &SourceBody,
+) -> Result<String, ApiError> {
+    let source = state
+        .store
+        .read(|c| {
+            let tenant = authz::member_tenant_by_slug(c, who.principal, slug)?;
+            let repo = lookup::repo_by_name(c, tenant, name)?;
+            authz::require_repo(c, who.principal, repo, Permissions::RUN)?;
+            match sources::load_metadata(c, repo) {
+                Ok(source) => Ok(Some(source)),
+                Err(StoreError::NotFound) => Ok(None),
+                Err(error) => Err(error),
+            }
+        })
+        .map_err(store_error)?;
+    match (source, &wanted.repo) {
+        (Some(source), repo) => {
+            let own = &source.binding.remote;
+            if repo
+                .as_ref()
+                .is_some_and(|repo| repo != own && !source.former.contains(repo))
+            {
+                return Err(another_source());
+            }
+            if let Some(name) = &wanted.ref_name
+                && !source.binding.allows(name)
+            {
+                return Err(ref_not_allowed(name, &source.binding));
+            }
+            Ok(own.clone())
+        }
+        (None, Some(repo)) if repo.contains("://") || sources::manual_remote_allowed(repo) => {
+            Ok(repo.clone())
+        }
+        (None, _) => Err(err(
+            ErrorCode::InvalidRequest,
+            "source.repo: this repository has no source of its own; name a whole address, such as \
+             https://git.example.com/team/app.git",
+        )),
+    }
+}
+
+fn another_source() -> ApiError {
+    err(
+        ErrorCode::InvalidRequest,
+        "source.repo: not this repository's source; leave it out",
+    )
+}
+
+fn ref_not_allowed(name: &str, terms: &sentinel_protocol::source::Binding) -> ApiError {
+    crate::repositories::conflict(
+        "ref_not_allowed",
+        format!(
+            "{name} is not a ref this repository builds; its source allows {}",
+            terms.allowed_refs.join(", ")
+        ),
+    )
 }
 
 /// Refuses a run whose jobs would not get the GitHub token they declare, before it exists and in the same words.
@@ -460,13 +519,14 @@ pub(super) fn dispatch_run(state: &State, request: &mut Request, slug: &str, nam
             Some(&from.ref_name),
         ),
         None => {
-            let (Some(repo), Some(sha)) = (&dispatch.source.repo, &dispatch.source.sha) else {
-                return Err(err(
+            let sha = dispatch.source.sha.as_ref().ok_or_else(|| {
+                err(
                     ErrorCode::InvalidRequest,
-                    "source: a pipeline that is sent along needs `repo` and `sha`",
-                ));
-            };
-            PinnedSource::new(repo, sha, dispatch.source.ref_name.as_deref())
+                    "source.sha: a pipeline that is sent along needs the commit it runs at",
+                )
+            })?;
+            let repo = sent_remote(state, &who, (slug, name), &dispatch.source)?;
+            PinnedSource::new(&repo, sha, dispatch.source.ref_name.as_deref())
         }
     }
     .map_err(|e| err(ErrorCode::InvalidRequest, format!("source: {e:?}")))?;
