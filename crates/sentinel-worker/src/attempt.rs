@@ -16,7 +16,7 @@ use std::{
 use sentinel_cache::Beside;
 use sentinel_core::{AttemptId, Event, FailureClass, Fence, WorkerId};
 use sentinel_link::session::JobContext;
-use sentinel_pipeline::{RunSpec, compile::CompiledJob, expr::EvalError};
+use sentinel_pipeline::{RunSpec, compile::CompiledJob, expr::EvalError, run::render_variables};
 use sentinel_protocol::{
     cache::Class,
     logs::Stream,
@@ -36,6 +36,7 @@ use crate::{
     context::WorkerContext,
     host::Isolation,
     images::Images,
+    job_token::JobToken,
     microvm,
     outputs::Unread,
     podman::{self, Container, DEFAULT_PIDS_LIMIT, Limits},
@@ -230,10 +231,11 @@ fn take_handoffs(job: &Job, report: &dyn Report, workspace: &Path, cancel: &Canc
     Ok(())
 }
 
-/// Whether the attempt needs an output directory: a step of its job declares an output, the job re-exports one, or
-/// a job it needs published outputs for it to read.
+/// Whether the attempt needs an output directory: a step of its job declares an output, the job re-exports one, a job
+/// it needs published outputs for it to read, or a variable takes its value from the run.
 fn declares_outputs(compiled: &CompiledJob, reads_dependencies: bool) -> bool {
     reads_dependencies
+        || compiled.spec.reads_run_values()
         || !compiled.spec.outputs.is_empty()
         || compiled
             .spec
@@ -315,7 +317,7 @@ pub(crate) fn push_export(out: &mut Vec<u8>, name: &str, value: &[u8]) {
     out.push(b'\n');
 }
 
-fn write_export(file: &mut std::fs::File, name: &str, value: &[u8]) -> Result<()> {
+pub(crate) fn write_export(file: &mut std::fs::File, name: &str, value: &[u8]) -> Result<()> {
     let mut line = Vec::with_capacity(name.len() + value.len() + 12);
     push_export(&mut line, name, value);
     let written = file.write_all(&line);
@@ -376,6 +378,7 @@ fn materialize_step_secrets(
     directory: &SecretDirectory,
     bundle: &sentinel_protocol::secrets::DeliveryBundle,
     step: usize,
+    token: Option<&JobToken>,
 ) -> Result<StepSecrets> {
     use sentinel_protocol::secrets::TargetKind;
     let mut cleanup = StepSecrets {
@@ -385,7 +388,8 @@ fn materialize_step_secrets(
     };
     let mut has_env = false;
     for target in &bundle.targets {
-        if target.step as usize == step && matches!(target.target, TargetKind::Environment) {
+        let mine = target.step as usize == step && target.target == TargetKind::Environment;
+        if mine || target.target == TargetKind::Token {
             has_env = true;
             break;
         }
@@ -399,7 +403,7 @@ fn materialize_step_secrets(
         None => None,
     };
     for target in &bundle.targets {
-        if target.step as usize != step {
+        if target.step as usize != step && target.target != TargetKind::Token {
             continue;
         }
         let value = bundle
@@ -445,6 +449,12 @@ fn materialize_step_secrets(
                 }
                 cleanup.files.push(path.clone());
                 create_mounted_file(&path)?.write_all(value)?;
+            }
+            TargetKind::Token => {
+                let (Some(file), Some(token)) = (env_file.as_mut(), token) else {
+                    return Err(Error::Preparation("job token".into()));
+                };
+                token.write(file, value)?;
             }
             TargetKind::RegistryAuth => continue,
         }
@@ -868,6 +878,7 @@ fn prepare(
         }
     };
     let exchanges_outputs = declares_outputs(compiled, !job.context.outputs.is_empty());
+    let has_token = !compiled.spec.permissions.is_empty();
     let mut served: Option<sentinel_protocol::summary::ReuseRecord> = None;
     let mut checkout: Option<Checkout> = None;
     let outcome: Result<Option<(Sandbox, Option<OutputExchange>)>> = (|| {
@@ -934,6 +945,9 @@ fn prepare(
                             &lease,
                             deadline.saturating_duration_since(Instant::now()),
                         )?;
+                        if has_token {
+                            crate::job_token::name_origin(&path, &source.repo)?;
+                        }
                         for extra in &extras {
                             let index = extra.index as usize;
                             // The controller numbers its frames from 1: 0 is the run's own checkout.
@@ -1052,7 +1066,8 @@ fn prepare(
         for target in &job.secret_bundle.targets {
             match target.target {
                 sentinel_protocol::secrets::TargetKind::File { .. } => files = true,
-                sentinel_protocol::secrets::TargetKind::Environment => env = true,
+                sentinel_protocol::secrets::TargetKind::Environment
+                | sentinel_protocol::secrets::TargetKind::Token => env = true,
                 sentinel_protocol::secrets::TargetKind::RegistryAuth => {}
             }
         }
@@ -1369,11 +1384,16 @@ fn execute(
 ) -> Verdict {
     // What every later step is given, by environment variable: the outputs of the jobs this one needs, then those
     // of its own steps as they pass.
-    let mut exported: Vec<(String, String)> = job
+    let mut exported: Vec<(String, Option<String>)> = job
         .context
         .outputs
         .iter()
-        .map(|(from, name, value)| (crate::outputs::env_name(Some(from), name), value.clone()))
+        .map(|(from, name, value)| {
+            (
+                crate::outputs::env_name(Some(from), name),
+                Some(value.clone()),
+            )
+        })
         .collect();
     // What this job's own steps wrote, by the name they declared.
     let mut own: Vec<(String, String)> = Vec::new();
@@ -1396,6 +1416,10 @@ fn execute(
     }
     let compiled = &job.spec.pipeline.jobs[job.job_index].spec;
     let job_deadline = Instant::now() + Duration::from_secs(compiled.timeout_secs.max(1));
+    let token = match JobToken::of(&job.spec.source.repo, &compiled.permissions) {
+        Ok(token) => token,
+        Err(error) => return Verdict::Failed(FailureClass::Preparation, error.to_string()),
+    };
     // A VM works on its own copy of the workspace: before `hash_files` reads one, bring back what the steps
     // that already ran changed there. Nothing ran before the first step, and a container shares the directory.
     let ran = AtomicBool::new(false);
@@ -1494,10 +1518,20 @@ fn execute(
             ));
             continue;
         };
+        // Rendered for every step, as a condition is: the text must be this step's own, whatever ran before it.
+        let mut sourced = match render_variables(&command.values, &context) {
+            Ok(values) => values,
+            Err(e) => {
+                summary.steps.push(record);
+                failure = Some((FailureClass::Preparation, format!("step {index} {e}")));
+                continue;
+            }
+        };
+        sourced.extend_from_slice(&exported);
         // The values the step reads and the file it writes are put in place before it starts, so a step never sees
         // what a step that has not run wrote.
         if let Some(exchange) = exchange
-            && let Err(e) = exchange.prepare(container, &exported)
+            && let Err(e) = exchange.prepare(container, &sourced)
         {
             summary.steps.push(record);
             failure = Some((
@@ -1510,7 +1544,7 @@ fn execute(
         command.timeout_secs = command.timeout_secs.min(remaining.as_secs().max(1));
         let started = Instant::now();
         let secret_step = !command.secrets.is_empty() || !command.secret_files.is_empty();
-        let step_secrets = if !secret_step {
+        let step_secrets = if !secret_step && token.is_none() {
             None
         } else {
             let Some(directory) = secret_directory else {
@@ -1521,14 +1555,15 @@ fn execute(
                 ));
                 continue;
             };
-            // Clear strays before materializing secrets: no earlier process may watch them.
-            if let Err(e) = container.clear_strays() {
+            // Clear strays before materializing secrets: no earlier process may watch them. The token is every step's, so
+            // for it alone what an earlier step left running stays.
+            if secret_step && let Err(e) = container.clear_strays() {
                 record.outcome = StepOutcome::Runtime;
                 summary.steps.push(record);
                 failure = Some((FailureClass::Runtime, format!("step {index}: {e}")));
                 continue;
             }
-            match materialize_step_secrets(directory, &job.secret_bundle, index) {
+            match materialize_step_secrets(directory, &job.secret_bundle, index, token.as_ref()) {
                 // A VM has file systems of its own: the step's secrets go in now and come out after it.
                 Ok(paths) => match container.deliver_secrets(&[
                     (&directory.files_dir, SECRET_FILES_MOUNT),
@@ -1556,7 +1591,7 @@ fn execute(
             }
         };
         let secret_env = step_secrets.as_ref().is_some_and(|s| s.env_file.is_some());
-        let values = exchange.is_some() && !exported.is_empty();
+        let values = exchange.is_some() && !sourced.is_empty();
         if secret_env || values {
             command.argv = wrap_with_env(
                 std::mem::take(&mut command.argv),
@@ -1580,7 +1615,7 @@ fn execute(
             Ok(())
         };
         // Taken out of the guest even when the step timed out; a canceled attempt's VM is going anyway.
-        let retracted = if secret_step && !cancel.load(Ordering::Acquire) {
+        let retracted = if step_secrets.is_some() && !cancel.load(Ordering::Acquire) {
             container.retract_secrets()
         } else {
             Ok(())
@@ -1709,7 +1744,7 @@ fn execute(
                             ));
                             break;
                         }
-                        exported.push((crate::outputs::env_name(None, &name), value.clone()));
+                        exported.push((crate::outputs::env_name(None, &name), Some(value.clone())));
                         own.push((name, value));
                     }
                 }
@@ -1767,7 +1802,17 @@ fn execute(
         .collect();
     summary.finalizer = finalize_step(
         job,
-        |command| container.exec(command, &extra),
+        |command| {
+            let values = render_variables(&command.values, &context)
+                .map_err(|e| Error::Preparation(e.to_string()))?;
+            if let Some(exchange) = exchange
+                && !values.is_empty()
+            {
+                exchange.prepare(container, &values)?;
+                command.argv = wrap_with_env(std::mem::take(&mut command.argv), None, true);
+            }
+            container.exec(command, &extra)
+        },
         cancel,
         job_deadline,
     );
@@ -1782,7 +1827,7 @@ fn execute(
 /// the job's cancellation ends on the worker's own authoritative path and nothing here can extend it.
 fn finalize_step(
     job: &Job,
-    run: impl FnOnce(&sentinel_pipeline::run::StepCommand) -> Result<podman::Exit>,
+    run: impl FnOnce(&mut sentinel_pipeline::run::StepCommand) -> Result<podman::Exit>,
     cancel: &Cancel,
     job_deadline: Instant,
 ) -> Option<sentinel_protocol::summary::FinalizerRecord> {
@@ -1814,7 +1859,7 @@ fn finalize_step(
         .min(remaining.as_secs().max(1))
         .min(sentinel_pipeline::schema::MAX_FINALIZE_SECS);
     let started = Instant::now();
-    let exit = run(&command);
+    let exit = run(&mut command);
     let duration_ns = ns(started);
     Some(match exit {
         Err(error) => record(
@@ -2275,7 +2320,7 @@ mod tests {
     use std::{fs, sync::Mutex};
 
     use sentinel_core::{JobId, RepoId, RunId};
-    use sentinel_link::session::EventContext;
+    use sentinel_pipeline::EventValues;
     use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
     use sentinel_protocol::cache::Trust;
 
@@ -2316,7 +2361,7 @@ mod tests {
                 },
             ],
         };
-        let paths = materialize_step_secrets(&directory, &bundle, 0).unwrap();
+        let paths = materialize_step_secrets(&directory, &bundle, 0, None).unwrap();
         let env = paths.env_file.as_ref().unwrap().clone();
         let cert = directory.files_dir.join("tls/client.pem");
         assert!(env.starts_with(secret_root(&root)));
@@ -2375,7 +2420,7 @@ mod tests {
                 },
             ],
         };
-        let paths = materialize_step_secrets(&directory, &bundle, 3).unwrap();
+        let paths = materialize_step_secrets(&directory, &bundle, 3, None).unwrap();
         let env = paths.env_file.clone().unwrap();
         let argv = wrap_with_env(
             vec![
@@ -2500,12 +2545,11 @@ mod tests {
                 job: JobId::new(),
                 job_name: "main".into(),
                 sha: "a".repeat(40),
-                event: EventContext {
+                event: EventValues {
                     name: "push".into(),
                     ref_name: "main".into(),
-                    base_ref: None,
-                    pr_number: None,
                     key: "k".into(),
+                    ..Default::default()
                 },
                 cancelled: false,
                 needs: Vec::new(),

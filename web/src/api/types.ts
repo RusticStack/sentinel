@@ -179,6 +179,8 @@ export interface Job {
   state: JobState;
   terminal: boolean;
   failure_class: string | null;
+  /** Of a skipped job: nothing changed that it is about, its `if` was false, a job it needs did not pass, or the run was canceled. */
+  skip_reason: "paths" | "condition" | "dependency" | "canceled" | null;
   cancel_requested: boolean;
   /** The current attempt; a re-run replaces it and raises `fence`. */
   attempt: AttemptId | null;

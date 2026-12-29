@@ -80,13 +80,24 @@ The App can be created anyway. Checks, source access and sign-in work, because t
 
 Events: `push`, `pull_request`, `check_run`, `check_suite`, `repository`, `organization`, `membership`, `member`, `team`, `workflow_job`. GitHub sends `installation` and `installation_repositories` to every App.
 
-None of these lets Sentinel change a repository's files. Three features need more. Add the permission in the App's settings on GitHub; the owner of each installation is then asked to accept it, and until they do everything else keeps working.
+None of these lets Sentinel or a job change a repository's files. Four features need more. Add the permission in the App's settings on GitHub; the owner of each installation is then asked to accept it, and until they do everything else keeps working.
 
 | Feature | Add |
 |---|---|
 | Runs for a [merge queue](intake.md#merge-groups) | `merge_queues` read, and the event `merge_group` |
 | [First pipeline](sources.md#the-first-pipeline) as a pull request | `contents` write, `pull_requests` write |
 | [Runner label change](#the-runner-label-pull-request) as a pull request | the same two, and `workflows` write |
+| [Jobs that write to GitHub](#let-jobs-write) | what the jobs declare |
+
+## Let jobs write
+
+A job can ask for a [GitHub token](pipeline-schema.md#github-token-permissions), but never for more than the App has. Choose *Jobs may publish to GitHub* when you create the App, and it asks for `contents`, `issues`, `packages` and `pull_requests` write from the start. For an App that exists:
+
+1. Its owner opens the App's settings on GitHub, *Permissions & events*, and sets the permission.
+2. The owner of each account it is installed on accepts the change, in the installation's settings on GitHub.
+3. Push again. Until then the pipeline is refused with `app_permission`, and the check has the link.
+
+This alone gives no job anything: a job has to declare the permission, and may write only [from the refs you allow](sources.md#where-jobs-may-write). Whoever can push to such a ref can use the token, so protect it. Each token is for one repository, is sealed in the database while its job runs, and is revoked when the job ends. If GitHub does not answer then, it is asked again until the token's hour is over.
 
 ## Runner mode permissions
 
@@ -103,7 +114,7 @@ When a permission is withdrawn on GitHub, the next queued job is refused with `r
 
 Moving a repository's GitHub Actions jobs to Sentinel's runners changes their `runs-on` labels, in one pull request on the branch `sentinel/runner-labels` ([workflow analysis](runner-mode.md#move-the-jobs)). Without the write permissions above you still see the change and can commit it by hand.
 
-A token made for a pull request is good for that one repository. All other tokens stay as narrow as their use: reading source code uses `contents: read`.
+A token made for a pull request or a job is good for that one repository. All other tokens stay as narrow as their use: reading source code uses `contents: read`.
 
 ## What is stored where
 
@@ -148,7 +159,7 @@ Paths are under `/api/v1`. All need a browser session, not an API credential; a 
 | Route | Body | Answer |
 |---|---|---|
 | `GET /tenants/{slug}/github/app` | | Member: `{app: {id, github_id, slug, name, html_url, owner, shared, usable}, public_url, webhook_url, sign_in_url, webhook_reachable, reason, can_create, create_refusal, install_url}`, `app` null when there is none. Only an administrator sees the three addresses and `create_refusal` (`configured`, `no_public_url`, `public_url_has_path`, `no_master_key`, `forbidden`). `shared` means that every organization that shares the App sees its name and owner |
-| `POST /tenants/{slug}/github/app/manifest` | `{"owner": {"kind": "organization", "login"}}` or `{"owner": {"kind": "user"}}`, optional `public` (default no), `reason` | `{action_url, manifest, state, expires_ms}`. The page posts a form with the field `manifest` to `action_url` |
+| `POST /tenants/{slug}/github/app/manifest` | `{"owner": {"kind": "organization", "login"}}` or `{"owner": {"kind": "user"}}`, optional `public` and `jobs_write` (default no), `reason` | `{action_url, manifest, state, expires_ms}`. The page posts a form with the field `manifest` to `action_url` |
 | `DELETE /tenants/{slug}/github/app` | optional `{reason}` | `{removed, html_url}`: the organization's own App only |
 | `POST /tenants/{slug}/github/app/sign-in-address` | optional `{reason}` | Another [sign-in address](accounts.md#sign-in) for the organization's own App; the answer is as for `GET` |
 | `GET\|DELETE /github/app`, `POST /github/app/manifest` | as above, `public` by default | The same for the shared App. Platform administrators |

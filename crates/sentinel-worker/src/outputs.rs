@@ -169,11 +169,18 @@ pub fn env_name(from: Option<&str>, name: &str) -> String {
     out
 }
 
-/// The script a step sources to see the outputs its earlier steps wrote, for both shells. Values are quoted with
-/// single quotes, so a value holding a quote, `$`, a backtick or a newline cannot run anything.
-pub fn script(values: &[(String, String)]) -> Vec<u8> {
+/// The script a step sources to see the outputs of the steps and jobs before it and the variables its run decides, for
+/// both shells. Values are quoted with single quotes, so a value holding a quote, `$`, a backtick or a newline cannot
+/// run anything. One without a value is unset, because the image may bring a variable of that name.
+pub fn script(values: &[(String, Option<String>)]) -> Vec<u8> {
     let mut out = Vec::with_capacity(values.len() * 64);
     for (env, value) in values {
+        let Some(value) = value else {
+            out.extend_from_slice(b"unset ");
+            out.extend_from_slice(env.as_bytes());
+            out.push(b'\n');
+            continue;
+        };
         out.extend_from_slice(b"export ");
         out.extend_from_slice(env.as_bytes());
         out.extend_from_slice(b"='");
@@ -265,9 +272,13 @@ mod tests {
     #[test]
     fn the_values_script_quotes_a_value_that_would_otherwise_run() {
         let script = script(&[
-            (env_name(None, "version"), "1.4.0".to_owned()),
-            (env_name(None, "notes"), "it's $(rm -rf /) `x`".to_owned()),
-            (env_name(Some("build"), "sha"), "abc".to_owned()),
+            (env_name(None, "version"), Some("1.4.0".to_owned())),
+            (
+                env_name(None, "notes"),
+                Some("it's $(rm -rf /) `x`".to_owned()),
+            ),
+            (env_name(Some("build"), "sha"), Some("abc".to_owned())),
+            ("TAG".to_owned(), None),
         ]);
         let text = String::from_utf8(script).unwrap();
         assert_eq!(
@@ -275,7 +286,8 @@ mod tests {
             concat!(
                 "export SENTINEL_OUTPUT_VERSION='1.4.0'\n",
                 "export SENTINEL_OUTPUT_NOTES='it'\\''s $(rm -rf /) `x`'\n",
-                "export SENTINEL_OUTPUT_BUILD_SHA='abc'\n"
+                "export SENTINEL_OUTPUT_BUILD_SHA='abc'\n",
+                "unset TAG\n"
             )
         );
     }

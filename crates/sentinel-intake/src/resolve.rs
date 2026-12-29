@@ -108,6 +108,19 @@ pub struct AncestryRequest<'a> {
     pub budget: Duration,
 }
 
+#[derive(Clone, Copy)]
+pub struct ChangedRequest<'a> {
+    /// Where `commit` was read.
+    pub work: &'a std::path::Path,
+    pub remote: &'a str,
+    pub access: Option<&'a sentinel_protocol::source::Access>,
+    /// `None`: the first parent of `commit`.
+    pub base: Option<&'a str>,
+    pub commit: &'a str,
+    pub max_files: usize,
+    pub budget: Duration,
+}
+
 pub trait Fetch: Send + Sync {
     fn file_at(
         &self,
@@ -118,6 +131,11 @@ pub trait Fetch: Send + Sync {
         request: MergeRequest<'_>,
     ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error>;
     fn is_ancestor(&self, request: AncestryRequest<'_>) -> Result<bool, sentinel_git::Error>;
+    /// An error means that nobody knows what changed, never that nothing did.
+    fn changed(&self, request: ChangedRequest<'_>) -> Result<Vec<String>, sentinel_git::Error> {
+        let _ = request;
+        Err(sentinel_git::Error::UnsupportedPlatform)
+    }
     /// The default branch as it is now; `sha` of the request is not read.
     fn overview(
         &self,
@@ -176,6 +194,18 @@ impl Fetch for GitFetch {
         )
     }
 
+    fn changed(&self, request: ChangedRequest<'_>) -> Result<Vec<String>, sentinel_git::Error> {
+        sentinel_git::changed_files(
+            request.work,
+            request.remote,
+            request.access,
+            request.base,
+            request.commit,
+            request.max_files,
+            request.budget,
+        )
+    }
+
     fn overview(
         &self,
         request: FileRequest<'_>,
@@ -198,8 +228,8 @@ struct Pinned {
     refused: Vec<intake::Refusal>,
 }
 
-/// A pinned pipeline with the provenance its run records, ready to create.
-type Part = (RunSpec, Vec<(String, String)>, Provenance);
+/// A pinned pipeline with the provenance its run records and the jobs its change does not concern, ready to create.
+type Part = (RunSpec, Vec<(String, String)>, Provenance, Vec<bool>);
 
 pub struct Resolver {
     store: Arc<Store>,
@@ -401,6 +431,9 @@ impl Resolver {
             Ok(plan) => plan,
             Err(outcome) => return self.settle(delivery, outcome, now),
         };
+        if self.own_doing(delivery, &binding, &plan.event(), None)? {
+            return self.settle(delivery, Outcome::Ignored("own_token"), now);
+        }
 
         // A merge group is its own stream: its ordering and duplication are the
         // group's (above), never the base branch push stream's — the queue branch
@@ -603,14 +636,29 @@ impl Resolver {
             }
             Err(outcome) => return self.settle(delivery, outcome, now),
         };
+        let left_out = self.left_out(
+            &plan,
+            &binding,
+            &pinned.ready,
+            ChangedRequest {
+                work: &work,
+                remote: &binding.metadata.binding.remote,
+                access: Some(&access),
+                base: None,
+                commit: &fetched.commit,
+                max_files: sentinel_pipeline::paths::MAX_CHANGED_FILES,
+                budget: self.config.budget,
+            },
+        )?;
         let refusals = pinned.refused;
         let refused = detail_of(&refusals);
         let parts: Vec<Part> = pinned
             .ready
             .into_iter()
-            .map(|(spec, images)| {
+            .zip(left_out)
+            .map(|((spec, images), left_out)| {
                 let provenance = plan.provenance(delivery, &binding, &spec, &fetched.commit);
-                (spec, images, provenance)
+                (spec, images, provenance, left_out)
             })
             .collect();
         let dispatched = delivery.clone();
@@ -618,10 +666,11 @@ impl Resolver {
         let run = match self.store.writer().write(move |tx| {
             let parts: Vec<intake::Part<'_>> = parts
                 .iter()
-                .map(|(spec, images, provenance)| intake::Part {
+                .map(|(spec, images, provenance, left_out)| intake::Part {
                     spec,
                     images,
                     provenance,
+                    left_out,
                 })
                 .collect();
             let now = UnixMillis::steady();
@@ -634,6 +683,67 @@ impl Resolver {
             Err(e) => return Err(e),
         };
         Ok(Outcome::Dispatched { run, refused })
+    }
+
+    /// For each pipeline, which of its jobs the change does not concern: empty when all of them run. A job is left out only
+    /// when it is known what changed since a state it was fine in, so whatever cannot be found out makes everything run.
+    fn left_out(
+        &self,
+        plan: &Plan,
+        binding: &source::Binding,
+        ready: &[(RunSpec, Vec<(String, String)>)],
+        request: ChangedRequest<'_>,
+    ) -> Result<Vec<Vec<bool>>, StoreError> {
+        // The pipelines of a document mostly share a base.
+        let mut known: Vec<(Option<String>, Option<Vec<String>>)> = Vec::new();
+        let mut out = Vec::with_capacity(ready.len());
+        for (spec, _) in ready {
+            out.push(Vec::new());
+            if !spec.pipeline.filters_paths() {
+                continue;
+            }
+            let base = match plan.kind {
+                // GitHub's merge commit has the tip of the base branch as its first parent.
+                EventKind::PullRequest => None,
+                EventKind::MergeGroup => plan.base_sha.clone(),
+                // Not the commit before the push: that one may have failed, been canceled or never run, and what it
+                // broke would then be left out of every later run.
+                EventKind::Push => {
+                    let (tenant, repo) = (binding.tenant, binding.repo);
+                    let (branch, name) = (plan.policy_ref.clone(), spec.pipeline.name.clone());
+                    let good = self.store.read(move |c| {
+                        runs::last_good_commit(c, tenant, repo, &branch, name.as_deref())
+                    })?;
+                    if good.is_none() {
+                        continue;
+                    }
+                    good
+                }
+                EventKind::Tag | EventKind::Manual | EventKind::Schedule => continue,
+            };
+            if plan.kind == EventKind::MergeGroup && base.is_none() {
+                continue;
+            }
+            let at = match known.iter().position(|(b, _)| *b == base) {
+                Some(at) => at,
+                None => {
+                    let changed = self.fetch.changed(ChangedRequest {
+                        base: base.as_deref(),
+                        ..request
+                    });
+                    known.push((base, changed.ok()));
+                    known.len() - 1
+                }
+            };
+            if let Some(changed) = &known[at].1
+                && let Some(last) = out.last_mut()
+            {
+                *last = spec
+                    .pipeline
+                    .left_out(changed, &binding.metadata.binding.pipeline_path);
+            }
+        }
+        Ok(out)
     }
 
     /// Compile the pipeline document fetched at `commit` and pin every pipeline it declares that
@@ -696,6 +806,10 @@ impl Resolver {
             }
         }
         let patient = delivery.is_none_or(|d| d.attempts + 1 < REGISTRY_ATTEMPTS);
+        match self.granted(binding, &mut specs, event, delivery)? {
+            Ok(mut refused) => pinned.refused.append(&mut refused),
+            Err(outcome) => return Ok(Err(outcome)),
+        }
         match self.pin(binding.repo, specs, delivery, patient)? {
             Ok(mut resolved) => {
                 pinned.ready.append(&mut resolved.ready);
@@ -710,6 +824,130 @@ impl Resolver {
             }));
         }
         Ok(Ok(pinned))
+    }
+
+    /// Whether a job of the repository caused the event with its token, on a ref whose runs may have one that writes.
+    ///
+    /// What an App's token does sends webhooks, unlike what GitHub's own `GITHUB_TOKEN` does, so a job that pushes would
+    /// start itself for ever. Everywhere else the run it starts cannot write, and the chain ends there by itself.
+    /// `slug` is the App's name on GitHub now, where it was asked: a renamed App has a new bot.
+    fn own_doing(
+        &self,
+        delivery: &Delivery,
+        binding: &source::Binding,
+        event: &Event<'_>,
+        slug: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let Some(app) = binding.forge.as_ref().map(|grant| grant.app) else {
+            return Ok(false);
+        };
+        let reference = match event.kind {
+            // A merge queue waits for the runs of its group, whoever filled it.
+            EventKind::MergeGroup => return Ok(false),
+            EventKind::PullRequest => sentinel_store::job_tokens::PULL_REQUESTS,
+            _ => event.ref_name,
+        };
+        self.store.read(|conn| {
+            let Some(sender) = intake::sender_app(conn, delivery.id)? else {
+                return Ok(false);
+            };
+            let own = slug == Some(&*sender)
+                || sentinel_store::github_app::facts(conn, app)?
+                    .is_some_and(|app| app.slug == sender);
+            Ok(
+                own && sentinel_store::job_tokens::write_refs(conn, delivery.repo)?
+                    .allow(reference),
+            )
+        })
+    }
+
+    /// Takes out the pipelines whose jobs declare a permission the App does not have, so that they are refused before a run
+    /// exists and with the way to grant it. GitHub is asked: a permission counts once the account's owner accepted it.
+    fn granted(
+        &self,
+        binding: &source::Binding,
+        specs: &mut Vec<RunSpec>,
+        event: &Event<'_>,
+        delivery: Option<&Delivery>,
+    ) -> Result<Result<Vec<intake::Refusal>, Outcome>, StoreError> {
+        let declares = |spec: &RunSpec| {
+            let mut jobs = spec.pipeline.jobs.iter();
+            jobs.any(|job| !job.spec.permissions.is_empty())
+        };
+        if !specs.iter().any(declares) {
+            return Ok(Ok(Vec::new()));
+        }
+        let installed = match &binding.forge {
+            None => None,
+            Some(grant) => {
+                let Some(app) = self.apps.app(grant.app) else {
+                    return Ok(Err(Outcome::Failed {
+                        reason: "github_unconfigured",
+                        detail: None,
+                    }));
+                };
+                match app.installation(grant.installation, UnixMillis::now().0) {
+                    Ok(installed) => Some((installed, grant.app)),
+                    Err(error) => {
+                        return Ok(Err(Outcome::Retried {
+                            reason: "github_unavailable",
+                            detail: Some(error.to_string()),
+                        }));
+                    }
+                }
+            }
+        };
+        let mut web = String::new();
+        if let Some((at, app)) = &installed {
+            if let Some(delivery) = delivery
+                && self.own_doing(delivery, binding, event, at.app_slug.as_deref())?
+            {
+                return Ok(Err(Outcome::Ignored("own_token")));
+            }
+            let facts = self
+                .store
+                .read(|conn| sentinel_store::github_app::facts(conn, *app))?;
+            web = facts.map_or_default(|app| app.web_url);
+        }
+        let mut refused = Vec::new();
+        specs.retain(|spec| {
+            let lacking = spec.pipeline.jobs.iter().find_map(|job| {
+                let permission = job.spec.permissions.iter().find(|permission| {
+                    installed.as_ref().is_none_or(|(at, _)| {
+                        !at.grants(permission.scope.api(), permission.access.as_str())
+                    })
+                })?;
+                Some((&job.name, permission))
+            });
+            let Some((job, permission)) = lacking else {
+                return true;
+            };
+            let detail = match &installed {
+                None => format!(
+                    "jobs.{job}.permissions: only a repository connected through a GitHub App can have a token"
+                ),
+                Some((at, _)) => {
+                    let owner = if at.personal {
+                        String::new()
+                    } else {
+                        format!("/organizations/{}", at.login)
+                    };
+                    format!(
+                        "jobs.{job}.permissions: the GitHub App does not have `{permission}`. Its owner adds it under \"Permissions & events\" in the App's settings on GitHub, then {} accepts it at {}{owner}/settings/installations/{}",
+                        at.login,
+                        web.trim_end_matches('/'),
+                        at.id
+                    )
+                }
+            };
+            refused.push(intake::Refusal {
+                pipeline: spec.pipeline.name.clone(),
+                reason: "app_permission",
+                detail,
+            });
+            false
+        });
+        Ok(Ok(refused))
     }
 
     /// Gives every image named by tag the digest its registry has for it now: one digest for one name, whichever jobs and
@@ -950,7 +1188,8 @@ impl Resolver {
                     pr_number: None,
                     group_ref: None,
                 };
-                (spec, images, provenance)
+                // A schedule runs because of the time, not because of a change.
+                (spec, images, provenance, Vec::new())
             })
             .collect();
         let dispatched = claim.clone();
@@ -958,10 +1197,11 @@ impl Resolver {
         match self.store.writer().write(move |tx| {
             let parts: Vec<intake::Part<'_>> = parts
                 .iter()
-                .map(|(spec, images, provenance)| intake::Part {
+                .map(|(spec, images, provenance, left_out)| intake::Part {
                     spec,
                     images,
                     provenance,
+                    left_out,
                 })
                 .collect();
             sentinel_store::schedule::dispatch_all(tx, &dispatched, &parts, UnixMillis::steady())
