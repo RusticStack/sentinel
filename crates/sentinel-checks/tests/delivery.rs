@@ -758,7 +758,7 @@ fn a_run_publishes_a_stable_aggregate_and_per_job_checks() {
     );
     assert_eq!(
         job.body["details_url"],
-        format!("https://ci.example/runs/{run}?job={build}")
+        format!("https://ci.example/runs/{run}/jobs/{build}")
     );
     assert_eq!(posts(&records, "/access_tokens").len(), 1);
 

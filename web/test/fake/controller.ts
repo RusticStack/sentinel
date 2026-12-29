@@ -420,12 +420,17 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       if (input.lose) log.lose(input.lose);
       if (input.finish) log.finish();
       wake();
+    } else if (what === "lose") {
+      // The machines failed so often before the attempt there is now.
+      const job = state.runs.get(input.run)!.run.jobs.find((each) => each.name === input.job)!;
+      Object.assign(job, { lost: input.attempts.map((attempt: string) => ({ attempt, failure_class: "worker_lost" })), fence: input.attempts.length + 1 });
+      bump(input.run);
     } else if (what === "settle") {
       const { run } = state.runs.get(input.run)!;
       for (const [name, outcome] of Object.entries(input.jobs) as [string, JobState][]) {
         const job = run.jobs.find((each) => each.name === name)!;
         Object.assign(job, { state: outcome, terminal: true, log_state: job.attempt ? "complete" : null });
-        job.timestamps.terminal_ms = Date.now();
+        job.timestamps.terminal_ms ??= Date.now();
         if (input.artifacts) state.artifacts.set(input.run, world().artifacts.get(FAILED)!);
       }
       if (input.state) run.state = input.state as RunState;

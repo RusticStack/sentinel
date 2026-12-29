@@ -55,6 +55,7 @@ func serve(t *testing.T, c *controller, clientHeader string) *httptest.Server {
 	server := New(upstream.URL, clientHeader)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /run/{id}", server.Run)
+	mux.HandleFunc("GET /run/{id}/summary", server.Details)
 	mux.HandleFunc("GET /shell", server.Shell)
 	mux.HandleFunc("GET /work", server.Work)
 	mux.HandleFunc("GET /workers", server.Workers)
@@ -119,7 +120,6 @@ func aRun() *controller {
 			{"id":"job_2","name":"test","state":"failed","terminal":true,"attempt":"att_2","failure":{"test":"a::b"}},
 			{"id":"job_3","name":"build","state":"running","terminal":false,"attempt":"att_3"},
 			{"id":"job_4","name":"ship","state":"skipped","terminal":true,"attempt":null}]}`,
-		run + "/pipeline":                       `{"jobs":[{"name":"lint"}]}`,
 		run + "/artifacts":                      `{"artifacts":[{"id":"a"}]}`,
 		"/api/v1/attempts/att_1/summary":        `{"present":true,"caches":[]}`,
 		"/api/v1/attempts/att_2/summary":        `{"present":true,"caches":[]}`,
@@ -132,10 +132,9 @@ func aRun() *controller {
 
 func TestRunBringsEveryPart(t *testing.T) {
 	front := serve(t, aRun(), "")
-	status, body, header := ask(t, front.URL+"/run/"+runName, nil)
+	status, body, header := ask(t, front.URL+"/run/"+runName+"/summary", nil)
 	equal(t, "status", status, 200)
 	equal(t, "cache", header.Get("Cache-Control"), "private, no-store")
-	equal(t, "pipeline", dig(t, body, "pipeline", "value", "jobs", 0, "name"), "lint")
 	equal(t, "artifact", dig(t, body, "artifacts", "value", "artifacts", 0, "id"), "a")
 	equal(t, "steps", len(dig(t, body, "steps").([]any)), 1)
 	equal(t, "step", dig(t, body, "steps", 0, "part", "value", "steps", 0, "id"), "unit")
@@ -151,7 +150,7 @@ func TestTheRunsBesideItAreOfItsPullRequestBranchOrRepository(t *testing.T) {
 		c := aRun()
 		path := "/api/v1/runs/" + runName
 		c.answers[path] = strings.Replace(c.answers[path], `"ref":"refs/heads/main","pr":7`, ref, 1)
-		ask(t, serve(t, c, "").URL+"/run/"+runName, nil)
+		ask(t, serve(t, c, "").URL+"/run/"+runName+"/summary", nil)
 		for _, r := range c.requests {
 			if r.URL.Path == "/api/v1/tenants/acme/repos/app/runs" && !strings.HasSuffix(r.URL.RawQuery, want) {
 				t.Errorf("%s asked for %s", ref, r.URL.RawQuery)
@@ -168,23 +167,23 @@ func TestAPartThatFailsSaysSoAndLeavesTheOthers(t *testing.T) {
 	c.broken["/api/v1/runs/"+runName+"/artifacts"] = 500
 	c.broken["/api/v1/attempts/att_2/steps"] = 503
 	front := serve(t, c, "")
-	status, body, _ := ask(t, front.URL+"/run/"+runName, nil)
+	status, body, _ := ask(t, front.URL+"/run/"+runName+"/summary", nil)
 	equal(t, "status", status, 200)
 	equal(t, "artifacts", dig(t, body, "artifacts", "ok"), false)
 	equal(t, "artifacts status", dig(t, body, "artifacts", "error", "status"), 500)
 	equal(t, "message", dig(t, body, "artifacts", "error", "message"), "the store is unavailable")
 	equal(t, "steps", dig(t, body, "steps", 0, "part", "error", "status"), 503)
-	equal(t, "pipeline", dig(t, body, "pipeline", "ok"), true)
+	equal(t, "recent", dig(t, body, "recent", "ok"), true)
 }
 
 func TestTheControllersRefusalIsPassedOn(t *testing.T) {
 	c := aRun()
 	c.broken["/api/v1/runs/"+runName] = 401
 	front := serve(t, c, "")
-	status, _, _ := ask(t, front.URL+"/run/"+runName, nil)
+	status, _, _ := ask(t, front.URL+"/run/"+runName+"/summary", nil)
 	equal(t, "status", status, 401)
 
-	status, body, _ := ask(t, front.URL+"/run/run_019b4c7e-0009-7000-8000-000000000000", nil)
+	status, body, _ := ask(t, front.URL+"/run/run_019b4c7e-0009-7000-8000-000000000000/summary", nil)
 	equal(t, "unknown run", status, 404)
 	equal(t, "code", body["code"], "not_found")
 }
@@ -192,9 +191,9 @@ func TestTheControllersRefusalIsPassedOn(t *testing.T) {
 func TestNothingIsAskedWithoutASessionOrForAStrangeId(t *testing.T) {
 	c := aRun()
 	front := serve(t, c, "")
-	status, _, _ := ask(t, front.URL+"/run/"+runName, http.Header{"Cookie": {"other=1"}})
+	status, _, _ := ask(t, front.URL+"/run/"+runName+"/summary", http.Header{"Cookie": {"other=1"}})
 	equal(t, "no session", status, 401)
-	status, _, _ = ask(t, front.URL+"/run/run_..%2F..%2Fme", nil)
+	status, _, _ = ask(t, front.URL+"/run/run_..%2F..%2Fme/summary", nil)
 	equal(t, "strange id", status, 404)
 	equal(t, "reads", len(c.requests), 0)
 }
@@ -202,7 +201,7 @@ func TestNothingIsAskedWithoutASessionOrForAStrangeId(t *testing.T) {
 func TestOnlyTheSessionAndATrustedAddressAreForwarded(t *testing.T) {
 	c := aRun()
 	front := serve(t, c, "X-Real-Client")
-	ask(t, front.URL+"/run/"+runName, http.Header{
+	ask(t, front.URL+"/run/"+runName+"/summary", http.Header{
 		"Cookie":          {sessionCookie + "=secret; other=1"},
 		"X-Real-Client":   {"10.0.0.1, 203.0.113.9"},
 		"X-Forwarded-For": {"198.51.100.1"},
@@ -215,23 +214,23 @@ func TestOnlyTheSessionAndATrustedAddressAreForwarded(t *testing.T) {
 	}
 
 	c = aRun()
-	ask(t, serve(t, c, "").URL+"/run/"+runName, http.Header{"Cookie": {sessionCookie + "=secret"}, "X-Forwarded-For": {"198.51.100.1"}})
+	ask(t, serve(t, c, "").URL+"/run/"+runName+"/summary", http.Header{"Cookie": {sessionCookie + "=secret"}, "X-Forwarded-For": {"198.51.100.1"}})
 	equal(t, "untrusted address", c.requests[0].Header.Get("X-Forwarded-For"), "")
 }
 
 func TestAnUnreachableOrOversizedControllerIsAFault(t *testing.T) {
 	server := New("http://127.0.0.1:1", "")
 	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodGet, "/run/"+runName, nil)
+	request := httptest.NewRequest(http.MethodGet, "/run/"+runName+"/summary", nil)
 	request.SetPathValue("id", runName)
 	request.Header.Set("Cookie", sessionCookie+"=secret")
-	server.Run(recorder, request)
+	server.Details(recorder, request)
 	equal(t, "unreachable", recorder.Code, 502)
 
 	c := aRun()
-	c.answers["/api/v1/runs/"+runName+"/pipeline"] = `"` + strings.Repeat("x", maxBody) + `"`
-	_, body, _ := ask(t, serve(t, c, "").URL+"/run/"+runName, nil)
-	equal(t, "oversized", dig(t, body, "pipeline", "error", "code"), "too_large")
+	c.answers["/api/v1/runs/"+runName+"/artifacts"] = `"` + strings.Repeat("x", maxBody) + `"`
+	_, body, _ := ask(t, serve(t, c, "").URL+"/run/"+runName+"/summary", nil)
+	equal(t, "oversized", dig(t, body, "artifacts", "error", "code"), "too_large")
 }
 
 func TestARunOfManyJobsIsBounded(t *testing.T) {
@@ -241,12 +240,12 @@ func TestARunOfManyJobsIsBounded(t *testing.T) {
 		jobs = append(jobs, fmt.Sprintf(`{"id":"job_%d","name":"j%d","state":"failed","terminal":true,"attempt":"att_%d"}`, i, i, i))
 	}
 	c.answers["/api/v1/runs/"+runName] = `{"jobs":[` + strings.Join(jobs, ",") + `]}`
-	_, body, _ := ask(t, serve(t, c, "").URL+"/run/"+runName, nil)
+	_, body, _ := ask(t, serve(t, c, "").URL+"/run/"+runName+"/summary", nil)
 	equal(t, "steps", len(body["steps"].([]any)), maxSteps)
 	equal(t, "flaky", body["flaky"], nil)
 	equal(t, "passed", body["passed"], nil)
 	equal(t, "caches", len(body["caches"].([]any)), maxCaches)
-	equal(t, "reads", len(c.requests), 4+maxSteps+maxCaches)
+	equal(t, "reads", len(c.requests), 3+maxSteps+maxCaches)
 	if top := c.top.Load(); top > readsAtOnce {
 		t.Errorf("%d reads at once, at most %d are allowed", top, readsAtOnce)
 	}

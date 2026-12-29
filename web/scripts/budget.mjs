@@ -13,7 +13,7 @@ const LIMIT = 178_600;
 const SIGNED_OUT = 162_900;
 /** The pages that stay open all day, in a world of ordinary size. They are held to a size of document too. */
 /** @type {Record<string, number>} */
-const LIMITS = { overview: 181_300, queue: 175 * 1024, workers: 175 * 1024, worker: 175 * 1024, runs: 200 * 1024, "run page": 200 * 1024, "log page": 200 * 1024 };
+const LIMITS = { overview: 181_300, queue: 175 * 1024, workers: 175 * 1024, worker: 175 * 1024, runs: 200 * 1024, "run page": 200 * 1024, "run summary": 200 * 1024 };
 const SETUP = 171_200;
 const DOCUMENT = { bytes: 60 * 1024, elements: 1_500 };
 const web = path.join(import.meta.dirname, "..");
@@ -44,7 +44,7 @@ try {
     ...Object.fromEntries(["", "/members", "/invitations", "/repositories", "/add-repositories", "/add-repositories/git", "/repositories/app", "/repositories/infrastructure", "/secrets?repo=app", "/service-accounts", "/service-accounts/usr_019b4c7e-0007-4000-8000-000000043057", "/storage", "/runner", "/runner?repo=app", "/activity"].map((section) => [`organization${section.replace(/usr_.*/, "one")}`, org + section])),
     ...Object.fromEntries(["", "/applications", "/registration", "/pools", "/servers", "/storage", "/audit"].map((section) => [`platform${section}`, `/platform${section}`])),
   };
-  const pages = { "run page": `/runs/${run}`, "log page": `/runs/${run}/logs/${attempt}`, overview: "/", runs: "/runs", "sign-in": "/login", "sign-up": "/register", "confirm address": "/verify-email", invitation: "/invitations/accept", account: "/account", "GitHub App": "/setup/github", "from GitHub": "/setup/github/created", ...office, setup: "/setup" };
+  const pages = { "run page": `/runs/${run}`, "run summary": `/runs/${run}/summary`, overview: "/", runs: "/runs", "sign-in": "/login", "sign-up": "/register", "confirm address": "/verify-email", invitation: "/invitations/accept", account: "/account", "GitHub App": "/setup/github", "from GitHub": "/setup/github/created", ...office, setup: "/setup" };
   const signedOut = ["sign-in", "sign-up", "confirm address", "invitation", "setup"];
   let over = false;
   for (const [name, address] of Object.entries(pages)) {

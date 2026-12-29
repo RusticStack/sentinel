@@ -72,6 +72,7 @@ test("a filter keeps the jobs that fit, of a matrix too", () => {
 test("a cell is named by what tells it from the others", () => {
   assert.deepEqual(cellLabels(["test (linux, node 20)", "test (linux, node 22)"]), ["node 20", "node 22"]);
   assert.deepEqual(cellLabels(["test (a)", "test (a)"]), ["a", "a"]);
+  assert.deepEqual(cellLabels(["test (linux, 1/3)", "test (mac, 2/3)", "test (linux, 3/3)"]), ["1/3, linux", "2/3, mac", "3/3, linux"]);
 });
 
 test("a job hangs on the last of those it needed", () => {

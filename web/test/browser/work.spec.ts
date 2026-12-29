@@ -42,7 +42,7 @@ test("what fails most often, and since which commit", async ({ page, fake }) => 
   await expect(page.getByRole("row", { name: /unused variable/ })).toContainText("Only in pull requests");
   await expect(page.getByRole("row", { name: /a retried delivery/ }).first()).toContainText("Comes and goes on main");
   await failing.getByRole("link", { name: /linking with/ }).click();
-  await expect(page).toHaveURL(/\/runs\/run_[^/]+\/logs\/att_/);
+  await expect(page).toHaveURL(/\/runs\/run_[^/]+\?attempt=att_/);
 });
 
 test("how long jobs wait, the longest first", async ({ page, fake }) => {
@@ -75,7 +75,7 @@ test("a log search goes on, opens the line, and says what it could not read", as
   await expect(page.getByText("2 logs could not be searched")).toBeVisible();
   await expect(page.getByRole("button", { name: "Search further back" })).toHaveCount(0);
   await page.getByRole("link", { name: /panicked at crates\/intake/ }).click();
-  await expect(page).toHaveURL(new RegExp(`/runs/${FAILED}/logs/${FAILED_ATTEMPT}\\?seq=23`));
+  await expect(page).toHaveURL(new RegExp(`/runs/${FAILED}\\?attempt=${FAILED_ATTEMPT}&seq=23`));
   await expect(page.getByRole("searchbox")).toHaveValue("panicked");
 });
 
