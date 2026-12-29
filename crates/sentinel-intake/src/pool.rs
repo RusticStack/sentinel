@@ -31,8 +31,11 @@ impl Default for Share {
     }
 }
 
-/// The longest rest. Due times are of the wall clock, so this is how late a step of that clock is noticed.
+/// The longest rest while an item has a due time. Those are of the wall clock, so this is how late a step of that clock is
+/// noticed.
 const REST: Duration = Duration::from_secs(10);
+/// The longest rest while no item has one: only a change of the store can bring work then.
+const EMPTY_REST: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy)]
 pub(crate) struct Pace {
@@ -276,10 +279,11 @@ impl<W: Work> Shared<W> {
                 }
             }
             if idle {
-                let left = next.due.map_or(REST, |due| {
-                    Duration::from_millis((due.0 - UnixMillis::now().0).max(0).unsigned_abs())
+                let rest = next.due.map_or(EMPTY_REST, |due| {
+                    let left = due.0.saturating_sub(UnixMillis::now().0).max(0);
+                    Duration::from_millis(left.unsigned_abs()).min(REST)
                 });
-                self.waker.wait(pace.idle, left.min(REST).max(pace.idle));
+                self.waker.wait(pace.idle, rest.max(pace.idle));
             }
         }
     }

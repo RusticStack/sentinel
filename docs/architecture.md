@@ -52,7 +52,7 @@ Without features the binary is the portable CLI. `server` and `worker` add the t
 6. **Run.** Steps run in order in one sandbox. Output is redacted, written to the worker's disk, sent, and acknowledged when it is on the controller's disk.
 7. **Finish.** Artifacts are uploaded while the sandbox's files exist, and a required one that is missing fails the job. The worker's report is applied in one transaction with all that follows from it: dependent jobs, released capacity and locks, the run's state, the check for GitHub.
 
-Whoever waits is woken by the commit: the dispatcher, event streams, long polls, the GitHub outbox. A pass every two seconds exists to catch what a wake missed; nothing depends on it for speed.
+Whoever waits is woken by the commit: the dispatcher, event streams, long polls, the GitHub outbox. While a job is queued or held, the dispatcher also looks every two seconds, for leases and waits that ran out. Otherwise it rests until the next commit or until the next approval runs out.
 
 ## The state of a job
 
