@@ -310,7 +310,7 @@ impl Owner {
         let meta = std::fs::metadata(&real).map_err(unread)?;
         if meta.uid() == 0 {
             return Err(fail(format!(
-                "{shown} belongs to root, but the controller does not run as root; give it to the controller's account first, with `chown -R sentinel: {shown}` on an installed controller"
+                "{shown} belongs to root, but the controller does not run as root; give it to the controller's account first, with `chown -R sentinel-server: {shown}` on an installed controller"
             )));
         }
         Ok(Some(Owner {

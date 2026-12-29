@@ -354,6 +354,7 @@ class Proof:
         self.shown: list[tuple[str, bool, str]] = []
         self.minutes: dict[str, float] = {}
         self.slow = 10 if args.tcg else 1
+        self.apart = ""
 
     def show(self, what: str, good: bool, seen: str):
         seen = " ".join(str(seen).split())
@@ -396,12 +397,12 @@ class Proof:
             os.chmod(work, 0o755)
             self.git_server()
             both = (self.work, self.record, base)
-            self.server = Machine(*both, "controller", 2210, self.args.tcg, forwards=[(443, 443), (7443, 7443), (7080, 7080), (3000, 3000)], memory=1536 if self.args.tcg else 4096)
+            self.server = Machine(*both, "controller", 2210, self.args.tcg, forwards=[(443, 443), (7443, 7443), (7080, 7080), (7081, 7081)], memory=1536 if self.args.tcg else 4096)
             memory = 2048 if self.args.tcg else 6144
             self.worker = Machine(*both, "build-1", 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, memory=memory)
             try:
                 if self.step("start", self.start) and self.step("server", self.install_server) and self.step("worker", self.install_worker):
-                    for name in ("job", "journal", "coolify", "network", "microvm", "reboot", "weekly", "upgrade", "remove"):
+                    for name in ("job", "beside", "journal", "coolify", "network", "microvm", "reboot", "weekly", "upgrade", "remove"):
                         self.step(name, getattr(self, name))
             finally:
                 self.server.stop()
@@ -581,6 +582,8 @@ services:
             s.ok(f"sudo tee {at}/dynamic/Caddyfile >/dev/null", "import /dynamic/*.caddy")
             labels = ["caddy=old.example.com", "caddy.reverse_proxy={{upstreams 80}}"]
         self.restart_proxy()
+        # What such a machine often has already: a person or a program called like us, and something on the usual port.
+        s.ok("sudo useradd --create-home sentinel; sudo docker run -d --name other --restart unless-stopped -p 3000:80 nginx:alpine 2>&1", timeout=900)
         # An application of the owner's, on the network Coolify gives it.
         s.ok("sudo docker run -d --name app --restart unless-stopped --network coolify " + " ".join(f"--label {shlex.quote(label)}" for label in labels)
              + " nginx:alpine sh -c 'echo the old site >/usr/share/nginx/html/index.html; exec nginx -g \"daemon off;\"' 2>&1", timeout=900)
@@ -602,19 +605,28 @@ services:
     def behind_coolify(self, text: str):
         s, at = self.server, self.proxy_dir()
         self.show("the installer says what the proxy needs", "/etc/sentinel/proxy" in text and "Coolify" in text, text)
-        _, network, firewall, _ = self.page("coolify.md")
+        _, network, connect, firewall, _ = self.page("coolify.md")
+        # Somebody uses the application all the while.
+        s.ok("sudo cat /etc/ssl/sentinel/ca.pem >/tmp/ca.pem; nohup sh -c 'touch /tmp/visit; while [ -e /tmp/visit ]; do curl -s -m 2 -o /dev/null -w \"%{http_code}\\n\" --cacert /tmp/ca.pem "
+             "--resolve old.example.com:443:127.0.0.1 https://old.example.com/; sleep 0.05; done' >/tmp/visits 2>&1 </dev/null &")
+        born = "sudo docker inspect -f '{{.Id}} {{.State.StartedAt}}' coolify-proxy app"
+        before = s.ok(born)
         self.show("the network and the way to it", True, s.ok("set -e\n" + network))
+        s.ok("set -e\n" + connect)
         compose = self.COOLIFY[self.behind]
         compose = compose.replace("    networks:\n      - coolify\n", "    networks:\n      - coolify\n      - sentinel\n")
         compose = compose.replace("networks:\n  coolify:\n    external: true\n", "networks:\n  coolify:\n    external: true\n  sentinel:\n    external: true\n", 1)
         s.ok(f"sudo tee {at}/docker-compose.yml >/dev/null", compose)
-        self.restart_proxy()
         name = "sentinel.yaml" if self.behind == "traefik" else "sentinel.caddy"
         s.ok(f"sudo cp /etc/sentinel/proxy/coolify/{name} {at}/dynamic/{name}")
         if self.behind == "caddy":
             s.ok("sudo docker exec coolify-proxy caddy validate --config /dynamic/Caddyfile --adapter caddyfile 2>&1")
             s.ok("sudo docker exec coolify-proxy caddy reload --config /config/caddy/Caddyfile.autosave 2>&1")
         s.ok("set -e\n" + firewall)
+        time.sleep(5)
+        visits = s.ok("rm /tmp/visit; sleep 3; sort /tmp/visits | uniq -c").split()
+        same = before == s.ok(born)
+        self.show("no container is restarted, and nobody at the application notices", same and visits[1::2] == ["200"] and int(visits[0]) > 50, f"the same containers: {same}; answers {visits}")
         self.ca = s.ok("sudo cat /etc/ssl/sentinel/ca.pem")
         self.show("the application is still there", self.retry(lambda: self.old_site() or 1 / 0), "https://old.example.com/ answers as before")
 
@@ -633,7 +645,7 @@ services:
             return
         a, s = self.api, self.server
         ask = "timeout 4 wget -T 3 -q -O /dev/null http://{}:{}{}"
-        paths = {7080: "/api/v1/ready", 3000: "/setup"}
+        paths = {7080: "/api/v1/ready", 7081: "/setup"}
         for port, path in paths.items():
             code, text = s.run(f"sudo docker exec coolify-proxy {ask.format('172.30.71.1', port, path)}")
             self.show(f"the proxy reaches port {port}", code == 0, text or "answered")
@@ -665,7 +677,7 @@ services:
         self.show("Coolify starts its proxy anew, and the controller is behind it", True, "ready")
         s.ok("sudo systemctl restart docker")
         self.retry(lambda: a.call("GET", "/api/v1/ready"))
-        self.show("Docker starts anew, and the controller is behind it", True, s.ok("systemctl is-active sentinel-bridge@7080.socket sentinel-bridge@3000.socket"))
+        self.show("Docker starts anew, and the controller is behind it", True, s.ok("systemctl is-active sentinel-bridge@7080.socket sentinel-bridge@7081.socket"))
 
     def stream(self):
         """An event stream over the proxy: longer than its timeouts, and each event at once."""
@@ -787,6 +799,7 @@ services:
         # What the page sends.
         self.api.call("POST", "/api/v1/setup", {"token": token, "email": "owner@example.com", "password": PASSWORD, "registration": "invite-only",
                                                 "instance_name": "Example", "organization": "acme"})
+        self.set_up = int(self.server.ok("date +%s")) + 1
         self.show("setup from the page's own request", self.api.call("GET", "/api/v1/setup")["open"] is False, s.ok("sudo sentinel admin status"))
         self.lap("administrator and organization")
 
@@ -802,7 +815,7 @@ services:
 
     def services(self):
         s = self.server
-        for unit in ("sentinel-server", "sentinel-web", *(["sentinel-bridge@7080.socket", "sentinel-bridge@3000.socket"] if self.behind else [self.args.proxy])):
+        for unit in ("sentinel-server", "sentinel-web", *(["sentinel-bridge@7080.socket", "sentinel-bridge@7081.socket"] if self.behind else [self.args.proxy])):
             state = s.ok(f"systemctl show {unit} -p ActiveState,SubState,Type,StatusText,User,NRestarts,ProtectSystem,NoNewPrivileges,UnitFileState")
             facts = dict(line.split("=", 1) for line in state.splitlines())
             wanted = {"ActiveState": "active", "UnitFileState": "enabled"}
@@ -810,16 +823,16 @@ services:
             if product:
                 wanted |= {"NRestarts": "0", "ProtectSystem": "strict", "NoNewPrivileges": "yes"}
             if unit == "sentinel-server":
-                wanted |= {"Type": "notify", "User": "sentinel"}
+                wanted |= {"Type": "notify", "User": "sentinel-server"}
             self.show(f"{unit} is active under its sandbox" if product else f"{unit} is active", all(facts.get(k) == v for k, v in wanted.items()), state)
         exposure = s.run("systemd-analyze security --no-pager sentinel-server sentinel-web")[1]
         self.show("systemd's own rating of the sandboxes", True, "; ".join(line for line in exposure.splitlines() if "exposure level" in line))
         socket_path = "/var/lib/sentinel/admin.sock"
         facts = s.ok(f"sudo stat -c '%A %U:%G' /var/lib/sentinel {socket_path}")
         code = {}
-        for account in ("root", "sentinel", "sentinel-web", "nobody", "owner"):
+        for account in ("root", "sentinel-server", "sentinel-web", "nobody", "owner"):
             code[account] = s.run(f"sudo runuser -u {account} -- sentinel admin status")[0]
-        self.show("admin.sock is for root and the service account", [a for a, c in code.items() if c == 0] == ["root", "sentinel"], f"{facts}; exit status by account: {code}")
+        self.show("admin.sock is for root and the service account", [a for a, c in code.items() if c == 0] == ["root", "sentinel-server"], f"{facts}; exit status by account: {code}")
         denied = s.run("sudo journalctl -k --no-pager | grep -iE 'avc: +denied|type=1326|apparmor=\"DENIED\"' | grep -E 'sentinel|caddy|nginx|node' | tail -5")[1]
         self.show("the kernel refused the services nothing", not denied.strip(), denied or "no denial in the kernel's log")
 
@@ -1008,7 +1021,7 @@ services:
         return self.server.ok("readlink /opt/sentinel/current").strip().rsplit("/", 1)[-1]
 
     def schema(self) -> str:
-        text = self.server.run("sudo runuser -u sentinel -- /opt/sentinel/current/bin/sentinel admin upgrade check --data-dir /var/lib/sentinel")[1]
+        text = self.server.run("sudo runuser -u sentinel-server -- /opt/sentinel/current/bin/sentinel admin upgrade check --data-dir /var/lib/sentinel")[1]
         return re.search(r'"schema":(\{[^}]*\})', text)[1]
 
     def intact(self, run: str) -> bool:
@@ -1017,6 +1030,37 @@ services:
 
         return self.retry(look, 120)
 
+    def beside(self):
+        """The limits of a worker that shares its machine, on a smaller machine than the page's."""
+        w = self.worker
+        section = (Path("/repo/docs/workers.md")).read_text().split("## Beside other services")[1].split("\n## ")[0]
+        slices, disk, self.apart = re.findall(r"```sh\n(.*?)```", section, re.S)
+        w.ok("set -e\n" + slices.replace("1200%", "150%").replace("48G", "3G"))
+        w.ok("set -e\n" + disk.replace("200G", "8G"))
+        self.retry(lambda: "connected to" in w.ok("systemctl show sentinel-worker -p StatusText") or 1 / 0, 120)
+        cgroup = "/sys/fs/cgroup/user.slice/user-$(id -u sentinel-worker).slice"
+        self.show("the worker's slice and its file system are set", True, w.ok(f"cat {cgroup}/cpu.max {cgroup}/memory.max; df -h --output=source,size,target /var/lib/sentinel-worker | tail -n 1"))
+        for kind in ("container", "microvm") if "KVM available" in w.ok("ls /dev/kvm >/dev/null 2>&1 && echo KVM available || echo none") else ("container",):
+            usage = f"sudo cat {cgroup}/cpu.stat | awk '$1 == \"usage_usec\" {{print $2}}'"
+            # The first microVM of an image is made ready before the job runs.
+            self.quick(kind)
+            run = self.push(self.pipeline(kind, "", "for i in 1 2 3 4; do timeout 25 yes >/dev/null & done; wait; echo burned").replace("    steps:", "    resources: {cpu: 3, memory: 1GiB, disk: 2GiB}\n    steps:"), f"burns {kind}")
+            self.wait(run, ("running",))
+            time.sleep(8)
+            used = int(w.ok(usage))
+            time.sleep(10)
+            cores = (int(w.ok(usage)) - used) / 10e6
+            ended = self.wait(run)
+            self.show(f"a job ({kind}) that takes all it can stays in the worker's share", 0.5 < cores < 1.65 and ended["state"] == "passed", f"{cores:.2f} processors of 1.5; {self.ended(ended)}")
+        host = "df --output=avail -BM / | tail -n 1 | tr -dc 0-9"
+        before = int(w.ok(host))
+        # As root of the worker's file system: whatever writes there, the machine's own disk does not notice.
+        w.run("sudo dd if=/dev/zero of=/var/lib/sentinel-worker/fill bs=1M 2>&1 | tail -n 1")
+        lost = before - int(w.ok(host))
+        full = w.ok("df --output=avail -BM /var/lib/sentinel-worker | tail -n 1; sudo rm /var/lib/sentinel-worker/fill")
+        ran = self.quick()
+        self.show("a worker whose disk is full takes nothing from the machine", lost < 100 and ran["state"] == "passed", f"worker had {full} left, the machine lost {lost} MiB; {self.ended(ran)}")
+
     def journal(self):
         """What both machines write by themselves, for a reader to judge."""
         time.sleep(self.args.idle * 60)
@@ -1024,7 +1068,9 @@ services:
             text = m.ok("sudo journalctl -b --no-pager -o short-iso --grep sentinel; sudo journalctl -b --no-pager -o short-iso -u 'sentinel*'")
             (self.record / f"{m.name}.journal").write_text(text)
             loud = m.run("sudo journalctl -b --no-pager -o cat -u 'sentinel*' | grep -E 'WARN|ERROR|\"level\":\"(warn|error)\"' | grep -v setup_required | tail -30; "
-                         "sudo journalctl -b --no-pager -o short-iso -p warning -u 'sentinel*' | tail -30")[1]
+                         "sudo journalctl -b --no-pager -o short-iso -p warning -u 'sentinel*' | tail -30; "
+                         # Intended until somebody has set the controller up, and not after that.
+                         f"sudo journalctl -b --no-pager -o short-iso --since @{self.set_up} -u 'sentinel*' | grep setup_required")[1]
             self.show(f"the journal of {m.name} after {self.args.idle} minutes without work has no warning", not loud.replace("-- No entries --", "").strip(), loud or "none")
 
     def weekly(self):
@@ -1127,6 +1173,8 @@ services:
     def remove(self):
         s, w = self.server, self.worker
         kept = self.quick()["id"]
+        if self.apart:
+            w.ok("set -e\n" + self.apart)
         text = w.ok("sudo sentinel-worker uninstall")
         left = [line for line in self.left(w) if "sentinel" in line]
         (self.record / "worker.left").write_text("\n".join(self.left(w)))
@@ -1141,8 +1189,7 @@ services:
         text = s.ok("sudo sentinel server uninstall --delete-data")
         if self.behind:
             s.ok(f"sudo tee {self.proxy_dir()}/docker-compose.yml >/dev/null; sudo rm {self.proxy_dir()}/dynamic/sentinel.*", self.COOLIFY[self.behind])
-            self.restart_proxy()
-            s.ok("set -e\n" + self.page("coolify.md")[3])
+            s.ok("set -e\n" + self.page("coolify.md")[4])
             self.show("the application outlives Sentinel", self.retry(lambda: self.old_site() or 1 / 0), "https://old.example.com/ answers as before")
         elif not caddy:
             s.ok("sudo rm /etc/nginx/conf.d/sentinel.conf && sudo systemctl reload nginx")

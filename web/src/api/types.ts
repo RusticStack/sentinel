@@ -243,6 +243,20 @@ export interface Run extends RunTimes {
   /** The account that started a manual run. */
   actor?: Actor;
   jobs: Job[];
+  /** What other Apps' checks on GitHub say of its commit. The state of the run does not depend on them. */
+  on_github: GithubCheck[];
+}
+
+export interface GithubCheck {
+  name: string;
+  /** Who reports it: "GitHub Actions". */
+  app: string;
+  status: "queued" | "in_progress" | "completed";
+  /** GitHub's own word, once it completed. */
+  conclusion: string | null;
+  started_ms: number | null;
+  completed_ms: number | null;
+  url: string | null;
 }
 
 /** A state of a run, with the version that updates go on from. */
@@ -266,6 +280,8 @@ export interface Pipeline {
     cpu_millis: number;
     memory_bytes: number;
     steps: { id: string; timeout_secs: number; [field: string]: unknown }[];
+    /** The containers beside the job. */
+    services?: { name: string; [field: string]: unknown }[] | null;
     [field: string]: unknown;
   }[];
   [field: string]: unknown;
@@ -562,6 +578,21 @@ export interface RepositorySummary {
   /** The last 14 whole UTC days on which a run finished, oldest first. */
   days: { day_ms: number; median_ms: number | null; passed: number; failed: number }[];
   change_ms: number | null;
+  /** The newest push or pull request within a day that no run came of, unless its branch has started one since. */
+  unstarted: Unstarted | null;
+}
+
+/** A push or pull request that is in no list of runs. */
+export interface Unstarted {
+  event: string;
+  ref: string | null;
+  subject: string | null;
+  /** Null while it waits. */
+  reason: string | null;
+  detail: string | null;
+  received_ms: number;
+  /** When one that waits for somebody else's server is tried again. */
+  next_attempt_ms: number | null;
 }
 
 export interface RepositoriesSummary {

@@ -7,7 +7,7 @@
 #   systemctl --user daemon-reload && systemctl --user start sentinel-web.service
 #
 # It requires sentinel-server.service, so starting it starts the controller.
-# 3000 is published on the host's loopback for the reverse proxy
+# 7081 is published on the host's loopback for the reverse proxy
 # (docs/deployment.md#tls-and-a-reverse-proxy); never publish it beyond that,
 # because SENTINEL_CLIENT_IP_HEADER trusts what reaches it.
 [Unit]
@@ -23,10 +23,10 @@ Network=sentinel.network
 IP=10.89.77.10
 Environment=NODE_ENV=production
 Environment=HOST=0.0.0.0
-Environment=PORT=3000
+Environment=PORT=7081
 Environment=SENTINEL_API=http://sentinel-server:7080
 Environment=SENTINEL_CLIENT_IP_HEADER=x-forwarded-for
-PublishPort=127.0.0.1:3000:3000
+PublishPort=127.0.0.1:7081:7081
 ReadOnly=true
 Tmpfs=/tmp:size=16m,mode=1777
 DropCapability=ALL

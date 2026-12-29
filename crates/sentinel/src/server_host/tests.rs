@@ -146,7 +146,7 @@ fn an_installation_is_complete_and_uninstall_takes_all_of_it_away() {
     let socket = coolify("sentinel-bridge@.socket");
     let listens = socket.split_once("ListenStream=").unwrap().1;
     let gateway = listens.split_once(':').unwrap().0;
-    for port in [7080, 3000] {
+    for port in [7080, 7081] {
         assert!(
             traefik.contains(&format!("url: http://{gateway}:{port}")),
             "{traefik}"
@@ -249,6 +249,45 @@ fn what_cannot_work_is_refused_untouched() {
     }
 }
 
+#[test]
+fn a_refusal_names_everything_that_is_in_the_way() {
+    for with_packages in [false, true] {
+        let (_dir, layout, source) = machine();
+        let (mut host, mut args) = (up(), args(false));
+        args.with_packages = with_packages;
+        for account in PRODUCT.accounts {
+            let asked: &'static str = format!("getent passwd {account}").leak();
+            host.answers.insert(0, (asked, true, "x".into()));
+        }
+        host.taken.extend([7080, 7443]);
+        write(&layout.root, "etc/sentinel/server.toml", "");
+        fs::remove_file(layout.root.join("usr/bin/git")).unwrap();
+        let before = state(&layout.root);
+        let refused = install(&layout, &mut host, &source, &args).unwrap_err();
+        assert_eq!(refused.code, 2);
+        for reason in [
+            "account named sentinel-server exists",
+            "account named sentinel-web exists",
+            "etc/sentinel exists",
+            "127.0.0.1:7080",
+            ":7443",
+        ] {
+            assert!(
+                refused.message.contains(reason),
+                "{reason}: {}",
+                refused.message
+            );
+        }
+        assert_eq!(refused.message.contains("lacks git"), !with_packages);
+        assert_eq!(state(&layout.root), before);
+        assert!(
+            !host.ran.iter().any(|ran| ran.contains("apt-get")),
+            "{:?}",
+            host.ran
+        );
+    }
+}
+
 /// The database and the copy an upgrade made of it.
 fn migrate(layout: &Layout) {
     write(&layout.data, "metadata.sqlite", "new schema");
@@ -268,7 +307,7 @@ fn a_check_that_fails_for_another_reason_never_brings_an_old_copy_back() {
     migrate(&layout);
     let database = layout.data.join("metadata.sqlite");
     let old_check: &str = format!(
-        "runuser -u sentinel -- {} admin upgrade check",
+        "runuser -u sentinel-server -- {} admin upgrade check",
         program(&layout, &old)
     )
     .leak();
@@ -320,7 +359,7 @@ fn an_upgrade_that_migrates_and_then_fails_is_taken_back_with_the_database() {
     migrate(&layout);
     let mut host = up().answer("journalctl", true, "its last words\n");
     let old_check = format!(
-        "runuser -u sentinel -- {} admin upgrade check",
+        "runuser -u sentinel-server -- {} admin upgrade check",
         program(&layout, &old)
     );
     host.answers

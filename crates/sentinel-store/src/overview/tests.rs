@@ -1097,6 +1097,15 @@ fn every_new_read_goes_through_an_index() {
             &["attempts_released_by_worker"],
         ),
         (
+            "what could not start",
+            UNSTARTED_SQL,
+            &[
+                "deliveries_failed (tenant_id=? AND repo_id=? AND received_ms>?)",
+                "deliveries_pending_by_repo (repo_id=?)",
+                "deliveries_dispatched (tenant_id=? AND repo_id=? AND ref_name=? AND settled_ms>?)",
+            ],
+        ),
+        (
             "worker's others",
             views::WORKER_OTHERS_SQL,
             &["attempts_held_by_worker"],
@@ -1118,7 +1127,7 @@ fn every_new_read_goes_through_an_index() {
             assert!(text.contains(index), "{name}: {index}\n{text}");
         }
         let own = [
-            "visible", "every", "v", "s", "h", "held", "states", "constant",
+            "visible", "every", "v", "s", "h", "held", "states", "constant", "came",
         ];
         for step in plan.iter().filter_map(|step| step.strip_prefix("SCAN ")) {
             let table = step.split(' ').next().unwrap_or_default();

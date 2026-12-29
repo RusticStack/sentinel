@@ -4,7 +4,7 @@
 
 use sentinel_protocol::{
     logs::Frame,
-    summary::{AttemptSummary, StepOutcome, StepRecord},
+    summary::{AttemptSummary, StepRecord},
 };
 
 use crate::{error_line, reason::Last};
@@ -49,9 +49,7 @@ pub(crate) fn of(
     failed: Option<&StepRecord>,
     frames: &[Frame],
 ) -> Option<&'static str> {
-    if !matches!(failed?.outcome, StepOutcome::Failed { .. }) {
-        return None;
-    }
+    failed?.outcome.exit_code()?;
     // A microVM's system can be written.
     let container = summary.guest_image.is_none();
     let offline = summary.network == Some(false);
@@ -87,7 +85,10 @@ fn says_one(line: &[u8], forms: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use sentinel_protocol::{logs::Stream, summary::GuestImageRecord};
+    use sentinel_protocol::{
+        logs::Stream,
+        summary::{GuestImageRecord, StepOutcome},
+    };
 
     use super::*;
 
