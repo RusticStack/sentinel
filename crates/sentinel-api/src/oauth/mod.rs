@@ -62,8 +62,8 @@ const METADATA_CEILING: Rate = Rate::per_sec(10, 20);
 // Passwords and codes that were wrong: a right one is given back (`login_succeeded`), so that people behind one address do
 // not use up each other's attempts.
 const LOGIN_CLIENT: Rate = Rate::new(std::time::Duration::from_secs(3), 10);
-// Right or wrong, each costs a password hash.
-const LOGIN_WORK_CLIENT: Rate = Rate::per_sec(1, 20);
+// Right or wrong, each costs a password hash, and all addresses share what `LOGIN_CEILING` admits.
+const LOGIN_WORK_CLIENT: Rate = Rate::new(std::time::Duration::from_secs(3), 20);
 const LOGIN_CEILING: Rate = Rate::per_sec(10, 20);
 const SIGNUP_CLIENT: Rate = Rate::new(std::time::Duration::from_secs(20), 5);
 const SIGNUP_CEILING: Rate = Rate::per_sec(2, 10);

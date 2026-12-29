@@ -73,7 +73,7 @@ Only repeat a request by itself when `retryable` is true.
 - **Bodies.** At most 1 MiB, a pipeline 256 KiB. Upload chunks 8 MiB, webhooks 4 MiB, a secret 64 KiB, forms without a sign-in 2 to 16 KiB.
 - **Artifacts.** One holds at most 4 GiB in 4,096 files, all of a run together 16 GiB. A name has at most 64 bytes, a path in it 1,024.
 - **At once.** 16 connections from one address that is not a trusted proxy, 8 waiting polls and 32 event streams per user, 24 and 480 per organization, and 4 uploads and downloads in all, of which one organization gets 3. Past a limit the answer is `rate_limited`.
-- **Without a sign-in** there are limits per client address, for example 10 wrong passwords or codes and then one every 3 seconds. A right one does not count, but no address gets more than 20 password checks at once and then one a second. Through GitHub it is 10 attempts that sign nobody in, then one every 2 seconds, and 30 starts, then one a second. A reverse proxy has to pass that address on ([deployment](deployment.md)).
+- **Without a sign-in** there are limits per client address, for example 10 sign-ins with a wrong password and then one every 3 seconds. One with the right password does not count, but no address gets more than 20 sign-ins at once and then one every 3 seconds. Changing a password, setting up a second factor and the proof before a clean-up count in the same way. A step-up does not count here: [five wrong ones](accounts.md#second-factor) end the session. Through GitHub it is 10 attempts that sign nobody in, then one every 2 seconds, and 30 starts, then one a second. A reverse proxy has to pass that address on ([deployment](deployment.md)).
 
 ## Follow a run
 
