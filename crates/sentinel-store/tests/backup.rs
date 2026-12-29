@@ -1,4 +1,4 @@
-use std::{fs, sync::Arc, time::Duration};
+use std::{assert_matches, fs, sync::Arc, time::Duration};
 
 use sentinel_auth::sealed::Key;
 use sentinel_core::{AttemptId, JobId, RunId, UnixMillis, UserId};
@@ -294,10 +294,7 @@ fn an_online_backup_verifies_and_restores_byte_for_byte_with_its_key() {
 
     let fresh = f.dir.path().join("restored");
     let refused = restore(&f.target(), &report.id, &fresh, None);
-    assert!(
-        matches!(refused, Err(Error::InvalidInput(_))),
-        "{refused:?}"
-    );
+    assert_matches!(refused, Err(Error::InvalidInput(_)));
     assert!(!fresh.join("metadata.sqlite").exists());
     let other = f.dir.path().join("other.key");
     Key::create(&other).unwrap();
@@ -367,10 +364,7 @@ fn rotated_key_restore_requires_the_full_pre_retire_keyring_before_creating_meta
 
     let fresh = f.dir.path().join("restored");
     let refused = restore(&f.target(), &report.id, &fresh, Some(&f.key));
-    assert!(
-        matches!(refused, Err(Error::InvalidInput(message)) if message.contains("every key")),
-        "{refused:?}"
-    );
+    assert_matches!(refused, Err(Error::InvalidInput(message)) if message.contains("every key"));
     assert!(
         !fresh.exists(),
         "key validation precedes directory creation"
@@ -405,10 +399,10 @@ fn verification_catches_rot_and_loss() {
     assert!(!check.ok());
     assert_eq!(check.corrupt.len(), 1);
     let fresh = f.dir.path().join("restored");
-    assert!(matches!(
+    assert_matches!(
         restore(&f.target(), &report.id, &fresh, Some(&f.key)),
         Err(Error::Corrupt(_))
-    ));
+    );
     fs::remove_file(&object).unwrap();
     assert_eq!(
         backup::verify(&f.target(), &report.id)
@@ -475,10 +469,7 @@ fn pruning_keeps_the_newest_and_exactly_what_they_name() {
     let two = f.backup();
     std::thread::sleep(Duration::from_millis(1_100));
     let three = f.backup();
-    assert!(matches!(
-        backup::prune(&f.target(), 0),
-        Err(Error::InvalidInput(_))
-    ));
+    assert_matches!(backup::prune(&f.target(), 0), Err(Error::InvalidInput(_)));
     let pruned = backup::prune(&f.target(), 2).unwrap();
     assert_eq!(pruned.backups, vec![one.id]);
     assert_eq!(pruned.objects, 1, "the first object had no other backup");
@@ -508,10 +499,10 @@ fn backup_ids_sort_by_time() {
         backup::backup_id(UnixMillis(951_827_696_000)),
         "20000229T123456Z"
     );
-    assert!(matches!(
+    assert_matches!(
         backup::manifest(std::path::Path::new("."), "../etc"),
         Err(Error::InvalidInput(_))
-    ));
+    );
 }
 
 #[test]
@@ -869,7 +860,7 @@ fn a_failed_restore_leaves_no_database_and_a_retry_succeeds() {
 
     let fresh = f.dir.path().join("restored");
     let failed = restore(&f.target(), &report.id, &fresh, Some(&f.key));
-    assert!(matches!(failed, Err(Error::Corrupt(_))), "{failed:?}");
+    assert_matches!(failed, Err(Error::Corrupt(_)));
     assert!(
         !fresh.join("metadata.sqlite").exists(),
         "a half-restored directory is never taken for a controller's"
@@ -903,14 +894,14 @@ fn rot_in_a_backed_up_controller_identity_is_caught_and_refused() {
 
     let fresh = f.dir.path().join("restored");
     let refused = restore(&f.target(), &report.id, &fresh, Some(&f.key));
-    assert!(matches!(refused, Err(Error::Corrupt(_))), "{refused:?}");
+    assert_matches!(refused, Err(Error::Corrupt(_)));
     assert!(!fresh.join("metadata.sqlite").exists());
 
     fs::remove_file(&copy).unwrap();
     let check = backup::verify(&f.target(), &report.id).unwrap();
     assert_eq!(check.missing, vec!["config/controller.key".to_owned()]);
     let refused = restore(&f.target(), &report.id, &fresh, Some(&f.key));
-    assert!(matches!(refused, Err(Error::Corrupt(_))), "{refused:?}");
+    assert_matches!(refused, Err(Error::Corrupt(_)));
 }
 
 #[test]
@@ -940,23 +931,23 @@ fn a_damaged_backup_directory_fails_verification_instead_of_crashing_it() {
         b"{\"format\":\"sentinel.backup/1\"",
     )
     .unwrap();
-    assert!(matches!(
+    assert_matches!(
         backup::verify(&f.target(), &report.id),
         Err(Error::Corrupt(_))
-    ));
+    );
     fs::write(
         dir.join("backup.json"),
         b"{\"format\":\"sentinel.backup/2\"}",
     )
     .unwrap();
-    assert!(matches!(
+    assert_matches!(
         backup::verify(&f.target(), &report.id),
         Err(Error::Corrupt("backup format"))
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         backup::verify(&f.target(), "20260101T000000Z"),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 #[test]
@@ -968,10 +959,7 @@ fn a_restore_refuses_a_bad_key_file_and_a_leftover_journal_before_writing_anythi
     let fresh = f.dir.path().join("restored");
     for key in [None, Some(garbage.as_path())] {
         let refused = restore(&f.target(), &report.id, &fresh, key);
-        assert!(
-            matches!(refused, Err(Error::InvalidInput(_))),
-            "{refused:?}"
-        );
+        assert_matches!(refused, Err(Error::InvalidInput(_)));
         assert!(!fresh.exists(), "nothing was written");
     }
 
@@ -982,10 +970,7 @@ fn a_restore_refuses_a_bad_key_file_and_a_leftover_journal_before_writing_anythi
     )
     .unwrap();
     let refused = restore(&f.target(), &report.id, &fresh, Some(&f.key));
-    assert!(
-        matches!(refused, Err(Error::InvalidInput(_))),
-        "{refused:?}"
-    );
+    assert_matches!(refused, Err(Error::InvalidInput(_)));
     assert!(!fresh.join("metadata.sqlite").exists());
 }
 
@@ -1029,10 +1014,10 @@ fn the_exposure_counts_the_interval_and_the_backup_duration() {
         b"{\"format\":\"sentinel.backup/1\"}",
     )
     .unwrap();
-    assert!(matches!(
+    assert_matches!(
         backup::exposure(dir.path(), UnixMillis(1)),
         Err(Error::Corrupt(_))
-    ));
+    );
 }
 
 // A controller killed at any instant of a backup (power cut, OOM kill) must leave only complete backups behind.

@@ -4,6 +4,8 @@ mod cold;
 #[path = "support/web_fixture.rs"]
 mod fixture;
 
+use std::assert_matches;
+
 use fixture::{Fixture, PASSWORD, call};
 use sentinel_auth::{secret::Secret, token};
 use sentinel_core::{UnixMillis, UserId};
@@ -90,7 +92,7 @@ fn verify_address(f: &Fixture, user: UserId, address: &'static str) {
             )
         })
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         email::confirm(
             &f.store,
             &issued.secret,
@@ -103,7 +105,7 @@ fn verify_address(f: &Fixture, user: UserId, address: &'static str) {
         )
         .unwrap(),
         Confirmation::Verified { .. }
-    ));
+    );
 }
 
 fn set_registration(f: &Fixture, registration: Registration) {

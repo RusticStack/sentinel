@@ -951,6 +951,8 @@ pub fn read_resource_json(uri: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn annotations(name: &str) -> Value {
@@ -1111,15 +1113,12 @@ mod tests {
                 Value::Null
             )
         );
-        assert!(matches!(
-            prepared(
+        assert_matches!(prepared(
                 "read_artifact_file",
                 json!({"run":"run_0123","artifact":"arf_0123","path":"out/report.txt"})
             )
-            .unwrap(),
-            ToolAction::ArtifactFile { run, artifact, entry }
-                if run == "run_0123" && artifact == "arf_0123" && entry == "out/report.txt"
-        ));
+            .unwrap(), ToolAction::ArtifactFile { run, artifact, entry }
+                if run == "run_0123" && artifact == "arf_0123" && entry == "out/report.txt");
         assert_eq!(
             api(
                 "get_summaries",

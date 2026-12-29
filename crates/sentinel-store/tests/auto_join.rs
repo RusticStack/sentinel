@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::{assert_matches, sync::Mutex};
 
 use rusqlite::{
     Connection, params,
@@ -423,10 +423,10 @@ fn an_account_waiting_for_approval_joins_only_once_admitted() {
     };
     // A proven mailbox plus a domain match is not an approval; the operator must still admit the account.
     let secret = f.link(pending);
-    assert!(matches!(
+    assert_matches!(
         confirm(&f.store, &secret, 20),
         Confirmation::Verified { .. }
-    ));
+    );
     assert_eq!(f.memberships_of(pending), 0);
     assert_eq!(f.tenants_named(SLUG), 0);
 
@@ -564,10 +564,7 @@ fn simultaneous_verifications_create_the_organization_once() {
     std::thread::scope(|scope| {
         for (_, secret) in &users {
             scope.spawn(move || {
-                assert!(matches!(
-                    confirm(store, secret, 20),
-                    Confirmation::Verified { .. }
-                ));
+                assert_matches!(confirm(store, secret, 20), Confirmation::Verified { .. });
             });
         }
     });
@@ -900,10 +897,10 @@ fn an_unverified_account_is_looked_at_again_until_it_can_join() {
     );
     assert_eq!(marked(&f), 0, "not eligible, so not checked");
     let secret = f.link(user);
-    assert!(matches!(
+    assert_matches!(
         confirm(&f.store, &secret, 70),
         Confirmation::Verified { .. }
-    ));
+    );
     assert_eq!(f.role_in(SLUG, user), 3);
     f.session_statements(user, 80);
     assert_eq!(marked(&f), f.generation());
@@ -928,10 +925,10 @@ fn a_platform_administrator_is_never_joined_by_domain_and_is_checked_again_once_
     };
     set_flag(1);
     let secret = f.link(user);
-    assert!(matches!(
+    assert_matches!(
         confirm(&f.store, &secret, 20),
         Confirmation::Verified { .. }
-    ));
+    );
     f.sign_in("ana@example.com");
     assert_eq!(
         f.memberships_of(user),

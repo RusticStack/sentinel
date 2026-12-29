@@ -416,6 +416,8 @@ pub const fn dependency_decision(policy: DependencyPolicy, upstream: JobState) -
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     const ALL_STATES: [JobState; 13] = [
@@ -504,10 +506,10 @@ mod tests {
                     Actor::Reconciler,
                 ] {
                     let mut j = at(*state, Fence(1));
-                    assert!(matches!(
+                    assert_matches!(
                         j.apply(actor, event),
                         Err(TransitionError::AlreadyTerminal(_))
-                    ));
+                    );
                     assert_eq!(j.state, *state);
                 }
             }
@@ -528,10 +530,10 @@ mod tests {
             assert_eq!(j.state, JobState::Running);
         }
         let mut j = at(JobState::Queued, Fence(2));
-        assert!(matches!(
+        assert_matches!(
             j.apply(Actor::Controller, Event::Leased(Fence(2))),
             Err(TransitionError::StaleFence { .. })
-        ));
+        );
         assert_eq!(
             j.apply(Actor::Controller, Event::Leased(Fence(3))),
             Ok(JobState::Leased)
@@ -542,26 +544,26 @@ mod tests {
     #[test]
     fn workers_cannot_queue_lease_or_cancel_and_controller_cannot_report_steps() {
         let mut j = at(JobState::Queued, Fence::NONE);
-        assert!(matches!(
+        assert_matches!(
             j.apply(Actor::Worker(Fence::NONE), Event::Leased(Fence(1))),
             Err(TransitionError::Forbidden { .. })
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             j.apply(Actor::Worker(Fence::NONE), Event::CancelBeforeStart),
             Err(TransitionError::Forbidden { .. })
-        ));
+        );
         let mut j = at(JobState::Running, Fence(1));
-        assert!(matches!(
+        assert_matches!(
             j.apply(Actor::Controller, Event::Passed),
             Err(TransitionError::Forbidden { .. })
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             j.apply(
                 Actor::Reconciler,
                 Event::Failed(FailureClass::CommandFailed)
             ),
             Err(TransitionError::Forbidden { .. })
-        ));
+        );
         assert_eq!(j.state, JobState::Running);
     }
 
@@ -594,10 +596,10 @@ mod tests {
         let mut j = at(JobState::Running, Fence(4));
         assert!(!j.request_cancel());
         assert!(j.cancel_requested);
-        assert!(matches!(
+        assert_matches!(
             j.apply(Actor::Controller, Event::CancelBeforeStart),
             Err(TransitionError::Invalid { .. })
-        ));
+        );
         assert_eq!(j.state, JobState::Running);
         assert_eq!(
             j.apply(
@@ -629,10 +631,10 @@ mod tests {
             }
         }
         let mut j = at(JobState::Queued, Fence::NONE);
-        assert!(matches!(
+        assert_matches!(
             j.apply(Actor::Controller, Event::LeaseExpired),
             Err(TransitionError::Invalid { .. })
-        ));
+        );
     }
 
     #[test]
@@ -681,21 +683,21 @@ mod tests {
                 Fence(3),
                 "the next lease advances the fence, not the rerun"
             );
-            assert!(matches!(
+            assert_matches!(
                 at(*state, Fence(3)).apply(Actor::Worker(Fence(3)), Event::Rerun),
                 Err(TransitionError::Forbidden { .. })
-            ));
+            );
             let mut cancelled = at(*state, Fence(3));
             cancelled.cancel_requested = true;
-            assert!(matches!(
+            assert_matches!(
                 cancelled.apply(Actor::Controller, Event::Rerun),
                 Err(TransitionError::Invalid { .. })
-            ));
+            );
         }
-        assert!(matches!(
+        assert_matches!(
             at(JobState::Running, Fence(1)).apply(Actor::Controller, Event::Rerun),
             Err(TransitionError::Forbidden { .. })
-        ));
+        );
     }
 
     #[test]
@@ -709,16 +711,16 @@ mod tests {
             .iter()
             .filter(|s| !s.is_terminal() && **s != JobState::Blocked)
         {
-            assert!(matches!(
+            assert_matches!(
                 at(*state, Fence(1)).apply(Actor::Controller, Event::ConditionFailed),
                 Err(TransitionError::Invalid { .. })
-            ));
+            );
         }
         for actor in [Actor::Worker(Fence::NONE), Actor::Reconciler] {
-            assert!(matches!(
+            assert_matches!(
                 at(JobState::Blocked, Fence::NONE).apply(actor, Event::ConditionFailed),
                 Err(TransitionError::Forbidden { .. })
-            ));
+            );
         }
     }
 
@@ -731,30 +733,30 @@ mod tests {
             Ok(JobState::Queued)
         );
         assert_eq!(j.fence, Fence(1));
-        assert!(matches!(
+        assert_matches!(
             j.apply(Actor::Worker(Fence(1)), Event::PreparationStarted),
             Err(TransitionError::Invalid { .. })
-        ));
+        );
         assert_eq!(
             j.apply(Actor::Controller, Event::Leased(Fence(2))),
             Ok(JobState::Leased)
         );
-        assert!(matches!(
+        assert_matches!(
             j.apply(Actor::Worker(Fence(1)), Event::StepsStarted),
             Err(TransitionError::StaleFence { .. })
-        ));
+        );
         for actor in [Actor::Worker(Fence(2)), Actor::Reconciler] {
-            assert!(matches!(
+            assert_matches!(
                 j.apply(actor, Event::OfferLapsed),
                 Err(TransitionError::Forbidden { .. })
-            ));
+            );
         }
         j.apply(Actor::Worker(Fence(2)), Event::StepsStarted)
             .unwrap();
-        assert!(matches!(
+        assert_matches!(
             j.apply(Actor::Controller, Event::OfferLapsed),
             Err(TransitionError::Invalid { .. })
-        ));
+        );
     }
 
     #[test]

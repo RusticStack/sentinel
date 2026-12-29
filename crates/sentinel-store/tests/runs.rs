@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use sentinel_core::{
     Actor, Event, FailureClass, Fence, JobState, Outcome, RepoId, RunId, TenantId, UnixMillis,
     UserId, WorkerId,
@@ -82,10 +84,10 @@ fn create_run_persists_spec_and_seeds_job_states() {
         "needs test: blocked"
     );
     let other = TenantId::new();
-    assert!(matches!(
+    assert_matches!(
         f.store.read(|c| runs::get_run_spec(c, other, run)),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 #[test]
@@ -102,8 +104,9 @@ fn spec_is_written_once_per_run() {
         .store
         .writer()
         .write(move |tx| runs::create_run(tx, tenant, repo, run, &s, UnixMillis(11)));
-    assert!(
-        matches!(again, Err(Error::Sqlite(_))),
+    assert_matches!(
+        again,
+        Err(Error::Sqlite(_)),
         "same run id cannot be re-created"
     );
     assert_eq!(
@@ -190,7 +193,7 @@ fn rerun_is_a_new_attempt_of_the_same_spec() {
         })
         .unwrap();
     assert_eq!(fence2, Fence(2));
-    assert!(matches!(
+    assert_matches!(
         w.write(move |tx| jobs::transition(
             tx,
             tenant,
@@ -202,7 +205,7 @@ fn rerun_is_a_new_attempt_of_the_same_spec() {
         Err(Error::Transition(
             sentinel_core::TransitionError::StaleFence { .. }
         ))
-    ));
+    );
     assert_eq!(
         f.store
             .read(|c| runs::get_run_spec(c, tenant, run))
@@ -223,7 +226,7 @@ fn rerun_refuses_running_and_cancelled_jobs() {
         .unwrap();
     let (queued, blocked) = (ids[0], ids[1]);
     let w = f.store.writer();
-    assert!(matches!(
+    assert_matches!(
         w.write(move |tx| runs::rerun_job(
             tx,
             tenant,
@@ -234,7 +237,7 @@ fn rerun_refuses_running_and_cancelled_jobs() {
         Err(Error::Transition(
             sentinel_core::TransitionError::Forbidden { .. }
         ))
-    ));
+    );
     w.write(move |tx| {
         jobs::request_cancel(tx, tenant, blocked)?;
         jobs::transition(
@@ -247,7 +250,7 @@ fn rerun_refuses_running_and_cancelled_jobs() {
         )
     })
     .unwrap();
-    assert!(matches!(
+    assert_matches!(
         w.write(move |tx| runs::rerun_job(
             tx,
             tenant,
@@ -258,7 +261,7 @@ fn rerun_refuses_running_and_cancelled_jobs() {
         Err(Error::Transition(
             sentinel_core::TransitionError::Invalid { .. }
         ))
-    ));
+    );
     let row = f.store.read(|c| jobs::get_job(c, tenant, blocked)).unwrap();
     assert_eq!(row.state, JobState::Terminal(Outcome::Canceled));
 }
@@ -282,7 +285,7 @@ fn a_stored_run_spec_cannot_be_rewritten_even_by_raw_sql() {
             tx.execute(sql, [run.as_bytes().as_slice()])?;
             Ok(())
         });
-        assert!(matches!(raw, Err(Error::Sqlite(_))), "{sql}: {raw:?}");
+        assert_matches!(raw, Err(Error::Sqlite(_)), "{sql}: {raw:?}");
     }
     let stored = f
         .store

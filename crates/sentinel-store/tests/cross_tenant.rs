@@ -1,4 +1,4 @@
-use std::thread;
+use std::{assert_matches, thread};
 
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
@@ -138,37 +138,37 @@ fn overlapping_memberships_resolve_per_tenant_and_never_bleed_across() {
     w.store
         .read(|c| auth::require_repo(c, dev, w.acme_repo, P::WRITE_SECRETS))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         w.store
             .read(|c| auth::require_repo(c, dev, w.globex_repo, P::READ)),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         w.store
             .read(|c| auth::require_repo(c, sam, w.acme_repo, P::READ)),
         Err(Error::NotFound)
-    ));
+    );
     w.store
         .read(|c| auth::require_repo(c, sam, w.globex_repo, P::RUN))
         .unwrap();
     w.store
         .read(|c| auth::require_repo(c, bot, w.acme_repo, P::RUN))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         w.store
             .read(|c| auth::require_repo(c, bot, w.acme_repo, P::WRITE_SECRETS)),
         Err(Error::NotFound)
-    ));
+    );
     for slug in ["acme", "dev"] {
         w.store
             .read(|c| auth::get_namespace(c, dev, Namespace::parse(slug).unwrap()))
             .unwrap();
     }
-    assert!(matches!(
+    assert_matches!(
         w.store
             .read(|c| auth::get_namespace(c, sam, Namespace::parse("dev").unwrap())),
         Err(Error::NotFound)
-    ));
+    );
     assert!(
         w.store
             .read(|c| auth::list_repos(c, sam, w.acme, None, 100))
@@ -176,21 +176,21 @@ fn overlapping_memberships_resolve_per_tenant_and_never_bleed_across() {
             .is_empty()
     );
     let narrowed = Principal::new(w.dev, P::ALL, Some(w.globex), None);
-    assert!(matches!(
+    assert_matches!(
         w.store
             .read(|c| auth::require_repo(c, narrowed, w.acme_repo, P::READ)),
         Err(Error::NotFound)
-    ));
+    );
     let refused = w
         .store
         .writer()
         .write(move |tx| auth::set_repo_grant(tx, sam, w.acme_repo, w.sam, P::READ));
-    assert!(matches!(refused, Err(Error::NotFound)));
+    assert_matches!(refused, Err(Error::NotFound));
     let refused = w
         .store
         .writer()
         .write(move |tx| auth::set_membership(tx, dev, w.globex, w.dev, Role::TenantAdmin));
-    assert!(matches!(refused, Err(Error::Forbidden)));
+    assert_matches!(refused, Err(Error::Forbidden));
 }
 
 #[test]
@@ -204,32 +204,32 @@ fn guessed_identifiers_and_foreign_cursors_yield_nothing_distinguishable() {
         .unwrap();
 
     for repo in [RepoId::new(), w.globex_repo] {
-        assert!(matches!(
+        assert_matches!(
             w.store.read(|c| auth::get_repo(c, dev, repo)),
             Err(Error::NotFound)
-        ));
+        );
     }
     for run in [RunId::new(), run] {
-        assert!(matches!(
+        assert_matches!(
             w.store.read(|c| auth::get_run_spec(c, dev, run)),
             Err(Error::NotFound)
-        ));
+        );
     }
     let guessed = TokenId::new();
     let refused = w
         .store
         .writer()
         .write(move |tx| tokens::revoke(tx, Authority::credential(dev), guessed, T));
-    assert!(matches!(refused, Err(Error::NotFound)));
+    assert_matches!(refused, Err(Error::NotFound));
     let refused = w.store.writer().write(move |tx| {
         registration::bind_installation(tx, dev, InstallationId::new(), w.acme, T)
     });
-    assert!(matches!(refused, Err(Error::Conflict)));
-    assert!(matches!(
+    assert_matches!(refused, Err(Error::Conflict));
+    assert_matches!(
         w.store
             .read(|c| tenancy::require_pool_access(c, w.acme, sentinel_core::PoolId::new())),
         Err(Error::Forbidden)
-    ));
+    );
 
     let cursor = Cursor {
         tenant: w.globex,
@@ -248,14 +248,14 @@ fn guessed_identifiers_and_foreign_cursors_yield_nothing_distinguishable() {
         &w.acme.to_string()[4..].replace('-', ""),
         1,
     );
-    assert!(matches!(
+    assert_matches!(
         Cursor::parse(&forged, w.acme),
         Ok(_) | Err(CursorError::Malformed)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         w.store.read(|c| auth::get_run_spec(c, dev, run)),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 #[test]
@@ -341,10 +341,7 @@ fn an_invitation_raced_by_many_applicants_admits_exactly_one() {
         at(3_000),
     )
     .unwrap();
-    assert!(matches!(
-        again,
-        Admission::Refused(Refusal::InvitationUnusable)
-    ));
+    assert_matches!(again, Admission::Refused(Refusal::InvitationUnusable));
     let orphaned: i64 = w
         .store
         .read(|c| {
@@ -396,16 +393,16 @@ fn unbound_installations_and_pending_accounts_hold_nothing_anywhere() {
         Admission::Pending(user) => user,
         other => panic!("{other:?}"),
     };
-    assert!(matches!(
+    assert_matches!(
         sign_in::complete(&w.store, "github", "777", None, Policy::default(), T).unwrap(),
         sign_in::Outcome::NoAccount
-    ));
+    );
     let refused = w.store.writer().write({
         let admin = principal(w.root);
         let acme = w.acme;
         move |tx| auth::set_membership(tx, admin, acme, pending, Role::Reader)
     });
-    assert!(matches!(refused, Err(Error::NotFound)));
+    assert_matches!(refused, Err(Error::NotFound));
     assert!(matches!(
         tokens::provision(&w.store, Grant::new(pending, "early", P::READ), T),
         Err(Error::Sqlite(_))
@@ -439,7 +436,7 @@ fn unbound_installations_and_pending_accounts_hold_nothing_anywhere() {
         let acme = w.acme;
         move |tx| registration::bind_installation(tx, sam, installation, acme, T)
     });
-    assert!(matches!(refused, Err(Error::Forbidden)));
+    assert_matches!(refused, Err(Error::Forbidden));
     w.store
         .writer()
         .write({
@@ -496,19 +493,19 @@ fn suspension_of_one_tenant_leaves_the_others_and_shared_people_working() {
             .read(|c| tokens::authenticate(c, &globex_token.secret, at(2_100)))
             .is_ok()
     );
-    assert!(matches!(
+    assert_matches!(
         w.store
             .read(|c| tokens::authenticate(c, &acme_token.secret, at(2_100))),
         Err(Error::NotFound)
-    ));
+    );
     w.store
         .read(|c| auth::get_namespace(c, dev, Namespace::parse("dev").unwrap()))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         w.store
             .read(|c| auth::get_namespace(c, dev, Namespace::parse("acme").unwrap())),
         Err(Error::NotFound)
-    ));
+    );
     w.store
         .read(|c| auth::require_repo(c, principal(w.sam), w.globex_repo, P::RUN))
         .unwrap();
@@ -516,11 +513,11 @@ fn suspension_of_one_tenant_leaves_the_others_and_shared_people_working() {
         w.store.read(|c| tenancy::epoch(c, w.globex)).unwrap(),
         globex_epoch
     );
-    assert!(matches!(
+    assert_matches!(
         w.store
             .read(|c| auth::require_repo(c, principal(w.bot), w.acme_repo, P::RUN)),
         Err(Error::NotFound)
-    ));
+    );
     let _ = w.personal;
 }
 
@@ -539,7 +536,7 @@ fn last_admin_recovery_survives_lockout_demotion_and_suspension_attempts() {
             .writer()
             .write(move |tx| registration::reject(tx, root, w.root, T)),
     ] {
-        assert!(matches!(attempt, Err(Error::Sqlite(_))), "{attempt:?}");
+        assert_matches!(attempt, Err(Error::Sqlite(_)));
     }
     w.store
         .writer()
@@ -550,12 +547,12 @@ fn last_admin_recovery_survives_lockout_demotion_and_suspension_attempts() {
         .write(move |tx| local_auth::set_active(tx, root, w.root, false, at(2_100)))
         .unwrap();
     let dev = stepped(w.dev);
-    assert!(matches!(
+    assert_matches!(
         w.store
             .writer()
             .write(move |tx| local_auth::set_super_admin(tx, dev, w.dev, false, at(2_200))),
         Err(Error::Sqlite(_))
-    ));
+    );
 
     w.store
         .writer()
@@ -598,10 +595,10 @@ fn last_admin_recovery_survives_lockout_demotion_and_suspension_attempts() {
         .unwrap(),
         Login::Accepted(_)
     ));
-    assert!(matches!(
+    assert_matches!(
         local_auth::bootstrap(&w.store, "root2", "Root", PASSWORD, at(2_800)),
         Err(Error::Forbidden)
-    ));
+    );
 }
 
 #[test]
@@ -638,10 +635,10 @@ fn everything_above_survives_a_reopen() {
         .read(|c| local_auth::authenticate(c, &cookie, at(2_200)))
         .unwrap();
     assert_eq!(session.user, dev);
-    assert!(matches!(
+    assert_matches!(
         store.read(|c| auth::get_namespace(c, principal(dev), Namespace::parse("acme").unwrap())),
         Err(Error::NotFound)
-    ));
+    );
     assert!(store.read(|c| tenancy::epoch(c, acme)).unwrap() >= 1);
 }
 
@@ -657,64 +654,64 @@ fn slugs_and_names_resolve_only_for_members() {
         w.globex
     );
     for slug in ["acme", "dev", "no-such-tenant"] {
-        assert!(matches!(
+        assert_matches!(
             w.store.read(|c| auth::member_tenant_by_slug(c, sam, slug)),
             Err(Error::NotFound)
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             w.store
                 .read(|c| auth::narrowing_by_name(c, principal(w.sam), slug, None)),
             Err(Error::NotFound)
-        ));
+        );
     }
-    assert!(matches!(
+    assert_matches!(
         w.store
             .read(|c| auth::narrowing_by_name(c, principal(w.sam), "acme", Some("app"))),
         Err(Error::NotFound)
-    ));
+    );
     assert_eq!(
         w.store
             .read(|c| auth::narrowing_by_name(c, principal(w.sam), "globex", Some("app")))
             .unwrap(),
         (w.globex, Some(w.globex_repo))
     );
-    assert!(matches!(
+    assert_matches!(
         w.store
             .read(|c| auth::narrowing_by_name(c, principal(w.sam), "globex", Some("missing"))),
         Err(Error::NotFound)
-    ));
+    );
     assert!(
         w.store
             .read(|c| auth::narrowing_by_name(c, principal(w.dev), "globex", None))
             .is_ok()
     );
-    assert!(matches!(
+    assert_matches!(
         w.store
             .read(|c| auth::narrowing_by_name(c, principal(w.dev), "globex", Some("app"))),
         Err(Error::NotFound)
-    ));
+    );
     let narrowed = Principal::new(w.dev, P::ALL, Some(w.acme), None);
     assert!(
         w.store
             .read(|c| auth::member_tenant_by_slug(c, narrowed, "acme"))
             .is_ok()
     );
-    assert!(matches!(
+    assert_matches!(
         w.store
             .read(|c| auth::member_tenant_by_slug(c, narrowed, "globex")),
         Err(Error::NotFound)
-    ));
+    );
     let bot = principal(w.bot);
     assert!(
         w.store
             .read(|c| auth::member_tenant_by_slug(c, bot, "acme"))
             .is_ok()
     );
-    assert!(matches!(
+    assert_matches!(
         w.store
             .read(|c| auth::member_tenant_by_slug(c, bot, "globex")),
         Err(Error::NotFound)
-    ));
+    );
     let root = principal(w.root);
     assert!(
         w.store
@@ -727,9 +724,9 @@ fn slugs_and_names_resolve_only_for_members() {
         .writer()
         .write(move |tx| tenancy::suspend(tx, stepped(root_id), globex, T).map(|_| ()))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         w.store
             .read(|c| auth::member_tenant_by_slug(c, sam, "globex")),
         Err(Error::NotFound)
-    ));
+    );
 }

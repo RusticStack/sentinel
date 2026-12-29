@@ -1,5 +1,7 @@
 //! Two organizations on one deployment, each with a GitHub App of its own: nothing one does shows on the other side.
 
+use std::assert_matches;
+
 use sentinel_auth::{sealed::Key, secret::Secret};
 use sentinel_core::{
     GithubAppId, TenantId, UnixMillis, UserId,
@@ -188,16 +190,15 @@ impl World {
 #[test]
 fn an_organizations_app_serves_that_organization_and_no_other() {
     let w = world();
-    assert!(
-        matches!(w.bind(w.a.app, w.b.tenant, 1), Err(Error::Forbidden)),
+    assert_matches!(
+        w.bind(w.a.app, w.b.tenant, 1),
+        Err(Error::Forbidden),
         "not even a platform administrator lends an App to another organization"
     );
-    assert!(matches!(
-        w.bind(w.a.app, w.a.tenant, 1),
-        Ok(Bound::Bound(_))
-    ));
-    assert!(
-        matches!(w.bind(w.b.app, w.b.tenant, 1), Ok(Bound::Bound(_))),
+    assert_matches!(w.bind(w.a.app, w.a.tenant, 1), Ok(Bound::Bound(_)));
+    assert_matches!(
+        w.bind(w.b.app, w.b.tenant, 1),
+        Ok(Bound::Bound(_)),
         "an installation of another App is another installation, whatever its number"
     );
     for (side, tenant) in [(&w.a, w.a.tenant), (&w.b, w.b.tenant)] {
@@ -209,15 +210,13 @@ fn an_organizations_app_serves_that_organization_and_no_other() {
         );
     }
     let second = GithubAppId::new();
-    assert!(matches!(
+    assert_matches!(
         register(&w.store, &w.key, second, Some(w.a.tenant), 33),
         Err(Error::Conflict)
-    ));
-    assert!(
-        matches!(
-            register(&w.store, &w.key, second, None, 11),
-            Err(Error::Conflict)
-        ),
+    );
+    assert_matches!(
+        register(&w.store, &w.key, second, None, 11),
+        Err(Error::Conflict),
         "one GitHub App is one organization's"
     );
 }
@@ -254,10 +253,10 @@ fn a_delivery_of_one_app_touches_nothing_of_the_other() {
         ("unbound_installation".into(), false)
     );
     assert!(!suspended(), "the App of B disabled an installation of A");
-    assert!(matches!(
+    assert_matches!(
         w.store.read(|c| intake::github_target(c, w.b.app, "1", 5)),
         Err(Error::NotFound)
-    ));
+    );
     // The delivery id B used says nothing about A's.
     assert_eq!(
         deliver(w.a.app, "same-id"),
@@ -377,7 +376,7 @@ fn a_person_in_both_organizations_is_one_account_and_neither_side_sees_the_other
         );
     }
     let (foreign, authority) = (in_b.id, Authority::credential(in_a.principal()));
-    assert!(matches!(
+    assert_matches!(
         w.store.writer().write(move |tx| local_auth::revoke_session(
             tx,
             authority,
@@ -386,7 +385,7 @@ fn a_person_in_both_organizations_is_one_account_and_neither_side_sees_the_other
             at(43)
         )),
         Err(Error::NotFound)
-    ));
+    );
     assert_eq!(local_auth::logout_all(&w.store, &in_a, at(44)).unwrap(), 1);
     assert_eq!(
         w.store
@@ -467,7 +466,7 @@ fn a_confined_session_joins_no_other_organization_and_links_nothing() {
             at(33),
         )
     };
-    assert!(matches!(approve(Some(w.b.tenant)), Err(Error::Forbidden)));
+    assert_matches!(approve(Some(w.b.tenant)), Err(Error::Forbidden));
     let code = approve(None).unwrap();
     let narrowed: Option<[u8; 16]> = w
         .store
@@ -484,10 +483,10 @@ fn a_confined_session_joins_no_other_organization_and_links_nothing() {
         Some(w.a.tenant.as_bytes()),
         "an application it admits sees that organization alone"
     );
-    assert!(matches!(
+    assert_matches!(
         sign_in::link(&w.store, authority, GITHUB, "9", None, at(33)),
         Err(Error::Forbidden)
-    ));
+    );
 }
 
 #[test]
@@ -496,11 +495,11 @@ fn a_platform_administrator_is_an_ordinary_member_through_an_organizations_app()
     let (root_user, tenant) = (w.root, w.a.tenant);
     let session = w.session(tenant, root_user, 30);
     assert!(!session.super_admin);
-    assert!(matches!(
+    assert_matches!(
         w.store
             .read(|c| auth::require_platform_admin(c, session.principal())),
         Err(Error::Forbidden)
-    ));
+    );
 }
 
 #[test]

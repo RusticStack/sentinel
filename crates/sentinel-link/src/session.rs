@@ -558,7 +558,7 @@ pub const ARTIFACT_MODE_BITS: u32 = 0o777;
 pub enum ArtifactCode {
     Stored,
     NotDeclared,
-    /// The worker's own word, never sent: the session ended before the controller had answered.
+    /// The worker's own word, never sent: the connection ended before the controller had answered.
     Interrupted,
     Invalid,
     TooLarge,
@@ -4556,7 +4556,8 @@ impl BulkLink {
         self.remote.router.fail(Some(&self.tx));
         self.remote.handoffs.fail(Some(&self.tx));
         for (attempt, name) in self.remote.stranded(&self.tx) {
-            executor.artifact_verdict(attempt, &name, ArtifactCode::Store);
+            // Nobody refused it: begun again, it takes the connection that is left or the next session.
+            executor.artifact_verdict(attempt, &name, ArtifactCode::Interrupted);
         }
         executor.bulk_detached();
         outcome
@@ -4651,6 +4652,8 @@ pub fn listen(addr: SocketAddr) -> Result<TcpListener> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn encoded<M: Serialize>(message: &M) -> Result<Vec<u8>> {
@@ -4869,10 +4872,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(owned, borrowed);
-        assert!(matches!(
-            codec::decode::<ClientMessage>(&borrowed).unwrap(),
-            ClientMessage::CachePush(push) if push.offset == 3 << 33 && push.bytes == bytes
-        ));
+        assert_matches!(codec::decode::<ClientMessage>(&borrowed).unwrap(), ClientMessage::CachePush(push) if push.offset == 3 << 33 && push.bytes == bytes);
     }
 
     #[test]
@@ -4896,10 +4896,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(owned, borrowed);
-        assert!(matches!(
-            codec::decode::<ClientMessage>(&borrowed).unwrap(),
-            ClientMessage::Log { seq, .. } if seq == 1 << 40
-        ));
+        assert_matches!(codec::decode::<ClientMessage>(&borrowed).unwrap(), ClientMessage::Log { seq, .. } if seq == 1 << 40);
     }
 
     #[test]
@@ -4938,7 +4935,7 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(5), "never blocked");
         };
         assert!(started.elapsed() < Duration::from_secs(5));
-        assert!(matches!(failed, Error::Lost | Error::Io(_)), "{failed}");
+        assert_matches!(failed, Error::Lost | Error::Io(_), "{failed}");
         let again = Instant::now();
         assert!(
             tx.send(&ServerMessage::NoSpec { attempt: [1; 16] })
@@ -4987,7 +4984,7 @@ mod tests {
             }
             assert!(overall.elapsed() < Duration::from_secs(10), "never blocked");
         };
-        assert!(matches!(failed, Error::Lost | Error::Io(_)), "{failed}");
+        assert_matches!(failed, Error::Lost | Error::Io(_), "{failed}");
         assert!(!is_busy(&failed));
         assert!(took < Duration::from_secs(2), "{took:?}");
         let again = Instant::now();
@@ -5055,11 +5052,9 @@ mod tests {
             })
         };
         started_rx.recv().unwrap();
-        assert!(
-            matches!(
-                sent_rx.recv_timeout(Duration::from_millis(40)),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ),
+        assert_matches!(
+            sent_rx.recv_timeout(Duration::from_millis(40)),
+            Err(mpsc::RecvTimeoutError::Timeout),
             "the offer must wait for the writer rather than expire as BUSY"
         );
         drop(held);
@@ -5401,10 +5396,7 @@ mod tests {
             .unwrap();
             raw.frame(length, &ping);
             let ended = served.join().unwrap();
-            assert!(
-                matches!(&ended, Err(Error::Protocol(what)) if *what == "frame length"),
-                "length {length}: {ended:?}"
-            );
+            assert_matches!(&ended, Err(Error::Protocol(what)) if *what == "frame length", "length {length}: {ended:?}");
             assert_eq!(
                 counted.pings.load(Ordering::SeqCst),
                 0,
@@ -5419,10 +5411,7 @@ mod tests {
         raw.send(&worker_hello());
         raw.send(&worker_hello());
         let ended = served.join().unwrap();
-        assert!(
-            matches!(&ended, Err(Error::Protocol(what)) if *what == "second hello"),
-            "{ended:?}"
-        );
+        assert_matches!(&ended, Err(Error::Protocol(what)) if *what == "second hello");
     }
 
     #[test]
@@ -5442,10 +5431,7 @@ mod tests {
                 .collect(),
         });
         let ended = served.join().unwrap();
-        assert!(
-            matches!(&ended, Err(Error::Protocol(what)) if *what == "held list"),
-            "{ended:?}"
-        );
+        assert_matches!(&ended, Err(Error::Protocol(what)) if *what == "held list");
         assert_eq!(
             counted.pings.load(Ordering::SeqCst),
             1,
@@ -5555,10 +5541,7 @@ mod tests {
                 cancel: Vec::new(),
             }],
         );
-        assert!(
-            matches!(&error, Error::Protocol(what) if *what == "pong sequence"),
-            "{error}"
-        );
+        assert_matches!(&error, Error::Protocol(what) if *what == "pong sequence", "{error}");
     }
 
     #[test]
@@ -5567,20 +5550,14 @@ mod tests {
             images: vec!["alpine@sha256:0".into(); count],
         };
         let over = worker_outcome(MAX, vec![hint(MAX_PREFETCH_IMAGES + 1)]);
-        assert!(
-            matches!(&over, Error::Protocol(what) if *what == "prefetch hint"),
-            "{over}"
-        );
+        assert_matches!(&over, Error::Protocol(what) if *what == "prefetch hint", "{over}");
         let long = worker_outcome(
             MAX,
             vec![ServerMessage::Prefetch {
                 images: vec!["a".repeat(MAX_PREFETCH_REFERENCE_BYTES + 1)],
             }],
         );
-        assert!(
-            matches!(&long, Error::Protocol(what) if *what == "prefetch hint"),
-            "{long}"
-        );
+        assert_matches!(&long, Error::Protocol(what) if *what == "prefetch hint", "{long}");
     }
 
     #[test]
@@ -5591,9 +5568,6 @@ mod tests {
                 attempts: Vec::new(),
             }],
         );
-        assert!(
-            matches!(&error, Error::Protocol(what) if *what == "cancel push"),
-            "{error}"
-        );
+        assert_matches!(&error, Error::Protocol(what) if *what == "cancel push", "{error}");
     }
 }

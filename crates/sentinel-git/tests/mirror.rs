@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use std::{
+    assert_matches,
     collections::BTreeMap,
     fs,
     io::Read,
@@ -463,7 +464,7 @@ fn the_writer_lock_bounds_the_wait() {
             Duration::from_millis(900),
         )
         .unwrap_err();
-    assert!(matches!(error, Error::Mirror(_)), "{error:?}");
+    assert_matches!(error, Error::Mirror(_));
     assert!(started.elapsed() < Duration::from_secs(30));
     drop(lock);
     mirrors
@@ -505,7 +506,7 @@ fn an_authorized_checkout_still_enforces_the_access() {
             Duration::from_secs(5),
         )
         .unwrap_err();
-    assert!(matches!(error, Error::Preparation(_)));
+    assert_matches!(error, Error::Preparation(_));
 }
 
 #[test]
@@ -697,12 +698,12 @@ fn a_first_fetch_that_ran_out_of_time_is_not_repeated_by_the_next_job() {
     };
 
     let first = checkout(&hanging, Duration::from_secs(1));
-    assert!(matches!(first, Err(Error::Timeout(_))), "{first:?}");
+    assert_matches!(first, Err(Error::Timeout(_)));
     while silent.accept().is_ok() {}
 
     let started = Instant::now();
     let second = checkout(&hanging, Duration::from_secs(20));
-    assert!(matches!(second, Err(Error::Mirror(_))), "{second:?}");
+    assert_matches!(second, Err(Error::Mirror(_)));
     assert!(started.elapsed() < Duration::from_secs(5));
     assert!(silent.accept().is_err(), "the remote was asked again");
 

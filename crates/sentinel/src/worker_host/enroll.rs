@@ -277,7 +277,7 @@ impl Controller {
                     return Err(Failure::refused(format!(
                         "{} refused the request (HTTP {status}){}",
                         self.url,
-                        said.map_or_else(String::new, |said| format!(": {said}"))
+                        said.map_or_default(|said| format!(": {said}"))
                     )));
                 }
             }

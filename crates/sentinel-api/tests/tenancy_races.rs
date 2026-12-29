@@ -57,9 +57,7 @@ fn fake_resend() -> (String, Arc<Mutex<Vec<String>>>) {
                         break;
                     }
                 }
-                log.lock()
-                    .unwrap()
-                    .push(String::from_utf8_lossy(&raw).into_owned());
+                log.lock().unwrap().push(String::from_utf8_lossy_owned(raw));
                 let body = r#"{"id":"x"}"#;
                 let _ = write!(
                     stream,

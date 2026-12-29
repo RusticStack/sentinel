@@ -1,4 +1,5 @@
 use std::{
+    assert_matches,
     io::{Read, Write},
     net::TcpListener,
     sync::{Arc, Mutex},
@@ -217,14 +218,12 @@ fn throttling_carries_the_retry_after_and_server_errors_are_transient() {
     );
     for status in [500, 502, 503] {
         let (url, _) = serve(vec![reply(status, "")]);
-        assert!(
-            matches!(
-                failure(client(&url).deliver(&mail(MailId::new()))),
-                Failure::Transient {
-                    retry_after: None,
-                    ..
-                }
-            ),
+        assert_matches!(
+            failure(client(&url).deliver(&mail(MailId::new()))),
+            Failure::Transient {
+                retry_after: None,
+                ..
+            },
             "{status}"
         );
     }
@@ -232,18 +231,18 @@ fn throttling_carries_the_retry_after_and_server_errors_are_transient() {
         409,
         r#"{"name":"concurrent_idempotent_requests","message":"x"}"#,
     )]);
-    assert!(matches!(
+    assert_matches!(
         failure(client(&url).deliver(&mail(MailId::new()))),
         Failure::Transient { .. }
-    ));
+    );
     let (url, _) = serve(vec![reply(
         409,
         r#"{"name":"invalid_idempotent_request","message":"x"}"#,
     )]);
-    assert!(matches!(
+    assert_matches!(
         failure(client(&url).deliver(&mail(MailId::new()))),
         Failure::Permanent(_)
-    ));
+    );
 }
 
 #[test]
@@ -251,10 +250,7 @@ fn a_retry_after_a_server_error_reuses_the_idempotency_key() {
     let (url, log) = serve(vec![reply(503, ""), reply(200, "{}")]);
     let mut sender = client(&url);
     let id = MailId::new();
-    assert!(matches!(
-        sender.send(&mail(id)),
-        Err(Failure::Transient { .. })
-    ));
+    assert_matches!(sender.send(&mail(id)), Err(Failure::Transient { .. }));
     sender.send(&mail(id)).unwrap();
     let log = log.lock().unwrap();
     assert_eq!(log.len(), 2);
@@ -295,15 +291,15 @@ fn an_oversize_response_is_bounded_and_only_the_status_counts() {
         body: huge.clone(),
     };
     let (url, _) = serve(vec![big(500)]);
-    assert!(matches!(
+    assert_matches!(
         failure(client(&url).deliver(&mail(MailId::new()))),
         Failure::Transient { .. }
-    ));
+    );
     let (url, _) = serve(vec![big(422)]);
-    assert!(matches!(
+    assert_matches!(
         failure(client(&url).deliver(&mail(MailId::new()))),
         Failure::Permanent(_)
-    ));
+    );
     let (url, _) = serve(vec![big(200)]);
     client(&url).deliver(&mail(MailId::new())).unwrap();
 }
@@ -318,10 +314,10 @@ fn a_redirect_is_not_followed_and_the_key_goes_nowhere_else() {
         },
         reply(200, "{}"),
     ]);
-    assert!(matches!(
+    assert_matches!(
         failure(client(&url).deliver(&mail(MailId::new()))),
         Failure::Transient { .. }
-    ));
+    );
     assert_eq!(log.lock().unwrap().len(), 1);
 }
 
@@ -341,10 +337,7 @@ fn an_unacceptable_message_never_leaves_the_process() {
         with("ada example@com", "Hi"),
         with("ada@example.com,eve@example.com", "Hi"),
     ] {
-        assert!(matches!(
-            failure(sender.deliver(&bad)),
-            Failure::Permanent(_)
-        ));
+        assert_matches!(failure(sender.deliver(&bad)), Failure::Permanent(_));
     }
     let long = "s".repeat(201);
     let subject: &'static str = Box::leak(long.into_boxed_str());

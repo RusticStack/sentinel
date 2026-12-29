@@ -1340,18 +1340,18 @@ fn drain_stops_new_offers_until_undrained() {
         .writer()
         .write(move |tx| workers::revoke(tx, Authority::HostLocal, w, at(2_500)))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         f.store
             .writer()
             .write(move |tx| workers::drain(tx, Authority::HostLocal, w, at(2_500))),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         f.store
             .writer()
             .write(move |tx| workers::undrain(tx, Authority::HostLocal, w)),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 #[test]
@@ -2009,7 +2009,7 @@ fn a_revoked_worker_holds_nothing_and_its_attempts_are_settled() {
         .unwrap();
     let store = &f.store;
     assert!(!store.read(|c| dispatch::is_held(c, w, aa)).unwrap());
-    assert!(matches!(
+    assert_matches!(
         store.writer().write(move |tx| dispatch::renew(
             tx,
             w,
@@ -2018,14 +2018,14 @@ fn a_revoked_worker_holds_nothing_and_its_attempts_are_settled() {
             at(2_400)
         )),
         Err(Error::Forbidden)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         store
             .writer()
             .write(move |tx| dispatch::acknowledge(tx, w, oa, of, at(2_400))),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         store.writer().write(move |tx| dispatch::report(
             tx,
             w,
@@ -2037,7 +2037,7 @@ fn a_revoked_worker_holds_nothing_and_its_attempts_are_settled() {
             None
         )),
         Err(Error::NotFound)
-    ));
+    );
     assert!(store.read(|c| dispatch::attempt_scope(c, w, aa)).is_err());
     let settled = store
         .writer()
@@ -2088,24 +2088,24 @@ fn a_revoked_worker_gets_no_spec_hand_back_or_cache_boundary() {
         store.read(|c| dispatch::spec_gate(c, w, a)).unwrap(),
         dispatch::SpecGate::NotHeld
     );
-    assert!(matches!(
+    assert_matches!(
         store.read(|c| dispatch::spec_bytes(c, w, a)),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         store.read(|c| dispatch::job_context(c, w, a)),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         store.read(|c| dispatch::cache_scope(c, w, a, Some(at(0)))),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         store
             .writer()
             .write(move |tx| dispatch::decline(tx, w, a, fence, at(2_400))),
         Err(Error::NotFound)
-    ));
+    );
     assert_eq!(state(&f, offer.job), JobState::Leased);
     assert_eq!(
         store
@@ -2144,12 +2144,12 @@ fn a_passed_lease_stays_expired_and_a_renewed_one_is_not_expired() {
         .writer()
         .write(move |tx| dispatch::renew(tx, w, &[ba], dispatch::DEFAULT_LEASE_MS, at(20_000)))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         f.store
             .writer()
             .write(move |tx| dispatch::expire(tx, ba, lapsed, None)),
         Err(Error::Conflict)
-    ));
+    );
     assert_eq!(state(&f, b.job), JobState::Leased);
     f.store
         .writer()

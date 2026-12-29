@@ -1,5 +1,7 @@
 //! Controller-owned enrollment policy: ceilings, priority and uninstall.
 
+use std::assert_matches;
+
 use sentinel_auth::secret::{Digest, Secret};
 use sentinel_core::{
     PoolId, RepoId, RunId, TenantId, UnixMillis, UserId, WorkerId,
@@ -179,7 +181,7 @@ fn an_enrollment_carries_its_ceilings_and_priority_onto_the_worker() {
         tx.execute("UPDATE worker_enrollments SET priority = 100", [])?;
         Ok(())
     });
-    assert!(matches!(raw, Err(Error::Sqlite(_))));
+    assert_matches!(raw, Err(Error::Sqlite(_)));
 }
 
 #[test]
@@ -213,10 +215,10 @@ fn ceilings_and_priority_are_validated_and_platform_only() {
             .writer()
             .write(move |tx| workers::issue_enrollment_with(tx, Authority::HostLocal, terms, NOW))
             .map(|_| ());
-        assert!(matches!(
+        assert_matches!(
             refused,
             Err(Error::InvalidInput("host ceiling" | "host priority"))
-        ));
+        );
     }
     let member = Principal::new(UserId::new(), P::ALL, None, None);
     let terms = terms(&f, policy());
@@ -227,7 +229,7 @@ fn ceilings_and_priority_are_validated_and_platform_only() {
             workers::issue_enrollment_with(tx, Authority::credential(member), terms, NOW)
         })
         .map(|_| ());
-    assert!(matches!(refused, Err(Error::Forbidden)));
+    assert_matches!(refused, Err(Error::Forbidden));
 }
 
 #[test]
@@ -359,7 +361,7 @@ jobs:
             HostPolicy::default(),
         )
     });
-    assert!(matches!(refused, Err(Error::Forbidden)));
+    assert_matches!(refused, Err(Error::Forbidden));
 }
 
 #[test]
@@ -406,7 +408,7 @@ jobs:
     let refused = f.store.writer().write(move |tx| {
         workers::request_uninstall(tx, Authority::credential(member), worker, at(3_000))
     });
-    assert!(matches!(refused, Err(Error::Forbidden)));
+    assert_matches!(refused, Err(Error::Forbidden));
     for requested_at in [3_000, 3_500] {
         f.store
             .writer()
@@ -475,10 +477,10 @@ jobs:
         .write(move |tx| workers::settle_uninstalls(tx, at(4_100)))
         .unwrap();
     assert_eq!(settled, vec![worker]);
-    assert!(matches!(
+    assert_matches!(
         f.store.read(|c| workers::authenticate(c, &fp)),
         Err(Error::NotFound)
-    ));
+    );
     assert!(!f.store.read(workers::uninstalling).unwrap());
     assert!(f.store.read(|c| workers::revoked(c, worker)).unwrap());
     // An uninstall request cannot be withdrawn, even through raw SQL.
@@ -486,5 +488,5 @@ jobs:
         tx.execute("UPDATE workers SET uninstall_ms = NULL", [])?;
         Ok(())
     });
-    assert!(matches!(raw, Err(Error::Sqlite(_))));
+    assert_matches!(raw, Err(Error::Sqlite(_)));
 }
