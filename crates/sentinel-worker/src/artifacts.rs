@@ -92,6 +92,24 @@ pub fn due(decl: &Artifact, passed: bool) -> bool {
 /// What a job is reported with when a required declaration did not publish.
 pub type Missing = (FailureClass, String);
 
+/// The first patterns of a declaration: a verdict has room for a few.
+fn listed(paths: &[String]) -> String {
+    const NAMED: usize = 3;
+    let mut text = String::new();
+    for path in paths.iter().take(NAMED) {
+        if !text.is_empty() {
+            text.push_str(" or ");
+        }
+        text.push('`');
+        text.push_str(path);
+        text.push('`');
+    }
+    if paths.len() > NAMED {
+        text.push_str(&format!(" or {} more", paths.len() - NAMED));
+    }
+    text
+}
+
 /// The job failed when it made no such file; everything else that kept one from being stored is not its doing.
 pub fn required_missing(decl: &Artifact, outcome: Outcome) -> Missing {
     let class = match outcome {
@@ -100,8 +118,9 @@ pub fn required_missing(decl: &Artifact, outcome: Outcome) -> Missing {
     };
     let why = match outcome {
         Outcome::Absent => format!(
-            "required artifact `{}` was not published: no file matches its paths",
-            decl.name
+            "required artifact `{}` was not published: no file matches {}",
+            decl.name,
+            listed(&decl.paths)
         ),
         Outcome::QuotaExceeded => format!(
             "required artifact `{}` was refused at the tenant's storage limit; its record names the bytes stored, the threshold and the largest classes",

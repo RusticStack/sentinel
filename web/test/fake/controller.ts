@@ -3,7 +3,7 @@
  * world or breaks an endpoint, which is how a test makes happen what a healthy controller never does.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { JobState, RunState } from "../../src/api/types.ts";
+import type { JobState, RunState, StepOutcome } from "../../src/api/types.ts";
 import { accountRoute, type Answer, publicRoute } from "./account.ts";
 import { again, FAILED, type HeldRun, runId, type World, world } from "./data.ts";
 import { GrowingLog, page, search, stretch } from "./log.ts";
@@ -459,6 +459,13 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       for (const [name, outcome] of Object.entries(input.jobs) as [string, JobState][]) {
         const job = run.jobs.find((each) => each.name === name)!;
         Object.assign(job, { state: outcome, terminal: true, log_state: job.attempt ? "complete" : null });
+        if (outcome === "allowed_failure" && job.attempt) {
+          const how = (input.how ?? "failed") as StepOutcome;
+          const told = state.steps.get(job.attempt);
+          for (const step of told?.present ? told.steps : []) if (step.outcome === "failed") Object.assign(step, { outcome, allowed: how });
+          Object.assign(state.reasons.get(job.attempt)!.step!, { outcome: how });
+          job.failure_class = null;
+        }
         job.timestamps.terminal_ms ??= Date.now();
         if (input.artifacts) state.artifacts.set(input.run, world().artifacts.get(FAILED)!);
       }

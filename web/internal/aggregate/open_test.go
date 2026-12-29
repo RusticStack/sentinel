@@ -65,7 +65,7 @@ func opens(t *testing.T, state string, finished bool, jobs string, query string,
 	l := &logs{frames: frames, width: 999, complete: finished, controller: &controller{broken: map[string]int{}, answers: map[string]string{
 		run + "/wait":     fmt.Sprintf(`{"version":"1","finished":%t,"run":{"state":"%s","jobs":[%s]}}`, finished, state, jobs),
 		run + "/pipeline": `{"jobs":[{"name":"a","needs":[],"steps":[{"id":"install","timeout_secs":5,"run":"secret script"},{"id":"test","timeout_secs":5},{"id":"report","timeout_secs":5}]}]}`,
-		"/api/v1/attempts/" + attemptA + "/steps":        `{"present":true,"steps":[{"index":0,"id":"install","outcome":"passed","duration_ns":7},{"index":1,"id":"test","outcome":"failed","exit_code":101}]}`,
+		"/api/v1/attempts/" + attemptA + "/steps":        `{"present":true,"steps":[{"index":0,"id":"install","outcome":"allowed_failure","allowed":"timed_out","duration_ns":7},{"index":1,"id":"test","outcome":"failed","exit_code":101}]}`,
 		"/api/v1/attempts/" + attemptA + "/failure":      `{"reports":[{"report":{"diagnostics":[{"severity":"error","message":"no\nmore","source":{"path":"a.rs","line":3},"evidence":[{"start":{"sequence":150}}]},{"severity":"warning","message":"unused"}]}}]}`,
 		"/api/v1/attempts/" + attemptC + "/failure":      `{"run":"` + runName + `","job":"` + jobA + `","reports":[]}`,
 		"/api/v1/attempts/" + attemptA + "/logs/outline": `{"complete":true,"points":[[1,1,10,1000,0]]}`,
@@ -137,6 +137,7 @@ func TestAFailedJobOpensAtItsErrorWithTheLinesAroundIt(t *testing.T) {
 	equal(t, "last frame", last, 175)
 	equal(t, "goes on after", dig(t, opened, "given", "page", "next_after"), last)
 	equal(t, "steps", len(dig(t, opened, "steps").([]any)), 3)
+	equal(t, "how it was allowed to fail", dig(t, opened, "steps", 0, "allowed"), "timed_out")
 	equal(t, "exit code", dig(t, opened, "steps", 1, "exit_code"), 101)
 	equal(t, "planned", dig(t, opened, "steps", 2, "id"), "report")
 	equal(t, "found", dig(t, opened, "findings"), []any{map[string]any{"severity": "error", "message": "no", "place": "a.rs:3", "seq": 150}})
