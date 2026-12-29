@@ -147,6 +147,8 @@ pub struct PullRequest {
     pub base_ref: String,
     pub base_sha: String,
     pub merge_sha: Option<String>,
+    /// An `edited` event says the base branch is another one, not only the title or the text.
+    pub retargeted: bool,
     pub about: About,
 }
 
@@ -225,6 +227,10 @@ pub fn parse_pull_request(body: &[u8]) -> Result<PullRequest> {
         base_ref: text(base, "ref", 512)?,
         base_sha: text(base, "sha", 64)?,
         merge_sha,
+        retargeted: object
+            .get("changes")
+            .and_then(|changes| changes.get("base"))
+            .is_some_and(Value::is_object),
         about: About {
             subject: line(pull.get("title"), MAX_SUBJECT_CHARS),
             author: line(

@@ -343,8 +343,8 @@ fn each_occurrence_pins_the_commit_its_ref_held_then() {
     assert_eq!(
         occurrences(&f),
         vec![
-            (A, State::Dispatched as i64, None),
-            (B, State::Dispatched as i64, None)
+            (A, State::Dispatched as i64, Some("complete".into())),
+            (B, State::Dispatched as i64, Some("complete".into()))
         ]
     );
 }
@@ -379,6 +379,47 @@ fn a_pipeline_that_does_not_accept_a_scheduled_run_is_recorded_as_such() {
         .read(|c| Ok(schedule::of_repo(c, f.repo)?.map(|s| s.next_at_ms)))
         .unwrap();
     assert_eq!(next, Some(A + MINUTE));
+}
+
+#[test]
+fn an_occurrence_that_left_a_pipeline_out_does_not_say_it_is_complete() {
+    let f = fixture();
+    configure(&f);
+    let sha = "e".repeat(40);
+    let tips = Arc::new(Tips(Mutex::new(sha.clone())));
+    let pipelines = Arc::new(Pipelines(Mutex::new(HashMap::new())));
+    let text = format!(
+        "schema: 1
+on: [schedule]
+jobs:
+  build:
+    image: {IMAGE}
+    steps: [{{ id: s, run: 'true' }}]
+pipelines:
+  bench:
+    on: [schedule]
+    jobs:
+      build:
+        image: {IMAGE}
+        artifacts: [{{ name: out, paths: [out], class: nowhere }}]
+        steps: [{{ id: s, run: 'true' }}]
+"
+    );
+    pipelines.0.lock().unwrap().insert(sha, text);
+    let resolver = resolver(&f, pipelines, tips);
+    let claims = claim(&f, A);
+    let outcome = resolver
+        .resolve_scheduled(&claims[0], UnixMillis(A))
+        .unwrap();
+    assert_matches!(
+        outcome,
+        sentinel_intake::Outcome::Dispatched {
+            refused: Some(_),
+            ..
+        }
+    );
+    assert_eq!(occurrences(&f), vec![(A, State::Dispatched as i64, None)]);
+    assert_eq!(runs(&f).len(), 1);
 }
 
 #[test]
@@ -581,7 +622,10 @@ fn an_occurrence_outlives_a_short_outage_and_gives_up_after_a_long_one() {
             .unwrap();
         if recovers {
             assert_matches!(outcome, sentinel_intake::Outcome::Dispatched { .. });
-            assert_eq!(occurrences(&f), vec![(A, State::Dispatched as i64, None)]);
+            assert_eq!(
+                occurrences(&f),
+                vec![(A, State::Dispatched as i64, Some("complete".into()))]
+            );
         } else {
             assert_eq!(
                 occurrences(&f),

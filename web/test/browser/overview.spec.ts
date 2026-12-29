@@ -50,6 +50,22 @@ test("on a phone the branch of a repository without a known default branch is re
   }
 });
 
+test("a scheduled run that fails is called that, and leads to that run", async ({ page, fake }) => {
+  await fake("ugly");
+  await page.goto("/repositories?show=500");
+  const rows = page.getByRole("list", { name: "Failing", exact: true }).getByRole("listitem");
+  const row = rows.filter({ hasText: /(main|trunk): the scheduled run timed out/ }).first();
+  await expect(row).toBeVisible();
+  await expect(page.getByText(/(main|trunk), started by hand/).first()).toBeVisible();
+  await row.getByRole("link").click();
+  const words = page.locator("main").getByRole("link", { name: "the scheduled run timed out", exact: true });
+  await expect(words).toHaveAttribute("href", /^\/runs\/run_u\d+$/);
+  await page.goto("/");
+  const needs = page.getByRole("list", { name: "Needs you" });
+  await page.getByRole("button", { name: /^\d+ more$/ }).click();
+  await expect(needs.getByRole("listitem").filter({ hasText: "the scheduled run timed out" }).first().getByRole("link").first()).toHaveAttribute("href", /^\/runs\/run_u\d+$/);
+});
+
 test("a big screen has the repositories beside the runs, and the page begins at the sidebar", async ({ page }) => {
   await page.setViewportSize({ width: 2560, height: 1300 });
   await page.goto("/");

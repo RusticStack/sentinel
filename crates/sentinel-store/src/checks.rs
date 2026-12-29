@@ -330,7 +330,15 @@ fn job_content(
             };
             (
                 Status::Completed,
-                Some(Conclusion::of_outcome(outcome)),
+                Some(match skip {
+                    // GitHub accepts `skipped` for a required check, and here something was not tested that should be.
+                    Some(SkipReason::Dependency | SkipReason::Canceled)
+                        if outcome == O::Skipped =>
+                    {
+                        Conclusion::Cancelled
+                    }
+                    _ => Conclusion::of_outcome(outcome),
+                }),
                 title,
                 format!("job {job}: {why}"),
             )
@@ -807,6 +815,7 @@ pub fn record_delivery(
         Option<i64>,
         Option<i64>,
         bool,
+        bool,
     );
     let Some(conclusion) = Conclusion::of_reason(reason) else {
         return Ok(());
@@ -816,7 +825,8 @@ pub fn record_delivery(
     let row: Option<Row> = tx
         .prepare_cached(
             "SELECT d.tenant_id, d.repo_id, COALESCE(p.head_sha, d.new_sha), d.ref_name,
-                    (b.installation_id IS NOT NULL), b.revoked, d.event IN ('push', 'ref_update')
+                    (b.installation_id IS NOT NULL), b.revoked, d.event IN ('push', 'ref_update'),
+                    p.action IS 'edited'
              FROM webhook_deliveries d
              LEFT JOIN pr_deliveries p ON p.delivery_id = d.id
              LEFT JOIN source_bindings b ON b.repo_id = d.repo_id
@@ -831,10 +841,11 @@ pub fn record_delivery(
                 r.get(4)?,
                 r.get(5)?,
                 r.get(6)?,
+                r.get(7)?,
             ))
         })
         .optional()?;
-    let Some((tenant, repo, new_sha, ref_name, forge, revoked, push)) = row else {
+    let Some((tenant, repo, new_sha, ref_name, forge, revoked, push, retargeted)) = row else {
         return Ok(());
     };
     // A deletion has no commit that a check could stand on.
@@ -852,9 +863,13 @@ pub fn record_delivery(
     let name = name.unwrap_or(AGGREGATE_NAME);
     // The push of a branch comes with the event of its pull request, and GitHub goes by the newest check of a name and
     // accepts a neutral one: it would let through what is not tested yet, or hide the failure of the run beside it.
-    if (push && reason == "no_trigger")
-        || (conclusion != Conclusion::Failure && has_run_check(tx, repo, &new_sha, name)?)
-    {
+    // The run beside a pull request that got another base branch is about the one before.
+    let decides = match conclusion {
+        Conclusion::Failure => true,
+        Conclusion::ActionRequired => retargeted,
+        _ => false,
+    };
+    if (push && reason == "no_trigger") || (!decides && has_run_check(tx, repo, &new_sha, name)?) {
         return Ok(());
     }
     let (title, why) = match reason {

@@ -18,7 +18,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { emailProblem } from "@/lib/fields";
-import { count } from "@/lib/format";
+import { count, tooMany } from "@/lib/format";
 import { invitationLink } from "@/lib/github-app";
 import { ReasonQuestion, useAccessChange } from "./reason";
 import { byName, RepositoryChoice } from "./repository-choice";
@@ -72,7 +72,7 @@ export default function AddPeopleDialog({ slug, invites, onClose, onAdded }: { s
     // As much as the role lets them: the controller takes the smaller of the two in any case.
     const given = asks && !none && opens !== "none" ? { repositories: opens === "all" ? "all" : [...chosen], access: role === "operator" ? ["read", "run"] : ["read"] } : null;
     const result = await send<{ delivery: "email" | "link"; token?: string; sign_in_code?: string | null }>("add", invitationsPath(slug), { body: { email: text, role, expires_in_secs: DAYS * 86_400, ...given } });
-    if (!result.ok) return { form: why(result.error) };
+    if (!result.ok) return { form: result.error.details?.reason === "invitation_limit" ? tooMany(result.error.details, "invitations in an hour") : why(result.error) };
     const { delivery, token, sign_in_code } = result.value;
     if (delivery === "link" && token) return setLink({ email: text, url: invitationLink(location.origin, token, sign_in_code) });
     toast("done", `An invitation is on its way to ${text}. It works for ${DAYS} days.${sees}`);
@@ -85,7 +85,7 @@ export default function AddPeopleDialog({ slug, invites, onClose, onAdded }: { s
         <DialogContent closeButton={false}>
           <DialogHeader>
             <DialogTitle>Send this link to {link.email}</DialogTitle>
-            <DialogDescription>This deployment sends no email, so the link is yours to pass on. It is shown only now, works for {DAYS} days, and only for the account that confirms this address.{sees}</DialogDescription>
+            <DialogDescription>No email was sent, so the link is yours to pass on. It is shown only now, works for {DAYS} days, and only for the account that confirms this address.{sees}</DialogDescription>
           </DialogHeader>
           <ShowOnce secrets={[link.url]} done="I have the link" onDone={onClose} />
         </DialogContent>

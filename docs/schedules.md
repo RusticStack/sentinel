@@ -38,6 +38,16 @@ It takes the newest commit of the ref at that moment, with the pipeline of that 
 - It reads no caches of protected branches ([cache](cache.md#who-shares-a-cache)).
 - It reports no check to GitHub.
 
+## How it counts
+
+A repository shows the state of its default branch, and a scheduled run on that branch is part of it, beside the pushes. If it fails, the repository fails until
+
+- a later scheduled run of the same pipeline passes, or this one does when it is run again,
+- a later time starts the scheduled pipelines and this one is not among them, because the file no longer has `schedule` in its `on`. A pipeline that could not start then goes on counting as failed,
+- or the schedule is disabled or set to another ref.
+
+A canceled run, and a time that started nothing, change nothing. A push that passes does not either.
+
 ## When a time is missed
 
 Every time runs at most once, also across a restart. After a downtime only the newest missed time runs; the ones before are recorded as missed and are not caught up. While an organization is suspended nothing runs, and nothing is caught up afterwards.

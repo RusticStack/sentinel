@@ -873,6 +873,222 @@ fn without_a_known_default_branch_a_pass_never_stands_for_the_repository_and_a_f
     assert_eq!(row(&w).instead, None);
 }
 
+/// The repository's schedule fires on this ref.
+fn schedule_on(w: &World, ref_name: &str, enabled: bool, updated: i64) {
+    w.conn
+        .execute(
+            "INSERT INTO schedules(repo_id, tenant_id, cron, ref_name, overlap, enabled, next_at_ms, updated_ms)
+             VALUES (?1, ?2, '0 3 * * *', ?3, 0, ?4, 0, ?5)
+             ON CONFLICT DO UPDATE SET ref_name = ?3, enabled = ?4, updated_ms = ?5",
+            params![
+                w.repo.as_bytes(),
+                w.tenant.as_bytes(),
+                ref_name,
+                enabled,
+                updated
+            ],
+        )
+        .unwrap();
+}
+
+/// What became of one time of it: 2 started runs, 6 did not.
+fn occurred(w: &World, at: i64, state: i64, reason: Option<&str>, run: Option<RunId>) {
+    w.conn
+        .execute(
+            "INSERT INTO schedule_occurrences(schedule_id, at_ms, tenant_id, state, settled_ms, run_id, reason)
+             VALUES (?1, ?2, ?3, ?4, ?2, ?5, ?6)",
+            params![
+                w.repo.as_bytes(),
+                at,
+                w.tenant.as_bytes(),
+                state,
+                run.as_ref().map(RunId::as_bytes),
+                reason
+            ],
+        )
+        .unwrap();
+}
+
+const MAIN: &str = "refs/heads/main";
+const PASSED: Option<RunState> = Some(RunState::Terminal(Outcome::Passed));
+const FAILED: Option<RunState> = Some(RunState::Terminal(Outcome::Failed));
+
+#[test]
+fn a_scheduled_run_that_passes_hides_no_failed_push_and_a_passed_push_no_failed_schedule() {
+    for scheduled in [true, false] {
+        let mut w = world();
+        if scheduled {
+            schedule_on(&w, MAIN, true, NOON);
+        }
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let made = |at, sha, trigger| Made {
+            at: NOON + at,
+            sha,
+            trigger,
+            ..PUSH
+        };
+        w.finished(&made(1, &a, "push"), 100, 21);
+        w.finished(&made(2, &a, "schedule"), 100, 16);
+        assert_eq!(row(&w).state, FAILED, "of the same commit");
+        w.finished(&made(3, &b, "schedule"), 100, 16);
+        assert_eq!(row(&w).state, FAILED, "of an older commit");
+        w.finished(&made(4, &a, "manual"), 100, 16);
+        assert_eq!(row(&w).state, FAILED, "a person's own run");
+        w.finished(&made(5, &b, "push"), 100, 16);
+        assert_eq!(row(&w).state, PASSED);
+        w.finished(&made(6, &b, "manual"), 100, 21);
+        assert_eq!(row(&w).state, PASSED, "a person's own run");
+        w.finished(&made(7, &b, "schedule"), 100, 21);
+        w.finished(&made(8, &b, "push"), 100, 16);
+        let expected = if scheduled { FAILED } else { PASSED };
+        assert_eq!(row(&w).state, expected, "there is a schedule: {scheduled}");
+    }
+}
+
+#[test]
+fn a_failed_push_is_found_behind_many_scheduled_runs_and_a_failure_before_a_second_push_of_its_commit()
+ {
+    let mut w = world();
+    schedule_on(&w, MAIN, true, NOON);
+    let shas = ["a", "b"].map(|sha| sha.repeat(40));
+    let made = |at, sha, trigger, pipeline| Made {
+        at: NOON + at,
+        sha,
+        trigger,
+        pipeline,
+        ..PUSH
+    };
+    w.finished(&made(1, &shas[0], "push", Some("tests")), 100, 21);
+    for at in 2..100 {
+        w.finished(&made(at, &shas[0], "schedule", None), 100, 16);
+    }
+    assert_eq!(row(&w).state, FAILED);
+    w.finished(&made(100, &shas[1], "push", Some("tests")), 100, 16);
+    assert_eq!(row(&w).state, PASSED);
+    w.finished(&made(101, &shas[0], "push", Some("lint")), 100, 16);
+    assert_eq!(row(&w).state, FAILED, "the tests of that commit failed");
+}
+
+#[test]
+fn a_failed_schedule_counts_until_its_pipeline_passes_or_is_no_longer_scheduled() {
+    let mut w = world();
+    schedule_on(&w, MAIN, true, NOON);
+    let shas = ["a", "b"].map(|sha| sha.repeat(40));
+    let night = |at: i64, pipeline| Made {
+        at: NOON + at * HOUR,
+        sha: &shas[1],
+        trigger: "schedule",
+        pipeline: Some(pipeline),
+        ..PUSH
+    };
+    let push = Made {
+        sha: &shas[0],
+        pipeline: Some("fuzz"),
+        ..PUSH
+    };
+    w.finished(&push, 100, 16);
+    let run = w.finished(&night(1, "fuzz"), 100, 21);
+    w.finished(&night(1, "bench"), 100, 16);
+    occurred(&w, NOON + HOUR, 2, Some("complete"), Some(run));
+    assert_eq!(row(&w).state, FAILED);
+
+    // The other pipeline passes, and this one is refused: the occurrence does not say `complete`.
+    let run = w.finished(&night(2, "bench"), 100, 16);
+    occurred(&w, NOON + 2 * HOUR, 2, None, Some(run));
+    assert_eq!(row(&w).state, FAILED);
+    // Neither a canceled run nor one that goes on, nor a time without a run.
+    let run = w.finished(&night(3, "fuzz"), 100, 19);
+    occurred(&w, NOON + 3 * HOUR, 2, Some("complete"), Some(run));
+    assert_eq!(row(&w).state, FAILED);
+    let (run, _) = w.create(&night(4, "fuzz"));
+    occurred(&w, NOON + 4 * HOUR, 2, Some("complete"), Some(run));
+    assert_eq!(row(&w).state, FAILED);
+    for (n, (state, reason)) in [
+        (3, None),
+        (4, None),
+        (6, Some("pipeline_invalid")),
+        (6, Some("source_unreachable")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        occurred(&w, NOON + 5 * HOUR + n as i64, state, reason, None);
+        assert_eq!(row(&w).state, FAILED, "{state} {reason:?}");
+    }
+
+    let first = w.finished(&night(6, "bench"), 100, 16);
+    w.finished(&night(6, "fuzz"), 100, 16);
+    occurred(&w, NOON + 6 * HOUR, 2, Some("complete"), Some(first));
+    assert_eq!(row(&w).state, PASSED, "it passed");
+
+    let run = w.finished(&night(7, "fuzz"), 100, 21);
+    occurred(&w, NOON + 7 * HOUR, 2, Some("complete"), Some(run));
+    assert_eq!(row(&w).state, FAILED);
+    let run = w.finished(&night(8, "bench"), 100, 16);
+    occurred(&w, NOON + 8 * HOUR, 2, Some("complete"), Some(run));
+    assert_eq!(row(&w).state, PASSED, "it is no longer scheduled");
+
+    let run = w.finished(&night(9, "bench"), 100, 21);
+    occurred(&w, NOON + 9 * HOUR, 2, Some("complete"), Some(run));
+    assert_eq!(row(&w).state, FAILED);
+    occurred(&w, NOON + 10 * HOUR, 6, Some("no_trigger"), None);
+    assert_eq!(row(&w).state, PASSED, "none is scheduled");
+    // Set anew, the schedule may be for another ref than the one that time was about.
+    schedule_on(&w, MAIN, true, NOON + 11 * HOUR);
+    assert_eq!(row(&w).state, FAILED);
+    schedule_on(&w, MAIN, false, NOON + 11 * HOUR);
+    assert_eq!(row(&w).state, PASSED, "disabled");
+    schedule_on(&w, "refs/heads/next", true, NOON + 11 * HOUR);
+    assert_eq!(row(&w).state, PASSED, "of another branch");
+}
+
+#[test]
+fn a_summary_names_the_run_that_decides_and_runs_by_hand_speak_only_alone() {
+    let mut w = world();
+    let made = |at, trigger| Made {
+        at: NOON + at,
+        trigger,
+        ..PUSH
+    };
+    let by = |w: &World| row(w).by.map(|by| (by.kind, by.run));
+    assert_eq!(by(&w), None);
+    w.finished(&made(1, "manual"), 100, 16);
+    let run = w.finished(&made(2, "manual"), 100, 21);
+    assert_eq!((row(&w).state, by(&w)), (FAILED, Some((Kind::Manual, run))));
+    schedule_on(&w, MAIN, true, NOON);
+    assert_eq!((row(&w).state, by(&w)), (FAILED, Some((Kind::Manual, run))));
+    // Pushed, but without a verdict yet.
+    w.create(&made(3, "push"));
+    assert_eq!(by(&w), Some((Kind::Manual, run)));
+    let run = w.finished(&made(4, "schedule"), 100, 16);
+    assert_eq!(
+        (row(&w).state, by(&w)),
+        (PASSED, Some((Kind::Schedule, run)))
+    );
+    let sha = "a".repeat(40);
+    let push = Made {
+        sha: &sha,
+        ..made(5, "push")
+    };
+    let pushed = w.finished(&push, 100, 16);
+    assert_eq!(
+        (row(&w).state, by(&w)),
+        (PASSED, Some((Kind::Push, pushed)))
+    );
+    let run = w.finished(&made(6, "schedule"), 100, 21);
+    assert_eq!(
+        (row(&w).state, by(&w)),
+        (FAILED, Some((Kind::Schedule, run)))
+    );
+    w.conn
+        .execute("UPDATE repos SET default_branch = NULL", [])
+        .unwrap();
+    assert_eq!(
+        (row(&w).state, by(&w)),
+        (FAILED, Some((Kind::Schedule, run)))
+    );
+}
+
 #[test]
 fn days_are_written_once_and_medians_need_three_runs() {
     let mut w = world();
@@ -1172,8 +1388,35 @@ fn every_new_read_goes_through_an_index() {
         ("repositories", NEWEST_REPOS_SQL, &["runs_by_repo"]),
         ("all repositories", ALL_REPOS_SQL, &["runs_by_repo"]),
         ("branch", BRANCH_NEWEST_SQL, &["provenance_by_branch"]),
+        (
+            "pushes of a branch",
+            standing::BRANCH_NEWEST_SQL,
+            &["provenance_by_branch (tenant_id=? AND repo_id=? AND ref_name=?)"],
+        ),
+        (
+            "runs of one kind",
+            standing::KIND_NEWEST_SQL,
+            &["provenance_by_trigger (tenant_id=? AND repo_id=? AND trigger=?)"],
+        ),
+        (
+            "schedule",
+            standing::SCHEDULE_SQL,
+            &["schedules USING PRIMARY KEY (repo_id=?)"],
+        ),
+        (
+            "occurrences",
+            standing::OCCURRENCES_SQL,
+            &[
+                "o USING PRIMARY KEY (schedule_id=?)",
+                "p USING PRIMARY KEY (run_id=?)",
+            ],
+        ),
         ("repository", REPO_NEWEST_SQL, &["runs_by_repo"]),
-        ("commit of a branch", BRANCH_COMMIT_SQL, &["runs_by_sha"]),
+        (
+            "commit of a branch",
+            standing::BRANCH_COMMIT_SQL,
+            &["runs_by_sha"],
+        ),
         (
             "branches of a repository",
             RECENT_BRANCHES_SQL,
@@ -1233,7 +1476,7 @@ fn every_new_read_goes_through_an_index() {
             assert!(text.contains(index), "{name}: {index}\n{text}");
         }
         let own = [
-            "visible", "every", "v", "s", "h", "held", "states", "constant", "came", "recent",
+            "visible", "every", "v", "s", "h", "held", "states", "constant", "came", "recent", "o",
         ];
         for step in plan.iter().filter_map(|step| step.strip_prefix("SCAN ")) {
             let table = step.split(' ').next().unwrap_or_default();
@@ -1456,4 +1699,123 @@ fn what_the_reads_cost() {
         "usual times of a run of 64 jobs: p50 {:?}, p95 {:?}",
         fixed[25], fixed[47]
     );
+}
+
+/// 30,000 runs, once spread over 100 repositories and once all in one, between which its last push stands.
+#[test]
+#[ignore = "a measurement: run it by hand, in release"]
+fn what_a_standing_costs() {
+    /// How the runs are spread: repositories, whether they have a schedule, and trigger, branch and commit of the nth.
+    type Spread = (
+        &'static str,
+        usize,
+        bool,
+        fn(i64) -> (&'static str, &'static str, i64),
+    );
+    let spreads: [Spread; 5] = [
+        ("100 repositories, pushes", 100, false, |n| {
+            ("push", "main", n)
+        }),
+        ("100 repositories, half scheduled", 100, true, |n| {
+            if n % 2 == 0 {
+                ("push", "main", n / 2)
+            } else {
+                ("schedule", "main", n / 2)
+            }
+        }),
+        ("one pushed once, then scheduled", 1, true, |n| {
+            (if n == 0 { "push" } else { "schedule" }, "main", 0)
+        }),
+        ("one pushed once, then other branches", 1, false, |n| {
+            ("push", if n == 0 { "main" } else { "other" }, n)
+        }),
+        (
+            "one scheduled, pushed once, then other branches",
+            1,
+            true,
+            |n| ("push", if n == 0 { "main" } else { "other" }, n),
+        ),
+    ];
+    for (name, repositories, scheduled, of) in spreads {
+        let mut w = world();
+        let (tenant, admin) = (w.tenant, w.admin);
+        let tx = w.conn.transaction().unwrap();
+        let repos: Vec<RepoId> = (0..repositories).map(|_| RepoId::new()).collect();
+        for (i, repo) in repos.iter().enumerate() {
+            jobs::insert_repo(&tx, tenant, *repo, &format!("r{i}"), UnixMillis(1)).unwrap();
+            if scheduled {
+                tx.execute(
+                    "INSERT INTO schedules(repo_id, tenant_id, cron, ref_name, overlap, enabled, next_at_ms, updated_ms)
+                     VALUES (?1, ?2, '0 3 * * *', 'refs/heads/main', 0, 1, 0, 0)",
+                    params![repo.as_bytes(), tenant.as_bytes()],
+                )
+                .unwrap();
+            }
+        }
+        tx.execute("UPDATE repos SET default_branch = 'main'", [])
+            .unwrap();
+        for i in 0..30_000i64 {
+            let (run, repo) = (RunId::new(), repos[i as usize % repositories]);
+            let at = NOON + i * 10_000;
+            let (trigger, branch, commit) = of(i / repositories as i64);
+            tx.prepare_cached(
+                "INSERT INTO runs(id, tenant_id, repo_id, source_sha, created_ms, trigger, finished_ms, state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?5 + 60000, 16)",
+            )
+            .unwrap()
+            .execute(params![
+                run.as_bytes(),
+                tenant.as_bytes(),
+                repo.as_bytes(),
+                format!("{commit:040x}"),
+                at,
+                trigger
+            ])
+            .unwrap();
+            tx.prepare_cached(
+                "INSERT INTO run_provenance(run_id, tenant_id, repo_id, trigger, ref_name, pipeline_sha,
+                    pipeline_digest, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, 'x', zeroblob(16), ?6)",
+            )
+            .unwrap()
+            .execute(params![
+                run.as_bytes(),
+                tenant.as_bytes(),
+                repo.as_bytes(),
+                trigger,
+                format!("refs/heads/{branch}"),
+                at
+            ])
+            .unwrap();
+            if trigger == "schedule" {
+                tx.prepare_cached(
+                    "INSERT INTO schedule_occurrences(schedule_id, at_ms, tenant_id, state, settled_ms, run_id, reason)
+                     VALUES (?1, ?2, ?3, 2, ?2, ?4, 'complete')",
+                )
+                .unwrap()
+                .execute(params![
+                    repo.as_bytes(),
+                    at,
+                    tenant.as_bytes(),
+                    run.as_bytes()
+                ])
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        let now = UnixMillis(NOON + 30_000 * 10_000);
+        let asked = Asked {
+            by_standing: true,
+            brief: true,
+            ..Asked::newest(1)
+        };
+        let mut took: Vec<_> = (0..200)
+            .map(|_| {
+                let at = std::time::Instant::now();
+                std::hint::black_box(summary(&w.conn, admin, asked, now).unwrap());
+                at.elapsed()
+            })
+            .collect();
+        took.sort();
+        println!("{name}: p50 {:?}, p95 {:?}", took[100], took[190]);
+    }
 }

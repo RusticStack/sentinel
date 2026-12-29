@@ -9,10 +9,10 @@ import { FAILED, FAILED_ATTEMPT, LIVE, LIVE_ATTEMPT } from "./fake/data.ts";
 import { UGLY } from "./fake/ugly.ts";
 import { officeShots } from "./shots-office.ts";
 import { accountShots } from "./shots-account.ts";
-import { freePort, serving } from "./serving.ts";
+import { serving } from "./serving.ts";
 
 const [out = "shots", only = "", widths = "390,1440"] = process.argv.slice(2);
-const { origin, stop } = await serving(await freePort());
+const { origin, stop } = await serving();
 const fake = (what: string, body: object = {}) => fetch(`${origin}/__fake/${what}`, { method: "POST", body: JSON.stringify(body) });
 
 export interface Shot {

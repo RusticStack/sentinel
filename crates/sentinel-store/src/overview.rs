@@ -49,11 +49,13 @@ pub struct Summary {
     pub branch: Option<String>,
     /// The newest run of any branch.
     pub last_run: Option<UnixMillis>,
-    /// How the newest commit whose runs have ended stands. Without a `branch` only ever a failure: that some branch
+    /// The worst of how the newest judged push and the schedule stand. Without a `branch` only ever a failure: that some branch
     /// passed says nothing of the repository.
     pub state: Option<RunState>,
     /// Only without a `branch`: the one that `state` is of, or else the one with the newest verdict.
     pub instead: Option<Instead>,
+    /// The run that `state`, or else `instead`, is of.
+    pub by: Option<By>,
     /// The pipeline most of the results belong to; the lengths are its.
     pub pipeline: Option<String>,
     pub usual_ms: Option<i64>,
@@ -190,11 +192,6 @@ const RECENT_RUNS: i64 = 400;
 const RECENT_BRANCHES: usize = 32;
 /// How long a branch that is not run again goes on speaking for a repository without a known default branch.
 const RECENT_MS: i64 = 7 * DAY_MS;
-const BRANCH_COMMIT_SQL: &str = "SELECT r.pipeline, r.state FROM runs r INDEXED BY runs_by_sha
-     CROSS JOIN run_provenance p ON p.run_id = r.id
-     WHERE r.tenant_id = ?1 AND r.repo_id = ?2 AND r.source_sha = ?5 AND p.ref_name = ?3
-       AND p.trigger NOT IN ('pull_request', 'merge_group', 'delete')
-     ORDER BY r.created_ms DESC, r.id DESC LIMIT ?4";
 const BRANCH_DAY_SQL: &str = branch_runs!(
     "r.pipeline, r.state, CASE r.held WHEN 0 THEN r.finished_ms - r.created_ms END, r.rerun_ms IS NULL",
     "AND p.created_ms >= ?4 AND p.created_ms < ?5"
@@ -243,6 +240,10 @@ impl Standing {
     }
 }
 
+mod standing;
+use standing::standing;
+pub use standing::{By, Kind};
+
 const fn fails(state: RunState) -> bool {
     matches!(
         state,
@@ -255,6 +256,7 @@ const fn fails(state: RunState) -> bool {
 struct Stands {
     state: Option<RunState>,
     instead: Option<Instead>,
+    by: Option<By>,
 }
 
 /// Where a list goes on: behind this repository.
@@ -470,7 +472,7 @@ fn by_standing(
 
 fn summarize(conn: &Connection, mut of: Listed, now: UnixMillis, brief: bool) -> Result<Summary> {
     let today = now.0.div_euclid(DAY_MS);
-    let Stands { state, instead } = match of.stands.take() {
+    let Stands { state, instead, by } = match of.stands.take() {
         Some(stands) => stands,
         None => stands(conn, &of, now)?,
     };
@@ -509,6 +511,7 @@ fn summarize(conn: &Connection, mut of: Listed, now: UnixMillis, brief: bool) ->
         last_run: (of.last_ms >= 0).then_some(UnixMillis(of.last_ms)),
         state,
         instead,
+        by,
         usual_ms: usual::median(&mut lengths),
         pipeline: pipeline.flatten(),
         results,
@@ -600,9 +603,11 @@ fn stands(conn: &Connection, of: &Listed, now: UnixMillis) -> Result<Stands> {
         return unnamed(conn, of.tenant, of.repo, now);
     };
     let ref_name = format!("refs/heads/{branch}");
+    let found = standing(conn, of.tenant, of.repo, &ref_name)?;
     Ok(Stands {
-        state: standing(conn, of.tenant, of.repo, &ref_name)?,
+        state: found.map(|(outcome, _)| RunState::Terminal(outcome)),
         instead: None,
+        by: found.map(|(_, by)| by),
     })
 }
 
@@ -625,7 +630,8 @@ fn unnamed(conn: &Connection, tenant: TenantId, repo: RepoId, now: UnixMillis) -
         if seen.contains(&ref_name) {
             continue;
         }
-        if let Some(state) = standing(conn, tenant, repo, &ref_name)? {
+        if let Some((outcome, by)) = standing(conn, tenant, repo, &ref_name)? {
+            let state = RunState::Terminal(outcome);
             let found = Instead {
                 branch: branch.to_owned(),
                 state,
@@ -634,91 +640,19 @@ fn unnamed(conn: &Connection, tenant: TenantId, repo: RepoId, now: UnixMillis) -
                 return Ok(Stands {
                     state: Some(state),
                     instead: Some(found),
+                    by: Some(by),
                 });
             }
-            newest.get_or_insert(found);
+            newest.get_or_insert((found, by));
         }
         seen.push(ref_name);
     }
+    let (instead, by) = newest.unzip();
     Ok(Stands {
         state: None,
-        instead: newest,
+        instead,
+        by,
     })
-}
-
-/// How the branch stands: the newest commit that has a verdict. Asked for every repository of a reader at once, so it
-/// reads no further than that commit.
-fn standing(
-    conn: &Connection,
-    tenant: TenantId,
-    repo: RepoId,
-    ref_name: &str,
-) -> Result<Option<RunState>> {
-    let mut newest = conn.prepare_cached(BRANCH_NEWEST_SQL)?;
-    let mut of_commit = conn.prepare_cached(BRANCH_COMMIT_SQL)?;
-    let mut runs = newest.query(params![
-        tenant.as_bytes(),
-        repo.as_bytes(),
-        ref_name,
-        RUNS_READ
-    ])?;
-    let mut seen: Vec<String> = Vec::new();
-    while let Some(r) = runs.next()? {
-        let sha: String = r.get(0)?;
-        if seen.contains(&sha) {
-            continue;
-        }
-        let of = of_commit
-            .query_map(
-                params![tenant.as_bytes(), repo.as_bytes(), ref_name, RUNS_READ, sha],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?
-            .map(|row| {
-                let (pipeline, state) = row?;
-                let state = decode_run_state(state).ok_or(Error::Corrupt("run state"))?;
-                Ok((pipeline, state))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if let Some(outcome) = verdict(&of) {
-            return Ok(Some(RunState::Terminal(outcome)));
-        }
-        seen.push(sha);
-    }
-    Ok(None)
-}
-
-/// Of the runs of one commit, the newest first. One failed pipeline fails it at once; it passed only when every pipeline
-/// that ran on it has ended well. Canceled and skipped runs say nothing.
-fn verdict(runs: &[(Option<String>, RunState)]) -> Option<Outcome> {
-    let mut pipelines: Vec<&Option<String>> = Vec::new();
-    let mut live = false;
-    let mut worst: Option<Outcome> = None;
-    for (pipeline, state) in runs {
-        if pipelines.contains(&pipeline) {
-            continue;
-        }
-        match state {
-            RunState::Terminal(Outcome::Canceled | Outcome::Skipped) => continue,
-            RunState::Terminal(outcome) => {
-                if worst.is_none_or(|w| severity(*outcome) > severity(w)) {
-                    worst = Some(*outcome);
-                }
-            }
-            RunState::Pending | RunState::Active => live = true,
-        }
-        pipelines.push(pipeline);
-    }
-    worst.filter(|w| !(live && matches!(w, Outcome::Passed | Outcome::AllowedFailure)))
-}
-
-const fn severity(outcome: Outcome) -> u8 {
-    match outcome {
-        Outcome::Failed => 4,
-        Outcome::TimedOut => 3,
-        Outcome::InfraFailed => 2,
-        Outcome::AllowedFailure => 1,
-        Outcome::Passed | Outcome::Canceled | Outcome::Skipped => 0,
-    }
 }
 
 fn days(conn: &Connection, repo: RepoId, pipeline: Option<&str>, today: i64) -> Result<Vec<Day>> {

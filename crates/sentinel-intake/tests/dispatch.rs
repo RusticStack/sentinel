@@ -464,6 +464,16 @@ impl Fixture {
     }
 
     fn accept_pr(&self, id: &str, head_repo: u64, merge: Option<&str>) -> DeliveryId {
+        self.accept_pr_as(id, "opened", head_repo, merge)
+    }
+
+    fn accept_pr_as(
+        &self,
+        id: &str,
+        action: &'static str,
+        head_repo: u64,
+        merge: Option<&str>,
+    ) -> DeliveryId {
         let (id, merge) = (id.to_owned(), merge.map(str::to_owned));
         let head_sha = "c".repeat(40);
         let base_sha = "d".repeat(40);
@@ -473,7 +483,7 @@ impl Fixture {
             .write(move |tx| {
                 let terms = PrTerms {
                     number: 7,
-                    action: "opened",
+                    action,
                     draft: false,
                     head_ref: "feature",
                     head_sha: &head_sha,
@@ -1557,6 +1567,8 @@ struct FakeFetch {
     pipeline: String,
     merge: String,
     head: String,
+    /// The base the merge has to be for.
+    base: Option<String>,
 }
 
 impl Fetch for FakeFetch {
@@ -1573,6 +1585,13 @@ impl Fetch for FakeFetch {
     ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
         assert_eq!(request.merge_ref, "refs/pull/7/merge");
         assert_eq!(request.head, self.head, "the merge's required parent");
+        assert_eq!(
+            request.base,
+            self.base.as_deref().map(|sha| sentinel_git::Base {
+                r#ref: "refs/heads/main",
+                sha,
+            })
+        );
         Ok(sentinel_git::FetchedFile {
             commit: self.merge.clone(),
             bytes: self.pipeline.as_bytes().to_vec(),
@@ -1798,6 +1817,7 @@ fn a_same_repository_pull_request_dispatches_at_the_tested_merge() {
             pipeline: pipeline("[pull_request, push]"),
             merge: merge.clone(),
             head: head.clone(),
+            base: None,
         }),
     );
     let accepted = f.accept_pr("pr-1", GITHUB_REPO_ID, None);
@@ -1824,6 +1844,36 @@ fn a_same_repository_pull_request_dispatches_at_the_tested_merge() {
     assert_eq!(facts.ref_name, "refs/pull/7/merge");
     assert_eq!(facts.base_ref.as_deref(), Some("main"));
     assert_eq!(facts.key, "pr-7");
+}
+
+#[test]
+fn a_pull_request_that_gets_another_base_is_built_again_on_that_base() {
+    prerequisites();
+    let f = fixture();
+    let fetch = |base: Option<String>| {
+        Arc::new(FakeFetch {
+            pipeline: pipeline("[pull_request]"),
+            merge: "e".repeat(40),
+            head: "c".repeat(40),
+            base,
+        })
+    };
+    // It was at this base before, so nothing in the delivery is new, but the checks on its head are about the
+    // branch it had between.
+    for (id, action, base) in [
+        ("opened", "opened", None),
+        ("back", "edited", Some("d".repeat(40))),
+    ] {
+        let (resolver, _stub) = app_resolver(&f, id, fetch(base));
+        let accepted = f.accept_pr_as(id, action, GITHUB_REPO_ID, None);
+        let _ = f.validate(accepted);
+        let (outcome, _) = f.resolve_with(&resolver, accepted);
+        assert!(
+            matches!(outcome, Outcome::Dispatched { .. }),
+            "{id}: {outcome:?}"
+        );
+    }
+    assert_eq!(f.runs(), 2);
 }
 
 #[test]
@@ -2805,6 +2855,7 @@ fn a_pull_request_that_concerns_no_job_completes_its_checks_as_skipped() {
                     pipeline: text.clone(),
                     merge: "e".repeat(40),
                     head: "c".repeat(40),
+                    base: None,
                 },
                 changed,
             }),
