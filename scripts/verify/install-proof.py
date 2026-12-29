@@ -1091,7 +1091,7 @@ sudo journalctl -u sentinel-worker -n 40 --no-pager"""
         return text
 
     def stress(self):
-        """Jobs that write several times what the worker's share of the memory is."""
+        """Jobs that each write more than the worker's share of the memory."""
         w = self.worker
         more = "    resources: {cpu: 1, memory: 1GiB, disk: 8GiB}\n    cache:\n      - {name: much, class: downloads, key: much, paths: [/cache/much]}\n"
         write = "dd if=/dev/zero of=big bs=1M count=6144 conv=fsync 2>&1 | tail -n 1; rm big; rm -rf /cache/much/*; dd if=/dev/urandom of=/cache/much/$(date +%s) bs=1M count=512 2>&1 | tail -n 1"
@@ -1110,7 +1110,7 @@ sudo journalctl -u sentinel-worker -n 40 --no-pager"""
                 if not good:
                     took.append(self.states(f"stuck-{kind}")[:3000])
                     break
-            self.show(f"five jobs in a row write twice the worker's memory, {kind}, direct I/O {direct}", good, "; ".join(took))
+            self.show(f"five jobs in a row write 6 GiB each with 4 GiB of memory for the worker, {kind}, direct I/O {direct}", good, "; ".join(took))
         self.show("the kernel had no trouble with it", not w.run("sudo dmesg | grep -iE 'hung|blocked for more'")[1].strip(), w.ok("cat /sys/fs/cgroup/user.slice/user-$(id -u sentinel-worker).slice/memory.events; sudo losetup -l"))
 
     def cached(self):

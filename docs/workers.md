@@ -150,7 +150,7 @@ Slice=$slice
 END
 ```
 
-It lasts, over restarts and upgrades, and holds from the start of the worker at the end of the next block. Set the limits of the worker on the page below that, for example 12 cores and 40 GiB, so that a job meets its own limit first.
+It lasts, over restarts and upgrades, and holds from the start of the worker at the end of the next block. From then on the worker offers the whole processors of its share by itself. Of the memory limit it does not know: set the one on the page below it, here to 40 GiB, so that a job meets its own limit first.
 
 **Disk.** The worker leaves only 2 GiB free, and jobs and caches together can fill the rest. A file system of its own, here of 200 GiB, is a border nothing crosses. Make it when no job runs:
 
@@ -170,7 +170,7 @@ sudo mount /var/lib/sentinel-worker
 sudo systemctl start sentinel-worker
 ```
 
-If the file system cannot be mounted one day, the machine starts without it and the worker does not: `systemctl status sentinel-worker` says `Dependency failed` or `Assertion failed`. Jobs never fall back to the machine's own disk. Before you uninstall the worker, take both away:
+If the file system cannot be mounted one day, the machine starts without it and the worker does not. The page shows the worker as offline, and `systemctl --failed` on the machine names `var-lib-sentinel\x2dworker.mount`. Jobs never fall back to the machine's own disk. Before you uninstall the worker, take both away:
 
 ```sh
 uid=$(id -u sentinel-worker)
