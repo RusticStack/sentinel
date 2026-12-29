@@ -137,13 +137,21 @@ pub fn system(layout: &Layout) -> String {
         .to_owned()
 }
 
-/// Installs what is lacking, or says how to. Returns the packages it installed.
+/// Installs what is lacking, or says how to. Returns the packages it installed. Installs nothing while something else is
+/// in the way, and then names all of it.
 pub fn provide(
     layout: &Layout,
     host: &mut dyn Host,
     lacks: Vec<Lack>,
     with_packages: bool,
+    mut in_the_way: Vec<String>,
 ) -> Result<Vec<&'static str>> {
+    if !in_the_way.is_empty() {
+        if !with_packages && let Err(lacking) = provide(layout, host, lacks, false, Vec::new()) {
+            in_the_way.push(lacking.message);
+        }
+        return Err(Failure::refused(in_the_way.join("\n")));
+    }
     if lacks.is_empty() {
         return Ok(Vec::new());
     }

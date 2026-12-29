@@ -1050,6 +1050,7 @@ CREATE TABLE webhook_deliveries(
 ) WITHOUT ROWID;
 CREATE INDEX deliveries_pending_by_repo ON webhook_deliveries(repo_id) WHERE state IN (0, 1);
 CREATE INDEX deliveries_by_repo ON webhook_deliveries(tenant_id, repo_id, received_ms);
+CREATE INDEX deliveries_failed ON webhook_deliveries(tenant_id, repo_id, received_ms) WHERE state = 3;
 CREATE INDEX deliveries_by_settled ON webhook_deliveries(settled_ms) WHERE state NOT IN (0, 1);
 CREATE INDEX deliveries_open ON webhook_deliveries(state, received_ms) WHERE state IN (0, 1);
 CREATE INDEX deliveries_dispatched ON webhook_deliveries(tenant_id, repo_id, ref_name, settled_ms)

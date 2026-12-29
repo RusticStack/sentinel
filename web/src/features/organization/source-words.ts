@@ -94,8 +94,24 @@ const REASONS: Record<string, string> = {
   unsupported_event: "Sentinel does not use this event",
 };
 
+/** What waits for another server, and what makes the wait shorter. */
+export const waitsFor = (detail: string | null) => (/limits how often/.test(detail ?? "") ? "A login, or a mirror of your own, has a limit of its own." : "It starts by itself once that server answers.");
+
+/** Why GitHub's webhooks do not arrive, by the words of its page about troubleshooting them. */
+export function undeliveredBecause(status: string | null, code: number | null): string {
+  const said = (status ?? "").toLowerCase();
+  if (/certificate/.test(said)) return "GitHub does not trust the certificate there. It has to come from a public authority, with its whole chain.";
+  if (/failed to connect/.test(said)) return "GitHub finds nothing there. The name has to resolve on the internet, and port 443 has to be open to GitHub.";
+  if (/timed out/.test(said)) return "Nothing answered GitHub in time. Mostly a firewall drops what comes from the internet, or the name points to a private address.";
+  if (code === 401 || code === 403) return "Something in front of Sentinel, such as a sign-in or a filter, turns GitHub away. It has to let that address through.";
+  if (code === 404) return "Another server answers there, or a proxy does not pass that address on.";
+  if (code && code >= 500) return "A proxy answers there, but does not reach Sentinel.";
+  return "That address has to answer GitHub from the internet.";
+}
+
 /** What an event became, where it did not become a run. */
-export function outcomeOf({ state, reason }: Delivery): string {
+export function outcomeOf({ state, reason, next_attempt_ms = null }: Pick<Delivery, "state" | "reason"> & { next_attempt_ms?: number | null }): string {
+  if (!reason && next_attempt_ms) return "Waits for another server";
   if (reason) return REASONS[reason] ?? `${reason.charAt(0).toUpperCase()}${reason.slice(1).replaceAll("_", " ")}`;
   return { pending: "Being read", ready: "About to start", ignored: "Nothing to do", failed: "Failed", dispatched: "Started a run" }[state];
 }

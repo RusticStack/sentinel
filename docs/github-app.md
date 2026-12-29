@@ -61,7 +61,7 @@ Each App has its own address, `https://YOUR-HOST/api/v1/hooks/github/gha_…`, a
 | `tailnet_only` | A Tailscale name or address |
 | `single_label_host` | A name without a dot |
 
-A public name that resolves to a private address is not noticed; GitHub's list of deliveries in the App's settings shows it.
+A public name that resolves to a private address is not noticed there. The settings of a repository ask GitHub how its last webhook fared and say so when it did not arrive.
 
 The App can be created anyway. Checks, source access and sign-in work, because the controller makes those calls. Pushes and pull requests start nothing: use [polling](intake.md#ref-polling) for pushes. After you put the controller behind a public HTTPS address, enable the webhook in the App's settings on GitHub and subscribe to the events below.
 

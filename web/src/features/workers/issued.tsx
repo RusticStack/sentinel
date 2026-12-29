@@ -177,6 +177,10 @@ function WaitingHelp({ url }: { url: string }) {
           It has to reach <Address>{host}</Address> over HTTPS. This says whether it does:
           <Command text={`curl -fsSI ${url}`} />
         </li>
+        <li>
+          If curl speaks of a certificate that is not yet valid or has expired, the clock of the machine is wrong. This sets it:
+          <Command text="sudo timedatectl set-ntp true" />
+        </li>
         <li>It has to run as root, or with sudo, on a Linux machine with systemd.</li>
         <li>Copy the whole command: its last line is EOF.</li>
       </ul>

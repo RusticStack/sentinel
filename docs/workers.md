@@ -50,7 +50,7 @@ started   sentinel-worker.service
 connected build-1 is ready for jobs (microVM and container isolation)
 ```
 
-The secret in the command works once and expires after an hour, so it may stay in the shell history. It is sent to `public_url` over HTTPS and appears in no URL, process argument, file or log. If you would rather not paste it, save it to a file and run the script yourself: `sudo sh install.sh install --name build-1 < secret-file`. The command ends in `--with-packages`, which lets the installer install what is missing; it never replaces an installed package, such as Docker's. Without that option it names what is missing and changes nothing. If your controller's certificate comes from an authority of your own, the machine has to trust that authority first.
+The secret in the command works once and expires after an hour, so it may stay in the shell history. It is sent to `public_url` over HTTPS and appears in no URL, process argument, file or log. If you would rather not paste it, save it to a file and run the script yourself: `sudo sh install.sh install --name build-1 < secret-file`. The command ends in `--with-packages`, which lets the installer install what is missing; it never replaces an installed package, such as Docker's. Without that option it names what is missing and changes nothing. If your controller's certificate comes from an authority of your own, the machine has to trust that authority first. If `curl` calls the certificate not yet valid or expired, the machine's clock is wrong: `sudo timedatectl set-ntp true` sets it.
 
 A new cloud machine can join on its first boot: use the same command as its user data. Without the page, `sentinel admin worker enroll --pool NAME` on the controller prints a secret, and `https://ci.example.com/api/v1/worker/install.sh` is the script.
 
@@ -130,6 +130,48 @@ Not covered:
 The controller decides how much of a machine it uses. A machine reports its size; the limits you set cap it, and it is never offered more than the smaller of the two. Change them on the Workers page or with `PUT /api/v1/admin/workers/{id}/policy`.
 
 A lower limit never stops running work: the machine gets nothing new until what it holds fits. By default the machine expected to finish first gets the job. With `placement_order` set to `priority` in the [settings](configuration.md#settings) a higher priority goes first. Neither gives a job to a machine that lacks its architecture, isolation, labels, pool or room. `GET /api/v1/admin/placement` shows the order and what decided it.
+
+## Beside other services
+
+On a machine that also runs other things, jobs share processors, memory and disk with them. Do both of the following: the [limits](#limits-and-priority) on the Workers page decide how many jobs the machine is offered, and the limits here hold whatever a job does.
+
+**Processors and memory.** Everything a job runs, microVMs and image builds included, is in the slice of the worker's account. Give it a part of the machine, here 12 processors and 48 GiB:
+
+```sh
+sudo systemctl set-property user-$(id -u sentinel-worker).slice CPUQuota=1200% MemoryMax=48G MemorySwapMax=0
+```
+
+It takes effect at once and lasts. Set the limits of the worker on the page below that, for example 12 cores and 40 GiB, so that a job meets its own limit first.
+
+**Disk.** The worker leaves only 2 GiB free, and jobs and caches together can fill the rest. A file system of its own, here of 200 GiB, is a border nothing crosses. Make it when no job runs:
+
+```sh
+sudo systemctl stop sentinel-worker
+sudo fallocate -l 200G /var/lib/sentinel-worker.img
+sudo chmod 600 /var/lib/sentinel-worker.img
+sudo mkfs.ext4 -q -m 0 /var/lib/sentinel-worker.img
+sudo mkdir /var/lib/sentinel-worker.new
+sudo mount -o loop /var/lib/sentinel-worker.img /var/lib/sentinel-worker.new
+sudo cp -a /var/lib/sentinel-worker/. /var/lib/sentinel-worker.new/
+sudo umount /var/lib/sentinel-worker.new
+sudo rmdir /var/lib/sentinel-worker.new
+echo '/var/lib/sentinel-worker.img /var/lib/sentinel-worker ext4 loop,nofail,noatime 0 0' | sudo tee -a /etc/fstab
+sudo systemctl daemon-reload
+sudo mount /var/lib/sentinel-worker
+sudo systemctl start sentinel-worker
+```
+
+Without the file system the service does not start, so jobs never fall back to the machine's own disk. Before you uninstall the worker, take both away:
+
+```sh
+uid=$(id -u sentinel-worker)
+sudo systemctl stop sentinel-worker user@$uid.service
+sudo umount /var/lib/sentinel-worker
+sudo sed -i '\|^/var/lib/sentinel-worker.img |d' /etc/fstab
+sudo rm /var/lib/sentinel-worker.img
+sudo systemctl revert user-$uid.slice
+sudo systemctl daemon-reload
+```
 
 ## A worker that loses jobs
 

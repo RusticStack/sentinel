@@ -75,6 +75,10 @@ const LEASED: &str = "0, 6, {row}.repo_id";
 const FAILURE: &str = "0, 1, (SELECT repo_id FROM runs WHERE id = {row}.run_id)";
 const REPOSITORY: &str = "0, 8, {row}.id";
 const DAY: &str = "0, 8, {row}.repo_id";
+/// One that became a run is told by the run.
+const UNSTARTED: &str =
+    "0, CASE WHEN {row}.state = 3 OR ({row}.state < 2 AND {row}.detail IS NOT NULL)
+    THEN 8 ELSE 0 END, {row}.repo_id";
 const MACHINE: &str = "1, 6, {row}.id";
 /// On a machine others use too, their jobs may have brought it about: then it is the platform administrators' to know.
 const HELD_OFF: &str = "(SELECT CASE WHEN p.owner_tenant_id IS NOT NULL AND NOT EXISTS(
@@ -183,6 +187,11 @@ const RULES: &[Rule] = &[
     rule("workers", On::Insert, ASK_AGAIN),
     rule("workers", On::Delete, ASK_AGAIN),
     rule("workers", On::Update(&["revoked_ms", "pool_id"]), ASK_AGAIN),
+    rule(
+        "webhook_deliveries",
+        On::Update(&["state", "next_attempt_ms"]),
+        UNSTARTED,
+    ),
     rule("tenants", On::Update(&["active"]), ASK_AGAIN),
     rule("memberships", On::Insert, ASK_AGAIN),
     rule("memberships", On::Delete, ASK_AGAIN),

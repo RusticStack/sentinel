@@ -59,7 +59,44 @@ pub struct Summary {
     pub days: Vec<Day>,
     /// How the medians of the last seven days differ from those of the seven before.
     pub change_ms: Option<i64>,
+    /// What came within [`UNSTARTED_MS`] and could not become a run.
+    pub unstarted: Option<Unstarted>,
 }
+
+/// A push or pull request without a run: it failed, or waits for somebody else's server. No list of runs can show it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unstarted {
+    pub event: String,
+    pub ref_name: Option<String>,
+    pub subject: Option<String>,
+    pub reason: Option<String>,
+    pub detail: Option<String>,
+    pub received: UnixMillis,
+    /// When one that waits is looked at again.
+    pub next_attempt: Option<UnixMillis>,
+}
+
+/// For so long nobody may have seen it.
+const UNSTARTED_MS: i64 = DAY_MS;
+
+/// The newest one whose branch has not started a run since. A ref that may not build was set so, and a job for GitHub's
+/// runners is not a push.
+const UNSTARTED_SQL: &str = "SELECT event, ref_name, subject, reason, detail, received_ms, next_ms FROM (
+      SELECT event, ref_name, subject, reason, detail, received_ms, NULL AS next_ms
+      FROM webhook_deliveries INDEXED BY deliveries_failed
+      WHERE tenant_id = ?1 AND repo_id = ?2 AND received_ms > ?3 AND state = 3
+        AND event <> 'workflow_job' AND reason IS NOT 'ref_not_allowed'
+      UNION ALL
+      SELECT event, ref_name, subject, reason, detail, received_ms, next_attempt_ms
+      FROM webhook_deliveries INDEXED BY deliveries_pending_by_repo
+      WHERE repo_id = ?2 AND tenant_id = ?1 AND received_ms > ?3 AND state IN (0, 1)
+        AND event <> 'workflow_job' AND detail IS NOT NULL AND next_attempt_ms IS NOT NULL
+    ) came
+    WHERE NOT EXISTS (
+      SELECT 1 FROM webhook_deliveries ran INDEXED BY deliveries_dispatched
+      WHERE ran.tenant_id = ?1 AND ran.repo_id = ?2 AND ran.ref_name = came.ref_name AND ran.state = 4
+        AND ran.settled_ms >= came.received_ms)
+    ORDER BY received_ms DESC LIMIT 1";
 
 /// `last` is the time of the newest run, or -1.
 macro_rules! visible {
@@ -280,12 +317,11 @@ pub fn summary(
             last_ms: last.last_ms,
             repo: last.repo,
         });
-    let today = now.0.div_euclid(DAY_MS);
     Ok(Page {
         repositories: page
             .0
             .into_iter()
-            .map(|(_, repo)| summarize(conn, repo, today))
+            .map(|(_, repo)| summarize(conn, repo, now))
             .collect::<Result<_>>()?,
         total: page.1,
         next,
@@ -390,7 +426,8 @@ fn by_standing(
     Ok((out, total, Some((found, organizations))))
 }
 
-fn summarize(conn: &Connection, of: Listed, today: i64) -> Result<Summary> {
+fn summarize(conn: &Connection, of: Listed, now: UnixMillis) -> Result<Summary> {
+    let today = now.0.div_euclid(DAY_MS);
     let state = standing(conn, of.tenant, of.repo, of.branch.as_deref())?;
     let runs = newest(conn, of.tenant, of.repo, of.branch.as_deref())?;
     let pipeline = main_pipeline(&runs);
@@ -430,7 +467,33 @@ fn summarize(conn: &Connection, of: Listed, today: i64) -> Result<Summary> {
         results,
         change_ms: change(&days, today),
         days,
+        unstarted: unstarted(conn, of.tenant, of.repo, now)?,
     })
+}
+
+fn unstarted(
+    conn: &Connection,
+    tenant: TenantId,
+    repo: RepoId,
+    now: UnixMillis,
+) -> Result<Option<Unstarted>> {
+    Ok(conn
+        .prepare_cached(UNSTARTED_SQL)?
+        .query_row(
+            params![tenant.as_bytes(), repo.as_bytes(), now.0 - UNSTARTED_MS],
+            |r| {
+                Ok(Unstarted {
+                    event: r.get(0)?,
+                    ref_name: r.get(1)?,
+                    subject: r.get(2)?,
+                    reason: r.get(3)?,
+                    detail: r.get(4)?,
+                    received: UnixMillis(r.get(5)?),
+                    next_attempt: r.get::<_, Option<i64>>(6)?.map(UnixMillis),
+                })
+            },
+        )
+        .optional()?)
 }
 
 fn newest(

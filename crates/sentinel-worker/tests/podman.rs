@@ -683,6 +683,9 @@ fn a_granted_egress_container_has_a_route_out_but_cannot_reach_the_hosts_loopbac
         host.accept().is_err(),
         "the host's loopback listener took a connection"
     );
+    container
+        .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
+        .unwrap();
 }
 
 #[test]
@@ -742,6 +745,9 @@ fn a_mounted_cache_is_seen_where_declared_and_never_under_the_workspace() {
         "{text}"
     );
     assert_eq!(fs::read_to_string(cache.join("new.go")).unwrap(), "built\n");
+    container
+        .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
+        .unwrap();
 }
 
 fn started_sandbox(
@@ -1431,7 +1437,9 @@ fn gnu_tar_unpacks_an_archive_of_another_user_unless_the_job_wants_its_owners() 
     assert_eq!(exit.code, Some(2));
     let said = String::from_utf8_lossy(&exit.stderr);
     assert!(said.contains("Cannot change ownership"), "{said}");
-    container.destroy().unwrap();
+    container
+        .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
+        .unwrap();
     ws.destroy().unwrap();
 }
 

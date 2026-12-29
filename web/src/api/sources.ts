@@ -123,6 +123,11 @@ export interface Delivery {
   next_attempt_ms: number | null;
 }
 
+/** The last webhook of a repository as GitHub tells it, when it did not arrive. */
+export interface Undelivered {
+  undelivered: { event: string | null; at_ms: number | null; status: string | null; status_code: number | null } | null;
+}
+
 export interface Deliveries {
   deliveries: Delivery[];
 }

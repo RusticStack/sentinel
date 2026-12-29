@@ -18,8 +18,7 @@ import type {
   RunHistogram,
   RunState,
   RunTimes,
-  Tenant,
-} from "../../src/api/types.ts";
+  Tenant, Unstarted } from "../../src/api/types.ts";
 import { type AccountWorld, accountWorld } from "./account.ts";
 import { bulkLog, type FakeLog, GrowingLog } from "./log.ts";
 
@@ -65,6 +64,8 @@ export interface World {
   files: Map<string, string[]>;
   /** Attempts whose log is still being read for the reason. */
   unread: Set<string>;
+  /** By repository, what came last and started nothing. */
+  unstarted: Map<string, Unstarted>;
   /** Written out where the few runs of this world would give a poor picture. */
   summaries: RepositorySummary[] | null;
   histogram: RunHistogram["buckets"] | null;
@@ -465,6 +466,7 @@ export function world(now = Date.now()): World {
     ]),
     files: new Map([["crates/intake/src/delivery.rs", excerpt]]),
     unread: new Set(),
+    unstarted: new Map(),
     summaries: null,
     histogram: null,
     account: accountWorld(now),

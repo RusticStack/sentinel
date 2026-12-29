@@ -462,8 +462,32 @@ fn a_cancel_that_arrives_before_the_spec_cancels_the_attempt() {
     live.stop();
 }
 
+/// A busy machine takes a while to remove a container. That is no failure to report and leaves none behind.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_removal_that_takes_its_time_is_waited_for() {
+    require_podman();
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let slow = shim().join("slow-rm");
+    let (live, probe) = Live::start(|dir, worker| Probe::start(dir, worker, 0));
+    fs::write(&slow, "15").unwrap();
+    let _fast = std::mem::DropGuard::new((), |()| {
+        let _ = fs::remove_file(&slow);
+    });
+    let (_, jobs) = live.enqueue(&one_job("      - id: work\n        run: 'echo done'\n"));
+    eventually("the job ended", Duration::from_secs(120), || {
+        live.job(jobs[0]).state == JobState::Terminal(Outcome::Passed)
+    });
+    eventually("nothing held", Duration::from_secs(60), || {
+        probe.inner.state_is_idle()
+    });
+    assert!(!probe.noticed("CleanupFailed"));
+    assert!(podman::owned(live.worker).unwrap().is_empty());
+    live.stop();
+}
+
 /// The removal takes longer than the worker waits for one after a verdict: the job stays passed, what it reserved is given
-/// back, and the container goes later although every removal stays that slow.
+/// back, and the container goes once removals work again.
 #[test]
 #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_slow_removal_fails_no_job_and_keeps_no_capacity() {
@@ -471,7 +495,7 @@ fn a_slow_removal_fails_no_job_and_keeps_no_capacity() {
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let slow = shim().join("slow-rm");
     let (live, probe) = Live::start(|dir, worker| Probe::start(dir, worker, 0));
-    fs::write(&slow, "15").unwrap();
+    fs::write(&slow, "75").unwrap();
     let _fast = std::mem::DropGuard::new((), |()| {
         let _ = fs::remove_file(&slow);
     });
@@ -482,13 +506,14 @@ fn a_slow_removal_fails_no_job_and_keeps_no_capacity() {
     });
     let ended = Instant::now();
     assert_eq!(live.job(jobs[0]).state, JobState::Terminal(Outcome::Passed));
-    eventually("the capacity is free", Duration::from_secs(40), || {
+    eventually("the capacity is free", Duration::from_secs(90), || {
         let settling = live.store.read(|c| dispatch::settling(c, worker)).unwrap();
         settling.is_empty() && probe.inner.state_is_idle()
     });
     println!("free after {:?}", ended.elapsed());
     assert!(probe.noticed("CleanupFailed"), "the removal was not slow");
     assert!(!podman::owned(worker).unwrap().is_empty());
+    fs::write(&slow, "15").unwrap();
     let (_, jobs) = live.enqueue(&one_job("      - id: work\n        run: 'echo again'\n"));
     eventually("the next job ended", Duration::from_secs(120), || {
         live.job(jobs[0]).state == JobState::Terminal(Outcome::Passed)

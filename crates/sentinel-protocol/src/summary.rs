@@ -20,8 +20,13 @@ pub const MAX_CACHE_RECORDS: usize = 16;
 pub enum StepOutcome {
     Passed,
     Skipped,
-    Failed { code: i32 },
-    Signaled { signal: i32 },
+    /// A negative code is no exit code: the worker ended or refused the step and says why in the summary's `detail`.
+    Failed {
+        code: i32,
+    },
+    Signaled {
+        signal: i32,
+    },
     OutOfMemory,
     TimedOut,
     Runtime,
@@ -31,6 +36,14 @@ pub enum StepOutcome {
 impl StepOutcome {
     pub const fn is_failure(self) -> bool {
         !matches!(self, Self::Passed | Self::Skipped | Self::NotRun)
+    }
+
+    /// The code the step's own process failed with.
+    pub const fn exit_code(self) -> Option<i32> {
+        match self {
+            Self::Failed { code: code @ 0.. } => Some(code),
+            _ => None,
+        }
     }
 }
 

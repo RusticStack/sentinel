@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use sentinel_protocol::{
     diagnostics::{self as diag, Diagnostic, LabeledValue, Severity, StepReference, display_text},
-    logs::Frame,
+    logs::{Frame, SERVICE_LOG},
     summary::{AttemptSummary, StepOutcome},
 };
 use sentinel_store::{
@@ -69,10 +69,7 @@ pub(crate) fn of(
             index: record.index,
             id: &record.id,
             outcome: step_outcome_name(record.outcome),
-            exit_code: match record.outcome {
-                StepOutcome::Failed { code } => Some(code),
-                _ => None,
-            },
+            exit_code: record.outcome.exit_code(),
             signal: match record.outcome {
                 StepOutcome::Signaled { signal } => Some(signal),
                 _ => None,
@@ -97,6 +94,13 @@ pub(crate) fn of(
             out.message = Some(shown(summary.detail.trim(), MAX_MESSAGE_BYTES));
         }
         Some(record) => {
+            // The worker ended it, for its disk or what it wrote as an output, and only the worker says so.
+            if let StepOutcome::Failed { code: ..0 } = record.outcome
+                && !summary.detail.trim().is_empty()
+            {
+                out.kind = "message";
+                out.message = Some(shown(summary.detail.trim(), MAX_MESSAGE_BYTES));
+            }
             let page = match logs.newest_page(
                 queued.run,
                 queued.job,
@@ -112,10 +116,18 @@ pub(crate) fn of(
                 Err(Error::NotFound | Error::Corrupt(_)) => None,
                 Err(error) => return Err(error),
             };
+            // Its services wrote below the step, and what they say is not why it ended.
+            let page = page.map(|mut page| {
+                if summary.services_ns.is_some() {
+                    without_services(&mut page.frames);
+                }
+                page
+            });
             if let Some(page) = &page {
                 out.hint = hint::of(summary, failed, &page.frames);
                 // A step that was killed or ran out of time did not end because of what it printed.
-                let stated = matches!(record.outcome, StepOutcome::Failed { .. })
+                let by_itself = record.outcome.exit_code().is_some();
+                let stated = by_itself
                     .then(|| {
                         let step = StepReference {
                             index: record.index,
@@ -125,7 +137,7 @@ pub(crate) fn of(
                     })
                     .flatten();
                 let mut ends = ending(&page.frames);
-                if !matches!(record.outcome, StepOutcome::Failed { .. }) {
+                if !by_itself {
                     ends.error = None;
                 }
                 let at = match stated {
@@ -227,6 +239,25 @@ fn state(out: &mut Failure<'_>, mut diagnostic: Diagnostic) {
 fn shown(text: &str, max: usize) -> String {
     let text = display_text(text);
     text[..text.floor_char_boundary(max)].to_owned()
+}
+
+fn without_services(frames: &mut Vec<Frame>) {
+    let head = SERVICE_LOG.as_bytes();
+    let found = frames.iter().enumerate().find_map(|(index, frame)| {
+        let mut start = 0;
+        frame
+            .bytes
+            .split_inclusive(|b| *b == b'\n')
+            .find_map(|line| {
+                let at = start;
+                start += line.len();
+                line.starts_with(head).then_some((index, at))
+            })
+    });
+    if let Some((index, at)) = found {
+        frames.truncate(index + 1);
+        frames[index].bytes.truncate(at);
+    }
 }
 
 /// Places in the log, each a frame and an offset in it.

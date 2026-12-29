@@ -232,6 +232,7 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
         results: quiet ? [] : Array.from({ length: n % 6 === 5 ? 4 : 60 }, (_, i) => (i === 41 ? ["canceled", length(i) / 3] : i % 23 === 5 ? ["allowed_failure", length(i)] : [bad(i) ? "failed" : "passed", i % 37 === 9 ? null : length(i)])),
         days: quiet ? [] : Array.from({ length: 14 }, (_, i) => ({ day_ms: today - (14 - i) * DAY, median_ms: i === 6 ? null : Math.round(usual * (n % 5 === 1 && i > 9 ? 1.3 : 1.1 - i * 0.012)), passed: 20 + ((i * 7) % 11), failed: (i + n) % 5 })),
         change_ms: quiet || n % 6 === 5 ? null : n % 5 === 1 ? 38_000 : -Math.round(usual * 0.08),
+        unstarted: null,
       };
     });
 
