@@ -518,6 +518,7 @@ fn all_that_a_service_makes_podman_do_is_below_the_jobs_limits() {
         name: "noisy".into(),
         image: image.clone(),
         env: Vec::new(),
+        command: Vec::new(),
         ready: Some("true".into()),
         timeout: Duration::from_secs(60),
     }];
