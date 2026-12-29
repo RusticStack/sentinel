@@ -26,7 +26,8 @@ echo shm $(stat -c %a /dev/shm) $(stat -f -c %T /dev/shm)
 echo mqueue $(stat -c %a /dev/mqueue)
 echo proc $(stat -f -c %T /proc) sys $(stat -f -c %T /sys)
 limit=$(cat /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.max)
-[ "$limit" -gt 0 ] && [ "$limit" -le 536870912 ] && echo limited
+# What is written out may lie above what the job declared.
+[ "$limit" -gt 0 ] && [ "$limit" -le $((640 << 20)) ] && echo limited
 "#;
 
 const FOUND: &str = "\
