@@ -110,7 +110,7 @@ def change(source: Path, patch: str, sql: str):
     """Commits one more migration. The version stays, as it does between two builds of one's own."""
     schema = source / "crates/sentinel-store/src/schema.rs"
     text = schema.read_text()
-    changed = re.sub(r"(MIGRATIONS: &\[&str\] = &\[.*?)\];", lambda m: f"{m[1]}, {json.dumps(sql)}];", text, count=1, flags=re.S)
+    changed = re.sub(r"(MIGRATIONS: &\[&str\] = &\[.*?),?\s*\];", lambda m: f"{m[1]}, {json.dumps(sql)}];", text, count=1, flags=re.S)
     assert changed != text
     schema.write_text(changed)
     sh("git", "-c", "user.name=proof", "-c", "user.email=proof@example.invalid", "commit", "--quiet", "--all", "-m", f"proof {patch}", cwd=source)
