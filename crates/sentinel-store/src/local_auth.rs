@@ -480,7 +480,9 @@ pub(crate) fn audit_about(
 const FLOOD_ROWS: i64 = 5;
 const FLOOD_WINDOW_MS: i64 = 10_000;
 
-/// Audits an event a stranger can cause at will: past a few rows a window, further ones are dropped.
+/// Audits an event a stranger can cause at will: past a few rows a window, further ones are only counted.
+///
+/// It always changes the database, so a refusal waits for the disk like the answer it must not be told from.
 pub(crate) fn audit_flood(
     tx: &Transaction<'_>,
     event: Event,
@@ -488,24 +490,30 @@ pub(crate) fn audit_flood(
     detail: Option<&str>,
 ) -> Result<()> {
     let now = UnixMillis::now().0;
-    tx.prepare_cached(
-        "INSERT INTO auth_audit(at_ms, event, actor_user_id, subject_user_id, host_local, detail)
-         SELECT ?1, ?2, NULL, ?3, 0, ?4
-         WHERE (SELECT COUNT(*) FROM auth_audit
-                WHERE at_ms > ?5 AND event = ?2 AND subject_user_id IS ?3) < ?6",
-    )?
-    .execute(params![
-        now,
-        event as u8,
-        subject.as_ref().map(UserId::as_bytes),
-        detail.map(bounded_detail),
-        now - FLOOD_WINDOW_MS,
-        FLOOD_ROWS
-    ])?;
+    let kept = tx
+        .prepare_cached(
+            "INSERT INTO auth_audit(at_ms, event, actor_user_id, subject_user_id, host_local, detail)
+             SELECT ?1, ?2, NULL, ?3, 0, ?4
+             WHERE (SELECT COUNT(*) FROM auth_audit
+                    WHERE at_ms > ?5 AND event = ?2 AND subject_user_id IS ?3) < ?6",
+        )?
+        .execute(params![
+            now,
+            event as u8,
+            subject.as_ref().map(UserId::as_bytes),
+            detail.map(bounded_detail),
+            now - FLOOD_WINDOW_MS,
+            FLOOD_ROWS
+        ])?;
+    if kept == 0 {
+        tx.prepare_cached("UPDATE audit_dropped SET events = events + 1")?
+            .execute([])?;
+    }
     Ok(())
 }
 
-/// `audit_flood` for a caller holding no transaction: once the window is full it does not wake the writer.
+/// `audit_flood` for a caller holding no transaction: once the window is full it does not wake the writer. Only for a
+/// refusal that says why, since how long it takes tells a full window from an answer that was written.
 pub(crate) fn record_flood(
     store: &Store,
     event: Event,
@@ -713,14 +721,18 @@ pub fn login_from(
     };
     let Some(candidate) = found else {
         password::spend_equal_work(password_bytes);
-        record_flood(store, Event::LoginRejected, None, detail)?;
+        store
+            .writer()
+            .write(move |tx| audit_flood(tx, Event::LoginRejected, None, detail.as_deref()))?;
         return Ok(Login::Rejected);
     };
     if candidate.locked_until > now.0 {
         password::spend_equal_work(password_bytes);
         let until = UnixMillis(candidate.locked_until);
         let user = candidate.user;
-        record_flood(store, Event::LoginLocked, Some(user), None)?;
+        store
+            .writer()
+            .write(move |tx| audit_flood(tx, Event::LoginLocked, Some(user), None))?;
         return Ok(Login::Locked { until });
     }
 

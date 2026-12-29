@@ -73,12 +73,26 @@ pub struct Job {
     pub reuse_fresh: bool,
     pub cache_budget_bytes: u64,
     pub mirrors: Option<checkout::Mirrors>,
-    pub prepare_hold: std::time::Duration,
+    /// On a machine where others have root: where this job's tenant has its caches and mirrors while it runs.
+    pub open: Option<Arc<crate::vault::Place>>,
+    pub prepare_hold: Option<Hold>,
     pub network: podman::Network,
     pub runtime: Runtime,
     /// The image store the attempt runs in, decided once by the executor ([`store_for`]).
     pub store: podman::Store,
 }
+
+impl Job {
+    pub(crate) fn cache_root(&self, root: &Path) -> PathBuf {
+        match &self.open {
+            Some(open) => open.cache_root(),
+            None => root.join(sentinel_cache::CACHE_DIR),
+        }
+    }
+}
+
+/// Keeps a job between its checkout and its caches for as long as it answers true to the time waited so far.
+pub type Hold = Arc<dyn Fn(std::time::Duration) -> bool + Send + Sync>;
 
 /// What a worker runs jobs on: its default executor and, where microVMs can run, their setup.
 #[derive(Clone, Debug, Default)]
@@ -200,8 +214,8 @@ impl Drop for StepSecrets {
 }
 
 /// Takes the artifacts this job declared from the jobs it needs, before any step runs: the bytes are the
-/// producer's own publication, verified against the digests it recorded, and written under the directory the job
-/// named. A handoff that cannot be taken fails preparation — the artifact is an input the job declared, not an
+/// producer's own publication, verified against the digests it recorded, and written to their paths in the
+/// workspace, or in the directory the job named. A handoff that cannot be taken fails preparation — the artifact is an input the job declared, not an
 /// optional result — and a cancelled attempt stops between them.
 fn take_handoffs(job: &Job, report: &dyn Report, workspace: &Path, cancel: &Cancel) -> Result<()> {
     let compiled = &job.spec.pipeline.jobs[job.job_index].spec;
@@ -213,7 +227,10 @@ fn take_handoffs(job: &Job, report: &dyn Report, workspace: &Path, cancel: &Canc
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Preparation("canceled".into()));
         }
-        let into = crate::handoff::create(workspace, &declaration.into)?;
+        let into = match &declaration.into {
+            Some(into) => crate::handoff::create(workspace, into)?,
+            None => workspace.to_owned(),
+        };
         let mut sink = crate::handoff::Writer::new(into);
         let deadline = Instant::now() + budget;
         report
@@ -229,7 +246,7 @@ fn take_handoffs(job: &Job, report: &dyn Report, workspace: &Path, cancel: &Canc
                     "handoff `{}/{}`: {}",
                     declaration.from,
                     declaration.artifact,
-                    e.reason()
+                    sink.refused().unwrap_or(e.reason())
                 ))
             })?;
     }
@@ -789,7 +806,7 @@ pub fn run(
                     FailureClass::Publication,
                     "log frames were not acknowledged in time".into(),
                 ),
-                (_, _, Some(why)) => Verdict::Failed(FailureClass::Publication, why),
+                (_, _, Some((class, why))) => Verdict::Failed(class, why),
                 (_, _, None) if running => Verdict::Failed(
                     FailureClass::Runtime,
                     "the job's processes could not be stopped".into(),
@@ -843,7 +860,7 @@ pub fn run(
             .caches
             .iter()
             .filter(|attached| remains.synced && cache_worthy(&verdict, attached.scope.class))
-            .map(|attached| attached.entry_dir(&root.join(sentinel_cache::CACHE_DIR)))
+            .map(|attached| attached.entry_dir(&job.cache_root(root)))
             .collect();
         seals.announce(job.attempt, job.context.run, &job.context.job_name, entries)
     });
@@ -923,6 +940,7 @@ fn prepare(
     let resources = compiled.spec.resources;
     let timeout_secs = compiled.spec.timeout_secs;
     let stated_isolation = compiled.spec.runs_on.isolation;
+    let docker = compiled.spec.docker;
     let workspace = Workspace::create(root, job.attempt)?;
     let secret_directory = if job.secret_bundle.is_empty() {
         None
@@ -980,6 +998,7 @@ fn prepare(
                     .mirrors
                     .as_ref()
                     .map(|mirrors| mirrors.named_by(&job.context.storage));
+                let open = job.open.clone();
                 let repo = job.context.repo;
                 let lease = job.attempt.to_string();
                 let declared = declared_checkouts;
@@ -997,6 +1016,12 @@ fn prepare(
                         // One deadline covers the run's own checkout and every additional one, so a job can
                         // never fetch past the checkout budget by declaring more repositories.
                         let deadline = started + CHECKOUT_TIMEOUT;
+                        let open_mirror = |repo| {
+                            if let (Some(open), Some(mirrors)) = (&open, &mirrors) {
+                                open.open_mirror(mirrors, repo);
+                            }
+                        };
+                        open_mirror(&repo);
                         let outcome = checkout::checkout_mirrored(
                             &path,
                             mirrors.as_ref(),
@@ -1041,6 +1066,7 @@ fn prepare(
                                 Some(&declaration.ref_name),
                             )
                             .map_err(|_| Error::Preparation("checkout revision".into()))?;
+                            open_mirror(&extra.repo);
                             checkout::checkout_extra(
                                 &destination,
                                 mirrors.as_ref(),
@@ -1071,9 +1097,9 @@ fn prepare(
             })
             .map_err(|_| Error::Preparation("checkout thread could not start".into()))?;
         let mut co = Some(spawned);
-        if !job.prepare_hold.is_zero() {
-            let until = Instant::now() + job.prepare_hold;
-            while Instant::now() < until && !cancel.load(Ordering::Acquire) {
+        if let Some(hold) = &job.prepare_hold {
+            let since = Instant::now();
+            while hold(since.elapsed()) && !cancel.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
@@ -1233,12 +1259,22 @@ fn prepare(
                 let setup = job.runtime.microvm.as_deref().ok_or_else(|| {
                     Error::Preparation("this worker has no microVM executor".into())
                 })?;
+                let engine = docker.then_some(microvm::ENGINE_IMAGE);
+                if let Some(engine) = engine
+                    && !microvm::has_guest_image(root, engine, &podman::Store::Shared)
+                {
+                    let limit = podman::IMAGE_PULL_TIMEOUT;
+                    job.images.pull(engine, limit, cancel).map_err(|e| {
+                        Error::Preparation(format!("the Docker engine's image: {e}"))
+                    })?;
+                }
                 let vm = microvm::Vm::start_canceled(
                     root,
                     setup,
                     job.worker,
                     job.attempt,
                     &image,
+                    engine,
                     limits,
                     workspace.path(),
                     &mounts,
@@ -1333,7 +1369,7 @@ fn restore_caches(
         budget_bytes: job.cache_budget_bytes,
     });
     let context = WorkerContext::new(&job.context, &job.spec, workspace);
-    let cache_root = root.join(sentinel_cache::attach::ROOT_DIR);
+    let cache_root = job.cache_root(root);
     let overlay = overlays.then(|| crate::workspace::overlays_beside(workspace));
     let env = sentinel_cache::restore::Context {
         cache_root: &cache_root,
@@ -1372,22 +1408,29 @@ fn restore_caches(
             .key
             .render(&context, sentinel_cache::attach::MAX_KEY_BYTES)
             .ok();
-        if let (Some(seals), Some(key)) = (seals, &key) {
-            let entry = scope.entry_dir(
-                &cache_root,
-                sentinel_cache::attach::entry_key(decl.class, key),
-            );
+        let entry = key.as_ref().map(|key| {
+            let key = sentinel_cache::attach::entry_key(decl.class, key);
+            scope.entry_dir(&cache_root, key)
+        });
+        let unsealed = match (&job.open, &entry) {
+            (Some(open), Some(entry)) => open.open_cache(entry),
+            _ => None,
+        };
+        if let (Some(seals), Some(entry)) = (seals, &entry) {
             let needs = job.context.needs.iter().map(|(name, _)| name.as_str());
             let until = Instant::now() + sentinel_cache::publish::CACHE_PUBLISH_TIMEOUT;
-            seals.wait(job.context.run, needs.clone(), &entry, false, until, cancel);
+            seals.wait(job.context.run, needs.clone(), entry, false, until, cancel);
             if !entry.join(sentinel_cache::scope::CURRENT_NAME).exists() {
                 let until = Instant::now() + EMPTY_CACHE_PATIENCE;
-                seals.wait(job.context.run, needs, &entry, true, until, cancel);
+                seals.wait(job.context.run, needs, entry, true, until, cancel);
             }
         }
-        Some(sentinel_cache::restore::restore_remote(
-            env, decl, key, scope, &owner, remote,
-        ))
+        let mut attached =
+            sentinel_cache::restore::restore_remote(env, decl, key, scope, &owner, remote);
+        if let (Some(unsealed), Some(clone)) = (unsealed, &mut attached.stats.clone_ns) {
+            *clone += unsealed.as_nanos() as u64;
+        }
+        Some(attached)
     };
     // Compiler output first: it decides which times the dependencies beside it get.
     let of = |compiler: bool| {
@@ -2117,7 +2160,7 @@ pub fn capture_artifacts(
     declared: &[sentinel_pipeline::schema::Artifact],
     passed: bool,
     sink: &dyn artifacts::Sink,
-) -> Option<String> {
+) -> Option<artifacts::Missing> {
     settle_artifacts(declared, passed, |decl| {
         artifacts::capture(workspace, decl, sink, attempt)
     })
@@ -2129,7 +2172,7 @@ fn settle_artifacts(
     declared: &[sentinel_pipeline::schema::Artifact],
     passed: bool,
     settle: impl Fn(&sentinel_pipeline::schema::Artifact) -> artifacts::Outcome,
-) -> Option<String> {
+) -> Option<artifacts::Missing> {
     let mut failed = None;
     for decl in declared {
         if !artifacts::due(decl, passed) {
@@ -2248,7 +2291,7 @@ fn publish_caches(
     if job.caches.is_empty() {
         return sealed;
     }
-    let cache_root = root.join(sentinel_cache::CACHE_DIR);
+    let cache_root = job.cache_root(root);
     let deadline = Instant::now() + sentinel_cache::publish::CACHE_PUBLISH_TIMEOUT;
     let canceled = || cancel.load(Ordering::Acquire);
     let mut basis = sentinel_cache::Basis {
@@ -2410,7 +2453,7 @@ fn publish_result(root: &Path, job: &mut Job, report: &dyn Report, cancel: &Canc
     let Some(attached) = job.reuse_seal.take() else {
         return;
     };
-    let cache_root = root.join(sentinel_cache::CACHE_DIR);
+    let cache_root = job.cache_root(root);
     let deadline = Instant::now() + sentinel_cache::publish::CACHE_PUBLISH_TIMEOUT;
     let canceled = || cancel.load(Ordering::Acquire);
     let outcome = match sentinel_cache::publish::commit_with_budget(
@@ -2466,7 +2509,7 @@ fn offer_caches(
     if sealed.is_empty() {
         return;
     }
-    let cache_root = root.join(sentinel_cache::CACHE_DIR);
+    let cache_root = job.cache_root(root);
     let deadline = Instant::now() + sentinel_cache::remote::OFFER_BUDGET;
     let canceled = || cancel.load(Ordering::Acquire);
     for entry in sealed {
@@ -2744,7 +2787,8 @@ mod tests {
             reuse_fresh: false,
             cache_budget_bytes: sentinel_cache::gc::DEFAULT_BUDGET_BYTES,
             mirrors: None,
-            prepare_hold: Duration::ZERO,
+            open: None,
+            prepare_hold: None,
             network: podman::Network::None,
             runtime: Default::default(),
             secret_bundle: sentinel_protocol::secrets::DeliveryBundle::empty(),

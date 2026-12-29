@@ -357,6 +357,7 @@ impl WireEvent {
                 6 => FailureClass::Preparation,
                 10 => FailureClass::Publication,
                 11 => FailureClass::Runtime,
+                13 => FailureClass::ArtifactMissing,
                 _ => return Err(Error::Protocol("failure class")),
             }),
         })
@@ -400,6 +401,8 @@ pub enum ServerMessage {
     Prefetch {
         images: Vec<String>,
     },
+    /// Whether other people can get root on the worker's machine: first of all after the welcome, and on every change.
+    Exposed(bool),
 
     Offer(WireOffer),
     NoSpec {
@@ -555,7 +558,8 @@ pub const ARTIFACT_MODE_BITS: u32 = 0o777;
 pub enum ArtifactCode {
     Stored,
     NotDeclared,
-    Duplicate,
+    /// The worker's own word, never sent: the session ended before the controller had answered.
+    Interrupted,
     Invalid,
     TooLarge,
     Absent,
@@ -572,7 +576,7 @@ impl ArtifactCode {
         match self {
             Self::Stored => 0,
             Self::NotDeclared => 1,
-            Self::Duplicate => 2,
+            Self::Interrupted => 2,
             Self::Invalid => 3,
             Self::TooLarge => 4,
             Self::Absent => 5,
@@ -586,7 +590,6 @@ impl ArtifactCode {
         match code {
             0 => Self::Stored,
             1 => Self::NotDeclared,
-            2 => Self::Duplicate,
             3 => Self::Invalid,
             4 => Self::TooLarge,
             5 => Self::Absent,
@@ -3420,6 +3423,10 @@ pub fn prefetch(sender: &Sender, images: &[String]) -> Result<()> {
     )
 }
 
+pub fn exposed(sender: &Sender, exposed: bool) -> Result<()> {
+    sender.send_bounded(&ServerMessage::Exposed(exposed), DISPATCH_WRITE_BOUND)
+}
+
 pub fn cancel(sender: &Sender, attempts: &[AttemptId]) -> Result<()> {
     if attempts.is_empty() || attempts.len() > MAX_CANCEL_PUSH {
         return Err(Error::Protocol("cancel push"));
@@ -3557,6 +3564,7 @@ pub fn connect(
         | ServerMessage::CacheEnd(_)
         | ServerMessage::CacheRefused(_)
         | ServerMessage::Prefetch { .. }
+        | ServerMessage::Exposed(_)
         | ServerMessage::SecretBegin { .. }
         | ServerMessage::SecretChunk { .. }
         | ServerMessage::Handoff { .. }
@@ -3879,6 +3887,9 @@ pub trait Executor: Send + Sync {
         None
     }
     fn prefetch(&self, _images: &[String]) {}
+    /// Whether other people can get root on this machine. It is told before the first offer of a session and again when
+    /// it changes.
+    fn exposed(&self, _exposed: bool) {}
 }
 
 impl Link {
@@ -4082,6 +4093,10 @@ impl Link {
                     return Err(Error::Protocol("prefetch hint"));
                 }
                 executor.prefetch(&images);
+                Ok(false)
+            }
+            ServerMessage::Exposed(exposed) => {
+                executor.exposed(exposed);
                 Ok(false)
             }
             ServerMessage::Cancel { attempts } => {
@@ -4449,6 +4464,7 @@ fn handle_bulk_message(
         | ServerMessage::RunnerStop { .. }
         | ServerMessage::Offer(_)
         | ServerMessage::Prefetch { .. }
+        | ServerMessage::Exposed(_)
         | ServerMessage::Cancel { .. } => return Err(Error::Protocol("control message on bulk")),
     }
     Ok(())

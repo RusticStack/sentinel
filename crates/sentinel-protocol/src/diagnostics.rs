@@ -232,6 +232,7 @@ pub enum FailureClass {
     Publication,
     Runtime,
     ResourceLock,
+    ArtifactMissing,
 }
 
 impl From<sentinel_core::FailureClass> for FailureClass {
@@ -251,6 +252,7 @@ impl From<sentinel_core::FailureClass> for FailureClass {
             Core::Publication => Self::Publication,
             Core::Runtime => Self::Runtime,
             Core::ResourceLock => Self::ResourceLock,
+            Core::ArtifactMissing => Self::ArtifactMissing,
         }
     }
 }

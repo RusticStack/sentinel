@@ -168,6 +168,7 @@ const RULES: &[Rule] = &[
             "cpu_ceiling_millis",
             "memory_ceiling_bytes",
             "disk_ceiling_bytes",
+            "exposed",
         ]),
         MACHINE,
     ),

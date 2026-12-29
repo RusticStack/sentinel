@@ -30,16 +30,18 @@ export default async function InvitationsPage({ params }: PageProps<"/organizati
       actions={admin && off !== "personal" && off !== "github" ? <AddPeople slug={slug} invites={!off} /> : null}
       skeleton={<TableSkeleton label="Reading the invitations" rows={4} columns={3} />}
     >
-      {off ? (
-        <Empty title="There are no invitations here" className="border-t">
-          {WITHOUT[off]}
-        </Empty>
-      ) : (
-        <>
-          <ReasonField />
-          <InvitationList slug={slug} />
-        </>
-      )}
+      {async () =>
+        off ? (
+          <Empty title="There are no invitations here" className="border-t">
+            {WITHOUT[off]}
+          </Empty>
+        ) : (
+          <>
+            <ReasonField />
+            {await InvitationList({ slug })}
+          </>
+        )
+      }
     </OrganizationPage>
   );
 }

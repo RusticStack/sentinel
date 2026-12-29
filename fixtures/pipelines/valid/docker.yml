@@ -1,0 +1,8 @@
+schema: 1
+on: {push: {branches: [main]}}
+jobs:
+  image:
+    image: rust:1
+    docker: true
+    steps:
+      - {id: build, run: docker build -t app .}

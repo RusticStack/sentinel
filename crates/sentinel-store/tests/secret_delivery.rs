@@ -394,7 +394,13 @@ fn preparation_is_acknowledgement_fenced_and_reruns_use_current_versions() {
                     &key,
                     UnixMillis(2_600),
                 )?;
-                runs::rerun_job(tx, tenant, job, UnixMillis(2_700))?;
+                runs::rerun_job(
+                    tx,
+                    tenant,
+                    job,
+                    sentinel_core::UserId::new(),
+                    UnixMillis(2_700),
+                )?;
                 Ok(())
             }
         })
@@ -738,7 +744,13 @@ fn an_attempt_keeps_the_values_it_was_delivered_across_a_rotation_and_a_revocati
                     1,
                     UnixMillis(2_610),
                 )?;
-                runs::rerun_job(tx, tenant, job, UnixMillis(2_700))?;
+                runs::rerun_job(
+                    tx,
+                    tenant,
+                    job,
+                    sentinel_core::UserId::new(),
+                    UnixMillis(2_700),
+                )?;
                 Ok(())
             }
         })

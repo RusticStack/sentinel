@@ -20,6 +20,47 @@ test("the list says how each run did, why it did not pass and how long it took",
   await expect(page.locator(`[data-run="${runId(4)}"]`)).toContainText("no worker is large enough for 32 cores and 16 GiB of memory; the closest, build-1, has 16 cores and 64 GiB");
 });
 
+test("a run whose failure is allowed is neither passed nor failed, in the list, its filter and the overview", async ({ page }) => {
+  await page.goto("/runs?state=allowed_failure");
+  await expect(page.getByRole("button", { name: /^Status/ })).toContainText("Failed, allowed");
+  const only = page.locator(rows);
+  await expect(only).toHaveCount(1);
+  await expect(only.getByRole("img", { name: "Failed, allowed" })).toBeVisible();
+  await expect(only).toContainText("test, unit tests");
+  for (const state of ["passed", "failed"]) {
+    await page.goto(`/runs?state=${state}`);
+    await expect(page.locator(rows).first()).toBeVisible();
+    await expect(page.locator(`[data-run="${runId(13)}"]`)).toHaveCount(0);
+  }
+  await page.goto("/");
+  await expect(page.getByText(/^\d+ runs, \d+\s?% passed, 1 with allowed failures$/)).toBeVisible();
+  await expect(page.getByRole("img", { name: /runs failed, 1 with allowed failures/ })).toBeVisible();
+});
+
+test("a filter takes what is typed as soon as it opens, the first time too", async ({ page }) => {
+  await page.goto("/runs");
+  await ready(page);
+  await page.getByRole("button", { name: /^Status/ }).click();
+  await expect(page.getByRole("combobox", { name: "Find the status" })).toBeFocused();
+  await page.keyboard.type("Failed, a");
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(/state=allowed_failure/);
+});
+
+test("a filter that opens again at once has nothing typed in it", async ({ page }) => {
+  await page.goto("/runs");
+  await ready(page);
+  const button = page.getByRole("button", { name: /^Status/ });
+  const field = page.getByRole("combobox", { name: "Find the status" });
+  await button.click();
+  await expect(field).toBeFocused();
+  await page.keyboard.type("Failed");
+  await page.keyboard.press("Escape");
+  await button.click();
+  await expect(field).toHaveValue("");
+  await expect(field).toBeFocused();
+});
+
 test("a press anywhere in a row opens the run, on every width", async ({ page }) => {
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 800 });

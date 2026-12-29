@@ -22,7 +22,7 @@ export default async function OverviewPage({ searchParams }: PageProps<"/">) {
   return (
     <>
       <TopBar page="Overview" />
-      <Soon fallback={<OverviewSkeleton />}>{now()}</Soon>
+      <Soon fallback={<OverviewSkeleton />}>{() => now()}</Soon>
     </>
   );
 }

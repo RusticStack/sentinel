@@ -22,7 +22,7 @@ export default async function WorkerPage({ params }: PageProps<"/workers/[id]">)
         </>
       }
     >
-      {one(id)}
+      {() => one(id)}
     </Soon>
   );
 }

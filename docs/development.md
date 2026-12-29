@@ -107,7 +107,16 @@ The fake controller only confirms what its authors believe. Before a release, an
 scripts/verify/on-host.sh NAME '
   pnpm -C web install --frozen-lockfile && pnpm -C web build
   cargo build --locked --all-features -p sentinel
-  node web/test/deployment.ts target/debug/sentinel'
+  cargo build --release --locked -p sentinel-agent --target "$(uname -m)-unknown-linux-musl"
+  SENTINEL_AGENT=$PWD/target/$(uname -m)-unknown-linux-musl/release/sentinel-agent node web/test/deployment.ts target/debug/sentinel'
+```
+
+After a change of the way from an empty controller to the first run, walk it. GitHub's pages are played by the fake, under GitHub's own name; `PICTURES` and `TEXTS` say what every page on the way shows:
+
+```sh
+scripts/verify/on-host.sh NAME '
+  pnpm -C web install --frozen-lockfile && pnpm -C web build
+  TEXTS=1 cargo test --locked --all-features -p sentinel-api --test first_hour -- --ignored --nocapture'
 ```
 
 There is no Chromium for Linux on arm64 that they could use.

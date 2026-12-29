@@ -2,17 +2,17 @@
  * What lists, dashboards and the run page read beside a run itself: its times, its usual time, why it failed, how the
  * repositories do, what a worker ran, the outline of a log, lines of a file. Worked out from the world where it can be.
  */
-import type { FailureReason, JobShape, LogOutline, Outcome, RepositorySummary, Run, RunHistogram, RunSummary, RunTimes, Summaries } from "../../src/api/types.ts";
+import type { FailureReason, JobShape, LogOutline, Outcome, RepositoriesSummary, RepositorySummary, Run, RunHistogram, RunSummary, RunTimes, Summaries } from "../../src/api/types.ts";
 import type { Host } from "../../src/api/administration.ts";
 import type { Worker, WorkerJob } from "../../src/api/work.ts";
-import { FAILED as FAILED_RUN, type HeldJob, type HeldRun, type World } from "./data.ts";
+import { again, FAILED as FAILED_RUN, type HeldJob, type HeldRun, type World } from "./data.ts";
 import type { FakeLog } from "./log.ts";
 import type { Asked, Office } from "./office.ts";
 
 const MINUTE = 60_000;
 const DAY = 86_400_000;
 const LIVE = ["pending", "active"];
-const FAILED = ["failed", "timed_out", "infra_failed"];
+const FAILED = ["allowed_failure", "failed", "timed_out", "infra_failed"];
 
 const median = (values: number[]) => values.sort((a, b) => a - b)[Math.floor(values.length / 2)] ?? null;
 const queued = (run: HeldRun) => run.queued_ms ?? run.created_ms;
@@ -37,7 +37,7 @@ function usualOf(state: World, run: HeldRun): { run: number | null; jobs: Record
 }
 
 function reasonOf(state: World, job: HeldJob): FailureReason | null {
-  if (!FAILED.includes(job.state) || !job.attempt || state.unread.has(job.attempt)) return null;
+  if (![...FAILED, "allowed_failure"].includes(job.state) || !job.attempt || state.unread.has(job.attempt)) return null;
   const said = state.reasons.get(job.attempt);
   const log = state.logs.get(job.attempt);
   if (said || !log || log.expired_ms) return said ?? null;
@@ -50,7 +50,7 @@ function reasonOf(state: World, job: HeldJob): FailureReason | null {
   }
   // As the controller looks for it: among the last lines, one with a form that tools give an error. None after a timeout.
   const told = step && step.outcome !== "failed" ? undefined : all.slice(-20).findLast(({ text }) => /(^|\s)(error|fatal)(\[\w+\])?:|: (command )?not found$/i.test(text));
-  return { attempt: job.attempt, kind: "output", step, message: null, test: null, path: null, line: null, values: [], log_seq: told?.seq ?? null, log_line: told?.line ?? null, end_line: all.at(-1)?.line ?? null, no_network: null, group: `output-${step?.id}-${step?.exit_code}` };
+  return { attempt: job.attempt, kind: "output", step, message: null, test: null, path: null, line: null, values: [], log_seq: told?.seq ?? null, log_line: told?.line ?? null, end_line: all.at(-1)?.line ?? null, hint: null, group: `output-${step?.id}-${step?.exit_code}` };
 }
 
 function times(state: World, run: HeldRun): RunTimes {
@@ -69,7 +69,8 @@ function shape(run: HeldRun, { name, state, terminal, timestamps }: HeldJob): Jo
 /** A row of a list of runs, with the parts that `include` names. */
 export function row(state: World, run: HeldRun, include: string[]): RunSummary {
   const { id, number, repository, sha, ref, pr, subject, author, created_ms, state: is, trigger, pipeline } = run;
-  const failed = run.jobs.filter((job) => FAILED.includes(job.state));
+  const real = run.jobs.filter((job) => FAILED.includes(job.state));
+  const failed = real.length ? real : run.jobs.filter((job) => job.state === "allowed_failure");
   const reason = is !== "active" && failed[0] ? reasonOf(state, failed[0]) : null;
   return {
     ...{ id, number, repository, sha, ref, pr, subject, author, created_ms, state: is, trigger, pipeline },
@@ -243,8 +244,22 @@ export function read(state: World, books: Office, { method, parts, query, body, 
   const jobOf = (attempt: string) => [...state.runs.values()].flatMap(({ run }) => run.jobs.map((job) => ({ run, job }))).find(({ job }) => job.attempt === attempt);
 
   if (area === "repositories" && a === "summary") {
-    const all = summaries(state).filter(({ repository }) => !query.has("tenant") || repository.tenant === query.get("tenant"));
-    return ok({ repositories: all.slice(0, Math.min(100, Number(query.get("limit") ?? 12))), total: all.length });
+    const every = summaries(state);
+    const wanted = (query.get("q") ?? "").toLowerCase();
+    const found = every.filter(({ repository: { tenant, name } }) => (!query.has("tenant") || tenant === query.get("tenant")) && `${tenant}/${name}`.toLowerCase().includes(wanted));
+    const byStanding = query.get("order") === "standing";
+    const rank = ({ state }: RepositorySummary) => (state === null ? 2 : ["failed", "timed_out", "infra_failed"].includes(state) ? 0 : 1);
+    if (byStanding) found.sort((a, b) => rank(a) - rank(b));
+    const count = (of: RepositorySummary[]) => ({ failing: of.filter((each) => rank(each) === 0).length, not_failing: of.filter((each) => rank(each) === 1).length, none: of.filter((each) => rank(each) === 2).length, unread: 0 });
+    // The controller's marks where a repository stands; here the number of those before it will do.
+    const from = Number(query.get("after") ?? 0);
+    const to = from + Math.min(100, Number(query.get("limit") ?? 12));
+    return ok({
+      repositories: found.slice(from, to),
+      total: found.length,
+      next: to < found.length ? String(to) : null,
+      ...(byStanding ? { standing: count(found), organizations: Object.keys(state.repositories).sort().map((tenant) => ({ tenant, ...count(every.filter(({ repository }) => repository.tenant === tenant)) })) } : null),
+    } satisfies RepositoriesSummary);
   }
   if (area === "repositories" && a && !b) {
     const [slug, held] = Object.entries(state.repositories).flatMap(([slug, all]) => all.map((each) => [slug, each] as const)).find(([, { id }]) => id === a) ?? [];
@@ -268,11 +283,14 @@ export function read(state: World, books: Office, { method, parts, query, body, 
   if (area === "runs" && b === "rerun" && method === "POST") {
     const held = state.runs.get(a);
     if (!held) return no(404, "not_found", "not found");
-    if (body.jobs !== "failed") return no(400, "invalid_request", "jobs must be \"failed\"");
-    const failed = held.run.jobs.filter((job) => FAILED.includes(job.state));
+    if (!["failed", "all"].includes(body.jobs)) return no(400, "invalid_request", "jobs must be \"failed\" or \"all\"");
+    const failed = held.run.jobs.filter(({ state }) => (body.jobs === "all" ? state !== "skipped" : FAILED.includes(state) && state !== "allowed_failure"));
     if (!failed.length) return no(409, "conflict", "no job of this run failed", { reason: "nothing_failed" });
     const none = { leased_ms: null, preparing_ms: null, running_ms: null, finalizing_ms: null, terminal_ms: null };
-    for (const job of failed) Object.assign(job, { state: "queued", terminal: false, attempt: null, log_state: null, failure_class: null, fence: job.fence + 1, timestamps: { ...none, queued_ms: now } });
+    for (const job of failed) {
+      again(job, { user_id: state.me.user, display_name: state.me.display_name });
+      Object.assign(job, { state: "queued", terminal: false, attempt: null, log_state: null, failure_class: null, timestamps: { ...none, queued_ms: now } });
+    }
     for (const job of held.run.jobs) if (job.state === "skipped") Object.assign(job, { state: "blocked", terminal: false, timestamps: { ...none, queued_ms: null } });
     if (!LIVE.includes(held.run.state)) held.run.queued_ms = now;
     held.run.state = "active";

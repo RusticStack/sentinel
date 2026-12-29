@@ -736,14 +736,16 @@ pub fn jobs_text(run: &Value) -> String {
                 .map(|a| format!(" {a}"))
                 .unwrap_or_default()
         ));
-        for lost in job["lost"].as_array().into_iter().flatten() {
+        for before in job["earlier"].as_array().into_iter().flatten() {
             out.push_str(&format!(
-                "    ran again after a fault ({}) ended {}\n",
-                text(lost, "failure_class"),
-                text(lost, "attempt")
+                "    attempt {} {} {} {}\n",
+                before["number"],
+                text(before, "state"),
+                text(before, "failure_class"),
+                text(before, "attempt")
             ));
         }
-        if let Some(hint) = job["failure"]["no_network"].as_str() {
+        if let Some(hint) = job["failure"]["hint"].as_str() {
             out.push_str(&format!("    {hint}\n"));
         }
     }
@@ -763,9 +765,9 @@ mod tests {
     fn a_job_that_lacked_the_network_is_followed_by_the_server_s_words() {
         let run = serde_json::json!({ "jobs": [
             { "name": "deps", "state": "failed", "failure_class": "command_failed",
-              "failure": { "no_network": "This job had no network." } },
+              "failure": { "hint": "This job had no network." } },
             { "name": "lint", "state": "failed", "failure_class": "command_failed",
-              "failure": { "no_network": null } },
+              "failure": { "hint": null } },
         ] });
         let text = jobs_text(&run);
         let lines: Vec<&str> = text.lines().collect();
@@ -774,14 +776,14 @@ mod tests {
     }
 
     #[test]
-    fn a_job_that_ran_again_by_itself_names_the_attempts_before() {
+    fn a_job_that_ran_again_names_the_attempts_before() {
         let run = serde_json::json!({ "jobs": [
             { "name": "test", "state": "passed", "failure_class": null, "attempt": "att_2",
-              "lost": [{ "attempt": "att_1", "failure_class": "lease_expired" }] },
+              "earlier": [{ "attempt": "att_1", "number": 1, "state": "infra_failed", "failure_class": "lease_expired" }] },
         ] });
         let text = jobs_text(&run);
         assert!(
-            text.ends_with("    ran again after a fault (lease_expired) ended att_1\n"),
+            text.ends_with("    attempt 1 infra_failed lease_expired att_1\n"),
             "{text}"
         );
     }

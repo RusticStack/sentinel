@@ -1,0 +1,10 @@
+# expect: jobs.image.reuse: a job that opts into reuse cannot have `docker`: the images it pulls are not in the key
+schema: 1
+on: {push: {branches: [main]}}
+jobs:
+  image:
+    image: rust:1
+    docker: true
+    reuse: {inputs: [src], paths: [target]}
+    steps:
+      - {id: build, run: docker build -t app .}

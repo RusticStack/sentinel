@@ -106,7 +106,7 @@ On a worker that several organizations share, a job sees no process, file, name 
 
 | A job can tell | In a container | In a microVM |
 |---|---|---|
-| Load, memory in use, disk activity and uptime of the machine | yes | no, it has a kernel of its own |
+| Load, memory in use, disk activity and uptime of the machine (`/proc/loadavg`, `/proc/pressure`), and when another container starts, because all of them run the same file of Sentinel's agent and a job can watch it | yes | no, it has a kernel of its own |
 | Free space and files on the worker's disk | yes | no, its disk is its own |
 | Where the worker keeps its data and images, and the number of its account | yes | no |
 | The addresses of the machine and its name servers, with `egress` | yes | the address it goes out with |
@@ -145,6 +145,6 @@ The speed of a warm run comes from here: toolchain images, Git mirrors, dependen
 - **A second active controller**, and moving a running job to another machine ([ideas](ideas.md) has what it would take).
 - **Overcommit.** The memory and CPU a job declares are reserved for it.
 - **Reuse of a test result nobody asked for.** Commands run every time unless the job declares its inputs and opts in, and a reused result says so.
-- **Docker for jobs in a container.** There is no way to give them the host's socket.
+- **Docker for jobs in a container.** There is no way to give them the host's socket. A job that needs an engine gets [one of its own](pipeline-schema.md#docker-docker) in a microVM.
 - **Privileges in a pipeline file.** It names secrets, labels and resources; it cannot grant network, mounts or another repository.
 - **A model or a service in the diagnosis of a failure.** The excerpt of a failed job is found by fixed rules, and text from a job is marked as untrusted for whoever reads it.

@@ -1,7 +1,8 @@
 //! The worker's end: it dials, serves the session and dials again, for as long as the process runs.
 //!
 //! The wait between attempts doubles from [`BACKOFF_MIN`] to [`BACKOFF_MAX`] with jitter and starts over after a session
-//! that lasted [`STABLE_SESSION`]. A controller of another release is asked every [`MISMATCH_RETRY`], because only an
+//! that lasted [`STABLE_SESSION`]. While the worker holds attempts it is at most [`BACKOFF_HELD`], because their leases run
+//! on. A controller of another release is asked every [`MISMATCH_RETRY`], because only an
 //! upgrade helps. [`run`] ends with an error only when the controller says that it does not know this worker or has revoked
 //! it: no retry changes that.
 
@@ -65,6 +66,9 @@ impl Handle {
 
 pub const BACKOFF_MIN: Duration = Duration::from_secs(1);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// A lease lasts 30 s and takes some of them to find the old session dead, so a controller that is back in time must not be
+/// missed.
+pub const BACKOFF_HELD: Duration = Duration::from_secs(4);
 pub const STABLE_SESSION: Duration = Duration::from_secs(30);
 /// The wait after a refusal that only an upgrade or a changed configuration ends.
 pub const MISMATCH_RETRY: Duration = Duration::from_secs(180);
@@ -88,6 +92,16 @@ pub enum Event {
     Connected { worker: WorkerId },
     Disconnected(Error),
     Backoff(Duration),
+}
+
+fn redial_after(backoff: Duration, mismatch: bool, holds: bool) -> Duration {
+    if mismatch {
+        MISMATCH_RETRY
+    } else if holds {
+        backoff.min(BACKOFF_HELD)
+    } else {
+        backoff
+    }
 }
 
 fn jitter(base: Duration, seed: &mut u64) -> Duration {
@@ -270,7 +284,8 @@ pub fn run(
         if started.elapsed() >= STABLE_SESSION || ended {
             backoff = BACKOFF_MIN;
         }
-        let wait = jitter(if mismatch { MISMATCH_RETRY } else { backoff }, &mut seed);
+        let wait = redial_after(backoff, mismatch, !executor.held().is_empty());
+        let wait = jitter(wait, &mut seed);
         on_event(Event::Backoff(wait));
         if !wait_unless_stopped(&handle.stop, wait) {
             break;
@@ -300,6 +315,16 @@ mod tests {
             }
             assert!(waits.len() > 50, "a reconnecting fleet would stampede");
         }
+    }
+
+    #[test]
+    fn a_worker_that_holds_attempts_redials_well_within_their_lease() {
+        assert_eq!(redial_after(BACKOFF_MAX, false, false), BACKOFF_MAX);
+        assert_eq!(redial_after(BACKOFF_MIN, false, true), BACKOFF_MIN);
+        let mut seed = 1;
+        let longest = jitter(redial_after(BACKOFF_MAX, false, true), &mut seed);
+        assert!(longest <= Duration::from_secs(5), "{longest:?}");
+        assert_eq!(redial_after(BACKOFF_MIN, true, true), MISMATCH_RETRY);
     }
 
     #[test]

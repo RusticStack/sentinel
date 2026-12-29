@@ -19,6 +19,7 @@ sys.path.insert(0, HERE)
 import gates  # noqa: E402
 import github  # noqa: E402
 import record  # noqa: E402
+import verdicts  # noqa: E402
 from deploy import Link  # noqa: E402
 from pilot import LANES, overhead, phases  # noqa: E402
 
@@ -74,6 +75,13 @@ class Records(unittest.TestCase):
             git("add", "new")
             git("commit", "-q", "--amend", "-m", "snapshot on abc")
             self.assertEqual(record.build(repo), {"commit": real, "dirty": True})
+            git("rm", "-qf", "new")
+            os.makedirs(os.path.join(repo, "bench", "records"))
+            with open(os.path.join(repo, "bench", "records", "rest.jsonl"), "w") as f:
+                f.write("{}")
+            git("add", "bench")
+            git("commit", "-q", "--amend", "-m", "snapshot on abc")
+            self.assertEqual(record.build(repo), {"commit": real, "dirty": False})
 
     def test_percentiles_are_measured_values(self):
         self.assertEqual([record.rank([4, 1, 3, 2], p) for p in (0.5, 0.95, 1)], [2, 4, 4])
@@ -137,34 +145,75 @@ class AgainstGitHub(unittest.TestCase):
 
 
 class Verdicts(unittest.TestCase):
-    AT = {"leased_ms": 1000, "terminal_ms": 2000}
+    FACTS = {"attempt": "att_1", "nonce": "g3-1-0", "digest": verdicts.digest_of("input 0\n")}
 
-    def judge(self, name, state, log="", faults=()):
-        return gates.judge({"name": name, "state": state, "timestamps": self.AT}, "w1", log, list(faults))[0]
+    def judge(self, one, faults=(), **seen):
+        """The verdict on a job that left what it should, but for what `seen` changes."""
+        want = one.wants[0]
+        log = []
+        for line in want.log:
+            if not isinstance(line, verdicts.Line):
+                for name, value in self.FACTS.items():
+                    line = line.replace("{" + name + "}", value)
+                log.append(line)
+        right = {"state": want.state, "failure": want.failure, "attempt": "att_1", "attempts": 1, "log_state": "complete", "served": None,
+                 "steps": [{"outcome": o, "exit_code": c} for o, c in want.steps], "detail": None, "outputs": want.outputs, "log": log,
+                 "artifacts": {}, "begin_ms": 1000, "end_ms": 2000}
+        return verdicts.judge(one, {"a": one}, {}, {**right, **seen}, self.FACTS, list(faults), "w1")[0]
 
-    def test_a_right_verdict_needs_the_log_that_proves_it(self):
-        steps = "".join(f"begin pass-steps {i}\nend pass-steps {i}\n" for i in range(3))
-        self.assertEqual(self.judge("pass-steps", "passed", steps), "right")
-        self.assertEqual(self.judge("pass-steps", "passed", steps[:-1].rsplit("\n", 1)[0]), "wrong")
-        self.assertEqual(self.judge("pass-steps", "passed", steps + steps), "wrong")
-        self.assertEqual(self.judge("fail-second", "failed", "begin fail-second 0\nend fail-second 0\nbegin fail-second 1\n"), "right")
-        self.assertEqual(self.judge("fail-short", "passed", "begin fail-short 0\n"), "wrong")
-        self.assertEqual(self.judge("time-out", "failed", "begin time-out 0\n"), "wrong")
-        self.assertEqual(self.judge("skip-after", "skipped"), "right")
+    def test_a_right_verdict_needs_everything_that_proves_it(self):
+        one = verdicts.job("pass", "a", ["sleep 1", "seq 1 3"], [[], ["1", "2", "3"]])
+        begin, end = "begin a {} att_1 g3-1-0".format, "end a {}".format
+        whole = [begin(0), end(0), begin(1), "1", "2", "3", end(1)]
+        self.assertEqual(self.judge(one), "right")
+        self.assertEqual(self.judge(one, log=whole), "right")
+        for wrong in ([], whole[:-1], whole[:4] + whole[5:], whole + whole, [line.replace("att_1", "att_0") for line in whole]):
+            self.assertEqual(self.judge(one, log=wrong), "wrong", wrong)
+        for change in ({"state": "failed"}, {"state": "canceled"}, {"steps": [{"outcome": "passed"}]}, {"log_state": "gapped"}, {"served": {"key": "x"}}):
+            self.assertEqual(self.judge(one, **change), "wrong", change)
 
-    def test_a_chatty_log_must_be_whole(self):
-        lines = [f"line {i + 1}" for i in range(gates.LINES)]
-        log = lambda l: "\n".join(["begin pass-chatty 0", *l, "end pass-chatty 0", ""])  # noqa: E731
-        self.assertEqual(self.judge("pass-chatty", "passed", log(lines)), "right")
-        self.assertEqual(self.judge("pass-chatty", "passed", log(lines[:100] + lines[101:])), "wrong")
+    def test_a_failure_is_told_with_its_step_and_code(self):
+        one = verdicts.job("exit code", "a", ["true", "exit 255", "true"], end=verdicts.failing(1, 255))
+        self.assertEqual(one.wants[0].steps, [("passed", None), ("failed", 255), ("not_run", None)])
+        self.assertEqual(self.judge(one), "right")
+        self.assertEqual(self.judge(one, state="passed", failure=None), "wrong")
+        self.assertEqual(self.judge(one, steps=[{"outcome": "passed"}, {"outcome": "failed", "exit_code": 127}, {"outcome": "not_run"}]), "wrong")
 
-    def test_an_infrastructure_failure_needs_a_fault_that_reached_the_job(self):
-        hit = {"kind": "kill worker", "worker": "w1", "from_ms": 1500, "to_ms": 1800}
-        self.assertEqual(self.judge("pass-short", "infra_failed", faults=[hit]), "infra")
-        self.assertEqual(self.judge("pass-short", "infra_failed", faults=[{**hit, "worker": "w2"}]), "wrong")
-        self.assertEqual(self.judge("pass-short", "infra_failed", faults=[{**hit, "from_ms": 2500, "to_ms": 2600}]), "wrong")
-        controller = {"kind": "kill controller", "from_ms": 1500, "to_ms": 1800}
-        self.assertEqual(self.judge("pass-short", "infra_failed", faults=[controller]), "infra")
+    def test_an_infrastructure_failure_needs_a_fault_that_can_lose_the_job(self):
+        one = verdicts.job("pass", "a", ["true"])
+        hit = {"kind": "worker killed", "loses": True, "worker": "w1", "from_ms": 1500, "to_ms": 1800}
+        lost = {"state": "infra_failed", "failure": "worker_lost"}
+        self.assertEqual(self.judge(one, [hit], **lost), "infra")
+        for change in ({"worker": "w2"}, {"from_ms": 2500, "to_ms": 2600}, {"loses": False}):
+            self.assertEqual(self.judge(one, [{**hit, **change}], **lost), "wrong", change)
+
+    def test_an_artifact_is_compared_by_digest(self):
+        one = verdicts.job("artifact", "a", ["true"], want={"artifacts": {"x": {"f": b"abc"}, "y": None}})
+        good = {"f": (verdicts.blake3(b"abc"), 3)}
+        self.assertEqual(self.judge(one, artifacts={"x": good}), "right")
+        for wrong in ({}, {"x": {"f": (verdicts.blake3(b"abd"), 3)}}, {"x": good, "y": good}):
+            self.assertEqual(self.judge(one, artifacts=wrong), "wrong", wrong)
+
+    def test_the_digest_is_blake3(self):
+        # From the official test vectors: the input repeats the bytes 0 to 250.
+        self.assertEqual(verdicts.blake3(b""), "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262")
+        self.assertEqual(verdicts.blake3(bytes(i % 251 for i in range(1025))), "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444")
+
+    def test_a_job_runs_by_how_those_before_it_ended(self):
+        jobs = {"a": verdicts.job("x", "a", ["true"]), "never": verdicts.job("x", "never", ["true"], when="never")}
+
+        def runs(when, need, state):
+            return verdicts.runs_behind(verdicts.job("x", "b", ["true"], needs=[need], when=when), jobs, {need: state})
+        self.assertTrue(runs("success", "a", "passed") and runs("success", "never", "skipped") and runs("failure", "a", "infra_failed"))
+        self.assertFalse(runs("success", "a", "skipped") or runs("success", "a", "failed") or runs("always", "a", "canceled") or runs("failure", "a", "passed"))
+
+    def test_a_seed_makes_the_same_jobs_again(self):
+        text = lambda seed: [verdicts.pipeline(pieces, "amd64", 3) for pieces in verdicts.deal(seed, 500)[0]]  # noqa: E731
+        self.assertEqual(text(7), text(7))
+        self.assertNotEqual(text(7), text(8))
+        met = {one.kind for pieces in verdicts.deal(7, 500)[0] for piece in pieces for one in piece.jobs.values()}
+        self.assertGreaterEqual(met, {"pass", "exit code", "allowed", "step flow", "signal", "out of memory", "timeout", "cancel", "dependency", "matrix", "rerun", "service",
+                                      "large log", "cache", "reuse", "concurrency", "artifact", "output", "lock", "finalizer"})
 
 
 class Cuts(unittest.TestCase):

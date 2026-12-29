@@ -2,13 +2,13 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use sentinel_protocol::cache::Class;
+use sentinel_protocol::{cache::Class, handoff::in_git_dir};
 
 use crate::{
     expr::{Expr, Phase, Template, Value},
     input::{
         InputKind, InputSpec, InputValue, Inputs, MAX_CHOICE_BYTES, MAX_CHOICE_VALUES,
-        MAX_INPUT_STRING_BYTES, MAX_INPUTS, valid_input_name,
+        MAX_INPUT_DESCRIPTION_BYTES, MAX_INPUT_STRING_BYTES, MAX_INPUTS, valid_input_name,
     },
     paths::{MAX_PATH_PATTERN_BYTES, MAX_PATH_PATTERNS},
     permissions::{Access, Permission, Scope, TOKEN_VARIABLES},
@@ -193,6 +193,8 @@ pub struct Job {
     /// A failure of the job does not fail the run. Kept as `locks` are: only the store reads it.
     #[serde(skip)]
     pub may_fail: bool,
+    /// The job has a Docker engine of its own. It then runs in a microVM: `runs_on` says so whatever the document did.
+    pub docker: bool,
     /// Values never appear in YAML; the worker injects a secret only if the repository was granted it.
     pub secrets: Vec<String>,
     /// Never exposed to a step: it authorizes only this job's image pull.
@@ -409,8 +411,8 @@ pub struct Handoff {
     /// The job that published it; it must be one of this job's `needs`.
     pub from: String,
     pub artifact: String,
-    /// The workspace directory the artifact's entries are placed under.
-    pub into: String,
+    /// The workspace directory the entries are placed under, each with its whole path; the workspace itself without one.
+    pub into: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1318,10 +1320,21 @@ fn handoffs(path: &str, node: &Node, needs: &[String]) -> Result<Vec<Handoff>> {
             .ok_or_else(|| err(&artifact_path, SchemaErrorKind::Missing))
             .and_then(|n| expect_id(&artifact_path, n))?
             .to_owned();
+        let into_path = map.child("into");
         let into = match map.take("into") {
-            Some(n) => relative_path(&map.child("into"), n)?,
-            None => return Err(err(&map.child("into"), SchemaErrorKind::Missing)),
+            Some(n) if expect_str(&into_path, n, 256)? != "." => {
+                Some(relative_path(&into_path, n)?)
+            }
+            _ => None,
         };
+        if into.as_deref().is_some_and(in_git_dir) {
+            return Err(err(
+                &into_path,
+                SchemaErrorKind::Invalid(
+                    "a handoff may not be placed in a `.git` directory".into(),
+                ),
+            ));
+        }
         map.finish()?;
         if !needs.contains(&from) {
             return Err(err(
@@ -2093,7 +2106,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
         None => None,
     };
     let paths = paths(&mut map)?;
-    let runs_on = match map.take("runs_on") {
+    let mut runs_on = match map.take("runs_on") {
         None => RunsOn::default(),
         Some(n) => runs_on(&map.child("runs_on"), n)?,
     };
@@ -2155,6 +2168,27 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
         None => false,
         Some(n) => expect_bool(&map.child("may_fail"), n)?,
     };
+    let docker = match map.take("docker") {
+        None => false,
+        Some(n) => expect_bool(&map.child("docker"), n)?,
+    };
+    if docker {
+        let linux = runs_on.os.is_none_or(|os| os == Os::Linux);
+        let amd64 = runs_on.arch.is_none_or(|arch| arch == Arch::Amd64);
+        let vm = runs_on
+            .isolation
+            .is_none_or(|stated| stated == Isolation::Microvm);
+        if !(linux && amd64 && vm) {
+            return Err(err(
+                &map.child("docker"),
+                SchemaErrorKind::Invalid(
+                    "a Docker engine controls the machine it runs on, so a job has one only in a virtual machine of its own: leave out `isolation`, or say `isolation: microvm`; this needs an x86_64 Linux worker with KVM"
+                        .into(),
+                ),
+            ));
+        }
+        runs_on.isolation = Some(Isolation::Microvm);
+    }
     let registry_auth = match map.take("registry_auth") {
         None => None,
         Some(n) => {
@@ -2318,6 +2352,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
                     artifacts: &artifacts,
                     secrets: &secrets,
                     permissions: &permissions,
+                    docker,
                 },
             )?;
             Some(declared)
@@ -2341,6 +2376,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
             locks,
             repeatable,
             may_fail,
+            docker,
             secrets,
             registry_auth,
             permissions,
@@ -2378,6 +2414,7 @@ struct Shapes<'a> {
     artifacts: &'a [Artifact],
     secrets: &'a [String],
     permissions: &'a [Permission],
+    docker: bool,
 }
 
 fn reuse(path: &str, node: &Node, shapes: &Shapes<'_>) -> Result<Reuse> {
@@ -2438,6 +2475,15 @@ fn reuse(path: &str, node: &Node, shapes: &Shapes<'_>) -> Result<Reuse> {
             path,
             SchemaErrorKind::Invalid(
                 "a job that opts into reuse cannot declare permissions: what it does with a token is not in its result"
+                    .into(),
+            ),
+        ));
+    }
+    if shapes.docker {
+        return Err(err(
+            path,
+            SchemaErrorKind::Invalid(
+                "a job that opts into reuse cannot have `docker`: the images it pulls are not in the key"
                     .into(),
             ),
         ));
@@ -2642,6 +2688,7 @@ fn job_env_has_name(env: &[(String, Template)], name: &str) -> bool {
 /// ```yaml
 /// inputs:
 ///   target: {type: string, max_length: 40}          # required of a manual dispatch
+///   tag: {type: string, max_length: 40, default: "", description: What to deploy}
 ///   worker_count: {type: integer, min: 1, max: 8, default: 2}
 ///   full: {type: boolean, default: false}
 ///   profile: {type: choice, values: [debug, release], default: debug}
@@ -2777,8 +2824,26 @@ fn input(path: &str, node: &Node) -> Result<InputSpec> {
             Some(value)
         }
     };
+    let description_path = map.child("description");
+    let description = match map.take("description") {
+        None => None,
+        Some(n) => {
+            let text = expect_str(&description_path, n, MAX_INPUT_DESCRIPTION_BYTES)?;
+            if text.contains(char::is_control) {
+                return Err(err(
+                    &description_path,
+                    SchemaErrorKind::Invalid("must be one line of text".into()),
+                ));
+            }
+            Some(text.to_owned())
+        }
+    };
     map.finish()?;
-    Ok(InputSpec { kind, default })
+    Ok(InputSpec {
+        kind,
+        default,
+        description,
+    })
 }
 
 fn expect_int(path: &str, node: &Node, lo: i64, hi: i64) -> Result<i64> {

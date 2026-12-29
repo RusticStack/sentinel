@@ -39,6 +39,9 @@ export const versionOf = ({ software }: Machine) => software?.replace(/^sentinel
 /** Whether its jobs may use the network. The label is what pipelines ask for. Null where only the platform's record is there, which has no labels. */
 export const hasNetwork = ({ work }: Machine): boolean | null => (work ? work.labels.includes("egress") : null);
 
+/** Whether people other than its operator can get root on it. */
+export const isExposed = ({ host, work }: Machine): boolean => host?.host.exposed ?? work?.exposed ?? false;
+
 /** Reserved and whole amounts, or null for what the worker has not reported. */
 export function loadOf({ work, host }: Machine): { cpu: [number, number] | null; memory: [number, number] | null; disk: [number, number] | null } {
   const whole = host?.host.effective ?? work?.capacity;

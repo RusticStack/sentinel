@@ -103,10 +103,45 @@ test("an organization is connected, once GitHub knows the person", async ({ page
   await expect(page.getByRole("link", { name: "Link it on your account page" })).toBeVisible();
   await fake("account", { security: linked });
   await page.goto(back);
-  await expect(page.getByRole("heading", { name: "acme-inc is connected" })).toBeVisible();
-  await expect(page.getByRole("link", { name: "Choose repositories" })).toHaveAttribute("href", "/organizations/acme/add-repositories");
+  await expect(page).toHaveURL("/organizations/acme/add-repositories");
   await page.goto("/setup/github/installed?setup_action=request");
   await expect(page.getByRole("heading", { name: "Waiting for an owner on GitHub" })).toBeVisible();
+});
+
+test("an App that was made and not installed says so, and one that is installed needs one click", async ({ page, fake }) => {
+  await page.route("https://github.com/**", (route) => route.fulfill({ contentType: "text/html", body: "<h1>GitHub</h1>" }));
+  await fake("account", { own: { dana: OWN } });
+  for (const address of ["/organizations/dana/add-repositories", "/organizations/dana/github"]) {
+    await page.goto(address);
+    await expect(page.getByText("Acme CI 7f3a is not installed on GitHub yet")).toBeVisible();
+  }
+  // Whoever lacks the right there is led back to the organization it was for.
+  await page.getByRole("button", { name: "Install on GitHub" }).click();
+  await expect(page).toHaveURL(/^https:\/\/github\.com\/apps\//);
+  await page.goto("/setup/github/installed?setup_action=request");
+  await expect(page.getByRole("link", { name: "Back to the installations" })).toHaveAttribute("href", "/organizations/dana/github");
+
+  // An owner approved it somewhere else, so no browser came back.
+  await fake("account", { installed: { dana: "acme-inc" } });
+  await page.getByRole("link", { name: "Back to the installations" }).click();
+  await expect(page.getByText("Acme CI 7f3a is installed on acme-inc")).toBeVisible();
+  await page.getByRole("button", { name: "Connect acme-inc" }).click();
+  await expect(page).toHaveURL("/organizations/dana/add-repositories");
+});
+
+test("the address of an organization on GitHub is as good as its name", async ({ page }) => {
+  let posted = "";
+  await page.route("https://github.com/**", async (route) => {
+    posted = route.request().url();
+    await route.fulfill({ contentType: "text/html", body: "<h1>GitHub</h1>" });
+  });
+  await page.goto("/organizations/dana/github");
+  await page.getByRole("radio", { name: "A GitHub organization" }).click();
+  await page.getByLabel("Organization on GitHub").fill("https://github.com/acme-inc/");
+  await page.getByRole("button", { name: "Create on GitHub" }).click();
+  await page.getByRole("dialog").getByLabel("Your password").fill(PASSWORD);
+  await page.keyboard.press("Enter");
+  await expect.poll(() => posted).toContain("/organizations/acme-inc/settings/apps/new");
 });
 
 test("a connected organization leads to its repositories, and one that GitHub holds back says so", async ({ page, fake }) => {

@@ -36,14 +36,16 @@ def _git(source, *args):
 
 def build(source, binary=None):
     """The commit `source` was built at. scripts/verify/on-host.sh checks out a commit of its own that holds HEAD plus
-    whatever was uncommitted; that one stands for its parent, and is dirty when the two trees differ."""
-    commit, status = _git(source, "rev-parse", "HEAD"), _git(source, "status", "--porcelain", "--untracked-files=no")
+    whatever was uncommitted; that one stands for its parent, and is dirty when the two trees differ. New records beside
+    the ones that are committed change nothing that is measured."""
+    measured = ["--", ":/", ":(top,exclude)bench/records"]
+    commit, status = _git(source, "rev-parse", "HEAD"), _git(source, "status", "--porcelain", "--untracked-files=no", *measured)
     if not commit or status is None:
         raise SystemExit(f"cannot read the commit of {source}; no record is written without it")
     dirty = bool(status)
     if (_git(source, "log", "-1", "--format=%s") or "").startswith("snapshot on "):
         parent = _git(source, "rev-parse", "HEAD^")
-        dirty = dirty or _git(source, "rev-parse", "HEAD^{tree}") != _git(source, "rev-parse", "HEAD^^{tree}")
+        dirty = dirty or _git(source, "diff", "--quiet", "HEAD^", "HEAD", *measured) is None
         commit = parent or commit
     out = {"commit": commit, "dirty": dirty}
     if binary:

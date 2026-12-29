@@ -28,6 +28,7 @@ const READS: &[(&str, &str, &str)] = &[
     ),
     ("types", "Run", "/runs/{run}"),
     ("types", "Run", "/runs/{told_run}"),
+    ("types", "Run", "/runs/{again}"),
     ("types", "RunSnapshot", "/runs/{run}/wait"),
     ("types", "Pipeline", "/runs/{run}/pipeline"),
     ("types", "RunHistogram", "/runs/histogram?buckets=4"),
@@ -300,12 +301,21 @@ fn the_web_interface_is_tested_with_answers_of_this_shape() {
     for run in [told.run, offline.run, w.f.diamond] {
         w.explained(run);
     }
+    let (again, ids) = w.run(w.f.app, &["fetch"]);
+    w.end(&w.lease(again, ids[0]), 0, StepOutcome::Failed { code: 1 });
+    let rerun = w.post(
+        &w.f.auth,
+        &format!("/runs/{again}/rerun"),
+        &json!({ "jobs": "failed" }),
+    );
+    assert_eq!(rerun.0, 200, "{}", rerun.1);
     let artifacts = w.read(&format!("/runs/{}/artifacts", w.f.diamond));
     let names = [
         ("{run}", w.f.diamond.to_string()),
         ("{attempt}", w.f.attempts["beta"].0.to_string()),
         ("{live}", w.f.live.2.to_string()),
         ("{told_run}", told.run.to_string()),
+        ("{again}", again.to_string()),
         ("{told}", told.id.to_string()),
         ("{offline}", offline.id.to_string()),
         (

@@ -1,0 +1,13 @@
+# expect: jobs.b.handoff[0].into: a handoff may not be placed in a `.git` directory
+schema: 1
+on: [push]
+jobs:
+  a:
+    image: busybox
+    steps: [{id: one, run: x}]
+    artifacts: [{name: dist, paths: [dist]}]
+  b:
+    image: busybox
+    needs: [a]
+    steps: [{id: one, run: y}]
+    handoff: [{from: a, artifact: dist, into: vendor/.GIT/hooks}]

@@ -1008,7 +1008,13 @@ fn a_tag_becomes_the_digest_it_had_when_the_run_was_created() {
                 "UPDATE jobs SET state_code = 19 WHERE id = ?1",
                 [job.as_bytes()],
             )?;
-            sentinel_store::runs::rerun_job(tx, tenant, job, UnixMillis::now())
+            sentinel_store::runs::rerun_job(
+                tx,
+                tenant,
+                job,
+                sentinel_core::UserId::new(),
+                UnixMillis::now(),
+            )
         })
         .unwrap();
     assert_eq!(image(run).digest, Some(digest("a")));
@@ -2422,7 +2428,7 @@ fn a_rerun_keeps_the_decision_and_a_person_can_overrule_it() {
                     .find(|j| j.name == name)
                     .unwrap()
                     .id;
-                runs::rerun_job(tx, tenant, job, UnixMillis::now())
+                runs::rerun_job(tx, tenant, job, UserId::new(), UnixMillis::now())
             })
             .unwrap();
     };

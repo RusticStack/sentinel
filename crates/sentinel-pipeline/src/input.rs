@@ -9,6 +9,7 @@ pub const MAX_INPUT_NAME: usize = 32;
 pub const MAX_INPUT_STRING_BYTES: usize = 1024;
 pub const MAX_CHOICE_VALUES: usize = 32;
 pub const MAX_CHOICE_BYTES: usize = 128;
+pub const MAX_INPUT_DESCRIPTION_BYTES: usize = 200;
 /// Choices listed in a refusal: the message names the bound without echoing an unbounded list.
 const LISTED_CHOICES: usize = 8;
 
@@ -142,6 +143,8 @@ pub struct InputSpec {
     pub kind: InputKind,
     /// Present makes the input optional; absent makes it required of a manual dispatch.
     pub default: Option<InputValue>,
+    /// What the value is for, one line, shown to whoever starts a run.
+    pub description: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,6 +295,7 @@ mod tests {
                         max_length: 4,
                     },
                     default: None,
+                    description: None,
                 },
             ),
             (
@@ -299,6 +303,7 @@ mod tests {
                 InputSpec {
                     kind: InputKind::Int { min: 1, max: 3 },
                     default: Some(InputValue::Int(1)),
+                    description: None,
                 },
             ),
             (
@@ -308,6 +313,7 @@ mod tests {
                         values: vec!["debug".into(), "release".into()],
                     },
                     default: Some(InputValue::Str("debug".into())),
+                    description: None,
                 },
             ),
             (
@@ -315,6 +321,7 @@ mod tests {
                 InputSpec {
                     kind: InputKind::Bool,
                     default: Some(InputValue::Bool(false)),
+                    description: None,
                 },
             ),
         ])

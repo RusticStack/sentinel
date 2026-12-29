@@ -84,7 +84,8 @@ test("an organization's sign-in address offers its own App, and a name looks lik
 });
 
 test("a sign-in in another tab does not break the changes of this one", async ({ page, fake }) => {
-  await page.goto(`/runs/${LIVE}/summary`);
+  await page.goto(`/runs/${LIVE}`);
+  await page.getByRole("navigation", { name: "Jobs of this run" }).getByRole("link", { name: /^\D*test/ }).click();
   const cancel = async (opener: string, action: string) => {
     await expect(async () => {
       await page.getByRole("button", { name: opener }).click({ timeout: 500 });
@@ -93,10 +94,10 @@ test("a sign-in in another tab does not break the changes of this one", async ({
     await page.getByRole("alertdialog").getByRole("button", { name: action }).click();
     await expect(page.getByRole("alertdialog")).toBeHidden();
   };
-  await cancel("Cancel test", "Cancel job");
+  await cancel("Cancel job", "Cancel job");
   await fake("session", { csrf: "another-secret" });
   await cancel("Cancel run", "Cancel run");
-  await expect(page.getByRole("button", { name: "Canceling…" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Canceling…" }).first()).toBeDisabled();
 });
 
 test("the theme is chosen once and is there from the first byte", async ({ page }) => {

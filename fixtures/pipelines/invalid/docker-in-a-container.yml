@@ -1,0 +1,10 @@
+# expect: jobs.image.docker: a Docker engine controls the machine it runs on, so a job has one only in a virtual machine of its own: leave out `isolation`, or say `isolation: microvm`; this needs an x86_64 Linux worker with KVM
+schema: 1
+on: {push: {branches: [main]}}
+jobs:
+  image:
+    image: rust:1
+    docker: true
+    runs_on: {isolation: container}
+    steps:
+      - {id: build, run: docker build -t app .}

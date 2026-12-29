@@ -12,7 +12,7 @@ export default async function FailuresPage({ searchParams }: PageProps<"/history
   const where = await chosenRepository(raw, failuresHref);
   return (
     <HistoryFrame view="failures" repo={where?.repo ?? null} reading="Reading the failures">
-      {where ? <Failures where={where} runs={windowOf(raw, "runs", WINDOWS, "100")} /> : <NoRepository />}
+      {async () => (where ? Failures({ where, runs: windowOf(raw, "runs", WINDOWS, "100") }) : <NoRepository />)}
     </HistoryFrame>
   );
 }

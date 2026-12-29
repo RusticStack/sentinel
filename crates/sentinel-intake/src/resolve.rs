@@ -149,6 +149,14 @@ pub trait Fetch: Send + Sync {
         let _ = request;
         Err(sentinel_git::Error::UnsupportedPlatform)
     }
+    /// Every branch with its tip; `sha`, `path` and `max_bytes` of the request are not read.
+    fn branches(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<sentinel_git::Branches, sentinel_git::Error> {
+        let _ = request;
+        Err(sentinel_git::Error::UnsupportedPlatform)
+    }
 }
 
 /// A commit's pipeline file.
@@ -237,6 +245,13 @@ impl Fetch for GitFetch {
             request.max_bytes,
             request.budget,
         )
+    }
+
+    fn branches(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<sentinel_git::Branches, sentinel_git::Error> {
+        sentinel_git::branches(request.work, request.remote, request.access, request.budget)
     }
 }
 
@@ -413,6 +428,25 @@ impl Resolver {
                 sha: "",
                 path: &binding.metadata.binding.pipeline_path,
                 max_bytes: self.config.max_pipeline_bytes,
+                budget,
+            })
+        })
+    }
+
+    /// Its branches as they are now: over the network, in `budget` at most.
+    pub fn branches(
+        &self,
+        binding: &source::Binding,
+        budget: Duration,
+    ) -> Result<sentinel_git::Branches, sentinel_git::Error> {
+        self.reading(binding, |work, access| {
+            self.fetch.branches(FileRequest {
+                work,
+                remote: &binding.metadata.binding.remote,
+                access: Some(access),
+                sha: "",
+                path: "",
+                max_bytes: 0,
                 budget,
             })
         })

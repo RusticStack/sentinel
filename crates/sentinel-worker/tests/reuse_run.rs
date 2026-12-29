@@ -13,7 +13,6 @@ use std::{
     path::Path,
     process::Command,
     sync::{Arc, Mutex, atomic::AtomicBool},
-    time::Duration,
 };
 
 use sentinel_core::{AttemptId, Event, Fence, JobId, RepoId, RunId, WorkerId};
@@ -154,7 +153,8 @@ fn make_job(worker_dir: &Path, repo_dir: &Path, sha: &str, repo: RepoId, yaml: &
         reuse_fresh: false,
         cache_budget_bytes: sentinel_cache::gc::DEFAULT_BUDGET_BYTES,
         mirrors: None,
-        prepare_hold: Duration::ZERO,
+        open: None,
+        prepare_hold: None,
         network: Network::None,
         runtime: isolation::runtime().unwrap_or_default(),
         store: Store::Shared,

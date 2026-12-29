@@ -162,7 +162,7 @@ pub fn prepare(
         key: template,
         paths: reuse.paths,
     };
-    let cache_root = root.join(sentinel_cache::CACHE_DIR);
+    let cache_root = job.cache_root(root);
     let env = Context {
         cache_root: &cache_root,
         workspace,
@@ -173,6 +173,11 @@ pub fn prepare(
         overlay: None,
     };
     let started = std::time::Instant::now();
+    if let Some(open) = &job.open {
+        let key = key.render();
+        let key = sentinel_cache::attach::entry_key(decl.class, &key);
+        open.open_cache(&scope.entry_dir(&cache_root, key));
+    }
     let attached = restore::restore(
         &env,
         &decl,
@@ -317,7 +322,8 @@ mod tests {
             reuse_fresh: false,
             cache_budget_bytes: sentinel_cache::gc::DEFAULT_BUDGET_BYTES,
             mirrors: None,
-            prepare_hold: std::time::Duration::ZERO,
+            open: None,
+            prepare_hold: None,
             network: Network::None,
             runtime: Default::default(),
             secret_bundle: sentinel_protocol::secrets::DeliveryBundle::empty(),

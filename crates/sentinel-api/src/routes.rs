@@ -49,6 +49,7 @@ mod history;
 mod overview;
 mod run;
 mod setup;
+mod start;
 mod summaries;
 mod views;
 mod waiting;
@@ -624,6 +625,9 @@ pub(crate) fn route(
                 rest @ ..,
             ],
         ) => crate::secret_routes::route(state, request, method, slug, parts[4], rest, query),
+        ("GET", ["api", "v1", "tenants", slug, "repos", name, "start"]) => {
+            start::view(state, request, slug, name, query)
+        }
         ("POST", ["api", "v1", "tenants", slug, "repos", name, "runs"]) => {
             dispatch_run(state, request, slug, name)
         }
@@ -836,7 +840,7 @@ pub(crate) fn route(
                 .writer()
                 .write(move |tx| {
                     let now = UnixMillis::now();
-                    let next = runs::rerun_job(tx, tenant, job, UnixMillis::steady())?;
+                    let next = runs::rerun_job(tx, tenant, job, who.user, UnixMillis::steady())?;
                     operations::record(
                         tx,
                         tenant,

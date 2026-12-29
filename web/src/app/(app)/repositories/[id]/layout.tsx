@@ -5,6 +5,7 @@ import { TopBar } from "@/components/shell/top-bar";
 import { ExternalLinkIcon } from "@/components/ui/icons";
 import { place } from "@/features/organization/source-words";
 import { BranchStanding } from "@/features/repository/standing";
+import { StartRun } from "@/features/repository/start-run";
 import { RepositoryTabs } from "@/features/repository/tabs";
 import { ALL_REPOSITORIES } from "@/lib/routes";
 import { standing } from "@/server/organizations";
@@ -31,7 +32,7 @@ export default async function RepositoryLayout({ children, params }: LayoutProps
     );
   }
   const { tenant, name } = found.value.repository;
-  const { admin } = await standing(tenant);
+  const { admin, role } = await standing(tenant);
   return (
     <>
       <TopBar trail={[{ label: "Repositories", href: ALL_REPOSITORIES }]} page={`${tenant}/${name}`} />
@@ -40,9 +41,10 @@ export default async function RepositoryLayout({ children, params }: LayoutProps
         facts={
           <span className="flex flex-wrap items-center gap-x-4 gap-y-1">
             <BranchStanding key={id} initial={found.value} at={at} path={repositorySummaryPath(id)} />
-            <Soon fallback={null}>{origin(tenant, name)}</Soon>
+            <Soon fallback={null}>{() => origin(tenant, name)}</Soon>
           </span>
         }
+        actions={admin || (role && role !== "reader") ? <StartRun slug={tenant} name={name} /> : null}
       />
       <RepositoryTabs id={id} name={name} admin={admin} />
       {children}
