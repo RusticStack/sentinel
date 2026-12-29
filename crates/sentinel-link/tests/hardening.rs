@@ -543,6 +543,7 @@ fn a_context_reaches_the_worker_whatever_its_dependencies_declared() {
         outputs,
         reuse_fresh: true,
         storage: Default::default(),
+        usual: Some(Duration::from_secs(90)),
     };
     let handler = Arc::new(Scripted {
         spec: Mutex::new(Some(context.clone())),

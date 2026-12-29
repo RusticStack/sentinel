@@ -162,6 +162,7 @@ mod tests {
             trust,
             reuse_fresh: false,
             storage: Default::default(),
+            usual: None,
         }
     }
 

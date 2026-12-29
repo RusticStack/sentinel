@@ -1558,7 +1558,7 @@ fn restore_caches(
     let remote = remote.map(|source| sentinel_cache::remote::Policy {
         source,
         attempt: *job.attempt.as_bytes(),
-        deadline: sentinel_cache::remote::Policy::deadline_for(job_timeout),
+        deadline: sentinel_cache::remote::Policy::deadline_for(job_timeout, job.context.usual),
         budget_bytes: job.cache_budget_bytes,
     });
     let context = WorkerContext::new(&job.context, &job.spec, workspace);
@@ -3341,6 +3341,7 @@ mod tests {
                 outputs: Vec::new(),
                 reuse_fresh: false,
                 storage: Default::default(),
+                usual: None,
             },
             images: Images::with_download(|_, _, _, _, _| Ok(false)),
             caches: Vec::new(),

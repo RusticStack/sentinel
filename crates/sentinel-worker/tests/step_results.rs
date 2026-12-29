@@ -205,6 +205,7 @@ fn run_with(
             trust: Trust::Protected,
             reuse_fresh: false,
             storage: Default::default(),
+            usual: None,
         },
         images: images.unwrap_or_else(|| Images::for_worker_data_dir(&worker_dir).unwrap()),
         secret_bundle: sentinel_protocol::secrets::DeliveryBundle::empty(),

@@ -894,13 +894,19 @@ fn a_spent_job_deadline_never_networks() {
     );
     assert_eq!(missed.outcome, Outcome::Miss(Miss::Absent));
     assert_eq!(
-        remote::Policy::budget(Duration::from_secs(8)),
+        remote::Policy::budget(Duration::from_secs(8), None),
         Duration::from_secs(2)
     );
-    assert_eq!(
-        remote::Policy::budget(Duration::from_secs(3600)),
-        remote::BUDGET_MAX
-    );
+}
+
+#[test]
+fn a_job_waits_for_copies_as_long_as_its_usual_time_is_worth() {
+    let secs = Duration::from_secs;
+    let budget = |usual| remote::Policy::budget(secs(3600), usual);
+    assert_eq!(budget(None), remote::BUDGET_MIN);
+    assert_eq!(budget(Some(secs(20))), remote::BUDGET_MIN);
+    assert_eq!(budget(Some(secs(170))), secs(17));
+    assert_eq!(budget(Some(secs(3000))), remote::BUDGET_MAX);
 }
 
 fn upload_for(scope: &Scope, stream: &[u8]) -> Upload {

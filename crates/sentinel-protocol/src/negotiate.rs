@@ -20,6 +20,9 @@ pub const CACHE_CREDIT: ProtocolVersion = ProtocolVersion(2);
 /// gives up a copy that comes faster than its disk takes it, and builds without.
 pub const FETCH_CREDIT: ProtocolVersion = ProtocolVersion(3);
 
+/// From this version on a worker is told how long the job usually takes.
+pub const USUAL_TIME: ProtocolVersion = ProtocolVersion(3);
+
 /// The most additional checkouts one job may declare, `sentinel_pipeline::schema::MAX_CHECKOUTS`.
 pub const MAX_CHECKOUT_SOURCES: usize = 8;
 pub const MAX_CHECKOUT_REVISION_BYTES: usize = 64;

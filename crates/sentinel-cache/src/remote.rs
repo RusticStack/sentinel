@@ -28,14 +28,17 @@ const STREAM_MAGIC: &[u8; 12] = b"snc.cache.b1";
 const STREAM_FORMAT: u8 = 1;
 const STREAM_HEAD: usize = 40;
 const BLOCK_BYTES: usize = 256 << 10;
-pub const BUDGET_MAX: Duration = Duration::from_secs(5);
+/// What a job waits for copies of its caches when nothing says more.
+pub const BUDGET_MIN: Duration = Duration::from_secs(5);
+pub const BUDGET_MAX: Duration = Duration::from_secs(60);
 pub const MAX_BUNDLE_BYTES: u64 = 64 << 30;
 pub const MAX_CHUNK_BYTES: usize = 1 << 20;
 /// One chunk per frame: a split chunk could not carry the running digest its pieces extend.
 const CHUNK_BYTES: usize = sentinel_protocol::limits::MAX_CACHE_CHUNK_BYTES;
 /// For all copies of one job. The controller takes them slowly ([`Pace`]), and the job has long been settled.
 pub const OFFER_BUDGET: Duration = Duration::from_secs(10 * 60);
-const RATE_SAMPLE: Duration = Duration::from_millis(250);
+/// Shorter ones judge a line by how it starts.
+const RATE_SAMPLE: Duration = Duration::from_secs(1);
 const STAGE_NAME: &str = "remote.stage";
 const PREFIX_NAME: &str = "prefix.part";
 pub const MAX_RESUME_HASH: u64 = 1 << 30;
@@ -298,12 +301,17 @@ pub struct Policy<'a> {
 }
 
 impl Policy<'_> {
-    pub fn budget(job_timeout: Duration) -> Duration {
-        (job_timeout / 4).min(BUDGET_MAX)
+    /// What the caches save the job is not known, so a tenth of its usual time stands for it.
+    pub fn budget(job_timeout: Duration, usual: Option<Duration>) -> Duration {
+        usual
+            .map_or(BUDGET_MIN, |usual| {
+                (usual / 10).clamp(BUDGET_MIN, BUDGET_MAX)
+            })
+            .min(job_timeout / 4)
     }
 
-    pub fn deadline_for(job_timeout: Duration) -> Instant {
-        Instant::now() + Self::budget(job_timeout)
+    pub fn deadline_for(job_timeout: Duration, usual: Option<Duration>) -> Instant {
+        Instant::now() + Self::budget(job_timeout, usual)
     }
 }
 
@@ -946,6 +954,8 @@ impl Sink for Stager {
             self.halt = Some(Halt::Corrupt);
             return Err(Refusal::Aborted);
         }
+        // The rate is that of the transfer, not of finding out what is staged.
+        self.started = Instant::now();
         self.total = grant.total;
         self.grant = Some(*grant);
         let fits = match &self.phase {

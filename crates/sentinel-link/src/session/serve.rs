@@ -74,6 +74,12 @@ pub enum ArtifactOfferReply {
 /// more of them than one frame holds.
 pub fn send_context(sender: &Sender, context: &mut JobContext, attempt: AttemptId) -> Result<()> {
     sender.send(&ServerMessage::Context(Box::new(context.to_wire(attempt))))?;
+    if let Some(usual) = context.usual {
+        sender.send(&ServerMessage::ContextUsual {
+            attempt: *attempt.as_bytes(),
+            ms: u64::try_from(usual.as_millis()).unwrap_or(u64::MAX),
+        })?;
+    }
     let mut outputs = std::mem::take(&mut context.outputs).into_iter().peekable();
     while outputs.peek().is_some() {
         let mut batch = Vec::new();

@@ -160,6 +160,7 @@ fn make_job(worker_dir: &Path, repo_dir: &Path, sha: &str, repo: RepoId, trust: 
             trust,
             reuse_fresh: false,
             storage: Default::default(),
+            usual: None,
         },
         images: Images::for_worker_data_dir(worker_dir).unwrap(),
         secret_bundle: sentinel_protocol::secrets::DeliveryBundle::empty(),

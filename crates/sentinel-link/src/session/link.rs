@@ -192,7 +192,8 @@ pub fn connect(
         | ServerMessage::SecretChunk { .. }
         | ServerMessage::Handoff { .. }
         | ServerMessage::Cancel { .. }
-        | ServerMessage::ContextOutputs { .. } => Err(Error::Protocol("message before welcome")),
+        | ServerMessage::ContextOutputs { .. }
+        | ServerMessage::ContextUsual { .. } => Err(Error::Protocol("message before welcome")),
     }
 }
 
@@ -969,6 +970,14 @@ fn handle_bulk_message(
                 .get_mut(&attempt)
                 .ok_or(Error::Protocol("outputs without context"))?;
             append_outputs(&mut context.outputs, outputs)?;
+        }
+        ServerMessage::ContextUsual { attempt, ms } => {
+            let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
+            let context = state
+                .contexts
+                .get_mut(&attempt)
+                .ok_or(Error::Protocol("usual time without context"))?;
+            context.usual = Some(Duration::from_millis(ms));
         }
         ServerMessage::Handoff { attempt, part } => {
             let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
