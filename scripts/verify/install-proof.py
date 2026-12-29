@@ -874,6 +874,8 @@ services:
         if code != 0:
             raise Failed("the worker is not ready")
         self.lap("worker ready")
+        size, blocks = map(int, w.ok("sudo stat -c '%s %b' /var/lib/sentinel-worker.img").split())
+        self.show("the worker's disk is reserved", size == 20 << 30 and blocks * 512 >= size, f"{blocks * 512} of {size} bytes")
         state = w.ok("systemctl show sentinel-worker -p ActiveState,Type,StatusText,User,UnitFileState,NRestarts")
         self.show("sentinel-worker is active", "ActiveState=active" in state and "Type=notify" in state, state)
         self.show("the page sees the machine", True, json.dumps(a.call("GET", "/api/v1/workers?tenant=acme"))[:600])
@@ -1444,7 +1446,19 @@ sudo ls /var/lib/sentinel-worker/workspaces""")
         w = self.worker
         section = (Path("/repo/docs/workers.md")).read_text().split("## Beside other services")[1].split("\n## ")[0]
         encrypt = (Path("/repo/docs/workers.md")).read_text().split("### A machine where others have root")[1].split("```sh\n")[1].split("```")[0]
-        limits, self.apart = re.findall(r"^```sh\n(.*?)^```$", section, re.S | re.M)
+        writes, commits, limits, self.apart = re.findall(r"^```sh\n(.*?)^```$", section, re.S | re.M)
+
+        def limited(when: str):
+            seen = w.ok("d=$(findmnt -nro SOURCE /var/lib/sentinel-worker); echo $(lsblk -dnro MAJ:MIN $d) $(losetup -nO DIO $d); "
+                        "cat /sys/fs/cgroup/user.slice/user-$(id -u sentinel-worker).slice/io.max").splitlines()
+            self.show(f"the limit on writes is on the loop device alone {when}", len(seen) == 2 and seen[0].endswith(" 1")
+                      and seen[1].split()[0] == seen[0].split()[0] and " wbps=50000000 " in seen[1], str(seen))
+
+        w.ok("set -e\n" + writes)
+        self.retry(self.connected, 120)
+        limited("when it is set")
+        slowest = w.ok(commits.replace("seq 100", "seq 10")).split()
+        self.show("the slowest commits are shown in seconds", len(slowest) == 6 and all(0 < float(n) < 60 for n in slowest[::2]), str(slowest))
         w.ok("set -e\n" + limits.replace("1200%", "350%").replace("48G", "4G"))
         w.ok("set -e\n" + encrypt.replace("sudo mount /var/lib/sentinel-worker", "sudo mount -o loop /var/lib/sentinel-worker.img /var/lib/sentinel-worker"))
         # The installer's own way again.
@@ -1498,6 +1512,7 @@ sudo ls /var/lib/sentinel-worker/workspaces""")
         w.up(boot)
         self.retry(connected, 120)
         ran = self.quick()
+        limited("after a restart of the machine")
         inside = w.ok("cat /proc/$(systemctl show -p MainPID --value sentinel-worker)/cgroup").strip()
         self.show("with it the worker comes back, with its limits", ran["state"] == "passed" and slice_ in inside and "350000 100000" in w.ok(f"cat /sys/fs/cgroup{slice_}/cpu.max"), f"{inside}; {self.ended(ran)}")
 
