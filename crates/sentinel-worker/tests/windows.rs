@@ -1,0 +1,543 @@
+#![cfg(target_os = "linux")]
+
+//! Windows jobs from the controller to a machine and back. They need a KVM host and the disk of a Windows whose setup has
+//! run and that holds the agent as a service and signs its user in: SENTINEL_WINDOWS_DISK. No Windows comes with Sentinel.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Arc, Mutex},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use sentinel_core::{
+    FailureClass, JobId, JobState, Outcome, PoolId, RepoId, RunId, TenantId, UnixMillis, UserId,
+    WorkerId,
+    auth::{Namespace, Permissions as P, Principal, Role},
+};
+use sentinel_link::{
+    controller::Controller,
+    identity::Identity,
+    session::Capacity,
+    worker::{self, Handle},
+};
+use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
+use sentinel_protocol::{
+    negotiate::{Arch, Capabilities, Hello, Profile, ProtocolVersion},
+    summary::{AttemptSummary, StepOutcome},
+};
+use sentinel_store::{
+    Durability, Store,
+    auth::{self, Authority, NamespaceKind, provisioning},
+    dispatch,
+    logs::LogStore,
+    runs,
+    tenancy::{self, PoolKind},
+    workers,
+};
+use sentinel_worker::{
+    attempt::Runtime,
+    executor::{Executor, Notice},
+    host::Isolation,
+    microvm::{
+        self,
+        windows::{Image, Licence, Windows},
+    },
+    podman,
+};
+
+fn required(name: &str) -> PathBuf {
+    std::env::var_os(name)
+        .unwrap_or_else(|| panic!("{name} is required"))
+        .into()
+}
+
+/// A controller and a worker with Windows machines, and one repository.
+struct Place {
+    temp: tempfile::TempDir,
+    store: Arc<Store>,
+    logs: Arc<LogStore>,
+    controller: Option<Controller>,
+    executor: Executor,
+    handle: Arc<Handle>,
+    link: Option<JoinHandle<()>>,
+    notices: Arc<Mutex<Vec<String>>>,
+    tenant: TenantId,
+    repo: RepoId,
+}
+
+/// How a job ended.
+struct Ended {
+    outcome: Outcome,
+    failure: Option<FailureClass>,
+    summary: AttemptSummary,
+    stdout: String,
+    stderr: String,
+}
+
+impl std::fmt::Display for Ended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:?} {:?} {}\n{:?}\nboot {:?} ns, checkout {:?}, start {:?}, steps {:?}, finalize {:?}\n--- stdout\n{}\n--- stderr\n{}",
+            self.outcome,
+            self.failure,
+            self.summary.detail,
+            self.summary.steps,
+            self.summary.container_start_ns,
+            self.summary.checkout_ns,
+            self.summary.guest_image,
+            self.summary.steps_ns,
+            self.summary.finalize_ns,
+            self.stdout,
+            self.stderr
+        )
+    }
+}
+
+impl Place {
+    fn new(network: podman::Network) -> Place {
+        let temp = tempfile::tempdir().unwrap();
+        let origin = temp.path().join("origin");
+        fs::create_dir(&origin).unwrap();
+        git(&origin, &["init", "-q", "--initial-branch=main"]);
+        fs::write(origin.join("greeting.txt"), "hello from git\n").unwrap();
+        fs::write(
+            origin.join("desktop.ps1"),
+            include_str!("windows/desktop.ps1"),
+        )
+        .unwrap();
+        fs::write(
+            origin.join("desktop.cs"),
+            include_str!("windows/desktop.cs"),
+        )
+        .unwrap();
+        git(&origin, &["add", "."]);
+        git(&origin, &["commit", "-q", "-m", "one"]);
+
+        let store =
+            Arc::new(Store::open(temp.path().join("metadata.sqlite"), Durability::Normal).unwrap());
+        let (root, tenant, repo, pool) =
+            (UserId::new(), TenantId::new(), RepoId::new(), PoolId::new());
+        store
+            .writer()
+            .write(move |tx| {
+                provisioning::insert_human(tx, root, "Root", true, UnixMillis(1))?;
+                let all = || Principal::new(root, P::ALL, None, None);
+                auth::create_namespace(
+                    tx,
+                    all(),
+                    tenant,
+                    Namespace::parse("acme").unwrap(),
+                    NamespaceKind::Organization,
+                    UnixMillis(1),
+                )?;
+                auth::set_membership(tx, all(), tenant, root, Role::TenantAdmin)?;
+                sentinel_store::jobs::insert_repo(tx, tenant, repo, "app", UnixMillis(1))?;
+                tenancy::create_pool(
+                    tx,
+                    Authority::HostLocal,
+                    pool,
+                    "builders",
+                    PoolKind::Dedicated(tenant),
+                    UnixMillis(1),
+                )
+            })
+            .unwrap();
+        let logs = Arc::new(LogStore::open(temp.path().join("logs")).unwrap());
+        let controller = Controller::start(
+            Arc::clone(&store),
+            Arc::clone(&logs),
+            Arc::new(sentinel_store::objects::Objects::open(temp.path().join("objects")).unwrap()),
+            Identity::generate("controller").unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let enrollment = store
+            .writer()
+            .write(move |tx| {
+                workers::issue_enrollment(tx, Authority::HostLocal, pool, 60_000, UnixMillis::now())
+            })
+            .unwrap()
+            .secret;
+
+        let worker_dir = temp.path().join("worker");
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&notices);
+        let worker = WorkerId::new();
+        fs::create_dir(&worker_dir).unwrap();
+        let executor = Executor::start(
+            worker_dir.clone(),
+            worker,
+            move |notice: Notice| {
+                let mut log = log.lock().unwrap_or_else(|p| p.into_inner());
+                log.push(format!("{notice:?}"));
+            },
+            true,
+        )
+        .unwrap();
+        executor.set_job_network(network);
+        executor.set_runtime(Runtime {
+            default: Some(Isolation::Container),
+            microvm: None,
+            windows: Some(Arc::new(windows(&worker_dir))),
+            overlays: false,
+        });
+        let handle = Arc::new(Handle::new());
+        let config = worker::Config {
+            controller: controller.local_addr().into(),
+            dialed: Default::default(),
+            server: controller.fingerprint(),
+            also_pinned: Vec::new(),
+            worker,
+            hello: Hello {
+                protocol_min: ProtocolVersion(1),
+                protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
+                capabilities: Capabilities::REQUIRED
+                    .union(Capabilities::OS_LINUX)
+                    .union(Capabilities::OS_WINDOWS)
+                    .union(Capabilities::ISOLATION_MICROVM),
+                arch: Arch::X86_64,
+                software: "test".into(),
+            },
+            capacity: Capacity {
+                cpu_millis: 8_000,
+                memory_bytes: 12 << 30,
+            },
+            profile: Profile {
+                disk_bytes: 64 << 30,
+                ..Profile::default()
+            },
+            remote_cache: false,
+        };
+        let identity = Identity::generate("worker").unwrap();
+        sentinel_link::testing::enroll(&store, &enrollment, worker, &identity).unwrap();
+        let link = {
+            let (executor, handle) = (executor.clone(), Arc::clone(&handle));
+            thread::spawn(move || {
+                worker::run(config, identity, &executor, &handle, &|_| {}).unwrap();
+            })
+        };
+        let place = Place {
+            temp,
+            store,
+            logs,
+            controller: Some(controller),
+            executor,
+            handle,
+            link: Some(link),
+            notices,
+            tenant,
+            repo,
+        };
+        place.until("the worker's connection", Duration::from_secs(60), || {
+            let controller = place.controller.as_ref().unwrap();
+            controller.connected() == [worker]
+        });
+        place
+    }
+
+    fn worker_dir(&self) -> PathBuf {
+        self.temp.path().join("worker")
+    }
+
+    fn until(&self, what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + limit;
+        while !done() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}: {:?}",
+                self.notices.lock().unwrap_or_else(|p| p.into_inner())
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Starts a run of the pipeline `yaml`; its jobs by their names.
+    fn start(&self, yaml: &str) -> (RunId, Vec<(String, JobId)>) {
+        let origin = self.temp.path().join("origin");
+        let sha = git(&origin, &["rev-parse", "HEAD"]);
+        let spec = RunSpec::new(
+            PinnedSource::new(origin.to_str().unwrap(), &sha, Some("main")).unwrap(),
+            compile_str(yaml).unwrap(),
+        )
+        .unwrap();
+        let names: Vec<String> = spec.pipeline.jobs.iter().map(|j| j.name.clone()).collect();
+        let (run, tenant, repo) = (RunId::new(), self.tenant, self.repo);
+        let ids = self
+            .store
+            .writer()
+            .write(move |tx| {
+                let ids = runs::create_run(tx, tenant, repo, run, &spec, UnixMillis::now())?;
+                for (job, (digest, platform)) in ids.iter().zip(runs::pinned_images(&spec)?) {
+                    runs::resolve_image(tx, tenant, *job, &digest, &platform)?;
+                }
+                Ok(ids)
+            })
+            .unwrap();
+        self.controller.as_ref().unwrap().wake();
+        (run, names.into_iter().zip(ids).collect())
+    }
+
+    fn ended(&self, run: RunId, job: JobId, limit: Duration) -> Ended {
+        let state = || {
+            let found = self
+                .store
+                .read(|c| sentinel_store::jobs::get_job(c, self.tenant, job));
+            found.unwrap()
+        };
+        self.until("the end of a job", limit, || {
+            matches!(state().state, JobState::Terminal(_))
+        });
+        let ended = state();
+        let JobState::Terminal(outcome) = ended.state else {
+            unreachable!()
+        };
+        let attempt = self
+            .store
+            .read(|c| dispatch::latest_attempt(c, self.tenant, job))
+            .unwrap()
+            .unwrap();
+        let summary = self
+            .store
+            .read(|c| dispatch::attempt_summary(c, self.tenant, attempt))
+            .unwrap()
+            .expect("a summary comes with the report");
+        let tail = self.logs.tail(run, job, attempt, 0, 100_000, None).unwrap();
+        let text = |wanted| {
+            let frames = tail.frames.iter().filter(|f| f.stream == wanted);
+            let bytes: Vec<u8> = frames.flat_map(|f| f.bytes.iter().copied()).collect();
+            String::from_utf8_lossy(&bytes).replace("\r\n", "\n")
+        };
+        Ended {
+            outcome,
+            failure: ended.failure_class,
+            summary: AttemptSummary::decode(&summary).unwrap(),
+            stdout: text(sentinel_protocol::logs::Stream::Stdout),
+            stderr: text(sentinel_protocol::logs::Stream::Stderr),
+        }
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.handle.stop();
+        if let Some(link) = self.link.take() {
+            let _ = link.join();
+        }
+        self.executor.shutdown(Duration::from_secs(5));
+        if let Some(controller) = self.controller.take() {
+            controller.shutdown(Duration::from_secs(5));
+        }
+    }
+}
+
+/// The machines of these tests: the disk is only read, so the image is a link to it.
+fn windows(worker_dir: &Path) -> Windows {
+    let disk = fs::canonicalize(required("SENTINEL_WINDOWS_DISK")).unwrap();
+    let there = worker_dir.join("microvm/windows/test");
+    fs::create_dir_all(&there).unwrap();
+    std::os::unix::fs::symlink(&disk, there.join("disk.raw")).unwrap();
+    Image {
+        name: "test".into(),
+        disk: there.join("disk.raw"),
+        id: format!("sha256:{}", "5".repeat(64)),
+        bytes: fs::metadata(&disk).unwrap().len(),
+        licence: Licence::Trial {
+            ends: UnixMillis(UnixMillis::now().0 + 7 * 24 * 3600 * 1000),
+        },
+    }
+    .publish(worker_dir)
+    .unwrap();
+    Windows {
+        cloud_hypervisor: required("SENTINEL_CLOUD_HYPERVISOR"),
+        firmware: required("SENTINEL_WINDOWS_FIRMWARE"),
+        image: "test".into(),
+        trial: true,
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+#[test]
+#[ignore = "needs a KVM host and a Windows (SENTINEL_WINDOWS_DISK)"]
+fn a_windows_job_passes_only_when_its_commands_did_and_leaves_no_machine() {
+    let place = Place::new(podman::Network::None);
+    let resources = "resources: {cpu: 4, memory: 4GiB}";
+    let (run, jobs) = place.start(&format!(
+        r#"schema: 1
+on: [push]
+jobs:
+  passes:
+    runs_on: {{os: windows}}
+    {resources}
+    steps:
+      - id: where
+        run: 'whoami; (Get-Location).Path; Get-Content greeting.txt; [Console]::Error.WriteLine("warned")'
+      - id: writes
+        run: 'Set-Content out.txt built; if ((Get-Content out.txt) -ne "built") {{ exit 3 }}'
+  fails:
+    runs_on: {{os: windows}}
+    {resources}
+    steps:
+      - id: fail
+        run: 'cmd /c exit 5'
+      - id: after
+        run: 'echo never'
+"#
+    ));
+    let at = |name: &str| jobs.iter().find(|(n, _)| n == name).unwrap().1;
+    // The first machine of its shape also makes the snapshot that the next ones start from.
+    let limit = Duration::from_secs(600);
+    let passes = place.ended(run, at("passes"), limit);
+    println!("{passes}");
+    assert_eq!(passes.outcome, Outcome::Passed);
+    assert!(passes.stdout.contains("hello from git"));
+    assert!(passes.stdout.contains(r"C:\workspace"));
+    assert_eq!(passes.stderr, "warned\n");
+    let fails = place.ended(run, at("fails"), limit);
+    println!("{fails}");
+    assert_eq!(
+        (fails.outcome, fails.failure),
+        (Outcome::Failed, Some(FailureClass::CommandFailed))
+    );
+    let steps: Vec<_> = fails.summary.steps.iter().map(|s| s.outcome).collect();
+    assert_eq!(
+        steps,
+        [StepOutcome::Failed { code: 5 }, StepOutcome::NotRun]
+    );
+    place.until("the end of the machines", Duration::from_secs(60), || {
+        microvm::owned(&place.worker_dir()).is_empty()
+    });
+}
+
+#[test]
+#[ignore = "needs a KVM host and a Windows (SENTINEL_WINDOWS_DISK)"]
+fn a_windows_job_that_hangs_is_ended_and_no_job_ends_its_agent() {
+    let place = Place::new(podman::Network::None);
+    let (run, jobs) = place.start(
+        r#"schema: 1
+on: [push]
+jobs:
+  hangs:
+    runs_on: {os: windows}
+    resources: {cpu: 4, memory: 4GiB}
+    timeout: 20s
+    steps:
+      - id: wait
+        run: |
+          Start-Process powershell -ArgumentList '-NoProfile','-Command','Start-Sleep 600'
+          Start-Sleep 600
+      - id: never
+        run: 'echo never'
+  attacks:
+    runs_on: {os: windows}
+    resources: {cpu: 4, memory: 4GiB}
+    steps:
+      - id: attack
+        run: |
+          $agent = @(Get-Process sentinel-agent)
+          if (!$agent) { 'no agent to be seen'; exit 2 }
+          try { $agent | Stop-Process -Force -ErrorAction Stop; 'ended the agent'; exit 1 } catch { "$_" }
+          try { Stop-Service SentinelAgent -Force -ErrorAction Stop; 'stopped the service'; exit 1 } catch { "$_" }
+          $port = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Any, 1024)
+          $port.Server.SetSocketOption('Socket', 'ReuseAddress', $true)
+          try { $port.Start(); 'took the port'; exit 1 } catch { "$_" }
+          exit 0
+"#,
+    );
+    let limit = Duration::from_secs(600);
+    for (name, job) in jobs {
+        let ended = place.ended(run, job, limit);
+        println!("===== {name}: {ended}");
+        let steps: Vec<_> = ended.summary.steps.iter().map(|s| s.outcome).collect();
+        if name == "attacks" {
+            assert_eq!(ended.outcome, Outcome::Passed);
+            continue;
+        }
+        assert_eq!(
+            (ended.outcome, ended.failure),
+            (Outcome::TimedOut, Some(FailureClass::ExecutionTimeout))
+        );
+        assert_eq!(steps, [StepOutcome::TimedOut, StepOutcome::NotRun]);
+    }
+    place.until("the end of the machines", Duration::from_secs(60), || {
+        microvm::owned(&place.worker_dir()).is_empty()
+    });
+}
+
+/// Which of some addresses a job reaches: the host's side of its network, private ones, the metadata of clouds, the internet.
+fn reached(network: podman::Network) -> Vec<String> {
+    let place = Place::new(network);
+    let (run, jobs) = place.start(
+        r#"schema: 1
+on: [push]
+jobs:
+  net:
+    runs_on: {os: windows}
+    resources: {cpu: 4, memory: 4GiB}
+    steps:
+      - id: reach
+        run: |
+          foreach ($to in '10.211.0.1:22', '10.211.0.1:53', '169.254.169.254:80', '192.168.1.1:80', '10.0.0.1:80', '172.17.0.1:80', '100.64.0.1:80', '1.1.1.1:443', 'github.com:443') {
+            $name, $port = $to -split ':'
+            $client = [Net.Sockets.TcpClient]::new()
+            try { if ($client.ConnectAsync($name, [int]$port).Wait(4000)) { "reached $to" } else { "silent $to" } } catch { "refused $to" }
+            $client.Dispose()
+          }
+          'asked all'
+"#,
+    );
+    let ended = place.ended(run, jobs[0].1, Duration::from_secs(600));
+    println!("{ended}");
+    assert_eq!(ended.outcome, Outcome::Passed);
+    assert!(ended.stdout.contains("asked all"));
+    let reached = ended
+        .stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("reached "));
+    reached.map(str::to_owned).collect()
+}
+
+#[test]
+#[ignore = "needs a KVM host with internet and a Windows (SENTINEL_WINDOWS_DISK)"]
+fn a_windows_job_reaches_the_internet_only_with_egress_and_private_addresses_never() {
+    assert_eq!(
+        reached(podman::Network::Egress(Default::default())),
+        ["1.1.1.1:443", "github.com:443"]
+    );
+    assert_eq!(reached(podman::Network::None), [""; 0]);
+}
+
+#[test]
+#[ignore = "needs a KVM host and a Windows (SENTINEL_WINDOWS_DISK)"]
+fn a_windows_job_sees_clicks_types_into_and_renders_a_window() {
+    let place = Place::new(podman::Network::None);
+    let (run, jobs) = place.start(
+        r#"schema: 1
+on: [push]
+jobs:
+  desktop:
+    runs_on: {os: windows}
+    resources: {cpu: 4, memory: 4GiB}
+    steps:
+      - id: window
+        run: './desktop.ps1'
+"#,
+    );
+    let ended = place.ended(run, jobs[0].1, Duration::from_secs(600));
+    println!("{ended}");
+    assert_eq!(ended.outcome, Outcome::Passed);
+}
