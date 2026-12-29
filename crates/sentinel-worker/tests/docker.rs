@@ -64,7 +64,7 @@ fn start(root: &std::path::Path, image: &str, snapshots: bool) -> Vm {
     let setup = Setup {
         firecracker: path("SENTINEL_FIRECRACKER"),
         kernel: path("SENTINEL_GUEST_KERNEL"),
-        agent: path("SENTINEL_GUEST_AGENT"),
+        agent: path("SENTINEL_AGENT"),
         snapshots,
         guard: Default::default(),
     };
