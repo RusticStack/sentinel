@@ -29,14 +29,16 @@ use super::{DIR, STAMP_AFTER};
 const FORMAT: u64 = 1;
 /// A guest with more memory than this boots cold: its memory file would be written whole at every build.
 pub(super) const MAX_MEMORY_MIB: u64 = 8192;
-/// Whether a snapshot of a guest with this much memory leaves the disk with room for a job that asks for no size. It saves
-/// under a second per start, and a worker without that room is offered nothing.
+/// Whether a snapshot of a guest with this much memory leaves the disk with room for a job that asks for no size, and half
+/// of that again for the images and caches jobs leave behind. A worker without the room for a job is offered none.
 pub(super) fn leaves_room(free: Option<u64>, mib: u64) -> bool {
     free.is_none_or(|free| {
         crate::executor::job_disk_room(free.saturating_sub(mib << 20))
             >= sentinel_pipeline::schema::ResourcePolicy::DEFAULT
                 .default
                 .disk_bytes
+                / 2
+                * 3
     })
 }
 
@@ -684,9 +686,9 @@ mod tests {
     #[test]
     fn a_snapshot_is_not_built_where_it_would_leave_no_room_for_a_job() {
         const GIB: u64 = 1 << 30;
-        assert!(leaves_room(Some(17 * GIB), 4096));
-        assert!(!leaves_room(Some(15 * GIB), 4096));
-        assert!(leaves_room(Some(15 * GIB), 1024));
+        assert!(leaves_room(Some(22 * GIB), 4096));
+        assert!(!leaves_room(Some(20 * GIB), 4096));
+        assert!(leaves_room(Some(20 * GIB), 1024));
         assert!(!leaves_room(Some(2 * GIB), 4096));
         assert!(leaves_room(None, 4096));
     }
