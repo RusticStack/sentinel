@@ -214,6 +214,10 @@ fn start(config: &WorkerConfig) -> Result<Running, Error> {
     let setup = setup(config, guard.clone());
     let selection = select(config, setup.as_ref())?;
     capabilities = capabilities.union(sentinel_worker::host::capabilities(&selection));
+    if selection.microvm && matches!(config.runner, Some((_, Sandbox::Microvm))) {
+        capabilities =
+            capabilities.union(sentinel_protocol::negotiate::Capabilities::MICROVM_RUNNERS);
+    }
     let runtime = sentinel_worker::attempt::Runtime {
         default: Some(selection.default),
         microvm: setup.filter(|_| selection.microvm).map(Arc::new),

@@ -46,6 +46,8 @@ impl Capabilities {
     pub const DOCKER: Capabilities = Capabilities(1 << 12);
     /// A job that asks for no isolation gets a microVM here.
     pub const MICROVM_DEFAULT: Capabilities = Capabilities(1 << 13);
+    /// Its GitHub runners each run in a microVM.
+    pub const MICROVM_RUNNERS: Capabilities = Capabilities(1 << 14);
     /// The bits a worker states about what it can run. A worker that states no system is offered no job.
     pub const RUNTIME: Capabilities = Capabilities(
         Self::ISOLATION_CONTAINER.0
@@ -73,7 +75,7 @@ impl Capabilities {
     pub const fn difference(self, other: Capabilities) -> Capabilities {
         Capabilities(self.0 & !other.0)
     }
-    pub const KNOWN: Capabilities = Capabilities((1 << 14) - 1);
+    pub const KNOWN: Capabilities = Capabilities((1 << 15) - 1);
 
     /// The names of the host-runtime bits set here (`kvm`, `kvm.nested`, `isolation.*`, `os.*`, `docker`), as the plan
     /// and `worker --check` spell them.
@@ -289,6 +291,7 @@ mod tests {
             Capabilities::ISOLATION_NATIVE,
             Capabilities::DOCKER,
             Capabilities::MICROVM_DEFAULT,
+            Capabilities::MICROVM_RUNNERS,
         ] {
             assert!(Capabilities::KNOWN.contains(bit));
         }
