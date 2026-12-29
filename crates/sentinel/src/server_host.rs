@@ -170,6 +170,12 @@ fn check(
             packages: packages::of(layout).map_or_default(|p| vec![p.ssh]),
         });
     }
+    if !packages::has_library(layout, "libatomic.so.1") {
+        lacks.push(Lack {
+            name: "libatomic, which the web interface's Node needs",
+            packages: packages::of(layout).map_or_default(|p| vec![p.atomic]),
+        });
+    }
     if args.caddy && !packages::has(layout, "caddy") {
         lacks.push(Lack {
             name: "Caddy",

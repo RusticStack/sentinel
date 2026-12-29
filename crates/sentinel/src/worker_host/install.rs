@@ -20,7 +20,7 @@ use crate::{
     cli::{InstallArgs, JobNetwork, UpgradeArgs},
     host::{
         self, Account, Failure, Host, Layout, Result, State, at, directory, go_on, must, packages,
-        release::{self, Service, Shown, VERSION},
+        release::{self, Service, Shown},
         remove, replace, say,
     },
 };
@@ -487,13 +487,6 @@ fn fetch(state: &State) -> Result<()> {
     let release: Release = serde_json::from_slice(&answer).map_err(|_| {
         Failure::failed(format!("{} did not answer with a release", controller.url))
     })?;
-    if release.version == VERSION {
-        say(
-            "upgrade",
-            format_args!("{VERSION} is the controller's release too"),
-        );
-        return Ok(());
-    }
     let archive = release
         .archives
         .iter()
@@ -653,7 +646,7 @@ mod tests {
             .map_err(|f| f.message)
             .unwrap();
         let new = layout.linked("current").unwrap();
-        assert!(new.starts_with(VERSION), "{new}");
+        assert!(new.starts_with(release::VERSION), "{new}");
         assert_eq!(layout.linked("previous").as_deref(), Some("0.0.1-old"));
         let unit = fs::read_to_string(layout.unit(SERVICE)).unwrap();
         assert!(unit.contains("/run/user/998") && !unit.contains(UID));

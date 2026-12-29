@@ -195,7 +195,7 @@ fn run_with(
         reuse_fresh: false,
         cache_budget_bytes: sentinel_cache::gc::DEFAULT_BUDGET_BYTES,
         mirrors: None,
-        prepare_hold: Duration::ZERO,
+        prepare_hold: None,
         network: sentinel_worker::podman::Network::None,
         runtime: isolation::runtime().unwrap_or_default(),
         store: sentinel_worker::podman::Store::Shared,
@@ -849,7 +849,7 @@ fn an_artifact_that_is_a_link_or_a_fifo_is_not_published_and_holds_nothing_up() 
         );
         assert!(!sent_host_bytes(&ran.sink), "{plant}");
         assert!(ran.sink.stored.lock().unwrap().is_empty(), "{plant}");
-        assert_eq!(ran.failure().0, FailureClass::Publication, "{plant}");
+        assert_eq!(ran.failure().0, FailureClass::ArtifactMissing, "{plant}");
     }
 }
 

@@ -510,7 +510,7 @@ struct State {
     pending: Vec<(AttemptId, Fence, Word)>,
     lease_deadline: Option<Instant>,
     cancel_grace: Duration,
-    prepare_hold: Duration,
+    prepare_hold: Option<attempt::Hold>,
     network: podman::Network,
     runtime: attempt::Runtime,
     leftovers: Vec<Leftover>,
@@ -662,6 +662,8 @@ pub struct Inner {
     cache_version: std::sync::atomic::AtomicU64,
     budgets: Mutex<StorageBudgets>,
     image_swept: Mutex<Option<std::time::Instant>>,
+    /// The last sweep left more images than the budget, because they were too fresh, or did not look.
+    images_over: std::sync::atomic::AtomicBool,
     leftover_swept: Mutex<Option<Instant>>,
     /// A leftover pass is running on its own thread, so the watchdog starts no second one and never waits for it.
     leftover_reaping: std::sync::atomic::AtomicBool,
@@ -872,7 +874,7 @@ impl Executor {
                 cancel_grace: DEFAULT_CANCEL_GRACE,
                 network: podman::Network::None,
                 runtime: attempt::Runtime::default(),
-                prepare_hold: Duration::ZERO,
+                prepare_hold: None,
                 leftovers: Vec::new(),
                 recovering: HashMap::new(),
                 artifact_waits: HashMap::new(),
@@ -891,6 +893,7 @@ impl Executor {
             cache_version: std::sync::atomic::AtomicU64::new(0),
             budgets: Mutex::new(StorageBudgets::default()),
             image_swept: Mutex::new(None),
+            images_over: std::sync::atomic::AtomicBool::new(false),
             leftover_swept: Mutex::new(None),
             leftover_reaping: std::sync::atomic::AtomicBool::new(false),
             leftover_reported: Mutex::new(HashSet::new()),
@@ -1051,7 +1054,7 @@ impl Executor {
     }
 
     pub fn set_prepare_hold(&self, hold: Duration) {
-        self.state().prepare_hold = hold;
+        self.state().prepare_hold = Some(Arc::new(move |waited| waited < hold));
     }
 
     pub fn register_secret(&self, attempt: AttemptId, value: &[u8]) -> bool {
@@ -1185,7 +1188,11 @@ impl Executor {
         // the statement.
         let (prepare_hold, network, mut runtime) = {
             let state = self.state();
-            (state.prepare_hold, state.network, state.runtime.clone())
+            (
+                state.prepare_hold.clone(),
+                state.network,
+                state.runtime.clone(),
+            )
         };
         runtime.overlays = self.overlays.load(Ordering::Acquire);
         let cache_budget_bytes = self
@@ -1353,12 +1360,18 @@ impl Inner {
         None
     }
 
-    /// The first cache and image sweep, on a thread of its own. It waits for the settings that come after the start:
-    /// with the budgets not stated and the runner image not named, it would remove what the operator keeps.
+    /// The first cache and image sweep. It waits for the settings that come after the start: with the budgets not
+    /// stated and the runner image not named, it would remove what the operator keeps.
     fn first_sweep(inner: &Arc<Inner>) -> bool {
-        if inner.runner_policy.get().is_none() {
-            return false;
+        let known = inner.runner_policy.get().is_some();
+        if known {
+            Inner::sweep_beside(inner);
         }
+        known
+    }
+
+    /// A sweep on a thread of its own.
+    fn sweep_beside(inner: &Arc<Inner>) {
         let watched = Arc::downgrade(inner);
         let _ = thread::Builder::new()
             .name("sentinel-cache-gc".into())
@@ -1367,7 +1380,6 @@ impl Inner {
                     inner.sweep_caches();
                 }
             });
-        true
     }
 
     /// Runs one runner sandbox to its end and removes it, whatever the outcome. The configuration
@@ -1532,6 +1544,7 @@ impl Inner {
         {
             let mut swept = self.image_swept.lock().unwrap_or_else(|p| p.into_inner());
             if swept.is_some_and(|at| at.elapsed() < IMAGE_SWEEP_EVERY) {
+                self.images_over.store(true, Ordering::Release);
                 return;
             }
             *swept = Some(std::time::Instant::now());
@@ -1578,13 +1591,33 @@ impl Inner {
             .filter(|(sandbox, _)| *sandbox == crate::runner::Sandbox::Microvm)
             .and_then(|(_, image)| image.split_once('@'))
             .map(|(_, digest)| digest);
+        let mut guests_left = guest_total;
         for key in self.images.reclaimable_guests(&guests, over, pinned) {
-            removed += usize::from(crate::microvm::remove_guest_image(&self.root, &key));
+            if crate::microvm::remove_guest_image(&self.root, &key) {
+                removed += 1;
+                guests_left -= guests.iter().find(|g| g.key == key).map_or(0, |g| g.bytes);
+            }
         }
+        self.images_over.store(
+            guests_left.saturating_add(podman_left) > budget,
+            Ordering::Release,
+        );
         crate::microvm::sweep_guest_orphans(&self.root);
         if removed > 0 {
             (self.notify)(Notice::ImagesReclaimed(removed));
         }
+    }
+
+    /// Whether images have to be looked at again although no attempt ends. A worker whose disk they fill is offered no
+    /// job, so the sweep after a job would never come.
+    fn images_due(&self) -> bool {
+        self.images_over.load(Ordering::Acquire)
+            && self
+                .image_swept
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some_and(|at| at.elapsed() >= crate::images::IMAGE_KEEP)
+            && self.images_over.swap(false, Ordering::AcqRel)
     }
 
     fn sweep_caches(&self) {
@@ -2239,6 +2272,9 @@ impl LinkExecutor for Executor {
     }
 
     fn disk_room(&self) -> Option<u64> {
+        if self.images_due() {
+            Inner::sweep_beside(&self.0);
+        }
         if !self
             .measured_disk
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -2979,6 +3015,50 @@ mod bookkeeping_tests {
         cache::Trust,
         secrets::{DeliveryBundle, DeliveryTarget, DeliveryValue, TargetKind},
     };
+
+    #[test]
+    fn a_worker_full_of_fresh_images_looks_again_though_it_gets_no_job() {
+        let root = tempfile::tempdir().unwrap();
+        let (executor, _) = executor(root.path());
+        let images = root.path().join(crate::microvm::DIR).join("images");
+        std::fs::create_dir_all(&images).unwrap();
+        let marker = images.join(format!("{}.json", "a".repeat(32)));
+        std::fs::write(
+            &marker,
+            r#"{"format":1,"digest":"sha256:a","image_id":"a","rootfs_bytes":100,"env":[],"user":""}"#,
+        )
+        .unwrap();
+        let later = |by: Duration| {
+            *executor.image_swept.lock().unwrap() = Instant::now().checked_sub(by);
+        };
+        executor.sweep_images(1);
+        assert!(marker.exists(), "an attempt may be about to boot from it");
+        assert!(!executor.images_due(), "it is as fresh as before");
+        later(crate::images::IMAGE_KEEP);
+        assert!(executor.images_due());
+        assert!(!executor.images_due(), "one look, not one per ping");
+
+        std::fs::File::options()
+            .write(true)
+            .open(&marker)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - crate::images::IMAGE_KEEP)
+            .unwrap();
+        later(crate::images::IMAGE_KEEP);
+        executor.sweep_images(1);
+        assert!(!marker.exists());
+        later(crate::images::IMAGE_KEEP);
+        assert!(
+            !executor.images_due(),
+            "an idle worker within its budget rests"
+        );
+
+        // A sweep that came too soon to look does not know.
+        later(Duration::ZERO);
+        executor.sweep_images(1);
+        later(crate::images::IMAGE_KEEP);
+        assert!(executor.images_due());
+    }
 
     pub(super) fn executor(root: &Path) -> (Executor, Arc<Mutex<Vec<String>>>) {
         for dir in [

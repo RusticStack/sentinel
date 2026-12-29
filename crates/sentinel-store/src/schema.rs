@@ -7,8 +7,9 @@ use rusqlite::Connection;
 
 use crate::{Error, Result};
 
-/// Entry `n` brings a database from schema `n` to schema `n + 1`, in one transaction. Until the first release, a schema
-/// change edits the baseline; from then on it is appended here and no released entry ever changes.
+/// Entry `n` brings a database from schema `n` to schema `n + 1`, in one transaction. Until the first release or the
+/// first installation whose data has to stay, a schema change edits the baseline, and databases of the one before are
+/// refused; from then on it is appended here and no entry ever changes.
 pub const MIGRATIONS: &[&str] = &[include_str!("migrations/001_baseline.sql")];
 
 pub const LATEST: u32 = MIGRATIONS.len() as u32;
@@ -30,4 +31,24 @@ pub fn version(conn: &Connection) -> Result<u32> {
         return Err(Error::SchemaForeign);
     }
     Ok(0)
+}
+
+/// Whether a database at schema `version` holds what these migrations make of an empty one. Before the first release the
+/// baseline changes without a new number, and a build that trusts the number would fail in the middle of its work.
+pub(crate) fn is_ours(conn: &Connection, version: u32, migrations: &[&str]) -> Result<bool> {
+    let ours = Connection::open_in_memory()?;
+    crate::register_functions(&ours)?;
+    for sql in migrations.iter().take(version as usize) {
+        ours.execute_batch(sql)?;
+    }
+    Ok(objects(conn)? == objects(&ours)?)
+}
+
+/// Every table, index, trigger and view, without what SQLite keeps for itself.
+fn objects(conn: &Connection) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT name, COALESCE(sql, '') FROM sqlite_schema WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
 }

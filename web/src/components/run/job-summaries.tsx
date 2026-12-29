@@ -33,7 +33,7 @@ function Written({ run, job }: { run: RunId; job: JobSummary }) {
     <details open className="group border-b last:border-b-0">
       <summary className="flex min-h-9 cursor-pointer list-none items-center gap-2 px-(--gutter) text-xs -outline-offset-2! transition-colors hover:bg-muted pointer-coarse:min-h-11 [&::-webkit-details-marker]:hidden">
         <ChevronRightIcon className="size-3 shrink-0 text-faint transition-transform group-open:rotate-90" />
-        <span className="min-w-0 truncate font-medium">{job.name}</span>
+        <h3 className="min-w-0 truncate font-medium">{job.name}</h3>
       </summary>
       {steps ? (
         steps.map(({ index, html }) => <div key={index} className="written px-(--gutter) pb-4" dangerouslySetInnerHTML={{ __html: html }} />)

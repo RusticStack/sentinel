@@ -136,6 +136,13 @@ test("Ctrl K jumps to runs, places and what the controller finds", async ({ page
   await page.keyboard.press("Control+k");
   await page.keyboard.press("Escape");
   await expect(palette).toBeHidden();
+  // Also with something in the field, which the list would empty first.
+  await page.keyboard.press("Control+k");
+  await expect(field).toBeFocused();
+  await page.keyboard.type("invoice");
+  await expect(field).toHaveValue("invoice");
+  await page.keyboard.press("Escape");
+  await expect(palette).toBeHidden();
 });
 
 test("keys go to places outside fields, and can be turned off", async ({ page }) => {

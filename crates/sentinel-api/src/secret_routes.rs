@@ -39,6 +39,7 @@ pub(crate) fn route(
         ("secrets", "GET", [name, "allow"]) => allowed(state, request, slug, name, query),
         ("secrets", "PUT", [name, "allow"]) => allow(state, request, slug, name, query, true),
         ("secrets", "DELETE", [name, "allow"]) => allow(state, request, slug, name, query, false),
+        ("secrets", "PUT", [name, "reach"]) => reach(state, request, slug, name),
         ("secrets", "POST", [name, "versions", version, "revoke"]) => {
             revoke(state, request, slug, name, version, query)
         }
@@ -167,6 +168,7 @@ fn metadata(value: &secrets::Metadata) -> Value {
         "name": value.name,
         "version": value.version,
         "active": value.active,
+        "repositories": value.repo.is_none().then_some(if value.all_repos { "all" } else { "chosen" }),
         "created_ms": value.created_ms,
         "updated_ms": value.updated_ms,
     })
@@ -586,6 +588,47 @@ fn allow(
     ok(value)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Reach {
+    All,
+    Chosen,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReachBody {
+    repositories: Reach,
+    /// Only for `chosen`: the list starts with every repository there is, and not empty.
+    #[serde(default)]
+    keep: bool,
+}
+
+fn reach(state: &State, request: &mut Request, slug: &str, name: &str) -> Route {
+    let who = write_identity(state, request)?;
+    checked_name(name)?;
+    let body: ReachBody = parse(&crate::routes::body_limit(request, 256)?)?;
+    let all = matches!(body.repositories, Reach::All);
+    if all && body.keep {
+        return Err(err(
+            ErrorCode::InvalidRequest,
+            "keep goes with chosen repositories",
+        ));
+    }
+    let (slug, name) = (slug.to_owned(), name.to_owned());
+    let now = UnixMillis::now();
+    let value = state
+        .store
+        .writer()
+        .write(move |tx| {
+            let tenant = authz::member_tenant_by_slug(tx, who.principal, &slug)?;
+            let meta = secrets::allow_all(tx, who.principal, tenant, &name, all, body.keep, now)?;
+            Ok(json!({"tenant": tenant.to_string(), "secret": metadata(&meta)}))
+        })
+        .map_err(store_error)?;
+    ok(value)
+}
+
 fn revoke(
     state: &State,
     request: &Request,
@@ -653,7 +696,7 @@ fn bindings(state: &State, request: &Request, slug: &str, query: &str) -> Route 
             }
         }
     };
-    let (tenant, repo_id, rows) = state
+    let (tenant, repo_id, rows, for_all) = state
         .store
         .read(|conn| {
             let (tenant, scope) = resolve(conn, &who, slug, Some(&repo))?;
@@ -662,7 +705,8 @@ fn bindings(state: &State, request: &Request, slug: &str, query: &str) -> Route 
                 .as_ref()
                 .map(|(j, s, n)| (j.as_str(), s.as_str(), n.as_str()));
             let rows = secrets::list_bindings(conn, who.principal, repo_id, after, limit)?;
-            Ok((tenant, repo_id, rows))
+            let for_all = secrets::given_to_all(conn, who.principal, repo_id)?;
+            Ok((tenant, repo_id, rows, for_all))
         })
         .map_err(store_error)?;
     let next = (rows.len() == limit as usize)
@@ -675,6 +719,7 @@ fn bindings(state: &State, request: &Request, slug: &str, query: &str) -> Route 
         "tenant": tenant.to_string(),
         "repo": repo_id.to_string(),
         "bindings": rows.iter().map(binding_json).collect::<Vec<_>>(),
+        "from_organization": for_all,
         "next": next,
     }))
 }

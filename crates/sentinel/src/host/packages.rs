@@ -14,6 +14,8 @@ pub struct Packager {
     pub user_bus: &'static str,
     pub ssh: &'static str,
     pub ip: &'static str,
+    /// Holds libatomic.so.1, which Node is linked to.
+    pub atomic: &'static str,
 }
 
 impl Packager {
@@ -50,6 +52,7 @@ fn packager(os_release: &str) -> Option<Packager> {
             user_bus: "dbus-user-session",
             ssh: "openssh-client",
             ip: "iproute2",
+            atomic: "libatomic1",
         })
     } else if is(&["fedora", "rhel", "centos"]) {
         Some(Packager {
@@ -60,6 +63,7 @@ fn packager(os_release: &str) -> Option<Packager> {
             user_bus: "dbus-broker",
             ssh: "openssh-clients",
             ip: "iproute",
+            atomic: "libatomic",
         })
     } else if is(&["suse", "opensuse"]) {
         Some(Packager {
@@ -75,6 +79,7 @@ fn packager(os_release: &str) -> Option<Packager> {
             user_bus: "dbus-1",
             ssh: "openssh-clients",
             ip: "iproute2",
+            atomic: "libatomic1",
         })
     } else if is(&["arch"]) {
         Some(Packager {
@@ -85,6 +90,7 @@ fn packager(os_release: &str) -> Option<Packager> {
             user_bus: "dbus",
             ssh: "openssh",
             ip: "iproute2",
+            atomic: "gcc-libs",
         })
     } else {
         None
@@ -112,6 +118,14 @@ pub fn has(layout: &Layout, tool: &str) -> bool {
     ]
     .iter()
     .any(|dir| layout.root.join(dir).join(tool).is_file())
+}
+
+/// Whether a directory of the loader holds `library`.
+pub fn has_library(layout: &Layout, library: &str) -> bool {
+    let multiarch = format!("usr/lib/{}-linux-gnu", std::env::consts::ARCH);
+    [&multiarch, "usr/lib64", "usr/lib"]
+        .iter()
+        .any(|dir| layout.root.join(dir).join(library).is_file())
 }
 
 /// How the machine calls itself.

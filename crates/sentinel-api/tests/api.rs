@@ -4145,6 +4145,33 @@ fn secret_bindings_allowlists_and_revocation_are_served_over_http() {
         &[],
     );
     assert_eq!((status, denied["allowed"].as_bool()), (200, Some(false)));
+
+    let reach = |body: &[u8]| {
+        let path = "/api/v1/tenants/acme/secrets/SHARED/reach";
+        call_bytes(&d, "PUT", path, body, &auth, &[])
+    };
+    let read = |path: &str| call(&d, "GET", path, None, Some(&auth), &[]).1;
+    let (status, all) = reach(br#"{"repositories":"all"}"#);
+    assert_eq!(
+        (status, &all["secret"]["repositories"]),
+        (200, &"all".into())
+    );
+    let listed = read("/api/v1/tenants/acme/secrets");
+    assert_eq!(listed["secrets"][0]["repositories"], "all");
+    let own = read("/api/v1/tenants/acme/secrets?repo=app");
+    assert_eq!(own["secrets"][0]["repositories"], serde_json::Value::Null);
+    let given = read("/api/v1/tenants/acme/secret-bindings?repo=app");
+    assert_eq!(given["from_organization"], serde_json::json!(["SHARED"]));
+    let shared = call_bytes(&d, "PUT", bind_shared, tenant_source, &auth, &[]);
+    assert_eq!(shared.0, 409);
+    assert_eq!(reach(br#"{"repositories":"all","keep":true}"#).0, 400);
+    let (status, chosen) = reach(br#"{"repositories":"chosen","keep":true}"#);
+    assert_eq!(
+        (status, &chosen["secret"]["repositories"]),
+        (200, &"chosen".into())
+    );
+    let given = read("/api/v1/tenants/acme/secret-bindings?repo=app");
+    assert_eq!(given["from_organization"], serde_json::json!([]));
 }
 
 #[test]

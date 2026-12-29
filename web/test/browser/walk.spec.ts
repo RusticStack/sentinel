@@ -112,9 +112,9 @@ test("a secret for a whole organization", async ({ page }) => {
   const adding = page.getByRole("dialog", { name: "Add a secret to acme" });
   await adding.getByLabel("Name").fill("SENTRY_KEY");
   await adding.getByLabel("Value").fill("not a real one");
-  await press(adding.getByRole("button", { name: "Add secret" }), page.getByRole("button", { name: "Allow all 41" }));
-  await expect(page.getByText("41 of 41 may use it. One that is added later is not among them.")).toBeVisible();
-  expect(presses()).toBe(6);
+  await press(adding.getByRole("button", { name: "Add secret" }), page.getByRole("radio", { name: /^All repositories, new ones too/ }), page.getByRole("button", { name: "Give it to all" }));
+  await expect(page.getByText("Every repository of acme gets SENTRY_KEY, new ones too.")).toBeVisible();
+  expect(presses()).toBe(7);
 });
 
 test("a coworker who sees one organization", async ({ page }) => {
@@ -122,9 +122,9 @@ test("a coworker who sees one organization", async ({ page }) => {
   await press(side(page, "Settings"), link(page, /^northwind/), page.getByRole("link", { name: "Members", exact: true }), button(page, "Add people"));
   const adding = page.getByRole("dialog", { name: "Add people to northwind" });
   await adding.getByLabel("Email address or user ID").fill("sam@example.test");
-  await press(adding.getByRole("button", { name: "Add", exact: true }));
-  await expect(page.getByRole("dialog")).toContainText("Once they have joined, give them repositories under Members");
-  expect(presses(), "invited").toBe(5);
+  await press(adding.getByRole("radio", { name: /^All of them/ }), adding.getByRole("button", { name: "Add", exact: true }));
+  await expect(page.getByRole("dialog")).toContainText("They see every repository there is when they join.");
+  expect(presses(), "invited, with the repositories").toBe(6);
 });
 
 test("what uses the disk", async ({ page }) => {
@@ -173,6 +173,8 @@ test.describe("on a phone", () => {
 test("ninety repositories: what fails first, one organization, a name", async ({ page }) => {
   await page.goto("/repositories");
   await expect(page.locator("main h2").first()).toHaveText(/^Failing on the default branch\d+$/);
+  const all = page.getByRole("navigation", { name: "Organization" }).getByRole("link", { name: /^All/ });
+  await expect(all).toHaveText("All90");
   await page.getByRole("navigation", { name: "Organization" }).getByRole("link", { name: /^northwind/ }).click();
   await expect(page).toHaveURL("/repositories?org=northwind");
   await expect(page.getByRole("link", { name: /^Passed orders/ }).last()).toBeVisible();
@@ -182,6 +184,23 @@ test("ninety repositories: what fails first, one organization, a name", async ({
   await expect(page).toHaveURL("/repositories?org=northwind&q=rout");
   await page.reload();
   await expect(page.getByLabel("Find a repository")).toHaveValue("rout");
+});
+
+test("a list longer than a page goes on, and the search finds what is not shown", async ({ page, fake }) => {
+  await fake("ninety", { more: 151 });
+  await page.goto("/repositories");
+  const rows = page.getByRole("region", { name: "Repositories", exact: true }).getByRole("listitem").filter({ has: page.locator("a") });
+  const rowsOf = (n: number) => expect(page.getByText(`${n} of 241`)).toBeVisible();
+  await rowsOf(100);
+  await expect(page.locator("main h2").last()).toHaveText(/^No finished run yet\d+$/);
+  await page.getByRole("button", { name: "Show 100 more" }).click();
+  await rowsOf(200);
+  await page.getByRole("button", { name: "Show 41 more" }).click();
+  await expect(rows.filter({ hasText: "acme/old-" })).toHaveCount(151);
+  await expect(page.getByRole("button", { name: /^Show/ })).toHaveCount(0);
+  await page.goto("/repositories");
+  await page.getByLabel("Find a repository").fill("old-151");
+  await expect(page.getByText("1 with “old-151” in the name")).toBeVisible();
 });
 
 test("a coworker learns of one organization only", async ({ page, fake }) => {
