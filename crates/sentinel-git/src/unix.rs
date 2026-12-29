@@ -1184,8 +1184,9 @@ pub fn file_at_merge(
     let Merge {
         r#ref: merge_ref,
         head,
+        base,
     } = merge;
-    if !valid_ref_name(merge_ref) || !valid_sha(head) {
+    if !valid_ref_name(merge_ref) || !valid_sha(head) || base.is_some_and(|sha| !valid_sha(sha)) {
         return Err(Error::Preparation("merge revision is not usable".into()));
     }
     if !valid_path(path) {
@@ -1243,18 +1244,22 @@ pub fn file_at_merge(
         }
         let commit = fetch_head(work, deadline, &secrets)?;
 
-        // A merge computed for an earlier head would test the wrong change.
+        // A merge computed for an earlier head or another base would test the wrong change.
         let mut object = git(work);
         object.args(["cat-file", "-p", &commit]);
         let output = run_capped(object, deadline, "git cat-file", Some(64 * 1024))?;
         if !output.success() {
             return Err(Error::Preparation("git cat-file failed".into()));
         }
-        let parents = output.stdout.split(|&b| b == b'\n').filter(|line| {
-            line.strip_prefix(b"parent ")
-                .is_some_and(|sha| sha == head.as_bytes())
-        });
-        if parents.count() == 0 {
+        let parents: Vec<&[u8]> = output
+            .stdout
+            .split(|&b| b == b'\n')
+            .take_while(|line| !line.is_empty())
+            .filter_map(|line| line.strip_prefix(b"parent "))
+            .collect();
+        if !parents.contains(&head.as_bytes())
+            || base.is_some_and(|base| parents.first() != Some(&base.as_bytes()))
+        {
             return Err(Error::Merge);
         }
 

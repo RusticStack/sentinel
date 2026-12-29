@@ -99,6 +99,7 @@ pub struct MergeRequest<'a> {
     pub access: Option<&'a sentinel_protocol::source::Access>,
     pub merge_ref: &'a str,
     pub head: &'a str,
+    pub base: Option<&'a str>,
     pub path: &'a str,
     pub max_bytes: usize,
     pub budget: Duration,
@@ -206,6 +207,7 @@ impl Fetch for GitFetch {
             sentinel_git::Merge {
                 r#ref: request.merge_ref,
                 head: request.head,
+                base: request.base,
             },
             request.path,
             request.max_bytes,
@@ -610,7 +612,10 @@ impl Resolver {
         // A merge group is its own stream: its ordering and duplication are the
         // group's (above), never the base branch push stream's — the queue branch
         // commit is not history of the base branch and must not be judged by it.
-        let prove_stale = if plan.kind == EventKind::MergeGroup {
+        // A pull request that comes back to a branch looks like the delivery that was built there, but the newest
+        // check on its head is about the branch between.
+        let unordered = plan.kind == EventKind::MergeGroup || pr.as_ref().is_some_and(retargeted);
+        let prove_stale = if unordered {
             None
         } else {
             let stream = plan.policy_ref.clone();
@@ -750,12 +755,17 @@ impl Resolver {
                 max_bytes: self.config.max_pipeline_bytes,
                 budget: self.config.budget,
             }),
-            Revision::Merge { merge_ref, head } => match self.fetch.merge_at(MergeRequest {
+            Revision::Merge {
+                merge_ref,
+                head,
+                base,
+            } => match self.fetch.merge_at(MergeRequest {
                 work: &work,
                 remote: &binding.metadata.binding.remote,
                 access: Some(&access),
                 merge_ref,
                 head,
+                base: base.as_deref(),
                 path: &binding.metadata.binding.pipeline_path,
                 max_bytes: self.config.max_pipeline_bytes,
                 budget: self.config.budget,
@@ -1762,6 +1772,7 @@ impl Resolver {
                     source: Revision::Merge {
                         merge_ref: format!("refs/pull/{}/merge", pr.number),
                         head: pr.head_sha.clone(),
+                        base: retargeted(pr).then(|| pr.base_sha.clone()),
                     },
                     checkout_ref: format!("refs/heads/{}", pr.base_ref),
                     head_sha: Some(pr.head_sha.clone()),
@@ -1970,6 +1981,11 @@ fn specify(
     })
 }
 
+/// Intake takes an `edited` event only for a new base branch.
+fn retargeted(pr: &PrDelivery) -> bool {
+    pr.action == "edited"
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Order {
     New,
@@ -2013,6 +2029,8 @@ enum Revision {
     Merge {
         merge_ref: String,
         head: String,
+        /// Set when the base branch changed: until GitHub has made the new merge, the ref holds the one before.
+        base: Option<String>,
     },
 }
 

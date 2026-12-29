@@ -45,6 +45,8 @@ use std::fmt;
 pub struct Merge<'a> {
     pub r#ref: &'a str,
     pub head: &'a str,
+    /// The commit it has to be merged into, where a merge for another base may still be there.
+    pub base: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

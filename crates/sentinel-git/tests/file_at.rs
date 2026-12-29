@@ -230,6 +230,7 @@ fn a_merge_ref_is_read_only_when_it_names_the_delivered_head() {
         Merge {
             r#ref: "refs/pull/7/merge",
             head: &head,
+            base: None,
         },
         "feature.txt",
         64 * 1024,
@@ -238,6 +239,28 @@ fn a_merge_ref_is_read_only_when_it_names_the_delivered_head() {
     .unwrap();
     assert_eq!(fetched.commit, merge);
     assert_eq!(fetched.bytes, b"the head's change\n");
+
+    // The first parent is what it was merged into, and a new base branch leaves the old merge there for a while.
+    let into = |name: &str, base: &str| {
+        file_at_merge(
+            &work(&repo, name),
+            remote,
+            None,
+            Merge {
+                r#ref: "refs/pull/7/merge",
+                head: &head,
+                base: Some(base),
+            },
+            "feature.txt",
+            64 * 1024,
+            timeout,
+        )
+    };
+    let base = git(&repo.path, &["rev-parse", "main^1"]);
+    assert_eq!(into("its-base", &base).unwrap().commit, merge);
+    for (name, other) in [("other-base", &*"d".repeat(40)), ("head-as-base", &*head)] {
+        assert!(matches!(into(name, other), Err(Error::Merge)), "{name}");
+    }
 
     // A merge ref must name the delivered head: it may still hold a merge computed for an older head.
     assert!(matches!(
@@ -248,6 +271,7 @@ fn a_merge_ref_is_read_only_when_it_names_the_delivered_head() {
             Merge {
                 r#ref: "refs/pull/7/merge",
                 head: &repo.second,
+                base: None,
             },
             ".sentinel.yml",
             64 * 1024,
@@ -263,6 +287,7 @@ fn a_merge_ref_is_read_only_when_it_names_the_delivered_head() {
             Merge {
                 r#ref: "refs/pull/9/merge",
                 head: &head,
+                base: None,
             },
             ".sentinel.yml",
             64 * 1024,
@@ -282,6 +307,7 @@ fn a_merge_ref_is_read_only_when_it_names_the_delivered_head() {
                 Merge {
                     r#ref: merge_ref,
                     head: head_sha,
+                    base: None,
                 },
                 ".sentinel.yml",
                 64 * 1024,
@@ -397,6 +423,7 @@ fn a_filtering_server_sends_only_the_pipeline_blob_of_a_merge_ref() {
         Merge {
             r#ref: "refs/pull/7/merge",
             head: &head,
+            base: None,
         },
         ".sentinel.yml",
         64 * 1024,

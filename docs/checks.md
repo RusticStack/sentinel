@@ -22,7 +22,7 @@ An event that did not run gets a completed check, so a required check does not s
 - *Action required*, which blocks the merge, when nothing tested the change: the pull request comes from a fork, or conflicts with its base branch. The summary says what helps ([pull requests](intake.md#pull-requests)).
 - *Failure* when something is wrong, and its summary says what: a pipeline that does not compile is shown with the line and the message.
 
-Where a run already has the check of that name on the commit, only a failure is written beside it.
+Where a run already has the check of that name on the commit, only a failure is written beside it, or that the pull request cannot be merged into the base branch it was changed to.
 
 ## Check identity for merge groups
 
@@ -38,7 +38,8 @@ A run for a merge queue publishes the same names on the commit GitHub made for t
 | infrastructure failure | `failure`, with the cause in the summary |
 | timed out | `timed_out` |
 | cancelled | `cancelled` |
-| skipped | `skipped` |
+| skipped, because of its paths or its condition | `skipped` |
+| skipped, because a job it needs did not pass or the run was canceled | `cancelled`, which does not satisfy a required check |
 
 The check of a job that no worker can run says what is missing, such as "test is waiting: no worker has the label arm64-large". It names no worker, since a check can be public, and when a change of the workers makes the words untrue, the check says once more that the job waits, without a reason, and then nothing until the job starts. Scratch disk that becomes free on a worker is not noticed. The [queue](api.md#workers-and-queue) says more.
 
