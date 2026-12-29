@@ -782,11 +782,6 @@ impl Limits {
         ]
     }
 
-    /// The limit the kernel writes files out at, which `podman pod create` does not take.
-    pub(crate) fn memory_high_argument(&self) -> String {
-        format!("--cgroup-conf=memory.high={}", self.memory_bytes)
-    }
-
     /// No single file can be larger than the whole declared disk.
     pub(crate) fn file_size_argument(&self) -> Option<String> {
         (self.disk_bytes > 0).then(|| format!("--ulimit=fsize={0}:{0}", self.disk_bytes))
@@ -894,6 +889,8 @@ pub struct Container {
     /// Who starts its steps, and where their files are put. Absent in a handle that only removes.
     steps: Option<Box<(StepAgent, StepFiles)>>,
     _relief: Option<Relief>,
+    /// What this machine gave it instead of the memory bounds it was to have.
+    pub other_bounds: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1147,8 +1144,6 @@ impl Container {
             .args(step_agent::arguments())
             .args(labels(worker, attempt))
             .args(limits.cgroup_arguments())
-            // A pod has it for all of its containers.
-            .args(pod.is_none().then(|| limits.memory_high_argument()))
             .arg("--pids-limit")
             .arg(limits.pids.to_string())
             .args(match pod {
@@ -1231,8 +1226,11 @@ impl Container {
         if let Some(pid) = init_pid {
             agent.watch(pid, cgroup.as_deref());
         }
+        let mut other_bounds = None;
         let relief = match &cgroup {
+            // A pod has both for all of its containers.
             Some(cgroup) if pod.is_none() => {
+                other_bounds = memory::bound(cgroup, limits.memory_bytes);
                 Some(Relief::start(cgroup, limits.memory_bytes).map_err(|e| undone(e.into()))?)
             }
             _ => None,
@@ -1246,6 +1244,7 @@ impl Container {
             store: store.clone(),
             steps: Some(Box::new((agent, steps))),
             _relief: relief,
+            other_bounds,
         })
     }
 
@@ -1648,6 +1647,7 @@ pub fn remove_named_within(name: &str, store: &Store, limit: Duration) -> Result
         store: store.clone(),
         steps: None,
         _relief: None,
+        other_bounds: None,
     };
     container.remove_known(limit)
 }

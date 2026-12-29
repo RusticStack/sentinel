@@ -773,7 +773,11 @@ fn hold(cgroup: &Path, limits: &Limits) -> Result<()> {
     }
     // The kernel rounds the memory limit down to whole pages.
     let memory = read("memory.max").trim().parse::<u64>();
-    if memory.is_ok_and(|bytes| bytes <= max) && read("cpu.max").trim() == cpu {
+    let high = read("memory.high").trim().parse::<u64>();
+    if memory.is_ok_and(|bytes| bytes <= max)
+        && high.is_ok_and(|bytes| bytes <= limits.memory_bytes)
+        && read("cpu.max").trim() == cpu
+    {
         return Ok(());
     }
     Err(Error::Runtime(

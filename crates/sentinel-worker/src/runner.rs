@@ -49,7 +49,7 @@ use sentinel_protocol::agent::{HOST_NAME, HOSTS, container_args};
 
 use crate::{
     Error, Result,
-    memory::Relief,
+    memory::{self, Relief},
     microvm::net,
     podman::{self, LABEL_WORKER, Limits, Network},
     process,
@@ -304,7 +304,6 @@ impl Plan {
             text(&mut args, label);
         }
         args.extend(limits.cgroup_arguments());
-        args.push(limits.memory_high_argument());
         for (flag, value) in [
             ("--pids-limit", limits.pids.to_string()),
             ("--network", network_argument(network)),
@@ -454,7 +453,10 @@ impl Plan {
             let (pid, layer) = self.inspect(&store)?;
             self.confine(pid, cancel)?;
             let relief = podman::cgroup_of(pid)
-                .map(|cgroup| Relief::start(&cgroup, self.memory_bytes))
+                .map(|cgroup| match memory::bound(&cgroup, self.memory_bytes) {
+                    Some(found) => Err(Error::Preparation(found)),
+                    None => Ok(Relief::start(&cgroup, self.memory_bytes)?),
+                })
                 .transpose()?;
             Ok((pid, layer, relief))
         });
