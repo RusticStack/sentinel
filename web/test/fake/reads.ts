@@ -203,8 +203,10 @@ function summaries(state: World): RepositorySummary[] {
           const medians = days.flatMap(({ day_ms, median_ms }) => (day_ms >= today - from * DAY && day_ms < today - to * DAY && median_ms !== null ? [median_ms] : []));
           return medians.length ? median(medians) : null;
         };
+        // The controller takes the worst of the pushes and the schedule; here the newest push will do.
+        const judged = main.findLast((run) => run.trigger !== "schedule" && run.trigger !== "manual") ?? main.at(-1);
         return {
-          ...{ id, repository: { tenant, name }, branch: all.length ? "main" : null, pipeline: main.at(-1)?.pipeline ?? null, state: (main.at(-1)?.state as Outcome) ?? null },
+          ...{ id, repository: { tenant, name }, branch: all.length ? "main" : null, pipeline: main.at(-1)?.pipeline ?? null, state: (judged?.state as Outcome) ?? null, instead: null, by: judged ? { run: judged.id, trigger: judged.trigger === "schedule" || judged.trigger === "manual" ? judged.trigger : "push" } : null },
           last_run_ms: all.at(-1)?.created_ms ?? null,
           usual_ms: passed.length < 3 ? null : median(passed.slice(-20)),
           results: main.slice(-60).map((run) => [run.state as Outcome, took(run)]),
@@ -250,9 +252,9 @@ export function read(state: World, books: Office, { method, parts, query, body, 
     const wanted = (query.get("q") ?? "").toLowerCase();
     const found = every.filter(({ repository: { tenant, name } }) => (!query.has("tenant") || tenant === query.get("tenant")) && `${tenant}/${name}`.toLowerCase().includes(wanted));
     const byStanding = query.get("order") === "standing";
-    const rank = ({ state }: RepositorySummary) => (state === null ? 2 : ["failed", "timed_out", "infra_failed"].includes(state) ? 0 : 1);
+    const rank = ({ state, instead }: RepositorySummary) => (state === null ? (instead ? 2 : 3) : ["failed", "timed_out", "infra_failed"].includes(state) ? 0 : 1);
     if (byStanding) found.sort((a, b) => rank(a) - rank(b));
-    const count = (of: RepositorySummary[]) => ({ failing: of.filter((each) => rank(each) === 0).length, not_failing: of.filter((each) => rank(each) === 1).length, none: of.filter((each) => rank(each) === 2).length, unread: 0 });
+    const count = (of: RepositorySummary[]) => ({ failing: of.filter((each) => rank(each) === 0).length, not_failing: of.filter((each) => rank(each) === 1).length, unnamed: of.filter((each) => rank(each) === 2).length, none: of.filter((each) => rank(each) === 3).length, unread: 0 });
     // The controller's marks where a repository stands; here the number of those before it will do.
     const from = Number(query.get("after") ?? 0);
     const to = from + Math.min(500, Number(query.get("limit") ?? 12));
@@ -266,7 +268,7 @@ export function read(state: World, books: Office, { method, parts, query, body, 
   if (area === "repositories" && a && !b) {
     const [slug, held] = Object.entries(state.repositories).flatMap(([slug, all]) => all.map((each) => [slug, each] as const)).find(([, { id }]) => id === a) ?? [];
     if (!slug || !held) return no(404, "not_found", "not found");
-    const none: RepositorySummary = { id: held.id, repository: { tenant: slug, name: held.name }, branch: null, pipeline: null, state: null, last_run_ms: null, usual_ms: null, results: [], days: [], change_ms: null, unstarted: null };
+    const none: RepositorySummary = { id: held.id, repository: { tenant: slug, name: held.name }, branch: null, pipeline: null, state: null, instead: null, by: null, last_run_ms: null, usual_ms: null, results: [], days: [], change_ms: null, unstarted: null };
     return ok(summaries(state).find(({ id }) => id === a) ?? none);
   }
   if (area === "runs" && a === "histogram") {

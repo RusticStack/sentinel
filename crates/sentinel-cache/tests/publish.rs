@@ -1,5 +1,5 @@
 use std::{
-    fs,
+    assert_matches, fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
     time::{Duration, Instant},
@@ -223,8 +223,9 @@ fn a_reader_never_sees_a_torn_current() {
                 if let Some(name) = current_gen(&entry) {
                     let dir = entry.join(&name);
                     assert!(dir.is_dir(), "current named {name} but it is absent");
-                    assert!(
-                        matches!(sentinel_cache::manifest::read(&dir), Outcome::Hit(_)),
+                    assert_matches!(
+                        sentinel_cache::manifest::read(&dir),
+                        Outcome::Hit(_),
                         "current named {name} before its manifest was sealed"
                     );
                 }
@@ -251,18 +252,18 @@ fn a_live_writer_lock_makes_a_commit_busy() {
     let a = attached(scope, vec![target(view)]);
     let entry = entry_of(&root, &a);
 
-    let held = WriteLock::acquire(&entry, "other-writer").unwrap().unwrap();
+    let held = WriteLock::acquire(&entry).unwrap().unwrap();
     let out = commit(&root, &a, 1_000).unwrap();
     assert_eq!(out, Published::Skipped(SkipReason::Busy));
     assert!(current_gen(&entry).is_none());
     drop(held);
 
     let out = commit(&root, &a, 1_000).unwrap();
-    assert!(matches!(out, Published::Sealed { .. }));
+    assert_matches!(out, Published::Sealed { .. });
 }
 
 #[test]
-fn a_stale_writer_lock_is_reaped_in_place() {
+fn a_writer_that_died_a_moment_ago_keeps_nobody_out_and_leaves_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");
     let view = tmp.path().join("view");
@@ -272,14 +273,19 @@ fn a_stale_writer_lock_is_reaped_in_place() {
     let entry = entry_of(&root, &a);
 
     let writing = entry.join(scope::WRITING_NAME);
-    fs::create_dir_all(&writing).unwrap();
+    let dead = writing.join("gen-1-00000001");
+    fs::create_dir_all(dead.join("payload")).unwrap();
+    fs::write(writing.join("transfer"), b"goes on").unwrap();
+    // As writers of before named their end, half an hour ahead.
+    let ahead = UnixMillis::now().0 + 30 * 60 * 1000;
     fs::write(
         writing.join(sentinel_cache::lease::WRITE_LOCK_NAME),
-        b"1 dead",
+        format!("{ahead} dead"),
     )
     .unwrap();
     let out = commit(&root, &a, 1_000).unwrap();
-    assert!(matches!(out, Published::Sealed { .. }));
+    assert_matches!(out, Published::Sealed { .. });
+    assert!(!dead.exists() && writing.join("transfer").exists());
 }
 
 #[test]
@@ -450,7 +456,7 @@ fn a_pull_request_scope_stays_in_pull_request() {
     let a = attached(scope, vec![target(view)]);
 
     let out = commit_inner(&root, &a, Trust::PullRequest, 1_000).unwrap();
-    assert!(matches!(out, Published::Sealed { .. }));
+    assert_matches!(out, Published::Sealed { .. });
     let entry = entry_of(&root, &a);
     assert!(entry.exists());
     let mut protected = a.scope.clone();
@@ -468,7 +474,7 @@ fn a_trust_mismatch_is_a_typed_refusal() {
     let scope = test_scope(Trust::PullRequest);
     let a = attached(scope, vec![target(view)]);
     let err = commit_inner(&root, &a, Trust::Protected, 1_000).unwrap_err();
-    assert!(matches!(err, PublishError::TrustMismatch));
+    assert_matches!(err, PublishError::TrustMismatch);
     assert!(!entry_of(&root, &a).exists());
 }
 
@@ -720,8 +726,9 @@ fn publish_refuses_a_generation_over_a_small_configured_budget() {
         deadline(),
         &never(),
     );
-    assert!(
-        matches!(out, Err(PublishError::TooLarge)),
+    assert_matches!(
+        out,
+        Err(PublishError::TooLarge),
         "a generation over one quarter of the configured budget must be refused, got {out:?}"
     );
     assert!(current_gen(&entry_of(&root, &a)).is_none());
@@ -740,8 +747,9 @@ fn default_budget_refuses_a_generation_over_the_byte_cap() {
     let a = attached(test_scope(Trust::Protected), vec![target(view)]);
     let started = Instant::now();
     let out = commit(&root, &a, 1_000);
-    assert!(
-        matches!(out, Err(PublishError::TooLarge)),
+    assert_matches!(
+        out,
+        Err(PublishError::TooLarge),
         "over the cap must be refused, got {out:?}"
     );
     assert!(
@@ -785,13 +793,15 @@ fn publish_one_sparse(budget: u64, logical: u64) -> Result<Published, PublishErr
 fn the_generation_cap_is_inclusive_at_the_minimum_budget() {
     const FLOOR: u64 = 64 << 20;
     let at_cap = publish_one_sparse(FLOOR, FLOOR / 4);
-    assert!(
-        matches!(at_cap, Ok(Published::Sealed { .. })),
+    assert_matches!(
+        at_cap,
+        Ok(Published::Sealed { .. }),
         "a generation of exactly a quarter of the budget is published, got {at_cap:?}"
     );
     let over = publish_one_sparse(FLOOR, FLOOR / 4 + 1);
-    assert!(
-        matches!(over, Err(PublishError::TooLarge)),
+    assert_matches!(
+        over,
+        Err(PublishError::TooLarge),
         "one byte over is refused, got {over:?}"
     );
 }
@@ -801,18 +811,20 @@ fn the_generation_cap_is_inclusive_at_the_minimum_budget() {
 fn a_budget_under_four_bytes_caps_a_generation_at_nothing_without_failing_oddly() {
     for budget in 0..4 {
         let out = publish_one_sparse(budget, 1);
-        assert!(
-            matches!(out, Err(PublishError::TooLarge)),
+        assert_matches!(
+            out,
+            Err(PublishError::TooLarge),
             "budget {budget}: a one-byte generation is over a zero cap, got {out:?}"
         );
     }
     let out = publish_one_sparse(0, 0);
-    assert!(
-        matches!(out, Ok(Published::Sealed { .. })),
+    assert_matches!(
+        out,
+        Ok(Published::Sealed { .. }),
         "an empty file costs no bytes, so a zero cap still holds it, got {out:?}"
     );
     let out = publish_one_sparse(4, 1);
-    assert!(matches!(out, Ok(Published::Sealed { .. })), "got {out:?}");
+    assert_matches!(out, Ok(Published::Sealed { .. }));
 }
 
 #[test]
@@ -1004,7 +1016,7 @@ fn a_generation_that_cannot_be_read_is_replaced_by_the_next_publication() {
     assert_eq!(broken.outcome, Outcome::Miss(Miss::Invalid));
     put(&ws, "deps/lib", b"library");
     let out = commit(&root, &broken, 2_000).unwrap();
-    assert!(matches!(out, Published::Sealed { .. }), "{out:?}");
+    assert_matches!(out, Published::Sealed { .. });
     let healed = restored_in(scope.clone(), &root, &ws, &["deps"], "deps-heal");
     assert!(healed.outcome.is_hit(), "{:?}", healed.outcome);
 }

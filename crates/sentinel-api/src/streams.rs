@@ -739,6 +739,11 @@ impl Server {
                 self.next_look = self
                     .next_look
                     .max(Instant::now() + self.tune.rest.max(now.elapsed()));
+            } else {
+                self.gather();
+                if !self.access {
+                    self.tell(now);
+                }
             }
             self.send(now);
         }
@@ -752,7 +757,7 @@ impl Server {
         }
         let mut until = self.vet_due().max(self.next_look);
         let (mut pending, mut tails, mut blocked) = (self.again || self.access, false, false);
-        let mut listening = false;
+        let (mut listening, mut untold) = (false, false);
         let now = Instant::now();
         for stream in self.streams.values() {
             until = until.min(stream.due(&self.tune));
@@ -765,11 +770,15 @@ impl Server {
                 // Until its next event may go out a stream need not hear of changes: a burst wakes this thread once a
                 // second when everybody who may know of it was just told.
                 Subject::Lists(lists) if lists.next > now => {
-                    until = until.min(lists.next.max(self.next_look));
+                    until = until.min(if self.access {
+                        lists.next.max(self.next_look)
+                    } else {
+                        lists.next
+                    });
                 }
                 Subject::Lists(lists) => {
                     listening = true;
-                    pending |= lists.owed != 0 && stream.idle();
+                    untold |= lists.owed != 0 && stream.idle();
                 }
                 Subject::Run { .. } | Subject::Expired { .. } => {}
             }
@@ -778,7 +787,6 @@ impl Server {
         // nothing is armed, so a burst of commits makes one wake and one look.
         pending = pending
             || (self.follows() && moved(self.store.changes(), self.commits))
-            || (listening && moved(self.store.touched().changes(), self.touches))
             || (tails && {
                 let appends = self.logs.changes().arm();
                 self.streams.values().any(|s| {
@@ -788,6 +796,13 @@ impl Server {
             });
         if pending {
             until = until.min(self.next_look);
+        }
+        // Not put off until the next look: somebody else's change began that rest, and a reader could tell by the delay of
+        // their own that others are at work.
+        if !self.access
+            && (untold || (listening && moved(self.store.touched().changes(), self.touches)))
+        {
+            until = now;
         }
         let left = until.saturating_duration_since(Instant::now());
         (Some(nap(left)), blocked)
@@ -1402,6 +1417,26 @@ mod tests {
             client
         }
 
+        /// The client's end of a stream of the lists.
+        fn open_lists(&self) -> TcpStream {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let principal = Principal::new(self.user, P::READ, None, None);
+            let open = Opening {
+                _seat: self.streams.admit(self.user, None).unwrap(),
+                who: Presented::of(Some(&self.secret), None).unwrap(),
+                scope: Scopes::RUNS_READ,
+                subject: Subject::Lists(Lists::open(&self.store, principal, None, None).unwrap()),
+            };
+            let connection = Detached {
+                socket: listener.accept().unwrap().0,
+                head: b"HEAD\n".to_vec(),
+                chunked: false,
+            };
+            self.streams.adopt(open, connection);
+            client
+        }
+
         fn end_attempt(&self) {
             let attempt = self.log.2;
             self.store
@@ -1482,6 +1517,40 @@ mod tests {
         eventually("the closed stream is still held", || {
             hub.streams.held() == 0
         });
+    }
+
+    #[test]
+    fn a_change_is_told_as_soon_after_somebody_elses_as_after_none() {
+        let tune = Tune {
+            rest: Duration::from_secs(3),
+            ..Tune::DEFAULT
+        };
+        let hub = Hub::new(tune);
+        let foreign = RepoId::new();
+        hub.store
+            .writer()
+            .write(move |tx| {
+                let (other, now) = (TenantId::new(), UnixMillis::now());
+                jobs::insert_tenant(tx, other, "other", now)?;
+                jobs::insert_repo(tx, other, foreign, "app", now)
+            })
+            .unwrap();
+        let change = |repo: RepoId| {
+            let sql = "UPDATE repos SET default_branch = 'main' WHERE id = ?1";
+            let write =
+                move |tx: &rusqlite::Transaction<'_>| Ok(tx.execute(sql, [repo.as_bytes()])?);
+            assert_eq!(hub.store.writer().write(write).unwrap(), 1);
+        };
+        let mut client = hub.open_lists();
+        read_until(&mut client, &["live"]);
+        std::thread::sleep(tune.rest + Duration::from_millis(200));
+        change(foreign);
+        std::thread::sleep(Duration::from_millis(200));
+        let begun = Instant::now();
+        change(hub.repo);
+        let text = read_until(&mut client, &["\n\n"]);
+        assert!(text.contains("repositories"), "{text}");
+        assert!(begun.elapsed() < tune.rest / 2, "{:?}", begun.elapsed());
     }
 
     #[test]

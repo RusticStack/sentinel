@@ -1,4 +1,5 @@
 use std::{
+    assert_matches,
     process::Command,
     sync::{Arc, Barrier},
     thread,
@@ -91,10 +92,10 @@ fn duplicate_requests_execute_once_and_replay_the_same_run() {
         .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))?))
         .unwrap();
     assert_eq!(count, 1);
-    assert!(matches!(
+    assert_matches!(
         dispatch(&store, tenant, repo, "dispatch-1", b"{\"sha\":\"b\"}", 1002),
         Err(Error::Conflict)
-    ));
+    );
     let count: i64 = store
         .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))?))
         .unwrap();
@@ -184,7 +185,7 @@ fn failed_transaction_leaves_no_partial_rows() {
         );
         runs::create_run(tx, tenant, foreign_repo, run, &s, UnixMillis(5))
     });
-    assert!(matches!(result, Err(Error::NotFound)));
+    assert_matches!(result, Err(Error::NotFound));
     store
         .read(|c| {
             let keys: i64 =

@@ -1,5 +1,6 @@
 "use client";
 import { type ClipboardEvent, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref, useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react";
+import { CopyButton } from "@/components/run/copy-button";
 import type { LogTimes } from "@/components/shell/cookies";
 import { StateGlyph } from "@/components/state";
 import { ChevronRightIcon } from "@/components/ui/icons";
@@ -17,6 +18,8 @@ export interface LogViewProps {
   store: LogStore;
   label: string;
   steps: LogStep[];
+  /** The address of a step, by its id. */
+  stepAddress: (step: string) => string;
   /** The step that runs. */
   running: number | null;
   /** The line of the whole log that the failure is about. */
@@ -45,7 +48,7 @@ const useLayout = typeof window === "undefined" ? useEffect : useLayoutEffect;
 const PADDING = 24;
 
 /** The lines. Only those near the screen exist, in the order they are read in, so that marking text works as anywhere. */
-export function LogView({ opens, nonce, store, label, steps, running, error, wrap, times, since, needle, foot, ref }: LogViewProps) {
+export function LogView({ opens, nonce, store, label, steps, stepAddress, running, error, wrap, times, since, needle, foot, ref }: LogViewProps) {
   const port = useRef<HTMLDivElement | null>(null);
   const probe = useRef<HTMLSpanElement>(null);
   const version = useSyncExternalStore(store.subscribe, store.version, store.version);
@@ -154,7 +157,7 @@ export function LogView({ opens, nonce, store, label, steps, running, error, wra
       onMouseDown={(event) => event.shiftKey && (event.target as Element).closest(".log-number") && event.preventDefault()}
       onCopy={copyMarked}
       style={{ "--number": `calc(${digits}ch + 1.25rem)`, "--time": times === "clock" ? "10ch" : "7ch" } as CSSProperties}
-      className="log-port @container relative min-h-0 min-w-0 flex-1 overflow-auto overscroll-contain bg-well font-mono text-xs leading-5 text-log [font-size-adjust:ch-width_0.6] -outline-offset-2! [overflow-anchor:none]"
+      className="log-port @container relative min-h-0 min-w-0 flex-1 overflow-auto overscroll-contain bg-well font-mono text-xs leading-5 text-log [font-size-adjust:ch-width_0.6] [overflow-anchor:none]"
     >
       <div aria-hidden="true" className="flex h-0 overflow-hidden">
         <span className="w-(--number) shrink-0" />
@@ -166,7 +169,7 @@ export function LogView({ opens, nonce, store, label, steps, running, error, wra
       <div className={wrap ? "w-full" : "w-max min-w-full"}>
         {parts.map(({ section, from: first, to: last }) => (
           <div key={section.step} style={served ? { minHeight: section.height } : { height: section.height }}>
-            <Head section={section} step={steps.find(({ index }) => index === section.step)} running={section.step === running} store={store} />
+            <Head section={section} step={steps.find(({ index }) => index === section.step)} running={section.step === running} store={store} address={stepAddress} />
             {section.open ? (
               <div className="log-lines" style={{ paddingTop: doc.topOf(section, first) - section.top - HEAD }}>
                 {rows(section, first, last)}
@@ -204,7 +207,7 @@ export function LogView({ opens, nonce, store, label, steps, running, error, wra
 }
 
 /** Stays at the top while its lines pass under it. */
-function Head({ section, step, running, store }: { section: Section; step: LogStep | undefined; running: boolean; store: LogStore }) {
+function Head({ section, step, running, store, address }: { section: Section; step: LogStep | undefined; running: boolean; store: LogStore; address: (step: string) => string }) {
   const wrote = linesOf(store.points, section.step);
   const held = section.begun && (section.ended || section.tail) && section.window ? section.window.lines.filter(isOutput) : null;
   const lines = held ? (held.length ? held.at(-1)!.number - held[0]!.number + 1 : 0) : null;
@@ -216,14 +219,8 @@ function Head({ section, step, running, store }: { section: Section; step: LogSt
   // Whether it passed is known only when the attempt has reported.
   const known = step?.outcome !== undefined || running;
   return (
-    <button
-      type="button"
-      aria-expanded={section.open}
-      disabled={nothing}
-      onClick={() => store.toggle(section.step)}
-      style={{ height: HEAD }}
-      className="log-head group sticky top-0 left-0 z-10 flex w-[100cqw] items-center gap-2 border-b bg-background px-(--gutter) text-left font-sans text-xs -outline-offset-2! transition-colors enabled:hover:bg-muted"
-    >
+    <div style={{ height: HEAD }} className="log-head group sticky top-0 left-0 z-10 w-[100cqw] border-b bg-background font-sans">
+    <button type="button" aria-expanded={section.open} disabled={nothing} onClick={() => store.toggle(section.step)} className="flex size-full items-center gap-2 px-(--gutter) text-left text-xs -outline-offset-2! transition-colors enabled:hover:bg-muted">
       <ChevronRightIcon className={cn("-ml-1 size-3.5 shrink-0 text-faint", section.open ? "rotate-90" : "", nothing ? "invisible" : "")} />
       <span className="flex w-3 shrink-0 justify-center">{known && state ? <StateGlyph state={state} size={12} label={stateLabel(state, step?.allowed)} /> : <span className="size-1 rounded-full bg-trace" />}</span>
       <span className={cn("min-w-0 truncate font-medium", state && ["failed", "timed-out"].includes(lookOf(state)) ? TONE[lookOf(state)] : nothing ? "text-muted-foreground" : "text-foreground")}>{step?.id ?? `Step ${section.step + 1}`}</span>
@@ -232,6 +229,12 @@ function Head({ section, step, running, store }: { section: Section; step: LogSt
       <span className="ml-auto shrink-0 text-faint">{said}</span>
       <span className="w-12 shrink-0 text-right text-muted-foreground">{step?.duration_ns === undefined ? "" : clock(step.duration_ns / 1e6)}</span>
     </button>
+    {step && !nothing ? (
+      <CopyButton variant="ghost" size="sm" text={async () => location.origin + address(step.id)} className="absolute top-1 right-[calc(var(--gutter)+11rem)] h-7! bg-muted text-xs opacity-0 group-hover:opacity-100 focus-visible:opacity-100 max-md:hidden">
+        Copy link<span className="sr-only"> to the step {step.id}</span>
+      </CopyButton>
+    ) : null}
+    </div>
   );
 }
 

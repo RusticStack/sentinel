@@ -5,9 +5,12 @@ export const runHref = (run: string) => `/runs/${run}` as Route;
 /** What there is about a run beside its jobs' logs. */
 export const summaryHref = (run: string) => `/runs/${run}/summary` as Route;
 
+/** The part of a job's address that names a step. */
+export const stepHash = (step: string) => `#step-${encodeURIComponent(step)}`;
+
 /** A job with its log: its newest attempt, or the one that is named. `lines` are counted from 1 in the whole log. */
-export function jobHref(run: string, job: string, { attempt, lines }: { attempt?: string | null; lines?: readonly [first: number, last: number] } = {}): Route {
-  const hash = lines ? `#${lines[0]}${lines[1] === lines[0] ? "" : `-${lines[1]}`}` : "";
+export function jobHref(run: string, job: string, { attempt, lines, step }: { attempt?: string | null; lines?: readonly [first: number, last: number]; step?: string } = {}): Route {
+  const hash = step !== undefined ? stepHash(step) : lines ? `#${lines[0]}${lines[1] === lines[0] ? "" : `-${lines[1]}`}` : "";
   return `/runs/${run}/jobs/${job}${attempt ? `?attempt=${attempt}` : ""}${hash}` as Route;
 }
 
@@ -29,6 +32,8 @@ export function logHref(run: string, attempt: string, spot?: LogSpot): Route {
 
 /** The whole log as text: a file, or `raw` to read in the browser. */
 export const logTextHref = (run: string, attempt: string, raw = false) => `/runs/${run}/attempts/${attempt}/log${raw ? "?raw" : ""}`;
+/** The logs of all jobs, as one file. */
+export const runTextHref = (run: string) => `/runs/${run}/log`;
 
 export interface RunsFilter {
   /** `organization/repository`. */

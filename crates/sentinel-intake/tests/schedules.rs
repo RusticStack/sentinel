@@ -4,6 +4,7 @@
 mod registry;
 
 use std::{
+    assert_matches,
     collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
@@ -122,16 +123,20 @@ impl Lister for Tips {
         panic!("a schedule asks for one ref, never a listing")
     }
 
-    fn tip(
-        &self,
-        request: &TipRequest<'_>,
-    ) -> Result<Option<sentinel_git::RefTip>, sentinel_git::Error> {
+    fn tip(&self, request: &TipRequest<'_>) -> Result<sentinel_git::Asked, sentinel_git::Error> {
         assert_eq!(request.ref_name, MAIN);
-        Ok(Some(sentinel_git::RefTip {
-            name: request.ref_name.to_owned(),
-            oid: self.0.lock().unwrap().clone(),
-            peeled: None,
-        }))
+        Ok(sentinel_git::Asked {
+            tip: Some(sentinel_git::RefTip {
+                name: request.ref_name.to_owned(),
+                oid: self.0.lock().unwrap().clone(),
+                peeled: None,
+            }),
+            default: Some("trunk".into()),
+        })
+    }
+
+    fn head(&self, _: &ListRequest<'_>) -> Result<Option<String>, sentinel_git::Error> {
+        panic!("the ref's answer has it")
     }
 }
 
@@ -309,6 +314,10 @@ fn each_occurrence_pins_the_commit_its_ref_held_then() {
     else {
         panic!("the first occurrence dispatches");
     };
+    let named = f
+        .store
+        .read(|c| sentinel_store::forge_repos::default_branch(c, f.repo));
+    assert_eq!(named.unwrap().as_deref(), Some("trunk"));
     // The first run finishes, so the schedule's default skip policy has nothing to stand aside for.
     cancel(&f, run);
 
@@ -317,12 +326,12 @@ fn each_occurrence_pins_the_commit_its_ref_held_then() {
     let claims = claim(&f, B);
     assert_eq!(claims.len(), 1);
     assert_eq!(claims[0].at_ms, B);
-    assert!(matches!(
+    assert_matches!(
         resolver
             .resolve_scheduled(&claims[0], UnixMillis(B))
             .unwrap(),
         sentinel_intake::Outcome::Dispatched { .. }
-    ));
+    );
 
     assert_eq!(
         runs(&f),
@@ -334,8 +343,8 @@ fn each_occurrence_pins_the_commit_its_ref_held_then() {
     assert_eq!(
         occurrences(&f),
         vec![
-            (A, State::Dispatched as i64, None),
-            (B, State::Dispatched as i64, None)
+            (A, State::Dispatched as i64, Some("complete".into())),
+            (B, State::Dispatched as i64, Some("complete".into()))
         ]
     );
 }
@@ -350,7 +359,7 @@ fn a_pipeline_that_does_not_accept_a_scheduled_run_is_recorded_as_such() {
     pipelines.set(&sha, "[push]");
     let resolver = resolver(&f, pipelines, tips);
     let claims = claim(&f, A);
-    assert!(matches!(
+    assert_matches!(
         resolver
             .resolve_scheduled(&claims[0], UnixMillis(A))
             .unwrap(),
@@ -358,7 +367,7 @@ fn a_pipeline_that_does_not_accept_a_scheduled_run_is_recorded_as_such() {
             reason: "no_trigger",
             ..
         }
-    ));
+    );
     assert_eq!(
         occurrences(&f),
         vec![(A, State::Failed as i64, Some("no_trigger".into()))]
@@ -373,6 +382,47 @@ fn a_pipeline_that_does_not_accept_a_scheduled_run_is_recorded_as_such() {
 }
 
 #[test]
+fn an_occurrence_that_left_a_pipeline_out_does_not_say_it_is_complete() {
+    let f = fixture();
+    configure(&f);
+    let sha = "e".repeat(40);
+    let tips = Arc::new(Tips(Mutex::new(sha.clone())));
+    let pipelines = Arc::new(Pipelines(Mutex::new(HashMap::new())));
+    let text = format!(
+        "schema: 1
+on: [schedule]
+jobs:
+  build:
+    image: {IMAGE}
+    steps: [{{ id: s, run: 'true' }}]
+pipelines:
+  bench:
+    on: [schedule]
+    jobs:
+      build:
+        image: {IMAGE}
+        artifacts: [{{ name: out, paths: [out], class: nowhere }}]
+        steps: [{{ id: s, run: 'true' }}]
+"
+    );
+    pipelines.0.lock().unwrap().insert(sha, text);
+    let resolver = resolver(&f, pipelines, tips);
+    let claims = claim(&f, A);
+    let outcome = resolver
+        .resolve_scheduled(&claims[0], UnixMillis(A))
+        .unwrap();
+    assert_matches!(
+        outcome,
+        sentinel_intake::Outcome::Dispatched {
+            refused: Some(_),
+            ..
+        }
+    );
+    assert_eq!(occurrences(&f), vec![(A, State::Dispatched as i64, None)]);
+    assert_eq!(runs(&f).len(), 1);
+}
+
+#[test]
 fn a_missing_pipeline_or_ref_is_recorded_against_the_occurrence() {
     let f = fixture();
     configure(&f);
@@ -381,7 +431,7 @@ fn a_missing_pipeline_or_ref_is_recorded_against_the_occurrence() {
     let pipelines = Arc::new(Pipelines(Mutex::new(HashMap::new())));
     let resolver = resolver(&f, pipelines, tips);
     let claims = claim(&f, A);
-    assert!(matches!(
+    assert_matches!(
         resolver
             .resolve_scheduled(&claims[0], UnixMillis(A))
             .unwrap(),
@@ -389,7 +439,7 @@ fn a_missing_pipeline_or_ref_is_recorded_against_the_occurrence() {
             reason: "no_pipeline",
             ..
         }
-    ));
+    );
     assert_eq!(
         occurrences(&f),
         vec![(A, State::Failed as i64, Some("no_pipeline".into()))]
@@ -517,14 +567,15 @@ impl Lister for Outage {
         self.1.refs(request)
     }
 
-    fn tip(
-        &self,
-        request: &TipRequest<'_>,
-    ) -> Result<Option<sentinel_git::RefTip>, sentinel_git::Error> {
+    fn tip(&self, request: &TipRequest<'_>) -> Result<sentinel_git::Asked, sentinel_git::Error> {
         if self.0.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(sentinel_git::Error::Timeout("git ls-remote"));
         }
         self.1.tip(request)
+    }
+
+    fn head(&self, request: &ListRequest<'_>) -> Result<Option<String>, sentinel_git::Error> {
+        self.1.head(request)
     }
 }
 
@@ -544,15 +595,12 @@ fn an_occurrence_outlives_a_short_outage_and_gives_up_after_a_long_one() {
             let outcome = resolver
                 .resolve_scheduled(&claimed, UnixMillis(now))
                 .unwrap();
-            assert!(
-                matches!(
-                    outcome,
-                    sentinel_intake::Outcome::Retried {
-                        reason: "source_unreachable",
-                        ..
-                    }
-                ),
-                "{outcome:?}"
+            assert_matches!(
+                outcome,
+                sentinel_intake::Outcome::Retried {
+                    reason: "source_unreachable",
+                    ..
+                }
             );
             // Only the outstanding occurrence: a newer one would take its place.
             now += schedule::CLAIM_TTL_MS;
@@ -573,11 +621,11 @@ fn an_occurrence_outlives_a_short_outage_and_gives_up_after_a_long_one() {
             .resolve_scheduled(&claimed, UnixMillis(now))
             .unwrap();
         if recovers {
-            assert!(
-                matches!(outcome, sentinel_intake::Outcome::Dispatched { .. }),
-                "{outcome:?}"
+            assert_matches!(outcome, sentinel_intake::Outcome::Dispatched { .. });
+            assert_eq!(
+                occurrences(&f),
+                vec![(A, State::Dispatched as i64, Some("complete".into()))]
             );
-            assert_eq!(occurrences(&f), vec![(A, State::Dispatched as i64, None)]);
         } else {
             assert_eq!(
                 occurrences(&f),

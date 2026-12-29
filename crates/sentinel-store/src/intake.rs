@@ -378,10 +378,7 @@ pub fn describe(
         ])?;
     }
     if let Some(branch) = said.default_branch {
-        tx.prepare_cached(
-            "UPDATE repos SET default_branch = ?2 WHERE id = ?1 AND default_branch IS NOT ?2",
-        )?
-        .execute(params![repo.as_bytes(), branch])?;
+        crate::forge_repos::set_default_branch(tx, repo, Some(branch))?;
     }
     Ok(())
 }
@@ -509,12 +506,15 @@ pub fn merge_for(conn: &Connection, delivery: DeliveryId) -> Result<Option<Merge
     row.map(decode_merge).transpose()
 }
 
-/// What a merge group's recorded deliveries say about one of them, in one
-/// statement: the run the group produced (one group produces one run, so this is
-/// both the answer to a redelivery and the run a destroyed action cancels),
-/// whether a delivery accepted before it is still waiting (this one is its
-/// duplicate, whoever reaches the lane first), and whether the group has already
-/// gone away without a run — a destroyed or merged action settles any delivery of
+/// What a merge group's recorded deliveries say about one of them. A group is its commit
+/// on its queue branch: a pull request queued again on the same base gets the same branch
+/// name, and only the commit differs. So a `destroyed` that arrives after the next group's
+/// request still means the group it names.
+///
+/// It says the run the group produced (one group produces one run, so this is both the
+/// answer to a redelivery and the run a destroyed action cancels), whether a delivery
+/// accepted before it is still waiting (this one is its duplicate, whoever reaches the
+/// lane first), and whether the group has already gone away without a run — a destroyed or merged action settles any delivery of
 /// it that arrives afterwards.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MergeGroupState {
@@ -527,19 +527,19 @@ pub fn merge_group_state(
     conn: &Connection,
     delivery: &Delivery,
     head_ref: &str,
-    base_sha: &str,
+    head_sha: &str,
 ) -> Result<MergeGroupState> {
     let (tenant, repo, id) = (delivery.tenant, delivery.repo, delivery.id);
     let run: Option<[u8; 16]> = conn
         .prepare_cached(
             "SELECT d.run_id FROM webhook_deliveries d
              JOIN merge_deliveries m ON m.delivery_id = d.id
-             WHERE d.tenant_id = ?1 AND d.repo_id = ?2 AND m.head_ref = ?3 AND m.base_sha = ?4
+             WHERE d.tenant_id = ?1 AND d.repo_id = ?2 AND m.head_ref = ?3 AND m.head_sha = ?4
                AND d.state = 4
              ORDER BY d.received_ms DESC, d.id DESC LIMIT 1",
         )?
         .query_row(
-            params![tenant.as_bytes(), repo.as_bytes(), head_ref, base_sha],
+            params![tenant.as_bytes(), repo.as_bytes(), head_ref, head_sha],
             |r| r.get(0),
         )
         .optional()?;
@@ -549,12 +549,12 @@ pub fn merge_group_state(
                EXISTS(SELECT 1 FROM webhook_deliveries d
                       JOIN merge_deliveries m ON m.delivery_id = d.id
                       WHERE d.tenant_id = ?1 AND d.repo_id = ?2 AND m.head_ref = ?3
-                        AND m.base_sha = ?4 AND d.state IN (0, 1) AND d.id <> ?5
+                        AND m.head_sha = ?4 AND d.state IN (0, 1) AND d.id <> ?5
                         AND (d.received_ms < ?6 OR (d.received_ms = ?6 AND d.id < ?5))),
                EXISTS(SELECT 1 FROM webhook_deliveries d
                       JOIN merge_deliveries m ON m.delivery_id = d.id
                       WHERE d.tenant_id = ?1 AND d.repo_id = ?2 AND m.head_ref = ?3
-                        AND m.base_sha = ?4 AND d.id <> ?5 AND d.reason IN ('merge_group_destroyed',
+                        AND m.head_sha = ?4 AND d.id <> ?5 AND d.reason IN ('merge_group_destroyed',
                         'merge_group_merged'))",
         )?
         .query_row(
@@ -562,7 +562,7 @@ pub fn merge_group_state(
                 tenant.as_bytes(),
                 repo.as_bytes(),
                 head_ref,
-                base_sha,
+                head_sha,
                 id.as_bytes(),
                 delivery.received.0
             ],
@@ -589,17 +589,17 @@ pub fn destroy_merge_group(
     tx: &Transaction<'_>,
     delivery: &Delivery,
     head_ref: &str,
-    base_sha: &str,
+    head_sha: &str,
     now: UnixMillis,
 ) -> Result<&'static str> {
-    let state = merge_group_state(tx, delivery, head_ref, base_sha)?;
+    let state = merge_group_state(tx, delivery, head_ref, head_sha)?;
     if let Some(run) = state.run {
         crate::dispatch::cancel_run(tx, delivery.tenant, run, now)?;
     }
     let mut stmt = tx.prepare_cached(
         "SELECT d.id FROM webhook_deliveries d
          JOIN merge_deliveries m ON m.delivery_id = d.id
-         WHERE d.tenant_id = ?1 AND d.repo_id = ?2 AND m.head_ref = ?3 AND m.base_sha = ?4
+         WHERE d.tenant_id = ?1 AND d.repo_id = ?2 AND m.head_ref = ?3 AND m.head_sha = ?4
            AND d.state IN (0, 1) AND d.id <> ?5
          ORDER BY d.received_ms, d.id LIMIT 64",
     )?;
@@ -609,7 +609,7 @@ pub fn destroy_merge_group(
                 delivery.tenant.as_bytes(),
                 delivery.repo.as_bytes(),
                 head_ref,
-                base_sha,
+                head_sha,
                 delivery.id.as_bytes()
             ],
             |r| r.get::<_, [u8; 16]>(0),

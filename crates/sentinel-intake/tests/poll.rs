@@ -29,6 +29,8 @@ const IMAGE: &str = "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f
 
 struct FakeLister {
     answer: Mutex<Result<Vec<sentinel_git::RefTip>, String>>,
+    /// The default branch, and how often it was asked for alone.
+    head: Mutex<(Option<String>, u32)>,
 }
 
 impl FakeLister {
@@ -51,8 +53,8 @@ impl Lister for FakeLister {
     fn tip(
         &self,
         request: &sentinel_intake::poll::TipRequest<'_>,
-    ) -> Result<Option<sentinel_git::RefTip>, sentinel_git::Error> {
-        Ok(self
+    ) -> Result<sentinel_git::Asked, sentinel_git::Error> {
+        let tip = self
             .refs(&sentinel_intake::ListRequest {
                 dir: request.dir,
                 remote: request.remote,
@@ -61,7 +63,18 @@ impl Lister for FakeLister {
                 budget: request.budget,
             })?
             .into_iter()
-            .find(|t| t.name == request.ref_name))
+            .find(|t| t.name == request.ref_name);
+        let default = self.head.lock().unwrap().0.clone();
+        Ok(sentinel_git::Asked { tip, default })
+    }
+
+    fn head(
+        &self,
+        _: &sentinel_intake::ListRequest<'_>,
+    ) -> Result<Option<String>, sentinel_git::Error> {
+        let mut head = self.head.lock().unwrap();
+        head.1 += 1;
+        Ok(head.0.clone())
     }
 }
 
@@ -223,6 +236,7 @@ fn an_observed_push_becomes_a_delivery_and_dispatches_a_run() {
     let f = fixture();
     let lister = Arc::new(FakeLister {
         answer: Mutex::new(Ok(vec![tip(MAIN, &"a".repeat(40))])),
+        head: Mutex::default(),
     });
     let work = f.dir.path().join("poll-work");
     let poller = sentinel_intake::Poll::start(
@@ -256,6 +270,7 @@ fn an_observed_push_becomes_a_delivery_and_dispatches_a_run() {
         Arc::new(FakeFetch),
         Arc::new(FakeLister {
             answer: std::sync::Mutex::new(Ok(Vec::new())),
+            head: Mutex::default(),
         }),
         f.dir.path().join("intake-work"),
         resolve::Config::default(),
@@ -285,6 +300,7 @@ fn remote_failures_back_the_schedule_off_and_revocation_retires_it() {
     let f = fixture();
     let lister = Arc::new(FakeLister {
         answer: Mutex::new(Err("git ls-remote failed: unreachable".to_owned())),
+        head: Mutex::default(),
     });
     let poller = sentinel_intake::Poll::start(
         Arc::clone(&f.store),
@@ -327,6 +343,7 @@ fn a_binding_that_vanished_mid_schedule_drops_the_configuration() {
     let f = fixture();
     let lister = Arc::new(FakeLister {
         answer: Mutex::new(Ok(vec![tip(MAIN, &"a".repeat(40))])),
+        head: Mutex::default(),
     });
     let poller = sentinel_intake::Poll::start(
         Arc::clone(&f.store),
@@ -354,4 +371,48 @@ fn a_binding_that_vanished_mid_schedule_drops_the_configuration() {
     assert!(wait_for(5_000, || config(&f).is_none()));
     assert!(deliveries(&f).is_empty());
     drop(poller);
+}
+
+#[test]
+fn polling_learns_the_default_branch_once_a_day_and_at_once_when_it_is_renamed() {
+    let f = fixture();
+    let oid = "a".repeat(40);
+    let lister = Arc::new(FakeLister {
+        answer: Mutex::new(Ok(vec![tip(MAIN, &oid)])),
+        head: Mutex::new((Some("main".into()), 0)),
+    });
+    let _poller = sentinel_intake::Poll::start(
+        Arc::clone(&f.store),
+        Some(Arc::clone(&f.key)),
+        sentinel_github::apps::Apps::default(),
+        Arc::clone(&lister) as Arc<dyn Lister>,
+        f.dir.path().join("poll-work"),
+        lane_config(),
+        |_| {},
+    )
+    .unwrap();
+    configure(&f, &["refs/heads/*"]);
+    let named = || {
+        f.store
+            .read(|c| sentinel_store::forge_repos::default_branch(c, f.repo))
+            .unwrap()
+    };
+    assert!(wait_for(5_000, || named().as_deref() == Some("main")));
+
+    // Another branch is no news of the default one.
+    lister.set(vec![tip(MAIN, &oid), tip("refs/heads/beside", &oid)]);
+    due_now(&f);
+    assert!(wait_for(5_000, || deliveries(&f).len() == 1));
+    assert_eq!(lister.head.lock().unwrap().1, 1);
+
+    lister.head.lock().unwrap().0 = Some("trunk".into());
+    lister.set(vec![tip("refs/heads/trunk", &oid)]);
+    due_now(&f);
+    assert!(wait_for(5_000, || named().as_deref() == Some("trunk")));
+
+    // Its HEAD is no branch any more: nobody knows, and the old name is not kept.
+    lister.head.lock().unwrap().0 = None;
+    lister.set(vec![tip(MAIN, &oid)]);
+    due_now(&f);
+    assert!(wait_for(5_000, || named().is_none()));
 }

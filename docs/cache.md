@@ -92,7 +92,9 @@ The run's page and `sentinel cache show` list each cache of a job: whether it wa
 | `corrupt`, `unsealed` | It was damaged or incomplete, and is replaced |
 | `unavailable` | It could not be read or fetched in time |
 
-A cache is stored after the job has its verdict. A job that finds none while another one on the same worker is still storing the first waits for it, for at most 30 seconds.
+A cache is stored after the job has its verdict. A job that `needs` that one on the same worker waits until its caches are stored, at most 10 minutes for all of them together; then it starts with what was stored before, or without. Any other job that finds no cache while the first is still being stored waits too, but no longer than a quarter of the time the steps of the storing job took: past that the wait could cost more than the cache saves.
+
+If the worker stops while it stores a cache, that cache is not kept and the verdict stands. The same goes for a microVM job that leaves a process which cannot be ended: the job's page then says that its caches are not stored.
 
 A cache marked **costly** took longer to restore than it saved. That happens with many small files that install quickly: a `node_modules` beside an npm cache is often not worth it. Keep only the download cache then.
 

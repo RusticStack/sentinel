@@ -1,6 +1,7 @@
 mod support;
 
 use std::{
+    assert_matches,
     collections::HashMap,
     fs,
     io::Read,
@@ -421,14 +422,10 @@ fn cold_hydration_serves_the_job_and_installs_a_local_copy() {
             paths: attach::paths_digest(["vendor"]),
         },
     );
-    assert!(matches!(stored, Outcome::Hit(_)), "{stored:?}");
+    assert_matches!(stored, Outcome::Hit(_));
 
     let warm = hydrate(&root_b, &ws2, &scope, &NeverCalled);
-    assert!(
-        matches!(warm.outcome, Outcome::Hit(_)),
-        "{:?}",
-        warm.outcome
-    );
+    assert_matches!(warm.outcome, Outcome::Hit(_));
     assert_eq!(fs::read(ws2.join("vendor/lib")).unwrap(), b"payload-one");
     assert_eq!(fake.fetches.load(Ordering::SeqCst), 1);
     assert_eq!(fake.offers.load(Ordering::SeqCst), 1);
@@ -520,11 +517,7 @@ fn an_interrupted_transfer_resumes_from_its_partial() {
     assert!(partial > 0 && partial < total, "{partial} of {total}");
 
     let resumed = hydrate(&root_b, &ws, &scope, &fake);
-    assert!(
-        matches!(resumed.outcome, Outcome::Hit(_)),
-        "{:?}",
-        resumed.outcome
-    );
+    assert_matches!(resumed.outcome, Outcome::Hit(_));
     assert_eq!(resumed.stats.remote_from, Some(partial));
     let transfers = fake
         .transfers
@@ -1368,7 +1361,7 @@ fn a_tenant_eviction_takes_the_least_recently_served_first_and_only_its_own_repo
     served_ago(&kept_at(&store, &outsider), Duration::from_secs(7200));
 
     // Keep one entry's worth: the two that answered longest ago go, in that order.
-    let evicted = remote::evict_repos(&store, &[repo], 3000, 1000, UnixMillis::now().0);
+    let evicted = remote::evict_repos(&store, &[repo], 3000, 1000);
     assert!(evicted.complete, "{evicted:?}");
     assert_eq!(evicted.entries, 2, "{evicted:?}");
     assert_eq!(evicted.bytes, 6000);
@@ -1391,7 +1384,7 @@ fn a_tenant_eviction_takes_the_least_recently_served_first_and_only_its_own_repo
     let extra = tenant_scope(tenant, repo, "extra");
     receive(&store, &extra, &[5u8; 3000]);
     served_ago(&kept_at(&store, &extra), Duration::from_secs(30));
-    let partial = remote::evict_repos(&store, &[repo], 0, 1, UnixMillis::now().0);
+    let partial = remote::evict_repos(&store, &[repo], 0, 1);
     assert!(
         !partial.complete,
         "a walk that stopped at its bound does not pass for the whole tenant: {partial:?}"
@@ -1421,7 +1414,7 @@ fn a_tenant_eviction_never_removes_a_bundle_a_transfer_is_using() {
         remote::Receiving::begin(&store, &upload, remote::STORE_BUDGET_BYTES).unwrap();
     uploading.push(0, &stream[..1000]).unwrap();
 
-    let evicted = remote::evict_repos(&store, &[repo], 0, 1000, UnixMillis::now().0);
+    let evicted = remote::evict_repos(&store, &[repo], 0, 1000);
     assert_eq!(evicted.entries, 1, "{evicted:?}");
     assert!(!kept_at(&store, &other).exists());
     assert!(
@@ -1435,7 +1428,7 @@ fn a_tenant_eviction_never_removes_a_bundle_a_transfer_is_using() {
     );
     // Once the transfer has let go the entry is evictable again.
     drop(uploading);
-    let evicted = remote::evict_repos(&store, &[repo], 0, 1000, UnixMillis::now().0);
+    let evicted = remote::evict_repos(&store, &[repo], 0, 1000);
     assert_eq!(evicted.entries, 1, "{evicted:?}");
     assert!(!kept_at(&store, &in_use).exists());
 }

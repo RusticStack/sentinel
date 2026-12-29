@@ -40,6 +40,7 @@ Both services write to the journal: `journalctl -u sentinel-server`, `journalctl
 | `api_peer_refused` | Somebody who is neither on this machine nor in `trusted_proxies` tried to connect to the API; said once | Expected for a stranger; if your proxy gets no answer, add its address |
 | `diagnostic_loss` | The log itself was too slow and lines were dropped | |
 | `executor_unavailable` | A worker cannot run jobs; the reason follows. It tries again by itself | Usually Podman or cgroup v2 ([workers](workers.md)) |
+| `image_pull_failed` | A worker could not fetch an image. The line has Podman's whole error with the mirrors and proxies of that machine, which the run's page leaves out, and does not name the image | That machine's `registries.conf`, proxy and network |
 | `offer_refused_low_disk` | A worker has too little free space for a job | Free space on that machine |
 | `attempt_cleanup_failed` | A worker could not remove what a job left; it tries again every 30 seconds | If it repeats, look at that machine's Podman |
 

@@ -154,7 +154,7 @@ fn run(command: &mut Command) -> (bool, String) {
     let output = command.output().expect("spawn");
     (
         output.status.success(),
-        String::from_utf8_lossy(&output.stderr).to_string(),
+        String::from_utf8_lossy_owned(output.stderr),
     )
 }
 

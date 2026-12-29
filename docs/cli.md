@@ -6,7 +6,7 @@
 sentinel auth login --server https://ci.example.com
 sentinel context use acme
 sentinel run list --repo app
-sentinel log show att_… --follow
+sentinel log show run_…
 ```
 
 | Command | For |
@@ -71,13 +71,27 @@ Commands that run at the same time share one sign-in safely: one of them renews 
 | `run summary RUN` | The [summaries](pipeline-schema.md#summaries) its steps wrote, as Markdown. `--job NAME` for one job |
 | `wait RUN [--timeout DURATION]` | Follows a run to its end; also `run wait`. The [exit status](#exit-codes) says how it ended |
 | `run cancel RUN`, `job cancel JOB`, `job rerun JOB` | |
-| `log show ATTEMPT [--follow] [--step N]` | The log as the job wrote it |
+| `log show RUN` | [The log somebody comes for](#log-show): of a run that failed, the step that failed. `--job NAME` for another job, `--all` for all of them |
+| `log show ATTEMPT` | The whole log of one attempt; `--failed` for the step that failed |
 | `log search ATTEMPT --text TEXT` | Lines that contain the text, at most `--limit N` (100) |
 | `cache show ATTEMPT` | What the attempt restored and stored, and why not |
 | `queue [--limit N]` | Waiting jobs, oldest first, each with what it waits for: `test is waiting: no worker has the label arm64-large` |
 | `workers list`, `workers drain WORKER`, `workers undrain WORKER` | Draining is for platform administrators |
 
 `wait` costs one request every 25 seconds while nothing happens, and sees a change at once.
+
+#### log show
+
+A log is printed as the job wrote it, colour codes included, what went to standard error on standard error. Of a run it is that of the first job that failed; while the run goes on, of the job that has run the longest. A line on standard error says which job and step it is and names the attempt.
+
+| Option | |
+|---|---|
+| `--follow` | Goes on until the log or the step is complete, and waits for a job that has not started |
+| `--step STEP` | One step, by its `id` or its place from 0. The ids of an attempt that still runs are known only by its run: `log show RUN --job NAME --step ID` |
+| `--times` | The time of day in UTC before each line: when the controller had stored it. With `json` and `ndjson` it is `at_ms` |
+| `--all` | The last attempt of every job, those that failed first, each under a line with its name, and all on standard output. With `ndjson` each item has `job` and `attempt`; `json` is refused, because there is no bound |
+
+For a file without colour codes, with a heading for each step, choose Download all logs in the menu of the run's page.
 
 ### Artifacts
 

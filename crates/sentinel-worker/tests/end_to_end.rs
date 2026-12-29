@@ -7,7 +7,7 @@
 mod isolation;
 
 use std::{
-    fs,
+    assert_matches, fs,
     path::Path,
     process::Command,
     sync::{Arc, Mutex},
@@ -693,10 +693,7 @@ jobs:
             fat_summary.detail
         );
     }
-    assert!(matches!(
-        fat_summary.steps[0].outcome,
-        StepOutcome::Failed { .. }
-    ));
+    assert_matches!(fat_summary.steps[0].outcome, StepOutcome::Failed { .. });
     assert_eq!(fat_summary.steps[1].outcome, StepOutcome::NotRun);
     eventually_job(
         "slow timed out",

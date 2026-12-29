@@ -3,7 +3,7 @@
 mod support;
 
 use std::{
-    fs,
+    assert_matches, fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -468,7 +468,7 @@ fn the_tool_invalidates_inputs_inside_a_served_namespace() {
     assert_eq!(built, ["a.c", "b.c", "c.c"]);
     assert!(reused.is_empty());
     let out = commit(&root, &a1, 1_000);
-    assert!(matches!(out, Published::Sealed { files: 3, .. }), "{out:?}");
+    assert_matches!(out, Published::Sealed { files: 3, .. });
 
     let ws2 = workspace(&temp.path().join("ws2"));
     let a2 = restore_key(&root, &ws2, &d, s.clone(), "cc-normal-bbbb2222");
@@ -480,7 +480,7 @@ fn the_tool_invalidates_inputs_inside_a_served_namespace() {
     assert_eq!(reused, ["a.c", "c.c"], "unchanged inputs are not rebuilt");
     assert_eq!(built, ["b.c"], "the edited input is rebuilt");
     let out = commit(&root, &a2, 2_000);
-    assert!(matches!(out, Published::Sealed { files: 4, .. }), "{out:?}");
+    assert_matches!(out, Published::Sealed { files: 4, .. });
 
     let ws3 = workspace(&temp.path().join("ws3"));
     let a3 = restore_key(&root, &ws3, &d, s, "cc-normal-dddd4444");

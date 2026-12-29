@@ -1,4 +1,5 @@
 use std::{
+    assert_matches,
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
@@ -266,8 +267,9 @@ fn concurrent_clones_during_republishing_are_never_torn() {
                                 );
                             }
                         }
-                        Outcome::Miss(miss) => assert!(
-                            matches!(miss, Miss::Absent | Miss::Corrupt | Miss::Unavailable),
+                        Outcome::Miss(miss) => assert_matches!(
+                            miss,
+                            Miss::Absent | Miss::Corrupt | Miss::Unavailable,
                             "reader-{r} saw an unexpected miss: {miss:?}"
                         ),
                     }
@@ -417,10 +419,10 @@ fn eviction_during_active_use_never_undercuts_a_lease() {
         put(&view, "blob", &[7u8; 500]);
         let a = attached(s.clone(), dd, vec![target(view.clone())]);
         let first = commit(&root, &a, 1_000).unwrap();
-        assert!(matches!(first, Published::Sealed { .. }));
+        assert_matches!(first, Published::Sealed { .. });
         put(&view, "blob", &[9u8; 600]);
         let second = commit(&root, &a, 2_000).unwrap();
-        assert!(matches!(second, Published::Sealed { .. }));
+        assert_matches!(second, Published::Sealed { .. });
     }
     assert_eq!(gens(&entry1).len(), 2);
     assert_eq!(gens(&entry2).len(), 2);
@@ -523,8 +525,9 @@ fn tampered_state_is_a_typed_miss_and_republish_heals() {
     flipped[last] ^= 0xFF;
     fs::write(gdir.join(scope::MANIFEST_NAME), &flipped).unwrap();
     let outcome = miss(&restore(&ws));
-    assert!(
-        matches!(outcome, Miss::Corrupt | Miss::Invalid | Miss::Unsealed),
+    assert_matches!(
+        outcome,
+        Miss::Corrupt | Miss::Invalid | Miss::Unsealed,
         "a flipped manifest byte must be a typed miss, got {outcome:?}"
     );
     fs::write(gdir.join(scope::MANIFEST_NAME), &good_manifest).unwrap();
@@ -658,7 +661,7 @@ fn protected_state_never_serves_or_writes_pull_request() {
         &|| false,
     )
     .unwrap_err();
-    assert!(matches!(err, PublishError::TrustMismatch));
+    assert_matches!(err, PublishError::TrustMismatch);
 
     fs::remove_dir_all(pr_entry.join(&gen_p)).unwrap();
     fs::write(pr_entry.join(scope::CURRENT_NAME), &gen_pr).unwrap();
@@ -694,7 +697,7 @@ fn parallel_writers_are_serialized_and_never_double_promote() {
     let d = decl(&["view"]);
     let entry = entry_of(&root, &scope, KEY);
 
-    let held = WriteLock::acquire(&entry, "held-writer").unwrap().unwrap();
+    let held = WriteLock::acquire(&entry).unwrap().unwrap();
     for _ in 0..2 {
         let a = attached(scope.clone(), &d, vec![target(view.clone())]);
         assert_eq!(
@@ -740,11 +743,9 @@ fn parallel_writers_are_serialized_and_never_double_promote() {
         let slow_out = slow.join().unwrap().unwrap();
         let fast_out = fast.join().unwrap().unwrap();
         for out in [&slow_out, &fast_out] {
-            assert!(
-                matches!(
-                    out,
-                    Published::Sealed { .. } | Published::Skipped(SkipReason::Busy)
-                ),
+            assert_matches!(
+                out,
+                Published::Sealed { .. } | Published::Skipped(SkipReason::Busy),
                 "a raced writer must seal or skip busy, got {out:?}"
             );
         }
@@ -798,10 +799,11 @@ fn only_a_jobs_own_trust_promotes_or_is_served_across_every_pairing() {
                 &|| false,
             );
             if scope_trust == job_trust {
-                assert!(matches!(out, Ok(Published::Sealed { .. })), "{out:?}");
+                assert_matches!(out, Ok(Published::Sealed { .. }));
             } else {
-                assert!(
-                    matches!(out, Err(PublishError::TrustMismatch)),
+                assert_matches!(
+                    out,
+                    Err(PublishError::TrustMismatch),
                     "{scope_trust:?} scope under a {job_trust:?} job: {out:?}"
                 );
                 assert_eq!(
@@ -950,15 +952,13 @@ fn a_live_writer_keeps_its_entry_through_eviction_and_a_busy_loser_leaves_it_alo
         panic!("setup publish must seal")
     };
 
-    let writer = WriteLock::acquire(&entry, "other-process")
-        .unwrap()
-        .unwrap();
+    let writer = WriteLock::acquire(&entry).unwrap().unwrap();
     assert_eq!(
         commit(&root, &a, 2_000).unwrap(),
         Published::Skipped(SkipReason::Busy)
     );
     assert!(
-        lease::writing_lock_live(&entry, now_ms()),
+        lease::writing_lock_live(&entry),
         "the loser must not have removed the holder's marker"
     );
     let stats = gc::sweep(&root, 1, gc::DEFAULT_PASS_WORK);
@@ -1071,8 +1071,9 @@ fn a_full_filesystem_fails_the_publish_cleanly() {
     let mut b = attached(scope, &d, vec![target(big)]);
     b.generation = Some(gen_a.clone());
     let out = commit(&root, &b, 2_000);
-    assert!(
-        matches!(out, Err(PublishError::NoSpace | PublishError::Io(_))),
+    assert_matches!(
+        out,
+        Err(PublishError::NoSpace | PublishError::Io(_)),
         "a full filesystem must fail the publish, got {out:?}"
     );
     assert_eq!(current_gen(&entry).as_deref(), Some(gen_a.as_str()));

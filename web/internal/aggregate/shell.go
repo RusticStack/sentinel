@@ -21,6 +21,10 @@ type repositories struct {
 		Repository place   `json:"repository"`
 		Branch     *string `json:"branch"`
 		State      *string `json:"state"`
+		Instead    *struct {
+			Branch string `json:"branch"`
+			State  string `json:"state"`
+		} `json:"instead"`
 	} `json:"repositories"`
 }
 

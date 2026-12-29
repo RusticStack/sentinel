@@ -3,7 +3,7 @@
 //! an unbound repository, the switch off, a withdrawn permission, a class this deployment does
 //! not serve — is decided without a retry and visible in the intake's own record.
 
-use std::{sync::Arc, time::Duration};
+use std::{assert_matches, sync::Arc, time::Duration};
 
 use sentinel_auth::sealed::Key;
 use sentinel_core::{
@@ -543,7 +543,7 @@ fn a_repository_made_public_is_withdrawn_before_its_next_job() {
         "repository": {"id": GITHUB_REPO_ID, "private": false, "visibility": "public"},
     });
     let told = f.deliver_event("repository", "public-1", &payload).unwrap();
-    assert!(matches!(told, Github::Controlled { .. }), "{told:?}");
+    assert_matches!(told, Github::Controlled { .. });
     assert_eq!(f.jobs(), 0);
 }
 

@@ -1,4 +1,5 @@
 use std::{
+    assert_matches,
     collections::HashMap,
     sync::{
         Arc, Condvar, Mutex,
@@ -98,13 +99,21 @@ impl Lister for RoutedLister {
     fn tip(
         &self,
         request: &sentinel_intake::poll::TipRequest<'_>,
-    ) -> Result<Option<sentinel_git::RefTip>, sentinel_git::Error> {
+    ) -> Result<sentinel_git::Asked, sentinel_git::Error> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        match self.answers.lock().unwrap().get(request.remote) {
-            Some(Ok(tips)) => Ok(tips.iter().find(|t| t.name == request.ref_name).cloned()),
-            Some(Err(why)) => Err(sentinel_git::Error::Preparation(why.clone())),
-            None => Ok(None),
-        }
+        let tip = match self.answers.lock().unwrap().get(request.remote) {
+            Some(Ok(tips)) => tips.iter().find(|t| t.name == request.ref_name).cloned(),
+            Some(Err(why)) => return Err(sentinel_git::Error::Preparation(why.clone())),
+            None => None,
+        };
+        Ok(sentinel_git::Asked { tip, default: None })
+    }
+
+    fn head(
+        &self,
+        _: &sentinel_intake::ListRequest<'_>,
+    ) -> Result<Option<String>, sentinel_git::Error> {
+        Ok(None)
     }
 }
 
@@ -800,8 +809,15 @@ impl<F: Fn() + Send + Sync> Lister for Troubled<F> {
     fn tip(
         &self,
         request: &sentinel_intake::poll::TipRequest<'_>,
-    ) -> Result<Option<sentinel_git::RefTip>, sentinel_git::Error> {
+    ) -> Result<sentinel_git::Asked, sentinel_git::Error> {
         self.lists.tip(request)
+    }
+
+    fn head(
+        &self,
+        request: &sentinel_intake::ListRequest<'_>,
+    ) -> Result<Option<String>, sentinel_git::Error> {
+        self.lists.head(request)
     }
 }
 
@@ -862,10 +878,7 @@ fn an_attempt_is_on_record_before_the_remote_is_asked() {
         .resolver_with(everything(), fetch)
         .resolve(&f.delivery(delivery), UnixMillis::now())
         .unwrap();
-    assert!(
-        matches!(outcome, sentinel_intake::Outcome::Dispatched { .. }),
-        "{outcome:?}"
-    );
+    assert_matches!(outcome, sentinel_intake::Outcome::Dispatched { .. });
     assert_eq!(seen.load(Ordering::SeqCst), 1);
 }
 
@@ -882,25 +895,19 @@ fn a_delivery_whose_attempts_never_end_is_settled_without_another() {
             .writer()
             .write(move |tx| intake::begin(tx, &row, UnixMillis::now()))
             .unwrap();
-        assert!(
-            matches!(began, intake::Retry::Scheduled { attempts, .. } if attempts == attempt),
-            "{began:?}"
-        );
+        assert_matches!(began, intake::Retry::Scheduled { attempts, .. } if attempts == attempt);
     }
     let fetch = Arc::new(CountingFetch::default());
     let outcome = f
         .resolver(everything(), Arc::clone(&fetch))
         .resolve(&f.delivery(delivery), UnixMillis::now())
         .unwrap();
-    assert!(
-        matches!(
-            outcome,
-            sentinel_intake::Outcome::Failed {
-                reason: "resolution_attempts",
-                ..
-            }
-        ),
-        "{outcome:?}"
+    assert_matches!(
+        outcome,
+        sentinel_intake::Outcome::Failed {
+            reason: "resolution_attempts",
+            ..
+        }
     );
     assert_eq!(f.delivery(delivery).state, State::Failed);
     assert_eq!(fetch.calls.load(Ordering::SeqCst), 0);

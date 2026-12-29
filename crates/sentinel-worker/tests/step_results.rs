@@ -9,6 +9,7 @@
 mod isolation;
 
 use std::{
+    assert_matches,
     collections::BTreeMap,
     fs,
     path::Path,
@@ -477,11 +478,7 @@ fn a_job_fetches_submodules_and_files_of_git_lfs_only_as_its_checkout_says() {
         })
     };
     let plain = ran("", false);
-    assert!(
-        matches!(plain.verdict, Verdict::Passed),
-        "{:?}",
-        plain.verdict
-    );
+    assert_matches!(plain.verdict, Verdict::Passed);
     // Nothing answers at these addresses, so each failure says what was tried.
     let hint = "checkout.submodules.private";
     let public = ran("    checkout: { submodules: true }\n", false);

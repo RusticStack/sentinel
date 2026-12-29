@@ -28,6 +28,8 @@ The installers write both files: `sentinel server install` ([deployment](deploym
 
 Beside the database, the data directory holds what the controller makes itself: `master.key`, which seals every stored secret and has to be backed up apart from the database ([sealed storage](operate.md#the-key)), and `controller.crt` and `controller.key`, which workers pin. A first start makes all three. If the database holds sealed values and the key is missing or another one, the controller does not start.
 
+GitHub, registries, the mail service and the server of large files (LFS) are checked against the authorities the machine trusts, on a worker those of its machine. For a proxy with an authority of its own, add that to the machine (`update-ca-certificates`) and restart, or name a file in `SSL_CERT_FILE`, which then counts alone. An unreadable one trusts nobody.
+
 GitHub Apps are kept in the database, sealed: they are made with one click or [added from the machine](github-app.md#from-the-machine).
 
 Every file that holds a secret must belong to the service account with no access for anybody else, and must not be a link.

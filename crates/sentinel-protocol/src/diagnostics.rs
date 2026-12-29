@@ -618,6 +618,8 @@ fn validate_path(path: &str) -> Result<(), ValidationError> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn input() -> ReportInput {
@@ -778,7 +780,7 @@ mod tests {
 
     #[test]
     fn display_text_replaces_controls_but_keeps_lines_and_tabs() {
-        assert!(matches!(display_text("plain\ttext\n"), Cow::Borrowed(_)));
+        assert_matches!(display_text("plain\ttext\n"), Cow::Borrowed(_));
         let shown = display_text("\u{1b}[31mred\u{1b}[0m\0\r\nnext\u{7f}\u{85}");
         assert_eq!(
             shown,

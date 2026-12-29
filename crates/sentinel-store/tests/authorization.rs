@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use rusqlite::{Connection, params};
 use sentinel_core::{
     RepoId, RunId, TenantId, UnixMillis, UserId,
@@ -120,7 +122,7 @@ fn fixture() -> (tempfile::TempDir, Store, Ids) {
 }
 
 fn missing<T: std::fmt::Debug>(result: sentinel_store::Result<T>) {
-    assert!(matches!(result, Err(Error::NotFound)), "{result:?}");
+    assert_matches!(result, Err(Error::NotFound));
 }
 
 #[test]
@@ -184,18 +186,18 @@ fn platform_admin_has_no_ambient_repo_access_and_service_accounts_cannot_adminis
         .read(|c| {
             auth::require_platform_admin(c, principal(i.root))?;
             missing(auth::get_repo(c, principal(i.root), i.ar));
-            assert!(matches!(
+            assert_matches!(
                 auth::require_platform_admin(c, Principal::new(i.root, P::READ, None, None)),
                 Err(Error::Forbidden)
-            ));
-            assert!(matches!(
+            );
+            assert_matches!(
                 auth::require_platform_admin(c, Principal::new(i.root, P::ALL, Some(i.a), None)),
                 Err(Error::Forbidden)
-            ));
-            assert!(matches!(
+            );
+            assert_matches!(
                 auth::require_tenant_admin(c, principal(i.bob), i.a),
                 Err(Error::Forbidden)
-            ));
+            );
             auth::require_repo(c, principal(i.bot), i.ar, P::RUN)?;
             missing(auth::get_repo(c, principal(i.bot), i.ar2));
             missing(auth::get_repo(c, principal(i.bot), i.br));
@@ -205,18 +207,18 @@ fn platform_admin_has_no_ambient_repo_access_and_service_accounts_cannot_adminis
                 i.ar,
                 P::WRITE_SECRETS,
             ));
-            assert!(matches!(
+            assert_matches!(
                 auth::require_platform_admin(c, principal(i.bot)),
                 Err(Error::Forbidden)
-            ));
-            assert!(matches!(
+            );
+            assert_matches!(
                 auth::require_tenant_admin(c, principal(i.bot), i.a),
                 Err(Error::Forbidden)
-            ));
+            );
             Ok(())
         })
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         store.writer().write(move |tx| auth::set_membership(
             tx,
             principal(i.alice),
@@ -225,8 +227,8 @@ fn platform_admin_has_no_ambient_repo_access_and_service_accounts_cannot_adminis
             Role::TenantAdmin
         )),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         store.writer().write(move |tx| auth::set_membership(
             tx,
             principal(i.bob),
@@ -235,8 +237,8 @@ fn platform_admin_has_no_ambient_repo_access_and_service_accounts_cannot_adminis
             Role::Reader
         )),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         store.writer().write(move |tx| auth::set_repo_grant(
             tx,
             principal(i.bob),
@@ -245,8 +247,8 @@ fn platform_admin_has_no_ambient_repo_access_and_service_accounts_cannot_adminis
             P::REPOSITORY
         )),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         store.writer().write(move |tx| auth::create_namespace(
             tx,
             principal(i.alice),
@@ -256,7 +258,7 @@ fn platform_admin_has_no_ambient_repo_access_and_service_accounts_cannot_adminis
             NOW
         )),
         Err(Error::Forbidden)
-    ));
+    );
 }
 
 #[test]
@@ -311,10 +313,10 @@ fn namespace_identity_and_bounded_lists_do_not_leak_other_tenants() {
                 )?
                 .is_empty()
             );
-            assert!(matches!(
+            assert_matches!(
                 auth::list_repos(c, principal(i.alice), i.a, None, 101),
                 Err(Error::InvalidInput(_))
-            ));
+            );
             Ok(())
         })
         .unwrap();
@@ -380,8 +382,9 @@ fn a_personal_namespaces_owner_membership_is_refused_not_broken() {
             auth::set_membership(tx, principal(i.root), i.personal, i.alice, Role::Operator)
         }),
     ] {
-        assert!(
-            matches!(refused, Err(Error::Forbidden)),
+        assert_matches!(
+            refused,
+            Err(Error::Forbidden),
             "the namespace's identity is refused, not reported as a storage fault: {refused:?}"
         );
     }
@@ -565,10 +568,10 @@ fn revocation_is_live_and_readding_membership_does_not_restore_old_grants() {
     store
         .read(|c| {
             missing(auth::get_repo(c, principal(i.alice), i.ar));
-            assert!(matches!(
+            assert_matches!(
                 auth::require_tenant_admin(c, principal(i.root), i.a),
                 Err(Error::Forbidden)
-            ));
+            );
             Ok(())
         })
         .unwrap();
@@ -589,7 +592,7 @@ fn authorization_and_mutation_share_the_writer_transaction() {
             auth::set_membership(tx, principal(i.root), i.a, i.alice, Role::Reader)
         })
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         store.writer().write(move |tx| auth::create_repo(
             tx,
             principal(i.alice),
@@ -599,7 +602,7 @@ fn authorization_and_mutation_share_the_writer_transaction() {
             NOW
         )),
         Err(Error::Forbidden)
-    ));
+    );
     store
         .read(|c| {
             let count: i64 = c.query_row(
@@ -885,7 +888,7 @@ fn the_last_tenant_administrator_keeps_the_role() {
             auth::remove_membership(tx, principal(i.root), i.a, i.alice, NOW)
         }),
     ] {
-        assert!(matches!(store.writer().write(change), Err(Error::Conflict)));
+        assert_matches!(store.writer().write(change), Err(Error::Conflict));
     }
     store
         .read(|c| auth::require_tenant_admin(c, principal(i.alice), i.a))
@@ -897,7 +900,7 @@ fn the_last_tenant_administrator_keeps_the_role() {
             auth::remove_membership(tx, principal(i.root), i.a, i.alice, NOW)
         })
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         store.writer().write(move |tx| auth::set_membership(
             tx,
             principal(i.root),
@@ -906,7 +909,7 @@ fn the_last_tenant_administrator_keeps_the_role() {
             Role::Reader
         )),
         Err(Error::Conflict)
-    ));
+    );
 }
 
 /// Counts the SQLite virtual-machine instructions one authorization call executes.

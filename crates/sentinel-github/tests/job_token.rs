@@ -3,6 +3,8 @@
 
 mod support;
 
+use std::assert_matches;
+
 use sentinel_github::{Error, fake::FakeGithub};
 use support::{INSTALLATION, REMOTE, app, install, now_ms};
 
@@ -61,6 +63,6 @@ fn a_permission_the_app_lacks_is_refused_and_nothing_is_minted() {
         now_ms(),
         &[("contents", "write")],
     );
-    assert!(matches!(refused, Err(Error::Refused(_))));
+    assert_matches!(refused, Err(Error::Refused(_)));
     assert!(github.live_tokens().is_empty());
 }

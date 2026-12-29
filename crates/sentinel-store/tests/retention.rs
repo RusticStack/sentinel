@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{assert_matches, sync::Arc};
 
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
@@ -219,10 +219,10 @@ fn a_tenant_policy_is_platform_administration_and_a_repository_only_narrows_it()
         hard_percent: None,
     };
     for user in [f.dev, f.admin] {
-        assert!(matches!(
+        assert_matches!(
             f.set(credential(user), None, tenant_policy),
             Err(Error::Forbidden)
-        ));
+        );
     }
     f.set(credential(f.root), None, tenant_policy).unwrap();
 
@@ -233,10 +233,10 @@ fn a_tenant_policy_is_platform_administration_and_a_repository_only_narrows_it()
         soft_percent: None,
         hard_percent: None,
     };
-    assert!(matches!(
+    assert_matches!(
         f.set(credential(f.dev), Some(f.repo), narrow),
         Err(Error::Forbidden)
-    ));
+    );
     f.set(credential(f.admin), Some(f.repo), narrow).unwrap();
     let e = f
         .store
@@ -269,10 +269,10 @@ fn a_tenant_policy_is_platform_administration_and_a_repository_only_narrows_it()
             ..Policy::default()
         },
     ] {
-        assert!(matches!(
+        assert_matches!(
             f.set(credential(f.admin), Some(f.repo), wider),
             Err(Error::InvalidInput(_))
-        ));
+        );
     }
 
     f.set(
@@ -387,22 +387,22 @@ fn the_default_limit_is_the_deployments_and_a_personal_namespace_has_its_own() {
         tenant_quota_bytes: 1_000_000,
         ..d
     };
-    assert!(matches!(
+    assert_matches!(
         f.store
             .read(|c| retention::check_tenant(c, &capped, f.tenant, 400, 1)),
         Err(Error::QuotaExceeded)
-    ));
+    );
     assert!(
         f.store
             .read(|c| retention::check_tenant(c, &capped, personal, 200, 0))
             .is_ok(),
         "a personal namespace answers to its own default"
     );
-    assert!(matches!(
+    assert_matches!(
         f.store
             .read(|c| retention::check_tenant(c, &capped, personal, 200, 1)),
         Err(Error::QuotaExceeded)
-    ));
+    );
 }
 
 #[test]
@@ -415,7 +415,7 @@ fn a_tenants_unlimited_is_an_explicit_zero_only_a_platform_administrator_can_sta
     };
     // A tenant administrator may not lift its own tenant's limit, and a repository row is never unlimited.
     for user in [f.dev, f.admin] {
-        assert!(matches!(
+        assert_matches!(
             f.set(
                 credential(user),
                 None,
@@ -425,9 +425,9 @@ fn a_tenants_unlimited_is_an_explicit_zero_only_a_platform_administrator_can_sta
                 }
             ),
             Err(Error::Forbidden)
-        ));
+        );
     }
-    assert!(matches!(
+    assert_matches!(
         f.set(
             credential(f.admin),
             Some(f.repo),
@@ -437,7 +437,7 @@ fn a_tenants_unlimited_is_an_explicit_zero_only_a_platform_administrator_can_sta
             }
         ),
         Err(Error::InvalidInput(_))
-    ));
+    );
     // The platform administrator may, and 0 is then a tenant with no ceiling at all.
     f.set(
         credential(f.root),
@@ -490,11 +490,11 @@ fn a_tenant_at_its_limit_stays_there_when_the_default_takes_effect() {
     let standing = f.standing(sized);
     assert_eq!((standing.quota_bytes, standing.hard_bytes), (500, 500));
     assert_eq!(standing.state, State::Hard);
-    assert!(matches!(
+    assert_matches!(
         f.store
             .read(|c| retention::check_tenant(c, &sized, f.tenant, 900, 1)),
         Err(Error::QuotaExceeded)
-    ));
+    );
     f.set(
         Authority::HostLocal,
         None,
@@ -505,11 +505,11 @@ fn a_tenant_at_its_limit_stays_there_when_the_default_takes_effect() {
     )
     .unwrap();
     assert_eq!(f.standing(sized).state, State::Hard, "still capped");
-    assert!(matches!(
+    assert_matches!(
         f.store
             .read(|c| retention::check_tenant(c, &sized, f.tenant, 900, 1)),
         Err(Error::QuotaExceeded)
-    ));
+    );
     // The one way out is the platform administrator's explicit unlimited.
     f.set(
         Authority::HostLocal,
@@ -807,13 +807,13 @@ fn quotas_count_logs_and_hold_at_the_deployment_tenant_and_repository() {
         sentinel_store::space::Admission::with_probe(marks, || Ok(1 << 50)).unwrap(),
     ));
     assert!(commit(&[1; 20]).unwrap());
-    assert!(matches!(commit(&[2; 1]), Err(Error::QuotaExceeded)));
+    assert_matches!(commit(&[2; 1]), Err(Error::QuotaExceeded));
     let objects = Arc::clone(&f.objects);
     let upload = f
         .store
         .writer()
         .write(move |tx| objects.begin_upload(tx, tenant, 1, None, 60_000, UnixMillis::now()));
-    assert!(matches!(upload, Err(Error::QuotaExceeded)));
+    assert_matches!(upload, Err(Error::QuotaExceeded));
 
     f.set(Authority::HostLocal, None, Policy::default())
         .unwrap();
@@ -822,7 +822,7 @@ fn quotas_count_logs_and_hold_at_the_deployment_tenant_and_repository() {
         ..Deployment::default()
     });
     assert!(commit(&[3; 10]).unwrap());
-    assert!(matches!(commit(&[4; 1]), Err(Error::QuotaExceeded)));
+    assert_matches!(commit(&[4; 1]), Err(Error::QuotaExceeded));
 
     let d = Deployment::default();
     let (repo, run) = (f.repo, RunId::new());
@@ -839,7 +839,7 @@ fn quotas_count_logs_and_hold_at_the_deployment_tenant_and_repository() {
         .store
         .read(move |c| Ok(retention::check_repo(c, &d, tenant, repo, 1)))
         .unwrap();
-    assert!(matches!(full, Err(Error::QuotaExceeded)));
+    assert_matches!(full, Err(Error::QuotaExceeded));
     let fits = f
         .store
         .read(move |c| Ok(retention::check_repo(c, &d, tenant, repo, 0)))
@@ -1353,10 +1353,10 @@ fn a_class_maximum_age_shortens_a_longer_retain_at_insert() {
         10 + 10 + 10 + 20
     );
     // A class the deployment does not define is refused, whatever the pipeline asked for.
-    assert!(matches!(
+    assert_matches!(
         capture(&f, "unknown", Some("gold"), 10, year),
         Err(Error::InvalidInput("artifact class"))
-    ));
+    );
 }
 
 #[test]
@@ -1382,7 +1382,7 @@ fn a_pin_survives_the_sweep_counts_against_the_quota_and_unpinning_restores_the_
         })
         .unwrap();
     // Retention is the tenant administrator's decision, never an operator's.
-    assert!(matches!(
+    assert_matches!(
         f.store.writer().write(move |tx| retention::pin(
             tx,
             &credential(f.dev),
@@ -1392,7 +1392,7 @@ fn a_pin_survives_the_sweep_counts_against_the_quota_and_unpinning_restores_the_
             NOW
         )),
         Err(Error::Forbidden)
-    ));
+    );
     let first = f
         .store
         .writer()
@@ -1440,7 +1440,7 @@ fn a_pin_survives_the_sweep_counts_against_the_quota_and_unpinning_restores_the_
         0,
         "the quota gets the bytes back with the row"
     );
-    assert!(matches!(
+    assert_matches!(
         f.store.writer().write(move |tx| retention::unpin(
             tx,
             &credential(f.admin),
@@ -1449,7 +1449,7 @@ fn a_pin_survives_the_sweep_counts_against_the_quota_and_unpinning_restores_the_
             artifact_id
         )),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 #[test]
@@ -1674,32 +1674,30 @@ fn a_tenant_narrows_the_deployment_thresholds_and_never_widens_them() {
 
     // Exactly the deployment's own values are allowed; anything above them is refused.
     f.set_with(d, thresholds(Some(70), Some(90)), None).unwrap();
-    assert!(matches!(
+    assert_matches!(
         f.set_with(d, thresholds(Some(71), None), None),
         Err(Error::InvalidInput("threshold above the deployment's"))
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         f.set_with(d, thresholds(None, Some(91)), None),
         Err(Error::InvalidInput("threshold above the deployment's"))
-    ));
+    );
     for bad in [thresholds(Some(0), None), thresholds(None, Some(101))] {
-        assert!(matches!(
+        assert_matches!(
             f.set_with(d, bad, None),
             Err(Error::InvalidInput("threshold"))
-        ));
+        );
     }
-    assert!(
-        matches!(
-            f.set_with(d, thresholds(Some(80), Some(70)), None),
-            Err(Error::InvalidInput("threshold"))
-        ),
+    assert_matches!(
+        f.set_with(d, thresholds(Some(80), Some(70)), None),
+        Err(Error::InvalidInput("threshold")),
         "soft above hard is not a threshold pair"
     );
     // A threshold is the tenant's: a repository row never carries one.
-    assert!(matches!(
+    assert_matches!(
         f.set_with(d, thresholds(Some(40), None), Some(f.repo)),
         Err(Error::InvalidInput("a threshold is the tenant's"))
-    ));
+    );
 
     // An unset pair inherits the deployment's, a narrowed one replaces it.
     f.set_with(d, Policy::default(), None).unwrap();
@@ -1762,7 +1760,7 @@ fn the_hard_threshold_refuses_an_upload_and_the_soft_one_only_reports() {
     let held = f.standing(d);
     assert_eq!(held.state, retention::State::Hard);
     assert_eq!(held.used, held.hard_bytes);
-    assert!(matches!(f.upload(1), Err(Error::QuotaExceeded)));
+    assert_matches!(f.upload(1), Err(Error::QuotaExceeded));
 
     // A log is counted, never refused: the evidence of what ran is not held back at the limit.
     let (_, _, attempt) = f.released_attempt(NOW);

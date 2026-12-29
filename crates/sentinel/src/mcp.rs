@@ -535,7 +535,7 @@ fn required_string<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
+    use std::{assert_matches, io::Cursor};
 
     #[test]
     fn initialization_pins_revision_and_requires_initialized_notification() {
@@ -658,10 +658,7 @@ mod tests {
     fn input_lines_are_bounded_and_crlf_is_accepted() {
         let mut input = Cursor::new(b"{\"jsonrpc\":\"2.0\"}\r\n".to_vec());
         let mut line = Vec::new();
-        assert!(matches!(
-            read_line(&mut input, &mut line).unwrap(),
-            Line::Message
-        ));
+        assert_matches!(read_line(&mut input, &mut line).unwrap(), Line::Message);
         assert_eq!(line, b"{\"jsonrpc\":\"2.0\"}");
 
         let mut input = Cursor::new(vec![b'x'; MAX_INPUT_LINE + 1]);
