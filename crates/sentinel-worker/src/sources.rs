@@ -1,20 +1,20 @@
 //! Which files of a checkout are the ones a restored compiler output was built from. Git writes every file at checkout
 //! time, so to a tool that compares times a fresh checkout has changed completely. A file whose content is the one the
-//! output was built from gets the time it had then; every other file stays as new as the checkout, which is newer than
-//! anything restored. A directory counts as one more thing a tool may have looked at: it gets its old time only when
+//! output was built from gets the time it had then; every other file is made newer than anything restored, which may be
+//! younger than the checkout. A directory counts as one more thing a tool may have looked at: it gets its old time only when
 //! what the checkout put in it is the same, file for file, and nothing else had touched it by the end of the job that
 //! recorded it. Only container jobs can use this: a microVM changes its own copy of the files.
 
 use std::{
-    collections::HashMap,
-    fs,
+    collections::{HashMap, HashSet},
+    fs, io,
     ops::Range,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use sentinel_cache::{Source, Sources, manifest::MAX_FILE_ENTRIES};
+use sentinel_cache::{Source, Sources, manifest::MAX_FILE_ENTRIES, times};
 
 const MAX_INDEX_BYTES: u64 = 256 << 20;
 
@@ -49,12 +49,15 @@ struct Tracked {
     stamp: Stamp,
     /// Where its directory is in `Checkout::dirs`.
     dir: usize,
+    /// It has the time it had when what is restored was built from it.
+    unchanged: bool,
 }
 
 struct Directory {
     path: Range<usize>,
     /// Taken just before the job starts; `None` when it could not be.
     stamp: Option<Stamp>,
+    unchanged: bool,
 }
 
 /// The regular files of a workspace's checkout as Git left them, and the directories that hold tracked entries, the
@@ -127,6 +130,7 @@ impl Checkout {
                     path,
                     id,
                     dir,
+                    unchanged: false,
                     stamp: Stamp {
                         ctime: (word(at)?.into(), word(at + 4)?.into()),
                         mtime: (word(at + 8)?.into(), word(at + 12)?.into()),
@@ -138,7 +142,11 @@ impl Checkout {
             at += (start - at + len + 8) & !7;
         }
         drop(seen);
-        let directory = |path| Directory { path, stamp: None };
+        let directory = |path| Directory {
+            path,
+            stamp: None,
+            unchanged: false,
+        };
         Some(Self {
             tree: *tree.finalize().as_bytes(),
             files,
@@ -177,13 +185,45 @@ impl Checkout {
             let then = built.iter().map(|s| s.dirs.get(at).copied().flatten());
             let time = if unchanged { latest(then) } else { None };
             let open = open_dir(&workspace.join(self.path(&self.dirs[at].path)));
+            let mut dated = false;
             self.dirs[at].stamp = open.and_then(|open| {
                 if let Some(time) = time {
                     open.set_modified(time).ok()?;
+                    dated = true;
                 }
                 open.metadata().map(|m| Stamp::of(&m)).ok()
             });
+            self.dirs[at].unchanged = dated;
         }
+    }
+
+    /// Gives what `date` did not find unchanged the time `at`, also where it lies in the directory of a cache. What a
+    /// cache or a handoff put in its place is left alone.
+    fn renew(&mut self, workspace: &Path, at: SystemTime) -> io::Result<()> {
+        for file in 0..self.files.len() {
+            let tracked = &self.files[file];
+            let path = workspace.join(self.path(&tracked.path));
+            if tracked.unchanged
+                || !fs::symlink_metadata(&path).is_ok_and(|m| Stamp::of(&m) == tracked.stamp)
+            {
+                continue;
+            }
+            self.files[file].stamp = renew(&path, at)?;
+        }
+        for dir in 0..self.dirs.len() {
+            let path = workspace.join(self.path(&self.dirs[dir].path));
+            if !self.dirs[dir].unchanged && fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                let stamp = renew(&path, at)?;
+                self.dirs[dir].stamp = self.dirs[dir].stamp.and(Some(stamp));
+            }
+        }
+        Ok(())
+    }
+
+    fn unchanged(&self) -> impl Iterator<Item = &std::ffi::OsStr> {
+        let files = self.files.iter().filter(|f| f.unchanged).map(|f| &f.path);
+        let dirs = self.dirs.iter().filter(|d| d.unchanged).map(|d| &d.path);
+        files.chain(dirs).map(|path| self.path(path))
     }
 
     /// Whether the file is the one it was, and has the time it had then.
@@ -205,6 +245,7 @@ impl Checkout {
             return false;
         };
         self.files[at].stamp = Stamp::of(&meta);
+        self.files[at].unchanged = true;
         true
     }
 
@@ -241,6 +282,70 @@ impl Checkout {
             dirs,
         }
     }
+}
+
+/// Makes everything in the workspace that is not known to be unchanged newer than `newest`, the latest time of anything
+/// restored: a source that an output may not have been built from must not look older than it. A job that was still
+/// building when this one checked out leaves such an output, and so does a machine whose clock is ahead. Waits until
+/// that time has come, because tools take a file from the future for changed for ever.
+///
+/// `caches` are the directories the restored files are in.
+pub(crate) fn renew_all(
+    workspace: &Path,
+    checkout: Option<&mut Checkout>,
+    began: SystemTime,
+    newest: i64,
+    caches: &HashSet<PathBuf>,
+) -> io::Result<()> {
+    let at = times::from_ns(times::second_after(newest));
+    if at <= began - times::TICK {
+        return Ok(());
+    }
+    // What the job writes is stamped from the last tick, and must not be older than its sources.
+    while let Ok(left) = (at + times::TICK).duration_since(SystemTime::now()) {
+        std::thread::sleep(left.max(Duration::from_millis(1)));
+    }
+    let mut read;
+    let checkout = match checkout {
+        Some(checkout) => Some(checkout),
+        None => {
+            read = Checkout::read(workspace);
+            read.as_mut()
+        }
+    };
+    let mut unchanged = HashSet::new();
+    if let Some(checkout) = checkout {
+        checkout.renew(workspace, at)?;
+        unchanged.extend(checkout.unchanged().map(|path| workspace.join(path)));
+    }
+    let older = |path: &Path| -> io::Result<bool> {
+        Ok(times::from_ns(Stamp::of(&fs::symlink_metadata(path)?).mtime_ns()) < at)
+    };
+    let mut pending = vec![workspace.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        if !unchanged.contains(&dir) && older(&dir)? {
+            renew(&dir, at)?;
+        }
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            // Git's objects can be shared with the mirror, and no build tool looks at their times.
+            if caches.contains(&path) || path.ends_with(".git/objects") {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                pending.push(path);
+            } else if !unchanged.contains(&path) && older(&path)? {
+                renew(&path, at)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn renew(path: &Path, at: SystemTime) -> io::Result<Stamp> {
+    fs::set_times_nofollow(path, fs::FileTimes::new().set_modified(at))?;
+    fs::symlink_metadata(path).map(|meta| Stamp::of(&meta))
 }
 
 /// The latest of the times, when there is one in every record.

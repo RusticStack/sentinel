@@ -24,8 +24,9 @@ const MAX_CURRENT_BYTES: u64 = 128;
 
 const FIRST_TOUCH_BYTES: usize = 4 * 1024;
 
-/// How far behind the clock a file's time may be: file systems stamp from the kernel's last tick.
-const TIME_TICK: Duration = Duration::from_millis(20);
+/// How far ahead of this machine's clock a restored time may be. Every source has to become newer than it, which a
+/// job can wait for this long; what is further ahead was made on a machine whose clock is wrong.
+const CLOCK_AHEAD: Duration = Duration::from_secs(2);
 
 fn ns(started: Instant) -> u64 {
     started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
@@ -37,8 +38,7 @@ pub struct Context<'a> {
     pub workspace: &'a Path,
     pub workspace_mount: &'a str,
     pub backend: Backend,
-    /// When the checkout of this workspace began. No file it wrote is older, and nothing restored may be as new:
-    /// a tool that compares times would take it for newer than a source that changed.
+    /// When the checkout of this workspace began: no file it wrote is older.
     pub checkout_began: SystemTime,
     /// The compiler entries already restored into this workspace. Restore those first: what they were built beside
     /// decides which times every other entry's files get.
@@ -78,6 +78,7 @@ pub fn restore_remote(
         refused: false,
         basis: Basis::default(),
         at: None,
+        newest: None,
         targets: Vec::with_capacity(decl.paths.len()),
         lease: None,
         stats: Stats::default(),
@@ -302,15 +303,20 @@ fn trees(blob: &FilesBlob, targets: usize) -> Option<Vec<Tree<'_>>> {
 }
 
 /// The times a generation's files get. A dependency that a restored compiler output was not built with has to look
-/// newer than that output, however old it is, and still older than every source.
-fn times_for(env: &Context<'_>, manifest: &manifest::Manifest, before: SystemTime) -> Times {
+/// newer than that output, however old it is, and where possible still older than the checkout.
+fn times_for(env: &Context<'_>, manifest: &manifest::Manifest) -> Times {
     if manifest.boundary.class == Class::Compiler {
         return Times::Listed;
     }
+    let checkout = times::second_before(times::to_ns(env.checkout_began - times::TICK));
+    let newer = || {
+        let built = env.compiled.iter().filter_map(|c| c.newest).max();
+        Times::At(built.map_or(checkout, |built| checkout.max(times::second_after(built))))
+    };
     let mut times = Times::Listed;
     for compiled in env.compiled.iter().filter(|c| c.outcome.is_hit()) {
         times = match (compiled.basis.with(&manifest.files_digest), times) {
-            (None, _) => return Times::At(times::to_ns(before)),
+            (None, _) => return newer(),
             (Some(b), Times::At(at)) => Times::At(b.at.map_or(at, |own| own.max(at))),
             (Some(b), times) => b.at.map_or(times, Times::At),
         };
@@ -337,15 +343,18 @@ pub(crate) fn materialize(
             Err(_) => return Err(Miss::Unavailable),
         }
     }
-    let before = env.checkout_began - TIME_TICK;
-    if manifest.boundary.class == Class::Compiler
-        && let Some(newest) = blob.entries.iter().map(|e| e.mtime).max()
-        && times::from_ns(newest) >= before
-    {
+    let times = times_for(env, manifest);
+    let newest = match times {
+        Times::At(at) => Some(at),
+        Times::Listed => {
+            let files = blob.entries.iter().map(|e| e.mtime);
+            files.chain(blob.dirs.iter().map(|d| d.mtime)).max()
+        }
+    };
+    if newest.is_some_and(|newest| times::from_ns(newest) > SystemTime::now() + CLOCK_AHEAD) {
         return Err(Miss::Unavailable);
     }
     settled::ensure(gen_dir, &blob)?;
-    let times = times_for(env, manifest, before);
     let mut overlays = vec![None; targets.len()];
     for (index, (tree, target)) in trees.iter().zip(targets).enumerate() {
         let src = gen_dir.join("payload").join(index.to_string());
@@ -385,6 +394,7 @@ pub(crate) fn materialize(
         Times::Listed => None,
         Times::At(at) => Some(at),
     };
+    attached.newest = newest;
     for (target, overlay) in attached.targets.iter_mut().zip(overlays) {
         target.overlay = overlay;
     }
@@ -579,6 +589,7 @@ mod tests {
         decl: &'a Cache,
         sealed: bool,
         basis: Basis,
+        mtime: i64,
         payloads: &'a [&'a [(&'a str, &'a [u8])]],
     }
 
@@ -597,6 +608,7 @@ mod tests {
                 decl,
                 sealed: true,
                 basis: Basis::default(),
+                mtime: LISTED,
                 payloads,
             }
         }
@@ -621,7 +633,7 @@ mod tests {
                     size: body.len() as u64,
                     digest: *blake3::hash(body).as_bytes(),
                     mode: 0o644,
-                    mtime: LISTED,
+                    mtime: s.mtime,
                 });
                 total += body.len() as u64;
             }
@@ -638,7 +650,7 @@ mod tests {
             .collect();
         let dirs = dirs.into_iter().map(|path| DirEntry {
             path: path.to_owned(),
-            mtime: LISTED,
+            mtime: s.mtime,
         });
         let blob = FilesBlob {
             dirs: dirs.collect(),
@@ -1048,21 +1060,24 @@ mod tests {
     }
 
     #[test]
-    fn compiler_output_as_new_as_the_checkout_is_not_served() {
+    fn output_from_a_clock_that_is_far_ahead_is_not_served() {
         let temp = tempfile::tempdir().unwrap();
         let (root, ws) = (temp.path().join("cache"), temp.path().join("ws"));
         fs::create_dir(&ws).unwrap();
         let (s, d) = compiler();
-        seal(&root, &Seal::at(&s, KEY, &d, &[&[("app", b"built")]]));
-        let at = |began: i64| {
-            let env = Context {
-                checkout_began: times::from_ns(began),
-                ..env(&root, &ws)
-            };
-            restore(&env, &d, Some(KEY.to_owned()), s.clone(), "attempt-1")
-        };
-        assert_eq!(miss(&at(LISTED)), Miss::Unavailable);
-        assert!(at(LISTED + 1_000_000_000).outcome.is_hit());
+        for (ahead, served) in [(3_600_000, false), (10, true)] {
+            let mtime = times::to_ns(SystemTime::now() + Duration::from_millis(ahead));
+            seal(
+                &root,
+                &Seal {
+                    mtime,
+                    ..Seal::at(&s, KEY, &d, &[&[("app", b"built")]])
+                },
+            );
+            let a = restore_one(&root, &ws, &d, s.clone());
+            assert_eq!(a.outcome.is_hit(), served, "{ahead} ms ahead");
+            assert_eq!(a.newest, served.then_some(mtime));
+        }
     }
 
     #[cfg(unix)]
