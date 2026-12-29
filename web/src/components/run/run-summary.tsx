@@ -11,6 +11,7 @@ import { Timeline } from "@/components/time/timeline";
 import { Link } from "@/components/ui/link";
 import { overUsual } from "@/features/runs/compare";
 import { cellOf, type FailureGroup, jobsOf, MATRIX } from "@/features/runs/failures";
+import { lostBefore } from "@/features/runs/fault";
 import { tookOf } from "@/features/runs/names";
 import { useSteps } from "@/features/runs/use-run";
 import { useOverTime } from "@/lib/clock";
@@ -58,6 +59,7 @@ export default function RunSummary({ run, finished, pipeline: planned, details: 
   const still = finished || askingOf(run.jobs).length > 0;
   const many = run.jobs.length > 12;
   const queued = !finished && run.started_ms === null ? run.jobs.find(({ state }) => state === "queued") : undefined;
+  const lost = queued ? lostBefore(queued) : null;
   const waits = useOverTime((now) => (now - run.queued_ms > WAITS_AFTER_MS ? 1 : 0), queued !== undefined) === 1;
   // Which jobs are open is chosen once, and not again with every state of a live run.
   const [first] = useState(() => (failed ? openAtFirst(run, worst.jobs[0]!.id, details !== null) : []));
@@ -68,7 +70,7 @@ export default function RunSummary({ run, finished, pipeline: planned, details: 
       <div className="relative min-h-0 flex-1 md:overflow-y-auto md:[--sticky-top:0px]">
         {queued && waits ? (
           <Section id="waits" title={`Why ${queued.name} waits`}>
-            <LastFault job={queued} />
+            {lost ? <LastFault attempt={lost} label="Its last fault" /> : null}
             <JobWait job={queued} tenant={run.repository.tenant} pipeline={pipeline} short />
           </Section>
         ) : null}
