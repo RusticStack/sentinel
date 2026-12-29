@@ -147,7 +147,7 @@ In the two JSON modes an error is one line of `sentinel.error/1`: `code`, `messa
 
 | Status | Meaning |
 |---|---|
-| 0 | Done; for `wait`, the run passed or was skipped |
+| 0 | Done; for `wait`, the run passed, was skipped, or only [allowed failures](pipeline-schema.md#allowed-failures) kept it from passing |
 | 1 | The controller refused or failed in a way not listed here |
 | 2 | Wrong usage or configuration |
 | 3 | Not signed in, or not allowed |
