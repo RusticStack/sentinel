@@ -536,6 +536,8 @@ test("a job that runs again by itself names the fault that ended its last attemp
   await fake("lose", { run: runId(4), job: "lint", attempts: [EARLIER_ATTEMPT], message: "image pull: registry-1.docker.io sent nothing for 30 s" });
   await expect(fault).toContainText("Attempt 1 ended by a fault. The worker could not get the image from the registry.");
   await expect(fault).toContainText("registry-1.docker.io sent nothing for 30 s");
+  await page.goto(summary(runId(4)));
+  await expect(page.getByRole("region", { name: "Why lint waits" })).toContainText("The worker could not get the image from the registry.");
 
   // Also while it runs, and where the machine can no longer say what happened.
   await fake("lose", { run: LIVE, job: "test", attempts: [EARLIER_ATTEMPT] });
