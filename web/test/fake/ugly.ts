@@ -110,7 +110,7 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
       const step = { index: 1, id: reason?.step?.id ?? "test", outcome: outcome === "timed_out" ? ("timed_out" as const) : ("failed" as const), exit_code: outcome === "timed_out" ? null : (reason?.step?.exit_code ?? 1), signal: null };
       if (reason) {
         const { step: _, ...rest } = reason;
-        state.reasons.set(made.attempt, { attempt: made.attempt, kind: "message", step: after ? null : step, message: null, test: null, path: null, line: null, values: [], log_seq: log?.last() ?? null, log_line: log ? log.lineAt(log.last()) : null, end_line: log ? log.lineAt(log.last()) : null, no_network: null, group: `${n}-${i}`, ...rest });
+        state.reasons.set(made.attempt, { attempt: made.attempt, kind: "message", step: after ? null : step, message: null, test: null, path: null, line: null, values: [], log_seq: log?.last() ?? null, log_line: log ? log.lineAt(log.last()) : null, end_line: log ? log.lineAt(log.last()) : null, hint: null, group: `${n}-${i}`, ...rest });
       }
       if (outcome === "failed" || outcome === "timed_out") {
         const known = state.failures.get(FAILED_ATTEMPT)!;
@@ -134,7 +134,7 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
     state.artifacts.set(made.id, []);
   };
 
-  const equal: Partial<FailureReason> = { kind: "values", step: { index: 1, id: "unit tests", outcome: "failed", exit_code: 101, signal: null }, message: "assertion `left == right` failed: a retried delivery must not start a second run", test: "delivery::tests::a_retry_starts_one_run", path: "crates/intake/src/delivery.rs", line: 214, values: [{ label: "left", value: "2" }, { label: "right", value: "1" }], log_seq: long.seq, log_line: long.line, end_line: long.line, no_network: null, group: "matrix" };
+  const equal: Partial<FailureReason> = { kind: "values", step: { index: 1, id: "unit tests", outcome: "failed", exit_code: 101, signal: null }, message: "assertion `left == right` failed: a retried delivery must not start a second run", test: "delivery::tests::a_retry_starts_one_run", path: "crates/intake/src/delivery.rs", line: 214, values: [{ label: "left", value: "2" }, { label: "right", value: "1" }], log_seq: long.seq, log_line: long.line, end_line: long.line, hint: null, group: "matrix" };
   const cells = Array.from({ length: 32 }, (_, i): Planned => {
     const failed = [4, 11, 27].includes(i);
     const start = 41 + Math.floor(i / 6) * 22 + (i % 6);
@@ -195,7 +195,7 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
     name: `e2e-${["cart", "search", "login", "address", "payment", "voucher", "refund", "profile", "wishlist", "returns", "invoice", "newsletter", "stock", "consent"][i]}`,
     state: i < 11 ? "failed" : "passed",
     marks: [0, 1 + i, 6 + i, 80 + i * 6],
-    ...(i < 11 ? { log: long.log, reason: { step: { index: 1, id: "playwright", outcome: "failed", exit_code: 1, signal: null }, message: `expect(locator).toHaveText(expected) failed\nLocator: getByRole('status')\nTimeout: 5000ms`, test: `checkout › step ${i + 1}`, no_network: i === 4 ? "This job had no network. To give it one, let it run on a worker that allows it: runs_on: { labels: [egress] }" : null, path: `e2e/checkout-${i + 1}.spec.ts`, line: 88 + i, kind: "values" as const, values: [{ label: "Expected", value: "Paid" }, { label: "Received", value: i % 2 ? "Waiting for the bank" : "" }] } } : null),
+    ...(i < 11 ? { log: long.log, reason: { step: { index: 1, id: "playwright", outcome: "failed", exit_code: 1, signal: null }, message: `expect(locator).toHaveText(expected) failed\nLocator: getByRole('status')\nTimeout: 5000ms`, test: `checkout › step ${i + 1}`, hint: i === 4 ? "This job had no network. To give it one, let it run on a worker that allows it: runs_on: { labels: [egress] }" : null, path: `e2e/checkout-${i + 1}.spec.ts`, line: 88 + i, kind: "values" as const, values: [{ label: "Expected", value: "Paid" }, { label: "Received", value: i % 2 ? "Waiting for the bank" : "" }] } } : null),
   })));
   // As the worker words it in `artifacts::required_missing`.
   add(215, "repo_app", "failed", ago(75), push("main", "Build the installer in its own folder", "Mina Haddad"), 120, [

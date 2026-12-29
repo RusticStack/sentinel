@@ -214,7 +214,7 @@ function failure(attempt: string): Failure {
     truncated: true,
     omitted_diagnostics: 0,
     log_complete: true,
-    no_network: null,
+    hint: null,
   };
 }
 
@@ -445,7 +445,7 @@ export function world(now = Date.now()): World {
       log_seq: 25,
       log_line: 30,
       end_line: 34,
-      no_network: null,
+      hint: null,
       group: "9f3c1a0be2d44c17",
     },
   ];

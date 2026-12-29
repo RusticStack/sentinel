@@ -119,7 +119,7 @@ export interface FailureReason {
   /** Where the output of the step stopped. */
   end_line: number | null;
   /** What to write to give the job the network, when it seems to have failed for want of it. Shown beside the failure. */
-  no_network: string | null;
+  hint: string | null;
   /** Equal for equal failures within one answer. */
   group: string;
 }
@@ -416,7 +416,7 @@ export interface Failure {
   omitted_diagnostics: number;
   log_complete: boolean;
   /** As in `FailureReason`. */
-  no_network: string | null;
+  hint: string | null;
   [field: string]: unknown;
 }
 
