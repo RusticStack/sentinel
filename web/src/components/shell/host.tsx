@@ -1,8 +1,9 @@
 "use client";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { lazy, type ReactNode, Suspense, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { fetchMenu } from "@/components/ui/menu-button";
 import { correct } from "@/lib/clock";
+import { later } from "@/lib/later";
 import { type Place } from "@/lib/nav";
 import { going, Going } from "./going";
 import { useKeys } from "./keys";
@@ -15,10 +16,10 @@ const load = {
   menu: () => import("./phone-menu"),
   tips: () => import("./tips"),
 };
-const Palette = lazy(load.palette);
-const Help = lazy(load.help);
-const PhoneMenu = lazy(load.menu);
-const Tips = lazy(load.tips);
+const Palette = later(load.palette);
+const Help = later(load.help);
+const PhoneMenu = later(load.menu);
+const Tips = later(load.tips);
 
 /** Everything of the shell that is not there until somebody asks for it, and the keys that ask. */
 export function Host({ serverMs, places, mac, tenant, slugs, children }: { serverMs: number; places: Place[]; mac: boolean; /** The one organization of several that the pages are about. */ tenant: string | null; /** The organizations they are about. */ slugs: string[]; /** The sidebar, for the sheet. */ children: ReactNode }) {
@@ -66,15 +67,13 @@ export function Host({ serverMs, places, mac, tenant, slugs, children }: { serve
     <>
       <Going />
       <Hints />
-      <Suspense fallback={null}>{used.palette ? <Palette open={shown === "palette"} onClose={close} places={places} tenant={tenant} slugs={slugs} /> : null}</Suspense>
-      <Suspense fallback={null}>{used.help ? <Help open={shown === "help"} onClose={close} places={places} mac={mac} /> : null}</Suspense>
-      <Suspense fallback={null}>
-        {used.menu ? (
-          <PhoneMenu open={shown === "menu"} onClose={close}>
-            {children}
-          </PhoneMenu>
-        ) : null}
-      </Suspense>
+      {used.palette ? <Palette open={shown === "palette"} onClose={close} places={places} tenant={tenant} slugs={slugs} /> : null}
+      {used.help ? <Help open={shown === "help"} onClose={close} places={places} mac={mac} /> : null}
+      {used.menu ? (
+        <PhoneMenu open={shown === "menu"} onClose={close}>
+          {children}
+        </PhoneMenu>
+      ) : null}
     </>
   );
 }
@@ -117,8 +116,6 @@ function Hints() {
     };
   }, []);
   return at ? (
-    <Suspense fallback={null}>
-      <Tips at={at} onClose={() => setAt(null)} />
-    </Suspense>
+    <Tips at={at} onClose={() => setAt(null)} />
   ) : null;
 }

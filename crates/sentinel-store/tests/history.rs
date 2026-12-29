@@ -169,7 +169,7 @@ fn percentiles_take_each_runs_newest_summarized_attempt_by_nearest_rank() {
         (total.count, total.p50_ns, total.p95_ns),
         (20, 10_115, 19_115)
     );
-    let steps = build.phases[5].unwrap();
+    let steps = build.phases[6].unwrap();
     assert_eq!((steps.p50_ns, steps.p95_ns), (10_000, 19_000));
     assert!(
         build.phases[1].is_none(),
@@ -366,7 +366,7 @@ fn two_attempts_of_one_job_compare_phase_by_phase() {
     // image_pull rose by 450, steps by 600, checkout is unchanged; fetch and materialize were never measured.
     assert_eq!(history::delta(b[0], h[0]), Some(0));
     assert_eq!(history::delta(b[3], h[3]), Some(450));
-    assert_eq!(history::delta(b[5], h[5]), Some(600));
+    assert_eq!(history::delta(b[6], h[6]), Some(600));
     assert_eq!(history::delta(b[1], h[1]), None);
     // The pull now outlasts the checkout: 1,015 ns before, 2,015 after.
     assert_eq!(
@@ -385,6 +385,17 @@ fn two_attempts_of_one_job_compare_phase_by_phase() {
         .read(|c| history::compare(c, f.tenant, f.app, old[0][0], new[1][0]))
         .unwrap_err();
     assert!(matches!(refused, Error::InvalidInput(_)), "{refused:?}");
+}
+
+#[test]
+fn the_wait_for_services_counts_towards_an_attempts_duration() {
+    let without = history::phases(&summary(100, 500, 10, 1_500, 5).unwrap());
+    let with = history::phases(&AttemptSummary {
+        services_ns: Some(900),
+        ..summary(100, 500, 10, 1_500, 5).unwrap()
+    });
+    let total = |phases| history::total_ns(phases).unwrap();
+    assert_eq!(total(&with), total(&without) + 900);
 }
 
 #[test]

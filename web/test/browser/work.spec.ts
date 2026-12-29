@@ -29,6 +29,18 @@ test("without a change the page says so, and a job that never passed has no leng
   await expect(page.getByText("No run in this window has a finished attempt of nothing.")).toBeVisible();
 });
 
+test("a window is shown once it is chosen with a pointer, and with the keyboard once the form is sent", async ({ page }) => {
+  await page.goto("/history?repo=acme/app");
+  const runs = page.getByRole("combobox", { name: /runs/i });
+  const [, other] = await runs.locator("option:not(:checked)").evaluateAll((all) => all.map((each) => (each as HTMLOptionElement).value));
+  await runs.focus();
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("button", { name: "Show" })).toBeFocused();
+  await runs.dispatchEvent("pointerdown");
+  await runs.selectOption(other!);
+  await expect(page).toHaveURL(new RegExp(`runs=${other}`));
+});
+
 test("what fails most often, and since which commit", async ({ page, fake }) => {
   await fake("history");
   // Without a repository in the address it is about the one that ran last.

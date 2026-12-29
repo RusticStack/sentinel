@@ -267,7 +267,7 @@ pub(super) fn runs(
     let page = state
         .store
         .read(|c| {
-            let tenant = lookup::tenant_by_slug(c, slug)?;
+            let tenant = authz::member_tenant_by_slug(c, who.principal, slug)?;
             let repo = lookup::repo_by_name(c, tenant, name)?;
             authz::require_repo(c, who.principal, repo, Permissions::READ)?;
             let filter = feed::Filter {
@@ -308,6 +308,7 @@ pub(super) fn attempt_steps(state: &State, request: &crate::http::Request, attem
         ("checkout_materialize", summary.checkout_materialize_ns),
         ("image_pull", summary.image_pull_ns),
         ("container_start", summary.container_start_ns),
+        ("services", summary.services_ns),
         ("steps", summary.steps_ns),
         ("finalize", summary.finalize_ns),
         ("settle", summary.settle_ns),
@@ -322,6 +323,7 @@ pub(super) fn attempt_steps(state: &State, request: &crate::http::Request, attem
         "timings_ns": timings,
         "image_present": summary.image_present,
         "guest_image": summary.guest_image,
+        "services_ended": summary.services_ended,
         "reuse": summary.reuse.map(|reuse| json!({
             "entry": reuse.entry,
             "key": reuse.key,
@@ -364,7 +366,7 @@ pub(super) fn workers_view(state: &State, request: &crate::http::Request, query:
     let (platform, pools) = state
         .store
         .read(|c| {
-            let tenant = lookup::tenant_by_slug(c, &slug)?;
+            let tenant = authz::member_tenant_by_slug(c, who.principal, &slug)?;
             let authority = Authority::credential(who.principal);
             let platform = sentinel_store::auth::is_platform_admin(c, who.principal)?;
             let pools = tenancy::pools_for_tenant(c, authority, tenant)?;

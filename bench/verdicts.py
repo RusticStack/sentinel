@@ -10,6 +10,7 @@ import json
 import random
 import re
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -188,8 +189,9 @@ def signal_death(rng, p):
     name, number = rng.choice(list(SIGNALS.items()))
     noise = [Maybe(r"(Hangup|Aborted|Killed|Segmentation fault|Terminated)( \(core dumped\))?")]
     # The step itself, or a command in it: then its shell ends, with 128 and the number of the signal.
-    how, end = rng.choice([(f"kill -{name} $$", (1, "signaled", number, "failed", "command_signaled")),
-                           (f"sh -c 'kill -{name} $$'", failing(1, 128 + number))])
+    # Or everything in the step's process group: the shell, and what it left running.
+    died = (1, "signaled", number, "failed", "command_signaled")
+    how, end = rng.choice([(f"kill -{name} $$", died), (f"sleep 600 & kill -{name} 0", died), (f"sh -c 'kill -{name} $$'", failing(1, 128 + number))])
     return Piece({p: job("signal", p, [seconds(rng, 3), how, "sleep 1"], [[], noise, []], end)})
 
 
@@ -201,6 +203,13 @@ def out_of_memory(rng, p):
     bodies[at] = "tail /dev/zero"
     return Piece({p: job("out of memory", p, bodies, [[Maybe("Killed")] if i == at else [] for i in range(3)],
                          (at, "out_of_memory", None, "failed", "out_of_memory"))})
+
+
+def background(rng, p):
+    """A step ends with its shell, though a process it started still holds its output open."""
+    code = rng.choice([0, 0, 4])
+    bodies = [(f"sleep 900 &\n{f'exit {code}' if code else 'echo started'}", {"timeout": "60s"}), "sleep 1"]
+    return Piece({p: job("background", p, bodies, [[] if code else ["started"], []], end=failing(0, code) if code else None)})
 
 
 def time_out(rng, p):
@@ -410,6 +419,29 @@ def canceled(name, i=None, printed=()):
     return Want("canceled", "canceled", None, [begins(name, 0), *printed, f"end {name} 0"], whole=False, trait="canceled")
 
 
+def vanishes(rng, p):
+    """Its container ends under a step, from outside: no fault of the job, and never green."""
+    how = rng.choice(["agent killed", "container removed"])
+    one = job("vanishes", p, ["true", "sleep 120", ("true", {"if": "always()"})])
+    gone = Want("infra_failed", "runtime", [("passed", None), ("runtime", None), ("not_run", None)],
+                [begins(p, 0), f"end {p} 0", begins(p, 1)], trait=how)
+
+    def act(d, run):
+        def begun():
+            attempt = run.job(p).get("attempt")
+            return attempt and f"begin {p} 1" in log_of(d, attempt)
+        if not (yield from until(run, begun)):
+            return
+        name = "sentinel-" + run.job(p)["attempt"]
+        end = "podman rm -f -t 0 " + name if how == "container removed" else "kill -KILL $(podman inspect --format '{{.State.Pid}}' %s)" % name
+        ended = subprocess.run(["sh", "-c", end], capture_output=True, text=True, timeout=120)
+        if ended.returncode == 0:
+            one.wants.append(gone)  # beside the first: a lost worker may have had it run again
+        else:  # a fault may have taken the container first; without one the missing trait fails the whole run
+            say(f"  {p} kept its container: {ended.stderr.strip()[-200:]}")
+    return Piece({p: one}, act)
+
+
 def cancel_before(rng, p):
     """Canceled while it waits for another job, so it never starts, and what is behind it does not either."""
     gate, late, behind = f"{p}-gate", f"{p}-late", f"{p}-behind"
@@ -422,8 +454,11 @@ def cancel_before(rng, p):
         answer = post(d, f"/jobs/{run.job(late)['id']}/cancel")
         run.said[late] = answer
         jobs[late].wants = [never]
-        if answer and answer.get("outcome") != "terminal":
-            jobs[late].when = "any"  # canceled it stays, however the job before it ends
+        run.read(d)
+        # Canceled it stays, however the job before it ends. A controller that died with its answer unsent says "terminal" to the
+        # second request, for what the first one did.
+        if answer and answer.get("outcome") != "terminal" or run.job(late)["state"] == "canceled":
+            jobs[late].when = "any"
     return Piece(jobs, act)
 
 
@@ -534,7 +569,7 @@ def group(rng, p):
 
 
 MIX_OF = [  # (piece, how often in a hundred)
-    (passes, 7), (long_pass, 5), (exit_code, 14), (signal_death, 6), (out_of_memory, 5), (time_out, 5), (dependencies, 4), (allowed, 4), (step_flow, 4), (matrix, 4), (service, 5),
+    (passes, 7), (long_pass, 5), (exit_code, 14), (signal_death, 6), (out_of_memory, 5), (time_out, 5), (background, 3), (vanishes, 4), (dependencies, 4), (allowed, 4), (step_flow, 4), (matrix, 4), (service, 5),
     (large_log, 4), (artifacts, 4), (outputs, 3), (finalizer, 3), (locked, 3), (cached_exact, 5), (cached_make, 6), (reused, 6),
     (cancel_before, 3), (cancel_during, 4), (cancel_late, 3), (cancel_after, 2), (cancel_run, 2), (rerun, 3), (group, 4)]
 CACHES = [(cached_exact, 3), (cached_make, 3)]  # runs beside each other that change the input of the same caches
@@ -571,6 +606,10 @@ def deal(seed, jobs, mix=MIX_OF):
         runs.append([x for x, _ in open_])
     for one in (one for pieces in runs for piece in pieces for one in piece.jobs.values()):
         one.repeatable = rng.random() < 0.5
+        if one.spec is None:  # declared by the first job of its matrix
+            one.repeatable = declared.repeatable
+        else:
+            declared = one
         if mix is CACHES or one.kind not in ("cache", "reuse", "matrix", "rerun"):  # those look for what an earlier job left, wherever it ran
             one.worker = rng.choice([None, 0, 1, 2])
     return runs, [rng.choice(INPUTS) for _ in runs]
@@ -679,7 +718,7 @@ def judge(one, jobs, states, seen, facts, faults, worker):
         ok = seen["state"] == "skipped" and not seen["attempt"]
         return ("right", "", "") if ok else ("wrong", f"it ended {seen['state']}, not skipped", "")
     allowed = one.spec and one.spec.get("may_fail") and seen["state"] == "allowed_failure" and seen["failure"] in LOST
-    if seen["state"] == "infra_failed" or allowed:
+    if (seen["state"] == "infra_failed" or allowed) and not any(differs(w, seen, facts) is None for w in one.wants):
         if fault := lost_to(faults, worker, seen["begin_ms"], seen["end_ms"]):
             return "infra", fault, ""
         return "wrong", f"it ended {seen['state']} ({seen['failure']}: {seen['detail']}) with no fault on its worker to explain it", ""
@@ -968,4 +1007,4 @@ def table(runs):
 
 
 # Without these a run proves less than it says.
-TRAITS = ("cache hit", "cache miss", "kept build", "rebuild", "served result", "canceled", "canceled before", "passed on a rerun")
+TRAITS = ("cache hit", "cache miss", "kept build", "rebuild", "served result", "canceled", "canceled before", "passed on a rerun", "agent killed", "container removed")

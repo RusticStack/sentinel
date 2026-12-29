@@ -17,7 +17,65 @@ use std::{
 };
 
 use fixture::{Fixture, PASSWORD};
+use sentinel_core::UnixMillis;
+use sentinel_store::{
+    auth::Authority,
+    email,
+    registration::{self, Admission, Applicant, Terms},
+};
 use serde_json::json;
+
+/// Somebody with an account and a proven address who belongs to no organization yet.
+fn seed_newcomer(f: &Fixture, name: &'static str, address: &'static str) {
+    let secret = f
+        .store
+        .writer()
+        .write(|tx| {
+            let terms = Terms {
+                tenant: None,
+                role: None,
+                identity: None,
+                lifetime_ms: 3_600_000,
+            };
+            registration::invite(tx, Authority::HostLocal, terms, UnixMillis::now())
+        })
+        .unwrap()
+        .secret;
+    let applicant = Applicant::Local {
+        display_name: name,
+        username: name,
+        password: PASSWORD.as_bytes(),
+    };
+    let Admission::Admitted(user) =
+        registration::register(&f.store, applicant, Some(&secret), UnixMillis::now()).unwrap()
+    else {
+        panic!("{name} was not admitted")
+    };
+    let link = f
+        .store
+        .writer()
+        .write(move |tx| {
+            email::issue_link(
+                tx,
+                Authority::HostLocal,
+                user,
+                Some(address),
+                UnixMillis::now(),
+            )
+        })
+        .unwrap();
+    email::confirm(
+        &f.store,
+        &link.secret,
+        email::Claimant {
+            signed_in: Some(user),
+            password: None,
+        },
+        sentinel_store::local_auth::Policy::default(),
+        UnixMillis::now(),
+    )
+    .unwrap();
+}
 
 fn web() -> PathBuf {
     // Not `canonicalize`: on Windows it yields a verbatim path Node rejects.
@@ -154,10 +212,10 @@ fn how_soon_the_pages_are_there() {
     };
     let interface = Interface::start(1);
     let f = &interface.fixture;
-    let (repository, run) = f.seed_history(
-        number("SENTINEL_SPEED_REPOS", 90),
-        number("SENTINEL_SPEED_RUNS", 20_000),
-    );
+    let repositories = number("SENTINEL_SPEED_REPOS", 300);
+    let (repository, run) = f.seed_history(repositories, number("SENTINEL_SPEED_RUNS", 30_000));
+    seed_newcomer(f, "kim", "kim@example.com");
+    seed_newcomer(f, "lee", "lee@example.com");
     let config = f.dir.path().join("speed.json");
     std::fs::write(
         &config,
@@ -165,18 +223,21 @@ fn how_soon_the_pages_are_there() {
             "origin": interface.origin,
             "username": "root",
             "password": PASSWORD,
+            "repositories": repositories,
             "repository": repository.to_string(),
             "run": run.to_string(),
         })
         .to_string(),
     )
     .unwrap();
-    let status = Command::new(node())
-        .arg(web().join("test/speed.ts"))
-        .arg(&config)
-        .status()
-        .expect("run node");
-    assert!(status.success(), "speed.ts failed: {status}");
+    for script in ["speed.ts", "many.ts"] {
+        let status = Command::new(node())
+            .arg(web().join("test").join(script))
+            .arg(&config)
+            .status()
+            .expect("run node");
+        assert!(status.success(), "{script} failed: {status}");
+    }
 }
 
 #[test]

@@ -20,21 +20,23 @@ pub const MAX_JOB_NAMES: usize = 128;
 pub const MAX_SEARCH_RUNS: u16 = 100;
 pub const DEFAULT_SEARCH_RUNS: u16 = 20;
 
-pub const PHASE_COUNT: usize = 7;
+pub const PHASE_COUNT: usize = 8;
 pub const PHASE_NAMES: [&str; PHASE_COUNT] = [
     "checkout",
     "checkout_fetch",
     "checkout_materialize",
     "image_pull",
     "container_start",
+    "services",
     "steps",
     "finalize",
 ];
 const CHECKOUT: usize = 0;
 const IMAGE_PULL: usize = 3;
 const CONTAINER_START: usize = 4;
-const STEPS: usize = 5;
-const FINALIZE: usize = 6;
+const SERVICES: usize = 5;
+const STEPS: usize = 6;
+const FINALIZE: usize = 7;
 
 pub type Phases = [Option<u64>; PHASE_COUNT];
 
@@ -45,18 +47,20 @@ pub fn phases(summary: &AttemptSummary) -> Phases {
         summary.checkout_materialize_ns,
         summary.image_pull_ns,
         summary.container_start_ns,
+        summary.services_ns,
         summary.steps_ns,
         summary.finalize_ns,
     ]
 }
 
 /// The attempt's duration: the longer of checkout and image pull (they run side by side), then container start, the
-/// steps and finalization. Absent unless every one of those was measured, so an attempt that never reached its steps
+/// wait for services, the steps and finalization. Absent unless every one but the services was measured, so an attempt that never reached its steps
 /// has no duration instead of a short one.
 pub fn total_ns(phases: &Phases) -> Option<u64> {
     phases[CHECKOUT]
         .max(phases[IMAGE_PULL])?
         .checked_add(phases[CONTAINER_START]?)?
+        .checked_add(phases[SERVICES].unwrap_or(0))?
         .checked_add(phases[STEPS]?)?
         .checked_add(phases[FINALIZE]?)
 }

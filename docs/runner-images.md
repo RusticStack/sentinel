@@ -6,7 +6,7 @@ What the images of [runner mode](runner-mode.md) contain, how to build them and 
 |---|---|---|
 | Base | [`Containerfile.runner`](../examples/Containerfile.runner) | GitHub's runner, with `bash`, `curl`, `git`, `gzip`, `jq`, `tar` and `unzip` |
 | Ubuntu 24.04 | [`Containerfile.runner-ubuntu-2404`](../examples/Containerfile.runner-ubuntu-2404), on the base | Workflows written for `ubuntu-24.04`: common toolchains are there already |
-| Guest | [`Containerfile.runner-guest`](../examples/Containerfile.runner-guest), on either | `sandbox = "microvm"`: adds Docker for `container:`, `services:` and Docker actions |
+| Guest | [`Containerfile.runner-guest`](../examples/Containerfile.runner-guest), on either | `sandbox = "microvm"`: starts the runner in a microVM, where the worker gives it Docker for `container:`, `services:` and Docker actions |
 
 ## Tools in the Ubuntu 24.04 image
 

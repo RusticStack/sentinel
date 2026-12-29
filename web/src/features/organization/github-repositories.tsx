@@ -1,6 +1,6 @@
 "use client";
 import { useRouter } from "next/navigation";
-import { lazy, Suspense, useDeferredValue, useEffect, useState } from "react";
+import { useDeferredValue, useEffect, useState } from "react";
 import type { AddedRepositories, GithubRepository, Installation } from "@/api/sources";
 import { BusyButton } from "@/components/form/busy-button";
 import { FormProblem } from "@/components/form/form-problem";
@@ -13,10 +13,11 @@ import { SearchIcon } from "@/components/ui/icons";
 import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { Link } from "@/components/ui/link";
 import { count } from "@/lib/format";
+import { later } from "@/lib/later";
 import { organizationHref } from "@/lib/places";
 import { namedRepositoryHref, repositoryHref } from "@/lib/routes";
 
-const Confirm = lazy(() => import("@/components/form/confirm"));
+const Confirm = later(() => import("@/components/form/confirm"));
 
 const FILTERED_FROM = 12;
 /** Rows drawn at once for one account. */
@@ -145,23 +146,21 @@ export function GithubRepositories({ slug, installations, repositories }: { slug
           <FormProblem>{problem}</FormProblem>
         </div>
       ) : null}
-      <Suspense fallback={null}>
-        {releasing ? (
-          <Confirm
-            title={`Disconnect ${releasing.account}?`}
-            action="Disconnect"
-            keep="Cancel"
-            onClose={() => setReleasing(null)}
-            onConfirm={async () => {
-              const result = await send("release", `${path}/installations/${releasing.id}`, { method: "DELETE" }, `${releasing.account} is disconnected.`);
-              return result.ok ? null : why(result.error);
-            }}
-          >
-            <p>{releasing.repositories ? `Its ${count(releasing.repositories, "added repository stops", "added repositories stop")} building at once.` : "None of its repositories is added."} It can be connected again later.</p>
-            <p>Runs, secrets and settings stay. Connecting it again brings the repositories back.</p>
-          </Confirm>
-        ) : null}
-      </Suspense>
+      {releasing ? (
+        <Confirm
+          title={`Disconnect ${releasing.account}?`}
+          action="Disconnect"
+          keep="Cancel"
+          onClose={() => setReleasing(null)}
+          onConfirm={async () => {
+            const result = await send("release", `${path}/installations/${releasing.id}`, { method: "DELETE" }, `${releasing.account} is disconnected.`);
+            return result.ok ? null : why(result.error);
+          }}
+        >
+          <p>{releasing.repositories ? `Its ${count(releasing.repositories, "added repository stops", "added repositories stop")} building at once.` : "None of its repositories is added."} It can be connected again later.</p>
+          <p>Runs, secrets and settings stay. Connecting it again brings the repositories back.</p>
+        </Confirm>
+      ) : null}
     </>
   );
 }

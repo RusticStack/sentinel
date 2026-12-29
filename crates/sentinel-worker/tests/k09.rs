@@ -187,6 +187,7 @@ fn run_attempt(worker_dir: &Path, job: &mut Job) -> (Verdict, AttemptSummary, Ve
         std::sync::Arc::new(NoSink),
         &cancel,
     );
+    isolation::put_away(job.attempt, &job.store);
     (verdict, summary, notes.cache.lock().unwrap().clone())
 }
 
@@ -307,6 +308,7 @@ fn publish_runs_with_the_container_stopped() {
         std::sync::Arc::new(NoSink),
         &cancel,
     );
+    isolation::put_away(job.attempt, &job.store);
     assert_eq!(verdict, Verdict::Passed);
     assert_eq!(summary.caches[0].publish.as_deref(), Some("sealed"));
     assert_eq!(

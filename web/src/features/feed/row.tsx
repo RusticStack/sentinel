@@ -76,16 +76,10 @@ export const RunRow = memo(function RunRow({ run, first, mixed, wait, calm, fres
             {branch ? ` · ${branch}` : ""}
             {run.author ? ` · ${run.author}` : ""}
           </span>
-          {why ? (
-            <>
-              {" · "}
-              <span className={calm && isFailure(run.state) ? "text-foreground" : TONE[run.state]}>{why}</span>
-            </>
-          ) : run.pr === null && run.trigger ? (
-            ` · ${eventWords(run.trigger)}`
-          ) : null}
+          {!why && run.pr === null && run.trigger ? ` · ${eventWords(run.trigger)}` : null}
         </>
       }
+      aside={why ? <span className={calm && isFailure(run.state) ? "text-foreground" : TONE[run.state]}>{why}</span> : null}
       end={
         <>
           <Ago ms={run.created_ms} />

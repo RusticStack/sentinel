@@ -1,5 +1,5 @@
 "use client";
-import { lazy, Suspense, useState } from "react";
+import { useState } from "react";
 import { change } from "@/api/browser";
 import type { Grant, Session } from "@/api/types";
 import { useChange, why } from "@/components/form/use-change";
@@ -7,9 +7,10 @@ import { type Column, DataTable } from "@/components/table/data-table";
 import { Ago } from "@/components/time/elapsed";
 import { Button } from "@/components/ui/button";
 import { scopeWords } from "@/features/organization/service-words";
+import { later } from "@/lib/later";
 import { appName } from "./app-name";
 
-const Confirm = lazy(() => import("@/components/form/confirm"));
+const Confirm = later(() => import("@/components/form/confirm"));
 
 const SignOut = ({ what, onClick }: { what: string; onClick: () => void }) => (
   <Button variant="ghost" size="sm" className="-my-1 -mr-2.5 align-middle" aria-haspopup="dialog" onClick={onClick}>
@@ -62,13 +63,11 @@ export function Sessions({ sessions }: { sessions: Session[] }) {
   return (
     <>
       <DataTable label="Browsers" columns={columns} groups={[{ key: "all", rows: sessions }]} rowKey={({ id }) => id} />
-      <Suspense fallback={null}>
-        {ending ? (
-          <Confirm title={ending.current ? "Sign out here?" : `Sign out ${browserOf(ending)}?`} action="Sign out" keep="Stay signed in" leaves onConfirm={end} onClose={() => setEnding(null)}>
-            <p>{ending.current ? "You leave this page, and sign in again to come back." : "Whoever uses that browser has to sign in again. Tokens of service accounts that were made there end as well. If it was not you, change your password."}</p>
-          </Confirm>
-        ) : null}
-      </Suspense>
+      {ending ? (
+        <Confirm title={ending.current ? "Sign out here?" : `Sign out ${browserOf(ending)}?`} action="Sign out" keep="Stay signed in" leaves onConfirm={end} onClose={() => setEnding(null)}>
+          <p>{ending.current ? "You leave this page, and sign in again to come back." : "Whoever uses that browser has to sign in again. Tokens of service accounts that were made there end as well. If it was not you, change your password."}</p>
+        </Confirm>
+      ) : null}
     </>
   );
 }
@@ -101,13 +100,11 @@ export function Apps({ grants }: { grants: Grant[] }) {
   return (
     <>
       <DataTable label="Apps" columns={columns} groups={[{ key: "all", rows: grants }]} rowKey={({ id }) => id} />
-      <Suspense fallback={null}>
-        {ending ? (
-          <Confirm title={`Sign out ${appName(ending)}?`} action="Sign out" keep="Keep it signed in" leaves onConfirm={revoke} onClose={() => setEnding(null)}>
-            <p>It loses access at once, and anything it is doing for you stops. Runs it started go on. To use it again, sign in there again.</p>
-          </Confirm>
-        ) : null}
-      </Suspense>
+      {ending ? (
+        <Confirm title={`Sign out ${appName(ending)}?`} action="Sign out" keep="Keep it signed in" leaves onConfirm={revoke} onClose={() => setEnding(null)}>
+          <p>It loses access at once, and anything it is doing for you stops. Runs it started go on. To use it again, sign in there again.</p>
+        </Confirm>
+      ) : null}
     </>
   );
 }
