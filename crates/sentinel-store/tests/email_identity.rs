@@ -1247,7 +1247,8 @@ fn a_link_form_invitation_still_joins_an_existing_account_at_once() {
 }
 
 #[test]
-fn a_github_backed_organization_refuses_email_invitations() {
+fn an_organization_with_members_from_github_refuses_email_invitations_and_one_with_an_app_does_not()
+{
     let f = fixture();
     let tenant = f.tenant;
     f.store
@@ -1264,31 +1265,38 @@ fn a_github_backed_organization_refuses_email_invitations() {
             registration::bind_installation_trusted(tx, installation, tenant, at(5))
         })
         .unwrap();
-    assert!(
+    let admin = f.admin;
+    let invite = |address: &'static str, seconds: i64| {
         f.store
-            .read(|c| registration::tenant_is_github_backed(c, tenant))
-            .unwrap()
-    );
-    let (admin, tenant) = (f.admin, f.tenant);
-    let refused = f
-        .store
+            .writer()
+            .write(move |tx| {
+                registration::invite_by_email(
+                    tx,
+                    Authority::credential(admin),
+                    Terms {
+                        tenant: Some(tenant),
+                        role: Some(Role::Reader),
+                        ..Terms::default()
+                    },
+                    address,
+                    None,
+                    at(seconds),
+                )
+            })
+            .map(|_| ())
+    };
+    invite("friend@example.com", 6).unwrap();
+    f.store
         .writer()
         .write(move |tx| {
-            registration::invite_by_email(
-                tx,
-                Authority::credential(admin),
-                Terms {
-                    tenant: Some(tenant),
-                    role: Some(Role::Reader),
-                    ..Terms::default()
-                },
-                "guest@example.com",
-                None,
-                at(6),
-            )
+            tx.execute(
+                "UPDATE tenants SET membership_source = 1 WHERE id = ?1",
+                [tenant.as_bytes()],
+            )?;
+            Ok(())
         })
-        .map(|_| ());
-    assert_matches!(refused, Err(Error::InvalidInput(_)));
+        .unwrap();
+    assert_matches!(invite("guest@example.com", 7), Err(Error::InvalidInput(_)));
     let invitations: i64 = f
         .store
         .read(|conn| {
@@ -1300,7 +1308,7 @@ fn a_github_backed_organization_refuses_email_invitations() {
             .map_err(Error::from)
         })
         .unwrap();
-    assert_eq!(invitations, 0);
+    assert_eq!(invitations, 1);
 }
 
 #[test]
