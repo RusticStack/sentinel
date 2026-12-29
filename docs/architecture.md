@@ -96,7 +96,7 @@ Secret values are sealed with the master key, each bound to the row that owns it
 | Pull request and protected branch | Caches are kept apart by trust: a pull request, a verified push to a branch that is allowed by its exact name, and everything else |
 | Tenant and tenant | Caches, mirrors and private images are kept by tenant or repository on every worker. A pool belongs to one tenant unless it is shared by an explicit grant |
 | Worker and controller | TLS 1.3 with both certificates pinned by fingerprint. A worker reaches only the attempts it holds |
-| Secrets and jobs | Only a run whose event was authenticated when it came in receives them, over the link, after the acknowledgement. They are redacted from output before it touches a disk |
+| Secrets and jobs | Only a run whose pipeline is the file of its commit on an allowed ref receives them, over the link, after the acknowledgement. They are redacted from output before it touches a disk |
 
 A container shares the host's kernel, so it holds back mistakes, not an attacker. That is why pull requests from forks do not run. The same goes for a container's disk limit: the worker measures what a job has written and stops it, and a job that means to can still fill the machine's disk. The disk of a microVM has a fixed size. [Security](../SECURITY.md) lists what is protected and what is not.
 

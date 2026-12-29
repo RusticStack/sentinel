@@ -23,7 +23,7 @@ What a job prints, uploads or names is treated as hostile everywhere else: in th
 
 - Jobs never run on the controller, and a job has no network unless the operator gives it to the worker.
 - Organizations cannot see each other's runs, logs, artifacts, caches or secrets.
-- Secrets are encrypted with a key that is a file outside the database. They reach only runs whose event was authenticated when it came in. A manual or polled run gets none.
+- Secrets are encrypted with a key that is a file outside the database. They reach only runs whose pipeline is the file of its commit, on a ref the repository's source allows. A pipeline that somebody sends along gets none, and a pull request from a fork never runs. A secret can be kept for jobs that an administrator approved.
 - Workers and the controller know each other by pinned certificates. A worker you revoke is refused at once.
 
 ## What does not

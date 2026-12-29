@@ -454,6 +454,29 @@ fn the_usual_time_is_the_median_of_comparable_passed_runs_or_nothing() {
 }
 
 #[test]
+fn a_run_that_waited_for_a_person_is_compared_with_none_and_its_jobs_still_are() {
+    let mut w = world();
+    let at = |i: i64| Made {
+        at: NOON + i * HOUR,
+        ..PUSH
+    };
+    for i in 0..3 {
+        let run = w.finished(&at(i), DAY_MS, 16);
+        w.conn
+            .execute(
+                "UPDATE runs SET held = 1 WHERE id = ?1",
+                [run.as_bytes().as_slice()],
+            )
+            .unwrap();
+    }
+    let status = w.create(&at(3)).0;
+    let status = w.status(status);
+    assert_eq!(status.usual_ms, None);
+    assert!(status.jobs.iter().any(|job| job.usual_ms.is_some()));
+    assert_eq!(row(&w).usual_ms, None);
+}
+
+#[test]
 fn failed_jobs_run_again_together_each_behind_what_it_needs() {
     let mut w = world();
     let tenant = w.tenant;
@@ -946,6 +969,190 @@ fn a_failed_push_is_found_behind_many_scheduled_runs_and_a_failure_before_a_seco
     assert_eq!(row(&w).state, FAILED, "the tests of that commit failed");
 }
 
+/// The newest push to main found these in its file.
+fn pushes_start(w: &mut World, pipelines: &[&str]) {
+    let pushed = Pushed {
+        tenant: w.tenant,
+        repo: w.repo,
+        ref_name: MAIN.to_owned(),
+        received: UnixMillis(NOON),
+        pipelines: pipelines
+            .iter()
+            .map(|name| Some(name.to_string()))
+            .collect(),
+    };
+    let tx = w.conn.transaction().unwrap();
+    pushed.keep(&tx).unwrap();
+    tx.commit().unwrap();
+}
+
+#[test]
+fn a_push_that_is_resolved_behind_a_later_one_does_not_say_what_pushes_start() {
+    let mut w = world();
+    let (tenant, repo) = (w.tenant, w.repo);
+    let keep = |w: &mut World, received: i64, name: &str| {
+        let pushed = Pushed {
+            tenant,
+            repo,
+            ref_name: MAIN.to_owned(),
+            received: UnixMillis(received),
+            pipelines: vec![Some(name.to_owned())],
+        };
+        let tx = w.conn.transaction().unwrap();
+        pushed.keep(&tx).unwrap();
+        tx.commit().unwrap();
+        let kept: String = w
+            .conn
+            .query_row(
+                "SELECT pushed_pipelines FROM repos WHERE id = ?1",
+                [repo.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        kept
+    };
+    assert_eq!(keep(&mut w, NOON + 10, "new"), r#"["new"]"#);
+    assert_eq!(keep(&mut w, NOON, "old"), r#"["new"]"#);
+    // One later still found "new" too and wrote nothing, but its run is there.
+    let run = w.finished(&PUSH, 100, 16);
+    w.conn
+        .execute(
+            "INSERT INTO webhook_deliveries(id, tenant_id, repo_id, provider, external_id, event, ref_name, state,
+               received_ms, settled_ms, run_id)
+             VALUES(randomblob(16), ?1, ?2, 'generic', '1', 'ref_update', ?3, 4, ?4, ?4 + 5, ?5)",
+            params![tenant.as_bytes(), repo.as_bytes(), MAIN, NOON + 30, run.as_bytes()],
+        )
+        .unwrap();
+    assert_eq!(keep(&mut w, NOON + 20, "old"), r#"["new"]"#);
+    assert_eq!(keep(&mut w, NOON + 40, "newer"), r#"["newer"]"#);
+}
+
+#[test]
+fn a_pipelines_failed_push_counts_until_it_passes_or_main_no_longer_has_it() {
+    let mut w = world();
+    let shas = ["a", "b", "c", "d", "e", "f"].map(|sha| sha.repeat(40));
+    let push = |at: usize, pipeline| Made {
+        at: NOON + at as i64 * HOUR / 10,
+        sha: &shas[at],
+        pipeline: Some(pipeline),
+        ..PUSH
+    };
+    w.finished(&push(0, "docs"), 100, 16);
+    let failed = w.finished(&push(0, "tests"), 100, 21);
+    assert_eq!(row(&w).state, FAILED);
+
+    // The next commit starts the other one alone.
+    w.finished(&push(1, "docs"), 100, 16);
+    assert_eq!(
+        row(&w).state,
+        PASSED,
+        "nothing is known of the file: the commit speaks"
+    );
+    pushes_start(&mut w, &["docs", "tests"]);
+    assert_eq!(row(&w).state, FAILED);
+    assert_eq!(row(&w).by.unwrap().run, failed);
+    // Canceled, or still going.
+    w.finished(&push(2, "docs"), 100, 16);
+    w.finished(&push(2, "tests"), 100, 19);
+    assert_eq!(row(&w).state, FAILED);
+    w.finished(&push(3, "docs"), 100, 16);
+    let (_, jobs) = w.create(&push(3, "tests"));
+    assert_eq!(row(&w).state, FAILED);
+    for job in jobs {
+        w.play(job, push(3, "").at + 1, push(3, "").at + 2, 16);
+    }
+    assert_eq!(row(&w).state, PASSED);
+
+    w.finished(&push(4, "tests"), 100, 21);
+    assert_eq!(row(&w).state, FAILED);
+    // It got another name with the next push, whose run has not ended.
+    pushes_start(&mut w, &["docs", "unit"]);
+    w.finished(&push(5, "docs"), 100, 16);
+    let (_, jobs) = w.create(&push(5, "unit"));
+    assert_eq!(
+        row(&w).state,
+        PASSED,
+        "the commit before speaks, without the one that is gone"
+    );
+    w.play(jobs[0], push(5, "").at + 1, push(5, "").at + 2, 21);
+    for job in &jobs[1..] {
+        w.play(*job, push(5, "").at + 1, push(5, "").at + 2, 16);
+    }
+    assert_eq!(row(&w).state, FAILED);
+    pushes_start(&mut w, &[]);
+    assert_eq!(row(&w).state, None, "no push starts anything any more");
+
+    // What is known is of the branch that was the default one then.
+    pushes_start(&mut w, &["docs", "tests"]);
+    w.conn
+        .execute("UPDATE repos SET default_branch = 'next'", [])
+        .unwrap();
+    assert_eq!(row(&w).state, None);
+    let next = Made {
+        branch: "next",
+        pipeline: None,
+        ..push(5, "")
+    };
+    w.finished(&next, 100, 16);
+    assert_eq!(row(&w).state, PASSED);
+}
+
+#[test]
+fn a_pipelines_failed_push_is_found_behind_many_runs_of_others() {
+    let mut w = world();
+    pushes_start(&mut w, &["docs", "tests"]);
+    let shas: Vec<_> = (0..90).map(|n| format!("{n:040x}")).collect();
+    let push = |at: usize, pipeline| Made {
+        at: NOON + at as i64 * 1000,
+        sha: &shas[at],
+        pipeline: Some(pipeline),
+        ..PUSH
+    };
+    let failed = w.finished(&push(0, "tests"), 100, 21);
+    for at in 1..90 {
+        w.finished(&push(at, "docs"), 100, 16);
+    }
+    assert_eq!(row(&w).state, FAILED);
+    assert_eq!(row(&w).by.unwrap().run, failed);
+}
+
+#[test]
+fn a_pipeline_that_no_change_concerns_since_it_was_fine_does_not_stay_failed() {
+    let mut w = world();
+    pushes_start(&mut w, &["docs", "tests"]);
+    let shas = ["a", "b", "c", "d"].map(|sha| sha.repeat(40));
+    let push = |at: usize, pipeline| Made {
+        at: NOON + at as i64 * HOUR / 10,
+        sha: &shas[at],
+        pipeline: Some(pipeline),
+        ..PUSH
+    };
+    let good = w.finished(&push(0, "tests"), 100, 16);
+    w.finished(&push(1, "tests"), 100, 21);
+    assert_eq!(row(&w).state, FAILED);
+    // Its own conditions left the jobs out: nothing was compared.
+    let skipped = |w: &mut World, at| {
+        let (run, jobs) = w.create(&push(at, "tests"));
+        for job in jobs {
+            w.play(job, push(at, "").at + 1, push(at, "").at + 2, 17);
+        }
+        assert_eq!(w.status(run).state, RunState::Terminal(Outcome::Skipped));
+        run
+    };
+    skipped(&mut w, 2);
+    assert_eq!(row(&w).state, FAILED);
+    // The failed change was taken back, so none of its files differ from the commit that passed.
+    let run = skipped(&mut w, 3);
+    w.conn
+        .execute(
+            "UPDATE jobs SET skip = 1 WHERE run_id = ?1",
+            [run.as_bytes()],
+        )
+        .unwrap();
+    assert_eq!(row(&w).state, PASSED);
+    assert_eq!(row(&w).by.unwrap().run, good);
+}
+
 #[test]
 fn a_failed_schedule_counts_until_its_pipeline_passes_or_is_no_longer_scheduled() {
     let mut w = world();
@@ -1390,6 +1597,35 @@ fn every_new_read_goes_through_an_index() {
         ),
         ("repository", REPO_NEWEST_SQL, &["runs_by_repo"]),
         (
+            "every push of a branch",
+            standing::BRANCH_PUSHES_SQL,
+            &[
+                "provenance_by_branch (tenant_id=? AND repo_id=? AND ref_name=?)",
+                "r USING PRIMARY KEY (id=?)",
+            ],
+        ),
+        (
+            "pushes of a pipeline",
+            standing::PIPELINE_PUSHES_SQL,
+            &[
+                "runs USING INDEX runs_by_pipeline (tenant_id=? AND repo_id=? AND pipeline=?)",
+                "p USING",
+            ],
+        ),
+        (
+            "pipelines of a push",
+            standing::KEEP_PUSHED_SQL,
+            &[
+                "repos USING",
+                "d USING INDEX deliveries_dispatched (tenant_id=? AND repo_id=? AND ref_name=? AND settled_ms>?",
+            ],
+        ),
+        (
+            "jobs left out",
+            standing::LEFT_OUT_SQL,
+            &["jobs USING INDEX jobs_by_run (run_id=?"],
+        ),
+        (
             "commit of a branch",
             standing::BRANCH_COMMIT_SQL,
             &["runs_by_sha"],
@@ -1678,7 +1914,8 @@ fn what_the_reads_cost() {
     );
 }
 
-/// 30,000 runs, once spread over 100 repositories and once all in one, between which its last push stands.
+/// 30,000 runs, once spread over 100 repositories and once all in one, between which its last push stands. Each without and
+/// with what a push starts.
 #[test]
 #[ignore = "a measurement: run it by hand, in release"]
 fn what_a_standing_costs() {
@@ -1794,5 +2031,22 @@ fn what_a_standing_costs() {
             .collect();
         took.sort();
         println!("{name}: p50 {:?}, p95 {:?}", took[100], took[190]);
+        for (known, names) in [("known", "[null]"), ("one never ran", r#"[null,"new"]"#)] {
+            w.conn
+            .execute(
+                "UPDATE repos SET pushed_ref = 'refs/heads/main', pushed_ms = 1, pushed_pipelines = ?1",
+                [names],
+            )
+            .unwrap();
+            let mut took: Vec<_> = (0..200)
+                .map(|_| {
+                    let at = std::time::Instant::now();
+                    std::hint::black_box(summary(&w.conn, admin, asked, now).unwrap());
+                    at.elapsed()
+                })
+                .collect();
+            took.sort();
+            println!("{name}, {known}: p50 {:?}, p95 {:?}", took[100], took[190]);
+        }
     }
 }

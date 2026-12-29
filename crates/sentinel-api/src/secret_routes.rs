@@ -40,6 +40,7 @@ pub(crate) fn route(
         ("secrets", "PUT", [name, "allow"]) => allow(state, request, slug, name, query, true),
         ("secrets", "DELETE", [name, "allow"]) => allow(state, request, slug, name, query, false),
         ("secrets", "PUT", [name, "reach"]) => reach(state, request, slug, name),
+        ("secrets", "PUT", [name, "approval"]) => approval(state, request, slug, name, query),
         ("secrets", "POST", [name, "versions", version, "revoke"]) => {
             revoke(state, request, slug, name, version, query)
         }
@@ -169,6 +170,7 @@ fn metadata(value: &secrets::Metadata) -> Value {
         "version": value.version,
         "active": value.active,
         "repositories": value.repo.is_none().then_some(if value.all_repos { "all" } else { "chosen" }),
+        "approval": value.guard.as_str(),
         "created_ms": value.created_ms,
         "updated_ms": value.updated_ms,
     })
@@ -623,6 +625,40 @@ fn reach(state: &State, request: &mut Request, slug: &str, name: &str) -> Route 
         .write(move |tx| {
             let tenant = authz::member_tenant_by_slug(tx, who.principal, &slug)?;
             let meta = secrets::allow_all(tx, who.principal, tenant, &name, all, body.keep, now)?;
+            Ok(json!({"tenant": tenant.to_string(), "secret": metadata(&meta)}))
+        })
+        .map_err(store_error)?;
+    ok(value)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalBody {
+    approval: String,
+}
+
+fn approval(state: &State, request: &mut Request, slug: &str, name: &str, query: &str) -> Route {
+    let who = write_identity(state, request)?;
+    checked_name(name)?;
+    let params = params(query)?;
+    let body: ApprovalBody = parse(&crate::routes::body_limit(request, 256)?)?;
+    let guard = secrets::Guard::ALL
+        .into_iter()
+        .find(|guard| guard.as_str() == body.approval)
+        .ok_or_else(|| {
+            err(
+                ErrorCode::InvalidRequest,
+                "approval is none, admins or not_author",
+            )
+        })?;
+    let (slug, name, repo) = (slug.to_owned(), name.to_owned(), params.repo);
+    let now = UnixMillis::now();
+    let value = state
+        .store
+        .writer()
+        .write(move |tx| {
+            let (tenant, scope) = resolve(tx, &who, &slug, repo.as_deref())?;
+            let meta = secrets::require_approval(tx, &who.authority(), scope, &name, guard, now)?;
             Ok(json!({"tenant": tenant.to_string(), "secret": metadata(&meta)}))
         })
         .map_err(store_error)?;

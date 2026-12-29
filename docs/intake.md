@@ -18,7 +18,9 @@ A pull request runs when it is opened, reopened, gets new commits or gets anothe
 
 A pull request from a fork never runs (`fork_pr`). To test it, somebody with write access looks through it, pushes its branch to this repository and opens a pull request from there.
 
-In both cases the [check](checks.md#what-is-published) on GitHub says "Not tested" and does not satisfy a branch rule that requires it.
+A pull request that takes `pull_request` out of `on:`, while the pipeline of its base branch has it, is not run (`pull_request_dropped`). If you want that change, somebody who may merge without the check has to do it.
+
+In all three cases the [check](checks.md#what-is-published) on GitHub says "Not tested" and does not satisfy a branch rule that requires it.
 
 ## Deletions
 
@@ -113,7 +115,7 @@ Deliveries are handled oldest first, eight at a time, at most two of one tenant 
 
 **Faults.** When a Git server or GitHub does not answer, the delivery is tried again with growing pauses, eight times, and then fails as `resolution_attempts`. For an image registry that does not answer or limits requests it waits up to 6 hours ([images](pipeline-schema.md#images)); a schedule does too, until its next occurrence takes over. `detail` says what it waits for, `next_attempt_ms` when it is looked at again.
 
-**Several pipelines.** Each [named pipeline](pipeline-schema.md#named-pipelines) that wants the event gets its own run. If some cannot run, the others do; the delivery is dispatched with the reason `pipelines_refused` and one failed check names those that were refused.
+**Several pipelines.** Each [named pipeline](pipeline-schema.md#named-pipelines) that wants the event gets its own run. If some cannot run, the others do; the delivery is dispatched with the reason `pipelines_refused` and each of those that were refused has a failed check.
 
 ### What a job does with its token
 
@@ -139,7 +141,8 @@ A delivery is `dispatched`, `ignored` (understood, nothing to do) or `failed`. I
 | `app_permission` | A job declares a permission the GitHub App does not have; the detail says how to [grant it](github-app.md#let-jobs-write) |
 | `own_token` | A job did this with its token ([loops](#what-a-job-does-with-its-token)) |
 | `pusher_unknown` | Polling found a tag or a deletion, and a job has `contents: write`. Let GitHub send its events to the controller, or start the run by hand |
-| `fork_pr`, `merge_unavailable` | See [pull requests](#pull-requests) |
+| `fork_pr`, `merge_unavailable`, `pull_request_dropped` | See [pull requests](#pull-requests) |
+| `pr_closed` | A pull request was closed. Nothing runs, and its results no longer count for [the checks of its commit](checks.md#several-runs-of-one-commit) |
 | `duplicate`, `superseded` | This push, or a newer one that contains it, already ran |
 | `merge_group_duplicate`, `merge_group_merged`, `merge_group_destroyed` | The group already has a run, or is gone |
 | `merge_group_repository`, `merge_group_terms` | The group does not belong to this repository, or its details are missing |

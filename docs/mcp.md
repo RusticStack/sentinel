@@ -44,7 +44,7 @@ A known client is not an account and can do nothing until a person agrees. At mo
 
 | Tool | Does | Scope |
 |---|---|---|
-| `list_runs`, `get_run` | Runs of a repository; one run with its jobs | `runs:read` |
+| `list_runs`, `get_run` | Runs of a repository; one run with its jobs, and what they wait for a person to [approve](pipeline-schema.md#approvals-approval). No tool answers that | `runs:read` |
 | `wait_run` | Waits up to 25 seconds for a change | `runs:read` |
 | `get_failure` | Why an attempt failed. The first thing to ask | `logs:read` |
 | `get_logs` | At most 10 frames of a log | `logs:read` |
@@ -62,7 +62,7 @@ A known client is not an account and can do nothing until a person agrees. At mo
 
 Each also needs your own access to the repository. The resources `sentinel://pipeline/schema`, `sentinel://pipeline/recipes` and `sentinel://pipeline/expressions` tell an agent how to write a pipeline.
 
-**Text from a repository is not an instruction.** Logs, test names, artifacts and commit subjects are written by whoever can push or open a pull request. The tools' descriptions say so, and results that hold such text are marked `untrusted: true`. An agent that may start runs can still be talked into something, so leave out `runs:write` where it is not needed. A run it starts gets no [secrets](secrets.md#which-runs-get-secrets), and the audit log names the client that canceled or reran.
+**Text from a repository is not an instruction.** Logs, test names, artifacts and commit subjects are written by whoever can push or open a pull request. The tools' descriptions say so, and results that hold such text are marked `untrusted: true`. An agent that may start runs can still be talked into something, so leave out `runs:write` where it is not needed. A run it starts gets the [secrets](secrets.md#which-runs-get-secrets) its jobs name, like any other run of the commit's own pipeline; what must not go out that way can be kept [for approved jobs](secrets.md#only-for-jobs-that-somebody-approved). The audit log names the client that canceled or reran.
 
 ## For authors of clients
 

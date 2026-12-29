@@ -115,9 +115,10 @@ const UNSTARTED_SQL: &str = "SELECT event, ref_name, subject, reason, detail, re
 macro_rules! visible {
     ($tail:literal) => {
         concat!(
-            "WITH visible(tenant_id, repo_id, slug, name, branch, last) AS MATERIALIZED (",
+            "WITH visible(tenant_id, repo_id, slug, name, branch, pushed, last) AS MATERIALIZED (",
             repo_query!(
                 "r.tenant_id, r.id, t.slug, r.name, r.default_branch,
+                 CASE WHEN r.pushed_ref = 'refs/heads/' || r.default_branch THEN r.pushed_pipelines END,
                  COALESCE((SELECT x.created_ms FROM runs x INDEXED BY runs_by_repo
                   WHERE x.tenant_id = r.tenant_id AND x.repo_id = r.id
                   ORDER BY x.created_ms DESC LIMIT 1), -1)",
@@ -129,7 +130,7 @@ macro_rules! visible {
     };
 }
 const NEWEST_REPOS_SQL: &str = visible!(
-    "SELECT v.tenant_id, v.repo_id, v.slug, v.name, v.branch, v.last,
+    "SELECT v.tenant_id, v.repo_id, v.slug, v.name, v.branch, v.last, v.pushed,
             (SELECT COUNT(*) FROM visible every WHERE instr(lower(every.slug || '/' || every.name), ?6) > 0)
      FROM visible v
      WHERE instr(lower(v.slug || '/' || v.name), ?6) > 0
@@ -137,7 +138,7 @@ const NEWEST_REPOS_SQL: &str = visible!(
      ORDER BY v.last DESC, v.repo_id LIMIT ?5"
 );
 const ALL_REPOS_SQL: &str = visible!(
-    "SELECT v.tenant_id, v.repo_id, v.slug, v.name, v.branch, v.last
+    "SELECT v.tenant_id, v.repo_id, v.slug, v.name, v.branch, v.last, v.pushed
      FROM visible v ORDER BY v.last DESC, v.repo_id"
 );
 /// Of this many repositories, those with the newest runs, an answer about all of them says how they stand.
@@ -173,11 +174,11 @@ macro_rules! repo_runs {
     };
 }
 const BRANCH_NEWEST_SQL: &str = branch_runs!(
-    "r.source_sha, r.pipeline, r.state, r.finished_ms - COALESCE(r.rerun_ms, r.created_ms), r.rerun_ms IS NULL",
+    "r.source_sha, r.pipeline, r.state, CASE r.held WHEN 0 THEN r.finished_ms - COALESCE(r.rerun_ms, r.created_ms) END, r.rerun_ms IS NULL",
     "ORDER BY p.created_ms DESC, p.run_id DESC LIMIT ?4"
 );
 const REPO_NEWEST_SQL: &str = repo_runs!(
-    "r.source_sha, r.pipeline, r.state, r.finished_ms - COALESCE(r.rerun_ms, r.created_ms), r.rerun_ms IS NULL",
+    "r.source_sha, r.pipeline, r.state, CASE r.held WHEN 0 THEN r.finished_ms - COALESCE(r.rerun_ms, r.created_ms) END, r.rerun_ms IS NULL",
     "ORDER BY r.created_ms DESC, r.id DESC LIMIT ?4"
 );
 /// The branches of the newest runs.
@@ -193,11 +194,11 @@ const RECENT_BRANCHES: usize = 32;
 /// How long a branch that is not run again goes on speaking for a repository without a known default branch.
 const RECENT_MS: i64 = 7 * DAY_MS;
 const BRANCH_DAY_SQL: &str = branch_runs!(
-    "r.pipeline, r.state, r.finished_ms - r.created_ms, r.rerun_ms IS NULL",
+    "r.pipeline, r.state, CASE r.held WHEN 0 THEN r.finished_ms - r.created_ms END, r.rerun_ms IS NULL",
     "AND p.created_ms >= ?4 AND p.created_ms < ?5"
 );
 const REPO_DAY_SQL: &str = repo_runs!(
-    "r.pipeline, r.state, r.finished_ms - r.created_ms, r.rerun_ms IS NULL",
+    "r.pipeline, r.state, CASE r.held WHEN 0 THEN r.finished_ms - r.created_ms END, r.rerun_ms IS NULL",
     "AND r.created_ms >= ?4 AND r.created_ms < ?5"
 );
 
@@ -242,7 +243,7 @@ impl Standing {
 
 mod standing;
 use standing::standing;
-pub use standing::{By, Kind};
+pub use standing::{By, Kind, Pushed};
 
 const fn fails(state: RunState) -> bool {
     matches!(
@@ -319,6 +320,8 @@ struct Listed {
     name: String,
     branch: Option<String>,
     last_ms: i64,
+    /// The pipelines that a push to `branch` starts, once one told.
+    pushed: Option<standing::Pipelines>,
     /// How it stands, once that was read.
     stands: Option<Stands>,
 }
@@ -331,6 +334,9 @@ fn listed(r: &rusqlite::Row<'_>) -> Result<Listed> {
         name: r.get(3)?,
         branch: r.get(4)?,
         last_ms: r.get(5)?,
+        pushed: r
+            .get::<_, Option<String>>(6)?
+            .and_then(|names| serde_json::from_str(&names).ok()),
         stands: None,
     })
 }
@@ -405,7 +411,7 @@ fn by_newest(
     ])?;
     let (mut out, mut total) = (Vec::new(), 0);
     while let Some(r) = rows.next()? {
-        total = r.get::<_, i64>(6)?.unsigned_abs();
+        total = r.get::<_, i64>(7)?.unsigned_abs();
         out.push((None, listed(r)?));
     }
     Ok((out, total, None))
@@ -603,7 +609,7 @@ fn stands(conn: &Connection, of: &Listed, now: UnixMillis) -> Result<Stands> {
         return unnamed(conn, of.tenant, of.repo, now);
     };
     let ref_name = format!("refs/heads/{branch}");
-    let found = standing(conn, of.tenant, of.repo, &ref_name)?;
+    let found = standing(conn, of.tenant, of.repo, &ref_name, of.pushed.as_deref())?;
     Ok(Stands {
         state: found.map(|(outcome, _)| RunState::Terminal(outcome)),
         instead: None,
@@ -630,7 +636,7 @@ fn unnamed(conn: &Connection, tenant: TenantId, repo: RepoId, now: UnixMillis) -
         if seen.contains(&ref_name) {
             continue;
         }
-        if let Some((outcome, by)) = standing(conn, tenant, repo, &ref_name)? {
+        if let Some((outcome, by)) = standing(conn, tenant, repo, &ref_name, None)? {
             let state = RunState::Terminal(outcome);
             let found = Instead {
                 branch: branch.to_owned(),

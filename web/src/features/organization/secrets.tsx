@@ -7,13 +7,13 @@ import { type Column, DataTable } from "@/components/table/data-table";
 import { Ago } from "@/components/time/elapsed";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Empty } from "@/components/ui/empty";
-import { EllipsisIcon, KeyRoundIcon, ListEndIcon, PencilIcon, Trash2Icon } from "@/components/ui/icons";
+import { EllipsisIcon, KeyRoundIcon, ListEndIcon, LockIcon, PencilIcon, Trash2Icon } from "@/components/ui/icons";
 import { MenuButton, type MenuEntry } from "@/components/ui/menu-button";
 import { NativeSelect } from "@/components/ui/native-select";
 import { later } from "@/lib/later";
 import { organizationHref } from "@/lib/places";
 import type { SecretQuestion } from "./secret-dialogs";
-import { MOVED, once, receiver, secretPath } from "./secret-paths";
+import { MOVED, once, receiver, RULES, secretPath } from "./secret-paths";
 
 const load = () => import("./secret-dialogs");
 const Dialogs = later(load);
@@ -98,8 +98,16 @@ export function SecretTable({ given: allowed, ...view }: SecretsView & { /** For
       head: "Name",
       width: "md:w-[32%]",
       cell: ({ name, secret }) => (
-        <span title={name} className={`truncate font-mono text-xs ${secret && !secret.active ? "text-faint line-through" : ""}`}>
-          {name}
+        <span className="flex min-w-0 items-center gap-2">
+          <span title={name} className={`truncate font-mono text-xs ${secret && !secret.active ? "text-faint line-through" : ""}`}>
+            {name}
+          </span>
+          {secret?.active && secret.approval !== "none" ? (
+            <span title={`${RULES[secret.approval]}.`} className="flex shrink-0 text-muted-foreground">
+              <LockIcon className="size-3.5" />
+              <span className="sr-only">{RULES[secret.approval]}</span>
+            </span>
+          ) : null}
         </span>
       ),
     },
@@ -176,6 +184,7 @@ export function SecretTable({ given: allowed, ...view }: SecretsView & { /** For
       ...(mine
         ? ([
             { label: "Replace the value", icon: <PencilIcon className={icon} />, onSelect: () => ask({ of: "set", name }) },
+            { label: "Require an approval", icon: <LockIcon className={icon} />, onSelect: () => ask({ of: "approval", name }) },
             "separator",
             { danger: true, label: "Delete", icon: <Trash2Icon className="size-4" />, onSelect: () => setDeleting(secret) },
           ] as const)

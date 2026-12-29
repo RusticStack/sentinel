@@ -825,6 +825,13 @@ fn digest_of(
         if s.may_fail {
             d.str("may_fail");
         }
+        if let Some(approval) = &s.approval {
+            d.str("approval");
+            d.str(&approval.ask);
+            d.str(approval.by.as_str());
+            d.u64(approval.not_author as u64);
+            d.u64(approval.timeout_secs);
+        }
         if s.docker {
             d.str("docker");
         }

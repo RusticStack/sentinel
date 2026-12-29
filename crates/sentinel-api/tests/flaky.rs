@@ -10,15 +10,18 @@ use std::{
 };
 
 use sentinel_core::{
-    AttemptId, JobId, RepoId, RunId, TenantId, UnixMillis, UserId,
+    AttemptId, FailureClass, JobId, JobState, Outcome, RepoId, RunId, TenantId, UnixMillis, UserId,
     auth::{Namespace, Permissions as P, Principal, Role, Scopes},
 };
 use sentinel_link::{controller::Controller, identity::Identity};
-use sentinel_protocol::logs::{Frame, Stream};
+use sentinel_protocol::{
+    logs::{Frame, Stream},
+    summary::AttemptSummary,
+};
 use sentinel_store::{
     Durability, Store, artifacts,
     auth::{self, NamespaceKind},
-    local_auth,
+    codec, local_auth,
     logs::LogStore,
     objects::{Entry, Expect, Kind, Objects},
     outcomes,
@@ -289,6 +292,64 @@ fn go(action: &str, package: &str, test: &str) -> String {
     format!(
         r#"{{"Time":"2026-01-01T00:00:00Z","Action":"{action}","Package":"{package}","Test":"{test}"}}"#
     )
+}
+
+#[test]
+fn a_job_that_was_refused_before_it_began_says_why_without_waiting_for_a_log() {
+    let api = Api::start();
+    let (run, job, attempt) = api.attempt(SHA_A, UnixMillis::now().0);
+    let summary = AttemptSummary {
+        detail: "secret TOKEN: not set for this job".into(),
+        ..AttemptSummary::default()
+    }
+    .encode()
+    .unwrap();
+    let since = Instant::now();
+    api.store
+        .writer()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE jobs SET state_code = ?2, failure_class = ?3, fence = 1, leased_ms = 1 WHERE id = ?1",
+                (
+                    job.as_bytes(),
+                    codec::encode_state(JobState::Terminal(Outcome::Failed)),
+                    codec::encode_failure(FailureClass::Preparation),
+                ),
+            )?;
+            tx.execute(
+                "UPDATE attempts SET summary = ?2 WHERE id = ?1",
+                (attempt.as_bytes(), summary),
+            )?;
+            outcomes::enqueue(tx, attempt)
+        })
+        .unwrap();
+    loop {
+        let (status, _, body) = fixture::call(
+            &api.base,
+            "GET",
+            &format!("/api/v1/runs/{run}"),
+            None,
+            &[("authorization", &api.auth)],
+        );
+        assert_eq!(status, 200, "{body}");
+        let job = &body["jobs"][0];
+        // Whoever reads it before the pass did is told that a reason follows.
+        assert_eq!(
+            job["failure"].is_null(),
+            job["failure_pending"] == true,
+            "{body}"
+        );
+        if job["failure_pending"] == false {
+            assert_eq!(
+                job["failure"]["message"],
+                "secret TOKEN: not set for this job"
+            );
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let took = since.elapsed();
+    assert!(took < Duration::from_secs(5), "it took {took:?}");
 }
 
 #[test]

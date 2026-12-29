@@ -56,6 +56,7 @@ jobs:                           # 1 to 64; names [a-z0-9][a-z0-9_-]*, at most 64
     registry_auth: OCI_AUTH     # the secret that opens the image's registry
     permissions: {contents: write}   # a GitHub token for the job; none without it
     locks: [db/staging]         # at most 4
+    approval: {ask: "Deploy?"}  # the job waits until somebody says yes
     repeatable: true            # default false; its steps may run twice after a fault
     may_fail: true              # default false; a failure does not fail the run
     docker: true                # default false; a Docker engine for the job, in a microVM
@@ -84,7 +85,7 @@ pipelines: {}                   # more pipelines in the same file
 
 | Value | Form |
 |---|---|
-| Duration | `30s`, `20m`, `1h30m` |
+| Duration | `30s`, `20m`, `1h30m`, `2d` |
 | Size | `512MiB`, `8GiB` |
 | CPU | Whole cores, or a quoted decimal with at most three places: `"0.5"` |
 | Path | Relative, without `..`, `//`, a leading `./` or a trailing `/`. A cache path may be absolute |
@@ -131,6 +132,7 @@ Name an image as in Docker: `rust:1` is `docker.io/library/rust:1`, and no tag m
 - An answer is used for 60 seconds. If the registry is down or limits requests, the last answer of the past 24 hours counts. Without one, the event waits, for up to 6 hours: a registry that limits requests is asked again when it says, and one that says nothing after a minute. Then the pipelines that need the image fail with `image_unresolved`. Docker Hub limits each address, and an account by itself: a login in `registry_auth` counts apart from everybody else on the controller's address.
 - A private image needs `registry_auth`, a [secret](secrets.md) the job also lists under `secrets`. A run started with a [pipeline that was sent along](secrets.md#which-runs-get-secrets) can use public images only.
 - The same holds for the images of `services:`; a private one uses the job's `registry_auth`.
+- Images are looked up when the run is made, also those of a job that waits for an [approval](#approvals-approval), so its `registry_auth` is read before anybody answers. A login that is [only for approved jobs](secrets.md#only-for-jobs-that-somebody-approved) is not: name such images by their digest, or the pipeline fails with `image_unresolved`.
 - Registries are asked over HTTPS at public addresses. An internal registry has to be approved in the setting `source_destinations`, as `https://host[:port]` ([settings](configuration.md#settings)); otherwise name its images by digest.
 
 ## Services (`services:`)
@@ -153,7 +155,7 @@ test:
     - {id: test, run: cargo test}
 ```
 
-The job reaches each service by its name, on the port the server listens on, also without a network. Nothing has to be published. Services start while the job's checkout and image are prepared, and the first step waits until `ready` has succeeded in every one of them. `ready` is a command for the service's own shell; without it a service counts as ready once it has started. For PostgreSQL say `-h localhost`: while it sets itself up it answers on its socket only. For RabbitMQ say `test -s /var/lib/rabbitmq/.erlang.cookie && rabbitmq-diagnostics -q ping`: its tools would otherwise make that file before the server does, and the server could not read it.
+The job reaches each service by its name, on the port the server listens on, also without a network. Nothing has to be published. Services start while the job's checkout and image are prepared, and the first step waits until `ready` has succeeded in every one of them. `ready` is a command for the service's own shell; without it a service counts as ready once it has started. `timeout` is how long `ready` may fail, counted from its first try, and never more than the job's own. For PostgreSQL say `-h localhost`: while it sets itself up it answers on its socket only. For RabbitMQ say `test -s /var/lib/rabbitmq/.erlang.cookie && rabbitmq-diagnostics -q ping`: its tools would otherwise make that file before the server does, and the server could not read it.
 
 - **Limits.** The job and its services share the job's `resources`.
 - **Data.** What a service writes counts against the job's `disk` and is gone when the job ends. The volumes its image declares are kept in memory and count against `memory`.
@@ -382,9 +384,51 @@ release:
 
 Files in a [cache](#caches) are found by the `key` you write. If they depend on such a value, put it into the key as well.
 
+## Approvals (`approval:`)
+
+A job with `approval` waits until a person lets it go on:
+
+```yaml
+deploy:
+  image: alpine:3
+  needs: [test]
+  approval:
+    ask: Deploy to production?   # one line, at most 200 bytes
+    by: admins                   # default; or members
+    not_author: true             # default false
+    timeout: 2d                  # default 7d, at most 30d
+  secrets: [DEPLOY_TOKEN]
+  steps: [{id: deploy, run: ./deploy.sh}]
+```
+
+It asks when everything before it has ended and its `if` is true. Until somebody answers, it takes no worker and no lock, no secret is read for its steps, and other runs of its [concurrency group](#concurrency) go ahead.
+
+| | |
+|---|---|
+| Who may answer | `admins`: the administrators of the organization. `members`: everybody who may start and cancel runs of the repository. Always a person, never a service account |
+| With `not_author: true` | Not the person who pushed or started the run ([who that is](#who-counts-as-the-author)) |
+| Approved | The job is queued |
+| Refused | It ends as canceled, with the reason. What needs it is skipped |
+| No answer within `timeout` | It ends as canceled |
+| Another run in between | With `cancel_in_progress: true` a newer run of the group cancels the waiting one |
+
+A run that asked has no usual time and does not count for that of others: its length is that of the answer. Its jobs keep theirs.
+
+A rerun of the job asks again, and so does one of a job before it: the question, or an approval with which no worker has begun yet, is withdrawn, and the job asks anew once that has ended. An answer is for the question that was shown and for no later one. When Sentinel itself runs the job again after a [fault](#running-again-after-a-fault-repeatable), the answer stays: it is the same job at the same commit. `${{ matrix.NAME }}` works in `ask`, and each job of the matrix asks for itself.
+
+Answer on the page of the run, with [`sentinel run approve`](cli.md#runs-jobs-and-logs) or over the [API](api.md#runs-and-jobs). A pull request from a fork never runs, so it cannot ask either.
+
+An answer needs no fresh sign-in, and a personal token or an app that may start runs for somebody can answer for them. Give such a token only the access it needs.
+
+An approval is part of the file, so whoever can push can also remove it. To hold against that, keep what the job needs from it: a secret can be [given only to approved jobs](secrets.md#only-for-jobs-that-somebody-approved), and then a job without the approval fails before its first step. The question is text of the file too, so look at the commit before you answer. Beside it whoever may answer sees what the commit does not say: which secrets only approved jobs get, and the [inputs](#inputs) of the run.
+
+### Who counts as the author
+
+For `not_author`, whoever started a run by hand is its author, and for a run from GitHub the person whose push or pull request it is. Sentinel knows that person by the GitHub account linked to theirs, so only somebody whose link is older than the run can answer. An account linked later counts for later runs. Of somebody with two GitHub accounts Sentinel knows only what is linked: a push with the other one looks like somebody else's. A run that a [schedule](schedules.md) or a service account started, an App's bot pushed or [polling](intake.md#ref-polling) found has no person Sentinel could name, and whoever answers may have written what it runs. So nobody can answer it. Start a new run by hand, whose author you then are, and somebody else answers, or leave `not_author` out.
+
 ## Concurrency
 
-A run waits until the older runs of its repository with the same `group` have ended. With `cancel_in_progress: true` a newer run cancels the older one.
+A run waits until the older runs of its repository with the same `group` have ended. With `cancel_in_progress: true` a newer run cancels the older one. A run that waits for an [approval](#approvals-approval) lets newer ones pass, so one that is approved late may start after them.
 
 ## External resources (`locks:`)
 
@@ -402,7 +446,7 @@ The job holds its locks from the moment it goes to a worker until its attempt en
 
 A job that Sentinel lost, because a worker died, its disk was full or a registry did not answer, runs again by itself at most twice, if that is safe:
 
-- If its worker reports that preparation failed, no step has run. It always runs again. That includes an image pull whose registry sends nothing for 60 seconds, and one that takes longer than 15 minutes.
+- If its worker reports that preparation failed, no step has run. It always runs again. That includes a service the machine could not start, an image pull whose registry sends nothing for 60 seconds, and one that takes longer than 15 minutes.
 - If its worker is gone, because it was killed, restarted or cut off, nobody knows how far the steps came. The job runs again only with `repeatable: true`. Say so for a build or a test, not for a job that deploys, publishes or notifies: its steps could do that twice.
 
 It rests for 3 seconds before the first rerun and 12 before the second, and the worker that lost it last leaves it to others for 10 seconds more. A failed step, a timeout, a cancelled job and a job that is refused its secrets never run again by themselves, and neither does a job whose worker is still there and reports a fault after the first step began, because a step can bring that about. On GitHub the checks stay in progress in between, with the title "Running again". Each lost attempt keeps its log and is listed in `earlier` on the job ([API](api.md#a-run)).
@@ -557,7 +601,7 @@ build:
 
 Every combination is a job of its own with its own check, such as `build (17, x86_64)`. They count towards the 64 jobs of a pipeline.
 
-`matrix.NAME` works in `image`, `env`, `paths`, `run`, `if`, a cache `key` and the `image`, `env` and `command` of a service, and is an error anywhere else. `needs: [build]` waits for all combinations. `needs.build.result` and `handoff` from `build` are errors, because they would mean several jobs.
+`matrix.NAME` works in `image`, `env`, `paths`, `run`, `if`, a cache `key`, the `ask` of an [approval](#approvals-approval) and the `image`, `env` and `command` of a service, and is an error anywhere else. `needs: [build]` waits for all combinations. `needs.build.result` and `handoff` from `build` are errors, because they would mean several jobs.
 
 ## Named pipelines
 
@@ -573,7 +617,7 @@ pipelines:
     jobs: {}
 ```
 
-An event starts a run of every pipeline that wants it. The unnamed one publishes the checks `sentinel / ci` and `sentinel / JOB`, a named one `sentinel / NAME` and `sentinel / NAME / JOB`. A pipeline therefore cannot have the name of a job of the unnamed one. Concurrency groups are separate for each pipeline.
+An event starts a run of every pipeline that wants it. The unnamed one publishes the checks `sentinel / ci` and `sentinel / JOB`, a named one `sentinel / NAME` and `sentinel / NAME / JOB`; those of a push or a tag [begin with](checks.md#what-is-published) `sentinel (push)` or `sentinel (tag)`. A pipeline therefore cannot have the name of a job of the unnamed one. Concurrency groups are separate for each pipeline.
 
 ## Inputs
 

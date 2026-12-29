@@ -11,16 +11,15 @@ The four gates and their latest results are in [performance](docs/performance.md
 
 ## Under way
 
-- [ ] A job that waits until somebody approves it, and secrets only an approved job gets.
-- [ ] One check name for several runs on one commit: none of them may look better than the worst that counts.
-- [ ] The state of a repository by pipeline and trigger, so that a nightly run or a push that starts other pipelines does not hide a failure.
-- [ ] Jobs with little memory that write large files are killed on Linux 7.0 (Ubuntu 26.04), not on 6.8.
+- [ ] Jobs that write files while most of their memory is in use can be killed on Linux 7.0 (Ubuntu 26.04). Seen with limits up to 4 GiB.
+- [ ] MicroVMs: less time to bring large caches into the guest.
+- [ ] A controller and a worker without a job that wake less than once a second.
 
 ## To prove outside the tests
 
 - [ ] The real GitHub: Apps, tokens, checks of other Apps, and a branch that requires Sentinel's check. The tests use its published examples.
 - [ ] Runner mode with a real private GitHub repository ([what it has to show](docs/runner-mode.md)).
-- [ ] The installers on arm64, and with Podman 6.
+- [ ] Jobs and the installers with Podman 6, and arm64 on a real machine instead of an emulated one.
 - [ ] The release workflow on GitHub, with a release candidate.
 - [ ] A backup and restore of 100 GiB.
 

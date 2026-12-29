@@ -45,6 +45,7 @@ import textwrap
 import time
 import traceback
 import urllib.request
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -314,9 +315,9 @@ class Api:
         self.tls = ssl.create_default_context(cadata=ca)
         self.cookie = self.csrf = None
 
-    def call(self, method: str, path: str, body=None, want=(200, 201, 202)):
+    def call(self, method: str, path: str, body=None, want=(200, 201, 202), more=None):
         connection = http.client.HTTPSConnection(NAME, 443, context=self.tls, timeout=60)
-        headers = {}
+        headers = dict(more or {})
         if self.cookie:
             headers["cookie"] = self.cookie
         if body is not None or method != "GET":
@@ -398,8 +399,8 @@ class Proof:
             self.git_server()
             both = (self.work, self.record, base)
             self.server = Machine(*both, "controller", 2210, self.args.tcg, forwards=[(443, 443), (7443, 7443), (7080, 7080), (7081, 7081)], memory=1536 if self.args.tcg else 4096)
-            memory = 2048 if self.args.tcg else 6144
-            self.worker = Machine(*both, "build-1", 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, memory=memory)
+            # A job that names no resources takes 4 GiB.
+            self.worker = Machine(*both, "build-1", 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, memory=6144)
             try:
                 if self.step("start", self.start) and self.step("server", self.install_server) and self.step("worker", self.install_worker):
                     for name in ("job", "beside", "journal", "coolify", "network", "microvm", "reboot", "weekly", "upgrade", "remove"):
@@ -1154,18 +1155,95 @@ for name, group in sorted(seen):
                          f"sudo journalctl -b --no-pager -o short-iso --since @{self.set_up} -u 'sentinel*' | grep setup_required")[1]
             self.show(f"the journal of {m.name} after {self.args.idle} minutes without work has no warning", not loud.replace("-- No entries --", "").strip(), loud or "none")
 
+    # "keep" copies the database, "compare" counts what the copy has and the database does not: nothing of these may go.
+    DATABASE = """import contextlib, json, os, sqlite3, sys
+kept = "/root/before.sqlite"
+source = sqlite3.connect("file:/var/lib/sentinel/metadata.sqlite?mode=ro", uri=True)
+if sys.argv[1] == "keep":
+    with contextlib.closing(sqlite3.connect(kept)) as copy:
+        source.backup(copy)
+    sys.exit()
+source.execute("ATTACH ? AS old", (kept,))
+seen = {}
+for table, columns in {"auth_audit": None, "source_audit": None, "operation_audit": None, "secret_audit": None, "runs": "id", "jobs": "id", "attempts": "id"}.items():
+    columns = columns or ", ".join(row[1] for row in source.execute(f"PRAGMA old.table_info({table})"))
+    count = lambda sql: source.execute(f"SELECT count(*) FROM ({sql})").fetchone()[0]
+    seen[table] = [count(f"SELECT 1 FROM old.{table}"), count(f"SELECT {columns} FROM old.{table} EXCEPT SELECT {columns} FROM main.{table}")]
+seen["damage"] = [row[0] for row in source.execute("PRAGMA main.integrity_check")] + list(source.execute("PRAGMA main.foreign_key_check"))
+source.close()
+os.unlink(kept)
+print(json.dumps(seen))
+"""
+
+    TWO = "schema: 1\non: [push]\njobs:\n  first: {JOB, steps: [{id: say, run: echo first}]}\n  second:\n    JOB\n    needs: [first]\n    secrets: [PROOF_TOKEN]\n    steps: [{id: say, secrets: [PROOF_TOKEN], run: 'echo has ${#PROOF_TOKEN} characters'}]\n"
+
+    def two(self, more="") -> str:
+        """A job, and one that waits for it and needs a secret."""
+        first, second = self.TWO.split("  second:")
+        image = f"image: {self.args.images}/busybox:1"
+        return first.replace("JOB", image) + "  second:" + second.replace("JOB", image + more)
+
+    def leave_work(self, worker: str):
+        """What an update finds: a secret, a canceled run, and a run nobody can take yet with a job that waits for another."""
+        self.api.call("POST", "/api/v1/step-up", {"method": "password", "code": PASSWORD})
+        self.api.call("PUT", "/api/v1/tenants/acme/secrets/PROOF_TOKEN", "from before", more={"if-match": "0", "idempotency-key": uuid.uuid4().hex})
+        self.api.call("PUT", "/api/v1/tenants/acme/secrets/PROOF_TOKEN/reach", {"repositories": "all"})
+        self.api.call("POST", f"/api/v1/workers/{worker}/drain")
+        canceled = self.push(self.two(), "is canceled")
+        self.api.call("POST", f"/api/v1/runs/{canceled}/cancel")
+        self.wait(canceled, ("canceled",))
+        return canceled, self.push(self.two(), "waits across the update")
+
+    def find_work(self, worker: str, canceled: str, waiting: str):
+        seen = json.loads(self.server.ok("sudo python3 -I - compare", self.DATABASE))
+        damage = seen.pop("damage")
+        self.show("the database has every run, job and audit row of before", damage == ["ok"] and all(had and not lost for had, lost in seen.values()),
+                  f"rows before and how many of them are gone: {seen}; integrity {damage}")
+        states = lambda run: [job["state"] for job in self.api.call("GET", f"/api/v1/runs/{run}")["jobs"]]
+        self.show("what waited still waits, and what was canceled still is", (states(waiting), states(canceled)) == (["queued", "blocked"], ["canceled"] * 2), f"{states(waiting)}, {states(canceled)}")
+        self.api.call("POST", "/api/v1/step-up", {"method": "password", "code": PASSWORD})
+        self.api.call("POST", f"/api/v1/workers/{worker}/undrain")
+        # The job with the secret prints a length that only the right value has.
+        def second(run):
+            return self.log({"jobs": run["jobs"][1:]})
+        ran = self.wait(waiting)
+        self.show("the old worker runs what waited, with the secret of before", ran["state"] == "passed" and "has 13 characters" in second(ran), f"{ran['state']}; {second(ran)}")
+        self.api.call("PUT", "/api/v1/tenants/acme/secrets/PROOF_TOKEN/approval", {"approval": "admins"})
+        ran = self.wait(self.push(self.two(), "has no approval"))
+
+        def explained():
+            seen = self.api.call("GET", f"/api/v1/runs/{ran['id']}")
+            if any(job["failure_pending"] for job in seen["jobs"]):
+                raise Failed("the reason is still to come")
+            return seen
+
+        ran = self.retry(explained)
+        said = json.dumps(ran["jobs"][1].get("failure"))
+        self.show("a job without an approval does not get a guarded secret", ran["state"] != "passed" and "given only to" in said, f"{ran['state']}; {said}")
+        run = self.push(self.two("\n    approval: {ask: 'Go on?'}"), "asks")
+
+        def asked():
+            return next(one for one in self.api.call("GET", f"/api/v1/approvals?run={run}")["approvals"])
+
+        question = self.retry(asked, 120)
+        self.api.call("POST", f"/api/v1/jobs/{question['job']['id']}/approve", {"asked_ms": question["asked_ms"]})
+        ran = self.wait(run)
+        self.show("the old worker runs a job that was approved", ran["state"] == "passed" and "has 13 characters" in second(ran), f"{ran['state']}; {second(ran)}")
+
     def weekly(self):
         """The update an owner makes every week: from the build before to this one, with jobs running."""
         if not self.before:
             return
         s, w = self.server, self.worker
-        kinds = ["container"] + (["microvm"] if w.run("test -c /dev/kvm")[0] == 0 else [])
+        # An emulated machine needs minutes for an update, and one that it emulates itself would take hours.
+        pause = 4 if self.args.tcg else 1
+        kinds = ["container"] + (["microvm"] if not self.args.tcg and w.run("test -c /dev/kvm")[0] == 0 else [])
         # The first microVM of an image takes longer than the jobs below run.
         kept = [self.quick(kind)["id"] for kind in kinds][0]
 
         def begin(what):
             # One job writes all the time, so that a line lost on the way shows.
-            command = "'i=0; while [ $i -lt 90 ]; do i=$((i+1)); echo tick $i; sleep 1; done; echo slept'"
+            command = f"'i=0; while [ $i -lt 90 ]; do i=$((i+1)); echo tick $i; sleep {pause}; done; echo slept'"
             # Small enough to run beside each other.
             small = "    resources: {cpu: 1, memory: 1GiB, disk: 2GiB}\n    steps:"
             started = [self.push(self.pipeline(kind, "", command).replace("    steps:", small), f"{what} {kind}") for kind in kinds]
@@ -1186,7 +1264,10 @@ for name, group in sorted(seen):
         archive = next((Path("/data") / "one").glob("*-linux-server.tar.gz"))
         s.put(archive, archive.name)
         s.ok(f"rm -rf sentinel-*/ && tar -xzf {archive.name}")
+        worker = self.api.call("GET", "/api/v1/workers?tenant=acme")["pools"][0]["workers"][0]["id"]
         started = begin("a controller's update")
+        waiting = self.leave_work(worker)
+        self.server.ok("sudo python3 -I - keep", self.DATABASE)
         began = time.monotonic()
         code, text = s.run("sudo sentinel-*/bin/sentinel server upgrade")
         took = time.monotonic() - began
@@ -1195,7 +1276,7 @@ for name, group in sorted(seen):
                   f"exit {code} after {took:.1f} s: {text}; {old} -> {self.release()}; jobs {running}")
         good, facts = whole(started)
         self.show("the jobs that ran meanwhile ended well, with every line", good and self.intact(kept), facts)
-        worker = self.api.call("GET", "/api/v1/workers?tenant=acme")["pools"][0]["workers"][0]["id"]
+        self.find_work(worker, *waiting)
         started = begin("a drained worker's update")
         self.api.call("POST", "/api/v1/step-up", {"method": "password", "code": PASSWORD})
         self.api.call("POST", f"/api/v1/workers/{worker}/drain")
