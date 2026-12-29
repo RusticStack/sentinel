@@ -1,4 +1,4 @@
-INSERT INTO approvals(job_id,tenant_id,ask,by_admins,not_author,wait_ms,asked_ms,times_asked,due_ms,user_id,answered_ms,reason) VALUES(X'60C34F0F5BBE48298E0911B15F7966C7',X'73ECBA62025143EA9BDB939698889EB9','Go on?',1,0,604800000,NULL,0,NULL,NULL,NULL,NULL);
+INSERT INTO approvals(job_id,tenant_id,ask,by_admins,not_author,wait_ms,asked_ms,times_asked,outdated,due_ms,user_id,answered_ms,reason) VALUES(X'60C34F0F5BBE48298E0911B15F7966C7',X'73ECBA62025143EA9BDB939698889EB9','Go on?',1,0,604800000,NULL,0,0,NULL,NULL,NULL,NULL);
 INSERT INTO artifact_classes(name,max_age_ms,weight) VALUES('debug',604800000,1);
 INSERT INTO artifact_classes(name,max_age_ms,weight) VALUES('evidence',7776000000,1);
 INSERT INTO artifact_classes(name,max_age_ms,weight) VALUES('release',7776000000,2);

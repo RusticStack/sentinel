@@ -1062,6 +1062,110 @@ fn an_approval_nobody_used_yet_ends_when_a_job_before_it_runs_again() {
 }
 
 #[test]
+fn an_approval_ends_with_the_offer_that_lapsed_after_a_job_before_it_ran_again() {
+    // How far the job before it had come when the offer lapsed, and whether the worker took the offer after all.
+    for (ended, taken) in [(false, false), (true, false), (false, true)] {
+        let label = format!("ended {ended}, taken {taken}");
+        let f = fixture();
+        let first = format!(
+            "jobs:\n  test: {{ image: 'busybox@{DIGEST}', resources: {{ cpu: 1, memory: 128MiB }}, steps: [{{ id: s, run: 'true' }}] }}\n"
+        );
+        let yaml = asking("{ ask: 'Deploy?' }")
+            .replace("jobs:\n", &first)
+            .replace(
+                "    registry_auth: OCI_AUTH\n",
+                "    registry_auth: OCI_AUTH\n    needs: [test]\n",
+            );
+        let (run, test) = create_run_of(
+            &f,
+            UnixMillis(2_000),
+            Some("push"),
+            PUSH,
+            &yaml,
+            "refs/heads/main",
+        );
+        let build = f
+            .store
+            .read(|c| sentinel_store::jobs::for_run(c, f.tenant, run))
+            .unwrap()[1]
+            .0;
+        let standing = || {
+            let run = f
+                .store
+                .read(|c| sentinel_store::status::run(c, f.tenant, run))
+                .unwrap();
+            run.jobs[1].approval.as_ref().unwrap().standing
+        };
+        let first = next_offer(&f, UnixMillis(2_100));
+        run_through(&f, &first, false, UnixMillis(2_200));
+        approve(&f, f.root, build, UnixMillis(2_300)).unwrap();
+        let out = next_offer(&f, UnixMillis(2_400));
+        assert_eq!(out.job, build);
+        if ended {
+            acknowledge(&f, &out, UnixMillis(2_500));
+        }
+
+        let (tenant, root) = (f.tenant, f.root);
+        f.store
+            .writer()
+            .write(move |tx| runs::rerun_job(tx, tenant, test, root, UnixMillis(3_000)))
+            .unwrap();
+        assert_eq!(state(&f, build), JobState::Leased, "{label}");
+        let again = next_offer(&f, UnixMillis(3_100));
+        assert_eq!(again.job, test);
+        if taken {
+            // The attempt began, so the answer stays, also when a fault puts the job back and the next offer lapses.
+            run_through(&f, &out, true, UnixMillis(3_200));
+            assert_eq!(state(&f, build), JobState::Queued);
+            let next = next_offer(&f, UnixMillis(60_000));
+            assert_eq!(next.job, build);
+            f.store
+                .writer()
+                .write(move |tx| dispatch::lapse(tx, next.attempt, UnixMillis(60_100)))
+                .unwrap();
+            assert_eq!(state(&f, build), JobState::Queued);
+            assert_eq!(standing(), approvals::Standing::Approved);
+            continue;
+        }
+        if ended {
+            run_through(&f, &again, false, UnixMillis(3_200));
+            assert_eq!(state(&f, build), JobState::Leased);
+        }
+        // A worker that declines gives the offer back as its lapsing does.
+        let worker = f.worker;
+        f.store
+            .writer()
+            .write(move |tx| {
+                if ended {
+                    dispatch::decline(tx, worker, out.attempt, out.fence, UnixMillis(3_300))
+                        .map(drop)
+                } else {
+                    dispatch::lapse(tx, out.attempt, UnixMillis(3_300))
+                }
+            })
+            .unwrap();
+        assert_eq!(state(&f, build), JobState::Blocked, "{label}");
+        if !ended {
+            assert_eq!(standing(), approvals::Standing::Unasked);
+            run_through(&f, &again, false, UnixMillis(3_400));
+        }
+        assert_eq!(standing(), approvals::Standing::Waiting, "{label}");
+        assert!(offered(&f, UnixMillis(3_500)).is_none());
+
+        // The new answer is as good as any: an offer that lapses takes nothing from it.
+        approve(&f, f.root, build, UnixMillis(3_600)).unwrap();
+        let next = next_offer(&f, UnixMillis(3_700));
+        assert_eq!(next.job, build);
+        f.store
+            .writer()
+            .write(move |tx| dispatch::lapse(tx, next.attempt, UnixMillis(3_800)))
+            .unwrap();
+        assert_eq!(state(&f, build), JobState::Queued, "{label}");
+        assert_eq!(standing(), approvals::Standing::Approved);
+    }
+}
+
+#[test]
 fn each_job_of_a_matrix_needs_an_answer_of_its_own_for_a_guarded_secret() {
     let f = fixture();
     guard(&f, "TOKEN", Guard::Admins);

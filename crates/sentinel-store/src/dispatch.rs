@@ -1617,6 +1617,13 @@ fn give_back(
         )?;
         let run = run_of(tx, tenant, job)?;
         release_dependents(tx, tenant, run, now)?;
+    } else if current.approval == Some(crate::approvals::Standing::Approved)
+        && crate::approvals::withdraw_outdated(tx, tenant, job)?
+    {
+        crate::checks::record_job(tx, tenant, job, now)?;
+        // What it waits for may have ended meanwhile, and then it asks at once.
+        release_after(tx, tenant, job, now)?;
+        next = jobs::get_job(tx, tenant, job)?.state;
     }
     Ok(next)
 }
