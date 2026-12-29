@@ -148,9 +148,8 @@ impl Sandbox {
         }
     }
 
-    /// Watches the attempt's workspace and its job `/tmp` together against `limit` bytes while its steps run, when
-    /// the sandbox has no size bound of its own. A container's workspace and `/tmp` are bind mounts that rootless
-    /// Podman cannot bound, so the guard measures them ([`crate::quota`]); a microVM's disk is a scratch image of
+    /// Watches the attempt's workspace, its job `/tmp` and what it changes in its system together against `limit` bytes while
+    /// its steps run, when the sandbox has no size bound of its own. Rootless Podman can bound none of them, so the guard measures them ([`crate::quota`]); a microVM's disk is a scratch image of
     /// exactly the declared size.
     pub fn guard_storage(&self, workspace: &Path, limit: u64) -> Option<crate::quota::Guard> {
         self.guard_storage_with(workspace, limit, None)
@@ -166,11 +165,28 @@ impl Sandbox {
     ) -> Option<crate::quota::Guard> {
         match self {
             Sandbox::Container(c) => {
-                let paths = storage_of(workspace, outputs);
+                let paths = self.storage(workspace, outputs);
                 Some(crate::quota::Guard::start(paths, limit, c.stopper()))
             }
             Sandbox::Vm(_) => None,
         }
+    }
+
+    /// The directories on the worker's disk that a container's steps write to.
+    pub(crate) fn storage(
+        &self,
+        workspace: &Path,
+        outputs: Option<std::path::PathBuf>,
+    ) -> Vec<std::path::PathBuf> {
+        let mut paths = vec![
+            workspace.to_path_buf(),
+            crate::workspace::tmp_beside(workspace),
+        ];
+        paths.extend(outputs);
+        if let Sandbox::Container(container) = self {
+            paths.extend(container.layer().map(Path::to_owned));
+        }
+        paths
     }
 
     pub fn attempt(&self) -> AttemptId {
@@ -179,19 +195,6 @@ impl Sandbox {
             Sandbox::Vm(vm) => vm.attempt(),
         }
     }
-}
-
-/// The directories on the worker's disk that a container's steps write to.
-pub(crate) fn storage_of(
-    workspace: &Path,
-    outputs: Option<std::path::PathBuf>,
-) -> Vec<std::path::PathBuf> {
-    let mut paths = vec![
-        workspace.to_path_buf(),
-        crate::workspace::tmp_beside(workspace),
-    ];
-    paths.extend(outputs);
-    paths
 }
 
 /// A cancel by attempt, from another thread: the VM if one exists for it, else the container.

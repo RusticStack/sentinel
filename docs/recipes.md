@@ -2,7 +2,7 @@
 
 How to set up caches for common toolchains, and servers for tests. The complete, working examples are in [`fixtures/recipes`](../fixtures/recipes); every one compiles as it stands.
 
-A container's root file system is read-only and nothing is kept between jobs, so a cache needs two things: a path under `cache`, and the variable that makes the tool write there.
+Every job starts from the image, and what the one before wrote is gone. A cache needs two things: a path under `cache`, and the variable that makes the tool write there.
 
 ```yaml
 env:
@@ -42,17 +42,16 @@ A `downloads` or `compiler` key is a fixed start and a hash at the end. Give bui
 
 Cache a tool's whole home, not a directory in it: Cargo also writes beside `registry`. Put what need not be kept in `/tmp`.
 
-Java does not look at `HOME`. Without the variables above, Gradle and Maven try to write to `/root` and fail.
+Java does not look at `HOME`. Without the variables above, Gradle and Maven write to `/root`, whatever `HOME` says.
 
 ## Rust with clippy and rustfmt
 
-The official `rust` images have neither, and their toolchain cannot be added to. Let rustup install one into a cache:
+The official `rust` images have neither, and what is added to their toolchain is gone after the job. Let rustup install one into a cache:
 
 ```yaml
 image: rust:1
 runs_on: {labels: [egress]}
 env:
-  HOME: /tmp
   RUSTUP_HOME: /cache/rustup
   CARGO_HOME: /cache/cargo
   CARGO_TARGET_DIR: /cache/target
@@ -75,7 +74,7 @@ steps:
 
 ## pnpm in the version of the project
 
-The `node` images have no pnpm. `npx --yes corepack@latest pnpm install --frozen-lockfile` takes the version that `packageManager` in `package.json` names, and the newest without one. Set `COREPACK_HOME: /tmp/corepack` and `COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"`.
+The `node` images have no pnpm. `npx --yes corepack@latest pnpm install --frozen-lockfile` takes the version that `packageManager` in `package.json` names, and the newest without one. Set `COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"`.
 
 ## Java images
 

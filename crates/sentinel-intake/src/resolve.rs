@@ -25,13 +25,14 @@ use sentinel_store::{
     overview,
     provenance::Provenance,
     runner, runs,
-    secrets::{Login, guarded_login},
+    secrets::Login,
     sources_forge, space,
 };
 
 use crate::{
     head::{self, Heads},
-    images::{self, Images, Wanted},
+    images::{self, Images},
+    pin::{Questions, Unpinned},
     poll::{ListRequest, Lister, TipRequest},
     source,
 };
@@ -1552,58 +1553,12 @@ impl Resolver {
         mut specs: Vec<RunSpec>,
         patient: bool,
     ) -> Result<Result<Pinned, Outcome>, StoreError> {
-        let mut wanted: Vec<Wanted> = Vec::new();
-        // For each pipeline, the images asked for: the job, its service if it is one's, and the position in `wanted`.
-        let mut asked: Vec<Vec<(usize, Option<usize>, usize)>> = Vec::with_capacity(specs.len());
-        let mut guarded: Vec<Option<String>> = Vec::with_capacity(specs.len());
+        let mut questions = Questions::default();
+        let mut asked = Vec::with_capacity(specs.len());
         for spec in &specs {
-            let mut jobs = Vec::new();
-            let mut refusal = None;
-            for (index, job) in spec.pipeline.jobs.iter().enumerate() {
-                let services = spec.services[index].iter().enumerate();
-                let open: Vec<_> = std::iter::once((None, &spec.images[index]))
-                    .chain(services.map(|(at, image)| (Some(at), image)))
-                    .filter(|(_, image)| !image.is_pinned())
-                    .collect();
-                if open.is_empty() {
-                    continue;
-                }
-                let auth = match &job.spec.registry_auth {
-                    Some(name) => match self.registry_auth(repo, &job.name, name)? {
-                        Login::Given(auth) => Some(auth),
-                        Login::Missing => None,
-                        Login::Guarded => {
-                            refusal = Some(guarded_login(&job.name, name));
-                            jobs.clear();
-                            break;
-                        }
-                    },
-                    None => None,
-                };
-                for (service, image) in open {
-                    let same = wanted
-                        .iter()
-                        .position(|known| known.image == *image && known.auth == auth);
-                    jobs.push((
-                        index,
-                        service,
-                        same.unwrap_or_else(|| {
-                            wanted.push(Wanted {
-                                image: image.clone(),
-                                auth: auth.clone(),
-                            });
-                            wanted.len() - 1
-                        }),
-                    ));
-                }
-                if let Some(mut auth) = auth {
-                    sentinel_auth::secret::wipe(&mut auth);
-                }
-            }
-            asked.push(jobs);
-            guarded.push(refusal);
+            asked.push(questions.of(spec, |job, name| self.registry_auth(repo, job, name))?);
         }
-        let answers = self.images.digests(&wanted);
+        let answers = self.images.digests(questions.wanted());
         if patient
             && let Some((why, pause)) = answers
                 .iter()
@@ -1624,25 +1579,19 @@ impl Resolver {
             refused: Vec::new(),
             others: Vec::new(),
         };
-        for ((mut spec, jobs), mut refusal) in specs.drain(..).zip(asked).zip(guarded) {
-            for (job, service, answer) in jobs {
-                match &answers[answer] {
-                    Ok(digest) => match service {
-                        Some(service) => &mut spec.services[job][service],
-                        None => &mut spec.images[job],
-                    }
-                    .pin(digest)
-                    .map_err(|_| StoreError::InvalidInput("image digest"))?,
-                    Err(images::Error::Refused(why) | images::Error::Unavailable { why, .. }) => {
-                        let job = &spec.pipeline.jobs[job];
-                        let of = service.map_or_default(|service| {
-                            format!(".services.{}", job.spec.services[service].name)
-                        });
-                        refusal = Some(format!("jobs.{}{of}.image: {why}", job.name));
-                        break;
-                    }
+        for (mut spec, open) in specs.drain(..).zip(asked) {
+            let refusal = match open {
+                Ok(open) => {
+                    open.settle(&mut spec, &answers)?
+                        .err()
+                        .map(|Unpinned { field, why }| {
+                            let (images::Error::Refused(why)
+                            | images::Error::Unavailable { why, .. }) = why;
+                            format!("{field}: {why}")
+                        })
                 }
-            }
+                Err(guarded) => Some(guarded),
+            };
             match refusal {
                 Some(detail) => pinned.refused.push(intake::Refusal {
                     pipeline: spec.pipeline.name.clone(),

@@ -330,6 +330,7 @@ impl Plan {
         for tmpfs in [
             format!("{DIAG_MOUNT}:rw,nosuid,nodev,size={DIAG_BYTES}"),
             format!("{TMP_MOUNT}:rw,nosuid,nodev,size={}", limits.memory_bytes),
+            podman::SECRETS_TMPFS.to_owned(),
         ] {
             text(&mut args, "--tmpfs".to_owned());
             text(&mut args, tmpfs);
@@ -339,11 +340,13 @@ impl Plan {
             &mut args,
             format!("{}:{WORK_MOUNT}:rw", work_dir(&dir).display()),
         );
-        text(&mut args, "--volume".to_owned());
-        text(
-            &mut args,
-            format!("{}:/etc/hosts:ro", dir.join("hosts").display()),
-        );
+        for (name, container, _) in own_files(&network) {
+            text(&mut args, "--volume".to_owned());
+            text(
+                &mut args,
+                format!("{}:{container}:ro", dir.join(name).display()),
+            );
+        }
         text(&mut args, "--".to_owned());
         text(&mut args, image.as_str().to_owned());
         args.extend(container_args());
@@ -385,11 +388,12 @@ impl Plan {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
                 .map_err(|e| Error::Preparation(format!("runner dir: {e}")))?;
         }
-        // Podman would copy the machine's own, with every name in it.
-        let hosts = self.dir.join("hosts");
-        fs::write(&hosts, HOSTS)
-            .and_then(|()| fs::set_permissions(&hosts, fs::Permissions::from_mode(0o644)))
-            .map_err(|e| Error::Preparation(format!("runner hosts: {e}")))?;
+        for (name, _, text) in own_files(&self.network) {
+            let path = self.dir.join(name);
+            fs::write(&path, text)
+                .and_then(|()| fs::set_permissions(&path, fs::Permissions::from_mode(0o644)))
+                .map_err(|e| Error::Preparation(format!("runner {name}: {e}")))?;
+        }
         Ok(())
     }
 
@@ -590,6 +594,14 @@ pub(crate) fn hex16(lease: RunnerLeaseId) -> String {
     text
 }
 
+/// The files mounted into a runner container instead of those that Podman makes. Its `/etc/hosts` would be a copy of the
+/// machine's, with every name in it.
+fn own_files(network: &Network) -> Vec<(&'static str, &'static str, String)> {
+    let mut files = podman::system_files(network);
+    files.push(("hosts", "/etc/hosts", HOSTS.to_owned()));
+    files
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -703,7 +715,7 @@ mod tests {
 
     /// The runner's user is the worker's own account inside the sandbox — so the host directory this
     /// lease gets is writable by the runner and its files belong to the worker that removes them —
-    /// and both tmpfs mounts are bounded, with no ownership options the runtime refuses.
+    /// and every tmpfs mount is bounded, with no ownership options the runtime refuses.
     #[test]
     fn the_sandbox_maps_the_runner_user_onto_the_worker_and_bounds_its_tmpfs() {
         let plan = plan(Network::None);
@@ -722,7 +734,7 @@ mod tests {
                 tmpfs.push(&args[i + 1]);
             }
         }
-        assert_eq!(tmpfs.len(), 2, "{tmpfs:?}");
+        assert_eq!(tmpfs.len(), 3, "{tmpfs:?}");
         for spec in tmpfs {
             // Podman answers `unknown mount option "uid=…"` for `--tmpfs`, so ownership inside the
             // container is the image's business and the mounts are only bounded.
@@ -747,7 +759,7 @@ mod tests {
             .filter(|(i, _)| plan.args()[i.saturating_sub(1)] == "--volume")
             .map(|(_, v)| v)
             .collect();
-        assert_eq!(volumes.len(), 3, "{volumes:?}");
+        assert_eq!(volumes.len(), 5, "{volumes:?}");
         assert!(
             volumes[0].ends_with(":/run/sentinel-agent:ro"),
             "{volumes:?}"
@@ -757,10 +769,15 @@ mod tests {
             "{volumes:?}"
         );
         assert!(volumes[1].starts_with(plan.dir().join("work").to_str().unwrap()));
-        assert_eq!(
-            *volumes[2],
-            format!("{}:/etc/hosts:ro", plan.dir().join("hosts").display())
-        );
+        let own = [
+            ("hostname", "/etc/hostname"),
+            ("containerenv", "/run/.containerenv"),
+            ("hosts", "/etc/hosts"),
+        ];
+        for (volume, (name, container)) in volumes[2..].iter().zip(own) {
+            let file = plan.dir().join(name);
+            assert_eq!(**volume, format!("{}:{container}:ro", file.display()));
+        }
     }
 
     #[test]
@@ -775,6 +792,7 @@ mod tests {
             ),
             "{args}"
         );
+        assert!(args.contains("resolv.conf:/etc/resolv.conf:ro"), "{args}");
     }
 
     #[test]
@@ -808,7 +826,7 @@ mod tests {
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries.len(), 5, "{entries:?}");
         assert!(created.name().starts_with("sentinel-runner-"));
         assert!(created.name().ends_with(&hex16(lease)));
     }

@@ -89,7 +89,7 @@ Secret values are sealed with the master key, each bound to the row that owns it
 
 | Boundary | How |
 |---|---|
-| Job and worker host | A rootless container: no capabilities, a read-only root, bounds on CPU, memory and processes. Or, on a machine with KVM, a Firecracker microVM with its own kernel, which is the default there |
+| Job and worker host | A rootless container: no capabilities, bounds on CPU, memory, processes and disk. What it changes in its image is in a layer of its own, which goes with it and which the worker measures but never reads. Or, on a machine with KVM, a Firecracker microVM with its own kernel, which is the default there |
 | Job and network | No network, unless the operator grants it to that worker. Then the internet, and private networks only where the operator names them: rules in the job's own network namespace, loaded before anything of the job runs. If they cannot be loaded, the job does not start |
 | Job and the next job | Workspace and sandbox are new for each attempt and removed after it |
 | Job and shared caches | A job gets its own copy, by reflink where the file system can. Never a hard link, through which a job could write into the cache itself |

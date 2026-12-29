@@ -6,7 +6,8 @@
 //! its own session; the VM is the boundary. As PID 1 the agent reaps every orphan, and one reaper thread reports a step's
 //! end so an orphan reap can never swallow it.
 //!
-//! In a container ([`container`]) the runtime has set everything up.
+//! In a container ([`container`]) the runtime has set everything up. Podman may start it once more, as the process that
+//! keeps the network of a job with services ([`container::pause`]).
 //!
 //! [`agent::PORT`]: sentinel_protocol::agent::PORT
 
@@ -35,6 +36,8 @@ fn main() {
         .eq(sentinel_protocol::agent::container_args())
     {
         container::main();
+    } else if std::env::args().skip(1).eq(["-P"]) {
+        container::pause();
     } else {
         linux::main();
     }

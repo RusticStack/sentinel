@@ -4,6 +4,7 @@ pub mod images;
 pub mod ingest;
 pub mod lane;
 pub mod outbound;
+pub mod pin;
 pub mod poll;
 mod pool;
 pub mod resolve;

@@ -379,7 +379,7 @@ pub(crate) const GLOBAL: [&str; 2] = ["--log-level=error", "--events-backend=non
 /// The runtime's own warnings would otherwise land in the job's stderr frames, where they read as the job's output
 /// (a host without a systemd user session makes podman warn about its cgroup manager on every invocation). Errors
 /// still print, and the worker's own diagnostics are read from the command it ran, never from the job's stream.
-fn podman() -> Command {
+pub fn command() -> Command {
     let mut cmd = Command::new(program());
     cmd.args(GLOBAL);
     cmd.env_clear();
@@ -392,7 +392,7 @@ fn podman() -> Command {
 }
 
 pub(crate) fn podman_in(store: &Store) -> Command {
-    let mut cmd = podman();
+    let mut cmd = command();
     store.apply(&mut cmd);
     cmd
 }
@@ -405,7 +405,7 @@ pub(crate) const NAMESPACE_REMOVE_TIMEOUT: Duration = Duration::from_secs(5 * 60
 /// other in-namespace users of a job created (owned by subordinate ids on the host) belong to an id the worker
 /// controls. It gains nothing over those files and the worker's own; no ownership is changed.
 pub(crate) fn unshare_command() -> Command {
-    let mut cmd = podman();
+    let mut cmd = command();
     cmd.arg("unshare");
     cmd
 }
@@ -511,7 +511,7 @@ pub fn probe() -> Result<Runtime> {
             agent.display()
         )));
     }
-    let mut cmd = podman();
+    let mut cmd = command();
     cmd.args([
         "info",
         "--format",
@@ -564,7 +564,7 @@ pub fn mounts_overlays(dir: &Path) -> std::result::Result<(), String> {
     {
         return Err("its path has a comma, a colon or a backslash".into());
     }
-    let mut info = podman();
+    let mut info = command();
     info.args(["info", "--format", "{{json .Store.GraphOptions}}"]);
     let native =
         process::run(info, deadline(Duration::from_secs(30)), "podman info").is_ok_and(|out| {
@@ -607,7 +607,7 @@ fn try_overlay(probe: &Path) -> Result<std::result::Result<(), String>> {
 }
 
 pub fn graph_root() -> Result<std::path::PathBuf> {
-    let mut cmd = podman();
+    let mut cmd = command();
     cmd.args(["info", "--format", "{{.Store.GraphRoot}}"]);
     let output = process::run(cmd, deadline(Duration::from_secs(30)), "podman info")?;
     let text = String::from_utf8_lossy(&output.stdout);
@@ -648,7 +648,7 @@ pub(crate) fn forget_removed() -> Result<()> {
 }
 
 pub fn image_bytes(image: &str) -> Option<u64> {
-    let mut cmd = podman();
+    let mut cmd = command();
     cmd.args(["image", "inspect", "--format", "{{.Size}}", "--", image]);
     let output = process::run(
         cmd,
@@ -1049,6 +1049,32 @@ fn nft_in(pid: i32, rules: &[u8]) -> io::Result<Command> {
     Ok(nft)
 }
 
+/// What a container finds at paths where Podman would otherwise mount files of its own, by the name each has on the worker.
+/// Podman's can be written to without a bound, and they lie in the runtime directory: in memory that all jobs and the worker
+/// share.
+pub(crate) fn system_files(network: &Network) -> Vec<(&'static str, &'static str, String)> {
+    let mut files = vec![
+        ("hostname", "/etc/hostname", format!("{HOST_NAME}\n")),
+        ("containerenv", "/run/.containerenv", String::new()),
+    ];
+    if network.is_egress() {
+        let resolver = format!("nameserver {}\n", net::DNS);
+        files.push(("resolv.conf", "/etc/resolv.conf", resolver));
+    }
+    files
+}
+
+/// On distributions that give containers the machine's subscription, Podman mounts a directory of the same kind here.
+pub(crate) const SECRETS_TMPFS: &str = "/run/secrets:rw,nosuid,nodev,size=1m";
+
+/// [`system_files`] for the containers of the worker at `root`.
+pub fn system_mounts(root: &Path, network: &Network) -> Result<Vec<Mount>> {
+    system_files(network)
+        .into_iter()
+        .map(|(name, container, text)| fixed_file(root, name, container, &text))
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub cpu_millis: u32,
@@ -1090,20 +1116,25 @@ pub const TMP_MOUNT: &str = "/tmp";
 
 /// The `/etc/hosts` of every container of the worker at `root`, instead of the copy of the machine's that Podman makes.
 pub(crate) fn hosts_mount(root: &Path) -> Result<Mount> {
+    fixed_file(root, "hosts", "/etc/hosts", HOSTS)
+}
+
+/// A file of the worker at `root` that every container sees at `container`, with `text` in it.
+fn fixed_file(root: &Path, name: &str, container: &str, text: &str) -> Result<Mount> {
     static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let path = root.join("hosts");
+    let path = root.join(name);
     let _writing = WRITING.lock().unwrap_or_else(|p| p.into_inner());
-    if !std::fs::read(&path).is_ok_and(|held| held == HOSTS.as_bytes()) {
+    if !std::fs::read(&path).is_ok_and(|held| held == text.as_bytes()) {
         // Renamed into place: a running container may have the old file mounted.
-        let new = root.join("hosts.new");
-        std::fs::write(&new, HOSTS)?;
+        let new = root.join(format!("{name}.new"));
+        std::fs::write(&new, text)?;
         // Whatever user an image has must read it.
         std::fs::set_permissions(&new, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
         std::fs::rename(&new, &path)?;
     }
     Ok(Mount {
         host: path,
-        container: "/etc/hosts".into(),
+        container: container.to_owned(),
         read_only: true,
         overlay: None,
     })
@@ -1182,6 +1213,9 @@ pub struct Container {
     /// Memory ended the container, as was seen from its cgroup before that was gone.
     ended_by_oom: AtomicBool,
     init_pid: Option<i32>,
+    /// The directory on the worker's disk that takes what the job writes beside its mounts. All in it is the job's word.
+    /// Absent in a handle that only removes.
+    layer: Option<std::path::PathBuf>,
     store: Store,
     /// Who starts its steps, and where their files are put. Absent in a handle that only removes.
     steps: Option<Box<(StepAgent, StepFiles)>>,
@@ -1249,6 +1283,25 @@ pub(crate) fn cgroup_of(pid: i32) -> Option<std::path::PathBuf> {
     let path = path.strip_suffix("/container").unwrap_or(path);
     let cgroup = Path::new("/sys/fs/cgroup").join(path);
     cgroup.join("memory.events").exists().then_some(cgroup)
+}
+
+/// Where the root of the process `pid` takes changes, as the kernel tells it: Podman takes 50 ms to answer that.
+fn layer_of(pid: i32) -> Option<std::path::PathBuf> {
+    upper_dir(&std::fs::read_to_string(format!("/proc/{pid}/mountinfo")).ok()?)
+}
+
+/// `None` too for a path that is escaped, or relative, as Podman gives it when an image has very many layers.
+fn upper_dir(mounts: &str) -> Option<std::path::PathBuf> {
+    let root = mounts
+        .lines()
+        .find(|line| line.split(' ').nth(4) == Some("/"))?;
+    let (_, source) = root.split_once(" - overlay ")?;
+    let dir = source
+        .rsplit(' ')
+        .next()?
+        .split(',')
+        .find_map(|option| option.strip_prefix("upperdir="))?;
+    (dir.starts_with('/') && !dir.contains('\\')).then(|| dir.into())
 }
 
 fn cgroup_pids(cgroup: &std::path::Path, init: Option<i32>) -> (Vec<i32>, bool) {
@@ -1382,6 +1435,11 @@ impl Container {
         &self.name
     }
 
+    /// Where on the worker's disk the job's changes to its system are. Only for measuring them.
+    pub fn layer(&self) -> Option<&Path> {
+        self.layer.as_deref()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         root: &Path,
@@ -1430,6 +1488,7 @@ impl Container {
         }
         let steps = StepFiles::create(root, attempt)?;
         let name = format!("{NAME_PREFIX}{attempt}");
+        let system = system_mounts(root, &network)?;
         let mut cmd = podman_in(store);
         // What the first process prints is for nobody, and the default driver keeps it in the host's journal.
         cmd.args(["run", "--detach", "--name", &name])
@@ -1448,8 +1507,12 @@ impl Container {
                 None => network.arguments(),
             })
             .args(["--hostname", HOST_NAME, "--no-hosts"])
+            .args(["--tmpfs", SECRETS_TMPFS])
             .args([
-                "--read-only",
+                // The container's own layer takes all that the job writes to its system, and is measured. In a volume, which
+                // Podman makes for each that an image declares, it would not be.
+                "--image-volume",
+                "ignore",
                 "--cap-drop",
                 "ALL",
                 "--security-opt",
@@ -1484,7 +1547,7 @@ impl Container {
             ));
         }
         cmd.args(limits.file_size_argument());
-        for mount in mounts.iter().chain([&steps.mount()]) {
+        for mount in mounts.iter().chain(&system).chain([&steps.mount()]) {
             if let Some(overlay) = &mount.overlay {
                 std::fs::create_dir_all(shown(overlay))?;
             }
@@ -1524,6 +1587,10 @@ impl Container {
         if pod.is_none() {
             network.confine(init_pid, Some(cancel)).map_err(undone)?;
         }
+        let layer = match init_pid.and_then(layer_of) {
+            Some(layer) => layer,
+            None => writable_layer(&name, store).map_err(undone)?,
+        };
         if let Some(pid) = init_pid {
             agent.watch(pid, cgroup.as_deref());
         }
@@ -1539,6 +1606,7 @@ impl Container {
             cgroup,
             ended_by_oom: AtomicBool::new(false),
             init_pid,
+            layer: Some(layer),
             store: store.clone(),
             steps: Some(Box::new((agent, steps))),
             _relief: relief,
@@ -1941,6 +2009,7 @@ pub fn remove_named_within(name: &str, store: &Store, limit: Duration) -> Result
         cgroup: None,
         ended_by_oom: AtomicBool::new(false),
         init_pid: None,
+        layer: None,
         store: store.clone(),
         steps: None,
         _relief: None,
@@ -1951,6 +2020,24 @@ pub fn remove_named_within(name: &str, store: &Store, limit: Duration) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lines of Podman 5.7 on Linux 6.17, shortened.
+    #[test]
+    fn the_layer_of_a_container_is_read_from_its_mounts() {
+        let root = |upper: &str| {
+            format!(
+                "9487 9486 0:23 / /proc rw,nosuid - proc proc rw\n\
+                 9486 7859 0:812 / / rw,relatime - overlay overlay rw,lowerdir=/s/overlay/l/A:/s/overlay/l/B,upperdir={upper},workdir=/s/overlay/c1/work,uuid=on,userxattr\n"
+            )
+        };
+        assert_eq!(
+            upper_dir(&root("/s/overlay/c1/diff")).as_deref(),
+            Some(Path::new("/s/overlay/c1/diff"))
+        );
+        assert_eq!(upper_dir(&root("c1/diff")), None, "not from here");
+        assert_eq!(upper_dir(&root("/a\\040b/diff")), None, "escaped");
+        assert_eq!(upper_dir("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"), None);
+    }
 
     #[test]
     fn killed_processes_get_time_to_end_and_a_cgroup_that_is_gone_holds_none() {
@@ -2120,7 +2207,7 @@ mod tests {
 
     #[test]
     fn a_runtime_warning_cannot_reach_the_jobs_log() {
-        let cmd = podman();
+        let cmd = command();
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
