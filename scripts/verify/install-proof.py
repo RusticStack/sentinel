@@ -374,7 +374,14 @@ class Proof:
             self.journals()
             return False
         finally:
-            say(f"---- {self.distro}: {name} took {time.monotonic() - began:.0f} s")
+            say(f"---- {self.distro}: {name} took {time.monotonic() - began:.0f} s{self.disk()}")
+
+    def disk(self) -> str:
+        """What the worker's machine has left, and what holds the rest: a worker that runs full takes no jobs."""
+        with contextlib.suppress(Exception):
+            text = self.worker.run("df --output=avail -BM / | tail -n 1; sudo du -xBM --max-depth=5 /var/lib/sentinel-worker 2>/dev/null | sort -rn | head -n 12", timeout=60)[1]
+            return "; build-1 has free " + ", ".join(" ".join(line.split()) for line in text.splitlines())
+        return ""
 
     def journals(self):
         for machine, units in ((self.server, "-u sentinel-server -u sentinel-web"), (self.worker, "-u sentinel-worker")):
