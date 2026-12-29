@@ -44,11 +44,14 @@ esac
 "#;
 
 const PODMAN: &str = "#!/bin/sh\necho 'podman version 5.7.0'\n";
+/// A container mounts nothing, and the machine below keeps its disk.
+const FALLOCATE: &str = "#!/bin/sh\necho 'not in a container'\nexit 1\n";
 const JOURNALCTL: &str = "#!/bin/sh\necho 'the last words of the worker'\n";
 const CONNECTED: &str =
     "printf 'ActiveState=active\\nStatusText=connected to it\\nNRestarts=0\\n'\n";
-const SETTLED: [&str; 7] = [
+const SETTLED: [&str; 8] = [
     "/opt/sentinel-worker",
+    "/var/lib/sentinel-worker.img",
     "/etc/sentinel-worker",
     "/var/lib/sentinel-worker",
     "/etc/systemd/system/sentinel-worker.service",
@@ -66,7 +69,7 @@ fn image() -> &'static str {
             &format!(
                 "FROM {BASE}\n\
                  RUN apt-get update && apt-get install -y --no-install-recommends curl uidmap dbus-user-session git openssh-client iproute2 nftables passt\n\
-                 COPY --chmod=0755 systemctl loginctl podman journalctl /usr/local/bin/\n\
+                 COPY --chmod=0755 systemctl loginctl podman journalctl fallocate /usr/local/bin/\n\
                  RUN mkdir -p /run/systemd/system /etc/systemd/system /stub\n"
             ),
             &[
@@ -74,6 +77,7 @@ fn image() -> &'static str {
                 ("loginctl", LOGINCTL),
                 ("podman", PODMAN),
                 ("journalctl", JOURNALCTL),
+                ("fallocate", FALLOCATE),
             ],
         )
     })

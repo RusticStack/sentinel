@@ -126,8 +126,6 @@ pub struct Setup {
     pub agent: PathBuf,
     /// Whether VMs start from snapshots of a booted guest. Off, every VM boots cold.
     pub snapshots: bool,
-    /// Endpoints of the worker itself that a guest granted egress must not reach.
-    pub guard: net::Guard,
 }
 
 impl Setup {
@@ -1369,12 +1367,16 @@ const STREAM_EXCEEDED: &str = "the guest streamed more than its declared disk";
 struct Cancelable<'a, R> {
     stream: R,
     cancel: &'a AtomicBool,
+    until: Instant,
 }
 
 impl<R: Read> Read for Cancelable<'_, R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.cancel.load(Ordering::Acquire) {
             return Err(io::Error::other("canceled"));
+        }
+        if Instant::now() >= self.until {
+            return Err(io::ErrorKind::TimedOut.into());
         }
         self.stream.read(out)
     }
@@ -1545,9 +1547,9 @@ struct Plan<'a> {
     /// A Linux guest's.
     initrd: Option<&'a Path>,
     limits: Limits,
+    /// What the job may reach. A Windows guest has a network without egress too, for its agent.
+    network: Network,
     shape: snapshot::Shape,
-    /// Whether the job may reach out. A Windows guest has a network without that, for its agent.
-    egress: bool,
     /// The attempt's VM directory and the scope its VMM runs in.
     dir: &'a Path,
     unit: &'a str,
@@ -1560,20 +1562,21 @@ impl Plan<'_> {
         if !self.shape.net {
             return Ok(None);
         }
-        let mut policy = if template {
-            net::Policy::new(&[], &net::Guard::default())
-        } else {
-            let host = net::host_addresses()
-                .map_err(|e| Error::Preparation(format!("the host's addresses: {e}")))?;
-            net::Policy::new(&host, &self.setup.guard)
+        let mut policy = match &self.network {
+            Network::Egress(guard) if !template => {
+                let host = net::host_addresses()
+                    .map_err(|e| Error::Preparation(format!("the host's addresses: {e}")))?;
+                net::Policy::new(&host, guard)
+            }
+            _ => net::Policy::new(&[], &net::Guard::default()),
         };
         if self.shape.system == System::Windows {
             policy = policy.with_agent();
         }
-        if !self.egress {
+        if !self.network.is_egress() {
             policy = policy.without_egress();
         }
-        Ok(Some(policy.rules()))
+        Ok(Some(policy.guest_rules()))
     }
 
     /// Prepares the way to the agent of a guest without vsock.
@@ -1719,7 +1722,7 @@ impl Plan<'_> {
             self.unit,
             self.limits,
             None,
-            rules.as_deref().map(|r| (r, self.egress)),
+            rules.as_deref().map(|r| (r, self.network.is_egress())),
             &args,
         )?;
         let client = self.await_agent(&mut vmm, self.dir, self.unit)?;
@@ -1888,7 +1891,7 @@ impl Plan<'_> {
             self.unit,
             self.limits,
             Some(&snap.dir),
-            rules.as_deref().map(|r| (r, self.egress)),
+            rules.as_deref().map(|r| (r, self.network.is_egress())),
             &args,
         )?;
         let resumed = (|| -> Result<Client> {
@@ -2017,7 +2020,7 @@ impl Vm {
                 vcpus: u64::from(limits.cpu_millis.div_ceil(1000).max(1)),
                 mib: ((limits.memory_bytes >> 20) + GUEST_OVERHEAD_MIB).max(128),
                 scratch_bytes: limits.disk_bytes.max(1 << 30),
-                net: network == Network::Egress,
+                net: network.is_egress(),
                 engine: engine.is_some(),
             };
             Vm::boot(
@@ -2074,7 +2077,7 @@ impl Vm {
             initrd,
             limits,
             shape,
-            egress: network == Network::Egress,
+            network,
             dir,
             unit: &unit,
             cancel,
@@ -2506,12 +2509,22 @@ impl Vm {
             .touched(&guest_path(WORKSPACE_MOUNT), 4 * MAX_TOUCHED_BYTES, each)
     }
 
+    /// Has the machine take only the processor time that running jobs leave.
+    pub fn yield_cpu(&self) {
+        let scope = format!("{}.scope", self.unit);
+        let _ = systemctl_user(
+            OsStr::new(SYSTEMCTL),
+            &["set-property", "--runtime", &scope, "CPUWeight=1"],
+        );
+    }
+
     /// Replaces the host's copy of each of `caches` by the guest's, so that a file the job deleted is gone.
     pub fn bring_caches(
         &self,
         workspace: &Path,
         caches: &Caches,
         cancel: &AtomicBool,
+        until: Instant,
     ) -> Result<()> {
         // One budget for all: they come off the guest's one disk.
         let mut left = self.stream_budget;
@@ -2527,7 +2540,11 @@ impl Vm {
                 }
             };
             self.client.receive(&root, &request, |stream| {
-                let stream = Cancelable { stream, cancel };
+                let stream = Cancelable {
+                    stream,
+                    cancel,
+                    until,
+                };
                 unpack_bounded(stream, host, &mut left, layer)
             })
         };
@@ -3179,7 +3196,6 @@ mod tests {
             kernel: dir.path().join("vmlinux"),
             agent: dir.path().join("sentinel-agent"),
             snapshots: true,
-            guard: net::Guard::default(),
         };
         let error = setup.check().unwrap_err();
         assert!(error.contains("firecracker "), "{error}");
@@ -3226,7 +3242,6 @@ mod tests {
             kernel: "/nonexistent/vmlinux".into(),
             agent,
             snapshots: true,
-            guard: net::Guard::default(),
         };
         for _ in 0..20 {
             let data = tempfile::tempdir().unwrap();
@@ -3253,7 +3268,6 @@ mod tests {
             kernel: "/nonexistent/vmlinux".into(),
             agent: "/nonexistent/agent".into(),
             snapshots: true,
-            guard: net::Guard::default(),
         };
         assert!(setup.check().unwrap_err().contains("firecracker"));
     }
@@ -4635,7 +4649,6 @@ mod tests {
             kernel: "/nonexistent/vmlinux".into(),
             agent: "/nonexistent/agent".into(),
             snapshots: true,
-            guard: net::Guard::default(),
         };
         let limits = Limits {
             cpu_millis: 1000,

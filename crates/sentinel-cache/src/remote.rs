@@ -3,6 +3,7 @@ use std::{
     fmt, fs,
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -32,7 +33,8 @@ pub const MAX_BUNDLE_BYTES: u64 = 64 << 30;
 pub const MAX_CHUNK_BYTES: usize = 1 << 20;
 /// One chunk per frame: a split chunk could not carry the running digest its pieces extend.
 const CHUNK_BYTES: usize = sentinel_protocol::limits::MAX_CACHE_CHUNK_BYTES;
-pub const OFFER_BUDGET: Duration = Duration::from_secs(30);
+/// For all copies of one job. The controller takes them slowly ([`Pace`]), and the job has long been settled.
+pub const OFFER_BUDGET: Duration = Duration::from_secs(10 * 60);
 const RATE_SAMPLE: Duration = Duration::from_millis(250);
 const STAGE_NAME: &str = "remote.stage";
 const PREFIX_NAME: &str = "prefix.part";
@@ -103,6 +105,10 @@ pub struct Need {
 }
 
 impl Need {
+    pub fn cache(&self) -> [u8; 32] {
+        Entry::of_need(self).id()
+    }
+
     pub fn of(attempt: [u8; 16], scope: &Scope, key: &str, offset: u64, have: [u8; 32]) -> Need {
         let (os, arch) = platform_code(scope.platform);
         Need {
@@ -138,6 +144,11 @@ pub struct Upload {
 }
 
 impl Upload {
+    /// The cache it is a copy of, the same as [`Need::cache`] of a job that asks for it.
+    pub fn cache(&self) -> [u8; 32] {
+        Entry::of_upload(self).id()
+    }
+
     pub fn of(attempt: [u8; 16], scope: &Scope, key: &str, total: u64) -> Upload {
         let (os, arch) = platform_code(scope.platform);
         Upload {
@@ -1325,6 +1336,23 @@ impl Entry {
         }
     }
 
+    /// Names the entry without asking whether it is valid.
+    fn id(&self) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        for part in [
+            &self.tenant[..],
+            &self.repo,
+            &[self.class, self.trust, self.os, self.arch],
+            &self.toolchain,
+            self.name.as_bytes(),
+            self.key.as_bytes(),
+        ] {
+            hasher.update(&(part.len() as u64).to_be_bytes());
+            hasher.update(part);
+        }
+        *hasher.finalize().as_bytes()
+    }
+
     fn dir(&self, root: &Path) -> Result<PathBuf, Refusal> {
         if self.key.is_empty() || self.key.len() > attach::MAX_KEY_BYTES {
             return Err(Refusal::WrongScope);
@@ -1443,6 +1471,46 @@ impl Serving {
     }
 }
 
+/// Spreads what the controller writes of all copies over time. The store mostly shares its file system with other
+/// programs, and there a burst of unwritten pages holds up every sync.
+pub struct Pace {
+    bytes_per_sec: u64,
+    free_at: Mutex<Option<Instant>>,
+}
+
+impl Default for Pace {
+    fn default() -> Pace {
+        Pace::new(20 << 20)
+    }
+}
+
+impl Pace {
+    pub const fn new(bytes_per_sec: u64) -> Pace {
+        Pace {
+            bytes_per_sec,
+            free_at: Mutex::new(None),
+        }
+    }
+
+    /// How long so many bytes take when nothing else is written.
+    pub fn takes(&self, bytes: u64) -> Duration {
+        Duration::from_secs_f64(bytes as f64 / self.bytes_per_sec.max(1) as f64)
+    }
+
+    /// Returns once `bytes` may follow what was written before.
+    pub fn wait(&self, bytes: u64) {
+        let now = Instant::now();
+        let took = self.takes(bytes);
+        let from = {
+            let mut free_at = self.free_at.lock().unwrap_or_else(|p| p.into_inner());
+            let from = free_at.map_or(now, |at| at.max(now));
+            *free_at = Some(from + took);
+            from
+        };
+        std::thread::sleep(from - now);
+    }
+}
+
 pub struct Receiving {
     _lock: lease::WriteLock,
     file: fs::File,
@@ -1450,6 +1518,8 @@ pub struct Receiving {
     entry: PathBuf,
     total: u64,
     offset: u64,
+    /// How far the disk has it.
+    written: u64,
     hasher: blake3::Hasher,
     done: bool,
 }
@@ -1496,9 +1566,46 @@ impl Receiving {
             entry,
             total: upload.total,
             offset: 0,
+            written: 0,
             hasher: blake3::Hasher::new(),
             done: false,
         })
+    }
+
+    /// Returns once the disk has what was pushed, without a commit of the file system. Refuses the rest when other writers
+    /// have taken the room it needs.
+    pub fn write_back(&mut self) -> Result<(), Refusal> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let range = |at: u64| i64::try_from(at).unwrap_or(i64::MAX);
+            // SAFETY: the descriptor is open for as long as `self.file` is borrowed, and the call takes no pointers.
+            let failed = unsafe {
+                libc::sync_file_range(
+                    self.file.as_raw_fd(),
+                    range(self.written),
+                    range(self.offset - self.written),
+                    libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                        | libc::SYNC_FILE_RANGE_WRITE
+                        | libc::SYNC_FILE_RANGE_WAIT_AFTER,
+                ) != 0
+            };
+            // The kernel tells a descriptor of a failed write once, so the sync at the end would succeed after this one.
+            // Where the call is not supported, the pages wait for that sync.
+            if failed
+                && !matches!(
+                    io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ENOSYS | libc::EINVAL | libc::ESPIPE | libc::EOPNOTSUPP)
+                )
+            {
+                return Err(Refusal::Store);
+            }
+        }
+        self.written = self.offset;
+        if publish::short_of_space(publish::free_bytes(&self.entry), self.total - self.offset) {
+            return Err(Refusal::TooLarge);
+        }
+        Ok(())
     }
 
     pub fn grant(&self, upload: &Upload) -> Grant {
@@ -1733,16 +1840,6 @@ pub fn evict_repos(root: &Path, repos: &[RepoId], keep_bytes: u64, max_entries: 
         }
     }
     out
-}
-
-/// Removes the entry an upload is for, unless another upload is writing it.
-pub fn forget(root: &Path, upload: &Upload) {
-    if let Ok(entry) = Entry::of_upload(upload).dir(root)
-        && entry.exists()
-        && !lease::writing_lock_live(&entry)
-    {
-        let _ = fs::remove_dir_all(entry);
-    }
 }
 
 fn mtime_ms(m: &fs::Metadata) -> i64 {

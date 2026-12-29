@@ -16,7 +16,7 @@ use sentinel_protocol::summary::GuestImageRecord;
 
 use super::{
     DIR, GuestImage, ImageLease, Monitor, Mount, Network, Setup, System, Vm, canceled_start, door,
-    net, qcow2, snapshot, vm_dir,
+    qcow2, snapshot, vm_dir,
 };
 use crate::{Error, Result, podman::Limits};
 
@@ -40,7 +40,6 @@ pub struct Windows {
     pub image: String,
     /// Whether an evaluation may take jobs: only the operator can say that they are a trial.
     pub trial: bool,
-    pub guard: net::Guard,
 }
 
 /// The right to use an image, as its build found it.
@@ -215,7 +214,6 @@ impl Windows {
             // Its Linux build is the way to the one in the machine.
             agent: crate::step_agent::program().to_owned(),
             snapshots: true,
-            guard: self.guard.clone(),
         }
     }
 

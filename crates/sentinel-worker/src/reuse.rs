@@ -173,11 +173,6 @@ pub fn prepare(
         overlay: None,
     };
     let started = std::time::Instant::now();
-    if let Some(open) = &job.open {
-        let key = key.render();
-        let key = sentinel_cache::attach::entry_key(decl.class, &key);
-        open.open_cache(&scope.entry_dir(&cache_root, key));
-    }
     let attached = restore::restore(
         &env,
         &decl,
@@ -322,7 +317,7 @@ mod tests {
             reuse_fresh: false,
             cache_budget_bytes: sentinel_cache::gc::DEFAULT_BUDGET_BYTES,
             mirrors: None,
-            open: None,
+            home: None,
             prepare_hold: None,
             network: Network::None,
             runtime: Default::default(),

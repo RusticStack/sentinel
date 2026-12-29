@@ -135,7 +135,7 @@ impl Plan {
             &work,
             &[],
             &Store::Shared,
-            self.network,
+            self.network.clone(),
             cancel,
         )?;
         started(vm.start_report());
@@ -228,7 +228,6 @@ mod tests {
             kernel: PathBuf::from("/var/lib/sentinel/vmlinux"),
             agent: PathBuf::from("/var/lib/sentinel/sentinel-agent"),
             snapshots: true,
-            guard: net::Guard::default(),
         })
     }
 
@@ -250,7 +249,7 @@ mod tests {
                 disk_bytes: 0,
                 lifetime_secs: 60,
             },
-            Network::Egress,
+            Network::Egress(net::Guard::default()),
         )
         .unwrap()
     }

@@ -23,7 +23,58 @@ use crate::{
     scope, settled, times,
 };
 
+/// What storing any cache may take, whatever its size.
 pub const CACHE_PUBLISH_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+/// What putting away everything one job left may take.
+pub const PUT_AWAY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// A disk that is slower than this while it serves other jobs loses a large cache.
+const SLOWEST_BYTES_PER_SEC: u64 = 20_000_000;
+/// How long a cache that took too long is not tried again. Bringing and storing it would cost the same each time.
+const TOO_SLOW_PAUSE: Duration = Duration::from_secs(6 * 60 * 60);
+const TOO_SLOW_NAME: &str = "too-slow";
+
+/// When storing a cache has to be over: later for a large one, and never after `latest`.
+#[derive(Clone, Copy, Debug)]
+pub struct Deadline {
+    empty: Instant,
+    latest: Instant,
+}
+
+impl Deadline {
+    /// For a cache that is stored from now on.
+    pub fn by_size(latest: Instant) -> Deadline {
+        Deadline {
+            empty: Instant::now() + CACHE_PUBLISH_TIMEOUT,
+            latest,
+        }
+    }
+
+    fn passed(self, bytes: u64) -> bool {
+        let sized = self.empty + Duration::from_secs(bytes / SLOWEST_BYTES_PER_SEC);
+        Instant::now() >= sized.min(self.latest)
+    }
+}
+
+impl From<Instant> for Deadline {
+    fn from(at: Instant) -> Deadline {
+        Deadline {
+            empty: at,
+            latest: at,
+        }
+    }
+}
+
+/// Whether the cache of this entry took too long to store not long ago.
+pub fn too_slow(entry: &Path) -> bool {
+    fs::symlink_metadata(entry.join(TOO_SLOW_NAME))
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|at| at.elapsed().is_ok_and(|age| age < TOO_SLOW_PAUSE))
+}
+
+/// Has [`too_slow`] say so for a while.
+pub fn note_too_slow(entry: &Path) {
+    let _ = fs::create_dir_all(entry).and_then(|()| fs::write(entry.join(TOO_SLOW_NAME), b""));
+}
 pub const MAX_GENERATION_BYTES: u64 = max_generation_bytes(crate::gc::DEFAULT_BUDGET_BYTES);
 pub const FREE_SPACE_RESERVE: u64 = 1 << 30;
 const CHECK_EVERY: u32 = 256;
@@ -56,6 +107,8 @@ pub enum SkipReason {
     Empty,
     Unchanged,
     Refused,
+    /// The disk was too slow for a cache of this size, now or not long ago.
+    TooSlow,
     /// A task result with an entry the store cannot hold: serving it would restore less than the run produced.
     Incomplete,
 }
@@ -69,6 +122,7 @@ impl SkipReason {
             Self::Unchanged => "unchanged",
             Self::Refused => "refused",
             Self::Incomplete => "incomplete",
+            Self::TooSlow => "too_slow",
         }
     }
 }
@@ -149,7 +203,7 @@ pub fn commit(
     attached: &Attached,
     trust: Trust,
     now: UnixMillis,
-    deadline: Instant,
+    deadline: impl Into<Deadline>,
     cancel: &dyn Fn() -> bool,
 ) -> Result<Published, PublishError> {
     commit_with_budget(
@@ -170,7 +224,7 @@ pub fn commit_with_budget(
     attached: &Attached,
     trust: Trust,
     now: UnixMillis,
-    deadline: Instant,
+    deadline: impl Into<Deadline>,
     cancel: &dyn Fn() -> bool,
 ) -> Result<Published, PublishError> {
     commit_profiled_with_budget(
@@ -190,7 +244,7 @@ pub fn commit_profiled(
     attached: &Attached,
     trust: Trust,
     now: UnixMillis,
-    deadline: Instant,
+    deadline: impl Into<Deadline>,
     cancel: &dyn Fn() -> bool,
     phases: &mut Phases,
 ) -> Result<Published, PublishError> {
@@ -213,17 +267,18 @@ pub fn commit_profiled_with_budget(
     attached: &Attached,
     trust: Trust,
     now: UnixMillis,
-    deadline: Instant,
+    deadline: impl Into<Deadline>,
     cancel: &dyn Fn() -> bool,
     phases: &mut Phases,
 ) -> Result<Published, PublishError> {
+    let deadline = deadline.into();
     if attached.scope.trust != trust {
         return Err(PublishError::TrustMismatch);
     }
     if attached.key.is_empty() || attached.refused {
         return Ok(Published::Skipped(SkipReason::Refused));
     }
-    if cancel() || Instant::now() >= deadline {
+    if cancel() || deadline.passed(0) {
         return Ok(Published::Skipped(SkipReason::Canceled));
     }
     let entry = attached
@@ -279,6 +334,13 @@ pub fn commit_profiled_with_budget(
     if !matches!(out, Ok(Published::Sealed { .. })) {
         let _ = fs::remove_dir_all(&staging);
     }
+    match out {
+        Err(PublishError::TimedOut) => note_too_slow(&entry),
+        Ok(Published::Sealed { .. }) => {
+            let _ = fs::remove_file(entry.join(TOO_SLOW_NAME));
+        }
+        _ => {}
+    }
     out
 }
 
@@ -327,17 +389,17 @@ fn reusable(planned: &Planned, listed: &FileEntry) -> bool {
 }
 
 impl Plan<'_> {
-    fn check(&self, deadline: Instant, cancel: &dyn Fn() -> bool) -> Result<(), Stop> {
+    fn check(&self, deadline: Deadline, cancel: &dyn Fn() -> bool) -> Result<(), Stop> {
         if cancel() {
             return Err(Stop::Canceled);
         }
-        if Instant::now() >= deadline {
+        if deadline.passed(self.bytes) {
             return Err(Stop::Failed(PublishError::TimedOut));
         }
         Ok(())
     }
 
-    fn tick(&mut self, deadline: Instant, cancel: &dyn Fn() -> bool) -> Result<(), Stop> {
+    fn tick(&mut self, deadline: Deadline, cancel: &dyn Fn() -> bool) -> Result<(), Stop> {
         self.since_check += 1;
         if self.since_check >= CHECK_EVERY {
             self.since_check = 0;
@@ -372,7 +434,7 @@ fn stage(
     attached: &Attached,
     generation: &str,
     now: UnixMillis,
-    deadline: Instant,
+    deadline: Deadline,
     cancel: &dyn Fn() -> bool,
     phases: &mut Phases,
     budget_bytes: u64,
@@ -523,7 +585,7 @@ fn plan_target(
     index: usize,
     target: &Target,
     below: Option<&FilesBlob>,
-    deadline: Instant,
+    deadline: Deadline,
     cancel: &dyn Fn() -> bool,
 ) -> Result<(), Stop> {
     let prefix = format!("payload/{index}");
@@ -634,7 +696,7 @@ impl Plan<'_> {
         prefix: &str,
         rel: &mut String,
         depth: usize,
-        deadline: Instant,
+        deadline: Deadline,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(), Stop> {
         if depth >= MAX_WALK_DEPTH {
@@ -722,7 +784,7 @@ impl Plan<'_> {
         entry: String,
         meta: Meta,
         open: impl FnOnce() -> std::io::Result<Option<(fs::File, Meta)>>,
-        deadline: Instant,
+        deadline: Deadline,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(), Stop> {
         if !valid_relative_path(&entry) {
@@ -778,7 +840,7 @@ fn materialize(
     staging: &Path,
     source_dir: Option<&Path>,
     finished: bool,
-    deadline: Instant,
+    deadline: Deadline,
     cancel: &dyn Fn() -> bool,
     phases: &mut Phases,
 ) -> Result<(Vec<FileEntry>, u64, u64), Stop> {
@@ -1068,6 +1130,25 @@ mod tests {
         assert!(short_of_space(Some((FREE_SPACE_RESERVE + 6, total)), 7));
         // A need that overflows is short, never wrapped into room.
         assert!(short_of_space(Some((u64::MAX - 1, total)), u64::MAX));
+    }
+
+    #[test]
+    fn a_large_cache_has_longer_but_none_longer_than_the_rest() {
+        let now = Instant::now();
+        let hour = Duration::from_secs(60 * 60);
+        // Three minutes and one second ago.
+        let begun = Deadline {
+            empty: now - Duration::from_secs(1),
+            latest: now + hour,
+        };
+        assert!(begun.passed(0));
+        assert!(!begun.passed(60 * SLOWEST_BYTES_PER_SEC));
+        let over = Deadline {
+            latest: now,
+            ..begun
+        };
+        assert!(over.passed(60 * SLOWEST_BYTES_PER_SEC));
+        assert!(!Deadline::by_size(now + hour).passed(0));
     }
 
     #[test]

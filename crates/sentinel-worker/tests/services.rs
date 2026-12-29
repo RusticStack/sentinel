@@ -51,6 +51,26 @@ impl Report for Silent {
     fn finish(&self, _: AttemptId, _: Fence, _: sentinel_core::Event, _: Vec<u8>) {}
 }
 
+/// What the containers of an attempt do while its caches are stored.
+#[derive(Default)]
+struct WhileStoring(Mutex<Vec<String>>);
+impl Report for WhileStoring {
+    fn event(&self, _: AttemptId, _: Fence, _: sentinel_core::Event) {}
+    fn finish(&self, _: AttemptId, _: Fence, _: sentinel_core::Event, _: Vec<u8>) {}
+    fn cache_note(&self, attempt: AttemptId, _: attempt::CacheNote) {
+        let output = Command::new("podman")
+            .args(["ps", "-a", "--format", "{{.Names}} {{.State}}", "--filter"])
+            .arg(format!("name={attempt}"))
+            .output()
+            .unwrap();
+        let states = String::from_utf8(output.stdout).unwrap();
+        self.0
+            .lock()
+            .unwrap()
+            .extend(states.lines().map(str::to_owned));
+    }
+}
+
 #[derive(Default)]
 struct Log(Mutex<Vec<(u32, Vec<u8>)>>);
 impl Output for Log {
@@ -87,6 +107,10 @@ struct Ran {
 
 /// Runs the only job of `jobs`, whose image is `image`, and checks that nothing of it stays behind.
 fn run(image: &str, network: Network, job: &str) -> Ran {
+    run_told(image, network, job, &Silent)
+}
+
+fn run_told(image: &str, network: Network, job: &str, report: &dyn Report) -> Ran {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("origin");
     fs::create_dir(&repo).unwrap();
@@ -138,7 +162,7 @@ fn run(image: &str, network: Network, job: &str) -> Ran {
         reuse_fresh: false,
         cache_budget_bytes: 1 << 30,
         mirrors: None,
-        open: None,
+        home: None,
         prepare_hold: None,
         network,
         runtime: Default::default(),
@@ -148,7 +172,7 @@ fn run(image: &str, network: Network, job: &str) -> Ran {
     let (verdict, summary) = attempt::run(
         &root,
         &mut job,
-        &Silent,
+        report,
         Arc::clone(&log) as Arc<dyn Output>,
         Arc::new(NoSink),
         &Arc::new(AtomicBool::new(false)),
@@ -177,10 +201,10 @@ fn assert_nothing_left(worker: WorkerId, root: &Path) {
 #[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
 fn a_job_reaches_its_services_by_name_with_and_without_a_network() {
     require();
-    for network in [Network::None, Network::Egress] {
+    for network in [Network::None, Network::Egress(Default::default())] {
         let ran = run(
             POSTGRES,
-            network,
+            network.clone(),
             &format!(
                 "    resources: {{cpu: 2, memory: 1GiB}}
     services:
@@ -394,6 +418,39 @@ fn a_service_that_ends_beside_the_steps_is_named_with_its_log_and_does_not_fail_
         ran.log.contains("--- service cache: ended with 0"),
         "{}",
         ran.log
+    );
+}
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
+fn services_have_ended_when_the_caches_of_their_job_are_stored() {
+    require();
+    let told = WhileStoring::default();
+    let ran = run_told(
+        REDIS,
+        Network::None,
+        &format!(
+            "    resources: {{cpu: 1, memory: 256MiB}}
+    cache:
+      - {{name: deps, class: downloads, key: one, paths: [/deps]}}
+    services:
+      cache:
+        image: {REDIS}
+        ready: redis-cli ping
+    steps:
+      - id: make
+        run: echo x >/deps/file
+"
+        ),
+        &told,
+    );
+    assert_eq!(ran.verdict, Verdict::Passed, "{}", ran.log);
+    let states = told.0.into_inner().unwrap();
+    let services = || states.iter().filter(|state| state.contains("service"));
+    assert_ne!(services().count(), 0, "{states:?}");
+    assert!(
+        services().all(|state| state.ends_with(" exited")),
+        "{states:?}"
     );
 }
 

@@ -15,8 +15,8 @@ use sentinel_protocol::{
     },
     logs::{Frame, Stream},
     negotiate::{
-        Hello, MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES, MAX_PREFETCH_REFERENCE_BYTES, Negotiated,
-        Profile,
+        CACHE_CREDIT, Hello, MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES, MAX_PREFETCH_REFERENCE_BYTES,
+        Negotiated, Profile,
     },
     summary::MAX_SUMMARY_BYTES,
 };
@@ -152,6 +152,7 @@ pub fn connect(
                 router: Router::default(),
                 handoffs: Router::default(),
                 artifacts: Mutex::default(),
+                copies: negotiated.protocol >= CACHE_CREDIT,
             }),
             transport: None,
             load_source: None,
@@ -183,6 +184,7 @@ pub fn connect(
         | ServerMessage::CacheChunk(_)
         | ServerMessage::CacheEnd(_)
         | ServerMessage::CacheRefused(_)
+        | ServerMessage::CacheCredit { .. }
         | ServerMessage::Prefetch { .. }
         | ServerMessage::Exposed(_)
         | ServerMessage::SecretBegin { .. }
@@ -1086,6 +1088,10 @@ fn handle_bulk_message(
                 AttemptId::from_bytes(refused.attempt).map_err(|_| Error::Protocol("id"))?;
             remote.answer(attempt, CacheAnswer::Refused(refused));
         }
+        ServerMessage::CacheCredit { attempt, frames } => {
+            let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
+            remote.answer(attempt, CacheAnswer::Credit(frames));
+        }
         ServerMessage::Welcome { .. }
         | ServerMessage::Reject(_)
         | ServerMessage::Pong { .. }
@@ -1424,6 +1430,7 @@ mod tests {
             router: Router::default(),
             handoffs: Router::default(),
             artifacts: Mutex::default(),
+            copies: true,
         };
         let attempt = AttemptId::new();
         let executor = Awaiting {
@@ -1536,6 +1543,49 @@ mod tests {
         };
         let _ = pushed.join();
         outcome.expect_err("the worker ended the session over what it was sent")
+    }
+
+    #[test]
+    fn a_controller_that_gives_no_credit_is_sent_no_copy() {
+        use sentinel_cache::remote::{Refusal, Remote, Upload};
+
+        let before = sentinel_protocol::negotiate::CACHE_CREDIT.0 - 1;
+        let (addr, pin, pushed) = pushing_controller(before, Vec::new());
+        let client =
+            crate::tls::client(crate::identity::Identity::generate("w").unwrap(), pin).unwrap();
+        let link = connect(
+            &addr.into(),
+            &Dialed::default(),
+            &client,
+            WorkerId::new(),
+            hello_range(1, MAX),
+            Capacity {
+                cpu_millis: 1_000,
+                memory_bytes: 1 << 30,
+            },
+        )
+        .unwrap();
+        let upload = Upload {
+            attempt: *AttemptId::new().as_bytes(),
+            tenant: [1; 16],
+            repo: [1; 16],
+            class: 0,
+            trust: 0,
+            os: sentinel_cache::remote::OS_LINUX,
+            arch: sentinel_cache::remote::ARCH_X86_64,
+            toolchain: [0; 32],
+            name: "deps".into(),
+            key: "key".into(),
+            total: 4,
+        };
+        let deadline = Instant::now() + HEARTBEAT_DEADLINE;
+        assert_eq!(
+            link.remote.offer(&upload, deadline, &mut &b"deps"[..]),
+            Err(Refusal::Denied)
+        );
+        assert!(Instant::now() < deadline, "it was asked");
+        drop(link);
+        let _ = pushed.join();
     }
 
     #[test]

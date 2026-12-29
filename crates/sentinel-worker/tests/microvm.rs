@@ -5,6 +5,8 @@
 
 #[path = "support/monitor.rs"]
 mod monitor;
+#[path = "support/neighbour.rs"]
+mod neighbour;
 
 use std::{
     fs,
@@ -21,6 +23,8 @@ use sentinel_worker::{
     podman::{self, Limits, Mount, Network, Store, Terminated},
     sandbox::Caches,
 };
+
+use neighbour::Neighbour;
 
 const IMAGE: &str = "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
 
@@ -42,7 +46,6 @@ fn setup() -> Setup {
         kernel,
         agent,
         snapshots: true,
-        guard: Default::default(),
     };
     setup.check().unwrap();
     setup
@@ -395,8 +398,11 @@ fn a_guest_runs_steps_with_the_workspace_and_brings_back_what_the_host_reads() {
         workspace.path().join("vendor/old").exists(),
         "a cache comes after the verdict"
     );
-    vm.bring_caches(workspace.path(), &caches, &AtomicBool::new(false))
-        .unwrap();
+    let brought =
+        |until| vm.bring_caches(workspace.path(), &caches, &AtomicBool::new(false), until);
+    brought(Instant::now()).unwrap_err();
+    vm.yield_cpu();
+    brought(Instant::now() + Duration::from_secs(60)).unwrap();
     assert_eq!(
         fs::read_to_string(workspace.path().join("vendor/new")).unwrap(),
         "fresh\n"
@@ -903,9 +909,9 @@ fn cancel_to_gone(
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     // The first VM of a shape builds its snapshot; the measured one restores it, as a worker's VMs do.
-    let (_, warm) = start_net(root.path(), setup, workspace.path(), network);
+    let (_, warm) = start_net(root.path(), setup, workspace.path(), &network);
     warm.destroy().unwrap();
-    let (attempt, vm) = start_net(root.path(), setup, workspace.path(), network);
+    let (attempt, vm) = start_net(root.path(), setup, workspace.path(), &network);
     let vm = Arc::new(vm);
     let running = {
         let vm = Arc::clone(&vm);
@@ -932,7 +938,10 @@ fn cancel_to_gone(
 #[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_polite_cancel_has_the_vm_gone_within_two_seconds() {
     let setup = setup();
-    for (name, network) in [("none", Network::None), ("egress", Network::Egress)] {
+    for (name, network) in [
+        ("none", Network::None),
+        ("egress", Network::Egress(Default::default())),
+    ] {
         let (outcome, gone) = cancel_to_gone(
             &setup,
             network,
@@ -977,7 +986,7 @@ fn a_cancel_to_an_unresponsive_guest_still_has_the_vm_gone_within_two_seconds() 
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let (attempt, vm) = start_net(root.path(), &setup, workspace.path(), Network::None);
+    let (attempt, vm) = start_net(root.path(), &setup, workspace.path(), &Network::None);
     let vm = Arc::new(vm);
     let running = {
         let vm = Arc::clone(&vm);
@@ -1017,10 +1026,13 @@ fn a_cancel_to_an_unresponsive_guest_still_has_the_vm_gone_within_two_seconds() 
 fn losing_the_lease_has_the_vm_gone_within_two_seconds_with_or_without_a_network() {
     let setup = setup();
     pull();
-    for (name, network) in [("none", Network::None), ("egress", Network::Egress)] {
+    for (name, network) in [
+        ("none", Network::None),
+        ("egress", Network::Egress(Default::default())),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let (attempt, vm) = start_net(root.path(), &setup, workspace.path(), network);
+        let (attempt, vm) = start_net(root.path(), &setup, workspace.path(), &network);
         let vm = Arc::new(vm);
         let running = {
             let vm = Arc::clone(&vm);
@@ -1053,10 +1065,10 @@ fn losing_the_lease_has_the_vm_gone_within_two_seconds_with_or_without_a_network
 fn a_handle_dropped_without_destroy_takes_its_vm_with_it() {
     let setup = setup();
     pull();
-    for network in [Network::None, Network::Egress] {
+    for network in [Network::None, Network::Egress(Default::default())] {
         let root = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let (attempt, vm) = start_net(root.path(), &setup, workspace.path(), network);
+        let (attempt, vm) = start_net(root.path(), &setup, workspace.path(), &network);
         let pids = network_pids(root.path(), attempt);
         // An attempt thread that panics drops the handle on its way out.
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
@@ -1074,7 +1086,7 @@ fn run_as_victim(spec: &str) {
     let mut parts = spec.splitn(3, '|');
     let root = PathBuf::from(parts.next().unwrap());
     let network = if parts.next() == Some("1") {
-        Network::Egress
+        Network::Egress(Default::default())
     } else {
         Network::None
     };
@@ -1117,13 +1129,13 @@ impl Victim {
     fn spawn(
         test: &str,
         root: &std::path::Path,
-        network: Network,
+        network: &Network,
         ready: &std::path::Path,
     ) -> Self {
         let spec = format!(
             "{}|{}|{}",
             root.display(),
-            u8::from(network == Network::Egress),
+            u8::from(network.is_egress()),
             ready.display()
         );
         let child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1179,11 +1191,14 @@ fn a_worker_killed_with_sigkill_mid_attempt_leaves_only_what_recovery_removes() 
     }
     require_kvm_host();
     pull();
-    for (name, network) in [("none", Network::None), ("egress", Network::Egress)] {
+    for (name, network) in [
+        ("none", Network::None),
+        ("egress", Network::Egress(Default::default())),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let _sweep = Sweep(root.path());
         let ready = root.path().join("ready");
-        let mut victim = Victim::spawn(NAME, root.path(), network, &ready);
+        let mut victim = Victim::spawn(NAME, root.path(), &network, &ready);
         let deadline = Instant::now() + Duration::from_secs(300);
         while !ready.exists() {
             assert!(Instant::now() < deadline, "the victim never became ready");
@@ -1195,7 +1210,7 @@ fn a_worker_killed_with_sigkill_mid_attempt_leaves_only_what_recovery_removes() 
         }
         let attempt: AttemptId = fs::read_to_string(&ready).unwrap().parse().unwrap();
         let pids = network_pids(root.path(), attempt);
-        if network == Network::Egress {
+        if network.is_egress() {
             assert_eq!(pids.len(), 2, "a namespace holder and pasta: {pids:?}");
         }
         victim.kill9();
@@ -1232,16 +1247,16 @@ fn a_worker_killed_at_any_point_of_a_vm_start_leaves_nothing_after_recovery() {
     let workspace = tempfile::tempdir().unwrap();
     // The guest image and a snapshot of each network shape exist, so the victim's start is a restore of
     // under a second and the kills land in different phases of it.
-    for network in [Network::None, Network::Egress] {
-        let (_, warm) = start_net(root.path(), &setup, workspace.path(), network);
+    for network in [Network::None, Network::Egress(Default::default())] {
+        let (_, warm) = start_net(root.path(), &setup, workspace.path(), &network);
         warm.destroy().unwrap();
     }
     let mut round = 0u64;
-    for network in [Network::None, Network::Egress] {
+    for network in [Network::None, Network::Egress(Default::default())] {
         for delay_ms in [0u64, 20, 60, 120, 250, 500] {
             round += 1;
             let ready = root.path().join(format!("ready-{round}"));
-            let mut victim = Victim::spawn(NAME, root.path(), network, &ready);
+            let mut victim = Victim::spawn(NAME, root.path(), &network, &ready);
             let deadline = Instant::now() + Duration::from_secs(120);
             while microvm::owned(root.path()).is_empty() && !ready.exists() {
                 assert!(Instant::now() < deadline, "the victim never started a VM");
@@ -1289,7 +1304,7 @@ fn start_net(
     root: &std::path::Path,
     setup: &Setup,
     workspace: &std::path::Path,
-    network: Network,
+    network: &Network,
 ) -> (AttemptId, Vm) {
     let attempt = AttemptId::new();
     let vm = Vm::start(
@@ -1302,7 +1317,7 @@ fn start_net(
         workspace,
         &[],
         &Store::Shared,
-        network,
+        network.clone(),
     )
     .unwrap();
     eprintln!("start report: {:?}", vm.start_report());
@@ -1339,7 +1354,7 @@ fn the_first_vm_of_a_shape_builds_a_snapshot_and_the_next_ones_restore_it_with_t
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let (a_id, a) = start_net(root.path(), &setup, workspace.path(), Network::None);
+    let (a_id, a) = start_net(root.path(), &setup, workspace.path(), &Network::None);
     let first = a.start_report().clone();
     assert_eq!(first.mode, microvm::Start::Restored, "{first:?}");
     assert!(
@@ -1359,7 +1374,7 @@ fn the_first_vm_of_a_shape_builds_a_snapshot_and_the_next_ones_restore_it_with_t
     let rand_a = text(&wrote.stdout);
 
     let started = Instant::now();
-    let (b_id, b) = start_net(root.path(), &setup, workspace.path(), Network::None);
+    let (b_id, b) = start_net(root.path(), &setup, workspace.path(), &Network::None);
     eprintln!("second start (restore): {:?}", started.elapsed());
     let second = b.start_report().clone();
     assert_eq!(second.mode, microvm::Start::Restored, "{second:?}");
@@ -1422,7 +1437,7 @@ fn with_snapshots_off_every_vm_boots_cold_and_makes_none() {
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let (id, vm) = start_net(root.path(), &setup, workspace.path(), Network::None);
+    let (id, vm) = start_net(root.path(), &setup, workspace.path(), &Network::None);
     let report = vm.start_report().clone();
     assert_eq!(report.mode, microvm::Start::Cold);
     assert!(report.fallback.is_none() && !report.snapshot_built);
@@ -1438,7 +1453,7 @@ fn a_snapshot_that_cannot_be_restored_falls_back_to_a_cold_boot_and_is_rebuilt()
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let (id, first) = start_net(root.path(), &setup, workspace.path(), Network::None);
+    let (id, first) = start_net(root.path(), &setup, workspace.path(), &Network::None);
     first.destroy().unwrap();
     let snap = snapshots(root.path()).remove(0);
     // Damage the saved VM state in a way the marker and the sizes do not show.
@@ -1447,7 +1462,7 @@ fn a_snapshot_that_cannot_be_restored_falls_back_to_a_cold_boot_and_is_rebuilt()
     let len = fs::metadata(&state).unwrap().len() as usize;
     fs::write(&state, vec![0xA5u8; len]).unwrap();
 
-    let (b_id, b) = start_net(root.path(), &setup, workspace.path(), Network::None);
+    let (b_id, b) = start_net(root.path(), &setup, workspace.path(), &Network::None);
     let report = b.start_report().clone();
     assert_eq!(report.mode, microvm::Start::Cold, "{report:?}");
     assert!(
@@ -1465,7 +1480,7 @@ fn a_snapshot_that_cannot_be_restored_falls_back_to_a_cold_boot_and_is_rebuilt()
         "the unusable snapshot is gone"
     );
 
-    let (c_id, c) = start_net(root.path(), &setup, workspace.path(), Network::None);
+    let (c_id, c) = start_net(root.path(), &setup, workspace.path(), &Network::None);
     assert_eq!(c.start_report().mode, microvm::Start::Restored);
     assert!(c.start_report().snapshot_built);
     c.destroy().unwrap();
@@ -1480,7 +1495,7 @@ fn simultaneous_first_starts_of_a_shape_publish_one_snapshot_and_both_run() {
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     // The image is built once up front so the race is about the snapshot.
-    let (id, warm) = start_net(root.path(), &setup, workspace.path(), Network::None);
+    let (id, warm) = start_net(root.path(), &setup, workspace.path(), &Network::None);
     warm.destroy().unwrap();
     for entry in snapshots(root.path()) {
         fs::remove_dir_all(entry).unwrap();
@@ -1492,7 +1507,7 @@ fn simultaneous_first_starts_of_a_shape_publish_one_snapshot_and_both_run() {
                 workspace.path().to_path_buf(),
                 setup.clone(),
             );
-            std::thread::spawn(move || start_net(&root, &setup, &workspace, Network::None))
+            std::thread::spawn(move || start_net(&root, &setup, &workspace, &Network::None))
         })
         .collect();
     let mut ids = vec![id];
@@ -1514,7 +1529,7 @@ fn removing_a_guest_image_removes_its_snapshots() {
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let (_, vm) = start_net(root.path(), &setup, workspace.path(), Network::None);
+    let (_, vm) = start_net(root.path(), &setup, workspace.path(), &Network::None);
     vm.destroy().unwrap();
     let image = microvm::guest_images(root.path()).remove(0);
     assert!(
@@ -1603,13 +1618,13 @@ fn two_restored_attempts_share_no_writable_state_and_no_secrets() {
     pull();
     let root = tempfile::tempdir().unwrap();
     let (wa, wb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (a_id, a) = start_net(root.path(), &setup, wa.path(), Network::None);
+    let (a_id, a) = start_net(root.path(), &setup, wa.path(), &Network::None);
     assert_eq!(a.start_report().mode, microvm::Start::Restored);
     let snapshot = snapshots(root.path()).remove(0);
     let (state, memory) = saved(&setup);
     let parts = [state, memory, "scratch.ext4"];
     let pristine = snapshot_digests(parts, &snapshot);
-    let (b_id, b) = start_net(root.path(), &setup, wb.path(), Network::None);
+    let (b_id, b) = start_net(root.path(), &setup, wb.path(), &Network::None);
     assert_eq!(b.start_report().mode, microvm::Start::Restored);
     assert!(!b.start_report().snapshot_built && b.start_report().fallback.is_none());
 
@@ -1704,7 +1719,7 @@ fn two_restored_attempts_share_no_writable_state_and_no_secrets() {
     b.destroy().unwrap();
 
     // A later restore of the same snapshot starts from the pristine state: nothing of A or B.
-    let (c_id, c) = start_net(root.path(), &setup, wa.path(), Network::None);
+    let (c_id, c) = start_net(root.path(), &setup, wa.path(), &Network::None);
     assert_eq!(c.start_report().mode, microvm::Start::Restored);
     let fresh = c
         .exec(
@@ -1734,14 +1749,14 @@ fn a_snapshot_restores_after_the_data_directory_moved() {
     let (before, after) = (parent.path().join("before"), parent.path().join("after"));
     fs::create_dir(&before).unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let (a_id, a) = start_net(&before, &setup, workspace.path(), Network::None);
+    let (a_id, a) = start_net(&before, &setup, workspace.path(), &Network::None);
     assert!(a.start_report().snapshot_built);
     a.destroy().unwrap();
     assert_eq!(snapshots(&before).len(), 1);
 
     // The whole data directory (guest image, initramfs and snapshot) now lives at another path.
     fs::rename(&before, &after).unwrap();
-    let (b_id, b) = start_net(&after, &setup, workspace.path(), Network::None);
+    let (b_id, b) = start_net(&after, &setup, workspace.path(), &Network::None);
     let report = b.start_report().clone();
     assert_eq!(report.mode, microvm::Start::Restored, "{report:?}");
     assert!(
@@ -1765,7 +1780,7 @@ fn a_changed_agent_or_kernel_makes_a_new_snapshot_and_never_a_stale_hit() {
     let root = tempfile::tempdir().unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let (a_id, a) = start_net(root.path(), &setup, workspace.path(), Network::None);
+    let (a_id, a) = start_net(root.path(), &setup, workspace.path(), &Network::None);
     assert!(a.start_report().snapshot_built);
     a.destroy().unwrap();
     assert_eq!(snapshots(root.path()).len(), 1);
@@ -1781,7 +1796,7 @@ fn a_changed_agent_or_kernel_makes_a_new_snapshot_and_never_a_stale_hit() {
         std::os::unix::fs::PermissionsExt::from_mode(0o755),
     )
     .unwrap();
-    let (b_id, b) = start_net(root.path(), &changed, workspace.path(), Network::None);
+    let (b_id, b) = start_net(root.path(), &changed, workspace.path(), &Network::None);
     assert!(
         b.start_report().snapshot_built,
         "a changed agent restored the old snapshot: {:?}",
@@ -1794,7 +1809,7 @@ fn a_changed_agent_or_kernel_makes_a_new_snapshot_and_never_a_stale_hit() {
     let mut other = setup.clone();
     other.kernel = scratch.path().join("vmlinux");
     fs::copy(&setup.kernel, &other.kernel).unwrap();
-    let (c_id, c) = start_net(root.path(), &other, workspace.path(), Network::None);
+    let (c_id, c) = start_net(root.path(), &other, workspace.path(), &Network::None);
     assert!(
         c.start_report().snapshot_built,
         "a different kernel file restored the old snapshot: {:?}",
@@ -1804,7 +1819,7 @@ fn a_changed_agent_or_kernel_makes_a_new_snapshot_and_never_a_stale_hit() {
     assert_eq!(snapshots(root.path()).len(), 3);
 
     // And the original setup still finds its own.
-    let (d_id, d) = start_net(root.path(), &setup, workspace.path(), Network::None);
+    let (d_id, d) = start_net(root.path(), &setup, workspace.path(), &Network::None);
     assert!(!d.start_report().snapshot_built && d.start_report().fallback.is_none());
     d.destroy().unwrap();
     nothing_left(root.path(), &[a_id, b_id, c_id, d_id]);
@@ -1846,8 +1861,9 @@ fn the_rules_are_accepted_by_nft() {
             "127.0.0.1:9000".parse().unwrap(),
         ]
         .into(),
+        private: [microvm::net::Net::private("10.20.0.0/16").unwrap()].into(),
     };
-    let rules = microvm::net::Policy::new(&host, &guard).rules();
+    let rules = microvm::net::Policy::new(&host, &guard).guest_rules();
     let file = dir.path().join("egress.nft");
     fs::write(&file, &rules).unwrap();
     let out = std::process::Command::new("podman")
@@ -1869,7 +1885,7 @@ fn a_guest_without_egress_has_no_network_interface() {
     pull();
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let (id, vm) = start_net(root.path(), &setup, workspace.path(), Network::None);
+    let (id, vm) = start_net(root.path(), &setup, workspace.path(), &Network::None);
     let exit = vm.exec(&sh("ls /sys/class/net", 30), &[]).unwrap();
     assert_eq!(text(&exit.stdout), "lo", "{}", text(&exit.stderr));
     assert!(!connects(&vm, "1.1.1.1", 443));
@@ -1880,13 +1896,16 @@ fn a_guest_without_egress_has_no_network_interface() {
 #[test]
 #[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_granted_guest_reaches_out_but_not_the_host_the_link_or_metadata() {
-    let mut setup = setup();
+    let setup = setup();
     pull();
     // What the guest must not reach: a service on loopback, one on each non-loopback address of the host, and
     // the worker's own link endpoint (here a listener standing for the controller).
     let (loopback, loopback_addr) = listener("127.0.0.1");
     let (link, link_addr) = listener("127.0.0.1");
-    setup.guard.link = vec![link_addr].into();
+    let network = Network::Egress(microvm::net::Guard {
+        link: vec![link_addr].into(),
+        ..Default::default()
+    });
     let mut watched = vec![loopback, link];
     let mut targets = vec![
         ("127.0.0.1".to_owned(), loopback_addr.port()),
@@ -1902,7 +1921,7 @@ fn a_granted_guest_reaches_out_but_not_the_host_the_link_or_metadata() {
     }
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let (id, vm) = start_net(root.path(), &setup, workspace.path(), Network::Egress);
+    let (id, vm) = start_net(root.path(), &setup, workspace.path(), &network);
     let net = vm
         .exec(&sh("ip -4 -o addr show eth0; ip route", 30), &[])
         .unwrap();
@@ -1948,15 +1967,18 @@ fn a_granted_guest_reaches_out_but_not_the_host_the_link_or_metadata() {
 #[test]
 #[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_restored_guest_keeps_its_network_and_its_policy() {
-    let mut setup = setup();
+    let setup = setup();
     pull();
     let (link, link_addr) = listener("127.0.0.1");
-    setup.guard.link = vec![link_addr].into();
+    let network = Network::Egress(microvm::net::Guard {
+        link: vec![link_addr].into(),
+        ..Default::default()
+    });
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let (a_id, a) = start_net(root.path(), &setup, workspace.path(), Network::Egress);
+    let (a_id, a) = start_net(root.path(), &setup, workspace.path(), &network);
     a.destroy().unwrap();
-    let (b_id, b) = start_net(root.path(), &setup, workspace.path(), Network::Egress);
+    let (b_id, b) = start_net(root.path(), &setup, workspace.path(), &network);
     assert_eq!(
         b.start_report().mode,
         microvm::Start::Restored,
@@ -1989,8 +2011,18 @@ fn two_granted_guests_share_no_network_and_cannot_reach_each_other() {
     pull();
     let root = tempfile::tempdir().unwrap();
     let (wa, wb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (a_id, a) = start_net(root.path(), &setup, wa.path(), Network::Egress);
-    let (b_id, b) = start_net(root.path(), &setup, wb.path(), Network::Egress);
+    let (a_id, a) = start_net(
+        root.path(),
+        &setup,
+        wa.path(),
+        &Network::Egress(Default::default()),
+    );
+    let (b_id, b) = start_net(
+        root.path(),
+        &setup,
+        wb.path(),
+        &Network::Egress(Default::default()),
+    );
     // Two VMs, two network namespaces: the same guest address in each is a different host to the other.
     assert_ne!(
         netns_id(root.path(), a_id),
@@ -2059,7 +2091,7 @@ fn two_granted_guests_share_no_network_and_cannot_reach_each_other() {
 #[test]
 #[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_granted_guest_reaches_no_controller_or_control_service_on_the_worker_host() {
-    let mut setup = setup();
+    let setup = setup();
     pull();
     // A controller on the worker's own host, listening on every address: the API, the link port and the
     // worker's admin socket's TCP stand-ins. The link endpoint is the one the worker would be configured with.
@@ -2072,7 +2104,10 @@ fn a_granted_guest_reaches_no_controller_or_control_service_on_the_worker_host()
         .find(|a| !a.is_loopback())
         .copied()
         .unwrap_or(std::net::Ipv4Addr::LOCALHOST);
-    setup.guard.link = vec![std::net::SocketAddr::from((link, port))].into();
+    let network = Network::Egress(microvm::net::Guard {
+        link: vec![std::net::SocketAddr::from((link, port))].into(),
+        ..Default::default()
+    });
     let control6 = std::net::TcpListener::bind("[::1]:0").ok();
     if let Some(listener) = &control6 {
         listener.set_nonblocking(true).unwrap();
@@ -2080,7 +2115,7 @@ fn a_granted_guest_reaches_no_controller_or_control_service_on_the_worker_host()
 
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let (id, vm) = start_net(root.path(), &setup, workspace.path(), Network::Egress);
+    let (id, vm) = start_net(root.path(), &setup, workspace.path(), &network);
     for host in &hosts {
         assert!(
             !connects(&vm, &host.to_string(), port),
@@ -2126,6 +2161,27 @@ fn a_granted_guest_reaches_no_controller_or_control_service_on_the_worker_host()
     nothing_left(root.path(), &[id]);
 }
 
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn a_guest_reaches_only_the_private_networks_that_are_named() {
+    let setup = setup();
+    pull();
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let network = Network::Egress(microvm::net::Guard {
+        private: [microvm::net::Net::private(neighbour::NAMED).unwrap()].into(),
+        ..Default::default()
+    });
+    let (id, vm) = start_net(root.path(), &setup, workspace.path(), &network);
+    let holder = network_pids(root.path(), id)[0];
+    let beside = tempfile::tempdir().unwrap();
+    let _neighbour = Neighbour::of(beside.path(), IMAGE, holder);
+    assert!(connects(&vm, neighbour::IN_NAMED, neighbour::PORT));
+    assert!(!connects(&vm, neighbour::IN_OTHER, neighbour::PORT));
+    vm.destroy().unwrap();
+    nothing_left(root.path(), &[id]);
+}
+
 /// What a job step can observe of its network, one `key=verdict` per probe, the same script in a container and in a guest.
 fn network_view(
     run: &dyn Fn(&str) -> String,
@@ -2156,7 +2212,7 @@ fn the_container_and_the_microvm_job_networks_agree() {
     let egress = egress_target();
     let temp = tempfile::tempdir().unwrap();
     let mut views = Vec::new();
-    for network in [Network::None, Network::Egress] {
+    for network in [Network::None, Network::Egress(Default::default())] {
         // The container.
         let attempt = AttemptId::new();
         let ws = sentinel_worker::workspace::Workspace::create(temp.path(), attempt).unwrap();
@@ -2175,7 +2231,7 @@ fn the_container_and_the_microvm_job_networks_agree() {
             ws.path(),
             &[],
             &Store::Shared,
-            network,
+            network.clone(),
         )
         .unwrap();
         let in_container = network_view(
@@ -2191,10 +2247,10 @@ fn the_container_and_the_microvm_job_networks_agree() {
             .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
             .unwrap();
 
-        // The guest, with the host's addresses guarded as a worker would.
+        // The guest.
         let root = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let (id, vm) = start_net(root.path(), &setup, workspace.path(), network);
+        let (id, vm) = start_net(root.path(), &setup, workspace.path(), &network);
         let in_guest = network_view(
             &|script| {
                 let exit = vm.exec(&sh(script, 60), &[]).unwrap();

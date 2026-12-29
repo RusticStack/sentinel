@@ -220,10 +220,7 @@ fn payload(generation: &Path) -> Vec<(PathBuf, u64, i64, i64, u32)> {
 #[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
 fn a_job_sees_and_leaves_the_same_through_an_overlay_as_in_a_copy() {
     let bench = Bench::new(Class::Compiler);
-    assert!(
-        podman::mounts_overlays(bench.dir.path()),
-        "this host cannot mount an overlay"
-    );
+    podman::mounts_overlays(bench.dir.path()).expect("this host mounts overlays");
     let (_, seed, _) = bench.job(false, SEED);
     let first = bench.generation(&seed);
     let before = payload(&first);

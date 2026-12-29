@@ -407,7 +407,12 @@ mod server {
 #[cfg(feature = "worker")]
 mod worker {
     use sentinel_link::address::Endpoint;
-    use sentinel_worker::{host::Preference, podman::Network, runner};
+    use sentinel_worker::{
+        host::Preference,
+        microvm::net::{Guard, MAX_PRIVATE, Net},
+        podman::Network,
+        runner,
+    };
 
     use super::*;
 
@@ -425,6 +430,7 @@ mod worker {
         controller_fingerprint_also: Option<Vec<String>>,
         labels: Option<Vec<String>>,
         job_network: Option<String>,
+        job_private_networks: Option<Vec<String>>,
         manual_destinations: Option<Vec<String>>,
         isolation: Option<String>,
         microvm: Option<Microvm>,
@@ -521,15 +527,26 @@ mod worker {
                 "labels must be at most 16 entries of 1-128 bytes without control characters",
             ));
         }
+        // Checked without egress too, but no error then: `sentinel-worker job-network none` leaves the line as it is.
+        let named = file.job_private_networks.unwrap_or_default();
+        let private: Vec<Net> = named.iter().filter_map(|text| Net::private(text)).collect();
+        if private.len() != named.len() || private.len() > MAX_PRIVATE {
+            return Err(Error::config(
+                "job_private_networks must be at most 16 networks inside 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or 100.64.0.0/10, each by its first address, as in 10.20.0.0/16",
+            ));
+        }
         let job_network = match file.job_network.as_deref() {
             None | Some("none") => Network::None,
-            Some("egress") => Network::Egress,
+            Some("egress") => Network::Egress(Guard {
+                private: private.into(),
+                ..Guard::default()
+            }),
             Some(_) => {
                 return Err(Error::config("job_network must be \"none\" or \"egress\""));
             }
         };
         // Advertised, so a pipeline that needs the network selects it with `runs_on.labels: [egress]`.
-        if job_network == Network::Egress && !labels.iter().any(|label| label == EGRESS_LABEL) {
+        if job_network.is_egress() && !labels.iter().any(|label| label == EGRESS_LABEL) {
             if labels.len() == MAX_LABELS {
                 return Err(Error::config(
                     "job_network = \"egress\" adds the egress label, and labels already holds 16",
@@ -552,7 +569,7 @@ mod worker {
         };
         let runner = file
             .runner
-            .map(|runner| runner.check(job_network, file.microvm.is_some()))
+            .map(|runner| runner.check(&job_network, file.microvm.is_some()))
             .transpose()?;
         let metrics_listen = file
             .metrics_listen
@@ -586,7 +603,7 @@ mod worker {
     impl Runner {
         fn check(
             self,
-            network: Network,
+            network: &Network,
             microvm: bool,
         ) -> Result<(runner::Image, runner::Sandbox), Error> {
             let image = runner::Image::parse(&self.image).ok_or_else(|| {
@@ -596,7 +613,7 @@ mod worker {
             })?;
             // A runner registers with GitHub and fetches its job from it: without a network it can never come online, and
             // its registration would be spent for nothing.
-            if network != Network::Egress {
+            if !network.is_egress() {
                 return Err(Error::config(
                     "runner mode needs the network: [runner] requires job_network = \"egress\"",
                 ));

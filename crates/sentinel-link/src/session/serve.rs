@@ -13,7 +13,7 @@ use std::{
 };
 
 use sentinel_auth::secret::Digest;
-use sentinel_cache::remote::{Chunk, End, Need, Refusal, Refused, Serving, Upload};
+use sentinel_cache::remote::{Chunk, End, Need, Pace, Refusal, Refused, Serving, Upload};
 use sentinel_core::{AttemptId, Event, Fence, RunnerLeaseId, UnixMillis, WorkerId};
 use sentinel_protocol::{
     limits::{
@@ -30,6 +30,7 @@ use sentinel_protocol::{
 
 use super::{
     HEARTBEAT_DEADLINE, HEARTBEAT_INTERVAL,
+    copies::Copies,
     handoff::{HandoffPlan, Handoffs},
     messages::{
         ArtifactCode, Capacity, ClientMessage, JobContext, MAX_CACHE_CHUNK_BYTES, Offer, Offered,
@@ -39,8 +40,7 @@ use super::{
 };
 use crate::{Error, Result, identity::fingerprint_of, tls};
 
-const MAX_CACHE_TRANSFERS: usize = 4;
-const UPLOAD_IDLE: Duration = Duration::from_secs(60);
+pub(super) const MAX_CACHE_TRANSFERS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogVerdict {
@@ -246,6 +246,10 @@ pub trait SessionHandler: Send + Sync {
     /// The store's byte budget: an offer past `remote::max_bundle_bytes` of it is refused before it is staged.
     fn cache_budget(&self) -> u64 {
         sentinel_cache::remote::STORE_BUDGET_BYTES
+    }
+    /// The one pace of every copy the controller writes.
+    fn cache_pace(&self) -> Arc<Pace> {
+        Arc::default()
     }
     /// The artifact a job this attempt needs published, ready to stream: its shape and a way to open each entry.
     fn handoff_need(
@@ -495,8 +499,7 @@ fn serve_connection(
         attempts: HashMap::new(),
     };
     let mut handoffs = Handoffs::new(tx.clone());
-    let mut uploads: HashMap<AttemptId, (sentinel_cache::remote::Receiving, Instant)> =
-        HashMap::new();
+    let mut copies = Copies::new(tx.clone(), handler.cache_pace());
     let transfers = Arc::new(AtomicUsize::new(0));
     let serving: Arc<Mutex<HashMap<AttemptId, Arc<AtomicBool>>>> = Arc::default();
     let mut unsynced: Vec<(AttemptId, u64)> = Vec::new();
@@ -513,10 +516,6 @@ fn serve_connection(
                 }
             }
         };
-        if !uploads.is_empty() {
-            let now = Instant::now();
-            uploads.retain(|_, (_, moved)| now.duration_since(*moved) < UPLOAD_IDLE);
-        }
         let Some(message) = received else {
             if bulk.is_some_and(|alive| alive()) {
                 continue;
@@ -933,59 +932,23 @@ fn serve_connection(
             ClientMessage::CacheOffer(upload) => {
                 let attempt = upload.attempt;
                 let id = attempt_id(attempt)?;
-                if uploads.contains_key(&id) || uploads.len() >= MAX_CACHE_TRANSFERS {
+                if !copies.room(id) {
                     send_cache_refused(tx, attempt, Refusal::Busy)?;
                     continue;
                 }
                 match handler.cache_offer(worker, &upload) {
                     None => send_cache_refused(tx, attempt, Refusal::Denied)?,
-                    Some(root) => match sentinel_cache::remote::Receiving::begin(
-                        &root,
-                        &upload,
-                        handler.cache_budget(),
-                    ) {
-                        Ok(receiving) => {
-                            tx.send(&ServerMessage::CacheGrant(receiving.grant(&upload)))?;
-                            uploads.insert(id, (receiving, Instant::now()));
-                        }
-                        Err(code) => send_cache_refused(tx, attempt, code)?,
-                    },
+                    Some(root) => copies.start(id, &root, &upload, handler.cache_budget())?,
                 }
             }
             ClientMessage::CachePush(push) => {
-                let attempt = push.attempt;
-                let Some(id) = well_formed_attempt(&attempt) else {
-                    send_cache_refused(tx, attempt, Refusal::Store)?;
-                    continue;
-                };
-                let pushed = match uploads.get_mut(&id) {
-                    Some((receiving, moved)) => {
-                        *moved = Instant::now();
-                        Some(receiving.push(push.offset, &push.bytes))
-                    }
-                    None => None,
-                };
-                if let Some(Err(code)) = pushed {
-                    uploads.remove(&id);
-                    send_cache_refused(tx, attempt, code)?;
+                if let Some(id) = well_formed_attempt(&push.attempt) {
+                    copies.push(id, push)?;
                 }
             }
             ClientMessage::CachePushEnd(end) => {
-                let attempt = end.attempt;
-                let digest = end.digest;
-                let Some(id) = well_formed_attempt(&attempt) else {
-                    send_cache_refused(tx, attempt, Refusal::Store)?;
-                    continue;
-                };
-                let Some((mut receiving, _)) = uploads.remove(&id) else {
-                    send_cache_refused(tx, attempt, Refusal::Store)?;
-                    continue;
-                };
-                match receiving.end(digest) {
-                    Ok(()) => {
-                        tx.send(&ServerMessage::CacheEnd(End { attempt, digest }))?;
-                    }
-                    Err(code) => send_cache_refused(tx, attempt, code)?,
+                if let Some(id) = well_formed_attempt(&end.attempt) {
+                    copies.end(id, end.digest)?;
                 }
             }
             ClientMessage::CacheCancel { attempt } => {
@@ -995,9 +958,7 @@ fn serve_connection(
                 if let Some(flag) = serving.lock().unwrap_or_else(|p| p.into_inner()).get(&id) {
                     flag.store(true, Ordering::Release);
                 }
-                if uploads.remove(&id).is_some() {
-                    send_cache_refused(tx, attempt, Refusal::Aborted)?;
-                }
+                copies.cancel(id)?;
             }
             ClientMessage::Bye => return Ok(()),
             ClientMessage::Hello { .. } => return Err(Error::Protocol("second hello")),
@@ -1013,7 +974,7 @@ fn attempt_id(raw: [u8; 16]) -> Result<AttemptId> {
     AttemptId::from_bytes(raw).map_err(|_| Error::Protocol("id"))
 }
 
-fn send_cache_refused(sender: &Sender, attempt: [u8; 16], code: Refusal) -> Result<()> {
+pub(super) fn send_cache_refused(sender: &Sender, attempt: [u8; 16], code: Refusal) -> Result<()> {
     sender.send(&ServerMessage::CacheRefused(Refused {
         attempt,
         code: code.code(),

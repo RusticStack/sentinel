@@ -1459,6 +1459,7 @@ dependencies = [
  "libc",
  "rcgen",
  "rusqlite",
+ "rustix",
  "rustls",
  "sentinel-api",
  "sentinel-auth",
@@ -1474,6 +1475,7 @@ dependencies = [
  "tempfile",
  "toml",
  "ureq",
+ "zeroize",
 ]
 
 [[package]]
