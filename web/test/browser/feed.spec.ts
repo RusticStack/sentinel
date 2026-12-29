@@ -37,6 +37,16 @@ test("a run whose failure is allowed is neither passed nor failed, in the list, 
   await expect(page.getByRole("img", { name: /runs failed, 1 with allowed failures/ })).toBeVisible();
 });
 
+test("a filter takes what is typed as soon as it opens, the first time too", async ({ page }) => {
+  await page.goto("/runs");
+  await ready(page);
+  await page.getByRole("button", { name: /^Status/ }).click();
+  await expect(page.getByRole("combobox", { name: "Find the status" })).toBeFocused();
+  await page.keyboard.type("Failed, a");
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(/state=allowed_failure/);
+});
+
 test("a press anywhere in a row opens the run, on every width", async ({ page }) => {
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 800 });

@@ -19,8 +19,8 @@ interface FilterListProps {
   button: RefObject<HTMLButtonElement | null>;
   /** "branch". */
   what: string;
-  /** The choice that is none: "Every branch". */
-  any: string;
+  /** The choice that is none: "Every branch". Without it one is always chosen. */
+  any?: string;
   chosen: string | undefined;
   choices: readonly Choice[] | (() => Promise<Choice[]>);
   /** What is not in the list can be typed, because the list holds only what was seen of late. */
@@ -31,6 +31,9 @@ interface FilterListProps {
 export default function FilterList({ open, onClose, button, what, any, chosen, choices, free, onChoose }: FilterListProps) {
   const [read, setRead] = useState<Choice[] | null>(null);
   const [typed, setTyped] = useState("");
+  // A popover that is open when it mounts counts as part of the page and leaves the focus where it was.
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => setMounted(true), []);
   useEffect(() => {
     if (open && typeof choices === "function") void choices().then(setRead);
   }, [open]);
@@ -51,16 +54,16 @@ export default function FilterList({ open, onClose, button, what, any, chosen, c
     </CommandItem>
   );
   return (
-    <Popover open={open} onOpenChange={(next) => next || onClose()}>
+    <Popover open={open && mounted} onOpenChange={(next) => next || onClose()}>
       <PopoverContent anchor={button.current} finalFocus={() => button.current} aria-label={`Choose the ${what}`} className="w-72! p-0!">
         <Command onAction={(value) => choose(value as string)} onQueryChange={setTyped}>
           <CommandInput aria-label={`Find the ${what}`} placeholder={free ? "Find, or type a name" : "Find"} className="text-sm!" />
           <CommandEmpty className="data-empty:px-4!">{typeof choices === "function" && !read ? "Reading…" : "Nothing has this name."}</CommandEmpty>
           <CommandList className="max-h-80!">
-            {row({ value: ANY, label: any })}
+            {any === undefined ? null : row({ value: ANY, label: any })}
             {known ? null : row({ value: chosen, label: chosen })}
             {list?.map(row)}
-            {free && text && !list?.some(({ value }) => value === text) ? row({ value: TYPED, label: `Only “${text}”` }) : null}
+            {free && text && !list?.some(({ value }) => value === text) ? row({ value: TYPED, label: any === undefined ? `“${text}”` : `Only “${text}”` }) : null}
           </CommandList>
         </Command>
       </PopoverContent>
