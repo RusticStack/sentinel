@@ -79,7 +79,7 @@ export function ReasonQuestion() {
 /** `useChange` for changes to an organization's people and access: it adds the reason where one is due. */
 export function useAccessChange() {
   const outside = use(Context);
-  const { busy, send: plain } = useChange();
+  const { busy, send: plain, sendEach: plainEach } = useChange();
   const send = useCallback(
     async <T,>(key: string, path: string, options: Change, done?: Done): Promise<Loaded<T>> => {
       if (!outside?.needed) return plain<T>(key, path, options, done);
@@ -92,6 +92,18 @@ export function useAccessChange() {
     },
     [outside, plain],
   );
+  const sendEach = useCallback<typeof plainEach>(
+    async (key, all) => {
+      if (!outside?.needed) return plainEach(key, all);
+      const reason = outside.reason.trim();
+      if (!reason) {
+        outside.ask();
+        return { made: 0, fault: { status: 0, code: "declined", message: "Give your reason first." } };
+      }
+      return plainEach(key, all.map((steps) => steps.map((step) => ({ ...step, options: { ...step.options, body: { ...(step.options.body as object | undefined), reason } } }))));
+    },
+    [outside, plainEach],
+  );
   const press = useCallback(
     async (key: string, path: string, options: Change, done: Done, undone: string) => {
       const result = await send(key, path, options, done);
@@ -100,5 +112,5 @@ export function useAccessChange() {
     },
     [send],
   );
-  return { busy, send, press };
+  return { busy, send, press, sendEach };
 }
