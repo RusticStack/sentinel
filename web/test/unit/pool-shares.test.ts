@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Host, HostView } from "../../src/api/administration.ts";
-import { leftOf, readShare, shareWords, smallest } from "../../src/features/platform/shares.ts";
+import { evenly, leftOf, readShare, shareWords, smallest } from "../../src/features/platform/shares.ts";
 import { GIB } from "../../src/lib/amounts.ts";
 
 const share = (cores: number, memory: number, disk: number) => ({ cpu_millis: cores * 1000, memory_bytes: memory * GIB, disk_bytes: disk * GIB });
@@ -24,6 +24,11 @@ test("a share needs all three amounts, within what is left", () => {
   assert.deepEqual(readShare({ cpu_millis: "2", memory_bytes: "9", disk_bytes: "1" }, left).problems, { memory_bytes: "The most is 8.", disk_bytes: "Nothing is left." });
   assert.deepEqual(readShare({ cpu_millis: "1.5", memory_bytes: "4", disk_bytes: "" }, share(2, 8, 9)).problems, { disk_bytes: "Enter a number, such as 20 or 0.5." });
   assert.deepEqual(readShare({ cpu_millis: "1.5", memory_bytes: "4", disk_bytes: "20" }, { ...left, disk_bytes: null }).share, share(1.5, 4, 20));
+});
+
+test("a pool is divided into whole parts, and into what there is where there is too little", () => {
+  assert.deepEqual(evenly(share(8, 32, 200), 3), share(2, 10, 66));
+  assert.deepEqual(evenly({ ...share(1, 32, 0), disk_bytes: null }, 2), { ...share(0.5, 16, 0), disk_bytes: null });
 });
 
 test("a share is said in whole numbers where it is one", () => {

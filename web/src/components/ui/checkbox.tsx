@@ -11,7 +11,7 @@ export function Checkbox({ className, ...props }: ComponentProps<"input">) {
     <input
       type="checkbox"
       data-slot="checkbox"
-      className={cn(BOX, MARK, "size-4 rounded-sm before:size-2.5 before:bg-primary-foreground before:[clip-path:polygon(14%_44%,0_60%,40%_96%,100%_18%,84%_4%,38%_66%)]", className)}
+      className={cn(BOX, MARK, "size-4 rounded-sm before:size-2.5 before:bg-primary-foreground before:[clip-path:polygon(14%_44%,0_60%,40%_96%,100%_18%,84%_4%,38%_66%)] indeterminate:border-primary indeterminate:bg-primary indeterminate:before:scale-100 indeterminate:before:[clip-path:inset(40%_0)]", className)}
       {...props}
     />
   );

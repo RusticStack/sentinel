@@ -10,6 +10,7 @@ import { GrowingLog, page, search, stretch } from "./log.ts";
 import { arrange, handle, office } from "./office.ts";
 import { read, row, whole } from "./reads.ts";
 import { addPast } from "./history.ts";
+import { ninety } from "./ninety.ts";
 import { type Ugly, uglify } from "./ugly.ts";
 
 const SESSION = "__Host-sentinel_session";
@@ -372,6 +373,9 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       cut();
     } else if (what === "ugly") {
       uglify(state, books, input);
+      touch();
+    } else if (what === "ninety") {
+      ninety(state, books, input);
       touch();
     } else if (what === "history") {
       addPast(state, input);
