@@ -42,7 +42,8 @@ Both services write to the journal: `journalctl -u sentinel-server`, `journalctl
 | `executor_unavailable` | A worker cannot run jobs; the reason follows. It tries again by itself | Usually Podman or cgroup v2 ([workers](workers.md)) |
 | `image_pull_failed` | A worker could not fetch an image. The line has Podman's whole error with the mirrors and proxies of that machine, which the run's page leaves out, and does not name the image | That machine's `registries.conf`, proxy and network |
 | `offer_refused_low_disk` | A worker has too little free space for a job | Free space on that machine |
-| `attempt_cleanup_failed` | A worker could not remove what a job left; it tries again every 30 seconds | If it repeats, look at that machine's Podman |
+| `attempt_cleanup_failed` | A worker could not remove what a job left. It tries again, at least once a minute. What the job reserved stays taken while something of it may still use memory | Nothing yet |
+| `sandbox_stuck` | The container or microVM of a job could not be removed for ten minutes; said once | That machine's Podman, for a microVM its `systemctl --user`. A restart of the worker removes what is left before it takes jobs |
 
 ## Metrics
 

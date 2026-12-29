@@ -40,6 +40,7 @@ use crate::{
     Error, Result, artifacts,
     checkout::{self, CHECKOUT_TIMEOUT},
     context::WorkerContext,
+    executor::Stuck,
     host::Isolation,
     images::Images,
     job_token::JobToken,
@@ -558,9 +559,24 @@ pub trait Report: Send + Sync {
     fn cost_book(&self) -> Option<&sentinel_cache::CostBook> {
         None
     }
-    /// A tree the attempt left could not be removed: `what` names it (`workspace`, `sandbox`). The executor
-    /// retries the removal while the process lives (`executor::Inner::reap_leftovers`).
+    /// What the attempt left could not be removed: `what` names it (`workspace`, `sandbox`). The executor
+    /// retries the removal of a workspace while the process lives (`executor::Inner::reap_leftovers`).
     fn cleanup_failed(&self, _attempt: AttemptId, _what: &'static str, _error: &str) {}
+    /// Has the attempt's sandbox removed. The executor returns once it is gone, or once it takes no memory any more
+    /// (`spent`), so that the attempt is held until then; what is left then it finds by `stuck`.
+    fn remove(
+        &self,
+        attempt: AttemptId,
+        _stuck: Stuck,
+        remove: &mut dyn FnMut() -> Result<()>,
+        _spent: &dyn Fn() -> bool,
+    ) {
+        if let Err(error) = remove() {
+            self.cleanup_failed(attempt, "sandbox", &error.to_string());
+        }
+    }
+    /// The attempt's container has started.
+    fn runs_in(&self, _attempt: AttemptId, _footprint: podman::Footprint) {}
     /// The storage guard did not see all of the attempt's storage: part of it was unreadable, or a sample ran
     /// out of its time budget. The figures it acted on were lower bounds.
     fn storage_unmeasured(&self, _attempt: AttemptId, _unreadable: bool, _timed_out: bool) {}
@@ -681,7 +697,7 @@ pub fn run(
                 // Not the job's doing, and no step ran: it ends as any other preparation that failed, with nothing left,
                 // so that it can run again.
                 Some((_, why)) => {
-                    executed.discard(report, job.attempt);
+                    executed.discard(report, job.attempt, &job.store);
                     Err(Error::Runtime(why))
                 }
                 None => Ok(Prepared::Executed(executed)),
@@ -1403,6 +1419,9 @@ fn prepare(
                 Sandbox::Vm(Box::new(vm))
             }
         };
+        if let Some(footprint) = sandbox.footprint() {
+            report.runs_in(job.attempt, footprint.clone());
+        }
         summary.container_start_ns = ns(started);
         Ok(Some(Started {
             sandbox,
@@ -1428,11 +1447,15 @@ fn prepare(
             }
         },
         Err(e) => {
-            if matches!(e, Error::Unremoved(_)) {
-                report.cleanup_failed(job.attempt, "sandbox", &e.to_string());
-            }
             if let Some((services, _)) = services {
-                remove_services(report, job.attempt, services);
+                remove_services(report, job.attempt, &job.store, services, None);
+            } else if matches!(e, Error::Unremoved(_)) || microvm::exists(root, job.attempt) {
+                report.remove(
+                    job.attempt,
+                    Stuck::new(job.store.clone(), false),
+                    &mut || crate::sandbox::remove(root, job.attempt, &job.store, false),
+                    &|| crate::sandbox::spent(root, job.attempt, None),
+                );
             }
             discard_workspace(report, job.attempt, workspace);
             Err(e)
@@ -2754,8 +2777,8 @@ struct PreparedExecution {
 
 impl PreparedExecution {
     /// Removes everything again before a step ran.
-    fn discard(self, report: &dyn Report, attempt: AttemptId) {
-        remove_sandbox(report, attempt, Some(self.sandbox), self.services);
+    fn discard(self, report: &dyn Report, attempt: AttemptId, store: &podman::Store) {
+        remove_sandbox(report, attempt, store, Some(self.sandbox), self.services);
         discard_workspace(report, attempt, self.workspace);
     }
 }
@@ -2866,7 +2889,7 @@ fn settle(
     } else {
         job.reuse_seal = None;
     }
-    remove_sandbox(report, job.attempt, sandbox, services);
+    remove_sandbox(report, job.attempt, &job.store, sandbox, services);
     discard_workspace(report, job.attempt, workspace);
     sealed
 }
@@ -2875,22 +2898,35 @@ fn settle(
 fn remove_sandbox(
     report: &dyn Report,
     attempt: AttemptId,
+    store: &podman::Store,
     sandbox: Option<Sandbox>,
     services: Option<Services>,
 ) {
     if let Some(services) = services {
-        remove_services(report, attempt, services);
-    } else if let Some(sandbox) = sandbox
-        && let Err(error) = sandbox.destroy()
-    {
-        report.cleanup_failed(attempt, "sandbox", &error.to_string());
+        remove_services(report, attempt, store, services, sandbox.as_ref());
+    } else if let Some(sandbox) = sandbox {
+        report.remove(
+            attempt,
+            Stuck::new(store.clone(), false),
+            &mut || sandbox.remove(),
+            &|| sandbox.spent(),
+        );
     }
 }
 
-fn remove_services(report: &dyn Report, attempt: AttemptId, services: Services) {
-    if let Err(error) = services.destroy() {
-        report.cleanup_failed(attempt, "sandbox", &error.to_string());
-    }
+fn remove_services(
+    report: &dyn Report,
+    attempt: AttemptId,
+    store: &podman::Store,
+    mut services: Services,
+    sandbox: Option<&Sandbox>,
+) {
+    report.remove(
+        attempt,
+        Stuck::new(store.clone(), true),
+        &mut || services.remove(),
+        &|| sandbox.is_some_and(Sandbox::spent),
+    );
 }
 
 /// Seals this attempt's task result, so the next run of the same task serves it instead of running.

@@ -1054,7 +1054,7 @@ fn losing_the_lease_has_the_vm_gone_within_two_seconds_with_or_without_a_network
         let pids = network_pids(root.path(), attempt);
         let started = Instant::now();
         // What the executor's lease watchdog does.
-        sentinel_worker::sandbox::remove(root.path(), attempt, &Store::Shared).unwrap();
+        sentinel_worker::sandbox::remove(root.path(), attempt, &Store::Shared, false).unwrap();
         let gone = started.elapsed();
         assert!(
             running.join().unwrap().is_err(),
