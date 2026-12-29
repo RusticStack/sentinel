@@ -278,6 +278,7 @@ fn prove(state: &State, request: &Request, given: &StartBody) -> Result<(), ApiE
         code,
     )?;
     let Some(refused) = refused else {
+        crate::oauth::login_succeeded(state, request);
         return Ok(());
     };
     let (reason, message) = match refused {

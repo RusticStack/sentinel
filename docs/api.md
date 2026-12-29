@@ -73,7 +73,7 @@ Only repeat a request by itself when `retryable` is true.
 - **Bodies.** At most 1 MiB, a pipeline 256 KiB. Upload chunks 8 MiB, webhooks 4 MiB, a secret 64 KiB, forms without a sign-in 2 to 16 KiB.
 - **Artifacts.** One holds at most 4 GiB in 4,096 files, all of a run together 16 GiB. A name has at most 64 bytes, a path in it 1,024.
 - **At once.** 16 connections from one address that is not a trusted proxy, 8 waiting polls and 32 event streams per user, 24 and 480 per organization, and 4 uploads and downloads in all, of which one organization gets 3. Past a limit the answer is `rate_limited`.
-- **Without a sign-in** there are limits per client address, for example 10 sign-ins and then one every 3 seconds. A reverse proxy has to pass that address on ([deployment](deployment.md)).
+- **Without a sign-in** there are limits per client address, for example 10 sign-ins with a wrong password and then one every 3 seconds. One with the right password does not count, but no address gets more than 20 sign-ins at once and then one every 3 seconds. Changing a password, setting up a second factor and the proof before a clean-up count in the same way. A step-up does not count here: [five wrong ones](accounts.md#second-factor) end the session. Through GitHub it is 10 attempts that sign nobody in, then one every 2 seconds, and 30 starts, then one a second. A reverse proxy has to pass that address on ([deployment](deployment.md)).
 
 ## Follow a run
 
@@ -337,7 +337,7 @@ Org admin, unless marked.
 | `GET /tenants/{slug}/members/{user}/access?after&limit` | Also the member, about themselves (`me`): the repositories they may use → `{user, role, repositories: [{name, access, may, source}], next}` |
 | `PUT\|DELETE /tenants/{slug}/members/{user}` | `{role}`: `reader`, `operator` or `admin` (step-up). `{user}` is a `usr_` id, or the name of somebody who is a member already |
 | `PUT /tenants/{slug}/membership-source` | `{source: "github"}` or `"app"`: [follow GitHub](accounts.md#take-the-members-from-github). Step-up |
-| `GET /tenants/{slug}/invitations` | `repositories` says what it opens: `{all, count, names, access}`, with the first five names, or null |
+| `GET /tenants/{slug}/invitations` | `email` or `github_account` (GitHub's numeric id) says whose it is; both null: anybody's who has the link. `repositories` says what it opens: `{all, count, names, access}`, with the first five names, or null |
 | `POST /tenants/{slug}/invitations` | `{email, role?, repositories?, access?, expires_in_secs?}`; `repositories` is `"all"`, which means all there are when the person joins, or up to 1,000 names, and `access` what they may do there, `["read"]` unless stated; the answer has a `token` to pass on when no mail is sent, and `sign_in_code` for `/invitations/accept?organization={sign_in_code}#token={token}`, null without an App of its own. Step-up for `admin`. An organization can send 50 an hour, then `429` with the reason `invitation_limit` and `retry_after_ms` |
 | `DELETE /tenants/{slug}/invitations/{inv}` | |
 | `POST /tenants/{slug}/service-accounts` | `{name, role?}` → `{user, name, role}`. Step-up |

@@ -15,7 +15,7 @@ const Confirm = later(() => import("@/components/form/confirm"));
 
 const DAY_MS = 86_400_000;
 const ENDED: Record<Exclude<Invitation["state"], "pending">, string> = { redeemed: "Accepted", revoked: "Withdrawn", expired: "Expired" };
-const invited = ({ email }: Invitation) => email ?? "Anybody with the link";
+const invited = ({ email, github_account }: Invitation) => email ?? (github_account ? `GitHub account ${github_account}` : "Anybody with the link");
 
 const left = (ms: number) => (ms >= DAY_MS ? count(Math.floor(ms / DAY_MS), "day") : count(Math.max(1, Math.floor(ms / 3_600_000)), "hour"));
 
@@ -24,7 +24,7 @@ export function InvitationTable({ slug, invitations, now }: { slug: string; invi
   const [ending, setEnding] = useState<Invitation | null>(null);
   const columns: Column<Invitation>[] = [
     {
-      head: "Address",
+      head: "For",
       width: "md:w-[36%]",
       cell: (invitation) => (
         <span title={invited(invitation)} className={`block truncate ${invitation.state === "pending" ? "" : "font-normal text-muted-foreground"}`}>
@@ -90,7 +90,7 @@ export function InvitationTable({ slug, invitations, now }: { slug: string; invi
       />
       {ending ? (
         <Confirm
-          title={`Withdraw the invitation of ${ending.email ?? "anybody with the link"}?`}
+          title={`Withdraw the invitation of ${ending.email || ending.github_account ? invited(ending) : "anybody with the link"}?`}
           action="Withdraw"
           onConfirm={async () => {
             const result = await send("withdraw", `${invitationsPath(slug)}/${ending.id}`, { method: "DELETE" }, "The invitation is withdrawn. Its link no longer works.");

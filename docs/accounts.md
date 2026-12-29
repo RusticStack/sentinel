@@ -81,7 +81,7 @@ sudo sentinel admin invite revoke --id inv_...
 
 ### Let a mail domain in
 
-With the setting `auto_join`, whoever proves an address in a listed domain joins its organization as a reader ([configuration](configuration.md#domain-auto-join)). It replaces no approval: under `approval-required` the person joins after being approved. It skips platform administrators, people an administrator removed from the organization, and organizations that take their members from GitHub.
+With the setting `auto_join`, whoever proves an address in a listed domain joins its organization as a reader ([configuration](configuration.md#domain-auto-join)). It replaces no approval: under `approval-required` the person joins after being approved. It skips platform administrators, people an administrator removed from the organization, and organizations that take their members from GitHub. One that is only connected to GitHub for its repositories is not skipped.
 
 ## Email addresses
 
@@ -145,6 +145,8 @@ Open a shared pool to an organization on the pools page. What organizations that
 **With a password.** Use the username or a proven address. Passwords have 12 to 256 bytes and no other rules. After ten wrong attempts the client that made them is refused for 15 minutes; the account's owner can still sign in from elsewhere. Forty, from any number of clients, lock the account for as long. Changing a password signs out everywhere, clients authorized with `sentinel auth login` included.
 
 **With GitHub.** GitHub's page names the [App](github-app.md#whose-app) a person signs in through, so a sign-in belongs to an organization. One with an App of its own has its own sign-in address, `/login?organization=` and 32 random characters. Its administrators find it on the organization's GitHub page and give it to their members; invitations lead there by themselves. If it got to somebody it was not for, renew it there: the old one stops working, and nobody is signed out. The general page has the button only if there is a shared App. It does not say which organizations there are, and the name of one in place of the characters is answered like any other text.
+
+A browser remembers for 30 days how somebody signed in with it: with a password, through the shared App, or through the App of which organization. When their session has run out and they open a link to a run, the sign-in page has the right button. It keeps the random characters and no name, and only after a sign-in that succeeded. Signing out forgets it. On a computer that others use, sign out.
 
 Sentinel reads only the numeric account id, asks for no permission and keeps no GitHub token. It signs in an account that is already linked, or one an invitation names. An existing account links GitHub on its account page, separately for each App. No command can do that, because whoever could type an id could sign in as anybody. Unlinking is done on the machine:
 
