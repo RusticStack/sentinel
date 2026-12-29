@@ -17,6 +17,7 @@ const QUIET_TABLES: &[&str] = &[
     "setup_token",
     "bootstrap",
     "auth_audit",
+    "audit_dropped",
     "membership_removals",
     "invitations",
     "invitation_repos",
