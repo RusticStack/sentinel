@@ -1,5 +1,5 @@
 "use client";
-import { useSyncExternalStore } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import { Button } from "@/components/ui/button";
 import { CircleCheckIcon, OctagonXIcon, XIcon } from "@/components/ui/icons";
 
@@ -52,16 +52,39 @@ export function say(text: string) {
   tell();
 }
 
-/** Where they appear. The signed-in layout has it once, for every page. */
+/**
+ * Where they appear. The signed-in layout has it once, for every page. It lies in the top layer, above any dialog: an
+ * offer to undo what was done in one has to be within reach there, and pressing it leaves the dialog open.
+ */
 export function Messages() {
   const shown = useSyncExternalStore(subscribe, () => messages, () => NOTHING);
   const sentence = useSyncExternalStore(subscribe, () => spoken, () => "");
+  const region = useRef<HTMLDivElement>(null);
+  const any = shown.length > 0;
+  // Shown while it is empty too: a region that comes with its first message is not read out.
+  useEffect(() => region.current?.showPopover(), []);
+  useEffect(() => {
+    const element = region.current;
+    if (!any || !element) return;
+    // Shown again, it lies above a dialog that opened after it. The layer keeps it above the later ones.
+    element.hidePopover();
+    element.showPopover();
+    let left = false;
+    let release: (() => void) | undefined;
+    void import("./above").then(({ bindPersistentLayer }) => {
+      if (!left) release = bindPersistentLayer(element);
+    });
+    return () => {
+      left = true;
+      release?.();
+    };
+  }, [any]);
   return (
     <>
       <p role="status" className="sr-only">
         {sentence}
       </p>
-      <div role="status" className="pointer-events-none fixed right-4 bottom-4 z-60 flex w-[min(24rem,calc(100vw-2rem))] flex-col gap-2" onPointerEnter={() => clearTimeout(timer)} onPointerLeave={leaveLater} onFocus={() => clearTimeout(timer)} onBlur={leaveLater}>
+      <div ref={region} popover="manual" role="status" className="pointer-events-none fixed inset-auto right-4 bottom-4 flex w-[min(24rem,calc(100vw-2rem))] flex-col gap-2 overflow-visible bg-transparent text-inherit" onPointerEnter={() => clearTimeout(timer)} onPointerLeave={leaveLater} onFocus={() => clearTimeout(timer)} onBlur={leaveLater}>
         {shown.map(({ id, kind, text, undo }) => (
           <div key={id} className="arrive pointer-events-auto flex items-start gap-2.5 rounded-lg bg-popover p-3 text-popover-foreground shadow-overlay">
             {kind === "done" ? <CircleCheckIcon className="mt-0.5 size-4 shrink-0 text-pass" /> : <OctagonXIcon className="mt-0.5 size-4 shrink-0 text-fail" />}

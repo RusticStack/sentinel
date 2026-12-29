@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { type World, world } from "../fake/data.ts";
 import { arrange, type Office, office } from "../fake/office.ts";
 import { hostOf, ownPart, wholeWorker } from "../fake/reads.ts";
+import { ninety } from "../fake/ninety.ts";
 import { uglify } from "../fake/ugly.ts";
 
 /** What a fake shows that cannot happen hides what does. */
@@ -10,6 +11,7 @@ const SCENES: Record<string, (state: World, books: Office) => void> = {
   plain: () => {},
   everything: (state, books) => arrange(state, books, { platform: true, everything: true }),
   ugly: (state, books) => uglify(state, books),
+  ninety: (state, books) => ninety(state, books),
 };
 
 for (const [name, change] of Object.entries(SCENES)) {

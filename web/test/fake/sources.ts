@@ -50,7 +50,7 @@ const git = (remote: string, extra: Partial<BoundSource> = {}): BoundSource => (
   version: 1,
   ...extra,
 });
-const fromGithub = (name: string, id: number, extra: Partial<BoundSource> = {}) => git(`https://github.com/acme/${name}.git`, { kind: "github", installation: INSTALLATION, github_repository_id: id, ...extra });
+export const fromGithub = (name: string, id: number, extra: Partial<BoundSource> = {}) => git(`https://github.com/acme/${name}.git`, { kind: "github", installation: INSTALLATION, github_repository_id: id, ...extra });
 
 export const pipeline = (extra: Partial<PipelineState> = {}): PipelineState => ({
   state: "valid",
@@ -177,7 +177,7 @@ function add(it: Sources, repos: { id: string; name: string }[], each: GithubRep
   each.added = name;
   repos.push({ id: `repo_${each.id}`, name });
   it.of[name] = fromGithub(name, each.id);
-  it.pipelines[name] = NO_PIPELINE;
+  it.pipelines[name] ??= NO_PIPELINE;
   return name;
 }
 
