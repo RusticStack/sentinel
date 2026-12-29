@@ -12,7 +12,7 @@ export const HEAD = 36;
 export const LEAD = `innerWidth<768?${HEAD + ROW}:Math.max(${HEAD + ROW},p.clientHeight/3)`;
 /** On a phone the part of the screen left empty below the log: an error in its last lines can still come to the top, where the page shows it. */
 export const SPARE = 0.7;
-export const leadOf = (viewport: number) => (globalThis.innerWidth < 768 ? HEAD + ROW : Math.max(HEAD + ROW, viewport / 3));
+export const leadOf = (viewport: number, phone: boolean) => (phone ? HEAD + ROW : Math.max(HEAD + ROW, viewport / 3));
 /** A longer line is cut there until somebody asks for the rest. */
 export const SHOWN = 2000;
 
