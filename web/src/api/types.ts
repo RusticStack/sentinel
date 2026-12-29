@@ -435,6 +435,8 @@ export type AttemptSteps =
       guest_image: unknown;
       /** The services that had ended by themselves before the job did, by name. */
       services_ended: string[];
+      /** Processes that the kernel killed for memory. */
+      oom_kills: number;
       reuse: unknown;
       steps: StepRecord[];
       /** What `finalize` did, which never changes the result. */
