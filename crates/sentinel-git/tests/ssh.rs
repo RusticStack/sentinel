@@ -2,14 +2,7 @@
 //! and gets only what a ref names.
 #![cfg(unix)]
 
-use std::{
-    assert_matches, fs,
-    net::{TcpListener, TcpStream},
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    thread,
-    time::Duration,
-};
+use std::{assert_matches, fs, time::Duration};
 
 use sentinel_core::{RepoId, UnixMillis};
 use sentinel_git::{Cause, Error, checkout_authorized_at, file_at, mirror::Mirrors};
@@ -17,90 +10,27 @@ use sentinel_pipeline::PinnedSource;
 use sentinel_protocol::source::{Access, Binding, Credential};
 use support::{git, git_ok, work};
 
+#[path = "support/sshd.rs"]
+mod sshd;
 mod support;
 
 const BUDGET: Duration = Duration::from_secs(60);
 const MAIN: &str = "refs/heads/main";
 const TAG: &str = "refs/tags/v1";
 
-struct Server {
-    child: Child,
-    root: PathBuf,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
-fn keygen(path: &Path) -> String {
-    let status = Command::new("ssh-keygen")
-        .args(["-q", "-N", "", "-t", "ed25519", "-f"])
-        .arg(path)
-        .status()
-        .unwrap();
-    assert!(status.success());
-    fs::read_to_string(path.with_extension("pub")).unwrap()
-}
-
-/// Serves what is below its root to the account that runs the test.
-fn serve() -> (Server, Access) {
-    let sshd = std::env::var("SENTINEL_TEST_SSHD").unwrap_or_else(|_| "/usr/sbin/sshd".to_owned());
-    // The source policy refuses hidden directories, which the usual temporary ones are.
-    let root = PathBuf::from(format!("/tmp/sentinel-git-ssh-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir(&root).unwrap();
-    let id = Command::new("id").arg("-un").output().unwrap().stdout;
-    let user = String::from_utf8(id).unwrap().trim().to_owned();
-    let (host, client) = (root.join("host"), root.join("client"));
-    let host_key = keygen(&host);
-    fs::write(root.join("authorized"), keygen(&client)).unwrap();
-    let port = TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let config = root.join("sshd_config");
-    fs::write(
-        &config,
-        format!(
-            "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nPidFile none\nUsePAM no\n\
-             StrictModes no\nPasswordAuthentication no\nAuthorizedKeysFile {}\n",
-            host.display(),
-            root.join("authorized").display()
-        ),
-    )
-    .unwrap();
-    let child = Command::new(sshd)
-        .args(["-D", "-e", "-f"])
-        .arg(&config)
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let server = Server { child, root };
-    for _ in 0..100 {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
+fn serve() -> (sshd::Sshd, Access) {
+    let server = sshd::serve(None);
     let access = Access {
         binding: Binding {
-            remote: format!(
-                "ssh://{user}@127.0.0.1:{port}{}/origin.git",
-                server.root.display()
-            ),
+            remote: format!("{}{}/origin.git", server.address, server.root.display()),
             allowed_refs: vec![MAIN.into(), TAG.into()],
             pipeline_path: ".sentinel.yml".into(),
-            trust: format!("127.0.0.1 {host_key}"),
+            trust: server.trust.clone(),
         },
         version: 1,
         expires_ms: UnixMillis::now().0 + 600_000,
         credential: Credential::Ssh {
-            private_key: fs::read_to_string(&client).unwrap(),
+            private_key: server.private_key.clone(),
         },
     };
     (server, access)
