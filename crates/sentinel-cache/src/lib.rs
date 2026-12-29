@@ -25,5 +25,6 @@ pub use manifest::{
 };
 pub use outcome::{Hit, Miss, Outcome};
 pub use scope::{Os, Platform, Scope};
+pub use settled::mark as mark_verified;
 
 pub const CACHE_DIR: &str = "cache";

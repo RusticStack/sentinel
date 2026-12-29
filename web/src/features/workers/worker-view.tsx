@@ -25,7 +25,7 @@ import { Command } from "./command";
 import { useWorkerActions } from "./controls";
 import { troubleOf } from "./fleet";
 import { CoreLanes, LaneScale } from "./lanes";
-import { hasNetwork, loadOf, type Machine, shareOf, standingOf, versionOf } from "./machines";
+import { hasNetwork, isExposed, loadOf, type Machine, shareOf, standingOf, versionOf } from "./machines";
 import { Doing, EverythingShown } from "./standing";
 import { type FleetProps, useFleet } from "./use-fleet";
 
@@ -249,6 +249,7 @@ function Rail({ of }: { of: Machine }) {
           <Fact label="Labels">{work?.labels.length ? work.labels.join(", ") : "None"}</Fact>
           {host ? <Fact label="Sandboxes">{host.isolation.length ? host.isolation.map((kind) => ISOLATION[kind] ?? kind).join(", ") : "None work"}</Fact> : null}
           {hasNetwork(of) === null ? null : <Fact label="Network for jobs">{hasNetwork(of) ? "Yes" : "No"}</Fact>}
+          <Fact label="Others can get root">{isExposed(of) ? "Yes" : "No"}</Fact>
           <Fact label="Version">{versionOf(of) ?? "Not known"}</Fact>
           {host ? (
             <Fact label="Added">

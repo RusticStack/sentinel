@@ -71,11 +71,12 @@ pub const STORES_DIR: &str = "image-stores";
 const IMAGE_HOST: &str = "image.invalid";
 
 impl Store {
+    pub(crate) fn private_path(root: &Path, names: &StorageKey) -> std::path::PathBuf {
+        root.join(STORES_DIR).join(names.name(&[b"image store"]))
+    }
+
     pub fn private(root: &Path, names: &StorageKey) -> Result<Store> {
-        let graph = root
-            .join(STORES_DIR)
-            .join(names.name(&[b"image store"]))
-            .join("graph");
+        let graph = Store::private_path(root, names).join("graph");
         let store = Store::Private {
             run: run_root(&graph),
             graph,
@@ -134,6 +135,17 @@ impl Store {
             cmd.arg("--root").arg(graph).arg("--runroot").arg(run);
         }
     }
+}
+
+/// Removes a tenant's store with everything in it. Nothing may run from it.
+pub(crate) fn remove_store(store: &Store) -> Result<()> {
+    let Store::Private { graph, run, .. } = store else {
+        return Err(Error::Preparation("the shared image store stays".into()));
+    };
+    let dir = graph.parent().unwrap_or(graph);
+    // Its layers belong to the ids of the user namespace.
+    remove_in_namespace(dir)?;
+    remove_in_namespace(run)
 }
 
 fn run_root(graph: &Path) -> std::path::PathBuf {

@@ -1,4 +1,6 @@
-import type { Host } from "@/api/administration";
+import type { Host, HostView } from "@/api/administration";
+import { BusyButton } from "@/components/form/busy-button";
+import { useChange } from "@/components/form/use-change";
 import { Section } from "@/components/page/section";
 import { Command } from "./command";
 import { Limits } from "./limits";
@@ -9,8 +11,32 @@ export default function Operating({ of, host, onSaved }: { of: Machine; host: Ho
   return (
     <>
       <Network of={of} />
+      <Root id={of.id} name={of.name} host={host.host} onSaved={onSaved} />
       <Limits id={of.id} name={of.name} host={host.host} onSaved={onSaved} />
     </>
+  );
+}
+
+function Root({ id, name, host: { exposed }, onSaved }: { id: string; name: string; host: HostView; onSaved: () => void }) {
+  const { busy, press } = useChange();
+  const change = async () => {
+    const done = exposed ? `${name} keeps caches readable from now on.` : `${name} keeps nothing readable between jobs from now on.`;
+    if (await press("exposed", `/api/v1/admin/workers/${id}/exposed`, { method: "PUT", body: { exposed: !exposed } }, done, "Nothing changed.")) onSaved();
+  };
+  return (
+    <Section title="Other people can get root on this machine" aside={exposed ? "Yes" : "No"}>
+      <div className="px-(--gutter) pb-4 text-muted-foreground">
+        <p className="max-w-[72ch]">
+          {exposed
+            ? "Caches, source and private images lie there sealed or not at all while no job of their organization runs. Jobs with caches start slower."
+            : "Caches and source stay readable there between jobs, which is fastest. Say yes if anybody but you can get root. It then finishes its jobs, wipes what it keeps and takes the next one."}{" "}
+          Root sees everything of a job while it runs, whatever you choose.
+        </p>
+        <BusyButton size="sm" className="mt-3" busy={busy === "exposed"} onClick={change}>
+          {exposed ? "Nobody else can" : "Others can"}
+        </BusyButton>
+      </div>
+    </Section>
   );
 }
 
