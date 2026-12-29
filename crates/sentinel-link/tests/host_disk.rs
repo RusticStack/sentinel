@@ -13,18 +13,22 @@ use std::{
 };
 
 use sentinel_auth::secret::Secret;
-use sentinel_core::{AttemptId, PoolId, UnixMillis, WorkerId};
+use sentinel_core::{
+    AttemptId, PoolId, RepoId, RunId, TenantId, UnixMillis, UserId, WorkerId,
+    auth::{Namespace, Permissions, Principal},
+};
 use sentinel_link::{
     controller::Controller,
     identity::Identity,
     session::{self, Capacity, Executor, Offer},
     worker,
 };
+use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
 use sentinel_protocol::negotiate::{Arch, Capabilities, Hello, Profile, ProtocolVersion};
 use sentinel_store::{
     Durability, Store,
-    auth::Authority,
-    dispatch,
+    auth::{self, Authority, NamespaceKind, provisioning},
+    dispatch, jobs, runs,
     tenancy::{self, PoolKind},
     workers,
 };
@@ -91,6 +95,35 @@ impl Deployment {
             .secret
     }
 
+    /// Queues a job that needs that much disk.
+    fn queue(&self, gib: u64) {
+        let (tenant, repo, run) = (TenantId::new(), RepoId::new(), RunId::new());
+        let yaml = format!(
+            "schema: 1\non: [push]\njobs:\n  a:\n    image: a:1\n    resources: {{ cpu: 1, memory: 1GiB, disk: {gib}GiB }}\n    steps: [{{ id: s, run: 'true' }}]\n"
+        );
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let source = PinnedSource::new("https://github.com/o/r.git", sha, None).unwrap();
+        let spec = RunSpec::new(source, compile_str(&yaml).unwrap()).unwrap();
+        let (pool, root, now) = (self.pool, UserId::new(), UnixMillis::now());
+        self.store
+            .writer()
+            .write(move |tx| {
+                provisioning::insert_human(tx, root, "Root", true, now)?;
+                let slug = format!("t{gib}");
+                let slug = Namespace::parse(&slug).unwrap();
+                let by = Principal::new(root, Permissions::ALL, None, None);
+                auth::create_namespace(tx, by, tenant, slug, NamespaceKind::Organization, now)?;
+                tenancy::grant_pool(tx, Authority::HostLocal, pool, tenant, now)?;
+                jobs::insert_repo(tx, tenant, repo, "app", now)?;
+                for job in runs::create_run(tx, tenant, repo, run, &spec, now)? {
+                    let digest = format!("sha256:{}", "a".repeat(64));
+                    runs::resolve_image(tx, tenant, job, &digest, "linux/amd64")?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
     /// The disk the controller offers `worker`, once the worker is enrolled.
     fn offered_disk(&self, worker: WorkerId) -> Option<i64> {
         self.store
@@ -106,6 +139,7 @@ struct Measured {
     room: AtomicU64,
     fixed: bool,
     held: Mutex<Vec<AttemptId>>,
+    offered: AtomicU64,
 }
 
 impl Measured {
@@ -115,12 +149,14 @@ impl Measured {
             room: AtomicU64::new(room),
             fixed,
             held: Mutex::new(Vec::new()),
+            offered: AtomicU64::new(0),
         })
     }
 }
 
 impl Executor for Measured {
     fn offered(&self, _: &Offer) -> bool {
+        self.offered.fetch_add(1, Ordering::SeqCst);
         false
     }
     fn stop(&self, _: AttemptId) {}
@@ -258,6 +294,28 @@ fn a_hosts_load_is_restated_as_it_changes() {
         commits,
         "a load is no reason to write, nor to wake whoever waits for a commit"
     );
+}
+
+#[test]
+fn a_job_does_not_wait_for_disk_that_is_free_but_was_not_worth_stating() {
+    let d = deployment();
+    let executor = Measured::new(100 * GIB, false);
+    let (_process, id) = start(&d, Arc::clone(&executor), 100 * GIB);
+    eventually("the connect-time disk", Duration::from_secs(20), || {
+        d.offered_disk(id) == Some((100 * GIB) as i64)
+    });
+    executor.room.store(103 * GIB, Ordering::SeqCst);
+    // More than the worker can have by now without having said so: no reason to ask.
+    d.queue(200);
+    thread::sleep(Duration::from_secs(7));
+    assert_eq!(d.offered_disk(id), Some((100 * GIB) as i64));
+    assert_eq!(executor.offered.load(Ordering::SeqCst), 0);
+
+    d.queue(102);
+    eventually("the offer", Duration::from_secs(20), || {
+        executor.offered.load(Ordering::SeqCst) > 0
+    });
+    assert_eq!(d.offered_disk(id), Some((103 * GIB) as i64));
 }
 
 #[test]

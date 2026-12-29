@@ -3,7 +3,7 @@
 //! The tenant that holds the least CPU goes first, then its repository that holds the least, so a long backlog takes
 //! turns. The attempt row is the reservation: what a worker holds is the sum over its unreleased attempts.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, named_params, params};
 use sentinel_core::{
@@ -1396,6 +1396,18 @@ pub fn any_ready(conn: &Connection) -> Result<bool> {
                            AND image_digest IS NOT NULL)",
         )?
         .query_row([], |r| r.get(0))?)
+}
+
+const DISK_WANTED_SQL: &str =
+    "SELECT disk_bytes FROM jobs WHERE state_code = 1 AND cancel_requested = 0
+     AND image_digest IS NOT NULL AND disk_bytes > 0 ORDER BY queued_ms LIMIT 1024";
+
+/// The disk that the jobs waiting longest for a worker need, each figure once.
+pub fn disk_wanted(conn: &Connection) -> Result<BTreeSet<i64>> {
+    Ok(conn
+        .prepare_cached(DISK_WANTED_SQL)?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 const ANY_HELD_SQL: &str = "SELECT 1 FROM attempts WHERE freed_ms IS NULL LIMIT 1";
@@ -3869,6 +3881,7 @@ mod tests {
         ("prefetch head", PREFETCH_HEAD_SQL, "jobs_queued_since"),
         ("last fault", LAST_FAULT_SQL, "(job_id=?"),
         ("queued too long", QUEUED_TOO_LONG_SQL, "jobs_queued_since"),
+        ("disk wanted", DISK_WANTED_SQL, "jobs_queued_since"),
         ("any held", ANY_HELD_SQL, "attempts_held_by_"),
         ("any queued", ANY_QUEUED_SQL, "jobs_"),
     ];
