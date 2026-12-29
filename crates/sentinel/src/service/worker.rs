@@ -79,7 +79,7 @@ pub fn describe(config: &WorkerConfig) -> Result<String, Error> {
         "controller={} controller_fingerprint={}{}; {}",
         config.controller,
         hex32(&config.fingerprint),
-        microvm.map_or_else(String::new, |status| format!(" microvm={status}")),
+        microvm.map_or_default(|status| format!(" microvm={status}")),
         sentinel_worker::host::report(&selection, absent.as_ref())
     ))
 }
