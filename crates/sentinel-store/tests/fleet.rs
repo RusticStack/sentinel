@@ -1114,7 +1114,16 @@ fn a_repository_holds_what_its_microvms_take_and_not_what_its_jobs_ask_for() {
         })
         .unwrap();
     let jobs: Vec<JobId> = (0..2)
-        .map(|n| run(&f, f.tenant, f.repo, &single_job(1, "13GiB", "2GiB"), at(1_000 + n)).1[0])
+        .map(|n| {
+            run(
+                &f,
+                f.tenant,
+                f.repo,
+                &single_job(1, "13GiB", "2GiB"),
+                at(1_000 + n),
+            )
+            .1[0]
+        })
         .collect();
     assert_eq!(fill_all(&f, w, f.pool, at(1_010)).len(), 1);
     assert_matches!(

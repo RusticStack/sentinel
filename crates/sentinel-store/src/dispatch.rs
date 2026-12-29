@@ -22,12 +22,12 @@ pub use attempts::{
     attempt_summary, decline, finish, free_unnamed, held_by, lapse, latest_attempt, log_ended,
     refuse, renew, report, settled, settling, spec_gate, unacknowledged, verdict,
 };
+pub(crate) use bound::admits_runner;
 pub use capacity::{
     Approved, Capacity, IMAGE_KEY_BYTES, MAX_LABEL_BYTES, MAX_LABELS, ReportedProfile,
     approved_by_worker, encode_labels, free_capacity, held_by_tenant, held_by_worker, job_runtime,
     labels_subset, report_capacity, report_profile, reserved_on_host, scope_host,
 };
-pub(crate) use bound::admits_runner;
 pub(crate) use capacity::{room_in_share, share_of};
 pub use context::{
     HandoffSource, JobContext, attempt_log_scope, attempt_scope, cache_scope, handoff_source,
@@ -126,6 +126,11 @@ mod tests {
         ),
         ("ready tenants", READY_TENANTS_SQL, "jobs_ready_repo"),
         ("ready repositories", READY_REPOS_SQL, "jobs_ready_repo"),
+        (
+            "the smallest job of a repository",
+            READY_REPOS_SQL,
+            "COVERING INDEX jobs_ready_size (tenant_id=? AND repo_id=?)",
+        ),
         ("held count", HELD_COUNT_SQL, "attempts_held_by_"),
         ("tenant held", TENANT_HELD_SQL, "attempts_held_by_repo"),
         ("repository held", REPO_HELD_SQL, "attempts_held_by_repo"),

@@ -218,7 +218,7 @@ pub(super) const READY_TENANTS_SQL: &str =
      LEFT JOIN pool_grants g ON g.pool_id = p.id AND g.tenant_id = t.id
      WHERE t.active = 1 AND (p.owner_tenant_id = t.id OR g.tenant_id IS NOT NULL)
        AND EXISTS(
-         SELECT 1 FROM jobs j
+         SELECT 1 FROM jobs j INDEXED BY jobs_ready_repo
          WHERE j.tenant_id = t.id AND j.state_code = 1
            AND j.cancel_requested = 0 AND j.image_digest IS NOT NULL
          LIMIT 1)";
@@ -255,7 +255,9 @@ pub(super) const READY_REPOS_SQL: &str = "WITH RECURSIVE ready(repo) AS (
              ORDER BY j.priority, j.queued_ms, j.created_seq LIMIT 1),
             (SELECT j.queued_ms FROM jobs j
              WHERE j.tenant_id = ?1 AND j.repo_id = ready.repo AND j.state_code = 1
-             ORDER BY j.priority, j.queued_ms, j.created_seq LIMIT 1)
+             ORDER BY j.priority, j.queued_ms, j.created_seq LIMIT 1),
+            (SELECT MIN(j.cpu_millis) FROM jobs j INDEXED BY jobs_ready_size
+             WHERE j.tenant_id = ?1 AND j.repo_id = ready.repo AND j.state_code = 1)
      FROM ready WHERE ready.repo IS NOT NULL";
 
 /// How many attempts take up a worker, those still putting their work away among them.
@@ -304,6 +306,8 @@ struct Stream {
     tenant: TenantId,
     repo: [u8; 16],
     key: Order,
+    /// The cores its smallest waiting job asks for, whether a worker could run that one or not.
+    smallest: i64,
 }
 
 /// Who holds little comes first, and of equals who was served longest ago: with fewer free places than organizations
@@ -334,10 +338,11 @@ fn streams(conn: &Connection, tenants: &[ReadyTenant]) -> Result<Vec<Stream>> {
                 r.get::<_, [u8; 16]>(0)?,
                 r.get::<_, Option<i64>>(1)?,
                 r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
             ))
         })?;
         for row in rows {
-            let (repo, priority, queued) = row?;
+            let (repo, priority, queued, smallest) = row?;
             out.push(Stream {
                 tenant: *tenant,
                 repo,
@@ -347,6 +352,7 @@ fn streams(conn: &Connection, tenants: &[ReadyTenant]) -> Result<Vec<Stream>> {
                     queued: queued.unwrap_or(i64::MAX),
                     ..Order::default()
                 },
+                smallest: smallest.unwrap_or(0),
             });
         }
         if out.len() - first > 1 {
@@ -1136,6 +1142,12 @@ impl Placement<'_, '_> {
     ) -> Result<Option<Offer>> {
         let mut turns = Turns::new(streams);
         while let Some(mut turn) = turns.next(self.tx, &self.fairness, &mut self.bounds)? {
+            // Of a long queue that has no room here every job would be read.
+            let room = turn.within.repository.room().cpu_millis;
+            let room = room.min(turn.within.organization.room().cpu_millis);
+            if turn.stream.smallest > room.min(self.free.cpu_millis) {
+                continue;
+            }
             let mut after = (i64::MIN, i64::MIN, i64::MIN);
             for _ in 0..MAX_PAGES {
                 let (found, full) = self.scan_page(&turn, far, &mut after)?;
