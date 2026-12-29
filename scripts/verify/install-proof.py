@@ -950,7 +950,7 @@ services:
         return self.PIPELINE.format(isolation, labels, command).replace("docker.io/library", self.args.images)
 
     def quick(self, isolation="container", command="uname -r && echo it ran", labels=""):
-        return self.wait(self.push(self.pipeline(isolation, labels, command), command))
+        return self.wait(self.push(self.pipeline(isolation, labels, command).replace("    steps:", self.SMALL + "    steps:"), command))
 
     def beside_job(self, labels: str, first: str):
         services = f"    services:\n      web: {{image: {self.args.images}/busybox:1, command: httpd -f -p 8080, ready: nc -z localhost 8080}}\n    steps:"
