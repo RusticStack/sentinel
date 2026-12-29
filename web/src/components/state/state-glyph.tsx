@@ -36,6 +36,12 @@ export function StateGlyph({ state, progress, size = 14, label, className }: { s
           <path d={look === "failed" ? "m4.6 4.6 4.8 4.8m0-4.8-4.8 4.8" : "M7 3.8V7l2.2 1.6"} className="stroke-on-fail" />
         </>
       ) : null}
+      {look === "allowed" ? (
+        <>
+          <rect x="1.5" y="1.5" width="11" height="11" rx="2" />
+          <path d="m4.8 4.8 4.4 4.4m0-4.4-4.4 4.4" />
+        </>
+      ) : null}
       {look === "infra" ? (
         <>
           <path d="M7 1.6 12.9 12H1.1Z" fill="currentColor" />

@@ -785,6 +785,33 @@ fn all_failed_jobs_run_again_in_one_request() {
     assert!(after["queued_ms"].as_i64() >= before["finished_ms"].as_i64());
     assert_eq!(after["created_ms"], before["created_ms"]);
     assert_eq!(after["finished_ms"], Value::Null);
+    let (job, was) = (&after["jobs"][1], &before["jobs"][1]);
+    assert_eq!(
+        (&job["attempt"], &job["attempt_number"]),
+        (&Value::Null, &json!(2))
+    );
+    let who = job["started_by"].clone();
+    assert!(
+        who["user_id"].is_string() && who["display_name"].is_string(),
+        "{who}"
+    );
+    let earlier = &job["earlier"][0];
+    assert_eq!(
+        json!([
+            earlier["attempt"],
+            earlier["number"],
+            earlier["state"],
+            earlier["failure_class"]
+        ]),
+        json!([was["attempt"], 1, "failed", "command_failed"])
+    );
+    assert_eq!(earlier["finished_ms"], was["timestamps"]["terminal_ms"]);
+    assert_eq!(
+        earlier.get("started_by"),
+        None,
+        "nobody asked for the first"
+    );
+    assert_eq!(after["jobs"][0]["earlier"], json!([]));
     let listed = w.read("/runs?limit=1&include=jobs,failure");
     let row = &listed["runs"][0];
     assert_eq!(row["failure"], Value::Null, "it runs again");
@@ -797,6 +824,19 @@ fn all_failed_jobs_run_again_in_one_request() {
         (status, &body["details"]["reason"]),
         (409, &json!("nothing_failed"))
     );
+
+    // Who has left the organization has no name in it any more.
+    let (tenant, user) = (w.f.acme, w.f.root);
+    let gone = w.f.store.writer().write(move |tx| {
+        let sql = "DELETE FROM memberships WHERE user_id = ?1 AND tenant_id = ?2";
+        Ok(tx.execute(sql, (user.as_bytes(), tenant.as_bytes()))?)
+    });
+    assert_eq!(gone.unwrap(), 1);
+    let left =
+        w.f.store
+            .read(|c| sentinel_store::status::run(c, tenant, run));
+    let by = left.unwrap().jobs[1].started_by.clone().unwrap();
+    assert_eq!((by.user, by.display_name), (user, None));
 }
 
 #[test]

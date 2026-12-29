@@ -122,22 +122,63 @@ test("a job has an address, for a line and for an earlier attempt too", async ({
   await page.goto(`${TEST}#24-26`);
   await expect(page.getByRole("region", { name: "Selected lines" })).toContainText("24 to 26, 3 lines");
   await page.goto(`${TEST}?attempt=${EARLIER_ATTEMPT}`);
-  await expect(page.getByText("An earlier attempt")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Attempt 1" })).toBeVisible();
   await page.getByRole("link", { name: "See the newest" }).click();
   await expect(page.getByRole("region", { name: "Why it failed" })).toBeVisible();
   for (const nowhere of [`/runs/${FAILED}/jobs/${jobId(999)}`, `/runs/${FAILED}/jobs`, `/runs/${FAILED}/logs/x`, `${TEST}/more`]) expect((await page.goto(nowhere))!.status(), nowhere).toBe(404);
 });
 
-test("a job that the machines failed says why it ran again, and keeps the log of before", async ({ page, fake }) => {
-  await fake("lose", { run: FAILED, job: "test", attempts: [EARLIER_ATTEMPT] });
+test("an earlier attempt is chosen in the job's head, with who asked for the next one and what the machines did", async ({ page, fake }) => {
   await page.goto(`/runs/${FAILED}`);
-  const earlier = page.getByRole("region", { name: "Earlier attempts" });
-  await expect(earlier).toContainText("The worker was lost while the job ran. It ran again by itself.");
-  await earlier.getByRole("link", { name: "Log of attempt 1" }).click();
+  await expect(page.getByText("Run again by Dana Okafor")).toBeVisible();
+  const menu = page.getByRole("menu", { name: "Attempts of this job" });
+  await opens(page.getByRole("button", { name: "Attempt 2" }), menu);
+  await expect(menu.getByRole("menuitemradio")).toHaveText([/^Attempt 2Run again by Dana Okafor/, /^Attempt 1/]);
+  await expect(menu.getByRole("menuitemradio", { name: /Attempt 2/ })).toHaveAttribute("aria-checked", "true");
+  await menu.getByRole("menuitemradio", { name: /Attempt 1/ }).click();
   await expect(page).toHaveURL(new RegExp(`${TEST}\\?attempt=${EARLIER_ATTEMPT}$`));
-  await expect(page.getByText("Attempt 1. The worker was lost while the job ran.")).toBeVisible();
-  await expect(earlier).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Attempt 1" })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Why it failed" })).toHaveCount(0);
   await expect(log(page)).toBeVisible();
+
+  // The machines lost it: nobody asked, and it says what happened to them.
+  await fake("lose", { run: FAILED, job: "test", attempts: [EARLIER_ATTEMPT], of: 30 });
+  await page.reload();
+  await expect(page.getByText("The worker was lost while the job ran.")).toBeVisible();
+  await page.getByRole("link", { name: "See the newest" }).click();
+  await expect(page.getByText("Ran again by itself after a fault")).toBeVisible();
+  await opens(page.getByRole("button", { name: "Attempt 31" }), menu);
+  await expect(menu.getByText("The newest 2 of 31 attempts")).toBeVisible();
+});
+
+test("a job that somebody runs again waits as a new attempt, and keeps those before", async ({ page }) => {
+  await page.goto(TEST);
+  await expect(page.getByRole("button", { name: "Attempt 2" })).toBeVisible();
+  await opens(page.getByRole("button", { name: "Run failed jobs again" }), page.getByRole("button", { name: "Attempt 3" }));
+  await expect(page.getByText("Waits for a worker")).toBeVisible();
+  await expect(log(page)).toHaveCount(0);
+  await page.goto(summary(FAILED));
+  const earlier = page.getByRole("region", { name: "Earlier attempts" });
+  await expect(earlier.getByRole("link")).toHaveText([/^test, attempt 2, run again by Dana Okafor/, /^test, attempt 1/]);
+  await expect(earlier.getByRole("link").last()).toHaveAttribute("href", `${TEST}?attempt=${EARLIER_ATTEMPT}`);
+});
+
+test("on a phone the line of the error is on the first screen, also between the bars of a browser", async ({ browser, baseURL, page: other, fake }) => {
+  const session = (await other.context().storageState()).cookies;
+  const context = await browser.newContext({ baseURL, viewport: { width: 390, height: 664 }, hasTouch: true, isMobile: true });
+  await context.addCookies(session);
+  const page = await context.newPage();
+  await fake("ugly", { workers: 1 });
+  for (const run of [FAILED, UGLY.matrix]) {
+    await context.addCookies([{ name: LOG_WRAP_COOKIE, value: "1", url: "http://127.0.0.1" }]);
+    await page.goto(`/runs/${run}`);
+    const line = log(page).locator(".log-row.bg-fail-tint");
+    await expect(line).toBeVisible();
+    const { y, height } = (await line.boundingBox())!;
+    expect(y + height, run).toBeLessThanOrEqual(664);
+    expect(await page.evaluate(() => scrollY)).toBe(0);
+  }
+  await context.close();
 });
 
 test("on a phone the jobs are a menu", async ({ page }) => {
@@ -184,11 +225,7 @@ test("the failed jobs run again together, and the run comes back to life", async
 
 test("one job runs again by itself, from its page and from the timeline", async ({ page, fake }) => {
   await page.goto(`/runs/${FAILED}`);
-  const more = page.getByRole("banner").or(page.locator("main")).getByRole("button", { name: "More", exact: true }).first();
-  const again = page.getByRole("menuitem", { name: "Run test again" });
-  await opens(more, again);
-  await again.click();
-  await expect(page.getByText("test runs again.")).toBeVisible();
+  await opens(page.getByRole("button", { name: "Run job again" }), page.getByText("test runs again."));
   await fake("reset");
   await page.goto(summary(FAILED));
   await row(page, /^Failed test/).hover();
@@ -384,6 +421,28 @@ test("canceling asks first, reports a refusal in place and gives focus back", as
   await page.getByRole("button", { name: "Cancel run" }).click();
   await page.getByRole("alertdialog").getByRole("button", { name: "Cancel run" }).click();
   await expect(page.getByRole("button", { name: "Canceling…" })).toBeDisabled();
+});
+
+test("one job of a run is canceled where its log is", async ({ page, fake }) => {
+  await page.goto(`/runs/${LIVE}`);
+  const dialog = page.getByRole("alertdialog", { name: "Cancel test?" });
+  await opens(page.getByRole("region", { name: "test", exact: true }).getByRole("button", { name: "Cancel job" }), dialog);
+  await dialog.getByRole("button", { name: "Cancel job" }).click();
+  await expect(page.getByText("Canceling. Work that has started is being stopped.")).toBeVisible();
+  expect((await fake("seen")).filter((each: unknown) => JSON.stringify(each).includes("/cancel"))).toHaveLength(1);
+  await expect(page.getByRole("button", { name: "Cancel run" })).toBeEnabled();
+});
+
+test("a log adds no links to the page, and a chosen line has one to copy", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto(TEST);
+  await expect(log(page).getByText(REASON)).toBeInViewport();
+  await expect(log(page).getByRole("link")).toHaveCount(0);
+  const chosen = page.getByRole("region", { name: "Selected lines" });
+  await opens(log(page).locator(".log-number").getByText("24", { exact: true }), chosen);
+  await chosen.getByRole("button", { name: "Copy link" }).click();
+  await expect(chosen.getByRole("button", { name: "Copied" })).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toMatch(/\/jobs\/[^/]+\?attempt=[^#]+#24$/);
 });
 
 test("an outage is said and mends itself", async ({ page, fake }) => {

@@ -12,15 +12,17 @@ import { ChevronRightIcon } from "@/components/ui/icons";
 import { Link } from "@/components/ui/link";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cacheLines } from "@/features/runs/cache-lines";
-import { branchOf, titleOf, tookOf, triggerOf } from "@/features/runs/names";
-import { bytes, clock, count, shortId, shortSha, words } from "@/lib/format";
-import { runHref } from "@/lib/routes";
+import { branchOf, causeOf, nameOf, titleOf, tookOf, triggerOf } from "@/features/runs/names";
+import { bytes, clock, count, shortSha, words } from "@/lib/format";
+import { jobHref, runHref } from "@/lib/routes";
 import { stateLabel } from "@/lib/states";
 import { CopyButton } from "./copy-button";
 import { Fact, Section } from "./section";
 
 const LIST = "px-(--gutter) pb-3";
 const RECENT = 5;
+/** Attempts of all jobs together. Each job's own are in its head. */
+const EARLIER = 8;
 
 /** What the summary says below the timeline: the change, its caches, what it stored, and its neighbours. */
 export function Rail({ run, details, failed, finished, onRetry, onOpen }: { run: Run; details: RunDetails | null; /** None of the details could be read. */ failed: Fault | null; finished: boolean; onRetry: () => void; onOpen: (artifact: Artifact) => void }) {
@@ -44,7 +46,7 @@ export function Rail({ run, details, failed, finished, onRetry, onOpen }: { run:
             </CopyButton>
           </Fact>
           {trigger ? <Fact label="Trigger">{trigger}</Fact> : null}
-          {run.actor ? <Fact label="Started by">{run.actor.display_name ?? shortId(run.actor.user_id)}</Fact> : null}
+          {run.actor ? <Fact label="Started by">{nameOf(run.actor)}</Fact> : null}
           <Fact label="Started">
             <Ago ms={run.created_ms} />
           </Fact>
@@ -93,6 +95,7 @@ export function Rail({ run, details, failed, finished, onRetry, onOpen }: { run:
               {unread && !unread.part.ok ? <Unread what={caches.length ? "some of the caches" : "the caches"} fault={unread.part.error} onRetry={onRetry} /> : null}
             </Section>
           ) : null}
+          <Earlier run={run} />
           <Artifacts artifacts={details.artifacts} finished={finished} onRetry={onRetry} onOpen={onOpen} />
           <Recent run={run} recent={details.recent} onRetry={onRetry} />
         </>
@@ -113,6 +116,35 @@ function Unread({ what, fault, onRetry }: { what: string; fault: Fault; onRetry:
         </Button>
       )}
     </div>
+  );
+}
+
+function Earlier({ run }: { run: Run }) {
+  const all = run.jobs.flatMap((job) => job.earlier.map((before) => ({ job, before }))).sort((a, b) => b.before.finished_ms - a.before.finished_ms);
+  if (!all.length) return null;
+  return (
+    <Section id="earlier" title="Earlier attempts">
+      <ul className="pb-3">
+        {all.slice(0, EARLIER).map(({ job, before: { attempt, number, state, finished_ms, ...before } }) => {
+          const cause = causeOf(before, number);
+          return (
+            <li key={attempt}>
+              <Link href={jobHref(run.id, job.id, { attempt })} className="flex min-h-8 items-center gap-2.5 px-(--gutter) text-xs -outline-offset-2! transition-colors hover:bg-muted pointer-coarse:min-h-11">
+                <StateGlyph state={state} size={12} label />
+                <span className="min-w-0 flex-1 truncate" title={job.name}>
+                  {job.name}, attempt {number}
+                  {cause ? <span className="text-muted-foreground">, {cause}</span> : null}
+                </span>
+                <span className="shrink-0 text-muted-foreground">
+                  <Ago ms={finished_ms} />
+                </span>
+              </Link>
+            </li>
+          );
+        })}
+      </ul>
+      {all.length > EARLIER ? <p className={`${LIST} text-xs text-muted-foreground`}>And {all.length - EARLIER} more. The head of each job lists its own.</p> : null}
+    </Section>
   );
 }
 

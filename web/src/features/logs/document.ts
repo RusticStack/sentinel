@@ -8,6 +8,9 @@ import type { Line, LogWindow } from "./window.ts";
 
 export const ROW = 20;
 export const HEAD = 36;
+/** What is above a line that the log goes to: on a phone, where most of the screen says why, only the lines next to it. */
+export const LEAD = `innerWidth<768?${HEAD + 3 * ROW}:Math.max(${HEAD + ROW},p.clientHeight/3)`;
+export const leadOf = (viewport: number) => (globalThis.innerWidth < 768 ? HEAD + 3 * ROW : Math.max(HEAD + ROW, viewport / 3));
 /** A longer line is cut there until somebody asks for the rest. */
 export const SHOWN = 2000;
 

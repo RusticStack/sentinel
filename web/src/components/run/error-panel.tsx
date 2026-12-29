@@ -91,7 +91,7 @@ export function ErrorPanel({ run, group, job, pipeline, opened }: { run: Run; gr
         ) : null}
       </div>
       {others.length ? (
-        <ul aria-label="Where else it failed" className="mt-2 flex flex-wrap gap-1.5 text-xs">
+        <ul aria-label="Where else it failed" className="mt-2 flex flex-wrap gap-1.5 text-xs max-md:hidden">
           {others.slice(0, OTHERS).map(({ id, name }) => (
             <li key={id} className="max-w-full">
               <Link href={jobHref(run.id, id)} title={name} className="flex h-6 items-center rounded-md bg-background px-2 text-muted-foreground transition-colors hover:text-foreground pointer-coarse:h-8">
@@ -125,7 +125,7 @@ function Message({ text }: { text: string }) {
   return (
     <>
       {/* The first line says it. What follows are its circumstances, in the tool's own layout. */}
-      <div ref={box} className={cn("mt-0.5 max-w-[110ch] [overflow-wrap:anywhere]", all ? "max-h-[40vh] overflow-auto" : "line-clamp-4")}>
+      <div ref={box} className={cn("mt-0.5 max-w-[110ch] [overflow-wrap:anywhere]", all ? "max-h-[40vh] overflow-auto" : "line-clamp-4 max-md:line-clamp-3")}>
         <h3 className={cn("[text-wrap:pretty]", first.length > LONG ? "text-sm font-medium" : "text-lg")}>{first}</h3>
         {rest ? <p className="mt-0.5 font-mono text-xs leading-5 whitespace-pre-wrap text-muted-foreground [font-size-adjust:ch-width_0.6]">{rest}</p> : null}
       </div>

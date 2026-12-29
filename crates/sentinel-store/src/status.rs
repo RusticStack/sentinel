@@ -1,7 +1,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use sentinel_core::{
-    AttemptId, AttemptTimestamps, FailureClass, JobId, JobState, RepoId, RunId, RunState, TenantId,
-    UnixMillis, WorkerId, aggregate,
+    AttemptId, AttemptTimestamps, FailureClass, JobId, JobState, Outcome, RepoId, RunId, RunState,
+    TenantId, UnixMillis, UserId, WorkerId, aggregate,
 };
 
 use crate::{
@@ -11,6 +11,32 @@ use crate::{
     provenance::RunActor,
 };
 
+/// How many earlier attempts of a job are told, the newest of them.
+pub const EARLIER_ATTEMPTS: usize = 20;
+
+/// An attempt that ran and that another one, or a place in the queue, has followed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Earlier {
+    pub attempt: AttemptId,
+    /// Which of the job's attempts it was, from 1. An offer that no worker took is none.
+    pub number: u64,
+    /// `None` for one that passed.
+    pub failure_class: Option<FailureClass>,
+    pub started: UnixMillis,
+    pub finished: UnixMillis,
+    /// Who ran the job again to get it; `None` for the first, and for one that a fault brought about.
+    pub started_by: Option<RunActor>,
+}
+
+impl Earlier {
+    pub fn state(&self) -> JobState {
+        JobState::Terminal(
+            self.failure_class
+                .map_or(Outcome::Passed, FailureClass::outcome),
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobStatus {
     pub id: JobId,
@@ -19,7 +45,14 @@ pub struct JobStatus {
     pub failure_class: Option<FailureClass>,
     pub cancel_requested: bool,
     pub timestamps: AttemptTimestamps,
+    /// The one a worker holds or that ended the job; `None` while the job waits, also for another one.
     pub attempt: Option<AttemptId>,
+    /// Which of the job's attempts `attempt` is, or the one it waits for will be, from 1.
+    pub attempt_number: u64,
+    /// Who ran the job again to get it; `None` when nobody did.
+    pub started_by: Option<RunActor>,
+    /// The attempts before it, newest first, at most [`EARLIER_ATTEMPTS`].
+    pub earlier: Vec<Earlier>,
     pub log_state: Option<LogState>,
     pub fence: u64,
     /// What the job declared and re-exported, in declaration order; empty for a job that declared
@@ -27,17 +60,14 @@ pub struct JobStatus {
     pub outputs: Vec<(String, String)>,
     /// The external resource the job waited out its bound for, on the job that failed for it.
     pub lock_wait: Option<String>,
-    /// The worker of the newest attempt.
+    /// The worker of `attempt`.
     pub worker: Option<(WorkerId, String)>,
     /// How long the job usually takes from its worker to its end; see [`RunStatus::usual_ms`].
     pub usual_ms: Option<i64>,
-    /// Why the newest attempt failed, as JSON (see [`crate::failures`]).
+    /// Why `attempt` failed, as JSON (see [`crate::failures`]).
     pub failure: Option<String>,
     /// The job failed and its log has not been read yet.
     pub failure_pending: bool,
-    /// The attempts lost to infrastructure faults that the job was run again after, newest first; empty again once
-    /// somebody reruns it.
-    pub lost: Vec<(AttemptId, FailureClass)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,29 +148,86 @@ pub fn attempt_job_status(
     })
 }
 
-fn lost_attempts(
-    conn: &Connection,
-    job: [u8; 16],
-    reruns: i64,
-) -> Result<Vec<(AttemptId, FailureClass)>> {
-    // Every lost attempt has been followed by another or by a place in the queue; the one that ended the job has not.
-    let mut stmt = conn.prepare_cached(
-        "SELECT a.id, a.failure_class FROM attempts a JOIN jobs j ON j.id = a.job_id
-         WHERE a.job_id = ?1 AND a.failure_class IS NOT NULL AND (a.fence < j.fence OR j.state_code = ?3)
-         ORDER BY a.fence DESC LIMIT ?2",
-    )?;
-    let queued = crate::codec::encode_state(JobState::Queued);
-    let rows = stmt.query_map(params![job, reruns, queued], |r| {
-        Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, i64>(1)?))
-    })?;
-    rows.map(|row| {
-        let (id, class) = row?;
-        Ok((
-            AttemptId::from_bytes(id).map_err(|_| Error::Corrupt("attempt_id"))?,
-            decode_failure(class).ok_or(Error::Corrupt("failure_class"))?,
-        ))
+type Named = (Option<[u8; 16]>, Option<String>);
+
+fn person((user, display_name): Named) -> Result<Option<RunActor>> {
+    user.map(|user| {
+        Ok(RunActor {
+            user: UserId::from_bytes(user).map_err(|_| Error::Corrupt("user_id"))?,
+            display_name,
+        })
     })
-    .collect()
+    .transpose()
+}
+
+/// The attempts of a job before the one a worker holds or that ended it, and who asked for the one after them.
+fn earlier_attempts(
+    conn: &Connection,
+    tenant: TenantId,
+    job: [u8; 16],
+) -> Result<(Vec<Earlier>, u64, Option<RunActor>)> {
+    // An offer nobody took ran nothing. While no worker has the job, its newest attempt is an earlier one as well.
+    let mut stmt = conn.prepare_cached(
+        "SELECT a.id, a.fence, a.failure_class, a.acked_ms, a.released_ms, COUNT(*) OVER (),
+                r.fence, r.user_id, u.display_name
+         FROM jobs j JOIN attempts a ON a.job_id = j.id
+         LEFT JOIN job_reruns r ON r.job_id = j.id AND r.fence = (
+            SELECT MAX(x.fence) FROM job_reruns x WHERE x.job_id = j.id AND x.fence < a.fence)
+         LEFT JOIN memberships m ON m.tenant_id = r.tenant_id AND m.user_id = r.user_id
+         LEFT JOIN users u ON u.id = m.user_id
+         WHERE j.id = ?1 AND j.tenant_id = ?2 AND a.acked_ms IS NOT NULL AND a.released_ms IS NOT NULL
+           AND (a.fence < j.fence OR j.leased_ms IS NULL)
+         ORDER BY a.fence DESC LIMIT ?3",
+    )?;
+    let mut rows = stmt.query(params![job, tenant.as_bytes(), EARLIER_ATTEMPTS as i64 + 1])?;
+    let mut earlier: Vec<Earlier> = Vec::new();
+    let mut total = 0;
+    // The fence of the rerun before the attempt that was read last: it is that attempt's when none ran between them.
+    let mut asked: Option<i64> = None;
+    let mut newest = None;
+    while let Some(row) = rows.next()? {
+        let fence: i64 = row.get(1)?;
+        if let Some(after) = earlier.last_mut() {
+            if asked.is_some_and(|asked| asked < fence) {
+                after.started_by = None;
+            }
+        } else {
+            total = row.get::<_, i64>(5)?.unsigned_abs();
+            newest = Some(fence);
+        }
+        if earlier.len() == EARLIER_ATTEMPTS {
+            break;
+        }
+        asked = row.get(6)?;
+        earlier.push(Earlier {
+            attempt: AttemptId::from_bytes(row.get(0)?)
+                .map_err(|_| Error::Corrupt("attempt_id"))?,
+            number: total - earlier.len() as u64,
+            failure_class: row
+                .get::<_, Option<i64>>(2)?
+                .map(|class| decode_failure(class).ok_or(Error::Corrupt("failure_class")))
+                .transpose()?,
+            started: UnixMillis(row.get(3)?),
+            finished: UnixMillis(row.get(4)?),
+            started_by: person((row.get(7)?, row.get(8)?))?,
+        });
+    }
+    let last: Option<(i64, Named)> = conn
+        .prepare_cached(
+            "SELECT r.fence, r.user_id, u.display_name FROM job_reruns r
+             LEFT JOIN memberships m ON m.tenant_id = r.tenant_id AND m.user_id = r.user_id
+             LEFT JOIN users u ON u.id = m.user_id
+             WHERE r.job_id = ?1 AND r.tenant_id = ?2 ORDER BY r.fence DESC LIMIT 1",
+        )?
+        .query_row(params![job, tenant.as_bytes()], |r| {
+            Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
+        })
+        .optional()?;
+    let started_by = match last {
+        Some((fence, who)) if newest.is_none_or(|newest| newest <= fence) => person(who)?,
+        _ => None,
+    };
+    Ok((earlier, total + 1, started_by))
 }
 
 pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus> {
@@ -187,9 +274,9 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
                     (SELECT f.body FROM attempt_failures f WHERE f.run_id = j.run_id AND f.attempt_id = a.id) END,
                 j.state_code IN (19, 20, 21)
                     AND EXISTS(SELECT 1 FROM test_outcome_queue q WHERE q.attempt_id = a.id),
-                j.lost_reruns
+                j.lost_reruns > 0 OR EXISTS(SELECT 1 FROM job_reruns r WHERE r.job_id = j.id)
          FROM jobs j
-         LEFT JOIN attempts a ON a.id = (
+         LEFT JOIN attempts a ON j.leased_ms IS NOT NULL AND a.id = (
             SELECT a2.id FROM attempts a2 WHERE a2.job_id = j.id ORDER BY a2.fence DESC LIMIT 1)
          LEFT JOIN workers w ON w.id = a.worker_id
          WHERE j.run_id = ?1 AND j.tenant_id = ?2 ORDER BY j.spec_index",
@@ -223,7 +310,7 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
                 r.get::<_, Option<i64>>(18)?,
                 r.get::<_, Option<String>>(19)?,
                 r.get::<_, bool>(20)?,
-                r.get::<_, i64>(21)?,
+                r.get::<_, bool>(21)?,
             ),
         ))
     })?;
@@ -241,12 +328,12 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
             log_state,
             outputs,
             lock_wait,
-            (worker, worker_name, usual_ms, failure, failure_pending, lost_reruns),
+            (worker, worker_name, usual_ms, failure, failure_pending, repeated),
         ) = row?;
-        let lost = if lost_reruns > 0 {
-            lost_attempts(conn, id, lost_reruns)?
+        let (earlier, attempt_number, started_by) = if repeated {
+            earlier_attempts(conn, tenant, id)?
         } else {
-            Vec::new()
+            (Vec::new(), 1, None)
         };
         jobs.push(JobStatus {
             id: JobId::from_bytes(id).map_err(|_| Error::Corrupt("job_id"))?,
@@ -279,7 +366,9 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
             usual_ms,
             failure,
             failure_pending,
-            lost,
+            attempt_number,
+            started_by,
+            earlier,
         });
     }
     let state = aggregate(jobs.iter().map(|j| j.state));

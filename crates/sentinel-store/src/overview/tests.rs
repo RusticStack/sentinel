@@ -346,13 +346,27 @@ fn a_run_keeps_when_it_began_and_ended_and_a_rerun_counts_anew() {
 
     let tenant = w.tenant;
     let tx = w.conn.transaction().unwrap();
-    let state = runs::rerun_job(&tx, tenant, jobs[1], UnixMillis(NOON + DAY_MS)).unwrap();
+    let state = runs::rerun_job(
+        &tx,
+        tenant,
+        jobs[1],
+        sentinel_core::UserId::new(),
+        UnixMillis(NOON + DAY_MS),
+    )
+    .unwrap();
     assert_eq!(state, JobState::Queued);
     tx.commit().unwrap();
     assert_eq!(times(&w), ([None, None], DAY_MS));
     // A second job run again while the run is live does not move its beginning.
     let tx = w.conn.transaction().unwrap();
-    runs::rerun_job(&tx, tenant, jobs[3], UnixMillis(NOON + DAY_MS + 5)).unwrap();
+    runs::rerun_job(
+        &tx,
+        tenant,
+        jobs[3],
+        sentinel_core::UserId::new(),
+        UnixMillis(NOON + DAY_MS + 5),
+    )
+    .unwrap();
     tx.commit().unwrap();
     for (job, end) in [(jobs[1], 30), (jobs[2], 40), (jobs[3], 20)] {
         w.play(job, NOON + DAY_MS + 7, NOON + DAY_MS + end, 16);
@@ -445,7 +459,13 @@ fn failed_jobs_run_again_together_each_behind_what_it_needs() {
         |w: &World| -> Vec<JobState> { jobs.iter().map(|id| w.job(run, *id).state).collect() };
     let rerun = |w: &mut World| {
         let tx = w.conn.transaction().unwrap();
-        let again = runs::rerun_failed(&tx, tenant, run, UnixMillis(NOON + 500))?;
+        let again = runs::rerun_failed(
+            &tx,
+            tenant,
+            run,
+            sentinel_core::UserId::new(),
+            UnixMillis(NOON + 500),
+        )?;
         tx.commit()?;
         Ok::<_, Error>(again)
     };
@@ -488,13 +508,26 @@ fn failed_jobs_run_again_together_each_behind_what_it_needs() {
     }
     let tx = w.conn.transaction().unwrap();
     assert!(matches!(
-        runs::rerun_failed(&tx, tenant, run, UnixMillis(NOON + 500)),
+        runs::rerun_failed(
+            &tx,
+            tenant,
+            run,
+            sentinel_core::UserId::new(),
+            UnixMillis(NOON + 500)
+        ),
         Err(Error::Conflict)
     ));
     drop(tx);
     let tx = w.conn.transaction().unwrap();
     assert!(
-        runs::rerun_failed(&tx, TenantId::new(), run, UnixMillis(1)).is_err(),
+        runs::rerun_failed(
+            &tx,
+            TenantId::new(),
+            run,
+            sentinel_core::UserId::new(),
+            UnixMillis(1)
+        )
+        .is_err(),
         "a run of another organization"
     );
 }

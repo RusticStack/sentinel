@@ -5,7 +5,7 @@
 import type { FailureReason, JobShape, LogOutline, Outcome, RepositorySummary, Run, RunHistogram, RunSummary, RunTimes } from "../../src/api/types.ts";
 import type { Host } from "../../src/api/administration.ts";
 import type { Worker, WorkerJob } from "../../src/api/work.ts";
-import type { HeldJob, HeldRun, World } from "./data.ts";
+import { again, type HeldJob, type HeldRun, type World } from "./data.ts";
 import type { FakeLog } from "./log.ts";
 import type { Asked, Office } from "./office.ts";
 
@@ -266,7 +266,10 @@ export function read(state: World, books: Office, { method, parts, query, body, 
     const failed = held.run.jobs.filter((job) => FAILED.includes(job.state));
     if (!failed.length) return no(409, "conflict", "no job of this run failed", { reason: "nothing_failed" });
     const none = { leased_ms: null, preparing_ms: null, running_ms: null, finalizing_ms: null, terminal_ms: null };
-    for (const job of failed) Object.assign(job, { state: "queued", terminal: false, attempt: null, log_state: null, failure_class: null, fence: job.fence + 1, timestamps: { ...none, queued_ms: now } });
+    for (const job of failed) {
+      again(job, { user_id: state.me.user, display_name: state.me.display_name });
+      Object.assign(job, { state: "queued", terminal: false, attempt: null, log_state: null, failure_class: null, timestamps: { ...none, queued_ms: now } });
+    }
     for (const job of held.run.jobs) if (job.state === "skipped") Object.assign(job, { state: "blocked", terminal: false, timestamps: { ...none, queued_ms: null } });
     if (!LIVE.includes(held.run.state)) held.run.queued_ms = now;
     held.run.state = "active";

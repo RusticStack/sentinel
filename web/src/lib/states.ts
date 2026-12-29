@@ -2,15 +2,17 @@ import type { JobState, RunState, StepOutcome } from "@/api/types.ts";
 import { words } from "./format.ts";
 
 /** What a state looks like, everywhere: its mark, its colour and its bar. `warning` is a finding and not a state. */
-export type Look = "waiting" | "queued" | "preparing" | "running" | "passed" | "failed" | "timed-out" | "infra" | "canceled" | "skipped" | "warning";
+export type Look = "waiting" | "queued" | "preparing" | "running" | "passed" | "failed" | "timed-out" | "infra" | "canceled" | "skipped" | "allowed" | "warning";
 
-type AnyState = RunState | JobState | StepOutcome;
+/** `failed_allowed` is what a step or job is shown as that failed and was allowed to: not green, and not red for its run. */
+type AnyState = RunState | JobState | StepOutcome | "failed_allowed";
 
 const STATES: Record<AnyState, [look: Look, label?: string]> = {
   passed: ["passed"],
   failed: ["failed"],
   signaled: ["failed", "Killed by a signal"],
   out_of_memory: ["failed"],
+  failed_allowed: ["allowed", "Failed, allowed to"],
   timed_out: ["timed-out"],
   infra_failed: ["infra", "Infrastructure failed"],
   runtime: ["infra", "Infrastructure failed"],
@@ -48,6 +50,7 @@ export const TONE: Record<Look, string> = {
   infra: "text-warn",
   canceled: "text-muted-foreground",
   skipped: "text-faint",
+  allowed: "text-warn",
   warning: "text-warn",
 };
 

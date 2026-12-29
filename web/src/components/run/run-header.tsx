@@ -134,17 +134,20 @@ function Running({ run, pipeline }: { run: Run; pipeline: Pipeline | null }) {
 /** Who and what. */
 function Change({ run }: { run: Run }) {
   const branch = branchOf(run);
+  // A phone shows the way to the error first. The summary has the rest.
   const parts: [string, ReactNode][] = [];
-  if (branch) parts.push(["branch", <span className={cn(MONO, "[overflow-wrap:anywhere]")}>{branch}</span>]);
+  if (branch) parts.push(["branch", <span title={branch} className={cn(MONO, "[overflow-wrap:anywhere]")}>{branch}</span>]);
   parts.push(["commit", <span title={run.sha} className={MONO}>{shortSha(run.sha)}</span>]);
   if (run.author) parts.push(["author", run.author]);
   const trigger = triggerOf(run);
   if (trigger) parts.push(["trigger", run.actor?.display_name ? `${trigger}, started by ${run.actor.display_name}` : trigger]);
   parts.push(["when", <Ago ms={run.created_ms} />]);
   return (
-    <p className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted-foreground md:pl-6">
+    <p className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted-foreground max-md:h-5 max-md:flex-nowrap max-md:leading-5 md:pl-6">
       {parts.map(([key, part]) => (
-        <span key={key}>{part}</span>
+        <span key={key} className={key === "branch" ? "min-w-0 max-md:truncate" : key === "commit" || key === "trigger" ? "max-md:hidden" : "max-md:shrink-0"}>
+          {part}
+        </span>
       ))}
     </p>
   );

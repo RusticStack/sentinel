@@ -1,6 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_core::{
-    Actor, Event, JobControl, JobId, JobState, RepoId, RunId, TenantId, UnixMillis,
+    Actor, Event, JobControl, JobId, JobState, RepoId, RunId, TenantId, UnixMillis, UserId,
 };
 use sentinel_pipeline::{
     expr::{Context, DependencySummary, HashFilesError, Lookup, Phase, Value},
@@ -459,6 +459,7 @@ pub fn rerun_job(
     tx: &Transaction<'_>,
     tenant: TenantId,
     job: JobId,
+    by: UserId,
     now: UnixMillis,
 ) -> Result<JobState> {
     let run = dispatch::run_of(tx, tenant, job)?;
@@ -467,7 +468,7 @@ pub fn rerun_job(
         .iter()
         .position(|(id, _)| *id == job)
         .ok_or(Error::Corrupt("run jobs"))?;
-    let mut again = rerun(tx, tenant, run, &states, &[index], now)?;
+    let mut again = rerun(tx, tenant, run, &states, &[index], by, now)?;
     Ok(again.pop().ok_or(Error::Corrupt("run jobs"))?.1)
 }
 
@@ -477,6 +478,7 @@ pub fn rerun_failed(
     tx: &Transaction<'_>,
     tenant: TenantId,
     run: RunId,
+    by: UserId,
     now: UnixMillis,
 ) -> Result<Vec<(JobId, JobState)>> {
     use sentinel_core::Outcome as O;
@@ -494,7 +496,7 @@ pub fn rerun_failed(
         return Err(Error::Conflict);
     }
     let states = run_jobs(tx, tenant, run)?;
-    rerun(tx, tenant, run, &states, &failed, now)
+    rerun(tx, tenant, run, &states, &failed, by, now)
 }
 
 /// Resets the `chosen` jobs, ascending indexes into `states`, and returns the state of each.
@@ -504,6 +506,7 @@ fn rerun(
     run: RunId,
     states: &[(JobId, JobState)],
     chosen: &[usize],
+    by: UserId,
     now: UnixMillis,
 ) -> Result<Vec<(JobId, JobState)>> {
     begin_again(tx, tenant, run, now)?;
@@ -520,6 +523,12 @@ fn rerun(
             leased_ms = NULL, preparing_ms = NULL, running_ms = NULL, finalizing_ms = NULL,
             terminal_ms = NULL
          WHERE id = ?2 AND tenant_id = ?3 AND state_code = ?4 AND cancel_requested = 0",
+    )?;
+    // A rerun that was called off before a worker took it left the fence where it was.
+    let mut started = tx.prepare_cached(
+        "INSERT INTO job_reruns(job_id, fence, tenant_id, user_id)
+         SELECT id, fence, tenant_id, ?3 FROM jobs WHERE id = ?1 AND tenant_id = ?2
+         ON CONFLICT(job_id, fence) DO UPDATE SET user_id = excluded.user_id",
     )?;
     let mut again = vec![false; states.len()];
     let mut out = Vec::with_capacity(chosen.len());
@@ -560,6 +569,7 @@ fn rerun(
             continue;
         }
         again[index] = true;
+        started.execute(params![job.as_bytes(), tenant.as_bytes(), by.as_bytes()])?;
         crate::checks::record_job(tx, tenant, job, now)?;
     }
     tx.prepare_cached(

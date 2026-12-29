@@ -313,7 +313,7 @@ pub(super) fn rerun(state: &State, request: &mut Request, run: &str) -> Route {
             let repo = lookup::run_repo(tx, run)?;
             let tenant = authz::require_repo(tx, who.principal, repo, Permissions::RUN)?;
             let now = UnixMillis::now();
-            let again = runs::rerun_failed(tx, tenant, run, UnixMillis::steady())?;
+            let again = runs::rerun_failed(tx, tenant, run, who.user, UnixMillis::steady())?;
             for (job, _) in &again {
                 operations::record(
                     tx,

@@ -1,5 +1,5 @@
-import type { Job, Run, RunSummary } from "@/api/types.ts";
-import { refName, shortSha, words } from "../../lib/format.ts";
+import type { Actor, EarlierAttempt, Job, Run, RunSummary } from "@/api/types.ts";
+import { refName, shortId, shortSha, words } from "../../lib/format.ts";
 import { isFailure } from "../../lib/states.ts";
 
 type Named = Pick<RunSummary, "subject" | "pipeline" | "ref" | "head_ref" | "pr" | "repository">;
@@ -44,3 +44,11 @@ export function triggerOf({ trigger, pr }: Pick<Run, "trigger" | "pr">): string 
 
 /** How long the last round of a run took. Null while it goes on, and when nothing of it was measured. */
 export const tookOf = ({ finished_ms, queued_ms }: Pick<Run, "finished_ms" | "queued_ms">) => (finished_ms === null ? null : Math.max(0, finished_ms - queued_ms));
+
+export const nameOf = ({ display_name, user_id }: Actor) => display_name ?? shortId(user_id);
+
+/** How an attempt came about. Null of a first one, which the run itself started. */
+export function causeOf({ started_by }: Pick<EarlierAttempt, "started_by">, number: number): string | null {
+  if (started_by) return `run again by ${nameOf(started_by)}`;
+  return number > 1 ? "ran again by itself after a fault" : null;
+}

@@ -14,6 +14,7 @@ import answers from "../fixtures/answers.json" with { type: "json" };
 const NAMES: Record<string, string> = {
   run: FAILED,
   told_run: FAILED,
+  again: FAILED,
   attempt: FAILED_ATTEMPT,
   told: FAILED_ATTEMPT,
   offline: FAILED_ATTEMPT,
@@ -31,6 +32,7 @@ const SELDOM = [
   "Run.jobs[].outputs",
   "RunSnapshot.run.actor",
   "RunSnapshot.run.jobs[].outputs",
+  "RunSnapshot.run.jobs[].started_by",
   "RunHistogram.buckets[]",
   "Queue.jobs[].reason",
   "Workers.pools[].workers[].draining_since_ms",

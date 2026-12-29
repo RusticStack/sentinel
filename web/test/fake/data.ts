@@ -84,12 +84,25 @@ export function job(n: number, name: string, state: JobState, start: number, mar
     attempt: marks.length > 1 ? attemptId(n) : null,
     log_state: marks.length > 1 ? (terminal ? "complete" : "pending") : null,
     fence: 1,
-    lost: [],
+    attempt_number: 1,
+    earlier: [],
     outputs: {},
     lock_wait: null,
     timestamps: { ...NO_TIMES, queued_ms: at(0), leased_ms: at(1), preparing_ms: at(1), running_ms: at(2), finalizing_ms: at(3), terminal_ms: at(4) },
     ...extra,
   };
+}
+
+/** Puts a job behind the attempt it had, as a rerun does. */
+export function again(job: HeldJob, started_by?: HeldJob["started_by"]) {
+  const { attempt, attempt_number: number, state, failure_class, timestamps } = job;
+  if (attempt && job.terminal) {
+    const before = { attempt, number, state, failure_class, started_ms: timestamps.leased_ms!, finished_ms: timestamps.terminal_ms!, ...(job.started_by ? { started_by: job.started_by } : null) };
+    Object.assign(job, { earlier: [before, ...job.earlier].slice(0, 20), attempt_number: number + 1 });
+  }
+  if (started_by) job.started_by = started_by;
+  else delete job.started_by;
+  job.fence++;
 }
 
 export const PLACES: Record<string, Place> = {
@@ -289,7 +302,13 @@ export function world(now = Date.now()): World {
     pull(128, "retry-deliveries", "Retry deliveries without starting a second run", "rui"),
     [
       job(21, "lint", "passed", failedStart, [0, 1, 6, 38, 39]),
-      job(22, "test", "failed", failedStart, [39, 40, 52, 118, 121], { failure_class: "step_failed", fence: 2 }),
+      job(22, "test", "failed", failedStart, [39, 40, 52, 118, 121], {
+        failure_class: "step_failed",
+        fence: 2,
+        attempt_number: 2,
+        started_by: { user_id: "usr_1", display_name: "Dana Okafor" },
+        earlier: [{ attempt: EARLIER_ATTEMPT, number: 1, state: "failed", failure_class: "step_failed", started_ms: failedStart - 9 * 60_000, finished_ms: failedStart - 8 * 60_000 }],
+      }),
       job(23, "build", "passed", failedStart, [39, 66, 74, 201, 204], { outputs: { image: "registry.example/app@sha256:41f0c2", version: "2.14.0-rc.3" } }),
       job(24, "deploy-to-staging-environment", "skipped", failedStart, []),
     ],

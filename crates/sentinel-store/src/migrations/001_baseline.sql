@@ -1585,6 +1585,16 @@ CREATE TABLE test_outcome_queue(
 ) WITHOUT ROWID;
 CREATE INDEX test_outcome_queue_due ON test_outcome_queue(queued_ms);
 
+-- Who put a job back to work, by the fence it had then: the next attempt a worker takes is that person's. An attempt with
+-- none was made by the pipeline itself.
+CREATE TABLE job_reruns(
+    job_id BLOB NOT NULL REFERENCES jobs(id),
+    fence INTEGER NOT NULL,
+    tenant_id BLOB NOT NULL REFERENCES tenants(id),
+    user_id BLOB NOT NULL CHECK(length(user_id) = 16),
+    PRIMARY KEY(job_id, fence)
+) WITHOUT ROWID;
+
 -- Why an attempt failed, as its log says it, written once when the log has been read. body is the answer's own JSON. It is
 -- log text, so it goes when the log goes.
 CREATE TABLE attempt_failures(

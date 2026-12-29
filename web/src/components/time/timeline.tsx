@@ -32,7 +32,7 @@ const heightOf = (row: Row) => (row.kind === "span" ? SPAN_PX : JOB_PX);
 function widthOf(row: Row): number {
   if (row.kind === "group") return Math.max(74 + 7.8 * row.name.length + 130, ...row.children!.map(widthOf));
   if (row.kind !== "job") return 0;
-  return row.cell ? 98 + 6.6 * row.label.length : 74 + 7.8 * row.label.length + (row.job.fence > 1 ? 66 : 0);
+  return row.cell ? 98 + 6.6 * row.label.length : 74 + 7.8 * row.label.length + (row.job.attempt_number > 1 ? 66 : 0);
 }
 
 const COLUMNS = "grid grid-cols-[minmax(0,1fr)_auto] md:grid-cols-[var(--name)_minmax(0,1fr)_var(--time)] md:items-center";
@@ -215,7 +215,7 @@ function JobRow({ line, row, run, axis, at, plan, lines, onRerun, onCancel }: { 
             </span>
           )}
           {job.cancel_requested && live ? <span className="h-5 text-xs leading-5 text-faint">canceling</span> : null}
-          {job.fence > 1 && job.attempt ? <span className="h-5 text-xs leading-5 text-faint">attempt {job.fence}</span> : null}
+          {job.attempt_number > 1 && job.attempt ? <span className="h-5 text-xs leading-5 text-faint">attempt {job.attempt_number}</span> : null}
           {!cell && job.worker ? (
             <span className={cn("ml-auto h-5 max-w-full truncate text-xs leading-5 text-faint max-lg:hidden", act ? "group-focus-within/row:invisible group-hover/row:invisible" : "")} title={`Ran on ${job.worker.name}`}>
               {job.worker.name}

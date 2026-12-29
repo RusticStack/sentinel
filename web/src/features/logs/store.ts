@@ -6,7 +6,7 @@ import type { Link, LogChunk } from "../../api/live.ts";
 import type { Fault, Loaded } from "../../api/loaded.ts";
 import type { AttemptId, LogFrame, LogPage } from "../../api/types.ts";
 import { plain, settled } from "./ansi.ts";
-import { type Anchor, HEAD, LogDocument, type LogStep, ROW, type Section } from "./document.ts";
+import { type Anchor, HEAD, leadOf, LogDocument, type LogStep, ROW, type Section } from "./document.ts";
 import { addPoint, beforeStep, frameAt, type Points } from "./outline.ts";
 import { type Line, LIMITS, LogWindow, type Stretch } from "./window.ts";
 
@@ -157,9 +157,9 @@ export class LogStore {
     const { start } = this.#o;
     if (this.following) return this.#bottom();
     const found = typeof start === "object" ? this.#find(start) : null;
-    return found ? Math.min(this.#bottom(), this.#third(found.section, found.index)) : 0;
+    return found ? Math.min(this.#bottom(), this.#before(found.section, found.index)) : 0;
   }
-  #third = (section: Section, index: number) => Math.max(0, Math.round(this.doc.topOf(section, index) - Math.max(HEAD + ROW, this.viewport / 3)));
+  #before = (section: Section, index: number) => Math.max(0, Math.round(this.doc.topOf(section, index) - leadOf(this.viewport)));
 
   subscribe = (listener: () => void) => {
     this.#listeners.add(listener);
@@ -441,7 +441,7 @@ export class LogStore {
         if (find) this.current = { seq: line.seq, row: line.row };
       },
       // A line that is on the screen already does not make it move.
-      () => (inside ? this.top : this.#third(section!, index)),
+      () => (inside ? this.top : this.#before(section!, index)),
     );
     this.#o.say(`Line ${line.number}: ${textOf(line).slice(0, 300)}`);
   }

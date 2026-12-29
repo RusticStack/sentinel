@@ -941,9 +941,13 @@ fn cancellation_is_desired_state_immediate_before_start_and_delivered_while_owne
         8_000
     );
     assert!(matches!(
-        f.store
-            .writer()
-            .write(move |tx| runs::rerun_job(tx, tenant, small, at(2_600))),
+        f.store.writer().write(move |tx| runs::rerun_job(
+            tx,
+            tenant,
+            small,
+            sentinel_core::UserId::new(),
+            at(2_600)
+        )),
         Err(Error::Transition(_))
     ));
     let (run2, ids2) = run(&f, TWO_JOBS, at(3_000));
@@ -1774,7 +1778,15 @@ jobs:
     let (tenant, job) = (f.tenant, offer.job);
     f.store
         .writer()
-        .write(move |tx| sentinel_store::runs::rerun_job(tx, tenant, job, at(4_500)))
+        .write(move |tx| {
+            sentinel_store::runs::rerun_job(
+                tx,
+                tenant,
+                job,
+                sentinel_core::UserId::new(),
+                at(4_500),
+            )
+        })
         .map(|_| ())
         .unwrap();
     let next = place(&f, w, f.pool, at(4_600)).unwrap();
@@ -1987,7 +1999,9 @@ jobs:
 
     f.store
         .writer()
-        .write(move |tx| runs::rerun_job(tx, tenant, build, at(3_000)))
+        .write(move |tx| {
+            runs::rerun_job(tx, tenant, build, sentinel_core::UserId::new(), at(3_000))
+        })
         .unwrap();
     assert!(
         published().is_empty(),
@@ -2084,7 +2098,7 @@ jobs:
             .store
             .writer()
             .write(move |tx| {
-                runs::rerun_job(tx, tenant, build, at(now))?;
+                runs::rerun_job(tx, tenant, build, sentinel_core::UserId::new(), at(now))?;
                 // Ready behind the first pass, the dependent would be placed before the rerun.
                 tx.execute(
                     "UPDATE jobs SET created_seq = 99, queued_ms = ?2 WHERE id = ?1",
@@ -2452,12 +2466,26 @@ fn a_job_that_never_began_runs_again_elsewhere_first_and_at_most_twice() {
     assert!(second.fence > first.fence);
     let next = end_with(&f, other, &second, &preparing, UNPREPARED, at(7_000));
     assert_eq!(next, JobState::Queued);
-    let lost = || {
+    let told = || {
         let run = f.store.read(|c| status::run(c, tenant, run_id)).unwrap();
-        run.jobs[0].lost.clone()
+        run.jobs.into_iter().next().unwrap()
     };
-    let class = FailureClass::Preparation;
-    assert_eq!(lost(), [(second.attempt, class), (first.attempt, class)]);
+    let earlier = |job: &status::JobStatus| -> Vec<_> {
+        let all = job.earlier.iter();
+        all.map(|e| (e.attempt, e.number, e.started_by.as_ref().map(|by| by.user)))
+            .collect()
+    };
+    let job = told();
+    assert_eq!((job.attempt, job.attempt_number), (None, 3), "it waits");
+    assert_eq!(
+        earlier(&job),
+        [(second.attempt, 2, None), (first.attempt, 1, None)]
+    );
+    assert_eq!(job.earlier[1].state(), INFRA);
+    assert_eq!(
+        (job.earlier[1].started, job.earlier[1].finished),
+        (at(2_000), at(3_000))
+    );
 
     // The second pause is longer, and the worker that lost it last gets it when nobody else has taken it.
     rests(7_000 + 4 * dispatch::LOST_PAUSE_MS - 1);
@@ -2467,18 +2495,77 @@ fn a_job_that_never_began_runs_again_elsewhere_first_and_at_most_twice() {
     let next = end_with(&f, other, &third, &preparing, UNPREPARED, at(later + 1));
     assert_eq!(next, INFRA);
     assert_eq!(state(&f, jobs[1]), JobState::Terminal(Outcome::Skipped));
-    assert_eq!(lost(), [(second.attempt, class), (first.attempt, class)]);
+    let ended = told();
+    assert_eq!(
+        (ended.attempt, ended.attempt_number, ended.earlier.len()),
+        (Some(third.attempt), 3, 2)
+    );
 
     // Somebody who asks for a rerun starts the count over.
-    let job = jobs[0];
+    let (job, who) = (jobs[0], sentinel_core::UserId::new());
     let writer = f.store.writer();
     writer
-        .write(move |tx| runs::rerun_job(tx, tenant, job, at(later + 2)))
+        .write(move |tx| runs::rerun_job(tx, tenant, job, who, at(later + 2)))
         .unwrap();
-    assert_eq!(lost(), []);
+    let asked = |job: &status::JobStatus| job.started_by.as_ref().map(|by| by.user);
+    let waits = told();
+    assert_eq!((waits.attempt, asked(&waits)), (None, Some(who)));
     let fourth = hold(&f, other, at(later + 2));
+    let holds = told();
+    assert_eq!(
+        (holds.attempt, holds.attempt_number, asked(&holds)),
+        (Some(fourth.attempt), 4, Some(who))
+    );
     let next = end_with(&f, other, &fourth, &preparing, UNPREPARED, at(later + 3));
     assert_eq!(next, JobState::Queued);
+    let lost = told();
+    assert_eq!(
+        asked(&lost),
+        None,
+        "a fault asked for the fifth, not a person"
+    );
+    assert_eq!(
+        earlier(&lost)[..2],
+        [(fourth.attempt, 4, Some(who)), (third.attempt, 3, None)]
+    );
+}
+
+#[test]
+fn a_job_that_was_run_again_many_times_tells_the_newest_attempts_and_counts_all() {
+    let f = fixture();
+    let w = worker(&f, f.pool, ROOMY);
+    let (run_id, jobs) = run(&f, CHAIN, at(1_000));
+    let (tenant, job) = (f.tenant, jobs[0]);
+    let running = [Event::PreparationStarted, Event::StepsStarted];
+    let mut last = (0, sentinel_core::UserId::new());
+    for round in 0..status::EARLIER_ATTEMPTS as i64 + 3 {
+        let now = 2_000 + round * 10;
+        if round == 1 {
+            // An offer that nobody took is no attempt, and does not hide who asked for the next one.
+            let offer = place(&f, w, f.pool, at(now)).unwrap();
+            f.store
+                .writer()
+                .write(move |tx| dispatch::lapse(tx, offer.attempt, at(now)))
+                .unwrap();
+        }
+        let offer = hold(&f, w, at(now));
+        let end = Event::Failed(FailureClass::CommandFailed);
+        end_with(&f, w, &offer, &running, end, at(now + 1));
+        last = (now, sentinel_core::UserId::new());
+        let who = last.1;
+        f.store
+            .writer()
+            .write(move |tx| runs::rerun_job(tx, tenant, job, who, at(now + 2)))
+            .unwrap();
+    }
+    let told = f.store.read(|c| status::run(c, tenant, run_id)).unwrap();
+    let told = &told.jobs[0];
+    assert_eq!(told.attempt_number, status::EARLIER_ATTEMPTS as u64 + 4);
+    assert_eq!(told.started_by.as_ref().map(|by| by.user), Some(last.1));
+    assert_eq!(told.earlier.len(), status::EARLIER_ATTEMPTS);
+    assert_eq!(told.earlier[0].number, told.attempt_number - 1);
+    assert!(told.earlier.iter().all(|e| e.started_by.is_some()));
+    assert_eq!(told.earlier[0].started, at(last.0));
 }
 
 #[test]

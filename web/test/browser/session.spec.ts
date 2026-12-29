@@ -93,7 +93,7 @@ test("a sign-in in another tab does not break the changes of this one", async ({
     await page.getByRole("alertdialog").getByRole("button", { name: action }).click();
     await expect(page.getByRole("alertdialog")).toBeHidden();
   };
-  await cancel("Cancel test", "Cancel job");
+  await cancel("Cancel job", "Cancel job");
   await fake("session", { csrf: "another-secret" });
   await cancel("Cancel run", "Cancel run");
   await expect(page.getByRole("button", { name: "Canceling…" })).toBeDisabled();
