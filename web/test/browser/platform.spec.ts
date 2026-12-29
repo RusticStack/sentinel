@@ -18,6 +18,24 @@ test("an organization is suspended with a warning and reactivated", async ({ pag
   await expect(page.getByText("northwind is active again.")).toBeVisible();
 });
 
+test("what a change did is said once the page shows it, so that nothing moves under whoever goes on", async ({ page, fake }) => {
+  await page.goto("/platform");
+  const row = page.getByRole("row", { name: /northwind/ });
+  await row.getByRole("button", { name: "More about northwind" }).click();
+  await page.getByRole("menuitem", { name: "Suspend" }).click();
+  await fake("slow", { match: "/admin/tenants?", ms: 1500 });
+  await page.getByRole("alertdialog").getByRole("button", { name: "Suspend" }).click();
+  // The list stays while it is read again, however long that takes.
+  await expect(page.getByRole("alertdialog")).toBeHidden();
+  await page.waitForTimeout(600);
+  await expect(row).toBeVisible();
+  await page.getByText("northwind is suspended").waitFor();
+  // Among the suspended ones already, so a menu opened now stays open.
+  expect(await row.getByRole("link", { name: "northwind" }).count()).toBe(0);
+  await row.getByRole("button", { name: "More about northwind" }).click();
+  await expect(page.getByRole("menuitem", { name: "Reactivate" })).toBeVisible({ timeout: 1000 });
+});
+
 test("a new organization leads to its members", async ({ page }) => {
   await page.goto("/platform");
   await page.getByRole("button", { name: "Create an organization" }).click();
