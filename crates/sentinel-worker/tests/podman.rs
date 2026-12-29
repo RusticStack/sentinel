@@ -1429,7 +1429,10 @@ fn started_sandbox(
         podman::Network::None,
     )
     .unwrap();
-    (sentinel_worker::sandbox::Sandbox::Container(container), ws)
+    (
+        sentinel_worker::sandbox::Sandbox::Container(Box::new(container)),
+        ws,
+    )
 }
 
 fn start_with_tmp(
@@ -1744,7 +1747,7 @@ fn a_job_tmp_counts_against_the_declared_disk_and_the_guard_stops_the_container(
     let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
     let limit: u64 = 64 << 20;
     let (container, worker) = start_with_tmp(temp.path(), &ws, 512 << 20, limit);
-    let sandbox = sentinel_worker::sandbox::Sandbox::Container(container);
+    let sandbox = sentinel_worker::sandbox::Sandbox::Container(Box::new(container));
     let guard = sandbox
         .guard_storage(ws.path(), limit)
         .expect("a container's workspace and /tmp are guarded");

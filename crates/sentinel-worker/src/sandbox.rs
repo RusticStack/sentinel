@@ -24,7 +24,7 @@ pub struct Caches {
 
 #[derive(Debug)]
 pub enum Sandbox {
-    Container(Container),
+    Container(Box<Container>),
     Vm(Box<microvm::Vm>),
 }
 

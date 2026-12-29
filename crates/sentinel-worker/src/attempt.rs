@@ -1390,7 +1390,7 @@ fn prepare(
                 if let Some(bounds) = &container.other_bounds {
                     report.other_bounds(bounds);
                 }
-                Sandbox::Container(container)
+                Sandbox::Container(Box::new(container))
             }
             Isolation::Microvm => {
                 let setup = job.runtime.microvm.as_deref().ok_or_else(|| {
