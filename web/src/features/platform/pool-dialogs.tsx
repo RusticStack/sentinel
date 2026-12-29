@@ -1,6 +1,6 @@
 "use client";
 import { type ComponentProps, useEffect, useState } from "react";
-import type { Hosts, PlatformTenants, Pool } from "@/api/administration";
+import type { Hosts, PlatformTenants, Pool, Share } from "@/api/administration";
 import { get } from "@/api/browser";
 import { BusyButton } from "@/components/form/busy-button";
 import { Choices } from "@/components/form/choices";
@@ -121,6 +121,8 @@ export function UsersDialog({ pool, onClose }: { pool: Pool; onClose: () => void
   const room = useRoom(pool);
   const [problem, setProblem] = useState<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
+  // Here and not in a message beside the page: this dialog lies over those.
+  const [gone, setGone] = useState<{ slug: string; share: Share | undefined } | null>(null);
   const shared = Object.keys(pool.shares).length > 0;
   const left = leftOf(room ?? NONE, pool.shares);
   const { form, problems } = useForm(async (values, target): Promise<Problems | void> => {
@@ -137,9 +139,15 @@ export function UsersDialog({ pool, onClose }: { pool: Pool; onClose: () => void
   async function withdraw(slug: string) {
     setProblem(null);
     const share = pool.shares[slug];
-    const undo = () => void send(slug, grantPath(pool, slug), { method: "PUT", body: share ?? {} }, `${slug} may use ${pool.name} again.`);
-    const result = await send(slug, grantPath(pool, slug), { method: "DELETE" }, { text: `${slug} may no longer use ${pool.name}.`, undo });
-    if (!result.ok) setProblem(why(result.error));
+    const result = await send(slug, grantPath(pool, slug), { method: "DELETE" });
+    if (result.ok) setGone({ slug, share });
+    else setProblem(why(result.error));
+  }
+  async function letBackIn({ slug, share }: NonNullable<typeof gone>) {
+    setProblem(null);
+    const result = await send("undo", grantPath(pool, slug), { method: "PUT", body: share ?? {} });
+    if (result.ok) setGone(null);
+    else setProblem(result.error.message.includes("larger than") ? TOO_LARGE : why(result.error));
   }
   const size = room ? roomWords(room) : "";
   return (
@@ -181,6 +189,16 @@ export function UsersDialog({ pool, onClose }: { pool: Pool; onClose: () => void
         ) : (
           <p className="text-warn">Nobody yet, so its workers get no jobs.</p>
         )}
+        <div role="status" className="empty:hidden">
+          {gone && !pool.grants.includes(gone.slug) ? (
+            <p className="flex items-center justify-between gap-3 rounded-md bg-muted py-1 pr-1 pl-3">
+              <span className="min-w-0 break-words">{gone.slug} may no longer use it.</span>
+              <BusyButton size="sm" variant="ghost" busy={busy === "undo"} onClick={() => letBackIn(gone)}>
+                Undo
+              </BusyButton>
+            </p>
+          ) : null}
+        </div>
         {shared && size ? (
           <p className="text-xs text-muted-foreground">
             The smallest worker has {size}. {PARTS.some(({ key }) => left[key] === 0) ? "All of it is given away." : `Not given to anybody: ${roomWords(left)}.`}

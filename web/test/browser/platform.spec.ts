@@ -127,7 +127,7 @@ test("each organization of a pool gets a share that fits its smallest worker", a
   // Taking a withdrawal back brings the share back too.
   await dialog.getByRole("button", { name: "Withdraw spare from acme" }).click();
   await expect(users.getByRole("listitem")).toHaveCount(1);
-  await page.getByRole("button", { name: "Undo" }).click();
+  await dialog.getByRole("button", { name: "Undo" }).click();
   await expect(users).toContainText("20 cores, 64 GiB, 100 GiB disk");
   await dialog.getByRole("button", { name: "Close" }).last().click();
   await expect(row).toContainText("northwind: 12 cores");
