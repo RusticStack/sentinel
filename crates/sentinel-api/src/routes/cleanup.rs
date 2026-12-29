@@ -104,6 +104,33 @@ fn kind_of(text: Option<&str>) -> Result<cleanup::Kind, ApiError> {
         .ok_or_else(|| err(ErrorCode::InvalidRequest, "kind must be logs or artifacts"))
 }
 
+/// Reads what a deletion would take, which can be seconds: one at a time for each organization, and no longer than the client
+/// waits for it.
+fn counted<T>(
+    state: &State,
+    request: &Request,
+    whose: impl Into<Option<sentinel_core::TenantId>>,
+    read: impl FnOnce(&sentinel_store::Connection) -> sentinel_store::Result<T>,
+) -> Result<T, ApiError> {
+    let _turn = state.previews.take(whose).ok_or_else(|| {
+        err(
+            ErrorCode::RateLimited,
+            "another count of what would be deleted is still running; retry",
+        )
+        .with_detail("retry_after_ms", 1_000)
+    })?;
+    state
+        .store
+        .read_unless(request.peer_watch(), read)
+        .map_err(|e| {
+            if request.peer_gone() {
+                err(ErrorCode::InvalidRequest, "the client went away")
+            } else {
+                store_error(e)
+            }
+        })
+}
+
 fn preview(state: &State, request: &Request, platform: bool, slug: &str, query: &str) -> Route {
     let who = admitted(state, request, platform, false, slug)?;
     let kind = kind_of(query_param(query, "kind"))?;
@@ -121,25 +148,24 @@ fn preview(state: &State, request: &Request, platform: bool, slug: &str, query: 
         .map(|(_, value)| value.into_owned());
     let before = UnixMillis(UnixMillis::now().0 - days * DAY_MS);
     let who = (who.authority(), who.principal);
-    let slug = slug.to_owned();
-    let found = state
+    let scope = state
         .store
-        .read(move |c| {
-            let tenant = tenant_of(c, &who, platform, &slug)?;
+        .read(|c| {
+            let tenant = tenant_of(c, &who, platform, slug)?;
             let repo = repo
                 .map(|name| lookup::repo_by_name(c, tenant, &name))
                 .transpose()?;
-            cleanup::preview(
-                c,
-                &cleanup::Scope {
-                    tenant,
-                    repo,
-                    kind,
-                    before,
-                },
-            )
+            Ok(cleanup::Scope {
+                tenant,
+                repo,
+                kind,
+                before,
+            })
         })
         .map_err(store_error)?;
+    let found = counted(state, request, scope.tenant, |c| {
+        cleanup::preview(c, &scope)
+    })?;
     ok(json!({
         "kind": kind.as_str(),
         "before_ms": before.0,

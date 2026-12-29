@@ -60,12 +60,17 @@ function First({ slug, path, repositories, onClose, onNext }: CleanUpDialogProps
     if (!query) return;
     const stop = new AbortController();
     // Not with every digit that is typed.
-    const timer = setTimeout(() => {
+    const ask = () => {
       get<CleanupPreview>(`${path}?${query}`, stop.signal).then(
-        (preview) => setFound({ query, preview }),
+        (preview) => {
+          // Somebody else's count of the same organization is still running.
+          if (!preview.ok && preview.error.status === 429 && !stop.signal.aborted) timer = setTimeout(ask, preview.error.retry_after_ms ?? 2000);
+          else setFound({ query, preview });
+        },
         () => {},
       );
-    }, 250);
+    };
+    let timer = setTimeout(ask, 250);
     return () => {
       clearTimeout(timer);
       stop.abort();
@@ -84,7 +89,7 @@ function First({ slug, path, repositories, onClose, onNext }: CleanUpDialogProps
     >
       <DialogHeader>
         <DialogTitle>Delete old logs or artifacts</DialogTitle>
-        <DialogDescription>Only of runs that have ended. What is pinned stays.</DialogDescription>
+        <DialogDescription>Only of runs that have ended. What is pinned stays, as long as it still is when the deleting begins.</DialogDescription>
       </DialogHeader>
       <Choices
         legend="What"
