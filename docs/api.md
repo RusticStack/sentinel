@@ -88,8 +88,7 @@ curl -N -H "authorization: Bearer $TOKEN" https://ci.example.com/api/v1/runs/run
 
 ```json
 {
-  "pipeline": "schema: 1\non: [manual]\njobs: ...",
-  "source": { "repo": "https://github.com/acme/app.git", "sha": "<full commit>", "ref": "refs/heads/main" },
+  "source": { "ref": "main" },
   "inputs": { "environment": "staging" }
 }
 ```
@@ -126,7 +125,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 |---|---|---|
 | `GET /runs?tenant&repository&state&branch&mine&event&author&include&after&limit` | signed in | The newest runs you may read → `{runs, next}`. `tenant=acme` keeps to one organization (`not_found` when you have no part in it), `repository=acme/app` to one repository; `state` is `pending`, `active`, `passed`, `allowed_failure`, `failed`, `infra_failed`, `timed_out`, `canceled` or `skipped`; `branch` is the base branch for pull requests; `mine=1` instead of it: those you caused; `event` is the run's `trigger`, and `author` its `author`, both exactly. `include=jobs` adds each job's times, `include=failure` why it failed (needs `logs:read`). `limit` to 500 |
 | `GET /tenants/{slug}/repos/{name}/runs?ref\|pr\|sha&after&limit` | read | The same for one repository, by one of a ref, a pull request number or the start of a commit (7 digits or more) |
-| `POST /tenants/{slug}/repos/{name}/runs` | run, `runs:write` | Start a run: `{pipeline, source: {repo, sha, ref}, name?, inputs?, fresh?}` → `201` and the run. `name` picks one of several pipelines; `fresh` reuses no [results](cache.md#reuse-the-result-of-a-whole-job). The pipeline must not use secrets (`manual_run_secrets`) |
+| `POST /tenants/{slug}/repos/{name}/runs` | run, `runs:write` | Start a run: `{source?: {ref?, sha?}, name?, inputs?, fresh?}` → `201` and the run. It runs the pipeline file of the newest commit of `ref` (else of the default branch), or of `sha`, which must be on that ref; the file needs `manual` in `on`. With `pipeline`, it runs that text instead, and `source` needs `repo` and `sha`; its jobs get no [GitHub token](pipeline-schema.md#github-token-permissions) (`token_withheld`). `name` picks one of several pipelines; `fresh` reuses no [results](cache.md#reuse-the-result-of-a-whole-job). The pipeline must not use secrets (`manual_run_secrets`) |
 | `GET /runs/{id}` | read | The run and its jobs, [below](#a-run) |
 | `GET /runs/{id}/events?since` | read | Event stream |
 | `GET /events?tenant` | signed in | Event stream of what changed in the lists, for everything you may read or one organization |
@@ -325,7 +324,7 @@ Org admin, unless marked.
 | `POST /tenants/{slug}/invitations` | `{email, role?, expires_in_secs?}`; the answer has a `token` to pass on when no mail is sent, and `sign_in_code` for `/invitations/accept?organization={sign_in_code}#token={token}`, null without an App of its own. Step-up for `admin` |
 | `DELETE /tenants/{slug}/invitations/{inv}` | |
 | `POST /tenants/{slug}/service-accounts` | `{name, role?}` → `{user, name, role}`. Step-up |
-| `PUT /tenants/{slug}/service-accounts/{usr}/repos/{name}` | `{access}`, any of `read`, `run` and `secrets` → `{user, repo, access}`. Step-up |
+| `PUT /tenants/{slug}/service-accounts/{usr}/repos/{name}` | `{access}`, any of `read`, `run`, `publish` and `secrets` → `{user, repo, access}`. Step-up |
 | `POST /tenants/{slug}/service-accounts/{usr}/grants` | `{name, scope, repo?, expires_in_ms?}` → `{grant, refresh_token, expires_ms, scope}`, the token once. Step-up |
 | `GET /tenants/{slug}/service-accounts/{usr}/grants` | |
 | `GET /tenants/{slug}/storage?days` | Use against the quota, by kind and repository, over time, what is largest and what expires soon |

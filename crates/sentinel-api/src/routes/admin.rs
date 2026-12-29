@@ -59,9 +59,10 @@ pub(super) fn before(query: &str) -> Result<Option<i64>, ApiError> {
         .transpose()
 }
 
-const ACCESS: [(&str, Permissions); 3] = [
+const ACCESS: [(&str, Permissions); 4] = [
     ("read", Permissions::READ),
     ("run", Permissions::RUN),
+    ("publish", Permissions::PUBLISH),
     ("secrets", Permissions::WRITE_SECRETS),
 ];
 
@@ -75,7 +76,7 @@ pub(crate) fn access_of(names: &[String]) -> Result<Permissions, ApiError> {
             .ok_or_else(|| {
                 err(
                     ErrorCode::InvalidRequest,
-                    "access entries are read, run or secrets",
+                    "access entries are read, run, publish or secrets",
                 )
             })
     })

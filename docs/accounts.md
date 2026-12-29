@@ -8,7 +8,7 @@ The commands on this page run on the controller's machine as root or the service
 
 ## Roles
 
-Repositories belong to an **organization** or to a person's own **personal namespace**. A member of an organization has one role in it, and each repository grant names what the member may do there: `read`, `run`, `secrets`.
+Repositories belong to an **organization** or to a person's own **personal namespace**. A member of an organization has one role in it, and each repository grant names what the member may do there: `read`, `run`, `publish`, `secrets`.
 
 | Role | Repositories | Administration |
 |---|---|---|
@@ -18,6 +18,7 @@ Repositories belong to an **organization** or to a person's own **personal names
 | Service account | Only those granted, within its token's scopes | None |
 | Platform administrator | None by being one | The deployment: registration, organizations, pools, workers, settings, accounts |
 
+- `publish` counts together with `run`: jobs of runs the member starts by hand may get a [GitHub token](pipeline-schema.md#github-token-permissions) that writes. For a reader it has no effect.
 - `secrets` allows writing secrets and is granted separately, to readers too. Nobody can read a secret back ([secrets](secrets.md)).
 - What somebody may not see answers like something that does not exist.
 - Every request checks the role and the grant again. A change takes effect at the next one, and open streams are cut when they no longer apply.
@@ -118,8 +119,8 @@ It works for people who linked their GitHub account, and needs the App's organiz
 | Organization owner | Organization administrator |
 | Member | Operator |
 | Invited, removed or unknown | Not a member |
-| Repository role `admin` | `read`, `run`, `secrets` |
-| `maintain`, `write` | `read`, `run` |
+| Repository role `admin` | `read`, `run`, `publish`, `secrets` |
+| `maintain`, `write` | `read`, `run`, `publish` |
 | `triage`, `read` | `read` |
 
 Members, roles, grants and invitations can then no longer be edited in Sentinel; service accounts still can. Existing members are checked against GitHub after the switch. You need a linked GitHub account yourself if you are a member, so that you do not lock yourself out.
@@ -202,7 +203,7 @@ sudo sentinel admin token list --user alice
 sudo sentinel admin token revoke --id tok_...
 ```
 
-Scopes are `read`, `run`, `secrets`, `tenant-admin` and `platform-admin`. A scope is a ceiling: the token never does more than the account may at that moment. The token goes to standard output and is not stored, so it cannot be shown again.
+Scopes are `read`, `run`, `publish`, `secrets`, `tenant-admin` and `platform-admin`. A scope is a ceiling: the token never does more than the account may at that moment. The token goes to standard output and is not stored, so it cannot be shown again.
 
 ## Shut somebody out
 

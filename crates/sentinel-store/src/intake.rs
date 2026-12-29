@@ -1168,6 +1168,15 @@ pub fn authenticated(conn: &Connection, id: DeliveryId) -> Result<bool> {
         .unwrap_or(false))
 }
 
+/// Whether the controller saw the change itself, so that nobody has said who made it.
+pub fn observed(conn: &Connection, id: DeliveryId) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT authentication = 0 FROM webhook_deliveries WHERE id = ?1")?
+        .query_row([id.as_bytes()], |r| r.get(0))
+        .optional()?
+        .unwrap_or(false))
+}
+
 /// A pipeline the delivery matched that cannot run, beside others of the same document that can.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {

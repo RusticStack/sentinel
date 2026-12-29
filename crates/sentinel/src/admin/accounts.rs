@@ -107,12 +107,13 @@ fn scope(text: &str) -> Result<Permissions, Error> {
         permissions = permissions.union(match name {
             "read" => Permissions::READ,
             "run" => Permissions::RUN,
+            "publish" => Permissions::PUBLISH,
             "secrets" => Permissions::WRITE_SECRETS,
             "tenant-admin" => Permissions::TENANT_ADMIN,
             "platform-admin" => Permissions::PLATFORM_ADMIN,
             other => {
                 return Err(fail(format!(
-                    "unknown scope {other}; use read, run, secrets, tenant-admin or platform-admin"
+                    "unknown scope {other}; use read, run, publish, secrets, tenant-admin or platform-admin"
                 )));
             }
         });
@@ -124,10 +125,11 @@ fn scope(text: &str) -> Result<Permissions, Error> {
 }
 
 fn scope_names(permissions: Permissions) -> String {
-    let mut names = Vec::with_capacity(5);
+    let mut names = Vec::with_capacity(6);
     for (bit, name) in [
         (Permissions::READ, "read"),
         (Permissions::RUN, "run"),
+        (Permissions::PUBLISH, "publish"),
         (Permissions::WRITE_SECRETS, "secrets"),
         (Permissions::TENANT_ADMIN, "tenant-admin"),
         (Permissions::PLATFORM_ADMIN, "platform-admin"),

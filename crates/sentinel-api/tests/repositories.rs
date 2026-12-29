@@ -41,6 +41,8 @@ const INSTALLATION: u64 = 42;
 const ACCOUNT: u64 = 73;
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const LATER: &str = "89abcdef0123456789abcdef0123456789abcdef";
+/// On main, below [`COMMIT`].
+const OLDER: &str = "00112233445566778899aabbccddeeff00112233";
 const TENANT: &str = "/api/v1/tenants/acme";
 const SECRET: &str = "s3cret-deploy-token";
 
@@ -115,8 +117,8 @@ impl Fetch for Remotes {
         Err(GitError::Merge)
     }
 
-    fn is_ancestor(&self, _: AncestryRequest<'_>) -> Result<bool, GitError> {
-        Ok(false)
+    fn is_ancestor(&self, request: AncestryRequest<'_>) -> Result<bool, GitError> {
+        Ok((request.ancestor, request.tip) == (OLDER, COMMIT))
     }
 
     fn overview(&self, request: FileRequest<'_>) -> Result<Option<Overview>, GitError> {
@@ -128,15 +130,20 @@ impl Fetch for Remotes {
     }
 }
 
-struct NoRefs;
+/// Every remote has one branch.
+struct Main;
 
-impl Lister for NoRefs {
+impl Lister for Main {
     fn refs(&self, _: &ListRequest<'_>) -> Result<Vec<RefTip>, GitError> {
         Ok(Vec::new())
     }
 
-    fn tip(&self, _: &TipRequest<'_>) -> Result<Option<RefTip>, GitError> {
-        Ok(None)
+    fn tip(&self, request: &TipRequest<'_>) -> Result<Option<RefTip>, GitError> {
+        Ok((request.ref_name == "refs/heads/main").then(|| RefTip {
+            name: request.ref_name.to_owned(),
+            oid: COMMIT.to_owned(),
+            peeled: None,
+        }))
     }
 }
 
@@ -263,7 +270,7 @@ fn deployment_with(writes: WritePermissions) -> Deployment {
                 Arc::clone(&app),
             ),
             Arc::new(Remotes(Arc::clone(&shown), Arc::clone(&stall))),
-            Arc::new(NoRefs),
+            Arc::new(Main),
             dir.path().join("work"),
             sentinel_intake::resolve::Config::default(),
         )
@@ -903,4 +910,134 @@ fn an_administrator_chooses_where_jobs_may_write() {
     assert_eq!(status, 400, "{refused}");
     let (_, held) = put(json!({"version": held["version"], "write_refs": null}));
     assert_eq!(held["write_refs"]["chosen"], false, "{held}");
+}
+
+#[test]
+fn a_run_started_by_hand_takes_the_pipeline_of_the_repository_and_its_token() {
+    let d = deployment();
+    let who = d.sign_in();
+    d.add(&who, &[91]);
+    let image = format!("busybox@sha256:{}", "b".repeat(64));
+    let file = |on: &str, access: &str| {
+        format!(
+            "schema: 1\non: [{on}]\ninputs: {{version: {{type: string, max_length: 20, default: none}}}}\njobs:\n  a: {{image: \"{image}\", permissions: {{contents: {access}}}, steps: [{{id: s, run: 'true'}}]}}\n"
+        )
+    };
+    let writes = file("manual", "write");
+    d.shown.put(&remote("widget"), Some(&writes), &[]);
+    let runs = format!("{TENANT}/repos/widget/runs");
+
+    // Text that came along with the run is not what the repository holds.
+    let sent = json!({"pipeline": writes, "source": {"repo": remote("widget"), "sha": COMMIT}});
+    let (status, refused) = d.call(&who, "POST", &runs, sent);
+    assert_eq!((status, reason(&refused)), (403, "token_withheld"));
+    let told = refused["message"].as_str().unwrap();
+    assert!(told.contains("without `pipeline`"), "{told}");
+
+    let (status, run) = d.call(&who, "POST", &runs, json!({"inputs": {"version": "2.1.0"}}));
+    assert_eq!(status, 201, "{run}");
+    let started: (String, String, String) = d
+        .store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT ref_name, new_sha, pipeline_path FROM run_provenance",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(
+        started,
+        (
+            "refs/heads/main".into(),
+            COMMIT.into(),
+            ".sentinel.yml".into()
+        )
+    );
+    let of = |source: Value| d.call(&who, "POST", &runs, json!({"source": source}));
+    assert_eq!(of(json!({"ref": "main", "sha": OLDER})).0, 201);
+    for (source, why) in [
+        (json!({"sha": LATER}), "commit_not_on_ref"),
+        (json!({"ref": "gone"}), "ref_missing"),
+        (
+            json!({"ref": "refs/pull/7/head", "sha": LATER}),
+            "ref_not_allowed",
+        ),
+    ] {
+        let (status, refused) = of(source);
+        assert_eq!((status, reason(&refused)), (409, why), "{refused}");
+    }
+    assert_eq!(of(json!({"repo": "https://elsewhere.example/a"})).0, 400);
+    d.shown
+        .put(&remote("widget"), Some(&file("push", "write")), &[]);
+    let (status, refused) = of(json!({}));
+    assert_eq!((status, reason(&refused)), (409, "no_trigger"));
+
+    // A service account writes only when its grant names it.
+    d.shown.put(&remote("widget"), Some(&writes), &[]);
+    let (root, service) = (d.root, UserId::new());
+    let admin = Principal::new(root, Permissions::ALL, None, None);
+    let (tenant, repo) = d
+        .store
+        .writer()
+        .write(move |tx| {
+            let tenant = sentinel_store::lookup::tenant_by_slug(tx, "acme")?;
+            auth::create_service_account(
+                tx,
+                auth::Authority::Credential {
+                    principal: admin,
+                    stepped_up: true,
+                },
+                tenant,
+                service,
+                "nightly",
+                Role::Operator,
+                None,
+                UnixMillis::now(),
+            )?;
+
+            let repo = sentinel_store::lookup::repo_by_name(tx, tenant, "widget")?;
+            Ok((tenant, repo))
+        })
+        .unwrap();
+    let grant = |permissions| {
+        d.store
+            .writer()
+            .write(move |tx| auth::set_repo_grant(tx, admin, repo, service, permissions))
+            .unwrap();
+    };
+    let may_run = Permissions::READ.union(Permissions::RUN);
+    grant(may_run);
+    let token = sentinel_store::tokens::provision(
+        &d.store,
+        sentinel_store::tokens::Grant {
+            user: service,
+            name: "nightly",
+            permissions: Permissions::REPOSITORY,
+            tenant: Some(tenant),
+            repo: None,
+            lifetime_ms: 600_000,
+        },
+        UnixMillis::now(),
+    )
+    .unwrap();
+    let bearer = format!("Bearer {}", sentinel_auth::token::format(&token.secret));
+    let start = || {
+        let (status, _, body) = d.exchange(
+            [("authorization", &bearer), ("cookie", "")],
+            "POST",
+            &runs,
+            &json!({}),
+        );
+        (status, body)
+    };
+    let (status, refused) = start();
+    assert_eq!((status, reason(&refused)), (403, "token_withheld"));
+    assert!(refused["message"].as_str().unwrap().contains("`publish`"));
+    grant(may_run.union(Permissions::PUBLISH));
+    assert_eq!(start().0, 201);
+    grant(may_run);
+    d.shown
+        .put(&remote("widget"), Some(&file("manual", "read")), &[]);
+    assert_eq!(start().0, 201);
 }
