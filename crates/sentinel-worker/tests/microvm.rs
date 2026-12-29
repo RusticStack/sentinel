@@ -72,6 +72,7 @@ fn sh(script: &str, timeout_secs: u64) -> StepCommand {
     StepCommand {
         argv: vec!["/bin/sh".into(), "-e".into(), "-c".into(), script.into()],
         env: vec![("STEP".into(), "step-env".into())],
+        values: Vec::new(),
         secrets: Vec::new(),
         secret_files: Vec::new(),
         workdir: None,

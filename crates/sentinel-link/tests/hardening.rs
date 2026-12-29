@@ -529,12 +529,11 @@ fn a_context_reaches_the_worker_whatever_its_dependencies_declared() {
         job: JobId::new(),
         job_name: "fan-in".into(),
         sha: "0".repeat(40),
-        event: session::EventContext {
+        event: sentinel_pipeline::EventValues {
             name: "push".into(),
             ref_name: "refs/heads/main".into(),
-            base_ref: None,
-            pr_number: None,
             key: "main".into(),
+            ..Default::default()
         },
         cancelled: false,
         needs: Vec::new(),

@@ -80,12 +80,19 @@ export function heldBy(job: Job, run: Run, pipeline: Pipeline | null): string[] 
   return [...new Set(held.map((name, i) => (groups.filter((group) => group === groups[i]).length >= MATRIX ? groups[i]! : name)))];
 }
 
+function skipped({ skip_reason }: Job, held: string[]): string {
+  if (skip_reason === "paths") return "Skipped, no file changed that it is about";
+  if (skip_reason === "condition") return "Skipped, its condition was false";
+  if (skip_reason === "canceled") return "Skipped, the run was canceled";
+  return held.length ? `Skipped, needed ${listed(held)}` : "Skipped";
+}
+
 /** Why a job has not begun, or never will. */
 export function noteOf(job: Job, bar: Bar, run: Run, pipeline: Pipeline | null): string | null {
   if (bar.start !== null) return null;
   const held = heldBy(job, run, pipeline);
   if (job.state === "blocked") return held.length ? `Waits for ${listed(held)}` : "Waits for other jobs";
-  if (job.state === "skipped") return held.length ? `Skipped, needed ${listed(held)}` : "Skipped";
+  if (job.state === "skipped") return skipped(job, held);
   if (job.state === "canceled") return "Canceled before it began";
   if (isOver(job.state)) return "From an earlier round";
   return null;

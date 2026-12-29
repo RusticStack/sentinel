@@ -82,10 +82,7 @@ fn full_fixture_decodes_every_field() {
     assert_eq!(test.spec.timeout_secs, 1200);
     assert_eq!(test.spec.steps[0].timeout_secs, Some(300));
     assert_eq!(test.spec.steps[1].workdir.as_deref(), Some("crates/app"));
-    assert_eq!(
-        test.spec.env[1],
-        ("RUST_BACKTRACE".to_owned(), "1".to_owned())
-    );
+    assert_eq!(test.spec.env[1], ("RUST_BACKTRACE".to_owned(), "1".into()));
     assert_eq!(test.spec.cache[0].paths[0], "/usr/local/cargo/registry");
     let build = &p.jobs[1];
     assert_eq!(build.name, "build");
