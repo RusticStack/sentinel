@@ -2765,6 +2765,12 @@ fn settle(
     if let Some(sandbox) = sandbox.as_ref().filter(|_| keeps_caches) {
         sandbox.yield_cpu();
     }
+    if let Some(services) = &services
+        && (!job.caches.is_empty() || job.reuse_seal.is_some())
+    {
+        // Nobody uses them any more, and storing can take long. A failure is reported when they are removed.
+        let _ = services.halt();
+    }
     let away = PutAway {
         report,
         cancel,
