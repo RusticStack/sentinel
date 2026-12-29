@@ -1164,8 +1164,9 @@ sudo ls /var/lib/sentinel-worker/workspaces""")
         self.show("a service out of memory is named, and the job is not lost", ended["state"] in ("passed", "failed") and "service other" in text, f"{self.ended(ended)[-900:]}; {ended['jobs'][0].get('failure_class')}")
         gone("after a service out of memory")
 
-        ended = self.wait(self.push(job("sleep 60; echo not stopped", "dd if=/dev/zero of=/var/a bs=1M count=700; dd if=/dev/zero of=/var/b bs=1M count=700; sleep 60"), "a service fills the disk"))
-        self.show("what a service writes counts against the job's disk", ended["state"] == "failed" and "not stopped" not in self.log(ended), f"{json.dumps(ended['jobs'][0])[:900]}; {self.log(ended)[-500:]}")
+        # Memory enough that the kernel does not end the service first.
+        ended = self.wait(self.push(job("sleep 60; echo not stopped", "dd if=/dev/zero of=/var/a bs=1M count=700; dd if=/dev/zero of=/var/b bs=1M count=700; sleep 90", "{cpu: 1, memory: 2GiB, disk: 1GiB}"), "a service fills the disk"))
+        self.show("what a service writes counts against the job's disk", ended["state"] == "failed" and "not stopped" not in self.log(ended), f"{self.log(ended)[-700:]}; {ended['jobs'][0].get('failure_class')}")
         gone("after a full disk")
 
         run = self.push(job(busy, flood), "canceled")
