@@ -1113,6 +1113,9 @@ services:
         for n in range(1, 4):
             run = self.ten(f"power goes, {n}")
             busy = self.stored()
+            if n == 1:
+                names = w.ok("sudo sentinel-worker podman ps --format '{{.Names}}'").split()
+                self.show("an administrator sees the containers of the jobs", len(names) >= 2 * self.TEN, f"{len(names)}: {names[:3]}")
             boot = w.boot_id()
             w.power("system_reset")
             w.up(boot)

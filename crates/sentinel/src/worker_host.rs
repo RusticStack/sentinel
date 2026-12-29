@@ -9,7 +9,7 @@ mod enroll;
 mod install;
 mod preflight;
 
-use std::{fs, path::Path};
+use std::{ffi::OsString, fs, os::unix::process::CommandExt, path::Path, process::Command};
 
 use crate::{
     cli::WorkerHostCommand,
@@ -36,11 +36,17 @@ pub fn run(command: WorkerHostCommand) -> Result<()> {
     }
     let layout = Layout::under(Path::new("/"), &PRODUCT);
     let mut host = System;
+    if let WorkerHostCommand::Podman(args) = &command {
+        let error = podman(&layout, &mut host, &args.args)?.exec();
+        return Err(Failure::failed(format!("cannot run setpriv: {error}")));
+    }
     // An upgrade that still has to fetch its release leaves the lock to the installer in that release.
     let fetches = matches!(&command, WorkerHostCommand::Upgrade(args) if args.source.is_none());
     let _lock = host::claim(&layout, &host, !fetches)?;
     match command {
-        WorkerHostCommand::Enroll(_) => unreachable!("handled above"),
+        WorkerHostCommand::Enroll(_) | WorkerHostCommand::Podman(_) => {
+            unreachable!("handled above")
+        }
         WorkerHostCommand::Install(args) => install::install(&layout, &mut host, &args),
         WorkerHostCommand::JobNetwork(args) => {
             install::set_job_network(&layout, &mut host, args.network, args.with_packages)
@@ -54,6 +60,29 @@ pub fn run(command: WorkerHostCommand) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Without the option, any command of Podman takes the image from under jobs that are just starting.
+fn podman(layout: &Layout, host: &mut dyn host::Host, args: &[OsString]) -> Result<Command> {
+    if !host.is_root() {
+        return Err(Failure::refused("run it as root, for example with sudo"));
+    }
+    let uid = host.run(&["id", "-u", ACCOUNT]);
+    if !uid.ok {
+        return Err(Failure::refused("no worker is installed on this machine"));
+    }
+    let mut command = Command::new("setpriv");
+    command
+        .arg(format!("--reuid={ACCOUNT}"))
+        .arg(format!("--regid={ACCOUNT}"))
+        .args(["--init-groups", "--", "podman", "--transient-store"])
+        .args(args)
+        // The operator's directory may be closed to the account.
+        .current_dir("/")
+        .env("HOME", &layout.data)
+        .env("XDG_RUNTIME_DIR", format!("/run/user/{}", uid.out.trim()))
+        .env_remove("DBUS_SESSION_BUS_ADDRESS");
+    Ok(command)
 }
 
 fn uninstall(layout: &Layout, host: &mut dyn host::Host, keep_data: bool) -> Result<Vec<String>> {
@@ -110,6 +139,25 @@ mod tests {
         fs::write(&layout.command, "").unwrap();
         fs::write(layout.data.join("worker.key"), "KEY").unwrap();
         (dir, layout)
+    }
+
+    #[test]
+    fn an_operator_looks_at_the_jobs_with_the_worker_s_account_and_option() {
+        let (_dir, layout) = installed();
+        let mut host = Fake::default().answer("id -u", true, "998\n");
+        let command = podman(&layout, &mut host, &["ps".into(), "-a".into()]).unwrap();
+        let args: Vec<_> = command.get_args().filter_map(|arg| arg.to_str()).collect();
+        assert_eq!(
+            args.join(" "),
+            "--reuid=sentinel-worker --regid=sentinel-worker --init-groups -- podman --transient-store ps -a"
+        );
+        let runtime = command
+            .get_envs()
+            .find(|(name, _)| *name == "XDG_RUNTIME_DIR");
+        assert_eq!(runtime.unwrap().1.unwrap(), "/run/user/998");
+
+        let mut host = Fake::default().answer("id -u", false, "no such user");
+        assert_eq!(podman(&layout, &mut host, &[]).unwrap_err().code, 2);
     }
 
     #[test]

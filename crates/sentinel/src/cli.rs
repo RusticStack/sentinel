@@ -1050,6 +1050,15 @@ pub enum WorkerHostCommand {
     Uninstall(UninstallArgs),
     /// Enroll without installing a service, for a worker that runs in a container
     Enroll(EnrollArgs),
+    /// Run Podman as the worker does, to look at the containers and images of its jobs
+    Podman(PodmanArgs),
+}
+
+#[derive(Args)]
+pub struct PodmanArgs {
+    /// What to ask Podman, for example `ps` or `logs NAME`
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    pub args: Vec<std::ffi::OsString>,
 }
 
 /// The enrollment secret is read from standard input.
