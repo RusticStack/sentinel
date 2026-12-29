@@ -20,12 +20,12 @@ pub mod net;
 mod snapshot;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet, hash_map::Entry},
     ffi::{OsStr, OsString},
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::{
-        fs::{OpenOptionsExt, PermissionsExt},
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
         net::UnixStream,
     },
     path::{Path, PathBuf},
@@ -1414,6 +1414,13 @@ pub struct StartReport {
     pub fallback: Option<String>,
 }
 
+/// Connections that a copy into a guest may use. More than this were no faster.
+const MAX_PUT_STREAMS: u32 = 4;
+/// What one connection carries before another one is worth opening.
+const STREAM_WEIGHT: u64 = 32 << 20;
+/// The bytes that take as long as making one file.
+const FILE_WEIGHT: u64 = 64 << 10;
+
 /// A directory of the host that the guest got a copy of and may change.
 struct Writable {
     /// Where the copy is.
@@ -2040,11 +2047,14 @@ impl Vm {
                 &guest_path(WORKSPACE_MOUNT),
                 &[sentinel_cache::attach::PRIVATE_DIR],
             )?;
+            let trees = mounts.iter().map(|mount| {
+                let host = mount.overlay.as_ref().map_or(&mount.host, |o| &o.lower);
+                (guest_path(&mount.container), host.as_path())
+            });
+            vm.put_trees(&trees.collect::<Vec<_>>(), limits.cpu_millis.div_ceil(1000))?;
             for mount in mounts {
                 let root = guest_path(&mount.container);
                 let layer = mount.overlay.is_some();
-                let host = mount.overlay.as_ref().map_or(&mount.host, |o| &o.lower);
-                vm.client.put_dir(host, &root, &[])?;
                 if layer {
                     vm.client.note(&root)?;
                 }
@@ -2066,6 +2076,93 @@ impl Vm {
             return Err(e);
         }
         Ok(vm)
+    }
+
+    /// Copies each directory of the host below its guest path. One connection keeps one processor busy at each end, so
+    /// what is large goes over several, at most `cpus`.
+    fn put_trees(&self, trees: &[(String, &Path)], cpus: u32) -> Result<()> {
+        let mut dirs: Vec<Vec<(PathBuf, PathBuf)>> = Vec::new();
+        let mut files = Vec::new();
+        for (tree, (_, host)) in trees.iter().enumerate() {
+            let mut found = vec![(PathBuf::from("."), host.to_path_buf())];
+            let mut at = 0;
+            while at < found.len() {
+                let (name, path) = found[at].clone();
+                for entry in fs::read_dir(path)? {
+                    let entry = entry?;
+                    let (name, path) = (name.join(entry.file_name()), entry.path());
+                    if entry.file_type()?.is_dir() {
+                        found.push((name, path));
+                    } else {
+                        files.push((tree, name, entry.metadata()?, path));
+                    }
+                }
+                at += 1;
+            }
+            dirs.push(found);
+        }
+        let weight = |meta: &fs::Metadata| meta.len() + FILE_WEIGHT;
+        let total: u64 = files.iter().map(|(_, _, meta, _)| weight(meta)).sum();
+        let streams = (total / STREAM_WEIGHT + 1).min(u64::from(cpus.clamp(1, MAX_PUT_STREAMS)));
+        // Each file to the stream with the least to do, the names of one file to the same.
+        let mut shares = vec![(0, vec![Vec::new(); trees.len()]); streams as usize];
+        let mut linked: HashMap<(u64, u64), usize> = HashMap::new();
+        for (tree, name, meta, path) in files {
+            let least = (0..shares.len())
+                .min_by_key(|at| shares[*at].0)
+                .unwrap_or(0);
+            let (at, new) = if meta.nlink() > 1 {
+                match linked.entry((meta.dev(), meta.ino())) {
+                    Entry::Occupied(first) => (*first.get(), false),
+                    Entry::Vacant(first) => (*first.insert(least), true),
+                }
+            } else {
+                (least, true)
+            };
+            shares[at].0 += if new { weight(&meta) } else { FILE_WEIGHT };
+            shares[at].1[tree].push((name, path));
+        }
+
+        // The directories come first, so that no two streams make the same one, and again last, because every file put
+        // into one renews its time.
+        let put = |client: &Client, share: &[Vec<(PathBuf, PathBuf)>]| -> Result<()> {
+            for ((root, _), entries) in trees.iter().zip(share) {
+                if entries.is_empty() {
+                    continue;
+                }
+                client.put(root, |packer| {
+                    entries
+                        .iter()
+                        .try_for_each(|(name, path)| packer.append(name, path).map(drop))
+                })?;
+            }
+            Ok(())
+        };
+        put(&self.client, &dirs)?;
+        let (_, own) = shares.swap_remove(0);
+        thread::scope(|scope| {
+            let others: Vec<_> = shares
+                .iter()
+                .map(|(_, share)| {
+                    scope.spawn(|| {
+                        let deadline = Instant::now() + CONTROL_TIMEOUT;
+                        let client = connect(&self.dir.join("vsock.sock"), deadline, &mut || {
+                            let child = self.child.lock();
+                            child.is_ok_and(|mut child| matches!(child.try_wait(), Ok(None)))
+                        })?;
+                        put(&client, share)
+                    })
+                })
+                .collect();
+            let own = put(&self.client, &own);
+            others.into_iter().fold(own, |all, other| {
+                let other = other
+                    .join()
+                    .unwrap_or_else(|_| Err(Error::Runtime("a copy into the guest".into())));
+                all.and(other)
+            })
+        })?;
+        put(&self.client, &dirs)
     }
 
     /// How this VM's guest came up and how long it took to be ready.

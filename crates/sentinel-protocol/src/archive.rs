@@ -585,6 +585,88 @@ mod tests {
         assert!(!outside.join("f").exists());
     }
 
+    /// What a hostile guest may send in place of its changes: none of it reaches out of the layer.
+    #[test]
+    fn nothing_in_a_layer_reaches_out_of_it() {
+        type Archive = tar::Builder<Vec<u8>>;
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("secret"), b"x").unwrap();
+        let root = temp.path().join("root");
+        let stream = |fill: &dyn Fn(&mut Archive)| {
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            builder.append_link(&mut header, "way", &outside).unwrap();
+            fill(&mut builder);
+            builder.into_inner().unwrap()
+        };
+        let special = |name: &'static str, kind| {
+            move |builder: &mut Archive| {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(kind);
+                header.set_size(0);
+                builder.append_data(&mut header, name, io::empty()).unwrap();
+            }
+        };
+        let link = |to: PathBuf| {
+            move |builder: &mut Archive| {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Link);
+                header.set_size(0);
+                builder.append_link(&mut header, "taken", &to).unwrap();
+            }
+        };
+        let hostile: [&dyn Fn(&mut Archive); 4] = [
+            &special("way/secret", tar::EntryType::Char),
+            &special("way/new", tar::EntryType::Char),
+            &link(outside.join("secret")),
+            &link(PathBuf::from("way/secret")),
+        ];
+        for (at, fill) in hostile.iter().enumerate() {
+            let _ = fs::remove_dir_all(&root);
+            assert!(
+                unpack_layer(stream(fill).as_slice(), &root).is_err(),
+                "{at}"
+            );
+            assert!(!root.join("taken").exists(), "{at}");
+            assert_eq!(fs::read(outside.join("secret")).unwrap(), b"x");
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 1, "{at}");
+        }
+
+        // Only a layer has whiteouts; to a tree the same entry is a thing without content.
+        for (layer, whiteout) in [(true, true), (false, false)] {
+            let _ = fs::remove_dir_all(&root);
+            let bytes = stream(&special("gone", tar::EntryType::Char));
+            unpack_as(bytes.as_slice(), &root, layer).unwrap();
+            let meta = fs::symlink_metadata(root.join("gone")).unwrap();
+            let kind = std::os::unix::fs::FileTypeExt::is_char_device(&meta.file_type());
+            assert_eq!((kind, meta.rdev()), (whiteout, 0));
+        }
+    }
+
+    #[test]
+    fn a_file_with_several_names_travels_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let (from, to) = (temp.path().join("from"), temp.path().join("to"));
+        fs::create_dir_all(from.join("sub")).unwrap();
+        fs::write(from.join("a"), vec![7; 100_000]).unwrap();
+        fs::hard_link(from.join("a"), from.join("sub/b")).unwrap();
+        set_times(&from.join("a"), at(1_600_000_000, 7)).unwrap();
+        let mut packer = Packer::new(Vec::new()).keep_links();
+        packer.append_all(Path::new("."), &from).unwrap();
+        let stream = packer.finish().unwrap();
+        assert!(stream.len() < 150_000);
+        unpack(stream.as_slice(), &to).unwrap();
+        for name in ["a", "sub/b"] {
+            let meta = fs::metadata(to.join(name)).unwrap();
+            assert_eq!((meta.nlink(), meta.len()), (2, 100_000));
+            assert_eq!(meta.modified().unwrap(), at(1_600_000_000, 7));
+        }
+    }
+
     #[test]
     fn only_a_decimal_time_is_a_time() {
         assert_eq!(parse("12.5"), Some(at(12, 500_000_000)));

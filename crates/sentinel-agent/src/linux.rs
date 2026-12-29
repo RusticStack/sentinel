@@ -534,7 +534,7 @@ fn listen() -> io::Result<OwnedFd> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: listening on an owned, bound socket.
-    if unsafe { libc::listen(sock.as_raw_fd(), 1) } < 0 {
+    if unsafe { libc::listen(sock.as_raw_fd(), 8) } < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(sock)

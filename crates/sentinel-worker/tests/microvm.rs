@@ -5,9 +5,10 @@
 
 use std::{
     fs,
+    os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::{Arc, Mutex, atomic::AtomicBool},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use sentinel_core::{AttemptId, WorkerId};
@@ -187,6 +188,74 @@ fn what_a_guest_writes_to_its_console_takes_no_disk_of_the_worker() {
     let grown = occupied(root.path()).saturating_sub(before);
     assert!(grown < 64 << 10, "{grown}");
     vm.destroy().unwrap();
+}
+
+/// What is large goes in over several connections, and arrives as if it had come over one.
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn a_large_mount_arrives_with_every_file_link_mode_and_time() {
+    let setup = setup();
+    pull();
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let tree = cache.path();
+    for dir in ["empty", "a/b/c", "locked"] {
+        fs::create_dir_all(tree.join(dir)).unwrap();
+    }
+    for index in 0..60u8 {
+        let dir = ["", "a", "a/b", "a/b/c", "locked"][usize::from(index) % 5];
+        fs::write(
+            tree.join(dir).join(format!("f{index}")),
+            vec![index; 3 << 20],
+        )
+        .unwrap();
+    }
+    for index in 0..10 {
+        fs::hard_link(tree.join("a/f1"), tree.join(format!("a/b/link{index}"))).unwrap();
+    }
+    std::os::unix::fs::symlink("a/f1", tree.join("soft")).unwrap();
+    let mode = |mode| fs::Permissions::from_mode(mode);
+    fs::set_permissions(tree.join("locked"), mode(0o555)).unwrap();
+    for (at, dir) in ["empty", "a/b/c", "a/b", "a", "locked", "."]
+        .iter()
+        .enumerate()
+    {
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000 + at as u64);
+        fs::File::open(tree.join(dir))
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+    let script = "cd \"$DIR\" && find . | sort | xargs stat -c '%n %a %h %F %Y' && find . -type f | sort | xargs cksum";
+    let here = std::process::Command::new("sh")
+        .args(["-c", script])
+        .env("DIR", tree)
+        .output()
+        .unwrap();
+    let mounts = [Mount {
+        host: tree.to_path_buf(),
+        container: "/cache/c".into(),
+        read_only: true,
+        overlay: None,
+    }];
+    let limits = Limits {
+        cpu_millis: 4000,
+        memory_bytes: 1 << 30,
+        ..limits()
+    };
+    let (_, vm) = start_with(root.path(), &setup, workspace.path(), &mounts, limits);
+    let there = vm
+        .exec(&sh(&format!("DIR=/cache/c; {script}"), 60), &[])
+        .unwrap();
+    let (there, here) = (text(&there.stdout), text(&here.stdout));
+    assert_eq!(
+        there.lines().collect::<Vec<_>>(),
+        here.lines().collect::<Vec<_>>()
+    );
+    assert!(there.lines().count() > 130);
+    vm.destroy().unwrap();
+    fs::set_permissions(tree.join("locked"), mode(0o755)).unwrap();
 }
 
 #[test]
