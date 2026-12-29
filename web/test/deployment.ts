@@ -356,6 +356,23 @@ mirror = "https://downloads.example.invalid"
     await picture("run-summary");
   });
 
+  await step("the logs of a run are one text, and a step has an address", async () => {
+    const { id } = await newest("round-totals");
+    const file = await context.request.get(`${origin}/runs/${id}/log`);
+    expect(file.status()).toBe(200);
+    const text = await file.text();
+    expect(text).toMatch(/#\d+: Failed\n/);
+    expect(text).toMatch(/\n===== .*: Failed, took .* =====\n/);
+    expect(text).toMatch(/\n--- .*: Failed, exit code \d+ ---\n/);
+    expect(text).toContain("test total::tests::rounds_up ... FAILED");
+    const { jobs } = (await json(context, `/api/v1/runs/${id}`)) as { jobs: { id: string; attempt: string; state: string }[] };
+    const job = jobs.find(({ state }) => state === "failed")!;
+    const { steps } = (await json(context, `/api/v1/attempts/${job.attempt}/steps`)) as { steps: { id: string; outcome: string }[] };
+    const wrong = steps.find(({ outcome }) => outcome === "failed")!.id;
+    await page.goto(`/runs/${id}/jobs/${job.id}?attempt=${job.attempt}#step-${wrong}`);
+    await expect(page.locator(".log-head > [aria-expanded=true]").filter({ hasText: wrong })).toBeInViewport();
+  });
+
   await step("a live log is followed, and its run is canceled from its page", async () => {
     push("soak", "Run until somebody stops it", { ".sentinel.yml": ENDLESS });
     const { id } = await newest("soak");

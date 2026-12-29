@@ -145,8 +145,13 @@ jobs:
 ";
 
 fn dispatch_run(d: &Deployment) -> (RunId, JobId) {
+    let (run, jobs) = dispatch_pipeline(d, PIPELINE);
+    (run, jobs[0])
+}
+
+fn dispatch_pipeline(d: &Deployment, pipeline: &str) -> (RunId, Vec<JobId>) {
     let file = d.dir.path().join("pipeline.yml");
-    std::fs::write(&file, PIPELINE).unwrap();
+    std::fs::write(&file, pipeline).unwrap();
     let out = cli(
         d,
         &[
@@ -170,7 +175,12 @@ fn dispatch_run(d: &Deployment) -> (RunId, JobId) {
     let run: Value = serde_json::from_str(&stdout(&out)).unwrap();
     (
         run["id"].as_str().unwrap().parse().unwrap(),
-        run["jobs"][0]["id"].as_str().unwrap().parse().unwrap(),
+        run["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|job| job["id"].as_str().unwrap().parse().unwrap())
+            .collect(),
     )
 }
 
@@ -204,7 +214,7 @@ fn enrolled_worker(
         tx,
         Authority::HostLocal,
         pool,
-        "test",
+        &format!("p-{}", &pool.to_string()[24..]),
         PoolKind::Dedicated(tenant),
         now,
     )?;
@@ -1260,6 +1270,192 @@ fn log_show_json_stops_at_its_byte_budget_with_a_continuation() {
         &["log", "show", &attempt.to_string(), "--output", "ndjson"],
     );
     assert_eq!(stdout(&out).lines().count(), frames as usize);
+}
+
+const TWO_JOBS: &str = "schema: 1
+on: [push]
+jobs:
+  lint:
+    image: docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
+    steps: [{ id: clippy, run: 'true' }]
+  test:
+    image: docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
+    steps: [{ id: prepare, run: 'true' }, { id: check, run: 'true' }, { id: report, run: 'true' }]
+";
+
+type Leased = (WorkerId, AttemptId, Fence);
+
+fn write_log(d: &Deployment, run: RunId, job: JobId, attempt: AttemptId, frames: &[(u32, &str)]) {
+    use sentinel_protocol::logs::{Frame, Stream};
+    for (seq, (step, text)) in (1u64..).zip(frames) {
+        let frame = Frame {
+            seq,
+            step: *step,
+            stream: Stream::Stdout,
+            bytes: text.as_bytes().to_vec(),
+        };
+        d.logs.append(run, job, attempt, &frame).unwrap();
+    }
+}
+
+fn end(d: &Deployment, (worker, attempt, fence): Leased, steps: &[(&str, bool)]) {
+    use sentinel_core::FailureClass;
+    use sentinel_protocol::summary::{AttemptSummary, StepOutcome, StepRecord};
+    let failed = steps.iter().any(|(_, passed)| !passed);
+    let summary = AttemptSummary {
+        steps: (0..)
+            .zip(steps)
+            .map(|(index, (id, passed))| StepRecord {
+                index,
+                id: (*id).into(),
+                outcome: if *passed {
+                    StepOutcome::Passed
+                } else {
+                    StepOutcome::Failed { code: 3 }
+                },
+                allowed: false,
+                duration_ns: Some(1),
+            })
+            .collect(),
+        ..AttemptSummary::default()
+    }
+    .encode()
+    .unwrap();
+    d.store
+        .writer()
+        .write(move |tx| {
+            let now = UnixMillis::now();
+            dispatch::acknowledge(tx, worker, attempt, fence, now)?;
+            for event in [Event::StepsStarted, Event::FinalizationStarted] {
+                dispatch::report(tx, worker, attempt, fence, event, None, now, None)?;
+            }
+            let last = if failed {
+                Event::Failed(FailureClass::CommandFailed)
+            } else {
+                Event::Passed
+            };
+            dispatch::report(tx, worker, attempt, fence, last, Some(&summary), now, None)
+        })
+        .unwrap();
+}
+
+#[test]
+fn log_show_of_a_run_begins_with_the_step_that_failed() {
+    let d = deployment();
+    let (run, jobs) = dispatch_pipeline(&d, TWO_JOBS);
+    let (lint, test) = (lease(&d, jobs[0]), lease(&d, jobs[1]));
+    write_log(&d, run, jobs[0], lint.1, &[(0, "no warnings")]);
+    d.logs.finish(run, jobs[0], lint.1, 1, &[]).unwrap();
+    let frames = [
+        (0, "ready\n"),
+        (1, "case 1\ncase"),
+        (1, " 2 broke\n"),
+        (2, "sent\n"),
+    ];
+    write_log(&d, run, jobs[1], test.1, &frames);
+    d.logs.finish(run, jobs[1], test.1, 4, &[]).unwrap();
+    end(&d, lint, &[("clippy", true)]);
+    end(
+        &d,
+        test,
+        &[("prepare", true), ("check", false), ("report", true)],
+    );
+    let (run, attempt) = (run.to_string(), test.1.to_string());
+
+    let out = cli(&d, &["log", "show", &run]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(stdout(&out), "case 1\ncase 2 broke\n");
+    let said = stderr(&out);
+    assert!(
+        said.contains("job test, step check, which failed"),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!("sentinel log show {attempt}")),
+        "{said}"
+    );
+    let out = cli(&d, &["log", "show", &attempt, "--failed"]);
+    assert_eq!(stdout(&out), "case 1\ncase 2 broke\n");
+    let out = cli(&d, &["log", "show", &attempt]);
+    assert_eq!(stdout(&out), "ready\ncase 1\ncase 2 broke\nsent\n");
+    for step in ["report", "2"] {
+        let out = cli(&d, &["log", "show", &run, "--job", "test", "--step", step]);
+        assert_eq!(stdout(&out), "sent\n", "{}", stderr(&out));
+    }
+    let out = cli(&d, &["log", "show", &attempt, "--step", "chekc"]);
+    assert_eq!(code(&out), 2);
+    assert!(
+        stderr(&out).contains("prepare, check, report"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = cli(&d, &["log", "show", &run, "--all"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "\n===== test: failed =====\nready\ncase 1\ncase 2 broke\nsent\n\n===== lint: passed =====\nno warnings\n"
+    );
+    let out = cli(&d, &["log", "show", &run, "--all", "--output", "ndjson"]);
+    let first: Value = serde_json::from_str(stdout(&out).lines().next().unwrap()).unwrap();
+    assert_eq!(
+        (&first["job"], &first["text"]),
+        (&json!("test"), &json!("ready\n"))
+    );
+    assert_eq!(first["attempt"], json!(attempt));
+
+    let out = cli(&d, &["log", "show", &attempt, "--step", "check", "--times"]);
+    let lines = stdout(&out);
+    assert_eq!(lines.lines().count(), 2, "{lines}");
+    for (line, text) in lines.lines().zip(["case 1", "case 2 broke"]) {
+        let (time, rest) = line.split_once(' ').unwrap();
+        assert_eq!((time.len(), rest), (9, text), "{line}");
+        assert!(time.ends_with('Z'), "{line}");
+    }
+}
+
+/// The controller answers at once for a step that is over, so whoever went on asking would never stop.
+#[test]
+fn log_show_follows_one_step_to_its_end_and_waits_for_a_job_that_has_not_started() {
+    let d = deployment();
+    let (run, jobs) = dispatch_pipeline(&d, TWO_JOBS);
+    let id = run.to_string();
+    let out = cli(&d, &["log", "show", &id]);
+    assert_eq!(code(&out), 2);
+    assert!(stderr(&out).contains("--follow"), "{}", stderr(&out));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sentinel"))
+        .env("SENTINEL_TOKEN", &d.token)
+        .env("SENTINEL_SERVER", &d.base)
+        .env_remove("SENTINEL_PROFILE")
+        .env("SENTINEL_CONFIG_DIR", d.dir.path().join("no-profiles"))
+        .args([
+            "log", "show", &id, "--job", "test", "--step", "check", "--follow",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_millis(300));
+    assert!(child.try_wait().unwrap().is_none(), "it waits");
+    let (_, attempt, _) = lease(&d, jobs[1]);
+    write_log(
+        &d,
+        run,
+        jobs[1],
+        attempt,
+        &[(0, "ready\n"), (1, "case 1\n"), (2, "sending\n")],
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("it goes on after the end of the step");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(stdout(&out), "case 1\n", "{}", stderr(&out));
+    assert!(!stderr(&out).contains("incomplete"), "{}", stderr(&out));
 }
 
 /// A cut inside a frame resumes before it, so that frame's later matches are not skipped.

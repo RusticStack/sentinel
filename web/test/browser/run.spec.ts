@@ -47,7 +47,7 @@ test("a failed run opens at its error: the job, the step and the line", async ({
   await expect(why.getByText("crates/intake/src/delivery.rs:214")).toBeVisible();
   await expect(why.getByRole("button")).toHaveText(["Copy", "Copy for an agent"]);
   await expect(log(page).getByText(REASON)).toBeInViewport();
-  await expect(log(page).getByRole("button", { name: /unit tests/ })).toHaveAttribute("aria-expanded", "true");
+  await expect(log(page).getByRole("button", { name: /unit tests/, expanded: true })).toHaveAttribute("aria-expanded", "true");
 });
 
 test("the commit, the branch and the pull request lead to where the source is", async ({ page }) => {
@@ -75,6 +75,15 @@ test("the summary holds what there is about the run as a whole", async ({ page }
   const written = page.getByRole("region", { name: "Written by the jobs" });
   await expect(written.getByRole("row", { name: "intake 140 1" })).toBeVisible();
   await expect(written.getByRole("link", { name: "Full report" })).toHaveAttribute("rel", /noopener/);
+});
+
+test("beside the jobs only the summary scrolls, and not the page around it", async ({ page, fake }) => {
+  await fake("ugly", { workers: 1 });
+  await page.goto(`/runs/${UGLY.uneven}/summary`);
+  const section = page.getByRole("region", { name: "Also on GitHub" });
+  await section.scrollIntoViewIfNeeded();
+  await expect(section).toBeInViewport();
+  await expect(page.getByRole("heading", { level: 1 })).toBeInViewport({ ratio: 1 });
 });
 
 test("what a run opens at follows from its state", async ({ page, fake }) => {
@@ -326,7 +335,7 @@ test("a failure that nobody recognised is named by its line of the log", async (
   await expect(page.getByRole("heading", { name: /Stopped after its limit of 10 min/ })).toBeVisible();
   await page.goto(`/runs/${UGLY.workerLost}`);
   await expect(page.getByRole("heading", { name: "The worker failed, not your change." })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Copy" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Copy", exact: true })).toHaveCount(0);
 });
 
 test("a job that could not begin says what is missing and who can add it", async ({ page, fake }) => {
@@ -509,7 +518,7 @@ test("an allowed failure says how it ended", async ({ page, fake }) => {
   await fake("settle", { run: FAILED, jobs: { test: "allowed_failure", "deploy-to-staging-environment": "passed" }, state: "allowed_failure", how: "out_of_memory" });
   await page.goto(`/runs/${FAILED}`);
   await expect(page.getByRole("region", { name: "test", exact: true }).getByText("Out of memory, allowed").first()).toBeVisible();
-  await expect(log(page).getByRole("button", { name: /unit tests/ })).toContainText("Out of memory, allowed");
+  await expect(log(page).getByRole("button", { name: /unit tests/, expanded: true })).toContainText("Out of memory, allowed");
 });
 
 test("a job without the artifact it had to make names it and where it was looked for", async ({ page, fake }) => {
