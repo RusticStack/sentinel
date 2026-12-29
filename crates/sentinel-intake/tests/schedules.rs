@@ -122,16 +122,20 @@ impl Lister for Tips {
         panic!("a schedule asks for one ref, never a listing")
     }
 
-    fn tip(
-        &self,
-        request: &TipRequest<'_>,
-    ) -> Result<Option<sentinel_git::RefTip>, sentinel_git::Error> {
+    fn tip(&self, request: &TipRequest<'_>) -> Result<sentinel_git::Asked, sentinel_git::Error> {
         assert_eq!(request.ref_name, MAIN);
-        Ok(Some(sentinel_git::RefTip {
-            name: request.ref_name.to_owned(),
-            oid: self.0.lock().unwrap().clone(),
-            peeled: None,
-        }))
+        Ok(sentinel_git::Asked {
+            tip: Some(sentinel_git::RefTip {
+                name: request.ref_name.to_owned(),
+                oid: self.0.lock().unwrap().clone(),
+                peeled: None,
+            }),
+            default: Some("trunk".into()),
+        })
+    }
+
+    fn head(&self, _: &ListRequest<'_>) -> Result<Option<String>, sentinel_git::Error> {
+        panic!("the ref's answer has it")
     }
 }
 
@@ -309,6 +313,10 @@ fn each_occurrence_pins_the_commit_its_ref_held_then() {
     else {
         panic!("the first occurrence dispatches");
     };
+    let named = f
+        .store
+        .read(|c| sentinel_store::forge_repos::default_branch(c, f.repo));
+    assert_eq!(named.unwrap().as_deref(), Some("trunk"));
     // The first run finishes, so the schedule's default skip policy has nothing to stand aside for.
     cancel(&f, run);
 
@@ -517,14 +525,15 @@ impl Lister for Outage {
         self.1.refs(request)
     }
 
-    fn tip(
-        &self,
-        request: &TipRequest<'_>,
-    ) -> Result<Option<sentinel_git::RefTip>, sentinel_git::Error> {
+    fn tip(&self, request: &TipRequest<'_>) -> Result<sentinel_git::Asked, sentinel_git::Error> {
         if self.0.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(sentinel_git::Error::Timeout("git ls-remote"));
         }
         self.1.tip(request)
+    }
+
+    fn head(&self, request: &ListRequest<'_>) -> Result<Option<String>, sentinel_git::Error> {
+        self.1.head(request)
     }
 }
 

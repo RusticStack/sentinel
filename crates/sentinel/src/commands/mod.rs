@@ -179,14 +179,32 @@ pub struct LogArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum LogCommand {
-    /// An attempt's log; --follow waits until it is complete
+    /// The log of a run's job or of an attempt
+    ///
+    /// Of a run it is the job somebody comes for: the first that failed, and of that only the step that failed; while
+    /// the run goes on, the job that has run the longest.
     Show {
-        attempt: String,
+        /// A run or an attempt
+        #[arg(value_name = "RUN|ATTEMPT")]
+        target: String,
+        /// This job of the run
+        #[arg(long, value_name = "NAME")]
+        job: Option<String>,
+        /// The logs of all jobs of the run, those that failed first
+        #[arg(long, conflicts_with_all = ["job", "step", "failed", "follow"])]
+        all: bool,
+        /// Wait for what comes until the log is complete, and for a job that has not started
         #[arg(long)]
         follow: bool,
-        /// Only this step's frames
+        /// Only this step, by its id or its place from 0
+        #[arg(long, value_name = "STEP")]
+        step: Option<String>,
+        /// Only the step that failed
+        #[arg(long, conflicts_with_all = ["step", "follow"])]
+        failed: bool,
+        /// The time of day in UTC before each line
         #[arg(long)]
-        step: Option<u32>,
+        times: bool,
     },
     /// Find a literal string in an attempt's log
     Search {
@@ -577,10 +595,26 @@ pub fn run(invocation: Invocation) -> Result<(), client::Error> {
             let (client, output) = connect(&args.client)?;
             match args.command {
                 LogCommand::Show {
-                    attempt,
+                    target,
+                    job,
+                    all,
                     follow,
                     step,
-                } => logs::show(&client, output, &attempt, follow, step),
+                    failed,
+                    times,
+                } => logs::show(
+                    &client,
+                    output,
+                    &logs::Show {
+                        target: &target,
+                        job: job.as_deref(),
+                        all,
+                        follow,
+                        step: step.as_deref(),
+                        failed,
+                        times,
+                    },
+                ),
                 LogCommand::Search {
                     attempt,
                     text,

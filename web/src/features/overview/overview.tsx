@@ -65,6 +65,7 @@ export function Overview({ initial, about, at: first, mayRun }: { initial: Work;
     { what: "the queue", part: work.queue?.find(({ ok }) => !ok) },
   ].flatMap(({ what, part }) => (part && !part.ok ? [{ what, fault: part.error }] : []));
   const { total = 0, standing = null } = repositories?.ok ? repositories.value : {};
+  const known = standing?.unnamed ? "that is known " : "";
   const said = new Set([...looked.map(({ key }) => key), ...shown.map(({ id }) => id), ...asking]);
   const mine = work.mine?.ok ? work.mine.value.runs.filter(({ id }) => !said.has(id)).slice(0, MOST_MINE) : [];
 
@@ -106,7 +107,7 @@ export function Overview({ initial, about, at: first, mayRun }: { initial: Work;
             {unseen && all ? (
               <li className="border-b px-(--gutter) py-2 pl-[calc(var(--gutter)+28px)] text-xs text-muted-foreground">
                 <Link href={ALL_REPOSITORIES} className="hover:text-foreground hover:underline">
-                  All {standing!.failing.toLocaleString("en")} repositories whose default branch fails
+                  All {standing!.failing.toLocaleString("en")} failing repositories
                 </Link>
               </li>
             ) : null}
@@ -133,7 +134,7 @@ export function Overview({ initial, about, at: first, mayRun }: { initial: Work;
         {!looked.length && !shown.length && !missing.length ? (
           <div className="px-(--gutter) py-6 text-muted-foreground">
             <p>
-              {standing?.unread ? `Of the ${(total - standing.unread).toLocaleString("en")} repositories used last, no default branch is failing` : "No default branch is failing"}, and nothing of yours is. Nothing runs at the moment.
+              {standing?.unread ? `Of the ${(total - standing.unread).toLocaleString("en")} repositories used last, no default branch ${known}is failing` : `No default branch ${known}is failing`}, and nothing of yours is. Nothing runs at the moment.
             </p>
             <Link href={runsHref()} className={buttonVariants({ size: "sm", className: "mt-3" })}>
               See the last runs

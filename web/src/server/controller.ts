@@ -16,11 +16,19 @@ const AT_ONCE = 16;
 
 const slot = shares(AT_ONCE);
 
-/** `forward` names the header that tells the receiver which browser this is for. */
-async function send<T>(url: string, forward: string | undefined): Promise<Loaded<T>> {
+interface Caller {
+  session: string | undefined;
+  address: string | null | undefined;
+}
+
+async function caller(): Promise<Caller> {
   const [jar, incoming] = await Promise.all([cookies(), headers()]);
-  const session = jar.get(SESSION)?.value;
-  const address = forward && clientAddress(incoming);
+  return { session: jar.get(SESSION)?.value, address: clientAddress(incoming) };
+}
+
+/** `forward` names the header that tells the receiver which browser this is for. */
+async function send<T>(url: string, forward: string | undefined, by?: Caller): Promise<Loaded<T>> {
+  const { session, address } = by ?? (await caller());
   try {
     return await slot(session ?? "", async () => {
       // Not `AbortSignal.timeout`: its timer runs on after the answer, and holds the whole page render until it ends.
@@ -35,7 +43,7 @@ async function send<T>(url: string, forward: string | undefined): Promise<Loaded
           headers: {
             accept: "application/json",
             ...(session ? { cookie: `${SESSION}=${session}` } : null),
-            ...(address ? { [forward]: address } : null),
+            ...(forward && address ? { [forward]: address } : null),
           },
         });
         return response.ok ? loaded((await response.json()) as T) : { ok: false, error: await faultOf(response) };
@@ -50,6 +58,12 @@ async function send<T>(url: string, forward: string | undefined): Promise<Loaded
 
 /** One read of the controller's API with the caller's session. */
 export const read = <T>(path: string) => send<T>(CONTROLLER + path, "x-forwarded-for");
+
+/** `read` for an answer that is still being written: by then Next.js no longer knows whose request it is. */
+export async function reader(): Promise<typeof read> {
+  const by = await caller();
+  return (path) => send(CONTROLLER + path, "x-forwarded-for", by);
+}
 
 /** One read of an aggregate route of this same server. */
 export function readAggregate<T>(path: string): Promise<Loaded<T>> {

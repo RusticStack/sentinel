@@ -96,7 +96,7 @@ async function Repositories({ slug }: { slug: string }) {
     return total ? (
       <>
         {total.toLocaleString("en")}
-        {failing ? <>, <span className="text-fail">{failing} failing on the default branch</span></> : null}
+        {failing ? <>, <span className="text-fail">{failing} failing</span></> : null}
         {late ? <>, <Warn>{late} behind on GitHub</Warn></> : null}
       </>
     ) : (

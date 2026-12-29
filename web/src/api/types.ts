@@ -609,12 +609,14 @@ export interface RunHistogram {
 export interface RepositorySummary {
   id: string;
   repository: Place;
-  /** Null until GitHub has named it; the row is then about every run of the repository. */
+  /** Null while nobody knows it; the row is then about every run of the repository. */
   branch: string | null;
   /** The pipeline that `usual_ms`, `days` and `change_ms` are about. */
   pipeline: string | null;
-  /** Of the newest commit with a verdict; null when none has one. */
+  /** Of the newest commit with a verdict; null when none has one. Without a `branch` it is only ever a failure. */
   state: Outcome | null;
+  /** Only without a `branch`: the one that `state` is of, or else the one with the newest verdict. */
+  instead: { branch: string; state: Outcome } | null;
   last_run_ms: number | null;
   usual_ms: number | null;
   /** The last 60 finished runs, oldest first. */
@@ -659,8 +661,11 @@ export interface RepositoriesSummary {
 
 /** How many default branches are in which state. */
 export interface Standings {
+  /** With those whose default branch is not known and that have another one failing. */
   failing: number;
   not_failing: number;
+  /** Their default branch is not known, and no branch is seen failing. */
+  unnamed: number;
   /** Without a finished run. */
   none: number;
   /** Behind the 2,000 last used, which are not looked at. */

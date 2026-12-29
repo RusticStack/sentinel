@@ -44,13 +44,16 @@ pub struct Summary {
     pub repo: RepoId,
     pub tenant: String,
     pub name: String,
-    /// The default branch, which everything below is about, or `None` when no webhook has named it: then it is about
-    /// every run of the repository.
+    /// The default branch, which everything below is about, or `None` while nobody has named it: then the results and
+    /// lengths are those of every run, and `instead` says what `state` cannot.
     pub branch: Option<String>,
     /// The newest run of any branch.
     pub last_run: Option<UnixMillis>,
-    /// How the newest commit whose runs have ended stands.
+    /// How the newest commit whose runs have ended stands. Without a `branch` only ever a failure: that some branch
+    /// passed says nothing of the repository.
     pub state: Option<RunState>,
+    /// Only without a `branch`: the one that `state` is of, or else the one with the newest verdict.
+    pub instead: Option<Instead>,
     /// The pipeline most of the results belong to; the lengths are its.
     pub pipeline: Option<String>,
     pub usual_ms: Option<i64>,
@@ -62,6 +65,13 @@ pub struct Summary {
     pub change_ms: Option<i64>,
     /// What came within [`UNSTARTED_MS`] and could not become a run.
     pub unstarted: Option<Unstarted>,
+}
+
+/// How one branch of a repository stands whose default branch nobody has named.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Instead {
+    pub branch: String,
+    pub state: RunState,
 }
 
 /// A push or pull request without a run: it failed, or waits for somebody else's server. No list of runs can show it.
@@ -166,13 +176,22 @@ const REPO_NEWEST_SQL: &str = repo_runs!(
     "r.source_sha, r.pipeline, r.state, CASE r.held WHEN 0 THEN r.finished_ms - COALESCE(r.rerun_ms, r.created_ms) END, r.rerun_ms IS NULL",
     "ORDER BY r.created_ms DESC, r.id DESC LIMIT ?4"
 );
+/// The branches of the newest runs.
+const RECENT_BRANCHES_SQL: &str = "SELECT p.ref_name, recent.created_ms FROM (
+       SELECT id, created_ms FROM runs INDEXED BY runs_by_repo
+       WHERE tenant_id = ?1 AND repo_id = ?2 ORDER BY created_ms DESC, id DESC LIMIT ?3) recent
+     CROSS JOIN run_provenance p ON p.run_id = recent.id
+     WHERE p.ref_name IS NOT NULL AND p.trigger NOT IN ('pull_request', 'merge_group')
+     ORDER BY recent.created_ms DESC, recent.id DESC";
+/// Newest runs looked through for them, and how many of them are judged.
+const RECENT_RUNS: i64 = 400;
+const RECENT_BRANCHES: usize = 32;
+/// How long a branch that is not run again goes on speaking for a repository without a known default branch.
+const RECENT_MS: i64 = 7 * DAY_MS;
 const BRANCH_COMMIT_SQL: &str = "SELECT r.pipeline, r.state FROM runs r INDEXED BY runs_by_sha
      CROSS JOIN run_provenance p ON p.run_id = r.id
      WHERE r.tenant_id = ?1 AND r.repo_id = ?2 AND r.source_sha = ?5 AND p.ref_name = ?3
        AND p.trigger NOT IN ('pull_request', 'merge_group')
-     ORDER BY r.created_ms DESC, r.id DESC LIMIT ?4";
-const REPO_COMMIT_SQL: &str = "SELECT r.pipeline, r.state FROM runs r INDEXED BY runs_by_sha
-     WHERE r.tenant_id = ?1 AND r.repo_id = ?2 AND r.source_sha = ?5 AND ?3 IS NULL
      ORDER BY r.created_ms DESC, r.id DESC LIMIT ?4";
 const BRANCH_DAY_SQL: &str = branch_runs!(
     "r.pipeline, r.state, CASE r.held WHEN 0 THEN r.finished_ms - r.created_ms END, r.rerun_ms IS NULL",
@@ -195,6 +214,8 @@ struct Newest {
 pub enum Standing {
     Failing,
     NotFailing,
+    /// Nobody has named its default branch, and none of its branches is known to fail.
+    Unnamed,
     /// Nothing has a verdict yet.
     None,
     /// Beyond the `STANDINGS` that were looked at.
@@ -202,22 +223,36 @@ pub enum Standing {
 }
 
 impl Standing {
-    pub const ALL: [Standing; 4] = [
+    pub const ALL: [Standing; 5] = [
         Standing::Failing,
         Standing::NotFailing,
+        Standing::Unnamed,
         Standing::None,
         Standing::Unread,
     ];
 
-    fn of(state: Option<RunState>) -> Standing {
-        match state {
-            Some(RunState::Terminal(
-                Outcome::Failed | Outcome::TimedOut | Outcome::InfraFailed,
-            )) => Standing::Failing,
+    fn of(found: &Stands) -> Standing {
+        match found.state {
+            Some(state) if fails(state) => Standing::Failing,
             Some(_) => Standing::NotFailing,
+            None if found.instead.is_some() => Standing::Unnamed,
             None => Standing::None,
         }
     }
+}
+
+const fn fails(state: RunState) -> bool {
+    matches!(
+        state,
+        RunState::Terminal(Outcome::Failed | Outcome::TimedOut | Outcome::InfraFailed)
+    )
+}
+
+/// How a repository stands, as `Summary` says it.
+#[derive(Clone, Debug, Default)]
+struct Stands {
+    state: Option<RunState>,
+    instead: Option<Instead>,
 }
 
 /// Where a list goes on: behind this repository.
@@ -260,7 +295,7 @@ impl Asked<'_> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
     /// By `Standing`.
-    pub standing: [u32; 4],
+    pub standing: [u32; 5],
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -280,8 +315,8 @@ struct Listed {
     name: String,
     branch: Option<String>,
     last_ms: i64,
-    /// How the branch stands, once that was read.
-    stands: Option<Option<RunState>>,
+    /// How it stands, once that was read.
+    stands: Option<Stands>,
 }
 
 fn listed(r: &rusqlite::Row<'_>) -> Result<Listed> {
@@ -311,7 +346,7 @@ pub fn summary(
     }
     let search = asked.search.to_ascii_lowercase();
     let mut page = if asked.by_standing {
-        by_standing(conn, principal, &asked, &search)?
+        by_standing(conn, principal, &asked, &search, now)?
     } else {
         by_newest(conn, principal, &asked, &search)?
     };
@@ -377,6 +412,7 @@ fn by_standing(
     principal: Principal,
     asked: &Asked<'_>,
     search: &str,
+    now: UnixMillis,
 ) -> Result<Found> {
     let mut stmt = conn.prepare_cached(ALL_REPOS_SQL)?;
     let mut rows = stmt.query(params![
@@ -397,9 +433,7 @@ fn by_standing(
             Standing::Unread
         } else {
             read += 1;
-            let state = standing(conn, repo.tenant, repo.repo, repo.branch.as_deref())?;
-            repo.stands = Some(state);
-            Standing::of(state)
+            Standing::of(repo.stands.insert(stands(conn, &repo, now)?))
         };
         match organizations.get_mut(&repo.slug) {
             Some(counts) => counts.standing[is as usize] += 1,
@@ -432,11 +466,11 @@ fn by_standing(
     Ok((out, total, Some((found, organizations))))
 }
 
-fn summarize(conn: &Connection, of: Listed, now: UnixMillis, brief: bool) -> Result<Summary> {
+fn summarize(conn: &Connection, mut of: Listed, now: UnixMillis, brief: bool) -> Result<Summary> {
     let today = now.0.div_euclid(DAY_MS);
-    let state = match of.stands {
-        Some(state) => state,
-        None => standing(conn, of.tenant, of.repo, of.branch.as_deref())?,
+    let Stands { state, instead } = match of.stands.take() {
+        Some(stands) => stands,
+        None => stands(conn, &of, now)?,
     };
     let runs = newest(conn, of.tenant, of.repo, of.branch.as_deref())?;
     let pipeline = main_pipeline(&runs);
@@ -472,6 +506,7 @@ fn summarize(conn: &Connection, of: Listed, now: UnixMillis, brief: bool) -> Res
         branch: of.branch,
         last_run: (of.last_ms >= 0).then_some(UnixMillis(of.last_ms)),
         state,
+        instead,
         usual_ms: usual::median(&mut lengths),
         pipeline: pipeline.flatten(),
         results,
@@ -558,21 +593,67 @@ fn main_pipeline(runs: &[Newest]) -> Option<Option<String>> {
         .map(|(name, _)| name.clone())
 }
 
+fn stands(conn: &Connection, of: &Listed, now: UnixMillis) -> Result<Stands> {
+    let Some(branch) = &of.branch else {
+        return unnamed(conn, of.tenant, of.repo, now);
+    };
+    let ref_name = format!("refs/heads/{branch}");
+    Ok(Stands {
+        state: standing(conn, of.tenant, of.repo, &ref_name)?,
+        instead: None,
+    })
+}
+
+/// Without a default branch to go by, one that fails counts for the repository, and one that passed only for itself: it
+/// may stand beside the one that people build from and that broke.
+fn unnamed(conn: &Connection, tenant: TenantId, repo: RepoId, now: UnixMillis) -> Result<Stands> {
+    let mut stmt = conn.prepare_cached(RECENT_BRANCHES_SQL)?;
+    let mut runs = stmt.query(params![tenant.as_bytes(), repo.as_bytes(), RECENT_RUNS])?;
+    let mut seen: Vec<String> = Vec::new();
+    let mut newest = None;
+    while let Some(r) = runs.next()? {
+        let ref_name: String = r.get(0)?;
+        let recent = r.get::<_, i64>(1)? > now.0 - RECENT_MS;
+        if seen.len() == RECENT_BRANCHES || (newest.is_some() && !recent) {
+            break;
+        }
+        let Some(branch) = ref_name.strip_prefix("refs/heads/") else {
+            continue;
+        };
+        if seen.contains(&ref_name) {
+            continue;
+        }
+        if let Some(state) = standing(conn, tenant, repo, &ref_name)? {
+            let found = Instead {
+                branch: branch.to_owned(),
+                state,
+            };
+            if fails(state) {
+                return Ok(Stands {
+                    state: Some(state),
+                    instead: Some(found),
+                });
+            }
+            newest.get_or_insert(found);
+        }
+        seen.push(ref_name);
+    }
+    Ok(Stands {
+        state: None,
+        instead: newest,
+    })
+}
+
 /// How the branch stands: the newest commit that has a verdict. Asked for every repository of a reader at once, so it
 /// reads no further than that commit.
 fn standing(
     conn: &Connection,
     tenant: TenantId,
     repo: RepoId,
-    branch: Option<&str>,
+    ref_name: &str,
 ) -> Result<Option<RunState>> {
-    let ref_name = branch.map(|branch| format!("refs/heads/{branch}"));
-    let (newest, of_commit) = match branch {
-        Some(_) => (BRANCH_NEWEST_SQL, BRANCH_COMMIT_SQL),
-        None => (REPO_NEWEST_SQL, REPO_COMMIT_SQL),
-    };
-    let mut newest = conn.prepare_cached(newest)?;
-    let mut of_commit = conn.prepare_cached(of_commit)?;
+    let mut newest = conn.prepare_cached(BRANCH_NEWEST_SQL)?;
+    let mut of_commit = conn.prepare_cached(BRANCH_COMMIT_SQL)?;
     let mut runs = newest.query(params![
         tenant.as_bytes(),
         repo.as_bytes(),

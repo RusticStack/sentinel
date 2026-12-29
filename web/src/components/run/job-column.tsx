@@ -22,7 +22,7 @@ export function JobColumn({ run, job, onNear }: { run: Run; /** The one that is 
   const [turned, setTurned] = useState<Record<string, boolean>>({});
   const row = (entry: Entry, cell: boolean) => <Row key={entry.job.id} run={run.id} entry={entry} cell={cell} current={entry.job.id === job?.id} onNear={onNear} />;
   return (
-    <nav aria-label="Jobs of this run" className="w-66 shrink-0 overflow-y-auto border-r py-2 max-md:hidden">
+    <nav aria-label="Jobs of this run" className="relative w-66 shrink-0 overflow-y-auto border-r py-2 max-md:hidden">
       <Link href={summaryHref(run.id)} aria-current={job ? undefined : "page"} className={cn(ROW, "mb-1 pl-(--gutter)")}>
         <ChartNoAxesColumnIcon className="size-3.5 shrink-0 text-muted-foreground" />
         Summary
