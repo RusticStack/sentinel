@@ -11,7 +11,7 @@ export default async function SpeedPage({ searchParams }: PageProps<"/history">)
   const where = repositoryOf(raw);
   return (
     <HistoryFrame view="speed" repo={where?.repo ?? null} reading="Reading the runs">
-      {where ? <Speed where={where} runs={windowOf(raw, "runs", WINDOWS, "100")} job={textOf(raw, "job", 128)} pipeline={typeof raw.pipeline === "string" ? raw.pipeline : null} /> : <Repositories />}
+      {() => (where ? Speed({ where, runs: windowOf(raw, "runs", WINDOWS, "100"), job: textOf(raw, "job", 128), pipeline: typeof raw.pipeline === "string" ? raw.pipeline : null }) : Repositories())}
     </HistoryFrame>
   );
 }

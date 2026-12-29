@@ -1,5 +1,5 @@
 import type { Route } from "next";
-import { type ReactNode, Suspense } from "react";
+import type { ReactNode } from "react";
 import type { Work } from "@/api/aggregate";
 import type { Installations, PipelineState } from "@/api/sources";
 import type { GithubApp, Tenant } from "@/api/types";
@@ -16,6 +16,7 @@ import { read } from "@/server/controller";
 import { repositoryPath, tenantPath } from "@/server/organizations";
 import { capital, inWords } from "@/lib/in-words";
 import { machinesOf } from "./needs";
+import { Soon } from "@/server/soon";
 
 type Place = { say: string; href: Route };
 interface Step {
@@ -52,9 +53,7 @@ export async function FirstSteps({ work, tenants, platform, at }: { work: Work; 
           <Row key={step.title} step={step} number={i + 1} next={i === next} />
         ))}
         {next < 0 && repositories.length ? (
-          <Suspense fallback={<Row step={{ ...PUSH, says: "Reading the default branch…", act: null }} number={3} next />}>
-            <Pipeline repositories={repositories} tenants={tenants} />
-          </Suspense>
+          <Soon fallback={<Row step={{ ...PUSH, says: "Reading the default branch…", act: null }} number={3} next />}>{() => Pipeline({ repositories, tenants })}</Soon>
         ) : (
           <Row step={{ ...PUSH, says: "The file .sentinel.yml in the repository says what to run. Sentinel offers one that fits, and its push starts the first run.", act: null }} number={3} next={false} />
         )}

@@ -14,7 +14,9 @@ const PATIENCE_MS = 250;
 
 export async function late<T>(reading: Promise<T>): Promise<Late<T>> {
   let timer: ReturnType<typeof setTimeout>;
-  const patience = new Promise<null>((resolve) => (timer = setTimeout(resolve, PATIENCE_MS, null)));
+  // Not null: what was read in time can be that nothing is there.
+  const over = Symbol();
+  const patience = new Promise<typeof over>((resolve) => (timer = setTimeout(resolve, PATIENCE_MS, over)));
   const now = await Promise.race([reading, patience]).finally(() => clearTimeout(timer));
-  return now === null ? { now, later: reading } : { now, later: null };
+  return now === over ? { now: null, later: reading } : { now, later: null };
 }

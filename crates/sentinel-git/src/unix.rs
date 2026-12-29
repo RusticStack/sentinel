@@ -917,6 +917,65 @@ pub fn overview(
     }))
 }
 
+/// Every branch of the remote and which one is the default, in one round trip. A name that Git allows and no run could carry
+/// is left out.
+pub fn branches(
+    work: &Path,
+    remote: &str,
+    access: Option<&Access>,
+    timeout: Duration,
+) -> Result<crate::Branches> {
+    let deadline = Instant::now() + timeout;
+    if remote.starts_with('-') {
+        return Err(Error::Preparation("repository looks like an option".into()));
+    }
+    if let Some(access) = access
+        && (!access.validate(UnixMillis::now().0) || access.binding.remote != remote)
+    {
+        return Err(Error::Preparation("source access refused".into()));
+    }
+    let private = access.map(|a| Private::install(work, a)).transpose()?;
+    let secrets = private.as_ref().map(|p| p.secrets()).unwrap_or_default();
+    let mut ask = git(work);
+    transport(&mut ask, remote, None, private.as_ref());
+    ask.args([
+        "ls-remote",
+        "--symref",
+        "--",
+        given(remote),
+        "HEAD",
+        "refs/heads/*",
+    ]);
+    let output = run_capped(ask, deadline, "git ls-remote", Some(MAX_BRANCH_BYTES))?;
+    drop(private);
+    if !output.success() {
+        return Err(remote_failure(&output, "git ls-remote", &secrets));
+    }
+    let mut found = crate::Branches::default();
+    for line in output.stdout.split(|&b| b == b'\n') {
+        let Some((value, name)) = std::str::from_utf8(line)
+            .ok()
+            .and_then(|line| line.split_once('\t'))
+        else {
+            continue;
+        };
+        if name == "HEAD" {
+            if let Some(branch) = value.strip_prefix("ref: refs/heads/") {
+                found.default = Some(branch.to_owned());
+            }
+        } else if let Some(branch) = name.strip_prefix("refs/heads/")
+            && advertised(name)
+            && valid_sha(value)
+        {
+            found.tips.push((branch.to_owned(), value.to_owned()));
+        }
+    }
+    Ok(found)
+}
+
+/// About a hundred thousand branches.
+const MAX_BRANCH_BYTES: usize = 8 << 20;
+
 /// The files that differ between `base` and `commit`, which `file_at` or `file_at_merge` left in `work`: both names of a
 /// moved one, and in no particular order. Without a `base`, against the first parent, which for a merge GitHub made is the
 /// tip of the branch it goes into. More than `max_files` is an error, and so is a name that is not UTF-8.

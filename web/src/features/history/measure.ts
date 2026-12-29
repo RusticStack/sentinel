@@ -132,11 +132,11 @@ export function causeOf(turn: Turn, jobs: JobSpeed[], runs: RunSummary[]): Turn 
   return near.sort((a, b) => Math.abs(b.by) - Math.abs(a.by))[0] ?? turn;
 }
 
-/** From its queue to its last job, of each run that passed. */
-export const passedOf = (runs: RunSummary[]): Point[] =>
+/** From its queue to its last job, of each run that got through: a failure that is allowed stops no other job, and the controller's usual time counts those runs too. */
+export const lengthsOf = (runs: RunSummary[]): Point[] =>
   runs.flatMap((run) => {
     const ms = tookOf(run);
-    return run.state === "passed" && ms !== null ? [{ run, ms }] : [];
+    return (run.state === "passed" || run.state === "allowed_failure") && ms !== null ? [{ run, ms }] : [];
   });
 
 export interface Waits {
@@ -201,8 +201,8 @@ export type Standing =
   | { is: "proposed"; pulls: number[] };
 
 const jobIn = (run: RunSummary, name: string): JobShape | undefined => run.jobs?.find(([job]) => job === name);
-/** Runs that ended, passed or failed, and so say something about the code. */
-export const judgedOf = (runs: RunSummary[]) => runs.filter(({ state }) => state === "passed" || isFailure(state));
+/** Runs that ended by themselves, and so say something about the code. */
+export const judgedOf = (runs: RunSummary[]) => runs.filter(({ state }) => state === "passed" || state === "allowed_failure" || isFailure(state));
 
 /** Failed runs by what failed, most first. Equal failures are told by the controller, within one answer. */
 export function troublesOf(runs: RunSummary[], branchOf: (run: RunSummary) => string | null): Trouble[] {

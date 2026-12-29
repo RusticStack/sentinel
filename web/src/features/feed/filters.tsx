@@ -18,7 +18,7 @@ import { FilterButton } from "./filter-button";
 import type { Choice } from "./filter-list";
 import { knownRepositories } from "./repositories";
 
-const STATUS = { active: "Running or waiting", passed: "Passed", failed: "Failed", canceled: "Canceled", skipped: "Skipped" };
+const STATUS = { active: "Running or waiting", passed: "Passed", allowed_failure: "Failed, allowed", failed: "Failed", canceled: "Canceled", skipped: "Skipped" };
 const STATUSES: Choice[] = Object.entries(STATUS).map(([value, label]) => ({ value, label, mark: <StateGlyph state={value} /> }));
 const EVENTS: Choice[] = ["push", "pull_request", "merge_group", "tag", "schedule", "manual", "poll"].map((value) => ({ value, label: eventName(value) }));
 /** Stands for the reader among the authors. No author is called so: an author's name has no control characters. */
