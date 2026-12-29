@@ -4172,6 +4172,33 @@ fn secret_bindings_allowlists_and_revocation_are_served_over_http() {
     );
     let given = read("/api/v1/tenants/acme/secret-bindings?repo=app");
     assert_eq!(given["from_organization"], serde_json::json!([]));
+
+    let approval = |of: &str, body: &[u8]| {
+        let path = format!("/api/v1/tenants/acme/secrets/{of}");
+        call_bytes(&d, "PUT", &path, body, &auth, &[])
+    };
+    assert_eq!(listed["secrets"][0]["approval"], "none");
+    for (of, rule) in [
+        ("SHARED/approval", "not_author"),
+        ("OWN/approval?repo=app", "admins"),
+        ("OWN/approval?repo=app", "none"),
+    ] {
+        let (status, changed) = approval(of, format!(r#"{{"approval":"{rule}"}}"#).as_bytes());
+        assert_eq!(
+            (status, &changed["secret"]["approval"]),
+            (200, &rule.into())
+        );
+    }
+    let listed = read("/api/v1/tenants/acme/secrets");
+    assert_eq!(listed["secrets"][0]["approval"], "not_author");
+    assert_eq!(
+        approval("SHARED/approval", br#"{"approval":"members"}"#).0,
+        400
+    );
+    assert_eq!(
+        approval("NONE/approval", br#"{"approval":"admins"}"#).0,
+        404
+    );
 }
 
 #[test]

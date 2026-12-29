@@ -65,7 +65,7 @@ pub(crate) mod tests {
     /// a filled database of it.
     pub(crate) const FROZEN: &[&str] = &[
         "1d13af1f5c88d2164365f1e349e2a021395536852b5c7d294b68fd1133973b76",
-        "4e656e52a42c2f65360c2f5f7a8ee1e45182bb261da89eb36676f6944b54d21d",
+        "75343b631c9204c0776fc0cd44883e6651008db66ed62dd56125031e6b1ed6d8",
     ];
 
     fn hashes(migrations: &[&str]) -> Vec<String> {

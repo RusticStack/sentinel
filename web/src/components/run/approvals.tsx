@@ -54,7 +54,7 @@ function Asking({ run, job, approval, may, onRefuse }: { run: Run; job: Job; app
   const [busy, setBusy] = useState(false);
   async function approve() {
     setBusy(true);
-    const result = await post(`/api/v1/jobs/${job.id}/approve`);
+    const result = await post(`/api/v1/jobs/${job.id}/approve`, { asked_ms: approval.asked_ms });
     setBusy(false);
     if (result.ok) toast("done", `${job.name} goes on.`);
     else toast("failed", `${job.name} was not approved. ${explain(result.error)}`);
@@ -72,7 +72,7 @@ function Asking({ run, job, approval, may, onRefuse }: { run: Run; job: Job; app
             <Link href={jobHref(run.id, job.id)} className="text-foreground underline decoration-line-strong underline-offset-3 hover:decoration-current">
               {job.name}
             </Link>{" "}
-            waits until {who} approves it{approval.not_author ? ", other than who caused the run" : ""}.{approval.asked_ms === null ? null : <> Asked <Ago ms={approval.asked_ms} />.</>}
+            waits until {who} approves it{approval.not_author ? ", other than who caused the run" : ""}.{approval.author_unknown ? " A machine caused this run, so nobody can be told from its author. Start a new run by hand, which makes you its author, and somebody else can approve that one." : null}{approval.asked_ms === null ? null : <> Asked <Ago ms={approval.asked_ms} />.</>}
             {approval.expires_ms === null ? null : <span suppressHydrationWarning> Without an answer it is canceled on {exactly(approval.expires_ms, zone).replace(/:\d\d$/, "")}.</span>}
           </p>
         </div>
@@ -99,7 +99,7 @@ function Refuse({ job, onClose }: { job: Job; onClose: () => void }) {
       input.current?.focus();
       return "Say why, for whoever reads the run.";
     }
-    const result = await post(`/api/v1/jobs/${job.id}/refuse`, { reason });
+    const result = await post(`/api/v1/jobs/${job.id}/refuse`, { asked_ms: job.approval!.asked_ms, reason });
     if (!result.ok) return explain(result.error);
     toast("done", `${job.name} was refused.`);
     return null;

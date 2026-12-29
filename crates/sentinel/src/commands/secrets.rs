@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::{
     bounded,
     client::{self, Client, Error, Exit, Output},
-    commands::{SecretCommand, SecretRepoArgs, SecretScopeArgs, tenant},
+    commands::{SecretApproval, SecretCommand, SecretRepoArgs, SecretScopeArgs, tenant},
 };
 
 const MAX_LIST: usize = 10_000;
@@ -156,6 +156,9 @@ pub fn run(client: &Client, output: Output, command: SecretCommand) -> Result<()
         SecretCommand::Allow { name, target } => allow(client, output, &name, &target, true),
         SecretCommand::Deny { name, target } => allow(client, output, &name, &target, false),
         SecretCommand::Allowed { name, tenant } => allowed(client, output, &name, tenant),
+        SecretCommand::Approval { name, by, scope } => {
+            require_approval(client, output, &name, by, &scope)
+        }
         SecretCommand::RevokeVersion {
             name,
             scope,
@@ -685,6 +688,32 @@ fn allow(
     Ok(())
 }
 
+fn require_approval(
+    client: &Client,
+    output: Output,
+    name: &str,
+    by: SecretApproval,
+    scope: &SecretScopeArgs,
+) -> Result<(), Error> {
+    validate_name(name)?;
+    let (base, repo) = scope_path(client, scope)?;
+    let path = with_query(
+        &format!("{base}/{name}/approval"),
+        &[("repo", repo.as_deref())],
+    );
+    let (word, says) = match by {
+        SecretApproval::None => ("none", "goes to every job that is given it"),
+        SecretApproval::Admins => ("admins", "goes only to jobs an administrator approved"),
+        SecretApproval::NotAuthor => (
+            "not_author",
+            "goes only to jobs an administrator approved who did not cause the run",
+        ),
+    };
+    let answer = client.put(&path, &json!({ "approval": word }))?;
+    client::emit(output, &answer, || format!("{name} {says}\n"));
+    Ok(())
+}
+
 fn allowed(
     client: &Client,
     output: Output,
@@ -1087,9 +1116,10 @@ fn metadata_line(secret: &Value) -> String {
         "repo"
     };
     format!(
-        "{name} {scope} version={} active={} updated_ms={}",
+        "{name} {scope} version={} active={} approval={} updated_ms={}",
         secret["version"].as_u64().unwrap_or_default(),
         secret["active"].as_bool().unwrap_or(false),
+        secret["approval"].as_str().unwrap_or("none"),
         secret["updated_ms"].as_i64().unwrap_or_default(),
     )
 }

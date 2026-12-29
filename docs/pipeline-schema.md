@@ -132,6 +132,7 @@ Name an image as in Docker: `rust:1` is `docker.io/library/rust:1`, and no tag m
 - An answer is used for 60 seconds. If the registry is down or limits requests, the last answer of the past 24 hours counts. Without one, the event waits, for up to 6 hours: a registry that limits requests is asked again when it says, and one that says nothing after a minute. Then the pipelines that need the image fail with `image_unresolved`. Docker Hub limits each address, and an account by itself: a login in `registry_auth` counts apart from everybody else on the controller's address.
 - A private image needs `registry_auth`, a [secret](secrets.md) the job also lists under `secrets`. A run started with a [pipeline that was sent along](secrets.md#which-runs-get-secrets) can use public images only.
 - The same holds for the images of `services:`; a private one uses the job's `registry_auth`.
+- Images are looked up when the run is made, also those of a job that waits for an [approval](#approvals-approval), so its `registry_auth` is read before anybody answers. A login that is [only for approved jobs](secrets.md#only-for-jobs-that-somebody-approved) is not: name such images by their digest, or the pipeline fails with `image_unresolved`.
 - Registries are asked over HTTPS at public addresses. An internal registry has to be approved in the setting `source_destinations`, as `https://host[:port]` ([settings](configuration.md#settings)); otherwise name its images by digest.
 
 ## Services (`services:`)
@@ -400,12 +401,12 @@ deploy:
   steps: [{id: deploy, run: ./deploy.sh}]
 ```
 
-It asks when everything before it has ended and its `if` is true. Until somebody answers, it takes no worker and no lock, its secrets are not read, and other runs of its [concurrency group](#concurrency) go ahead.
+It asks when everything before it has ended and its `if` is true. Until somebody answers, it takes no worker and no lock, no secret is read for its steps, and other runs of its [concurrency group](#concurrency) go ahead.
 
 | | |
 |---|---|
 | Who may answer | `admins`: the administrators of the organization. `members`: everybody who may start and cancel runs of the repository. Always a person, never a service account |
-| With `not_author: true` | Not the person who pushed or started the run. For a run from GitHub that takes a Sentinel account with a linked GitHub account; without one Sentinel cannot tell, and refuses |
+| With `not_author: true` | Not the person who pushed or started the run ([who that is](#who-counts-as-the-author)) |
 | Approved | The job is queued |
 | Refused | It ends as canceled, with the reason. What needs it is skipped |
 | No answer within `timeout` | It ends as canceled |
@@ -413,11 +414,17 @@ It asks when everything before it has ended and its `if` is true. Until somebody
 
 A run that asked has no usual time and does not count for that of others: its length is that of the answer. Its jobs keep theirs.
 
-A rerun of the job asks again. When Sentinel itself runs the job again after a fault, it does not. `${{ matrix.NAME }}` works in `ask`, and each job of the matrix asks for itself.
+A rerun of the job asks again, and so does one of a job before it: the open question is withdrawn and asked anew once that has ended. An answer is for the question that was shown and for no later one. When Sentinel itself runs the job again after a [fault](#running-again-after-a-fault-repeatable), the answer stays: it is the same job at the same commit. `${{ matrix.NAME }}` works in `ask`, and each job of the matrix asks for itself.
 
 Answer on the page of the run, with [`sentinel run approve`](cli.md#runs-jobs-and-logs) or over the [API](api.md#runs-and-jobs). A pull request from a fork never runs, so it cannot ask either.
 
-An approval is part of the file, so whoever can push can also remove it. It protects against an accident, not against somebody with write access.
+An answer needs no fresh sign-in, and a personal token or an app that may start runs for somebody can answer for them. Give such a token only the access it needs.
+
+An approval is part of the file, so whoever can push can also remove it. To hold against that, keep what the job needs from it: a secret can be [given only to approved jobs](secrets.md#only-for-jobs-that-somebody-approved), and then a job without the approval fails before its first step. The question is text of the file too, so look at the commit before you answer.
+
+### Who counts as the author
+
+For `not_author`, whoever started a run by hand is its author, and for a run from GitHub the person whose push or pull request it is. Sentinel knows that person by the GitHub account linked to theirs, so only somebody whose link is older than the run can answer. An account linked later counts for later runs. A schedule has no author. A run that a service account started, an App's bot pushed or [polling](intake.md#ref-polling) found has one that Sentinel cannot name, so nobody can answer it. Start a new run by hand, whose author you then are, and somebody else answers, or leave `not_author` out.
 
 ## Concurrency
 

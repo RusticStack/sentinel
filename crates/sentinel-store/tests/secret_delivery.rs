@@ -2,20 +2,21 @@ use std::sync::Arc;
 
 use sentinel_auth::{sealed::Key, secret::Secret};
 use sentinel_core::{
-    DeliveryId, Event, Fence, RepoId, RunId, TenantId, UnixMillis, UserId, WorkerId,
+    DeliveryId, Event, FailureClass, Fence, JobId, JobState, Outcome, RepoId, RunId, TenantId,
+    UnixMillis, UserId, WorkerId,
     auth::{Namespace, Permissions, Principal, Role},
 };
 use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
 use sentinel_protocol::negotiate::{Arch, Capabilities, Negotiated, ProtocolVersion};
 use sentinel_store::{
-    Durability, Error, Store,
+    Durability, Error, Store, approvals,
     auth::{self, Authority, NamespaceKind, provisioning},
     dispatch::{self, Capacity},
     intake::Authentication,
     job_tokens,
     provenance::{self, Provenance},
     runs,
-    secrets::{self, Binding, Scope},
+    secrets::{self, Binding, Guard, Scope},
     tenancy::{self, PoolKind},
     workers::{self, Presentation},
 };
@@ -628,6 +629,280 @@ fn a_refused_delivery_is_explained_and_audited() {
     let audit = use_audit(&f, offer.attempt);
     assert!(!audit.is_empty());
     assert!(audit.iter().all(|(_, result)| result == "ok"), "{audit:?}");
+}
+
+fn guard(f: &Fixture, name: &'static str, guard: Guard) {
+    let (root, repo) = (f.root, f.repo);
+    f.store
+        .writer()
+        .write(move |tx| {
+            let root = Principal::new(root, Permissions::ALL, None, None);
+            secrets::require_approval(tx, root, Scope::Repo(repo), name, guard, NOW)
+        })
+        .unwrap();
+}
+
+/// The pipeline of the fixture with an `approval` in it.
+fn asking(approval: &str) -> String {
+    let line = "    registry_auth: OCI_AUTH\n";
+    YAML.replace(line, &format!("{line}    approval: {approval}\n"))
+}
+
+fn approve(
+    f: &Fixture,
+    who: UserId,
+    job: JobId,
+    now: UnixMillis,
+) -> Result<JobState, approvals::Denied> {
+    f.store
+        .writer()
+        .write(move |tx| {
+            let asked: i64 = tx.query_row(
+                "SELECT asked_ms FROM approvals WHERE job_id = ?1",
+                [job.as_bytes()],
+                |r| r.get(0),
+            )?;
+            let who = Principal::new(who, Permissions::ALL, None, None);
+            approvals::answer(tx, who, job, UnixMillis(asked), true, None, now)
+        })
+        .unwrap()
+        .map(|(_, state)| state)
+}
+
+fn offered(f: &Fixture, now: UnixMillis) -> Option<dispatch::Offer> {
+    let (worker, pool) = (f.worker, f.pool);
+    f.store
+        .writer()
+        .write(move |tx| dispatch::place(tx, worker, pool, dispatch::DEFAULT_LEASE_MS, now))
+        .unwrap()
+}
+
+fn state(f: &Fixture, job: JobId) -> JobState {
+    f.store
+        .read(|c| Ok(sentinel_store::jobs::get_job(c, f.tenant, job)?.state))
+        .unwrap()
+}
+
+const PUSH: Option<Authentication> = Some(Authentication::SignedWebhook);
+
+#[test]
+fn a_secret_for_approved_jobs_is_withheld_from_a_job_whose_file_asks_for_less() {
+    let cases = [
+        (Guard::Admins, None, Some("this one has no `approval`")),
+        (
+            Guard::Admins,
+            Some("{ ask: 'Deploy?', by: members, not_author: true }"),
+            Some("`by: members`"),
+        ),
+        (Guard::Admins, Some("{ ask: 'Deploy?' }"), None),
+        (
+            Guard::NotAuthor,
+            Some("{ ask: 'Deploy?' }"),
+            Some("lacks `not_author: true`"),
+        ),
+        (
+            Guard::NotAuthor,
+            Some("{ ask: 'Deploy?', not_author: true }"),
+            None,
+        ),
+    ];
+    // The one for the registry goes the same way, though no step names it.
+    for name in ["TOKEN", "OCI_AUTH"] {
+        for (rule, approval, why) in cases {
+            let label = format!("{name} {rule:?} {approval:?}");
+            let f = fixture();
+            guard(&f, name, rule);
+            let yaml = approval.map_or_else(|| YAML.to_owned(), asking);
+            let (_, job) = create_run_of(
+                &f,
+                UnixMillis(2_000),
+                Some("schedule"),
+                None,
+                &yaml,
+                "refs/heads/main",
+            );
+            if approval.is_some() {
+                assert!(offered(&f, UnixMillis(2_010)).is_none(), "{label}");
+                let given = approve(&f, f.root, job, UnixMillis(2_020));
+                assert_eq!(given, Ok(JobState::Queued), "{label}");
+            }
+            let offer = next_offer(&f, UnixMillis(2_100));
+            acknowledge(&f, &offer, UnixMillis(2_120));
+            let refusal = refuse(&f, &offer);
+            let audit = use_audit(&f, offer.attempt);
+            let Some(why) = why else {
+                assert!(refusal.is_none(), "{label}");
+                assert!(audit.iter().all(|(_, result)| result == "ok"), "{label}");
+                continue;
+            };
+            let refusal = refusal.expect("a refusal");
+            assert!(
+                refusal
+                    .detail
+                    .starts_with(&format!("secret {name}: given only")),
+                "{}",
+                refusal.detail
+            );
+            assert!(refusal.detail.contains(why), "{label}: {}", refusal.detail);
+            assert_eq!(audit, [(name.to_owned(), "denied".to_owned())], "{label}");
+            let (worker, attempt) = (f.worker, offer.attempt);
+            let ended = f
+                .store
+                .writer()
+                .write(move |tx| {
+                    let now = UnixMillis(2_140);
+                    dispatch::refuse(tx, worker, attempt, refusal.fence, refusal.class, b"", now)
+                })
+                .unwrap();
+            assert_eq!(ended, JobState::Terminal(Outcome::Failed), "{label}");
+        }
+    }
+}
+
+#[test]
+fn an_approval_opens_a_secret_for_one_job_of_one_run_until_it_is_run_again() {
+    let f = fixture();
+    guard(&f, "TOKEN", Guard::Admins);
+    let yaml = asking("{ ask: 'Deploy?' }");
+    let run = |now| {
+        create_run_of(
+            &f,
+            UnixMillis(now),
+            Some("push"),
+            PUSH,
+            &yaml,
+            "refs/heads/main",
+        )
+        .1
+    };
+    let (job, other) = (run(2_000), run(2_001));
+    assert!(offered(&f, UnixMillis(2_010)).is_none());
+    approve(&f, f.root, job, UnixMillis(2_020)).unwrap();
+    let first = next_offer(&f, UnixMillis(2_100));
+    assert_eq!(first.job, job);
+    assert_eq!(state(&f, other), JobState::Blocked);
+    assert!(offered(&f, UnixMillis(2_110)).is_none());
+
+    // A fault before the first step: the same job goes on with the answer it has.
+    acknowledge(&f, &first, UnixMillis(2_120));
+    assert!(refuse(&f, &first).is_none());
+    let (worker, attempt, fence) = (f.worker, first.attempt, first.fence);
+    f.store
+        .writer()
+        .write(move |tx| {
+            for event in [
+                Event::PreparationStarted,
+                Event::Failed(FailureClass::Preparation),
+            ] {
+                let now = UnixMillis(2_200);
+                dispatch::report(tx, worker, attempt, fence, event, None, now, None)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(state(&f, job), JobState::Queued);
+    let again = next_offer(&f, UnixMillis(60_000));
+    assert_eq!(again.job, job);
+    acknowledge(&f, &again, UnixMillis(60_010));
+    assert!(refuse(&f, &again).is_none());
+    let (attempt, fence) = (again.attempt, again.fence);
+    f.store
+        .writer()
+        .write(move |tx| {
+            for event in [
+                Event::PreparationStarted,
+                Event::StepsStarted,
+                Event::FinalizationStarted,
+                Event::Passed,
+            ] {
+                let now = UnixMillis(60_100);
+                dispatch::report(tx, worker, attempt, fence, event, None, now, None)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let (tenant, root) = (f.tenant, f.root);
+    f.store
+        .writer()
+        .write(move |tx| runs::rerun_job(tx, tenant, job, root, UnixMillis(61_000)))
+        .unwrap();
+    assert_eq!(state(&f, job), JobState::Blocked);
+    assert!(offered(&f, UnixMillis(62_000)).is_none());
+    approve(&f, f.root, job, UnixMillis(63_000)).unwrap();
+    let third = next_offer(&f, UnixMillis(64_000));
+    acknowledge(&f, &third, UnixMillis(64_010));
+    assert!(refuse(&f, &third).is_none());
+}
+
+#[test]
+fn each_job_of_a_matrix_needs_an_answer_of_its_own_for_a_guarded_secret() {
+    let f = fixture();
+    guard(&f, "TOKEN", Guard::Admins);
+    let yaml = asking("{ ask: 'Deploy to ${{ matrix.to }}?' }").replace(
+        "    resources:",
+        "    matrix: { to: [eu, us] }\n    resources:",
+    );
+    let (run, _) = create_run_of(
+        &f,
+        UnixMillis(2_000),
+        Some("push"),
+        PUSH,
+        &yaml,
+        "refs/heads/main",
+    );
+    let jobs = f
+        .store
+        .read(|c| sentinel_store::jobs::for_run(c, f.tenant, run))
+        .unwrap();
+    assert_eq!(jobs.len(), 2);
+    let (eu, us) = (jobs[0].0, jobs[1].0);
+    approve(&f, f.root, eu, UnixMillis(2_020)).unwrap();
+    let offer = next_offer(&f, UnixMillis(2_100));
+    assert_eq!(offer.job, eu);
+    acknowledge(&f, &offer, UnixMillis(2_120));
+    assert!(refuse(&f, &offer).is_none());
+    assert_eq!(state(&f, us), JobState::Blocked);
+    assert!(offered(&f, UnixMillis(2_200)).is_none());
+}
+
+#[test]
+fn whoever_starts_a_run_by_hand_cannot_open_a_secret_that_wants_another_person() {
+    let f = fixture();
+    guard(&f, "TOKEN", Guard::NotAuthor);
+    let (run, job) = create_run_of(
+        &f,
+        UnixMillis(2_000),
+        Some("manual"),
+        None,
+        &asking("{ ask: 'Deploy?', not_author: true }"),
+        "refs/heads/main",
+    );
+    let (root, tenant, second) = (f.root, f.tenant, UserId::new());
+    f.store
+        .writer()
+        .write(move |tx| {
+            // As intake records a run that somebody started with the file of the commit.
+            tx.execute_batch("DROP TRIGGER provenance_immutable")?;
+            tx.execute(
+                "UPDATE run_provenance SET pipeline_path = '.sentinel.yml', actor_user_id = ?2
+                 WHERE run_id = ?1",
+                rusqlite::params![run.as_bytes(), root.as_bytes()],
+            )?;
+            provisioning::insert_human(tx, second, "second", false, NOW)?;
+            let root = Principal::new(root, Permissions::ALL, None, None);
+            auth::set_membership(tx, root, tenant, second, Role::TenantAdmin)
+        })
+        .unwrap();
+    assert_eq!(
+        approve(&f, f.root, job, UnixMillis(2_020)),
+        Err(approvals::Denied::Author)
+    );
+    assert!(offered(&f, UnixMillis(2_030)).is_none());
+    approve(&f, second, job, UnixMillis(2_040)).unwrap();
+    let offer = next_offer(&f, UnixMillis(2_100));
+    acknowledge(&f, &offer, UnixMillis(2_120));
+    assert!(refuse(&f, &offer).is_none());
 }
 
 #[test]

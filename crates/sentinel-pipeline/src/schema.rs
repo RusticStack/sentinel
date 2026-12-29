@@ -1412,12 +1412,15 @@ fn approval(path: &str, node: &Node) -> Result<Approval> {
         .ok_or_else(|| err(&ask_path, SchemaErrorKind::Missing))
         .and_then(|n| expect_str(&ask_path, n, MAX_ASK_BYTES))?
         .trim();
-    if ask.is_empty() || ask.contains(char::is_control) {
-        return Err(err(
-            &ask_path,
-            SchemaErrorKind::Invalid("expected one line that asks whether to go on".into()),
-        ));
-    }
+    let ask = Some(ask)
+        .filter(|ask| !ask.contains(char::is_control))
+        .and_then(|ask| sentinel_core::text::line(ask, MAX_ASK_BYTES))
+        .ok_or_else(|| {
+            err(
+                &ask_path,
+                SchemaErrorKind::Invalid("expected one line that asks whether to go on".into()),
+            )
+        })?;
     let by = match map.take("by") {
         None => Approvers::Admins,
         Some(n) => match expect_str(&map.child("by"), n, 16)? {
@@ -1452,7 +1455,7 @@ fn approval(path: &str, node: &Node) -> Result<Approval> {
     };
     map.finish()?;
     Ok(Approval {
-        ask: ask.to_owned(),
+        ask,
         by,
         not_author,
         timeout_secs,

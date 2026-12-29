@@ -131,7 +131,7 @@ impl World {
             .execute(
                 "INSERT INTO run_provenance(run_id, tenant_id, repo_id, trigger, pipeline_sha, pipeline_digest,
                     created_ms, actor_user_id, sender_id)
-                 VALUES (?1, ?2, ?3, ?4, 'a', zeroblob(16), 1, ?5, ?6)",
+                 VALUES (?1, ?2, ?3, ?4, 'a', zeroblob(16), 2, ?5, ?6)",
                 params![
                     run.as_bytes(),
                     self.tenant.as_bytes(),
@@ -166,11 +166,36 @@ impl World {
         approve: bool,
         now: UnixMillis,
     ) -> sentinel_store::Result<Result<JobState, Denied>> {
+        let asked = self.asked(job).unwrap_or(UnixMillis(0));
+        self.answer_to(who, job, asked, approve, now)
+    }
+
+    fn asked(&self, job: JobId) -> Option<UnixMillis> {
+        self.conn
+            .query_row(
+                "SELECT asked_ms FROM approvals WHERE job_id = ?1",
+                [job.as_bytes()],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .ok()
+            .flatten()
+            .map(UnixMillis)
+    }
+
+    fn answer_to(
+        &mut self,
+        who: Principal,
+        job: JobId,
+        asked: UnixMillis,
+        approve: bool,
+        now: UnixMillis,
+    ) -> sentinel_store::Result<Result<JobState, Denied>> {
         self.tx(|tx| {
             approvals::answer(
                 tx,
                 who,
                 job,
+                asked,
                 approve,
                 (!approve).then_some("not today"),
                 now,
@@ -390,26 +415,25 @@ fn whoever_caused_the_run_may_confirm_unless_the_pipeline_says_not() {
 
     // (trigger, actor, GitHub sender), and whether the admin, GitHub account 7, and the member may confirm.
     let member = w.member.user;
-    for (trigger, actor, sender, admin_may, member_may) in [
-        ("push", None, Some(7), false, false),
-        ("push", None, Some(8), true, false),
-        ("manual", Some(member), None, true, false),
-        ("schedule", None, None, true, true),
-        ("push", None, None, false, false),
+    use Denied::{Author, AuthorUnknown, NotLinked};
+    for (trigger, actor, sender, admin, member) in [
+        ("push", None, Some(7), Some(Author), Some(NotLinked)),
+        ("push", None, Some(8), None, Some(NotLinked)),
+        ("manual", Some(member), None, None, Some(Author)),
+        ("schedule", None, None, None, None),
+        ("push", None, None, Some(AuthorUnknown), Some(AuthorUnknown)),
     ] {
-        for (who, may) in [(w.admin, admin_may), (w.member, member_may)] {
+        for (who, denied) in [(w.admin, admin), (w.member, member)] {
             let (run, ids) = w.run("", &deploy(", not_author: true"), NOW);
             w.caused(run, trigger, actor, sender);
-            assert_eq!(w.open(who).contains(&ids[0]), may, "{trigger} {sender:?}");
-            let expected = if may {
-                Ok(JobState::Queued)
-            } else {
-                Err(Denied::Author)
-            };
+            let label = format!("{trigger} {sender:?}");
+            assert_eq!(w.open(who).contains(&ids[0]), denied.is_none(), "{label}");
+            let unknown = denied == Some(AuthorUnknown);
+            assert_eq!(w.question(run, 0).author_unknown, unknown, "{label}");
             assert_eq!(
                 w.answer(who, ids[0], true, NOW).unwrap(),
-                expected,
-                "{trigger} {sender:?}"
+                denied.map_or(Ok(JobState::Queued), Err),
+                "{label}"
             );
         }
     }
@@ -520,7 +544,9 @@ fn an_older_database_keeps_its_audit_and_its_jobs_ask_nobody() {
         "PRAGMA application_id = {mark}; PRAGMA user_version = 1; PRAGMA foreign_keys = ON;
          INSERT INTO tenants(id, slug, kind, created_ms) VALUES (zeroblob(16), 'a', 0, 1);
          INSERT INTO operation_audit(tenant_id, seq, at_ms, action, target, via)
-            VALUES (zeroblob(16), 1, 5, 3, zeroblob(16), 0);"
+            VALUES (zeroblob(16), 1, 5, 3, zeroblob(16), 0);
+         INSERT INTO secret_audit(seq, tenant_id, name, version, action, result, at_ms)
+            VALUES (4, zeroblob(16), 'TOKEN', 0, 'use', 'missing', 7);"
     ))
     .unwrap();
     sentinel_store::migrate(&mut conn).unwrap();
@@ -535,4 +561,132 @@ fn an_older_database_keeps_its_audit_and_its_jobs_ask_nobody() {
         VALUES (zeroblob(16), 2, 6, 5, zeroblob(16), 0)";
     assert_eq!(conn.execute(add, []).unwrap(), 1);
     assert!(conn.execute("DELETE FROM operation_audit", []).is_err());
+    let kept: (i64, String, i64) = conn
+        .query_row("SELECT seq, name, at_ms FROM secret_audit", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    assert_eq!(kept, (4, "TOKEN".to_owned(), 7));
+    assert!(conn.execute("DELETE FROM secret_audit", []).is_err());
+}
+
+#[test]
+fn an_answer_after_the_time_is_over_is_none() {
+    let mut w = world();
+    let (_, ids) = w.run(
+        "",
+        &job("ship", "approval: { ask: 'Deploy?', timeout: 2d },"),
+        NOW,
+    );
+    // The pass that ends the job comes a little later.
+    let due = UnixMillis(NOW.0 + 2 * DAY_MS);
+    assert_eq!(
+        w.answer(w.admin, ids[0], true, due).unwrap(),
+        Err(Denied::NotWaiting)
+    );
+    assert_eq!(
+        w.answer(w.admin, ids[0], true, UnixMillis(due.0 - 1))
+            .unwrap(),
+        Ok(JobState::Queued)
+    );
+}
+
+#[test]
+fn a_job_before_it_that_runs_again_withdraws_the_question_and_an_old_answer_is_for_no_new_one() {
+    let mut w = world();
+    let (run, ids) = w.run(
+        "",
+        &(job("build", "") + &job("ship", "needs: [build], approval: { ask: 'Deploy?' },")),
+        NOW,
+    );
+    w.pass(run, ids[0], NOW);
+    assert_eq!(w.state(ids[1]), WAITS);
+    let first = w.asked(ids[1]).unwrap();
+    let (tenant, member) = (w.tenant, w.member.user);
+    w.tx(|tx| runs::rerun_job(tx, tenant, ids[0], member, NOW).unwrap());
+    assert_eq!(
+        w.state(ids[1]),
+        (JobState::Blocked, Some(Standing::Unasked))
+    );
+    assert_eq!(w.open(w.admin), []);
+    assert!(!approvals::any_due(&w.conn, UnixMillis(i64::MAX)).unwrap());
+    assert_eq!(
+        w.answer(w.admin, ids[1], true, NOW).unwrap(),
+        Err(Denied::NotWaiting)
+    );
+
+    // Within the same millisecond it is still another question.
+    w.pass(run, ids[0], NOW);
+    assert_eq!(w.state(ids[1]), WAITS);
+    for approve in [true, false] {
+        assert_eq!(
+            w.answer_to(w.admin, ids[1], first, approve, NOW).unwrap(),
+            Err(Denied::AskedAgain)
+        );
+    }
+    assert_eq!(w.state(ids[1]), WAITS);
+    assert_eq!(
+        w.answer(w.admin, ids[1], true, NOW).unwrap(),
+        Ok(JobState::Queued)
+    );
+}
+
+#[test]
+fn an_account_linked_after_the_run_and_a_machine_behind_it_prove_nobody_a_stranger() {
+    let mut w = world();
+    let ask = job("ship", "approval: { ask: 'Deploy?', not_author: true },");
+    let (run, ids) = w.run("", &ask, NOW);
+    w.caused(run, "push", None, Some(7));
+    let admin = w.admin.user;
+    w.conn
+        .execute(
+            "INSERT INTO external_identities(provider, subject, user_id, created_ms)
+             VALUES ('github', '8', ?1, 3)",
+            [admin.as_bytes()],
+        )
+        .unwrap();
+    assert_eq!(
+        w.answer(w.admin, ids[0], true, NOW).unwrap(),
+        Err(Denied::NotLinked)
+    );
+
+    let machine = UserId::new();
+    w.conn
+        .execute(
+            "INSERT INTO users(id, display_name, kind, service_tenant_id, created_ms) VALUES (?1, 'bot', 1, ?2, 1)",
+            params![machine.as_bytes(), w.tenant.as_bytes()],
+        )
+        .unwrap();
+    let (run, ids) = w.run("", &ask, NOW);
+    w.caused(run, "manual", Some(machine), None);
+    assert_eq!(w.open(w.admin), []);
+    assert_eq!(
+        w.answer(w.admin, ids[0], true, NOW).unwrap(),
+        Err(Denied::AuthorUnknown)
+    );
+    assert!(w.question(run, 0).author_unknown);
+
+    // An App has an account of its own on GitHub, which nobody could link.
+    let (tenant, repo) = (w.tenant, w.repo);
+    let (run, ids) = w.run("", &ask, NOW);
+    w.conn
+        .execute(
+            "INSERT INTO webhook_deliveries(id, tenant_id, repo_id, provider, external_id, event, ref_name,
+                old_sha, new_sha, state, received_ms, settled_ms, authentication, sender_id, sender_app)
+             VALUES (?1, ?2, ?3, 'github', 'x', 'push', 'refs/heads/main', ?4, ?4, 2, 1, 1, 0, 9, 'renovate')",
+            params![[9u8; 16], tenant.as_bytes(), repo.as_bytes(), SHA],
+        )
+        .unwrap();
+    w.conn
+        .execute(
+            "INSERT INTO run_provenance(run_id, tenant_id, repo_id, trigger, pipeline_sha, pipeline_digest,
+                created_ms, sender_id, delivery_id, provider)
+             VALUES (?1, ?2, ?3, 'push', 'a', zeroblob(16), 9, 9, ?4, 'github')",
+            params![run.as_bytes(), tenant.as_bytes(), repo.as_bytes(), [9u8; 16]],
+        )
+        .unwrap();
+    assert_eq!(
+        w.answer(w.admin, ids[0], true, NOW).unwrap(),
+        Err(Denied::AuthorUnknown)
+    );
 }

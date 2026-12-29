@@ -3,12 +3,12 @@ use std::sync::Arc;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_auth::sealed::{Key, secret_context};
 use sentinel_core::{
-    AttemptId, Fence, RepoId, SecretId, TenantId, UnixMillis, UserId, WorkerId,
+    AttemptId, FailureClass, Fence, RepoId, SecretId, TenantId, UnixMillis, UserId, WorkerId,
     auth::{Permissions, Principal},
 };
 use sentinel_protocol::idempotency::{Fingerprint, IDEMPOTENCY_TTL_MS, IdempotencyKey};
 
-use crate::{Error, Result, Store, auth, dispatch, job_tokens::Issued};
+use crate::{Error, Result, Store, approvals, auth, dispatch, job_tokens::Issued};
 
 pub const MAX_VALUE: usize = 65_536;
 
@@ -117,7 +117,39 @@ type MetadataRow = (
     i64,
     i64,
     bool,
+    u8,
 );
+
+/// Who must have let a job go on before it gets a secret. What a job asks stands in the pipeline, which whoever pushes
+/// writes, so what is enough stands with the secret.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum Guard {
+    #[default]
+    None = 0,
+    Admins = 1,
+    /// An administrator who is known not to have caused the run.
+    NotAuthor = 2,
+}
+
+impl Guard {
+    pub const ALL: [Self; 3] = [Self::None, Self::Admins, Self::NotAuthor];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Admins => "admins",
+            Self::NotAuthor => "not_author",
+        }
+    }
+
+    fn decode(code: u8) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|guard| *guard as u8 == code)
+            .ok_or(Error::Corrupt("secrets.approval"))
+    }
+}
 
 pub struct Update<'a> {
     pub scope: Scope,
@@ -144,6 +176,7 @@ pub struct Metadata {
     pub updated_ms: i64,
     /// One of an organization that every job of every repository gets when it names it, also of repositories added later.
     pub all_repos: bool,
+    pub guard: Guard,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,6 +195,7 @@ pub struct Resolved {
     pub version: u64,
     pub scope: Scope,
     pub name: String,
+    pub guard: Guard,
 }
 
 pub struct PreparedDelivery {
@@ -259,6 +293,7 @@ fn metadata_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MetadataRow> {
         row.get(6)?,
         row.get(7)?,
         row.get(8)?,
+        row.get(9)?,
     ))
 }
 fn decode(row: MetadataRow) -> Result<Metadata> {
@@ -276,6 +311,7 @@ fn decode(row: MetadataRow) -> Result<Metadata> {
         created_ms: row.6,
         updated_ms: row.7,
         all_repos: row.8,
+        guard: Guard::decode(row.9)?,
     })
 }
 
@@ -436,7 +472,8 @@ fn put_owned(
                 }
             }
             tx.prepare_cached(
-                "UPDATE secrets SET current_version=?2,updated_ms=?3,all_repos=all_repos AND active,active=1
+                "UPDATE secrets SET current_version=?2,updated_ms=?3,all_repos=all_repos AND active,
+                    approval=approval*active,active=1
                  WHERE id=?1",
             )?
             .execute(params![id.as_bytes(), version as i64, now.0])?;
@@ -458,6 +495,10 @@ fn put_owned(
         all_repos: current
             .as_ref()
             .is_some_and(|meta| meta.active && meta.all_repos),
+        guard: current
+            .as_ref()
+            .filter(|meta| meta.active)
+            .map_or_default(|meta| meta.guard),
     };
     audit(
         tx,
@@ -525,14 +566,14 @@ fn lookup(
     let row = match repo {
         None => conn
             .prepare_cached(
-                "SELECT id,tenant_id,scope_repo_id,name,current_version,active,created_ms,updated_ms,all_repos
+                "SELECT id,tenant_id,scope_repo_id,name,current_version,active,created_ms,updated_ms,all_repos,approval
                  FROM secrets WHERE tenant_id=?1 AND scope_repo_id IS NULL AND name=?2",
             )?
             .query_row(params![tenant.as_bytes(), name], metadata_row)
             .optional()?,
         Some(repo) => conn
             .prepare_cached(
-                "SELECT id,tenant_id,scope_repo_id,name,current_version,active,created_ms,updated_ms,all_repos
+                "SELECT id,tenant_id,scope_repo_id,name,current_version,active,created_ms,updated_ms,all_repos,approval
                  FROM secrets WHERE scope_repo_id=?1 AND name=?2 AND tenant_id=?3",
             )?
             .query_row(
@@ -557,12 +598,12 @@ pub fn list(
     }
     let mut stmt = match repo {
         None => conn.prepare_cached(
-            "SELECT id,tenant_id,scope_repo_id,name,current_version,active,created_ms,updated_ms,all_repos
+            "SELECT id,tenant_id,scope_repo_id,name,current_version,active,created_ms,updated_ms,all_repos,approval
              FROM secrets WHERE tenant_id=?1 AND scope_repo_id IS NULL AND name>?2
              ORDER BY name LIMIT ?3",
         )?,
         Some(_) => conn.prepare_cached(
-            "SELECT id,tenant_id,scope_repo_id,name,current_version,active,created_ms,updated_ms,all_repos
+            "SELECT id,tenant_id,scope_repo_id,name,current_version,active,created_ms,updated_ms,all_repos,approval
              FROM secrets WHERE scope_repo_id=?1 AND name>?2 ORDER BY name LIMIT ?3",
         )?,
     };
@@ -698,6 +739,55 @@ pub fn allow_all(
             actor: Some(principal.user),
             attempt: None,
             action: if all { "allow-all" } else { "allow-chosen" },
+            result: "ok",
+        },
+        now,
+    )?;
+    Ok(meta)
+}
+
+/// Says who must have approved a job before it gets the secret. Whoever may write the secret can ask for more; only an
+/// administrator of the organization can ask for less.
+pub fn require_approval(
+    tx: &Transaction<'_>,
+    principal: Principal,
+    scope: Scope,
+    name: &str,
+    guard: Guard,
+    now: UnixMillis,
+) -> Result<Metadata> {
+    let (tenant, repo) = scope_owner(tx, principal, scope, true)?;
+    if !name_valid(name) {
+        return Err(Error::InvalidInput("secret name"));
+    }
+    let mut meta = lookup(tx, tenant, repo, name)?;
+    if !meta.active {
+        return Err(Error::NotFound);
+    }
+    if guard == meta.guard {
+        return Ok(meta);
+    }
+    if guard < meta.guard {
+        tenant_secret_admin(tx, principal, tenant).map_err(|e| match e {
+            Error::NotFound => Error::Forbidden,
+            e => e,
+        })?;
+    }
+    tx.prepare_cached("UPDATE secrets SET approval=?2 WHERE id=?1")?
+        .execute(params![meta.id.as_bytes(), guard as u8])?;
+    meta.guard = guard;
+    audit(
+        tx,
+        &meta,
+        Audit {
+            repo,
+            actor: Some(principal.user),
+            attempt: None,
+            action: match guard {
+                Guard::None => "approval-none",
+                Guard::Admins => "approval-admins",
+                Guard::NotAuthor => "approval-not-author",
+            },
             result: "ok",
         },
         now,
@@ -860,7 +950,7 @@ fn bind_owned(
     }
     let row = tx
         .prepare_cached(
-            "SELECT id,tenant_id,scope_repo_id,name,current_version,active,created_ms,updated_ms,all_repos
+            "SELECT id,tenant_id,scope_repo_id,name,current_version,active,created_ms,updated_ms,all_repos,approval
              FROM secrets WHERE id=?1",
         )?
         .query_row([binding.secret.as_bytes()], metadata_row)
@@ -954,7 +1044,7 @@ pub fn unbind(
     let secret = SecretId::from_bytes(secret).map_err(|_| Error::Corrupt("secret id"))?;
     let meta = decode(
         tx.prepare_cached(
-            "SELECT id,tenant_id,scope_repo_id,name,current_version,active,created_ms,updated_ms,all_repos
+            "SELECT id,tenant_id,scope_repo_id,name,current_version,active,created_ms,updated_ms,all_repos,approval
              FROM secrets WHERE id=?1",
         )?
         .query_row([secret.as_bytes()], metadata_row)?,
@@ -1089,7 +1179,16 @@ pub fn resolve(
     resolve_detail(conn, repo, job, step, name)?.map_err(|refused| refused.error())
 }
 
-type BindingRow = ([u8; 16], [u8; 16], Option<[u8; 16]>, i64, bool, bool, bool);
+type BindingRow = (
+    [u8; 16],
+    [u8; 16],
+    Option<[u8; 16]>,
+    i64,
+    bool,
+    bool,
+    bool,
+    u8,
+);
 
 fn resolve_detail(
     conn: &Connection,
@@ -1098,6 +1197,8 @@ fn resolve_detail(
     step: &str,
     name: &str,
 ) -> Result<std::result::Result<Resolved, Refused>> {
+    // A job of a matrix is called `build (17)`, and a binding names what the pipeline declares.
+    let job = job.split_once(" (").map_or(job, |(declared, _)| declared);
     if !name_valid(name) || !selector_valid(job) || !selector_valid(step) || job.is_empty() {
         return Err(Error::InvalidInput("secret selector"));
     }
@@ -1105,7 +1206,7 @@ fn resolve_detail(
         .prepare_cached(
             "SELECT s.id,s.tenant_id,s.scope_repo_id,s.current_version,s.active,b.override_tenant,
                     EXISTS(SELECT 1 FROM secret_versions v WHERE v.secret_id=s.id
-                           AND v.version=s.current_version AND v.revoked=0)
+                           AND v.version=s.current_version AND v.revoked=0),s.approval
              FROM secret_bindings b JOIN secrets s ON s.id=b.secret_id
              JOIN repos r ON r.id=b.repo_id AND r.tenant_id=b.tenant_id
              JOIN tenants t ON t.id=r.tenant_id AND t.active=1
@@ -1121,6 +1222,7 @@ fn resolve_detail(
                 r.get(4)?,
                 r.get(5)?,
                 r.get(6)?,
+                r.get(7)?,
             ))
         })
         .optional()?;
@@ -1177,6 +1279,7 @@ fn resolve_detail(
         version,
         scope,
         name: name.to_owned(),
+        guard: Guard::decode(row.7)?,
     }))
 }
 
@@ -1187,21 +1290,22 @@ fn for_all(
     repo: RepoId,
     name: &str,
 ) -> Result<Option<std::result::Result<Resolved, Refused>>> {
-    let row: Option<([u8; 16], [u8; 16], i64, bool)> = conn
+    type Row = ([u8; 16], [u8; 16], i64, bool, u8);
+    let row: Option<Row> = conn
         .prepare_cached(
             "SELECT s.id,s.tenant_id,s.current_version,
                     EXISTS(SELECT 1 FROM secret_versions v WHERE v.secret_id=s.id
-                           AND v.version=s.current_version AND v.revoked=0)
+                           AND v.version=s.current_version AND v.revoked=0),s.approval
              FROM repos r JOIN tenants t ON t.id=r.tenant_id AND t.active=1
              JOIN secrets s ON s.tenant_id=r.tenant_id AND s.scope_repo_id IS NULL AND s.name=?2
              WHERE r.id=?1 AND s.active=1 AND s.all_repos=1 AND NOT EXISTS(
                  SELECT 1 FROM secrets o WHERE o.scope_repo_id=r.id AND o.name=?2 AND o.active=1)",
         )?
         .query_row(params![repo.as_bytes(), name], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })
         .optional()?;
-    let Some((id, tenant, version, usable)) = row else {
+    let Some((id, tenant, version, usable, guard)) = row else {
         return Ok(None);
     };
     let secret = SecretId::from_bytes(id).map_err(|_| Error::Corrupt("secret id"))?;
@@ -1213,6 +1317,7 @@ fn for_all(
             version,
             scope: Scope::Tenant(tenant),
             name: name.to_owned(),
+            guard: Guard::decode(guard)?,
         })
     } else {
         Err(Refused {
@@ -1436,7 +1541,17 @@ fn prepare(
         return Err(Error::Forbidden);
     }
     let mut resolve_target = |step: &str, name: &str| -> Result<Resolved> {
-        match resolve_detail(tx, repo, &job_name, step, name)? {
+        let found = match resolve_detail(tx, repo, &job_name, step, name)? {
+            Ok(resolved) if approvals::withholds(tx, tenant, job, resolved.guard)?.is_some() => {
+                Err(Refused {
+                    secret: Some(resolved.secret),
+                    version: resolved.version,
+                    denied: true,
+                })
+            }
+            found => found,
+        };
+        match found {
             Ok(resolved) => Ok(resolved),
             Err(refused) => {
                 let error = refused.error();
@@ -1568,8 +1683,24 @@ fn prepare(
     })
 }
 
+/// What a job's `registry_auth` holds before the job exists.
+pub enum Login {
+    /// No binding gives the job that secret.
+    Missing,
+    /// Only an approved job gets it, and nobody can have approved this one yet.
+    Guarded,
+    Given(Vec<u8>),
+}
+
+/// Why no registry is asked about the image of a job whose login is [`Login::Guarded`].
+pub fn guarded_login(job: &str, name: &str) -> String {
+    format!(
+        "jobs.{job}.registry_auth: {name} is given only to a job that was approved, and the image is looked up before that, when the run is made; name it by its digest"
+    )
+}
+
 /// The registry credential the job names, for asking the registry which image its tag means before the job exists. The
-/// caller has proved that the event may use secrets. `None` when no binding gives the job that secret.
+/// caller has proved that the event may use secrets.
 pub fn registry_auth(
     tx: &Transaction<'_>,
     key: &Key,
@@ -1577,14 +1708,17 @@ pub fn registry_auth(
     job: &str,
     name: &str,
     now: UnixMillis,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Login> {
     let Ok(resolved) = resolve_detail(tx, repo, job, "", name)? else {
-        return Ok(None);
+        return Ok(Login::Missing);
     };
+    if resolved.guard != Guard::None {
+        return Ok(Login::Guarded);
+    }
     let value = open_value(tx, key, &resolved)?;
     let tenant = crate::sources::repo_tenant(tx, repo)?;
     record_use(tx, tenant, repo, None, "", &resolved, now)?;
-    Ok(Some(value))
+    Ok(Login::Given(value))
 }
 
 fn declared_targets(
@@ -1606,6 +1740,7 @@ fn declared_targets(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
     pub fence: Fence,
+    pub class: FailureClass,
     pub detail: String,
 }
 
@@ -1660,12 +1795,23 @@ pub fn refuse_delivery(
     {
         return Ok(Some(Refusal {
             fence: Fence(fence as u64),
+            class: FailureClass::Preparation,
             detail: format!("secret {name}: {}", crate::job_tokens::SENT_ALONG),
         }));
     }
     for (step, name) in declared_targets(compiled) {
         let reason = match resolve(tx, repo, &job_name, step, name) {
-            Ok(_) => continue,
+            Ok(resolved) => match approvals::withholds(tx, tenant, job, resolved.guard)? {
+                None => continue,
+                // The pipeline's own fault, and not the machine's.
+                Some(why) => {
+                    return Ok(Some(Refusal {
+                        fence: Fence(fence as u64),
+                        class: FailureClass::CommandFailed,
+                        detail: format!("secret {name}: {why}"),
+                    }));
+                }
+            },
             Err(Error::NotFound) => None,
             Err(Error::Conflict) => Some(
                 "the repository and the organization both have it, and its binding does not say which",
@@ -1695,6 +1841,7 @@ pub fn refuse_delivery(
         };
         return Ok(Some(Refusal {
             fence: Fence(fence as u64),
+            class: FailureClass::Preparation,
             detail: format!("secret {name}: {reason}"),
         }));
     }
@@ -1706,6 +1853,7 @@ pub fn refuse_delivery(
     };
     Ok(detail.map(|detail| Refusal {
         fence: Fence(fence as u64),
+        class: FailureClass::Preparation,
         detail,
     }))
 }

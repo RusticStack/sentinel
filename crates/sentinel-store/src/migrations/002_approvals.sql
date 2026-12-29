@@ -21,6 +21,9 @@ CREATE TABLE approvals(
 ) WITHOUT ROWID;
 CREATE INDEX approvals_due ON approvals(due_ms) WHERE due_ms IS NOT NULL;
 
+-- Who must have approved a job before it gets the secret: 0 nobody, 1 an administrator, 2 one who did not cause the run.
+ALTER TABLE secrets ADD COLUMN approval INTEGER NOT NULL DEFAULT 0 CHECK(approval IN (0, 1, 2));
+
 -- SQLite cannot change a CHECK, so the table is made again. Action 4 lets a job go on that asked, 5 refuses it.
 CREATE TABLE operation_audit_new(
     -- Counted per organization: a number they all shared would tell each how much the others do.
@@ -46,4 +49,36 @@ CREATE TRIGGER operation_audit_immutable BEFORE UPDATE ON operation_audit BEGIN
 END;
 CREATE TRIGGER operation_audit_undeletable BEFORE DELETE ON operation_audit BEGIN
     SELECT RAISE(ABORT, 'audit records are append-only');
+END;
+
+-- The same for the record of secrets, which learns who changed that rule.
+CREATE TABLE secret_audit_new(
+    seq INTEGER PRIMARY KEY,
+    tenant_id BLOB NOT NULL REFERENCES tenants(id),
+    repo_id BLOB,
+    secret_id BLOB REFERENCES secrets(id),
+    name TEXT CHECK(name IS NULL OR length(name) BETWEEN 1 AND 64),
+    version INTEGER NOT NULL CHECK(version>=0),
+    actor BLOB REFERENCES users(id),
+    attempt_id BLOB,
+    step TEXT CHECK(step IS NULL OR length(step)<=64),
+    action TEXT NOT NULL CHECK(action IN ('create','rotate','delete','allow','deny','allow-all','allow-chosen','bind','unbind','revoke','use',
+        'approval-none','approval-admins','approval-not-author')),
+    result TEXT NOT NULL CHECK(result IN ('ok','denied','missing')),
+    at_ms INTEGER NOT NULL,
+    FOREIGN KEY(tenant_id,repo_id) REFERENCES repos(tenant_id,id),
+    CHECK(secret_id IS NOT NULL OR (action='use' AND result!='ok' AND name IS NOT NULL))
+);
+INSERT INTO secret_audit_new(seq, tenant_id, repo_id, secret_id, name, version, actor, attempt_id, step, action, result, at_ms)
+    SELECT seq, tenant_id, repo_id, secret_id, name, version, actor, attempt_id, step, action, result, at_ms FROM secret_audit;
+DROP TABLE secret_audit;
+ALTER TABLE secret_audit_new RENAME TO secret_audit;
+CREATE INDEX secret_audit_by_secret ON secret_audit(secret_id,seq);
+CREATE INDEX secret_audit_set ON secret_audit(secret_id,version) WHERE action IN ('create','rotate');
+CREATE INDEX secret_audit_used ON secret_audit(secret_id,at_ms) WHERE action='use' AND result='ok';
+CREATE TRIGGER secret_audit_immutable BEFORE UPDATE ON secret_audit BEGIN
+    SELECT RAISE(ABORT,'secret audit is append-only');
+END;
+CREATE TRIGGER secret_audit_undeletable BEFORE DELETE ON secret_audit BEGIN
+    SELECT RAISE(ABORT,'secret audit is append-only');
 END;

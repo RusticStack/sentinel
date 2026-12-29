@@ -2298,19 +2298,20 @@
       "secrets": [
         {
           "active": true,
-          "created_ms": 1798508480867,
-          "id": "sec_57c08900-131e-4570-81bb-f6af533957f0",
+          "approval": "none",
+          "created_ms": 1798525169527,
+          "id": "sec_e362af46-9b6d-406e-a1cb-6ddb4954d9bf",
           "last_used_ms": null,
           "name": "NPM_TOKEN",
           "repo": null,
           "repositories": "chosen",
-          "tenant": "tnt_d33b545a-c22d-4394-94b4-2af0f53bfb1b",
+          "tenant": "tnt_09a372f0-f5c9-417c-b826-e2a801150dd2",
           "updated_by": "Root Admin",
-          "updated_ms": 1798508480867,
+          "updated_ms": 1798525169527,
           "version": 1
         }
       ],
-      "tenant": "tnt_d33b545a-c22d-4394-94b4-2af0f53bfb1b"
+      "tenant": "tnt_09a372f0-f5c9-417c-b826-e2a801150dd2"
     },
     "module": "administration",
     "request": "/tenants/acme/secrets",
@@ -2319,23 +2320,24 @@
   {
     "answer": {
       "next": null,
-      "repo": "rep_fd281902-d9b1-424e-90f0-f578d035c396",
+      "repo": "rep_1121673c-370b-441a-8b9a-8905c51c9e30",
       "secrets": [
         {
           "active": true,
-          "created_ms": 1798508480861,
-          "id": "sec_e8bdbad6-3025-4340-a487-e6e4af7f08ca",
+          "approval": "none",
+          "created_ms": 1798525169524,
+          "id": "sec_3e6935d9-e740-4c06-b131-66f8220fc40c",
           "last_used_ms": null,
           "name": "DEPLOY_TOKEN",
-          "repo": "rep_fd281902-d9b1-424e-90f0-f578d035c396",
+          "repo": "rep_1121673c-370b-441a-8b9a-8905c51c9e30",
           "repositories": null,
-          "tenant": "tnt_d33b545a-c22d-4394-94b4-2af0f53bfb1b",
+          "tenant": "tnt_09a372f0-f5c9-417c-b826-e2a801150dd2",
           "updated_by": "Root Admin",
-          "updated_ms": 1798508480861,
+          "updated_ms": 1798525169524,
           "version": 1
         }
       ],
-      "tenant": "tnt_d33b545a-c22d-4394-94b4-2af0f53bfb1b"
+      "tenant": "tnt_09a372f0-f5c9-417c-b826-e2a801150dd2"
     },
     "module": "administration",
     "request": "/tenants/acme/secrets?repo={repository}",

@@ -1457,7 +1457,7 @@ fn a_failure_that_is_allowed_is_neutral_on_github_and_says_what_happened() {
 fn a_check_says_that_its_job_waits_for_an_approval_and_not_who_refused() {
     let mut f = fixture();
     let yaml = format!(
-        "schema: 1\non: [push]\njobs:\n  ship:\n    image: {IMAGE}\n    approval: {{ ask: 'Deploy to production?' }}\n    steps: [{{ id: s, run: 'true' }}]\n"
+        "schema: 1\non: [push]\njobs:\n  ship:\n    image: {IMAGE}\n    approval: {{ ask: '[Deploy](https://a.example) to production?' }}\n    steps: [{{ id: s, run: 'true' }}]\n"
     );
     let remote = sources::metadata_trusted(&f.conn, f.repo)
         .unwrap()
@@ -1478,15 +1478,35 @@ fn a_check_says_that_its_job_waits_for_an_approval_and_not_who_refused() {
             assert_eq!(check.title, checks::WAITS_FOR_APPROVAL);
         }
         let check = publication(&f, run, &scope);
-        assert!(check.summary.contains("Deploy to production?"), "{check:?}");
+        assert!(
+            check
+                .summary
+                .contains(r"\[Deploy\]\(https\://a\.example\) to production?"),
+            "{check:?}"
+        );
         assert_eq!(checks::why(&f.conn, &check).unwrap(), None);
         let tx = f.conn.transaction().unwrap();
         match approve {
             Some(approve) => {
                 let answer = Some("the secret plan");
-                sentinel_store::approvals::answer(&tx, f.alice, jobs[0], approve, answer, NOW)
-                    .unwrap()
+                let asked: i64 = tx
+                    .query_row(
+                        "SELECT asked_ms FROM approvals WHERE job_id = ?1",
+                        [jobs[0].as_bytes()],
+                        |r| r.get(0),
+                    )
                     .unwrap();
+                sentinel_store::approvals::answer(
+                    &tx,
+                    f.alice,
+                    jobs[0],
+                    UnixMillis(asked),
+                    approve,
+                    answer,
+                    UnixMillis(asked + 1),
+                )
+                .unwrap()
+                .unwrap();
             }
             None => {
                 sentinel_store::approvals::sweep_due(&tx, UnixMillis(i64::MAX)).unwrap();

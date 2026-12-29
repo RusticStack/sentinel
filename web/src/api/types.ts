@@ -203,6 +203,9 @@ export interface Approval {
   ask: string;
   by: "members" | "admins";
   not_author: boolean;
+  /** Somebody other than the author has to answer, and a machine caused the run: nobody can. */
+  author_unknown: boolean;
+  /** Names the question: an answer is for the one asked then. */
   asked_ms: number | null;
   /** While it waits. */
   expires_ms: number | null;

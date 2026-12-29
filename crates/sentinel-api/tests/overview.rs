@@ -894,12 +894,17 @@ fn a_job_waits_until_somebody_approves_it_and_says_who_refused() {
             "/tenants/acme/repos/app/runs",
             &json!({
                 "source": { "repo": REMOTE, "sha": SHA, "ref": "refs/heads/main" },
-                "pipeline": "schema: 1\non: [push]\njobs:\n  ship:\n    image: alpine@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662\n    approval: { ask: 'Deploy?' }\n    steps: [{ id: s, run: 'true' }]\n",
+                "pipeline": "schema: 1\non: [push]\njobs:\n  ship:\n    image: alpine@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662\n    approval: { ask: \"De\\u202Eploy\\u200B?\" }\n    steps: [{ id: s, run: 'true' }]\n",
             }),
         );
         assert_eq!(status, 201, "{run}");
         let of = |value: &Value| value["id"].as_str().unwrap().to_owned();
         (of(&run), of(&run["jobs"][0]))
+    };
+    let asked = |run: &str| {
+        w.read(&format!("/runs/{run}"))["jobs"][0]["approval"]["asked_ms"]
+            .as_i64()
+            .unwrap()
     };
     let (run, job) = start();
     let shown = &w.read(&format!("/runs/{run}"))["jobs"][0];
@@ -938,18 +943,23 @@ fn a_job_waits_until_somebody_approves_it_and_says_who_refused() {
         json!({ "approvals": [] })
     );
     let approve = format!("/jobs/{job}/approve");
-    assert_eq!(w.post(&w.outsider(), &approve, &json!({})).0, 404);
+    let this = json!({ "asked_ms": asked(&run) });
+    assert_eq!(w.post(&w.outsider(), &approve, &this).0, 404);
+    assert_eq!(w.post(&w.oauth(Scopes::RUNS_READ), &approve, &this).0, 403);
+    assert_eq!(w.post(&w.f.auth, &approve, &json!({})).0, 400);
+    let (status, stale) = w.post(&w.f.auth, &approve, &json!({ "asked_ms": asked(&run) - 1 }));
     assert_eq!(
-        w.post(&w.oauth(Scopes::RUNS_READ), &approve, &json!({})).0,
-        403
+        (status, &stale["details"]["reason"]),
+        (409, &json!("not_waiting"))
     );
-    let (status, given) = w.post(&w.f.auth, &approve, &json!({}));
+    assert!(stale.to_string().contains("asked again"), "{stale}");
+    let (status, given) = w.post(&w.f.auth, &approve, &this);
     assert_eq!(
         (status, &given["state"]),
         (200, &json!("queued")),
         "{given}"
     );
-    let (status, again) = w.post(&w.f.auth, &approve, &json!({}));
+    let (status, again) = w.post(&w.f.auth, &approve, &this);
     assert_eq!(
         (status, &again["details"]["reason"]),
         (409, &json!("not_waiting"))
@@ -967,16 +977,17 @@ fn a_job_waits_until_somebody_approves_it_and_says_who_refused() {
     let (run, job) = start();
     let refuse = format!("/jobs/{job}/refuse");
     for bad in [
-        json!({}),
-        json!({ "reason": " \n" }),
-        json!({ "reason": "x".repeat(501) }),
+        json!({ "asked_ms": asked(&run) }),
+        json!({ "reason": "not today" }),
+        json!({ "asked_ms": asked(&run), "reason": " \n\u{200b}" }),
+        json!({ "asked_ms": asked(&run), "reason": "x".repeat(501) }),
     ] {
         assert_eq!(w.post(&w.f.auth, &refuse, &bad).0, 400, "{bad}");
     }
     let (status, given) = w.post(
         &w.f.auth,
         &refuse,
-        &json!({ "reason": "not\n\u{1b}[31m today" }),
+        &json!({ "asked_ms": asked(&run), "reason": "not\n\u{1b}[31m to\u{202e}day" }),
     );
     assert_eq!(
         (status, &given["state"]),

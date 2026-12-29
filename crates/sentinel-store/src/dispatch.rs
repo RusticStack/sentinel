@@ -2454,10 +2454,11 @@ pub fn refuse(
     worker: WorkerId,
     attempt: AttemptId,
     fence: Fence,
+    class: FailureClass,
     summary: &[u8],
     now: UnixMillis,
 ) -> Result<JobState> {
-    let (event, machine) = (Event::Failed(FailureClass::Preparation), Reserved::Refused);
+    let (event, machine) = (Event::Failed(class), Reserved::Refused);
     let summary = Some(summary);
     judged(
         tx, worker, attempt, fence, event, summary, now, None, machine,

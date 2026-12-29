@@ -5,6 +5,8 @@ import { troubleOf } from "../../src/features/runs/trouble.ts";
 
 test("a secret that a job does not get is named, with who can change it", () => {
   assert.equal(troubleOf("secret DEPLOY_TOKEN: not set for this job")?.title, "The secret DEPLOY_TOKEN is not set for this job");
+  const kept = troubleOf("secret DEPLOY_TOKEN: given only to a job that was approved, and this one has no `approval`");
+  assert.deepEqual([kept?.title, kept?.remedy], ["This job does not get the secret DEPLOY_TOKEN", "It is given only to a job that was approved, and this one has no approval."]);
   assert.equal(troubleOf("secret DEPLOY_TOKEN: revoked")?.title, "The secret DEPLOY_TOKEN was revoked");
   assert.deepEqual([troubleOf("secret TOKEN: shorter than 4 bytes")?.detail, troubleOf("secret TOKEN: shorter than 4 bytes")?.secrets], ["shorter than 4 bytes", true]);
   // Nobody sets anything for this one.

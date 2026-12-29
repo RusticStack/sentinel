@@ -22,6 +22,7 @@ fn an_approval_is_a_question_who_may_answer_it_and_how_long() {
             timeout_secs: 7 * 86_400,
         }
     );
+    assert_eq!(of("{ ask: \"De\\u202eploy\\u200b?\" }").ask, "Deploy?");
     assert_eq!(
         of("{ ask: 'Deploy?', by: members, not_author: true, timeout: 30d }"),
         Approval {
@@ -39,6 +40,7 @@ fn an_approval_nobody_could_answer_or_read_is_refused() {
         ("{}", "jobs.ship.approval.ask"),
         ("{ ask: ' ' }", "one line"),
         ("{ ask: \"a\\nb\" }", "one line"),
+        ("{ ask: \"\\u202e\\u200b\" }", "one line"),
         ("{ ask: 'Deploy?', by: everyone }", "members or admins"),
         ("{ ask: 'Deploy?', timeout: 31d }", "at most 30d"),
         ("{ ask: 'Deploy?', timeout: 0s }", "at most 30d"),

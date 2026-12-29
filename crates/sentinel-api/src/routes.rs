@@ -1659,6 +1659,7 @@ fn resolve_tags(
     spec: &mut RunSpec,
 ) -> Result<(), ApiError> {
     use sentinel_intake::images::{Error as Image, Wanted};
+    use sentinel_store::secrets::{Login, guarded_login};
     if spec.images.iter().all(|image| image.is_pinned()) {
         return Ok(());
     }
@@ -1679,10 +1680,20 @@ fn resolve_tags(
             continue;
         }
         let auth = match (from, &state.sources, &job.spec.registry_auth) {
-            (Some(from), Some(sources), Some(secret)) => sources
+            (Some(from), Some(sources), Some(secret)) => match sources
                 .0
                 .registry_auth(from.repo, &job.name, secret)
-                .map_err(store_error)?,
+                .map_err(store_error)?
+            {
+                Login::Given(auth) => Some(auth),
+                Login::Missing => None,
+                Login::Guarded => {
+                    return Err(err(
+                        ErrorCode::InvalidRequest,
+                        format!("pipeline: {}", guarded_login(&job.name, secret)),
+                    ));
+                }
+            },
             _ => None,
         };
         let same = wanted

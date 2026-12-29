@@ -14,6 +14,7 @@ use crate::{
     Error, Result,
     auth::{repo_query, repo_scope},
     dispatch, jobs,
+    secrets::Guard,
     sweep::{self, Swept},
 };
 
@@ -112,7 +113,8 @@ pub(crate) fn proceed(
     }
     let asked = tx
         .prepare_cached(
-            "UPDATE approvals SET asked_ms = ?3, due_ms = ?3 + wait_ms,
+            // An answer names its question by the time it was asked, so no two of a job have the same.
+            "UPDATE approvals SET asked_ms = MAX(?3, COALESCE(asked_ms, 0) + 1), due_ms = ?3 + wait_ms,
                 user_id = NULL, answered_ms = NULL, reason = NULL
              WHERE job_id = ?1 AND tenant_id = ?2",
         )?
@@ -131,6 +133,17 @@ pub(crate) fn proceed(
     Ok(JobState::Blocked)
 }
 
+/// A job before this one runs again, so what an open question is about will be another: it asks once more after that.
+pub(crate) fn withdraw_open(tx: &Transaction<'_>, tenant: TenantId, job: JobId) -> Result<bool> {
+    let open = tx
+        .prepare_cached("SELECT 1 FROM jobs WHERE id = ?1 AND tenant_id = ?2 AND approval = 2")?
+        .exists(params![job.as_bytes(), tenant.as_bytes()])?;
+    if open {
+        withdraw(tx, tenant, job)?;
+    }
+    Ok(open)
+}
+
 /// The job ended, or is to run again, so the question is no longer open.
 pub(crate) fn withdraw(tx: &Transaction<'_>, tenant: TenantId, job: JobId) -> Result<()> {
     tx.prepare_cached("UPDATE approvals SET due_ms = NULL WHERE job_id = ?1 AND tenant_id = ?2")?
@@ -138,30 +151,53 @@ pub(crate) fn withdraw(tx: &Transaction<'_>, tenant: TenantId, job: JobId) -> Re
     stand(tx, tenant, job, Standing::Unasked)
 }
 
-/// Whether the reader is not known to have caused the run. Who cannot be told from its author counts as the author: an
-/// account without a GitHub identity for a run GitHub reported, and anybody for a push that polling found. Needs `j` and
-/// `u`.
-macro_rules! not_the_author {
+/// What caused the run `j`, as `p`, with `d` and `causer` beside it.
+macro_rules! cause {
     () => {
-        "EXISTS(SELECT 1 FROM run_provenance p WHERE p.run_id = j.run_id
-            AND p.actor_user_id IS NOT u.id
-            AND CASE
-                WHEN p.sender_id IS NOT NULL THEN
-                    EXISTS(SELECT 1 FROM external_identities i WHERE i.user_id = u.id AND i.provider = 'github')
-                    AND NOT EXISTS(SELECT 1 FROM external_identities i WHERE i.user_id = u.id
-                        AND i.provider = 'github' AND i.subject = CAST(p.sender_id AS TEXT))
-                ELSE p.actor_user_id IS NOT NULL OR p.trigger = 'schedule' END)"
+        " FROM run_provenance p LEFT JOIN webhook_deliveries d ON d.id = p.delivery_id
+            LEFT JOIN users causer ON causer.id = p.actor_user_id WHERE p.run_id = j.run_id"
+    };
+}
+
+/// Whether no person is known behind the run although there may be one: a service account started it, an App pushed, or
+/// polling found the push. A schedule has nobody behind it.
+macro_rules! caused_by_a_machine {
+    () => {
+        "(d.sender_app IS NOT NULL OR causer.kind <> 0
+            OR p.sender_id IS NULL AND p.actor_user_id IS NULL AND p.trigger <> 'schedule')"
+    };
+}
+
+/// Whether the reader is known not to have caused the run: 0, or why not, as `may_answer` reads it. An account of GitHub that
+/// was linked after the run began proves nothing: its owner may have pushed with another. Needs `j` and `u`.
+macro_rules! author {
+    () => {
+        concat!(
+            "COALESCE((SELECT CASE
+                WHEN p.actor_user_id IS u.id THEN 1
+                WHEN ",
+            caused_by_a_machine!(),
+            " THEN 3
+                WHEN p.sender_id IS NULL THEN 0
+                WHEN EXISTS(SELECT 1 FROM external_identities i WHERE i.user_id = u.id
+                    AND i.provider = 'github' AND i.subject = CAST(p.sender_id AS TEXT)) THEN 1
+                WHEN EXISTS(SELECT 1 FROM external_identities i WHERE i.user_id = u.id
+                    AND i.provider = 'github' AND i.created_ms < p.created_ms) THEN 0
+                ELSE 2 END",
+            cause!(),
+            "), 3)"
+        )
     };
 }
 
 const STANDING_SQL: &str = concat!(repo_query!(
-    "r.tenant_id, j.approval, u.kind = 0, a.by_admins = 0 OR m.role = 3, a.not_author = 0",
+    "r.tenant_id, j.approval, u.kind = 0, a.by_admins = 0 OR m.role = 3, a.not_author = 0, a.asked_ms, a.due_ms",
     "JOIN jobs j ON j.repo_id = r.id AND j.tenant_id = r.tenant_id JOIN approvals a ON a.job_id = j.id",
     "AND j.id = ?5"
 ),);
-const STRANGER_SQL: &str = concat!(
+const AUTHOR_SQL: &str = concat!(
     "SELECT ",
-    not_the_author!(),
+    author!(),
     " FROM jobs j JOIN users u ON u.id = ?2 WHERE j.id = ?1"
 );
 
@@ -171,10 +207,16 @@ pub enum Denied {
     /// A service account is not a person.
     NotAPerson,
     NotAnAdmin,
-    /// The run is their own, or it cannot be told that it is not.
+    /// The run is their own.
     Author,
-    /// Answered, ended or not asked yet.
+    /// GitHub reported the run, and no account of GitHub was theirs when it began.
+    NotLinked,
+    /// No person is known behind the run, so anybody may be.
+    AuthorUnknown,
+    /// Answered, ended, not asked yet, or its time is over.
     NotWaiting,
+    /// It waits, but not with the question that was answered.
+    AskedAgain,
 }
 
 impl Denied {
@@ -183,20 +225,25 @@ impl Denied {
             Self::NotAPerson => "not_a_person",
             Self::NotAnAdmin => "not_an_admin",
             Self::Author => "author",
-            Self::NotWaiting => "not_waiting",
+            Self::NotLinked => "not_linked",
+            Self::AuthorUnknown => "author_unknown",
+            Self::NotWaiting | Self::AskedAgain => "not_waiting",
         }
     }
 }
 
-/// Whether `principal` may answer the job's question now. `NotFound` for a job that asks none, and for whoever may not
+/// Whether `principal` may answer now what the job asked at `asked`. `NotFound` for a job that asks none, and for whoever may not
 /// run the repository's jobs.
 fn may_answer(
     conn: &Connection,
     principal: Principal,
     job: JobId,
+    asked: UnixMillis,
+    now: UnixMillis,
 ) -> Result<(TenantId, std::result::Result<(), Denied>)> {
     repo_scope(principal, Permissions::RUN)?;
-    let (tenant, standing, person, role, anybody): ([u8; 16], i64, bool, bool, bool) = conn
+    type Row = ([u8; 16], i64, bool, bool, bool, Option<i64>, Option<i64>);
+    let (tenant, standing, person, role, anybody, open, due): Row = conn
         .prepare_cached(STANDING_SQL)?
         .query_row(
             params![
@@ -206,38 +253,99 @@ fn may_answer(
                 principal.repo.as_ref().map(RepoId::as_bytes),
                 job.as_bytes()
             ],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
         )
         .optional()?
         .ok_or(Error::NotFound)?;
     let tenant = TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant_id"))?;
-    let stranger = || -> Result<bool> {
-        Ok(conn
-            .prepare_cached(STRANGER_SQL)?
+    let author = if anybody {
+        None
+    } else {
+        let author: i64 = conn
+            .prepare_cached(AUTHOR_SQL)?
             .query_row(params![job.as_bytes(), principal.user.as_bytes()], |r| {
                 r.get(0)
-            })?)
+            })?;
+        match author {
+            0 => None,
+            1 => Some(Denied::Author),
+            2 => Some(Denied::NotLinked),
+            _ => Some(Denied::AuthorUnknown),
+        }
     };
     let denied = if !person {
         Some(Denied::NotAPerson)
     } else if !role {
         Some(Denied::NotAnAdmin)
-    } else if !anybody && !stranger()? {
-        Some(Denied::Author)
-    } else if Standing::decode(standing)? != Some(Standing::Waiting) {
+    } else if author.is_some() {
+        author
+    } else if Standing::decode(standing)? != Some(Standing::Waiting)
+        || due.is_none_or(|due| due <= now.0)
+    {
         Some(Denied::NotWaiting)
+    } else if open != Some(asked.0) {
+        Some(Denied::AskedAgain)
     } else {
         None
     };
     Ok((tenant, denied.map_or(Ok(()), Err)))
 }
 
-/// Records the answer of a person and what follows from it: the job is queued, or ends canceled. A refused job can be run
+/// Why the job may not have a secret that asks for an approval, or `None` when it may. The question itself must have been
+/// strict enough, whoever answered it: an answer holds for this job of this run until it is run again, which asks anew.
+pub(crate) fn withholds(
+    conn: &Connection,
+    tenant: TenantId,
+    job: JobId,
+    guard: Guard,
+) -> Result<Option<&'static str>> {
+    if guard == Guard::None {
+        return Ok(None);
+    }
+    let (standing, asked): (i64, Option<(bool, bool, bool)>) = conn
+        .prepare_cached(
+            "SELECT j.approval, a.by_admins, a.not_author, a.user_id IS NOT NULL
+             FROM jobs j LEFT JOIN approvals a ON a.job_id = j.id WHERE j.id = ?1 AND j.tenant_id = ?2",
+        )?
+        .query_row(params![job.as_bytes(), tenant.as_bytes()], |r| {
+            let by_admins: Option<bool> = r.get(1)?;
+            let asked = match by_admins {
+                None => None,
+                Some(by_admins) => Some((by_admins, r.get(2)?, r.get(3)?)),
+            };
+            Ok((r.get(0)?, asked))
+        })?;
+    let standing = Standing::decode(standing)?;
+    Ok(match asked {
+        None => Some("given only to a job that was approved, and this one has no `approval`"),
+        Some((false, ..)) => Some(
+            "given only to a job that an administrator approved, and the `approval` of this one is `by: members`",
+        ),
+        Some((_, false, _)) if guard == Guard::NotAuthor => Some(
+            "given only to a job that somebody else than its author approved, and the `approval` of this one lacks `not_author: true`",
+        ),
+        Some((.., true)) if standing == Some(Standing::Approved) => None,
+        Some(_) => Some("given only to a job that was approved, and nobody has approved this one"),
+    })
+}
+
+/// Records the answer of a person to what the job asked at `asked`, and what follows from it: the job is queued, or ends canceled. A refused job can be run
 /// again, which asks again.
 pub fn answer(
     tx: &Transaction<'_>,
     principal: Principal,
     job: JobId,
+    asked: UnixMillis,
     approve: bool,
     reason: Option<&str>,
     now: UnixMillis,
@@ -246,7 +354,7 @@ pub fn answer(
     if reason.is_some_and(|text| text.chars().count() > MAX_REASON_CHARS) {
         return Err(Error::InvalidInput("reason"));
     }
-    let (tenant, may) = may_answer(tx, principal, job)?;
+    let (tenant, may) = may_answer(tx, principal, job, asked, now)?;
     if let Err(denied) = may {
         return Ok(Err(denied));
     }
@@ -260,7 +368,6 @@ pub fn answer(
     if !approve {
         cancel(tx, tenant, job, now)?;
     }
-    // Decides again whether its turn has come: a job before it may have been run again since it asked.
     dispatch::release_after(tx, tenant, job, now)?;
     Ok(Ok((tenant, jobs::get_job(tx, tenant, job)?.state)))
 }
@@ -337,6 +444,8 @@ pub struct Question {
     pub standing: Standing,
     pub by_admins: bool,
     pub not_author: bool,
+    /// It waits for somebody other than the author, and nobody can be told from them.
+    pub author_unknown: bool,
     pub asked: Option<UnixMillis>,
     /// While it waits: when it ends by itself.
     pub due: Option<UnixMillis>,
@@ -352,14 +461,19 @@ pub(crate) fn question(
     standing: Standing,
 ) -> Result<Question> {
     let (mut question, user, name): (Question, Option<[u8; 16]>, Option<String>) = conn
-        .prepare_cached(
+        .prepare_cached(concat!(
             "SELECT a.ask, a.by_admins, a.not_author, a.asked_ms, a.due_ms, a.answered_ms, a.reason,
-                    a.user_id, u.display_name
-             FROM approvals a
+                    a.user_id, u.display_name,
+                    CASE WHEN a.not_author = 1 AND a.due_ms IS NOT NULL THEN
+                        (SELECT ",
+            caused_by_a_machine!(),
+            cause!(),
+            ") END
+             FROM approvals a JOIN jobs j ON j.id = a.job_id
              LEFT JOIN memberships m ON m.tenant_id = a.tenant_id AND m.user_id = a.user_id
              LEFT JOIN users u ON u.id = m.user_id
              WHERE a.job_id = ?1 AND a.tenant_id = ?2",
-        )?
+        ))?
         .query_row(params![job.as_bytes(), tenant.as_bytes()], |r| {
             let ms = |i| Ok::<_, rusqlite::Error>(r.get::<_, Option<i64>>(i)?.map(UnixMillis));
             Ok((
@@ -368,6 +482,7 @@ pub(crate) fn question(
                     standing,
                     by_admins: r.get(1)?,
                     not_author: r.get(2)?,
+                    author_unknown: r.get::<_, Option<bool>>(9)?.unwrap_or_default(),
                     asked: ms(3)?,
                     due: ms(4)?,
                     answered: ms(5)?,
@@ -413,8 +528,8 @@ const OPEN_SQL: &str = concat!(
          JOIN runs ru ON ru.id = j.run_id",
         "AND u.kind = 0 AND (?6 IS NULL OR j.run_id = ?6) AND (a.by_admins = 0 OR m.role = 3) AND (a.not_author = 0 OR "
     ),
-    not_the_author!(),
-    ") ORDER BY a.asked_ms, j.id LIMIT ?5"
+    author!(),
+    " = 0) ORDER BY a.asked_ms, j.id LIMIT ?5"
 );
 
 /// What waits for an answer the reader may give, of one run or of all, the oldest first.

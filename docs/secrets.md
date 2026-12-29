@@ -50,14 +50,35 @@ jobs:
 
 - Only the step that names a secret gets it. Before and after such a step every other process of the job is ended, so a server started in an earlier step does not survive it. The job's [services](pipeline-schema.md#services-services) do: they keep running beside the step and share its network, so they reach whatever it listens on, `localhost` included. They see neither its files nor its environment. That is no wall between the steps of one job: an earlier step can change the files a later one runs, and in a microVM, where steps are root, the whole system. If you do not trust what runs before, such as the install scripts of packages, use the secret in a job of its own.
 - `registry_auth` takes a registry login file that holds nothing but `{"auths": {...}}`. The job never sees it. The image is stored for your organization alone, and access is asked of the registry at every pull.
+- A binding names a job as the pipeline declares it: one for `build` is for every job of its [matrix](pipeline-schema.md#matrices).
 - The binding for a step wins over the one for its job, and that over the repository's. If a repository and its organization both have a secret of the bound name, delivery fails until the binding says which: `--override-tenant` for the repository's.
 - Every attempt, a rerun included, gets the version that is current when it starts.
 
-If a secret cannot be delivered, the job fails before its first step with `secret NAME: reason`: not set for this job, deleted, revoked, or in the repository and the organization both. A value that breaks a rule above, such as a binary one in an environment variable, gives the same message with that rule.
+If a secret cannot be delivered, the job fails before its first step with `secret NAME: reason`: not set for this job, deleted, revoked, given only to approved jobs, or in the repository and the organization both. A value that breaks a rule above, such as a binary one in an environment variable, gives the same message with that rule.
 
 ### For every repository of the organization
 
 A secret of the organization goes to chosen repositories, or to all of them. On the Secrets page, "All repositories, new ones too" gives it to every job of the organization that names it, also in a repository that is added later, and needs no binding. Whoever can change a pipeline in any of the repositories can then use it, so keep a secret that one team or one deployment needs with chosen ones. A repository that has a secret of that name of its own keeps using that. Only an administrator of the organization can switch, and the record of the secret says when it went to all and when back.
+
+### Only for jobs that somebody approved
+
+A pipeline can make a job wait for an [approval](pipeline-schema.md#approvals-approval), but whoever can push can take that out again. So the secret can ask for it:
+
+```sh
+sentinel secret approval DEPLOY_TOKEN admins --tenant acme --repo app       # or not-author, or none
+```
+
+| | The job gets it when |
+|---|---|
+| `admins` | its `approval` is `by: admins`, and an administrator of the organization approved it |
+| `not-author` | it also has `not_author: true`, so the administrator did not cause the run |
+
+- Any other job that names the secret fails before its first step with `secret NAME: given only to …`, and the value is not read. An approval `by: members` is not enough, even when an administrator gave it.
+- An approval is for one job of one run. Each job of a matrix needs its own, and a rerun asks again.
+- Whoever may write the secret can ask for more. Only an administrator of the organization can ask for less. A new value keeps the rule; a secret that is deleted and set again starts without one.
+- A login for `registry_auth` can have the rule when the images are named by digest: what a tag means is looked up when the run is made, before anybody could approve.
+
+An approved job can do with the value what its file says, so look at the commit before you approve.
 
 ## Which runs get secrets
 
@@ -72,7 +93,7 @@ Every run whose pipeline is the file of its commit, as the Git server has it. Th
 
 Three consequences:
 
-- Whoever can push to a ref the repository's binding allows can write a pipeline that uses its secrets. Bind a secret to the narrowest job, and protect the branch.
+- Whoever can push to a ref the repository's binding allows can write a pipeline that uses its secrets. Bind a secret to the narrowest job, protect the branch, and give what must not go out alone [only to approved jobs](#only-for-jobs-that-somebody-approved).
 - Whoever may start runs can start one with secrets for any commit on an allowed ref, an old one too, and choose its [inputs](pipeline-schema.md). Treat an input like any other text from outside.
 - Whoever has the hook secret can start such a run for any commit. Guard it like a deployment key.
 

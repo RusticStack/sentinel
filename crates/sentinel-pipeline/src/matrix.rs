@@ -249,16 +249,18 @@ fn substitute(name: &str, mut job: Job, cell: &Cell) -> Result<Job, CompileError
     let at = |field: &str| format!("jobs.{name}.{field}");
     job.image = render_text(&at("image"), &job.image, cell)?;
     if let Some(approval) = &mut job.approval {
-        approval.ask = render_text(&at("approval.ask"), &approval.ask, cell)?;
-        let ask = &approval.ask;
-        if ask.len() > MAX_ASK_BYTES || ask.contains(char::is_control) || ask.contains("${{") {
-            return Err(CompileError::Matrix {
+        let ask = render_text(&at("approval.ask"), &approval.ask, cell)?;
+        let fits =
+            ask.len() <= MAX_ASK_BYTES && !ask.contains(char::is_control) && !ask.contains("${{");
+        approval.ask = fits
+            .then_some(ask)
+            .and_then(|ask| sentinel_core::text::line(&ask, MAX_ASK_BYTES))
+            .ok_or_else(|| CompileError::Matrix {
                 path: at("approval.ask"),
                 message: format!(
                     "is one line of at most {MAX_ASK_BYTES} bytes and takes no expression but `${{{{ matrix.NAME }}}}`"
                 ),
-            });
-        }
+            })?;
     }
     for service in &mut job.services {
         let at = |field: &str| at(&format!("services.{}.{field}", service.name));

@@ -342,6 +342,26 @@ test.describe("as an administrator", () => {
     expect((await fake("changes")).at(-1).body).toEqual({ repositories: "chosen", keep: true });
   });
 
+  test("a secret only for jobs that somebody approved", async ({ page, fake }) => {
+    await page.goto(org("/secrets?repo=app"));
+    const row = page.getByRole("row", { name: /^DEPLOY_KEY/ });
+    const ask = async () => {
+      await page.getByRole("button", { name: "More about DEPLOY_KEY" }).click();
+      await page.getByRole("menuitem", { name: "Require an approval" }).click();
+    };
+    await ask();
+    const dialog = page.getByRole("dialog", { name: "Who must approve before a job gets DEPLOY_KEY?" });
+    await expect(dialog.getByRole("radio", { name: /^Every job/ })).toBeChecked();
+    await dialog.getByRole("radio", { name: /who did not cause the run/ }).check();
+    expect(await fake("changes"), "choosing changes nothing yet").toEqual([]);
+    await dialog.getByRole("button", { name: "Save" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(row).toContainText("Only jobs approved by an administrator who did not cause the run");
+    expect((await fake("changes")).at(-1).body).toEqual({ approval: "not_author" });
+    await ask();
+    await expect(dialog.getByRole("radio", { name: /who did not cause the run/ })).toBeChecked();
+  });
+
   test("the list of a secret is whole with more repositories than one answer holds", async ({ page, fake }) => {
     await fake("ninety", { more: 151 });
     await page.goto(org("/secrets"));

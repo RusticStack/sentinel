@@ -2441,7 +2441,16 @@ impl Inner {
             let bytes = summary
                 .encode()
                 .map_err(|_| sentinel_store::Error::InvalidInput("attempt summary"))?;
-            dispatch::refuse(tx, worker, attempt, refusal.fence, &bytes, now).map(Some)
+            dispatch::refuse(
+                tx,
+                worker,
+                attempt,
+                refusal.fence,
+                refusal.class,
+                &bytes,
+                now,
+            )
+            .map(Some)
         });
         if let Ok(Some(state)) = settled {
             self.stats.reports.fetch_add(1, Ordering::Relaxed);

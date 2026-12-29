@@ -245,7 +245,11 @@ fn job_content(
             None,
             WAITS_FOR_APPROVAL,
             match &asks.ask {
-                Some(ask) => format!("job {job} waits until somebody approves it: {ask}"),
+                // The summary is Markdown, and the question is whatever the pipeline says.
+                Some(ask) => format!(
+                    "job {job} waits until somebody approves it: {}",
+                    sentinel_core::text::escape_markdown(ask)
+                ),
                 None => format!("job {job} waits until somebody approves it"),
             },
         ),

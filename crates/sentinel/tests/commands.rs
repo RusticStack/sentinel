@@ -1085,10 +1085,26 @@ fn a_waiting_job_is_approved_or_refused_by_the_name_of_its_run() {
     let out = cli(&d, &["run", "approve", run]);
     assert_eq!(code(&out), 2, "{}", stderr(&out));
     assert!(stderr(&out).contains("eu, us"), "{}", stderr(&out));
-    let out = cli(&d, &["run", "approve", run, "--job", "eu"]);
-    assert_eq!((code(&out), stdout(&out).as_str()), (0, "eu: approved\n"));
+    let stale = ["run", "approve", run, "--job", "eu", "--asked", "1"];
+    let out = cli(&d, &stale);
+    assert_ne!(code(&out), 0);
+    assert!(stderr(&out).contains("asked again"), "{}", stderr(&out));
+    let shown = stdout(&cli(&d, &["run", "status", run]));
+    let (_, asked) = shown.split_once("--job eu --asked ").unwrap();
+    let asked = asked.lines().next().unwrap();
+    let out = cli(
+        &d,
+        &["run", "approve", run, "--job", "eu", "--asked", asked],
+    );
+    assert_eq!(
+        (code(&out), stdout(&out).as_str()),
+        (0, "eu: approved: Deploy?\n")
+    );
     let out = cli(&d, &["run", "refuse", run, "--reason", "not today"]);
-    assert_eq!((code(&out), stdout(&out).as_str()), (0, "us: refused\n"));
+    assert_eq!(
+        (code(&out), stdout(&out).as_str()),
+        (0, "us: refused: Deploy?\n")
+    );
     let out = cli(&d, &["run", "approve", run]);
     assert_eq!(code(&out), 2, "{}", stderr(&out));
     let shown = stdout(&cli(&d, &["run", "status", run]));

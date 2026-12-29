@@ -16,7 +16,14 @@ const LISTED: u16 = 50;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Refusal {
+    asked_ms: i64,
     reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Consent {
+    asked_ms: i64,
 }
 
 pub(super) fn open(state: &State, request: &Request, query: &str) -> Route {
@@ -49,26 +56,29 @@ pub(super) fn answer(state: &State, request: &mut Request, job: &str, approve: b
     let who = identify(state, request, true)?;
     auth::require_scope(&who, Scopes::RUNS_WRITE)?;
     let job: JobId = id(job, "job")?;
-    let reason = if approve {
-        None
+    let (asked, reason) = if approve {
+        let Consent { asked_ms } = parse(&body(request)?)?;
+        (asked_ms, None)
     } else {
-        let Refusal { reason } = parse(&body(request)?)?;
+        let Refusal { asked_ms, reason } = parse(&body(request)?)?;
         // One line, so that a terminal and a list can show it.
         let reason = reason
             .split(|c: char| c.is_whitespace() || c.is_control())
             .filter(|word| !word.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
-        if reason.is_empty() || reason.chars().count() > approvals::MAX_REASON_CHARS {
-            return Err(err(
-                ErrorCode::InvalidRequest,
-                format!(
-                    "say why in at most {} characters",
-                    approvals::MAX_REASON_CHARS
-                ),
-            ));
-        }
-        Some(reason)
+        let reason = sentinel_core::text::line(&reason, approvals::MAX_REASON_CHARS + 1)
+            .filter(|reason| reason.chars().count() <= approvals::MAX_REASON_CHARS)
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::InvalidRequest,
+                    format!(
+                        "say why in at most {} characters",
+                        approvals::MAX_REASON_CHARS
+                    ),
+                )
+            })?;
+        (asked_ms, Some(reason))
     };
     let given = state
         .store
@@ -78,6 +88,7 @@ pub(super) fn answer(state: &State, request: &mut Request, job: &str, approve: b
                 tx,
                 who.principal,
                 job,
+                UnixMillis(asked),
                 approve,
                 reason.as_deref(),
                 UnixMillis::steady(),
@@ -115,11 +126,23 @@ pub(super) fn answer(state: &State, request: &mut Request, job: &str, approve: b
                 ),
                 Denied::Author => (
                     ErrorCode::Forbidden,
-                    "somebody other than who caused the run has to answer this; link your GitHub account if it was not you",
+                    "you caused this run, so somebody else has to answer",
+                ),
+                Denied::NotLinked => (
+                    ErrorCode::Forbidden,
+                    "this run came from GitHub, and no GitHub account was linked to yours when it began, so it cannot be told that you did not cause it; somebody else has to answer, and an account you link now counts for later runs",
+                ),
+                Denied::AuthorUnknown => (
+                    ErrorCode::Forbidden,
+                    "a machine caused this run, so nobody can be told from its author; start a new run by hand, whose author you then are, and somebody else can answer, or leave not_author out of the pipeline",
                 ),
                 Denied::NotWaiting => {
                     (ErrorCode::Conflict, "the job does not wait for an approval")
                 }
+                Denied::AskedAgain => (
+                    ErrorCode::Conflict,
+                    "the job has asked again since then; look at the run once more and answer that",
+                ),
             };
             Err(err(code, text).with_detail("reason", denied.as_str()))
         }
@@ -133,6 +156,7 @@ pub(super) struct Approval<'a> {
     ask: &'a str,
     by: &'static str,
     not_author: bool,
+    author_unknown: bool,
     asked_ms: Option<i64>,
     expires_ms: Option<i64>,
     answered_ms: Option<i64>,
@@ -152,6 +176,7 @@ impl<'a> From<&'a Question> for Approval<'a> {
                 "members"
             },
             not_author: question.not_author,
+            author_unknown: question.author_unknown,
             asked_ms: question.asked.map(|at| at.0),
             expires_ms: question.due.map(|at| at.0),
             answered_ms: question.answered.map(|at| at.0),

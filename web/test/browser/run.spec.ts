@@ -339,6 +339,15 @@ test("a job that could not begin says what is missing and who can add it", async
   await expect(page.getByRole("link", { name: "Open the secrets" })).toHaveAttribute("href", /\/organizations\/acme\/secrets\?repo=/);
 });
 
+test("a job without the approval its secret wants says so as its own failure", async ({ page, fake }) => {
+  await fake("ugly", { workers: 1 });
+  await fake("trouble", { run: UGLY.workerLost, state: "failed", message: "secret DEPLOY_TOKEN: given only to a job that was approved, and this one has no `approval`" });
+  await page.goto(`/runs/${UGLY.workerLost}`);
+  await expect(page.getByRole("heading", { name: "This job does not get the secret DEPLOY_TOKEN" })).toBeVisible();
+  await expect(page.getByText("this one has no approval")).toBeVisible();
+  await expect(page.getByText("not your change")).toHaveCount(0);
+});
+
 const LONG_SERVICE = "a-database-with-a-name-as-long-as-one-may-be-for-the-integration-tests";
 
 test("a service that ended early is named near the error, with its log", async ({ page, fake }) => {
@@ -711,6 +720,25 @@ test("who may not answer sees what the run waits for, and no buttons", async ({ 
   const asks = page.getByRole("region", { name: "Waits for approval" });
   await expect(asks).toContainText("other than who caused the run");
   await expect(asks.getByRole("button")).toHaveCount(0);
+});
+
+test("a run that a machine caused says why nobody can approve it", async ({ page, fake }) => {
+  await fake("approval", { may: false, not_author: true, author_unknown: true });
+  await page.goto(`/runs/${LIVE}`);
+  await expect(page.getByRole("region", { name: "Waits for approval" })).toContainText("Start a new run by hand");
+});
+
+test("an answer is for the question that was shown", async ({ page, fake }) => {
+  await fake("approval", { rests: true });
+  await page.goto(`/runs/${LIVE}`);
+  let sent: unknown;
+  await page.route("**/approve", async (route) => {
+    sent = route.request().postDataJSON();
+    await route.continue({ postData: JSON.stringify({ asked_ms: 1 }) });
+  });
+  await page.getByRole("button", { name: /^Approve/ }).click();
+  await expect(page.getByText(/was not approved.*asked again/)).toBeVisible();
+  expect(sent).toEqual({ asked_ms: expect.any(Number) });
 });
 
 test("a long question fits a phone", async ({ page, fake }) => {

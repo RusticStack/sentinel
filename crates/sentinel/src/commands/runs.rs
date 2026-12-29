@@ -218,6 +218,7 @@ pub(super) fn answer(
     output: Output,
     run: &str,
     job: Option<&str>,
+    asked: Option<i64>,
     refusal: Option<&str>,
 ) -> Result<(), Error> {
     let run = segment("run", run)?;
@@ -243,23 +244,30 @@ pub(super) fn answer(
         )));
     };
     let id = segment("job", text(chosen, "id"))?;
+    let approval = &chosen["approval"];
+    let asked = asked.map_or_else(|| approval["asked_ms"].clone(), Value::from);
     let result = match refusal {
-        None => client.post(&format!("/api/v1/jobs/{id}/approve"), &json!({}), None)?,
+        None => client.post(
+            &format!("/api/v1/jobs/{id}/approve"),
+            &json!({ "asked_ms": asked }),
+            None,
+        )?,
         Some(reason) => client.post(
             &format!("/api/v1/jobs/{id}/refuse"),
-            &json!({ "reason": reason }),
+            &json!({ "asked_ms": asked, "reason": reason }),
             None,
         )?,
     };
     client::emit(output, &result, || {
         format!(
-            "{}: {}\n",
+            "{}: {}: {}\n",
             text(chosen, "name"),
             if refusal.is_some() {
                 "refused"
             } else {
                 "approved"
-            }
+            },
+            text(approval, "ask")
         )
     });
     Ok(())

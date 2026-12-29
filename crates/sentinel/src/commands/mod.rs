@@ -110,6 +110,9 @@ pub enum RunCommand {
         /// Which job, when several of the run wait
         #[arg(long, value_name = "NAME")]
         job: Option<String>,
+        /// Only the question asked then, as `run status` shows it. Without it, what the job asks now
+        #[arg(long, value_name = "MS")]
+        asked: Option<i64>,
     },
     /// Refuse a job that waits for an approval: it ends canceled
     Refuse {
@@ -117,6 +120,9 @@ pub enum RunCommand {
         /// Which job, when several of the run wait
         #[arg(long, value_name = "NAME")]
         job: Option<String>,
+        /// Only the question asked then, as `run status` shows it. Without it, what the job asks now
+        #[arg(long, value_name = "MS")]
+        asked: Option<i64>,
         /// Why; everybody who may see the run reads it
         #[arg(long, value_name = "TEXT")]
         reason: String,
@@ -451,6 +457,15 @@ pub enum SecretCommand {
         #[arg(long, value_name = "SLUG")]
         tenant: Option<String>,
     },
+    /// Give a secret only to jobs that somebody approved, whatever their pipeline says
+    Approval {
+        name: String,
+        /// Whose approval a job needs; not-author is an administrator who did not cause the run
+        #[arg(value_enum)]
+        by: SecretApproval,
+        #[command(flatten)]
+        scope: SecretScopeArgs,
+    },
     /// Permanently revoke one version; the current version number is unchanged
     RevokeVersion {
         name: String,
@@ -460,6 +475,13 @@ pub enum SecretCommand {
         #[command(flatten)]
         scope: SecretScopeArgs,
     },
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum SecretApproval {
+    None,
+    Admins,
+    NotAuthor,
 }
 
 #[derive(Args, Clone, Debug, Default)]
@@ -522,12 +544,15 @@ pub fn run(invocation: Invocation) -> Result<(), client::Error> {
                     runs::summary(&client, output, &run, job.as_deref())
                 }
                 RunCommand::Cancel { run } => runs::cancel(&client, output, &run),
-                RunCommand::Approve { run, job } => {
-                    runs::answer(&client, output, &run, job.as_deref(), None)
+                RunCommand::Approve { run, job, asked } => {
+                    runs::answer(&client, output, &run, job.as_deref(), asked, None)
                 }
-                RunCommand::Refuse { run, job, reason } => {
-                    runs::answer(&client, output, &run, job.as_deref(), Some(&reason))
-                }
+                RunCommand::Refuse {
+                    run,
+                    job,
+                    asked,
+                    reason,
+                } => runs::answer(&client, output, &run, job.as_deref(), asked, Some(&reason)),
                 RunCommand::Wait { run, timeout } => {
                     runs::wait(&client, output, &run, timeout.as_deref())
                 }
@@ -775,8 +800,10 @@ pub fn jobs_text(run: &Value) -> String {
         };
         match text(approval, "state") {
             "waiting" => out.push_str(&format!(
-                "    waits for an approval: {}\n",
-                text(approval, "ask")
+                "    waits for an approval: {}\n    to answer: --job {} --asked {}\n",
+                text(approval, "ask"),
+                text(job, "name"),
+                approval["asked_ms"]
             )),
             "approved" => out.push_str(&format!("    approved{by}\n")),
             "refused" => {

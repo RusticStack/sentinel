@@ -1329,6 +1329,29 @@ fn a_private_image_is_resolved_with_the_job_s_credential_however_the_event_came(
         .unwrap();
     let one = ("use".to_owned(), "ok".to_owned(), true);
     assert_eq!(used, [one.clone(), one]);
+
+    f.store
+        .writer()
+        .write(move |tx| {
+            use sentinel_store::secrets::{self, Guard, Scope};
+            let principal = Principal::new(owner, Permissions::ALL, None, None);
+            let (scope, now) = (Scope::Repo(repo), UnixMillis::now());
+            secrets::require_approval(tx, principal, scope, "REGISTRY", Guard::Admins, now)
+        })
+        .unwrap();
+    let outcome = format!("{:?}", resolve("signed-2", 2, true));
+    assert!(
+        outcome.contains("REGISTRY is given only to a job that was approved"),
+        "{outcome}"
+    );
+    let uses: i64 = f
+        .store
+        .read(|c| {
+            let sql = "SELECT COUNT(*) FROM secret_audit WHERE action = 'use'";
+            Ok(c.query_row(sql, [], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(uses, 2, "it was not read");
 }
 
 #[test]

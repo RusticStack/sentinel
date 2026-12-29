@@ -550,12 +550,12 @@ fn probes(t: &Target) -> Vec<Probe> {
     list.push(change(
         "POST",
         v1(&format!("/jobs/{}/approve", t.job)),
-        Body::Json(json!({})),
+        Body::Json(json!({ "asked_ms": 1 })),
     ));
     list.push(change(
         "POST",
         v1(&format!("/jobs/{}/refuse", t.job)),
-        Body::Json(json!({ "reason": "not today" })),
+        Body::Json(json!({ "asked_ms": 1, "reason": "not today" })),
     ));
     list.push(change(
         "POST",
