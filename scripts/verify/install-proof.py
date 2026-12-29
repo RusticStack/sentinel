@@ -354,7 +354,7 @@ class Proof:
         self.shown: list[tuple[str, bool, str]] = []
         self.minutes: dict[str, float] = {}
         self.slow = 10 if args.tcg else 1
-        self.apart = ""
+        self.apart = self.slice = ""
 
     def show(self, what: str, good: bool, seen: str):
         seen = " ".join(str(seen).split())
@@ -402,7 +402,7 @@ class Proof:
             self.worker = Machine(*both, "build-1", 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, memory=memory)
             try:
                 if self.step("start", self.start) and self.step("server", self.install_server) and self.step("worker", self.install_worker):
-                    for name in ("job", "beside", "journal", "coolify", "network", "microvm", "reboot", "weekly", "upgrade", "remove"):
+                    for name in ("job", "beside", "stress", "inside", "marked", "journal", "coolify", "network", "microvm", "reboot", "weekly", "upgrade", "remove"):
                         self.step(name, getattr(self, name))
             finally:
                 self.server.stop()
@@ -1055,13 +1055,106 @@ for name, group in sorted(seen):
     print(name, group, sep="\\t")
 """
 
+    BURN = "for i in 1 2 3 4; do timeout 20 yes >/dev/null & done; wait; echo burned"
+    SMALL = "    resources: {cpu: 1, memory: 1GiB, disk: 3GiB}\n"
+
+    def watched(self, work):
+        """Runs jobs and shows where the processes of the worker's account were meanwhile."""
+        w = self.worker
+        w.ok("cat >watch.py", self.WATCH)
+        first = w.ok("sed -n 's/^sentinel-worker:\\([0-9]*\\):.*/\\1/p' /etc/subuid").strip()
+        for what, kind, labels, more, command in work:
+            w.ok(f"nohup sudo python3 watch.py $(id -u sentinel-worker) {first} >watched 2>&1 </dev/null & until [ -e /tmp/watch ]; do sleep 0.1; done")
+            run = self.wait(self.push(self.pipeline(kind, labels, command).replace("    steps:", more + "    steps:"), what))
+            time.sleep(3)
+            seen = [line.split("\t") for line in w.ok("sudo rm /tmp/watch; sleep 1; cat watched").splitlines()]
+            with (self.record / "slice").open("a") as f:
+                f.writelines(f"{what}\t{name}\t{group}\n" for name, group in seen)
+            outside = sorted({f"{name} in {group}" for name, group in seen if self.slice and not group.startswith(self.slice + "/")})
+            self.show(f"everything of {what} is in the worker's slice" if self.slice else f"a job with {what}", run["state"] == "passed" and not outside and len(seen) > 3,
+                      f"outside: {outside or 'nothing'}; inside: {', '.join(sorted({name for name, _ in seen}))}; {self.ended(run)}")
+
+    STATES = """p=$(systemctl show -p MainPID --value sentinel-worker); u=$(id -u sentinel-worker)
+for t in /proc/$p/task/*; do echo "$(cat $t/comm) $(cut -d')' -f2 $t/stat | cut -c2-3) $(sudo cat $t/wchan) $(sudo head -n 1 $t/syscall)"; done | sort | uniq -c
+for t in /proc/[0-9]*/task/*; do s=$(cut -d')' -f2 $t/stat 2>/dev/null | cut -c2); [ "$s" != D ] || { echo "== D: $t $(cat $t/comm)"; sudo cat $t/stack; }; done
+for t in /proc/$p/task/*; do case $(cat $t/comm) in sentinel-att*|sentinel-wipe*|att*) echo "== $(cat $t/comm)"; sudo cat $t/stack;; esac; done
+sudo dmesg | grep -iE 'hung|blocked for|oom|loop' | tail -n 20
+cd /sys/fs/cgroup/user.slice/user-$u.slice && echo "max $(cat memory.max) now $(cat memory.current)" && cat memory.events memory.pressure io.pressure && grep -E '^(anon|file|shmem|file_dirty|file_writeback|slab|unevictable) ' memory.stat
+sudo losetup -l; df -h / /var/lib/sentinel-worker; sudo ls -la /var/lib/sentinel-worker/open /var/lib/sentinel-worker/sealed; sudo ls -l /proc/$p/fd | grep -v socket | tail -n 40
+ps -eo pid,ppid,user,etimes,stat,wchan:24,args --forest | grep -v ' \\[' | cut -c1-200 | tail -n 60
+sudo journalctl -u sentinel-worker -n 40 --no-pager"""
+
+    def states(self, name: str) -> str:
+        """What holds a worker up that does not go on."""
+        text = self.worker.run(self.STATES, timeout=120)[1]
+        (self.record / name).write_text(text)
+        return text
+
+    def stress(self):
+        """Jobs that write several times what the worker's share of the memory is."""
+        w = self.worker
+        more = "    resources: {cpu: 1, memory: 1GiB, disk: 8GiB}\n    cache:\n      - {name: much, class: downloads, key: much, paths: [/cache/much]}\n"
+        write = "dd if=/dev/zero of=big bs=1M count=6144 conv=fsync 2>&1 | tail -n 1; rm big; rm -rf /cache/much/*; dd if=/dev/urandom of=/cache/much/$(date +%s) bs=1M count=512 2>&1 | tail -n 1"
+        for kind, direct in [(kind, direct) for direct in ("off", "on") for kind in self.kinds()]:
+            w.ok(f"sudo losetup --direct-io={direct} $(findmnt -no SOURCE /var/lib/sentinel-worker)")
+            took = []
+            for n in range(5):
+                began = time.monotonic()
+                run = self.push(self.pipeline(kind, "", "'" + write + "'").replace("    steps:", more + "    steps:"), f"writes much {n} {direct}")
+                try:
+                    ended = self.wait(run, limit=400)
+                    took.append(f"{time.monotonic() - began:.0f} s {ended['state']} {' '.join(self.log(ended).split())}")
+                    good = ended["state"] == "passed"
+                except Failed:
+                    good = False
+                if not good:
+                    took.append(self.states(f"stuck-{kind}")[:3000])
+                    break
+            self.show(f"five jobs in a row write twice the worker's memory, {kind}, direct I/O {direct}", good, "; ".join(took))
+        self.show("the kernel had no trouble with it", not w.run("sudo dmesg | grep -iE 'hung|blocked for more'")[1].strip(), w.ok("cat /sys/fs/cgroup/user.slice/user-$(id -u sentinel-worker).slice/memory.events; sudo losetup -l"))
+
+    def cached(self):
+        more = self.SMALL + "    cache:\n      - {name: kept, class: downloads, key: kept, paths: [/cache/kept]}\n"
+        fill = "dd if=/dev/urandom of=/cache/kept/$(date +%s) bs=1M count=64 2>/dev/null; echo filled"
+        return [(f"a cache, {kind}", kind, "", more, fill) for kind in self.kinds()]
+
+    def kinds(self):
+        return ["container"] + (["microvm"] if self.worker.run("test -c /dev/kvm")[0] == 0 else [])
+
+    def inside(self):
+        """Every kind of work, and in which control group it is."""
+        service = self.SMALL + f"    services:\n      web: {{image: {self.args.images}/busybox:1, command: httpd -f -p 8080, ready: nc -z localhost 8080}}\n"
+        reach = "wget -q -O /dev/null https://index.crates.io/config.json && echo reached"
+        work = [("a container", "container", "", self.SMALL, self.BURN), ("a container with the network", "container", self.EGRESS, self.SMALL, reach),
+                ("services", "container", self.EGRESS, service, "nc -z web 8080 && echo reached the service")]
+        if "microvm" in self.kinds():
+            work += [("a microVM, with its guest image", "microvm", self.EGRESS, self.SMALL, self.BURN),
+                     ("docker: true", "microvm", self.EGRESS, self.SMALL + "    docker: true\n", "docker info >/dev/null && echo docker answers")]
+        self.watched(work + self.cached())
+
+    def marked(self):
+        """A machine on which others have root, and then no longer."""
+        w = self.worker
+        worker = self.api.call("GET", "/api/v1/workers?tenant=acme")["pools"][0]["workers"][0]["id"]
+        for exposed in (True, False):
+            self.api.call("POST", "/api/v1/step-up", {"method": "password", "code": PASSWORD})
+            self.api.call("PUT", f"/api/v1/admin/workers/{worker}/exposed", {"exposed": exposed}, want=(200, 201, 202, 204))
+            if exposed:
+                self.watched([(f"{what}, sealed", *rest) for what, *rest in self.cached()])
+        try:
+            ran = self.wait(self.push(self.pipeline("container", "", "echo it ran"), "after the mark"), limit=90)
+            self.show("a machine that is no longer marked takes jobs", ran["state"] == "passed", self.ended(ran))
+        except Failed as failed:
+            self.show("a machine that is no longer marked takes jobs", False, failed)
+            self.states("stuck")
+
     def beside(self):
         """The limits of a worker that shares its machine, on a smaller machine than the page's."""
         w = self.worker
         section = (Path("/repo/docs/workers.md")).read_text().split("## Beside other services")[1].split("\n## ")[0]
         limits, disk, self.apart = re.findall(r"^```sh\n(.*?)^```$", section, re.S | re.M)
         w.ok("set -e\n" + limits.replace("1200%", "150%").replace("48G", "4G"))
-        w.ok("set -e\n" + disk.replace("200G", "12G"))
+        w.ok("set -e\n" + disk.replace("200G", "20G"))
 
         def connected():
             if "connected to" not in w.ok("systemctl show sentinel-worker -p StatusText"):
@@ -1071,46 +1164,19 @@ for name, group in sorted(seen):
         uid = int(w.ok("id -u sentinel-worker"))
         slice_ = f"/user.slice/user-{uid}.slice"
         self.show("the worker's slice and its file system are set", True, w.ok(f"cat /sys/fs/cgroup{slice_}/cpu.max /sys/fs/cgroup{slice_}/memory.max; df -h --output=source,size,target /var/lib/sentinel-worker | tail -n 1"))
-        w.ok("cat >watch.py", self.WATCH)
-        first = w.ok("sed -n 's/^sentinel-worker:\\([0-9]*\\):.*/\\1/p' /etc/subuid").strip()
-        worker = self.api.call("GET", "/api/v1/workers?tenant=acme")["pools"][0]["workers"][0]["id"]
-        small = "    resources: {cpu: 1, memory: 1GiB, disk: 3GiB}\n"
-        cache = small + "    cache:\n      - {name: kept, class: downloads, key: kept, paths: [/cache/kept]}\n"
-        service = small + f"    services:\n      web: {{image: {self.args.images}/busybox:1, command: httpd -f -p 8080, ready: nc -z localhost 8080}}\n"
-        burn = "for i in 1 2 3 4; do timeout 20 yes >/dev/null & done; wait; echo burned"
-        fill = "dd if=/dev/urandom of=/cache/kept/$(date +%s) bs=1M count=64 2>/dev/null; echo filled"
-        reach = "wget -q -O /dev/null https://index.crates.io/config.json && echo reached"
-        work = [("a container", "container", "", small, burn), ("a container with the network", "container", self.EGRESS, small, reach),
-                ("services", "container", self.EGRESS, service, "nc -z web 8080 && echo reached the service"), ("a cache", "container", "", cache, fill)]
-        if w.run("test -c /dev/kvm")[0] == 0:
-            work += [("a microVM, with its guest image", "microvm", self.EGRESS, small, burn), ("docker: true", "microvm", self.EGRESS, small + "    docker: true\n", "docker info >/dev/null && echo docker answers"),
-                     ("a cache of a microVM", "microvm", "", cache, fill)]
-        sealed = [(f"{what}, sealed", *rest) for what, *rest in work if "cache" in what]
-        record = []
-        for at, (what, kind, labels, more, command) in enumerate(work + sealed):
-            if at == len(work):
-                self.api.call("POST", "/api/v1/step-up", {"method": "password", "code": PASSWORD})
-                self.api.call("PUT", f"/api/v1/admin/workers/{worker}/exposed", {"exposed": True}, want=(200, 201, 202, 204))
-            w.ok(f"nohup sudo python3 watch.py {uid} {first} >watched 2>&1 </dev/null & until [ -e /tmp/watch ]; do sleep 0.1; done")
-            run = self.wait(self.push(self.pipeline(kind, labels, command).replace("    steps:", more + "    steps:"), what))
-            time.sleep(3)
-            seen = [line.split("\t") for line in w.ok("sudo rm /tmp/watch; sleep 1; cat watched").splitlines()]
-            record += [f"{what}\t{name}\t{group}" for name, group in seen]
-            outside = sorted({f"{name} in {group}" for name, group in seen if not group.startswith(slice_ + "/")})
-            self.show(f"everything of {what} is in the worker's slice", run["state"] == "passed" and not outside and len(seen) > 3,
-                      f"outside: {outside or 'nothing'}; inside: {', '.join(sorted({name for name, _ in seen}))}; {self.ended(run)}")
-        (self.record / "slice").write_text("\n".join(record))
-        self.api.call("PUT", f"/api/v1/admin/workers/{worker}/exposed", {"exposed": False}, want=(200, 201, 202, 204))
-
+        self.slice = slice_
+        capacity = self.api.call("GET", "/api/v1/workers?tenant=acme")["pools"][0]["workers"][0]["capacity"]["cpu_millis"]
+        self.show("the worker offers the processors it may use", capacity == 1000, f"{capacity / 1000:.0f} of 1.5")
         usage = f"awk '$1 == \"usage_usec\" {{print $2}}' /sys/fs/cgroup{slice_}/cpu.stat"
-        run = self.push(self.pipeline("container", "", burn).replace("    steps:", "    resources: {cpu: 3, memory: 1GiB, disk: 2GiB}\n    steps:"), "burns")
-        self.wait(run, ("running",))
+        # More than any job gets, so that the kernel is what stops it.
+        w.ok(f"for i in 1 2 3 4; do sudo systemd-run --quiet --collect --slice={slice_.rpartition('/')[2]} --uid=sentinel-worker timeout 25 sh -c 'while :; do :; done'; done")
+        run = self.push(self.pipeline("container", "", "echo it ran beside them").replace("    steps:", self.SMALL + "    steps:"), "burns")
         time.sleep(5)
         used = int(w.ok(usage))
         time.sleep(10)
         cores = (int(w.ok(usage)) - used) / 10e6
         ended = self.wait(run)
-        self.show("a job that takes all it can stays in the worker's share", 1 < cores < 1.6 and ended["state"] == "passed", f"{cores:.2f} processors of 1.5; {self.ended(ended)}")
+        self.show("whatever runs in the worker's share, it takes no more", 1.3 < cores < 1.6 and ended["state"] == "passed", f"{cores:.2f} processors of 1.5; {self.ended(ended)}")
 
         host = "df --output=avail -BM / | tail -n 1 | tr -dc 0-9"
         before = int(w.ok(host))
