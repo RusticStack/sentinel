@@ -8,7 +8,7 @@ import { differs } from "../runs/compare.ts";
 import { branchOf, placeOf } from "../runs/names.ts";
 import { type Machine, merge, standingOf } from "../workers/machines.ts";
 import { capital, inWords } from "../../lib/in-words.ts";
-import { isFailure } from "../../lib/states.ts";
+import { isFailure, judgedBranch } from "../../lib/states.ts";
 
 /** What the page reads again when something of a topic changed. */
 export const PARTS: Record<Cause, (keyof Work)[]> = {
@@ -53,9 +53,11 @@ export function needsOf(work: Work): Need[] {
   for (const [is, run] of newest) if (isFailure(run.state) && !under.some((each) => line(each) === is)) add(run, true);
 
   const repositories = valueOf(work.repositories)?.repositories ?? [];
-  for (const { id, repository, branch, state } of repositories) {
+  for (const of of repositories) {
+    const { id, repository, state } = of;
     if (!state || !isFailure(state)) continue;
-    const run = [...failed, ...mine].find((each) => placeOf(each) === `${repository.tenant}/${repository.name}` && each.pr === null && (branch === null || branchOf(each) === branch));
+    const branch = judgedBranch(of);
+    const run = [...failed, ...mine].find((each) => placeOf(each) === `${repository.tenant}/${repository.name}` && each.pr === null && branchOf(each) === branch);
     if (run) add(run, false);
     else needs.push({ kind: "failed", key: id, run: null, repository, branch, state, own: false });
   }
@@ -100,7 +102,7 @@ export function firstOf(needs: Need[], most: number): Need[] {
   return needs.filter((need) => firsts.includes(need) || rest.includes(need));
 }
 
-/** Failing default branches behind the last one in hand. Those that fail come first, so none is behind one that does not. */
+/** Failing repositories behind the last one in hand. Those that fail come first, so none is behind one that does not. */
 export function unseenOf(work: Work): number {
   const { repositories = [], standing } = valueOf(work.repositories) ?? {};
   return Math.max(0, (standing?.failing ?? 0) - repositories.filter(({ state }) => state && isFailure(state)).length);

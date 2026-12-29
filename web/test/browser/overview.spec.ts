@@ -18,13 +18,24 @@ test("the overview counts every failing branch, and leads to those it does not l
   await fake("ugly");
   await page.goto("/");
   await page.getByRole("button", { name: /^\d+ more$/ }).click();
-  const all = page.getByRole("link", { name: /^All \d+ repositories whose default branch fails$/ });
+  const all = page.getByRole("link", { name: /^All \d+ failing repositories$/ });
   const failing = Number((await all.textContent())!.match(/\d+/)![0]);
   expect(failing).toBeGreaterThan(12);
   const said = Number((await page.locator(heading).first().textContent())!.match(/^\d+/)![0]);
   expect(said).toBeGreaterThanOrEqual(failing);
   await all.click();
-  await expect(page.getByRole("heading", { name: `Failing on the default branch ${failing}` })).toBeVisible();
+  await expect(page.getByRole("heading", { name: `Failing ${failing}`, exact: true })).toBeVisible();
+});
+
+test("a repository whose default branch nobody knows is never shown as passed", async ({ page, fake }) => {
+  await fake("ugly");
+  await page.goto("/repositories?show=500");
+  const unnamed = page.getByRole("list", { name: "Default branch not known" }).getByRole("listitem");
+  await expect(unnamed.first()).toContainText("newest run passed on feature/");
+  await expect(unnamed.getByRole("img", { name: "Passed" })).toHaveCount(0);
+  await expect(page.getByRole("list", { name: "Failing", exact: true }).getByText("on feature/").first()).toBeVisible();
+  await unnamed.first().getByRole("link").click();
+  await expect(page.getByText(/^Default branch not known, newest run passed on feature\//)).toBeVisible();
 });
 
 test("a big screen has the repositories beside the runs, and the page begins at the sidebar", async ({ page }) => {
