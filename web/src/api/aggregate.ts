@@ -35,6 +35,8 @@ export interface Opened {
   expired: number | null;
   /** The services that had ended by themselves before the last step was over. */
   services_ended: string[];
+  /** How `finalize` went wrong; empty when it did not. */
+  finalizer: string;
   given: Given | null;
   /** The steps that are open at first. */
   open: number[];

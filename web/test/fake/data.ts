@@ -299,7 +299,7 @@ const file = (n: number, path: string, len: number, preview: "text" | "image" | 
 
 type Records = Pick<World, "logs" | "steps" | "caches" | "failures">;
 const settled = ({ steps }: Pick<World, "steps">, attempt: string, list: Extract<AttemptSteps, { present: true }>["steps"]) =>
-  steps.set(attempt, { attempt, present: true, timings_ns: { steps: 1e9 }, image_present: true, guest_image: null, services_ended: [], reuse: null, steps: list, detail: null });
+  steps.set(attempt, { attempt, present: true, timings_ns: { steps: 1e9 }, image_present: true, guest_image: null, services_ended: [], reuse: null, steps: list, finalizer: null, detail: null });
 const cached = ({ caches }: Pick<World, "caches">, attempt: string, outcome: string, bytes: number) =>
   caches.set(attempt, { attempt, present: true, image_present: true, caches: [{ name: "cargo", outcome, bytes }] });
 const LINTED = new GrowingLog().add(0, "    Checking intake v2.14.0\n    Finished `dev` profile in 31.88s\n").finish();
