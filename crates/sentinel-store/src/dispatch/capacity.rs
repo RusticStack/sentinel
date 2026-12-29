@@ -339,12 +339,16 @@ pub(super) struct WorkerFacts {
 impl WorkerFacts {
     /// What `pick` takes of the machine's memory.
     pub(super) fn reserves(&self, pick: &Pick) -> i64 {
-        match u64::try_from(pick.memory_bytes) {
-            Ok(memory) if in_microvm(pick.runtime, self.runtime) => {
-                i64::try_from(sentinel_protocol::microvm::reserved_bytes(memory))
-                    .unwrap_or(i64::MAX)
+        self.reserved(pick.memory_bytes, pick.runtime)
+    }
+
+    /// The same of a job that asks for `memory` bytes and requires `job`.
+    pub(super) fn reserved(&self, memory: i64, job: i64) -> i64 {
+        match u64::try_from(memory) {
+            Ok(asked) if in_microvm(job, self.runtime) => {
+                i64::try_from(sentinel_protocol::microvm::reserved_bytes(asked)).unwrap_or(i64::MAX)
             }
-            _ => pick.memory_bytes,
+            _ => memory,
         }
     }
 
