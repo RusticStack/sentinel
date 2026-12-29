@@ -684,6 +684,7 @@ pub struct Inner {
     cache_bytes: std::sync::atomic::AtomicU64,
     cache_version: std::sync::atomic::AtomicU64,
     budgets: Mutex<StorageBudgets>,
+    image_sweep: Mutex<()>,
     image_swept: Mutex<Option<std::time::Instant>>,
     /// The last sweep left more images than the budget, because they were too fresh, or did not look.
     images_over: std::sync::atomic::AtomicBool,
@@ -716,6 +717,10 @@ const READY_RETRY_MIN: Duration = Duration::from_secs(1);
 const READY_RETRY_MAX: Duration = Duration::from_secs(60);
 
 const IMAGE_SWEEP_EVERY: Duration = Duration::from_secs(60);
+/// How long the removal of an image gives way to jobs that are being prepared.
+const CLEARING_PATIENCE: Duration = Duration::from_secs(30);
+/// Between the removals of two images.
+const CLEARING_PAUSE: Duration = Duration::from_secs(1);
 
 /// How often the worker retries the removal of trees that finished attempts left behind.
 const LEFTOVER_SWEEP_EVERY: Duration = Duration::from_secs(30);
@@ -943,6 +948,7 @@ impl Executor {
             cache_bytes: std::sync::atomic::AtomicU64::new(0),
             cache_version: std::sync::atomic::AtomicU64::new(0),
             budgets: Mutex::new(StorageBudgets::default()),
+            image_sweep: Mutex::default(),
             image_swept: Mutex::new(None),
             images_over: std::sync::atomic::AtomicBool::new(false),
             leftover_swept: Mutex::new(None),
@@ -1409,6 +1415,8 @@ impl Executor {
                 drop(job);
                 executor.sweep_caches();
                 executor.clean();
+                // Last, because it gives way to jobs, and nothing else is to wait for that.
+                executor.sweep_images(executor.image_budget());
             });
         if spawned.is_err() {
             self.state().live.remove(&offer.attempt);
@@ -1470,6 +1478,7 @@ impl Inner {
             .spawn(move || {
                 if let Some(inner) = watched.upgrade() {
                     inner.sweep_caches();
+                    inner.sweep_images(inner.image_budget());
                 }
             });
     }
@@ -1699,7 +1708,18 @@ impl Inner {
         }
     }
 
+    fn image_budget(&self) -> u64 {
+        let budgets = self.budgets.lock().unwrap_or_else(|p| p.into_inner());
+        budgets.image_bytes
+    }
+
     fn sweep_images(&self, budget: u64) {
+        // One that gives way to jobs can take longer than the time until the next is due.
+        let _alone = match self.image_sweep.try_lock() {
+            Ok(alone) => alone,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
         {
             let mut swept = self.image_swept.lock().unwrap_or_else(|p| p.into_inner());
             if swept.is_some_and(|at| at.elapsed() < IMAGE_SWEEP_EVERY) {
@@ -1722,27 +1742,16 @@ impl Inner {
             .get()
             .and_then(|policy| Some((policy.sandbox, policy.image.as_ref()?.as_str())));
         for store in podman::Store::all(&self.root) {
-            let Ok(images) = podman::list_images(&store) else {
-                continue;
-            };
-            let mut left: u64 = images.iter().map(|i| i.bytes).sum();
-            for id in self
-                .images
-                .reclaimable(&images, podman_budget, || match runner {
-                    Some((crate::runner::Sandbox::Container, image))
-                        if store == podman::Store::Shared =>
-                    {
-                        podman::image_id(&store, image)
-                    }
-                    _ => None,
-                })
-            {
-                if podman::remove_image(&store, &id) {
-                    removed += 1;
-                    left = left
-                        .saturating_sub(images.iter().find(|i| i.id == id).map_or(0, |i| i.bytes));
+            let pinned = || match runner {
+                Some((crate::runner::Sandbox::Container, image))
+                    if store == podman::Store::Shared =>
+                {
+                    podman::image_id(&store, image)
                 }
-            }
+                _ => None,
+            };
+            let (gone, left) = self.reclaim(&store, podman_budget, pinned);
+            removed += gone;
             podman_left = podman_left.max(left);
         }
         let over = crate::images::guest_overage(guest_total, podman_left, budget);
@@ -1765,6 +1774,42 @@ impl Inner {
         if removed > 0 {
             (self.notify)(Notice::ImagesReclaimed(removed));
         }
+    }
+
+    /// Removes images from a store one at a time, each chosen by what is there and used just then. Podman holds the store's
+    /// lock while it deletes one, so between two of them there is room for the jobs. Returns how many went and what is left.
+    fn reclaim(
+        &self,
+        store: &podman::Store,
+        budget: u64,
+        pinned: impl Fn() -> Option<String>,
+    ) -> (usize, u64) {
+        let look = || podman::stored(store, &podman::graph_of(store)?);
+        let mut left = match look() {
+            Ok(stored) => stored.bytes(),
+            Err(_) => return (0, 0),
+        };
+        let mut removed = 0;
+        let mut tried = HashSet::new();
+        while left > budget && tried.len() < crate::images::MAX_IMAGE_REMOVALS {
+            if !tried.is_empty() {
+                thread::sleep(CLEARING_PAUSE);
+            }
+            let Some(_turn) = podman::clearing(store, CLEARING_PATIENCE) else {
+                break;
+            };
+            let Ok(stored) = look() else { break };
+            left = stored.bytes();
+            let Some(id) = self.images.reclaimable(&stored, budget, &tried, &pinned) else {
+                break;
+            };
+            if podman::remove_image(store, &id) {
+                removed += 1;
+                left = look().map_or(left, |stored| stored.bytes());
+            }
+            tried.insert(id);
+        }
+        (removed, left)
     }
 
     /// Whether images have to be looked at again although no attempt ends. A worker whose disk they fill is offered no
@@ -1801,7 +1846,6 @@ impl Inner {
                 .sweep_open(budgets.cache_bytes, budgets.mirror_bytes);
             stats.estimated_bytes += self.vault.sweep(budgets.cache_bytes + budgets.mirror_bytes);
         }
-        self.sweep_images(budgets.image_bytes);
         if self
             .cache_bytes
             .swap(stats.estimated_bytes, std::sync::atomic::Ordering::Relaxed)
@@ -3288,6 +3332,72 @@ mod bookkeeping_tests {
         executor.sweep_images(1);
         later(crate::images::IMAGE_KEEP);
         assert!(executor.images_due());
+    }
+
+    #[test]
+    #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+    fn as_many_images_go_as_have_to_one_at_a_time_and_beside_a_job_that_starts() {
+        const IMAGE: &str = "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
+        let root = tempfile::tempdir().unwrap();
+        let key = sentinel_auth::storage::StorageKey::from_bytes([0x1b; 32]);
+        let store = podman::Store::private(root.path(), &key).unwrap();
+        let podman::Store::Private { graph, .. } = &store else {
+            unreachable!("a private store")
+        };
+        let authfile = crate::images::prepare_anonymous_authfile(root.path()).unwrap();
+        let never = AtomicBool::new(false);
+        podman::pull(IMAGE, &authfile, &store, Duration::from_secs(600), &never).unwrap();
+        let podman = |args: &[&str]| {
+            let mut cmd = podman::podman_in(&store);
+            let ran = cmd.args(args).output().unwrap();
+            assert!(ran.status.success(), "{args:?}: {ran:?}");
+        };
+        let _gone = std::mem::DropGuard::new((), |()| {
+            let _ = podman::remove_store(&store);
+        });
+        for name in ["one", "two", "three"] {
+            let image = store.image(IMAGE);
+            let mut run = vec!["run", "--network=none", "--name", name, &*image];
+            run.extend(["dd", "if=/dev/urandom", "of=/more", "bs=1M", "count=3"]);
+            podman(&run);
+            podman(&["commit", name, &format!("localhost/{name}")]);
+            podman(&["rm", name]);
+        }
+        let look = || podman::stored(&store, graph).unwrap();
+        let all = look();
+        assert_eq!(all.images.len(), 4);
+        // Podman lists the newest first. The pulled one came last here, so it stays longest.
+        let hour = Duration::from_secs(3_600);
+        for (at, image) in all.images.iter().enumerate() {
+            std::fs::File::open(graph.join("overlay-images").join(&image.id))
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - hour * (9 - at as u32))
+                .unwrap();
+        }
+        let (executor, _) = executor(root.path());
+        let within = all.bytes() - (4 << 20);
+        assert_eq!(executor.reclaim(&store, all.bytes(), || None).0, 0);
+
+        let began = Instant::now();
+        let start = podman::turn(&store, &never, &|| {}).unwrap();
+        let (removed, left) = thread::scope(|scope| {
+            let sweep = scope.spawn(|| executor.reclaim(&store, within, || None));
+            thread::sleep(Duration::from_secs(2));
+            assert_eq!(look().images.len(), 4, "a container starts");
+            drop(start);
+            sweep.join().unwrap()
+        });
+        assert_eq!(
+            removed, 2,
+            "one does not free enough and three are not needed"
+        );
+        assert!(began.elapsed() >= Duration::from_secs(2) + CLEARING_PAUSE);
+        let kept = look();
+        assert_eq!(kept.bytes(), left);
+        let ids = |stored: &podman::Stored| -> Vec<String> {
+            stored.images.iter().map(|image| image.id.clone()).collect()
+        };
+        assert_eq!(ids(&kept), ids(&all)[2..]);
     }
 
     pub(super) fn executor(root: &Path) -> (Executor, Arc<Mutex<Vec<String>>>) {
