@@ -323,6 +323,7 @@ test("a folded step keeps its place, and wrapping keeps the line that is read", 
 test("a log takes the whole window, and nothing under it is reached", async ({ page }) => {
   await page.goto(`/runs/${PASSED}?attempt=${BULK_ATTEMPT}&seq=1200`);
   await expect(log(page).locator("[aria-current]")).toBeInViewport();
+  await listening(page, '[aria-label="Full screen"]');
   await page.keyboard.press("z");
   const window = page.viewportSize()!;
   await expect.poll(async () => (await page.getByRole("toolbar", { name: "Log" }).boundingBox())).toMatchObject({ x: 0, y: 0, width: window.width });
