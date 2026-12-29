@@ -590,6 +590,34 @@ fn an_organization_administrator_invites_by_email_and_a_member_cannot() {
 }
 
 #[test]
+fn an_organization_that_sent_its_invitations_of_the_hour_is_told_when_the_next_can_go() {
+    let f = Fixture::new(1);
+    let invite = |slug: &str, n: i64| {
+        as_root(
+            &f,
+            "POST",
+            &format!("/api/v1/tenants/{slug}/invitations"),
+            Some(json!({ "email": format!("guest-{n}@example.com") })),
+        )
+    };
+    for n in 0..registration::EMAIL_INVITES_PER_HOUR {
+        let (status, body) = invite("acme", n);
+        assert_eq!(status, 201, "{body}");
+    }
+    let (status, body) = invite("acme", 99);
+    assert_eq!(status, 429, "{body}");
+    assert_eq!(body["details"]["reason"], "invitation_limit");
+    assert_eq!(
+        body["message"],
+        "an organization can send 50 invitations an hour"
+    );
+    let wait = body["details"]["retry_after_ms"].as_i64().unwrap();
+    assert!((50 * 60_000..=60 * 60_000).contains(&wait), "{wait}");
+    let (status, body) = invite("beta", 99);
+    assert_eq!(status, 201, "the limit is each organization's own: {body}");
+}
+
+#[test]
 fn a_github_backed_organization_cannot_be_invited_into_by_email() {
     let f = Fixture::new(1);
     let beta = f.beta;
