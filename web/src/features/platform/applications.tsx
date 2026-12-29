@@ -1,13 +1,14 @@
 "use client";
-import { lazy, Suspense, useState } from "react";
+import { useState } from "react";
 import type { Applications } from "@/api/administration";
 import { BusyButton } from "@/components/form/busy-button";
 import { useChange, why } from "@/components/form/use-change";
 import { type Column, DataTable } from "@/components/table/data-table";
 import { Ago } from "@/components/time/elapsed";
 import { Button } from "@/components/ui/button";
+import { later } from "@/lib/later";
 
-const Confirm = lazy(() => import("@/components/form/confirm"));
+const Confirm = later(() => import("@/components/form/confirm"));
 
 type Application = Applications["pending"][number];
 
@@ -61,23 +62,21 @@ export function ApplicationTable({ pending }: { pending: Application[] }) {
   return (
     <>
       <DataTable label="Applications, oldest first" columns={columns} groups={[{ key: "all", rows: pending }]} rowKey={({ user }) => user} />
-      <Suspense fallback={null}>
-        {rejecting ? (
-          <Confirm
-            title={`Reject ${rejecting.display_name}?`}
-            action="Reject"
-            keep="Decide later"
-            leaves
-            onConfirm={async () => {
-              const result = await send("reject", `${pathOf(rejecting.user)}/reject`, { body: {} }, `${rejecting.display_name} is rejected.`);
-              return result.ok ? null : why(result.error);
-            }}
-            onClose={() => setRejecting(null)}
-          >
-            <p>This is final. The account can never be approved, not even later.</p>
-          </Confirm>
-        ) : null}
-      </Suspense>
+      {rejecting ? (
+        <Confirm
+          title={`Reject ${rejecting.display_name}?`}
+          action="Reject"
+          keep="Decide later"
+          leaves
+          onConfirm={async () => {
+            const result = await send("reject", `${pathOf(rejecting.user)}/reject`, { body: {} }, `${rejecting.display_name} is rejected.`);
+            return result.ok ? null : why(result.error);
+          }}
+          onClose={() => setRejecting(null)}
+        >
+          <p>This is final. The account can never be approved, not even later.</p>
+        </Confirm>
+      ) : null}
     </>
   );
 }

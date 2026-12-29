@@ -1,11 +1,12 @@
 "use client";
-import { lazy, Suspense, useState } from "react";
+import { useState } from "react";
 import type { Role } from "@/api/administration";
 import { Button } from "@/components/ui/button";
+import { later } from "@/lib/later";
 
 const load = () => import("./add-people");
-const AddPeopleDialog = lazy(load);
-const GiveRepositories = lazy(() => import("./give-repositories"));
+const AddPeopleDialog = later(load);
+const GiveRepositories = later(() => import("./give-repositories"));
 
 /** Leads to the question who and as what. */
 export function AddPeople({ slug, invites }: { slug: string; invites: boolean }) {
@@ -16,10 +17,8 @@ export function AddPeople({ slug, invites }: { slug: string; invites: boolean })
       <Button variant="primary" size="sm" aria-haspopup="dialog" onPointerEnter={load} onFocus={load} onClick={() => setOpen(true)}>
         Add people
       </Button>
-      <Suspense fallback={null}>
-        {open ? <AddPeopleDialog slug={slug} invites={invites} onClose={() => setOpen(false)} onAdded={(user, role) => (setOpen(false), setAdded({ user, role }))} /> : null}
-        {added ? <GiveRepositories slug={slug} {...added} name="the new member" onClose={() => setAdded(null)} /> : null}
-      </Suspense>
+      {open ? <AddPeopleDialog slug={slug} invites={invites} onClose={() => setOpen(false)} onAdded={(user, role) => (setOpen(false), setAdded({ user, role }))} /> : null}
+      {added ? <GiveRepositories slug={slug} {...added} name="the new member" onClose={() => setAdded(null)} /> : null}
     </>
   );
 }

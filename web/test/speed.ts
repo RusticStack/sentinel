@@ -136,6 +136,51 @@ for (const [address, name, there] of PAGES) {
   console.log(`${"a press on a run".padEnd(20)} ${say("log", opened.slice(1))}`);
 }
 
+// Where the time of a page goes that reads next to nothing.
+{
+  const parts: Record<string, number[]> = { "first byte": [], "styles there": [], "document read": [], painted: [], "scripts there": [] };
+  for (let i = 0; i <= TIMES; i++) {
+    const context = await browser.newContext({ baseURL: config.origin, storageState });
+    const page = await context.newPage();
+    await page.goto("/account");
+    await page.waitForTimeout(300);
+    const at = await page.evaluate(() => {
+      const [entry] = performance.getEntriesByType("navigation") as PerformanceNavigationTiming[];
+      const ends = (kind: string) => Math.max(0, ...(performance.getEntriesByType("resource") as PerformanceResourceTiming[]).filter(({ name }) => name.split("?")[0]!.endsWith(kind)).map(({ responseEnd }) => responseEnd));
+      return { "first byte": entry!.responseStart, "styles there": ends(".css"), "document read": entry!.domInteractive, painted: performance.getEntriesByName("first-contentful-paint")[0]?.startTime ?? Number.NaN, "scripts there": ends(".js") };
+    });
+    await context.close();
+    if (i) for (const [name, ms] of Object.entries(at)) parts[name]!.push(ms);
+  }
+  console.log(`${"/account".padEnd(22)} ${Object.entries(parts).map(([name, values]) => say(name, values)).join("  ")}`);
+}
+
+// A menu, opened for the first time.
+{
+  const opened: number[] = [];
+  for (let i = 0; i <= TIMES; i++) {
+    const context = await browser.newContext({ baseURL: config.origin, storageState });
+    const page = await context.newPage();
+    await page.goto("/organizations/acme/members");
+    const button = page.getByRole("button", { name: /^More about/ }).first();
+    await button.hover();
+    await page.waitForTimeout(500);
+    await page.evaluate(() => addEventListener("pointerdown", () => Object.assign(window, { pressed: performance.now() }), { capture: true, once: true }));
+    await button.click();
+    opened.push(
+      await page.evaluate(
+        () =>
+          new Promise<number>((done) => {
+            const look = () => (document.querySelector('[role="menuitem"]')?.getClientRects().length ? done(performance.now() - (window as unknown as { pressed: number }).pressed) : requestAnimationFrame(look));
+            look();
+          }),
+      ),
+    );
+    await context.close();
+  }
+  console.log(`${"a first menu".padEnd(22)} ${say("open", opened.slice(1))}`);
+}
+
 // Jump to: from the keys to the first run, and from the last letter to the repository that was meant.
 {
   const opened: number[] = [];
