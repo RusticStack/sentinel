@@ -298,6 +298,9 @@ fn refuse_elsewhere(name: &str, job: &Job) -> Result<(), CompileError> {
         refuse(at("checkout.repositories"), &checkout.path)?;
         refuse(at("checkout.repositories"), &checkout.ref_name)?;
     }
+    for name in job.submodules.iter().flat_map(|s| &s.private) {
+        refuse(at("checkout.submodules"), name)?;
+    }
     for cache in &job.cache {
         let path = at(&format!("cache.{}", cache.name));
         refuse(path.clone(), &cache.name)?;

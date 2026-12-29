@@ -8,10 +8,18 @@ mod destination;
 mod remote;
 
 #[cfg(unix)]
+mod submodules;
+
+#[cfg(unix)]
 mod unix;
 
 #[cfg(unix)]
 pub mod mirror;
+
+#[cfg(unix)]
+pub use submodules::{
+    Submodule, anonymous, assume_unchanged, lfs_files, same_repository, submodules,
+};
 
 #[cfg(unix)]
 pub use unix::{

@@ -294,11 +294,19 @@ The workspace holds the repository at the run's commit, without history. `histor
 ```yaml
 checkout:
   history: full
+  submodules: true                  # default false
+  lfs: true                         # default false
   repositories:                     # at most 8
     - {repo: shared, path: vendor/shared, ref: refs/heads/main, history: {depth: 50}}
 ```
 
 `repo` is the name of another repository of the same tenant. `ref` is a full branch or tag name that its source allows. The paths must not contain one another. The commit is chosen once per run, so a rerun builds the same one ([repositories](sources.md#additional-checkouts)).
+
+`submodules: true` fetches the submodules and theirs, each at the commit its parent names and without history. They are fetched as anybody could. For private ones, name their repositories, which have to belong to the same tenant: `submodules: {private: [engine]}`. They count towards the eight.
+
+`lfs: true` replaces the pointers of the run's own repository by the files in Git LFS. In submodules and additional repositories they stay pointers.
+
+[Submodules and Git LFS](sources.md#submodules-and-git-lfs) has the limits and where each credential goes. A job with `submodules` cannot have `reuse`.
 
 ## Caches
 

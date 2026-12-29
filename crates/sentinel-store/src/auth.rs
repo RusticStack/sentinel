@@ -99,18 +99,18 @@ pub fn create_run(
     now: UnixMillis,
 ) -> Result<Vec<sentinel_core::JobId>> {
     let tenant = require_repo(tx, principal, repo, Permissions::RUN)?;
-    // An additional checkout is the same grant as the run's own: the repository is one of this tenant's and
-    // the principal may run work on it. A pipeline authorizes nothing by naming a repository.
-    for checkout in spec
+    // An additional checkout, or a private submodule, is the same grant as the run's own: the repository is one of
+    // this tenant's and the principal may run work on it. A pipeline authorizes nothing by naming a repository.
+    for name in spec
         .pipeline
         .jobs
         .iter()
-        .flat_map(|job| &job.spec.checkouts)
+        .flat_map(|job| job.spec.repositories())
     {
         require_repo(
             tx,
             principal,
-            crate::lookup::repo_by_name(tx, tenant, &checkout.repo)?,
+            crate::lookup::repo_by_name(tx, tenant, name)?,
             Permissions::RUN,
         )?;
     }

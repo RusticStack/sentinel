@@ -3488,7 +3488,8 @@ struct PendingCheckout {
     repo: RepoId,
     name: String,
     path: String,
-    ref_name: String,
+    /// Absent for a private submodule: only its access is delivered.
+    ref_name: Option<String>,
     history: String,
     /// The revision the run's manifest already records for it, which a rerun must resolve.
     recorded: Option<sentinel_store::sources::ResolvedSource>,
@@ -3499,6 +3500,7 @@ struct PendingCheckout {
 /// holds the access's helper files and is removed on every path.
 fn resolve_checkout(
     checkout: &PendingCheckout,
+    ref_name: &str,
     access: &sentinel_protocol::source::Access,
     attempt: AttemptId,
 ) -> std::result::Result<String, SpecFault> {
@@ -3520,7 +3522,7 @@ fn resolve_checkout(
         &dir,
         &checkout.binding.metadata.binding.remote,
         Some(access),
-        &checkout.ref_name,
+        ref_name,
         CHECKOUT_RESOLVE_TIMEOUT,
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -3688,9 +3690,27 @@ fn resolve_spec(
                 repo,
                 name: declared.repo.clone(),
                 path: declared.path.clone(),
-                ref_name: declared.ref_name.clone(),
+                ref_name: Some(declared.ref_name.clone()),
                 history: declared.history.label(),
                 recorded: recorded.cloned(),
+                binding,
+            });
+        }
+        for name in job_spec.spec.submodules.iter().flat_map(|s| &s.private) {
+            let repo = sentinel_store::lookup::repo_by_name(&tx, tenant, name)?;
+            let binding =
+                sentinel_intake::source::lookup_conn(&tx, repo)?.ok_or(StoreError::Forbidden)?;
+            if !approved(destinations, &binding) {
+                return Err(StoreError::Forbidden);
+            }
+            pending.push(PendingCheckout {
+                index: pending.len() as u32 + 1,
+                repo,
+                name: name.clone(),
+                path: String::new(),
+                ref_name: None,
+                history: String::new(),
+                recorded: None,
                 binding,
             });
         }
@@ -3747,18 +3767,21 @@ fn resolve_spec(
             })?;
             // One access serves both: the one Git round trip that resolves the ref, and the fetch the
             // worker makes with it.
-            let revision = match &checkout.recorded {
-                Some(row) => row.revision.clone(),
-                None => resolve_checkout(checkout, &access, attempt)?,
+            let revision = match (&checkout.recorded, &checkout.ref_name) {
+                (Some(row), _) => Some(row.revision.clone()),
+                (None, Some(name)) => Some(resolve_checkout(checkout, name, &access, attempt)?),
+                (None, None) => None,
             };
-            if checkout.recorded.is_none() {
+            if checkout.recorded.is_none()
+                && let Some(revision) = &revision
+            {
                 fresh.push(sources::ResolvedSource {
                     job_index: job.primary.job_index,
                     checkout_index: checkout.index,
                     repo: checkout.repo,
                     name: checkout.name.clone(),
                     path: checkout.path.clone(),
-                    ref_name: Some(checkout.ref_name.clone()),
+                    ref_name: checkout.ref_name.clone(),
                     revision: revision.clone(),
                     history: checkout.history.clone(),
                     resolved: UnixMillis::now(),

@@ -247,7 +247,7 @@ func TestARunOfManyJobsIsBounded(t *testing.T) {
 	equal(t, "flaky", body["flaky"], nil)
 	equal(t, "passed", body["passed"], nil)
 	equal(t, "caches", len(body["caches"].([]any)), maxCaches)
-	equal(t, "reads", len(c.requests), 3+maxSteps+maxCaches)
+	equal(t, "reads", len(c.requests), 4+maxSteps+maxCaches)
 	if top := c.top.Load(); top > readsAtOnce {
 		t.Errorf("%d reads at once, at most %d are allowed", top, readsAtOnce)
 	}

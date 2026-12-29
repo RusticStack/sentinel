@@ -895,6 +895,7 @@ fn prepare(
     // delivered by the index it sent.
     let declared_checkouts = compiled.spec.checkouts.clone();
     let history = compiled.spec.history;
+    let (with_submodules, lfs) = (compiled.spec.submodules.is_some(), compiled.spec.lfs);
     let resources = compiled.spec.resources;
     let timeout_secs = compiled.spec.timeout_secs;
     let stated_isolation = compiled.spec.runs_on.isolation;
@@ -966,6 +967,7 @@ fn prepare(
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .push(lease.clone());
+                    let canceled = Arc::clone(&cancel);
                     sentinel_git::cancel_scope(cancel, || {
                         let started = Instant::now();
                         // One deadline covers the run's own checkout and every additional one, so a job can
@@ -985,7 +987,20 @@ fn prepare(
                         if has_token {
                             crate::job_token::name_origin(&path, &source.repo)?;
                         }
-                        for extra in &extras {
+                        if lfs {
+                            let store = mirrors.as_ref().and_then(|mirrors| mirrors.lfs(&repo));
+                            checkout::lfs(
+                                &path,
+                                &source.repo,
+                                access.as_ref(),
+                                store.as_deref(),
+                                &canceled,
+                                deadline,
+                            )?;
+                        }
+                        // The accesses of private submodules follow those of the declared checkouts.
+                        let (extras, private) = extras.split_at(declared.len().min(extras.len()));
+                        for extra in extras {
                             let index = extra.index as usize;
                             // The controller numbers its frames from 1: 0 is the run's own checkout.
                             let declaration = index
@@ -998,7 +1013,7 @@ fn prepare(
                                 crate::workspace::checkout_dir(&path, &declaration.path)?;
                             let extra_source = sentinel_pipeline::PinnedSource::new(
                                 &extra.access.binding.remote,
-                                &extra.revision,
+                                extra.revision.as_deref().unwrap_or_default(),
                                 Some(&declaration.ref_name),
                             )
                             .map_err(|_| Error::Preparation("checkout revision".into()))?;
@@ -1013,6 +1028,17 @@ fn prepare(
                                 extra.recorded,
                                 &format!("{lease}-{index}"),
                                 deadline.saturating_duration_since(Instant::now()),
+                            )?;
+                        }
+                        if with_submodules {
+                            checkout::submodules(
+                                &path,
+                                &source.repo,
+                                private,
+                                mirrors.as_ref(),
+                                &lease,
+                                &canceled,
+                                deadline,
                             )?;
                         }
                         Ok((outcome, ns(started)))

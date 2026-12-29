@@ -1447,9 +1447,13 @@ dependencies = [
 name = "sentinel-worker"
 version = "0.1.0-dev"
 dependencies = [
+ "aws-lc-rs",
+ "base64",
  "blake3",
  "libc",
+ "rcgen",
  "rusqlite",
+ "rustls",
  "sentinel-api",
  "sentinel-auth",
  "sentinel-cache",
