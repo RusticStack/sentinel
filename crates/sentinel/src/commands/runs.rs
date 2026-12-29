@@ -197,6 +197,59 @@ pub(super) fn cancel(client: &Client, output: Output, run: &str) -> Result<(), E
     Ok(())
 }
 
+/// Approves the waiting job of a run, or refuses it when a reason is given.
+pub(super) fn answer(
+    client: &Client,
+    output: Output,
+    run: &str,
+    job: Option<&str>,
+    refusal: Option<&str>,
+) -> Result<(), Error> {
+    let run = segment("run", run)?;
+    let view = client.get(&format!("/api/v1/runs/{run}"))?;
+    let waiting: Vec<&Value> = view["jobs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|one| one["approval"]["state"] == "waiting")
+        .filter(|one| job.is_none_or(|name| text(one, "name") == name))
+        .collect();
+    let [chosen] = waiting[..] else {
+        if waiting.is_empty() {
+            return Err(Error::usage(match job {
+                Some(name) => format!("job {name} of run {run} does not wait for an approval"),
+                None => format!("no job of run {run} waits for an approval"),
+            }));
+        }
+        let names: Vec<&str> = waiting.iter().map(|one| text(one, "name")).collect();
+        return Err(Error::usage(format!(
+            "several jobs wait for an approval; name one with --job: {}",
+            names.join(", ")
+        )));
+    };
+    let id = segment("job", text(chosen, "id"))?;
+    let result = match refusal {
+        None => client.post(&format!("/api/v1/jobs/{id}/approve"), &json!({}), None)?,
+        Some(reason) => client.post(
+            &format!("/api/v1/jobs/{id}/refuse"),
+            &json!({ "reason": reason }),
+            None,
+        )?,
+    };
+    client::emit(output, &result, || {
+        format!(
+            "{}: {}\n",
+            text(chosen, "name"),
+            if refusal.is_some() {
+                "refused"
+            } else {
+                "approved"
+            }
+        )
+    });
+    Ok(())
+}
+
 const WAIT_SLICE: Duration = Duration::from_secs(25);
 
 pub(super) fn wait(

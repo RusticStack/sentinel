@@ -1,0 +1,138 @@
+"use client";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { explain, get, post } from "@/api/browser";
+import type { Loaded } from "@/api/loaded";
+import type { Approval, Approvals as Open, Job, Run } from "@/api/types";
+import { BusyButton } from "@/components/form/busy-button";
+import { Field } from "@/components/form/field";
+import { toast } from "@/components/form/messages";
+import { StateGlyph } from "@/components/state";
+import { Ago } from "@/components/time/elapsed";
+import { Input } from "@/components/ui/input";
+import { Link } from "@/components/ui/link";
+import { exactly } from "@/lib/format";
+import { jobHref } from "@/lib/routes";
+import { useZone } from "@/lib/zone";
+
+const Confirm = lazy(() => import("@/components/form/confirm"));
+const REASON_CHARS = 500;
+
+/** What the jobs of a run ask before they go on, with the buttons for whoever may answer. */
+export function Approvals({ run, first }: { run: Run; /** What the server read, so that no button comes later than the question. Null: nothing asked then. */ first: Loaded<Open> | null }) {
+  const asking = run.jobs.filter(({ approval }) => approval?.state === "waiting");
+  // A job that runs again asks again under the same name.
+  const asked = asking.map(({ id, approval }) => `${id} ${approval!.asked_ms}`).join();
+  // The run is the same document for every reader, so who may answer is asked for apart from it.
+  const [open, setOpen] = useState(first);
+  const known = useRef(first ? asked : "");
+  useEffect(() => {
+    if (!asked || asked === known.current) return;
+    known.current = "";
+    const stop = new AbortController();
+    get<Open>(`/api/v1/approvals?run=${run.id}`, stop.signal).then(setOpen, () => {});
+    return () => stop.abort();
+  }, [run.id, asked]);
+  const [refusing, setRefusing] = useState<Job | null>(null);
+  if (!asking.length) return null;
+  // Where that could not be read, the buttons are there and the controller decides.
+  const mayAnswer = (job: Job) => open !== null && (!open.ok || open.value.approvals.some((each) => each.job.id === job.id));
+  return (
+    <section aria-label="Waits for approval" className="max-h-[40vh] shrink-0 overflow-y-auto border-b bg-warn-tint">
+      <ul className="divide-y">
+        {asking.map((job) => (
+          <Asking key={job.id} run={run} job={job} approval={job.approval!} may={mayAnswer(job)} onRefuse={() => setRefusing(job)} />
+        ))}
+      </ul>
+      <Suspense fallback={null}>{refusing ? <Refuse job={refusing} onClose={() => setRefusing(null)} /> : null}</Suspense>
+    </section>
+  );
+}
+
+function Asking({ run, job, approval, may, onRefuse }: { run: Run; job: Job; approval: Approval; may: boolean; onRefuse: () => void }) {
+  const zone = useZone();
+  const [busy, setBusy] = useState(false);
+  async function approve() {
+    setBusy(true);
+    const result = await post(`/api/v1/jobs/${job.id}/approve`);
+    setBusy(false);
+    if (result.ok) toast("done", `${job.name} goes on.`);
+    else toast("failed", `${job.name} was not approved. ${explain(result.error)}`);
+  }
+  const who = approval.by === "admins" ? `an administrator of ${run.repository.tenant}` : "somebody who may start runs here";
+  return (
+    <li className="flex flex-wrap items-center gap-x-6 gap-y-2 px-(--gutter) py-3">
+      <div className="flex min-w-60 flex-1 items-start gap-2.5">
+        <span className="flex h-5 shrink-0 items-center">
+          <StateGlyph state="approval" />
+        </span>
+        <div className="min-w-0">
+          <h2 className="font-medium [overflow-wrap:anywhere]">{approval.ask}</h2>
+          <p className="mt-0.5 text-xs text-pretty text-muted-foreground [overflow-wrap:anywhere]">
+            <Link href={jobHref(run.id, job.id)} className="text-foreground underline decoration-line-strong underline-offset-3 hover:decoration-current">
+              {job.name}
+            </Link>{" "}
+            waits until {who} approves it{approval.not_author ? ", other than who caused the run" : ""}.{approval.asked_ms === null ? null : <> Asked <Ago ms={approval.asked_ms} />.</>}
+            {approval.expires_ms === null ? null : <span suppressHydrationWarning> Without an answer it is canceled on {exactly(approval.expires_ms, zone).replace(/:\d\d$/, "")}.</span>}
+          </p>
+        </div>
+      </div>
+      {may ? (
+        <div className="flex shrink-0 gap-2 max-sm:w-full max-sm:*:flex-1">
+          <BusyButton variant="primary" busy={busy} onClick={() => void approve()} aria-label={`Approve ${job.name}`}>
+            Approve
+          </BusyButton>
+          <BusyButton busy={busy} onClick={onRefuse} aria-label={`Refuse ${job.name}`}>
+            Refuse
+          </BusyButton>
+        </div>
+      ) : null}
+    </li>
+  );
+}
+
+function Refuse({ job, onClose }: { job: Job; onClose: () => void }) {
+  const input = useRef<HTMLInputElement>(null);
+  async function refuse(): Promise<string | null> {
+    const reason = input.current?.value.trim();
+    if (!reason) {
+      input.current?.focus();
+      return "Say why, for whoever reads the run.";
+    }
+    const result = await post(`/api/v1/jobs/${job.id}/refuse`, { reason });
+    if (!result.ok) return explain(result.error);
+    toast("done", `${job.name} was refused.`);
+    return null;
+  }
+  return (
+    <Confirm
+      title={`Refuse ${job.name}?`}
+      action="Refuse"
+      keep="Not now"
+      onConfirm={refuse}
+      onClose={onClose}
+      question={
+        <Field label="Why" hint="The run shows it with your name.">
+          {(wiring) => <Input ref={input} maxLength={REASON_CHARS} autoComplete="off" {...wiring} />}
+        </Field>
+      }
+    >
+      <p>The job ends as canceled, and jobs that need it will not run.</p>
+    </Confirm>
+  );
+}
+
+/** What became of a question that was answered, or that nobody answered. */
+export function Answered({ approval }: { approval: Approval }) {
+  const { state, ask, answered_ms, answered_by, reason } = approval;
+  if (state !== "approved" && state !== "refused" && state !== "expired") return null;
+  return (
+    <p className="shrink-0 border-b px-(--gutter) py-2 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+      {ask}{" "}
+      <span className="text-foreground">
+        {state === "expired" ? "Nobody approved it in time" : `${state === "approved" ? "Approved" : "Refused"} by ${answered_by?.display_name ?? "somebody whose account is gone"}`}
+      </span>
+      {answered_ms === null ? null : <> <Ago ms={answered_ms} /></>}
+      {reason ? `: ${reason}` : null}
+    </p>
+  );
+}

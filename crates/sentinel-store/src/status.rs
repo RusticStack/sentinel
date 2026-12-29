@@ -6,6 +6,7 @@ use sentinel_core::{
 
 use crate::{
     Error, Result,
+    approvals::{self, Standing},
     codec::{decode_failure, decode_state},
     dispatch::LogState,
     provenance::RunActor,
@@ -63,6 +64,8 @@ pub struct JobStatus {
     pub failure: Option<String>,
     /// The job failed and its log has not been read yet.
     pub failure_pending: bool,
+    /// What somebody has to answer before the job starts.
+    pub approval: Option<approvals::Question>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -285,7 +288,8 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
                 j.state_code IN (18, 20, 21, 22)
                     AND EXISTS(SELECT 1 FROM test_outcome_queue q WHERE q.attempt_id = a.id),
                 CASE j.state_code WHEN 17 THEN j.skip END,
-                j.lost_reruns > 0 OR EXISTS(SELECT 1 FROM job_reruns r WHERE r.job_id = j.id)
+                j.lost_reruns > 0 OR EXISTS(SELECT 1 FROM job_reruns r WHERE r.job_id = j.id),
+                j.approval
          FROM jobs j
          LEFT JOIN attempts a ON j.leased_ms IS NOT NULL AND a.id = (
             SELECT a2.id FROM attempts a2 WHERE a2.job_id = j.id ORDER BY a2.fence DESC LIMIT 1)
@@ -323,6 +327,7 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
                 r.get::<_, bool>(20)?,
                 r.get::<_, Option<i64>>(21)?,
                 r.get::<_, bool>(22)?,
+                r.get::<_, i64>(23)?,
             ),
         ))
     })?;
@@ -340,15 +345,19 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
             log_state,
             outputs,
             lock_wait,
-            (worker, worker_name, usual_ms, failure, failure_pending, skip, repeated),
+            (worker, worker_name, usual_ms, failure, failure_pending, skip, repeated, approval),
         ) = row?;
         let (earlier, attempt_number, started_by) = if repeated {
             earlier_attempts(conn, tenant, id)?
         } else {
             (Vec::new(), 1, None)
         };
+        let id = JobId::from_bytes(id).map_err(|_| Error::Corrupt("job_id"))?;
         jobs.push(JobStatus {
-            id: JobId::from_bytes(id).map_err(|_| Error::Corrupt("job_id"))?,
+            id,
+            approval: Standing::decode(approval)?
+                .map(|standing| approvals::question(conn, tenant, id, standing))
+                .transpose()?,
             name,
             state: decode_state(code).ok_or(Error::Corrupt("state_code"))?,
             failure_class: match class {
@@ -464,7 +473,8 @@ pub const VERSION_JOBS_SQL: &str = "SELECT j.id, j.state_code, j.fence, j.cancel
          ORDER BY a.fence DESC LIMIT 1),
         CASE WHEN j.state_code IN (18, 20, 21, 22) THEN EXISTS(
             SELECT 1 FROM attempts a JOIN attempt_failures f ON f.run_id = j.run_id AND f.attempt_id = a.id
-            WHERE a.job_id = j.id AND a.fence = j.fence) ELSE 0 END
+            WHERE a.job_id = j.id AND a.fence = j.fence) ELSE 0 END,
+        j.approval
      FROM jobs j WHERE j.run_id = ?1 AND j.tenant_id = ?2 ORDER BY j.id";
 
 pub fn run_version(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunVersion> {
@@ -485,12 +495,14 @@ pub fn run_version(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Ru
         let job_cancel: i64 = row.get(3)?;
         let log_state: i64 = row.get::<_, Option<i64>>(4)?.unwrap_or(-1);
         let explained: i64 = row.get(5)?;
+        let approval: i64 = row.get(6)?;
         hash = fnv(hash, &id);
         hash = fnv(hash, &code.to_le_bytes());
         hash = fnv(hash, &fence.to_le_bytes());
         hash = fnv(hash, &job_cancel.to_le_bytes());
         hash = fnv(hash, &log_state.to_le_bytes());
         hash = fnv(hash, &explained.to_le_bytes());
+        hash = fnv(hash, &approval.to_le_bytes());
         any = true;
         finished &= matches!(
             decode_state(code).ok_or(Error::Corrupt("state_code"))?,

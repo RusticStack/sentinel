@@ -10,7 +10,7 @@ import { branchOf, listed, titleOf, tookOf, triggerOf } from "@/features/runs/na
 import { tallyOf } from "@/features/runs/said";
 import { useOverTime } from "@/lib/clock";
 import { clock, duration, shortSha } from "@/lib/format";
-import { isFailure, isLive, lookOf } from "@/lib/states";
+import { askingOf, isFailure, isLive, lookOf } from "@/lib/states";
 import { cn } from "@/lib/utils";
 
 /** Until the font has come another one stands in: at the same width the line wraps where it will. */
@@ -19,7 +19,8 @@ const MONO = "font-mono [font-size-adjust:ch-width_0.6]";
 /** The head of a run: what it is, how it stands and how long it took. */
 export function RunHeader({ run, pipeline, finished, notice }: { run: Run; /** Null until it is read. */ pipeline: Pipeline | null; finished: boolean; /** Takes the place of the sentence, which may no longer be true. */ notice?: ReactNode }) {
   const took = tookOf(run);
-  const live = !finished && run.started_ms !== null;
+  const asking = askingOf(run.jobs);
+  const live = !finished && run.started_ms !== null && !asking.length;
   const late = useOverTime((now) => (live && overUsual(now - run.queued_ms, run.usual_ms) !== null ? 1 : 0), live) === 1;
   const time =
     took !== null || live ? (
@@ -35,7 +36,7 @@ export function RunHeader({ run, pipeline, finished, notice }: { run: Run; /** N
         <div className="min-w-0 flex-1">
           <h1 title={run.subject ?? undefined} className="flex items-start gap-2.5 text-xl [overflow-wrap:anywhere]">
             <span className="flex h-7 shrink-0 items-center">
-              {live ? <LiveGlyph state="running" since={run.queued_ms} usual={run.usual_ms} /> : <StateGlyph state={run.state} />}
+              {live ? <LiveGlyph state="running" since={run.queued_ms} usual={run.usual_ms} /> : <StateGlyph state={asking.length ? "approval" : run.state} />}
             </span>
             <span className="line-clamp-2 max-w-[90ch]">{titleOf(run)}</span>
           </h1>
@@ -80,6 +81,13 @@ function RunFill({ run, pipeline }: { run: Run; pipeline: Pipeline | null }) {
 }
 
 function Sentence({ run, pipeline, finished, took }: { run: Run; pipeline: Pipeline | null; finished: boolean; took: number | null }) {
+  const asking = askingOf(run.jobs);
+  if (asking.length)
+    return (
+      <>
+        <StateWord state="approval" /> of {listed(asking.map(({ name }) => name))}
+      </>
+    );
   if (!finished) return run.started_ms === null ? <Queued run={run} /> : <Running run={run} pipeline={pipeline} />;
   const how = compared(took, run.usual_ms);
   switch (lookOf(run.state)) {

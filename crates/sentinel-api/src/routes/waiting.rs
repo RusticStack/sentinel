@@ -8,6 +8,7 @@ pub(super) fn wait_reason_json(reason: &WaitReason) -> Value {
     use WaitReason as R;
     let mut out = match reason {
         R::Dependency => json!({ "code": "dependency" }),
+        R::Approval => json!({ "code": "approval" }),
         R::Policy(what) => json!({ "code": "policy", "detail": what }),
         R::NoWorker { pools } => json!({ "code": "no_worker", "pools": pools }),
         R::NoMatchingWorker {
@@ -281,6 +282,7 @@ mod tests {
         }
         for (reason, code) in [
             (R::Dependency, "dependency"),
+            (R::Approval, "approval"),
             (R::ConcurrencyLimit, "concurrency_limit"),
             (R::OwnJobs, "own_jobs"),
             (R::FreeWorker, "free_worker"),

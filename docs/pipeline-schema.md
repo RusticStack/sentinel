@@ -56,6 +56,7 @@ jobs:                           # 1 to 64; names [a-z0-9][a-z0-9_-]*, at most 64
     registry_auth: OCI_AUTH     # the secret that opens the image's registry
     permissions: {contents: write}   # a GitHub token for the job; none without it
     locks: [db/staging]         # at most 4
+    approval: {ask: "Deploy?"}  # the job waits until somebody says yes
     repeatable: true            # default false; its steps may run twice after a fault
     may_fail: true              # default false; a failure does not fail the run
     docker: true                # default false; a Docker engine for the job, in a microVM
@@ -84,7 +85,7 @@ pipelines: {}                   # more pipelines in the same file
 
 | Value | Form |
 |---|---|
-| Duration | `30s`, `20m`, `1h30m` |
+| Duration | `30s`, `20m`, `1h30m`, `2d` |
 | Size | `512MiB`, `8GiB` |
 | CPU | Whole cores, or a quoted decimal with at most three places: `"0.5"` |
 | Path | Relative, without `..`, `//`, a leading `./` or a trailing `/`. A cache path may be absolute |
@@ -376,9 +377,45 @@ release:
 
 Files in a [cache](#caches) are found by the `key` you write. If they depend on such a value, put it into the key as well.
 
+## Approvals (`approval:`)
+
+A job with `approval` waits until a person lets it go on:
+
+```yaml
+deploy:
+  image: alpine:3
+  needs: [test]
+  approval:
+    ask: Deploy to production?   # one line, at most 200 bytes
+    by: admins                   # default; or members
+    not_author: true             # default false
+    timeout: 2d                  # default 7d, at most 30d
+  secrets: [DEPLOY_TOKEN]
+  steps: [{id: deploy, run: ./deploy.sh}]
+```
+
+It asks when everything before it has ended and its `if` is true. Until somebody answers, it takes no worker and no lock, its secrets are not read, and other runs of its [concurrency group](#concurrency) go ahead.
+
+| | |
+|---|---|
+| Who may answer | `admins`: the administrators of the organization. `members`: everybody who may start and cancel runs of the repository. Always a person, never a service account |
+| With `not_author: true` | Not the person who pushed or started the run. For a run from GitHub that takes a Sentinel account with a linked GitHub account; without one Sentinel cannot tell, and refuses |
+| Approved | The job is queued |
+| Refused | It ends as canceled, with the reason. What needs it is skipped |
+| No answer within `timeout` | It ends as canceled |
+| Another run in between | With `cancel_in_progress: true` a newer run of the group cancels the waiting one |
+
+A run that asked has no usual time and does not count for that of others: its length is that of the answer. Its jobs keep theirs.
+
+A rerun of the job asks again. When Sentinel itself runs the job again after a fault, it does not. `${{ matrix.NAME }}` works in `ask`, and each job of the matrix asks for itself.
+
+Answer on the page of the run, with [`sentinel run approve`](cli.md#runs-jobs-and-logs) or over the [API](api.md#runs-and-jobs). A pull request from a fork never runs, so it cannot ask either.
+
+An approval is part of the file, so whoever can push can also remove it. It protects against an accident, not against somebody with write access.
+
 ## Concurrency
 
-A run waits until the older runs of its repository with the same `group` have ended. With `cancel_in_progress: true` a newer run cancels the older one.
+A run waits until the older runs of its repository with the same `group` have ended. With `cancel_in_progress: true` a newer run cancels the older one. A run that waits for an [approval](#approvals-approval) lets newer ones pass, so one that is approved late may start after them.
 
 ## External resources (`locks:`)
 

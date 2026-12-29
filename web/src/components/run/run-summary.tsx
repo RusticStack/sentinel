@@ -16,7 +16,7 @@ import { useSteps } from "@/features/runs/use-run";
 import { useOverTime } from "@/lib/clock";
 import { duration } from "@/lib/format";
 import { jobHref } from "@/lib/routes";
-import { lookOf } from "@/lib/states";
+import { askingOf, lookOf } from "@/lib/states";
 import { ending } from "./error-panel";
 import { FailureContext } from "./failure-context";
 import { JobSummaries } from "./job-summaries";
@@ -51,6 +51,8 @@ export default function RunSummary({ run, finished, pipeline: planned, details: 
   const [filter, setFilter] = useState<Filter>("all");
   const [worst] = groups;
   const failed = finished && worst !== undefined && lookOf(worst.state) !== "infra";
+  // While it waits for a person its time stands still, or a day of that would press the jobs flat.
+  const still = finished || askingOf(run.jobs).length > 0;
   const many = run.jobs.length > 12;
   const queued = !finished && run.started_ms === null ? run.jobs.find(({ state }) => state === "queued") : undefined;
   const waits = useOverTime((now) => (now - run.queued_ms > WAITS_AFTER_MS ? 1 : 0), queued !== undefined) === 1;
@@ -70,7 +72,7 @@ export default function RunSummary({ run, finished, pipeline: planned, details: 
         {failed ? <FailureContext run={run} test={worst.reason?.test ?? null} details={details} unread={answer !== null && !answer.ok} /> : null}
         <Section id="jobs" title="Timeline" lead={<Slower run={run} />} legend={many ? null : <Legend />} aside={many ? <Filters jobs={run.jobs} filter={filter} onFilter={setFilter} /> : null}>
           <div className="border-t">
-            <Jobs run={run} pipeline={pipeline} finished={finished}>
+            <Jobs run={run} pipeline={pipeline} finished={still}>
               {(length) => (
                 <Timeline
                   key={filter}
@@ -79,7 +81,7 @@ export default function RunSummary({ run, finished, pipeline: planned, details: 
                   steps={steps}
                   filter={filter}
                   length={length}
-                  live={!finished && run.started_ms !== null}
+                  live={!still && run.started_ms !== null}
                   open={first}
                   onOpen={(job) => job.attempt && job.terminal && want(job.attempt)}
                   onRerun={finished || run.jobs.some(({ terminal }) => terminal) ? onRerun : undefined}

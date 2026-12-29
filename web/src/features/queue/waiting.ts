@@ -26,7 +26,7 @@ export function waitingOf({ queue = [], pending, active }: Work): Waiting[] {
     waiting.age_ms = Math.max(waiting.age_ms, job.age_ms);
     waiting.stuck ||= stuck;
   }
-  const rank = (job: Waiting["jobs"][number]) => (job.stuck ? 0 : job.reason.code === "dependency" ? 2 : 1);
+  const rank = (job: Waiting["jobs"][number]) => (job.stuck ? 0 : ["dependency", "approval"].includes(job.reason.code) ? 2 : 1);
   for (const { jobs } of runs.values()) jobs.sort((a, b) => rank(a) - rank(b));
   return [...runs.values()].sort((a, b) => Number(b.stuck) - Number(a.stuck) || b.age_ms - a.age_ms);
 }

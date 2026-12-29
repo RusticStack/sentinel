@@ -28,7 +28,7 @@ use sentinel_protocol::limits::{MAX_ARTIFACT_BYTES, MAX_ARTIFACT_ENTRIES};
 use sentinel_protocol::logs::Frame;
 use sentinel_protocol::negotiate::{Hello, MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES, Profile};
 use sentinel_store::{
-    Store, artifacts, classes, dispatch, locks,
+    Store, approvals, artifacts, classes, dispatch, locks,
     logs::LogStore,
     objects::{self, Objects},
     retention,
@@ -1195,6 +1195,14 @@ impl Inner {
                 self.swept("lock_wait", swept);
             }
             Err(e) => self.failed(false, "lock_wait", &e),
+        }
+        match self.store.read(|c| approvals::any_due(c, now)) {
+            Ok(true) => match self.write_store(move |tx| approvals::sweep_due(tx, now)) {
+                Ok(swept) => self.swept("approval", swept),
+                Err(e) => self.failed(false, "approval", &e),
+            },
+            Ok(false) => {}
+            Err(e) => self.failed(false, "approval", &e),
         }
         let deferred = self.deferred_attempts();
         match self.write_store(move |tx| {

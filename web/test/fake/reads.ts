@@ -74,6 +74,7 @@ export function row(state: World, run: HeldRun, include: string[]): RunSummary {
   const reason = is !== "active" && failed[0] ? reasonOf(state, failed[0]) : null;
   return {
     ...{ id, number, repository, sha, ref, pr, subject, author, created_ms, state: is, trigger, pipeline },
+    waits_for_approval: run.jobs.some(({ approval }) => approval?.state === "waiting"),
     ...times(state, run),
     ...(include.includes("jobs") ? { jobs: run.jobs.slice(0, 64).map((job) => shape(run, job)) } : null),
     ...(include.includes("failure") ? { failure: reason && { ...reason, job: { id: failed[0]!.id, name: failed[0]!.name }, failed_jobs: failed.length } } : null),

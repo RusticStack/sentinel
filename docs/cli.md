@@ -71,6 +71,7 @@ Commands that run at the same time share one sign-in safely: one of them renews 
 | `run summary RUN` | The [summaries](pipeline-schema.md#summaries) its steps wrote, as Markdown. `--job NAME` for one job |
 | `wait RUN [--timeout DURATION]` | Follows a run to its end; also `run wait`. The [exit status](#exit-codes) says how it ended |
 | `run cancel RUN`, `job cancel JOB`, `job rerun JOB` | |
+| `run approve RUN`, `run refuse RUN --reason TEXT` | Answers a job that waits for an [approval](pipeline-schema.md#approvals-approval). `--job NAME` when several of the run wait |
 | `log show ATTEMPT [--follow] [--step N]` | The log as the job wrote it |
 | `log search ATTEMPT --text TEXT` | Lines that contain the text, at most `--limit N` (100) |
 | `cache show ATTEMPT` | What the attempt restored and stored, and why not |

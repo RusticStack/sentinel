@@ -6,7 +6,7 @@ import { lazy, type MouseEvent, type ReactNode, Suspense, useCallback, useEffect
 import type { Opened, RunDetails } from "@/api/aggregate";
 import { explain, post } from "@/api/browser";
 import type { Loaded } from "@/api/loaded";
-import type { Job, Pipeline, Rerun, RunEvent } from "@/api/types";
+import type { Approvals as Open, Job, Pipeline, Rerun, RunEvent } from "@/api/types";
 import { say, toast } from "@/components/form/messages";
 import { useShortcut } from "@/components/shell/keys";
 import { TopBar } from "@/components/shell/top-bar";
@@ -23,6 +23,7 @@ import { jobHref, repositoryHref } from "@/lib/routes";
 import { isFailure, lookOf, stateLabel } from "@/lib/states";
 import { cn } from "@/lib/utils";
 import type { Late } from "@/server/late";
+import { Approvals } from "./approvals";
 import { JobColumn } from "./job-column";
 import { JobPane } from "./job-pane";
 import { Choose } from "./pane-head";
@@ -39,6 +40,7 @@ export interface RunViewProps {
   pipeline: Loaded<Pipeline>;
   /** The job that the server opened. Null: the summary. */
   first: Opened | null;
+  asks: Loaded<Open> | null;
   /** Null where the summary was not asked for. */
   details: Late<Loaded<RunDetails>> | null;
   look: LogLook;
@@ -47,7 +49,7 @@ export interface RunViewProps {
 }
 
 /** A run: its head, its jobs, and one of them with its log, or the summary. */
-export function RunView({ initial, pipeline: planned, first, details: given, look, search, nonce }: RunViewProps) {
+export function RunView({ initial, pipeline: planned, first, asks, details: given, look, search, nonce }: RunViewProps) {
   const { snapshot, link, reopen } = useRun(initial);
   const { run, finished } = snapshot;
   const pipeline = planned.ok ? planned.value : null;
@@ -151,6 +153,7 @@ export function RunView({ initial, pipeline: planned, first, details: given, loo
         <div className={cn("shrink-0 border-b", finished && lookOf(run.state) === "passed" ? "bg-pass-tint" : "")}>
           <RunHeader run={run} pipeline={pipeline} finished={finished} notice={outage(link, finished)} />
         </div>
+        <Approvals run={run} first={asks} />
         <div className="flex min-h-0 flex-1">
           <JobColumn run={run} job={job} onNear={want} />
           <section aria-label={job?.name ?? "Summary"} className="flex min-w-0 flex-1 flex-col">

@@ -3,6 +3,7 @@ import { cookies, headers } from "next/headers";
 import { notFound } from "next/navigation";
 import { cache } from "react";
 import { openingPath, type RunDetails, type RunOpening, runDetailsPath } from "@/api/aggregate";
+import type { Approvals } from "@/api/types";
 import { Problem } from "@/components/page/load";
 import { RunView } from "@/components/run/run-view";
 import { LOG_TIMES_COOKIE, LOG_WRAP_COOKIE } from "@/components/shell/cookies";
@@ -11,7 +12,7 @@ import { titleOf } from "@/features/runs/names";
 import { shortId } from "@/lib/format";
 import { runsHref } from "@/lib/routes";
 import { stateLabel } from "@/lib/states";
-import { readAggregate, required } from "@/server/controller";
+import { read, readAggregate, required } from "@/server/controller";
 import { late } from "@/server/late";
 
 type Props = PageProps<"/runs/[id]/[[...view]]">;
@@ -50,6 +51,8 @@ export default async function RunPage(props: Props) {
     );
   }
   const { snapshot, pipeline, opened } = run.value;
+  // Most runs ask nothing. The run is the same for all its readers, so who may answer is a read of its own.
+  const asks = snapshot.run.jobs.some(({ approval }) => approval?.state === "waiting") ? await read<Approvals>(`/api/v1/approvals?run=${id}`) : null;
   const wrap = jar.get(LOG_WRAP_COOKIE)?.value;
   return (
     <RunView
@@ -57,6 +60,7 @@ export default async function RunPage(props: Props) {
       initial={snapshot}
       pipeline={pipeline}
       first={opened}
+      asks={asks}
       details={opened ? null : await (early ?? readDetails())}
       look={{ wrap: wrap ? wrap === "1" : null, times: jar.get(LOG_TIMES_COOKIE)?.value === "1", phone: /Mobi/.test(sent.get("user-agent") ?? "") }}
       search={one(q)?.slice(0, 256) ?? ""}

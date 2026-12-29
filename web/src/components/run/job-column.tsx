@@ -9,7 +9,7 @@ import type { MenuEntry } from "@/components/ui/menu-button";
 import { columnOf, type Entry, type Item } from "@/features/runs/column";
 import { clock } from "@/lib/format";
 import { jobHref, summaryHref } from "@/lib/routes";
-import { isLive } from "@/lib/states";
+import { isLive, shownState } from "@/lib/states";
 import { cn } from "@/lib/utils";
 
 /** Cells of an open matrix that are listed before somebody asks for the rest. */
@@ -84,7 +84,7 @@ function Row({ run, entry: { job, label }, cell, current, onNear }: { run: strin
   );
 }
 
-export const JobGlyph = ({ job }: { job: Job }) => (isLive(job.state) ? <LiveGlyph state={job.state} since={job.timestamps.leased_ms} usual={job.usual_ms} size={12} label /> : <StateGlyph state={job.state} size={12} label />);
+export const JobGlyph = ({ job }: { job: Job }) => (isLive(job.state) ? <LiveGlyph state={job.state} since={job.timestamps.leased_ms} usual={job.usual_ms} size={12} label /> : <StateGlyph state={shownState(job)} size={12} label />);
 
 /** How long a job has taken, or takes until now. */
 export function Took({ job: { state, timestamps } }: { job: Job }) {
@@ -95,7 +95,7 @@ export function Took({ job: { state, timestamps } }: { job: Job }) {
 
 /** The same as a menu, for a phone. */
 export function columnMenu(run: Run, choose: (href: ReturnType<typeof jobHref>) => void): MenuEntry[] {
-  const entry = ({ job, label }: Entry): MenuEntry => ({ label, icon: <StateGlyph state={job.state} size={12} />, hint: <Took job={job} />, onSelect: () => choose(jobHref(run.id, job.id)) });
+  const entry = ({ job, label }: Entry): MenuEntry => ({ label, icon: <StateGlyph state={shownState(job)} size={12} />, hint: <Took job={job} />, onSelect: () => choose(jobHref(run.id, job.id)) });
   return [
     { label: "Summary", icon: <ChartNoAxesColumnIcon />, onSelect: () => choose(summaryHref(run.id)) },
     "separator",

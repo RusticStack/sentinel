@@ -10,7 +10,10 @@ use crate::{Error, Result};
 /// Entry `n` brings a database from schema `n` to schema `n + 1`, in one transaction. Until the first release or the
 /// first installation whose data has to stay, a schema change edits the baseline, and databases of the one before are
 /// refused; from then on it is appended here and no entry ever changes.
-pub const MIGRATIONS: &[&str] = &[include_str!("migrations/001_baseline.sql")];
+pub const MIGRATIONS: &[&str] = &[
+    include_str!("migrations/001_baseline.sql"),
+    include_str!("migrations/002_approvals.sql"),
+];
 
 pub const LATEST: u32 = MIGRATIONS.len() as u32;
 

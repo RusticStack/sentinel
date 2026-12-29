@@ -9,7 +9,7 @@ import { overUsual } from "@/features/runs/compare";
 import { useOverTime } from "@/lib/clock";
 import { clock, count, duration, NONE } from "@/lib/format";
 import { jobHref } from "@/lib/routes";
-import { isFailure, isLive, isOver, stateLabel, TONE } from "@/lib/states";
+import { isFailure, isLive, isOver, shownState, stateLabel, TONE } from "@/lib/states";
 import { cn } from "@/lib/utils";
 import { axisFor, place } from "./axis";
 import { Elapsed } from "./elapsed";
@@ -202,7 +202,7 @@ function JobRow({ line, row, run, axis, at, plan, lines, onRerun, onCancel }: { 
     <TreeGridRow row={line} className={cn(ROW, COLUMNS, "min-h-9 cursor-default md:h-9")}>
       <div role="rowheader" className={cn("flex h-9 min-w-0 items-center gap-2 pr-2 md:pr-3", cell ? "pl-[calc(var(--gutter)+0.75rem)]" : "pl-[calc(var(--gutter)-0.5rem)]")}>
         {children ? <Indicator /> : <span className="w-5 shrink-0" />}
-        {live ? <LiveGlyph state={job.state} since={since} usual={job.usual_ms} label /> : <StateGlyph state={job.state} label />}
+        {live ? <LiveGlyph state={job.state} since={since} usual={job.usual_ms} label /> : <StateGlyph state={shownState(job)} label />}
         {/* What does not fit beside the name goes to a second line that nobody sees. */}
         <span className={cn("flex h-5 min-w-0 flex-1 flex-wrap items-center gap-x-2 overflow-hidden", act ? "md:group-focus-within/row:mr-6 md:group-hover/row:mr-6" : "")}>
           {job.attempt ? (

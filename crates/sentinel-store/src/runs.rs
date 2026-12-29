@@ -9,7 +9,7 @@ use sentinel_pipeline::{
 };
 
 use crate::{
-    Error, Result,
+    Error, Result, approvals,
     codec::{TERMINAL_BASE, decode_state, encode_state},
     dispatch, jobs, provenance,
 };
@@ -114,16 +114,12 @@ pub fn create_run_without(
                 .execute(params![image.digest, name, id.as_bytes()])?;
             }
         }
+        if let Some(approval) = &job.spec.approval {
+            approvals::declare(tx, tenant, id, approval)?;
+        }
         // A job with an `if` starts blocked: its condition reads the run's event, recorded after this transaction.
         if job.needs.is_empty() && job.spec.condition.is_none() && !left_out {
-            jobs::transition(
-                tx,
-                tenant,
-                id,
-                Actor::Controller,
-                Event::DependenciesSatisfied,
-                now,
-            )?;
+            approvals::proceed(tx, tenant, id, now)?;
         }
         ids.push(id);
     }
@@ -676,7 +672,8 @@ fn rerun(
     let mut revive = tx.prepare_cached(
         "UPDATE jobs SET state_code = ?1, failure_class = NULL, queued_ms = NULL,
             leased_ms = NULL, preparing_ms = NULL, running_ms = NULL, finalizing_ms = NULL,
-            terminal_ms = NULL, skip = CASE skip WHEN 1 THEN 1 END
+            terminal_ms = NULL, skip = CASE skip WHEN 1 THEN 1 END,
+            approval = MIN(approval, 1)
          WHERE id = ?2 AND tenant_id = ?3 AND state_code = ?4 AND cancel_requested = 0",
     )?;
     let mut again = vec![false; states.len()];
@@ -705,7 +702,7 @@ fn rerun(
             if behind {
                 next = JobState::Blocked;
             }
-            reset_terminal_job(tx, tenant, job, &row, next, now, Some(by))?;
+            let next = reset_terminal_job(tx, tenant, job, &row, next, now, Some(by))?;
             out.push((job, next));
         } else {
             if state != skipped
@@ -784,7 +781,8 @@ fn put_back(
     Ok(())
 }
 
-/// Reset one observed terminal job without rewriting its attempt history. `by` is `None` for a request on GitHub, which
+/// Reset one observed terminal job without rewriting its attempt history, and answers what it is now: one that would be
+/// queued and has to be approved asks again. `by` is `None` for a request on GitHub, which
 /// also clears a cancellation.
 pub(crate) fn reset_terminal_job(
     tx: &Transaction<'_>,
@@ -794,7 +792,9 @@ pub(crate) fn reset_terminal_job(
     next: JobState,
     now: UnixMillis,
     by: Option<UserId>,
-) -> Result<()> {
+) -> Result<JobState> {
+    let asks = next == JobState::Queued && observed.approval.is_some();
+    let next = if asks { JobState::Blocked } else { next };
     if !matches!(observed.state, JobState::Terminal(_))
         || !matches!(next, JobState::Queued | JobState::Blocked)
     {
@@ -805,7 +805,8 @@ pub(crate) fn reset_terminal_job(
             "UPDATE jobs SET state_code = ?1, failure_class = NULL, lock_wait = NULL,
                  outputs = NULL, queued_ms = ?2, leased_ms = NULL, preparing_ms = NULL,
                  running_ms = NULL, finalizing_ms = NULL, terminal_ms = NULL, cancel_requested = ?3,
-                 skip = NULL, lost_reruns = 0, lost_worker = NULL
+                 skip = NULL, lost_reruns = 0, lost_worker = NULL,
+                 approval = MIN(approval, 1)
              WHERE id = ?4 AND tenant_id = ?5 AND state_code = ?6 AND fence = ?7
                AND cancel_requested = ?8",
         )?
@@ -822,7 +823,11 @@ pub(crate) fn reset_terminal_job(
     if changed != 1 {
         return Err(Error::Conflict);
     }
-    put_back(tx, tenant, job, observed.state, by)
+    put_back(tx, tenant, job, observed.state, by)?;
+    if asks {
+        return approvals::proceed(tx, tenant, job, now);
+    }
+    Ok(next)
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@ import type { Locator, Page } from "@playwright/test";
 import { LOG_WRAP_COOKIE } from "../../src/components/shell/cookies.ts";
 import { EARLIER_ATTEMPT, FAILED, jobId, LIVE, LIVE_ATTEMPT, PASSED, runId } from "../fake/data.ts";
 import { UGLY } from "../fake/ugly.ts";
+import { audit } from "./audit.ts";
 import { expect, shiftOf, test } from "./base.ts";
 
 const heading = (page: Page) => page.getByRole("heading", { level: 1 });
@@ -593,4 +594,50 @@ test("a finished run asks for nothing more", async ({ page, fake }) => {
   const before = (await fake("seen")).filter((each: string) => each.includes("/runs/run_") || each.includes("/attempts/")).length;
   await page.waitForTimeout(2500);
   expect((await fake("seen")).filter((each: string) => each.includes("/runs/run_") || each.includes("/attempts/")).length).toBe(before);
+});
+
+test("a job that asks is approved on the page of its run, and then goes on", async ({ page, fake }) => {
+  await fake("approval", { rests: true });
+  await page.goto(`/runs/${LIVE}`);
+  const asks = page.getByRole("region", { name: "Waits for approval" });
+  await expect(asks.getByRole("heading")).toHaveText("Deploy to production?");
+  await expect(asks).toContainText("waits until an administrator of acme approves it. Asked 4 min ago.");
+  await expect(page.locator("header").getByText("Waits for approval of deploy-to-staging-environment")).toBeVisible();
+  await asks.getByRole("button", { name: "Approve deploy-to-staging-environment" }).click();
+  await expect(page.getByText("deploy-to-staging-environment goes on.")).toBeVisible();
+  await expect(asks).toHaveCount(0);
+  await jobs(page).getByRole("link", { name: /deploy/ }).click();
+  await expect(page.getByText(/^Deploy to production\? Approved by dana/)).toBeVisible();
+});
+
+test("a refusal needs a reason, and the run shows who refused and why", async ({ page, fake }) => {
+  await fake("approval", { rests: true });
+  await page.goto(`/runs/${LIVE}`);
+  await page.getByRole("button", { name: "Refuse deploy-to-staging-environment" }).click();
+  const dialog = page.getByRole("alertdialog", { name: "Refuse deploy-to-staging-environment?" });
+  await dialog.getByRole("button", { name: "Refuse" }).click();
+  await expect(dialog.getByRole("alert")).toHaveText("Say why, for whoever reads the run.");
+  await dialog.getByLabel("Why").fill("The release notes are missing");
+  await dialog.getByRole("button", { name: "Refuse" }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page).toHaveTitle(/^Canceled: /);
+  await jobs(page).getByRole("link", { name: /deploy/ }).click();
+  await expect(page.getByText(/Refused by dana .*: The release notes are missing$/)).toBeVisible();
+});
+
+test("who may not answer sees what the run waits for, and no buttons", async ({ page, fake }) => {
+  await fake("approval", { may: false, not_author: true });
+  await page.goto(`/runs/${LIVE}`);
+  const asks = page.getByRole("region", { name: "Waits for approval" });
+  await expect(asks).toContainText("other than who caused the run");
+  await expect(asks.getByRole("button")).toHaveCount(0);
+});
+
+test("a long question fits a phone", async ({ page, fake }) => {
+  await fake("approval", { ask: "Deploy_".repeat(28) });
+  await sized(page, 390);
+  await page.goto(`/runs/${LIVE}`);
+  await expect(page.getByRole("button", { name: /^Approve/ })).toBeVisible();
+  await still(page, "asks");
+  expect(await audit(page, "asks")).toEqual([]);
 });

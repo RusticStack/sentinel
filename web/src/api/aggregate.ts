@@ -2,7 +2,7 @@
 import type { LogStep } from "../features/logs/document.ts";
 import type { Given, Spot } from "../features/logs/store.ts";
 import type { Loaded } from "./loaded.ts";
-import type { Artifacts, AttemptCaches, AttemptId, AttemptSteps, JobId, LogOutline, Pipeline, RepositoriesSummary, RunHistogram, RunId, RunPage, RunSnapshot, Summaries } from "./types.ts";
+import type { Approvals, Artifacts, AttemptCaches, AttemptId, AttemptSteps, JobId, LogOutline, Pipeline, RepositoriesSummary, RunHistogram, RunId, RunPage, RunSnapshot, Summaries } from "./types.ts";
 import type { FlakyTests, Queue, Workers } from "./work.ts";
 
 interface OfAttempt<T> {
@@ -107,6 +107,8 @@ export interface Work {
   /** One list for each way to fail. */
   failed?: Loaded<RunPage>[];
   mine?: Loaded<RunPage>;
+  /** What waits for an answer of the reader. */
+  approvals?: Loaded<Approvals>;
   day?: Loaded<RunHistogram>;
   repositories?: Loaded<RepositoriesSummary>;
   queue?: OfOrganization<Queue>[];

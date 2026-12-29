@@ -40,6 +40,13 @@ test("jobs that waiting will not start are one entry for their run", () => {
   assert.equal(sentenceOf(needs, null, false), "Two jobs have nowhere to run");
 });
 
+test("what waits for the reader's approval comes first and is named by itself", () => {
+  const asks = { job: { id: "j", name: "deploy" }, run: { id: "r", number: 7 }, repository: { tenant: "acme", name: "app" }, ask: "Deploy?", asked_ms: 1, expires_ms: 2 };
+  const needs = needsOf(work({ approvals: { ok: true, value: { approvals: [asks] } }, mine: page(run("b", "failed", "x")) }));
+  assert.deepEqual(kinds(needs), ["approval", "failed"]);
+  assert.equal(sentenceOf(needs, null, false), "One job waits for your approval, one run failed");
+});
+
 test("the sentence never says that all is well when something was not read", () => {
   assert.equal(sentenceOf([], { count: 0, more: false }, false), "Nothing needs you");
   assert.equal(sentenceOf([], { count: 2, more: false }, false), "Nothing needs you, two runs are in progress");

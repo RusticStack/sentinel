@@ -166,7 +166,7 @@ const Runner = async ({ slug }: { slug: string }) =>
     enabled ? missing.length ? <Warn>On, but the GitHub App lacks a permission</Warn> : "On: jobs of GitHub Actions run on your workers" : "Off. It runs jobs of GitHub Actions on your workers",
   );
 
-const DID: Record<string, string> = { cancel_run: "canceled a run", cancel_job: "canceled a job", rerun_job: "ran a job again" };
+const DID: Record<string, string> = { cancel_run: "canceled a run", cancel_job: "canceled a job", rerun_job: "ran a job again", approve_job: "approved a job", refuse_job: "refused a job" };
 
 async function LastEvent({ slug }: { slug: string }) {
   const [audit, members] = await Promise.all([read<OrganizationAudit>(`${tenantPath(slug)}/audit?limit=1`), membersOf(slug)]);

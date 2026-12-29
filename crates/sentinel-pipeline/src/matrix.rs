@@ -11,7 +11,10 @@ use std::collections::HashSet;
 use crate::{
     compile::CompileError,
     expr::{Expr, Template, Value, value_text},
-    schema::{DeclaredJob, Job, MAX_CELLS_PER_JOB, MAX_COMBINATIONS, MAX_JOBS, Matrix, one_line},
+    schema::{
+        DeclaredJob, Job, MAX_ASK_BYTES, MAX_CELLS_PER_JOB, MAX_COMBINATIONS, MAX_JOBS, Matrix,
+        one_line,
+    },
 };
 
 /// One cell's values: the axis names in declaration order, paired with the value this cell takes.
@@ -245,6 +248,18 @@ fn check_refs(name: &str, job: &Job, declared: &[Declared]) -> Result<(), Compil
 fn substitute(name: &str, mut job: Job, cell: &Cell) -> Result<Job, CompileError> {
     let at = |field: &str| format!("jobs.{name}.{field}");
     job.image = render_text(&at("image"), &job.image, cell)?;
+    if let Some(approval) = &mut job.approval {
+        approval.ask = render_text(&at("approval.ask"), &approval.ask, cell)?;
+        let ask = &approval.ask;
+        if ask.len() > MAX_ASK_BYTES || ask.contains(char::is_control) || ask.contains("${{") {
+            return Err(CompileError::Matrix {
+                path: at("approval.ask"),
+                message: format!(
+                    "is one line of at most {MAX_ASK_BYTES} bytes and takes no expression but `${{{{ matrix.NAME }}}}`"
+                ),
+            });
+        }
+    }
     for service in &mut job.services {
         let at = |field: &str| at(&format!("services.{}.{field}", service.name));
         service.image = render_text(&at("image"), &service.image, cell)?;

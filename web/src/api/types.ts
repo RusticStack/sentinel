@@ -153,6 +153,8 @@ export interface RunSummary extends RunTimes {
   state: RunState;
   trigger: string | null;
   pipeline: string | null;
+  /** A job of it waits until somebody approves it. */
+  waits_for_approval: boolean;
   /** With `include=jobs`. */
   jobs?: JobShape[];
   /** With `include=failure`: of the first job that failed. */
@@ -191,6 +193,35 @@ export interface EarlierAttempt {
   started_by?: Actor;
 }
 
+/** What a job asks before it goes on, and what became of it. */
+export interface Approval {
+  /** `unasked`: its turn has not come, or it ended before anybody answered. */
+  state: "unasked" | "waiting" | "approved" | "refused" | "expired";
+  /** Text of the pipeline. */
+  ask: string;
+  by: "members" | "admins";
+  not_author: boolean;
+  asked_ms: number | null;
+  /** While it waits. */
+  expires_ms: number | null;
+  answered_ms: number | null;
+  answered_by?: Actor;
+  /** Of a refusal. */
+  reason: string | null;
+}
+
+/** The questions that the reader may answer. */
+export interface Approvals {
+  approvals: {
+    job: { id: JobId; name: string };
+    run: { id: RunId; number: number };
+    repository: Place;
+    ask: string;
+    asked_ms: number;
+    expires_ms: number;
+  }[];
+}
+
 export interface Job {
   id: JobId;
   name: string;
@@ -212,6 +243,7 @@ export interface Job {
   fence: number;
   outputs: Record<string, string>;
   lock_wait: string | null;
+  approval: Approval | null;
   timestamps: JobTimes;
   /** Of `attempt`. */
   worker: { id: string; name: string } | null;

@@ -15,6 +15,7 @@ import { ALL_REPOSITORIES, runsHref } from "@/lib/routes";
 import { cn } from "@/lib/utils";
 import { useRowKeys } from "@/components/table/use-row-keys";
 import { useStill } from "@/components/table/use-still";
+import { restsOnApproval } from "@/features/feed/describe";
 import { RunRow } from "@/features/feed/row";
 import { NeedRow } from "./need-row";
 import { CAUSES, firstOf, needsOf, PARTS, sentenceOf, unseenOf } from "./needs";
@@ -50,18 +51,21 @@ export function Overview({ initial, about, at: first, mayRun }: { initial: Work;
   const needs = useMemo(() => needsOf(work), [work]);
   const unseen = unseenOf(work);
   const { active, day, repositories, workers = [] } = work;
-  const running = active?.ok ? active.value.runs : [];
+  // One that rests until the reader answers is above already, and nothing of it runs.
+  const asking = new Set(needs.flatMap((need) => (need.kind === "approval" ? [need.of.run.id] : [])));
+  const running = active?.ok ? active.value.runs.filter((run) => !(asking.has(run.id) && restsOnApproval(run))) : [];
   const shown = running.slice(0, MOST_RUNNING);
   const looked = all ? needs : firstOf(needs, MOST_NEEDS);
   // Without these, that nothing is said here means nothing.
   const missing = [
     { what: "the runs that failed", part: [...(work.failed ?? []), work.mine].find((part) => part && !part.ok) },
+    { what: "what waits for your approval", part: work.approvals },
     { what: "the runs in progress", part: active },
     { what: "the state of your repositories", part: repositories },
     { what: "the queue", part: work.queue?.find(({ ok }) => !ok) },
   ].flatMap(({ what, part }) => (part && !part.ok ? [{ what, fault: part.error }] : []));
   const { total = 0, standing = null } = repositories?.ok ? repositories.value : {};
-  const said = new Set([...looked.map(({ key }) => key), ...shown.map(({ id }) => id)]);
+  const said = new Set([...looked.map(({ key }) => key), ...shown.map(({ id }) => id), ...asking]);
   const mine = work.mine?.ok ? work.mine.value.runs.filter(({ id }) => !said.has(id)).slice(0, MOST_MINE) : [];
 
   return (

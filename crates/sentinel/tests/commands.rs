@@ -1044,6 +1044,61 @@ fn not_found_and_conflict_keep_their_exits_and_json_failures_touch_stderr_only()
 }
 
 #[test]
+fn a_waiting_job_is_approved_or_refused_by_the_name_of_its_run() {
+    let d = deployment();
+    let file = d.dir.path().join("ask.yml");
+    let job = "{ image: 'busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662', approval: { ask: 'Deploy?' }, steps: [{ id: s, run: 'true' }] }";
+    std::fs::write(
+        &file,
+        format!("schema: 1\non: [push]\njobs:\n  eu: {job}\n  us: {job}\n"),
+    )
+    .unwrap();
+    let out = cli(
+        &d,
+        &[
+            "run",
+            "dispatch",
+            "--tenant",
+            "acme",
+            "--repo",
+            "app",
+            "--pipeline",
+            file.to_str().unwrap(),
+            "--source",
+            "https://github.com/o/r.git",
+            "--sha",
+            "0123456789abcdef0123456789abcdef01234567",
+            "--output",
+            "json",
+        ],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let run: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let run = run["id"].as_str().unwrap();
+    let out = cli(&d, &["run", "status", run]);
+    assert_eq!(
+        stdout(&out)
+            .matches("waits for an approval: Deploy?")
+            .count(),
+        2
+    );
+    let out = cli(&d, &["run", "approve", run]);
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
+    assert!(stderr(&out).contains("eu, us"), "{}", stderr(&out));
+    let out = cli(&d, &["run", "approve", run, "--job", "eu"]);
+    assert_eq!((code(&out), stdout(&out).as_str()), (0, "eu: approved\n"));
+    let out = cli(&d, &["run", "refuse", run, "--reason", "not today"]);
+    assert_eq!((code(&out), stdout(&out).as_str()), (0, "us: refused\n"));
+    let out = cli(&d, &["run", "approve", run]);
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
+    let shown = stdout(&cli(&d, &["run", "status", run]));
+    assert!(
+        shown.contains(": not today") && shown.contains("approved by "),
+        "{shown}"
+    );
+}
+
+#[test]
 fn pipeline_explain_json_failures_are_one_error_document_on_stderr() {
     let dir = tempfile::tempdir().unwrap();
     let bad = dir.path().join("bad.yml");

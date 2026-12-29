@@ -13,7 +13,7 @@ import { titleOf } from "@/features/runs/names";
 import { bytes, clock, count, duration, percent } from "@/lib/format";
 import { capital, inWords } from "@/lib/in-words";
 import { organizationHref, workerHref, workersHref } from "@/lib/places";
-import { repositoryHref, runHref } from "@/lib/routes";
+import { jobHref, repositoryHref, runHref } from "@/lib/routes";
 import { stateLabel } from "@/lib/states";
 import { by } from "./by";
 import type { Need } from "./needs";
@@ -22,7 +22,7 @@ export function NeedRow({ need, first, at, mayRun }: { need: Need; /** The one t
   if (need.kind === "failed" && need.run) return <RunRow run={need.run} mixed>{first && mayRun.includes(need.repository.tenant) ? <Again run={need.run} /> : null}</RunRow>;
   if (need.kind === "stuck" && need.known) return <RunRow run={need.known} mixed wait={waitOf(need.jobs)} />;
   const { mark, title, line, href, end } = lineOf(need, at);
-  return <ListRow mark={<StateGlyph state={mark} label={mark === "warning" ? "Warning" : true} />} title={title} tip={title} line={line} href={href} end={end} />;
+  return <ListRow mark={<StateGlyph state={mark} label={mark === "warning" ? "Warning" : mark === "approval" ? "Waits for approval" : true} />} title={title} tip={title} line={line} href={href} end={end} />;
 }
 
 const waitOf = (jobs: { name: string; text: string }[]) => `${jobs.length > 1 ? `${count(jobs.length, "job")}, first ${jobs[0]!.name}` : jobs[0]!.name}: ${jobs[0]!.text}`;
@@ -31,12 +31,16 @@ interface Line {
   mark: string;
   title: string;
   line: ReactNode;
-  href: ReturnType<typeof runHref>;
+  href: ReturnType<typeof runHref | typeof jobHref>;
   end?: ReactNode;
 }
 
 function lineOf(need: Exclude<Need, { kind: "failed"; run: RunSummary }>, at: number): Line {
   switch (need.kind) {
+    case "approval": {
+      const { job, run, repository, ask, asked_ms } = need.of;
+      return { mark: "approval", title: ask, line: `${repository.name} · #${run.number} · ${job.name} waits for your approval`, href: jobHref(run.id, job.id), end: <Ago ms={asked_ms} /> };
+    }
     case "failed": {
       const { key, repository, branch, state } = need;
       return { mark: state, title: `${repository.tenant}/${repository.name}`, line: `${branch ?? "Its newest run"}: ${stateLabel(state).toLowerCase()}`, href: repositoryHref(key) };

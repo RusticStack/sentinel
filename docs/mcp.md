@@ -44,7 +44,7 @@ A known client is not an account and can do nothing until a person agrees. At mo
 
 | Tool | Does | Scope |
 |---|---|---|
-| `list_runs`, `get_run` | Runs of a repository; one run with its jobs | `runs:read` |
+| `list_runs`, `get_run` | Runs of a repository; one run with its jobs, and what they wait for a person to [approve](pipeline-schema.md#approvals-approval). No tool answers that | `runs:read` |
 | `wait_run` | Waits up to 25 seconds for a change | `runs:read` |
 | `get_failure` | Why an attempt failed. The first thing to ask | `logs:read` |
 | `get_logs` | At most 10 frames of a log | `logs:read` |

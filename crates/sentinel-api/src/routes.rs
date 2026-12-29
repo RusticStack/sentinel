@@ -42,6 +42,7 @@ use crate::{
 
 pub(crate) mod account;
 pub(crate) mod admin;
+mod approvals;
 mod email;
 mod evidence;
 mod failure;
@@ -830,6 +831,13 @@ pub(crate) fn route(
                 .map_err(store_error)?;
             state.controller.cancel_hint();
             ok(json!({ "job": job.to_string(), "outcome": format!("{outcome:?}").to_lowercase() }))
+        }
+        ("GET", ["api", "v1", "approvals"]) => approvals::open(state, request, query),
+        ("POST", ["api", "v1", "jobs", job, "approve"]) => {
+            approvals::answer(state, request, job, true)
+        }
+        ("POST", ["api", "v1", "jobs", job, "refuse"]) => {
+            approvals::answer(state, request, job, false)
         }
         ("POST", ["api", "v1", "jobs", job, "rerun"]) => {
             let who = identify(state, request, true)?;

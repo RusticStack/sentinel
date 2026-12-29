@@ -3,9 +3,9 @@
  * world or breaks an endpoint, which is how a test makes happen what a healthy controller never does.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { JobState, RunState, StepOutcome } from "../../src/api/types.ts";
+import type { Approvals, JobState, RunState, StepOutcome } from "../../src/api/types.ts";
 import { accountRoute, type Answer, publicRoute } from "./account.ts";
-import { again, FAILED, type HeldRun, runId, type World, world } from "./data.ts";
+import { again, FAILED, type HeldRun, LIVE, runId, type World, world } from "./data.ts";
 import { GrowingLog, page, search, stretch } from "./log.ts";
 import { arrange, handle, office } from "./office.ts";
 import { read, row, summariesOf, whole } from "./reads.ts";
@@ -121,6 +121,7 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
     }
     const own = accountRoute(state, key, input);
     if (own) return reply(own);
+    if (path === "/api/v1/approvals") return send(200, unanswered(url.searchParams));
     if (read(state, books, asked)) return void (request.method === "GET" || touch());
     if (handle(state, books, asked)) return void (request.method === "GET" || touch("workers", "repositories"));
     const [, , , kind, id = "", rest = "", name = "", last = ""] = path.split("/").map(decodeURIComponent);
@@ -128,7 +129,7 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
     if (kind === "tenants") return tenant(id, rest, name, last, url.searchParams, send, refuse, response);
     if (kind === "runs" && !id) return feed(state.repositories, url.searchParams, send, refuse);
     if (kind === "runs") return run(id, rest, name, last, url.searchParams, request, gone.signal, send, refuse, response);
-    if (kind === "jobs") return job(id, rest, send, refuse);
+    if (kind === "jobs") return job(id, rest, input as any, send, refuse);
     if (kind === "attempts") return attempt(id, rest, name, url.searchParams, request, gone.signal, send, refuse, response);
     refuse(404, "not_found", "not found");
   });
@@ -290,10 +291,35 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
     return void response.writeHead(200, { "content-disposition": "attachment" }).end("archive bytes");
   }
 
-  function job(id: string, what: string, send: Send, refuse: Refuse) {
+  function unanswered(query: URLSearchParams): Approvals {
+    const mine = (run: HeldRun) => (!query.has("run") || query.get("run") === run.id) && (!query.has("tenant") || query.get("tenant") === run.repository.tenant);
+    return {
+      approvals: [...state.runs.values()].flatMap(({ run }) =>
+        run.jobs.flatMap(({ id, name, approval }) =>
+          state.answers && mine(run) && approval?.state === "waiting"
+            ? [{ job: { id, name }, run: { id: run.id, number: run.number }, repository: run.repository, ask: approval.ask, asked_ms: approval.asked_ms!, expires_ms: approval.expires_ms! }]
+            : [],
+        ),
+      ),
+    };
+  }
+
+  function job(id: string, what: string, input: { reason?: string }, send: Send, refuse: Refuse) {
     for (const [runId, { run }] of state.runs) {
       const found = run.jobs.find((each) => each.id === id);
       if (!found) continue;
+      if (what === "approve" || what === "refuse") {
+        if (!state.answers) return refuse(403, "forbidden", "an administrator of the organization has to answer this", { reason: "not_an_admin" });
+        if (found.approval?.state !== "waiting") return refuse(409, "conflict", "the job does not wait for an approval", { reason: "not_waiting" });
+        const now = Date.now();
+        const approved = what === "approve";
+        Object.assign(found.approval, { state: approved ? "approved" : "refused", expires_ms: null, answered_ms: now, answered_by: { user_id: state.me.user, display_name: state.me.display_name }, reason: input.reason ?? null });
+        Object.assign(found, approved ? { state: "queued" } : { state: "canceled", terminal: true });
+        found.timestamps[approved ? "queued_ms" : "terminal_ms"] = now;
+        if (run.jobs.every(({ terminal }) => terminal)) run.state = "canceled";
+        bump(runId);
+        return send(200, { job: id, state: found.state });
+      }
       if (what === "cancel") found.cancel_requested = true;
       else {
         const now = Date.now();
@@ -388,6 +414,17 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       touch();
     } else if (what === "ninety") {
       ninety(state, books, input);
+      touch();
+    } else if (what === "approval") {
+      // The last job of the live run asks. `rests`: everything before it has passed.
+      const { run } = state.runs.get(LIVE)!;
+      const now = Date.now();
+      const asking = run.jobs.at(-1)!;
+      asking.approval = { state: "waiting", ask: input.ask ?? "Deploy to production?", by: input.by ?? "admins", not_author: input.not_author ?? false, asked_ms: now - 4 * 60_000, expires_ms: now + 7 * 86_400_000, answered_ms: null, reason: null };
+      if (input.rests) {
+        for (const job of run.jobs.filter((job) => job !== asking && !job.terminal)) Object.assign(job, { state: "passed", terminal: true, log_state: "complete", timestamps: { ...job.timestamps, running_ms: job.timestamps.leased_ms, finalizing_ms: now, terminal_ms: now } });
+      }
+      state.answers = input.may ?? true;
       touch();
     } else if (what === "history") {
       addPast(state, input);

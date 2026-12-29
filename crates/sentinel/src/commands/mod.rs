@@ -104,6 +104,23 @@ pub enum RunCommand {
     },
     /// Record cancellation for a run
     Cancel { run: String },
+    /// Let a job go on that waits for an approval
+    Approve {
+        run: String,
+        /// Which job, when several of the run wait
+        #[arg(long, value_name = "NAME")]
+        job: Option<String>,
+    },
+    /// Refuse a job that waits for an approval: it ends canceled
+    Refuse {
+        run: String,
+        /// Which job, when several of the run wait
+        #[arg(long, value_name = "NAME")]
+        job: Option<String>,
+        /// Why; everybody who may see the run reads it
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+    },
     /// Wait until a run finishes: exit 0 passed, 8 not passed, 7 deadline
     Wait {
         run: String,
@@ -505,6 +522,12 @@ pub fn run(invocation: Invocation) -> Result<(), client::Error> {
                     runs::summary(&client, output, &run, job.as_deref())
                 }
                 RunCommand::Cancel { run } => runs::cancel(&client, output, &run),
+                RunCommand::Approve { run, job } => {
+                    runs::answer(&client, output, &run, job.as_deref(), None)
+                }
+                RunCommand::Refuse { run, job, reason } => {
+                    runs::answer(&client, output, &run, job.as_deref(), Some(&reason))
+                }
                 RunCommand::Wait { run, timeout } => {
                     runs::wait(&client, output, &run, timeout.as_deref())
                 }
@@ -744,6 +767,23 @@ pub fn jobs_text(run: &Value) -> String {
                 text(before, "failure_class"),
                 text(before, "attempt")
             ));
+        }
+        let approval = &job["approval"];
+        let by = match approval["answered_by"]["display_name"].as_str() {
+            Some(name) => format!(" by {name}"),
+            None => String::new(),
+        };
+        match text(approval, "state") {
+            "waiting" => out.push_str(&format!(
+                "    waits for an approval: {}\n",
+                text(approval, "ask")
+            )),
+            "approved" => out.push_str(&format!("    approved{by}\n")),
+            "refused" => {
+                out.push_str(&format!("    refused{by}: {}\n", text(approval, "reason")));
+            }
+            "expired" => out.push_str("    nobody approved it in time\n"),
+            _ => {}
         }
         if let Some(hint) = job["failure"]["hint"].as_str() {
             out.push_str(&format!("    {hint}\n"));

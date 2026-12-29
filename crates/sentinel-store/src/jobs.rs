@@ -106,9 +106,19 @@ pub struct JobRow {
     /// How many external resources the job declares; zero for every job that declares none.
     pub locks: i64,
     pub may_fail: bool,
+    pub approval: Option<crate::approvals::Standing>,
 }
 
-type RawJob = (i64, i64, i64, Option<i64>, AttemptTimestamps, i64, bool);
+type RawJob = (
+    i64,
+    i64,
+    i64,
+    Option<i64>,
+    AttemptTimestamps,
+    i64,
+    bool,
+    i64,
+);
 
 fn raw_job(r: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<RawJob> {
     let ms = |i: usize| -> rusqlite::Result<Option<UnixMillis>> {
@@ -129,10 +139,13 @@ fn raw_job(r: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<RawJob> {
         },
         r.get::<_, i64>(offset + 10)?,
         r.get(offset + 11)?,
+        r.get(offset + 12)?,
     ))
 }
 
-fn decode_job((code, fence, cancel, class, timestamps, locks, may_fail): RawJob) -> Result<JobRow> {
+fn decode_job(
+    (code, fence, cancel, class, timestamps, locks, may_fail, approval): RawJob,
+) -> Result<JobRow> {
     Ok(JobRow {
         state: decode_state(code).ok_or(Error::Corrupt("state_code"))?,
         fence: decode_fence(fence).ok_or(Error::Corrupt("fence"))?,
@@ -146,6 +159,7 @@ fn decode_job((code, fence, cancel, class, timestamps, locks, may_fail): RawJob)
         timestamps,
         locks,
         may_fail,
+        approval: crate::approvals::Standing::decode(approval)?,
     })
 }
 
@@ -166,8 +180,8 @@ pub(crate) const fn failure_of(event: Event) -> Option<FailureClass> {
 
 fn read_job(conn: &Connection, tenant: TenantId, job: JobId) -> Result<JobRow> {
     conn.prepare_cached(
-        "SELECT state_code, fence, cancel_requested, failure_class,
-                queued_ms, leased_ms, preparing_ms, running_ms, finalizing_ms, terminal_ms, locks, may_fail
+        "SELECT state_code, fence, cancel_requested, failure_class, queued_ms, leased_ms,
+                preparing_ms, running_ms, finalizing_ms, terminal_ms, locks, may_fail, approval
          FROM jobs WHERE id = ?1 AND tenant_id = ?2",
     )?
     .query_row(params![job.as_bytes(), tenant.as_bytes()], |r| {
@@ -180,8 +194,8 @@ fn read_job(conn: &Connection, tenant: TenantId, job: JobId) -> Result<JobRow> {
 
 pub fn for_run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Vec<(JobId, JobRow)>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT id, state_code, fence, cancel_requested, failure_class,
-                queued_ms, leased_ms, preparing_ms, running_ms, finalizing_ms, terminal_ms, locks, may_fail
+        "SELECT id, state_code, fence, cancel_requested, failure_class, queued_ms, leased_ms,
+                preparing_ms, running_ms, finalizing_ms, terminal_ms, locks, may_fail, approval
          FROM jobs WHERE run_id = ?1 AND tenant_id = ?2 ORDER BY spec_index",
     )?;
     let rows = stmt.query_map(params![run.as_bytes(), tenant.as_bytes()], |r| {
@@ -212,7 +226,7 @@ pub fn transition(
 }
 
 /// `Conflict` when the row moved after it was read. The caller must let the whole transaction roll back.
-fn transition_from(
+pub(crate) fn transition_from(
     tx: &Transaction<'_>,
     tenant: TenantId,
     job: JobId,
@@ -251,6 +265,9 @@ fn transition_from(
     ])?;
     if changed != 1 {
         return Err(Error::Conflict);
+    }
+    if row.approval == Some(crate::approvals::Standing::Waiting) {
+        crate::approvals::withdraw(tx, tenant, job)?;
     }
     // Every job state change passes here, so its Checks outbox row cannot be skipped.
     crate::checks::record_job(tx, tenant, job, now)?;

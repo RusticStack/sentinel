@@ -10,6 +10,8 @@ use serde::{Serialize, Serializer};
 use serde_json::Value;
 use std::fmt::Display;
 
+use super::approvals::Approval;
+
 /// `logs`: whether the reader may see what a log says, which the reason of a failure quotes.
 pub(crate) fn run_json(view: &RunStatus, logs: bool) -> impl Serialize {
     Run {
@@ -59,6 +61,7 @@ fn job_json(job: &JobStatus, logs: bool) -> Job<'_> {
         fence: job.fence,
         outputs: Outputs(&job.outputs),
         lock_wait: job.lock_wait.as_deref(),
+        approval: job.approval.as_ref().map(Approval::from),
         timestamps: Timestamps {
             queued_ms: ms(at.queued),
             leased_ms: ms(at.leased),
@@ -81,7 +84,7 @@ fn job_json(job: &JobStatus, logs: bool) -> Job<'_> {
     }
 }
 
-fn named(who: Option<&RunActor>) -> Option<Actor<'_>> {
+pub(super) fn named(who: Option<&RunActor>) -> Option<Actor<'_>> {
     who.map(|who| Actor {
         user_id: Id(who.user),
         display_name: who.display_name.as_deref(),
@@ -181,7 +184,7 @@ struct Repository<'a> {
 }
 
 #[derive(Serialize)]
-struct Actor<'a> {
+pub(super) struct Actor<'a> {
     user_id: Id<UserId>,
     display_name: Option<&'a str>,
 }
@@ -204,6 +207,8 @@ struct Job<'a> {
     fence: u64,
     outputs: Outputs<'a>,
     lock_wait: Option<&'a str>,
+    /// Null for a job that asks nobody.
+    approval: Option<Approval<'a>>,
     timestamps: Timestamps,
     worker: Option<Worker<'a>>,
     usual_ms: Option<i64>,

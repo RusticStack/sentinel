@@ -70,6 +70,8 @@ pub struct JobExplanation {
     pub repeatable: bool,
     /// A failure of the job does not fail the run.
     pub may_fail: bool,
+    /// What somebody has to answer before the job starts.
+    pub approval: Option<ApprovalExplanation>,
     /// The job has a Docker engine of its own.
     pub docker: bool,
     pub secrets: Vec<String>,
@@ -90,6 +92,14 @@ pub struct JobExplanation {
     pub reuse: Option<ReuseExplanation>,
     /// The containers that run beside the job, by the name it reaches them by.
     pub services: Vec<ServiceExplanation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ApprovalExplanation {
+    pub ask: String,
+    pub by: &'static str,
+    pub not_author: bool,
+    pub timeout_secs: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -390,6 +400,12 @@ impl Explanation {
                     .collect(),
                 repeatable: s.repeatable,
                 may_fail: s.may_fail,
+                approval: s.approval.as_ref().map(|approval| ApprovalExplanation {
+                    ask: approval.ask.clone(),
+                    by: approval.by.as_str(),
+                    not_author: approval.not_author,
+                    timeout_secs: approval.timeout_secs,
+                }),
                 docker: s.docker,
                 secrets: s.secrets.clone(),
                 permissions: s
@@ -602,6 +618,20 @@ impl Explanation {
             }
             if j.may_fail {
                 let _ = writeln!(s, "  may fail without failing the run");
+            }
+            if let Some(approval) = &j.approval {
+                let _ = writeln!(
+                    s,
+                    "  waits for an approval ({}{}, at most {} s): {}",
+                    approval.by,
+                    if approval.not_author {
+                        ", not who caused the run"
+                    } else {
+                        ""
+                    },
+                    approval.timeout_secs,
+                    approval.ask
+                );
             }
             if j.docker {
                 let _ = writeln!(s, "  has a Docker engine, in a microVM");
