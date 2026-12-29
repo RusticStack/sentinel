@@ -332,12 +332,18 @@ fn hide_below(_path: &Path) -> io::Result<()> {
 
 #[cfg(unix)]
 fn hide_below(path: &Path) -> io::Result<()> {
-    Ok(rustix::fs::lsetxattr(
-        path,
-        OPAQUE,
-        b"y",
-        rustix::fs::XattrFlags::empty(),
-    )?)
+    use std::os::unix::fs::PermissionsExt;
+    // Only who may write to a directory may give it an attribute, and Go takes that right from its modules.
+    let mode = fs::symlink_metadata(path)?.permissions().mode();
+    let closed = mode & 0o200 == 0;
+    if closed {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o200))?;
+    }
+    rustix::fs::lsetxattr(path, OPAQUE, b"y", rustix::fs::XattrFlags::empty())?;
+    if closed {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -644,6 +650,101 @@ mod tests {
             let meta = fs::symlink_metadata(root.join("gone")).unwrap();
             let kind = std::os::unix::fs::FileTypeExt::is_char_device(&meta.file_type());
             assert_eq!((kind, meta.rdev()), (whiteout, 0));
+        }
+    }
+
+    /// Go leaves every module it unpacks so that nobody may write to it.
+    #[test]
+    fn a_new_directory_nobody_may_write_to_fits_into_a_layer() {
+        use std::os::unix::fs::PermissionsExt;
+        for mode in [0o755, 0o555, 0o500, 0o000] {
+            let temp = tempfile::tempdir().unwrap();
+            let (from, to) = (temp.path().join("from"), temp.path().join("to"));
+            fs::create_dir_all(from.join("mod@v1")).unwrap();
+            fs::set_permissions(from.join("mod@v1"), fs::Permissions::from_mode(mode)).unwrap();
+            let mut packer = Packer::new(Vec::new());
+            packer
+                .append_hiding(Path::new("mod@v1"), &from.join("mod@v1"))
+                .unwrap();
+            unpack_layer(packer.finish().unwrap().as_slice(), &to).unwrap();
+            let made = to.join("mod@v1");
+            let left = fs::metadata(&made).unwrap().permissions().mode() & 0o777;
+            assert_eq!(left, mode, "{mode:o}");
+            fs::set_permissions(&made, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut value = [0u8; 2];
+            let read = rustix::fs::lgetxattr(&made, OPAQUE, &mut value[..]).unwrap();
+            assert_eq!(&value[..read], b"y", "{mode:o}");
+        }
+    }
+
+    /// A guest may name one thing twice and as two kinds. What lies outside keeps its content, its mode and its entries.
+    #[test]
+    fn no_order_of_links_and_directories_leads_out_of_a_layer() {
+        use std::os::unix::fs::PermissionsExt;
+        use tar::EntryType as T;
+        type Archive = tar::Builder<Vec<u8>>;
+        type Case<'a> = (&'a str, &'a dyn Fn(&mut Archive));
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("secret"), b"x").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).unwrap();
+        let put = |archive: &mut Archive, kind, name: &str, link: Option<&Path>| {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_size(0);
+            header.set_mode(0o777);
+            match link {
+                Some(to) => archive.append_link(&mut header, name, to).unwrap(),
+                None => archive.append_data(&mut header, name, io::empty()).unwrap(),
+            }
+        };
+        let record = |archive: &mut Archive, key: &str, value: &[u8]| {
+            archive.append_pax_extensions([(key, value)]).unwrap();
+        };
+        let cases: [Case<'_>; 6] = [
+            ("a directory, then a link of its name", &|a| {
+                record(a, HIDES_BELOW, b"y");
+                put(a, T::Directory, "d", None);
+                put(a, T::Symlink, "d", Some(&outside));
+            }),
+            ("a link, then a directory of its name", &|a| {
+                put(a, T::Symlink, "d", Some(&outside));
+                record(a, HIDES_BELOW, b"y");
+                put(a, T::Directory, "d", None);
+            }),
+            ("a directory below a link", &|a| {
+                put(a, T::Symlink, "d", Some(&outside));
+                put(a, T::Directory, "d/new", None);
+            }),
+            ("a path that leads up", &|a| {
+                record(a, "path", b"../outside/new");
+                put(a, T::Regular, "f", None);
+            }),
+            ("an absolute path", &|a| {
+                record(
+                    a,
+                    "path",
+                    outside.join("new").as_os_str().as_encoded_bytes(),
+                );
+                put(a, T::Regular, "f", None);
+            }),
+            ("a second name of a link", &|a| {
+                put(a, T::Symlink, "s", Some(&outside.join("secret")));
+                put(a, T::Link, "h", Some(Path::new("s")));
+                put(a, T::Regular, "h", None);
+            }),
+        ];
+        for (what, fill) in cases {
+            let root = temp.path().join("root");
+            let _ = fs::remove_dir_all(&root);
+            let mut archive = tar::Builder::new(Vec::new());
+            fill(&mut archive);
+            let _ = unpack_layer(archive.into_inner().unwrap().as_slice(), &root);
+            assert_eq!(fs::read(outside.join("secret")).unwrap(), b"x", "{what}");
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 1, "{what}");
+            let mode = fs::metadata(&outside).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{what}");
         }
     }
 
