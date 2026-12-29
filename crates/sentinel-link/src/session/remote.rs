@@ -48,7 +48,11 @@ impl Answer for sentinel_protocol::handoff::Part {
     }
 }
 
-const ANSWER_QUEUE: usize = 64;
+/// The pieces of a cache a worker holds room for: the controller sends this many before the first credit arrives, and
+/// each half that was written is granted again, so a disk slower than the line slows the transfer instead of ending it.
+pub(super) const FETCH_WINDOW: u32 = 64;
+/// The grant and the last frame come without credit.
+const ANSWER_QUEUE: usize = FETCH_WINDOW as usize + 2;
 /// A controller that takes copies gives credit many times a second, and the attempt's place on the worker waits for it.
 const CREDIT_WAIT: Duration = Duration::from_secs(60);
 
@@ -153,6 +157,8 @@ pub struct LinkRemote {
     pub(super) artifacts: Mutex<Pins>,
     /// Whether the controller gives credit for copies of caches. One that does not gets none.
     pub(super) copies: bool,
+    /// Whether the controller waits for credit while it sends a cache.
+    pub(super) credits: bool,
 }
 
 /// The connection each artifact in flight was begun on. The controller keeps an artifact's state with its
@@ -472,6 +478,7 @@ impl sentinel_cache::remote::Remote for LinkRemote {
             .send(&ClientMessage::CacheNeed(need.clone()))
             .map_err(|_| Refusal::Aborted)?;
         let mut planned = false;
+        let mut taken = 0;
         loop {
             let wait = deadline.saturating_duration_since(Instant::now());
             if wait.is_zero() {
@@ -498,6 +505,15 @@ impl sentinel_cache::remote::Remote for LinkRemote {
                         return Err(Refusal::Store);
                     }
                     sink.chunk(&chunk)?;
+                    taken += 1;
+                    if self.credits && taken == FETCH_WINDOW / 2 {
+                        let credit = ClientMessage::CacheTaken {
+                            attempt: need.attempt,
+                            frames: taken,
+                        };
+                        claim.via.send(&credit).map_err(|_| Refusal::Aborted)?;
+                        taken = 0;
+                    }
                 }
                 Ok(CacheAnswer::End) => {
                     claim.terminal = true;
@@ -681,6 +697,7 @@ mod tests {
             handoffs: Router::default(),
             artifacts: Mutex::default(),
             copies: true,
+            credits: true,
         }
     }
 

@@ -185,6 +185,11 @@ pub enum ClientMessage {
         fence: u64,
         settlement: Option<Vec<u8>>,
     },
+    /// How many more pieces of the attempt's cache the worker has room for, beyond `FETCH_WINDOW` at the start.
+    CacheTaken {
+        attempt: [u8; 16],
+        frames: u32,
+    },
 }
 
 pub(super) struct LogRef<'a> {

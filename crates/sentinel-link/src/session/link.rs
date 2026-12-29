@@ -15,8 +15,8 @@ use sentinel_protocol::{
     },
     logs::{Frame, Stream},
     negotiate::{
-        CACHE_CREDIT, Hello, MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES, MAX_PREFETCH_REFERENCE_BYTES,
-        Negotiated, Profile,
+        CACHE_CREDIT, FETCH_CREDIT, Hello, MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES,
+        MAX_PREFETCH_REFERENCE_BYTES, Negotiated, Profile,
     },
     summary::MAX_SUMMARY_BYTES,
 };
@@ -153,6 +153,7 @@ pub fn connect(
                 handoffs: Router::default(),
                 artifacts: Mutex::default(),
                 copies: negotiated.protocol >= CACHE_CREDIT,
+                credits: negotiated.protocol >= FETCH_CREDIT,
             }),
             transport: None,
             load_source: None,
@@ -1436,6 +1437,7 @@ mod tests {
             handoffs: Router::default(),
             artifacts: Mutex::default(),
             copies: true,
+            credits: true,
         };
         let attempt = AttemptId::new();
         let executor = Awaiting {
