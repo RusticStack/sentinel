@@ -53,6 +53,8 @@ test("workers are compared by what they lack, the nearest first", () => {
   const named = (name: string, arch: string, labels: string[], extra = {}) => worker(size(8, 16), undefined, { name, arch, labels, ...extra });
   const found = fitsOf([named("far", "x86_64", []), named("away", "aarch64", ["ssd"], { connected: false }), named("near", "aarch64", ["ssd"]), named("half", "x86_64", ["ssd"])], size(4, 4), reason, true);
   assert.deepEqual(found.map(({ worker: { name }, fit }) => [name, fit.text]), [["near", "Lacks gpu"], ["half", "Lacks arm64 and gpu"], ["far", "Lacks arm64, gpu and ssd"], ["away", "Offline"]]);
+  const closest = { ...reason, closest: { id: "wrk_2", name: "second" } };
+  assert.equal(fitsOf([named("first", "aarch64", ["ssd"]), named("second", "aarch64", ["ssd"], { id: "wrk_2" })], size(4, 4), closest, true)[0]!.worker.name, "second");
   assert.deepEqual(kindOf(reason), ["arm64", "the labels gpu and ssd"]);
   assert.equal(fitsOf([named("small", "aarch64", ["ssd"])], size(12, 4), reason, true)[0]!.fit.text, "Lacks gpu, 4 cores short");
   const runtime: WaitReason = { code: "runtime_missing", text: "", os: "linux", isolation: "microvm", have: [] };

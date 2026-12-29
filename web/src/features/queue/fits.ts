@@ -58,7 +58,7 @@ export function fitOf({ connected, draining, held_off_until_ms, capacity, held, 
 }
 
 const ORDER: Fit["is"][] = ["fits", "busy", "other", "small", "away"];
-/** The nearest first. */
+/** The nearest first, and of equal ones the one that the reason names. */
 export function fitsOf(workers: Worker[], needs: Size, reason: WaitReason, every: boolean): { worker: Worker; fit: Fit }[] {
   const lacking = ({ capacity }: Worker) => (capacity ? needs.cpu_millis / Math.max(1, capacity.cpu_millis) + needs.memory_bytes / Math.max(1, capacity.memory_bytes) : 0);
   return workers
@@ -67,6 +67,6 @@ export function fitsOf(workers: Worker[], needs: Size, reason: WaitReason, every
       const lacks = lacksOf(worker, reason);
       return { worker, lacks: lacks.length, fit: fit.is === "away" || !lacks.length ? fit : { is: "other" as const, text: `Lacks ${both(lacks)}${fit.is === "small" ? `, ${fit.text}` : ""}` } };
     })
-    .sort((a, b) => ORDER.indexOf(a.fit.is) - ORDER.indexOf(b.fit.is) || a.lacks - b.lacks || lacking(a.worker) - lacking(b.worker))
+    .sort((a, b) => ORDER.indexOf(a.fit.is) - ORDER.indexOf(b.fit.is) || a.lacks - b.lacks || Number(b.worker.id === reason.closest?.id) - Number(a.worker.id === reason.closest?.id) || lacking(a.worker) - lacking(b.worker))
     .map(({ worker, fit }) => ({ worker, fit }));
 }

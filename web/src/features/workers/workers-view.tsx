@@ -67,7 +67,7 @@ export function WorkersView(props: FleetProps) {
         </RowLink>
       ),
     },
-    { head: "Cores in use", width: few ? "w-64 max-lg:w-48" : "w-52 max-lg:w-44", cell: (machine) => <Cores of={machine} largest={largest} /> },
+    { head: "Cores in use", width: few ? "w-64 max-2xl:w-48" : "w-52 max-2xl:w-44", cell: (machine) => <Cores of={machine} largest={largest} /> },
     {
       head: "Memory",
       width: "w-32",
@@ -80,13 +80,14 @@ export function WorkersView(props: FleetProps) {
     },
     {
       head: "Now",
+      flows: true,
       cell: (machine) => {
         const trouble = troubleOf(machine.id, ran);
         return (
           <>
             <Doing of={machine} past={ran.past[machine.id]} />
-            {trouble ? <span className="block text-xs text-warn">{trouble}</span> : null}
-            {isExposed(machine) ? <span className="block text-xs text-muted-foreground">Other people can get root on it</span> : null}
+            {trouble ? <span className="block text-xs text-warn max-md:inline max-md:before:content-[',_']">{trouble}</span> : null}
+            {isExposed(machine) ? <span className="block text-xs text-muted-foreground max-md:inline max-md:before:content-[',_']">Others can get root</span> : null}
           </>
         );
       },

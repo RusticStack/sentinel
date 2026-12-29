@@ -110,14 +110,14 @@ export function WorkersFor({ lists, name, needs, reason, most = MOST_WORKERS }: 
   );
 }
 
-/** Its cores, and where the need of the job ends on the same scale. */
+/** Its cores, and where the need of the job ends on the same scale. Ticks have a most width and would leave that scale. */
 function Room({ worker, largest, needs }: { worker: Worker; largest: number; needs: Size }) {
   const whole = worker.capacity?.cpu_millis;
   return (
     <span className="relative block h-2.5" aria-hidden="true">
       {whole ? (
         <span className="block" style={{ width: `${Math.max(4, (whole / largest) * 100)}%` }}>
-          <CoreTicks cores={whole / 1000} busy={worker.held.cpu_millis / 1000} state={!worker.connected ? "offline" : worker.draining ? "draining" : "online"} solid={largest > 32_000} />
+          <CoreTicks cores={whole / 1000} busy={worker.held.cpu_millis / 1000} state={!worker.connected ? "offline" : worker.draining ? "draining" : "online"} solid />
         </span>
       ) : null}
       <span className="absolute -inset-y-0.5 w-px bg-foreground" style={{ left: `calc(${(needs.cpu_millis / largest) * 100}% - 1px)` }} />
