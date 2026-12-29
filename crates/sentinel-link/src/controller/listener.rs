@@ -102,6 +102,8 @@ impl Inner {
             cache_bytes: AtomicI64::new(0),
             host: Mutex::new(None),
             stated: Mutex::new(None),
+            unstated: Mutex::new(None),
+            declined: AtomicBool::new(false),
             profiled: AtomicBool::new(false),
             seen_recorded_ms: AtomicI64::new(0),
             fingerprint: session.fingerprint,

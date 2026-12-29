@@ -1,10 +1,9 @@
 //! Named external resources a job needs to itself: a database, a staging host, a device.
 //!
-//! A hold is a lease over one `(tenant, name)` pair whose owner is an attempt, and whose deadline is
-//! that attempt's own lease. Nothing stores a second deadline here, so a hold cannot outlive the lease
-//! that justifies it: an attempt whose lease lapsed makes its holds reclaimable by the same statement
-//! that takes them, with no expiry pass of its own. The interlock is the primary key — one row per
-//! name — so two jobs never hold one name at once.
+//! A hold is one `(tenant, name)` pair whose owner is an attempt, and it lasts as long as that attempt.
+//! Nothing here looks at the time: once the attempt has ended, however it did, its holds are taken over by
+//! the same statement that takes a free one, with no expiry pass of its own. The interlock is the primary
+//! key — one row per name — so two jobs never hold one name at once.
 //!
 //! This is not the concurrency group of [`crate::dispatch`]. A group is a `(tenant, repository, key)`
 //! lock inside Sentinel that orders one repository's runs and lets a younger run supersede an older
@@ -12,7 +11,7 @@
 //! holder keeps it until its attempt ends rather than until a newer run arrives.
 //!
 //! The fence in a row is the owner's: the attempt that took it, at the fence the lease advanced. Once
-//! that attempt's lease lapsed and another attempt took the name, every write the dead owner can still
+//! that attempt has ended and another attempt took the name, every write the dead owner can still
 //! make — a renewal, a report, a finish — meets the attempt row it no longer owns, and the row here
 //! names the attempt that does.
 
@@ -39,7 +38,7 @@ pub struct Hold {
     pub since: UnixMillis,
 }
 
-/// Takes the resource of `name` for `attempt`, replacing a holder whose lease has ended.
+/// Takes the resource of `name` for `attempt`, replacing a holder that has ended.
 const ACQUIRE_SQL: &str = "INSERT INTO resource_locks(tenant_id, name, job_id, run_id, attempt_id,
                                                        fence, acquired_ms)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -48,7 +47,7 @@ const ACQUIRE_SQL: &str = "INSERT INTO resource_locks(tenant_id, name, job_id, r
          attempt_id = excluded.attempt_id, fence = excluded.fence,
          acquired_ms = excluded.acquired_ms
      WHERE NOT EXISTS (SELECT 1 FROM attempts a WHERE a.id = resource_locks.attempt_id
-                       AND a.released_ms IS NULL AND a.lease_until_ms >= ?7)";
+                       AND a.released_ms IS NULL)";
 
 /// The resource a waiting job is blocked on right now, when a live attempt of another job holds one
 /// of the names it declares. The first name in declaration order is the one it reports.
@@ -56,7 +55,7 @@ pub const WAITING_FOR_SQL: &str = "SELECT l.name FROM job_locks l
      JOIN resource_locks r ON r.tenant_id = l.tenant_id AND r.name = l.name
      JOIN attempts a ON a.id = r.attempt_id
      WHERE l.tenant_id = ?1 AND l.job_id = ?2 AND r.job_id <> l.job_id
-       AND a.released_ms IS NULL AND a.lease_until_ms >= ?3
+       AND a.released_ms IS NULL
      ORDER BY l.name LIMIT 1";
 
 /// Takes every resource the job declares for one attempt. A name a live attempt already holds ends the
@@ -122,20 +121,15 @@ pub fn acquire(
 }
 
 /// Who holds `name` under `tenant` right now, if anyone.
-pub fn hold(
-    conn: &Connection,
-    tenant: TenantId,
-    name: &str,
-    now: UnixMillis,
-) -> Result<Option<Hold>> {
+pub fn hold(conn: &Connection, tenant: TenantId, name: &str) -> Result<Option<Hold>> {
     let row = conn
         .prepare_cached(
             "SELECT r.job_id, r.run_id, r.attempt_id, r.fence, r.acquired_ms FROM resource_locks r
              WHERE r.tenant_id = ?1 AND r.name = ?2
                AND EXISTS (SELECT 1 FROM attempts a WHERE a.id = r.attempt_id
-                           AND a.released_ms IS NULL AND a.lease_until_ms >= ?3)",
+                           AND a.released_ms IS NULL)",
         )?
-        .query_row(params![tenant.as_bytes(), name, now.0], |r| {
+        .query_row(params![tenant.as_bytes(), name], |r| {
             Ok((
                 r.get::<_, [u8; 16]>(0)?,
                 r.get::<_, [u8; 16]>(1)?,
@@ -157,28 +151,13 @@ pub fn hold(
     .transpose()
 }
 
-/// The resource a waiting job is blocked on, when a live attempt of another job holds one it declares.
-pub fn waiting_for(
-    conn: &Connection,
-    tenant: TenantId,
-    job: JobId,
-    now: UnixMillis,
-) -> Result<Option<String>> {
-    Ok(conn
-        .prepare_cached(WAITING_FOR_SQL)?
-        .query_row(params![tenant.as_bytes(), job.as_bytes(), now.0], |r| {
-            r.get(0)
-        })
-        .optional()?)
-}
-
 const OVERDUE_SQL: &str = "SELECT l.tenant_id, l.job_id, l.name FROM job_locks l
      JOIN jobs j ON j.id = l.job_id AND j.tenant_id = l.tenant_id
      JOIN resource_locks r ON r.tenant_id = l.tenant_id AND r.name = l.name
      JOIN attempts a ON a.id = r.attempt_id
      WHERE j.state_code = ?1 AND j.cancel_requested = 0 AND j.queued_ms IS NOT NULL
        AND j.queued_ms <= ?2 - l.wait_ms AND r.job_id <> l.job_id
-       AND a.released_ms IS NULL AND a.lease_until_ms >= ?2
+       AND a.released_ms IS NULL
      ORDER BY j.queued_ms, l.job_id, l.name LIMIT ?3";
 
 /// Whether [`sweep_waits`] would find anything, so that a pass over nothing does not write.

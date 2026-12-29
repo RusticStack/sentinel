@@ -668,7 +668,7 @@ fn a_backup_taken_during_commits_never_splits_a_transaction() {
         .writer()
         .write(|tx| {
             tx.execute(
-                "CREATE TABLE pairs(i INTEGER NOT NULL, half INTEGER NOT NULL)",
+                "CREATE TABLE pairs(i INTEGER NOT NULL, half INTEGER NOT NULL, PRIMARY KEY(i, half))",
                 [],
             )?;
             Ok(())
@@ -685,14 +685,22 @@ fn a_backup_taken_during_commits_never_splits_a_transaction() {
         std::thread::spawn(move || {
             let mut i = 0i64;
             while !stop.load(Ordering::Relaxed) {
-                store
-                    .writer()
-                    .write(move |tx| {
-                        tx.execute("INSERT INTO pairs VALUES (?1, 0)", [i])?;
-                        tx.execute("INSERT INTO pairs VALUES (?1, 1)", [i])?;
+                // Of a write that took too long nobody knows whether it is in, until the next one looks.
+                let write = || {
+                    store.writer().write(move |tx| {
+                        let there = "SELECT EXISTS(SELECT 1 FROM pairs WHERE i = ?1)";
+                        if !tx.query_row(there, [i], |r| r.get(0))? {
+                            tx.execute("INSERT INTO pairs VALUES (?1, 0)", [i])?;
+                            tx.execute("INSERT INTO pairs VALUES (?1, 1)", [i])?;
+                        }
                         Ok(())
                     })
-                    .unwrap();
+                };
+                let mut written = write();
+                while matches!(written, Err(Error::WriteAmbiguous)) {
+                    written = write();
+                }
+                written.unwrap();
                 i += 1;
                 committed.store(i, Ordering::Release);
             }
@@ -1280,6 +1288,23 @@ fn takes_a_backup_within(scheduler: &Arc<backup::Scheduler>, wait: Duration) -> 
     taken
 }
 
+/// Starts the scheduler as a restarted controller would, and waits until the backup it takes at once has succeeded or
+/// failed. One that waits for its interval first runs into the time limit of the test.
+fn takes_a_backup(scheduler: &Arc<backup::Scheduler>) -> bool {
+    use backup::Control;
+    let handle = scheduler.start().unwrap();
+    let status = loop {
+        let status = scheduler.status();
+        if !status["last_success_ms"].is_null() || !status["last_failure_ms"].is_null() {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    scheduler.stop();
+    handle.join().unwrap();
+    status["last_failure"].is_null()
+}
+
 // A controller restarted more often than its interval used to start the clock again each time and never take a backup.
 #[test]
 fn a_restarted_scheduler_takes_an_overdue_backup_at_once_and_waits_for_a_recent_one() {
@@ -1290,7 +1315,7 @@ fn a_restarted_scheduler_takes_an_overdue_backup_at_once_and_waits_for_a_recent_
     redate_newest(&f, UnixMillis::now().0 - 2 * 3_600_000);
     let before = backup::list(&f.target()).unwrap().len();
     assert!(
-        takes_a_backup_within(&scheduler(&f), Duration::from_secs(30)),
+        takes_a_backup(&scheduler(&f)),
         "an overdue backup is taken without waiting a whole interval"
     );
     assert_eq!(backup::list(&f.target()).unwrap().len(), before + 1);
@@ -1305,16 +1330,10 @@ fn a_restarted_scheduler_takes_an_overdue_backup_at_once_and_waits_for_a_recent_
 
     // No backups yet, or none that can be read: one is taken at once.
     let fresh = fixture();
-    assert!(takes_a_backup_within(
-        &scheduler(&fresh),
-        Duration::from_secs(30)
-    ));
+    assert!(takes_a_backup(&scheduler(&fresh)));
     let id = backup::list(&fresh.target()).unwrap().pop().unwrap();
     fs::write(fresh.target().join(id).join("backup.json"), b"not json").unwrap();
-    assert!(takes_a_backup_within(
-        &scheduler(&fresh),
-        Duration::from_secs(30)
-    ));
+    assert!(takes_a_backup(&scheduler(&fresh)));
 }
 
 #[test]

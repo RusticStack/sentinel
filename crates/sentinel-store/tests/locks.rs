@@ -1,6 +1,6 @@
 //! External-resource leases: mutual exclusion, release, stale reclaim with its fence, and the bound.
 
-use std::assert_matches;
+use std::{assert_matches, sync::Arc};
 
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
@@ -166,11 +166,11 @@ fn reason(f: &Fixture, job: JobId) -> WaitReason {
         .unwrap()
 }
 
-fn hold(f: &Fixture, name: &str, now: UnixMillis) -> Option<locks::Hold> {
+fn hold(f: &Fixture, name: &str) -> Option<locks::Hold> {
     let tenant = f.tenant;
     let name = name.to_owned();
     f.store
-        .read(move |c| locks::hold(c, tenant, &name, now))
+        .read(move |c| locks::hold(c, tenant, &name))
         .unwrap()
 }
 
@@ -211,7 +211,7 @@ fn one_name_is_held_by_one_job_at_a_time() {
 
     let offer = place(&f, now, HOUR_MS).expect("the first job takes the resource");
     assert_eq!(offer.job, first);
-    let held = hold(&f, "db/staging", now).expect("the resource is held");
+    let held = hold(&f, "db/staging").expect("the resource is held");
     assert_eq!(
         (held.job, held.run, held.attempt),
         (first, first_run, offer.attempt)
@@ -258,14 +258,14 @@ fn one_name_is_held_by_one_job_at_a_time() {
     );
     assert_eq!(state(&f, first), JobState::Terminal(Outcome::Passed));
     assert!(
-        hold(&f, "db/staging", UnixMillis(now.0 + 2_000)).is_none(),
+        hold(&f, "db/staging").is_none(),
         "an ended attempt holds nothing"
     );
     let next = place(&f, UnixMillis(now.0 + 2_000), HOUR_MS)
         .expect("the second job runs once the resource is free");
     assert_eq!(next.job, second);
     assert_eq!(
-        hold(&f, "db/staging", UnixMillis(now.0 + 2_000)).map(|h| h.attempt),
+        hold(&f, "db/staging").map(|h| h.attempt),
         Some(next.attempt)
     );
 }
@@ -290,7 +290,7 @@ fn a_superseded_job_gives_its_resource_back_when_it_is_cancelled() {
         "the supersession asked the job to stop"
     );
     assert_eq!(
-        hold(&f, "staging/host", now).map(|h| h.attempt),
+        hold(&f, "staging/host").map(|h| h.attempt),
         Some(offer.attempt),
         "a cancellation request does not steal the resource from a running attempt"
     );
@@ -314,7 +314,7 @@ fn a_superseded_job_gives_its_resource_back_when_it_is_cancelled() {
         JobState::Terminal(Outcome::Canceled),
         "the run's job ended as the group's cancellation asked"
     );
-    assert!(hold(&f, "staging/host", UnixMillis(now.0 + 1_000)).is_none());
+    assert!(hold(&f, "staging/host").is_none());
     let next = place(&f, UnixMillis(now.0 + 1_000), HOUR_MS).expect("the younger run takes it");
     assert_eq!(next.job, second);
 }
@@ -337,8 +337,22 @@ fn a_dead_owner_is_reclaimed_and_can_no_longer_write() {
 
     // The worker stops heartbeating: the attempt's lease deadline passes and the sweep ends it.
     f.store
+        .leases()
+        .cut(worker, stale.attempt, UnixMillis(theme.0 + 999));
+    f.store
         .writer()
-        .write(move |tx| dispatch::expire(tx, stale.attempt, UnixMillis(theme.0 + 1_000), None))
+        .write({
+            let leases = Arc::clone(f.store.leases());
+            move |tx| {
+                dispatch::expire(
+                    tx,
+                    &leases,
+                    stale.attempt,
+                    UnixMillis(theme.0 + 1_000),
+                    None,
+                )
+            }
+        })
         .unwrap();
     assert_eq!(
         state(&f, first),
@@ -350,26 +364,22 @@ fn a_dead_owner_is_reclaimed_and_can_no_longer_write() {
         place(&f, UnixMillis(theme.0 + 2_000), HOUR_MS).expect("the resource is reclaimable");
     assert_eq!(reclaimed.job, second);
     assert_eq!(
-        hold(&f, "gpu/rig-1", UnixMillis(theme.0 + 2_000)).map(|h| (h.job, h.attempt, h.fence)),
+        hold(&f, "gpu/rig-1").map(|h| (h.job, h.attempt, h.fence)),
         Some((second, reclaimed.attempt, reclaimed.fence)),
         "the name now names the new attempt at its own fence"
     );
 
     // The stale owner's later writes are refused by the fence it presented: the heartbeat that renews
     // and the verdict that finishes both meet the attempt row it no longer holds.
-    let (_, stopped) = f
-        .store
-        .writer()
-        .write(move |tx| {
-            dispatch::renew(
-                tx,
-                worker,
-                &[stale.attempt],
-                HOUR_MS,
-                UnixMillis(theme.0 + 3_000),
-            )
-        })
-        .unwrap();
+    let dispatch::Renewed { stop: stopped, .. } = dispatch::renew(
+        &f.store,
+        worker,
+        &[stale.attempt],
+        &Default::default(),
+        HOUR_MS,
+        UnixMillis(theme.0 + 3_000),
+    )
+    .unwrap();
     assert_eq!(
         stopped,
         vec![stale.attempt],
@@ -387,7 +397,7 @@ fn a_dead_owner_is_reclaimed_and_can_no_longer_write() {
     });
     assert_matches!(late, Err(Error::NotFound));
     assert_eq!(
-        hold(&f, "gpu/rig-1", UnixMillis(theme.0 + 3_000)).map(|h| h.attempt),
+        hold(&f, "gpu/rig-1").map(|h| h.attempt),
         Some(reclaimed.attempt),
         "nothing the stale owner writes takes the resource back"
     );
@@ -441,7 +451,7 @@ fn a_job_waits_no_longer_than_the_bound_it_declared_and_names_the_resource() {
         "the failure names the resource"
     );
     assert_eq!(
-        hold(&f, "db/staging", UnixMillis(now.0 + 61_000)).map(|h| h.attempt),
+        hold(&f, "db/staging").map(|h| h.attempt),
         Some(held.attempt),
         "the job that held the resource is untouched by the other job's bound"
     );

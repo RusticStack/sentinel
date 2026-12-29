@@ -300,10 +300,9 @@ impl<'c> Explainer<'c> {
             && let Some(resource) = self
                 .conn
                 .prepare_cached(crate::locks::WAITING_FOR_SQL)?
-                .query_row(
-                    params![self.tenant.as_bytes(), w.job.as_bytes(), self.now.0],
-                    |r| r.get::<_, String>(0),
-                )
+                .query_row(params![self.tenant.as_bytes(), w.job.as_bytes()], |r| {
+                    r.get::<_, String>(0)
+                })
                 .optional()?
         {
             return Ok(WaitReason::ResourceLock { resource });

@@ -3,7 +3,7 @@
 
 use std::{
     path::Path,
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
@@ -110,10 +110,84 @@ impl PipeState {
     }
 }
 
+/// What a pipe was told and has not taken up yet. The newest of each kind says it all, so this stays one small record
+/// however long the pipe is busy with the disk.
+#[derive(Default)]
+struct News {
+    /// The courier has the pipe on its list.
+    due: bool,
+    acked: u64,
+    refused: bool,
+    ended: bool,
+    resync: bool,
+    /// The connection to write to from now on, or that there is none.
+    link: Option<Option<Reporter>>,
+}
+
+/// Something the controller said about a log, or what became of the connection.
+pub(crate) enum Word {
+    Acked(u64),
+    Refused,
+    Ended,
+    Resync,
+    Attached(Reporter),
+    Detached,
+}
+
+/// Work that may wait for the disk, taken from the threads that must not: whoever reads the connection also keeps the
+/// lease.
+pub(crate) enum Errand {
+    Tell(Arc<LogPipe>),
+    Unmark(AttemptId),
+}
+
+pub(crate) struct Courier(mpsc::Sender<Errand>);
+
+impl Courier {
+    /// Its thread ends with the courier.
+    pub(crate) fn start(unmark: impl Fn(AttemptId) + Send + 'static) -> std::io::Result<Courier> {
+        let (sender, errands) = mpsc::channel();
+        sentinel_core::vital::spawn("sentinel-courier", move || {
+            for errand in errands {
+                match errand {
+                    Errand::Tell(pipe) => pipe.take_news(),
+                    Errand::Unmark(attempt) => unmark(attempt),
+                }
+            }
+        })?;
+        Ok(Courier(sender))
+    }
+
+    /// Never waits for the pipe, whose lock is held over its disk writes.
+    pub(crate) fn tell(&self, pipe: &Arc<LogPipe>, word: Word) {
+        let mut news = pipe.news();
+        match word {
+            Word::Acked(through) => news.acked = news.acked.max(through),
+            Word::Refused => news.refused = true,
+            Word::Ended => news.ended = true,
+            Word::Resync => news.resync = true,
+            Word::Attached(reporter) => {
+                news.link = Some(Some(reporter));
+                // It was about the connection before.
+                news.refused = false;
+            }
+            Word::Detached => news.link = Some(None),
+        }
+        if !std::mem::replace(&mut news.due, true) {
+            let _ = self.0.send(Errand::Tell(Arc::clone(pipe)));
+        }
+    }
+
+    pub(crate) fn unmark(&self, attempt: AttemptId) {
+        let _ = self.0.send(Errand::Unmark(attempt));
+    }
+}
+
 pub struct LogPipe {
     attempt: AttemptId,
     state: Mutex<PipeState>,
     progress: Condvar,
+    news: Mutex<News>,
 }
 
 impl LogPipe {
@@ -133,7 +207,24 @@ impl LogPipe {
         reporter: Option<Reporter>,
     ) -> Result<LogPipe> {
         let spool = Spool::open_in(space, attempt, MAX_SPOOL_BYTES)?;
-        Ok(Self::with(attempt, spool, redactor, reporter, false))
+        Ok(Self::with(attempt, Some(spool), redactor, reporter, false))
+    }
+
+    /// A pipe that has no spool yet and touches no disk. It takes no output before [`LogPipe::open_spool`].
+    pub(crate) fn unopened(
+        attempt: AttemptId,
+        redactor: Redactor,
+        reporter: Option<Reporter>,
+    ) -> LogPipe {
+        Self::with(attempt, None, redactor, reporter, false)
+    }
+
+    pub(crate) fn open_spool(&self, space: &Arc<SpoolSpace>) -> Result<()> {
+        let spool = Spool::open_in(space, self.attempt, MAX_SPOOL_BYTES)?;
+        let mut st = self.lock();
+        st.sent = spool.acked();
+        st.spool = Some(spool);
+        Ok(())
     }
 
     /// For a spool a previous process left. An end record in it is sent again as it is; without one the crash cut the
@@ -145,21 +236,27 @@ impl LogPipe {
     ) -> Result<LogPipe> {
         let spool = Spool::open_in(space, attempt, MAX_SPOOL_BYTES)?;
         let cut = !spool.ended();
-        Ok(Self::with(attempt, spool, Redactor::new(), reporter, cut))
+        Ok(Self::with(
+            attempt,
+            Some(spool),
+            Redactor::new(),
+            reporter,
+            cut,
+        ))
     }
 
     fn with(
         attempt: AttemptId,
-        spool: Spool,
+        spool: Option<Spool>,
         redactor: Redactor,
         reporter: Option<Reporter>,
         cut: bool,
     ) -> LogPipe {
-        let sent = spool.acked();
+        let sent = spool.as_ref().map_or(0, Spool::acked);
         LogPipe {
             attempt,
             state: Mutex::new(PipeState {
-                spool: Some(spool),
+                spool,
                 redactor,
                 route: reporter.as_ref().map(Reporter::route),
                 stuck: None,
@@ -175,6 +272,39 @@ impl LogPipe {
                 refusals: Refused::default(),
             }),
             progress: Condvar::new(),
+            news: Mutex::default(),
+        }
+    }
+
+    fn news(&self) -> std::sync::MutexGuard<'_, News> {
+        self.news.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Runs `act` while the pipe is busy, as it is for as long as the disk takes.
+    #[cfg(test)]
+    pub(crate) fn stalled(&self, act: impl FnOnce()) {
+        let _busy = self.lock();
+        act();
+    }
+
+    fn take_news(&self) {
+        let news = std::mem::take(&mut *self.news());
+        if news.acked > 0 {
+            self.acked(news.acked);
+        }
+        if news.ended {
+            self.end_acked();
+        }
+        match news.link {
+            Some(Some(reporter)) => self.attached(reporter),
+            Some(None) => self.detached(),
+            None => {}
+        }
+        if news.refused {
+            self.refused();
+        }
+        if news.resync {
+            self.resync();
         }
     }
 

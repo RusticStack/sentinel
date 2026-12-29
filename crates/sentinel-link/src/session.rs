@@ -31,6 +31,7 @@ use std::time::Duration;
 
 mod copies;
 mod handoff;
+mod inbox;
 mod link;
 mod messages;
 mod remote;

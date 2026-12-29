@@ -33,6 +33,7 @@ use super::{
     HEARTBEAT_DEADLINE, HEARTBEAT_INTERVAL,
     copies::Copies,
     handoff::{Flow, HandoffPlan, Handoffs},
+    inbox::{Arrival, Entry, Inbox, Taken},
     messages::{
         ArtifactCode, Capacity, ClientMessage, JobContext, MAX_CACHE_CHUNK_BYTES, Offer, Offered,
         Rejection, SPEC_CHUNK_BYTES, ServerMessage, TransportStats,
@@ -123,7 +124,8 @@ pub trait Admission: Send + Sync {
 pub struct Beat {
     pub lease_until: UnixMillis,
     pub stop: Vec<AttemptId>,
-    pub cancel: Vec<AttemptId>,
+    /// Attempts the worker is done with, by not naming them any more, and has not said so.
+    pub unnamed: Vec<AttemptId>,
 }
 
 /// Where a cache a worker asked for is read from.
@@ -137,7 +139,26 @@ pub trait SessionHandler: Send + Sync {
     /// The worker is ready for the attempt's context, source, secrets and spec, which the handler sends through
     /// `sender` when it has them, or `NoSpec`.
     fn spec_requested(&self, worker: WorkerId, attempt: AttemptId, sender: Sender);
+    /// Renews the leases of what the worker holds. The worker's own clock runs on until this is answered, so it must
+    /// not wait for a write. What else a beat brings about is for [`SessionHandler::beat`].
     fn ping(&self, worker: WorkerId, held: &[AttemptId]) -> Result<Beat>;
+    /// Follows an answered ping, in the order of the other messages, and answers which of `held` are to be canceled.
+    fn beat(
+        &self,
+        _worker: WorkerId,
+        _held: &[AttemptId],
+        _unnamed: Vec<AttemptId>,
+    ) -> Vec<AttemptId> {
+        Vec::new()
+    }
+    /// A message that says how far the attempt is has arrived, and waits to be handled.
+    fn arrived(&self, _attempt: AttemptId) {}
+    /// It has been handled, or never will be.
+    fn handled(&self, _attempt: AttemptId) {}
+    /// What the messages of all workers that wait take together.
+    fn waiting_bytes(&self) -> Arc<AtomicUsize> {
+        Arc::default()
+    }
     fn acknowledged(&self, worker: WorkerId, attempt: AttemptId, fence: Fence);
     fn declined(&self, worker: WorkerId, attempt: AttemptId, fence: Fence);
     fn reported(
@@ -376,13 +397,13 @@ impl BulkSession {
 
     pub fn serve(&mut self, handler: &dyn SessionHandler, alive: &dyn Fn() -> bool) -> Result<()> {
         let mut profiled = true;
+        let source = Source::Bulk(&mut self.rx, alive);
         serve_connection(
             handler,
             self.worker,
-            Some(alive),
+            source,
             &mut profiled,
             Capacity::default(),
-            &mut self.rx,
             &self.tx,
         )
     }
@@ -408,16 +429,117 @@ impl WorkerSession {
     }
 
     pub fn serve(&mut self, handler: &dyn SessionHandler) -> Result<()> {
-        let worker = self.admitted.worker;
-        serve_connection(
-            handler,
-            worker,
-            None,
-            &mut self.profiled,
-            self.capacity,
-            &mut self.rx,
-            &self.tx,
-        )
+        let WorkerSession {
+            rx,
+            tx,
+            profiled,
+            capacity,
+            ..
+        } = self;
+        let (worker, capacity) = (self.admitted.worker, *capacity);
+        let tx = &*tx;
+        let inbox = Inbox::new(handler.waiting_bytes());
+        thread::scope(|scope| {
+            let handling = thread::Builder::new()
+                .name("sentinel-link-control".into())
+                .spawn_scoped(scope, || {
+                    // Also when a handler panics: a session that only answers beats would keep its jobs forever.
+                    let _over = DropGuard::new((), |()| {
+                        inbox.abandon();
+                        tx.close();
+                    });
+                    let source = Source::Control(&inbox);
+                    let served = serve_connection(handler, worker, source, profiled, capacity, tx);
+                    if served.is_ok() {
+                        DropGuard::dismiss(_over);
+                    }
+                    served
+                })?;
+            let received = receive(handler, worker, rx, tx, &inbox);
+            // What arrived is still handled: a worker may have said how a job ended and gone.
+            inbox.end();
+            let handled = handling
+                .join()
+                .unwrap_or(Err(Error::Internal("control handler")));
+            handled.and(received)
+        })
+    }
+}
+
+/// Reads the control connection and answers its beats. Everything else goes to `inbox`.
+fn receive<'a>(
+    handler: &'a dyn SessionHandler,
+    worker: WorkerId,
+    rx: &mut Receiver,
+    tx: &Sender,
+    inbox: &Inbox<'a>,
+) -> Result<()> {
+    loop {
+        let message = rx
+            .recv_timeout::<ClientMessage>(HEARTBEAT_DEADLINE)?
+            .ok_or(Error::Lost)?;
+        let entry = match message {
+            ClientMessage::Ping { seq, held } => {
+                if held.len() > MAX_LIST_ITEMS {
+                    return Err(Error::Protocol("held list"));
+                }
+                let held = ids(&held)?;
+                let beat = handler.ping(worker, &held)?;
+                tx.send(&ServerMessage::Pong {
+                    seq,
+                    lease_until_ms: beat.lease_until.0,
+                    stop: beat.stop.iter().map(|a| *a.as_bytes()).collect(),
+                    cancel: Vec::new(),
+                })?;
+                Entry::Beat {
+                    held,
+                    unnamed: beat.unnamed,
+                }
+            }
+            ClientMessage::Bye => return Ok(()),
+            message => {
+                let arrival = match &message {
+                    ClientMessage::Ack { attempt, .. }
+                    | ClientMessage::Decline { attempt, .. }
+                    | ClientMessage::Report { attempt, .. }
+                    | ClientMessage::Verdict { attempt, .. }
+                    | ClientMessage::Settled { attempt, .. }
+                    | ClientMessage::Abandon { attempt, .. } => {
+                        Some(Arrival::new(handler, attempt_id(*attempt)?))
+                    }
+                    _ => None,
+                };
+                Entry::Message(message, arrival)
+            }
+        };
+        if !inbox.push(entry, rx.taken()) {
+            return Err(Error::Lost);
+        }
+    }
+}
+
+/// Where the messages of a connection come from.
+enum Source<'s, 'a> {
+    /// The connection itself, for as long as the control session is alive.
+    Bulk(&'s mut Receiver, &'s dyn Fn() -> bool),
+    Control(&'s Inbox<'a>),
+}
+
+impl<'a> Source<'_, 'a> {
+    fn next(&mut self, wait: bool) -> Result<Taken<'a>> {
+        let entry = |message| Taken::Entry(Entry::Message(message, None));
+        match self {
+            Source::Control(inbox) => Ok(inbox.take(wait)),
+            Source::Bulk(rx, _) if !wait => Ok(rx.recv_ready()?.map_or(Taken::Empty, entry)),
+            Source::Bulk(rx, alive) => loop {
+                if let Some(message) = rx.recv_timeout(HEARTBEAT_DEADLINE)? {
+                    return Ok(entry(message));
+                }
+                if !alive() {
+                    return Err(Error::Lost);
+                }
+            },
+        }
     }
 }
 
@@ -497,17 +619,15 @@ fn send_artifact_verdict(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn serve_connection(
     handler: &dyn SessionHandler,
     worker: WorkerId,
-    bulk: Option<&dyn Fn() -> bool>,
+    mut source: Source<'_, '_>,
     profiled: &mut bool,
     capacity: Capacity,
-    rx: &mut Receiver,
     tx: &Sender,
 ) -> Result<()> {
-    let control = bulk.is_none();
+    let control = matches!(source, Source::Control(_));
     let mut artifacts = OpenArtifacts {
         handler,
         worker,
@@ -525,42 +645,32 @@ fn serve_connection(
     let mut unsynced: Vec<(AttemptId, u64)> = Vec::new();
     let mut unsynced_frames = 0usize;
     loop {
-        let received = if unsynced.is_empty() {
-            rx.recv_timeout::<ClientMessage>(HEARTBEAT_DEADLINE)?
-        } else {
-            match rx.recv_ready::<ClientMessage>()? {
-                Some(message) => Some(message),
-                None => {
-                    flush_log_acks(handler, worker, tx, &mut unsynced, &mut unsynced_frames)?;
-                    rx.recv_timeout::<ClientMessage>(HEARTBEAT_DEADLINE)?
-                }
-            }
-        };
-        let Some(message) = received else {
-            if bulk.is_some_and(|alive| alive()) {
+        let entry = match source.next(unsynced.is_empty())? {
+            Taken::Entry(entry) => entry,
+            Taken::Empty => {
+                flush_log_acks(handler, worker, tx, &mut unsynced, &mut unsynced_frames)?;
                 continue;
             }
-            return Err(Error::Lost);
+            Taken::Ended => {
+                return flush_log_acks(handler, worker, tx, &mut unsynced, &mut unsynced_frames);
+            }
+        };
+        let (message, _arrival) = match entry {
+            Entry::Message(message, arrival) => (message, arrival),
+            Entry::Beat { held, unnamed } => {
+                for chunk in handler.beat(worker, &held, unnamed).chunks(MAX_CANCEL_PUSH) {
+                    cancel(tx, chunk)?;
+                }
+                continue;
+            }
         };
         if !unsynced.is_empty() && !matches!(message, ClientMessage::Log { .. }) {
             flush_log_acks(handler, worker, tx, &mut unsynced, &mut unsynced_frames)?;
         }
         match message {
-            ClientMessage::Ping { seq, held } => {
-                if !control {
-                    return Err(Error::Protocol("control message on bulk"));
-                }
-                if held.len() > MAX_LIST_ITEMS {
-                    return Err(Error::Protocol("held list"));
-                }
-                let held = ids(&held)?;
-                let beat = handler.ping(worker, &held)?;
-                tx.send(&ServerMessage::Pong {
-                    seq,
-                    lease_until_ms: beat.lease_until.0,
-                    stop: beat.stop.iter().map(|a| *a.as_bytes()).collect(),
-                    cancel: beat.cancel.iter().map(|a| *a.as_bytes()).collect(),
-                })?;
+            // On the control connection the reader answers it.
+            ClientMessage::Ping { .. } => {
+                return Err(Error::Protocol("control message on bulk"));
             }
             ClientMessage::Ack { attempt, fence } => {
                 if !control {
@@ -1210,7 +1320,7 @@ mod tests {
             Ok(Beat {
                 lease_until: UnixMillis(1),
                 stop: Vec::new(),
-                cancel: Vec::new(),
+                unnamed: Vec::new(),
             })
         }
         fn acknowledged(&self, _: WorkerId, _: AttemptId, _: Fence) {}

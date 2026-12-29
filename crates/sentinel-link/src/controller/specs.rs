@@ -460,8 +460,7 @@ fn resolve_spec(
                 if !approved(destinations, &binding) {
                     return Err(StoreError::Forbidden);
                 }
-                let now = UnixMillis::steady();
-                let (tenant, repo) = sources::attempt_repo(&tx, worker, attempt, now)?;
+                let (tenant, repo) = sources::attempt_repo(&tx, worker, attempt)?;
                 if (tenant, repo) != (binding.tenant, binding.repo) {
                     return Err(StoreError::Forbidden);
                 }
@@ -568,8 +567,7 @@ fn resolve_spec(
         })?;
         let (tenant, repo) = (binding.tenant, binding.repo);
         store.read(move |conn| {
-            if sources::attempt_repo(conn, worker, attempt, UnixMillis::steady())? != (tenant, repo)
-            {
+            if sources::attempt_repo(conn, worker, attempt)? != (tenant, repo) {
                 return Err(StoreError::Forbidden);
             }
             Ok(())
@@ -630,7 +628,7 @@ fn resolve_spec(
         // The fence is rechecked in the same transaction that writes the manifest, so an attempt that lost
         // its lease records nothing.
         store.writer().write(move |tx| {
-            if sources::attempt_repo(tx, worker, attempt, UnixMillis::steady())?.0 != tenant {
+            if sources::attempt_repo(tx, worker, attempt)?.0 != tenant {
                 return Err(StoreError::Forbidden);
             }
             if !recorded_primary {
@@ -684,9 +682,7 @@ fn job_token(
     )>,
     SpecFault,
 > {
-    let wanted = store.read(|conn| {
-        sentinel_store::job_tokens::wanted(conn, worker, attempt, UnixMillis::steady())
-    })?;
+    let wanted = store.read(|conn| sentinel_store::job_tokens::wanted(conn, worker, attempt))?;
     let Some(wanted) = wanted else {
         return Ok(None);
     };

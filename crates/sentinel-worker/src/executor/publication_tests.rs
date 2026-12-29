@@ -79,7 +79,7 @@ impl SessionHandler for Controller {
         Ok(Beat {
             lease_until: UnixMillis(UnixMillis::now().0 + 30_000),
             stop: Vec::new(),
-            cancel: Vec::new(),
+            unnamed: Vec::new(),
         })
     }
     fn acknowledged(&self, _: WorkerId, _: AttemptId, _: Fence) {}

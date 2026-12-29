@@ -183,9 +183,15 @@ pub struct Receiver {
     plain: Vec<u8>,
     tls: Box<[u8; TLS_READ_BYTES]>,
     timeout: Option<Duration>,
+    /// The size of the frame that was taken last.
+    taken: usize,
 }
 
 impl Receiver {
+    pub(super) fn taken(&self) -> usize {
+        self.taken
+    }
+
     fn take_frame<M: for<'de> Deserialize<'de> + SensitiveFrame>(&mut self) -> Result<Option<M>> {
         if self.plain.len() < 4 {
             return Ok(None);
@@ -203,6 +209,7 @@ impl Receiver {
             self.plain[..4 + len].fill(0);
         }
         self.plain.drain(..4 + len);
+        self.taken = len;
         Ok(Some(message))
     }
 
@@ -427,6 +434,7 @@ pub(super) fn split(conn: rustls::Connection, sock: TcpStream) -> Result<(Sender
             plain: Vec::with_capacity(4096),
             tls: Box::new([0; TLS_READ_BYTES]),
             timeout: None,
+            taken: 0,
         },
     ))
 }

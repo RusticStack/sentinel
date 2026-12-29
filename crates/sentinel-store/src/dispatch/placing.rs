@@ -112,7 +112,7 @@ macro_rules! group_free_sql {
 }
 
 /// A job that declares an external resource needs every one of them free, and a held row is free the
-/// moment the attempt that took it lets its lease end (see `crate::locks`). The guard makes a job that
+/// moment the attempt that took it ends (see `crate::locks`). The guard makes a job that
 /// declares none cost one integer compare instead of a probe of two tables.
 macro_rules! locks_free_sql {
     () => {
@@ -121,7 +121,7 @@ macro_rules! locks_free_sql {
              JOIN resource_locks r ON r.tenant_id = l.tenant_id AND r.name = l.name
              JOIN attempts a ON a.id = r.attempt_id
              WHERE l.job_id = j.id AND r.job_id <> j.id
-               AND a.released_ms IS NULL AND a.lease_until_ms >= :now))"
+               AND a.released_ms IS NULL))"
     };
 }
 
@@ -684,7 +684,6 @@ fn pull_request_waits(
                         ":disk": most.disk_bytes,
                         ":labels": bounds.facts.labels,
                         ":worker_runtime": bounds.facts.runtime,
-                        ":now": bounds.now.0,
                     },
                     |r| pull_request_need(r, bounds.facts),
                 )
@@ -740,7 +739,6 @@ fn waiting_fairness(
         ":labels": facts.labels,
         ":worker_runtime": facts.runtime,
         ":own": own.as_ref().map(TenantId::as_bytes),
-        ":now": now.0,
         ":overdue": overdue,
     };
     let large = conn

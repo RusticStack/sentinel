@@ -37,6 +37,14 @@ struct Fixture {
 fn fixture() -> Fixture {
     let mut conn = Connection::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    // The store's own writer keeps leases beside the database; this connection has none.
+    conn.create_scalar_function(
+        "sentinel_lease",
+        4,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+        |_| Ok(None::<i64>),
+    )
+    .unwrap();
     sentinel_store::migrate(&mut conn).unwrap();
     sentinel_store::register_functions(&conn).unwrap();
     let owner = Principal::new(UserId::new(), Permissions::ALL, None, None);
