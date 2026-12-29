@@ -15,6 +15,7 @@ use sentinel_store::{
     artifacts::{self, State},
     auth::{self, Authority, NamespaceKind, provisioning},
     dispatch::{self, Capacity, Machine, Machines, WaitReason},
+    failures,
     provenance::{self, Provenance},
     runs, status,
     tenancy::{self, PoolKind},
@@ -2483,6 +2484,25 @@ fn a_job_that_never_began_runs_again_elsewhere_first_and_at_most_twice() {
         [(second.attempt, 2, None), (first.attempt, 1, None)]
     );
     assert_eq!(job.earlier[1].state, INFRA);
+    // Its reason is read a moment after it ended, and whoever watches the run hears of it.
+    let version = || {
+        let read = f.store.read(|c| status::run_version(c, tenant, run_id));
+        read.unwrap().version
+    };
+    let before = version();
+    let fault = |job: &status::JobStatus| -> Vec<_> {
+        let all = job.earlier.iter();
+        all.map(|e| e.failure.clone()).collect()
+    };
+    assert_eq!(fault(&job), [None, None]);
+    for (attempt, body) in [(first.attempt, "{\"a\":1}"), (second.attempt, "{\"a\":2}")] {
+        let writer = f.store.writer();
+        writer
+            .write(move |tx| failures::record(tx, tenant, run_id, attempt, body))
+            .unwrap();
+    }
+    assert_ne!(version(), before);
+    assert_eq!(fault(&told()), [Some("{\"a\":2}".to_owned()), None]);
     assert_eq!(
         (job.earlier[1].started, job.earlier[1].finished),
         (at(2_000), at(3_000))
@@ -2500,6 +2520,11 @@ fn a_job_that_never_began_runs_again_elsewhere_first_and_at_most_twice() {
     assert_eq!(
         (ended.attempt, ended.attempt_number, ended.earlier.len()),
         (Some(third.attempt), 3, 2)
+    );
+    assert_eq!(
+        fault(&ended),
+        [None, None],
+        "the job has a failure of its own"
     );
 
     // Somebody who asks for a rerun starts the count over.

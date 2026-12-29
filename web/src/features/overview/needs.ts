@@ -111,13 +111,14 @@ export function sentenceOf(needs: Need[], running: { count: number; more: boolea
   const failed = needs.filter(({ kind }) => kind === "failed").length + unseen;
   const stuck = needs.filter((need) => need.kind === "stuck");
   const waiting = stuck.reduce((sum, { jobs }) => sum + jobs.length, 0);
-  const unstarted = needs.filter(({ kind }) => kind === "unstarted").length;
-  const others = needs.length + unseen - failed - stuck.length - unstarted;
+  const [came, tried] = [false, true].map((again) => needs.filter((need) => need.kind === "unstarted" && (need.came.next_attempt_ms !== null) === again).length) as [number, number];
+  const others = needs.length + unseen - failed - stuck.length - came - tried;
   const said = [
     failed && `${inWords(failed)} ${failed === 1 ? "run" : "runs"} failed`,
     waiting && `${inWords(waiting)} ${waiting === 1 ? "job has" : "jobs have"} nowhere to run`,
-    unstarted && `${inWords(unstarted)} ${unstarted === 1 ? "push" : "pushes"} started no run`,
-    !failed && !waiting && !unstarted && others && `${inWords(others)} ${others === 1 ? "thing needs" : "things need"} a look`,
+    came && `${inWords(came)} ${came === 1 ? "push" : "pushes"} started no run`,
+    tried && `${inWords(tried)} ${tried === 1 ? "push waits" : "pushes wait"} to be tried again`,
+    !failed && !waiting && !came && !tried && others && `${inWords(others)} ${others === 1 ? "thing needs" : "things need"} a look`,
   ].filter((part) => typeof part === "string");
   if (unread) said.push("not everything could be read");
   else if (!said.length) said.push("nothing needs you");
