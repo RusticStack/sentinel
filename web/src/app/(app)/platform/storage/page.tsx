@@ -23,7 +23,7 @@ export const metadata: Metadata = { title: "Storage and backups" };
 export default function PlatformStoragePage() {
   return (
     <PlatformPage section="storage" title="Storage and backups" skeleton={<TableSkeleton label="Reading the disk and the backups" rows={8} columns={2} />}>
-      <Everything />
+      {Everything()}
     </PlatformPage>
   );
 }

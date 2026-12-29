@@ -27,34 +27,36 @@ export default async function OverviewPage({ params }: PageProps<"/organizations
   const it = found.ok ? found.value : null;
   return (
     <OrganizationPage slug={slug} section="" title={slug} facts={it ? <Standing it={it} /> : null} skeleton={null}>
-      {it ? (
-        <WithRail
-          rail={
-            <>
-              <Section title="Who belongs here">
-                <Membership it={it} />
-              </Section>
-              <Section title="About">
-                <Facts>
-                  <Fact label="GitHub App">{it.github_installation ? "Installed" : "Not installed"}</Fact>
-                  <Fact label="Created">
-                    <Ago ms={it.created_ms} />
-                  </Fact>
-                </Facts>
-              </Section>
-            </>
-          }
-        >
-          {it.github_sync?.unanswered ? <Unanswered {...it.github_sync} /> : null}
-          {admin ? (
-            <Suspense fallback={null}>
-              <StorageNotice slug={slug} />
-            </Suspense>
-          ) : null}
-          <Places slug={slug} />
-        </WithRail>
-      ) : null}
+      {Inside({ slug, it, admin })}
     </OrganizationPage>
+  );
+}
+
+async function Inside({ slug, it, admin }: { slug: string; it: Organization | null; admin: boolean }) {
+  if (!it) return null;
+  const [notice, places] = await Promise.all([admin ? StorageNotice({ slug }) : null, Places({ slug })]);
+  return (
+    <WithRail
+      rail={
+        <>
+          <Section title="Who belongs here">
+            <Membership it={it} />
+          </Section>
+          <Section title="About">
+            <Facts>
+              <Fact label="GitHub App">{it.github_installation ? "Installed" : "Not installed"}</Fact>
+              <Fact label="Created">
+                <Ago ms={it.created_ms} />
+              </Fact>
+            </Facts>
+          </Section>
+        </>
+      }
+    >
+      {it.github_sync?.unanswered ? <Unanswered {...it.github_sync} /> : null}
+      {notice}
+      {places}
+    </WithRail>
   );
 }
 

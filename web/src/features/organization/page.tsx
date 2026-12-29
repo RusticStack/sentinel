@@ -1,4 +1,4 @@
-import { cache, type ReactNode, Suspense } from "react";
+import { cache, type ReactNode } from "react";
 import type { Invitations, Role } from "@/api/administration";
 import { Problem } from "@/components/page/load";
 import { PageHead } from "@/components/page/page-head";
@@ -8,6 +8,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { type OrganizationSection, organizationHref } from "@/lib/places";
 import { read } from "@/server/controller";
 import { organization, standing, tenantPath } from "@/server/organizations";
+import { type Contents, mind, Soon } from "@/server/soon";
 
 /** `for`: who can do anything there. A section nobody may open is not offered; the controller refuses it anyway. */
 const SECTIONS: { label: string; section: OrganizationSection; for: "all" | "operator" | "admin" }[] = [
@@ -52,16 +53,16 @@ interface OrganizationPageProps {
   slug: string;
   section: OrganizationSection;
   title: string;
-  /** Read while the rest of the page is already there. */
-  facts?: ReactNode;
+  facts?: Awaited<ReactNode> | Contents;
   actions?: ReactNode;
-  /** Stands in the place of `children` until they are read. */
+  /** Stands in the place of `children` if reading them takes long. */
   skeleton: ReactNode;
-  children: ReactNode;
+  children: Contents;
 }
 
 /** The frame of an organization's section: where it is, the other sections, and its heading. */
 export async function OrganizationPage({ slug, section, title, facts, actions, skeleton, children }: OrganizationPageProps) {
+  mind(children, facts);
   const [found, offered, pending] = await Promise.all([organization(slug), offeredSections(slug), pendingInvitations(slug)]);
   return (
     <>
@@ -71,8 +72,8 @@ export async function OrganizationPage({ slug, section, title, facts, actions, s
       {found.ok ? (
         <>
           <SectionLinks label={`Pages of ${slug}`} current={organizationHref(slug, section)} sections={offered.map((each) => ({ label: each.label, href: organizationHref(slug, each.section), count: each.section === "invitations" ? pending : undefined }))} />
-          <PageHead title={title} facts={facts ? <Suspense fallback={<Skeleton className="mt-1.5 h-3 w-56" />}>{facts}</Suspense> : null} />
-          <Suspense fallback={skeleton}>{children}</Suspense>
+          <PageHead title={title} facts={facts instanceof Promise ? <Soon fallback={<Skeleton className="mt-1.5 h-3 w-56" />}>{facts}</Soon> : facts} />
+          <Soon fallback={skeleton}>{children}</Soon>
         </>
       ) : (
         <>

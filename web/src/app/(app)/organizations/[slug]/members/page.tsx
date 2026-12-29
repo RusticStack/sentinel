@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import type { ReactNode } from "react";
 import { Load } from "@/components/page/load";
 import { TableSkeleton } from "@/components/table/skeleton";
 import { AddPeople } from "@/features/organization/add-button";
@@ -21,13 +22,15 @@ export default async function MembersPage({ params, searchParams }: PageProps<"/
       slug={slug}
       section="members"
       title="Members"
-      facts={admin ? <MemberFacts slug={slug} /> : null}
+      facts={admin ? MemberFacts({ slug }) : null}
       actions={own ? <AddPeople slug={slug} invites={found.ok && !found.value.github_installation} /> : null}
       skeleton={<TableSkeleton label="Reading the members" rows={8} columns={3} />}
     >
-      <ReasonField />
-      {admin && found.ok && found.value.kind === "organization" ? <Joining slug={slug} membership={found.value.membership} connected={found.value.github_installation} domains={found.value.auto_join?.applies ? found.value.auto_join.domains : []} platform={platform} /> : null}
-      <MemberList slug={slug} q={typeof query.q === "string" ? query.q : ""} />
+      {MemberList({
+        slug,
+        q: typeof query.q === "string" ? query.q : "",
+        joining: admin && found.ok && found.value.kind === "organization" ? <Joining slug={slug} membership={found.value.membership} connected={found.value.github_installation} domains={found.value.auto_join?.applies ? found.value.auto_join.domains : []} platform={platform} /> : null,
+      })}
     </OrganizationPage>
   );
 }
@@ -48,11 +51,15 @@ async function MemberFacts({ slug }: { slug: string }) {
   );
 }
 
-async function MemberList({ slug, q }: { slug: string; q: string }) {
+async function MemberList({ slug, q, joining }: { slug: string; q: string; joining: ReactNode }) {
   const [members, current] = await Promise.all([membersOf(slug).then(required), session()]);
   return (
-    <Load of={members} what={`the members of ${slug}`} needs={`It takes the role administrator in ${slug}.`}>
-      {(list) => <MemberTable slug={slug} members={list.members} me={current.ok ? current.value.me.user : null} q={q} />}
-    </Load>
+    <>
+      <ReasonField />
+      {joining}
+      <Load of={members} what={`the members of ${slug}`} needs={`It takes the role administrator in ${slug}.`}>
+        {(list) => <MemberTable slug={slug} members={list.members} me={current.ok ? current.value.me.user : null} q={q} />}
+      </Load>
+    </>
   );
 }

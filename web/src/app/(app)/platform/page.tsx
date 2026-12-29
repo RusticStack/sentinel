@@ -22,7 +22,7 @@ export default async function TenantsPage({ searchParams }: PageProps<"/platform
       actions={<CreateOrganization size="sm" />}
       skeleton={<TableSkeleton label="Reading the organizations" rows={8} columns={3} />}
     >
-      <Tenants from={typeof after === "string" && /^[a-z0-9-]{1,63}$/.test(after) ? after : null} />
+      {Tenants({ from: typeof after === "string" && /^[a-z0-9-]{1,63}$/.test(after) ? after : null })}
     </PlatformPage>
   );
 }

@@ -31,7 +31,7 @@ export default async function RunnerPage({ params, searchParams }: PageProps<"/o
       facts="GitHub goes on deciding what runs. Each job gets a clean machine on one of your workers, which is thrown away afterwards."
       skeleton={<TableSkeleton label="Reading whether it is on" rows={4} columns={2} />}
     >
-      <Runner slug={slug} repo={typeof repo === "string" ? repo : null} />
+      {Runner({ slug, repo: typeof repo === "string" ? repo : null })}
     </OrganizationPage>
   );
 }

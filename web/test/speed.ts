@@ -14,15 +14,24 @@ const NAMED = "main li a";
 const TABLE = "main table a";
 const PAGES: [address: string, name: string, there: string][] = [
   ["/", "/", ROW],
+  // It reads next to nothing: what every page costs the browser.
+  ["/account", "/account", "main h1"],
   ["/runs", "/runs", ROW],
   [`/repositories/${config.repository}`, "/repositories/{id}", ROW],
   [`/runs/${config.run}`, "/runs/{id}", LINE],
+  ["/runs?state=failed", "/runs?state=failed", ROW],
+  ["/runs?repository=acme/service-7", "/runs?repository=", ROW],
+  ["/runs?branch=change-7", "/runs?branch=", ROW],
+  ["/runs?mine=1", "/runs?mine=1", "main h1"],
+  ["/runs?q=service-7", "/runs?q=", "main h1"],
   ["/repositories", "/repositories", NAMED],
   ["/repositories?show=300", "/repositories?show=300", NAMED],
   ["/repositories?q=service-29", "/repositories?q=", NAMED],
   ["/organizations/acme", "/organizations/{name}", "main h1"],
   ["/organizations/acme/repositories", ".../repositories", TABLE],
   ["/organizations/acme/members", ".../members", TABLE],
+  ["/organizations/acme/secrets", ".../secrets", "main h1"],
+  ["/platform", "/platform", TABLE],
 ];
 
 const of = (values: number[], share: number) => Math.round(values.toSorted((a, b) => a - b)[Math.min(values.length - 1, Math.floor(values.length * share))]!);
@@ -55,6 +64,20 @@ const signIn = await browser.newContext({ baseURL: config.origin });
 const storageState = await signIn.storageState();
 
 console.log(`Milliseconds, median (95th percentile) of ${TIMES}:`);
+{
+  // What the browser itself takes on this machine: a heading, answered by nobody.
+  const floor: number[] = [];
+  for (let i = 0; i <= TIMES; i++) {
+    const context = await browser.newContext({ baseURL: config.origin });
+    const page = await context.newPage();
+    await page.route("**/*", (route) => route.fulfill({ contentType: "text/html", body: "<!doctype html><main><h1>Nothing</h1></main>" }));
+    await watch(page, "main h1");
+    await page.goto("/");
+    floor.push(await seen(page));
+    await context.close();
+  }
+  console.log(`${"an empty page".padEnd(22)} ${say("first visit", floor.slice(1))}`);
+}
 {
   const { members }: { members: { user: string; role: string; kind: string }[] } = await (await signIn.request.get("/api/v1/tenants/acme/members")).json();
   const admin = members.find(({ role, kind }) => role === "admin" && kind === "person");
@@ -113,8 +136,41 @@ for (const [address, name, there] of PAGES) {
   console.log(`${"a press on a run".padEnd(20)} ${say("log", opened.slice(1))}`);
 }
 
+// Jump to: from the keys to the first run, and from the last letter to the repository that was meant.
+{
+  const opened: number[] = [];
+  const found: number[] = [];
+  for (let i = 0; i <= TIMES; i++) {
+    const context = await browser.newContext({ baseURL: config.origin, storageState });
+    const page = await context.newPage();
+    await page.goto("/");
+    await page.locator(ROW).first().waitFor();
+    await page.waitForTimeout(300);
+    const shows = (text: string) =>
+      page.evaluate(
+        (text) =>
+          new Promise<number>((done) => {
+            const began = performance.now();
+            const look = () => ([...document.querySelectorAll('[role="dialog"] [role="option"]')].some((each) => each.textContent!.includes(text)) ? done(performance.now() - began) : performance.now() - began > 10_000 ? done(Number.NaN) : requestAnimationFrame(look));
+            look();
+          }),
+        text,
+      );
+    // Only with something typed are there repositories.
+    const all = shows("service-");
+    await page.keyboard.press("Control+k");
+    opened.push(await all);
+    await page.keyboard.type("service-23");
+    const one = shows("acme/service-237");
+    await page.keyboard.type("7");
+    found.push(await one);
+    await context.close();
+  }
+  console.log(`${"Jump to".padEnd(22)} ${say("opened with the newest runs", opened.slice(1))}  ${say("one found", found.slice(1))}`);
+}
+
 // What the pages are made of.
-for (const at of ["/api/v1/me", "/api/v1/runs?limit=50", "/api/v1/runs?limit=50&include=failure", `/api/v1/runs/${config.run}`, "/api/v1/repositories/summary?limit=8", "/api/v1/repositories/summary?limit=100", "/api/v1/repositories/summary?order=standing&limit=8", "/api/v1/repositories/summary?order=standing&limit=100", "/api/v1/repositories/summary?order=standing&limit=100&q=service-29", "/api/v1/queue?tenant=acme", "/api/v1/workers?tenant=acme"]) {
+for (const at of ["/api/v1/me", "/api/v1/runs?limit=50", "/api/v1/runs?limit=50&include=failure", `/api/v1/runs/${config.run}`, "/api/v1/runs?limit=50&include=jobs,failure&state=failed", "/api/v1/runs?limit=50&include=jobs,failure&repository=acme/service-7", "/api/v1/runs?limit=50&include=jobs,failure&branch=change-7", "/api/v1/runs?limit=50&include=jobs,failure&mine=1", "/api/v1/tenants/acme/repos", "/api/v1/tenants/acme/members", "/api/v1/repositories/summary?tenant=acme&order=standing&limit=1", "/api/v1/repositories/summary?limit=8", "/api/v1/repositories/summary?limit=100", "/api/v1/repositories/summary?order=standing&limit=8", "/api/v1/repositories/summary?order=standing&limit=100", "/api/v1/repositories/summary?order=standing&limit=100&q=service-29", "/api/v1/queue?tenant=acme", "/api/v1/workers?tenant=acme"]) {
   const took: number[] = [];
   let status = 0;
   for (let i = 0; i < TIMES; i++) {

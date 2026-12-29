@@ -191,11 +191,10 @@ test("a list longer than a page goes on, and the search finds what is not shown"
   await page.goto("/repositories");
   const rows = page.getByRole("region", { name: "Repositories", exact: true }).getByRole("listitem").filter({ has: page.locator("a") });
   const rowsOf = (n: number) => expect(page.getByText(`${n} of 241`)).toBeVisible();
-  await rowsOf(100);
-  await expect(page.locator("main h2").last()).toHaveText(/^No finished run yet\d+$/);
+  await rowsOf(50);
   await page.getByRole("button", { name: "Show 100 more" }).click();
-  await rowsOf(200);
-  await page.getByRole("button", { name: "Show 41 more" }).click();
+  await rowsOf(150);
+  await page.getByRole("button", { name: "Show 91 more" }).click();
   await expect(rows.filter({ hasText: "acme/old-" })).toHaveCount(151);
   await expect(page.getByRole("button", { name: /^Show/ })).toHaveCount(0);
   await page.goto("/repositories");

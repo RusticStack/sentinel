@@ -61,23 +61,31 @@ export default async function SecretsPage({ params, searchParams }: PageProps<"/
       }
       skeleton={<TableSkeleton label="Reading the secrets" rows={6} columns={4} />}
     >
-      {any ? (
-        <>
-          <div className="border-t px-(--gutter) py-3">
-            <SecretScope slug={slug} repo={repo} repositories={repositories.map(({ name }) => name)} whole={admin} />
-          </div>
-          <WithRail rail={<Rules slug={slug} repo={repo} />}>
-            <div className="-mt-px max-xl:-mb-px">
-              <List slug={slug} repo={repo} />
-            </div>
-          </WithRail>
-        </>
-      ) : (
-        <Empty title="You were given no repository yet" className="border-t">
-          An administrator of {slug} gives access, repository by repository. Then you see here what its jobs can use.
-        </Empty>
-      )}
+      {Inside({ slug, repo, any, whole: admin, names: repositories.map(({ name }) => name) })}
     </OrganizationPage>
+  );
+}
+
+async function Inside({ slug, repo, any, whole, names }: { slug: string; repo: string | null; any: boolean; whole: boolean; names: string[] }) {
+  if (!any) {
+    return (
+      <Empty title="You were given no repository yet" className="border-t">
+        An administrator of {slug} gives access, repository by repository. Then you see here what its jobs can use.
+      </Empty>
+    );
+  }
+  const list = await List({ slug, repo });
+  return (
+    <>
+      <div className="border-t px-(--gutter) py-3">
+        <SecretScope slug={slug} repo={repo} repositories={names} whole={whole} />
+      </div>
+      <WithRail rail={<Rules slug={slug} repo={repo} />}>
+        <div className="-mt-px max-xl:-mb-px">
+          {list}
+        </div>
+      </WithRail>
+    </>
   );
 }
 

@@ -941,7 +941,6 @@ impl Fixture {
     /// `count` finished runs of three jobs over the last thirty days, in `repos` further repositories of acme, a third
     /// of them in the first one. Every tenth failed. Returns that repository and its newest failed run, which has a log.
     pub fn seed_history(&self, repos: usize, count: usize) -> (RepoId, RunId) {
-        const SHA: &str = "5555555555555555555555555555555555555555";
         let (root, acme, worker) = (self.root, self.acme, self.worker);
         let ids: Arc<[RepoId]> = (0..repos).map(|_| RepoId::new()).collect();
         let made = Arc::clone(&ids);
@@ -962,8 +961,6 @@ impl Fixture {
                 Ok(())
             })
             .unwrap();
-        let spec = Arc::new(spec(HISTORY, SHA, "refs/heads/main"));
-        let images = Arc::new(runs::pinned_images(&spec).unwrap());
         let passed = Arc::new(AttemptSummary::default().encode().unwrap());
         let failed = Arc::new(
             AttemptSummary {
@@ -978,7 +975,11 @@ impl Fixture {
         let every = 30 * 86_400_000 / count as i64;
         let mut broken = None;
         for from in (0..count).step_by(200) {
-            let (ids, spec, images) = (Arc::clone(&ids), Arc::clone(&spec), Arc::clone(&images));
+            // Another commit for each part, so that a repository has a history of commits.
+            let sha = format!("{:040x}", from + 1);
+            let spec = spec(HISTORY, &sha, "refs/heads/main");
+            let images = runs::pinned_images(&spec).unwrap();
+            let ids = Arc::clone(&ids);
             let (passed, failed) = (Arc::clone(&passed), Arc::clone(&failed));
             let newest = self
                 .store
@@ -1011,11 +1012,11 @@ impl Fixture {
                                     format!("refs/heads/change-{}", i % 500)
                                 }),
                                 old_sha: None,
-                                new_sha: Some(SHA.into()),
+                                new_sha: Some(sha.clone()),
                                 head_sha: None,
                                 base_sha: None,
                                 merge_sha: None,
-                                pipeline_sha: SHA.into(),
+                                pipeline_sha: sha.clone(),
                                 pipeline_path: None,
                                 pipeline_digest: spec.pipeline.digest.to_le_bytes(),
                                 pr_number: None,

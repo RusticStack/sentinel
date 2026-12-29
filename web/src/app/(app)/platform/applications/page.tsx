@@ -12,7 +12,7 @@ export const metadata: Metadata = { title: "Applications" };
 export default function ApplicationsPage() {
   return (
     <PlatformPage section="applications" title="Applications" facts="People who registered and wait for your approval. An approved account can sign in, but belongs to no organization yet." skeleton={<TableSkeleton label="Reading the applications" rows={4} columns={3} />}>
-      <List />
+      {List()}
     </PlatformPage>
   );
 }

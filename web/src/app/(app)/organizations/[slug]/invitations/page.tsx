@@ -30,21 +30,19 @@ export default async function InvitationsPage({ params }: PageProps<"/organizati
       actions={admin && off !== "personal" && off !== "github" ? <AddPeople slug={slug} invites={!off} /> : null}
       skeleton={<TableSkeleton label="Reading the invitations" rows={4} columns={3} />}
     >
-      {off ? (
-        <Empty title="There are no invitations here" className="border-t">
-          {WITHOUT[off]}
-        </Empty>
-      ) : (
-        <>
-          <ReasonField />
-          <InvitationList slug={slug} />
-        </>
-      )}
+      {InvitationList({ slug, off })}
     </OrganizationPage>
   );
 }
 
-async function InvitationList({ slug }: { slug: string }) {
+async function InvitationList({ slug, off }: { slug: string; off: Awaited<ReturnType<typeof uninvited>> }) {
+  if (off) {
+    return (
+      <Empty title="There are no invitations here" className="border-t">
+        {WITHOUT[off]}
+      </Empty>
+    );
+  }
   const invitations = await invitationsOf(slug).then(required);
   return (
     <Load of={invitations} what={`the invitations of ${slug}`} needs={`It takes the role administrator in ${slug}.`}>
