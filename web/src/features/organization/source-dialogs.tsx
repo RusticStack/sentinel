@@ -12,7 +12,7 @@ import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Textarea } from "@/components/ui/textarea";
 import { HookToken, type IssuedToken } from "./hook-token";
-import { everyRefOr, INTERVALS, every, pathProblem, REFS_PROBLEM, refsOf, refsText, writersOf, writersText } from "./source-words";
+import { everyRefOr, INTERVALS, every, pathProblem, REFS_PROBLEM, refsOf, refsText } from "./source-words";
 
 export type Asked = "change" | "token";
 
@@ -41,10 +41,8 @@ function ChangeSource({ path, name, source, onClose }: SourceDialogProps) {
     const refs = refsOf(values.refs ?? "");
     const watched = looks ? refsOf(values.watched ?? "") : [];
     const file = (values.path ?? "").trim();
-    const writers = writersOf(values.writers ?? "");
     const wrong: Problems = {
       refs: refs ? undefined : REFS_PROBLEM,
-      writers: writers === undefined ? REFS_PROBLEM : undefined,
       path: pathProblem(file),
       watched: watched ? (looks && !watched.length ? "Name at least one branch." : undefined) : REFS_PROBLEM,
       private_key: signIn === "key" && !values.private_key?.trim() ? "Paste the private key." : undefined,
@@ -63,7 +61,6 @@ function ChangeSource({ path, name, source, onClose }: SourceDialogProps) {
           allowed_refs: everyRefOr(refs),
           pipeline_path: file,
           polling: looks ? { interval_ms: Number(looks), refs: watched } : null,
-          ...(source.write_refs && values.writers !== writersText(source.write_refs) ? { write_refs: writers } : null),
           ...(git && credential ? { credential } : null),
         },
       },
@@ -86,11 +83,6 @@ function ChangeSource({ path, name, source, onClose }: SourceDialogProps) {
           <Field label="May build" hint="Branches with commas between them, tags as tags/v*. Empty: every one." error={problems.refs}>
             {(wiring) => <Input {...wiring} {...text} name="refs" defaultValue={refsText(source.allowed_refs)} placeholder="Every branch and tag" />}
           </Field>
-          {source.write_refs ? (
-            <Field label="Jobs may write from" hint="Where a job that declares it gets a GitHub token that writes, named like above. Empty: the default branch and tags. “none”: nowhere." error={problems.writers}>
-              {(wiring) => <Input {...wiring} {...text} name="writers" defaultValue={writersText(source.write_refs!)} placeholder="The default branch and tags" />}
-            </Field>
-          ) : null}
           <Field label="Pipeline file" error={problems.path}>
             {(wiring) => <Input {...wiring} {...text} name="path" defaultValue={source.pipeline_path} className="font-mono" />}
           </Field>

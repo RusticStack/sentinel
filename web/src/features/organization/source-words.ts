@@ -19,12 +19,6 @@ export function refsOf(text: string): string[] | null {
   return names.map((name) => (name.startsWith("refs/") ? name : name.startsWith("tags/") ? `refs/${name}` : `refs/heads/${name}`));
 }
 
-/** Refs that may be none at all, for a person to change. Nothing stands for the default. */
-export const writersText = ({ refs, chosen }: NonNullable<BoundSource["write_refs"]>) => (!chosen ? "" : refs.map((ref) => ref.replace(/^refs\/heads\//, "").replace(/^refs\/tags\//, "tags/")).join(", ") || "none");
-
-/** What a person typed there: `null` is the default, `undefined` cannot be a name. */
-export const writersOf = (text: string): string[] | null | undefined => (!text.trim() ? null : text.trim().toLowerCase() === "none" ? [] : (refsOf(text) ?? undefined));
-
 export const everyRefOr = (refs: string[]) => (refs.length ? refs : EVERY);
 
 export const REFS_PROBLEM = "Separate the names with commas. A * may only end a name, as in release/*.";
@@ -84,8 +78,6 @@ const REASONS: Record<string, string> = {
   ref_deleted: "The branch or tag was deleted",
   no_ref: "It names no branch or tag",
   fork_pr: "Pull requests from forks do not build",
-  own_token: "A job did this with its token",
-  app_permission: "The GitHub App lacks a permission its jobs ask for",
   pr_action: "Nothing to build in this change of the pull request",
   merge_unavailable: "The pull request has conflicts",
   duplicate: "This commit has a run already",

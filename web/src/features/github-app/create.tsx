@@ -22,12 +22,12 @@ export function CreateApp({ organization }: { organization?: { slug: string; kin
   const { send } = useAccessChange();
   const [manifest, setManifest] = useState<GithubManifest | null>(null);
   const handover = useRef<HTMLFormElement>(null);
-  const { form, busy, problems } = useForm(async ({ login = "", shared, writes }) => {
+  const { form, busy, problems } = useForm(async ({ login = "", shared }) => {
     if (owner === "organization" && !isGithubLogin(login.trim())) return { login: "Enter the organization's name as it is in its GitHub address, such as my-org." };
     const by = owner === "user" ? { kind: "user" } : { kind: "organization", login: login.trim() };
     const result = organization
-      ? await send<GithubManifest>("create", `/api/v1/tenants/${encodeURIComponent(organization.slug)}/github/app/manifest`, { method: "POST", body: { owner: by, public: Boolean(shared), jobs_write: Boolean(writes) } })
-      : await withStepUp(() => post<GithubManifest>("/api/v1/github/app/manifest", { owner: by, jobs_write: Boolean(writes) }));
+      ? await send<GithubManifest>("create", `/api/v1/tenants/${encodeURIComponent(organization.slug)}/github/app/manifest`, { method: "POST", body: { owner: by, public: Boolean(shared) } })
+      : await withStepUp(() => post<GithubManifest>("/api/v1/github/app/manifest", { owner: by }));
     if (result.ok) return setManifest(result.value);
     const { error } = result;
     const why = CREATE_REFUSAL[error.details?.reason as NonNullable<GithubApp["create_refusal"]>];
@@ -66,13 +66,6 @@ export function CreateApp({ organization }: { organization?: { slug: string; kin
             </span>
           </label>
         ) : null}
-        <label className="flex cursor-pointer items-start gap-2.5">
-          <Checkbox name="writes" className="mt-0.5" />
-          <span className="min-w-0">
-            <span className="block font-medium">Jobs may publish to GitHub</span>
-            <span className="block text-xs text-muted-foreground">Lets the App write releases, tags, packages, issues and comments. A job gets that only if its pipeline declares it, on the branches and tags an administrator allows.</span>
-          </span>
-        </label>
         <FormProblem>{problems.form}</FormProblem>
         <BusyButton type="submit" variant="primary" size="lg" busy={busy || manifest !== null} className="self-start">
           {busy || manifest ? "Going to GitHub…" : "Create on GitHub"}

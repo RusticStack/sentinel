@@ -286,20 +286,6 @@ pub fn may_receive_secrets(conn: &Connection, run: RunId) -> Result<bool> {
         .unwrap_or(false))
 }
 
-/// Whether the forge itself signed the event the run was made for, so that its ref and commit are the forge's word. A hook
-/// secret proves only that its holder sent them.
-pub fn signed(conn: &Connection, run: RunId) -> Result<bool> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT d.authentication = 2
-             FROM run_provenance p JOIN webhook_deliveries d ON d.id = p.delivery_id
-             WHERE p.run_id = ?1",
-        )?
-        .query_row([run.as_bytes()], |r| r.get(0))
-        .optional()?
-        .unwrap_or(false))
-}
-
 pub fn of_run(conn: &Connection, run: RunId) -> Result<Option<RunProvenance>> {
     type Row = (
         [u8; 16],

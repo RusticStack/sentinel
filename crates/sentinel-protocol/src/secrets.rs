@@ -6,7 +6,7 @@ pub const MAX_SECRET_BYTES: usize = 65_536;
 pub const MAX_IMPORT_ENTRIES: usize = 100;
 pub const MAX_IMPORT_BYTES: usize = super::limits::MAX_API_BODY_BYTES;
 pub const MAX_DELIVERY_BYTES: usize = 1024 * 1024;
-pub const MAX_DELIVERY_TARGETS: usize = 16 * 64 + 2;
+pub const MAX_DELIVERY_TARGETS: usize = 16 * 64 + 1;
 pub const MAX_DELIVERY_VALUES: usize = MAX_DELIVERY_TARGETS;
 const DELIVERY_VALUE_WIRE_OVERHEAD: usize = 16;
 const DELIVERY_TARGET_WIRE_UPPER_BOUND: usize = 384;
@@ -99,12 +99,7 @@ pub enum TargetKind {
     },
     /// Never exposed to a step: the bytes are used only for this job's image pull.
     RegistryAuth,
-    /// The job's GitHub token, for every step.
-    Token,
 }
-
-/// What the token's target is called.
-pub const TOKEN_NAME: &str = "GITHUB_TOKEN";
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeliveryBundle {
@@ -190,7 +185,7 @@ impl DeliveryBundle {
                     && match &target.target {
                         TargetKind::Environment => true,
                         TargetKind::File { path } => valid_delivery_path(path),
-                        TargetKind::RegistryAuth | TargetKind::Token => target.step == 0,
+                        TargetKind::RegistryAuth => target.step == 0,
                     }
             })
     }

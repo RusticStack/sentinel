@@ -451,14 +451,11 @@ fn a_pull_request_scope_stays_in_pull_request() {
     let out = commit_inner(&root, &a, Trust::PullRequest, 1_000).unwrap();
     assert!(matches!(out, Published::Sealed { .. }));
     let entry = entry_of(&root, &a);
-    assert!(entry.to_string_lossy().contains("pull_request"));
-    assert!(
-        !root
-            .join(a.scope.repo.to_string())
-            .join("dependencies")
-            .join("protected")
-            .exists()
-    );
+    assert!(entry.exists());
+    let mut protected = a.scope.clone();
+    protected.trust = Trust::Protected;
+    let key = sentinel_cache::attach::entry_key(protected.class, &a.key);
+    assert!(!protected.entry_dir(&root, key).exists());
 }
 
 #[test]

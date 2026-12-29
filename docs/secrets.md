@@ -65,7 +65,7 @@ Only a run that came from an authenticated event: a GitHub webhook with a valid 
 | Started by hand, from the CLI, the API or an agent | Never, whoever starts it: that person may have written the pipeline |
 | Found by polling, or started by a schedule | Never: nothing authenticated it |
 
-A [GitHub token](pipeline-schema.md#github-token-permissions) follows the same table; one that writes has a further condition. A pipeline started by hand that names a secret or permissions is refused at once (`manual_run_secrets`).
+A pipeline started by hand that names a secret is refused at once (`manual_run_secrets`).
 
 Two consequences:
 

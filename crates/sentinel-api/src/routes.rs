@@ -1522,7 +1522,7 @@ fn dispatch_run(state: &State, request: &mut Request, slug: &str, name: &str) ->
     {
         return Err(err(
             ErrorCode::Forbidden,
-            "a manually dispatched pipeline cannot use secrets or a GitHub token; \
+            "a manually dispatched pipeline cannot use secrets; \
              push the pipeline to a bound revision",
         )
         .with_detail("reason", "manual_run_secrets"));

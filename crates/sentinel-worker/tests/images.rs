@@ -141,6 +141,7 @@ fn the_pull_overlaps_the_checkout() {
             tenant: sentinel_core::TenantId::new(),
             trust: sentinel_protocol::cache::Trust::Protected,
             reuse_fresh: false,
+            storage: Default::default(),
         },
         images: images.clone(),
         secret_bundle: sentinel_protocol::secrets::DeliveryBundle::empty(),
