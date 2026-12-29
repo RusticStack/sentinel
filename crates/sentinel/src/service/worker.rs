@@ -502,7 +502,7 @@ fn executor(
     let microvm_egress = egress && runtime.microvm.is_some();
     executor.set_runtime(runtime);
     if egress {
-        tracing::warn!(
+        tracing::info!(
             event = "job_egress_enabled",
             "job containers on this worker have outbound network (job_network = \"egress\")"
         );
