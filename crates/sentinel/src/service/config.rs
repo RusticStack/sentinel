@@ -438,6 +438,20 @@ mod worker {
     pub struct Microvm {
         pub firecracker: PathBuf,
         pub kernel: PathBuf,
+        pub windows: Option<WindowsMachines>,
+    }
+
+    /// What Windows jobs run in.
+    #[derive(Clone, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct WindowsMachines {
+        pub cloud_hypervisor: PathBuf,
+        pub firmware: PathBuf,
+        /// The name of the image, which was built on this machine.
+        pub image: String,
+        /// An evaluation of Windows may take jobs.
+        #[serde(default)]
+        pub trial: bool,
     }
 
     /// The runners this worker starts.

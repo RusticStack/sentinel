@@ -17,6 +17,7 @@ use sentinel_link::session::{
     ArtifactCode, Executor as LinkExecutor, JobContext, Offer, Offered, Reporter,
 };
 use sentinel_pipeline::RunSpec;
+use sentinel_protocol::negotiate::Capabilities;
 use sentinel_protocol::{
     limits::MAX_LIST_ITEMS,
     summary::{AttemptSummary, Settlement},
@@ -40,6 +41,8 @@ pub enum Notice {
     Started(AttemptId),
     Finished(AttemptId, Verdict),
     SpecRefused(AttemptId),
+    /// Whether this worker takes Windows jobs from now on, or why not.
+    Windows(std::result::Result<(), String>),
     HandedBack(AttemptId),
     Stopped(AttemptId),
     Canceled {
@@ -670,6 +673,8 @@ pub struct Inner {
     admission_floor: std::sync::atomic::AtomicU64,
     measured_disk: std::sync::atomic::AtomicBool,
     refusal_noted: Mutex<Option<Instant>>,
+    /// When the Windows image was last looked at, and why it takes no jobs.
+    windows_seen: Mutex<Option<(Instant, std::result::Result<(), String>)>>,
     /// What this worker states about runner mode, set once at start (no image: no runners at all).
     runner_policy: std::sync::OnceLock<crate::runner::Policy>,
     /// The runner image is not ready to start from yet: every offer is declined.
@@ -934,6 +939,7 @@ impl Executor {
             admission_floor: std::sync::atomic::AtomicU64::new(floor),
             measured_disk: std::sync::atomic::AtomicBool::new(false),
             refusal_noted: Mutex::new(None),
+            windows_seen: Mutex::new(None),
             runner_policy: std::sync::OnceLock::new(),
             runner_waits: AtomicBool::new(false),
             notify,
@@ -2470,6 +2476,26 @@ impl artifacts::Sink for Inner {
 impl LinkExecutor for Executor {
     fn ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
+    }
+
+    /// An image can be built, replaced or run out while the worker runs.
+    fn withheld(&self) -> Capabilities {
+        const LOOK_AGAIN: Duration = Duration::from_secs(30);
+        let mut seen = self.windows_seen.lock().unwrap_or_else(|p| p.into_inner());
+        let due = seen
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= LOOK_AGAIN);
+        if due && let Some(windows) = self.state().runtime.windows.clone() {
+            let found = windows.check(&self.root, UnixMillis::now()).map(|_| ());
+            if seen.as_ref().is_none_or(|(_, before)| *before != found) {
+                (self.notify)(Notice::Windows(found.clone()));
+            }
+            *seen = Some((Instant::now(), found));
+        }
+        match &*seen {
+            Some((_, Err(_))) => Capabilities::OS_WINDOWS,
+            _ => Capabilities(0),
+        }
     }
 
     fn availability(&self) -> Option<(u64, sentinel_protocol::negotiate::Availability)> {

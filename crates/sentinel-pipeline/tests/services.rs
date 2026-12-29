@@ -60,7 +60,11 @@ fn a_job_with_services_runs_in_a_container_whatever_the_workers_default_is() {
         let why = refused(&format!(
             "    runs_on: {runs_on}\n    services: {{db: {{image: redis:7}}}}\n"
         ));
-        assert!(why.contains("beside a job in a container"), "{why}");
+        let windows = runs_on.contains("windows") && why.contains("names no image");
+        assert!(
+            windows || why.contains("beside a job in a container"),
+            "{why}"
+        );
     }
 }
 

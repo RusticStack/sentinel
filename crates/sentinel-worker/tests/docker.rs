@@ -99,6 +99,7 @@ fn start(root: &std::path::Path, image: &str, snapshots: bool) -> Vm {
 impl Job {
     fn exec(&self, script: &str, timeout_secs: u64) -> Exit {
         let step = StepCommand {
+            script: None,
             argv: ["/bin/sh", "-ec", script].map(String::from).to_vec(),
             env: vec![("M".into(), M.into())],
             values: Vec::new(),

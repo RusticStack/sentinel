@@ -447,6 +447,10 @@ pub trait Executor: Send + Sync {
     fn ready(&self) -> bool {
         true
     }
+    /// What of the capabilities the worker was started with it cannot do now. A change ends the session as well.
+    fn withheld(&self) -> sentinel_protocol::negotiate::Capabilities {
+        sentinel_protocol::negotiate::Capabilities(0)
+    }
     fn accepted(&self, _attempt: AttemptId) {}
     fn offered(&self, offer: &Offer) -> bool;
     fn stop(&self, attempt: AttemptId);

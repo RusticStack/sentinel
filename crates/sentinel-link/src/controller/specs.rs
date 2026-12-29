@@ -440,6 +440,9 @@ fn resolve_spec(
             .iter()
             .position(|job| job.name == context.job_name)
             .ok_or(StoreError::Corrupt("job spec index"))?;
+        if spec.without_windows_shells(job_index) {
+            bytes = spec.encode().map_err(StoreError::Spec)?;
+        }
         let requires_secret_delivery = spec.pipeline.jobs[job_index]
             .spec
             .requires_secret_delivery();

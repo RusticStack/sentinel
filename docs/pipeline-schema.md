@@ -65,7 +65,7 @@ jobs:                           # 1 to 64; names [a-z0-9][a-z0-9_-]*, at most 64
       - id: test                # required, unique in the job
         run: cargo test         # required; at most 4 KiB
         if: event.ref == 'refs/heads/main'
-        shell: sh               # or bash
+        shell: sh               # or bash; on Windows powershell, pwsh or bash
         env: {NAME: value}
         workdir: tests          # below the job's
         timeout: 5m             # at most the job's
@@ -100,7 +100,7 @@ pipelines: {}                   # more pipelines in the same file
 
 Only `true`, `false`, `null` and decimal integers have a type in YAML here; `yes`, `on` and `1.0` are text. Anchors, aliases, tags and duplicate keys are errors. A file has at most 256 KiB, 16 levels, 10,000 values and 1,024 steps in all.
 
-A job without a matching worker waits; the queue shows why. Jobs have no network unless they run on a worker with the label `egress`. `os: windows` with `isolation: microvm` or `native` is valid, but no worker offers it yet.
+A job without a matching worker waits; the queue shows why. Jobs have no network unless they run on a worker with the label `egress`. `os: windows` is valid, but no worker offers it yet ([Windows](#windows-os-windows)).
 
 ## Source policies (`on:`)
 
@@ -173,6 +173,23 @@ The job reaches each service by its name, on the port the server listens on, als
 A step's `env` overrides the job's. Sentinel's own `SENTINEL_*` variables cannot be overridden. [Variables](#variables) lists them and shows how a step gets the branch, the tag or an input. The workspace, `/tmp` and cache paths are writable; the rest is [only in a microVM](jobs.md#the-image).
 
 Before and after a step that uses secrets, every process that earlier steps left running is stopped. The job's [services](#services-services) keep running.
+
+## Windows (`os: windows`)
+
+No worker offers Windows yet, so such a job waits. This is what the file may say:
+
+```yaml
+desktop:
+  runs_on: {os: windows, labels: [egress]}
+  steps:
+    - {id: test, run: cargo test}
+```
+
+- **No `image`.** A job runs in a machine of its own, made from what the worker's operator built. `runs_on.labels` choose between workers.
+- **Shells.** `powershell`, the default, is the Windows PowerShell that every Windows has. `pwsh` and `bash` have to be in the machine's image. A command that PowerShell runs itself ends the step when it fails. A program that fails does so in `pwsh` from 7.4 on; in `powershell` the step goes on, and only the exit code of the last program counts. Write one program to a step, or check `$LASTEXITCODE` after each.
+- **Paths** are written as everywhere here, with `/`. `/x/y` is `C:\x\y`, and the workspace is `C:\workspace`.
+- **Secrets** come as variables only: `secret_files` is refused, and so are `docker`, `services`, `registry_auth` and `reuse`.
+- [Values from the run](#variables) reach no variable that chooses what a shell starts either: besides the names listed there, `PATHEXT`, `COMSPEC`, `TEMP`, `TMP`, `PS*` and those of Windows' own directories, in any case.
 
 ## Docker (`docker:`)
 

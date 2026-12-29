@@ -126,12 +126,15 @@ pub fn session(
     on_event: &dyn Fn(Event),
 ) -> Result<()> {
     let ready = executor.ready();
+    let withheld = executor.withheld();
+    let mut hello = config.hello.clone();
+    hello.capabilities = hello.capabilities.difference(withheld);
     let mut link: Link = session::connect(
         &config.controller,
         &config.dialed,
         client,
         config.worker,
-        config.hello.clone(),
+        hello,
         if ready {
             config.capacity
         } else {
@@ -179,7 +182,9 @@ pub fn session(
                 ^ u64::from_le_bytes(config.worker.as_bytes()[8..].try_into().expect("8 bytes"));
             scope.spawn(move || serve_bulk(&dialer, bulk, executor, &gate, seed));
         }
-        let outcome = link.run(executor, || handle.stopped() || executor.ready() != ready);
+        let outcome = link.run(executor, || {
+            handle.stopped() || executor.ready() != ready || executor.withheld() != withheld
+        });
         stop_bulk.store(true, Ordering::Release);
         closer.close();
         outcome
@@ -273,7 +278,7 @@ pub fn run(
         if matches!(outcome, Err(Error::NoAnswer | Error::WrongController)) {
             pin = pin.wrapping_add(1);
         }
-        // A session this side ended while it is not stopping is redialed for the new capacity.
+        // A session this side ended while it is not stopping is redialed for the new capacity or capabilities.
         let ended = outcome.is_ok();
         let mismatch = matches!(&outcome, Err(Error::Rejected(why)) if why.mismatch());
         match outcome {

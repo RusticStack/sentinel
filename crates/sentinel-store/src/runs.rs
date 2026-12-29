@@ -483,11 +483,15 @@ pub fn pinned_images(spec: &RunSpec) -> Result<Vec<(String, String)>> {
     let mut out = Vec::with_capacity(spec.pipeline.jobs.len());
     for (job, image) in spec.pipeline.jobs.iter().zip(&spec.images) {
         let digest = image.digest.clone().ok_or(Error::Unresolved)?;
-        let platform = match job.spec.runs_on.arch {
-            Some(sentinel_pipeline::schema::Arch::Arm64) => "linux/arm64".to_owned(),
-            _ => "linux/amd64".to_owned(),
+        let runs_on = &job.spec.runs_on;
+        let os = runs_on
+            .os
+            .map_or("linux", sentinel_pipeline::schema::Os::as_str);
+        let arch = match runs_on.arch {
+            Some(sentinel_pipeline::schema::Arch::Arm64) => "arm64",
+            _ => "amd64",
         };
-        out.push((digest, platform));
+        out.push((digest, format!("{os}/{arch}")));
     }
     Ok(out)
 }
@@ -539,7 +543,7 @@ pub fn images(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Vec<Job
         images.push(JobImage {
             job: name.clone(),
             service: None,
-            image: job.spec.image.clone(),
+            image: sentinel_pipeline::schema::shown_image(&job.spec.image).to_owned(),
             digest: row.get(2)?,
             platform: platform.clone(),
         });

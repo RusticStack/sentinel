@@ -79,6 +79,7 @@ fn pull() {
 
 fn sh(script: &str, timeout_secs: u64) -> StepCommand {
     StepCommand {
+        script: None,
         argv: vec!["/bin/sh".into(), "-e".into(), "-c".into(), script.into()],
         env: vec![("STEP".into(), "step-env".into())],
         values: Vec::new(),
@@ -444,6 +445,7 @@ fn a_program_that_does_not_exist_fails_like_a_command_and_the_guest_goes_on() {
     let workspace = tempfile::tempdir().unwrap();
     let (_, vm) = start(root.path(), &setup, workspace.path(), &[]);
     let missing = StepCommand {
+        script: None,
         argv: vec!["/no/such/program".into()],
         ..sh("", 60)
     };
@@ -988,7 +990,7 @@ fn a_cancel_to_an_unresponsive_guest_still_has_the_vm_gone_within_two_seconds() 
         .into_iter()
         .filter(|pid| {
             fs::read_to_string(format!("/proc/{pid}/comm"))
-                .map(|comm| comm.trim() == "firecracker")
+                .map(|comm| comm.trim() == "vmm")
                 .unwrap_or(false)
         })
         .collect();

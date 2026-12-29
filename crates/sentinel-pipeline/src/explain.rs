@@ -383,7 +383,7 @@ impl Explanation {
                     .iter()
                     .map(|&i| p.jobs[i as usize].name.clone())
                     .collect(),
-                image: s.image.clone(),
+                image: crate::schema::shown_image(&s.image).to_owned(),
                 image_pinned: pinned,
                 condition: s.condition.as_ref().map(ToString::to_string),
                 paths: s.paths.clone(),

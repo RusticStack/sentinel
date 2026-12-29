@@ -67,6 +67,7 @@ fn setup() -> Option<Arc<Setup>> {
 /// The worker's runtime for this run: microVMs as the default executor, or `None` for the container default.
 pub fn runtime() -> Option<Runtime> {
     Some(Runtime {
+        windows: None,
         default: Some(Isolation::Microvm),
         microvm: Some(setup()?),
         overlays: false,

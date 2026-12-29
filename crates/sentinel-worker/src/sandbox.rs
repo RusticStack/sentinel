@@ -142,8 +142,8 @@ impl Sandbox {
 
     /// Watches the attempt's workspace and its job `/tmp` together against `limit` bytes while its steps run, when
     /// the sandbox has no size bound of its own. A container's workspace and `/tmp` are bind mounts that rootless
-    /// Podman cannot bound, so the guard measures them ([`crate::quota`]); a microVM's disk is a scratch image of
-    /// exactly the declared size.
+    /// Podman cannot bound, so the guard measures them ([`crate::quota`]); a Linux microVM's disk is a scratch image
+    /// of exactly the declared size.
     pub fn guard_storage(&self, workspace: &Path, limit: u64) -> Option<crate::quota::Guard> {
         self.guard_storage_with(workspace, limit, None)
     }
@@ -161,8 +161,13 @@ impl Sandbox {
                 let paths = storage_of(workspace, outputs);
                 Some(crate::quota::Guard::start(paths, limit, c.stopper()))
             }
-            Sandbox::Vm(_) => None,
+            Sandbox::Vm(vm) => vm.guard_storage(limit),
         }
+    }
+
+    /// Whether the steps run on Windows.
+    pub fn is_windows(&self) -> bool {
+        matches!(self, Sandbox::Vm(vm) if vm.is_windows())
     }
 
     pub fn attempt(&self) -> AttemptId {

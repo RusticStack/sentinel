@@ -154,6 +154,7 @@ impl Plan {
     /// Runs the entry point to its end, with a watcher that stops the guest's processes on a cancel.
     fn listen(&self, vm: &Vm, cancel: &AtomicBool) -> Result<Exit> {
         let command = StepCommand {
+            script: None,
             argv: vec![START.to_owned()],
             env: self.environment(),
             values: Vec::new(),

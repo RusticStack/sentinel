@@ -44,7 +44,7 @@ use std::{
 };
 
 use sentinel_core::{AttemptId, WorkerId};
-use sentinel_pipeline::run::StepCommand;
+use sentinel_pipeline::run::{SCRIPT_DIR, StepCommand};
 use sentinel_protocol::{
     agent::{self, Reply, Request},
     archive,
@@ -1500,6 +1500,7 @@ struct Writable {
 /// A running job VM; the counterpart of [`crate::podman::Container`].
 pub struct Vm {
     attempt: AttemptId,
+    system: System,
     dir: PathBuf,
     /// The systemd scope the VM runs in (`unit_name`), stopped on destroy.
     unit: String,
@@ -2111,6 +2112,7 @@ impl Vm {
         report.ready_ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let mut vm = Vm {
             attempt,
+            system: shape.system,
             dir: dir.to_path_buf(),
             unit,
             guest: guest.record,
@@ -2282,6 +2284,11 @@ impl Vm {
                 Some(slot) => slot.1 = v.clone(),
                 None => env.push((k.clone(), v.clone())),
             }
+        }
+        if let Some((name, script)) = &step.script {
+            self.client.put(&guest_path(SCRIPT_DIR), |packer| {
+                packer.append_bytes(Path::new(name), script.as_bytes(), 0o644)
+            })?;
         }
         let workdir = match &step.workdir {
             Some(dir) => format!("{WORKSPACE_MOUNT}/{dir}"),
@@ -2561,6 +2568,24 @@ impl Vm {
 
     pub fn destroy(self) -> Result<()> {
         self.remove()
+    }
+
+    pub fn is_windows(&self) -> bool {
+        self.system == System::Windows
+    }
+
+    /// Ends the machine once its disk holds more than `limit` bytes of its own. A Linux guest's has that size; a Windows
+    /// guest's is as large as the image's, whose free space is no promise of the host's.
+    pub fn guard_storage(&self, limit: u64) -> Option<crate::quota::Guard> {
+        if !self.is_windows() {
+            return None;
+        }
+        let unit = self.unit.clone();
+        Some(crate::quota::Guard::start(
+            vec![self.dir.clone()],
+            limit,
+            move || stop_unit(OsStr::new(SYSTEMCTL), &unit).is_ok(),
+        ))
     }
 
     /// Stops the machine; once is enough. What it ran from stays, so that files which cannot be removed are never

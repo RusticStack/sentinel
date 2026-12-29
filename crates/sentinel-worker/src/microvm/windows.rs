@@ -36,7 +36,6 @@ pub struct Windows {
     pub cloud_hypervisor: PathBuf,
     /// The UEFI firmware (`CLOUDHV.fd`).
     pub firmware: PathBuf,
-    pub agent: PathBuf,
     /// The image jobs get.
     pub image: String,
     /// Whether an evaluation may take jobs: only the operator can say that they are a trial.
@@ -80,6 +79,12 @@ fn is_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_digest(id: &str) -> bool {
+    id.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 impl Licence {
@@ -138,7 +143,11 @@ impl Image {
         Some(Image {
             name: name.to_owned(),
             disk,
-            id: value.get("id")?.as_str()?.to_owned(),
+            id: value
+                .get("id")?
+                .as_str()
+                .filter(|id| is_digest(id))?
+                .to_owned(),
             bytes: value.get("bytes")?.as_u64().filter(|bytes| *bytes > 0)?,
             licence: Licence::parse(value.get("licence")?)?,
         })
@@ -203,7 +212,8 @@ impl Windows {
         Setup {
             monitor: Monitor::CloudHypervisor(self.cloud_hypervisor.clone()),
             kernel: self.firmware.clone(),
-            agent: self.agent.clone(),
+            // Its Linux build is the way to the one in the machine.
+            agent: crate::step_agent::program().to_owned(),
             snapshots: true,
             guard: self.guard.clone(),
         }
@@ -298,7 +308,7 @@ mod tests {
         Image {
             name: "server".into(),
             disk,
-            id: "one".into(),
+            id: format!("sha256:{}", "a".repeat(64)),
             bytes: 4096,
             licence,
         }

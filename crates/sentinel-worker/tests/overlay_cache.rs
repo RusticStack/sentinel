@@ -125,6 +125,7 @@ impl Bench {
         )
         .unwrap();
         let step = StepCommand {
+            script: None,
             argv: vec!["/bin/sh".into(), "-ec".into(), script.into()],
             env: Vec::new(),
             values: Vec::new(),

@@ -487,6 +487,42 @@ pub enum Shell {
     #[default]
     Sh = 0,
     Bash = 1,
+    /// Windows PowerShell, which every Windows has.
+    Powershell = 2,
+    /// PowerShell 7 and newer.
+    Pwsh = 3,
+}
+
+/// What a Windows job's `image` holds. Its machine is started from what the worker's operator built, which no registry has;
+/// pinned already, so nobody asks one.
+pub const WINDOWS_IMAGE: &str =
+    "windows@sha256:0000000000000000000000000000000000000000000000000000000000000000";
+
+/// A job's `image` for people.
+pub fn shown_image(image: &str) -> &str {
+    if image == WINDOWS_IMAGE {
+        "windows"
+    } else {
+        image
+    }
+}
+
+/// The shell a step or a finalizer names, or its system's own.
+fn shell(path: &str, node: Option<&Node>, os: Option<Os>) -> Result<Shell> {
+    let windows = os == Some(Os::Windows);
+    let stated = node.map(|n| expect_str(path, n, 16)).transpose()?;
+    let expected = if windows {
+        "expected powershell, pwsh or bash: this job runs on Windows"
+    } else {
+        "expected sh or bash"
+    };
+    Ok(match (stated, windows) {
+        (None, false) | (Some("sh"), false) => Shell::Sh,
+        (None, true) | (Some("powershell"), true) => Shell::Powershell,
+        (Some("pwsh"), true) => Shell::Pwsh,
+        (Some("bash"), _) => Shell::Bash,
+        _ => return Err(err(path, SchemaErrorKind::Invalid(expected.into()))),
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1280,7 +1316,13 @@ fn resources(path: &str, node: Option<&Node>, policy: &ResourcePolicy) -> Result
     Ok(r)
 }
 
-fn step(path: &str, node: &Node, inputs: &Inputs, matrix: &[MatrixAxis]) -> Result<Step> {
+fn step(
+    path: &str,
+    node: &Node,
+    inputs: &Inputs,
+    matrix: &[MatrixAxis],
+    os: Option<Os>,
+) -> Result<Step> {
     let mut map = Map::new(path, node)?;
     let id = map
         .take("id")
@@ -1296,19 +1338,7 @@ fn step(path: &str, node: &Node, inputs: &Inputs, matrix: &[MatrixAxis]) -> Resu
         Some(n) => Some(condition(&map.child("if"), n, inputs, matrix)?),
         None => None,
     };
-    let shell = match map.take("shell") {
-        None => Shell::Sh,
-        Some(n) => match expect_str(&map.child("shell"), n, 8)? {
-            "sh" => Shell::Sh,
-            "bash" => Shell::Bash,
-            _ => {
-                return Err(err(
-                    &map.child("shell"),
-                    SchemaErrorKind::Invalid("expected sh or bash".into()),
-                ));
-            }
-        },
-    };
+    let shell = shell(&map.child("shell"), map.take("shell"), os)?;
     let env = match map.take("env") {
         Some(n) => env(&map.child("env"), n, inputs, matrix)?,
         None => Vec::new(),
@@ -1534,7 +1564,13 @@ no dash at either end, not localhost or sentinel"
 
 /// The finalizer a job states: `run` and nothing the verdict could come from. It takes no outputs, no secrets and
 /// no `if`: what it does is an annotation, so it declares nothing a later step or job could read.
-fn finalize(path: &str, node: &Node, inputs: &Inputs, matrix: &[MatrixAxis]) -> Result<Finalize> {
+fn finalize(
+    path: &str,
+    node: &Node,
+    inputs: &Inputs,
+    matrix: &[MatrixAxis],
+    os: Option<Os>,
+) -> Result<Finalize> {
     let mut map = Map::new(path, node)?;
     let run_path = map.child("run");
     let run = map
@@ -1542,19 +1578,7 @@ fn finalize(path: &str, node: &Node, inputs: &Inputs, matrix: &[MatrixAxis]) -> 
         .ok_or_else(|| err(&run_path, SchemaErrorKind::Missing))
         .and_then(|n| expect_str(&run_path, n, MAX_RUN_BYTES))?
         .to_owned();
-    let shell = match map.take("shell") {
-        None => Shell::Sh,
-        Some(n) => match expect_str(&map.child("shell"), n, 8)? {
-            "sh" => Shell::Sh,
-            "bash" => Shell::Bash,
-            _ => {
-                return Err(err(
-                    &map.child("shell"),
-                    SchemaErrorKind::Invalid("expected sh or bash".into()),
-                ));
-            }
-        },
-    };
+    let shell = shell(&map.child("shell"), map.take("shell"), os)?;
     let env = match map.take("env") {
         Some(n) => env(&map.child("env"), n, inputs, matrix)?,
         None => Vec::new(),
@@ -2412,7 +2436,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
         Some(n) => matrix(&map.child("matrix"), n)?,
     };
     let axes = matrix.values();
-    let image = image(&map.child("image"), map.take("image"))?;
+    let stated_image = map.take("image");
     let needs = match map.take("needs") {
         None => Vec::new(),
         Some(n) => {
@@ -2433,6 +2457,20 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
     let mut runs_on = match map.take("runs_on") {
         None => RunsOn::default(),
         Some(n) => runs_on(&map.child("runs_on"), n)?,
+    };
+    let image_path = map.child("image");
+    let image = match stated_image {
+        Some(_) if runs_on.os == Some(Os::Windows) => {
+            return Err(err(
+                &image_path,
+                SchemaErrorKind::Invalid(
+                    "a Windows job names no image: it runs in the one its worker's operator built, and `runs_on.labels` choose between workers"
+                        .into(),
+                ),
+            ));
+        }
+        None if runs_on.os == Some(Os::Windows) => WINDOWS_IMAGE.to_owned(),
+        stated => image(&image_path, stated)?,
     };
     let resources = resources(&map.child("resources"), map.take("resources"), policy)?;
     let timeout_secs = match map.take("timeout") {
@@ -2463,7 +2501,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
         .and_then(|n| expect_seq(&steps_path, n, MAX_STEPS_PER_JOB))?
         .iter()
         .enumerate()
-        .map(|(i, n)| step(&format!("{steps_path}[{i}]"), n, inputs, &axes))
+        .map(|(i, n)| step(&format!("{steps_path}[{i}]"), n, inputs, &axes, runs_on.os))
         .collect::<Result<Vec<_>>>()?;
     let cache = match map.take("cache") {
         None => Vec::new(),
@@ -2657,7 +2695,13 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
     };
     let finalize = match map.take("finalize") {
         None => None,
-        Some(n) => Some(finalize(&map.child("finalize"), n, inputs, &axes)?),
+        Some(n) => Some(finalize(
+            &map.child("finalize"),
+            n,
+            inputs,
+            &axes,
+            runs_on.os,
+        )?),
     };
     let handoff = match map.take("handoff") {
         None => Vec::new(),
@@ -2723,6 +2767,29 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
             Some(declared)
         }
     };
+    if runs_on.os == Some(Os::Windows) {
+        let without = |name: &str, why: &str| {
+            Err(err(&map.child(name), SchemaErrorKind::Invalid(why.into())))
+        };
+        if reuse.is_some() {
+            return without(
+                "reuse",
+                "a Windows job cannot reuse an earlier result: remove `reuse`",
+            );
+        }
+        if registry_auth.is_some() {
+            return without(
+                "registry_auth",
+                "a Windows job has no image from a registry",
+            );
+        }
+        if steps.iter().any(|step| !step.secret_files.is_empty()) {
+            return without(
+                "steps",
+                "a Windows job gets its secrets as variables only: use `secrets` instead of `secret_files`",
+            );
+        }
+    }
     map.finish()?;
     Ok(DeclaredJob {
         job: Job {
@@ -3662,8 +3729,13 @@ mod tests {
     #[test]
     fn runs_on_os_and_isolation_parse_and_must_agree() {
         let doc = |runs_on: &str| {
+            let image = if runs_on.contains("windows") {
+                ""
+            } else {
+                "    image: busybox\n"
+            };
             format!(
-                "schema: 1\non: [push]\njobs:\n  a:\n    image: busybox\n    runs_on: {runs_on}\n    steps:\n      - id: s\n        run: echo\n"
+                "schema: 1\non: [push]\njobs:\n  a:\n{image}    runs_on: {runs_on}\n    steps:\n      - id: s\n        run: echo\n"
             )
         };
         let runs_on =
@@ -3688,6 +3760,59 @@ mod tests {
         ] {
             assert!(runs_on(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_windows_job_has_its_own_shells_and_no_image() {
+        let compile = |job: &str, step: &str| {
+            crate::compile_str(&format!(
+                "schema: 1\non: [push]\njobs:\n  a:\n    runs_on: {{os: windows}}\n{job}    steps:\n      - id: s\n        run: echo\n{step}"
+            ))
+            .map(|p| p.jobs[0].spec.clone())
+            .map_err(|e| e.to_string())
+        };
+        let plain = compile("", "").unwrap();
+        assert_eq!(plain.steps[0].shell, Shell::Powershell);
+        assert_eq!(shown_image(&plain.image), "windows");
+        assert_eq!(shown_image("rust:1"), "rust:1");
+        assert!(
+            crate::run::ImageRef::parse(&plain.image)
+                .unwrap()
+                .is_pinned()
+        );
+        for (name, shell) in [
+            ("powershell", Shell::Powershell),
+            ("pwsh", Shell::Pwsh),
+            ("bash", Shell::Bash),
+        ] {
+            let job = compile("", &format!("        shell: {name}\n")).unwrap();
+            assert_eq!(job.steps[0].shell, shell);
+        }
+        let finalizer = compile("    finalize: {run: echo}\n", "").unwrap();
+        assert_eq!(finalizer.finalize.unwrap().shell, Shell::Powershell);
+        for (job, step, says) in [
+            ("    image: busybox\n", "", "names no image"),
+            ("", "        shell: sh\n", "powershell"),
+            ("", "        shell: cmd\n", "powershell"),
+            ("    docker: true\n", "", "Docker"),
+            ("    reuse: {inputs: [a], paths: [b]}\n", "", "reuse"),
+            ("    secrets: [T]\n    registry_auth: T\n", "", "registry"),
+            (
+                "    secrets: [T]\n",
+                "        secret_files: {T: t}\n",
+                "variables only",
+            ),
+            (
+                "    env: {Path: '${{ event.ref }}'}\n",
+                "",
+                "takes no value",
+            ),
+        ] {
+            let why = compile(job, step).unwrap_err();
+            assert!(why.contains(says), "{job}{step}: {why}");
+        }
+        let linux = "schema: 1\non: [push]\njobs:\n  a:\n    image: busybox\n    steps:\n      - id: s\n        run: echo\n        shell: pwsh\n";
+        assert!(crate::compile_str(linux).is_err());
     }
 
     #[test]

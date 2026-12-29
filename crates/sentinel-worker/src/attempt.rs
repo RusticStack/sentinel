@@ -34,6 +34,8 @@ mod output_exchange;
 use output_exchange::{OutputDirectory, OutputExchange};
 #[path = "attempt/step_summaries.rs"]
 mod step_summaries;
+#[cfg(target_os = "linux")]
+mod windows;
 use step_summaries::SummaryDirectory;
 
 use crate::{
@@ -101,6 +103,8 @@ pub type Hold = Arc<dyn Fn(std::time::Duration) -> bool + Send + Sync>;
 pub struct Runtime {
     pub default: Option<Isolation>,
     pub microvm: Option<Arc<microvm::Setup>>,
+    /// The Windows machines this worker starts; whether their image takes jobs is asked for each.
+    pub windows: Option<Arc<microvm::windows::Windows>>,
     /// Whether containers here can be shown a sealed cache through an overlay ([`podman::mounts_overlays`]). The host can then
     /// also keep what a microVM changed as the upper layer of one.
     pub overlays: bool,
@@ -112,9 +116,15 @@ impl Runtime {
     pub fn for_job(&self, runs_on: &sentinel_pipeline::schema::RunsOn) -> Result<Isolation> {
         use sentinel_pipeline::schema::{Isolation as Stated, Os};
         if runs_on.os == Some(Os::Windows) {
-            return Err(Error::Preparation(
-                "this worker has no Windows machines".into(),
-            ));
+            return match runs_on.isolation {
+                Some(Stated::Native) => Err(Error::Preparation(
+                    "this worker runs no Windows job without isolation".into(),
+                )),
+                _ if self.windows.is_none() => Err(Error::Preparation(
+                    "this worker has no Windows machines".into(),
+                )),
+                _ => Ok(Isolation::Microvm),
+            };
         }
         match runs_on.isolation {
             Some(Stated::Microvm) => Ok(Isolation::Microvm),
@@ -996,6 +1006,18 @@ fn prepare(
     let resources = compiled.spec.resources;
     let timeout_secs = compiled.spec.timeout_secs;
     let isolation = job.runtime.for_job(&compiled.spec.runs_on)?;
+    let windows = match compiled.spec.runs_on.os {
+        Some(sentinel_pipeline::schema::Os::Windows) => job.runtime.windows.clone(),
+        _ => None,
+    };
+    let image = match &windows {
+        // Its caches belong to this very image, as those of a container do to its digest.
+        Some(windows) => {
+            let found = windows.check(root, sentinel_core::UnixMillis::now());
+            found.map_err(Error::Preparation)?.id
+        }
+        None => image,
+    };
     let docker = compiled.spec.docker;
     let workspace = Workspace::create(root, job.attempt)?;
     let secret_directory = if job.secret_bundle.is_empty() {
@@ -1193,18 +1215,24 @@ fn prepare(
         let waits = || {
             output.write(0, Stream::Stderr, b"Waiting: this worker is preparing an image, and starts no container until it is done.\n");
         };
-        // Looking for the image has to wait as well, and a pull may take as long as it likes.
-        drop(podman::turn(&job.store, cancel, &waits)?);
+        if windows.is_none() {
+            // Looking for the image has to wait as well, and a pull may take as long as it likes.
+            drop(podman::turn(&job.store, cancel, &waits)?);
+        }
         let started = Instant::now();
-        let pulled = job.images.pull_for_tenant(
-            &image,
-            *job.context.tenant.as_bytes(),
-            credential,
-            &authfile,
-            &job.store,
-            podman::IMAGE_PULL_TIMEOUT,
-            cancel,
-        );
+        let pulled = if windows.is_some() {
+            Ok(true)
+        } else {
+            job.images.pull_for_tenant(
+                &image,
+                *job.context.tenant.as_bytes(),
+                credential,
+                &authfile,
+                &job.store,
+                podman::IMAGE_PULL_TIMEOUT,
+                cancel,
+            )
+        };
         let services_pulled = match &services {
             Some((services, _)) if has_registry_auth => services.pulled(cancel),
             _ => Ok(()),
@@ -1213,7 +1241,9 @@ fn prepare(
             wipe_file(&authfile);
             let _ = fs::remove_file(&authfile);
         }
-        if let Ok(present) = &pulled {
+        if windows.is_none()
+            && let Ok(present) = &pulled
+        {
             summary.image_pull_ns = ns(started);
             summary.image_present = Some(*present);
         }
@@ -1229,14 +1259,7 @@ fn prepare(
                 "services run beside a job in a container only".into(),
             ));
         }
-        let platform = sentinel_cache::Platform {
-            os: sentinel_cache::Os::Linux,
-            arch: if cfg!(target_arch = "aarch64") {
-                Arch::Aarch64
-            } else {
-                Arch::X86_64
-            },
-        };
+        let platform = platform_of(&job.spec, job.job_index);
         // The result decision comes before a cache is restored or a container exists: a served result runs
         // nothing at all, and the job's own caches have nothing to feed it.
         match crate::reuse::prepare(root, job, workspace.path(), &image, isolation, platform)? {
@@ -1282,7 +1305,8 @@ fn prepare(
                 sentinel_protocol::secrets::TargetKind::RegistryAuth => {}
             }
         }
-        if files || env {
+        // A Windows machine gets them as variables, step by step.
+        if (files || env) && windows.is_none() {
             let directory = secret_directory
                 .as_ref()
                 .ok_or_else(|| Error::Preparation("secret directory".into()))?;
@@ -1351,6 +1375,24 @@ fn prepare(
                 pod,
                 cancel,
             )?),
+            Isolation::Microvm if let Some(windows) = &windows => {
+                let vm = microvm::windows::start(
+                    root,
+                    windows,
+                    job.attempt,
+                    limits,
+                    workspace.path(),
+                    &mounts,
+                    job.network,
+                    cancel,
+                )?;
+                summary.guest_image = Some(vm.guest_image().clone());
+                if let Some(checkout) = &mut checkout {
+                    checkout.recheck(workspace.path());
+                    vm.note_sources()?;
+                }
+                Sandbox::Vm(Box::new(vm))
+            }
             Isolation::Microvm => {
                 let setup = job.runtime.microvm.as_deref().ok_or_else(|| {
                     Error::Preparation("this worker has no microVM executor".into())
@@ -1487,6 +1529,26 @@ fn join_checkout(co: &mut Option<CheckoutThread>, summary: &mut AttemptSummary) 
     Ok(())
 }
 
+/// The machine a job's caches are for.
+fn platform_of(spec: &RunSpec, job: usize) -> sentinel_cache::Platform {
+    let os = spec
+        .pipeline
+        .jobs
+        .get(job)
+        .and_then(|job| job.spec.runs_on.os);
+    sentinel_cache::Platform {
+        os: match os {
+            Some(sentinel_pipeline::schema::Os::Windows) => sentinel_cache::Os::Windows,
+            _ => sentinel_cache::Os::Linux,
+        },
+        arch: if cfg!(target_arch = "aarch64") {
+            Arch::Aarch64
+        } else {
+            Arch::X86_64
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn restore_caches(
     root: &Path,
@@ -1529,14 +1591,7 @@ fn restore_caches(
         overlay: overlay.as_deref(),
     };
     let tenant = job.context.tenant;
-    let platform = sentinel_cache::Platform {
-        os: sentinel_cache::Os::Linux,
-        arch: if cfg!(target_arch = "aarch64") {
-            Arch::Aarch64
-        } else {
-            Arch::X86_64
-        },
-    };
+    let platform = platform_of(&job.spec, job.job_index);
     let toolchain = sentinel_cache::Scope::toolchain_digest(image.as_bytes());
     let owner = job.attempt.to_string();
     let began = Instant::now();
@@ -1693,21 +1748,30 @@ fn execute(
         .collect();
     // What this job's own steps wrote, by the name they declared.
     let mut own: Vec<(String, String)> = Vec::new();
+    let windows = container.is_windows();
+    let at = |path: &str| {
+        if windows {
+            windows::place(path)
+        } else {
+            path.to_owned()
+        }
+    };
     let mut extra = vec![
         ("SENTINEL_RUN".to_owned(), job.context.run.to_string()),
         ("SENTINEL_JOB".to_owned(), job.context.job.to_string()),
         ("SENTINEL_ATTEMPT".to_owned(), job.attempt.to_string()),
         ("SENTINEL_SHA".to_owned(), job.spec.source.sha.clone()),
-        (
-            "SENTINEL_WORKSPACE".to_owned(),
-            podman::WORKSPACE_MOUNT.to_owned(),
-        ),
+        ("SENTINEL_WORKSPACE".to_owned(), at(podman::WORKSPACE_MOUNT)),
         ("CI".to_owned(), "true".to_owned()),
     ];
     if exchange.is_some() {
         extra.push((
             crate::outputs::FILE_VAR.to_owned(),
-            format!("{}/{}", crate::outputs::MOUNT, crate::outputs::FILE),
+            at(&format!(
+                "{}/{}",
+                crate::outputs::MOUNT,
+                crate::outputs::FILE
+            )),
         ));
     }
     // The last one, because every step gets its own value and the finalizer none.
@@ -1846,7 +1910,7 @@ fn execute(
         // The values the step reads and the file it writes are put in place before it starts, so a step never sees
         // what a step that has not run wrote.
         if let Some(exchange) = exchange
-            && let Err(e) = exchange.prepare(container, &sourced)
+            && let Err(e) = exchange.prepare(container, if windows { &[] } else { &sourced })
         {
             summary.steps.push(record);
             course.fail((
@@ -1861,7 +1925,25 @@ fn execute(
         command.timeout_secs = command.timeout_secs.min(remaining);
         let started = Instant::now();
         let secret_step = !command.secrets.is_empty() || !command.secret_files.is_empty();
+        let mut given = Vec::new();
         let step_secrets = if !secret_step && token.is_none() {
+            None
+        } else if windows {
+            let secrets = match secret_step {
+                true => container.clear_strays().map(|_| ()),
+                false => Ok(()),
+            };
+            let secrets = secrets.and_then(|()| {
+                windows::secrets(&job.secret_bundle, index, token.as_ref(), &command)
+            });
+            match secrets {
+                Ok(secrets) => given = secrets,
+                Err(e) => {
+                    summary.steps.push(record);
+                    course.fail((FailureClass::Preparation, format!("step {index}: {e}")));
+                    continue;
+                }
+            }
             None
         } else {
             let Some(directory) = secret_directory else {
@@ -1908,7 +1990,7 @@ fn execute(
             }
         };
         let secret_env = step_secrets.as_ref().is_some_and(|s| s.env_file.is_some());
-        let values = exchange.is_some() && !sourced.is_empty();
+        let values = exchange.is_some() && !sourced.is_empty() && !windows;
         if secret_env || values {
             command.argv = wrap_with_env(
                 std::mem::take(&mut command.argv),
@@ -1922,9 +2004,21 @@ fn execute(
             Arc::new(move |stream, bytes: &[u8]| output.write(step_index, stream, bytes))
         };
         if let Some((_, file)) = extra.last_mut() {
-            *file = format!("{}/{}", step_summary::MOUNT, step_summary::file(index));
+            *file = at(&format!(
+                "{}/{}",
+                step_summary::MOUNT,
+                step_summary::file(index)
+            ));
         }
-        let exec = container.exec_streaming(&command, &extra, Some(output_sink));
+        let with_given;
+        let extra = if windows {
+            given.extend(sourced);
+            with_given = windows::variables(&mut command, &extra, given);
+            &with_given
+        } else {
+            &extra
+        };
+        let exec = container.exec_streaming(&command, extra, Some(output_sink));
         ran.store(true, Ordering::Release);
         let cleared = if secret_step
             && exec.as_ref().is_ok_and(|exit| !exit.timed_out)
@@ -2162,6 +2256,10 @@ fn execute(
         |command| {
             let values = render_variables(&command.values, &context)
                 .map_err(|e| Error::Preparation(e.to_string()))?;
+            if windows {
+                let extra = windows::variables(command, &extra, values);
+                return container.exec(command, &extra);
+            }
             if let Some(exchange) = exchange
                 && !values.is_empty()
             {

@@ -129,6 +129,8 @@ const fn shell_code(shell: Shell) -> u8 {
     match shell {
         Shell::Sh => b's',
         Shell::Bash => b'b',
+        Shell::Powershell => b'w',
+        Shell::Pwsh => b'p',
     }
 }
 
