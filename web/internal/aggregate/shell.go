@@ -47,7 +47,7 @@ func (r *reader) standing(a asked) (out standing) {
 		}
 	}
 	ask("repositories", func() {
-		out.Repositories = new(part[repositories](r, a.narrow(fmt.Sprintf("/api/v1/repositories/summary?limit=%d", inSidebar))))
+		out.Repositories = new(part[repositories](r, a.narrow(fmt.Sprintf("/api/v1/repositories/summary?brief=true&limit=%d", inSidebar))))
 	})
 	// A number that leaves out an organization would be a wrong one.
 	whole := len(a.organizations) > 0 && a.fault() == nil

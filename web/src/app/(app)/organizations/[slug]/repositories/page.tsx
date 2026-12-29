@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
-import type { RepositoriesSummary } from "@/api/types";
+import { cache } from "react";
+import type { RepositoriesBrief } from "@/api/types";
 import { Problem } from "@/components/page/load";
 import { Refresh } from "@/components/shell/changes";
 import { TableSkeleton } from "@/components/table/skeleton";
@@ -18,6 +19,8 @@ export const metadata: Metadata = { title: "Repositories" };
 
 export default async function RepositoriesPage({ params, searchParams }: PageProps<"/organizations/[slug]/repositories">) {
   const [{ slug }, { show }] = await Promise.all([params, searchParams]);
+  // The longest read of the page begins before the frame's.
+  void summaryOf(slug);
   const { admin } = await standing(slug);
   return (
     <OrganizationPage
@@ -39,6 +42,8 @@ export default async function RepositoriesPage({ params, searchParams }: PagePro
   );
 }
 
+const summaryOf = cache((slug: string) => readAll(`/api/v1/repositories/summary?brief=true&tenant=${encodeURIComponent(slug)}`, ({ repositories }: RepositoriesBrief) => repositories, 500));
+
 async function RepositoryFacts({ slug, admin }: { slug: string; admin: boolean }) {
   const [{ repositories, complete, fault }, sync] = await Promise.all([repositoriesOf(slug), syncOf(slug)]);
   if (fault && !repositories.length) return null;
@@ -55,7 +60,7 @@ async function RepositoryFacts({ slug, admin }: { slug: string; admin: boolean }
 
 async function RepositoryList({ slug, admin, waiting }: { slug: string; admin: boolean; waiting: boolean }) {
   const at = Date.now();
-  const [{ repositories, fault }, summary, sync] = await Promise.all([repositoriesOf(slug), readAll(`/api/v1/repositories/summary?tenant=${encodeURIComponent(slug)}`, ({ repositories }: RepositoriesSummary) => repositories), syncOf(slug)]);
+  const [{ repositories, fault }, summary, sync] = await Promise.all([repositoriesOf(slug), summaryOf(slug), syncOf(slug)]);
   const known = new Map(summary.ok ? summary.value.map((each) => [each.repository.name, each]) : []);
   const rows = repositories.map(({ id, name }): RepositoryRow => {
     const of = known.get(name);

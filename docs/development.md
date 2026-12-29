@@ -121,6 +121,14 @@ scripts/verify/on-host.sh NAME '
 
 There is no Chromium for Linux on arm64 that they could use.
 
+How somebody new comes in, with a mailbox in the place of the mail service: invited by address, an account, the confirmed address, a second factor, and then only what they were given (`web/test/newcomer.ts`):
+
+```sh
+scripts/verify/on-host.sh NAME '
+  pnpm -C web install --frozen-lockfile && pnpm -C web build
+  cargo test --locked --all-features -p sentinel-api --test web_browser -- --ignored --nocapture somebody_new'
+```
+
 How soon a page shows its first run, or the first line of a log, with 300 repositories and 30,000 runs behind it (`SENTINEL_SPEED_REPOS`, `SENTINEL_SPEED_RUNS`), in the built interface and a release build of the controller. It also times the reads behind the pages, and then walks through what somebody with that many repositories does, `web/test/many.ts`:
 
 ```sh
