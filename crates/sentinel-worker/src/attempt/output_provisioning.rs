@@ -82,12 +82,11 @@ fn job(text: &str, outputs: Vec<(String, String, String)>) -> Job {
             job: JobId::new(),
             job_name: "build".into(),
             sha: SHA.into(),
-            event: sentinel_link::session::EventContext {
+            event: sentinel_pipeline::EventValues {
                 name: "push".into(),
                 ref_name: "refs/heads/main".into(),
-                base_ref: None,
-                pr_number: None,
                 key: "push:refs/heads/main".into(),
+                ..Default::default()
             },
             cancelled: false,
             needs: Vec::new(),
@@ -96,6 +95,7 @@ fn job(text: &str, outputs: Vec<(String, String, String)>) -> Job {
             outputs,
             checkouts: Vec::new(),
             reuse_fresh: false,
+            storage: Default::default(),
         },
         secret_bundle: sentinel_protocol::secrets::DeliveryBundle::empty(),
         images: Images::with_download(|_, _, _, _, _| Ok(false)),
@@ -180,7 +180,7 @@ fn a_later_step_reads_what_an_earlier_step_declared() {
     assert_eq!(own, vec![("version".to_owned(), "1.4.0".to_owned())]);
 
     // The second step sees it exported, and the wrapper cannot be spoofed by the pipeline's own environment.
-    dir.prepare(&[(outputs::env_name(None, "version"), own[0].1.clone())])
+    dir.prepare(&[(outputs::env_name(None, "version"), Some(own[0].1.clone()))])
         .unwrap();
     let seen = temp.path().join("seen");
     let mut second = job.spec.step_command(0, 1).unwrap();
@@ -248,11 +248,11 @@ fn a_dependency_output_reaches_a_step_of_the_job_that_needs_it() {
         vec![("build".to_owned(), "version".to_owned(), "2.0.0".to_owned())],
     );
     let (_temp, dir) = output_dir(job.attempt);
-    let values: Vec<(String, String)> = job
+    let values: Vec<(String, Option<String>)> = job
         .context
         .outputs
         .iter()
-        .map(|(from, name, value)| (outputs::env_name(Some(from), name), value.clone()))
+        .map(|(from, name, value)| (outputs::env_name(Some(from), name), Some(value.clone())))
         .collect();
     dir.prepare(&values).unwrap();
     let seen = _temp.path().join("seen");

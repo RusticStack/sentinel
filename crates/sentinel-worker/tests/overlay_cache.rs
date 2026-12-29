@@ -113,12 +113,21 @@ impl Bench {
         };
         let (worker, store, network) = (WorkerId::new(), Store::Shared, Network::None);
         let container = Container::start(
-            worker, attempt, IMAGE, limits, &ws, &mounts, &store, network,
+            self.dir.path(),
+            worker,
+            attempt,
+            IMAGE,
+            limits,
+            &ws,
+            &mounts,
+            &store,
+            network,
         )
         .unwrap();
         let step = StepCommand {
             argv: vec!["/bin/sh".into(), "-ec".into(), script.into()],
             env: Vec::new(),
+            values: Vec::new(),
             secrets: Vec::new(),
             secret_files: Vec::new(),
             workdir: None,

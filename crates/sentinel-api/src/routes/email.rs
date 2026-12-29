@@ -442,6 +442,7 @@ fn invite(state: &State, request: &mut Request, slug: &str) -> Route {
     });
     if !invited.queued {
         value["token"] = Value::String(token::format(&invited.invitation.secret));
+        value["sign_in_code"] = json!(invited.sign_in_code);
     }
     Ok(Reply::Json(201, value, Vec::new()))
 }

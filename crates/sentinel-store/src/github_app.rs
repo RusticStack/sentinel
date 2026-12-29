@@ -339,8 +339,8 @@ pub fn store(
         return Err(Error::InvalidInput("a second GitHub server"));
     }
     let inserted = tx.prepare_cached("INSERT INTO github_apps(id, tenant_id, web_url, api_url, app_id, slug, name, owner, owner_id, html_url,
-             client_id, sealed_key, sealed_client_secret, sealed_webhook_secret, created_by, created_ms)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
+             client_id, sealed_key, sealed_client_secret, sealed_webhook_secret, created_by, created_ms, sign_in_code)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
          WHERE NOT EXISTS(SELECT 1 FROM github_apps WHERE removed_ms IS NULL
              AND (tenant_id IS ?2 OR (app_id = ?5 AND api_url = ?4)))")?.execute(params![
             id.as_bytes(),
@@ -358,13 +358,41 @@ pub fn store(
             sealed.client_secret,
             sealed.webhook_secret,
             actor.as_ref().map(UserId::as_bytes),
-            now.0
+            now.0,
+            tenant.map(|_| sign_in_code()),
         ],
     )?;
     if inserted == 0 {
         return Err(Error::Conflict);
     }
     record(tx, Event::GithubAppCreated, app.app_id, &app.slug, actor)
+}
+
+/// 128 random bits.
+fn sign_in_code() -> String {
+    let mut code = String::with_capacity(Secret::TEXT_LEN);
+    Secret::generate().expose(&mut code);
+    code.truncate(32);
+    code
+}
+
+/// The page at which the people of the organization with this code sign in, from the root of the deployment.
+pub fn sign_in_path(code: &str) -> String {
+    format!("/login?organization={code}")
+}
+
+/// Gives the organization's own App another sign-in address. The one before answers from then on like one that never was.
+pub fn renew_sign_in(tx: &Transaction<'_>, tenant: TenantId, actor: Option<UserId>) -> Result<()> {
+    let app = owned(tx, Some(tenant))?.ok_or(Error::NotFound)?;
+    tx.prepare_cached("UPDATE github_apps SET sign_in_code = ?2 WHERE id = ?1")?
+        .execute(params![app.id.as_bytes(), sign_in_code()])?;
+    record(
+        tx,
+        Event::SignInAddressRenewed,
+        app.app_id,
+        &app.slug,
+        actor,
+    )
 }
 
 /// Replaces the credentials of a stored App, whose GitHub identity stays.
@@ -422,7 +450,7 @@ pub fn remove(
     .execute([id.as_bytes()])?;
     tx.prepare_cached(
         "UPDATE github_apps SET removed_ms = ?2, sealed_key = NULL, sealed_client_secret = NULL,
-             sealed_webhook_secret = NULL WHERE id = ?1",
+             sealed_webhook_secret = NULL, sign_in_code = NULL WHERE id = ?1",
     )?
     .execute(params![id.as_bytes(), now.0])?;
     record(
@@ -460,10 +488,13 @@ pub struct Facts {
     pub owner_id: u64,
     pub html_url: String,
     pub client_id: Option<String>,
+    /// The random part of the organization's sign-in address; a shared App has none. For its administrators alone.
+    pub sign_in_code: Option<String>,
 }
 
 const FACTS: &str =
-    "id, tenant_id, web_url, api_url, app_id, slug, name, owner, owner_id, html_url, client_id";
+    "id, tenant_id, web_url, api_url, app_id, slug, name, owner, owner_id, html_url, client_id,
+     sign_in_code";
 
 fn decode_facts(r: &rusqlite::Row<'_>) -> Result<Facts> {
     Ok(Facts {
@@ -481,6 +512,7 @@ fn decode_facts(r: &rusqlite::Row<'_>) -> Result<Facts> {
         owner_id: r.get::<_, i64>(8)? as u64,
         html_url: r.get(9)?,
         client_id: r.get(10)?,
+        sign_in_code: r.get(11)?,
     })
 }
 
@@ -513,14 +545,13 @@ pub fn for_tenant(conn: &Connection, tenant: TenantId) -> Result<Option<Facts>> 
     }
 }
 
-/// The App of the active organization that goes by `slug`. No such organization, a suspended one and one without an App
-/// are the same answer.
-pub fn of_organization(conn: &Connection, slug: &str) -> Result<Option<GithubAppId>> {
+/// The App of the active organization whose sign-in address holds `code`.
+pub fn at_sign_in(conn: &Connection, code: &str) -> Result<Option<GithubAppId>> {
     conn.prepare_cached(
-        "SELECT a.id FROM tenants t JOIN github_apps a ON a.tenant_id = t.id AND a.removed_ms IS NULL
-         WHERE t.slug = ?1 AND t.active = 1",
+        "SELECT a.id FROM github_apps a JOIN tenants t ON t.id = a.tenant_id AND t.active = 1
+         WHERE a.sign_in_code = ?1 AND a.removed_ms IS NULL",
     )?
-    .query_row([slug], |r| r.get(0))
+    .query_row([code], |r| r.get(0))
     .optional()?
     .map(|id| GithubAppId::from_bytes(id).map_err(|_| Error::Corrupt("github_apps.id")))
     .transpose()

@@ -28,7 +28,7 @@ import { RunMark, RunTime } from "@/features/feed/row";
 import { count, refName } from "@/lib/format";
 import type { Place } from "@/lib/nav";
 import { organizationHref, platformHref, workerHref } from "@/lib/places";
-import { runHref, runsHref } from "@/lib/routes";
+import { repositoryHref, runHref } from "@/lib/routes";
 import { toast } from "@/components/form/messages";
 
 const NEWEST = 7;
@@ -264,8 +264,8 @@ function Search({ onClose, places, tenant, slugs }: { onClose: () => void; place
             <>
               {loaded.repositories.length ? (
                 <CommandGroup heading="Repositories">
-                  {loaded.repositories.map(({ name, state }) => (
-                    <CommandItem key={name} value={runsHref({ repository: name })} label={name}>
+                  {loaded.repositories.map(({ id, name, state }) => (
+                    <CommandItem key={id} value={repositoryHref(id)} label={name}>
                       <Mark>{state ? <StateGlyph state={state} /> : <FolderGit2Icon />}</Mark>
                       <span className="min-w-0 flex-1 truncate">{name}</span>
                     </CommandItem>

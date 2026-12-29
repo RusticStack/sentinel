@@ -43,6 +43,7 @@ use sentinel_core::{
     AttemptId, Event, FailureClass, Fence, JobId, Outcome, RepoId, RunId, RunnerLeaseId, TenantId,
     UnixMillis, WorkerId,
 };
+use sentinel_pipeline::EventValues;
 use sentinel_protocol::{
     bytes::Borrowed,
     cache::Trust,
@@ -401,7 +402,7 @@ pub enum ServerMessage {
     NoSpec {
         attempt: [u8; 16],
     },
-    Context(WireContext),
+    Context(Box<WireContext>),
     /// Some of the outputs that belong to the context sent just before, by producing job and name: all of them need
     /// not fit one frame. They are plain text and public within the tenant, so nothing redacts them.
     ContextOutputs {
@@ -642,7 +643,7 @@ pub enum ArtifactOfferReply {
 }
 
 /// `trust` is never defaulted: an undecodable byte is a protocol error, not a guessed cache boundary.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct WireContext {
     pub attempt: [u8; 16],
     pub tenant: [u8; 16],
@@ -657,20 +658,17 @@ pub struct WireContext {
     /// The run asked for fresh execution of every reusable task.
     pub reuse_fresh: bool,
     pub needs: Vec<(String, u8)>,
-    pub event: String,
-    pub event_ref: String,
-    pub base_ref: Option<String>,
-    pub pr_number: Option<u64>,
-    pub event_key: String,
+    pub event: EventValues,
+    pub storage: [u8; 32],
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EventContext {
-    pub name: String,
-    pub ref_name: String,
-    pub base_ref: Option<String>,
-    pub pr_number: Option<u64>,
-    pub key: String,
+/// Without the storage key.
+impl std::fmt::Debug for WireContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WireContext")
+            .field("attempt", &self.attempt)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -687,7 +685,7 @@ pub struct JobContext {
     pub job: JobId,
     pub job_name: String,
     pub sha: String,
-    pub event: EventContext,
+    pub event: EventValues,
     pub cancelled: bool,
     pub needs: Vec<(String, Outcome)>,
     pub tenant: TenantId,
@@ -696,6 +694,8 @@ pub struct JobContext {
     pub outputs: Vec<(String, String, String)>,
     /// This run asked for fresh execution of every reusable task, so no sealed result may be served to it.
     pub reuse_fresh: bool,
+    /// Names what this worker keeps for the tenant. It never reaches the disk.
+    pub storage: sentinel_auth::storage::StorageKey,
 }
 
 /// A resolved revision as it travels: a full object id, so nothing else can be asked for by name.
@@ -788,11 +788,8 @@ impl JobContext {
                 .iter()
                 .map(|(name, outcome)| (name.clone(), outcome_code(*outcome)))
                 .collect(),
-            event: self.event.name.clone(),
-            event_ref: self.event.ref_name.clone(),
-            base_ref: self.event.base_ref.clone(),
-            pr_number: self.event.pr_number,
-            event_key: self.event.key.clone(),
+            event: self.event.clone(),
+            storage: self.storage.to_bytes(),
         }
     }
 
@@ -809,19 +806,14 @@ impl JobContext {
                 job: JobId::from_bytes(wire.job).map_err(|_| Error::Protocol("id"))?,
                 job_name: wire.job_name,
                 sha: wire.sha,
-                event: EventContext {
-                    name: wire.event,
-                    ref_name: wire.event_ref,
-                    base_ref: wire.base_ref,
-                    pr_number: wire.pr_number,
-                    key: wire.event_key,
-                },
+                event: wire.event,
                 cancelled: wire.cancelled,
                 needs: decode_needs(wire.needs)?,
                 tenant: TenantId::from_bytes(wire.tenant).map_err(|_| Error::Protocol("id"))?,
                 trust: Trust::from_u8(wire.trust).ok_or(Error::Protocol("trust"))?,
                 outputs: Vec::new(),
                 reuse_fresh: wire.reuse_fresh,
+                storage: sentinel_auth::storage::StorageKey::from_bytes(wire.storage),
             },
         ))
     }
@@ -865,7 +857,7 @@ fn decode_needs(wire: Vec<(String, u8)>) -> Result<Vec<(String, Outcome)>> {
 /// Sends a job's context, its outputs in as many frames as they need: a job that depends on many others can be owed
 /// more of them than one frame holds.
 pub fn send_context(sender: &Sender, context: &mut JobContext, attempt: AttemptId) -> Result<()> {
-    sender.send(&ServerMessage::Context(context.to_wire(attempt)))?;
+    sender.send(&ServerMessage::Context(Box::new(context.to_wire(attempt))))?;
     let mut outputs = std::mem::take(&mut context.outputs).into_iter().peekable();
     while outputs.peek().is_some() {
         let mut batch = Vec::new();
@@ -4304,7 +4296,7 @@ fn handle_bulk_message(
             }
         }
         ServerMessage::Context(wire) => {
-            let (attempt, context) = JobContext::from_wire(wire)?;
+            let (attempt, context) = JobContext::from_wire(*wire)?;
             state.contexts.insert(attempt, context);
         }
         ServerMessage::ContextOutputs { attempt, outputs } => {
@@ -5067,18 +5059,21 @@ mod tests {
             job: JobId::new(),
             job_name: "test".to_string(),
             sha: "0".repeat(40),
-            event: EventContext {
-                name: "push".to_string(),
-                ref_name: "refs/heads/main".to_string(),
-                base_ref: None,
-                pr_number: None,
-                key: "main".to_string(),
+            event: EventValues {
+                name: "pull_request".to_string(),
+                ref_name: "refs/pull/7/merge".to_string(),
+                key: "pr-7".to_string(),
+                pr_number: Some(7),
+                head_ref: Some("topic".to_string()),
+                base_sha: Some("1".repeat(40)),
+                ..EventValues::default()
             },
             cancelled: false,
             needs: vec![("build".to_string(), Outcome::Passed)],
             tenant: TenantId::new(),
             trust,
             reuse_fresh: false,
+            storage: Default::default(),
         }
     }
 
@@ -5094,11 +5089,11 @@ mod tests {
                 outputs: vec![("build".into(), "version".into(), "1.2.3".into())],
                 ..expected.clone()
             };
-            let bytes = encoded(&ServerMessage::Context(sent.to_wire(attempt))).unwrap();
+            let bytes = encoded(&ServerMessage::Context(Box::new(sent.to_wire(attempt)))).unwrap();
             let ServerMessage::Context(wire) = codec::decode(&bytes).unwrap() else {
                 panic!("a context decodes as one");
             };
-            assert_eq!(JobContext::from_wire(wire).unwrap(), (attempt, expected));
+            assert_eq!(JobContext::from_wire(*wire).unwrap(), (attempt, expected));
         }
     }
 
@@ -5185,7 +5180,7 @@ mod tests {
         };
         let payload = bundle.encode().unwrap();
         vec![
-            ServerMessage::Context(context(Trust::Protected).to_wire(attempt)),
+            ServerMessage::Context(Box::new(context(Trust::Protected).to_wire(attempt))),
             ServerMessage::SecretBegin {
                 attempt: *attempt.as_bytes(),
                 fence,

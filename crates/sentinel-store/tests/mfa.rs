@@ -88,6 +88,21 @@ fn fixture() -> Fixture {
             local_auth::Login::Accepted(issued) => issued,
             _ => panic!("login"),
         };
+    // As it is once the password given at the sign-in no longer counts as a fresh proof. The row is written anew,
+    // because a stored proof can only move forward.
+    store
+        .writer()
+        .write(|tx| {
+            Ok(tx.execute(
+                "INSERT OR REPLACE INTO sessions(token_digest, user_id, csrf_digest, created_ms, idle_deadline_ms,
+                     absolute_deadline_ms, revoked_ms, id, step_up_failures, seen_ms, address, agent, tenant_id)
+                 SELECT token_digest, user_id, csrf_digest, created_ms, idle_deadline_ms,
+                     absolute_deadline_ms, revoked_ms, id, step_up_failures, seen_ms, address, agent, tenant_id
+                 FROM sessions",
+                [],
+            )?)
+        })
+        .unwrap();
     Fixture {
         _dir: dir,
         store,

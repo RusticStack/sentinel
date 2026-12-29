@@ -1,0 +1,61 @@
+import type { Route } from "next";
+import type { ReactNode } from "react";
+import { Problem } from "@/components/page/load";
+import { Refresh } from "@/components/shell/changes";
+import { buttonVariants } from "@/components/ui/button";
+import { Empty } from "@/components/ui/empty";
+import { Link } from "@/components/ui/link";
+import { type RunsFilter, runsHref } from "@/lib/routes";
+import { read, required } from "@/server/controller";
+import { scope } from "@/server/scope";
+import { RunFilters } from "./filters";
+import { namesOf } from "./query";
+import { readRuns } from "./read";
+import { RunList } from "./run-list";
+
+/** The runs that a filter means, on the page `page`. */
+export async function runs({ filter, page }: { filter: RunsFilter; page: Route }) {
+  const { narrow } = await scope();
+  const at = Date.now();
+  const feed = await required(await readRuns(read, filter, narrow));
+  if (feed.ok && feed.value.runs.length) return <RunList key={JSON.stringify({ ...filter, narrow })} initial={feed.value} at={at} filter={filter} page={page} narrow={narrow} />;
+  return (
+    <>
+      <RunFilters filter={filter} at={page} narrow={narrow} />
+      {feed.ok ? (
+        <>
+          <Refresh on={["runs"]} at={at} />
+          <Nothing filter={filter} page={page} among={feed.value.among} />
+        </>
+      ) : <Problem fault={feed.error} what="your runs" />}
+    </>
+  );
+}
+
+function Nothing({ filter, page, among }: { filter: RunsFilter; page: Route; among: number | null }) {
+  const names = namesOf(filter);
+  const say = (title: string, children: ReactNode, action?: ReactNode) => (
+    <Empty title={title} action={action} className="border-t">
+      {children}
+    </Empty>
+  );
+  if (names.length === 1 && filter.repository) return say("No runs yet", "Push to this repository, or start a run of it from the command line.");
+  if (names.length || filter.after) {
+    return say(
+      "No run matches",
+      <>
+        The filters are: {names.join(", ") || "older than the oldest run"}.{filter.q && among !== null ? ` No branch has this name, and it is in none of the ${among} newest runs.` : null}
+      </>,
+      <Link href={page} className={buttonVariants()}>
+        Clear filters
+      </Link>,
+    );
+  }
+  return say(
+    "No runs yet",
+    "Push to a connected repository, or start a run from the command line.",
+    <Link href="/organizations" className={buttonVariants({ variant: "primary" })}>
+      Connect a repository
+    </Link>,
+  );
+}

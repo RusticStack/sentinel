@@ -19,7 +19,10 @@ use sentinel_core::UnixMillis;
 use sentinel_pipeline::PinnedSource;
 use sentinel_protocol::source::{Access, Credential as SourceCredential};
 
-use crate::{Cause, Error, Merge, Result, destination};
+use crate::{
+    Cause, Error, Merge, Result, destination,
+    remote::{self, given},
+};
 
 pub const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub const MAX_PATH_BYTES: usize = 1024;
@@ -526,13 +529,25 @@ fn fetch(
         Some(depth) => &["--depth", depth.as_str()],
         None => &[],
     };
-    fetch_with(work, remote, sha, private, credential, pin, extra, deadline)
+    fetch_with(
+        work,
+        remote,
+        given(remote),
+        sha,
+        private,
+        credential,
+        pin,
+        extra,
+        deadline,
+    )
 }
 
+/// `name` is what stands for `remote` in the arguments: [`given`], or a remote of the scratch repository.
 #[allow(clippy::too_many_arguments)]
 fn fetch_with(
     work: &Path,
     remote: &str,
+    name: &str,
     sha: &str,
     private: Option<&Private>,
     credential: Option<&Credential>,
@@ -550,29 +565,23 @@ fn fetch_with(
     {
         secrets.push(credential.secret.clone());
     }
-    transport(&mut fetch, private);
-    if let Some(pin) = pin {
-        fetch.arg("-c").arg(format!("http.curloptResolve={pin}"));
+    transport(&mut fetch, remote, pin, private);
+    if let Some(credential) = credential {
+        remote::authenticate(&mut fetch, &credential.username, &credential.secret);
     }
     fetch.args(["fetch", "-q", "--no-tags"]);
     fetch.args(extra);
-    fetch.args(["--", remote, sha]);
-    let askpass = match credential {
-        Some(credential) => Some(Askpass::install(work, credential)?),
-        None => None,
-    };
-    if let Some(askpass) = &askpass {
-        fetch
-            .env("GIT_ASKPASS", &askpass.path)
-            .env("SENTINEL_GIT_USERNAME", &askpass.username)
-            .env("SENTINEL_GIT_SECRET", &askpass.secret);
-    }
-    let fetched = remote_step(fetch, deadline, "git fetch", &secrets);
-    drop(askpass);
-    fetched.map(|_| ())
+    fetch.args(["--", name, sha]);
+    remote_step(fetch, deadline, "git fetch", &secrets).map(|_| ())
 }
 
-pub(crate) fn transport(cmd: &mut Command, private: Option<&Private>) {
+pub(crate) fn transport(
+    cmd: &mut Command,
+    remote: &str,
+    pin: Option<&str>,
+    private: Option<&Private>,
+) {
+    remote::hide(cmd, remote, pin, private.is_some_and(|p| p.ssh));
     match private {
         Some(private) => private.configure(cmd),
         None => {
@@ -797,6 +806,7 @@ pub fn file_at(
     let secrets = private.as_ref().map(|p| p.secrets()).unwrap_or_default();
     let filtered = fetch_with(
         work,
+        remote,
         PARTIAL_REMOTE,
         sha,
         private.as_ref(),
@@ -824,6 +834,7 @@ pub fn file_at(
         && !object_present(work, &blob, deadline)
         && fetch_with(
             work,
+            remote,
             PARTIAL_REMOTE,
             &blob,
             private.as_ref(),
@@ -871,8 +882,8 @@ pub fn overview(
     let private = access.map(|a| Private::install(work, a)).transpose()?;
     let secrets = private.as_ref().map(|p| p.secrets()).unwrap_or_default();
     let mut ask = git(work);
-    transport(&mut ask, private.as_ref());
-    ask.args(["ls-remote", "--symref", "--", remote, "HEAD"]);
+    transport(&mut ask, remote, None, private.as_ref());
+    ask.args(["ls-remote", "--symref", "--", given(remote), "HEAD"]);
     let output = run_capped(ask, deadline, "git ls-remote", Some(64 * 1024))?;
     drop(private);
     if !output.success() {
@@ -904,6 +915,98 @@ pub fn overview(
         file,
         root,
     }))
+}
+
+/// The files that differ between `base` and `commit`, which `file_at` or `file_at_merge` left in `work`: both names of a
+/// moved one, and in no particular order. Without a `base`, against the first parent, which for a merge GitHub made is the
+/// tip of the branch it goes into. More than `max_files` is an error, and so is a name that is not UTF-8.
+pub fn changed_files(
+    work: &Path,
+    remote: &str,
+    access: Option<&Access>,
+    base: Option<&str>,
+    commit: &str,
+    max_files: usize,
+    timeout: Duration,
+) -> Result<Vec<String>> {
+    if let Some(access) = access
+        && (!access.validate(UnixMillis::now().0) || access.binding.remote != remote)
+    {
+        return Err(Error::Preparation("source access refused".into()));
+    }
+    let deadline = Instant::now() + timeout;
+    let base = match base {
+        Some(base) => base.to_owned(),
+        None => first_parent(work, commit, deadline)?,
+    };
+    if !valid_sha(&base) || !valid_sha(commit) {
+        return Err(Error::Preparation(
+            "revision is not a full object id".into(),
+        ));
+    }
+    if base == commit {
+        return Ok(Vec::new());
+    }
+    if !object_present(work, &base, deadline) {
+        let private = access.map(|a| Private::install(work, a)).transpose()?;
+        fetch_with(
+            work,
+            remote,
+            PARTIAL_REMOTE,
+            &base,
+            private.as_ref(),
+            None,
+            None,
+            &["--depth", "1", "--filter=blob:none"],
+            deadline,
+        )?;
+    }
+    let mut diff = git(work);
+    // Names come from the trees alone, so no file has to be fetched for them.
+    diff.env("GIT_NO_LAZY_FETCH", "1");
+    diff.args(["diff-tree", "-r", "-z", "--name-only", "--no-renames"]);
+    diff.args([base.as_str(), commit, "--"]);
+    let output = run_capped(
+        diff,
+        deadline,
+        "git diff-tree",
+        Some(max_files.saturating_mul(256)),
+    )?;
+    if !output.success() {
+        return Err(Error::Preparation("git diff-tree failed".into()));
+    }
+    let mut files = Vec::new();
+    for name in output.stdout.split(|&b| b == 0).filter(|n| !n.is_empty()) {
+        if files.len() == max_files {
+            return Err(Error::TooLarge("the list of changed files"));
+        }
+        let name = std::str::from_utf8(name)
+            .map_err(|_| Error::Preparation("a file name is not UTF-8".into()))?;
+        files.push(name.to_owned());
+    }
+    Ok(files)
+}
+
+/// Read from the commit itself: a shallow fetch hides parents from every other command.
+fn first_parent(work: &Path, commit: &str, deadline: Instant) -> Result<String> {
+    if !valid_sha(commit) {
+        return Err(Error::Preparation(
+            "revision is not a full object id".into(),
+        ));
+    }
+    let mut object = git(work);
+    object.args(["cat-file", "commit", commit]);
+    let output = run_capped(object, deadline, "git cat-file", Some(64 * 1024))?;
+    if !output.success() {
+        return Err(Error::Preparation("git cat-file failed".into()));
+    }
+    output
+        .stdout
+        .split(|&b| b == b'\n')
+        .take_while(|line| !line.is_empty())
+        .find_map(|line| line.strip_prefix(b"parent "))
+        .map(|sha| String::from_utf8_lossy(sha).into_owned())
+        .ok_or(Error::Missing)
 }
 
 /// The names of a root directory; one with more than this is no source tree.
@@ -939,7 +1042,7 @@ fn scratch(work: &Path, remote: &str) -> Result<()> {
             "repository holds a control character".into(),
         ));
     }
-    let url = remote.replace('\\', r"\\").replace('"', r#"\""#);
+    let url = given(remote).replace('\\', r"\\").replace('"', r#"\""#);
     let dir = work.join(".git");
     for name in ["objects", "refs"] {
         fs::create_dir_all(dir.join(name))?;
@@ -1024,6 +1127,7 @@ pub fn file_at_merge(
         let fetched = if partial {
             fetch_with(
                 work,
+                remote,
                 PARTIAL_REMOTE,
                 merge_ref,
                 private.as_ref(),
@@ -1078,6 +1182,7 @@ pub fn file_at_merge(
             && !object_present(work, &blob, deadline)
             && fetch_with(
                 work,
+                remote,
                 PARTIAL_REMOTE,
                 &blob,
                 private.as_ref(),
@@ -1127,7 +1232,7 @@ pub fn is_ancestor(
     let private = access.map(|a| Private::install(work, a)).transpose()?;
     let secrets = private.as_ref().map(|p| p.secrets()).unwrap_or_default();
     let mut fetch = git(work);
-    transport(&mut fetch, private.as_ref());
+    transport(&mut fetch, remote, None, private.as_ref());
     let depth_arg = depth.to_string();
     fetch.args([
         "fetch",
@@ -1225,16 +1330,16 @@ fn ls_remote_asking(
     let private = access.map(|a| Private::install(dir, a)).transpose()?;
     let secrets = private.as_ref().map(|p| p.secrets()).unwrap_or_default();
     let mut cmd = git(dir);
-    transport(&mut cmd, private.as_ref());
+    transport(&mut cmd, remote, None, private.as_ref());
     match ref_name {
         Some(ref_name) => cmd.args([
             "ls-remote",
             "--",
-            remote,
+            given(remote),
             ref_name,
             &format!("{ref_name}^{{}}"),
         ]),
-        None => cmd.args(["ls-remote", "--heads", "--tags", "--", remote]),
+        None => cmd.args(["ls-remote", "--heads", "--tags", "--", given(remote)]),
     };
     let cap = max_refs.min(65_536).saturating_mul(1_200);
     let output = run_capped(cmd, deadline, "git ls-remote", Some(cap))?;
@@ -1330,14 +1435,18 @@ impl Private {
         match &access.credential {
             SourceCredential::Public => {}
             SourceCredential::Https { username, secret } => {
-                private.write("askpass",b"#!/bin/sh\ncase \"$1\" in\nUsername*) printf '%s' \"$SENTINEL_GIT_USERNAME\";;\n*) printf '%s' \"$SENTINEL_GIT_SECRET\";;\nesac\n",0o700)?;
                 private.username = Some(username.clone());
                 private.secret = Some(secret.clone());
             }
             SourceCredential::Ssh { private_key } => {
                 private.ssh = true;
                 private.write("key", private_key.as_bytes(), 0o600)?;
-                private.write("ssh", b"#!/bin/sh\nexec ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=\"$SENTINEL_GIT_TRUST\" -o UpdateHostKeys=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o ClearAllForwardings=yes -o PermitLocalCommand=no -i \"$SENTINEL_GIT_KEY\" \"$@\"\n",0o700)?;
+                let file = |name| private.dir.join(name).to_string_lossy().into_owned();
+                let config =
+                    remote::ssh_config(&access.binding.remote, &file("key"), &file("trust"))
+                        .ok_or_else(|| Error::Preparation("source access refused".into()))?;
+                private.write("ssh_config", config.as_bytes(), 0o600)?;
+                private.write("connect", remote::CONNECT, 0o700)?;
             }
         }
         Ok(private)
@@ -1375,18 +1484,14 @@ impl Private {
             },
         ]);
         if self.ssh {
-            cmd.env("GIT_SSH", self.dir.join("ssh"))
-                .env("GIT_SSH_VARIANT", "ssh")
-                .env("SENTINEL_GIT_TRUST", self.dir.join("trust"))
-                .env("SENTINEL_GIT_KEY", self.dir.join("key"));
+            cmd.env("SENTINEL_GIT_CONNECT", self.dir.join("connect"))
+                .env("SENTINEL_GIT_SSH", self.dir.join("ssh_config"));
         } else {
             if self.ca {
                 cmd.env("GIT_SSL_CAINFO", self.dir.join("trust"));
             }
             if let (Some(username), Some(secret)) = (&self.username, &self.secret) {
-                cmd.env("GIT_ASKPASS", self.dir.join("askpass"))
-                    .env("SENTINEL_GIT_USERNAME", username)
-                    .env("SENTINEL_GIT_SECRET", secret);
+                remote::authenticate(cmd, username, secret);
             }
         }
     }
@@ -1395,39 +1500,6 @@ impl Private {
 impl Drop for Private {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
-    }
-}
-
-pub(crate) struct Askpass {
-    pub(crate) path: PathBuf,
-    pub(crate) username: String,
-    pub(crate) secret: String,
-}
-
-impl Askpass {
-    pub(crate) fn install(workspace: &Path, credential: &Credential) -> Result<Askpass> {
-        let dir = workspace.with_extension("askpass");
-        fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        let path = dir.join("askpass.sh");
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o700)
-            .open(&path)?
-            .write_all(b"#!/bin/sh\ncase \"$1\" in\n  Username*) printf '%s' \"$SENTINEL_GIT_USERNAME\" ;;\n  *) printf '%s' \"$SENTINEL_GIT_SECRET\" ;;\nesac\n")?;
-        Ok(Askpass {
-            path,
-            username: credential.username.clone(),
-            secret: credential.secret.clone(),
-        })
-    }
-}
-
-impl Drop for Askpass {
-    fn drop(&mut self) {
-        if let Some(dir) = self.path.parent() {
-            let _ = fs::remove_dir_all(dir);
-        }
     }
 }
 

@@ -36,6 +36,11 @@ const READS: &[(&str, &str, &str)] = &[
         "RepositoriesSummary",
         "/repositories/summary?limit=100",
     ),
+    (
+        "types",
+        "RepositorySummary",
+        "/repositories/{repository_id}",
+    ),
     ("types", "Artifacts", "/runs/{run}/artifacts"),
     (
         "types",
@@ -308,6 +313,7 @@ fn the_web_interface_is_tested_with_answers_of_this_shape() {
         ("{worker}", w.f.worker.to_string()),
         ("{member}", w.f.dana.to_string()),
         ("{repository}", "app".to_owned()),
+        ("{repository_id}", w.f.app.to_string()),
         ("{secret}", "NPM_TOKEN".to_owned()),
     ];
 

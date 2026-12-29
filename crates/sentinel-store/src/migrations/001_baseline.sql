@@ -157,6 +157,10 @@ CREATE TABLE sessions(
     id BLOB NOT NULL CHECK(length(id) = 16),
     stepped_up_ms INTEGER,
     step_up_failures INTEGER NOT NULL DEFAULT 0 CHECK(step_up_failures >= 0),
+    -- When it was last extended, which is at most a few minutes behind its last use, and from where.
+    seen_ms INTEGER NOT NULL,
+    address TEXT CHECK(length(address) <= 45),
+    agent TEXT CHECK(length(agent) BETWEEN 1 AND 64),
     -- The one organization a session reaches that was opened through that organization's own GitHub App.
     tenant_id BLOB REFERENCES tenants(id)
 ) WITHOUT ROWID;
@@ -372,6 +376,10 @@ CREATE TABLE repos(
     created_ms INTEGER NOT NULL,
     -- As the newest webhook named it; NULL for a repository no webhook has spoken of.
     default_branch TEXT CHECK(default_branch IS NULL OR length(default_branch) BETWEEN 1 AND 512),
+    -- The ref patterns whose runs may have a GitHub token that writes, as a JSON array. NULL: the default branch and tags.
+    write_refs TEXT CHECK(write_refs IS NULL OR length(write_refs) <= 40000),
+    -- The number of its newest run. It never falls, so a number names one run even after old ones are gone.
+    last_run INTEGER NOT NULL DEFAULT 0,
     UNIQUE(tenant_id, name)
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX repos_ownership ON repos(tenant_id, id);
@@ -785,6 +793,8 @@ END;
 
 -- One GitHub App per organization that has its own, and at most one that organizations share (tenant_id NULL). A removed
 -- App keeps its row, because installations name it, and loses its credentials. credentials counts their replacements.
+-- sign_in_code is the random part of the address at which an organization's people sign in: whoever does not have it
+-- cannot tell that there is such an organization.
 CREATE TABLE github_apps(
     id BLOB PRIMARY KEY NOT NULL CHECK(length(id) = 16),
     tenant_id BLOB REFERENCES tenants(id),
@@ -801,14 +811,17 @@ CREATE TABLE github_apps(
     sealed_client_secret BLOB,
     sealed_webhook_secret BLOB,
     credentials INTEGER NOT NULL DEFAULT 1 CHECK(credentials > 0),
+    sign_in_code TEXT CHECK(length(sign_in_code) = 32),
     created_by BLOB REFERENCES users(id),
     created_ms INTEGER NOT NULL,
     removed_ms INTEGER,
+    CHECK((sign_in_code IS NULL) = (tenant_id IS NULL OR removed_ms IS NOT NULL)),
     CHECK((sealed_key IS NULL) = (removed_ms IS NOT NULL)),
     CHECK(removed_ms IS NULL OR (sealed_client_secret IS NULL AND sealed_webhook_secret IS NULL)),
     CHECK(sealed_client_secret IS NULL OR client_id IS NOT NULL)
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX github_apps_by_owner ON github_apps(COALESCE(tenant_id, x'')) WHERE removed_ms IS NULL;
+CREATE UNIQUE INDEX github_apps_by_sign_in ON github_apps(sign_in_code) WHERE sign_in_code IS NOT NULL;
 CREATE UNIQUE INDEX github_apps_by_app ON github_apps(app_id, api_url) WHERE removed_ms IS NULL;
 CREATE TRIGGER github_app_update BEFORE UPDATE ON github_apps BEGIN
     SELECT RAISE(ABORT, 'GitHub App identity is immutable') WHERE
@@ -1005,6 +1018,8 @@ CREATE TABLE webhook_deliveries(
     author TEXT CHECK(author IS NULL OR length(author) BETWEEN 1 AND 128),
     -- The account the webhook names as its sender, so that a person linked to it finds the runs it made.
     sender_id INTEGER CHECK(sender_id IS NULL OR sender_id > 0),
+    -- The slug of the GitHub App whose bot is that account, where it is one.
+    sender_app TEXT CHECK(sender_app IS NULL OR length(sender_app) BETWEEN 1 AND 100),
     -- Why the delivery, or a pipeline it matched, did not run, in words for its author.
     detail TEXT CHECK(detail IS NULL OR length(detail) BETWEEN 1 AND 1024),
     CHECK((state = 0) = (settled_ms IS NULL)),
@@ -1207,7 +1222,9 @@ CREATE TABLE runs(
     -- The median length of the runs before it that it can be compared with.
     usual_ms INTEGER CHECK(usual_ms IS NULL OR usual_ms >= 0),
     -- The provenance's, repeated because the index below needs it beside the state.
-    trigger TEXT
+    trigger TEXT,
+    -- What people call it by: the runs of a repository are counted from 1.
+    number INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 CREATE INDEX runs_by_tenant ON runs(tenant_id, created_ms);
 CREATE INDEX runs_by_repo ON runs(tenant_id, repo_id, created_ms);
@@ -1263,6 +1280,8 @@ CREATE TABLE run_provenance(
     actor_user_id BLOB CHECK(actor_user_id IS NULL OR length(actor_user_id) = 16),
     group_ref TEXT CHECK(group_ref IS NULL OR length(group_ref) BETWEEN 1 AND 1024),
     sender_id INTEGER,
+    -- As the delivery says, here for its index.
+    author TEXT,
     CHECK((delivery_id IS NULL) = (provider IS NULL)),
     FOREIGN KEY(tenant_id, repo_id) REFERENCES repos(tenant_id, id)
 ) WITHOUT ROWID;
@@ -1272,6 +1291,9 @@ CREATE INDEX provenance_by_pr ON run_provenance(tenant_id, repo_id, pr_number, c
     WHERE pr_number IS NOT NULL;
 CREATE INDEX provenance_by_sender ON run_provenance(tenant_id, repo_id, sender_id, created_ms)
     WHERE sender_id IS NOT NULL;
+CREATE INDEX provenance_by_author ON run_provenance(tenant_id, repo_id, author, created_ms)
+    WHERE author IS NOT NULL;
+CREATE INDEX provenance_by_trigger ON run_provenance(tenant_id, repo_id, trigger, created_ms);
 CREATE INDEX provenance_by_actor ON run_provenance(tenant_id, repo_id, actor_user_id, created_ms)
     WHERE actor_user_id IS NOT NULL;
 -- Runs of a branch itself: a pull request and a merge group are recorded under their base branch.
@@ -1363,6 +1385,8 @@ CREATE TABLE jobs(
     locks INTEGER NOT NULL DEFAULT 0 CHECK(locks >= 0),
     lock_wait TEXT CHECK(lock_wait IS NULL OR length(lock_wait) BETWEEN 1 AND 128),
     usual_ms INTEGER CHECK(usual_ms IS NULL OR usual_ms >= 0),
+    -- Why it is skipped, as `runs::SkipReason`. 1 stands from the start for a job the change does not concern.
+    skip INTEGER CHECK(skip IS NULL OR skip BETWEEN 1 AND 4),
     repeatable INTEGER NOT NULL DEFAULT 0 CHECK(repeatable IN (0, 1)),
     lost_reruns INTEGER NOT NULL DEFAULT 0 CHECK(lost_reruns >= 0),
     lost_worker BLOB CHECK(lost_worker IS NULL OR length(lost_worker) = 16),
@@ -2078,6 +2102,18 @@ CREATE TABLE secret_idempotency(
     PRIMARY KEY(tenant_id,principal,route,key)
 ) WITHOUT ROWID;
 CREATE INDEX secret_idempotency_by_age ON secret_idempotency(created_ms);
+
+-- The GitHub tokens of jobs that are still good. A row leaves when its token is revoked or has expired. It has no foreign
+-- key to its attempt: a token outlives the row of an attempt that is deleted.
+CREATE TABLE job_tokens(
+    seq INTEGER PRIMARY KEY,
+    attempt_id BLOB NOT NULL CHECK(length(attempt_id) = 16),
+    tenant_id BLOB NOT NULL REFERENCES tenants(id),
+    app_id BLOB NOT NULL CHECK(length(app_id) = 16),
+    sealed BLOB NOT NULL CHECK(length(sealed) BETWEEN 1 AND 8192),
+    expires_ms INTEGER NOT NULL,
+    retry_ms INTEGER NOT NULL DEFAULT 0
+);
 
 CREATE TABLE secret_audit(
     seq INTEGER PRIMARY KEY,

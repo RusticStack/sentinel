@@ -1,14 +1,13 @@
 "use client";
-import { usePathname, useSearchParams } from "next/navigation";
-import type { ReactNode } from "react";
+import { usePathname } from "next/navigation";
+import { type ReactNode, type Ref, useRef } from "react";
 import { StateGlyph } from "@/components/state";
-import { CoreTicks } from "@/components/time/core-ticks";
+import { FolderGit2Icon } from "@/components/ui/icons";
 import { Link } from "@/components/ui/link";
 import { Skeleton } from "@/components/ui/skeleton";
-import { clock } from "@/lib/format";
 import { isAt } from "@/lib/nav";
-import { runsHref } from "@/lib/routes";
-import { cn } from "@/lib/utils";
+import { ALL_REPOSITORIES, repositoryHref } from "@/lib/routes";
+import { useStill } from "@/components/table/use-still";
 import { useStanding } from "./live";
 
 export const ROW =
@@ -26,75 +25,62 @@ export function PlaceLink({ href, tip, covers, children }: { href: string; tip: 
   );
 }
 
-const KINDS = {
-  running: { tone: "text-live", say: "running" },
-  stuck: { tone: "text-warn", say: "that will not start by themselves" },
-  offline: { tone: "text-warn", say: "offline" },
-};
+const SAYS = { stuck: "that will not start by themselves", offline: "offline" };
 
-/** What needs a look at a place. Nothing at zero. */
-export function Count({ of }: { of: keyof typeof KINDS }) {
-  const now = useStanding();
-  const count = of === "running" ? now.running?.count : now[of];
+/** How much somebody has to do something about. Nothing at zero. */
+export function Count({ of }: { of: keyof typeof SAYS }) {
+  const count = useStanding()[of];
   if (!count) return null;
-  const { tone, say } = KINDS[of];
   return (
-    <span className={cn("shrink-0 text-xs font-medium rail:absolute rail:top-1 rail:right-1 rail:size-1.5 rail:rounded-full rail:bg-current", tone)}>
+    <span className="shrink-0 text-xs font-medium text-warn rail:absolute rail:top-1 rail:right-1 rail:size-1.5 rail:rounded-full rail:bg-current">
       <span className="rail:sr-only">
         {count}
-        {of === "running" && now.running?.more ? "+" : ""}
-        <span className="sr-only"> {say}</span>
+        <span className="sr-only"> {SAYS[of]}</span>
       </span>
     </span>
   );
 }
 
+/** Those with the newest runs. The mark is that of the default branch. */
 export function Repositories() {
-  const { repositories, more } = useStanding();
+  const group = useRef<HTMLDivElement>(null);
+  const { repositories } = useStill(group, useStanding());
   const path = usePathname();
-  const chosen = useSearchParams().get("repository");
-  if (!repositories.length) return null;
   return (
-    <Group>
-      {repositories.map(({ name, full, branch, state, usual_ms }) => (
-        <li key={full}>
-          <Link href={runsHref({ repository: full })} data-tip={full} title={full} aria-current={path === "/runs" && chosen === full ? "page" : undefined} className={ROW}>
+    <Group title="Repositories" ref={group}>
+      {repositories.map(({ id, name, full, branch, state }) => (
+        <li key={id}>
+          <Link href={repositoryHref(id)} data-tip={full} title={full} aria-current={isAt(repositoryHref(id), path) ? "page" : undefined} className={ROW}>
             <span className="flex w-4 shrink-0 justify-center">
               {state ? <StateGlyph state={state} label={`${branch ?? "Newest run"}: ${WORD[state] ?? state}`} /> : <span className="size-1 rounded-full bg-trace-dim" />}
             </span>
             <span className={WORDS}>{name}</span>
-            {usual_ms === null ? null : (
-              <span className="shrink-0 text-xs text-faint rail:hidden">
-                <span className="sr-only">usually </span>
-                {clock(usual_ms)}
-              </span>
-            )}
           </Link>
         </li>
       ))}
-      {more ? (
-        <li className="rail:hidden">
-          <Link href="/runs" className={cn(ROW, "text-faint")}>
-            <span className="w-4 shrink-0" />
-            <span className={WORDS}>All repositories</span>
-          </Link>
-        </li>
-      ) : null}
+      <li className={repositories.length ? "rail:hidden" : ""}>
+        <Link href={ALL_REPOSITORIES} data-tip="All repositories" aria-current={path === ALL_REPOSITORIES ? "page" : undefined} className={ROW}>
+          <FolderGit2Icon />
+          <span className={WORDS}>All repositories</span>
+        </Link>
+      </li>
     </Group>
   );
 }
 
 const WORD: Record<string, string> = { passed: "passed", failed: "failed", timed_out: "timed out", infra_failed: "infrastructure failed", canceled: "canceled", skipped: "skipped" };
 
-const Group = ({ children }: { children: ReactNode }) => (
-  <div>
-    <h2 className="flex h-7.5 items-center px-2 text-xs text-faint rail:sr-only">Repositories</h2>
-    <ul aria-label="Repositories" className="flex flex-col rail:border-t rail:pt-2">{children}</ul>
+export const Group = ({ title, ref, children }: { title: string; ref?: Ref<HTMLDivElement>; children: ReactNode }) => (
+  <div ref={ref}>
+    <h2 className="flex h-7 items-center px-2 text-xs text-faint rail:sr-only">{title}</h2>
+    <ul aria-label={title} className="flex flex-col rail:border-t rail:pt-2">
+      {children}
+    </ul>
   </div>
 );
 
 export const RepositoriesSoon = () => (
-  <Group>
+  <Group title="Repositories">
     {[52, 76, 44, 64, 58].map((width) => (
       <li key={width} aria-hidden="true" className="flex h-7.5 items-center gap-2.5 px-2">
         <span className="flex w-4 justify-center">
@@ -107,20 +93,3 @@ export const RepositoriesSoon = () => (
     ))}
   </Group>
 );
-
-/** `every`: a platform administrator reads what all organizations use, everybody else what their own do. */
-export function Cores({ every }: { every: boolean }) {
-  const { cores } = useStanding();
-  if (!cores) return null;
-  return (
-    <Link href="/workers" title={every ? "Every organization counts here" : undefined} className="flex flex-col gap-2 rounded-md px-2 py-2 text-xs text-muted-foreground transition-colors hover:bg-accent focus-visible:outline-offset-[-2px] rail:hidden">
-      <span className="flex justify-between">
-        <span>{every ? "Cores busy" : "Cores you use"}</span>
-        <span className="text-foreground">
-          {cores.busy.toLocaleString("en")} <span className="text-faint">of {cores.all.toLocaleString("en")}</span>
-        </span>
-      </span>
-      <CoreTicks cores={cores.all} busy={cores.busy} className="h-2" />
-    </Link>
-  );
-}

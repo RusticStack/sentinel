@@ -65,7 +65,7 @@ Only a run that came from an authenticated event: a GitHub webhook with a valid 
 | Started by hand, from the CLI, the API or an agent | Never, whoever starts it: that person may have written the pipeline |
 | Found by polling, or started by a schedule | Never: nothing authenticated it |
 
-A pipeline started by hand that names a secret is refused at once (`manual_run_secrets`).
+A [GitHub token](pipeline-schema.md#github-token-permissions) follows the same table; one that writes has a further condition. A pipeline started by hand that names a secret or permissions is refused at once (`manual_run_secrets`).
 
 Two consequences:
 
@@ -75,7 +75,7 @@ Two consequences:
 ## What protects a value, and what does not
 
 - At rest it is encrypted with a key that is not in the database ([the key](operate.md#the-key)).
-- On the worker it lies in memory-backed storage where the system has it, for the length of the step, readable to that job only. It is not in the image, in process arguments or in caches and artifacts, unless a step copies it there.
+- On the worker it lies in memory-backed storage where the system has it, for the length of the step, readable to that job only. It is not in the image, in process arguments or in caches and artifacts, unless a step copies it there. The text and the variables of a step take the same way: Podman and the machine's process list do not see them.
 - In logs it is replaced by `***`, also when it is split across lines or appears as JSON, base64 or percent-encoded (base64 and percent up to 16 KiB). A job output that repeats a secret fails its step.
 - A program that prints a hash, half of the value or its own encoding is not caught. Code that may use a secret can also give it away.
 

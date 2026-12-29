@@ -3,13 +3,14 @@ import type { Me, SignInWays } from "@/api/types";
 import { Problem } from "@/components/page/load";
 import { SignedOut } from "@/components/page/signed-out";
 import { Invitation } from "@/features/onboarding/invitation";
-import { signInStart } from "@/lib/github-app";
+import { signInStart, signInWays } from "@/lib/github-app";
 import { read } from "@/server/controller";
 
 export const metadata: Metadata = { title: "Your invitation" };
 
-export default async function InvitationPage() {
-  const [me, ways] = await Promise.all([read<Me>("/api/v1/me"), read<SignInWays>("/api/v1/sign-in")]);
+export default async function InvitationPage({ searchParams }: PageProps<"/invitations/accept">) {
+  const { organization } = await searchParams;
+  const [me, ways] = await Promise.all([read<Me>("/api/v1/me"), read<SignInWays>(signInWays(organization))]);
   if (!me.ok && me.error.status !== 401) {
     return (
       <SignedOut title="Your invitation">

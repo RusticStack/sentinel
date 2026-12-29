@@ -94,6 +94,45 @@ test("the registration policy is saved after a proof", async ({ page, fake }) =>
   await expect(page.getByRole("radio", { name: /^Anybody may apply/ })).toBeChecked();
 });
 
+test("each organization of a pool gets a share that fits its smallest worker", async ({ page, fake }) => {
+  await page.goto("/platform/pools");
+  const row = page.getByRole("row", { name: /^spare/ });
+  await row.getByRole("button", { name: "Change who may use spare" }).click();
+  const dialog = page.getByRole("dialog", { name: "Who may use spare" });
+  await dialog.getByLabel("Let another one use it").selectOption("acme");
+  await dialog.getByRole("button", { name: "Allow" }).click();
+  await dialog.getByRole("button", { name: "Give it a share of acme" }).click();
+  const share = dialog.getByRole("form", { name: "Share of acme" });
+  // The whole worker, until something else is typed.
+  await expect(share.getByLabel("Cores")).toHaveValue("32");
+  await share.getByLabel("Cores").fill("33");
+  await share.getByRole("button", { name: "Save share" }).click();
+  await expect(share.getByLabel("Cores")).toHaveAccessibleDescription("The most is 32.");
+  await share.getByLabel("Cores").fill("20");
+  await share.getByLabel("Memory").fill("64");
+  await share.getByLabel("Disk").fill("100");
+  await share.getByRole("button", { name: "Save share" }).click();
+  await expect(share).toHaveCount(0);
+  const users = dialog.getByRole("list", { name: "Organizations that may use spare" });
+  await expect(users).toContainText("20 cores, 64 GiB, 100 GiB disk");
+  expect((await fake("changes")).at(-1)).toMatchObject({ method: "PUT", body: { cpu_millis: 20_000, memory_bytes: 64 * 2 ** 30, disk_bytes: 100 * 2 ** 30 } });
+
+  // The next one starts from what is left.
+  await dialog.getByLabel("Let another one use it").selectOption("northwind");
+  await expect(dialog.getByLabel("Cores")).toHaveValue("12");
+  await dialog.getByRole("button", { name: "Allow" }).click();
+  await expect(users.getByRole("listitem")).toHaveCount(2);
+  await expect(dialog.getByText("All of it is given away.")).toBeVisible();
+
+  // Taking a withdrawal back brings the share back too.
+  await dialog.getByRole("button", { name: "Withdraw spare from acme" }).click();
+  await expect(users.getByRole("listitem")).toHaveCount(1);
+  await dialog.getByRole("button", { name: "Undo" }).click();
+  await expect(users).toContainText("20 cores, 64 GiB, 100 GiB disk");
+  await dialog.getByRole("button", { name: "Close" }).last().click();
+  await expect(row).toContainText("northwind: 12 cores");
+});
+
 test("the audit says by name who did what to whom", async ({ page }) => {
   await page.goto("/platform/audit");
   const table = page.getByRole("table", { name: "Audit, newest first" });

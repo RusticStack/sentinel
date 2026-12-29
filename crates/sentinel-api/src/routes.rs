@@ -37,7 +37,7 @@ use crate::{
     LOG_WAIT, MAX_UPLOAD_CHUNK, Share, State,
     archive::{Archive, Format},
     auth::{self, Identity, Refusal, Via},
-    download_link,
+    browser, download_link,
 };
 
 pub(crate) mod account;
@@ -376,10 +376,13 @@ pub(crate) fn identify(
     auth::identify(
         &state.store,
         state.sessions,
-        header_value(request, "authorization"),
-        header_value(request, "cookie"),
-        header_value(request, cookie::CSRF_HEADER),
+        auth::Headers {
+            authorization: header_value(request, "authorization"),
+            cookie: header_value(request, "cookie"),
+            csrf: header_value(request, cookie::CSRF_HEADER),
+        },
         mutation,
+        || crate::oauth::address_of(state, request),
         now,
     )
     .inspect(|who| {
@@ -500,11 +503,12 @@ pub(crate) fn route(
         ("POST", ["api", "v1", "logout"]) => logout(state, request),
         ("GET", ["api", "v1", "me"]) => {
             let who = identify(state, request, false)?;
-            let (username, address) = state
+            let (username, display_name, address) = state
                 .store
                 .read(|c| {
                     Ok((
                         local_auth::username_of(c, who.user)?,
+                        local_auth::display_name_of(c, who.user)?,
                         sentinel_store::email::account_email(c, who.user)?,
                     ))
                 })
@@ -512,6 +516,7 @@ pub(crate) fn route(
             let mut reply = json!({
                 "user": who.user.to_string(),
                 "username": username,
+                "display_name": display_name,
                 "email": address.as_ref().map(|(email, _)| email),
                 "email_verified": address.as_ref().is_some_and(|(_, verified)| *verified),
                 "super_admin": who.super_admin,
@@ -655,6 +660,9 @@ pub(crate) fn route(
         ("GET", ["api", "v1", "runs", "histogram"]) => overview::histogram(state, request, query),
         ("GET", ["api", "v1", "repositories", "summary"]) => {
             overview::repositories(state, request, query)
+        }
+        ("GET", ["api", "v1", "repositories", repository]) => {
+            overview::repository(state, request, repository)
         }
         ("POST", ["api", "v1", "runs", run, "rerun"]) => overview::rerun(state, request, run),
         ("GET", ["api", "v1", "workers", worker, "jobs"]) => {
@@ -1211,10 +1219,11 @@ fn login(state: &State, request: &mut Request) -> Route {
     if !state.logins.allowed(client, &creds.username, now) {
         return Err(err(ErrorCode::Unauthenticated, "sign-in refused"));
     }
-    let outcome = local_auth::login(
+    let outcome = local_auth::login_from(
         &state.store,
         &creds.username,
         creds.password.as_bytes(),
+        browser::client(state, request),
         account_policy(state),
         UnixMillis::now(),
     )
@@ -1513,7 +1522,7 @@ fn dispatch_run(state: &State, request: &mut Request, slug: &str, name: &str) ->
     {
         return Err(err(
             ErrorCode::Forbidden,
-            "a manually dispatched pipeline cannot use secrets; \
+            "a manually dispatched pipeline cannot use secrets or a GitHub token; \
              push the pipeline to a bound revision",
         )
         .with_detail("reason", "manual_run_secrets"));

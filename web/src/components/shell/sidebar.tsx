@@ -1,12 +1,13 @@
 import type { Route } from "next";
 import { type ReactNode, Suspense } from "react";
+import { Soon } from "@/server/soon";
 import type { Tenant } from "@/api/types";
 import { ActivityIcon, HistoryIcon, LayoutDashboardIcon, ListEndIcon, SettingsIcon, ServerIcon, ShieldIcon } from "@/components/ui/icons";
 import { Link } from "@/components/ui/link";
 import { Jump } from "./jump";
 import { Mark } from "./mark";
 import { AccountMenu, ScopeMenu } from "./menus";
-import { Cores, Count, PlaceLink, Repositories, RepositoriesSoon, WORDS } from "./sidebar-live";
+import { Count, Group, PlaceLink, Repositories, RepositoriesSoon, WORDS } from "./sidebar-live";
 
 export interface Reader {
   name: string;
@@ -20,7 +21,7 @@ export interface Reader {
   mac: boolean;
 }
 
-function Place({ href, label, covers, icon, count }: { href: string; label: string; covers?: string; icon: ReactNode; count?: "running" | "stuck" | "offline" }) {
+function Place({ href, label, covers, icon, count }: { href: string; label: string; covers?: string; icon: ReactNode; count?: "stuck" | "offline" }) {
   return (
     <li>
       <PlaceLink href={href} tip={label} covers={covers}>
@@ -37,7 +38,7 @@ function Place({ href, label, covers, icon, count }: { href: string; label: stri
 }
 
 /** All of the sidebar, for the side of the window and for the sheet on a narrow one. */
-export function Sidebar({ reader: { name, email, github, platform, tenants, scope, settings, mac } }: { reader: Reader }) {
+export function Sidebar({ first, reader: { name, email, github, platform, tenants, scope, settings, mac } }: { /** What it says of the reader's work. */ first: Promise<unknown>; reader: Reader }) {
   return (
     <div data-tips="rail" className="flex h-full flex-col text-sm">
       <div className="flex flex-col gap-1.5 px-2 pt-2 pb-1.5">
@@ -50,25 +51,22 @@ export function Sidebar({ reader: { name, email, github, platform, tenants, scop
         </div>
         <Jump keys={mac ? "⌘ K" : "Ctrl K"} />
       </div>
-      <nav aria-label="Main" className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overscroll-contain px-2 py-1 [scrollbar-width:none]">
+      <nav aria-label="Main" className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain px-2 py-1 [scrollbar-width:none]">
         <ul className="flex flex-col">
           <Place href="/" label="Overview" icon={<LayoutDashboardIcon />} />
-          <Place href="/runs" label="Runs" icon={<ActivityIcon />} count="running" />
+          <Place href="/runs" label="Runs" icon={<ActivityIcon />} />
+        </ul>
+        <Soon fallback={<RepositoriesSoon />}>{first.then(() => <Repositories />)}</Soon>
+        <Group title="Manage">
           <Place href="/queue" label="Queue" icon={<ListEndIcon />} count="stuck" />
           <Place href="/workers" label="Workers" icon={<ServerIcon />} count="offline" />
           <Place href="/history" label="History" icon={<HistoryIcon />} />
-        </ul>
-        <Suspense fallback={<RepositoriesSoon />}>
-          <Repositories />
-        </Suspense>
-      </nav>
-      <div className="flex flex-col gap-1 px-2 pt-2 pb-2">
-        <Suspense fallback={<div className="h-[50px] rail:hidden" />}>
-          <Cores every={platform} />
-        </Suspense>
-        <ul className="flex flex-col">
           <Place href={settings} covers="/organizations" label="Settings" icon={<SettingsIcon />} />
           {platform ? <Place href="/platform" label="Platform" icon={<ShieldIcon />} /> : null}
+        </Group>
+      </nav>
+      <div className="border-t px-2 py-2">
+        <ul className="flex flex-col">
           <li>
             <AccountMenu name={name} email={email} github={github} />
           </li>

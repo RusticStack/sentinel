@@ -1,6 +1,5 @@
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
-import { Suspense } from "react";
 import { type Work, workPath } from "@/api/aggregate";
 import { Problem } from "@/components/page/load";
 import { PageHead } from "@/components/page/page-head";
@@ -12,6 +11,7 @@ import { OverviewSkeleton } from "@/features/overview/skeleton";
 import { runsHref } from "@/lib/routes";
 import { readAggregate, required, session } from "@/server/controller";
 import { scope } from "@/server/scope";
+import { Soon } from "@/server/soon";
 
 export const metadata: Metadata = { title: "Overview" };
 
@@ -22,19 +22,17 @@ export default async function OverviewPage({ searchParams }: PageProps<"/">) {
   return (
     <>
       <TopBar page="Overview" />
-      <Suspense fallback={<OverviewSkeleton />}>
-        <Now />
-      </Suspense>
+      <Soon fallback={<OverviewSkeleton />}>{now()}</Soon>
     </>
   );
 }
 
-async function Now() {
+async function now() {
   const [{ all, narrow, chosen }, current] = await Promise.all([scope(), session()]);
   const platform = current.ok && current.value.me.super_admin;
   const at = Date.now();
   const mine = all.filter(({ slug }) => chosen.includes(slug));
-  const about = { one: narrow, slugs: chosen, admin: mine.filter(({ role }) => role === "admin").map(({ slug }) => slug) };
+  const about = { one: narrow, slugs: chosen, platform, admin: mine.filter(({ role }) => role === "admin").map(({ slug }) => slug) };
   const answer = await required(await readAggregate<Work>(workPath(["active", "pending", "failed", "mine", "day", "repositories", "queue", "workers", "care", ...(platform ? (["hosts"] as const) : [])], about)));
   if (!answer.ok) {
     return (

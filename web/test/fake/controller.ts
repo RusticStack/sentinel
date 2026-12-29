@@ -5,10 +5,11 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { JobState, RunState } from "../../src/api/types.ts";
 import { accountRoute, type Answer, publicRoute } from "./account.ts";
-import { FAILED, type HeldRun, type World, world } from "./data.ts";
+import { FAILED, runId, type HeldRun, type World, world } from "./data.ts";
 import { GrowingLog, page, search, stretch } from "./log.ts";
 import { arrange, handle, office } from "./office.ts";
 import { read, row, whole } from "./reads.ts";
+import { addPast } from "./history.ts";
 import { type Ugly, uglify } from "./ugly.ts";
 
 const SESSION = "__Host-sentinel_session";
@@ -163,7 +164,7 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
   }
 
   function feed(mine: World["repositories"], query: URLSearchParams, send: Send, refuse: Refuse) {
-    const [repository, wanted, branch] = [query.get("repository"), query.get("state"), query.get("branch")];
+    const [repository, wanted, branch, event, author] = ["repository", "state", "branch", "event", "author"].map((name) => query.get(name));
     const may = (tenant: string, name: string) => mine[tenant]?.some((repo) => repo.name === name) ?? false;
     if (repository) {
       const [tenant = "", name] = repository.split("/");
@@ -180,6 +181,8 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       (!one || each.repository.tenant === one) &&
       (!repository || `${each.repository.tenant}/${each.repository.name}` === repository) &&
       (!wanted || each.state === wanted) &&
+      (!event || each.trigger === event) &&
+      (!author || each.author === author) &&
       (!own || each.author === "Dana Okafor" || each.actor?.user_id === state.me.user) &&
       (!branch || each.ref === (branch.startsWith("refs/") ? branch : `refs/heads/${branch}`)),
     );
@@ -196,7 +199,8 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       .filter((each) => wanted(each) && (!after || each.created_ms < Number(after[1]) || (each.created_ms === Number(after[1]) && each.id < after[2]!)))
       .sort((a, b) => b.created_ms - a.created_ms || (a.id < b.id ? 1 : -1));
     // Fewer to a page than asked for, so that paging is seen.
-    const shown = found.slice(0, Math.min(Number(query.get("limit") ?? 100), 20));
+    const limit = Number(query.get("limit") ?? 100);
+    const shown = found.slice(0, query.has("repository") && limit >= 100 ? limit : Math.min(limit, 20));
     const last = shown.at(-1);
     send(200, {
       runs: shown.map((run) => row(state, run, include)),
@@ -369,6 +373,9 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
     } else if (what === "ugly") {
       uglify(state, books, input);
       touch();
+    } else if (what === "history") {
+      addPast(state, input);
+      touch();
     } else if (what === "usual") {
       // Its usual time, and the tenth on top that is still no news, end so many milliseconds from now.
       const { run } = state.runs.get(input.run)!;
@@ -408,6 +415,15 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       if (input.workers !== undefined) books.workers = books.workers.slice(0, input.workers);
       books.queue = Object.fromEntries(Object.keys(books.queue).map((slug) => [slug, { jobs: [], total: 0, paused: null }]));
       touch();
+    } else if (what === "arrive") {
+      // As many new runs like one that passed.
+      const like = [...state.runs.values()].find(({ run }) => run.state === "passed")!;
+      for (let i = 0; i < input.runs; i++) {
+        const id = runId(700 + state.runs.size);
+        const now = Date.now();
+        state.runs.set(id, { ...like, run: { ...like.run, id, number: 1000 + state.runs.size, created_ms: now, queued_ms: now } });
+      }
+      touch();
     } else if (what === "log") {
       const log = (state.logs.get(input.attempt) as GrowingLog | undefined) ?? new GrowingLog();
       state.logs.set(input.attempt, log);
@@ -415,12 +431,17 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       if (input.lose) log.lose(input.lose);
       if (input.finish) log.finish();
       wake();
+    } else if (what === "lose") {
+      // The machines failed so often before the attempt there is now.
+      const job = state.runs.get(input.run)!.run.jobs.find((each) => each.name === input.job)!;
+      Object.assign(job, { lost: input.attempts.map((attempt: string) => ({ attempt, failure_class: "worker_lost" })), fence: input.attempts.length + 1 });
+      bump(input.run);
     } else if (what === "settle") {
       const { run } = state.runs.get(input.run)!;
       for (const [name, outcome] of Object.entries(input.jobs) as [string, JobState][]) {
         const job = run.jobs.find((each) => each.name === name)!;
         Object.assign(job, { state: outcome, terminal: true, log_state: job.attempt ? "complete" : null });
-        job.timestamps.terminal_ms = Date.now();
+        job.timestamps.terminal_ms ??= Date.now();
         if (input.artifacts) state.artifacts.set(input.run, world().artifacts.get(FAILED)!);
       }
       if (input.state) run.state = input.state as RunState;

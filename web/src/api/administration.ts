@@ -261,14 +261,21 @@ export interface Settings {
   sized: { tenant_quota_bytes: number; personal_quota_bytes: number };
 }
 
+/** What an organization is sure of on every worker of a pool. */
+export interface Share {
+  cpu_millis: number;
+  memory_bytes: number;
+  disk_bytes: number;
+}
+
 export interface Pool {
   id: string;
   name: string;
   kind: "shared" | "dedicated";
   owner: string | null;
   grants: string[];
-  /** What of every worker is one organization's alone, by its name. */
-  shares: Record<string, { cpu_millis: number; memory_bytes: number; disk_bytes: number }>;
+  /** By organization: everybody in `grants` has one, or nobody has. */
+  shares: Record<string, Share>;
   workers: number;
 }
 

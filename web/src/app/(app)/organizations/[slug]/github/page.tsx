@@ -4,6 +4,7 @@ import type { GithubApp } from "@/api/types";
 import { Load } from "@/components/page/load";
 import { Section } from "@/components/page/section";
 import { TableSkeleton } from "@/components/table/skeleton";
+import { SignInAddress } from "@/features/github-app/address";
 import { AppFacts, Unreachable, Unusable } from "@/features/github-app/app";
 import { CreateApp } from "@/features/github-app/create";
 import { Install } from "@/features/github-app/install";
@@ -53,7 +54,8 @@ async function Github({ slug }: { slug: string }) {
                     </div>
                   </Section>
                 ) : null}
-                <AppFacts app={view} signIn={own && view.public_url ? `${view.public_url}/login?organization=${slug}` : undefined} />
+                <AppFacts app={view} />
+                {view.sign_in_url ? <SignInAddress slug={slug} url={view.sign_in_url} /> : null}
                 {app.shared ? <p className="max-w-[80ch] px-(--gutter) pb-4 text-muted-foreground">This App belongs to the whole Sentinel. Everybody who uses it sees its name and its owner on GitHub.</p> : null}
               </>
             ) : null}

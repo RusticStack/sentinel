@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+sentinel-auth = { path = "../sentinel-auth" }
 sentinel-cache = { path = "../sentinel-cache" }
 sentinel-core = { path = "../sentinel-core" }
 sentinel-git = { path = "../sentinel-git" }
@@ -17,13 +18,13 @@ sentinel-pipeline = { path = "../sentinel-pipeline" }
 sentinel-protocol = { path = "../sentinel-protocol", features = ["archive"] }
 serde_json.workspace = true
 blake3.workspace = true
+toml = { workspace = true, features = ["display"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 
 [dev-dependencies]
 sentinel-api = { path = "../sentinel-api" }
-sentinel-auth = { path = "../sentinel-auth" }
 sentinel-link = { path = "../sentinel-link", features = ["testing"] }
 sentinel-store = { path = "../sentinel-store", features = ["test-support"] }
 rusqlite.workspace = true

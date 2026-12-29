@@ -15,50 +15,39 @@ test("the list says how each run did, why it did not pass and how long it took",
   await expect(failed).toContainText("test, unit tests: assertion `left == right` failed");
   await expect(failed).toContainText("3:24");
   await expect(failed.getByRole("img", { name: "Failed" })).toBeVisible();
-  // What goes on stands first, with the reason of the one that does not start.
-  const now = page.getByRole("region", { name: "Now" });
-  await expect(now.locator("li").first()).toContainText("no worker is large enough for 32 cores and 16 GiB of memory; the closest, build-1, has 16 cores and 64 GiB");
-  await failed.getByRole("link").click();
-  await expect(page).toHaveURL(new RegExp(`/runs/${FAILED}$`));
+  await expect(failed).toContainText("PR #128");
+  // One that does not start says why.
+  await expect(page.locator(`[data-run="${runId(4)}"]`)).toContainText("no worker is large enough for 32 cores and 16 GiB of memory; the closest, build-1, has 16 cores and 64 GiB");
 });
 
-test("a press selects a run, its title opens it, and the choice is in the address", async ({ page }) => {
-  await page.goto("/runs");
-  await ready(page);
-  const panel = page.getByRole("complementary", { name: "Selected run" });
-  const failed = page.locator(`[data-run="${FAILED}"]`);
-  await failed.click({ position: { x: 300, y: 4 } });
-  await expect(page).toHaveURL(`/runs?run=${FAILED}`);
-  await expect(panel.getByRole("heading")).toHaveText("Retry deliveries without starting a second run");
-  await expect(panel).toContainText("crates/intake/src/delivery.rs:214");
-  await expect(panel.getByRole("region", { name: "Jobs" })).toContainText("deploy-to-staging");
-  await panel.getByRole("link", { name: "Open the error" }).click();
-  await expect(page).toHaveURL(/\/logs\/att_.*\?seq=/);
-  await page.goBack();
-  await expect(panel.getByRole("heading")).toHaveText("Retry deliveries without starting a second run");
-});
-
-test("without room for the panel a press opens the run", async ({ page }) => {
-  await page.setViewportSize({ width: 1000, height: 800 });
-  await page.goto("/runs");
-  await ready(page);
-  await page.locator(`[data-run="${FAILED}"]`).click({ position: { x: 400, y: 4 } });
-  await expect(page).toHaveURL(new RegExp(`/runs/${FAILED}$`));
+test("a press anywhere in a row opens the run, on every width", async ({ page }) => {
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto("/runs");
+    const row = page.locator(`main [data-run="${FAILED}"]`);
+    await expect(row).toBeVisible();
+    const { width: across, height } = (await row.boundingBox())!;
+    // Its reason, and the empty end of its last line.
+    for (const position of [{ x: 120, y: height - 12 }, { x: across - 8, y: 8 }]) {
+      await row.click({ position, force: true });
+      await expect(page).toHaveURL(new RegExp(`/runs/${FAILED}$`));
+      await page.goBack();
+    }
+  }
 });
 
 test("J and K move through the list and Enter opens", async ({ page }) => {
-  // From the first row, and not from the failure that is selected unasked.
   await page.goto("/runs");
   await ready(page);
   const links = page.locator(`${rows} a`);
-  await page.locator(rows).first().click({ position: { x: 300, y: 4 } });
+  await page.keyboard.press("j");
+  await expect(links.first()).toBeFocused();
   await page.keyboard.press("j");
   await expect(links.nth(1)).toBeFocused();
   await page.keyboard.press("j");
   await expect(links.nth(2)).toBeFocused();
   await page.keyboard.press("k");
   await expect(links.nth(1)).toBeFocused();
-  await expect(page.locator(rows).nth(1)).toHaveAttribute("data-selected");
   const address = await links.nth(1).getAttribute("href");
   await page.keyboard.press("Enter");
   await expect(page).toHaveURL(address!);
@@ -67,16 +56,25 @@ test("J and K move through the list and Enter opens", async ({ page }) => {
 test("filters are addresses", async ({ page }) => {
   await page.goto("/runs");
   await ready(page);
-  await page.getByRole("link", { name: "Failed", exact: true }).click();
+  const choose = async (filter: string, choice: string) => {
+    await page.getByRole("button", { name: new RegExp(`^${filter}`) }).click();
+    await page.getByRole("option", { name: choice, exact: true }).click();
+  };
+  await choose("Status", "Failed");
   await expect(page).toHaveURL("/runs?state=failed");
-  await expect(page.getByRole("region", { name: "Now" })).toHaveCount(0);
   await expect(page.locator(rows).getByRole("img", { name: "Passed" })).toHaveCount(0);
-
-  await page.getByRole("button", { name: "All repositories" }).click();
-  await page.getByRole("combobox", { name: "Find a repository" }).fill("app");
-  await page.getByRole("option", { name: "acme/app" }).click();
+  await choose("Repository", "acme/app");
   await expect(page).toHaveURL("/runs?repository=acme%2Fapp&state=failed");
-  await expect(page.getByRole("heading", { level: 1 })).toHaveText("acme/app");
+  await page.getByRole("link", { name: "Clear", exact: true }).click();
+  await expect(page).toHaveURL("/runs");
+  await choose("Event", "Pull request");
+  await expect(page).toHaveURL("/runs?event=pull_request");
+  await expect(page.locator(rows).first()).toContainText("PR #");
+  await expect(page.locator(rows).filter({ hasNotText: "PR #" })).toHaveCount(0);
+  await page.getByRole("link", { name: "Clear", exact: true }).click();
+  await expect(page).toHaveURL("/runs");
+  await choose("Author", "Me");
+  await expect(page).toHaveURL("/runs?mine=1");
 
   await page.goto("/?repo=acme/app");
   await expect(page).toHaveURL("/runs?repository=acme%2Fapp");
@@ -164,42 +162,15 @@ test("the list holds with awkward runs", async ({ page, fake }) => {
   const found: string[] = [];
   for (const width of [320, 768, 1280, 1920]) {
     await page.setViewportSize({ width, height: 900 });
-    await page.goto(`/runs?run=${UGLY.matrix}`);
+    await page.goto("/runs");
     // The streamed copy is in the document, hidden, until React has taken it.
     await expect(page.locator(`main [data-run="${UGLY.matrix}"]`)).toContainText("test, 3 of 32 failed");
     found.push(...(await audit(page, "awkward runs")));
     // No row grows with what is in it.
     const tallest = await page.locator(rows).evaluateAll((all) => Math.max(...all.map((row) => row.getBoundingClientRect().height)));
-    expect(tallest).toBeLessThan(width < 1024 ? 90 : 56);
+    expect(tallest).toBeLessThan(64);
   }
   expect(found).toEqual([]);
-  await expect(page.getByRole("complementary", { name: "Selected run" })).toContainText("And 33 passed, 4 skipped");
-});
-
-test("the newest failure is selected until somebody chooses, and otherwise the first run", async ({ page, fake }) => {
-  await page.goto("/runs");
-  const panel = page.getByRole("complementary", { name: "Selected run" });
-  const failed = await page.locator(rows).filter({ has: page.getByRole("img", { name: /^(Failed|Timed out|Infrastructure failed)$/ }) }).first().getAttribute("data-run");
-  await expect(page.locator("[data-run][data-selected]")).toHaveAttribute("data-run", failed!);
-  await expect(panel).toContainText("Failed");
-  // Another one that fails while somebody reads does not take its place.
-  await ready(page);
-  await fake("settle", { run: runId(1), jobs: { test: "failed", build: "passed" }, state: "failed" });
-  await expect(page.locator(`[data-run="${runId(1)}"]`).getByRole("img", { name: "Failed" })).toBeVisible();
-  await expect(page.locator("[data-run][data-selected]")).toHaveAttribute("data-run", failed!);
-
-  await page.goto("/runs?state=passed");
-  await expect(page.locator(rows).first()).toHaveAttribute("data-selected");
-});
-
-test("no name of a repository is cut to make room for its number", async ({ page, fake }) => {
-  await fake("ugly");
-  for (const width of [390, 1024, 1280, 1440, 1920]) {
-    await page.setViewportSize({ width, height: 900 });
-    await page.goto("/runs");
-    const cut = await page.locator(`${rows} span[title*="/"] > :first-child`).evaluateAll((names) => names.filter((name) => name.scrollWidth > name.clientWidth).map((name) => name.textContent));
-    expect(cut, `at ${width}`).toEqual([]);
-  }
 });
 
 test("a run that passes its usual time while the page loads is no error", async ({ page, fake }) => {
@@ -251,4 +222,110 @@ test("a tab that nobody sees asks for nothing and catches up when it is seen", a
   expect(asked).toEqual([]);
   await show("visible");
   await expect(page.locator(`[data-run="${runId(1)}"]`).getByRole("img", { name: "Failed" })).toBeVisible();
+});
+
+test("the tabs of a browser hear of changes over one connection, and a hidden one hands it on", async ({ page, context, fake }) => {
+  const opened = async () => (await fake("seen")).filter((each: string) => each.includes("/api/v1/events")).length;
+  const first = page.locator(`[data-run="${runId(1)}"]`);
+  await page.goto("/runs");
+  await ready(page);
+  await expect.poll(opened).toBe(1);
+  const other = await context.newPage();
+  await other.goto("/queue");
+  await other.waitForTimeout(3_000);
+  expect(await opened()).toBe(1);
+  await expect(other.getByRole("heading", { level: 1 })).toHaveText("Six jobs wait, one needs somebody");
+
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect.poll(opened, { timeout: 10_000 }).toBe(2);
+  await fake("calm");
+  await expect(other.getByRole("heading", { level: 1 })).not.toHaveText("Six jobs wait, one needs somebody");
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect(first).toHaveCount(0);
+  expect(await opened()).toBe(2);
+});
+
+test("from the overview the error of a failed run is three presses away at most, from its repository one", async ({ page }) => {
+  let presses = 0;
+  const press = async (what: import("@playwright/test").Locator) => {
+    presses++;
+    await what.click();
+  };
+  const seen = () => expect(page.getByRole("region", { name: /^Log of/ }).getByText("assertion `left == right` failed").first()).toBeInViewport();
+  await page.goto("/");
+  await press(page.getByRole("complementary", { name: "Sidebar" }).getByRole("list", { name: "Repositories" }).getByRole("link", { name: /app$/ }));
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("app");
+  const inRepository = presses;
+  await press(page.locator(`[data-run="${FAILED}"]`).getByRole("link"));
+  await seen();
+  expect(presses - inRepository).toBe(1);
+  expect(presses).toBeLessThanOrEqual(3);
+
+  // What failed last stands on the overview itself, and in the list of all runs.
+  for (const address of ["/", "/runs"]) {
+    await page.goto(address);
+    await page.locator(`main [data-run="${FAILED}"]`).getByRole("link").click();
+    await seen();
+  }
+});
+
+test("new runs are announced while a pointer moves over the list, and come in once it is gone", async ({ page, fake }) => {
+  await page.goto("/runs");
+  await ready(page);
+  const first = page.locator(rows).first();
+  const id = await first.getAttribute("data-run");
+  const place = (await first.boundingBox())!;
+  await page.mouse.move(place.x + 80, place.y + 20);
+  await page.mouse.move(place.x + 90, place.y + 22);
+  await fake("arrive", { runs: 3 });
+  const news = page.getByRole("button", { name: "3 new runs" });
+  await expect(news).toBeVisible();
+  await expect(first).toHaveAttribute("data-run", id!);
+  expect((await first.boundingBox())!.y).toBe(place.y);
+  // The rows that stand go on meanwhile.
+  await fake("settle", { run: runId(1), jobs: { test: "failed", build: "passed" }, state: "failed" });
+  await expect(page.locator(`main [data-run="${runId(1)}"]`).getByRole("img", { name: "Failed" })).toBeVisible();
+  await expect(first).toHaveAttribute("data-run", id!);
+
+  await news.click();
+  await expect(news).toBeHidden();
+  await expect(page.locator(rows).nth(3)).toHaveAttribute("data-run", id!);
+
+  await page.mouse.move(place.x + 80, place.y + 20);
+  await fake("arrive", { runs: 2 });
+  await expect(page.getByRole("button", { name: "2 new runs" })).toBeVisible();
+  await page.mouse.move(place.x + 80, 5);
+  await expect(page.locator(rows).nth(5)).toHaveAttribute("data-run", id!);
+});
+
+test("no row of the overview or the queue moves away from a moving pointer", async ({ page, fake }) => {
+  for (const [address, list] of [["/", "main ul[aria-label='Needs you'] > li"], ["/queue", "main section > ul > li"]] as const) {
+    await fake("reset");
+    await page.goto(address);
+    const first = page.locator(list).first();
+    await expect(first).toBeVisible();
+    await page.waitForFunction((of) => Object.keys(document.querySelector(of) ?? {}).some((key) => key.startsWith("__react")), list);
+    const says = (await first.innerText()).split("\n")[0]!;
+    const place = (await first.boundingBox())!;
+    const reads = async () => ((await fake("seen")) as string[]).filter((each) => each.includes("/queue")).length;
+    const before = await reads();
+    await page.mouse.move(place.x + 80, place.y + 20);
+    await fake("calm");
+    for (let i = 0; i < 70 && (await reads()) === before; i++) {
+      await page.mouse.move(place.x + 80 + (i % 9), place.y + 20);
+      await page.waitForTimeout(100);
+    }
+    expect(await reads(), address).toBeGreaterThan(before);
+    await page.mouse.move(place.x + 100, place.y + 20);
+    await page.waitForTimeout(500);
+    await expect(first).toContainText(says);
+    await page.mouse.move(place.x + 100, 5);
+    await expect(page.locator(list).filter({ hasText: says })).toHaveCount(0);
+  }
 });

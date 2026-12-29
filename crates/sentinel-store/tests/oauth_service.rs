@@ -254,8 +254,8 @@ fn session(store: &Store, user: UserId, stepped_ago_ms: Option<i64>) -> (Authori
         .write(move |tx| {
             tx.execute(
                 "INSERT INTO sessions(token_digest, user_id, csrf_digest, created_ms,
-                    idle_deadline_ms, absolute_deadline_ms, stepped_up_ms, id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)",
+                    idle_deadline_ms, absolute_deadline_ms, stepped_up_ms, id, seen_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?4)",
                 rusqlite::params![
                     digest.0,
                     user.as_bytes(),
@@ -355,8 +355,8 @@ fn named_session(store: &Store, user: UserId, created_ms: i64, expired: bool) ->
         .write(move |tx| {
             tx.execute(
                 "INSERT INTO sessions(token_digest, user_id, csrf_digest, created_ms,
-                    idle_deadline_ms, absolute_deadline_ms, id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+                    idle_deadline_ms, absolute_deadline_ms, id, seen_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?4)",
                 rusqlite::params![
                     Secret::generate().digest().0,
                     user.as_bytes(),

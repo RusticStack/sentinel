@@ -84,7 +84,7 @@ They are `#[ignore]`d with the reason, so a normal run reports them as skipped. 
 | `-p sentinel-link --test netns` | unprivileged user namespaces and `ip`: broken networks |
 | `-p sentinel-worker --test crash_consistency` | `strace` and `SENTINEL_CRASH_TESTS=1`: a crash at every point of a log's life |
 | the same, `power_cut_on_dm_flakey` | root, `dm-flakey` and `SENTINEL_POWER_LOSS_TESTS=1`: real power cuts, on a machine of your own |
-| `-p sentinel-api --test history` | a host to itself (`-x`): a latency budget |
+| `-p sentinel-api --test history --test archive` | a host to itself (`-x`): latency budgets |
 | `scripts/verify/install-proof.py` | `/dev/kvm` and rootless Podman: the installers on [fresh virtual machines](releasing.md#on-fresh-machines) |
 | `scripts/git-fixtures/run.sh exercise` | rootless Podman: hooks of real [Git forges](../scripts/git-fixtures/README.md) |
 | browser tests | below |
@@ -111,6 +111,14 @@ scripts/verify/on-host.sh NAME '
 ```
 
 There is no Chromium for Linux on arm64 that they could use.
+
+How soon a page shows its first run, or the first line of a log, with 90 repositories and 20,000 runs behind it, in the built interface and a release build of the controller:
+
+```sh
+scripts/verify/on-host.sh -x NAME '
+  pnpm -C web install --frozen-lockfile && pnpm -C web build
+  cargo test --release --locked --all-features -p sentinel-api --test web_browser -- --ignored --nocapture how_soon'
+```
 
 `web/test/fixtures/answers.json` has an example of what the controller answers to each read of the interface. A Rust test keeps it current, and the unit tests hold the types in `web/src/api` and the fake controller to it. After a change to an answer, on a Linux machine:
 

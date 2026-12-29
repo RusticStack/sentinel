@@ -15,6 +15,7 @@ pub mod handoff;
 pub mod host;
 #[cfg(target_os = "linux")]
 pub mod images;
+mod job_token;
 #[cfg(target_os = "linux")]
 pub mod logpipe;
 #[cfg(target_os = "linux")]
@@ -34,6 +35,8 @@ pub mod quota;
 pub use process::Sink as OutputSink;
 #[cfg(target_os = "linux")]
 pub mod recovery;
+mod registries;
+#[cfg(target_os = "linux")]
 pub mod reuse;
 /// The worker's own redactor is the protocol crate's: a stored log never holds a registered value.
 pub use sentinel_protocol::redact;
@@ -45,6 +48,8 @@ pub mod seals;
 #[cfg(target_os = "linux")]
 mod sources;
 pub mod spool;
+#[cfg(target_os = "linux")]
+pub mod step_files;
 #[cfg(target_os = "linux")]
 pub mod workspace;
 

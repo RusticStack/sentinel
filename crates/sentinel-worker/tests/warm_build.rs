@@ -18,7 +18,8 @@ use std::{
 };
 
 use sentinel_core::{AttemptId, Event, Fence, JobId, RepoId, RunId, WorkerId};
-use sentinel_link::session::{EventContext, JobContext};
+use sentinel_link::session::JobContext;
+use sentinel_pipeline::EventValues;
 use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
 use sentinel_protocol::{cache::Trust, logs::Stream};
 use sentinel_worker::{
@@ -123,12 +124,11 @@ fn build(recipe: &Recipe, worker_dir: &Path, repo_dir: &Path, sha: &str, repo: R
             job: JobId::new(),
             job_name: "build".to_owned(),
             sha: sha.to_owned(),
-            event: EventContext {
+            event: EventValues {
                 name: "push".into(),
                 ref_name: "refs/heads/main".into(),
-                base_ref: None,
-                pr_number: None,
                 key: "main".into(),
+                ..Default::default()
             },
             cancelled: false,
             needs: Vec::new(),
@@ -137,6 +137,7 @@ fn build(recipe: &Recipe, worker_dir: &Path, repo_dir: &Path, sha: &str, repo: R
             outputs: Vec::new(),
             checkouts: Vec::new(),
             reuse_fresh: false,
+            storage: Default::default(),
         },
         images: Images::for_worker_data_dir(worker_dir).unwrap(),
         secret_bundle: sentinel_protocol::secrets::DeliveryBundle::empty(),

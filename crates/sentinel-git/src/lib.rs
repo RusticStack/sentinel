@@ -5,6 +5,9 @@
 mod destination;
 
 #[cfg(unix)]
+mod remote;
+
+#[cfg(unix)]
 mod unix;
 
 #[cfg(unix)]
@@ -13,9 +16,9 @@ pub mod mirror;
 #[cfg(unix)]
 pub use unix::{
     CHECKOUT_TIMEOUT, Checkout, Credential, ExitWatch, FetchedFile, MAX_PATH_BYTES, Output,
-    SHALLOW, cancel_scope, checkout, checkout_at, checkout_authorized, checkout_authorized_at,
-    die_with_parent, file_at, file_at_merge, is_ancestor, ls_remote, ls_remote_ref, overview, run,
-    wait_step,
+    SHALLOW, cancel_scope, changed_files, checkout, checkout_at, checkout_authorized,
+    checkout_authorized_at, die_with_parent, file_at, file_at_merge, is_ancestor, ls_remote,
+    ls_remote_ref, overview, run, wait_step,
 };
 
 #[cfg(not(unix))]
@@ -23,9 +26,9 @@ mod stub;
 
 #[cfg(not(unix))]
 pub use stub::{
-    CHECKOUT_TIMEOUT, Checkout, Credential, FetchedFile, Output, SHALLOW, cancel_scope, checkout,
-    checkout_at, checkout_authorized, checkout_authorized_at, file_at, file_at_merge, is_ancestor,
-    ls_remote, ls_remote_ref, overview, run,
+    CHECKOUT_TIMEOUT, Checkout, Credential, FetchedFile, Output, SHALLOW, cancel_scope,
+    changed_files, checkout, checkout_at, checkout_authorized, checkout_authorized_at, file_at,
+    file_at_merge, is_ancestor, ls_remote, ls_remote_ref, overview, run,
 };
 
 use std::fmt;

@@ -1,4 +1,4 @@
-import { FAILED, LIVE, runId, world } from "../fake/data.ts";
+import { FAILED, runId, world } from "../fake/data.ts";
 import { office } from "../fake/office.ts";
 import { audit } from "./audit.ts";
 import { expect, test } from "./base.ts";
@@ -10,7 +10,7 @@ test("the overview says in one sentence what is broken, and leads to the error",
   await expect(page.locator(heading).first()).toHaveText(/failed, one job has nowhere to run, .*in progress$/);
   const needs = page.getByRole("list", { name: "Needs you" });
   await expect(needs.getByRole("listitem").first()).toContainText("a retried delivery must not start a second run");
-  await needs.getByRole("link", { name: "Open the error" }).first().click();
+  await needs.getByRole("listitem").first().getByRole("link").click();
   await expect(page).toHaveURL(new RegExp(FAILED));
 });
 
@@ -58,7 +58,7 @@ test.describe("before the first run", () => {
     await fake("office", { set: { workers: office().workers.slice(0, 1) } });
     await expect(page.locator(heading).first()).toHaveText("One step to the first run", { timeout: 15_000 });
     await expect(next(page)).toContainText(`“${NO_PIPELINE.starters[0]!.title}” fits what is in it, because of Cargo.toml.`);
-    await expect(next(page).getByRole("link", { name: "Choose its pipeline" })).toHaveAttribute("href", "/organizations/acme/repositories/infrastructure");
+    await expect(next(page).getByRole("link", { name: "Choose its pipeline" })).toHaveAttribute("href", /^\/repositories\/repo_infra\/settings|open=acme(\/|%2F)infrastructure/);
 
     await fake("reset");
     await fake("change", { of: ["runs"] });
@@ -83,6 +83,16 @@ test.describe("before the first run", () => {
     await page.goto("/");
     await expect(next(page)).toContainText(/Somebody who administers .* does this\./);
     await expect(page.locator("main").getByRole("link")).toHaveCount(0);
+  });
+
+  test("who administers only an organization goes on with the pipeline while somebody else adds the worker", async ({ page, fake }) => {
+    await fake("office", { admin: true });
+    await fake("empty", { repositories: ["infrastructure"], workers: 0 });
+    await page.goto("/");
+    await expect(page.locator(heading).first()).toHaveText("Two steps to the first run");
+    await expect(steps(page).nth(1)).toContainText("Somebody who administers this Sentinel has to add one");
+    await expect(steps(page).nth(1).getByRole("link")).toHaveCount(0);
+    await expect(next(page).getByRole("link", { name: "Choose its pipeline" })).toBeVisible();
   });
 
   test("a worker that is offline is not a worker", async ({ page, fake }) => {
@@ -140,45 +150,41 @@ test("an old address of one repository leads to its runs", async ({ page }) => {
   await expect(page).toHaveURL(/\/runs\?.*app/);
 });
 
-test("a platform administrator compares workers by what everybody uses of them", async ({ page, fake }) => {
-  await fake("office", { platform: true });
-  await page.goto(`/queue?run=${LIVE}`);
-  const panel = page.getByRole("complementary", { name: "Selected run" });
-  await expect(panel).toContainText(/the workers that could run it are busy/i);
-  await expect(panel.getByRole("link", { name: /build-1/ })).toContainText("Busy, 4 cores short now");
-});
-
-test("the queue says why each run waits, what will not start by itself, and which worker would do", async ({ page }) => {
+test("the queue says in its rows why each job waits, and leads to the worker that comes nearest", async ({ page }) => {
   await page.goto("/queue");
   await expect(page.locator(heading).first()).toHaveText("Six jobs wait, one needs somebody");
-  const stuck = page.getByRole("region", { name: "Need somebody" }).getByRole("listitem");
+  const stuck = page.getByRole("region", { name: "Need somebody" }).locator("li:has([data-opens])");
   await expect(stuck).toHaveCount(1);
   await expect(stuck).toContainText("lint: no worker is large enough for 32 cores and 16 GiB of memory; the closest, build-1, has 16 cores and 64 GiB");
-  const panel = page.getByRole("complementary", { name: "Selected run" });
-  await expect(panel).toContainText("It needs 32 cores, 16 GiB.");
-  await expect(panel.getByRole("link", { name: /build-1/ })).toContainText("16 cores short");
-  // The next one, and its address with it.
+  await stuck.getByRole("link", { name: "build-1" }).click();
+  await expect(page).toHaveURL(/\/workers\/wrk_/);
+});
+
+test("a press anywhere in a row opens its page, and so does Enter after J and K", async ({ page }) => {
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto("/queue");
+    // On words that are no link. `force`: the area of the row's link lies over them, which is the point.
+    await expect(page.getByText("no worker is large enough")).toBeVisible();
+    await page.getByText("no worker is large enough").click({ position: { x: 4, y: 4 }, force: true });
+    await expect(page).toHaveURL(new RegExp(`/runs/${runId(4)}`));
+    await page.goto("/workers");
+    await page.getByRole("row", { name: /build-1/ }).getByText(/of 16/).click({ force: true });
+    await expect(page).toHaveURL(/\/workers\/wrk_/);
+  }
+  await page.setViewportSize({ width: 1440, height: 800 });
+  await page.goto("/queue");
+  const rows = page.locator("main [data-opens]");
+  await expect(async () => {
+    await page.keyboard.press("j");
+    await expect(rows.first()).toBeFocused({ timeout: 500 });
+  }).toPass();
   await page.keyboard.press("j");
-  await expect(panel).toContainText("Workers for build");
-  // What others use of it is for platform administrators.
-  await expect(panel.getByRole("link", { name: /build-1/ })).toContainText(/Large enough|Your jobs use it/);
-  await expect(page).toHaveURL(new RegExp(`run=${LIVE}`));
-  await panel.getByRole("link", { name: "Open run" }).click();
-  await expect(page).toHaveURL(new RegExp(`/runs/${LIVE}`));
-});
-
-test("a job that asks for labels compares the workers by what they lack", async ({ page, fake }) => {
-  await fake("ugly");
-  await page.goto("/queue");
-  const panel = page.getByRole("complementary", { name: "Selected run" });
-  await expect(panel).toContainText("It needs 16 cores, 16 GiB, arm64, and the labels machine-room-2-with-the-signing-hardware and release.");
-  await expect(panel.getByRole("link", { name: /^arm-/ }).first()).toContainText("Lacks machine-room-2-with-the-signing-hardware and release");
-});
-
-test("below the width of the panel a press opens the run", async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 800 });
-  await page.goto("/queue");
-  await page.getByText("lint: no worker is large enough").click();
+  await expect(rows.nth(1)).toBeFocused();
+  await page.keyboard.press("k");
+  await expect(rows.first()).toBeFocused();
+  await expect(page).toHaveURL(/\/queue$/);
+  await page.keyboard.press("Enter");
   await expect(page).toHaveURL(new RegExp(`/runs/${runId(4)}`));
 });
 
@@ -203,10 +209,3 @@ test("a queue that could not be read is named and the others are shown", async (
   await expect(page.getByText("Nothing waits")).toHaveCount(0);
 });
 
-test("what a job needs is asked again after it could not be read", async ({ page, fake }) => {
-  await fake("break", { match: "/pipeline", times: 1 });
-  await page.goto("/queue");
-  await expect(page.getByText("Could not read what lint needs.")).toBeVisible();
-  await page.getByRole("button", { name: "Try again" }).click();
-  await expect(page.getByText("Workers for lint")).toBeVisible();
-});

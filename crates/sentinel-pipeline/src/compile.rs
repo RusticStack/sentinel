@@ -18,6 +18,7 @@ pub struct CompiledPipeline {
     pub on: Triggers,
     pub concurrency: Option<crate::schema::Concurrency>,
     pub inputs: Inputs,
+    pub paths: Vec<String>,
     pub jobs: Vec<CompiledJob>,
     pub digest: u128,
 }
@@ -254,7 +255,66 @@ fn check_template(
     Ok(())
 }
 
+/// Variables a shell or the dynamic loader acts on before the step's first command, or that a shell refuses to set.
+/// Text from the event may not reach them: it would choose what the step runs.
+fn steers_the_shell(name: &str) -> bool {
+    ["SENTINEL_", "LD_", "BASH_"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        || matches!(
+            name,
+            "CI" | "PATH"
+                | "HOME"
+                | "ENV"
+                | "IFS"
+                | "PS4"
+                | "SHELLOPTS"
+                | "BASHOPTS"
+                | "UID"
+                | "EUID"
+                | "PPID"
+        )
+}
+
+fn check_env(
+    path: &str,
+    env: &[(String, Template)],
+    needs: &[String],
+    inputs: &Inputs,
+) -> Result<(), CompileError> {
+    for (name, value) in env {
+        if value.literal().is_some() {
+            continue;
+        }
+        let path = format!("{path}.env.{name}");
+        if steers_the_shell(name) {
+            return Err(CompileError::Expression {
+                path,
+                message: "this variable takes no value from the run; use another name".to_owned(),
+            });
+        }
+        check_template(path, value, needs, inputs, Phase::Schedule)?;
+    }
+    Ok(())
+}
+
+fn check_paths(path: &str, patterns: &[String]) -> Result<(), CompileError> {
+    for (i, pattern) in patterns.iter().enumerate() {
+        crate::paths::valid_pattern(pattern).map_err(|why| CompileError::Expression {
+            path: format!("{path}[{i}]"),
+            message: why.to_owned(),
+        })?;
+    }
+    Ok(())
+}
+
 fn check_job(name: &str, job: &Job, inputs: &Inputs) -> Result<(), CompileError> {
+    check_paths(&format!("jobs.{name}.paths"), &job.paths)?;
+    check_env(&format!("jobs.{name}"), &job.env, &job.needs, inputs)?;
+    if let Some(finalize) = &job.finalize {
+        let path = format!("jobs.{name}.finalize");
+        check_env(&path, &finalize.env, &job.needs, inputs)?;
+    }
     if let Some(cond) = &job.condition {
         if cond.min_phase() > Phase::Schedule {
             return Err(CompileError::Expression {
@@ -273,6 +333,8 @@ fn check_job(name: &str, job: &Job, inputs: &Inputs) -> Result<(), CompileError>
                 step: s.id.clone(),
             });
         }
+        let path = format!("jobs.{name}.steps.{}", s.id);
+        check_env(&path, &s.env, &job.needs, inputs)?;
         if let Some(cond) = &s.condition {
             let mut refs = Vec::new();
             cond.referenced_needs(&mut refs);
@@ -384,8 +446,10 @@ pub fn compile_pipeline(
         on,
         concurrency,
         inputs,
+        paths,
         jobs,
     } = pipeline;
+    check_paths("paths", &paths)?;
     // One job per matrix cell, before any bound or reference is judged: a check identity, a dependency
     // and a step budget are all per cell, and nothing below this line knows a matrix existed.
     let jobs = crate::matrix::expand(jobs)?;
@@ -521,12 +585,20 @@ pub fn compile_pipeline(
         });
     }
     let jobs: Vec<CompiledJob> = compiled.into_iter().map(|j| j.expect("placed")).collect();
-    let digest = digest_of(name.as_deref(), &on, concurrency.as_ref(), &inputs, &jobs)?;
+    let digest = digest_of(
+        name.as_deref(),
+        &on,
+        concurrency.as_ref(),
+        &inputs,
+        &paths,
+        &jobs,
+    )?;
     Ok(CompiledPipeline {
         name,
         on,
         concurrency,
         inputs,
+        paths,
         jobs,
         digest,
     })
@@ -571,16 +643,21 @@ impl Digest {
     }
 }
 
+fn digest_env(d: &mut Digest, env: &[(String, Template)]) -> Result<(), CompileError> {
+    d.u64(env.len() as u64);
+    for (name, value) in env {
+        d.str(name);
+        d.encoded(value)?;
+    }
+    Ok(())
+}
+
 fn digest_step(d: &mut Digest, s: &Step) -> Result<(), CompileError> {
     d.str(&s.id);
     d.str(&s.run);
     d.encoded(&s.condition)?;
     d.u64(s.shell as u64);
-    d.u64(s.env.len() as u64);
-    for (k, v) in &s.env {
-        d.str(k);
-        d.str(v);
-    }
+    digest_env(d, &s.env)?;
     d.u64(s.secrets.len() as u64);
     for name in &s.secrets {
         d.str(name);
@@ -608,10 +685,11 @@ fn digest_of(
     on: &Triggers,
     concurrency: Option<&crate::schema::Concurrency>,
     inputs: &Inputs,
+    paths: &[String],
     jobs: &[CompiledJob],
 ) -> Result<u128, CompileError> {
     let mut d = Digest::new();
-    d.str("sentinel.pipeline/5");
+    d.str("sentinel.pipeline/7");
     // Only when stated, so the digests a pipeline had before named pipelines stay the same.
     if let Some(name) = name {
         d.str("pipeline");
@@ -658,6 +736,7 @@ fn digest_of(
             d.u64(c.cancel_in_progress as u64);
         }
     }
+    d.encoded(&paths)?;
     d.u64(jobs.len() as u64);
     for j in jobs {
         d.str(&j.name);
@@ -668,6 +747,7 @@ fn digest_of(
         let s = &j.spec;
         d.str(&s.image);
         d.encoded(&s.condition)?;
+        d.encoded(&s.paths)?;
         d.u64(s.runs_on.arch.map_or(u64::MAX, |a| a as u64));
         d.u64(s.runs_on.labels.len() as u64);
         for l in &s.runs_on.labels {
@@ -683,11 +763,7 @@ fn digest_of(
         d.u64(s.resources.memory_bytes);
         d.u64(s.resources.disk_bytes);
         d.u64(s.timeout_secs);
-        d.u64(s.env.len() as u64);
-        for (k, v) in &s.env {
-            d.str(k);
-            d.str(v);
-        }
+        digest_env(&mut d, &s.env)?;
         d.opt_str(s.workdir.as_deref());
         d.u64(s.steps.len() as u64);
         for st in &s.steps {
@@ -708,6 +784,11 @@ fn digest_of(
             d.str(name);
         }
         d.opt_str(s.registry_auth.as_deref());
+        for permission in &s.permissions {
+            d.str("permission");
+            d.str(permission.scope.as_str());
+            d.u64(permission.access as u64);
+        }
         d.u64(s.artifacts.len() as u64);
         for a in &s.artifacts {
             d.str(&a.name);
@@ -782,11 +863,7 @@ fn digest_of(
             d.str("finalize");
             d.str(&f.run);
             d.u64(f.shell as u64);
-            d.u64(f.env.len() as u64);
-            for (k, v) in &f.env {
-                d.str(k);
-                d.str(v);
-            }
+            digest_env(&mut d, &f.env)?;
             d.opt_str(f.workdir.as_deref());
             d.u64(f.timeout_secs);
         }

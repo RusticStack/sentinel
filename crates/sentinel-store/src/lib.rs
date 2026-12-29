@@ -20,6 +20,7 @@ pub mod github_members;
 pub mod history;
 pub mod idempotency;
 pub mod intake;
+pub mod job_tokens;
 pub mod jobs;
 pub mod known_sources;
 pub mod lane;

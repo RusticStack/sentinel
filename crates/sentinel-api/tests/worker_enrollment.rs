@@ -21,6 +21,9 @@ use sentinel_store::{
 };
 use serde_json::{Value, json};
 
+#[path = "support/cold.rs"]
+mod cold;
+
 const PASSWORD: &str = "correct horse battery staple";
 const ADDRESS: &str = "ci.example.test:7443";
 /// The controller's web address as the script names it.
@@ -343,6 +346,7 @@ fn issuing_needs_a_fresh_step_up_and_the_secret_is_returned_once() {
     );
 
     let session = sign_in(&d);
+    cold::forget_proof(&d.store, &session.cookie);
     let refused = issue(&d, &session, body.clone());
     assert_eq!(refused.status, 403, "{}", refused.text);
     assert_eq!(refused.json()["details"]["step_up"], true);
@@ -679,6 +683,7 @@ fn an_administrator_reads_and_replaces_a_workers_host_policy_and_requests_its_un
 
     // Replacing the policy needs a fresh step-up and platform administration.
     let unsure = sign_in(&d);
+    cold::forget_proof(&d.store, &unsure.cookie);
     let refused = send(
         &d,
         "PUT",

@@ -255,6 +255,7 @@ fn compiler_entries_use_cc_stems_and_mounts_are_wired() {
                     continue;
                 }
                 let wired = job.spec.env.iter().any(|(_, v)| {
+                    let v = v.literal().unwrap_or_default();
                     v == path || path.starts_with(&format!("{v}/")) || v.contains(path.as_str())
                 }) || runs.iter().any(|r| r.contains(path.as_str()));
                 assert!(

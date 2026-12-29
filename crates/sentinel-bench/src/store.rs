@@ -341,8 +341,7 @@ fn reader_cycle(
     black_box(status::run(conn, tenant, run)?);
     let readable = feed::Filter {
         repo: Some(repo),
-        state: None,
-        by: None,
+        ..feed::Filter::default()
     };
     let reader = Principal::new(w.root, P::ALL, None, None);
     black_box(feed::page(conn, reader, &readable, None, 16)?);

@@ -54,7 +54,7 @@ The organization then sees machines of exactly that size. Its jobs are placed wi
 - When too many requests, streams or messages wait at once, the controller answers "busy" or offers a link instead of a mail.
 - Sign-ins and registrations are limited for each address on the network, so people behind the same one use up one allowance.
 - A mailbox gets a few messages an hour, whoever sends them. A message that is too many arrives later; the sender is not told.
-- An organization with a GitHub App of its own has its own sign-in address, and that address offers GitHub to whoever opens it. So somebody who guesses the name learns that there is such an organization. Without an App of its own, or with an App that has no client secret, a name that exists and one that does not answer the same.
+- An organization with a GitHub App of its own has a [sign-in address](accounts.md#sign-in) of its own. Whoever has it sees that there is an organization behind it, and on GitHub's page its App; it cannot be guessed, and an administrator can renew it.
 - A GitHub account that cannot be connected may be another organization's. The answer does not say so.
 
 **About a person who is in both**

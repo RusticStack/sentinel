@@ -1,5 +1,7 @@
+import type { Opened } from "@/api/aggregate.ts";
 import type { FailureReason, Job, JobId, RunSummary } from "@/api/types.ts";
 import { isFailure, lookOf } from "../../lib/states.ts";
+import { plain, settled } from "../logs/ansi.ts";
 
 /** A matrix names its jobs `test (linux, stable)`: what stands before the bracket is the group, the rest is the cell. */
 export function cellOf(name: string): { group: string; values: string | null } {
@@ -77,4 +79,10 @@ export function jobsOf(group: FailureGroup, jobs: Job[]): string {
   const { group: name } = cellOf(first!.name);
   if (!group.jobs.every((job) => cellOf(job.name).group === name)) return `${group.jobs.length} jobs`;
   return `${group.jobs.length} of ${jobs.filter((job) => cellOf(job.name).group === name).length} ${name} jobs`;
+}
+
+/** What the line of the log that states the error says. "error: " is what the page says already. */
+export function errorLine({ error, given }: Pick<Opened, "error" | "given">): string | null {
+  const text = error && given?.page.frames.find(({ seq }) => seq === error.seq)?.text.split("\n")[error.row];
+  return (text && plain(settled(text)).trim().replace(/^error:\s*/i, "")) || null;
 }

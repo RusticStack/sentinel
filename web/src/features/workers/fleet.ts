@@ -1,5 +1,5 @@
 import type { Hosts, Pools } from "@/api/administration.ts";
-import type { Work } from "@/api/aggregate.ts";
+import type { Work, WorkersCount } from "@/api/aggregate.ts";
 import type { Fault, Loaded } from "@/api/loaded.ts";
 import type { WorkerJobs } from "@/api/work.ts";
 import { waitingOf } from "../queue/waiting.ts";
@@ -21,6 +21,8 @@ export interface Stuck {
 /** What the pages about workers show, worked out of what was read. */
 export interface Fleet {
   machines: Machine[];
+  /** Counted where the sidebar's is. Null when it could not be. */
+  count: WorkersCount | null;
   stuck: Stuck[];
   /** What could not be read: without it workers may be missing here. */
   failed: { what: string; fault: Fault }[];
@@ -44,6 +46,7 @@ export function fleetOf(work: Work, hosts: Loaded<Hosts> | null, pools: Loaded<P
   const named = [...lists.flatMap((list) => list.pools), ...(pools?.ok ? pools.value.pools : [])].map(({ name }) => name);
   return {
     machines,
+    count: work.capacity?.ok ? work.capacity.value : null,
     failed,
     upgrade: hosts?.ok ? hosts.value.upgrade_command : null,
     empty: [...new Set(named)].filter((name) => !used.has(name)).sort(),
@@ -59,7 +62,7 @@ export function fleetOf(work: Work, hosts: Loaded<Hosts> | null, pools: Loaded<P
 export function newerFleet(old: Fleet, next: Fleet): Fleet {
   if (!next.failed.length) return next;
   const seen = new Set(next.machines.map(({ id }) => id));
-  return { ...next, machines: [...next.machines, ...old.machines.filter(({ id }) => !seen.has(id))].sort(byNeed), upgrade: next.upgrade ?? old.upgrade };
+  return { ...next, machines: [...next.machines, ...old.machines.filter(({ id }) => !seen.has(id))].sort(byNeed), count: next.count ?? old.count, upgrade: next.upgrade ?? old.upgrade };
 }
 
 /** What workers ran, by their ids. */

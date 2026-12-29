@@ -26,6 +26,7 @@ use std::{
 
 use live::{DIGEST, IMAGE, Live, eventually};
 use sentinel_auth::sealed::Key;
+use sentinel_auth::storage::StorageKey;
 use sentinel_core::{
     AttemptId, JobState, Outcome, UnixMillis, WorkerId,
     auth::{Permissions as P, Principal},
@@ -210,7 +211,7 @@ impl Drop for InsecureLoopback {
 fn store_args(store: &Store) -> Vec<String> {
     match store {
         Store::Shared => Vec::new(),
-        Store::Private { graph, run } => vec![
+        Store::Private { graph, run, .. } => vec![
             "--root".into(),
             graph.display().to_string(),
             "--runroot".into(),
@@ -224,7 +225,7 @@ fn drop_store(store: &Store) {
     let mut args = store_args(store);
     args.extend(["rmi".into(), "-a".into(), "-f".into()]);
     let _ = Command::new("podman").args(&args).output();
-    if let Store::Private { graph, run } = store {
+    if let Store::Private { graph, run, .. } = store {
         for dir in [graph, run] {
             let _ = Command::new("podman")
                 .args(["unshare", "rm", "-rf"])
@@ -236,7 +237,11 @@ fn drop_store(store: &Store) {
 
 fn exists_in(store: &Store, image: &str) -> bool {
     let mut args = store_args(store);
-    args.extend(["image".into(), "exists".into(), image.into()]);
+    args.extend([
+        "image".into(),
+        "exists".into(),
+        store.image(image).into_owned(),
+    ]);
     Command::new("podman")
         .args(&args)
         .status()
@@ -327,8 +332,8 @@ fn secret_delivery_holds_its_boundaries_in_rootless_podman() {
     assert!(!exists_in(&Store::Shared, &private));
 
     let stores = scratch.path().join("stores");
-    let tenant_a = Store::private(&stores, [0xaa; 16]).unwrap();
-    let tenant_b = Store::private(&stores, [0xbb; 16]).unwrap();
+    let tenant_a = Store::private(&stores, &StorageKey::from_bytes([0xaa; 32])).unwrap();
+    let tenant_b = Store::private(&stores, &StorageKey::from_bytes([0xbb; 32])).unwrap();
     let never = std::sync::atomic::AtomicBool::new(false);
     let pull = |image: &str, auth: &Path, store: &Store| {
         podman::pull_checked(image, auth, store, Duration::from_secs(300), &never, true)
@@ -421,6 +426,7 @@ fn secret_delivery_holds_its_boundaries_in_rootless_podman() {
         env: Vec::new(),
         workdir: None,
         timeout_secs: 30,
+        values: Vec::new(),
         secrets: Vec::new(),
         secret_files: Vec::new(),
     };
@@ -582,7 +588,7 @@ jobs:
         !exists_in(&Store::Shared, &private),
         "never in the shared store"
     );
-    let tenant_store = Store::private(&live.worker_dir, *live.tenant.as_bytes()).unwrap();
+    let tenant_store = Store::private(&live.worker_dir, &live.storage).unwrap();
     assert!(exists_in(&tenant_store, &private));
     drop_store(&tenant_store);
     let runtime = sentinel_worker::runtime_dir(&live.worker_dir);
