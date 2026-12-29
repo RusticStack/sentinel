@@ -106,6 +106,8 @@ test("a hidden log lets go of the controller and goes on when it is seen again",
       document.dispatchEvent(new Event("visibilitychange"));
     }, state);
   const opened = async () => (await fake("seen")).filter((each: string) => each.includes("/logs/stream")).length;
+  // The lines are there from the server, before the page follows them.
+  await expect.poll(opened).toBe(1);
   await turn("hidden");
   await page.waitForTimeout(6000);
   await fake("log", { attempt: LIVE_ATTEMPT, lines: ["while nobody looked"] });
