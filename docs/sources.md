@@ -36,6 +36,10 @@ Sentinel follows GitHub at once after a webhook and every five minutes without o
 
 A repository you removed stays removed, also with *all*, until you add it again; its earlier runs come back with it. Releasing an installation stops its repositories and lets another tenant bind it.
 
+## Where jobs may write
+
+A job that declares it gets a [GitHub token](pipeline-schema.md#github-token-permissions) that writes only in a run of a ref you allow. Without a choice of yours these are the default branch and every tag. *Change* on the repository's page names others, up to 32, in the form of *May build*, or none at all. `refs/pull/*` allows it for pull requests, for example to comment on them; then everybody who can open a branch in the repository can write with the token. Pull requests from forks never run.
+
 ## The first pipeline
 
 The repository's page says whether the default branch has a pipeline file and whether it compiles, with the line and the message if it does not. If there is none, it offers pipelines that fit the files in the root directory, and one that fits any project. You can:

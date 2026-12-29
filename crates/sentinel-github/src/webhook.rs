@@ -31,6 +31,9 @@ pub struct About {
     pub author: Option<String>,
     /// The account that caused the event.
     pub sender: Option<u64>,
+    /// The slug of the GitHub App that caused it: what an App does with an installation token is its bot's doing, an
+    /// account of the type `Bot` with the login `SLUG[bot]`.
+    pub sender_app: Option<String>,
     /// The repository's default branch, a bare name.
     pub default_branch: Option<String>,
 }
@@ -50,8 +53,13 @@ impl About {
 
     /// What every event's payload carries beside its subject.
     fn of(mut self, payload: &serde_json::Map<String, Value>) -> About {
-        self.sender = payload
-            .get("sender")
+        let sender = payload.get("sender");
+        self.sender_app = sender
+            .filter(|sender| sender["type"] == "Bot")
+            .and_then(|sender| sender["login"].as_str()?.strip_suffix("[bot]"))
+            .filter(|slug| crate::app::valid_slug(slug))
+            .map(str::to_owned);
+        self.sender = sender
             .and_then(|v| v.get("id"))
             .and_then(Value::as_u64)
             .filter(|id| *id > 0 && i64::try_from(*id).is_ok());
@@ -777,6 +785,33 @@ mod tests {
         let mut wrong_type = body;
         wrong_type["after"] = Value::Bool(true);
         assert!(parse_push(&serde_json::to_vec(&wrong_type).unwrap()).is_err());
+    }
+
+    /// GitHub: "Installation access tokens will attribute activity to your app." The account of that activity has the type
+    /// `Bot` and the login `SLUG[bot]`; that form is seen in deliveries and not stated in the documentation.
+    #[test]
+    fn only_an_app_s_bot_names_an_app() {
+        let of = |login: &str, kind: &str| {
+            let body = serde_json::json!({
+                "ref": "refs/heads/main",
+                "before": "0".repeat(40),
+                "after": "a".repeat(40),
+                "created": false,
+                "deleted": false,
+                "forced": false,
+                "installation": {"id": 42},
+                "repository": {"id": 73},
+                "sender": {"login": login, "id": 9, "type": kind},
+            });
+            parse_push(&serde_json::to_vec(&body).unwrap())
+                .unwrap()
+                .about
+                .sender_app
+        };
+        assert_eq!(of("acme-ci[bot]", "Bot").as_deref(), Some("acme-ci"));
+        assert_eq!(of("acme-ci", "User"), None);
+        assert_eq!(of("acme-ci[bot]", "User"), None);
+        assert_eq!(of("a b[bot]", "Bot"), None);
     }
 
     fn oversize_ref_rejected(body: &Value) -> bool {

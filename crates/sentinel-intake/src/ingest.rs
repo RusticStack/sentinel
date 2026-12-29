@@ -526,6 +526,7 @@ fn accept(
                     subject: about.subject.as_deref(),
                     author: about.author.as_deref(),
                     sender: about.sender,
+                    sender_app: about.sender_app.as_deref(),
                     default_branch: about.default_branch.as_deref(),
                 },
             )?;

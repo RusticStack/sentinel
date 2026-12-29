@@ -303,7 +303,7 @@ fn deploy() -> Deployment {
         .unwrap();
 
     // The controller's own entry point: the writer transaction that resolves the binding and audits the use.
-    let prepared = secrets::deliver(&store, key, worker, attempt, NOW).unwrap();
+    let prepared = secrets::deliver(&store, key, worker, attempt, None, NOW).unwrap();
     assert_eq!(prepared.fence, Fence(offer.fence.0));
     let bundle: DeliveryBundle = DeliveryBundle::decode(prepared.encoded.as_slice()).unwrap();
 
@@ -377,7 +377,7 @@ fn a_canary_binds_runs_redacts_and_is_cleaned_up_without_a_sandbox() {
     let pipe = crate::logpipe::LogPipe::open(&data, attempt, redactor, None).unwrap();
 
     let directory = SecretDirectory::create(&data, attempt).unwrap();
-    let staged = materialize_step_secrets(&directory, bundle, 0).unwrap();
+    let staged = materialize_step_secrets(&directory, bundle, 0, None).unwrap();
 
     // The env file and the file mount hold the value, outside the workspace the steps write into.
     let env_file = staged.env_file.clone().expect("an env file");

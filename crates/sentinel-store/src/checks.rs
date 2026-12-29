@@ -118,6 +118,9 @@ impl Conclusion {
         Some(match reason {
             // Nothing ran and nothing is owed: the transition already has a check.
             "ref_deleted" | "duplicate" | "superseded" | "merge_group_duplicate" => return None,
+            // A job pushed or opened it with its token. A neutral check would satisfy a branch that requires one, for a
+            // commit nothing has tested.
+            "own_token" => return None,
             // A repository without a pipeline did not ask for a check.
             "no_pipeline" => return None,
             // Understood, deliberately not executed.
@@ -774,6 +777,10 @@ pub fn record_delivery(
         "artifact_class_unknown" => (
             "Not run",
             "an artifact names a retention class this deployment does not define",
+        ),
+        "app_permission" => (
+            "Not run",
+            "the GitHub App lacks a permission that a job declares",
         ),
         "pipeline_too_large" => ("Not run", "the pipeline file is over the size limit"),
         "source_unavailable" => ("Not run", "no usable source credential exists"),
