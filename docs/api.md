@@ -404,7 +404,7 @@ Platform admin.
 | `GET\|PUT /admin/policy` | `{registration, installation_binding}`. `PUT`: step-up |
 | `GET\|PATCH /admin/settings` | The [settings](configuration.md#settings), their defaults, and what follows from the disk. `PATCH` takes what to change; `null` returns one to its default. Step-up |
 | `GET /admin/audit?before&limit` | `subject` is the account, organization, pool or worker an event is about. `actor_name` and `subject_name` are what these are called now, null once they are gone |
-| `GET /admin/storage` | The disk, what is stored, the size of the backups as of the last one since the start, the limits, and what was removed since the start |
+| `GET /admin/storage` | The disk, what is stored, the size of the backups as of the last one since the start, `forecast` (`{full_ms, bytes_per_day, since_ms}`: when nothing new starts any more at the rate of the last week; null beyond 90 days or without a day of figures), the limits, and what was removed since the start |
 | `GET /admin/storage/usage?tenant` | What takes the room on the controller, the largest first: up to 200 organizations and how many `more`, or the repositories of one with its `cleanups`. `shared_cache` of a repository is null until the controller has walked that cache once |
 | `GET /admin/backups` | |
 | `POST /admin/backups` | Back up now → `202`; `conflict` while one runs or when none is configured |

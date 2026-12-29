@@ -7,7 +7,8 @@ use sentinel_protocol::{
     limits::page_size,
 };
 use sentinel_store::{
-    auth as authz, classes, cleanup as store_cleanup, local_auth, lookup, mfa, notices, operations,
+    auth as authz, classes, cleanup as store_cleanup, forecast, local_auth, lookup, mfa, notices,
+    operations,
     registration::{self, DeploymentPolicy, InstallationBinding, Registration},
     retention, settings, tenancy, views,
 };
@@ -713,13 +714,19 @@ fn deployment_storage(state: &State, request: &Request) -> Route {
     use std::sync::atomic::Ordering::Relaxed;
     platform(state, request, false)?;
     let d = state.objects.deployment();
-    let (stored, classes, by_class) = state
+    let admission = state.objects.admission();
+    let (stored, classes, by_class, forecast) = state
         .store
         .read(|c| {
+            let forecast = admission
+                .map(|a| forecast::forecast(c, a.free(), a.stops_at(), UnixMillis::now()))
+                .transpose()?
+                .flatten();
             Ok((
                 retention::deployment_usage(c)?,
                 retention::classes(c)?,
                 classes::deployment(c)?,
+                forecast,
             ))
         })
         .map_err(store_error)?;
@@ -728,7 +735,6 @@ fn deployment_storage(state: &State, request: &Request) -> Route {
         json!({ "bytes": status["stored_bytes"], "same_disk": status["same_disk"] })
     });
     let total = sentinel_store::space::total_bytes(state.objects.root()).ok();
-    let admission = state.objects.admission();
     // What the maintenance pass removed since start, so a lowered retention or a passed deadline is
     // something an operator reads rather than something nobody sees.
     let stats = state.controller.stats();
@@ -754,6 +760,11 @@ fn deployment_storage(state: &State, request: &Request) -> Route {
                 "log_floor_bytes": m.floor,
             })
         }),
+        "forecast": forecast.map(|f| json!({
+            "full_ms": f.full.0,
+            "bytes_per_day": f.bytes_per_day,
+            "since_ms": f.since.0,
+        })),
         "stored_bytes": stored,
         "classes": classes_json(&by_class),
         "backups": backups,

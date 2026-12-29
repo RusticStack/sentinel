@@ -345,6 +345,8 @@ export interface PlatformStorage {
     high_watermark_bytes: number;
     log_floor_bytes: number;
   } | null;
+  /** When nothing new starts any more at the rate of the last days. Null when it does not fill within 90 days, or not enough was measured. */
+  forecast: { full_ms: number; bytes_per_day: number; since_ms: number } | null;
   stored_bytes: number;
   classes: StorageClasses;
   /** Null when none are configured. The size is null until the first backup since the start, the disk where it cannot be told. */

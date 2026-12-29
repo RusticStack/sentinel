@@ -2761,11 +2761,12 @@
         "worker_cache": 5368709120
       },
       "filesystem_bytes": 3256852480,
+      "forecast": null,
       "free_bytes": null,
       "hard_percent": 100,
       "inflight_bytes": null,
       "log_retention_ms": 1209600000,
-      "metadata_bytes": 3423728,
+      "metadata_bytes": 3464928,
       "personal_quota_bytes": 10737418240,
       "quota_bytes": 0,
       "removed": {

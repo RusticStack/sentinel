@@ -120,7 +120,7 @@ Artifact classes: `debug` is kept at most 7 days, `standard` 30, `evidence` and 
 | 80 % | Its administrators are told once, by mail or on the storage page, and again only after use fell below 75 % |
 | 100 % | Its shared cache is dropped, then new artifacts and uploads are refused, with the numbers in the message. Jobs and logs go on |
 
-**The disk.** The controller holds back a reserve for its database: a 64th of the disk (1 to 16 GiB), or twice the size of the database if that is more. When free space falls to a 32nd of the disk (2 to 32 GiB) above the reserve, new jobs, uploads and artifacts wait until there is twice that. To make room, clean up, lower a retention or a quota, or use a larger disk. Do not delete files in the data directory yourself: they count as damage.
+**The disk.** The controller holds back a reserve for its database: a 64th of the disk (1 to 16 GiB), or twice the size of the database if that is more. When free space falls to a 32nd of the disk (2 to 32 GiB) above the reserve, new jobs, uploads and artifacts wait until there is twice that. The controller keeps the free space of each hour for a week. When at that rate the disk is full within 7 days, the pages of the platform say so, the journal has `disk_filling`, and its administrators get a mail where [mail](configuration.md#email-delivery) is set up, at most once a week. It takes a day of figures first. To make room, clean up, lower a retention or a quota, or use a larger disk. Do not delete files in the data directory yourself: they count as damage.
 
 A changed retention also applies to what is stored: logs follow it in both directions, artifacts only get shorter. Expired content goes within minutes. The storage page shows what was removed.
 

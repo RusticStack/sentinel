@@ -352,6 +352,7 @@ export function office(now = Date.now()): Office {
       admission_open: true,
       inflight_bytes: 0,
       watermarks: { reserve_bytes: 5 * GIB, configured_reserve_bytes: 5 * GIB, low_watermark_bytes: 20 * GIB, high_watermark_bytes: 30 * GIB, log_floor_bytes: 2 * GIB },
+      forecast: { full_ms: now + 41.5 * DAY, bytes_per_day: 28 * GIB, since_ms: now - 7 * DAY },
       stored_bytes: 414 * GIB,
       classes: { ...classes, artifacts: 352 * GIB, uploads: 0.6 * GIB, logs: 61.4 * GIB, remote_cache: 38 * GIB, worker_cache: 0 },
       backups: { bytes: 96 * GIB, same_disk: false },
@@ -887,6 +888,8 @@ interface Arrangement {
   enroll?: Enrollment["state"] | "unfit";
   /** With one processor and 2 GiB of memory. */
   tiny?: boolean;
+  /** Whole days until the controller's disk is full. */
+  full?: number;
   /** The machine of the newest enrollment got its first job, which runs or has passed. */
   first?: "running" | "passed";
   set?: Partial<Office>;
@@ -905,6 +908,7 @@ export function arrange(state: World, it: Office, input: Arrangement) {
   if (input.outside) state.tenants = state.tenants.filter(({ slug }) => slug !== "acme");
   if (input.everything) everything(it);
   if (input.set) Object.assign(it, input.set);
+  if (input.full) it.platformStorage.forecast!.full_ms = Date.now() + (input.full + 0.5) * DAY;
   if (input.first) {
     const from_ms = Date.now() - 41_000;
     it.ran[id("wrk", 9)] = [{ attempt: attemptId(1), job: id("job", 1), name: "build", run: LIVE, repository: { tenant: "acme", name: "app" }, state: input.first, cpu_millis: 4000, memory_bytes: 8 * GIB, from_ms, to_ms: input.first === "passed" ? from_ms + 38_000 : null }];

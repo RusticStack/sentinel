@@ -15,6 +15,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("migrations/003_pushed_pipelines.sql"),
     include_str!("migrations/004_check_pulls.sql"),
     include_str!("migrations/005_storage_cleanups.sql"),
+    include_str!("migrations/006_disk_forecast.sql"),
 ];
 
 pub const LATEST: u32 = MIGRATIONS.len() as u32;
@@ -72,6 +73,7 @@ pub(crate) mod tests {
         "b714d60bd2c3bfc7c049f0a846745e2a7ba679192d83eb2698f5fdeed3902585",
         "b2dd18244b354c7986748646b5cfc817d42ceda15fcbcd5d52f2d76804c74993",
         "f9a6b83403b6959085170ca20c20dda7fe6dc84b1118a27ecc95d733889ca84f",
+        "69f65394a6fc7c9957cb0a2a08b1b8199948b0332ad4958d8abe5e6967ca677d",
     ];
 
     fn hashes(migrations: &[&str]) -> Vec<String> {

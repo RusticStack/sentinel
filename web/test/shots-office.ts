@@ -134,6 +134,7 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
       },
     },
     platform: { path: "/platform", whole, before: platform },
+    "platform-filling": { path: "/platform", whole, before: async () => (await platform(), fake("office", { full: 5 })) },
     "platform-applications": { path: "/platform/applications", whole, before: platform },
     "platform-registration": { path: "/platform/registration", whole, before: platform },
     "platform-pools": { path: "/platform/pools", whole, before: platform },
