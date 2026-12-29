@@ -166,6 +166,17 @@ fn create_run_of(
     about: Option<Option<u64>>,
     spec: &RunSpec,
 ) -> (RunId, Vec<JobId>) {
+    create_run_into(f, repo, about, (REF, SHA_A), spec)
+}
+
+/// `about`: nothing for a run by hand, then no number for a push, 0 for a merge group. `base`: the branch and its commit.
+fn create_run_into(
+    f: &mut Fixture,
+    repo: RepoId,
+    about: Option<Option<u64>>,
+    base: (&str, &str),
+    spec: &RunSpec,
+) -> (RunId, Vec<JobId>) {
     let before: i64 = f
         .conn
         .query_row(
@@ -183,20 +194,27 @@ fn create_run_of(
             &Provenance {
                 tenant: f.tenant,
                 repo,
-                trigger: pull.map_or("push", |_| "pull_request").into(),
+                trigger: match pull {
+                    None => "push",
+                    Some(0) => "merge_group",
+                    Some(_) => "pull_request",
+                }
+                .into(),
                 delivery: None,
                 provider: None,
-                ref_name: Some(REF.into()),
-                old_sha: Some(SHA_A.into()),
+                ref_name: Some(base.0.into()),
+                old_sha: Some(base.1.into()),
                 new_sha: Some(SHA_B.into()),
                 head_sha: pull.map(|_| SHA_B.into()),
-                base_sha: pull.map(|_| SHA_A.into()),
-                merge_sha: pull.map(|_| "c".repeat(40)),
+                base_sha: pull.map(|_| base.1.into()),
+                merge_sha: pull.filter(|n| *n > 0).map(|_| "c".repeat(40)),
                 pipeline_sha: SHA_B.into(),
                 pipeline_path: Some(".sentinel.yml".into()),
                 pipeline_digest: spec.pipeline.digest.to_le_bytes(),
-                pr_number: pull,
-                group_ref: None,
+                pr_number: pull.filter(|n| *n > 0),
+                group_ref: pull
+                    .filter(|n| *n == 0)
+                    .map(|_| "refs/heads/gh-readonly-queue/main/pr-7-aa".into()),
             },
             run,
             UnixMillis(NOW.0 + before),
@@ -478,9 +496,9 @@ pipelines:
         tx.commit().unwrap();
 
         let aggregate = publication(&f, run, checks::AGGREGATE_SCOPE);
-        assert_eq!(aggregate.name, format!("sentinel / {name} (push)"));
+        assert_eq!(aggregate.name, format!("sentinel (push) / {name}"));
         let job = publication(&f, run, &jobs[0].to_string());
-        assert_eq!(job.name, format!("sentinel / {name} / test (push)"));
+        assert_eq!(job.name, format!("sentinel (push) / {name} / test"));
         assert_eq!(
             sentinel_store::status::run(&f.conn, f.tenant, run)
                 .unwrap()
@@ -493,12 +511,12 @@ pipelines:
         names,
         [
             (
-                "sentinel / acceptance (push)".to_owned(),
-                "sentinel / acceptance / test (push)".to_owned()
+                "sentinel (push) / acceptance".to_owned(),
+                "sentinel (push) / acceptance / test".to_owned()
             ),
             (
-                "sentinel / release (push)".to_owned(),
-                "sentinel / release / test (push)".to_owned()
+                "sentinel (push) / release".to_owned(),
+                "sentinel (push) / release / test".to_owned()
             ),
         ]
     );
@@ -515,14 +533,14 @@ fn a_run_gets_a_stable_aggregate_and_one_check_per_job() {
     let rows = checks::of_run(&f.conn, f.tenant, run).unwrap();
     assert_eq!(rows.len(), 3, "two jobs and the aggregate");
     let aggregate = publication(&f, run, checks::AGGREGATE_SCOPE);
-    assert_eq!(aggregate.name, "sentinel / ci (push)");
+    assert_eq!(aggregate.name, "sentinel (push) / ci");
     assert_eq!(aggregate.status, Status::Queued);
     assert!(aggregate.conclusion.is_none());
     assert_eq!(aggregate.head_sha, SHA_B);
     assert_eq!(aggregate.external_id, format!("sentinel:{run}:aggregate"));
     for (name, job) in [("build", jobs[0]), ("test", jobs[1])] {
         let row = publication(&f, run, &job.to_string());
-        assert_eq!(row.name, format!("sentinel / {name} (push)"));
+        assert_eq!(row.name, format!("sentinel (push) / {name}"));
         assert_eq!(row.status, Status::Queued);
         assert_eq!(row.external_id, format!("sentinel:{run}:{job}"));
     }
@@ -713,7 +731,7 @@ fn a_manual_run_never_satisfies_the_required_aggregate() {
     let rows = checks::of_run(&f.conn, f.tenant, event).unwrap();
     assert_eq!(rows.len(), 3);
     let build = publication(&f, event, &event_jobs[0].to_string());
-    assert_eq!(build.name, "sentinel / build (push)");
+    assert_eq!(build.name, "sentinel (push) / build");
     assert_eq!(build.scope, event_jobs[0].to_string());
 }
 
@@ -936,9 +954,9 @@ fn a_push_a_tag_and_a_pull_request_of_one_commit_have_names_of_their_own() {
     let (push, _) = create_run_for(&mut f, repo, Some(None));
     let name = |f: &Fixture, run| publication(f, run, checks::AGGREGATE_SCOPE).name;
     assert_eq!(name(&f, pull), "sentinel / ci");
-    assert_eq!(name(&f, push), "sentinel / ci (push)");
+    assert_eq!(name(&f, push), "sentinel (push) / ci");
     for (id, reference, expected) in [
-        ("p", "refs/heads/feature", Some("sentinel / ci (push)")),
+        ("p", "refs/heads/feature", Some("sentinel (push) / ci")),
         ("t", "refs/tags/v1", None),
     ] {
         let refused = accept(&mut f, repo, id, reference);
@@ -955,7 +973,7 @@ fn under_the_name_of_a_push_the_newest_run_of_the_commit_counts() {
     let mut f = fixture();
     let mut hub = Hub::default();
     let repo = f.repo;
-    let pushed = "sentinel / build (push)";
+    let pushed = "sentinel (push) / build";
     let (_, old) = create_run_for(&mut f, repo, Some(None));
     let (_, new) = create_run_for(&mut f, repo, Some(None));
     finish(&mut f, new[0], 1, FAILED);
@@ -1395,46 +1413,132 @@ fn a_run_that_another_took_the_place_of_does_not_count_and_one_that_a_person_can
     }
 }
 
-/// Nothing of its commit was tested.
-#[test]
-fn a_run_that_a_run_of_another_commit_took_the_place_of_counts_as_canceled() {
-    let mut f = fixture();
-    let mut hub = Hub::default();
-    let repo = f.repo;
-    let remote = sources::metadata_trusted(&f.conn, repo)
+/// Each run takes the place of the one before it.
+fn one_job(f: &Fixture) -> RunSpec {
+    let remote = sources::metadata_trusted(&f.conn, f.repo)
         .unwrap()
         .binding
         .remote;
     let yaml = format!(
         "schema: 1\non: [pull_request]\nconcurrency: {{ group: one, cancel_in_progress: true }}\njobs:\n  build:\n    image: {IMAGE}\n    steps: [{{ id: s, run: 'true' }}]\n"
     );
-    let spec = RunSpec::new(
+    RunSpec::new(
         PinnedSource::new(&remote, SHA_B, Some(REF)).unwrap(),
         compile_str(&yaml).unwrap(),
     )
-    .unwrap();
-    let (_, other) = create_run_for(&mut f, repo, Some(Some(1)));
-    finish(&mut f, other[0], 1, Event::Passed);
-    let (seven, jobs) = create_run_of(&mut f, repo, Some(Some(7)), &spec);
-    let (eight, _) = create_run_of(&mut f, repo, Some(Some(8)), &spec);
-    let shown = publication(&f, seven, &jobs[0].to_string());
-    assert_eq!(shown.conclusion, None, "#8 tests the same: {shown:?}");
-    // The same with a run of another commit.
-    f.conn
-        .execute_batch("DROP TRIGGER provenance_immutable")
-        .unwrap();
-    f.conn
-        .execute(
-            "UPDATE run_provenance SET head_sha = ?2 WHERE run_id = ?1",
-            rusqlite::params![eight.as_bytes(), "d".repeat(40)],
-        )
-        .unwrap();
+    .unwrap()
+}
+
+/// Another commit, another base branch, or another commit of that branch: nothing tests what the first one was to test.
+#[test]
+fn a_run_that_a_run_of_something_else_took_the_place_of_counts_as_canceled() {
+    let other = "d".repeat(40);
+    for (base, same) in [
+        ((REF, SHA_A), true),
+        (("refs/heads/other", SHA_A), false),
+        ((REF, other.as_str()), false),
+    ] {
+        let mut f = fixture();
+        let mut hub = Hub::default();
+        let repo = f.repo;
+        let spec = one_job(&f);
+        let (seven, jobs) = create_run_of(&mut f, repo, Some(Some(7)), &spec);
+        let (eight, passes) = create_run_into(&mut f, repo, Some(Some(8)), base, &spec);
+        finish(&mut f, passes[0], 1, Event::Passed);
+        assert_eq!(hub.deliver(&mut f, BUILD), (same, same), "{base:?}");
+        if same {
+            // As if the run that took its place were of another commit.
+            f.conn
+                .execute_batch("DROP TRIGGER provenance_immutable")
+                .unwrap();
+            f.conn
+                .execute(
+                    "UPDATE run_provenance SET head_sha = ?2 WHERE run_id = ?1",
+                    rusqlite::params![eight.as_bytes(), other],
+                )
+                .unwrap();
+            let tx = f.conn.transaction().unwrap();
+            checks::record_run(&tx, f.tenant, seven, NOW).unwrap();
+            tx.commit().unwrap();
+            assert_eq!(hub.deliver(&mut f, BUILD), (false, false));
+        }
+        let shown = publication(&f, seven, &jobs[0].to_string());
+        assert_eq!(shown.conclusion, Some(Conclusion::Cancelled));
+    }
+}
+
+fn accept_group(f: &mut Fixture, id: &str, at: i64) -> DeliveryId {
     let tx = f.conn.transaction().unwrap();
-    checks::record_run(&tx, f.tenant, seven, NOW).unwrap();
+    let accepted = intake::accept_merge_group(
+        &tx,
+        f.repo,
+        &NewDelivery {
+            authentication: sentinel_store::intake::Authentication::SignedWebhook,
+            provider: "github",
+            external_id: id,
+            event: "merge_group",
+            ref_name: REF,
+            old_sha: SHA_A,
+            new_sha: SHA_B,
+        },
+        &intake::MergeTerms {
+            action: "checks_requested",
+            head_ref: "refs/heads/gh-readonly-queue/main/pr-7-aa",
+            head_sha: SHA_B,
+            base_ref: "main",
+            base_sha: SHA_A,
+            head_repo: GITHUB_REPO_ID,
+            reason: None,
+        },
+        UnixMillis(NOW.0 + at),
+    )
+    .unwrap()
+    .id();
     tx.commit().unwrap();
-    assert_eq!(hub.deliver(&mut f, BUILD), (false, false));
-    let shown = publication(&f, seven, &jobs[0].to_string());
-    assert_eq!(shown.conclusion, Some(Conclusion::Cancelled));
+    accepted
+}
+
+/// Whoever can push a branch can open a pull request with the commit of a merge group into another one.
+#[test]
+fn a_pull_request_with_the_commit_of_a_merge_group_does_not_hide_that_it_failed() {
+    for ran in [true, false] {
+        let mut f = fixture();
+        let mut hub = Hub::default();
+        let repo = f.repo;
+        let mut group = None;
+        if ran {
+            group = Some(create_run_for(&mut f, repo, Some(Some(0))).1);
+        } else {
+            let refused = accept_group(&mut f, "group", 0);
+            settle(&mut f, refused, Failed("pipeline_invalid"));
+        }
+        hub.deliver(&mut f, BUILD);
+        let (_, pull) = create_run_for(&mut f, repo, Some(Some(50)));
+        finish(&mut f, pull[0], 1, Event::Passed);
+        let (created, _) = hub.deliver(&mut f, BUILD);
+        assert!(!created);
+        if let Some(group) = group {
+            finish(&mut f, group[0], 1, FAILED);
+        }
+        assert_eq!(hub.deliver(&mut f, BUILD), (false, false), "{ran}");
+        let ci = hub.deliver(&mut f, checks::AGGREGATE_NAME);
+        assert_eq!(ci, (false, false), "{ran}");
+    }
+}
+
+#[test]
+fn a_fork_that_was_told_of_first_holds_up_no_merge_group() {
+    let mut f = fixture();
+    let mut hub = Hub::default();
+    let repo = f.repo;
+    pull_event(&mut f, "fork", "opened", 900, 900, Ignored("fork_pr"));
+    let ci = hub.deliver(&mut f, checks::AGGREGATE_NAME);
+    assert_eq!(ci, (false, false), "nothing tested the fork");
+    let spec = one_job(&f);
+    let (_, group) = create_run_of(&mut f, repo, Some(Some(0)), &spec);
+    finish(&mut f, group[0], 1, Event::Passed);
+    let ci = hub.deliver(&mut f, checks::AGGREGATE_NAME);
+    assert_eq!(ci, (true, true));
 }
 
 /// A job closes the pull request that failed and opens it again, or moves it to another branch and back.
@@ -2067,7 +2171,7 @@ fn a_refused_delivery_says_what_is_wrong_within_the_summary_bound() {
     intake::settle_with(&tx, long, failed, Some(&endless), NOW).unwrap();
     tx.commit().unwrap();
     let row = checks::of_delivery(&f.conn, refused).unwrap().unwrap();
-    assert_eq!(row.name, "sentinel / ci (push)");
+    assert_eq!(row.name, "sentinel (push) / ci");
     assert_eq!(row.conclusion, Some(Conclusion::Failure));
     assert!(row.summary.contains("did not compile"), "{}", row.summary);
     assert!(row.summary.ends_with(detail), "{}", row.summary);
@@ -2093,7 +2197,7 @@ fn a_refused_pipeline_publishes_its_own_check_beside_the_runs() {
     intake::refuse_pipelines(&tx, delivery, &[refusal], NOW).unwrap();
     tx.commit().unwrap();
     let row = checks::of_delivery(&f.conn, delivery).unwrap().unwrap();
-    assert_eq!(row.name, "sentinel / release (push)");
+    assert_eq!(row.name, "sentinel (push) / release");
     assert_eq!(row.conclusion, Some(Conclusion::Failure));
     assert!(
         row.summary
@@ -2103,7 +2207,7 @@ fn a_refused_pipeline_publishes_its_own_check_beside_the_runs() {
     );
     assert_eq!(
         publication(&f, run, checks::AGGREGATE_SCOPE).name,
-        "sentinel / ci (push)",
+        "sentinel (push) / ci",
         "the run's own check is untouched"
     );
     let stored = intake::get(&f.conn, delivery).unwrap();
@@ -2356,16 +2460,17 @@ fn no_order_of_sending_and_no_lost_answer_hides_a_failure() {
         let mut hub = Wild::default();
         // source, job, state (0 waiting, 1 failed, 2 passed), fence
         let mut runs: Vec<(u64, JobId, u8, u64)> = Vec::new();
-        let mut gone = [false; 3];
+        // The last one is a merge group, which stays at its commit.
+        let mut gone = [false; 4];
         let mut events = 0;
         for op in 0..25 {
             match roll(8) {
                 0 | 1 if runs.len() < 6 => {
-                    let s = roll(3);
+                    let s = roll(4);
                     if gone[s as usize] {
                         continue;
                     }
-                    let (_, j) = create_run_for(&mut f, repo, Some(Some(s + 1)));
+                    let (_, j) = create_run_for(&mut f, repo, Some(Some((s + 1) % 4)));
                     runs.push((s, j[0], 0, 1));
                 }
                 2 | 3 if !runs.is_empty() => {
@@ -2445,7 +2550,7 @@ fn no_order_of_sending_and_no_lost_answer_hides_a_failure() {
             let id = due[roll(due.len() as u64) as usize].id;
             hub.send(&mut f, id, false, |_| ());
         }
-        let latest: Vec<u8> = (0..3u64)
+        let latest: Vec<u8> = (0..4u64)
             .filter(|s| !gone[*s as usize])
             .filter_map(|s| runs.iter().rev().find(|r| r.0 == s))
             .map(|r| r.2)

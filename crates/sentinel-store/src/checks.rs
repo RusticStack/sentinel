@@ -506,10 +506,10 @@ struct Subject {
     tenant: TenantId,
     repo: RepoId,
     head_sha: String,
-    /// What the name ends with. A push and a pull request of one commit are tested apart, and a branch rule has to be able
-    /// to say which of them it goes by.
-    suffix: &'static str,
-    /// The open pull request whose verdict it is a part of.
+    /// What stands in the name before the first slash. A push and a pull request of one commit are tested apart, and a
+    /// branch rule has to be able to say which of them it goes by. Behind the slash a job could have the name.
+    kind: &'static str,
+    /// The open pull request whose verdict it is a part of, [`slot::GROUP`] or [`slot::FORK`].
     pull: Option<i64>,
     /// The delivery, or the run where there was none.
     event: [u8; 16],
@@ -517,8 +517,8 @@ struct Subject {
     at: i64,
 }
 
-/// What the name of a check ends with, by what started the run.
-fn suffix(trigger: &str) -> Option<&'static str> {
+/// What the name of a check says of what started the run.
+fn kind(trigger: &str) -> Option<&'static str> {
     Some(match trigger {
         "pull_request" | "merge_group" => "",
         "push" => " (push)",
@@ -546,7 +546,7 @@ fn run_facts(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Option<R
     let row: Option<Row> = conn
         .prepare_cached(
             "SELECT COALESCE(p.head_sha, r.source_sha), r.repo_id, p.trigger, r.pipeline,
-                CASE p.trigger WHEN 'pull_request' THEN p.pr_number END, COALESCE(p.delivery_id, p.run_id),
+                CASE p.trigger WHEN 'pull_request' THEN p.pr_number WHEN 'merge_group' THEN 0 END, COALESCE(p.delivery_id, p.run_id),
                 COALESCE(MIN(w.updated_ms, d.received_ms), d.received_ms, p.created_ms)
              FROM runs r
              JOIN source_bindings b ON b.repo_id = r.repo_id AND b.revoked = 0 AND b.installation_id IS NOT NULL
@@ -570,7 +570,7 @@ fn run_facts(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Option<R
     let Some((head_sha, repo, trigger, pipeline, pull, event, at)) = row else {
         return Ok(None);
     };
-    let Some(suffix) = suffix(&trigger) else {
+    let Some(kind) = kind(&trigger) else {
         return Ok(None);
     };
     Ok(Some(RunFacts {
@@ -578,7 +578,7 @@ fn run_facts(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Option<R
             tenant,
             repo: RepoId::from_bytes(repo).map_err(|_| Error::Corrupt("repo_id"))?,
             head_sha,
-            suffix,
+            kind,
             pull,
             event,
             at,
@@ -592,18 +592,22 @@ struct Draft<'a> {
     run: Option<RunId>,
     delivery: Option<DeliveryId>,
     scope: &'a str,
-    /// Without what the event adds to it.
+    /// Without the kind of the event.
     name: String,
     external: String,
     content: Content,
+}
+
+fn of_kind(mut name: String, kind: &str) -> String {
+    name.insert_str(JOB_PREFIX.len() - " / ".len(), kind);
+    name
 }
 
 /// Records what a run, a job or an event has to say, and with it what every check of that name on the commit says.
 /// `true`: the check is new, and the pull request has still to be told where it is ([`arrived`]).
 fn publish(tx: &Transaction<'_>, draft: Draft<'_>, now: UnixMillis) -> Result<bool> {
     let Draft { about, .. } = draft;
-    let mut name = draft.name;
-    name.push_str(about.suffix);
+    let mut name = of_kind(draft.name, about.kind);
     // One that is under way keeps the name it has.
     let known: Option<([u8; 16], String)> = match (draft.run, draft.delivery) {
         (Some(run), _) => tx
@@ -657,7 +661,7 @@ fn publish(tx: &Transaction<'_>, draft: Draft<'_>, now: UnixMillis) -> Result<bo
             about.event,
             about.at
         ])?;
-        if about.pull.is_some() {
+        if about.pull.is_some_and(|pull| pull != slot::FORK) {
             return Ok(true);
         }
     }
@@ -678,7 +682,7 @@ fn arrived(
     again: bool,
     now: UnixMillis,
 ) -> Result<()> {
-    let Some(number) = about.pull else {
+    let Some(number) = about.pull.filter(|pull| *pull != slot::FORK) else {
         return Ok(());
     };
     let mut heads = told(&Event {
@@ -900,8 +904,6 @@ struct Delivered {
     about: Subject,
     reference: Option<String>,
     push: bool,
-    /// The pull request comes from another repository, and anybody can open one.
-    fork: bool,
 }
 
 fn delivered(conn: &Connection, delivery: DeliveryId) -> Result<Option<Delivered>> {
@@ -912,7 +914,6 @@ fn delivered(conn: &Connection, delivery: DeliveryId) -> Result<Option<Delivered
         Option<String>,
         bool,
         Option<i64>,
-        bool,
         i64,
     );
     // A runner-mode delivery publishes no Sentinel check at all: GitHub reports that job
@@ -920,7 +921,8 @@ fn delivered(conn: &Connection, delivery: DeliveryId) -> Result<Option<Delivered
     let row: Option<Row> = conn
         .prepare_cached(
             "SELECT d.tenant_id, d.repo_id, COALESCE(p.head_sha, d.new_sha), d.ref_name,
-                    d.event IN ('push', 'ref_update'), p.number, p.head_repo_id IS NOT NULL AND p.head_repo_id != b.forge_repo_id,
+                    d.event IN ('push', 'ref_update'),
+                    CASE WHEN d.event = 'merge_group' THEN 0 WHEN p.head_repo_id != b.forge_repo_id THEN -1 ELSE p.number END,
                     COALESCE(MIN(p.updated_ms, d.received_ms), d.received_ms)
              FROM webhook_deliveries d
              JOIN source_bindings b ON b.repo_id = d.repo_id AND b.installation_id IS NOT NULL AND b.revoked = 0
@@ -936,11 +938,10 @@ fn delivered(conn: &Connection, delivery: DeliveryId) -> Result<Option<Delivered
                 r.get(4)?,
                 r.get(5)?,
                 r.get(6)?,
-                r.get(7)?,
             ))
         })
         .optional()?;
-    let Some((tenant, repo, head_sha, reference, push, number, fork, at)) = row else {
+    let Some((tenant, repo, head_sha, reference, push, pull, at)) = row else {
         return Ok(None);
     };
     // A deletion has no commit that a check could stand on.
@@ -952,14 +953,13 @@ fn delivered(conn: &Connection, delivery: DeliveryId) -> Result<Option<Delivered
             tenant: TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant_id"))?,
             repo: RepoId::from_bytes(repo).map_err(|_| Error::Corrupt("repo_id"))?,
             head_sha,
-            suffix: if push { " (push)" } else { "" },
-            pull: number.filter(|_| !fork),
+            kind: if push { " (push)" } else { "" },
+            pull,
             event: *delivery.as_bytes(),
             at,
         },
         reference,
         push,
-        fork,
     }))
 }
 
@@ -985,8 +985,8 @@ pub fn record_delivery(
         return Ok(());
     };
     let about = &it.about;
-    if it.fork && has_check(tx, about)? {
-        // It says nothing of the pull requests from here, and there is one for all forks.
+    if about.pull == Some(slot::FORK) && has_check(tx, about)? {
+        // Anybody can open one. It says nothing of the pull requests from here, and there is one for all forks.
         return Ok(());
     }
     // The push of a branch comes with the event of its pull request, which may be yet to come.
@@ -1555,6 +1555,40 @@ pub fn refused(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The green job of a pull request must not stand in for the red run of a push.
+    #[test]
+    fn no_pipeline_or_job_can_have_the_name_of_a_check_of_another_kind() {
+        let parts = [
+            "ci", "push", "tag", "build", "sentinel", "(push)", "(tag)", "(", ")", " ", " / ", "/",
+            "é", "",
+        ];
+        let mut seed = 1u64;
+        let mut roll = move |of: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as usize % of
+        };
+        let mut known = std::collections::HashMap::new();
+        for _ in 0..20_000 {
+            let mut word =
+                || -> String { (0..=roll(4)).map(|_| parts[roll(parts.len())]).collect() };
+            let (pipeline, job) = (word(), word());
+            for trigger in ["pull_request", "push", "tag"] {
+                for pipeline in [None, Some(pipeline.as_str())] {
+                    for name in [aggregate_name(pipeline), qualified_name_for(pipeline, &job)] {
+                        let name = of_kind(name, kind(trigger).unwrap());
+                        let first = *known.entry(name.clone()).or_insert(trigger);
+                        assert_eq!(first, trigger, "{name}");
+                    }
+                }
+            }
+        }
+        assert_eq!(kind("merge_group"), kind("pull_request"));
+        assert_eq!(
+            of_kind(AGGREGATE_NAME.into(), " (push)"),
+            "sentinel (push) / ci"
+        );
+    }
 
     #[test]
     fn the_checks_of_one_name_on_a_commit_are_found_by_index() {

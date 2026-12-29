@@ -4,10 +4,10 @@
 //! better than the worst verdict that counts: once that is final, all of them say it. GitHub does not write down which of
 //! two check runs with one name a rule takes, and the order they are sent in is not ours to choose.
 //!
-//! `check_pulls` says at which event each open pull request is. Only the checks of that event count, so nothing but its
-//! rows has to be read, however often a commit was built. Under the name of a push, a tag or a merge group the newest
-//! event of the commit is what counts. What a check would say by itself stands in the `own_` columns while it says
-//! something else.
+//! `check_pulls` says at which event each open pull request is, and the merge group of a commit. Only the checks of that
+//! event count, so nothing but its rows has to be read, however often a commit was built. Under the name of a push or a
+//! tag the newest event of the commit is what counts, and what a fork made only where nothing else has the name. What a
+//! check would say by itself stands in the `own_` columns while it says something else.
 
 use std::borrow::Cow;
 
@@ -19,6 +19,12 @@ use crate::Result;
 
 /// The most open pull requests with one head that are told apart. A pull request from a fork is none of them.
 const MOST: usize = 32;
+
+/// What stands for the number of a pull request where there is none. A merge group publishes under the names of pull
+/// requests, and somebody can open one that has its commit.
+pub(super) const GROUP: i64 = 0;
+/// A pull request from a fork.
+pub(super) const FORK: i64 = -1;
 
 macro_rules! row {
     ($filter:literal) => {
@@ -36,9 +42,9 @@ pub(super) const OF_EVENT_SQL: &str = row!(
     "repo_id = ?1 AND head_sha = ?2 AND name = ?3 AND pull = ?4 AND event_ms = ?5 AND event = ?6"
 );
 pub(super) const NEWEST_SQL: &str = row!(
-    "repo_id = ?1 AND head_sha = ?2 AND name = ?3 AND pull IS NULL
+    "repo_id = ?1 AND head_sha = ?2 AND name = ?3 AND pull IS ?4
      AND event_ms = (SELECT MAX(event_ms) FROM check_publications
-        WHERE repo_id = ?1 AND head_sha = ?2 AND name = ?3 AND pull IS NULL) LIMIT 33"
+        WHERE repo_id = ?1 AND head_sha = ?2 AND name = ?3 AND pull IS ?4) LIMIT 33"
 );
 /// Those GitHub does not have in their final form. What it has is older than what comes now.
 pub(super) const OPEN_SQL: &str =
@@ -48,7 +54,7 @@ const PASSED_SQL: &str = row!(
      AND conclusion IN ('success', 'neutral', 'skipped') ORDER BY settled_ms DESC LIMIT 1"
 );
 pub(super) const OF_PULLS_SQL: &str = "SELECT 1 FROM check_publications
-     WHERE repo_id = ?1 AND head_sha = ?2 AND name = ?3 AND pull > 0 LIMIT 1";
+     WHERE repo_id = ?1 AND head_sha = ?2 AND name = ?3 AND pull >= 0 LIMIT 1";
 pub(super) const PULLS_SQL: &str =
     "SELECT number, event, event_ms, refuses FROM check_pulls INDEXED BY check_pulls_head
      WHERE repo_id = ?1 AND head_sha = ?2 AND closed = 0 LIMIT 33";
@@ -93,11 +99,12 @@ pub(super) fn quoted(name: &str) -> String {
     format!("`{}`", name.replace('`', "'"))
 }
 
-/// An event of a pull request that says something, or nothing, about its head.
+/// An event of a pull request or a merge group that says something, or nothing, about its head.
 pub(super) struct Event<'a> {
     pub tenant: TenantId,
     pub repo: RepoId,
     pub head: &'a str,
+    /// Or [`GROUP`].
     pub number: i64,
     /// The delivery, or the run where there was none.
     pub id: [u8; 16],
@@ -120,6 +127,24 @@ impl Event<'_> {
     /// newer is known of it. GitHub's times are whole seconds: of two events in one second it is not known which was the
     /// last, and both count.
     fn overtakes(&self, tx: &Transaction<'_>) -> Result<Option<Vec<String>>> {
+        if self.number == GROUP {
+            // Each group is of one commit.
+            let newer = tx
+                .prepare_cached(
+                    "SELECT 1 FROM check_pulls INDEXED BY check_pulls_head
+                     WHERE repo_id = ?1 AND head_sha = ?2 AND closed = 0 AND number = 0 AND at_ms > ?3",
+                )?
+                .exists(params![self.repo.as_bytes(), self.head, self.at])?;
+            if newer {
+                return Ok(None);
+            }
+            tx.prepare_cached(
+                "DELETE FROM check_pulls INDEXED BY check_pulls_head
+                 WHERE repo_id = ?1 AND head_sha = ?2 AND closed = 0 AND number = 0 AND at_ms < ?3",
+            )?
+            .execute(params![self.repo.as_bytes(), self.head, self.at])?;
+            return Ok(Some(Vec::new()));
+        }
         let latest: Option<i64> = tx
             .prepare_cached(
                 "SELECT MAX(at_ms) FROM check_pulls WHERE repo_id = ?1 AND number = ?2",
@@ -293,17 +318,18 @@ pub(super) struct News {
 
 /// What one event says of the name.
 struct Word {
-    /// The pull request it is of.
+    /// The pull request it is of, or [`GROUP`].
     pull: Option<i64>,
     run: Option<RunId>,
     said: Content,
-    /// A run of another pull request with this head took the place of the run, and tests the same.
+    /// A run of another pull request took the place of the run, and tests the same.
     replaced: bool,
 }
 
 impl Word {
     fn by(&self) -> String {
         match self.pull {
+            Some(GROUP) => "the merge group of this commit".into(),
             Some(number) => format!("pull request #{number}"),
             None => "a newer run of this commit".into(),
         }
@@ -329,13 +355,16 @@ fn pulls(conn: &Connection, repo: RepoId, head: &str) -> Result<Vec<Pull>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn replaced(conn: &Connection, run: RunId, head: &str) -> Result<bool> {
+/// The same head in another branch is another merge.
+fn replaced(conn: &Connection, run: RunId) -> Result<bool> {
     Ok(conn
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM runs r JOIN run_provenance n ON n.run_id = r.replaced_by
-             WHERE r.id = ?1 AND n.trigger = 'pull_request' AND n.head_sha = ?2)",
+            "SELECT 1 FROM runs r JOIN run_provenance o ON o.run_id = r.id
+                JOIN run_provenance n ON n.run_id = r.replaced_by
+             WHERE r.id = ?1 AND o.trigger = 'pull_request' AND n.trigger = 'pull_request'
+                AND n.head_sha = o.head_sha AND n.ref_name = o.ref_name AND n.base_sha = o.base_sha",
         )?
-        .query_row(params![run.as_bytes(), head], |r| r.get(0))?)
+        .exists([run.as_bytes()])?)
 }
 
 fn spoken(conn: &Connection, slot: Slot<'_>, news: Option<&News>) -> Result<Spoken> {
@@ -355,7 +384,7 @@ fn spoken(conn: &Connection, slot: Slot<'_>, news: Option<&News>) -> Result<Spok
             run: row.run,
             replaced: match (pull, row.run) {
                 (Some(_), Some(run)) if row.own.conclusion == Some(Conclusion::Cancelled) => {
-                    replaced(conn, run, head)?
+                    replaced(conn, run)?
                 }
                 _ => false,
             },
@@ -369,9 +398,14 @@ fn spoken(conn: &Connection, slot: Slot<'_>, news: Option<&News>) -> Result<Spok
             .exists(params![repo.as_bytes(), head, name])?;
     if !of_pulls {
         let mut stmt = conn.prepare_cached(NEWEST_SQL)?;
-        let mut rows = stmt.query(params![repo.as_bytes(), head, name])?;
-        while let Some(r) = rows.next()? {
-            add(&mut out, r, None)?;
+        for of in [None, Some(FORK)] {
+            let mut rows = stmt.query(params![repo.as_bytes(), head, name, of])?;
+            while let Some(r) = rows.next()? {
+                add(&mut out, r, None)?;
+            }
+            if !out.rows.is_empty() {
+                break;
+            }
         }
         return Ok(out);
     }
@@ -448,7 +482,7 @@ fn names_a_pipeline(conn: &Connection, slot: Slot<'_>, known: &mut Option<bool>)
     let found = conn
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM check_publications
-             WHERE repo_id = ?1 AND head_sha = ?2 AND name = ?3 AND pull > 0 AND scope = ?4)",
+             WHERE repo_id = ?1 AND head_sha = ?2 AND name = ?3 AND pull >= 0 AND scope = ?4)",
         )?
         .query_row(
             params![slot.repo.as_bytes(), slot.head, slot.name, AGGREGATE_SCOPE],
@@ -593,7 +627,7 @@ pub(super) fn settle_head(
     }
     let names: Vec<String> = tx
         .prepare_cached(
-            "SELECT DISTINCT name FROM check_publications WHERE repo_id = ?1 AND head_sha = ?2 AND pull > 0",
+            "SELECT DISTINCT name FROM check_publications WHERE repo_id = ?1 AND head_sha = ?2 AND pull >= 0",
         )?
         .query_map(params![repo.as_bytes(), head], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;

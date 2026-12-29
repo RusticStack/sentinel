@@ -10,9 +10,9 @@ Runs of a repository added from GitHub report to the commit and the pull request
 | One job | `sentinel / <job>` | From the creation of the run until the job ends |
 | An event that could not run | `sentinel / ci` | When the pipeline wants it, or might have, but nothing ran |
 
-What a push started has `(push)` at the end of its name, such as `sentinel / ci (push)`, and what a tag started `(tag)`. Pull requests and merge groups have the names of the table.
+What a push started has `(push)` in its name, such as `sentinel (push) / ci` and `sentinel (push) / <job>`, and what a tag started `(tag)`. Pull requests and merge groups have the names of the table.
 
-**Require `sentinel / ci`** in the rules of a branch that takes pull requests. It passes only when the run passed, or when nothing but [allowed failures](pipeline-schema.md#allowed-failures) kept it from passing. Do not require the name with `(push)` there: a push tests the branch alone, a pull request what the merge gives. Require `sentinel / ci (push)` only where the pipeline runs on `push` and not on `pull_request`.
+**Require `sentinel / ci`** in the rules of a branch that takes pull requests. It passes only when the run passed, or when nothing but [allowed failures](pipeline-schema.md#allowed-failures) kept it from passing. Do not require the name with `(push)` there: a push tests the branch alone, a pull request what the merge gives. Require `sentinel (push) / ci` only where the pipeline runs on `push` and not on `pull_request`.
 
 A [named pipeline](pipeline-schema.md#named-pipelines) publishes `sentinel / <pipeline>` and `sentinel / <pipeline> / <job>` instead. Each combination of a [matrix](pipeline-schema.md#matrices) is a job with its own check, such as `sentinel / build (17)`.
 
@@ -26,18 +26,18 @@ An event that did not run gets a completed check, so a required check does not s
 
 ## Several runs of one commit
 
-GitHub shows and requires a check by its name, and several pull requests can have the same head. So under the name of pull requests a check never says anything better than the worst of those that count:
+GitHub shows and requires a check by its name, and several pull requests can have the same head, as can a merge group. So under the name of pull requests a check never says anything better than the worst of those that count:
 
-- What counts is the newest event of each open pull request with that head. A pull request that was closed, merged or has a new head does not. Once none has the commit any more, the last verdict stays.
+- What counts is the newest event of the merge group of the commit, and of each open pull request with that head. A pull request that was closed, merged or has a new head does not. Once none has the commit any more, the last verdict stays.
 - If one of them did not pass, all checks of the name say so at once. Otherwise they wait for the last of them.
 - The summary names the one that decides, such as "Decided by pull request #7", and how this run ended. The page of each run in Sentinel shows its own result.
-- A run that was canceled because one of another pull request with the same head took its place ([concurrency](pipeline-schema.md#concurrency)) does not count. Any other canceled run does.
-- A pull request that could not run, such as one with an invalid pipeline or a conflict with its base branch, counts for every check of the commit. If only some pipelines of the file were refused, it counts for the checks of those.
+- A run that was canceled because one of another pull request took its place ([concurrency](pipeline-schema.md#concurrency)) does not count if both have the same head, base branch and base commit. Any other canceled run does.
+- A pull request or merge group that could not run, such as one with an invalid pipeline or a conflict with its base branch, counts for every check of the commit. If only some pipelines of the file were refused, it counts for the checks of those.
 - A pull request that takes one of several pipelines or jobs out of the file, and leaves the others, is judged by what is left. Require the check of each pipeline or job that must not go missing.
 - A pull request from a fork changes nothing where the commit already has a check.
 - With more than 32 open pull requests of one commit the check asks for action. Push a new commit.
 
-Under a name with `(push)` or `(tag)`, and for a merge group, the newest run of the commit counts.
+Under a name with `(push)` or `(tag)` the newest run of the commit counts.
 
 ## Check identity for merge groups
 
