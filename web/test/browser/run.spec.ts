@@ -443,6 +443,33 @@ test("an allowed failure opens at its error, and looks neither passed nor failed
   await expect(page.locator(`[data-run="${FAILED}"]`).getByRole("img", { name: "Failed, allowed" })).toBeVisible();
 });
 
+test("an allowed failure says how it ended", async ({ page, fake }) => {
+  await fake("settle", { run: FAILED, jobs: { test: "allowed_failure", "deploy-to-staging-environment": "passed" }, state: "allowed_failure", how: "out_of_memory" });
+  await page.goto(`/runs/${FAILED}`);
+  await expect(page.getByRole("region", { name: "test", exact: true }).getByText("Out of memory, allowed").first()).toBeVisible();
+  await expect(log(page).getByRole("button", { name: /unit tests/ })).toContainText("Out of memory, allowed");
+});
+
+test("a job without the artifact it had to make names it and where it was looked for", async ({ page, fake }) => {
+  await fake("ugly", { workers: 1 });
+  await page.goto(`/runs/${UGLY.noArtifact}`);
+  const why = page.getByRole("region", { name: "Why it failed" });
+  await expect(why).toContainText("The job failed after its last step");
+  await expect(why.getByRole("heading")).toHaveText("required artifact `installer` was not published: no file matches `dist/*.msi` or `dist/*.deb`");
+  await page.goto("/runs");
+  await expect(page.locator(`[data-run="${UGLY.noArtifact}"]`)).toContainText("package: required artifact `installer` was not published");
+});
+
+test("the number of a run is whole on a phone, beside what can be done", async ({ page }) => {
+  await sized(page, 320);
+  // Its repository has a long name.
+  await page.goto(`/runs/${runId(4)}`);
+  await expect(page.getByRole("button", { name: "Cancel run" })).toBeVisible();
+  const number = page.getByRole("navigation", { name: "Breadcrumb" }).locator("[aria-current=page] > *");
+  await expect(number).toHaveText(/^#\d+$/);
+  expect(await number.evaluate((name) => name.scrollWidth - name.clientWidth)).toBe(0);
+});
+
 test("a job that waits names the workers that could take it", async ({ page }) => {
   await page.goto(`/runs/${runId(4)}`);
   await jobs(page).getByRole("link", { name: /lint/ }).click();

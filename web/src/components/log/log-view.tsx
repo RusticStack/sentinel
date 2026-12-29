@@ -219,9 +219,9 @@ function Head({ section, step, running, store }: { section: Section; step: LogSt
       className="log-head group sticky top-0 left-0 z-10 flex w-[100cqw] items-center gap-2 border-b bg-background px-(--gutter) text-left font-sans text-xs -outline-offset-2! transition-colors enabled:hover:bg-muted"
     >
       <ChevronRightIcon className={cn("-ml-1 size-3.5 shrink-0 text-faint", section.open ? "rotate-90" : "", nothing ? "invisible" : "")} />
-      <span className="flex w-3 shrink-0 justify-center">{known && state ? <StateGlyph state={state} size={12} label /> : <span className="size-1 rounded-full bg-trace" />}</span>
+      <span className="flex w-3 shrink-0 justify-center">{known && state ? <StateGlyph state={state} size={12} label={stateLabel(state, step?.allowed)} /> : <span className="size-1 rounded-full bg-trace" />}</span>
       <span className={cn("min-w-0 truncate font-medium", state && ["failed", "timed-out"].includes(lookOf(state)) ? TONE[lookOf(state)] : nothing ? "text-muted-foreground" : "text-foreground")}>{step?.id ?? `Step ${section.step + 1}`}</span>
-      {step?.outcome && !["passed", "failed", "not_run", "skipped"].includes(step.outcome) ? <span className="shrink-0 text-muted-foreground">{stateLabel(step.outcome)}</span> : null}
+      {step?.outcome && !["passed", "failed", "not_run", "skipped"].includes(step.outcome) ? <span className="shrink-0 text-muted-foreground">{stateLabel(step.outcome, step.allowed)}</span> : null}
       {step?.exit_code ? <span className="shrink-0 text-muted-foreground max-sm:hidden">exit code {step.exit_code}</span> : null}
       <span className="ml-auto shrink-0 text-faint">{said}</span>
       <span className="w-12 shrink-0 text-right text-muted-foreground">{step?.duration_ns === undefined ? "" : clock(step.duration_ns / 1e6)}</span>

@@ -19,3 +19,8 @@ export function causeOf({ started_by }: Pick<EarlierAttempt, "started_by">, numb
   if (started_by) return `run again by ${nameOf(started_by)}`;
   return number > 1 ? "ran again by itself after a fault" : null;
 }
+
+/** Of a job that ended by itself and not by a step. */
+const CLASSES: Record<string, string> = { out_of_memory: "out_of_memory", execution_timeout: "timed_out", queue_timeout: "timed_out", resource_lock: "timed_out", command_signaled: "signaled" };
+/** How a job ended whose failure is allowed, in the words of a step. */
+export const endedAs = ({ failure_class, failure }: Pick<Job, "failure_class" | "failure">) => (failure_class ? CLASSES[failure_class] : failure?.step?.outcome);

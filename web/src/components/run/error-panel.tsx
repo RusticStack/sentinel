@@ -27,15 +27,16 @@ export const MACHINE: Record<string, string> = {
 };
 
 /** What a job failed of when no line and no report says it. */
-export function ending({ state, reason, pending }: FailureGroup, pipeline: Pipeline | null, job?: string): string {
+export function ending({ state, reason, pending, failure_class }: FailureGroup, pipeline: Pipeline | null, job?: string): string {
   if (pending) return "Reading why it failed";
   const { step } = reason ?? {};
   if (lookOf(state) === "infra") return "The worker failed, not your change.";
-  if (lookOf(state) === "timed-out") {
+  if (lookOf(state) === "timed-out" || step?.outcome === "timed_out") {
     const limit = pipeline?.jobs.find(({ name }) => name === job)?.steps.find(({ id }) => id === step?.id)?.timeout_secs;
     return limit ? `Stopped after its limit of ${duration(limit * 1000).replaceAll(" ", "\u00a0")}` : "Stopped at its time limit";
   }
   if (step?.outcome === "out_of_memory") return "It used more memory than the job may have";
+  if (failure_class === "artifact_missing") return "A required artifact was not made";
   if (reason) return "No test or compiler error was recognized";
   return "Nothing more is known about this failure";
 }
@@ -66,7 +67,7 @@ export function ErrorPanel({ run, group, job, pipeline, opened }: { run: Run; gr
       <div className="flex gap-x-6 gap-y-2 max-md:flex-col">
         <div className="min-w-0 flex-1">
           <p className="text-xs text-muted-foreground">
-            {step ? <span className="font-medium text-foreground">{step.id}</span> : "The job"} failed{how ? `, ${how}` : null}
+            {step ? <span className="font-medium text-foreground">{step.id}</span> : "The job"} failed{failure_class === "artifact_missing" ? " after its last step" : null}{how ? `, ${how}` : null}
             {others.length ? `, and so in ${jobsOf(group, run.jobs)}` : null}
             {allowed ? ". The pipeline allows it." : null}
           </p>
