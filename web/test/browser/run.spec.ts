@@ -173,7 +173,13 @@ test("an earlier attempt is chosen in the job's head, with who asked for the nex
   await expect(page.getByRole("region", { name: "Why it failed" })).toHaveCount(0);
   await expect(log(page)).toBeVisible();
 
-  // The machines lost it: nobody asked, and it says what happened to them.
+  // The machines lost it: what its worker said of it stands there, once it is known.
+  await fake("lose", { run: FAILED, job: "test", attempts: [EARLIER_ATTEMPT], message: "the virtual machine around the job was killed from outside" });
+  await page.reload();
+  const why = page.getByRole("region", { name: "Why it ended" });
+  await expect(why).toContainText("Attempt 1 ended by a fault.");
+  await expect(why).toContainText("the virtual machine around the job was killed from outside");
+  // Until then, and as nobody asked, it says what happened to them.
   await fake("lose", { run: FAILED, job: "test", attempts: [EARLIER_ATTEMPT], of: 30 });
   await page.reload();
   await expect(page.getByText("The worker was lost while the job ran.")).toBeVisible();
