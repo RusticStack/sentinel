@@ -170,7 +170,7 @@ export function LogPane({ run, job, image, attempt, opened, reason, look, search
           times={times}
           since={Number.isFinite(since) ? since : null}
           needle={search.found?.needle ?? ""}
-          foot={<Foot store={store} live={live} empty={empty} preparing={lookOf(job.state) === "preparing" ? { image, since: job.timestamps.leased_ms } : null} />}
+          foot={<Foot finalizer={opened.finalizer} store={store} live={live} empty={empty} preparing={lookOf(job.state) === "preparing" ? { image, since: job.timestamps.leased_ms } : null} />}
         />
         <LogMap store={store} since={Number.isFinite(since) ? since : 0} errors={errors} matches={matches} />
       </div>
@@ -205,8 +205,9 @@ const StepMark = ({ step, running }: { step: LogStep; running: boolean }) => (
 );
 
 /** Under the last line: whether there is more to come. */
-function Foot({ store, live, empty, preparing }: { store: LogStore; live: boolean; empty: boolean; preparing: { image: string | undefined; since: number | null } | null }): ReactNode {
+function Foot({ finalizer, store, live, empty, preparing }: { finalizer: string; store: LogStore; live: boolean; empty: boolean; preparing: { image: string | undefined; since: number | null } | null }): ReactNode {
   if (store.link === "overdue") return <span className="text-warn">The worker was lost. Its log has no end.</span>;
+  if (store.complete && finalizer) return <span className="[overflow-wrap:anywhere]">{`${finalizer.charAt(0).toUpperCase()}${finalizer.slice(1)}. That does not change the job's result.`}</span>;
   if (store.complete) return empty ? "The job wrote nothing." : store.gaps.length ? <span className="text-warn">End of the log. Some of it was lost; the log marks where.</span> : "End of the log.";
   if (!live) return null;
   if (!store.points.length && store.doc.sections.every(({ window }) => !window?.lines.length)) {
