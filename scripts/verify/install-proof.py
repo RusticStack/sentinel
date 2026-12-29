@@ -602,19 +602,28 @@ services:
     def behind_coolify(self, text: str):
         s, at = self.server, self.proxy_dir()
         self.show("the installer says what the proxy needs", "/etc/sentinel/proxy" in text and "Coolify" in text, text)
-        _, network, firewall, _ = self.page("coolify.md")
+        _, network, connect, firewall, _ = self.page("coolify.md")
+        # Somebody uses the application all the while.
+        s.ok("sudo cat /etc/ssl/sentinel/ca.pem >/tmp/ca.pem; nohup sh -c 'touch /tmp/visit; while [ -e /tmp/visit ]; do curl -s -m 2 -o /dev/null -w \"%{http_code}\\n\" --cacert /tmp/ca.pem "
+             "--resolve old.example.com:443:127.0.0.1 https://old.example.com/; sleep 0.05; done' >/tmp/visits 2>&1 </dev/null &")
+        born = "sudo docker inspect -f '{{.Id}} {{.State.StartedAt}}' coolify-proxy app"
+        before = s.ok(born)
         self.show("the network and the way to it", True, s.ok("set -e\n" + network))
+        s.ok("set -e\n" + connect)
         compose = self.COOLIFY[self.behind]
         compose = compose.replace("    networks:\n      - coolify\n", "    networks:\n      - coolify\n      - sentinel\n")
         compose = compose.replace("networks:\n  coolify:\n    external: true\n", "networks:\n  coolify:\n    external: true\n  sentinel:\n    external: true\n", 1)
         s.ok(f"sudo tee {at}/docker-compose.yml >/dev/null", compose)
-        self.restart_proxy()
         name = "sentinel.yaml" if self.behind == "traefik" else "sentinel.caddy"
         s.ok(f"sudo cp /etc/sentinel/proxy/coolify/{name} {at}/dynamic/{name}")
         if self.behind == "caddy":
             s.ok("sudo docker exec coolify-proxy caddy validate --config /dynamic/Caddyfile --adapter caddyfile 2>&1")
             s.ok("sudo docker exec coolify-proxy caddy reload --config /config/caddy/Caddyfile.autosave 2>&1")
         s.ok("set -e\n" + firewall)
+        time.sleep(5)
+        visits = s.ok("rm /tmp/visit; sleep 3; sort /tmp/visits | uniq -c").split()
+        same = before == s.ok(born)
+        self.show("no container is restarted, and nobody at the application notices", same and visits[1::2] == ["200"] and int(visits[0]) > 50, f"the same containers: {same}; answers {visits}")
         self.ca = s.ok("sudo cat /etc/ssl/sentinel/ca.pem")
         self.show("the application is still there", self.retry(lambda: self.old_site() or 1 / 0), "https://old.example.com/ answers as before")
 
@@ -1141,8 +1150,7 @@ services:
         text = s.ok("sudo sentinel server uninstall --delete-data")
         if self.behind:
             s.ok(f"sudo tee {self.proxy_dir()}/docker-compose.yml >/dev/null; sudo rm {self.proxy_dir()}/dynamic/sentinel.*", self.COOLIFY[self.behind])
-            self.restart_proxy()
-            s.ok("set -e\n" + self.page("coolify.md")[3])
+            s.ok("set -e\n" + self.page("coolify.md")[4])
             self.show("the application outlives Sentinel", self.retry(lambda: self.old_site() or 1 / 0), "https://old.example.com/ answers as before")
         elif not caddy:
             s.ok("sudo rm /etc/nginx/conf.d/sentinel.conf && sudo systemctl reload nginx")
