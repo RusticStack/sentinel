@@ -19,7 +19,7 @@ import sys
 import tarfile
 
 SCHEMA = "sentinel.release/1"
-KINDS = {"server", "worker", "cli", "agent"}
+KINDS = {"server", "worker", "cli"}
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 
