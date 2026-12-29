@@ -26,6 +26,8 @@ export interface SecretsView {
   bindings: SecretBinding[];
   /** The organization's own, for a repository whose reader may see them. */
   shared: Secret[];
+  /** Those of the organization that every job here gets when it names one. */
+  forAll: string[];
   repositories: string[];
 }
 
@@ -71,10 +73,12 @@ interface Line {
   /** Null for the organization's, seen from a repository. */
   secret: Secret | null;
   given: SecretBinding[];
+  /** The organization's, which every repository gets. */
+  all?: boolean;
 }
 
 export function SecretTable({ given: allowed, ...view }: SecretsView & { /** For the organization's own: the repositories that may use each, by name; missing where it was not read. */ given: Record<string, { names: string[]; more: boolean }> }) {
-  const { slug, repo, secrets, bindings, shared } = view;
+  const { slug, repo, secrets, bindings, shared, forAll } = view;
   const { send } = useChange();
   const [ask, dialog] = useQuestions(view);
   const [deleting, setDeleting] = useState<Secret | null>(null);
@@ -85,6 +89,7 @@ export function SecretTable({ given: allowed, ...view }: SecretsView & { /** For
   const of = (name: string, from: SecretBinding[]) => from.filter((each) => each.name === name);
   const lines: Line[] = live.map((secret) => ({ key: secret.id, name: secret.name, secret, given: of(secret.name, bindings) }));
   const used: Line[] = [...new Set(foreign.map(({ name }) => name))].map((name) => ({ key: `shared ${name}`, name, secret: shared.find((each) => each.name === name) ?? null, given: of(name, foreign) }));
+  used.push(...forAll.map((name) => ({ key: `all ${name}`, name, secret: shared.find((each) => each.name === name) ?? null, given: [], all: true })));
   const gone: Line[] = secrets.filter(({ active }) => !active).map((secret) => ({ key: secret.id, name: secret.name, secret, given: bindings.filter((each) => each.secret === secret.id) }));
 
   const columns: Column<Line>[] = [
@@ -98,11 +103,13 @@ export function SecretTable({ given: allowed, ...view }: SecretsView & { /** For
       ),
     },
     {
-      head: repo ? "Goes to" : "May be used in",
+      head: "Goes to",
       flows: true,
-      cell: ({ name, secret, given }) => {
+      cell: ({ name, secret, given, all }) => {
         if (secret && !secret.active) return given.length ? <span className="text-warn">{given.map(receiver).join(", ")} still {given.length === 1 ? "expects" : "expect"} it</span> : null;
+        if (all) return <>Every job that names it, in all of {slug}</>;
         if (!repo) {
+          if (secret?.repositories === "all") return "All repositories, new ones too";
           const of = allowed[name];
           return !of ? null : of.names.length ? <Lines of={of.names} more={of.more} /> : <span className="text-warn">No repository yet</span>;
         }
@@ -144,7 +151,7 @@ export function SecretTable({ given: allowed, ...view }: SecretsView & { /** For
       align: "end",
       phone: "menu",
       cell: (line) =>
-        line.secret && !line.secret.active ? null : (
+        line.all || (line.secret && !line.secret.active) ? null : (
           <MenuButton items={() => entries(line)} aria-label={`More about ${line.name}`} className={buttonVariants({ variant: "ghost", size: "icon-sm", className: "-my-1 -mr-1.5 align-middle" })}>
             <EllipsisIcon />
           </MenuButton>
@@ -154,7 +161,7 @@ export function SecretTable({ given: allowed, ...view }: SecretsView & { /** For
 
   const any = lines.length + used.length + gone.length > 0;
   const useShared =
-    repo && shared.length ? (
+    repo && shared.some(({ repositories }) => repositories !== "all") ? (
       <Button aria-haspopup="dialog" onPointerEnter={load} onFocus={load} onClick={() => ask({ of: "shared" })}>
         Use a secret of {slug}
       </Button>
@@ -164,7 +171,7 @@ export function SecretTable({ given: allowed, ...view }: SecretsView & { /** For
     const mine = secret !== null && own.has(secret.id);
     const icon = "size-4 text-muted-foreground";
     return [
-      ...(repo ? [{ label: "Jobs that get it", icon: <ListEndIcon className={icon} />, onSelect: () => ask({ of: "jobs", name, shared: !mine }) } as const] : [{ label: "Repositories that may use it", icon: <ListEndIcon className={icon} />, onSelect: () => ask({ of: "repositories", name }) } as const]),
+      ...(repo ? [{ label: "Jobs that get it", icon: <ListEndIcon className={icon} />, onSelect: () => ask({ of: "jobs", name, shared: !mine }) } as const] : [{ label: "Repositories that get it", icon: <ListEndIcon className={icon} />, onSelect: () => ask({ of: "repositories", name }) } as const]),
       ...(mine
         ? ([
             { label: "Replace the value", icon: <PencilIcon className={icon} />, onSelect: () => ask({ of: "set", name }) },
@@ -221,6 +228,7 @@ export function SecretTable({ given: allowed, ...view }: SecretsView & { /** For
       const given = of(name, bindings);
       return given.length ? `It goes to ${listed(given.map(receiver), false)}. From now on a job that names it fails.` : "No job gets it now, so nothing that works stops.";
     }
+    if (live.some((each) => each.name === name && each.repositories === "all")) return `Every job of ${slug} that names it fails from now on.`;
     const at = allowed[name];
     return at && !at.names.length ? "No repository may use it, so nothing that works stops." : `Jobs that name it fail from now on${at ? `, in ${listed(at.names, at.more)}` : ""}.`;
   }

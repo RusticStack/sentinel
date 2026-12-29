@@ -1790,7 +1790,8 @@ impl Inner {
                 if active {
                     continue;
                 }
-                clean &= podman::remove_named(&name, &store).is_ok();
+                clean &= podman::remove_named_within(&name, &store, podman::PATIENT_REMOVE_TIMEOUT)
+                    .is_ok();
             }
         }
         if !clean {

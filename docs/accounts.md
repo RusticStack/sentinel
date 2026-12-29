@@ -27,6 +27,8 @@ Repositories belong to an **organization** or to a person's own **personal names
 
 A platform administrator who is not an administrator of an organization can still change its members, grants, invitations and service accounts, for example to help one that lost its administrator. That takes a fresh [confirmation](#confirm-it-is-you) and a written reason, and the audit log keeps both. It does not open the organization's data; adding yourself as a member does, and is recorded the same way.
 
+An administrator of an organization can look at it as one of its members sees it: **See as this person** in the menu of a member lists the repositories they see, what they may do in each and which grant or role that comes from, and the pages they get. It is a page to read. Nobody can act as somebody else.
+
 ## The first administrator
 
 A controller without an administrator is in setup mode. It prints a one-time token to its own log and to the file `setup-token` in its data directory, so only somebody with access to the machine can finish the setup. Open `/setup`, enter the token, and choose the administrator, the registration policy, the name of the deployment and optionally the first organization.
@@ -63,7 +65,7 @@ A waiting account can do nothing. Approving lets it sign in. Rejecting is final:
 
 ### Invite people
 
-An organization administrator invites by email address, with a role. The person opens the link, proves the address and is a member. An invitation works once, for 7 days unless you choose otherwise (at most 30), and only while the one who sent it is still an administrator there. An organization can send 50 an hour.
+An organization administrator invites by email address, with a role and the repositories the person sees from the start: chosen ones, all there are when they join, or none yet. The person opens the link, proves the address and is a member. An invitation works once, for 7 days unless you choose otherwise (at most 30), and only while the one who sent it is still an administrator there. An organization can send 50 an hour.
 
 Without [mail delivery](configuration.md#email-delivery) the interface shows the link once, for you to pass on. On the machine:
 

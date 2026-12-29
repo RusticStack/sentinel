@@ -24,7 +24,7 @@ export function InvitationTable({ slug, invitations, now }: { slug: string; invi
   const columns: Column<Invitation>[] = [
     {
       head: "Address",
-      width: "md:w-[42%]",
+      width: "md:w-[36%]",
       cell: (invitation) => (
         <span title={invited(invitation)} className={`block truncate ${invitation.state === "pending" ? "" : "font-normal text-muted-foreground"}`}>
           {invited(invitation)}
@@ -32,6 +32,20 @@ export function InvitationTable({ slug, invitations, now }: { slug: string; invi
       ),
     },
     { head: "Role", width: "md:w-36", cell: ({ role }) => roleName(role) },
+    {
+      head: "Repositories",
+      priority: 2,
+      cell: ({ role, repositories }) =>
+        role === "admin" || repositories?.all ? (
+          "All"
+        ) : repositories ? (
+          <span title={`${repositories.names.join(", ")}${repositories.count > repositories.names.length ? ", …" : ""}`} className="block truncate">
+            {repositories.count === 1 ? repositories.names[0] : count(repositories.count, "repository", "repositories")}
+          </span>
+        ) : (
+          <span className="text-faint">None yet</span>
+        ),
+    },
     {
       head: "State",
       cell: ({ state, expires_ms }) =>

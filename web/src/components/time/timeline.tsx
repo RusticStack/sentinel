@@ -173,8 +173,8 @@ function said(row: Row): string {
   if (row.kind === "more") return "";
   if (row.kind === "group") return `${row.jobs.length} jobs, ${row.failed} failed`;
   if (row.kind === "span") {
-    const { from, to, outcome } = row.span;
-    const how = outcome ? `${stateLabel(outcome)}. ` : "";
+    const { from, to, outcome, allowed } = row.span;
+    const how = outcome ? `${stateLabel(outcome, allowed)}. ` : "";
     return from === null ? how || "Not measured" : `${how}Starts at ${duration(from)}${to === null ? "" : `, takes ${duration(to - from)}`}`;
   }
   const { bar, job, note } = row;
@@ -380,7 +380,7 @@ function SpanRow({ line, row, span: { kind, name, from, to, outcome, parts = [] 
           to - from > WAIT_MS ? <span className="dotted-line absolute inset-y-0" style={span(from, to, axis)} /> : null
         ) : (
           <>
-            <span className={cn("absolute inset-y-[10px] rounded-sm", bad ? "bg-fail" : kind === "step" ? "bg-trace" : "bg-trace-dim")} style={span(from, to, axis)} />
+            <span className={cn("absolute inset-y-[10px] rounded-sm", bad ? "bg-fail" : outcome === "allowed_failure" ? "bg-warn" : kind === "step" ? "bg-trace" : "bg-trace-dim")} style={span(from, to, axis)} />
             {inside && to / axis < 0.6 ? (
               <span className="absolute inset-y-0 right-0 flex items-center text-2xs text-faint" style={{ left: `calc(${place(to, axis)} + 0.5rem)` }}>
                 <span className="truncate bg-background pr-1 group-hover/row:bg-transparent">{inside}</span>

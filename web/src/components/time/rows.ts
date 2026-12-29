@@ -21,6 +21,8 @@ export interface Span {
   to: number | null;
   /** Of a step, once the attempt has reported it. */
   outcome: StepOutcome | null;
+  /** Of a failure that is allowed: how the step ended. */
+  allowed?: StepOutcome;
   /** What was measured inside it, longest name first shown as it is. */
   parts?: { name: string; ms: number }[];
 }
@@ -60,10 +62,10 @@ export function spansOf(bar: Bar, steps: AttemptSteps | null, planned: string[])
   out.push({ kind: "setup", name: "setup", from: start, to: work ?? end, outcome: null, parts });
   let at = work;
   if (told) {
-    for (const { id, outcome, duration_ns } of told.steps) {
+    for (const { id, outcome, allowed, duration_ns } of told.steps) {
       const ran = duration_ns !== undefined && at !== null && outcome !== "not_run" && outcome !== "skipped";
       const to = ran ? at! + duration_ns / 1e6 : null;
-      out.push({ kind: "step", name: id, from: ran ? at : null, to, outcome });
+      out.push({ kind: "step", name: id, from: ran ? at : null, to, outcome, ...(allowed ? { allowed } : null) });
       if (to !== null) at = to;
     }
   } else for (const name of planned) out.push({ kind: "step", name, from: null, to: null, outcome: null });

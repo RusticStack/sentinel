@@ -125,6 +125,7 @@ type logStep struct {
 	Index    int    `json:"index"`
 	ID       string `json:"id"`
 	Outcome  string `json:"outcome,omitzero"`
+	Allowed  string `json:"allowed,omitzero"`
 	ExitCode *int   `json:"exit_code,omitzero"`
 	Duration *int64 `json:"duration_ns,omitzero"`
 }
@@ -389,12 +390,19 @@ func (r *reader) open(job openJob, attempt string, asked *spot, plan func() []lo
 	case len(out.Steps) == 1:
 		out.Open = []int{out.Steps[0].Index}
 	default:
+		var allowed []int
 		for _, step := range out.Steps {
 			switch step.Outcome {
 			case "", "passed", "not_run", "skipped":
+			case "allowed_failure":
+				allowed = append(allowed, step.Index)
 			default:
 				out.Open = append(out.Open, step.Index)
 			}
+		}
+		// A failure that is allowed is not why the job failed.
+		if len(out.Open) == 0 {
+			out.Open = allowed
 		}
 	}
 	if page == nil && !live && len(out.Open) > 0 {

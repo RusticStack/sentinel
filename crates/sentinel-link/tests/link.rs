@@ -204,6 +204,7 @@ fn hello() -> Hello {
 type SpecRecord = (AttemptId, Option<session::JobContext>, Vec<u8>);
 
 struct Recorder {
+    taken: Mutex<Option<(Offer, Instant)>>,
     offers: Mutex<mpsc::Sender<(Offer, Instant)>>,
     held: Mutex<Vec<AttemptId>>,
     stopped: Mutex<Vec<AttemptId>>,
@@ -225,6 +226,7 @@ impl Recorder {
         let (tx, rx) = mpsc::channel();
         (
             Arc::new(Recorder {
+                taken: Mutex::new(None),
                 offers: Mutex::new(tx),
                 held: Mutex::new(Vec::new()),
                 stopped: Mutex::new(Vec::new()),
@@ -259,15 +261,20 @@ impl Executor for Recorder {
             }
             None => true,
         };
+        let offer = (offer.clone(), Instant::now());
         if take {
-            self.held.lock().unwrap().push(offer.attempt);
+            self.held.lock().unwrap().push(offer.0.attempt);
+            *self.taken.lock().unwrap() = Some(offer);
+        } else {
+            let _ = self.offers.lock().unwrap().send(offer);
         }
-        let _ = self
-            .offers
-            .lock()
-            .unwrap()
-            .send((offer.clone(), Instant::now()));
         take
+    }
+    fn accepted(&self, _: AttemptId) {
+        // Only now does the controller know that the attempt is held here, and what is reported before is stale.
+        if let Some(taken) = self.taken.lock().unwrap().take() {
+            let _ = self.offers.lock().unwrap().send(taken);
+        }
     }
     fn stop(&self, attempt: AttemptId) {
         self.stopped.lock().unwrap().push(attempt);

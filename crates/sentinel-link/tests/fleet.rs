@@ -417,6 +417,7 @@ impl WorkerProcess {
 }
 
 struct Recorder {
+    taken: Mutex<Option<Offer>>,
     offers: Mutex<Vec<Offer>>,
     held: Mutex<Vec<AttemptId>>,
     stopped: Mutex<Vec<AttemptId>>,
@@ -429,6 +430,7 @@ struct Recorder {
 impl Recorder {
     fn new() -> Arc<Recorder> {
         Arc::new(Recorder {
+            taken: Mutex::new(None),
             offers: Mutex::new(Vec::new()),
             held: Mutex::new(Vec::new()),
             stopped: Mutex::new(Vec::new()),
@@ -450,8 +452,13 @@ impl Recorder {
 impl Executor for Recorder {
     fn offered(&self, offer: &Offer) -> bool {
         self.held.lock().unwrap().push(offer.attempt);
-        self.offers.lock().unwrap().push(offer.clone());
+        *self.taken.lock().unwrap() = Some(offer.clone());
         true
+    }
+    fn accepted(&self, _: AttemptId) {
+        // Only now does the controller know that the attempt is held here, and what is reported before is stale.
+        let taken = self.taken.lock().unwrap().take();
+        self.offers.lock().unwrap().extend(taken);
     }
     fn stop(&self, attempt: AttemptId) {
         self.stopped.lock().unwrap().push(attempt);

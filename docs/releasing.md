@@ -9,7 +9,6 @@ For whoever builds a release, and for whoever wants to check one. There has been
 | `sentinel-VERSION-ARCH-linux-server.tar.gz` | the controller, which [installs itself](deployment.md#install-the-controller); in `web/` the web interface with the Node that runs it; its service files and examples; and in `workers/` the worker packages it hands to machines that join |
 | `sentinel-VERSION-ARCH-linux-worker.tar.gz` | the worker, the static first process of its sandboxes and its service file; on x86_64 also `microvm/` |
 | `sentinel-VERSION-ARCH-linux-cli.tar.gz` | the command line alone |
-| `sentinel-agent-VERSION-ARCH-linux-musl.tar.gz` | the static first process of every sandbox |
 | `sentinel-VERSION-x86_64-windows-cli.zip` | the command line for Windows |
 | `SHA256SUMS`, `release-manifest.json` | the digests, for people and for programs |
 

@@ -19,15 +19,19 @@ use sentinel_protocol::agent::{HOST_NAME, HOSTS, container_args};
 
 use crate::{
     Error, Result, process,
+    silence::Silence,
     step_agent::{self, End, Step, StepAgent},
     step_files::StepFiles,
 };
 
 pub const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// A pull ends when its registry has sent nothing for this long.
+pub const PULL_SILENCE: Duration = Duration::from_secs(60);
 pub const CONTAINER_START_TIMEOUT: Duration = Duration::from_secs(60);
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
-/// Podman ends the containers of a pod one after the other.
-const POD_REMOVE_TIMEOUT: Duration = Duration::from_secs(60);
+/// For a removal nobody waits for, and for one that decides whether the job's processes are gone: on a busy machine Podman
+/// can queue behind its own lock for longer than [`STOP_TIMEOUT`], and one cut off each time would never finish.
+pub(crate) const PATIENT_REMOVE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_PIDS_LIMIT: u32 = 4096;
 pub const WORKSPACE_MOUNT: &str = "/workspace";
 pub const LABEL_WORKER: &str = "io.sentinel.worker";
@@ -585,7 +589,31 @@ pub fn pull_checked(
         }
         _ => None,
     };
-    let output = process::run_canceled(cmd, deadline(timeout), "podman pull", Some(cancel))?;
+    let mut silence = Silence::new(PULL_SILENCE);
+    let mut silent = false;
+    let ran = process::run_while(cmd, deadline(timeout), "podman pull", Some(cancel), |pid| {
+        silent = silence.lasted(pid);
+        !silent
+    });
+    let output = match ran {
+        Err(Error::Timeout(_)) => {
+            let registry = image
+                .split_once('/')
+                .map_or(image, |(registry, _)| registry);
+            return Err(Error::Preparation(if silent {
+                format!(
+                    "image pull: {registry} sent nothing for {} seconds",
+                    PULL_SILENCE.as_secs()
+                )
+            } else {
+                format!(
+                    "image pull: not complete after {} seconds from {registry}",
+                    timeout.as_secs()
+                )
+            }));
+        }
+        ran => ran?,
+    };
     if output.success() {
         Ok(present)
     } else {
@@ -1083,7 +1111,7 @@ impl Container {
             steps: Some(Box::new((agent, steps))),
         };
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
-            let _ = container.remove();
+            let _ = container.remove(STOP_TIMEOUT);
             return Err(Error::Preparation("container start canceled".into()));
         }
         Ok(container)
@@ -1217,12 +1245,12 @@ impl Container {
         }
     }
 
-    fn remove(&self) -> Result<()> {
+    fn remove(&self, limit: Duration) -> Result<()> {
         let mut cmd = podman_in(&self.store);
         // Killed at once: Podman's own wait for a process that does not end on `TERM` is as long as this call's
         // deadline, and one that has only just started has no handler for it yet. Who wants grace stops it first.
         cmd.args(["rm", "-f", "--time=0", "--", &self.name]);
-        let output = process::run(cmd, deadline(STOP_TIMEOUT), "podman rm")?;
+        let output = process::run(cmd, deadline(limit), "podman rm")?;
         if output.success() {
             Ok(())
         } else {
@@ -1237,11 +1265,11 @@ impl Container {
     /// storage guard's stop removes it by name before the attempt's own teardown) is a clean outcome, not a leak:
     /// a failure is reported only while the runtime still knows the container.
     pub fn destroy(self) -> Result<()> {
-        self.remove_known()
+        self.remove_known(STOP_TIMEOUT)
     }
 
-    fn remove_known(&self) -> Result<()> {
-        let removed = self.remove();
+    fn remove_known(&self, limit: Duration) -> Result<()> {
+        let removed = self.remove(limit);
         if removed.is_err() && self.is_gone() {
             return Ok(());
         }
@@ -1256,7 +1284,7 @@ impl Container {
         {
             return Ok(());
         }
-        self.remove_known()
+        self.remove_known(PATIENT_REMOVE_TIMEOUT)
     }
 
     /// Whether the runtime reports that no such container exists (`podman container exists` exits 1). Any other
@@ -1414,7 +1442,7 @@ pub fn pods_in(worker: WorkerId, store: &Store) -> Result<Vec<String>> {
 pub fn remove_pod(name: &str, store: &Store) -> Result<()> {
     let mut cmd = podman_in(store);
     cmd.args(["pod", "rm", "-f", "--time=0", "--ignore", "--", name]);
-    let output = process::run(cmd, deadline(POD_REMOVE_TIMEOUT), "podman pod rm")?;
+    let output = process::run(cmd, deadline(PATIENT_REMOVE_TIMEOUT), "podman pod rm")?;
     if output.success() {
         Ok(())
     } else {
@@ -1428,6 +1456,10 @@ pub fn remove_pod(name: &str, store: &Store) -> Result<()> {
 /// Removes a container by name. One that is gone when asked is the outcome wanted, whoever removed it. A service's goes
 /// with its whole pod: Podman does not let the one that holds the network go before the others.
 pub fn remove_named(name: &str, store: &Store) -> Result<()> {
+    remove_named_within(name, store, STOP_TIMEOUT)
+}
+
+pub(crate) fn remove_named_within(name: &str, store: &Store, limit: Duration) -> Result<()> {
     if let Some(attempt) = pod_attempt(name) {
         return remove_pod(&pod_name(attempt), store);
     }
@@ -1440,10 +1472,7 @@ pub fn remove_named(name: &str, store: &Store) -> Result<()> {
         store: store.clone(),
         steps: None,
     };
-    match container.remove() {
-        Err(_) if container.is_gone() => Ok(()),
-        removed => removed,
-    }
+    container.remove_known(limit)
 }
 
 #[cfg(test)]

@@ -52,6 +52,7 @@ export const REMOTE_WORKER = id("wrk", 1);
 export const DRAINING_WORKER = id("wrk", 2);
 export const ARM_WORKER = id("wrk", 3);
 export const HIDDEN_WORKER = id("wrk", 4);
+export const RUI = id("usr", 2);
 export const BOT = id("usr", 7);
 export const NEWCOMER = id("usr", 42);
 
@@ -134,6 +135,7 @@ export function office(now = Date.now()): Office {
     repo,
     name,
     version,
+    repositories: repo ? null : "chosen",
     active,
     created_ms: now - 90 * DAY,
     updated_ms: now - n * 9 * DAY,
@@ -252,9 +254,9 @@ export function office(now = Date.now()): Office {
       dana: [{ ...member(1, "dana", "Dana Okafor", "admin"), user: "usr_1" }],
     },
     invitations: [
-      { id: id("inv", 1), email: "new.colleague@example.test", role: "operator", expires_ms: now + 5 * DAY, state: "pending" },
-      { id: id("inv", 2), email: "mina@example.test", role: "reader", expires_ms: now - 20 * DAY, state: "redeemed" },
-      { id: id("inv", 3), email: "typo@example.test", role: "reader", expires_ms: now - 30 * DAY, state: "expired" },
+      { id: id("inv", 1), email: "new.colleague@example.test", role: "operator", expires_ms: now + 5 * DAY, state: "pending", repositories: { all: false, count: 2, names: ["app", "docs"], access: ["read", "run"] } },
+      { id: id("inv", 2), email: "mina@example.test", role: "reader", expires_ms: now - 20 * DAY, state: "redeemed", repositories: { all: true, count: 0, names: [], access: ["read"] } },
+      { id: id("inv", 3), email: "typo@example.test", role: "reader", expires_ms: now - 30 * DAY, state: "expired", repositories: null },
     ],
     mail: false,
     domains: [],
@@ -504,7 +506,8 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (b === "audit") return page(it.activity);
     if (b === "members" && d === "access") {
       const { user, role } = it.members[a]!.find(({ user }) => user === (c === "me" ? state.me.user : c)) ?? { user: c, role: "reader" as const };
-      const repositories = Object.entries(it.given).flatMap(([name, grants]) => grants.filter((each) => each.user === user).map(({ access }) => ({ name, ...comesTo(access, role) })));
+      const given = (name: string) => it.given[name]?.find((each) => each.user === user)?.access ?? [];
+      const repositories = state.repositories[a]!.map(({ name }) => name).sort().filter((name) => role === "admin" || given(name).length).map((name) => ({ name, ...comesTo(given(name), role) }));
       return ok({ user, role, repositories, next: null } satisfies MemberAccess);
     }
     if (b === "members") return members();
@@ -521,7 +524,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
         invitation.state = "revoked";
         return ok({ id: c, revoked: true });
       }
-      it.invitations.unshift({ id: id("inv", 100 + it.invitations.length), email: body.email, role: body.role, expires_ms: now + body.expires_in_secs * 1000, state: "pending" });
+      it.invitations.unshift({ id: id("inv", 100 + it.invitations.length), email: body.email, role: body.role, expires_ms: now + body.expires_in_secs * 1000, state: "pending", repositories: !body.repositories ? null : body.repositories === "all" ? { all: true, count: 0, names: [], access: body.access } : { all: false, count: body.repositories.length, names: body.repositories.toSorted().slice(0, 5), access: body.access } });
       return ok({ id: it.invitations[0]!.id, role: body.role, expires_ms: it.invitations[0]!.expires_ms, delivery: it.mail ? "email" : "link", ...(it.mail ? null : { token: `sntl_${"5e".repeat(32)}` }) }, 201);
     }
     if (b === "service-accounts") {
@@ -617,7 +620,9 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     const list = (it.secrets[repo] ??= []);
     if (b === "secret-bindings") {
       const [job, step] = [query.get("job") ?? "", query.get("step") ?? ""];
-      if (method === "GET") return ok({ tenant: "ten_1", repo, bindings: it.bindings.filter((each) => each.repo === `repo_${repo}`), next: null });
+      const own = new Set(list.filter(({ active }) => active).map(({ name }) => name));
+      const forAll = (it.secrets[""] ?? []).filter(({ active, repositories, name }) => active && repositories === "all" && !own.has(name)).map(({ name }) => name);
+      if (method === "GET") return ok({ tenant: "ten_1", repo, bindings: it.bindings.filter((each) => each.repo === `repo_${repo}`), from_organization: forAll, next: null });
       it.bindings = it.bindings.filter((each) => !(each.repo === `repo_${repo}` && each.name === c && each.job === job && each.step === step));
       if (method === "DELETE") return ok({ bound: false });
       const source = (body?.from_tenant ? it.secrets[""]! : list).find((each) => each.name === c && each.active);
@@ -625,9 +630,21 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       it.bindings.push({ repo: `repo_${repo}`, job, step, name: c, secret: source.id, override_tenant: Boolean(body?.override_tenant) });
       return ok({ tenant: "ten_1", binding: it.bindings.at(-1) });
     }
+    if (d === "reach") {
+      const secret = list.find(({ name, active }) => name === c && active);
+      if (!secret) return missing();
+      secret.repositories = body.repositories;
+      it.bindings = it.bindings.filter(({ secret: id }) => id !== secret.id);
+      it.allowed[c!] = body.keep ? state.repositories[a]!.map(({ name }) => name) : [];
+      return ok({ tenant: "ten_1", secret });
+    }
     if (d === "allow") {
       const allowed = (it.allowed[c] ??= []);
-      if (method === "GET") return ok({ tenant: "ten_1", secret: c, repos: allowed.map((name) => ({ id: `repo_${name}`, name })), next: null });
+      if (method === "GET") {
+        const from = allowed.findIndex((name) => `repo_${name}` === query.get("after")) + 1;
+        const repos = allowed.slice(from, from + 100).map((name) => ({ id: `repo_${name}`, name }));
+        return ok({ tenant: "ten_1", secret: c, repos, next: repos.length === 100 ? repos.at(-1)!.id : null });
+      }
       it.allowed[c] = method === "PUT" ? [...allowed, repo] : allowed.filter((name) => name !== repo);
       return ok({ allowed: method === "PUT" });
     }
@@ -638,8 +655,8 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (!headers["idempotency-key"]) return invalid("Idempotency-Key is required");
     if (expected !== (known?.active ? known.version : 0)) return refuse(409, "conflict", "not allowed from the current state"), true;
     if (method === "DELETE") known!.active = false;
-    else if (known) Object.assign(known, { active: true, version: known.version + 1, updated_ms: now, updated_by: "Dana Okafor" });
-    else list.push({ id: id("sec", 20 + list.length), tenant: "ten_1", repo: repo || null, name: c, version: 1, active: true, created_ms: now, updated_ms: now, updated_by: "Dana Okafor", last_used_ms: null });
+    else if (known) Object.assign(known, { repositories: repo ? null : known.active ? known.repositories : "chosen", active: true, version: known.version + 1, updated_ms: now, updated_by: "Dana Okafor" });
+    else list.push({ id: id("sec", 20 + list.length), tenant: "ten_1", repo: repo || null, name: c, version: 1, active: true, repositories: repo ? null : "chosen", created_ms: now, updated_ms: now, updated_by: "Dana Okafor", last_used_ms: null });
     return ok({ tenant: "ten_1", secret: list.find(({ name }) => name === c) });
   }
 

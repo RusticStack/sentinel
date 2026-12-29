@@ -3,6 +3,7 @@
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
 };
 
@@ -46,6 +47,8 @@ struct Scripted {
     offer_refused: bool,
     file_refused: bool,
     held_refused: Option<ArtifactCode>,
+    /// A file that loses its bytes once the sending of it has begun.
+    truncates: Option<PathBuf>,
     calls: Mutex<Vec<Call>>,
 }
 
@@ -60,6 +63,7 @@ impl Scripted {
             offer_refused: false,
             file_refused: false,
             held_refused: None,
+            truncates: None,
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -102,6 +106,9 @@ impl Sink for Scripted {
             len,
             mode,
         });
+        if let Some(path) = &self.truncates {
+            fs::write(path, "").unwrap();
+        }
         !self.file_refused
     }
     fn data(&self, _a: AttemptId, seq: u32, bytes: &[u8]) -> bool {
@@ -406,7 +413,7 @@ fn escapes_and_unreadable_entries_fail_the_capture() {
         &sink,
         attempt_id(),
     );
-    assert_eq!(outcome, Outcome::Failed);
+    assert_eq!(outcome, Outcome::Unfit);
     assert!(
         matches!(
             sink.calls().as_slice(),
@@ -432,7 +439,84 @@ fn escapes_and_unreadable_entries_fail_the_capture() {
         &sink,
         attempt_id(),
     );
-    assert_eq!(outcome, Outcome::Failed);
+    assert_eq!(outcome, Outcome::Unfit);
+}
+
+/// What stands where a required artifact should be was put there by the job, so the job failed; the rest is the machine's.
+#[test]
+fn a_required_artifact_the_job_made_unfit_is_missing_and_not_a_fault_of_the_machine() {
+    use std::os::unix::fs::symlink;
+    let host = tempfile::tempdir().unwrap();
+    fs::write(host.path().join("f"), "host").unwrap();
+    let ended = |plant: &dyn Fn(&Path), sink: Scripted| {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("out")).unwrap();
+        plant(&dir.path().join("out"));
+        let must = [decl("must", &["out/*"], ArtifactWhen::Always, true)];
+        let sink = Scripted {
+            truncates: sink.truncates.map(|name| dir.path().join(name)),
+            ..sink
+        };
+        sentinel_worker::attempt::capture_artifacts(attempt_id(), dir.path(), &must, true, &sink)
+            .unwrap()
+            .0
+    };
+    let plain = |out: &Path| fs::write(out.join("f"), "text").unwrap();
+    let truncated = || Scripted {
+        truncates: Some("out/f".into()),
+        ..Scripted::stored()
+    };
+    let says = |verdict| Scripted {
+        verdict,
+        ..Scripted::stored()
+    };
+    type Planted<'a> = (&'a str, &'a dyn Fn(&Path), Scripted);
+    let job: [Planted; 6] = [
+        (
+            "a link to a file",
+            &|out| symlink(host.path().join("f"), out.join("f")).unwrap(),
+            Scripted::stored(),
+        ),
+        (
+            "a link to a directory",
+            &|out| {
+                fs::remove_dir(out).unwrap();
+                symlink(host.path(), out).unwrap();
+            },
+            Scripted::stored(),
+        ),
+        (
+            "a directory",
+            &|out| fs::create_dir(out.join("f")).unwrap(),
+            Scripted::stored(),
+        ),
+        (
+            "a closed directory",
+            &|out| fs::set_permissions(out, fs::Permissions::from_mode(0o000)).unwrap(),
+            Scripted::stored(),
+        ),
+        ("a file cut while it is sent", &plain, truncated()),
+        (
+            "other bytes than offered",
+            &plain,
+            says(ArtifactCode::Invalid),
+        ),
+    ];
+    for (what, plant, sink) in job {
+        assert_eq!(ended(plant, sink), FailureClass::ArtifactMissing, "{what}");
+    }
+    for code in [
+        ArtifactCode::Store,
+        ArtifactCode::Stale,
+        ArtifactCode::TooLarge,
+        ArtifactCode::QuotaExceeded,
+    ] {
+        assert_eq!(
+            ended(&plain, says(code)),
+            FailureClass::Publication,
+            "{code:?}"
+        );
+    }
 }
 
 #[test]
@@ -556,11 +640,12 @@ fn required_artifacts_gate_the_verdict_optional_ones_do_not() {
         &sink,
     );
     // The job made no such file, which is its own failure and not the machine's.
-    assert!(
-        failure.as_ref().is_some_and(
-            |(class, why)| *class == FailureClass::ArtifactMissing && why.contains("must")
-        ),
-        "{failure:?}"
+    assert_eq!(
+        failure,
+        Some((
+            FailureClass::ArtifactMissing,
+            "required artifact `must` was not published: no file matches `missing/**`".to_owned()
+        ))
     );
 
     let must = [decl("must", &["present.txt"], ArtifactWhen::Always, true)];
