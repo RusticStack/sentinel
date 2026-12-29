@@ -1145,6 +1145,22 @@ fn an_administrator_chooses_where_jobs_may_write() {
 }
 
 #[test]
+fn a_repository_gets_a_bound_of_its_own_and_gives_it_back() {
+    let d = deployment();
+    let who = d.sign_in();
+    d.add(&who, &[91]);
+    let bound = format!("{TENANT}/repos/widget/bound");
+    assert_eq!(d.get(&who, &bound).1["percent"], Value::Null);
+    for (chosen, status) in [(json!(0), 400), (json!(101), 400), (json!(40), 200)] {
+        let answer = d.call(&who, "PUT", &bound, json!({ "percent": chosen }));
+        assert_eq!(answer.0, status, "{}", answer.1);
+    }
+    assert_eq!(d.get(&who, &bound).1["percent"], 40);
+    let answer = d.call(&who, "PUT", &bound, json!({ "percent": null }));
+    assert_eq!((answer.0, &answer.1["percent"]), (200, &Value::Null));
+}
+
+#[test]
 fn a_run_started_by_hand_takes_the_pipeline_of_the_repository_and_its_token() {
     let d = deployment();
     let who = d.sign_in();

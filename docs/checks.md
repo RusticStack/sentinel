@@ -86,7 +86,9 @@ The summary of a run shows the checks that other Apps report for the same commit
 
 GitHub tells every App with the permission for checks when a check is created and when it completes, and nothing between, so a check without a result is "not finished", and "not known" once it began more than a day ago or GitHub gave no time for its start. It is never shown as passed. Nothing is asked of GitHub: a check whose first event did not arrive is missing. The page of a run that is still going follows them; of one that is over, load it again.
 
-At most 100 checks of a commit are kept, and about 5,000 of a repository, where the commits heard of first go first. Checks of a commit that has no run after an hour are removed.
+At most 100 checks of a commit are kept, and about 5,000 of a repository, where the commits heard of first go first. Checks of a commit that has no run after an hour are removed, except those of the commits below.
+
+A repository that has had no run here shows such checks on its own page, under "On GitHub": of the 20 newest pushes to its default branch and of up to 50 open pull requests, each at its newest commit. So jobs that only GitHub can run, for macOS for instance, are seen without a pipeline. They are in no list of runs and no count, and the state of the repository does not depend on them. Only pushes and pull requests whose events arrived are there.
 
 ## When GitHub does not answer
 

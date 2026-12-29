@@ -4,9 +4,10 @@
 use rusqlite::Connection;
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
-    PoolId, RepoId, RunnerClass, RunnerLeaseId, TenantId, UnixMillis, UserId, WorkerId,
+    PoolId, RepoId, RunId, RunnerClass, RunnerLeaseId, TenantId, UnixMillis, UserId, WorkerId,
     auth::{Namespace, Permissions, Principal},
 };
+use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
 use sentinel_protocol::negotiate::{Arch, Capabilities, Negotiated, ProtocolVersion};
 use sentinel_store::{
     auth::{self, NamespaceKind, provisioning},
@@ -14,6 +15,7 @@ use sentinel_store::{
     registration::Authority,
     runner::{self, JobState, Observed},
     runner_lease::{self, Compared, Lease, Placed},
+    runs,
     tenancy::{self, PoolKind},
     workers::{self, Presentation},
 };
@@ -44,6 +46,7 @@ fn fixture() -> Fixture {
     )
     .unwrap();
     sentinel_store::migrate(&mut conn).unwrap();
+    sentinel_store::register_functions(&conn).unwrap();
     let owner = Principal::new(UserId::new(), Permissions::ALL, None, None);
     let (tenant, repo, pool) = (TenantId::new(), RepoId::new(), PoolId::new());
     let tx = conn.transaction().unwrap();
@@ -68,6 +71,7 @@ fn fixture() -> Fixture {
     )
     .unwrap();
     tenancy::grant_pool(&tx, Authority::HostLocal, pool, tenant, NOW).unwrap();
+    tenancy::bound_pool(&tx, Authority::HostLocal, pool, 100).unwrap();
     tx.execute(
         "UPDATE tenants SET runner_mode = 1 WHERE id = ?1",
         [tenant.as_bytes()],
@@ -164,6 +168,17 @@ fn worker_with(
 
 /// What GitHub says about a job, as a delivery or a reconciliation records it.
 fn job(f: &Fixture, repo: RepoId, id: u64, state: JobState, runner: Option<&str>) {
+    job_at(f, repo, id, state, runner, NOW);
+}
+
+fn job_at(
+    f: &Fixture,
+    repo: RepoId,
+    id: u64,
+    state: JobState,
+    runner: Option<&str>,
+    now: UnixMillis,
+) {
     let tx = f.conn.unchecked_transaction().unwrap();
     runner::observe(
         &tx,
@@ -177,7 +192,7 @@ fn job(f: &Fixture, repo: RepoId, id: u64, state: JobState, runner: Option<&str>
             runner,
             conclusion: (state == JobState::Completed).then_some("success"),
         },
-        NOW,
+        now,
     )
     .unwrap();
     tx.commit().unwrap();
@@ -309,6 +324,171 @@ fn a_runner_in_a_microvm_holds_what_its_vm_takes_and_an_older_worker_is_counted_
     let older = worker(&f, 4_000, class, &[CLASS]);
     assert_eq!(place(&f, older).unwrap().memory_bytes, class);
     assert_eq!(free(older), 0);
+}
+
+#[test]
+fn the_runners_of_a_repository_leave_room_for_whoever_comes_next() {
+    let f = fixture();
+    let bound = |percent| {
+        write(&f, |tx| {
+            tenancy::bound_pool(tx, Authority::HostLocal, f.pool, percent)
+        });
+    };
+    bound(67);
+    let w = worker(&f, 12_000, 64 << 30, &[CLASS]);
+    for id in 1..=3 {
+        queued(&f, id);
+    }
+    assert!(place(&f, w).is_some());
+    assert!(place(&f, w).is_some());
+    assert!(place(&f, w).is_none(), "8 of its 8 cores");
+    bound(100);
+    assert!(place(&f, w).is_some());
+    let small = worker(&f, 4_000, 8 << 30, &[CLASS]);
+    bound(67);
+    queued(&f, 4);
+    assert!(place(&f, small).is_some(), "it holds nothing there");
+}
+
+/// A job of a pipeline that asks for `cpu` cores and is queued at `now`.
+fn pipeline_job(f: &Fixture, tenant: TenantId, repo: RepoId, cpu: u32, now: UnixMillis) {
+    let yaml = format!(
+        "schema: 1
+on: [push]
+jobs:
+  one:
+    image: alpine:3
+    resources: {{ cpu: {cpu}, memory: 1GiB, disk: 1GiB }}
+    steps: [{{ id: s, run: 'true' }}]
+"
+    );
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let spec = RunSpec::new(
+        PinnedSource::new("https://github.com/o/r.git", sha, Some("main")).unwrap(),
+        compile_str(&yaml).unwrap(),
+    )
+    .unwrap();
+    let digest = format!("sha256:{}", "a".repeat(64));
+    write(f, |tx| {
+        for job in runs::create_run(tx, tenant, repo, RunId::new(), &spec, now)? {
+            runs::resolve_image(tx, tenant, job, &digest, "linux/amd64")?;
+        }
+        Ok(())
+    });
+}
+
+const MINUTE: i64 = 60_000;
+
+#[test]
+fn runners_leave_the_room_kept_for_an_older_job() {
+    let f = fixture();
+    let other = RepoId::new();
+    write(&f, |tx| {
+        sentinel_store::jobs::insert_repo(tx, f.tenant, other, "other", NOW)
+    });
+    let w = worker(&f, 12_000, 64 << 30, &[CLASS]);
+    let place = |minutes| {
+        write(&f, |tx| {
+            runner_lease::place(tx, w, &[], at(NOW.0 + minutes * MINUTE))
+        })
+        .is_some()
+    };
+    pipeline_job(&f, f.tenant, other, 8, NOW);
+    for id in 1..=4 {
+        job_at(&f, f.repo, id, JobState::Queued, None, at(NOW.0 + 1));
+    }
+    assert!(place(4), "beside it there is room for one");
+    assert!(!place(4), "the older job needs the other 8 cores");
+    assert!(place(5), "between two spells nothing is kept");
+    assert!(!place(7));
+}
+
+#[test]
+fn a_runner_whose_job_is_older_leaves_no_room() {
+    let f = fixture();
+    let w = worker(&f, 12_000, 64 << 30, &[CLASS]);
+    for id in 1..=2 {
+        queued(&f, id);
+    }
+    pipeline_job(&f, f.tenant, f.repo, 12, at(NOW.0 + 1));
+    job_at(&f, f.repo, 3, JobState::Queued, None, at(NOW.0 + 2));
+    let place = || {
+        write(&f, |tx| {
+            runner_lease::place(tx, w, &[], at(NOW.0 + 4 * MINUTE))
+        })
+        .is_some()
+    };
+    assert!(place());
+    assert!(place());
+    assert!(!place(), "the third came after the job");
+}
+
+#[test]
+fn runners_leave_room_for_an_organization_that_holds_no_more_than_theirs() {
+    let f = fixture();
+    let (tenant, repo) = (TenantId::new(), RepoId::new());
+    let user = Principal::new(UserId::new(), Permissions::ALL, None, None);
+    write(&f, |tx| {
+        provisioning::insert_human(tx, user.user, "second", true, NOW)?;
+        auth::create_namespace(
+            tx,
+            user,
+            tenant,
+            Namespace::parse("umbrella").unwrap(),
+            NamespaceKind::Organization,
+            NOW,
+        )?;
+        auth::create_repo(tx, user, tenant, repo, "app", NOW)?;
+        tenancy::grant_pool(tx, Authority::HostLocal, f.pool, tenant, NOW)
+    });
+    let w = worker(&f, 12_000, 64 << 30, &[CLASS]);
+    let elsewhere = worker(&f, 8_000, 64 << 30, &[]);
+    pipeline_job(&f, tenant, repo, 8, NOW);
+    let offered = write(&f, |tx| dispatch::place(tx, elsewhere, f.pool, 60_000, NOW));
+    assert!(offered.is_some(), "it holds 8 cores");
+    pipeline_job(&f, tenant, repo, 12, NOW);
+    for id in 1..=4 {
+        job_at(&f, f.repo, id, JobState::Queued, None, at(NOW.0 + 1));
+    }
+    let place = || {
+        write(&f, |tx| {
+            runner_lease::place(tx, w, &[], at(NOW.0 + 4 * MINUTE))
+        })
+        .is_some()
+    };
+    assert!(place(), "they hold nothing");
+    assert!(place(), "they hold 4 cores");
+    assert!(!place(), "they hold 8 cores, too");
+}
+
+#[test]
+fn a_repository_that_runs_only_at_github_counts_as_one_that_needs_a_place() {
+    let f = fixture();
+    let owned = PoolId::new();
+    let busy = RepoId::new();
+    write(&f, |tx| {
+        let host = Authority::HostLocal;
+        tenancy::create_pool(tx, host, owned, "own", PoolKind::Dedicated(f.tenant), NOW)?;
+        sentinel_store::jobs::insert_repo(tx, f.tenant, busy, "busy", NOW)
+    });
+    let f = Fixture { pool: owned, ..f };
+    let w = worker(&f, 12_000, 64 << 30, &[CLASS]);
+    for id in 2..=4 {
+        job(&f, busy, id, JobState::Queued, None);
+    }
+    assert!(place(&f, w).is_some());
+    assert!(place(&f, w).is_some());
+    let alone = write(&f, |tx| runner_lease::place(tx, w, &[], NOW));
+    assert!(alone.is_some(), "no other repository had work");
+    job(&f, f.repo, 1, JobState::Queued, None);
+    let second = worker(&f, 12_000, 64 << 30, &[CLASS]);
+    for id in 5..=7 {
+        job(&f, busy, id, JobState::Queued, None);
+    }
+    let held = (0..4)
+        .filter_map(|_| write(&f, |tx| runner_lease::place(tx, second, &[], NOW)))
+        .collect::<Vec<_>>();
+    assert_eq!(held.iter().filter(|p| p.repo == busy).count(), 2);
 }
 
 #[test]

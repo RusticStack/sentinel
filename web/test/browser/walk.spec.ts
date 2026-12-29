@@ -96,6 +96,21 @@ test("one of them says itself what it lacks", async ({ page }) => {
   await expect(page.getByLabel("Contents of .sentinel.yml")).toBeVisible();
 });
 
+test("a repository that never ran shows what GitHub ran for its commits, and stands no better for it", async ({ page }) => {
+  await page.goto("/repositories/repo_acme_docs");
+  const jobs = page.getByRole("region", { name: "On GitHub" });
+  await expect(jobs.getByRole("listitem")).toHaveText([/^build \(macos-15\).*Not finished$/, /^build \(windows-2025\).*Failed3:04$/, /^build \(macos-15\).*Passed5:12$/, /^build \(macos-15\).*Not known$/]);
+  await expect(jobs.getByRole("group").first()).toContainText("Sign the macOS build");
+  await expect(jobs.getByRole("group").first()).toContainText("PR #31");
+  await expect(jobs.getByRole("link", { name: "Pull request #31 on GitHub" })).toHaveAttribute("href", /^https:\/\/github\.com\/acme\/docs\/pull\/31$/);
+  await expect(page.getByText("There is no .sentinel.yml on main, so a push starts nothing.")).toBeVisible();
+  // The passed job is GitHub's, and says nothing outside of its block.
+  await expect(page.getByText("Passed")).toHaveCount(1);
+  await page.goto("/repositories/repo_acme_shop");
+  await expect(page.locator("[data-run]").first()).toBeVisible();
+  await expect(jobs).toHaveCount(0);
+});
+
 test("a server is added", async ({ page }) => {
   const { press, presses } = counted();
   await press(side(page, "Workers"), page.getByRole("link", { name: "Add a worker" }), page.getByRole("group", { name: /use the network/ }).getByRole("radio", { name: /^Yes/ }), button(page, "Create command"));

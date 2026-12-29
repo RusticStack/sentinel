@@ -338,6 +338,8 @@ export interface Pool {
   grants: string[];
   /** By organization: everybody in `grants` has one, or nobody has. */
   shares: Record<string, Share>;
+  /** What the jobs of one repository may hold together of each worker; 100 is no bound. */
+  hold_percent: number;
   workers: number;
 }
 
@@ -417,6 +419,8 @@ export interface Backups {
   };
   backups: {
     id: string;
+    /** The newest 3 of these stay, beside those of the schedule. */
+    by_hand: boolean;
     started_ms: number;
     took_ms: number;
     schema: number;
@@ -427,6 +431,14 @@ export interface Backups {
     key_required: boolean;
     key_ids: number[];
   }[];
+}
+
+/** The last warnings and errors of the controller's process, the newest first. A start empties it. */
+export interface ServiceLog {
+  started_ms: number;
+  /** Entries it keeps. */
+  most: number;
+  entries: { level: "error" | "warning"; event: string; text: string; first_ms: number; last_ms: number; times: number }[];
 }
 
 export interface PlatformAudit {

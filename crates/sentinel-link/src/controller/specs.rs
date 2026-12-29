@@ -9,6 +9,7 @@ use std::{
 
 use sentinel_core::{AttemptId, Fence, RepoId, RunId, TenantId, UnixMillis, WorkerId};
 use sentinel_github::apps::Apps;
+use sentinel_protocol::negotiate::USUAL_TIME;
 use sentinel_store::{Store, dispatch};
 
 use super::Inner;
@@ -232,7 +233,13 @@ impl Inner {
                 worker,
                 attempt,
             ) {
-                Ok(spec) => {
+                Ok(mut spec) => {
+                    let told = self
+                        .peer(worker)
+                        .is_some_and(|peer| peer.protocol >= USUAL_TIME);
+                    if !told {
+                        spec.0.usual = None;
+                    }
                     // What cannot be put on the wire never will be: the worker is told so at once, or it would ask
                     // again until it hands the attempt back, and the job would be placed over and over.
                     if let Err(Error::Protocol(what)) =
@@ -431,6 +438,10 @@ fn resolve_spec(
                 worker.as_bytes(),
                 c.tenant.as_bytes(),
             ),
+            usual: c
+                .usual_ms
+                .and_then(|ms| u64::try_from(ms).ok())
+                .map(Duration::from_millis),
         };
         let mut spec = sentinel_pipeline::RunSpec::decode(&bytes)
             .map_err(|_| StoreError::Corrupt("run spec"))?;

@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
-import { HelpLink, SignedOut } from "@/components/page/signed-out";
+import { HelpLink } from "@/components/page/help-link";
+import { SignedOut } from "@/components/page/signed-out";
 import { Register } from "@/features/onboarding/register";
 
 export const metadata: Metadata = { title: "Create an account" };

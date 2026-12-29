@@ -114,7 +114,10 @@ To look at the containers and images of jobs, use `sudo sentinel-worker podman`,
 ```sh
 sudo sentinel-worker podman ps
 sudo sentinel-worker podman images
+sudo sentinel-worker podman load <image.tar
 ```
+
+An image that you load or pull this way is safely on the disk when the command returns.
 
 It calls Podman as the worker's account and with that option. Do not call `podman` under that account in any other way, and use the account for nothing else: without the option even `podman ps` can take the files from a container that is just starting, whose job then fails.
 
@@ -187,6 +190,10 @@ The organization whose jobs hold the fewest cores has the next turn, and in it t
 - While a job of 8 cores or more waits, jobs that came later and are smaller leave the room it needs.
 
 A job that has waited for 3 minutes no longer gives way to pull requests. If it does not fit, room is kept for it, whatever its size: on every machine that could run it, jobs that came later start only if they leave the cores, memory and disk it asks for. That goes for its own repository and for those whose turn comes after it. A long job may stand in the way, so room is kept only for half of the time, in spells that get longer: from 3 minutes to 4½, from 6 to 9, from 12 to 18. An organization with a [share](tenancy.md#give-each-a-share) keeps room only from its own jobs.
+
+[GitHub runners](runner-mode.md) leave this room too, if their job at GitHub was queued later: for jobs of their own organization, and for those of organizations that hold no more cores than theirs.
+
+One repository holds at most [two thirds of a machine](tenancy.md#what-one-repository-may-hold). Nobody leaves room for a job that this keeps out.
 
 ## Beside other services
 

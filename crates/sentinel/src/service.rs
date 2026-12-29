@@ -18,8 +18,13 @@ mod worker;
 use std::{
     fs,
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
+
+#[cfg(feature = "server")]
+use sentinel_core::UnixMillis;
+use sentinel_core::service_log::ServiceLog;
 
 use crate::cli::ServiceArgs;
 use config::Common;
@@ -65,8 +70,9 @@ pub fn server(args: &ServiceArgs) -> Result<(), Error> {
         return Ok(());
     }
     let common = config.common.clone();
-    process("server", &common, |supervisor| {
-        server::run(server::check(config)?, supervisor)
+    let log = Arc::new(ServiceLog::new(UnixMillis::now()));
+    process("server", &common, Some(Arc::clone(&log)), |supervisor| {
+        server::run(server::check(config)?, supervisor, log)
     })
 }
 
@@ -80,7 +86,7 @@ pub fn worker(args: &ServiceArgs) -> Result<(), Error> {
         return Ok(());
     }
     let common = config.common.clone();
-    process("worker", &common, |supervisor| {
+    process("worker", &common, None, |supervisor| {
         worker::run(&config, supervisor)
     })
 }
@@ -89,11 +95,12 @@ pub fn worker(args: &ServiceArgs) -> Result<(), Error> {
 fn process(
     role: &'static str,
     common: &Common,
+    kept: Option<Arc<ServiceLog>>,
     run: impl FnOnce(&Supervisor) -> Result<(), Error>,
 ) -> Result<(), Error> {
     keep_memory_out_of_dumps();
     let started = Instant::now();
-    let mut diagnostics = Diagnostics::stderr(common.log_format, common.log_level)
+    let mut diagnostics = Diagnostics::stderr(common.log_format, common.log_level, kept)
         .map_err(|error| Error::runtime(format!("cannot initialize diagnostics: {error}")))?;
     tracing::dispatcher::set_global_default(diagnostics.dispatch().clone())
         .map_err(|error| Error::runtime(format!("cannot initialize diagnostics: {error}")))?;

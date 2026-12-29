@@ -154,6 +154,20 @@ test("each organization of a pool gets a share that fits its smallest worker", a
   await expect(row).toContainText("northwind: 12 cores");
 });
 
+test("what one repository may use of a pool is changed, and switched off", async ({ page, fake }) => {
+  await page.goto("/platform/pools");
+  const row = page.getByRole("row", { name: /^default/ });
+  await row.getByRole("button", { name: /^67%/ }).click();
+  const dialog = page.getByRole("dialog", { name: "What one repository may use of default" });
+  await dialog.getByLabel("At most").fill("0");
+  await dialog.getByRole("button", { name: "Save" }).click();
+  await expect(dialog.getByLabel("At most")).toHaveAccessibleDescription(/from 1 to 100/);
+  await dialog.getByLabel("At most").fill("100");
+  await dialog.getByRole("button", { name: "Save" }).click();
+  await expect(row.getByRole("button", { name: /^No bound/ })).toBeVisible();
+  expect((await fake("changes")).at(-1)).toMatchObject({ method: "PUT", path: "/admin/pools/pool_shared/bound", body: { percent: 100 } });
+});
+
 test("a pool that several use is divided among all of them at once", async ({ page, fake }) => {
   await fake("ninety");
   await page.goto("/platform/pools");
@@ -290,7 +304,13 @@ test("a disk that will soon be full is said in time, on the first page of the pl
 test("storage, backups and the audit", async ({ page, fake }) => {
   await page.goto("/platform/storage");
   await expect(page.getByRole("meter", { name: "Disk of the controller" })).toHaveAttribute("aria-valuetext", /of 1\.8 TiB used$/);
+  const made = page.getByRole("table", { name: "Backups, newest first" });
+  await expect(made.getByText("by hand")).toHaveCount(1);
+  await fake("office", { proven: false });
   await page.getByRole("button", { name: "Back up now" }).click();
+  const proof = page.getByRole("dialog", { name: "Confirm that it is you" });
+  await proof.getByLabel("Password").fill("correct horse");
+  await proof.getByRole("button", { name: "Confirm" }).click();
   await expect(page.getByText("The backup has started.")).toBeVisible();
   await expect(page.getByRole("button", { name: "Backing up…" })).toBeVisible();
   await page.goto("/platform/audit");
@@ -344,4 +364,14 @@ test("backups made more often reach back less far, which asks like fewer of them
   await confirmed(page, "platform", "Keep less");
   await expect(page.getByText("Saved. It holds from now on.")).toBeVisible();
   expect((await fake("changes")).at(-1).body).toEqual({ backup: { interval_secs: 3600 }, proof: { confirm: "platform", password: "correct horse" } });
+});
+
+test("the service log has what went wrong, how often and since when", async ({ page, fake }) => {
+  await page.goto("/platform/log");
+  const table = page.getByRole("table", { name: "Warnings and errors, newest first" });
+  await expect(table.getByRole("row", { name: /poll_failed/ })).toContainText("118, first");
+  await expect(table.getByRole("row", { name: /github_app_credentials_unreadable/ })).toContainText("Error:");
+  await fake("office", { set: { serviceLog: { started_ms: 1, most: 256, entries: [] } } });
+  await page.reload();
+  await expect(page.getByText("No warnings and no errors since then")).toBeVisible();
 });

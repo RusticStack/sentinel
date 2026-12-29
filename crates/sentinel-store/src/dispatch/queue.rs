@@ -12,8 +12,8 @@ use super::{
     attempts::{LOST_ELSEWHERE_MS, rests_until},
     capacity::{Capacity, Pick, WorkerFacts, free_capacity, held_by_tenant, room_in_share},
     health,
-    placing::{LocalityCache, Standing, fairness_hold, group_free_sql, standing},
-    waiting::{self, First, Machines, Reachable, WaitReason},
+    placing::{LocalityCache, Standing, bound_hold, fairness_hold, group_free_sql, standing},
+    waiting::{self, Bound, First, Machines, Reachable, WaitReason},
 };
 use crate::{
     Error, Result,
@@ -347,8 +347,13 @@ impl<'c> Explainer<'c> {
             return Ok(reason);
         }
         let (mut own, mut held_off, mut lost_here, mut first) = (false, false, false, None);
+        let mut bound = None;
         for Reachable {
-            id, facts, alone, ..
+            id,
+            facts,
+            alone,
+            shared,
+            ..
         } in &fitting
         {
             if facts.draining || !self.connected.contains(id) {
@@ -363,6 +368,10 @@ impl<'c> Explainer<'c> {
                 lost_here = true;
                 continue;
             }
+            if let Some(hold) = self.bounded(*id, facts, (true, *shared), pick)? {
+                bound = Some(hold);
+                continue;
+            }
             let left = match self.free.get(id) {
                 Some(left) => *left,
                 None => {
@@ -375,7 +384,7 @@ impl<'c> Explainer<'c> {
             };
             if left.holds(pick, facts.runtime) {
                 // Judged by its own jobs alone, so it says nothing of the others.
-                match self.goes_first(*id, facts, true, pick, left)? {
+                match self.goes_first(*id, facts, (true, *shared), pick, left)? {
                     Some(before) => {
                         first = Some(before);
                         continue;
@@ -387,6 +396,8 @@ impl<'c> Explainer<'c> {
         }
         Ok(if let Some(first) = first {
             WaitReason::OwnFirst(first)
+        } else if let Some(bound) = bound {
+            WaitReason::Bound(bound)
         } else if own {
             WaitReason::OwnJobs
         } else if lost_here {
@@ -398,19 +409,48 @@ impl<'c> Explainer<'c> {
         })
     }
 
+    /// Whether it is judged by its organization's jobs alone, and whether that has a share of the worker.
+    fn standing(
+        &mut self,
+        worker: WorkerId,
+        facts: &WorkerFacts,
+        (own, share): (bool, bool),
+    ) -> Result<&Standing> {
+        if !self.standing.contains_key(&worker) {
+            let standing = standing(self.conn, worker, facts, self.tenant, own, share, self.now)?;
+            self.standing.insert(worker, standing);
+        }
+        Ok(&self.standing[&worker])
+    }
+
+    fn bounded(
+        &mut self,
+        worker: WorkerId,
+        facts: &WorkerFacts,
+        judged: (bool, bool),
+        pick: &Pick,
+    ) -> Result<Option<Bound>> {
+        Ok(bound_hold(
+            self.standing(worker, facts, judged)?,
+            facts,
+            pick,
+        ))
+    }
+
     fn goes_first(
         &mut self,
         worker: WorkerId,
         facts: &WorkerFacts,
-        own: bool,
+        judged: (bool, bool),
         pick: &Pick,
         free: Capacity,
     ) -> Result<Option<First>> {
-        if !self.standing.contains_key(&worker) {
-            let standing = standing(self.conn, worker, facts, self.tenant, own, self.now)?;
-            self.standing.insert(worker, standing);
-        }
-        Ok(fairness_hold(&self.standing[&worker], facts, pick, free))
+        Ok(fairness_hold(
+            self.standing(worker, facts, judged)?,
+            facts,
+            pick,
+            free,
+        ))
     }
 
     /// `loser` is the worker that lost the job and has to leave it to others for now.
@@ -425,7 +465,7 @@ impl<'c> Explainer<'c> {
             return waiting::misfit(self.conn, self.tenant, workers, pick, self.connected);
         }
         let (mut any_connected, mut held_fairness, mut held_locality) = (false, None, false);
-        let (mut any_held_off, mut lost_here) = (false, false);
+        let (mut any_held_off, mut lost_here, mut bound) = (false, false, None);
         for Reachable {
             id, facts, shared, ..
         } in &fitting
@@ -442,6 +482,10 @@ impl<'c> Explainer<'c> {
                 continue;
             }
             any_connected = true;
+            if let Some(hold) = self.bounded(*id, facts, (*shared, *shared), pick)? {
+                bound = Some(hold);
+                continue;
+            }
             let own = shared.then_some(self.tenant);
             let free = match self.free.get(id) {
                 Some(free) => *free,
@@ -458,7 +502,7 @@ impl<'c> Explainer<'c> {
             if !free.holds(pick, facts.runtime) {
                 continue;
             }
-            if let Some(first) = self.goes_first(*id, facts, *shared, pick, free)? {
+            if let Some(first) = self.goes_first(*id, facts, (*shared, *shared), pick, free)? {
                 held_fairness = Some(first);
                 continue;
             }
@@ -472,6 +516,8 @@ impl<'c> Explainer<'c> {
             WaitReason::FairnessHold(first)
         } else if held_locality {
             WaitReason::LocalityWait
+        } else if let Some(bound) = bound {
+            WaitReason::Bound(bound)
         } else if any_connected {
             WaitReason::Capacity
         } else if lost_here {

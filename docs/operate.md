@@ -29,6 +29,8 @@ For whoever keeps Sentinel running: is it healthy, what to watch, how much it st
 
 Both services write to the journal: `journalctl -u sentinel-server`, `journalctl -u sentinel-worker`. Every line has an `event` that does not change with the wording. `log_format = "json"` and `log_level` are in the [configuration](configuration.md). The log names no secret, no address of a person and no output of a job; job output is on the run's page.
 
+**Platform > Service log** shows the last 256 warnings and errors of the controller without a login on the machine. It is held in memory, so a restart empties it, and it has no lines of the web interface or the workers. It leaves out what `log_level` leaves out, and the setup token.
+
 | Event | Meaning | Do |
 |---|---|---|
 | `service_initialized`, `api_listening`, `link_listening` | The controller is up | |
@@ -159,6 +161,8 @@ sudo sentinel admin backup create --to /mnt/backup/sentinel     # now; the stora
 sudo sentinel admin backup list --dir /mnt/backup/sentinel
 sudo sentinel admin backup verify --dir /mnt/backup/sentinel    # reads everything; exit status 2 when something is wrong
 ```
+
+Backups made by hand are counted apart: in the controller's directory the newest 3 of them stay. They delete none that the schedule made, the schedule deletes none of them, and it does not wait longer because of one. In any other directory, and while the controller is stopped, `backup create` deletes nothing.
 
 Run `verify` every week and after every problem with a disk. Copy the directory off the machine with a tool of your choice.
 

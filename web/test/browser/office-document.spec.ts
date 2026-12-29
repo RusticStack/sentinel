@@ -22,7 +22,7 @@ const PAGES = [
   ...["app", "app&tab=insights", "app&tab=settings", "infrastructure&tab=settings", "storefront-web&tab=settings"].map((page) => `/repositories?open=acme/${page}`),
   "/organizations",
   ...["", "/members", "/invitations", "/repositories", "/add-repositories", "/add-repositories/git", "/secrets", "/secrets?repo=app", "/service-accounts", `/service-accounts/${BOT}`, "/storage", "/storage?edit=app", "/runner", "/runner?repo=app", "/activity"].map((section) => `/organizations/acme${section}`),
-  ...["", "/applications", "/registration", "/pools", "/storage", "/servers", "/audit"].map((section) => `/platform${section}`),
+  ...["", "/applications", "/registration", "/pools", "/storage", "/servers", "/audit", "/log"].map((section) => `/platform${section}`),
 ];
 
 const RULES = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"];

@@ -52,6 +52,7 @@ case "$sub $after" in
   "rm "*|rm|"pod rm")
     if [ -e "$dir/broken-rm" ]; then echo "Error: database is locked" >&2; exit 125; fi ;;
 esac
+if [ "$sub" = unshare ] && [ -e "$dir/broken-unshare" ]; then exit 125; fi
 case "$sub $after" in
   "run "*)
     if once fail-run; then REAL "$@"; exit 125; fi ;;
@@ -181,6 +182,12 @@ impl Probe {
 }
 
 impl LinkExecutor for Probe {
+    fn withhold(&self) -> sentinel_link::session::Capacity {
+        self.inner.withhold()
+    }
+    fn withholds_otherwise(&self) -> bool {
+        self.inner.withholds_otherwise()
+    }
     fn accepted(&self, attempt: AttemptId) {
         self.inner.accepted(attempt);
     }
@@ -387,6 +394,66 @@ fn no_job_outlives_its_lease_when_podman_removes_nothing() {
     drop(broken);
     eventually("the containers are gone", Duration::from_secs(90), || {
         podman::owned(live.worker).unwrap().is_empty()
+    });
+    live.stop();
+}
+
+/// Without `podman unshare` nobody can say whether the memory of the job is free.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_job_that_cannot_be_ended_holds_its_own_share_of_the_machine_and_no_more() {
+    require_podman();
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    shim();
+    let mut live = Live::with_shared_pool();
+    let probe = live.join(
+        |dir, worker| Probe::start(dir, worker, 0),
+        5,
+        Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
+    );
+    let asks = |cpu: u32, memory: &str, steps: &str| {
+        one_job(steps).replace(
+            "cpu: 1, memory: 128MiB",
+            &format!("cpu: {cpu}, memory: {memory}"),
+        )
+    };
+    // The worker has four cores and 4 GiB.
+    let (_, stuck) = live.enqueue(&asks(
+        1,
+        "3GiB",
+        "      - id: wait\n        run: 'exec sleep 3177'\n",
+    ));
+    let stuck = stuck[0];
+    eventually("the step started", Duration::from_secs(120), || {
+        sleeping(3177) == 1
+    });
+    let broken = break_removals();
+    let unshare = shim().join("broken-unshare");
+    fs::write(&unshare, "").unwrap();
+    let unshare = std::mem::DropGuard::new(unshare, |file| {
+        let _ = fs::remove_file(file);
+    });
+    probe.stalled.store(true, Ordering::SeqCst);
+    eventually("the lease lost", Duration::from_secs(60), || {
+        probe.noticed("LeaseLost")
+    });
+    probe.stalled.store(false, Ordering::SeqCst);
+    eventually("the job ended", Duration::from_secs(90), || {
+        live.job(stuck).state == JobState::Terminal(Outcome::InfraFailed)
+    });
+
+    live.as_another_organization();
+    let (_, large) = live.enqueue(&asks(1, "2GiB", ECHO));
+    let (_, small) = live.enqueue(&asks(1, "512MiB", ECHO));
+    eventually("the small job ran", Duration::from_secs(120), || {
+        live.job(small[0]).state == JobState::Terminal(Outcome::Passed)
+    });
+    assert!(!probe.inner.state_is_idle(), "nothing was stuck");
+    assert_eq!(live.job(large[0]).state, JobState::Queued);
+
+    drop((unshare, broken));
+    eventually("the large job ran", Duration::from_secs(180), || {
+        live.job(large[0]).state == JobState::Terminal(Outcome::Passed)
     });
     live.stop();
 }

@@ -64,6 +64,7 @@ const SHOTS: Record<string, Shot> = {
   "runs-broken": { path: "/runs", before: () => fake("break", { match: "/api/v1/runs?", times: 99 }) },
   repositories: { path: "/repositories" },
   repository: { path: "/repositories/repo_app" },
+  "repository-on-github": { path: "/repositories/repo_acme_docs", before: () => fake("ninety"), whole: true },
   "start-run": {
     path: "/repositories/repo_app",
     then: async (page) => {

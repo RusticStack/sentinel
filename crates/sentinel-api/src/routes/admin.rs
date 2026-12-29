@@ -169,10 +169,12 @@ pub(super) fn route(
         ("PUT" | "DELETE", ["api", "v1", "admin", "pools", pool, "grants", slug]) => {
             pool_grant(state, request, pool, slug, method == "PUT")
         }
+        ("PUT", ["api", "v1", "admin", "pools", pool, "bound"]) => bound_pool(state, request, pool),
         ("PUT", ["api", "v1", "admin", "pools", pool, "shares"]) => {
             share_pool_out(state, request, pool)
         }
         ("GET", ["api", "v1", "admin", "audit"]) => audit(state, request, query),
+        ("GET", ["api", "v1", "admin", "service-log"]) => service_log(state, request),
         ("GET", ["api", "v1", "tenants", slug, "members"]) => members(state, request, slug, query),
         ("PUT" | "DELETE", ["api", "v1", "tenants", slug, "members", user]) => {
             set_member(state, request, slug, user, method == "PUT")
@@ -927,6 +929,7 @@ fn list_backups(state: &State, request: &Request) -> Route {
                 "took_ms": m["took_ms"],
                 "schema": m["schema"],
                 "version": m["version"],
+                "by_hand": sentinel_store::backup::made(&m) == sentinel_store::backup::Made::ByHand,
                 "metadata_bytes": m["metadata"]["bytes"],
                 "objects": m["objects"]["rows"],
                 "key_required": m["key"]["required"],
@@ -1001,7 +1004,12 @@ fn diagnostics(state: &State, request: &Request, query: &str) -> Route {
 }
 
 fn start_backup(state: &State, request: &mut Request) -> Route {
-    platform(state, request, true)?;
+    let authority = platform(state, request, true)?.authority();
+    // It deletes the oldest of those made by hand.
+    state
+        .store
+        .read(move |c| authority.require_fresh(c))
+        .map_err(store_error)?;
     let Some(backups) = state.objects.backups() else {
         return Err(err(
             ErrorCode::Conflict,
@@ -1172,6 +1180,7 @@ fn list_pools(state: &State, request: &Request) -> Route {
                 "disk_bytes": g.share?.disk_bytes,
             })))).collect::<serde_json::Map<_, _>>(),
             "workers": p.workers,
+            "hold_percent": p.hold_percent,
         })).collect::<Vec<_>>(),
     }))
 }
@@ -1285,6 +1294,27 @@ fn pool_grant(state: &State, request: &mut Request, pool: &str, slug: &str, gran
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct BoundBody {
+    percent: i64,
+}
+
+fn bound_pool(state: &State, request: &mut Request, pool: &str) -> Route {
+    let who = platform(state, request, true)?;
+    let pool: PoolId = id(pool, "pool")?;
+    let BoundBody { percent } = parse(&body(request)?)?;
+    let authority = who.authority();
+    state
+        .store
+        .writer()
+        .write(move |tx| tenancy::bound_pool(tx, authority, pool, percent))
+        .map_err(store_error)?;
+    // What waited for the bound may start now.
+    state.controller.wake();
+    ok(json!({ "pool": pool.to_string(), "hold_percent": percent }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SharesBody {
     /// By organization. Empty takes every share away.
     shares: std::collections::BTreeMap<String, WholeShare>,
@@ -1324,6 +1354,30 @@ fn share_pool_out(state: &State, request: &mut Request, pool: &str) -> Route {
         .map_err(store_error)?;
     state.controller.wake();
     ok(json!({ "pool": pool.to_string(), "shares": given }))
+}
+
+fn service_log(state: &State, request: &Request) -> Route {
+    platform(state, request, false)?;
+    let log = &state.service_log;
+    let entries: Vec<_> = log
+        .entries()
+        .iter()
+        .map(|each| {
+            json!({
+                "level": if each.error { "error" } else { "warning" },
+                "event": each.event,
+                "text": each.text,
+                "first_ms": each.first.0,
+                "last_ms": each.last.0,
+                "times": each.times,
+            })
+        })
+        .collect();
+    ok(json!({
+        "started_ms": log.started().0,
+        "most": sentinel_core::service_log::KEPT,
+        "entries": entries,
+    }))
 }
 
 fn audit(state: &State, request: &Request, query: &str) -> Route {

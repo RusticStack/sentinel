@@ -332,13 +332,15 @@ pub struct PoolRow {
     pub owner: Option<String>,
     pub grants: Vec<PoolGrant>,
     pub workers: u64,
+    pub hold_percent: i64,
 }
 
 pub fn pools(conn: &Connection, authority: Authority) -> Result<Vec<PoolRow>> {
     authority.require_platform(conn)?;
     let mut stmt = conn.prepare_cached(
         "SELECT p.id, p.name, p.kind, o.slug,
-            (SELECT COUNT(*) FROM workers w WHERE w.pool_id = p.id AND w.revoked_ms IS NULL)
+            (SELECT COUNT(*) FROM workers w WHERE w.pool_id = p.id AND w.revoked_ms IS NULL),
+            p.hold_percent
          FROM pools p LEFT JOIN tenants o ON o.id = p.owner_tenant_id
          ORDER BY p.name",
     )?;
@@ -349,6 +351,7 @@ pub fn pools(conn: &Connection, authority: Authority) -> Result<Vec<PoolRow>> {
             r.get::<_, i64>(2)?,
             r.get::<_, Option<String>>(3)?,
             r.get::<_, i64>(4)?,
+            r.get::<_, i64>(5)?,
         ))
     })?;
     let mut grants = conn.prepare_cached(
@@ -358,7 +361,7 @@ pub fn pools(conn: &Connection, authority: Authority) -> Result<Vec<PoolRow>> {
     )?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, name, kind, owner, workers) = row?;
+        let (id, name, kind, owner, workers, hold_percent) = row?;
         let id = PoolId::from_bytes(id).map_err(|_| Error::Corrupt("pool_id"))?;
         let kind = match (kind, &owner) {
             (1, _) => PoolKind::Shared,
@@ -387,6 +390,7 @@ pub fn pools(conn: &Connection, authority: Authority) -> Result<Vec<PoolRow>> {
             owner,
             grants: granted,
             workers: u64::try_from(workers).unwrap_or(0),
+            hold_percent,
         });
     }
     Ok(out)

@@ -342,6 +342,9 @@ fn executor(
                     containers_removed = recovered.containers_removed,
                     workspaces_removed = recovered.workspaces_removed
                 );
+                if let Some(error) = &recovered.layers_kept {
+                    tracing::warn!(event = "container_layers_kept", error = %without_addresses(error), "what containers left on the disk before the machine started again could not be removed; the next start of the worker tries again");
+                }
             }
             Notice::NotReady { error, retry } => {
                 status.runtime(Some(error.clone()));

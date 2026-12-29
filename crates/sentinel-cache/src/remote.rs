@@ -3,7 +3,10 @@ use std::{
     fmt, fs,
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -28,14 +31,17 @@ const STREAM_MAGIC: &[u8; 12] = b"snc.cache.b1";
 const STREAM_FORMAT: u8 = 1;
 const STREAM_HEAD: usize = 40;
 const BLOCK_BYTES: usize = 256 << 10;
-pub const BUDGET_MAX: Duration = Duration::from_secs(5);
+/// What a job waits for copies of its caches when nothing says more.
+pub const BUDGET_MIN: Duration = Duration::from_secs(5);
+pub const BUDGET_MAX: Duration = Duration::from_secs(60);
 pub const MAX_BUNDLE_BYTES: u64 = 64 << 30;
 pub const MAX_CHUNK_BYTES: usize = 1 << 20;
 /// One chunk per frame: a split chunk could not carry the running digest its pieces extend.
 const CHUNK_BYTES: usize = sentinel_protocol::limits::MAX_CACHE_CHUNK_BYTES;
 /// For all copies of one job. The controller takes them slowly ([`Pace`]), and the job has long been settled.
 pub const OFFER_BUDGET: Duration = Duration::from_secs(10 * 60);
-const RATE_SAMPLE: Duration = Duration::from_millis(250);
+/// Shorter ones judge a line by how it starts.
+const RATE_SAMPLE: Duration = Duration::from_secs(1);
 const STAGE_NAME: &str = "remote.stage";
 const PREFIX_NAME: &str = "prefix.part";
 pub const MAX_RESUME_HASH: u64 = 1 << 30;
@@ -285,6 +291,8 @@ pub trait Remote: Send + Sync {
 pub trait Sink {
     fn plan(&mut self, grant: &Grant) -> Result<(), Refusal>;
     fn chunk(&mut self, chunk: &Chunk) -> Result<(), Refusal>;
+    /// The job that wanted this is over, so nothing more is waited for.
+    fn canceled(&self) -> bool;
 }
 
 #[derive(Clone, Copy)]
@@ -293,17 +301,24 @@ pub struct Policy<'a> {
     pub attempt: [u8; 16],
     /// One deadline per job, so every cache restored by an attempt shares one hydration budget.
     pub deadline: Instant,
+    /// Set when the job is canceled or its lease is lost.
+    pub cancel: &'a AtomicBool,
     /// The worker's cache budget: a bundle past [`max_bundle_bytes`] of it is refused before it is staged.
     pub budget_bytes: u64,
 }
 
 impl Policy<'_> {
-    pub fn budget(job_timeout: Duration) -> Duration {
-        (job_timeout / 4).min(BUDGET_MAX)
+    /// What the caches save the job is not known, so a tenth of its usual time stands for it.
+    pub fn budget(job_timeout: Duration, usual: Option<Duration>) -> Duration {
+        usual
+            .map_or(BUDGET_MIN, |usual| {
+                (usual / 10).clamp(BUDGET_MIN, BUDGET_MAX)
+            })
+            .min(job_timeout / 4)
     }
 
-    pub fn deadline_for(job_timeout: Duration) -> Instant {
-        Instant::now() + Self::budget(job_timeout)
+    pub fn deadline_for(job_timeout: Duration, usual: Option<Duration>) -> Instant {
+        Instant::now() + Self::budget(job_timeout, usual)
     }
 }
 
@@ -329,7 +344,7 @@ pub(crate) fn hydrate(
 ) -> Hydro {
     let deadline = policy.deadline;
     let started = Instant::now();
-    if started >= deadline {
+    if started >= deadline || policy.cancel.load(Ordering::Acquire) {
         return Hydro::Nothing;
     }
     let entry_key = attach::entry_key(attached.scope.class, &attached.key);
@@ -356,6 +371,7 @@ pub(crate) fn hydrate(
         copies,
         policy.budget_bytes,
         deadline,
+        policy.cancel,
         started,
     ) else {
         return Hydro::Nothing;
@@ -416,7 +432,7 @@ pub(crate) fn hydrate(
         return Hydro::Refused(Miss::Corrupt);
     };
 
-    if Instant::now() >= deadline {
+    if Instant::now() >= deadline || policy.cancel.load(Ordering::Acquire) {
         return Hydro::Refused(TRANSFER_MISS);
     }
     attached.stats.reflink = env.backend == crate::clone::Backend::Reflink;
@@ -464,14 +480,10 @@ fn empty_digest() -> [u8; 32] {
     *blake3::Hasher::new().finalize().as_bytes()
 }
 
-fn hash_prefix(
-    file: &mut fs::File,
-    len: u64,
-    deadline: Option<Instant>,
-) -> io::Result<blake3::Hasher> {
+fn hash_prefix(file: &mut fs::File, len: u64) -> io::Result<blake3::Hasher> {
     file.seek(SeekFrom::Start(0))?;
     let mut hasher = blake3::Hasher::new();
-    hash_into(file, len, &mut hasher, None, deadline)?;
+    hash_into(file, len, &mut hasher, None, &|| false)?;
     Ok(hasher)
 }
 
@@ -480,12 +492,12 @@ fn hash_into(
     len: u64,
     hasher: &mut blake3::Hasher,
     mut also: Option<&mut blake3::Hasher>,
-    deadline: Option<Instant>,
+    stop: &dyn Fn() -> bool,
 ) -> io::Result<()> {
     let mut buf = vec![0u8; BLOCK_BYTES.min(usize::try_from(len).unwrap_or(BLOCK_BYTES))];
     let mut left = len;
     while left > 0 {
-        if deadline.is_some_and(|d| Instant::now() >= d) {
+        if stop() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "resume hash out of budget",
@@ -546,7 +558,7 @@ enum Phase {
     Broken,
 }
 
-struct Stager {
+struct Stager<'a> {
     dir: PathBuf,
     request: Req,
     phase: Phase,
@@ -558,20 +570,22 @@ struct Stager {
     /// The worker's cache budget; bounds the bundle and its payload.
     budget_bytes: u64,
     deadline: Instant,
+    cancel: &'a AtomicBool,
     started: Instant,
     received: u64,
     halt: Option<Halt>,
 }
 
-impl Stager {
+impl<'a> Stager<'a> {
     fn open(
         dir: PathBuf,
         request: Req,
         copies: bool,
         budget_bytes: u64,
         deadline: Instant,
+        cancel: &'a AtomicBool,
         started: Instant,
-    ) -> io::Result<Stager> {
+    ) -> io::Result<Stager<'a>> {
         fs::create_dir_all(&dir)?;
         let mut stager = Stager {
             dir,
@@ -584,6 +598,7 @@ impl Stager {
             copies,
             budget_bytes,
             deadline,
+            cancel,
             started,
             received: 0,
             halt: None,
@@ -636,7 +651,8 @@ impl Stager {
         self.hasher.update(&manifest_raw);
         self.hasher.update(&files_raw);
         self.offset = layout.prefix;
-        let deadline = Some(self.deadline);
+        let (deadline, cancel) = (self.deadline, self.cancel);
+        let stop = || Instant::now() >= deadline || cancel.load(Ordering::Acquire);
         for index in 0..layout.entries.len() {
             let entry = &layout.entries[index];
             let path = self.dir.join(&entry.path);
@@ -661,12 +677,12 @@ impl Stager {
             }
             let mut file = fs::OpenOptions::new().read(true).write(true).open(&path)?;
             if len == entry.size {
-                hash_into(&mut file, len, &mut self.hasher, None, deadline)?;
+                hash_into(&mut file, len, &mut self.hasher, None, &stop)?;
                 self.offset += len;
                 continue;
             }
             let mut own = blake3::Hasher::new();
-            hash_into(&mut file, len, &mut self.hasher, Some(&mut own), deadline)?;
+            hash_into(&mut file, len, &mut self.hasher, Some(&mut own), &stop)?;
             self.offset += len;
             let left = entry.size - len;
             self.phase = Phase::Payload(
@@ -914,7 +930,11 @@ fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-impl Sink for Stager {
+impl Sink for Stager<'_> {
+    fn canceled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
     fn plan(&mut self, grant: &Grant) -> Result<(), Refusal> {
         if grant.offset > grant.total {
             return Err(Refusal::TooLarge);
@@ -946,6 +966,8 @@ impl Sink for Stager {
             self.halt = Some(Halt::Corrupt);
             return Err(Refusal::Aborted);
         }
+        // The rate is that of the transfer, not of finding out what is staged.
+        self.started = Instant::now();
         self.total = grant.total;
         self.grant = Some(*grant);
         let fits = match &self.phase {
@@ -996,6 +1018,9 @@ impl Sink for Stager {
         }
         self.offset = next;
         self.received += chunk.bytes.len() as u64;
+        if self.canceled() {
+            return Err(Refusal::Aborted);
+        }
         let now = Instant::now();
         if now >= self.deadline {
             self.halt = Some(Halt::Budget);
@@ -1442,7 +1467,7 @@ impl Serving {
         let (offset, prefix, hasher) = if requested == 0 || requested > MAX_RESUME_HASH {
             (0, empty_digest(), blake3::Hasher::new())
         } else {
-            let hasher = hash_prefix(&mut file, requested, None).map_err(|_| Refusal::Store)?;
+            let hasher = hash_prefix(&mut file, requested).map_err(|_| Refusal::Store)?;
             let prefix = *hasher.clone().finalize().as_bytes();
             if prefix == need.have {
                 (requested, prefix, hasher)

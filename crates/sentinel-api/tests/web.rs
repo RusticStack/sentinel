@@ -519,6 +519,7 @@ fn platform_administration_needs_the_platform_and_privileged_changes_a_step_up()
         "/api/v1/admin/registrations",
         "/api/v1/admin/pools",
         "/api/v1/admin/audit",
+        "/api/v1/admin/service-log",
         "/api/v1/admin/policy",
     ] {
         assert_eq!(get(&f, path, &dana).0, 403, "{path}");
@@ -733,6 +734,13 @@ fn platform_administration_needs_the_platform_and_privileged_changes_a_step_up()
     );
     assert_eq!(status, 201, "{pool}");
     let pool = pool["id"].as_str().unwrap();
+    let bound = format!("/api/v1/admin/pools/{pool}/bound");
+    for wrong in [0, 101] {
+        let refused = send(&f, "PUT", &bound, json!({ "percent": wrong }), &f.auth);
+        assert_eq!(refused.0, 400, "{}", refused.1);
+    }
+    let half = json!({ "percent": 50 });
+    assert_eq!(send(&f, "PUT", &bound, half, &f.auth).0, 200);
     assert_eq!(
         send(
             &f,
@@ -753,6 +761,8 @@ fn platform_administration_needs_the_platform_and_privileged_changes_a_step_up()
     );
     let shared = listed.iter().find(|p| p["name"] == "shared-arm").unwrap();
     assert_eq!(shared["grants"], json!(["beta"]));
+    assert_eq!(shared["hold_percent"], 50);
+    assert_eq!(builders["hold_percent"], 67);
     assert_eq!(shared["shares"], json!({}));
     let share =
         json!({ "cpu_millis": 4000, "memory_bytes": 8i64 << 30, "disk_bytes": 20i64 << 30 });

@@ -185,6 +185,11 @@ pub enum ClientMessage {
         fence: u64,
         settlement: Option<Vec<u8>>,
     },
+    /// How many more pieces of the attempt's cache the worker has room for, beyond `FETCH_WINDOW` at the start.
+    CacheTaken {
+        attempt: [u8; 16],
+        frames: u32,
+    },
 }
 
 pub(super) struct LogRef<'a> {
@@ -440,6 +445,11 @@ pub enum ServerMessage {
         attempt: [u8; 16],
         frames: u32,
     },
+    /// How long the job of the context sent just before usually takes, if that is known.
+    ContextUsual {
+        attempt: [u8; 16],
+        ms: u64,
+    },
 }
 
 /// A runner lease as the wire states it: what the worker needs to accept or refuse one, and nothing
@@ -614,6 +624,8 @@ pub struct JobContext {
     pub reuse_fresh: bool,
     /// Names what this worker keeps for the tenant. It never reaches the disk.
     pub storage: sentinel_auth::storage::StorageKey,
+    /// From its worker to its end, with the caches it usually has.
+    pub usual: Option<std::time::Duration>,
 }
 
 /// A resolved revision as it travels: a full object id, so nothing else can be asked for by name.
@@ -735,6 +747,7 @@ impl JobContext {
                 outputs: Vec::new(),
                 reuse_fresh: wire.reuse_fresh,
                 storage: sentinel_auth::storage::StorageKey::from_bytes(wire.storage),
+                usual: None,
             },
         ))
     }

@@ -186,7 +186,9 @@ fn deployment() -> Deployment {
                 UnixMillis(1),
             )?;
             tenancy::grant_pool(tx, Authority::HostLocal, pool, tenant_a, UnixMillis(1))?;
-            tenancy::grant_pool(tx, Authority::HostLocal, pool, tenant_b, UnixMillis(1))
+            tenancy::grant_pool(tx, Authority::HostLocal, pool, tenant_b, UnixMillis(1))?;
+            // One repository fills a machine here.
+            tenancy::bound_pool(tx, Authority::HostLocal, pool, 100)
         })
         .unwrap();
     let identity = Identity::generate("controller").unwrap();
@@ -1743,7 +1745,8 @@ fn priority_cannot_bypass_ownership_capabilities_or_capacity() {
                 PoolKind::Shared,
                 UnixMillis(1),
             )?;
-            tenancy::grant_pool(tx, Authority::HostLocal, private, tenant_a, UnixMillis(1))
+            tenancy::grant_pool(tx, Authority::HostLocal, private, tenant_a, UnixMillis(1))?;
+            tenancy::bound_pool(tx, Authority::HostLocal, private, 100)
         })
         .unwrap();
 

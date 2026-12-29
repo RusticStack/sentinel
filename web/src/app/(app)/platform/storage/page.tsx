@@ -199,7 +199,7 @@ const Warning = ({ children }: { children: ReactNode }) => (
 
 type Backup = Backups["backups"][number];
 const columns: Column<Backup>[] = [
-  { head: "Made", width: "md:w-[28%]", cell: ({ id, started_ms }) => <span title={id}><Ago ms={started_ms} /></span> },
+  { head: "Made", width: "md:w-[28%]", cell: ({ id, started_ms, by_hand }) => <span title={id}><Ago ms={started_ms} />{by_hand ? <span className="text-muted-foreground">, by hand</span> : null}</span> },
   { head: "Database", cell: ({ metadata_bytes }) => <>{bytes(metadata_bytes)}<span className="md:sr-only"> database</span></> },
   { head: "Objects", cell: ({ objects }) => <>{objects.toLocaleString("en")}<span className="md:sr-only"> objects</span></> },
   { head: "Took", cell: ({ took_ms }) => <><span className="md:sr-only">took </span>{duration(took_ms)}</> },
