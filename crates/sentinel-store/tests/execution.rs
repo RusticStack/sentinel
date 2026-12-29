@@ -1,4 +1,4 @@
-use std::assert_matches;
+use std::{assert_matches, sync::Arc};
 
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
@@ -263,7 +263,7 @@ fn a_decline_is_fenced_and_hands_back_an_acknowledged_attempt_that_never_started
     );
     assert!(
         f.store
-            .read(|c| dispatch::expired(c, at(10_000_000)))
+            .read(|c| dispatch::expired(c, f.store.leases(), at(10_000_000)))
             .unwrap()
             .is_empty()
     );
@@ -357,18 +357,29 @@ fn expiry_rechecks_the_lease_in_its_write() {
     ack(&f, w, &offer, at(2_200));
     let attempt = offer.attempt;
     let late = at(2_100 + dispatch::DEFAULT_LEASE_MS + 1);
-    let due = f.store.read(|c| dispatch::expired_scoped(c, late)).unwrap();
+    let due = f
+        .store
+        .read(|c| dispatch::expired_scoped(c, f.store.leases(), late))
+        .unwrap();
     assert_eq!(due.len(), 1);
     assert_eq!((due[0].0, due[0].2), (attempt, offer.job));
     let deadline = at(late.0 - 1);
-    f.store
-        .writer()
-        .write(move |tx| dispatch::renew(tx, w, &[attempt], dispatch::DEFAULT_LEASE_MS, deadline))
-        .unwrap();
+    dispatch::renew(
+        &f.store,
+        w,
+        &[attempt],
+        &Default::default(),
+        dispatch::DEFAULT_LEASE_MS,
+        deadline,
+    )
+    .unwrap();
     assert_eq!(
         f.store
             .writer()
-            .write(move |tx| dispatch::expire_batch(tx, &[(attempt, false)], late))
+            .write({
+                let leases = Arc::clone(f.store.leases());
+                move |tx| dispatch::expire_batch(tx, &leases, &[(attempt, false)], late)
+            })
             .unwrap()
             .done,
         0
@@ -378,7 +389,10 @@ fn expiry_rechecks_the_lease_in_its_write() {
     assert_eq!(
         f.store
             .writer()
-            .write(move |tx| dispatch::expire_batch(tx, &[(attempt, true)], later))
+            .write({
+                let leases = Arc::clone(f.store.leases());
+                move |tx| dispatch::expire_batch(tx, &leases, &[(attempt, true)], later)
+            })
             .unwrap()
             .done,
         1

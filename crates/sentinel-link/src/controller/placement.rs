@@ -240,6 +240,12 @@ impl Peer {
         self.stated.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    pub(super) fn unstated(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Option<(Profile, session::Capacity)>> {
+        self.unstated.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn size(&self) -> dispatch::Capacity {
         dispatch::Capacity {
             cpu_millis: self.cpu_millis,

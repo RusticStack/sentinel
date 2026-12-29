@@ -135,6 +135,8 @@ struct Peer {
     host: Mutex<Option<[u8; 16]>>,
     /// The last profile the store has, without its load.
     stated: Mutex<Option<Profile>>,
+    /// The newest profile, while the store could not take it.
+    unstated: Mutex<Option<(Profile, session::Capacity)>>,
     /// Whether the session has stated the profile placement reads; set by the `profiled` handler.
     profiled: AtomicBool,
     seen_recorded_ms: AtomicI64,
@@ -185,11 +187,15 @@ struct Inner {
     cancel_hint: AtomicBool,
     deferred: Mutex<DeferredQueue>,
     next_deferred: AtomicU64,
+    waiting_bytes: Arc<AtomicUsize>,
     /// Wakes the runner-mode thread, once the deployment serves runner mode.
     runners: std::sync::OnceLock<runners::Desk>,
 }
 
 const WARN_INTERVAL_MS: i64 = 60_000;
+
+/// How long a start waits for a disk that does not answer.
+const START_WAIT: Duration = Duration::from_secs(60);
 
 impl Inner {
     fn wake(&self) {
@@ -250,6 +256,23 @@ impl Inner {
 
     fn source_apps(&self) -> Apps {
         self.source_apps.get().cloned().unwrap_or_default()
+    }
+}
+
+/// Settles what ended while no controller ran. A disk that stands still makes it wait: giving up would leave the workers
+/// without a controller for even longer.
+fn reconcile(store: &Store, logs: &Arc<LogStore>) -> Result<dispatch::Reconciled> {
+    let deadline = Instant::now() + START_WAIT;
+    loop {
+        let (leases, logs) = (Arc::clone(store.leases()), Arc::clone(logs));
+        let reconciled = store.writer().write(move |tx| {
+            dispatch::reconcile_startup(tx, &leases, UnixMillis::steady(), Some(&logs))
+        });
+        match reconciled {
+            Ok(reconciled) => return Ok(reconciled),
+            Err(e) if e.is_transient() && Instant::now() < deadline => {}
+            Err(_) => return Err(Error::Internal("startup reconciliation")),
+        }
     }
 }
 
@@ -391,13 +414,8 @@ impl Controller {
         }
         let fingerprint = identity.fingerprint();
         let tls = tls::server(identity, Arc::new(Enrolled(Arc::clone(&store))))?;
-        let reconcile_logs = Arc::clone(&logs);
-        let reconciled = store
-            .writer()
-            .write(move |tx| {
-                dispatch::reconcile_startup(tx, UnixMillis::steady(), Some(&reconcile_logs))
-            })
-            .map_err(|_| Error::Internal("startup reconciliation"))?;
+        store.leases().suspend();
+        let reconciled = reconcile(&store, &logs)?;
         if let Some(kind) = reconciled.error {
             tracing::warn!(
                 event = "startup_reconciliation_incomplete",
@@ -460,9 +478,11 @@ impl Controller {
             cancel_hint: AtomicBool::new(false),
             deferred: Mutex::new(DeferredQueue::default()),
             next_deferred: AtomicU64::new(0),
+            waiting_bytes: Arc::default(),
             runners: std::sync::OnceLock::new(),
         });
         let _ = inner.me.set(Arc::downgrade(&inner));
+        inner.store.leases().resume(UnixMillis::steady());
         let acceptor = {
             let inner = Arc::clone(&inner);
             vital::spawn("sentinel-link-accept", move || {
@@ -580,6 +600,8 @@ impl Controller {
         if let Some(handle) = self.maintainer.take() {
             let _ = handle.join();
         }
+        let leases = Arc::clone(self.inner.store.leases());
+        let _ = self.inner.write(move |tx| leases.store(tx));
         drained
     }
 }

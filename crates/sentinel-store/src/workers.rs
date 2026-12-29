@@ -964,6 +964,7 @@ pub fn settle_uninstalls(tx: &Transaction<'_>, now: UnixMillis) -> Result<Vec<Wo
             "UPDATE workers SET revoked_ms = ?2 WHERE id = ?1 AND revoked_ms IS NULL",
         )?
         .execute(params![worker.as_bytes(), now.0])?;
+        crate::dispatch::note_revoked(tx, *worker)?;
         audit_about(
             tx,
             Event::WorkerUninstalled,
@@ -1004,6 +1005,7 @@ pub fn revoke(
     if changed == 0 {
         return Err(Error::NotFound);
     }
+    crate::dispatch::note_revoked(tx, worker)?;
     // A revoked worker never reports its runners again.
     crate::runner_lease::release_worker(tx, worker, crate::runner_lease::REVOKED, now)?;
     audit_about(

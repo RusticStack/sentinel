@@ -1,7 +1,10 @@
 //! What the controller does with each message of a worker.
 
 use std::{
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
 };
 
@@ -16,7 +19,7 @@ use sentinel_store::{artifacts, classes, dispatch, objects, retention, workers};
 
 use super::{
     Inner,
-    deferred::{Deferred, shield_stop},
+    deferred::Deferred,
     publishing::{Captured, InFlight, OpenFile, Planned, lease_holder, quota_refusal},
     specs::{SpecRequest, Submitted},
 };
@@ -148,62 +151,77 @@ impl SessionHandler for Inner {
         }
     }
     fn ping(&self, worker: WorkerId, held: &[AttemptId]) -> Result<Beat> {
-        let now = UnixMillis::steady();
+        // Before the leases: what is not here any more has reached them.
+        let waiting = self.deferred_attempts();
+        let renewed = dispatch::renew(
+            &self.store,
+            worker,
+            held,
+            &waiting,
+            dispatch::DEFAULT_LEASE_MS,
+            UnixMillis::steady(),
+        )
+        .map_err(|_| Error::Internal("lease renewal"))?;
+        Ok(Beat {
+            lease_until: renewed.until,
+            stop: renewed.stop,
+            unnamed: renewed.unnamed,
+        })
+    }
+
+    fn beat(
+        &self,
+        worker: WorkerId,
+        held: &[AttemptId],
+        unnamed: Vec<AttemptId>,
+    ) -> Vec<AttemptId> {
         let wall = UnixMillis::now();
-        let peer = self
-            .fleet
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&worker)
-            .cloned();
-        let record_seen = peer.as_ref().is_some_and(|p| {
+        let peer = self.peer(worker);
+        let seen = peer.as_ref().is_some_and(|p| {
             let last = p.seen_recorded_ms.load(Ordering::Relaxed);
             wall.0.saturating_sub(last) >= workers::SEEN_RECORD_INTERVAL_MS
         });
-        // A worker names an attempt until it is done with it. One read of its own index entries; a read that fails is
-        // left to the next beat.
-        let mut unnamed = self
-            .store
-            .read(|c| dispatch::settling(c, worker))
-            .unwrap_or_default();
-        unnamed.retain(|attempt| !held.contains(attempt));
-        if held.is_empty() && unnamed.is_empty() && !record_seen {
-            return Ok(Beat {
-                lease_until: UnixMillis(now.0 + dispatch::DEFAULT_LEASE_MS),
-                stop: Vec::new(),
-                cancel: Vec::new(),
+        if seen || !unnamed.is_empty() {
+            let written = self.write(move |tx| {
+                if seen {
+                    workers::seen(tx, worker, wall)?;
+                }
+                dispatch::free_unnamed(tx, &unnamed, UnixMillis::steady())
             });
-        }
-        let held = held.to_vec();
-        let wanted = held.clone();
-        let ((lease_until, mut stop), freed) = self.write(move |tx| {
-            if record_seen {
-                workers::seen(tx, worker, wall)?;
+            // What failed is left to the next beat.
+            if let Ok(freed) = written {
+                if freed > 0 {
+                    self.wake();
+                }
+                if seen && let Some(peer) = &peer {
+                    peer.seen_recorded_ms.store(wall.0, Ordering::Relaxed);
+                }
             }
-            let freed = dispatch::free_unnamed(tx, &unnamed, now)?;
-            let beat = dispatch::renew(tx, worker, &held, dispatch::DEFAULT_LEASE_MS, now)?;
-            Ok((beat, freed))
-        })?;
-        if freed > 0 {
-            self.wake();
         }
-        let deferred = self.deferred_attempts();
-        shield_stop(&mut stop, &deferred);
-        if record_seen && let Some(peer) = peer {
-            peer.seen_recorded_ms.store(wall.0, Ordering::Relaxed);
+        if let Some(peer) = &peer {
+            let unstated = peer.unstated().take();
+            if let Some((profile, capacity)) = unstated {
+                let _ = self.profiled(worker, &profile, capacity);
+            }
         }
-        let cancel = if wanted.is_empty() {
-            Vec::new()
-        } else {
-            self.store
-                .read(|c| dispatch::cancel_requested(c, worker, &wanted))
-                .map_err(|_| Error::Internal("store read"))?
-        };
-        Ok(Beat {
-            lease_until,
-            stop,
-            cancel,
-        })
+        if held.is_empty() {
+            return Vec::new();
+        }
+        self.store
+            .read(|c| dispatch::cancel_requested(c, worker, held))
+            .unwrap_or_default()
+    }
+
+    fn arrived(&self, attempt: AttemptId) {
+        self.arrivals(|queue| queue.arrived(attempt));
+    }
+
+    fn handled(&self, attempt: AttemptId) {
+        self.arrivals(|queue| queue.handled(attempt));
+    }
+
+    fn waiting_bytes(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.waiting_bytes)
     }
 
     fn acknowledged(&self, worker: WorkerId, attempt: AttemptId, fence: Fence) {
@@ -283,11 +301,11 @@ impl SessionHandler for Inner {
         Inner::runner_held(self, worker, leases);
     }
 
-    fn profiled(&self, worker: WorkerId, profile: &Profile, capacity: Capacity) -> Result<()> {
+    fn profiled(&self, worker: WorkerId, profile: &Profile, stated: Capacity) -> Result<()> {
         let capacity = dispatch::Capacity {
-            cpu_millis: i64::try_from(capacity.cpu_millis)
+            cpu_millis: i64::try_from(stated.cpu_millis)
                 .map_err(|_| Error::Protocol("capacity"))?,
-            memory_bytes: i64::try_from(capacity.memory_bytes)
+            memory_bytes: i64::try_from(stated.memory_bytes)
                 .map_err(|_| Error::Protocol("capacity"))?,
             disk_bytes: i64::try_from(profile.disk_bytes)
                 .map_err(|_| Error::Protocol("profile disk"))?,
@@ -327,7 +345,7 @@ impl SessionHandler for Inner {
                 return Ok(());
             }
         }
-        self.write(move |tx| {
+        let written = self.write_store(move |tx| {
             dispatch::report_capacity(tx, worker, capacity)?;
             dispatch::report_profile(
                 tx,
@@ -340,10 +358,19 @@ impl SessionHandler for Inner {
                     load_ns,
                 },
             )
-        })
-        .map_err(|_| Error::Internal("profile write"))?;
-        if let Some(peer) = &peer {
-            *peer.stated() = Some(lasting);
+        });
+        match (written, &peer) {
+            (Ok(_), Some(peer)) => {
+                *peer.stated() = Some(lasting);
+                *peer.unstated() = None;
+            }
+            (Ok(_), None) => {}
+            // The next beat tries again. Ending the session for it would cost its jobs their leases.
+            (Err(e), Some(peer)) if e.is_transient() => {
+                *peer.unstated() = Some((profile.clone(), stated));
+                return Ok(());
+            }
+            (Err(_), _) => return Err(Error::Internal("profile write")),
         }
         self.wake();
         Ok(())

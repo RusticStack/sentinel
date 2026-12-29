@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
     thread,
@@ -207,6 +207,10 @@ impl Fixture {
             .state
     }
 
+    fn lease(&self, worker: WorkerId, attempt: AttemptId) -> Option<UnixMillis> {
+        self.store.leases().until(worker, attempt)
+    }
+
     fn held(&self, worker: WorkerId) -> Vec<dispatch::Held> {
         self.store.read(|c| dispatch::held_by(c, worker)).unwrap()
     }
@@ -248,6 +252,8 @@ struct Rig {
     detached: AtomicUsize,
     acks: Mutex<Vec<u64>>,
     renewed: Mutex<Vec<UnixMillis>>,
+    /// How long before its answer arrived each answered beat had been sent.
+    waited: Mutex<Vec<Duration>>,
     specs: Mutex<Vec<AttemptId>>,
     ends: Mutex<Vec<AttemptId>>,
 }
@@ -263,6 +269,7 @@ impl Rig {
             detached: AtomicUsize::new(0),
             acks: Mutex::new(Vec::new()),
             renewed: Mutex::new(Vec::new()),
+            waited: Mutex::new(Vec::new()),
             specs: Mutex::new(Vec::new()),
             ends: Mutex::new(Vec::new()),
         })
@@ -301,6 +308,10 @@ impl Executor for Rig {
     }
     fn renewed(&self, until: UnixMillis) {
         self.renewed.lock().unwrap().push(until);
+    }
+    fn renewed_at(&self, until: UnixMillis, sent: Instant) {
+        self.waited.lock().unwrap().push(sent.elapsed());
+        self.renewed(until);
     }
     fn attached(&self, reporter: Reporter) {
         self.attached.fetch_add(1, Ordering::SeqCst);
@@ -417,7 +428,7 @@ fn serve_as_controller(dir: &Path) {
     let identity =
         Identity::load(&dir.join("controller.crt"), &dir.join("controller.key")).unwrap();
     let controller = Controller::start(
-        store,
+        Arc::clone(&store),
         logs,
         objects,
         identity,
@@ -426,8 +437,29 @@ fn serve_as_controller(dir: &Path) {
     .unwrap();
     std::fs::write(dir.join("listen"), controller.local_addr().to_string()).unwrap();
     loop {
+        if std::fs::remove_file(dir.join(STALL)).is_ok() {
+            stall(&store, Duration::from_secs(600));
+        }
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Has the controller's process stall its writer when it appears in the directory.
+const STALL: &str = "stall";
+
+/// Holds the only writer, as a commit does while the disk stands still: everybody who writes waits behind it.
+fn stall(store: &Arc<Store>, time: Duration) -> thread::JoinHandle<()> {
+    let store = Arc::clone(store);
+    let (begun, begins) = std::sync::mpsc::channel();
+    let stalled = thread::spawn(move || {
+        let _ = store.writer().raw(move |_| {
+            let _ = begun.send(());
+            thread::sleep(time);
+            Ok(())
+        });
+    });
+    begins.recv().unwrap();
+    stalled
 }
 
 fn spawn_controller(child: &str, dir: &Path) -> Child {
@@ -573,6 +605,128 @@ fn a_controller_killed_mid_run_restarts_and_settles_the_attempt_once_without_los
     assert!(controller.shutdown(Duration::from_secs(5)));
 }
 
+/// The worker stops the job itself 25 s after it sent the last beat that was answered.
+const WORKER_GIVES_UP: Duration = Duration::from_secs(25);
+
+#[test]
+fn a_stalled_disk_costs_no_lease_even_when_the_controller_is_killed_and_restarted_during_it() {
+    if let Some(dir) = env::var_os(CONTROLLER_CHILD) {
+        serve_as_controller(Path::new(&dir));
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let seed = seed(dir.path());
+    let mut child = spawn_controller(
+        "a_stalled_disk_costs_no_lease_even_when_the_controller_is_killed_and_restarted_during_it",
+        dir.path(),
+    );
+    let addr = listening(dir.path());
+    let rig = Rig::new();
+    let runner = Runner::start(
+        addr,
+        server_of(dir.path()),
+        Identity::load(&seed.worker_identity.0, &seed.worker_identity.1).unwrap(),
+        seed.worker,
+        Arc::clone(&rig),
+    );
+    eventually("an offer", || !rig.offers.lock().unwrap().is_empty());
+    let (attempt, fence) = (rig.offer().attempt, rig.offer().fence);
+    let beats = || rig.renewed.lock().unwrap().len();
+    eventually("a beat that names it", || beats() >= 2);
+
+    std::fs::write(dir.path().join(STALL), "").unwrap();
+    eventually("the stall", || !dir.path().join(STALL).exists());
+    // What waits for the disk in front of the beats.
+    let steps = Event::StepsStarted;
+    rig.reporter()
+        .unwrap()
+        .report(attempt, fence, steps)
+        .unwrap();
+    let before = beats();
+    thread::sleep(Duration::from_secs(12));
+    assert!(beats() >= before + 2, "beats are answered during the stall");
+    let answered = beats();
+    eventually("one more beat", || beats() > answered);
+    let last = Instant::now();
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let (store, logs, objects) = open(dir.path());
+    let stalled = stall(&store, Duration::from_secs(8));
+    let identity = Identity::load(
+        &dir.path().join("controller.crt"),
+        &dir.path().join("controller.key"),
+    )
+    .unwrap();
+    let controller = Controller::start(Arc::clone(&store), logs, objects, identity, addr).unwrap();
+    assert_eq!(controller.reconciled(), dispatch::Reconciled::default());
+    stalled.join().unwrap();
+    let answered = beats();
+    eventually("a beat after the restart", || beats() > answered);
+    assert!(last.elapsed() < WORKER_GIVES_UP, "{:?}", last.elapsed());
+    assert_eq!(rig.held(), [attempt], "nobody told the worker to stop");
+
+    // What the killed controller had not written comes again, and the attempt ends as the one it was.
+    rig.held.lock().unwrap().clear();
+    let reporter = rig.reporter().unwrap();
+    for event in [steps, Event::FinalizationStarted, Event::Passed] {
+        reporter.report(attempt, fence, event).unwrap();
+    }
+    eventually("the terminal job", || {
+        store
+            .read(|c| jobs::get_job(c, seed.tenant, seed.job))
+            .unwrap()
+            .state
+            == JobState::Terminal(Outcome::Passed)
+    });
+    assert_eq!(rig.offers.lock().unwrap().len(), 1, "nothing re-offered");
+    runner.stop();
+    assert!(controller.shutdown(Duration::from_secs(5)));
+}
+
+#[test]
+fn a_verdict_that_waits_for_the_disk_is_confirmed_only_once_it_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let seed = seed(dir.path());
+    let fixture = Fixture::deploy(dir.path(), &seed);
+    let rig = Rig::new();
+    let runner = Runner::start(
+        fixture.controller().local_addr(),
+        server_of(dir.path()),
+        Identity::load(&seed.worker_identity.0, &seed.worker_identity.1).unwrap(),
+        seed.worker,
+        Arc::clone(&rig),
+    );
+    eventually("an offer", || !rig.offers.lock().unwrap().is_empty());
+    let (attempt, fence) = (rig.offer().attempt, rig.offer().fence);
+    let beats = || rig.renewed.lock().unwrap().len();
+    eventually("a beat that names it", || beats() >= 2);
+
+    // Longer than a write waits for its answer, so the first of these is also deferred.
+    let stalled = stall(&fixture.store, Duration::from_secs(13));
+    let (began, before) = (Instant::now(), beats());
+    let reporter = rig.reporter().unwrap();
+    for event in [
+        Event::StepsStarted,
+        Event::FinalizationStarted,
+        Event::Passed,
+    ] {
+        reporter.report(attempt, fence, event).unwrap();
+    }
+    while began.elapsed() < Duration::from_secs(12) {
+        assert_eq!(rig.held(), [attempt], "confirmed before it was written");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(beats() >= before + 2, "beats are answered during the stall");
+    stalled.join().unwrap();
+    eventually("the confirmation", || rig.held().is_empty());
+    assert_eq!(fixture.state(seed.job), JobState::Terminal(Outcome::Passed));
+    let stats = fixture.controller().stats();
+    assert_eq!(stats.expired.load(Ordering::SeqCst), 0);
+    assert_eq!(stats.deferred_dropped.load(Ordering::SeqCst), 0);
+    runner.stop();
+}
+
 #[test]
 fn a_worker_killed_mid_attempt_is_settled_once_by_its_lease_and_never_replayed() {
     if let Some(dir) = env::var_os(WORKER_CHILD) {
@@ -592,8 +746,7 @@ fn a_worker_killed_mid_attempt_is_settled_once_by_its_lease_and_never_replayed()
     eventually("the child's acknowledged hold", || {
         fixture.held(seed.worker).iter().any(|h| h.acknowledged)
     });
-    let held = fixture.held(seed.worker);
-    let (attempt, lease) = (held[0].attempt, held[0].lease_until);
+    let attempt = fixture.held(seed.worker)[0].attempt;
 
     child.kill().unwrap();
     child.wait().unwrap();
@@ -613,15 +766,21 @@ fn a_worker_killed_mid_attempt_is_settled_once_by_its_lease_and_never_replayed()
 
     // The deadline clock is advanced past the lease rather than waited out; the sweep then settles the attempt the
     // way `reconcile_startup` would: one infrastructure failure, no replay.
-    let after = UnixMillis(lease.0 + 1);
+    let after = UnixMillis(fixture.lease(seed.worker, attempt).unwrap().0 + 1);
     assert_eq!(
-        fixture.store.read(|c| dispatch::expired(c, after)).unwrap(),
+        fixture
+            .store
+            .read(|c| dispatch::expired(c, fixture.store.leases(), after))
+            .unwrap(),
         vec![attempt]
     );
     let state = fixture
         .store
         .writer()
-        .write(move |tx| dispatch::expire(tx, attempt, after, None))
+        .write({
+            let leases = Arc::clone(fixture.store.leases());
+            move |tx| dispatch::expire(tx, &leases, attempt, after, None)
+        })
         .unwrap();
     assert_eq!(state, JobState::Terminal(Outcome::InfraFailed));
     assert_eq!(
@@ -735,16 +894,8 @@ fn a_repeatable_job_of_a_killed_worker_runs_again_on_another_and_only_that_one_c
     let rig = Rig::new();
     let (runner, second) = second_worker(&fixture, &seed, server_of(dir.path()), &rig);
     // The lease is moved into the past rather than waited out; the controller's own sweep does the rest.
-    fixture
-        .store
-        .writer()
-        .write(move |tx| {
-            Ok(tx.execute(
-                "UPDATE attempts SET lease_until_ms = ?2 WHERE id = ?1",
-                (lost.as_bytes().as_slice(), UnixMillis::steady().0 - 1),
-            )?)
-        })
-        .unwrap();
+    let past = UnixMillis(UnixMillis::steady().0 - 1);
+    fixture.store.leases().cut(seed.worker, lost, past);
     fixture.controller().wake();
     eventually("the job offered to the other worker", || {
         fixture.held(second).iter().any(|h| h.acknowledged)
@@ -819,6 +970,8 @@ fn serve_as_worker(dir: &Path) {
 struct Proxy {
     addr: SocketAddr,
     sockets: Arc<Mutex<Vec<TcpStream>>>,
+    /// Whoever holds it to write keeps back what the controller says.
+    answers: Arc<RwLock<()>>,
 }
 
 impl Proxy {
@@ -827,6 +980,8 @@ impl Proxy {
         let addr = listener.local_addr().unwrap();
         let sockets: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
         let held = Arc::clone(&sockets);
+        let answers = Arc::new(RwLock::new(()));
+        let gate = Arc::clone(&answers);
         thread::spawn(move || {
             for accepted in listener.incoming() {
                 let Ok(client) = accepted else { return };
@@ -836,13 +991,18 @@ impl Proxy {
                 for socket in [client.try_clone().unwrap(), server.try_clone().unwrap()] {
                     held.lock().unwrap().push(socket);
                 }
-                for (mut from, mut into) in [
-                    (client.try_clone().unwrap(), server.try_clone().unwrap()),
-                    (server, client),
+                for (mut from, mut into, gate) in [
+                    (
+                        client.try_clone().unwrap(),
+                        server.try_clone().unwrap(),
+                        Arc::default(),
+                    ),
+                    (server, client, Arc::clone(&gate)),
                 ] {
                     thread::spawn(move || {
                         let mut buf = vec![0u8; 16 << 10];
                         while let Ok(n) = from.read(&mut buf) {
+                            let _open = gate.read().unwrap();
                             if n == 0 || into.write_all(&buf[..n]).is_err() {
                                 break;
                             }
@@ -852,7 +1012,11 @@ impl Proxy {
                 }
             }
         });
-        Proxy { addr, sockets }
+        Proxy {
+            addr,
+            sockets,
+            answers,
+        }
     }
 
     /// Drops every byte path at once: both ends see a closed connection, and nothing is half-delivered to either.
@@ -861,6 +1025,40 @@ impl Proxy {
             let _ = socket.shutdown(Shutdown::Both);
         }
     }
+}
+
+/// An answer that is late must not give the worker more time than the controller counts, which is from the arrival of
+/// the beat.
+#[test]
+fn a_worker_counts_its_lease_from_the_beat_it_sent_and_not_from_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let seed = seed(dir.path());
+    let fixture = Fixture::deploy(dir.path(), &seed);
+    let proxy = Proxy::to(fixture.controller().local_addr());
+    let rig = Rig::new();
+    let runner = Runner::start(
+        proxy.addr,
+        fixture.controller().fingerprint(),
+        Identity::load(&seed.worker_identity.0, &seed.worker_identity.1).unwrap(),
+        seed.worker,
+        Arc::clone(&rig),
+    );
+    let beats = || rig.waited.lock().unwrap().len();
+    eventually("a beat", || beats() >= 1);
+    let before = beats();
+    let held_back = Duration::from_secs(9);
+    {
+        let _closed = proxy.answers.write().unwrap();
+        thread::sleep(held_back);
+    }
+    eventually("the late answer", || beats() > before);
+    // The beat left at most one interval, and what the session took to notice, after the answers stopped.
+    let waited = rig.waited.lock().unwrap()[before];
+    assert!(
+        waited + session::HEARTBEAT_INTERVAL + Duration::from_secs(1) >= held_back,
+        "{waited:?}"
+    );
+    runner.stop();
 }
 
 #[test]
@@ -887,7 +1085,7 @@ fn a_link_dropped_mid_attempt_is_redialled_and_the_log_resumes_past_its_cursor()
     reporter.log(attempt, &frame(1, "one\n")).unwrap();
     reporter.log(attempt, &frame(2, "two\n")).unwrap();
     eventually("two acknowledged frames", || rig.acked_through() == 2);
-    let lease = fixture.held(seed.worker)[0].lease_until;
+    let lease = fixture.lease(seed.worker, attempt);
 
     proxy.cut();
     runner.wait_for("Disconnected", 1);
@@ -896,7 +1094,7 @@ fn a_link_dropped_mid_attempt_is_redialled_and_the_log_resumes_past_its_cursor()
         rig.attached.load(Ordering::SeqCst) == 2
     });
     eventually("a renewed lease past the cut", || {
-        fixture.held(seed.worker)[0].lease_until > lease
+        fixture.lease(seed.worker, attempt) > lease
     });
 
     // Everything acknowledged before the cut is still there, once each, and the stream continues from the cursor.

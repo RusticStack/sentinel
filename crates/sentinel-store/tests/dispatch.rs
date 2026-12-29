@@ -1,4 +1,4 @@
-use std::assert_matches;
+use std::{assert_matches, sync::Arc};
 
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
@@ -439,62 +439,52 @@ fn renewal_is_fenced_per_attempt_and_names_what_to_stop() {
         .write(move |tx| dispatch::acknowledge(tx, w, aa, af, at(2_200)))
         .unwrap();
     let ghost = AttemptId::new();
-    let (until, stop) = f
-        .store
-        .writer()
-        .write(move |tx| {
-            dispatch::renew(
-                tx,
-                w,
-                &[aa, ba, ghost],
-                dispatch::DEFAULT_LEASE_MS,
-                at(20_000),
-            )
-        })
-        .unwrap();
+    let dispatch::Renewed { until, stop, .. } = dispatch::renew(
+        &f.store,
+        w,
+        &[aa, ba, ghost],
+        &Default::default(),
+        dispatch::DEFAULT_LEASE_MS,
+        at(20_000),
+    )
+    .unwrap();
     assert_eq!(until, at(50_000));
     assert_eq!(stop, vec![ba, ghost]);
-    let lease_of = |attempt: AttemptId| {
-        f.store
-            .read(|c| dispatch::held_by(c, w))
-            .unwrap()
-            .into_iter()
-            .find(|h| h.attempt == attempt)
-            .unwrap()
-            .lease_until
-    };
-    assert_eq!(lease_of(aa), at(50_000));
-    assert_eq!(lease_of(ba), at(2_100 + dispatch::DEFAULT_LEASE_MS));
-    let (_, stop) = f
-        .store
-        .writer()
-        .write(move |tx| dispatch::renew(tx, w, &[aa], dispatch::DEFAULT_LEASE_MS, at(10_000)))
-        .unwrap();
+    let lease_of = |attempt| f.store.leases().until(w, attempt);
+    assert_eq!(lease_of(aa), Some(at(50_000)));
+    // Nobody has taken it: the offer has a time limit of its own.
+    assert_eq!(lease_of(ba), None);
+    let dispatch::Renewed { stop, .. } = dispatch::renew(
+        &f.store,
+        w,
+        &[aa],
+        &Default::default(),
+        dispatch::DEFAULT_LEASE_MS,
+        at(10_000),
+    )
+    .unwrap();
     assert!(stop.is_empty());
-    assert_eq!(lease_of(aa), at(50_000));
-    let (_, stop) = f
-        .store
-        .writer()
-        .write(move |tx| {
-            dispatch::renew(
-                tx,
-                WorkerId::new(),
-                &[aa],
-                dispatch::DEFAULT_LEASE_MS,
-                at(30_000),
-            )
-        })
-        .unwrap();
+    assert_eq!(lease_of(aa), Some(at(50_000)));
+    let dispatch::Renewed { stop, .. } = dispatch::renew(
+        &f.store,
+        WorkerId::new(),
+        &[aa],
+        &Default::default(),
+        dispatch::DEFAULT_LEASE_MS,
+        at(30_000),
+    )
+    .unwrap();
     assert_eq!(stop, vec![aa]);
     let many = vec![aa; dispatch::MAX_HELD_ATTEMPTS + 1];
     assert!(matches!(
-        f.store.writer().write(move |tx| dispatch::renew(
-            tx,
+        dispatch::renew(
+            &f.store,
             w,
             &many,
+            &Default::default(),
             dispatch::DEFAULT_LEASE_MS,
             at(30_000)
-        )),
+        ),
         Err(Error::InvalidInput("held attempts"))
     ));
 }
@@ -1040,33 +1030,56 @@ jobs:
         .unwrap();
     assert!(
         f.store
-            .read(|c| dispatch::expired(c, at(2_100 + dispatch::DEFAULT_LEASE_MS)))
+            .read(|c| dispatch::expired(
+                c,
+                f.store.leases(),
+                at(2_100 + dispatch::DEFAULT_LEASE_MS)
+            ))
             .unwrap()
             .is_empty()
     );
-    f.store
-        .writer()
-        .write(move |tx| dispatch::renew(tx, w, &[attempt], dispatch::DEFAULT_LEASE_MS, at(20_000)))
-        .unwrap();
+    dispatch::renew(
+        &f.store,
+        w,
+        &[attempt],
+        &Default::default(),
+        dispatch::DEFAULT_LEASE_MS,
+        at(20_000),
+    )
+    .unwrap();
     assert!(
         f.store
-            .read(|c| dispatch::expired(c, at(2_101 + dispatch::DEFAULT_LEASE_MS)))
+            .read(|c| dispatch::expired(
+                c,
+                f.store.leases(),
+                at(2_101 + dispatch::DEFAULT_LEASE_MS)
+            ))
             .unwrap()
             .is_empty()
     );
     let overrun = at(2_200 + 60_000 + dispatch::EXECUTION_GRACE_MS + 1);
-    f.store
-        .writer()
-        .write(move |tx| dispatch::renew(tx, w, &[attempt], dispatch::DEFAULT_LEASE_MS, overrun))
-        .unwrap();
+    dispatch::renew(
+        &f.store,
+        w,
+        &[attempt],
+        &Default::default(),
+        dispatch::DEFAULT_LEASE_MS,
+        overrun,
+    )
+    .unwrap();
     assert_eq!(
-        f.store.read(|c| dispatch::expired(c, overrun)).unwrap(),
+        f.store
+            .read(|c| dispatch::expired(c, f.store.leases(), overrun))
+            .unwrap(),
         vec![attempt]
     );
     let next = f
         .store
         .writer()
-        .write(move |tx| dispatch::expire(tx, attempt, overrun, None))
+        .write({
+            let leases = Arc::clone(f.store.leases());
+            move |tx| dispatch::expire(tx, &leases, attempt, overrun, None)
+        })
         .unwrap();
     assert_eq!(next, JobState::Terminal(Outcome::InfraFailed));
     let row = f
@@ -1098,15 +1111,19 @@ jobs:
     ));
     assert!(
         f.store
-            .read(|c| dispatch::expired(c, overrun))
+            .read(|c| dispatch::expired(c, f.store.leases(), overrun))
             .unwrap()
             .is_empty()
     );
-    let (_, stop) = f
-        .store
-        .writer()
-        .write(move |tx| dispatch::renew(tx, w, &[attempt], dispatch::DEFAULT_LEASE_MS, overrun))
-        .unwrap();
+    let dispatch::Renewed { stop, .. } = dispatch::renew(
+        &f.store,
+        w,
+        &[attempt],
+        &Default::default(),
+        dispatch::DEFAULT_LEASE_MS,
+        overrun,
+    )
+    .unwrap();
     assert_eq!(stop, vec![attempt]);
 
     let (_, ids) = run(&f, TWO_JOBS, at(100_000));
@@ -1118,12 +1135,17 @@ jobs:
         .unwrap();
     let lapsed = at(100_100 + dispatch::DEFAULT_LEASE_MS + 1);
     assert_eq!(
-        f.store.read(|c| dispatch::expired(c, lapsed)).unwrap(),
+        f.store
+            .read(|c| dispatch::expired(c, f.store.leases(), lapsed))
+            .unwrap(),
         vec![a2]
     );
     f.store
         .writer()
-        .write(move |tx| dispatch::expire(tx, a2, lapsed, None))
+        .write({
+            let leases = Arc::clone(f.store.leases());
+            move |tx| dispatch::expire(tx, &leases, a2, lapsed, None)
+        })
         .unwrap();
     assert_eq!(state(&f, ids[0]), JobState::Terminal(Outcome::InfraFailed));
 }
@@ -1180,15 +1202,26 @@ jobs:
             dispatch::acknowledge(tx, w, aa, af, at(2_200))?;
             dispatch::acknowledge(tx, gone, ca, cf, at(2_200))?;
             dispatch::acknowledge(tx, w, da, df, at(2_200))?;
-            dispatch::renew(tx, w, &[da], dispatch::DEFAULT_LEASE_MS, at(32_000))?;
             workers::revoke(tx, Authority::HostLocal, gone, at(2_300))
         })
         .unwrap();
+    dispatch::renew(
+        &f.store,
+        w,
+        &[da],
+        &Default::default(),
+        dispatch::DEFAULT_LEASE_MS,
+        at(32_000),
+    )
+    .unwrap();
     let restart = at(2_100 + dispatch::DEFAULT_LEASE_MS + 1);
     let settled = f
         .store
         .writer()
-        .write(move |tx| dispatch::reconcile_startup(tx, restart, None))
+        .write({
+            let leases = Arc::clone(f.store.leases());
+            move |tx| dispatch::reconcile_startup(tx, &leases, restart, None)
+        })
         .unwrap();
     assert_eq!(
         settled,
@@ -1239,7 +1272,12 @@ jobs:
     let settled = f
         .store
         .writer()
-        .write(move |tx| dispatch::reconcile_startup(tx, at(50_100 + dispatch::OFFER_ACK_MS), None))
+        .write({
+            let leases = Arc::clone(f.store.leases());
+            move |tx| {
+                dispatch::reconcile_startup(tx, &leases, at(50_100 + dispatch::OFFER_ACK_MS), None)
+            }
+        })
         .unwrap();
     assert_eq!(
         settled,
@@ -1904,7 +1942,10 @@ fn a_damaged_run_neither_stops_the_controller_starting_nor_holds_the_others() {
     let settled = f
         .store
         .writer()
-        .write(move |tx| dispatch::reconcile_startup(tx, restart, None))
+        .write({
+            let leases = Arc::clone(f.store.leases());
+            move |tx| dispatch::reconcile_startup(tx, &leases, restart, None)
+        })
         .expect("one unreadable run does not fail the start");
     assert_eq!(
         settled,
@@ -2376,28 +2417,28 @@ fn nothing_after_a_verdict_changes_it() {
 
 #[test]
 fn a_worker_that_goes_silent_after_a_verdict_loses_the_machine_and_not_the_verdict() {
-    type End = fn(&sentinel_store::Transaction<'_>, WorkerId, &dispatch::Offer);
+    type End = fn(&sentinel_store::Transaction<'_>, &dispatch::Leases, WorkerId, &dispatch::Offer);
     let ends: [(&str, End); 4] = [
-        ("its lease ran out", |tx, _, offer| {
+        ("its lease ran out", |tx, leases, _, offer| {
             let late = at(1_400 + 2 * dispatch::DEFAULT_LEASE_MS);
-            assert_eq!(dispatch::expired(tx, late).unwrap(), [offer.attempt]);
-            let swept = dispatch::expire_batch(tx, &[(offer.attempt, false)], late).unwrap();
+            assert_eq!(dispatch::expired(tx, leases, late).unwrap(), [offer.attempt]);
+            let swept = dispatch::expire_batch(tx, leases, &[(offer.attempt, false)], late).unwrap();
             assert_eq!((swept.done, swept.failed), (1, 0));
         }),
-        ("a beat no longer names it", |tx, w, offer| {
+        ("a beat no longer names it", |tx, _, w, offer| {
             assert_eq!(dispatch::settling(tx, w).unwrap(), [offer.attempt]);
             let freed = dispatch::free_unnamed(tx, &[offer.attempt], at(1_500)).unwrap();
             assert_eq!(freed, 1);
         }),
         (
             "it was restarted and gave the attempt up",
-            |tx, w, offer| {
+            |tx, _, w, offer| {
                 let state =
                     dispatch::abandon(tx, w, offer.attempt, offer.fence, at(1_500), None).unwrap();
                 assert_eq!(state, JobState::Terminal(Outcome::Passed));
             },
         ),
-        ("it was revoked", |tx, w, _| {
+        ("it was revoked", |tx, _, w, _| {
             workers::revoke(tx, Authority::HostLocal, w, at(1_500)).unwrap();
             let swept = dispatch::reconcile_revoked(tx, at(1_500), None).unwrap();
             assert_eq!((swept.done, swept.failed), (1, 0));
@@ -2406,10 +2447,11 @@ fn a_worker_that_goes_silent_after_a_verdict_loses_the_machine_and_not_the_verdi
     for (why, end) in ends {
         let s = settling();
         let (w, offer) = (s.worker, s.offer.clone());
+        let leases = Arc::clone(s.f.store.leases());
         s.f.store
             .writer()
             .write(move |tx| {
-                end(tx, w, &offer);
+                end(tx, &leases, w, &offer);
                 Ok(())
             })
             .unwrap();
@@ -2437,18 +2479,20 @@ fn a_beat_that_names_a_settling_attempt_confirms_its_verdict_and_keeps_its_lease
     let mut now = 1_400;
     for _ in 0..4 {
         now += dispatch::DEFAULT_LEASE_MS / 2;
-        let (_, stop) =
-            s.f.store
-                .writer()
-                .write(move |tx| {
-                    dispatch::renew(tx, w, &[attempt], dispatch::DEFAULT_LEASE_MS, at(now))
-                })
-                .unwrap();
+        let dispatch::Renewed { stop, .. } = dispatch::renew(
+            &s.f.store,
+            w,
+            &[attempt],
+            &Default::default(),
+            dispatch::DEFAULT_LEASE_MS,
+            at(now),
+        )
+        .unwrap();
         assert_eq!(stop, [attempt]);
     }
     let expired =
         s.f.store
-            .read(|c| dispatch::expired(c, at(now + 1)))
+            .read(|c| dispatch::expired(c, s.f.store.leases(), at(now + 1)))
             .unwrap();
     assert!(expired.is_empty());
     assert_eq!(s.free(), 0);
@@ -3163,4 +3207,190 @@ fn a_waiting_job_says_that_it_runs_again_or_that_its_workers_are_held_off() {
         .write(move |tx| workers::undrain(tx, Authority::HostLocal, w))
         .unwrap();
     assert_eq!(reason(jobs[0]), WaitReason::Ready);
+}
+
+/// Asks for more time for `attempt`, as a heartbeat that names it does.
+fn beat(store: &Store, w: WorkerId, attempt: AttemptId, now: i64) -> Result<bool, Error> {
+    let (lease, none) = (dispatch::DEFAULT_LEASE_MS, Default::default());
+    let renewed = dispatch::renew(store, w, &[attempt], &none, lease, at(now))?;
+    Ok(!renewed.stop.contains(&attempt))
+}
+
+#[test]
+fn no_heartbeat_renews_what_a_committed_transaction_has_ended() {
+    type End = fn(&Fixture, WorkerId, &dispatch::Offer);
+    fn revoke(f: &Fixture, w: WorkerId, _: &dispatch::Offer) {
+        let host = Authority::HostLocal;
+        let ended = f
+            .store
+            .writer()
+            .write(move |tx| workers::revoke(tx, host, w, at(3_000)));
+        ended.unwrap();
+    }
+    fn abandon(f: &Fixture, w: WorkerId, offer: &dispatch::Offer) {
+        let (attempt, fence) = (offer.attempt, offer.fence);
+        let ended = f
+            .store
+            .writer()
+            .write(move |tx| dispatch::abandon(tx, w, attempt, fence, at(3_000), None));
+        ended.unwrap();
+    }
+    fn expire(f: &Fixture, _: WorkerId, offer: &dispatch::Offer) {
+        let (attempt, leases) = (offer.attempt, Arc::clone(f.store.leases()));
+        f.store
+            .writer()
+            .write(move |tx| dispatch::expire(tx, &leases, attempt, at(1_000_000_000), None))
+            .unwrap();
+    }
+    fn passed(f: &Fixture, w: WorkerId, offer: &dispatch::Offer) {
+        pass(f, w, offer, at(3_000));
+    }
+    let ends: [(&str, End); 4] = [
+        ("a verdict", passed),
+        ("an abandoned attempt", abandon),
+        ("a revoked worker", revoke),
+        ("a lease that ran out", expire),
+    ];
+    for (what, end) in ends {
+        for _ in 0..10 {
+            let f = fixture();
+            let w = worker(&f, f.pool, ROOMY);
+            run(&f, ONE_JOB, at(2_000));
+            let offer = hold(&f, w, at(2_100));
+            assert!(beat(&f.store, w, offer.attempt, 2_200).unwrap(), "{what}");
+            let ended = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let beats = scope.spawn(|| {
+                    loop {
+                        // Read first: only a beat that began after the end is certain to see it.
+                        let over = ended.load(std::sync::atomic::Ordering::Acquire);
+                        let goes_on = beat(&f.store, w, offer.attempt, 3_000).unwrap_or(false);
+                        assert!(!(over && goes_on), "renewed after {what}");
+                        if over {
+                            return;
+                        }
+                    }
+                });
+                end(&f, w, &offer);
+                ended.store(true, std::sync::atomic::Ordering::Release);
+                beats.join().unwrap();
+            });
+            let left = f.store.leases().until(w, offer.attempt);
+            // A revoked worker's rows end in the sweep that follows, and nothing renews them until then.
+            assert!(left.is_none() || what == "a revoked worker", "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_transaction_that_fails_ends_no_lease() {
+    let f = fixture();
+    let w = worker(&f, f.pool, ROOMY);
+    run(&f, ONE_JOB, at(2_000));
+    let offer = hold(&f, w, at(2_100));
+    let (attempt, fence) = (offer.attempt, offer.fence);
+    let failed = f.store.writer().write(move |tx| {
+        dispatch::abandon(tx, w, attempt, fence, at(2_200), None)?;
+        workers::revoke(tx, Authority::HostLocal, w, at(2_200))?;
+        Err::<(), _>(Error::NotFound)
+    });
+    assert_matches!(failed, Err(Error::NotFound));
+    assert!(beat(&f.store, w, attempt, 2_300).unwrap());
+    assert_eq!(
+        f.store.leases().until(w, attempt),
+        Some(at(2_300 + dispatch::DEFAULT_LEASE_MS))
+    );
+}
+
+#[test]
+fn a_restored_backup_gives_no_worker_back_what_it_does_not_know_of() {
+    let f = fixture();
+    let w = worker(&f, f.pool, ROOMY);
+    let (_, old) = run(&f, ONE_JOB, at(2_000));
+    let before = hold(&f, w, at(2_100));
+    let copy = f._dir.path().join("copy.sqlite");
+    f.store.snapshot_into(&copy).unwrap();
+    // After the backup one attempt ends and another begins.
+    pass(&f, w, &before, at(2_200));
+    run(&f, ONE_JOB, at(2_300));
+    let after = hold(&f, w, at(2_400));
+
+    let restored = Store::open(copy, Durability::Normal).unwrap();
+    let start = 9_000;
+    restored.leases().resume(at(start));
+    assert!(
+        !beat(&restored, w, after.attempt, start + 1).unwrap(),
+        "an attempt the backup does not know is stopped"
+    );
+    let report = |offer: &dispatch::Offer| {
+        let (attempt, fence) = (offer.attempt, offer.fence);
+        restored.writer().write(move |tx| {
+            dispatch::report(
+                tx,
+                w,
+                attempt,
+                fence,
+                Event::Passed,
+                None,
+                at(start + 2),
+                None,
+            )
+        })
+    };
+    assert_matches!(report(&after), Err(Error::NotFound));
+
+    // The one it still knows was put away long ago, so nobody names it, and its time runs out.
+    let over = at(start + dispatch::DEFAULT_LEASE_MS + 1);
+    let due = |now| {
+        let leases = restored.leases();
+        restored
+            .read(|c| dispatch::expired(c, leases, now))
+            .unwrap()
+    };
+    assert_eq!(due(at(start + dispatch::DEFAULT_LEASE_MS)), []);
+    assert_eq!(due(over), [before.attempt]);
+    let leases = Arc::clone(restored.leases());
+    restored
+        .writer()
+        .write(move |tx| dispatch::expire(tx, &leases, before.attempt, over, None))
+        .unwrap();
+    assert_matches!(report(&before), Err(Error::NotFound));
+    let (tenant, job) = (f.tenant, old[0]);
+    let job = restored.read(|c| sentinel_store::jobs::get_job(c, tenant, job));
+    assert_ne!(job.unwrap().state, JobState::Terminal(Outcome::Passed));
+}
+
+/// `dispatch::Leases` hears of the end of an attempt from `attempts::end`, and only there. Another statement that ended
+/// one would leave a worker that goes on being renewed for it.
+#[test]
+fn one_statement_ends_attempts() {
+    fn sources(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                sources(&path, found);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                found.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    sources(&root.join("src"), &mut files);
+    let mut ends = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        for statement in text.split("UPDATE attempts").skip(1) {
+            let set = statement
+                .split_once("WHERE")
+                .map_or(statement, |(set, _)| set);
+            if ["released_ms =", "freed_ms ="]
+                .iter()
+                .any(|c| set.contains(c))
+            {
+                ends.push(file.file_name().unwrap().to_owned());
+            }
+        }
+    }
+    assert_eq!(ends, ["attempts.rs"]);
 }

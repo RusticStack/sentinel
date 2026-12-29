@@ -525,7 +525,12 @@ fn a_worker_that_leaves_or_comes_back_is_a_change_of_that_worker() {
     link.beat(&Idle).unwrap();
     eventually("fleet registration", connected);
     eventually("the first session", told);
+    // A beat is answered before what it says is recorded, and the first says that the worker was seen.
+    let settle = || thread::sleep(Duration::from_millis(500));
+    settle();
+    told();
     link.beat(&Idle).unwrap();
+    settle();
     assert!(!told(), "a heartbeat is no change");
     drop(link);
     eventually("the end of the session", told);
@@ -2161,7 +2166,10 @@ fn a_publication_after_lease_loss_commits_nothing() {
     assert_eq!(
         d.store
             .writer()
-            .write(move |tx| dispatch::expire(tx, attempt, later, None))
+            .write({
+                let leases = Arc::clone(d.store.leases());
+                move |tx| dispatch::expire(tx, &leases, attempt, later, None)
+            })
             .unwrap(),
         JobState::Terminal(Outcome::InfraFailed)
     );
@@ -2238,16 +2246,7 @@ fn a_crashed_publication_gives_back_its_staged_bytes_and_its_run_budget() {
     // The crash: the worker is gone and nothing more arrives for this attempt. Its lease lapses and the
     // controller's own dispatch pass expires it, exactly as a killed worker's would.
     let attempt = crashed.1.attempt;
-    d.store
-        .writer()
-        .write(move |tx| -> Result<(), sentinel_store::Error> {
-            tx.execute(
-                "UPDATE attempts SET lease_until_ms = 0 WHERE id = ?1",
-                [attempt.as_bytes().as_slice()],
-            )?;
-            Ok(())
-        })
-        .unwrap();
+    d.store.leases().cut(id, attempt, UnixMillis(0));
     d.controller().wake();
     eventually("the crashed attempt is expired", || {
         d.state(crashed.0).is_terminal()

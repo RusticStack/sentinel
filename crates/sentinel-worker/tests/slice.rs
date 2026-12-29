@@ -16,7 +16,7 @@ use std::{
 };
 
 use sentinel_core::{
-    AttemptId, PoolId, RepoId, TenantId, UnixMillis, UserId, WorkerId,
+    PoolId, RepoId, TenantId, UnixMillis, UserId, WorkerId,
     auth::{Namespace, Permissions as P, Principal, Role},
 };
 use sentinel_link::{
@@ -591,23 +591,6 @@ fn the_vertical_slice_survives_cancel_network_loss_and_controller_restart() {
         },
         || format!("notices={:?}", notices.lock().unwrap()),
     );
-    // The controller writes the last lease it granted, and it may have renewed after the worker's own
-    // deadline. Reconciliation rightly leaves an attempt whose lease still holds alone, so the restart
-    // waits until the written lease has genuinely passed.
-    let attempt_id: AttemptId = lapse_attempt.parse().unwrap();
-    let lease_until: i64 = store
-        .read(|c| {
-            c.query_row(
-                "SELECT lease_until_ms FROM attempts WHERE id = ?1",
-                rusqlite::params![attempt_id.as_bytes()],
-                |row| row.get(0),
-            )
-            .map_err(Into::into)
-        })
-        .unwrap();
-    while UnixMillis::now().0 <= lease_until {
-        thread::sleep(Duration::from_millis(50));
-    }
     let restarted = Controller::start(
         Arc::clone(&store),
         Arc::clone(&logs),
@@ -619,8 +602,8 @@ fn the_vertical_slice_survives_cancel_network_loss_and_controller_restart() {
     let settled = restarted.reconciled();
     assert_eq!(
         (settled.expired, settled.lapsed, settled.orphaned),
-        (1, 0, 0),
-        "a lease that passed while the controller was down is settled by expiry"
+        (0, 0, 0),
+        "a start gives every worker a whole lease to come back"
     );
     controller = Some(restarted);
     eventually("lapse settled", || {

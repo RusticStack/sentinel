@@ -1,4 +1,4 @@
-use std::{assert_matches, collections::VecDeque};
+use std::{assert_matches, collections::VecDeque, sync::Arc};
 
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
@@ -2335,13 +2335,14 @@ fn a_revoked_worker_holds_nothing_and_its_attempts_are_settled() {
     let store = &f.store;
     assert!(!store.read(|c| dispatch::is_held(c, w, aa)).unwrap());
     assert_matches!(
-        store.writer().write(move |tx| dispatch::renew(
-            tx,
+        dispatch::renew(
+            store,
             w,
             &[aa],
+            &Default::default(),
             dispatch::DEFAULT_LEASE_MS,
             at(2_400)
-        )),
+        ),
         Err(Error::Forbidden)
     );
     assert_matches!(
@@ -2458,27 +2459,40 @@ fn a_passed_lease_stays_expired_and_a_renewed_one_is_not_expired() {
             dispatch::acknowledge(tx, w, ba, bf, at(2_200)).map(|_| ())
         })
         .unwrap();
-    let lapsed = at(2_100 + dispatch::DEFAULT_LEASE_MS + 1);
-    let (_, stop) = f
-        .store
-        .writer()
-        .write(move |tx| dispatch::renew(tx, w, &[aa], dispatch::DEFAULT_LEASE_MS, lapsed))
-        .unwrap();
+    let lapsed = at(2_200 + dispatch::DEFAULT_LEASE_MS + 1);
+    let dispatch::Renewed { stop, .. } = dispatch::renew(
+        &f.store,
+        w,
+        &[aa],
+        &Default::default(),
+        dispatch::DEFAULT_LEASE_MS,
+        lapsed,
+    )
+    .unwrap();
     assert_eq!(stop, vec![aa]);
-    f.store
-        .writer()
-        .write(move |tx| dispatch::renew(tx, w, &[ba], dispatch::DEFAULT_LEASE_MS, at(20_000)))
-        .unwrap();
+    dispatch::renew(
+        &f.store,
+        w,
+        &[ba],
+        &Default::default(),
+        dispatch::DEFAULT_LEASE_MS,
+        at(20_000),
+    )
+    .unwrap();
     assert_matches!(
-        f.store
-            .writer()
-            .write(move |tx| dispatch::expire(tx, ba, lapsed, None)),
+        f.store.writer().write({
+            let leases = Arc::clone(f.store.leases());
+            move |tx| dispatch::expire(tx, &leases, ba, lapsed, None)
+        }),
         Err(Error::Conflict)
     );
     assert_eq!(state(&f, b.job), JobState::Leased);
     f.store
         .writer()
-        .write(move |tx| dispatch::expire(tx, aa, lapsed, None))
+        .write({
+            let leases = Arc::clone(f.store.leases());
+            move |tx| dispatch::expire(tx, &leases, aa, lapsed, None)
+        })
         .unwrap();
     assert_eq!(state(&f, a.job), JobState::Terminal(Outcome::InfraFailed));
 }

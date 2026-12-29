@@ -10,6 +10,7 @@ mod capacity;
 mod context;
 mod endings;
 pub mod health;
+mod leases;
 mod placing;
 mod prefetch;
 mod queue;
@@ -19,7 +20,7 @@ mod waiting;
 pub use attempts::{
     Held, LOST_ELSEWHERE_MS, LOST_PAUSE_MS, LogState, MAX_LOST_RERUNS, SpecGate, acknowledge,
     attempt_summary, decline, finish, free_unnamed, held_by, lapse, latest_attempt, log_ended,
-    refuse, renew, report, settled, settling, spec_gate, unacknowledged, verdict,
+    refuse, report, settled, settling, spec_gate, unacknowledged, verdict,
 };
 pub use capacity::{
     Approved, Capacity, IMAGE_KEY_BYTES, MAX_LABEL_BYTES, MAX_LABELS, ReportedProfile,
@@ -37,6 +38,8 @@ pub use endings::{
     cancel_run, expire, expire_batch, expired, expired_scoped, lapse_due, reconcile_revoked,
     reconcile_startup, release_after, revocations, revoked_among, sweep_queue_timeouts,
 };
+pub use leases::{Leases, Renewed, renew};
+pub(crate) use leases::{Noted as NotedLeases, note_revoked};
 pub use placing::{
     HELD_COUNT_SQL, LARGE_JOB_CPU, LOCALITY_WAIT_MS, Offer, PATIENCE_MS, PR_RESERVE_DIVISOR,
     any_in_motion, any_ready, disk_wanted, place, place_in_fleet,
