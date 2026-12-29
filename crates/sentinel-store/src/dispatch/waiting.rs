@@ -105,27 +105,38 @@ pub enum WaitReason {
     Ready,
 }
 
-/// The OS and isolation capability bits stand for; Linux unless they say Windows.
-pub fn runtime_names(runtime: i64) -> (&'static str, Vec<&'static str>) {
+/// The systems that capability bits stand for, each with the isolations it has there: one for what a job asks, Linux
+/// unless it says Windows, and one or two for a worker.
+pub fn runtime_names(runtime: i64) -> Vec<(&'static str, Vec<&'static str>)> {
     let bits = C(runtime as u64);
-    let os = if bits.contains(C::OS_WINDOWS) {
-        "windows"
-    } else {
-        "linux"
-    };
-    let isolation = [
-        (C::ISOLATION_CONTAINER, "container"),
-        (C::ISOLATION_MICROVM, "microvm"),
-        (C::ISOLATION_NATIVE, "native"),
-    ];
-    (
-        os,
-        isolation
-            .into_iter()
+    let windows = bits.contains(C::OS_WINDOWS);
+    let isolations = |known: &[(C, &'static str)]| {
+        known
+            .iter()
             .filter(|(bit, _)| bits.contains(*bit))
-            .map(|(_, name)| name)
-            .collect(),
-    )
+            .map(|(_, name)| *name)
+            .collect()
+    };
+    let mut systems = Vec::new();
+    if bits.contains(C::OS_LINUX) || !windows {
+        systems.push((
+            "linux",
+            isolations(&[
+                (C::ISOLATION_CONTAINER, "container"),
+                (C::ISOLATION_MICROVM, "microvm"),
+            ]),
+        ));
+    }
+    if windows {
+        systems.push((
+            "windows",
+            isolations(&[
+                (C::ISOLATION_MICROVM, "microvm"),
+                (C::ISOLATION_NATIVE, "native"),
+            ]),
+        ));
+    }
+    systems
 }
 
 impl WaitReason {
@@ -162,8 +173,7 @@ impl WaitReason {
             }
             Self::RuntimeMissing { have, .. } if !have.is_empty() => {
                 let mut offers = Vec::new();
-                for runtime in have {
-                    let (os, isolation) = runtime_names(*runtime);
+                for (os, isolation) in have.iter().flat_map(|runtime| runtime_names(*runtime)) {
                     if isolation.is_empty() {
                         offers.push(runtime_words(os, None));
                     }
@@ -259,10 +269,13 @@ impl WaitReason {
                     .into()
             }
             Self::RuntimeMissing { runtime, .. } => {
-                let (os, isolation) = runtime_names(*runtime);
+                let asked = runtime_names(*runtime);
+                let words = asked
+                    .iter()
+                    .map(|(os, isolation)| runtime_words(os, isolation.first().copied()));
                 format!(
                     "no worker runs {}",
-                    runtime_words(os, isolation.first().copied())
+                    joined(&words.collect::<Vec<_>>(), "and")
                 )
             }
             Self::ConcurrencyLimit => "its concurrency group is full".into(),
