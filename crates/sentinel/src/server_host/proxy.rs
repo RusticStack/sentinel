@@ -1,10 +1,16 @@
 //! The reverse proxy in front of the controller and the web interface. The installer writes what one needs, and sets Caddy
 //! up when it is asked to.
 
-use std::fs;
+use std::{
+    fs,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+};
 
 use super::Site;
-use crate::host::{Host, Layout, Result, State, at, directory, must, replace, staged};
+use crate::host::{
+    Failure, Host, Layout, Result, State, at, directory, go_on, must, packages, release, replace,
+    staged,
+};
 
 const CADDYFILE: &str = include_str!("../../../../examples/Caddyfile");
 const NGINX: &str = include_str!("../../../../examples/sentinel.nginx.conf");
@@ -23,6 +29,8 @@ const BRIDGE: [(&str, &str); 2] = [
 /// Where the bridge listens.
 const GATEWAY: &str = "172.30.71.1";
 const EXAMPLE: &str = "ci.example.com";
+/// Seconds Caddy may take until it listens.
+const CADDY_LIMIT: u32 = 30;
 /// The line in Caddy's configuration that brings in ours.
 const IMPORT: &str = "import sentinel.caddyfile";
 
@@ -93,9 +101,41 @@ pub fn set_up(layout: &Layout, host: &mut dyn Host, site: &Site) -> Result<()> {
             &main,
         ],
     )?;
+    if packages::has(layout, "semanage") {
+        // Caddy's administration port. Its package allows it only when `semanage` was there first, and otherwise SELinux
+        // ends Caddy at its start. Fails where the port is allowed already.
+        host.run(&[
+            "semanage",
+            "port",
+            "--add",
+            "--type",
+            "http_port_t",
+            "--proto",
+            "tcp",
+            "2019",
+        ]);
+    }
     must(host, &["systemctl", "enable", "--quiet", "caddy"])?;
     must(host, &["systemctl", "reload-or-restart", "caddy"])?;
-    Ok(())
+    // Caddy tells systemd that it is ready before it opens a port, so its start succeeds even when it ends at once.
+    let port = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), site.port());
+    let answers = release::wait(host, CADDY_LIMIT, |host| {
+        if release::show(host, "caddy").state == "failed" {
+            return Some(Err(release::last_words(host, "caddy")));
+        }
+        (!host.free(port)).then_some(Ok(()))
+    });
+    match answers {
+        Some(Ok(())) => Ok(()),
+        Some(Err(why)) => Err(Failure::failed(format!("Caddy does not start:\n{why}"))),
+        None => {
+            go_on(host)?;
+            Err(Failure::failed(format!(
+                "Caddy does not listen on port {}; see `journalctl --unit caddy`",
+                port.port()
+            )))
+        }
+    }
 }
 
 /// Takes the site out of Caddy again, if this installation put it there.

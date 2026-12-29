@@ -46,6 +46,12 @@ for unit in "${units[@]}"; do
             for _ in $(seq 300); do alive || break; sleep 0.1; done
             rm -f "$pid"
             ;;
+        reload-or-restart)
+            # Caddy itself, with the configuration the installer left.
+            alive && kill "$(cat "$pid")"
+            HOME=/stub setsid caddy run --adapter caddyfile --config /etc/caddy/Caddyfile >"/stub/$unit.log" 2>&1 </dev/null &
+            echo $! >"$pid"
+            ;;
         is-active) exit 3 ;;
         show)
             state=inactive
