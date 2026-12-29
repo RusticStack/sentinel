@@ -1173,6 +1173,8 @@ impl Template {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use crate::input::Inputs;
 
@@ -1292,13 +1294,13 @@ mod tests {
             Expr::parse("failure()").unwrap().eval(&sched),
             Ok(Value::Bool(false))
         );
-        assert!(matches!(
+        assert_matches!(
             Expr::parse("success()").unwrap().eval(&dispatch()),
             Err(EvalError::Unresolved { .. })
-        ));
+        );
         let h = Expr::parse("hash_files('Cargo.lock', 'crates/*/Cargo.toml')").unwrap();
         assert_eq!(h.min_phase(), Phase::Worker);
-        assert!(matches!(h.eval(&sched), Err(EvalError::Unresolved { .. })));
+        assert_matches!(h.eval(&sched), Err(EvalError::Unresolved { .. }));
         let worker = Ctx {
             phase: Phase::Worker,
             deps: sched.deps,
@@ -1381,18 +1383,18 @@ mod tests {
     #[test]
     fn evaluation_is_typed() {
         let c = dispatch();
-        assert!(matches!(
+        assert_matches!(
             Expr::parse("event.ref == 7").unwrap().eval(&c),
             Err(EvalError::TypeMismatch { .. })
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             Expr::parse("!event.ref").unwrap().eval(&c),
             Err(EvalError::TypeMismatch { .. })
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             Expr::parse("event.ref && true").unwrap().eval(&c),
             Err(EvalError::TypeMismatch { .. })
-        ));
+        );
         assert_eq!(Value::Str("x".into()).as_condition(), None);
         assert_eq!(
             Expr::parse("'it''s'").unwrap(),

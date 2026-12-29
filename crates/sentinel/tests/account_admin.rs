@@ -36,7 +36,7 @@ fn account(data: &Path, action: &str, user: &str) -> Result<(), String> {
         return Ok(());
     }
     assert_eq!(out.status.code(), Some(2));
-    Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    Err(String::from_utf8_lossy_owned(out.stderr))
 }
 
 /// One process owns the store at a time, so each use closes it before the command runs.

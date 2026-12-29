@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use sentinel_core::{
     AttemptId, JobId, JobState, Outcome, RepoId, RunId, TenantId, UnixMillis, UserId,
     auth::{Namespace, Permissions as P, Principal},
@@ -302,7 +304,7 @@ fn one_repository_never_reads_another_repositorys_history() {
             .store
             .read(|c| history::compare(c, f.tenant, f.app, base, head))
             .unwrap_err();
-        assert!(matches!(refused, Error::NotFound), "{refused:?}");
+        assert_matches!(refused, Error::NotFound);
     }
     // Another tenant's id for the same repository is no better.
     let stranger = TenantId::new();
@@ -310,18 +312,18 @@ fn one_repository_never_reads_another_repositorys_history() {
         .store
         .read(|c| history::compare(c, stranger, f.app, own, own))
         .unwrap_err();
-    assert!(matches!(refused, Error::NotFound));
+    assert_matches!(refused, Error::NotFound);
     let (run, _) = seed_run(&f, f.other, NOW.0 + 3, vec![("build", vec![None])]);
     let refused = f
         .store
         .read(|c| history::search_runs(c, f.tenant, f.app, Some(run), 10))
         .unwrap_err();
-    assert!(matches!(refused, Error::NotFound), "{refused:?}");
+    assert_matches!(refused, Error::NotFound);
     let refused = f
         .store
         .read(|c| history::log_target(c, f.tenant, run, own))
         .unwrap_err();
-    assert!(matches!(refused, Error::NotFound), "{refused:?}");
+    assert_matches!(refused, Error::NotFound);
 }
 
 #[test]
@@ -385,7 +387,7 @@ fn two_attempts_of_one_job_compare_phase_by_phase() {
         .store
         .read(|c| history::compare(c, f.tenant, f.app, old[0][0], new[1][0]))
         .unwrap_err();
-    assert!(matches!(refused, Error::InvalidInput(_)), "{refused:?}");
+    assert_matches!(refused, Error::InvalidInput(_));
 }
 
 #[test]
@@ -459,7 +461,7 @@ fn an_unreadable_stored_summary_is_counted_and_left_out() {
         .store
         .read(|c| history::compare(c, f.tenant, f.app, attempt, attempt))
         .unwrap_err();
-    assert!(matches!(refused, Error::Corrupt(_)), "{refused:?}");
+    assert_matches!(refused, Error::Corrupt(_));
 }
 
 #[test]

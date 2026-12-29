@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use sentinel_auth::secret::{Digest, Secret};
 use sentinel_core::{
     PoolId, TenantId, UnixMillis, UserId, WorkerId,
@@ -119,20 +121,17 @@ fn enrollment_is_platform_issued_pool_bound_single_use_and_expiring() {
     let refused = f.store.writer().write(move |tx| {
         workers::issue_enrollment(tx, Authority::credential(member), pool, 60_000, NOW).map(|_| ())
     });
-    assert!(matches!(refused, Err(Error::Forbidden)));
+    assert_matches!(refused, Err(Error::Forbidden));
     for lifetime in [0, workers::MAX_ENROLLMENT_MS + 1] {
         let refused = f.store.writer().write(move |tx| {
             workers::issue_enrollment(tx, Authority::HostLocal, pool, lifetime, NOW).map(|_| ())
         });
-        assert!(matches!(
-            refused,
-            Err(Error::InvalidInput("enrollment lifetime"))
-        ));
+        assert_matches!(refused, Err(Error::InvalidInput("enrollment lifetime")));
     }
     let refused = f.store.writer().write(move |tx| {
         workers::issue_enrollment(tx, Authority::HostLocal, PoolId::new(), 60_000, NOW).map(|_| ())
     });
-    assert!(matches!(refused, Err(Error::NotFound)));
+    assert_matches!(refused, Err(Error::NotFound));
 
     let issued = f
         .store
@@ -145,7 +144,7 @@ fn enrollment_is_platform_issued_pool_bound_single_use_and_expiring() {
     let (worker, fp) = (WorkerId::new(), fingerprint());
     let enrolled = enroll(&f, &issued.secret, worker, fp, at(2_000)).unwrap();
     assert_eq!((enrolled.id, enrolled.pool), (worker, pool));
-    assert!(matches!(
+    assert_matches!(
         enroll(
             &f,
             &issued.secret,
@@ -154,7 +153,7 @@ fn enrollment_is_platform_issued_pool_bound_single_use_and_expiring() {
             at(2_100)
         ),
         Err(Error::NotFound)
-    ));
+    );
     let fresh = f
         .store
         .writer()
@@ -162,24 +161,24 @@ fn enrollment_is_platform_issued_pool_bound_single_use_and_expiring() {
             workers::issue_enrollment(tx, Authority::HostLocal, pool, 60_000, at(2_200))
         })
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         enroll(&f, &fresh.secret, worker, fingerprint(), at(2_300)),
         Err(Error::Conflict)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         enroll(&f, &fresh.secret, WorkerId::new(), fp, at(2_300)),
         Err(Error::Conflict)
-    ));
+    );
     enroll(&f, &fresh.secret, WorkerId::new(), fingerprint(), at(2_400)).unwrap();
     let short = f
         .store
         .writer()
         .write(move |tx| workers::issue_enrollment(tx, Authority::HostLocal, pool, 10, at(3_000)))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         enroll(&f, &short.secret, WorkerId::new(), fingerprint(), at(3_010)),
         Err(Error::NotFound)
-    ));
+    );
     let revoked = f
         .store
         .writer()
@@ -192,7 +191,7 @@ fn enrollment_is_platform_issued_pool_bound_single_use_and_expiring() {
         .writer()
         .write(move |tx| workers::revoke_enrollment(tx, Authority::HostLocal, id, at(3_200)))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         enroll(
             &f,
             &revoked.secret,
@@ -201,7 +200,7 @@ fn enrollment_is_platform_issued_pool_bound_single_use_and_expiring() {
             at(3_300)
         ),
         Err(Error::NotFound)
-    ));
+    );
     let unspend = f.store.writer().write(move |tx| {
         tx.execute(
             "UPDATE worker_enrollments SET redeemed_ms = NULL, redeemed_worker = NULL",
@@ -209,7 +208,7 @@ fn enrollment_is_platform_issued_pool_bound_single_use_and_expiring() {
         )?;
         Ok(())
     });
-    assert!(matches!(unspend, Err(Error::Sqlite(_))));
+    assert_matches!(unspend, Err(Error::Sqlite(_)));
 }
 
 #[test]
@@ -228,10 +227,10 @@ fn a_worker_is_known_by_fingerprint_bound_to_its_pool_and_revocable() {
     assert_eq!(known.id, worker);
     assert!(known.last_seen.is_none());
     assert!(workers::seen_due(&known, at(2_000)));
-    assert!(matches!(
+    assert_matches!(
         f.store.read(|c| workers::authenticate(c, &fingerprint())),
         Err(Error::NotFound)
-    ));
+    );
 
     f.store
         .writer()
@@ -257,7 +256,7 @@ fn a_worker_is_known_by_fingerprint_bound_to_its_pool_and_revocable() {
         tx.execute("UPDATE workers SET pool_id = ?1", [shared.as_bytes()])?;
         Ok(())
     });
-    assert!(matches!(raw, Err(Error::Sqlite(_))));
+    assert_matches!(raw, Err(Error::Sqlite(_)));
 
     let live = f
         .store
@@ -265,26 +264,26 @@ fn a_worker_is_known_by_fingerprint_bound_to_its_pool_and_revocable() {
         .unwrap();
     assert_eq!(live.len(), 1);
     let outsider = Principal::new(UserId::new(), P::ALL, None, None);
-    assert!(matches!(
+    assert_matches!(
         f.store
             .read(|c| workers::in_pool(c, Authority::credential(outsider), pool)),
         Err(Error::NotFound)
-    ));
+    );
 
     let refused = f
         .store
         .writer()
         .write(move |tx| workers::revoke(tx, Authority::credential(outsider), worker, at(6_000)));
-    assert!(matches!(refused, Err(Error::Forbidden)));
+    assert_matches!(refused, Err(Error::Forbidden));
     f.store
         .writer()
         .write(move |tx| workers::revoke(tx, Authority::HostLocal, worker, at(6_000)))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         f.store.read(|c| workers::authenticate(c, &fp)),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         f.store.writer().write(move |tx| workers::revoke(
             tx,
             Authority::HostLocal,
@@ -292,7 +291,7 @@ fn a_worker_is_known_by_fingerprint_bound_to_its_pool_and_revocable() {
             at(6_100)
         )),
         Err(Error::NotFound)
-    ));
+    );
     assert!(
         f.store
             .read(|c| workers::in_pool(c, Authority::HostLocal, pool))

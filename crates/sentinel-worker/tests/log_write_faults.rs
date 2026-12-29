@@ -2,6 +2,8 @@
 
 #![cfg(target_os = "linux")]
 
+use std::assert_matches;
+
 use sentinel_core::{AttemptId, JobId, RunId};
 use sentinel_protocol::logs::{Frame, Stream};
 use sentinel_store::logs::{Appended, LogStore};
@@ -84,10 +86,7 @@ fn a_short_write_never_strands_a_record_in_the_log_or_the_spool() {
     let logs = temp.path().join("logs");
     let store = LogStore::open(&logs).unwrap();
     for seq in 1..=3 {
-        assert!(matches!(
-            store.append(run, job, attempt, &frame(seq, 100)).unwrap(),
-            Appended::Stored { through } if through == seq
-        ));
+        assert_matches!(store.append(run, job, attempt, &frame(seq, 100)).unwrap(), Appended::Stored { through } if through == seq);
     }
     let written = segment_len(&logs);
     {
@@ -95,10 +94,7 @@ fn a_short_write_never_strands_a_record_in_the_log_or_the_spool() {
         assert!(store.append(run, job, attempt, &frame(4, 100)).is_err());
     }
     for seq in 4..=5 {
-        assert!(matches!(
-            store.append(run, job, attempt, &frame(seq, 100)).unwrap(),
-            Appended::Stored { through } if through == seq
-        ));
+        assert_matches!(store.append(run, job, attempt, &frame(seq, 100)).unwrap(), Appended::Stored { through } if through == seq);
     }
     drop(store);
     let store = LogStore::open(&logs).unwrap();

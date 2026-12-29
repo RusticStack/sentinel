@@ -1,5 +1,7 @@
 //! External-resource leases: mutual exclusion, release, stale reclaim with its fence, and the bound.
 
+use std::assert_matches;
+
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
     Event, FailureClass, Fence, JobId, JobState, Outcome, PoolId, RepoId, RunId, TenantId,
@@ -239,7 +241,7 @@ fn one_name_is_held_by_one_job_at_a_time() {
             UnixMillis(now.0 + 1_000),
         )
     });
-    assert!(matches!(refused, Err(Error::Locked)), "{refused:?}");
+    assert_matches!(refused, Err(Error::Locked));
     assert_eq!(
         state(&f, second),
         JobState::Queued,
@@ -383,7 +385,7 @@ fn a_dead_owner_is_reclaimed_and_can_no_longer_write() {
             None,
         )
     });
-    assert!(matches!(late, Err(Error::NotFound)), "{late:?}");
+    assert_matches!(late, Err(Error::NotFound));
     assert_eq!(
         hold(&f, "gpu/rig-1", UnixMillis(theme.0 + 3_000)).map(|h| h.attempt),
         Some(reclaimed.attempt),

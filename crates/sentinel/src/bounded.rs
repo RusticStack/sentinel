@@ -50,6 +50,8 @@ pub fn text(path: &Path, limit: u64) -> Result<String, ReadError> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -59,10 +61,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(read(&b"abc"[..], 3).unwrap(), b"abc");
-        assert!(matches!(
-            read(&b"abcd"[..], 3),
-            Err(ReadError::TooLarge { .. })
-        ));
+        assert_matches!(read(&b"abcd"[..], 3), Err(ReadError::TooLarge { .. }));
     }
 
     #[test]
@@ -70,12 +69,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f");
         std::fs::write(&path, [0xffu8, 0xfe]).unwrap();
-        assert!(matches!(text(&path, 16), Err(ReadError::NotUtf8)));
+        assert_matches!(text(&path, 16), Err(ReadError::NotUtf8));
         std::fs::write(&path, "ok").unwrap();
         assert_eq!(text(&path, 16).unwrap(), "ok");
-        assert!(matches!(
-            text(&dir.path().join("absent"), 16),
-            Err(ReadError::Io(_))
-        ));
+        assert_matches!(text(&dir.path().join("absent"), 16), Err(ReadError::Io(_)));
     }
 }

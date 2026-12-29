@@ -5,7 +5,8 @@
 //! the cause is gone.
 
 use std::{
-    fs, io::Cursor, os::unix::fs::PermissionsExt, path::Path, sync::Arc, thread, time::Duration,
+    assert_matches, fs, io::Cursor, os::unix::fs::PermissionsExt, path::Path, sync::Arc, thread,
+    time::Duration,
 };
 
 use sentinel_auth::secret::Secret;
@@ -238,14 +239,8 @@ fn a_database_with_no_room_refuses_the_write_and_the_retry_commits_it_once() {
         .writer()
         .write(move |tx| runs::create_run(tx, tenant, repo, run, &spec_of(&crowded(64)), NOW))
         .unwrap_err();
-    assert!(
-        matches!(
-            &refused,
-            Error::Sqlite(rusqlite::Error::SqliteFailure(failure, _))
-                if failure.code == rusqlite::ErrorCode::DiskFull
-        ),
-        "a full database refuses the write as such: {refused}"
-    );
+    assert_matches!(&refused, Error::Sqlite(rusqlite::Error::SqliteFailure(failure, _))
+                if failure.code == rusqlite::ErrorCode::DiskFull, "a full database refuses the write as such: {refused}");
     assert_eq!(fx.rows(), before, "a refused write acknowledged nothing");
 
     // Room again: the very same run commits, once.
@@ -297,7 +292,7 @@ fn an_object_store_that_refuses_a_write_publishes_nothing_and_stores_one_copy() 
         let mut out = Vec::new();
         objects.read(c, tenant, digest, &mut out).map(|_| out)
     });
-    assert!(matches!(served, Err(Error::NotFound)), "{served:?}");
+    assert_matches!(served, Err(Error::NotFound));
 
     let committing = Arc::clone(&fx.objects);
     assert!(

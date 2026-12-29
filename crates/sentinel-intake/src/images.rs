@@ -604,6 +604,8 @@ fn credential_for(auth: &[u8], place: &Place) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn image(text: &str) -> ImageRef {
@@ -714,10 +716,7 @@ mod tests {
             auth: None,
         };
         let answer = images.digest(&wanted);
-        assert!(
-            matches!(answer, Err(Error::Unavailable { .. })),
-            "{answer:?}"
-        );
+        assert_matches!(answer, Err(Error::Unavailable { .. }));
     }
 
     #[test]
@@ -749,13 +748,10 @@ mod tests {
             images.authorize(&answer, &place, None)
         };
         let answer = sent_to_localhost("registry.example.com/x");
-        assert!(matches!(answer, Err(Error::Refused(_))), "{answer:?}");
+        assert_matches!(answer, Err(Error::Refused(_)));
         // Port 1 answers nobody: the approved registry's own sign-in is asked.
         let answer = sent_to_localhost("localhost:1/x");
-        assert!(
-            matches!(answer, Err(Error::Unavailable { .. })),
-            "{answer:?}"
-        );
+        assert_matches!(answer, Err(Error::Unavailable { .. }));
     }
 
     #[test]

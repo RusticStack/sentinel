@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use sentinel_auth::oauth::pkce;
 use sentinel_core::{
     UnixMillis, UserId,
@@ -137,14 +139,14 @@ fn dcr_and_cimd_clients_are_mcp_only_refreshable_and_not_users() {
             oauth::set_client_disabled(tx, Authority::HostLocal, metadata_url, true, now)
         })
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         oauth::register_mcp_client(
             &store,
             &refreshed,
             &["https://client.example.org/callback-v2"]
         ),
         Err(McpRegistrationError::Store(sentinel_store::Error::NotFound))
-    ));
+    );
 
     let dynamic_id = dynamic_id.clone();
     assert!(
@@ -267,10 +269,10 @@ fn registration_capacity_is_reclaimed_but_granted_clients_survive() {
     assert_eq!(enabled_registrations(&store), MAX_MCP_CLIENTS);
 
     let late = dynamic_id(cap);
-    assert!(matches!(
+    assert_matches!(
         register(&store, &late, None, at(60_000)),
         Err(McpRegistrationError::Capacity)
-    ));
+    );
     assert_eq!(enabled_registrations(&store), MAX_MCP_CLIENTS);
 
     let later = at(EVICTABLE_CLIENT_AGE_MS + cap as i64);
@@ -337,10 +339,10 @@ fn registrations_are_bounded_per_registering_address() {
     for n in 0..share {
         register(&store, &dynamic_id(n), Some(flood), T0).unwrap();
     }
-    assert!(matches!(
+    assert_matches!(
         register(&store, &dynamic_id(share), Some(flood), T0),
         Err(McpRegistrationError::Registrant)
-    ));
+    );
     register(&store, &dynamic_id(share + 1), Some(other), T0).unwrap();
     oauth::purge_expired(&store, at(UNUSED_CLIENT_TTL_MS), 1_000).unwrap();
     register(
@@ -382,13 +384,11 @@ fn registration_policy_defaults_to_metadata_documents_and_names_are_not_imperson
             },
             &["https://client.example.org/callback"],
         );
-        assert!(
-            matches!(
-                refused,
-                Err(McpRegistrationError::Store(
-                    sentinel_store::Error::InvalidInput(_)
-                ))
-            ),
+        assert_matches!(
+            refused,
+            Err(McpRegistrationError::Store(
+                sentinel_store::Error::InvalidInput(_)
+            )),
             "{name}"
         );
     }

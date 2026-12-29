@@ -351,10 +351,10 @@ fn merge_group_deliveries_are_signed_deduplicated_and_keep_their_terms() {
     assert_eq!(terms.reason, None);
 
     let (destroyed, signature) = signed_merge_group("destroyed", "mg-2", 42, GITHUB_REPO_ID);
-    assert!(matches!(
+    assert_matches!(
         with_merge_group(&f, "mg-2", &destroyed, &signature).unwrap(),
         Github::Ingested(_)
-    ));
+    );
 
     // A misplaced action and an unrelated ref shape are acknowledged, never stored.
     let (closed, signature) = signed_merge_group("reopened", "mg-3", 42, GITHUB_REPO_ID);
@@ -434,10 +434,10 @@ fn the_generic_path_authenticates_scopes_and_deduplicates() {
         Err(IngestError::Unauthenticated)
     );
     let unknown = RepoId::new();
-    assert!(matches!(
+    assert_matches!(
         ingest::generic(&f.store, &f.token, unknown, &body("hook-3"), now),
         Err(IngestError::Unauthenticated)
-    ));
+    );
     assert_eq!(state(&f, f.repo).len(), 1);
 }
 
@@ -525,7 +525,7 @@ fn the_github_path_verifies_the_raw_body_and_maps_the_installation() {
         Github::Ignored("unsupported_event")
     );
     let pr = signed_pr("opened", "gh-4");
-    assert!(matches!(
+    assert_matches!(
         ingest::github(
             &f.store,
             (sentinel_store::github_app::stand_in_id(), WEBHOOK_SECRET),
@@ -537,7 +537,7 @@ fn the_github_path_verifies_the_raw_body_and_maps_the_installation() {
         )
         .unwrap(),
         Github::Ingested(_)
-    ));
+    );
     let labeled = signed_pr("labeled", "gh-5");
     assert_eq!(
         ingest::github(

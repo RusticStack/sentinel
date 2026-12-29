@@ -2,6 +2,7 @@
 //! certificate that is not enrolled.
 
 use std::{
+    assert_matches,
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
     sync::{
@@ -353,8 +354,9 @@ fn unknown_and_revoked_certificates_are_refused_in_the_handshake_with_their_own_
         rustls::Error::AlertReceived(AlertDescription::CertificateRequired)
     );
     let refused = d.connect(&stranger).unwrap_err();
-    assert!(
-        matches!(refused, Error::Rejected(Rejection::NotEnrolled)),
+    assert_matches!(
+        refused,
+        Error::Rejected(Rejection::NotEnrolled),
         "{refused}"
     );
 
@@ -371,10 +373,7 @@ fn unknown_and_revoked_certificates_are_refused_in_the_handshake_with_their_own_
         rustls::Error::AlertReceived(AlertDescription::CertificateRevoked)
     );
     let refused = d.connect(&worker).unwrap_err();
-    assert!(
-        matches!(refused, Error::Rejected(Rejection::Revoked)),
-        "{refused}"
-    );
+    assert_matches!(refused, Error::Rejected(Rejection::Revoked), "{refused}");
     drop(link);
 }
 
@@ -457,5 +456,5 @@ fn a_probe_from_a_machine_that_is_not_enrolled_proves_the_controller() {
     session::probe(&endpoint, &client(d.controller.fingerprint())).unwrap();
     let wrong = Identity::generate("other").unwrap().fingerprint();
     let failure = session::probe(&endpoint, &client(wrong)).unwrap_err();
-    assert!(matches!(failure, Error::NoAnswer), "{failure}");
+    assert_matches!(failure, Error::NoAnswer, "{failure}");
 }

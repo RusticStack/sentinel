@@ -1598,6 +1598,8 @@ impl Drop for Private {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::cause;
     use crate::Cause;
 
@@ -1701,10 +1703,7 @@ mod tests {
                 "capped",
                 Some(16_384),
             );
-            assert!(
-                matches!(result, Err(crate::Error::TooLarge("capped"))),
-                "{result:?}"
-            );
+            assert_matches!(result, Err(crate::Error::TooLarge("capped")));
         }
     }
 
@@ -1735,7 +1734,7 @@ mod tests {
             super::read_path(work.path(), commit, "ci.yml", 1024, deadline, &[])
         };
         let absent = read(&"a".repeat(40), soon());
-        assert!(matches!(absent, Err(crate::Error::Missing)), "{absent:?}");
+        assert_matches!(absent, Err(crate::Error::Missing));
 
         // Git waits for good to open an object that is a pipe nobody writes to.
         let dir = work.path().join(".git/objects/bb");
@@ -1745,10 +1744,7 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
         let expired = read(&"b".repeat(40), deadline);
-        assert!(
-            matches!(expired, Err(crate::Error::Timeout(_))),
-            "{expired:?}"
-        );
+        assert_matches!(expired, Err(crate::Error::Timeout(_)));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{assert_matches, sync::Arc};
 
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
@@ -231,15 +231,15 @@ fn absent_and_failed_rows_round_trip_without_a_manifest() {
             .len(),
         1
     );
-    assert!(matches!(
+    assert_matches!(
         f.store.read(move |c| artifacts::get(c, f.other, run, id)),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         f.store
             .read(move |c| artifacts::get(c, tenant, RunId::new(), id)),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 #[test]

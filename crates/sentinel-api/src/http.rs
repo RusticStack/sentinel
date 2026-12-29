@@ -2269,7 +2269,7 @@ mod tests {
         declared: usize,
     ) -> TcpStream {
         let mut stream = connect_from(source, port);
-        let forwarded = client.map_or(String::new(), |c| format!("x-forwarded-for: {c}\r\n"));
+        let forwarded = client.map_or_default(|c| format!("x-forwarded-for: {c}\r\n"));
         stream
             .write_all(
                 format!(

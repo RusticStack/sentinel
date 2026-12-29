@@ -3,6 +3,8 @@
 
 mod support;
 
+use std::assert_matches;
+
 use sentinel_github::{
     Error,
     app::App,
@@ -311,9 +313,9 @@ fn a_protected_branch_and_a_missing_permission_are_refusals_that_leave_no_pull_r
     assert!(fixture.head().is_none() && fixture.github.pull_requests().is_empty());
 
     let own = Fixture::on(BRANCH, WRITES);
-    assert!(matches!(
+    assert_matches!(
         own.propose(COMMIT, "on: push\n", "One"),
         Err(Error::Refused(_))
-    ));
+    );
     assert!(own.writes().is_empty());
 }

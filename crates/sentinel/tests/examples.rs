@@ -36,7 +36,7 @@ fn check(role: &str, text: &str) -> Result<(), String> {
     if output.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&output.stderr).into_owned())
+        Err(String::from_utf8_lossy_owned(output.stderr))
     }
 }
 

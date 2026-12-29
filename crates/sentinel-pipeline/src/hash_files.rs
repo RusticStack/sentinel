@@ -393,10 +393,10 @@ mod linux {
             fs::write(a.path().join("lock"), b"abd").unwrap();
             assert_ne!(expected, hash(a.path(), &["**"]).unwrap());
             assert_eq!(hash(a.path(), &["absent"]), Err(HashFilesError::NoMatch));
-            assert!(matches!(
+            assert_matches!(
                 hash(a.path(), &["../secret"]),
                 Err(HashFilesError::InvalidPattern(_))
-            ));
+            );
         }
 
         #[test]
@@ -456,10 +456,10 @@ mod linux {
                 stream(&mut Cursor::new(b"ab"), 4, &mut 4, &mut buf, &mut h),
                 Err(HashFilesError::ChangedFile)
             );
-            assert!(matches!(
+            assert_matches!(
                 stream(&mut Cursor::new(b"abcd"), 4, &mut 3, &mut buf, &mut h),
                 Err(HashFilesError::TooManyBytes { .. })
-            ));
+            );
             struct Broken;
             impl Read for Broken {
                 fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
@@ -487,10 +487,10 @@ mod linux {
             );
             let file = File::create(d.path().join("huge")).unwrap();
             file.set_len(MAX_HASH_BYTES + 1).unwrap();
-            assert!(matches!(
+            assert_matches!(
                 hash(d.path(), &["huge"]),
                 Err(HashFilesError::TooManyBytes { .. })
-            ));
+            );
             let mut tree = Tree {
                 root: File::open(d.path()).unwrap(),
                 visits: MAX_HASH_VISITS - 1,

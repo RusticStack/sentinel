@@ -364,9 +364,7 @@ fn fake_resend(statuses: Vec<u16>) -> (String, Arc<std::sync::Mutex<Vec<String>>
                     break;
                 }
             }
-            log.lock()
-                .unwrap()
-                .push(String::from_utf8_lossy(&raw).into_owned());
+            log.lock().unwrap().push(String::from_utf8_lossy_owned(raw));
             let body = if status == 200 {
                 r#"{"id":"x"}"#
             } else {

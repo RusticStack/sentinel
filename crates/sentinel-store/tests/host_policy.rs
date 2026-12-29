@@ -1,6 +1,8 @@
 //! Authoritative host policy: what a worker reports about itself never exceeds what the controller approved, and a
 //! policy change recomputes the offered size in both directions at once.
 
+use std::assert_matches;
+
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
     PoolId, UnixMillis, UserId, WorkerId,
@@ -328,11 +330,11 @@ fn priority_is_the_controllers_alone_and_every_change_is_audited() {
             HostPolicy::default(),
         )
     });
-    assert!(matches!(refused, Err(Error::Forbidden)));
+    assert_matches!(refused, Err(Error::Forbidden));
     let shown = f
         .store
         .read(move |c| workers::host_view(c, Authority::credential(member), worker));
-    assert!(matches!(shown, Err(Error::Forbidden)));
+    assert_matches!(shown, Err(Error::Forbidden));
     for bad in [
         HostPolicy {
             priority: 101,
@@ -351,7 +353,7 @@ fn priority_is_the_controllers_alone_and_every_change_is_audited() {
             .store
             .writer()
             .write(move |tx| workers::set_policy(tx, Authority::HostLocal, worker, bad));
-        assert!(matches!(rejected, Err(Error::InvalidInput(_))), "{bad:?}");
+        assert_matches!(rejected, Err(Error::InvalidInput(_)), "{bad:?}");
     }
     assert_eq!(view(&f, worker).policy, policy());
 
@@ -382,11 +384,11 @@ fn priority_is_the_controllers_alone_and_every_change_is_audited() {
         .writer()
         .write(move |tx| workers::revoke(tx, Authority::HostLocal, worker, at(9_000)))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         f.store
             .read(|c| workers::host_view(c, Authority::HostLocal, worker)),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 #[test]
@@ -406,7 +408,7 @@ fn a_machine_where_others_have_root_is_known_from_its_enrollment_until_somebody_
     say(own, true).unwrap();
     say(shared, false).unwrap();
     assert_eq!(marked(), [own].into());
-    assert!(matches!(say(WorkerId::new(), true), Err(Error::NotFound)));
+    assert_matches!(say(WorkerId::new(), true), Err(Error::NotFound));
 
     let mut told: Vec<_> = f
         .store
