@@ -110,9 +110,6 @@ CLEAN
 # the unit's private /dev/shm, where Podman keeps one lock table per account, no run can block another. The
 # directory is in the unit's private /tmp: AppArmor lets pasta open namespaces only there and in /run/user.
 runtime=/tmp/run
-# Containers leave files of other users behind.
-rm -rf "${root:?}/tmp" 2>/dev/null || podman unshare rm -rf "$root/tmp"
-mkdir -p "$root/tmp" || exit 90
 # microVMs run in scopes of the account's own service manager, when it is up. Nothing here starts it: a
 # login session would, along with whatever else that account has enabled.
 [ ! -S "/run/user/$(id -u)/bus" ] || export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus
@@ -124,6 +121,9 @@ driver = "overlay"
 runroot = "$runtime/containers"
 graphroot = "$root/containers"
 CONF
+# Containers leave files of other users behind.
+rm -rf "${root:?}/tmp" 2>/dev/null || PATH=$HOME/.local/bin:$PATH podman unshare rm -rf "$root/tmp"
+mkdir -p "$root/tmp" || exit 90
 # Tests with a store of their own pull their images anew, and Docker Hub's anonymous limit is per
 # address. The account's file, not the environment: the worker starts Podman with a clean one.
 registries=$HOME/.config/containers/registries.conf
