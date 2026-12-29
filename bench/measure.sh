@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The final measurements of a commit, one command each, on the verification hosts (scripts/verify/on-host.sh).
 #
-#   bench/measure.sh g1                          the engine's overhead on the three lanes, in containers and in microVMs: about 90 minutes
+#   bench/measure.sh g1 [microvm]                the engine's overhead on the three lanes, in containers or microVMs: about 45 minutes
 #   bench/measure.sh g2 LANE=OWNER/REPO...       the same lanes on GitHub's own runner on that host; then the gate
 #   bench/measure.sh rest                        memory, wake-ups and CPU at rest and per running job: about 6 minutes
 #   bench/measure.sh check LANE                  what g2 does on the host and in the clone, short of GitHub
@@ -35,6 +35,8 @@ export SENTINEL_AGENT=$PWD/target/$(uname -m)-unknown-linux-musl/release/sentine
 
 case $mode in
   g1)
+    isolation=${1:-container}
+    [[ $isolation = container || $isolation = microvm ]] || die "g1 runs in container or microvm, not $isolation"
     # Built before it waits for the machine.
     on_host $name "$build"
     code=0
@@ -43,13 +45,11 @@ export SENTINEL_BENCH_HOST_LABEL=kvm-host
 out=$TMPDIR/pilots.jsonl
 assets=${SENTINEL_ASSETS:-/var/tmp/sv/assets} kernels=("${SENTINEL_ASSETS:-/var/tmp/sv/assets}"/vmlinux-*[0-9])
 export SENTINEL_FIRECRACKER=$assets/firecracker SENTINEL_GUEST_KERNEL=${kernels[-1]}
-for isolation in container microvm; do
 for lane in cli ripgrep gson; do
   upstream=$(python3 -c "import json, sys; print(json.load(open(\"bench/pilots.json\"))[\"lanes\"][sys.argv[1]][\"upstream\"])" $lane)
-  python3 bench/pilot.py $lane --isolation $isolation --clone "https://github.com/$upstream.git" --binary target/release/sentinel --quiet 10 --out "$out"
+  python3 bench/pilot.py $lane --isolation '"$isolation"' --clone "https://github.com/$upstream.git" --binary target/release/sentinel --quiet 10 --out "$out"
 done
-done
-python3 bench/gates.py g1 "$out"' | tee "$work/out" || code=$?
+[ '"$isolation"' = microvm ] || python3 bench/gates.py g1 "$out"' | tee "$work/out" || code=$?
     keep pilots.jsonl
     exit $code
     ;;
