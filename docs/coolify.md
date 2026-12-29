@@ -66,6 +66,15 @@ workers ── 7443 ────────────────────
 
    The proxy obtains the certificate by itself, as for Coolify's own sites.
 
+   Coolify has Caddy load the file when you save it. If you copy it to `/data/coolify/proxy/caddy/dynamic/` by hand, check it and load it yourself. No site goes down meanwhile:
+
+   ```sh
+   sudo docker exec coolify-proxy caddy validate --config /dynamic/Caddyfile --adapter caddyfile
+   sudo docker exec coolify-proxy caddy reload --config /config/caddy/Caddyfile.autosave
+   ```
+
+   Take a file that `validate` rejects out again at once: with it the proxy would not start the next time.
+
 5. **Open the port of the workers**, 7443, in the firewall of the hosting provider. With `ufw` on the machine, the bridge needs a rule too, because `ufw` also stops containers on their way to the host:
 
    ```sh

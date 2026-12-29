@@ -606,7 +606,7 @@ services:
     def behind_coolify(self, text: str):
         s, at = self.server, self.proxy_dir()
         self.show("the installer says what the proxy needs", "/etc/sentinel/proxy" in text and "Coolify" in text, text)
-        _, network, connect, firewall, _ = self.page("coolify.md")
+        _, network, connect, load, firewall, _ = self.page("coolify.md")
         # Somebody uses the application all the while.
         s.ok("sudo cat /etc/ssl/sentinel/ca.pem >/tmp/ca.pem; nohup sh -c 'touch /tmp/visit; while [ -e /tmp/visit ]; do curl -s -m 2 -o /dev/null -w \"%{http_code}\\n\" --cacert /tmp/ca.pem "
              "--resolve old.example.com:443:127.0.0.1 https://old.example.com/; sleep 0.05; done' >/tmp/visits 2>&1 </dev/null &")
@@ -621,8 +621,7 @@ services:
         name = "sentinel.yaml" if self.behind == "traefik" else "sentinel.caddy"
         s.ok(f"sudo cp /etc/sentinel/proxy/coolify/{name} {at}/dynamic/{name}")
         if self.behind == "caddy":
-            s.ok("sudo docker exec coolify-proxy caddy validate --config /dynamic/Caddyfile --adapter caddyfile 2>&1")
-            s.ok("sudo docker exec coolify-proxy caddy reload --config /config/caddy/Caddyfile.autosave 2>&1")
+            s.ok("set -e\n" + load)
         s.ok("set -e\n" + firewall)
         time.sleep(5)
         visits = s.ok("rm /tmp/visit; sleep 3; sort /tmp/visits | uniq -c").split()
