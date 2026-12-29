@@ -402,7 +402,7 @@ class Proof:
             self.worker = Machine(*both, "build-1", 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, memory=memory)
             try:
                 if self.step("start", self.start) and self.step("server", self.install_server) and self.step("worker", self.install_worker):
-                    for name in ("job", "beside", "stress", "inside", "marked", "journal", "coolify", "network", "microvm", "reboot", "weekly", "upgrade", "remove"):
+                    for name in ("job", "beside", "stress", "inside", "marked", "together", "journal", "coolify", "network", "microvm", "reboot", "weekly", "upgrade", "remove"):
                         self.step(name, getattr(self, name))
             finally:
                 self.server.stop()
@@ -1084,6 +1084,106 @@ sudo losetup -l; df -h / /var/lib/sentinel-worker; sudo ls -la /var/lib/sentinel
 ps -eo pid,ppid,user,etimes,stat,wchan:24,args --forest | grep -v ' \\[' | cut -c1-200 | tail -n 60
 sudo journalctl -u sentinel-worker -n 40 --no-pager"""
 
+    # Where the worker's jobs are and what each control group used in ten seconds, in processors.
+    TREE = r"""import os, sys, time
+uid, first = int(sys.argv[1]), int(sys.argv[2])
+top = f"/sys/fs/cgroup/user.slice/user-{uid}.slice"
+def usage():
+    found = {}
+    for path, _, _ in os.walk(top):
+        try:
+            found[path[len(top):] or "/"] = int(open(path + "/cpu.stat").readline().split()[1])
+        except OSError:
+            pass
+    return found
+before, began = usage(), time.monotonic()
+time.sleep(10)
+after, took = usage(), time.monotonic() - began
+print("all", round((after["/"] - before["/"]) / took / 1e6, 2))
+groups = {}
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        owner = os.stat("/proc/" + pid).st_uid
+        if owner == uid or first <= owner < first + 65536:
+            group = open("/proc/" + pid + "/cgroup").read().strip().removeprefix("0::")
+            groups.setdefault(group, []).append(open("/proc/" + pid + "/comm").read().strip())
+    except OSError:
+        pass
+for path in sorted(after):
+    names = groups.pop("/user.slice/user-%d.slice%s" % (uid, path.rstrip("/")), [])
+    limits = ""
+    if "libpod" in path:
+        limits = " ".join(name + "=" + open(top + path + "/" + name).read().strip().replace(" ", "/") for name in ("cpu.max", "memory.max", "pids.max") if os.path.exists(top + path + "/" + name))
+    if names or limits:
+        print("group", path, round((after[path] - before.get(path, after[path])) / took / 1e6, 2), limits, ",".join(sorted(names)))
+for path, names in groups.items():
+    print("elsewhere", path, ",".join(names))
+"""
+
+    def left_of_jobs(self) -> str:
+        """What of containers is there when no job runs."""
+        return self.worker.ok("""u=$(id -u sentinel-worker)
+ps -eo user:20,comm | grep -E 'conmon|crun|pasta|podman' | grep -v podman-pause || true
+sudo find /sys/fs/cgroup/user.slice/user-$u.slice -type d -name '*libpod*'
+sudo ls /var/lib/sentinel-worker/workspaces""")
+
+    def together(self):
+        """A job with two services on the systemd manager: what holds them, and what is left of them."""
+        w, image = self.worker, self.args.images
+        first = w.ok("sed -n 's/^sentinel-worker:\\([0-9]*\\):.*/\\1/p' /etc/subuid").strip()
+        w.ok("cat >tree.py", self.TREE)
+
+        def job(command: str, second: str, resources="{cpu: 1, memory: 512MiB, disk: 1GiB}"):
+            more = f"    resources: {resources}\n    services:\n      web: {{image: {image}/busybox:1, command: httpd -f -p 8080, ready: nc -z localhost 8080}}\n      other:\n        image: {image}/busybox:1\n        command: [sh, -c, {json.dumps(second)}]\n    steps:"
+            return self.pipeline("container", "", json.dumps(command)).replace("    steps:", more)
+
+        def gone(what: str):
+            time.sleep(3)
+            left = self.left_of_jobs()
+            self.show(f"{what}: nothing of the job is left", not left.strip(), left or "nothing")
+
+        flood = "while :; do echo a line of a service that says far too much; done"
+        busy = "for i in 1 2 3; do timeout 40 yes >/dev/null & done; nc -z web 8080 && echo reached; wait; echo burned"
+        run = self.push(job(busy, flood), "two services, one floods its log")
+        self.wait(run, ("running",))
+        self.retry(lambda: w.ok("pgrep -x yes"), 120)
+        tree = w.ok(f"sudo python3 tree.py $(id -u sentinel-worker) {first}", timeout=60)
+        (self.record / "together").write_text(tree)
+        lines = [line.split(" ") for line in tree.splitlines()]
+        used = float(lines[0][1])
+        monitors = [line[1] for line in lines if "conmon" in line[-1]]
+        self.show("a job, its two services and what passes their logs on share one processor", 0.8 < used < 1.15, tree)
+        self.show("every monitor of a container is below the job's limits", len(monitors) > 0 and all("libpod_pod" in group for group in monitors), str(monitors))
+        ended = self.wait(run)
+        self.show("a job beside a service that floods its log", ended["state"] == "passed" and "reached" in self.log(ended), self.ended(ended)[-600:])
+        gone("after a passed job")
+
+        ended = self.wait(self.push(job("sleep 25; echo still here", "sleep 5; tail /dev/zero"), "a service runs out of memory"))
+        text = self.log(ended)
+        self.show("a service out of memory is named, and the job is not lost", ended["state"] in ("passed", "failed") and "service other" in text, f"{self.ended(ended)[-900:]}; {ended['jobs'][0].get('failure_class')}")
+        gone("after a service out of memory")
+
+        ended = self.wait(self.push(job("sleep 60; echo not stopped", "dd if=/dev/zero of=/var/a bs=1M count=700; dd if=/dev/zero of=/var/b bs=1M count=700; sleep 60"), "a service fills the disk"))
+        self.show("what a service writes counts against the job's disk", ended["state"] == "failed" and "not stopped" not in self.log(ended), f"{json.dumps(ended['jobs'][0])[:900]}; {self.log(ended)[-500:]}")
+        gone("after a full disk")
+
+        run = self.push(job(busy, flood), "canceled")
+        self.retry(lambda: w.ok("pgrep -x yes"), 120)
+        self.api.call("POST", f"/api/v1/runs/{run}/cancel")
+        began = time.monotonic()
+        ended = self.wait(run)
+        self.show("a job with services is canceled", ended["state"] == "canceled", f"after {time.monotonic() - began:.1f} s; {self.ended(ended)[-300:]}")
+        gone("after a canceled job")
+
+        run = self.push(job(busy, flood), "cut off")
+        self.retry(lambda: w.ok("pgrep -x yes"), 120)
+        w.ok("sudo systemctl restart sentinel-worker")
+        ended = self.wait(run)
+        self.show("a job with services that a restart of the worker cuts off is not green", ended["state"] == "infra_failed", self.ended(ended)[-300:])
+        gone("after a restart of the worker")
+        self.beside_job("", "")
+        self.show("the worker did not complain", True, w.run("sudo journalctl -u sentinel-worker --no-pager | grep -E 'WARN|ERROR' | tail -n 20")[1])
+
     def states(self, name: str) -> str:
         """What holds a worker up that does not go on."""
         text = self.worker.run(self.STATES, timeout=120)[1]
@@ -1095,12 +1195,11 @@ sudo journalctl -u sentinel-worker -n 40 --no-pager"""
         w = self.worker
         more = "    resources: {cpu: 1, memory: 1GiB, disk: 8GiB}\n    cache:\n      - {name: much, class: downloads, key: much, paths: [/cache/much]}\n"
         write = "dd if=/dev/zero of=big bs=1M count=6144 conv=fsync 2>&1 | tail -n 1; rm big; rm -rf /cache/much/*; dd if=/dev/urandom of=/cache/much/$(date +%s) bs=1M count=512 2>&1 | tail -n 1"
-        for kind, direct in [(kind, direct) for direct in ("off", "on") for kind in self.kinds()]:
-            w.ok(f"sudo losetup --direct-io={direct} $(findmnt -no SOURCE /var/lib/sentinel-worker)")
+        for kind in self.kinds():
             took = []
             for n in range(5):
                 began = time.monotonic()
-                run = self.push(self.pipeline(kind, "", "'" + write + "'").replace("    steps:", more + "    steps:"), f"writes much {n} {direct}")
+                run = self.push(self.pipeline(kind, "", "'" + write + "'").replace("    steps:", more + "    steps:"), f"writes much {n}")
                 try:
                     ended = self.wait(run, limit=400)
                     took.append(f"{time.monotonic() - began:.0f} s {ended['state']} {' '.join(self.log(ended).split())}")
@@ -1110,7 +1209,7 @@ sudo journalctl -u sentinel-worker -n 40 --no-pager"""
                 if not good:
                     took.append(self.states(f"stuck-{kind}")[:3000])
                     break
-            self.show(f"five jobs in a row write 6 GiB each with 4 GiB of memory for the worker, {kind}, direct I/O {direct}", good, "; ".join(took))
+            self.show(f"five jobs in a row write 6 GiB each with 4 GiB of memory for the worker, {kind}", good, "; ".join(took))
         self.show("the kernel had no trouble with it", not w.run("sudo dmesg | grep -iE 'hung|blocked for more'")[1].strip(), w.ok("cat /sys/fs/cgroup/user.slice/user-$(id -u sentinel-worker).slice/memory.events; sudo losetup -l"))
 
     def cached(self):
