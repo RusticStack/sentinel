@@ -29,6 +29,9 @@ use crate::{
 pub const MAX_WRITE_REFS: usize = 32;
 /// What every pull request's run has as its ref begins like this.
 pub const PULL_REQUESTS: &str = "refs/pull/*";
+/// Why a run whose code is not the repository's gets neither secrets nor a token.
+pub(crate) const SENT_ALONG: &str = "withheld from a run whose pipeline was sent along with it; start the run without one, \
+    and it takes the file of the commit";
 /// How long a token waits for its next try when GitHub does not answer.
 const RETRY_MS: i64 = 30_000;
 
@@ -153,12 +156,8 @@ fn refusal(
     starter: Option<Option<Principal>>,
     permissions: &[Permission],
 ) -> Result<Option<String>> {
-    if word == Word::Caller {
-        return Ok(Some(
-            "permissions: no token for a pipeline that was sent along with the run; start the run without one, and it \
-             takes the file of the commit"
-                .into(),
-        ));
+    if !word.of_repository() {
+        return Ok(Some(format!("permissions: {SENT_ALONG}")));
     }
     let Some(write) = permissions.iter().find(|p| p.access == Access::Write) else {
         return Ok(None);

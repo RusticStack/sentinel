@@ -899,7 +899,7 @@ impl Resolver {
             Ok(mut refused) => pinned.refused.append(&mut refused),
             Err(outcome) => return Ok(Err(outcome)),
         }
-        match self.pin(binding.repo, specs, delivery, patient)? {
+        match self.pin(binding.repo, specs, patient)? {
             Ok(mut resolved) => {
                 pinned.ready.append(&mut resolved.ready);
                 pinned.refused.append(&mut resolved.refused);
@@ -1143,7 +1143,6 @@ impl Resolver {
         &self,
         repo: sentinel_core::RepoId,
         mut specs: Vec<RunSpec>,
-        delivery: Option<&Delivery>,
         patient: bool,
     ) -> Result<Result<Pinned, Outcome>, StoreError> {
         let mut wanted: Vec<Wanted> = Vec::new();
@@ -1156,7 +1155,7 @@ impl Resolver {
                     continue;
                 }
                 let auth = match &job.spec.registry_auth {
-                    Some(name) => self.registry_auth(repo, &job.name, name, delivery)?,
+                    Some(name) => self.registry_auth(repo, &job.name, name)?,
                     None => None,
                 };
                 let same = wanted
@@ -1220,23 +1219,20 @@ impl Resolver {
         Ok(Ok(pinned))
     }
 
-    /// The credential a job names for its registry, for an event that may use secrets at all.
-    fn registry_auth(
+    /// The credential a job names for its registry. Only for a pipeline that was read from the repository: see
+    /// [`sentinel_store::provenance::Word::of_repository`].
+    pub fn registry_auth(
         &self,
         repo: sentinel_core::RepoId,
         job: &str,
         name: &str,
-        delivery: Option<&Delivery>,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        let (Some(delivery), Some(key)) = (delivery, &self.key) else {
+        let Some(key) = &self.key else {
             return Ok(None);
         };
-        let (id, key) = (delivery.id, Arc::clone(key));
+        let key = Arc::clone(key);
         let (job, name) = (job.to_owned(), name.to_owned());
         self.store.writer().write(move |tx| {
-            if !intake::authenticated(tx, id)? {
-                return Ok(None);
-            }
             sentinel_store::secrets::registry_auth(tx, &key, repo, &job, &name, UnixMillis::now())
         })
     }

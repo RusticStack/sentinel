@@ -1159,15 +1159,6 @@ pub fn records(
     Ok(records)
 }
 
-/// Whether the delivery was authenticated when it came in, which is what lets its runs use secrets.
-pub fn authenticated(conn: &Connection, id: DeliveryId) -> Result<bool> {
-    Ok(conn
-        .prepare_cached("SELECT authentication IN (1, 2) FROM webhook_deliveries WHERE id = ?1")?
-        .query_row([id.as_bytes()], |r| r.get(0))
-        .optional()?
-        .unwrap_or(false))
-}
-
 /// Whether the controller saw the change itself, so that nobody has said who made it.
 pub fn observed(conn: &Connection, id: DeliveryId) -> Result<bool> {
     Ok(conn
