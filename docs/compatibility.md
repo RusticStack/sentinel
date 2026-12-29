@@ -9,7 +9,7 @@ Each has one module with one encoder and one decoder, and states its version fir
 | Format | Module | What a reader does with a version it does not know |
 |---|---|---|
 | Metadata database | `sentinel-store/src/schema.rs`, `migrations/` | Refuses to open it |
-| Worker protocol | `sentinel-protocol/src/negotiate.rs` (versions), `sentinel-link/src/session.rs` (messages), `codec.rs` (encoding) | Refuses the session at the hello |
+| Worker protocol | `sentinel-protocol/src/negotiate.rs` (versions), `sentinel-link/src/session/messages.rs` (messages), `codec.rs` (encoding) | Refuses the session at the hello |
 | Guest agent | `sentinel-protocol/src/agent.rs` | Refuses the microVM |
 | Run spec | `sentinel-pipeline/src/run.rs` | The worker fails the job in preparation, without running it |
 | Attempt summary | `sentinel-protocol/src/summary.rs` | Records the job's result without its details |
