@@ -122,6 +122,7 @@ const RULES: &[Rule] = &[
             "failure_class",
             "skip",
             "usual_ms",
+            "approval",
         ]),
         JOB_STATE,
     ),
@@ -153,7 +154,11 @@ const RULES: &[Rule] = &[
         On::Update(&["median_ms", "passed", "failed"]),
         DAY,
     ),
-    rule("repos", On::Update(&["name", "default_branch"]), REPOSITORY),
+    rule(
+        "repos",
+        On::Update(&["name", "default_branch", "pushed_ref", "pushed_pipelines"]),
+        REPOSITORY,
+    ),
     rule(
         "workers",
         On::Update(&[

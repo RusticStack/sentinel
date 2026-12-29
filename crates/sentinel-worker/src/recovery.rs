@@ -113,7 +113,7 @@ pub fn recover(root: &Path, worker: WorkerId) -> Result<(Recovered, Vec<Leftover
         let mut names = podman::pods_in(worker, &store)?;
         names.extend(podman::names_in(worker, &store)?);
         for name in names {
-            match podman::remove_named(&name, &store) {
+            match podman::remove_named_within(&name, &store, podman::PATIENT_REMOVE_TIMEOUT) {
                 Ok(()) => done.containers_removed += 1,
                 Err(error) => stuck = Some(error),
             }
@@ -204,6 +204,8 @@ fn reap_secret_dir(dir: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -247,10 +249,10 @@ mod tests {
         let outside = temp.path().join("outside");
         fs::create_dir_all(&outside).unwrap();
         symlink(&outside, root.join(SECRET_DELIVERY_DIR)).unwrap();
-        assert!(matches!(
+        assert_matches!(
             reap_secret_directories(&root),
             Err(crate::Error::Preparation(_))
-        ));
+        );
         assert!(outside.is_dir());
     }
 }

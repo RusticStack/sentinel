@@ -1,4 +1,5 @@
 use std::{
+    assert_matches,
     sync::{Arc, Barrier},
     thread,
     time::Duration,
@@ -4172,6 +4173,35 @@ fn secret_bindings_allowlists_and_revocation_are_served_over_http() {
     );
     let given = read("/api/v1/tenants/acme/secret-bindings?repo=app");
     assert_eq!(given["from_organization"], serde_json::json!([]));
+
+    let approval = |of: &str, body: &[u8]| {
+        let path = format!("/api/v1/tenants/acme/secrets/{of}");
+        call_bytes(&d, "PUT", &path, body, &auth, &[])
+    };
+    assert_eq!(listed["secrets"][0]["approval"], "none");
+    for (of, rule) in [
+        ("SHARED/approval", "not_author"),
+        ("OWN/approval?repo=app", "admins"),
+    ] {
+        let (status, changed) = approval(of, format!(r#"{{"approval":"{rule}"}}"#).as_bytes());
+        assert_eq!(
+            (status, &changed["secret"]["approval"]),
+            (200, &rule.into())
+        );
+    }
+    // A token can ask for more, and never for less.
+    let (status, less) = approval("SHARED/approval", br#"{"approval":"admins"}"#);
+    assert_eq!((status, &less["details"]["step_up"]), (403, &true.into()));
+    let listed = read("/api/v1/tenants/acme/secrets");
+    assert_eq!(listed["secrets"][0]["approval"], "not_author");
+    assert_eq!(
+        approval("SHARED/approval", br#"{"approval":"members"}"#).0,
+        400
+    );
+    assert_eq!(
+        approval("NONE/approval", br#"{"approval":"admins"}"#).0,
+        404
+    );
 }
 
 #[test]
@@ -4632,7 +4662,7 @@ fn raw_request(
             Err(_) => break,
         }
     }
-    let text = String::from_utf8_lossy(&answer).into_owned();
+    let text = String::from_utf8_lossy_owned(answer);
     let status = text
         .split_whitespace()
         .nth(1)
@@ -4940,12 +4970,14 @@ fn the_serializers_always_emit_the_fields_the_web_types_mark_optional() {
     assert_eq!(status, 200, "{tenants}");
     let tenants = tenants["tenants"].as_array().unwrap();
     for choice in tenants {
-        assert!(
-            matches!(choice["kind"].as_str(), Some("personal" | "organization")),
+        assert_matches!(
+            choice["kind"].as_str(),
+            Some("personal" | "organization"),
             "TenantChoice.kind: {choice}"
         );
-        assert!(
-            matches!(choice["membership"].as_str(), Some("app" | "github")),
+        assert_matches!(
+            choice["membership"].as_str(),
+            Some("app" | "github"),
             "TenantChoice.membership: {choice}"
         );
         assert!(choice["role"].is_string() && choice["slug"].is_string());
@@ -4965,8 +4997,9 @@ fn the_serializers_always_emit_the_fields_the_web_types_mark_optional() {
     assert!(!rows.is_empty(), "{members}");
     for row in rows {
         let row = row.as_object().unwrap();
-        assert!(
-            matches!(row["source"].as_str(), Some("app" | "github")),
+        assert_matches!(
+            row["source"].as_str(),
+            Some("app" | "github"),
             "Member.source: {row:?}"
         );
         assert!(

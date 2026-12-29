@@ -15,6 +15,7 @@ export function troubleOf(message: string | null | undefined): Trouble | null {
     const set = { detail: null, remedy: "An administrator of the organization sets it. Then run the job again.", secrets: true };
     if (why.startsWith("not set")) return { title: `The secret ${secret} is not set for this job`, ...set };
     if (why === "deleted" || why === "revoked") return { title: `The secret ${secret} was ${why}`, ...set };
+    if (why.startsWith("given only")) return { title: `This job does not get the secret ${secret}`, detail: null, remedy: `It is ${why.replaceAll("`", "")}.`, secrets: true };
     if (why.startsWith("withheld")) return { title: `This run does not get the secret ${secret}`, detail: null, remedy: `It is ${why}.`, secrets: false };
     return { title: `The secret ${secret} cannot be used`, detail: why, remedy: "An administrator of the organization changes it. Then run the job again.", secrets: true };
   }

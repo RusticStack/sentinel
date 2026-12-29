@@ -241,7 +241,7 @@ const fn schema_isolation(isolation: Isolation) -> sentinel_pipeline::schema::Is
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, sync::atomic::AtomicBool};
+    use std::{assert_matches, fs, sync::atomic::AtomicBool};
 
     use sentinel_core::{AttemptId, Fence, JobId, RepoId, RunId, TenantId, WorkerId};
     use sentinel_link::session::JobContext;
@@ -397,8 +397,9 @@ mod tests {
                 &|| false,
             )
             .unwrap_or_else(|e| panic!("commit: {e}"));
-            assert!(
-                matches!(published, sentinel_cache::publish::Published::Sealed { .. }),
+            assert_matches!(
+                published,
+                sentinel_cache::publish::Published::Sealed { .. },
                 "the result must seal: {published:?}"
             );
         }

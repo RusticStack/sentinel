@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Loaded } from "../../src/api/loaded.ts";
 import type { RunSummary } from "../../src/api/types.ts";
-import { noteOf } from "../../src/features/feed/describe.ts";
+import { noteOf, restsOnApproval } from "../../src/features/feed/describe.ts";
 import { byNumber, isMatch, parseRunsFilter, searchOf } from "../../src/features/feed/query.ts";
 import { readRuns } from "../../src/features/feed/read.ts";
 
 const row = (extra: Partial<RunSummary> = {}): RunSummary => ({
   ...{ id: "run_1", number: 1, repository: { tenant: "acme", name: "app" }, sha: "013c6ef7777777777777", ref: "refs/heads/main", head_ref: null, pr: null, subject: "Retry deliveries", author: "Priya Raman" },
-  ...{ created_ms: 1000, queued_ms: 1000, started_ms: 1000, finished_ms: 61_000, usual_ms: null, state: "passed", trigger: "push", pipeline: null, jobs: [], failure: null },
+  ...{ created_ms: 1000, queued_ms: 1000, started_ms: 1000, finished_ms: 61_000, usual_ms: null, state: "passed", trigger: "push", pipeline: null, waits_for_approval: false, jobs: [], failure: null },
   ...extra,
 });
 
@@ -79,6 +79,13 @@ test("a page of several states leaves out what one of its lists has not reached"
   assert.ok(page.ok);
   assert.deepEqual(page.value.runs.map(({ id }) => id), ["run_f1", "run_t1", "run_f2"]);
   assert.equal(page.value.next, "500.run_f2");
+});
+
+test("a run that waits for a person says so, and rests once nothing else goes on", () => {
+  const deploy = ["deploy", "blocked", null, null, null, null] as [string, "blocked", null, null, null, null];
+  const waits = (state: "passed" | "running") => row({ state: "active", waits_for_approval: true, jobs: [["test", state, 0, 1, 2, null], deploy] });
+  assert.equal(noteOf(waits("passed"), undefined), "Waits for approval");
+  assert.deepEqual([restsOnApproval(waits("passed")), restsOnApproval(waits("running")), restsOnApproval(row({ state: "active", jobs: [deploy] }))], [true, false, false]);
 });
 
 test("a run says why it did not pass, and nothing it does not know", () => {

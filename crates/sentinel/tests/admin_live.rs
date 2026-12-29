@@ -280,7 +280,7 @@ fn the_socket_is_the_owners_and_nonsense_on_it_does_no_harm() {
         let _ = stream.shutdown(std::net::Shutdown::Write);
         let mut answer = Vec::new();
         let _ = stream.read_to_end(&mut answer);
-        String::from_utf8_lossy(&answer).into_owned()
+        String::from_utf8_lossy_owned(answer)
     };
     assert_eq!(refused(&[]), "");
     assert!(refused(&[b"not json", b""]).contains("cannot be read"));

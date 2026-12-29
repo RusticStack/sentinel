@@ -19,6 +19,7 @@ use std::{
 use live::{DIGEST, IMAGE, Live, eventually, require_podman};
 use sentinel_core::{AttemptId, JobState, Outcome, UnixMillis};
 use sentinel_link::session::{ArtifactCode, Executor as LinkExecutor, JobContext, Offer, Reporter};
+use sentinel_protocol::negotiate::Capabilities;
 use sentinel_store::dispatch;
 use sentinel_worker::{
     executor::{Executor, Notice},
@@ -46,7 +47,17 @@ for arg in "$@"; do
 done
 if [ "$sub" = run ]; then echo "$line" >> "$dir/creates"; fi
 if [ -e "$dir/copying" ]; then echo "$line" >> "$dir/beside-copy"; fi
+once() { rm "$dir/$1" 2>/dev/null; }
 case "$sub $after" in
+  "run "*)
+    if once fail-run; then REAL "$@"; exit 125; fi ;;
+  "start "*)
+    if once fail-start; then echo "Error: database is locked" >&2; exit 125; fi ;;
+  "exec "*)
+    if once fail-exec; then echo "Error: database is locked" >&2; exit 125; fi
+    if [ -e "$dir/slow-exec" ]; then sleep "$(cat "$dir/slow-exec")"; fi ;;
+  "pod rm")
+    if [ -e "$dir/slow-rm" ]; then sleep "$(cat "$dir/slow-rm")"; fi ;;
   "create "*)
     if [ -e "$dir/slow-copy" ]; then
       touch "$dir/copying"
@@ -54,6 +65,7 @@ case "$sub $after" in
       rm "$dir/copying"
     fi ;;
   "rm "*|rm)
+    if once fail-rm; then exit 125; fi
     if [ -e "$dir/slow-rm" ]; then sleep "$(cat "$dir/slow-rm")"; fi ;;
 esac
 exec REAL "$@"
@@ -574,5 +586,212 @@ fn a_job_waits_for_an_image_that_is_being_prepared_and_says_so() {
     assert_eq!(live.job(jobs[0]).state, JobState::Terminal(Outcome::Passed));
     assert!(live.printed(run, jobs[0], "done"));
     assert!(probe.noticed("RunnerImageReady"));
+    live.stop();
+}
+
+/// The next job waits for the cache, and not for the end of the container that filled it.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_cache_is_there_for_the_next_job_before_the_container_that_filled_it_is_gone() {
+    require_podman();
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let slow = shim().join("slow-rm");
+    let (live, probe) = Live::start(|dir, worker| Probe::start(dir, worker, 0));
+    fs::write(&slow, "25").unwrap();
+    let _fast = std::mem::DropGuard::new((), |()| {
+        let _ = fs::remove_file(&slow);
+    });
+    let job = format!(
+        "{}    cache: [{{ name: deps, class: dependencies, key: one, paths: [/deps] }}]\n",
+        one_job(
+            "      - id: work\n        run: 'cat /deps/mark || { echo it-was-cold; sleep 20; }; echo it-was-warm > /deps/mark'\n"
+        )
+    );
+    let ended = |job| live.job(job).state == JobState::Terminal(Outcome::Passed);
+    let (first_run, first) = live.enqueue(&job);
+    eventually("the first job ended", Duration::from_secs(120), || {
+        ended(first[0])
+    });
+    assert!(live.printed(first_run, first[0], "it-was-cold"));
+    let (run, second) = live.enqueue(&job);
+    eventually("the second job ended", Duration::from_secs(120), || {
+        ended(second[0])
+    });
+    // It waits for a quarter of the first one's 20 s, and the removal takes longer than that.
+    assert!(live.printed(run, second[0], "it-was-warm"));
+    fs::remove_file(&slow).unwrap();
+    eventually("nothing held", Duration::from_secs(90), || {
+        probe.inner.state_is_idle()
+    });
+    live.stop();
+}
+
+fn job_with_service(service: &str, steps: &str) -> String {
+    format!(
+        "{}    services: {{ db: {{ image: {IMAGE}@{DIGEST}, command: sleep 600, {service} }} }}\n",
+        one_job(steps)
+    )
+}
+
+/// Services need a container, and only a worker that states it gets such a job.
+fn live_with_services() -> (Live, Arc<Probe>) {
+    let able = Capabilities::OS_LINUX.union(Capabilities::ISOLATION_CONTAINER);
+    Live::start_with(
+        |dir, worker| Probe::start(dir, worker, 0),
+        5,
+        Capabilities::REQUIRED.union(able),
+        None,
+    )
+}
+
+const ECHO: &str = "      - id: work\n        run: 'echo done'\n";
+
+/// Podman gives up with 125 and these words when others hold its database for too long. No step ran.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_job_whose_service_podman_could_not_start_or_ask_runs_again_by_itself() {
+    require_podman();
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let fail = ["fail-start", "fail-exec"].map(|name| shim().join(name));
+    let (live, probe) = live_with_services();
+    for once in &fail {
+        fs::write(once, "").unwrap();
+    }
+    let (_, jobs) = live.enqueue(&job_with_service("ready: 'true'", ECHO));
+    eventually("the job ended", Duration::from_secs(180), || {
+        matches!(live.job(jobs[0]).state, JobState::Terminal(_))
+    });
+    assert!(!fail.iter().any(|once| once.exists()), "nothing failed");
+    assert_eq!(
+        live.job(jobs[0]).state,
+        JobState::Terminal(Outcome::Passed),
+        "{:?}",
+        live.job(jobs[0]).failure_class
+    );
+    assert_eq!(probe.offers.lock().unwrap().len(), 3);
+    live.stop();
+}
+
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn what_podman_takes_to_ask_a_service_is_not_the_services_time() {
+    require_podman();
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let slow = shim().join("slow-exec");
+    let (live, probe) = live_with_services();
+    fs::write(&slow, "8").unwrap();
+    let _fast = std::mem::DropGuard::new((), |()| {
+        let _ = fs::remove_file(&slow);
+    });
+    let (_, jobs) = live.enqueue(&job_with_service("ready: 'true', timeout: 3s", ECHO));
+    eventually("the job ended", Duration::from_secs(120), || {
+        matches!(live.job(jobs[0]).state, JobState::Terminal(_))
+    });
+    assert_eq!(
+        live.job(jobs[0]).state,
+        JobState::Terminal(Outcome::Passed),
+        "{:?}",
+        live.job(jobs[0]).failure_class
+    );
+    assert_eq!(probe.offers.lock().unwrap().len(), 1);
+    live.stop();
+}
+
+/// Podman made the container and then failed, and so did its removal.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn the_container_of_a_failed_start_goes_although_its_first_removal_failed() {
+    require_podman();
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = shim();
+    let (fail_run, fail_rm) = (dir.join("fail-run"), dir.join("fail-rm"));
+    let (live, probe) = Live::start(|dir, worker| Probe::start(dir, worker, 0));
+    fs::write(&fail_run, "").unwrap();
+    fs::write(&fail_rm, "").unwrap();
+    let (_, jobs) = live.enqueue(&one_job(ECHO));
+    eventually("the job ended", Duration::from_secs(120), || {
+        live.job(jobs[0]).state == JobState::Terminal(Outcome::Passed)
+    });
+    assert!(!fail_run.exists() && !fail_rm.exists());
+    assert_eq!(probe.offers.lock().unwrap().len(), 2);
+    eventually("the containers are gone", Duration::from_secs(90), || {
+        podman::owned(live.worker).unwrap().is_empty()
+    });
+    live.stop();
+}
+
+/// A removal that takes longer than ten seconds is a slow one, not a failed one: the worker would start over with a pause.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_starting_worker_is_patient_with_the_removal_of_what_was_left() {
+    require_podman();
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let slow = shim().join("slow-rm");
+    let temp = tempfile::tempdir().unwrap();
+    let (root, worker, attempt) = (
+        temp.path(),
+        sentinel_core::WorkerId::new(),
+        AttemptId::new(),
+    );
+    let workspace = root.join("workspaces").join(attempt.to_string());
+    fs::create_dir_all(&workspace).unwrap();
+    let left = podman::Container::start(
+        root,
+        worker,
+        attempt,
+        &format!("{IMAGE}@{DIGEST}"),
+        podman::Limits {
+            cpu_millis: 1_000,
+            memory_bytes: 128 << 20,
+            pids: 64,
+            disk_bytes: 1 << 30,
+            lifetime_secs: 600,
+        },
+        &workspace,
+        &[],
+        &podman::Store::Shared,
+        podman::Network::None,
+    )
+    .unwrap();
+    std::mem::forget(left);
+    fs::write(&slow, "14").unwrap();
+    let _fast = std::mem::DropGuard::new((), |()| {
+        let _ = fs::remove_file(&slow);
+    });
+    let recovered = sentinel_worker::recovery::recover(root, worker);
+    assert!(podman::owned(worker).unwrap().is_empty());
+    assert_eq!(recovered.unwrap().0.containers_removed, 1);
+}
+
+/// The services share nothing with the job that a cache is made from.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_slow_removal_of_the_services_does_not_hold_back_the_caches() {
+    require_podman();
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let slow = shim().join("slow-rm");
+    let (live, probe) = live_with_services();
+    fs::write(&slow, "20").unwrap();
+    let _fast = std::mem::DropGuard::new((), |()| {
+        let _ = fs::remove_file(&slow);
+    });
+    let (_, jobs) = live.enqueue(&format!(
+        "{}    cache: [{{ name: deps, class: dependencies, key: one, paths: [/deps] }}]\n",
+        job_with_service(
+            "ready: 'true'",
+            "      - id: work\n        run: 'echo made > /deps/mark'\n"
+        )
+    ));
+    eventually("the job ended", Duration::from_secs(120), || {
+        live.job(jobs[0]).state == JobState::Terminal(Outcome::Passed)
+    });
+    eventually("the cache is stored", Duration::from_secs(90), || {
+        probe.noticed("Sealed")
+    });
+    assert!(
+        !podman::owned(live.worker).unwrap().is_empty(),
+        "the services were removed first"
+    );
+    fs::remove_file(&slow).unwrap();
     live.stop();
 }

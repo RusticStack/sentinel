@@ -29,6 +29,8 @@ pub mod prefetch;
 #[cfg(target_os = "linux")]
 mod process;
 #[cfg(target_os = "linux")]
+mod pull_error;
+#[cfg(target_os = "linux")]
 pub mod quota;
 /// A step's output callback: the log path and tests take it.
 #[cfg(target_os = "linux")]
@@ -71,6 +73,8 @@ pub enum Error {
     Runtime(String),
     Timeout(&'static str),
     Workspace(String),
+    /// A start failed, and what it had made could not be removed either.
+    Unremoved(String),
     Io(std::io::Error),
 }
 
@@ -82,6 +86,7 @@ impl fmt::Display for Error {
             Self::Runtime(what) => write!(f, "runtime: {what}"),
             Self::Timeout(what) => write!(f, "{what} exceeded its deadline"),
             Self::Workspace(what) => write!(f, "workspace: {what}"),
+            Self::Unremoved(what) => f.write_str(what),
             Self::Io(e) => write!(f, "io: {e}"),
         }
     }
@@ -92,7 +97,8 @@ impl Drop for Error {
             Self::Repository(text)
             | Self::Preparation(text)
             | Self::Runtime(text)
-            | Self::Workspace(text) => text,
+            | Self::Workspace(text)
+            | Self::Unremoved(text) => text,
             Self::Timeout(_) | Self::Io(_) => return,
         };
         let mut bytes = std::mem::take(text).into_bytes();

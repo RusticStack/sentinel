@@ -128,7 +128,7 @@ pub(crate) fn read(state: &State, request: &Request, attempt: &str) -> Route {
                 Err(
                     GitError::Missing
                     | GitError::Remote {
-                        cause: Cause::RefMissing | Cause::ObjectMissing,
+                        cause: Cause::RefMissing | Cause::ObjectMissing | Cause::Unadvertised,
                         ..
                     },
                 ) => None,

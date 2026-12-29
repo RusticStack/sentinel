@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use sentinel_auth::{oauth::pkce, secret::Secret};
 use sentinel_core::{
     RepoId, TenantId, UnixMillis, UserId,
@@ -153,10 +155,10 @@ fn consent_offers_the_accounts_active_memberships() {
             .unwrap(),
         i.repo
     );
-    assert!(matches!(
+    assert_matches!(
         store.read(|c| code::repo_named(c, whole(i.dev), i.tenant, "missing")),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 /// Lookups must not reveal whether a repository name exists to an account that cannot see it.
@@ -165,8 +167,8 @@ fn consent_repository_lookup_hides_what_the_account_cannot_see() {
     let (_dir, store, i) = fixture();
     let foreign_existing = store.read(|c| code::repo_named(c, whole(i.dev), i.other, "app"));
     let foreign_missing = store.read(|c| code::repo_named(c, whole(i.dev), i.other, "missing"));
-    assert!(matches!(foreign_existing, Err(Error::NotFound)));
-    assert!(matches!(foreign_missing, Err(Error::NotFound)));
+    assert_matches!(foreign_existing, Err(Error::NotFound));
+    assert_matches!(foreign_missing, Err(Error::NotFound));
     let hidden = RepoId::new();
     store
         .writer()
@@ -175,10 +177,10 @@ fn consent_repository_lookup_hides_what_the_account_cannot_see() {
             auth::create_repo(tx, root, i.tenant, hidden, "private", NOW)
         })
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         store.read(|c| code::repo_named(c, whole(i.dev), i.tenant, "private")),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 #[test]
@@ -227,14 +229,14 @@ fn a_code_expires_after_its_lifetime_and_is_spent_by_the_attempt() {
     let (_dir, store, i) = fixture();
     let (verifier, challenge) = pair();
     let code = code::approve(&store, &approval(i.dev, Scopes::RUNS_READ, &challenge), NOW).unwrap();
-    assert!(matches!(
+    assert_matches!(
         exchange(&store, &code, &verifier, at(oauth::CODE_LIFETIME_MS)),
         Err(CodeError::Invalid)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         exchange(&store, &code, &verifier, at(1)),
         Err(CodeError::Replay)
-    ));
+    );
     assert_eq!(last_audit(&store).event, Event::OAuthCodeReplay);
     assert!(
         store
@@ -245,10 +247,10 @@ fn a_code_expires_after_its_lifetime_and_is_spent_by_the_attempt() {
 
     let code = code::approve(&store, &approval(i.dev, Scopes::RUNS_READ, &challenge), NOW).unwrap();
     assert!(exchange(&store, &code, &verifier, at(oauth::CODE_LIFETIME_MS - 1)).is_ok());
-    assert!(matches!(
+    assert_matches!(
         exchange(&store, &Secret::generate(), &verifier, NOW),
         Err(CodeError::Invalid)
-    ));
+    );
 }
 
 #[test]
@@ -262,18 +264,18 @@ fn a_replayed_code_revokes_its_grant_and_is_audited() {
     )
     .unwrap();
     let minted = exchange(&store, &code, &verifier, at(1)).unwrap();
-    assert!(matches!(
+    assert_matches!(
         exchange(&store, &code, &verifier, at(2)),
         Err(CodeError::Replay)
-    ));
+    );
     assert!(record(&store, i.dev, minted.grant).revoked);
     let audit = last_audit(&store);
     assert_eq!(audit.event, Event::OAuthCodeReplay);
     assert_eq!(audit.subject, Some(i.dev));
-    assert!(matches!(
+    assert_matches!(
         store.read(|c| oauth::authenticate_access(c, &minted.access, Audience::Api, at(3))),
         Err(Error::NotFound)
-    ));
+    );
     assert!(oauth::refresh(&store, CLI_CLIENT_ID, &minted.refresh, None, None, at(3)).is_err());
 }
 
@@ -334,15 +336,14 @@ fn a_wrong_verifier_redirect_or_client_is_invalid_and_spends_the_code() {
     for (what, attempt) in attempts {
         let code =
             code::approve(&store, &approval(i.dev, Scopes::RUNS_READ, &challenge), NOW).unwrap();
-        assert!(
-            matches!(attempt(&store, &code, &verifier), Err(CodeError::Invalid)),
+        assert_matches!(
+            attempt(&store, &code, &verifier),
+            Err(CodeError::Invalid),
             "{what}"
         );
-        assert!(
-            matches!(
-                exchange(&store, &code, &verifier, NOW),
-                Err(CodeError::Replay)
-            ),
+        assert_matches!(
+            exchange(&store, &code, &verifier, NOW),
+            Err(CodeError::Replay),
             "{what}: the code must be spent"
         );
     }
@@ -461,11 +462,9 @@ fn approval_only_narrows_what_the_account_and_client_may_hold() {
     let mut request = approval(i.root, widest, &challenge);
     for scopes in [widest, Scopes::TENANT_ADMIN, Scopes::PLATFORM_ADMIN] {
         request.scopes = scopes;
-        assert!(
-            matches!(
-                code::approve(&store, &request, NOW),
-                Err(Error::StepUpRequired)
-            ),
+        assert_matches!(
+            code::approve(&store, &request, NOW),
+            Err(Error::StepUpRequired),
             "a session that has not stepped up grants no administration"
         );
     }
@@ -508,36 +507,36 @@ fn pending_and_suspended_accounts_cannot_approve_or_redeem() {
         Admission::Pending(user) => user,
         other => panic!("{other:?}"),
     };
-    assert!(matches!(
+    assert_matches!(
         code::approve(
             &store,
             &approval(pending, Scopes::RUNS_READ, &challenge),
             NOW
         ),
         Err(Error::Forbidden)
-    ));
+    );
 
     let code = code::approve(&store, &approval(i.dev, Scopes::RUNS_READ, &challenge), NOW).unwrap();
     store
         .writer()
         .write(move |tx| local_auth::set_active(tx, privileged(i), i.dev, false, at(1)))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         code::approve(
             &store,
             &approval(i.dev, Scopes::RUNS_READ, &challenge),
             at(2)
         ),
         Err(Error::Forbidden)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         exchange(&store, &code, &verifier, at(2)),
         Err(CodeError::Invalid)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         exchange(&store, &code, &verifier, at(3)),
         Err(CodeError::Replay)
-    ));
+    );
     assert!(
         store
             .read(|c| oauth::grants(c, Authority::HostLocal, i.dev, 100))

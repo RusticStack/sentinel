@@ -803,7 +803,7 @@ fn a_refused_fork_pull_request_publishes_a_completed_check() {
     let check = api.wait_for_check();
     assert_eq!(check["body"]["name"], "sentinel / ci");
     assert_eq!(check["body"]["status"], "completed");
-    assert_eq!(check["body"]["conclusion"], "neutral");
+    assert_eq!(check["body"]["conclusion"], "action_required");
     assert_eq!(check["body"]["head_sha"], "c".repeat(40));
     assert!(
         check["body"]["output"]["summary"]

@@ -139,7 +139,32 @@ pub fn invite(
     invite_to(tx, authority, terms, None, now)
 }
 
-const EMAIL_INVITES_PER_HOUR: i64 = 50;
+pub const EMAIL_INVITES_PER_HOUR: i64 = 50;
+const EMAIL_INVITES_WINDOW_MS: i64 = 60 * 60 * 1000;
+
+/// When an organization that has sent as many invitations as it may in an hour can send the next one.
+pub fn next_email_invite(
+    conn: &Connection,
+    tenant: TenantId,
+    now: UnixMillis,
+) -> Result<Option<UnixMillis>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT created_ms FROM invitations
+             WHERE tenant_id = ?1 AND email IS NOT NULL AND created_ms > ?2
+             ORDER BY created_ms DESC LIMIT 1 OFFSET ?3",
+        )?
+        .query_row(
+            params![
+                tenant.as_bytes(),
+                now.0 - EMAIL_INVITES_WINDOW_MS,
+                EMAIL_INVITES_PER_HOUR - 1
+            ],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .map(|created| UnixMillis(created + EMAIL_INVITES_WINDOW_MS)))
+}
 
 pub fn invite_by_email(
     tx: &Transaction<'_>,
@@ -338,15 +363,7 @@ fn invite_to(
         if tenant_is_github_backed(tx, tenant)? {
             return Err(Error::InvalidInput("organization backed by GitHub"));
         }
-        let recent: i64 = tx
-            .prepare_cached(
-                "SELECT COUNT(*) FROM invitations
-                 WHERE tenant_id = ?1 AND email IS NOT NULL AND created_ms > ?2",
-            )?
-            .query_row(params![tenant.as_bytes(), now.0 - 60 * 60 * 1000], |r| {
-                r.get(0)
-            })?;
-        if recent >= EMAIL_INVITES_PER_HOUR {
+        if next_email_invite(tx, tenant, now)?.is_some() {
             return Err(Error::Overloaded);
         }
     }

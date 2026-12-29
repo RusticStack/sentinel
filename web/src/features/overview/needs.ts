@@ -1,18 +1,18 @@
 import type { Care, Work } from "@/api/aggregate.ts";
 import type { Loaded } from "@/api/loaded.ts";
 import type { Cause } from "@/components/shell/changes";
-import type { Place, RepositorySummary, RunSummary, Unstarted } from "@/api/types.ts";
+import type { Approvals, Place, RepositorySummary, RunSummary, Unstarted } from "@/api/types.ts";
 import type { QueuedJob } from "@/api/work.ts";
 import { isStuck } from "../queue/stuck.ts";
 import { differs } from "../runs/compare.ts";
 import { branchOf, placeOf } from "../runs/names.ts";
 import { type Machine, merge, standingOf } from "../workers/machines.ts";
 import { capital, inWords } from "../../lib/in-words.ts";
-import { isFailure } from "../../lib/states.ts";
+import { isFailure, judgedBranch } from "../../lib/states.ts";
 
 /** What the page reads again when something of a topic changed. */
 export const PARTS: Record<Cause, (keyof Work)[]> = {
-  runs: ["active", "pending", "failed", "mine", "day"],
+  runs: ["active", "pending", "failed", "mine", "approvals", "day"],
   queue: ["queue"],
   workers: ["workers"],
   repositories: ["repositories"],
@@ -22,7 +22,8 @@ export const PARTS: Record<Cause, (keyof Work)[]> = {
 export const CAUSES = Object.keys(PARTS) as Cause[];
 
 export type Need =
-  | { kind: "failed"; key: string; /** Null when only the state of its branch is known. */ run: RunSummary | null; repository: Place; branch: string | null; state: string; own: boolean }
+  | { kind: "approval"; key: string; of: Approvals["approvals"][number] }
+  | { kind: "failed"; key: string; /** Null when only the state of its branch is known. */ run: RunSummary | null; repository: Place; branch: string | null; state: string; /** Of the run that decides, with how it began. */ by: RepositorySummary["by"]; own: boolean }
   | { kind: "stuck"; key: string; run: string; /** Null when the run is not among those in hand. */ known: RunSummary | null; jobs: { name: string; text: string }[]; age_ms: number }
   | { kind: "offline"; key: string; machines: Machine[] }
   | { kind: "outdated"; key: string; count: number }
@@ -38,13 +39,13 @@ const pagesOf = (pages: (Loaded<{ runs: RunSummary[] }> | undefined)[]) => pages
 
 /** What somebody has to do something about, the most pressing first. */
 export function needsOf(work: Work): Need[] {
-  const needs: Need[] = [];
+  const needs: Need[] = (valueOf(work.approvals)?.approvals ?? []).map((of) => ({ kind: "approval", key: `approval ${of.job.id}`, of }));
   const mine = pagesOf([work.mine]);
   const failed = pagesOf(work.failed ?? []).sort((a, b) => b.created_ms - a.created_ms);
   const under = pagesOf([work.active, work.pending]);
   const line = (run: RunSummary) => `${placeOf(run)} ${run.pr ?? branchOf(run)} ${run.pipeline}`;
   const add = (run: RunSummary, own: boolean) => {
-    if (!needs.some(({ key }) => key === run.id)) needs.push({ kind: "failed", key: run.id, run, repository: run.repository, branch: branchOf(run), state: run.state, own });
+    if (!needs.some(({ key }) => key === run.id)) needs.push({ kind: "failed", key: run.id, run, repository: run.repository, branch: branchOf(run), state: run.state, by: null, own });
   };
 
   // Of each of the reader's branches only the newest run counts, and one that goes on has no verdict yet.
@@ -53,11 +54,12 @@ export function needsOf(work: Work): Need[] {
   for (const [is, run] of newest) if (isFailure(run.state) && !under.some((each) => line(each) === is)) add(run, true);
 
   const repositories = valueOf(work.repositories)?.repositories ?? [];
-  for (const { id, repository, branch, state } of repositories) {
+  for (const of of repositories) {
+    const { id, repository, state, by } = of;
     if (!state || !isFailure(state)) continue;
-    const run = [...failed, ...mine].find((each) => placeOf(each) === `${repository.tenant}/${repository.name}` && each.pr === null && (branch === null || branchOf(each) === branch));
+    const run = [...failed, ...mine].find((each) => each.id === by?.run);
     if (run) add(run, false);
-    else needs.push({ kind: "failed", key: id, run: null, repository, branch, state, own: false });
+    else needs.push({ kind: "failed", key: id, run: null, repository, branch: judgedBranch(of), state, by, own: false });
   }
 
   for (const of of repositories) if (of.unstarted) needs.push({ kind: "unstarted", key: `unstarted ${of.id}`, of, came: of.unstarted });
@@ -100,7 +102,7 @@ export function firstOf(needs: Need[], most: number): Need[] {
   return needs.filter((need) => firsts.includes(need) || rest.includes(need));
 }
 
-/** Failing default branches behind the last one in hand. Those that fail come first, so none is behind one that does not. */
+/** Failing repositories behind the last one in hand. Those that fail come first, so none is behind one that does not. */
 export function unseenOf(work: Work): number {
   const { repositories = [], standing } = valueOf(work.repositories) ?? {};
   return Math.max(0, (standing?.failing ?? 0) - repositories.filter(({ state }) => state && isFailure(state)).length);
@@ -111,14 +113,16 @@ export function sentenceOf(needs: Need[], running: { count: number; more: boolea
   const failed = needs.filter(({ kind }) => kind === "failed").length + unseen;
   const stuck = needs.filter((need) => need.kind === "stuck");
   const waiting = stuck.reduce((sum, { jobs }) => sum + jobs.length, 0);
+  const asking = needs.filter(({ kind }) => kind === "approval").length;
   const [came, tried] = [false, true].map((again) => needs.filter((need) => need.kind === "unstarted" && (need.came.next_attempt_ms !== null) === again).length) as [number, number];
-  const others = needs.length + unseen - failed - stuck.length - came - tried;
+  const others = needs.length + unseen - failed - stuck.length - came - tried - asking;
   const said = [
+    asking && `${inWords(asking)} ${asking === 1 ? "job waits" : "jobs wait"} for your approval`,
     failed && `${inWords(failed)} ${failed === 1 ? "run" : "runs"} failed`,
     waiting && `${inWords(waiting)} ${waiting === 1 ? "job has" : "jobs have"} nowhere to run`,
     came && `${inWords(came)} ${came === 1 ? "push" : "pushes"} started no run`,
     tried && `${inWords(tried)} ${tried === 1 ? "push waits" : "pushes wait"} to be tried again`,
-    !failed && !waiting && !came && !tried && others && `${inWords(others)} ${others === 1 ? "thing needs" : "things need"} a look`,
+    !asking && !failed && !waiting && !came && !tried && others && `${inWords(others)} ${others === 1 ? "thing needs" : "things need"} a look`,
   ].filter((part) => typeof part === "string");
   if (unread) said.push("not everything could be read");
   else if (!said.length) said.push("nothing needs you");

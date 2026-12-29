@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{assert_matches, sync::Arc};
 
 use sentinel_auth::sealed::{Key, key_id};
 use sentinel_core::{
@@ -134,40 +134,40 @@ fn a_delegated_writer_stays_inside_its_repository_and_narrowing() {
     let s = scoped();
     let writer = principal(s.writer, P::WRITE_SECRETS);
     assert!(put_as(&s, writer, Scope::Repo(s.repo_a), "A_TOKEN").is_ok());
-    assert!(matches!(
+    assert_matches!(
         put_as(&s, writer, Scope::Repo(s.repo_b), "B_TOKEN"),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         put_as(&s, writer, Scope::Tenant(s.tenant), "T_TOKEN"),
         Err(Error::NotFound)
-    ));
+    );
     let admin = principal(s.admin, P::ALL);
     put_as(&s, admin, Scope::Tenant(s.tenant), "T_TOKEN").unwrap();
     let (tenant, repo_a, repo_b) = (s.tenant, s.repo_a, s.repo_b);
-    assert!(matches!(
+    assert_matches!(
         s.store
             .writer()
             .write(move |tx| secrets::allow_repo(tx, writer, tenant, "T_TOKEN", repo_a, true, NOW)),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         s.store.writer().write(move |tx| secrets::bind_named(
             tx, writer, repo_b, "", "", "A_TOKEN", false, false, NOW
         )),
         Err(Error::NotFound)
-    ));
+    );
 
     let narrowed = Principal::new(s.admin, P::ALL, Some(s.tenant), Some(s.repo_a));
     assert!(put_as(&s, narrowed, Scope::Repo(s.repo_a), "N_TOKEN").is_ok());
-    assert!(matches!(
+    assert_matches!(
         put_as(&s, narrowed, Scope::Repo(s.repo_b), "N_TOKEN"),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         put_as(&s, narrowed, Scope::Tenant(s.tenant), "N2_TOKEN"),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 #[test]
@@ -178,12 +178,12 @@ fn bindings_allowlists_and_revocations_are_idempotent_by_name() {
     put_as(&s, writer, Scope::Repo(s.repo_a), "REPO_TOKEN").unwrap();
     put_as(&s, admin, Scope::Tenant(s.tenant), "SHARED").unwrap();
     let (tenant, repo_a) = (s.tenant, s.repo_a);
-    assert!(matches!(
+    assert_matches!(
         s.store.writer().write(move |tx| secrets::bind_named(
             tx, writer, repo_a, "build", "", "SHARED", true, false, NOW
         )),
         Err(Error::NotFound)
-    ));
+    );
     for _ in 0..2 {
         s.store
             .writer()
@@ -242,7 +242,7 @@ fn bindings_allowlists_and_revocations_are_idempotent_by_name() {
             })
             .unwrap();
     }
-    assert!(matches!(
+    assert_matches!(
         s.store.writer().write(move |tx| secrets::revoke_version(
             tx,
             writer,
@@ -252,7 +252,7 @@ fn bindings_allowlists_and_revocations_are_idempotent_by_name() {
             NOW
         )),
         Err(Error::NotFound)
-    ));
+    );
     let actions: Vec<String> = s
         .store
         .read(|c| {
@@ -344,10 +344,10 @@ fn a_reused_idempotency_key_is_a_mismatch_not_a_conflict() {
         s.store.writer().write(save(1)).unwrap(),
         Some(b"{}".to_vec())
     );
-    assert!(matches!(
+    assert_matches!(
         s.store.writer().write(save(2)),
         Err(Error::IdempotencyMismatch)
-    ));
+    );
 }
 
 #[test]
@@ -585,20 +585,20 @@ fn a_deleted_name_is_set_again_with_the_next_version_and_no_old_access() {
             b"new value",
         )
     };
-    assert!(matches!(set(1), Err(Error::Conflict)));
+    assert_matches!(set(1), Err(Error::Conflict));
     let again = set(0).unwrap();
     assert_eq!((again.version, again.active), (2, true));
-    assert!(matches!(set(0), Err(Error::Conflict)));
+    assert_matches!(set(0), Err(Error::Conflict));
     let allowed = s
         .store
         .read(|c| secrets::list_allowed(c, admin, tenant, "TOKEN", None, 10))
         .unwrap();
     assert!(allowed.is_empty());
-    assert!(matches!(
+    assert_matches!(
         s.store
             .read(|c| secrets::resolve(c, repo, "build", "test", "TOKEN")),
         Err(Error::NotFound)
-    ));
+    );
     s.store
         .writer()
         .write(move |tx| {
@@ -611,6 +611,92 @@ fn a_deleted_name_is_set_again_with_the_next_version_and_no_old_access() {
         .read(|c| secrets::resolve(c, repo, "build", "test", "TOKEN"))
         .unwrap();
     assert_eq!(resolved.version, 2);
+}
+
+#[test]
+fn who_must_approve_is_kept_by_the_secret_and_only_an_administrator_asks_for_less() {
+    use secrets::Guard;
+    let s = scoped();
+    let admin = principal(s.admin, P::ALL);
+    let writer = principal(s.writer, P::WRITE_SECRETS);
+    let own = Scope::Repo(s.repo_a);
+    let with = |authority: Authority, guard: Guard| {
+        s.store
+            .writer()
+            .write(move |tx| secrets::require_approval(tx, &authority, own, "OWN", guard, NOW))
+            .map(|meta| meta.guard)
+    };
+    let ask = |principal: Principal, guard: Guard| {
+        let stepped_up = true;
+        with(
+            Authority::Credential {
+                principal,
+                stepped_up,
+            },
+            guard,
+        )
+    };
+    assert!(matches!(ask(writer, Guard::Admins), Err(Error::NotFound)));
+    put_as(&s, writer, own, "OWN").unwrap();
+    for guard in [Guard::Admins, Guard::NotAuthor, Guard::NotAuthor] {
+        assert_eq!(ask(writer, guard).unwrap(), guard);
+    }
+    for less in [Guard::Admins, Guard::None] {
+        assert!(matches!(ask(writer, less), Err(Error::Forbidden)));
+    }
+    let put = |expected| {
+        put_with(
+            &s.store,
+            s.key.clone(),
+            writer,
+            own,
+            "OWN",
+            expected,
+            b"next",
+        )
+        .unwrap()
+    };
+    assert_eq!(put(1).guard, Guard::NotAuthor, "a new value keeps the rule");
+    for less in [Guard::Admins, Guard::None] {
+        assert_matches!(
+            with(Authority::credential(admin), less),
+            Err(Error::StepUpRequired)
+        );
+    }
+    assert_eq!(ask(admin, Guard::None).unwrap(), Guard::None);
+    let more = with(Authority::credential(writer), Guard::Admins);
+    assert_eq!(more.unwrap(), Guard::Admins);
+    s.store
+        .writer()
+        .write(move |tx| secrets::delete(tx, writer, own, "OWN", 2, NOW))
+        .unwrap();
+    assert!(matches!(ask(admin, Guard::None), Err(Error::NotFound)));
+    assert_eq!(put(0).guard, Guard::None, "it is another secret");
+    let said = s
+        .store
+        .read(|c| secrets::describe(c, admin, own, "OWN"))
+        .unwrap();
+    assert_eq!(said.guard, Guard::None);
+    let actions: Vec<String> = s
+        .store
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT action FROM secret_audit WHERE action LIKE 'approval-%' ORDER BY seq",
+            )?;
+            Ok(stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?)
+        })
+        .unwrap();
+    assert_eq!(
+        actions,
+        [
+            "approval-admins",
+            "approval-not-author",
+            "approval-none",
+            "approval-admins"
+        ]
+    );
 }
 
 #[test]
@@ -658,7 +744,7 @@ fn a_secret_for_all_repositories_reaches_those_added_later_and_no_other_organiza
     assert!(gets(repo_a).is_err());
     let narrowed = Principal::new(s.admin, P::ALL, Some(tenant), Some(repo_a));
     for who in [writer, narrowed] {
-        assert!(matches!(reach(who, true, false), Err(Error::NotFound)));
+        assert_matches!(reach(who, true, false), Err(Error::NotFound));
     }
     allow(true).unwrap();
     bind(true, false).unwrap();
@@ -690,7 +776,7 @@ fn a_secret_for_all_repositories_reaches_those_added_later_and_no_other_organiza
         assert_eq!(gets(repo).unwrap(), Scope::Tenant(tenant));
         assert_eq!(given(repo), ["SHARED"]);
     }
-    assert!(matches!(gets(elsewhere), Err(Error::NotFound)));
+    assert_matches!(gets(elsewhere), Err(Error::NotFound));
     let theirs = principal(s.writer, P::ALL);
     assert!(
         s.store
@@ -705,9 +791,9 @@ fn a_secret_for_all_repositories_reaches_those_added_later_and_no_other_organiza
     );
     // It has no list of repositories, and a binding to one job would look as if the others did not get it.
     for allowed in [true, false] {
-        assert!(matches!(allow(allowed), Err(Error::Conflict)));
+        assert_matches!(allow(allowed), Err(Error::Conflict));
     }
-    assert!(matches!(bind(true, false), Err(Error::Conflict)));
+    assert_matches!(bind(true, false), Err(Error::Conflict));
 
     // A repository's own secret of the name is never replaced by it, whether or not a job gets that one.
     put_as(&s, writer, Scope::Repo(repo_a), "SHARED").unwrap();

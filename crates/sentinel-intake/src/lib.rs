@@ -1,4 +1,5 @@
 //! Requests are acknowledged only after the delivery commits; no pipeline runs on the request path.
+mod head;
 pub mod images;
 pub mod ingest;
 pub mod lane;

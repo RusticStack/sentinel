@@ -26,7 +26,7 @@ pub(crate) fn median(lengths: &mut [i64]) -> Option<i64> {
 }
 
 pub(crate) const COMPARED_SQL: &str =
-    "SELECT id, finished_ms - created_ms FROM runs INDEXED BY runs_usual
+    "SELECT id, CASE held WHEN 0 THEN finished_ms - created_ms END FROM runs INDEXED BY runs_usual
     WHERE tenant_id = ?1 AND repo_id = ?2 AND trigger = ?3 AND pipeline IS ?4
       AND state IN (16, 18) AND rerun_ms IS NULL AND reuse_fresh = 0
     ORDER BY finished_ms DESC LIMIT ?5";
@@ -46,16 +46,19 @@ pub(crate) fn fix(tx: &Transaction<'_>, run: RunId, trigger: &str) -> Result<()>
     let mut stmt = tx.prepare_cached(COMPARED_SQL)?;
     let mut rows = stmt.query(params![tenant, repo, trigger, pipeline, SAMPLES as i64])?;
     while let Some(row) = rows.next()? {
+        // Of a run that waited for a person the jobs still say how long they take.
+        runs.push(row.get(0)?);
         if let Some(length) = row.get::<_, Option<i64>>(1)? {
-            runs.push(row.get(0)?);
             lengths.push(length.max(0));
         }
     }
-    let Some(usual) = median(&mut lengths) else {
+    if runs.len() < ENOUGH {
         return Ok(());
-    };
-    tx.prepare_cached("UPDATE runs SET usual_ms = ?2 WHERE id = ?1")?
-        .execute(params![run.as_bytes(), usual])?;
+    }
+    if let Some(usual) = median(&mut lengths) {
+        tx.prepare_cached("UPDATE runs SET usual_ms = ?2 WHERE id = ?1 AND held = 0")?
+            .execute(params![run.as_bytes(), usual])?;
+    }
 
     let mut names = tx.prepare_cached("SELECT id, name FROM jobs WHERE run_id = ?1")?;
     let mut jobs: HashMap<String, ([u8; 16], Vec<i64>)> = names

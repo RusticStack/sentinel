@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{assert_matches, collections::HashSet};
 
 use sentinel_auth::{oauth as forms, secret::Secret};
 use sentinel_core::{
@@ -133,10 +133,7 @@ fn user_codes_are_unique_canonical_and_in_the_alphabet() {
 fn an_approved_request_redeems_exactly_once() {
     let (_dir, store, i) = fixture();
     let start = begin(&store, Scopes::CLI_DEFAULT, NOW);
-    assert!(matches!(
-        poll(&store, &start.device, at(1)),
-        Ok(Poll::Pending)
-    ));
+    assert_matches!(poll(&store, &start.device, at(1)), Ok(Poll::Pending));
     let view = store
         .read(|c| device::view(c, &start.user_code, at(2)))
         .unwrap();
@@ -146,14 +143,14 @@ fn an_approved_request_redeems_exactly_once() {
 
     let narrowed = Scopes::RUNS_READ.union(Scopes::LOGS_READ);
     decide(&store, &start.user_code, i.dev, approve(narrowed), at(3)).unwrap();
-    assert!(matches!(
+    assert_matches!(
         store.read(|c| device::view(c, &start.user_code, at(4))),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         decide(&store, &start.user_code, i.dev, Decision::Deny, at(4)),
         Err(Error::NotFound)
-    ));
+    );
 
     let Ok(Poll::Issued(minted)) = poll(&store, &start.device, at(5)) else {
         panic!("approved request did not issue");
@@ -171,10 +168,7 @@ fn an_approved_request_redeems_exactly_once() {
     assert_eq!(grants[0].kind, GrantKind::Device);
     assert_eq!(grants[0].expires, at(5 + oauth::LOGIN_GRANT_MS));
 
-    assert!(matches!(
-        poll(&store, &start.device, at(7)),
-        Err(Error::NotFound)
-    ));
+    assert_matches!(poll(&store, &start.device, at(7)), Err(Error::NotFound));
     assert_eq!(
         store
             .read(|c| oauth::grants(c, Authority::HostLocal, i.dev, 10))
@@ -192,19 +186,19 @@ fn an_approved_request_redeems_exactly_once() {
 fn unknown_and_foreign_device_codes_are_not_found() {
     let (_dir, store, _) = fixture();
     let start = begin(&store, Scopes::RUNS_READ, NOW);
-    assert!(matches!(
+    assert_matches!(
         poll(&store, &Secret::generate(), at(1)),
         Err(Error::NotFound)
-    ));
+    );
     store_client(&store, "other-device", true);
-    assert!(matches!(
+    assert_matches!(
         device::poll(&store, "other-device", &start.device, None, at(1)),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         store.read(|c| device::view(c, "BCDFGHJK", at(1))),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 fn store_client(store: &Store, id: &'static str, device: bool) {
@@ -228,23 +222,23 @@ fn store_client(store: &Store, id: &'static str, device: bool) {
 fn clients_must_be_device_capable_and_scopes_within_their_ceiling() {
     let (_dir, store, _) = fixture();
     store_client(&store, "no-device", false);
-    assert!(matches!(
+    assert_matches!(
         device::begin(&store, "no-device", Scopes::RUNS_READ, Audience::Api, NOW),
         Err(Error::Forbidden)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         device::begin(&store, "unknown", Scopes::RUNS_READ, Audience::Api, NOW),
         Err(Error::NotFound)
-    ));
+    );
     store_client(&store, "narrow", true);
-    assert!(matches!(
+    assert_matches!(
         device::begin(&store, "narrow", Scopes::SECRETS_WRITE, Audience::Api, NOW),
         Err(Error::InvalidInput("scope"))
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         device::begin(&store, CLI_CLIENT_ID, Scopes::NONE, Audience::Api, NOW),
         Err(Error::InvalidInput("scope"))
-    ));
+    );
 }
 
 #[test]
@@ -252,23 +246,17 @@ fn denial_and_expiry_are_final_answers() {
     let (_dir, store, i) = fixture();
     let denied = begin(&store, Scopes::CLI_DEFAULT, NOW);
     decide(&store, &denied.user_code, i.dev, Decision::Deny, at(1)).unwrap();
-    assert!(matches!(
-        poll(&store, &denied.device, at(2)),
-        Ok(Poll::Denied)
-    ));
-    assert!(matches!(
-        poll(&store, &denied.device, at(3)),
-        Ok(Poll::Denied)
-    ));
+    assert_matches!(poll(&store, &denied.device, at(2)), Ok(Poll::Denied));
+    assert_matches!(poll(&store, &denied.device, at(3)), Ok(Poll::Denied));
     let audit = store.read(|c| local_auth::recent_audit(c, 1)).unwrap();
     assert_eq!(audit[0].event, Event::OAuthDeviceDenied);
 
     let lapsed = begin(&store, Scopes::CLI_DEFAULT, NOW);
-    assert!(matches!(
+    assert_matches!(
         poll(&store, &lapsed.device, at(DEVICE_LIFETIME_MS)),
         Ok(Poll::Expired)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         decide(
             &store,
             &lapsed.user_code,
@@ -277,7 +265,7 @@ fn denial_and_expiry_are_final_answers() {
             at(DEVICE_LIFETIME_MS)
         ),
         Err(Error::NotFound)
-    ));
+    );
     let unredeemed = begin(&store, Scopes::CLI_DEFAULT, NOW);
     decide(
         &store,
@@ -287,10 +275,10 @@ fn denial_and_expiry_are_final_answers() {
         at(1),
     )
     .unwrap();
-    assert!(matches!(
+    assert_matches!(
         poll(&store, &unredeemed.device, at(DEVICE_LIFETIME_MS + 1)),
         Ok(Poll::Expired)
-    ));
+    );
     assert!(
         store
             .read(|c| oauth::grants(c, Authority::HostLocal, i.dev, 10))
@@ -309,7 +297,7 @@ fn the_pending_cap_refuses_new_requests_until_old_ones_expire() {
             first = Some(start);
         }
     }
-    assert!(matches!(
+    assert_matches!(
         device::begin(
             &store,
             CLI_CLIENT_ID,
@@ -318,11 +306,11 @@ fn the_pending_cap_refuses_new_requests_until_old_ones_expire() {
             at(1)
         ),
         Err(Error::QuotaExceeded)
-    ));
+    );
     let first = first.unwrap();
     decide(&store, &first.user_code, i.dev, Decision::Deny, at(1)).unwrap();
     begin(&store, Scopes::RUNS_READ, at(2));
-    assert!(matches!(
+    assert_matches!(
         device::begin(
             &store,
             CLI_CLIENT_ID,
@@ -331,7 +319,7 @@ fn the_pending_cap_refuses_new_requests_until_old_ones_expire() {
             at(3)
         ),
         Err(Error::QuotaExceeded)
-    ));
+    );
     begin(&store, Scopes::RUNS_READ, at(DEVICE_LIFETIME_MS));
 }
 
@@ -400,7 +388,7 @@ fn only_an_admitted_active_person_can_decide() {
         .unwrap();
     let start = begin(&store, Scopes::RUNS_READ, NOW);
     for user in [pending, rejected, suspended, bot] {
-        assert!(matches!(
+        assert_matches!(
             decide(
                 &store,
                 &start.user_code,
@@ -409,16 +397,13 @@ fn only_an_admitted_active_person_can_decide() {
                 at(1)
             ),
             Err(Error::Forbidden)
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             decide(&store, &start.user_code, user, Decision::Deny, at(1)),
             Err(Error::Forbidden)
-        ));
+        );
     }
-    assert!(matches!(
-        poll(&store, &start.device, at(2)),
-        Ok(Poll::Pending)
-    ));
+    assert_matches!(poll(&store, &start.device, at(2)), Ok(Poll::Pending));
 }
 
 #[test]
@@ -438,19 +423,13 @@ fn suspension_between_approval_and_poll_issues_nothing() {
         .writer()
         .write(move |tx| local_auth::set_active(tx, root, i.dev, false, at(2)))
         .unwrap();
-    assert!(matches!(
-        poll(&store, &start.device, at(3)),
-        Ok(Poll::Denied)
-    ));
+    assert_matches!(poll(&store, &start.device, at(3)), Ok(Poll::Denied));
     // The request is spent: reactivation does not revive it.
     store
         .writer()
         .write(move |tx| local_auth::set_active(tx, root, i.dev, true, at(4)))
         .unwrap();
-    assert!(matches!(
-        poll(&store, &start.device, at(5)),
-        Err(Error::NotFound)
-    ));
+    assert_matches!(poll(&store, &start.device, at(5)), Err(Error::NotFound));
     assert!(
         store
             .read(|c| oauth::grants(c, Authority::HostLocal, i.dev, 10))
@@ -469,38 +448,38 @@ fn approval_only_narrows_within_the_approvers_reach() {
     );
     let code = start.user_code.clone();
     let decide = |user: UserId, d: Decision| decide(&store, &code, user, d, at(1));
-    assert!(matches!(
+    assert_matches!(
         decide(
             i.dev,
             approve(Scopes::CLI_DEFAULT.union(Scopes::SECRETS_WRITE))
         ),
         Err(Error::InvalidInput("scope"))
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         decide(i.dev, approve(Scopes::NONE)),
         Err(Error::InvalidInput("scope"))
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         decide(i.dev, approve(Scopes::PLATFORM_ADMIN)),
         Err(Error::Forbidden)
-    ));
+    );
     let narrow = |tenant, repo| Decision::Approve {
         scopes: Scopes::RUNS_READ,
         tenant,
         repo,
     };
-    assert!(matches!(
+    assert_matches!(
         decide(i.dev, narrow(Some(i.other), None)),
         Err(Error::Forbidden)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         decide(i.dev, narrow(Some(i.tenant), Some(i.other_repo))),
         Err(Error::Forbidden)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         decide(i.dev, narrow(None, Some(i.repo))),
         Err(Error::InvalidInput(_))
-    ));
+    );
     decide(i.dev, narrow(Some(i.tenant), Some(i.repo))).unwrap();
     let Ok(Poll::Issued(minted)) = poll(&store, &start.device, at(2)) else {
         panic!("not issued");
@@ -524,10 +503,7 @@ fn approval_only_narrows_within_the_approvers_reach() {
         )
     };
     let cold = Authority::credential(Principal::new(i.root, P::ALL, None, None));
-    assert!(matches!(approve_admin(cold), Err(Error::StepUpRequired)));
+    assert_matches!(approve_admin(cold), Err(Error::StepUpRequired));
     approve_admin(privileged(i)).unwrap();
-    assert!(matches!(
-        poll(&store, &admin.device, at(6)),
-        Ok(Poll::Issued(_))
-    ));
+    assert_matches!(poll(&store, &admin.device, at(6)), Ok(Poll::Issued(_)));
 }

@@ -9,10 +9,10 @@ import { FAILED, FAILED_ATTEMPT, LIVE, LIVE_ATTEMPT } from "./fake/data.ts";
 import { UGLY } from "./fake/ugly.ts";
 import { officeShots } from "./shots-office.ts";
 import { accountShots } from "./shots-account.ts";
-import { freePort, serving } from "./serving.ts";
+import { serving } from "./serving.ts";
 
 const [out = "shots", only = "", widths = "390,1440"] = process.argv.slice(2);
-const { origin, stop } = await serving(await freePort());
+const { origin, stop } = await serving();
 const fake = (what: string, body: object = {}) => fetch(`${origin}/__fake/${what}`, { method: "POST", body: JSON.stringify(body) });
 
 export interface Shot {
@@ -75,6 +75,10 @@ const SHOTS: Record<string, Shot> = {
   menu: { path: "/", then: (page) => page.getByRole("button", { name: /Menu|dana/ }).click() },
   "run-failed": { path: `/runs/${FAILED}`, whole: true },
   "run-live": { path: `/runs/${LIVE}`, whole: true },
+  "run-asks": { path: `/runs/${LIVE}`, before: () => fake("approval", { rests: true }) },
+  "run-asks-long": { path: `/runs/${LIVE}`, before: () => fake("approval", { ask: "Deploy_".repeat(28), not_author: true, secrets: [{ name: "DEPLOY_KEY", approval: "admins" }], inputs: [{ name: "target", value: "eu" }, { name: "note", value: "long_".repeat(200) }] }) },
+  "run-refuse": { path: `/runs/${LIVE}`, before: () => fake("approval"), then: (page) => page.getByRole("button", { name: /^Refuse/ }).click() },
+  "overview-asks": { path: "/", before: () => fake("approval", { rests: true }) },
   "run-files": {
     path: `/runs/${FAILED}/summary`,
     whole: true,

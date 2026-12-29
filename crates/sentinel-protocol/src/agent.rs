@@ -225,6 +225,8 @@ pub fn write<T: Serialize>(writer: &mut impl std::io::Write, message: &T) -> std
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -247,10 +249,10 @@ mod tests {
         );
         let too_big = ((MAX_FRAME + 1) as u32).to_le_bytes();
         assert_eq!(body_len(too_big), Err(FrameError::TooLarge(MAX_FRAME + 1)));
-        assert!(matches!(
+        assert_matches!(
             encode(&Reply::Data(vec![0; MAX_FRAME])),
             Err(FrameError::TooLarge(_))
-        ));
+        );
         let chunk = encode(&Reply::Data(vec![0; CHUNK])).unwrap();
         assert!(chunk.len() <= MAX_FRAME + 4);
     }

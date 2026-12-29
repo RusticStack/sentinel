@@ -315,7 +315,15 @@ fn secret_delivery_holds_its_boundaries_in_rootless_podman() {
     let tenant_b = Store::private(&stores, &StorageKey::from_bytes([0xbb; 32])).unwrap();
     let never = std::sync::atomic::AtomicBool::new(false);
     let pull = |image: &str, auth: &Path, store: &Store| {
-        podman::pull_checked(image, auth, store, Duration::from_secs(300), &never, true)
+        podman::pull_checked(
+            image,
+            auth,
+            store,
+            Duration::from_secs(300),
+            &never,
+            true,
+            &|_| {},
+        )
     };
     assert!(
         pull(&private, &anonymous, &tenant_a).is_err(),

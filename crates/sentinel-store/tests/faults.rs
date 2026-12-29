@@ -1,6 +1,6 @@
 //! Each crash or fault boundary settles as committed-and-accounted or absent-and-declared.
 use std::{
-    fs,
+    assert_matches, fs,
     io::Write,
     sync::{
         Arc,
@@ -220,10 +220,10 @@ fn a_chunk_that_landed_without_its_bookkeeping_still_resumes() {
     let status = fx.objects.upload(&fx.conn, fx.tenant, id).unwrap();
     assert_eq!(status.received, 4);
     let tx = fx.conn.transaction().unwrap();
-    assert!(matches!(
+    assert_matches!(
         fx.objects.seal_upload(&tx, fx.tenant, id, now),
         Err(Error::InvalidInput("upload incomplete"))
-    ));
+    );
     tx.rollback().unwrap();
     let tx = fx.conn.transaction().unwrap();
     assert_eq!(
@@ -268,17 +268,17 @@ fn closed_admission_refuses_object_bytes_but_logs_keep_their_floor() {
         Err(Error::StorageFull)
     ));
     let mut staging = fx.objects.stage_begin(fx.tenant, 1_000).unwrap();
-    assert!(matches!(
+    assert_matches!(
         fx.objects.stage_write(&mut staging, b"x"),
         Err(Error::StorageFull)
-    ));
+    );
     assert_eq!(admission.total_inflight(), 0);
     let tx = fx.conn.transaction().unwrap();
-    assert!(matches!(
+    assert_matches!(
         fx.objects
             .begin_upload(&tx, fx.tenant, 100, None, 60_000, NOW),
         Err(Error::StorageFull)
-    ));
+    );
     tx.rollback().unwrap();
 
     let (run, job, attempt) = (RunId::new(), JobId::new(), AttemptId::new());
@@ -314,10 +314,10 @@ fn log_frames_carry_binary_and_the_oversized_are_refused() {
         2,
         &vec![0u8; sentinel_protocol::limits::MAX_LOG_FRAME_BYTES + 1],
     );
-    assert!(matches!(
+    assert_matches!(
         logs.append(run, job, attempt, &oversized),
         Err(Error::InvalidInput("log frame"))
-    ));
+    );
     logs.append(run, job, attempt, &frame(3, b"after\n"))
         .unwrap();
     logs.finish(run, job, attempt, 3, &[]).unwrap();
@@ -414,10 +414,10 @@ fn a_lost_end_marker_is_rewritten_from_the_stream() {
     {
         let logs = LogStore::open(dir.path()).unwrap();
         assert!(!logs.has_end(run, job, attempt));
-        assert!(matches!(
+        assert_matches!(
             logs.append(run, job, attempt, &frame(2, b"late\n")),
             Err(Error::Conflict)
-        ));
+        );
         assert!(logs.has_end(run, job, attempt));
         let tail = logs.tail(run, job, attempt, 0, 10, None).unwrap();
         assert!(tail.complete);
@@ -436,10 +436,10 @@ fn foreign_tenant_bytes_are_indistinguishable_from_absent() {
             .read(&fx.conn, fx.other, digest, &mut Vec::new())
             .map(|_| ()),
     ] {
-        assert!(matches!(result, Err(Error::NotFound)));
+        assert_matches!(result, Err(Error::NotFound));
     }
     let tx = fx.conn.transaction().unwrap();
-    assert!(matches!(
+    assert_matches!(
         fx.objects.commit_manifest(
             &tx,
             fx.other,
@@ -448,7 +448,7 @@ fn foreign_tenant_bytes_are_indistinguishable_from_absent() {
             &[entry("x", digest, 13)],
         ),
         Err(Error::InvalidInput("uncommitted object"))
-    ));
+    );
     tx.rollback().unwrap();
     let mut out = Vec::new();
     fx.objects

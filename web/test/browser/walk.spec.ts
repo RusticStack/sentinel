@@ -192,7 +192,7 @@ test.describe("on a phone", () => {
 
 test("ninety repositories: what fails first, one organization, a name", async ({ page }) => {
   await page.goto("/repositories");
-  await expect(page.locator("main h2").first()).toHaveText(/^Failing on the default branch\d+$/);
+  await expect(page.locator("main h2").first()).toHaveText(/^Failing\d+$/);
   const all = page.getByRole("navigation", { name: "Organization" }).getByRole("link", { name: /^All/ });
   await expect(all).toHaveText("All90");
   await page.getByRole("navigation", { name: "Organization" }).getByRole("link", { name: /^northwind/ }).click();

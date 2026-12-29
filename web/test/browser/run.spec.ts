@@ -2,6 +2,7 @@ import type { Locator, Page } from "@playwright/test";
 import { LOG_WRAP_COOKIE } from "../../src/components/shell/cookies.ts";
 import { EARLIER_ATTEMPT, FAILED, jobId, LIVE, LIVE_ATTEMPT, PASSED, runId } from "../fake/data.ts";
 import { UGLY } from "../fake/ugly.ts";
+import { audit } from "./audit.ts";
 import { expect, shiftOf, test } from "./base.ts";
 
 const heading = (page: Page) => page.getByRole("heading", { level: 1 });
@@ -279,6 +280,17 @@ test("R asks first on a branch, because what runs there may deploy", async ({ pa
   await expect(page.getByText("apply runs again.")).toBeVisible();
 });
 
+test("what a step wrote is not drawn over the page around it", async ({ page }) => {
+  await page.goto(summary(FAILED));
+  const written = page.locator(".written").first();
+  const above = page.locator("details", { has: written }).locator("summary");
+  await written.scrollIntoViewIfNeeded();
+  const before = await above.screenshot({ animations: "disabled" });
+  // Thai marks stand on each other in any font that has them; those of Latin letters mostly fall into one place.
+  await written.evaluate((box) => box.firstElementChild!.prepend("\u0e01" + "\u0e49\u0e34".repeat(60)));
+  expect((await above.screenshot({ animations: "disabled" })).equals(before)).toBe(true);
+});
+
 test("E opens the error from the summary", async ({ page }) => {
   await page.goto(summary(FAILED));
   await expect(async () => {
@@ -345,6 +357,15 @@ test("a job that could not begin says what is missing and who can add it", async
   await expect(page.getByRole("heading", { name: "The secret DEPLOY_TOKEN is not set for this job" })).toBeVisible();
   await expect(page.getByText("not your change")).toHaveCount(0);
   await expect(page.getByRole("link", { name: "Open the secrets" })).toHaveAttribute("href", /\/organizations\/acme\/secrets\?repo=/);
+});
+
+test("a job without the approval its secret wants says so as its own failure", async ({ page, fake }) => {
+  await fake("ugly", { workers: 1 });
+  await fake("trouble", { run: UGLY.workerLost, state: "failed", message: "secret DEPLOY_TOKEN: given only to a job that was approved, and this one has no `approval`" });
+  await page.goto(`/runs/${UGLY.workerLost}`);
+  await expect(page.getByRole("heading", { name: "This job does not get the secret DEPLOY_TOKEN" })).toBeVisible();
+  await expect(page.getByText("this one has no approval")).toBeVisible();
+  await expect(page.getByText("not your change")).toHaveCount(0);
 });
 
 const LONG_SERVICE = "a-database-with-a-name-as-long-as-one-may-be-for-the-integration-tests";
@@ -682,4 +703,80 @@ test("a finished run asks for nothing more", async ({ page, fake }) => {
   const before = (await fake("seen")).filter((each: string) => each.includes("/runs/run_") || each.includes("/attempts/")).length;
   await page.waitForTimeout(2500);
   expect((await fake("seen")).filter((each: string) => each.includes("/runs/run_") || each.includes("/attempts/")).length).toBe(before);
+});
+
+test("a job that asks is approved on the page of its run, and then goes on", async ({ page, fake }) => {
+  await fake("approval", { rests: true });
+  await page.goto(`/runs/${LIVE}`);
+  const asks = page.getByRole("region", { name: "Waits for approval" });
+  await expect(asks.getByRole("heading")).toHaveText("Deploy to production?");
+  await expect(asks).toContainText("waits until an administrator of acme approves it. Asked 4 min ago.");
+  await expect(page.locator("header").getByText("Waits for approval of deploy-to-staging-environment")).toBeVisible();
+  await asks.getByRole("button", { name: "Approve deploy-to-staging-environment" }).click();
+  await expect(page.getByText("deploy-to-staging-environment goes on.")).toBeVisible();
+  await expect(asks).toHaveCount(0);
+  await jobs(page).getByRole("link", { name: /deploy/ }).click();
+  await expect(page.getByText(/^Deploy to production\? Approved by dana/)).toBeVisible();
+});
+
+test("a refusal needs a reason, and the run shows who refused and why", async ({ page, fake }) => {
+  await fake("approval", { rests: true });
+  await page.goto(`/runs/${LIVE}`);
+  await page.getByRole("button", { name: "Refuse deploy-to-staging-environment" }).click();
+  const dialog = page.getByRole("alertdialog", { name: "Refuse deploy-to-staging-environment?" });
+  await dialog.getByRole("button", { name: "Refuse" }).click();
+  await expect(dialog.getByRole("alert")).toHaveText("Say why, for whoever reads the run.");
+  await dialog.getByLabel("Why").fill("The release notes are missing");
+  await dialog.getByRole("button", { name: "Refuse" }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page).toHaveTitle(/^Canceled: /);
+  await jobs(page).getByRole("link", { name: /deploy/ }).click();
+  await expect(page.getByText(/Refused by dana .*: The release notes are missing$/)).toBeVisible();
+});
+
+test("who may not answer sees what the run waits for, and no buttons", async ({ page, fake }) => {
+  await fake("approval", { may: false, not_author: true });
+  await page.goto(`/runs/${LIVE}`);
+  const asks = page.getByRole("region", { name: "Waits for approval" });
+  await expect(asks).toContainText("other than who caused the run");
+  await expect(asks.getByRole("button")).toHaveCount(0);
+});
+
+test("whoever answers sees the guarded secrets and the inputs of the run", async ({ page, fake }) => {
+  await fake("approval", { secrets: [{ name: "DEPLOY_KEY", approval: "admins" }], inputs: [{ name: "target", value: "eu\\u{202e} <b>" }, { name: "note", value: "long_".repeat(200) }] });
+  await sized(page, 390);
+  await page.goto(`/runs/${LIVE}`);
+  const asks = page.getByRole("region", { name: "Waits for approval" });
+  await expect(asks).toContainText("Approved, it gets DEPLOY_KEY, which other jobs do not get.");
+  await expect(asks).toContainText("target: eu\\u{202e} <b>");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  expect(await audit(page, "stakes")).toEqual([]);
+});
+
+test("a run that a machine caused says why nobody can approve it", async ({ page, fake }) => {
+  await fake("approval", { may: false, not_author: true, author_unknown: true });
+  await page.goto(`/runs/${LIVE}`);
+  await expect(page.getByRole("region", { name: "Waits for approval" })).toContainText("Start a new run by hand");
+});
+
+test("an answer is for the question that was shown", async ({ page, fake }) => {
+  await fake("approval", { rests: true });
+  await page.goto(`/runs/${LIVE}`);
+  let sent: unknown;
+  await page.route("**/approve", async (route) => {
+    sent = route.request().postDataJSON();
+    await route.continue({ postData: JSON.stringify({ asked_ms: 1 }) });
+  });
+  await page.getByRole("button", { name: /^Approve/ }).click();
+  await expect(page.getByText(/was not approved.*asked again/)).toBeVisible();
+  expect(sent).toEqual({ asked_ms: expect.any(Number) });
+});
+
+test("a long question fits a phone", async ({ page, fake }) => {
+  await fake("approval", { ask: "Deploy_".repeat(28) });
+  await sized(page, 390);
+  await page.goto(`/runs/${LIVE}`);
+  await expect(page.getByRole("button", { name: /^Approve/ })).toBeVisible();
+  await still(page, "asks");
+  expect(await audit(page, "asks")).toEqual([]);
 });

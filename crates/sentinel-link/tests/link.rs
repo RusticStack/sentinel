@@ -1,4 +1,5 @@
 use std::{
+    assert_matches,
     sync::{
         Arc, Mutex,
         atomic::{AtomicI64, AtomicU64, Ordering},
@@ -445,8 +446,9 @@ fn an_enrolled_worker_heartbeats_reconnects_and_is_refused_after_revocation() {
     let load = || Identity::load(&cert, &key).unwrap();
 
     let refused = d.connect(load(), worker, None).unwrap_err();
-    assert!(
-        matches!(refused, Error::Rejected(Rejection::NotEnrolled)),
+    assert_matches!(
+        refused,
+        Error::Rejected(Rejection::NotEnrolled),
         "{refused}"
     );
 
@@ -487,10 +489,7 @@ fn an_enrolled_worker_heartbeats_reconnects_and_is_refused_after_revocation() {
         .write(move |tx| workers::revoke(tx, Authority::HostLocal, worker, UnixMillis::now()))
         .unwrap();
     let refused = d.connect(load(), worker, None).unwrap_err();
-    assert!(
-        matches!(refused, Error::Rejected(Rejection::Revoked)),
-        "{refused}"
-    );
+    assert_matches!(refused, Error::Rejected(Rejection::Revoked), "{refused}");
     assert!(refused.to_string().contains("revoked"), "{refused}");
     eventually("rejection count", || {
         d.controller().stats().rejected.load(Ordering::SeqCst) == 2
@@ -555,10 +554,7 @@ fn a_certificate_that_belongs_to_another_worker_is_refused() {
 
     // The same certificate under another worker identifier: a copy of the identity, not a reconnect.
     let copied = d.connect(load(), second, None).unwrap_err();
-    assert!(
-        matches!(copied, Error::Rejected(Rejection::Identity)),
-        "{copied}"
-    );
+    assert_matches!(copied, Error::Rejected(Rejection::Identity), "{copied}");
     // The refusal admitted nothing and did not change the enrolled worker; the real machine reconnects.
     assert_eq!(
         d.controller().stats().admitted.load(Ordering::SeqCst),
@@ -615,7 +611,7 @@ fn a_controller_other_than_the_pinned_one_does_not_answer() {
         CAPACITY,
     )
     .unwrap_err();
-    assert!(matches!(failure, Error::NoAnswer), "{failure}");
+    assert_matches!(failure, Error::NoAnswer, "{failure}");
 }
 
 /// A controller and a worker from different releases meet at the highest protocol both speak. A pair
@@ -683,15 +679,12 @@ fn a_worker_from_another_release_is_refused_and_told_which_side_must_move() {
     let Error::Rejected(why) = &ahead else {
         panic!("expected a refusal, got {ahead}");
     };
-    assert!(
-        matches!(
-            why,
-            Rejection::UnsupportedVersion {
-                upgrade_worker: false,
-                ..
-            }
-        ),
-        "{why:?}"
+    assert_matches!(
+        why,
+        Rejection::UnsupportedVersion {
+            upgrade_worker: false,
+            ..
+        }
     );
     assert!(
         why.reason().contains("upgrade the controller"),
@@ -832,10 +825,10 @@ fn queued_work_reaches_a_connected_worker_on_the_wake_and_completion_queues_depe
     eventually("foreign refused", || {
         recorder.log_refusals.lock().unwrap().as_slice() == [foreign]
     });
-    assert!(matches!(
+    assert_matches!(
         d.logs.tail(run, job, foreign, 0, 10, None),
         Err(sentinel_store::Error::NotFound)
-    ));
+    );
     reporter.log_end(attempt, 2, &[]).unwrap();
     eventually("short end refused", || {
         recorder.log_refusals.lock().unwrap().as_slice() == [foreign, attempt]
@@ -1070,6 +1063,69 @@ jobs:
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].attempt, again.attempt);
     process.stop().unwrap();
+}
+
+#[test]
+fn a_dispatcher_with_nothing_to_watch_rests_until_the_store_changes() {
+    let d = deployment();
+    let passes = || d.controller().stats().passes.load(Ordering::SeqCst);
+    let during = |time: Duration| {
+        let before = passes();
+        thread::sleep(time);
+        passes() - before
+    };
+    eventually("the first pass", || passes() > 0);
+    // For what the start itself committed.
+    thread::sleep(RECONCILE_INTERVAL);
+    assert_eq!(during(RECONCILE_INTERVAL * 3), 0);
+
+    let before = passes();
+    d.store.changes().nudge();
+    let changed = Instant::now();
+    eventually("a pass for the change", || passes() > before);
+    assert!(changed.elapsed() < RECONCILE_INTERVAL);
+
+    let (_, ids) = d.run(
+        "schema: 1
+on: [push]
+jobs:
+  only:
+    image: alpine:3
+    resources: { cpu: 1, memory: 1GiB }
+    steps: [{ id: s, run: 'true' }]
+",
+    );
+    assert_eq!(d.state(ids[0]), JobState::Queued);
+    thread::sleep(RECONCILE_INTERVAL);
+    assert!(
+        during(RECONCILE_INTERVAL * 3) >= 2,
+        "a queued job can time out"
+    );
+}
+
+#[test]
+fn an_approval_runs_out_on_time_while_the_dispatcher_rests() {
+    let d = deployment();
+    let asked = Instant::now();
+    let (_, ids) = d.run(
+        "schema: 1
+on: [push]
+jobs:
+  only:
+    image: alpine:3
+    approval: { ask: 'Deploy?', timeout: 7s }
+    resources: { cpu: 1, memory: 1GiB }
+    steps: [{ id: s, run: 'true' }]
+",
+    );
+    assert_eq!(d.state(ids[0]), JobState::Blocked);
+    while !d.state(ids[0]).is_terminal() {
+        assert!(asked.elapsed() < Duration::from_secs(9), "late");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(asked.elapsed() >= Duration::from_millis(6_900));
+    let passes = d.controller().stats().passes.load(Ordering::SeqCst);
+    assert!(passes <= 4, "{passes} passes for one question");
 }
 
 #[test]
@@ -1763,7 +1819,7 @@ impl Drop for StopOnDrop<'_> {
 }
 
 #[test]
-fn an_artifact_ends_with_its_bulk_connection_and_the_session_goes_on() {
+fn an_artifact_is_interrupted_with_its_bulk_connection_and_the_session_goes_on() {
     let d = deployment();
     d.objects.set_deployment(limits(8));
     let (worker, identity) = (WorkerId::new(), Identity::generate("w").unwrap());
@@ -1813,8 +1869,8 @@ fn an_artifact_ends_with_its_bulk_connection_and_the_session_goes_on() {
         assert!(bulk.join().unwrap().is_err());
         assert_eq!(
             verdicts_of(&recorder, "dist"),
-            [session::ArtifactCode::Store],
-            "the artifact failed with its connection, not at a reply timeout"
+            [session::ArtifactCode::Interrupted],
+            "the worker learns at once that it has to begin the artifact again"
         );
         assert!(reporter.artifact_data(attempt, 1, b"5678").is_err());
         publish_cov(&recorder, &reporter, attempt);

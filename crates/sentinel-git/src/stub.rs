@@ -95,7 +95,21 @@ pub fn checkout_authorized(
     Err(Error::UnsupportedPlatform)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn file_at(
+    _: &Path,
+    _: &str,
+    _: Option<&Access>,
+    _: &str,
+    _: Option<&str>,
+    _: &str,
+    _: usize,
+    _: Duration,
+) -> Result<FetchedFile> {
+    Err(Error::UnsupportedPlatform)
+}
+
+pub fn file_at_parent(
     _: &Path,
     _: &str,
     _: Option<&Access>,
@@ -162,7 +176,11 @@ pub fn ls_remote_ref(
     _: Option<&Access>,
     _: &str,
     _: Duration,
-) -> Result<Option<RefTip>> {
+) -> Result<crate::Asked> {
+    Err(Error::UnsupportedPlatform)
+}
+
+pub fn head(_: &Path, _: &str, _: Option<&Access>, _: Duration) -> Result<Option<String>> {
     Err(Error::UnsupportedPlatform)
 }
 

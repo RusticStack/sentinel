@@ -1,4 +1,5 @@
 use std::{
+    assert_matches,
     collections::{HashMap, VecDeque},
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -713,11 +714,11 @@ fn a_run_publishes_a_stable_aggregate_and_per_job_checks() {
         .iter()
         .filter_map(|r| r.body["name"].as_str())
         .collect();
-    assert!(names.contains(&"sentinel / ci"), "{names:?}");
-    assert!(names.contains(&"sentinel / build"), "{names:?}");
+    assert!(names.contains(&"sentinel (push) / ci"), "{names:?}");
+    assert!(names.contains(&"sentinel (push) / build"), "{names:?}");
     let aggregate = created
         .iter()
-        .find(|r| r.body["name"] == "sentinel / ci")
+        .find(|r| r.body["name"] == "sentinel (push) / ci")
         .unwrap();
     assert_eq!(aggregate.body["status"], "queued");
     assert_eq!(aggregate.body["head_sha"], SHA_B);
@@ -747,7 +748,7 @@ fn a_run_publishes_a_stable_aggregate_and_per_job_checks() {
     );
     let job = created
         .iter()
-        .find(|r| r.body["name"] == "sentinel / build")
+        .find(|r| r.body["name"] == "sentinel (push) / build")
         .unwrap();
     assert!(
         job.body["external_id"]
@@ -783,12 +784,12 @@ fn a_run_publishes_a_stable_aggregate_and_per_job_checks() {
                 r.method == "PATCH" && r.body["name"] == name && r.body["status"] == "completed"
             })
         };
-        completed("sentinel / build") && completed("sentinel / ci")
+        completed("sentinel (push) / build") && completed("sentinel (push) / ci")
     });
     let patches: Vec<&Record> = records.iter().filter(|r| r.method == "PATCH").collect();
     assert!(
         patches.iter().any(|r| {
-            r.body["name"] == "sentinel / build"
+            r.body["name"] == "sentinel (push) / build"
                 && r.body["status"] == "completed"
                 && r.body["conclusion"] == "success"
         }),
@@ -797,7 +798,7 @@ fn a_run_publishes_a_stable_aggregate_and_per_job_checks() {
     let last_aggregate = patches
         .iter()
         .rev()
-        .find(|r| r.body["name"] == "sentinel / ci")
+        .find(|r| r.body["name"] == "sentinel (push) / ci")
         .unwrap();
     assert_eq!(last_aggregate.body["status"], "completed");
     assert_eq!(last_aggregate.body["conclusion"], "success");
@@ -1208,10 +1209,7 @@ fn a_revoked_binding_refuses_without_calling_github() {
         .read(|c| checks::of_run(c, f.tenant, run))
         .unwrap()
         .remove(0);
-    assert!(matches!(
-        publisher.publish(&publication),
-        Publish::Refused { ref reason } if reason == "binding_revoked"
-    ));
+    assert_matches!(publisher.publish(&publication), Publish::Refused { ref reason } if reason == "binding_revoked");
     assert!(f.stub.records().is_empty(), "no request was made");
 }
 
@@ -1254,7 +1252,7 @@ fn a_settled_delivery_publishes_a_completed_check() {
         !posts(records, "/check-runs").is_empty()
     });
     let created = posts(&records, "/check-runs");
-    assert_eq!(created[0].body["name"], "sentinel / ci");
+    assert_eq!(created[0].body["name"], "sentinel (push) / ci");
     assert_eq!(created[0].body["status"], "completed");
     assert_eq!(created[0].body["conclusion"], "failure");
     assert_eq!(created[0].body["head_sha"], merge);

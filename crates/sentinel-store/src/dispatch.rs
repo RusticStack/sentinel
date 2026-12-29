@@ -3,7 +3,7 @@
 //! The tenant that holds the least CPU goes first, then its repository that holds the least, so a long backlog takes
 //! turns. The attempt row is the reservation: what a worker holds is the sum over its unreleased attempts.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, named_params, params};
 use sentinel_core::{
@@ -48,7 +48,7 @@ pub const QUEUE_TIMEOUT_MS: i64 = 6 * 60 * 60 * 1000;
 /// The steps that run after a failure may take their own time beyond that timeout.
 pub const EXECUTION_GRACE_MS: i64 =
     (10 * 60 + sentinel_pipeline::schema::AFTER_FAILURE_SECS as i64) * 1000;
-const SWEEP_BATCH: usize = 256;
+pub(crate) const SWEEP_BATCH: usize = 256;
 
 /// In thousandths of a core. A waiting job of at least this size reserves a path: a worker that could run it takes no
 /// younger, smaller job that would leave too little room for it.
@@ -559,7 +559,8 @@ const _: () = assert!(
 );
 
 /// A group is free when no other run has a job on a worker and no older run has a live one. Runs are ordered by
-/// `(created_ms, id)`, a total order, so two queued runs never wait for each other.
+/// `(created_ms, id)`, a total order, so two queued runs never wait for each other. What stands behind a question nobody
+/// has answered holds nothing.
 macro_rules! group_free_sql {
     () => {
         "(j.concurrency_group IS NULL OR NOT EXISTS (
@@ -567,6 +568,8 @@ macro_rules! group_free_sql {
              WHERE o.tenant_id = j.tenant_id AND o.repo_id = j.repo_id
                AND o.concurrency_group = j.concurrency_group
                AND o.run_id <> j.run_id AND o.state_code < 16
+               AND (o.state_code <> 0 OR NOT EXISTS (
+                    SELECT 1 FROM jobs w WHERE w.run_id = o.run_id AND w.approval = 2))
                AND (o.state_code >= 2
                     OR (ro.created_ms, ro.id)
                        < (SELECT r.created_ms, r.id FROM runs r WHERE r.id = j.run_id))))"
@@ -1395,6 +1398,28 @@ pub fn any_ready(conn: &Connection) -> Result<bool> {
         .query_row([], |r| r.get(0))?)
 }
 
+const DISK_WANTED_SQL: &str =
+    "SELECT disk_bytes FROM jobs WHERE state_code = 1 AND cancel_requested = 0
+     AND image_digest IS NOT NULL AND disk_bytes > 0 ORDER BY queued_ms LIMIT 1024";
+
+/// The disk that the jobs waiting longest for a worker need, each figure once.
+pub fn disk_wanted(conn: &Connection) -> Result<BTreeSet<i64>> {
+    Ok(conn
+        .prepare_cached(DISK_WANTED_SQL)?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+const ANY_HELD_SQL: &str = "SELECT 1 FROM attempts WHERE freed_ms IS NULL LIMIT 1";
+const ANY_QUEUED_SQL: &str = "SELECT 1 FROM jobs WHERE state_code = 1 LIMIT 1";
+
+/// Whether a job is queued or a worker holds an attempt. Without either no time that passes changes a job, but for the
+/// approvals that [`crate::approvals::next_due`] names.
+pub fn any_in_motion(conn: &Connection) -> Result<bool> {
+    Ok(conn.prepare_cached(ANY_HELD_SQL)?.exists([])?
+        || conn.prepare_cached(ANY_QUEUED_SQL)?.exists([])?)
+}
+
 pub fn held_by_worker(conn: &Connection) -> Result<HashMap<WorkerId, i64>> {
     let mut stmt = conn.prepare_cached(
         "SELECT worker_id, SUM(cpu_millis) FROM attempts
@@ -1614,6 +1639,13 @@ fn give_back(
         )?;
         let run = run_of(tx, tenant, job)?;
         release_dependents(tx, tenant, run, now)?;
+    } else if current.approval == Some(crate::approvals::Standing::Approved)
+        && crate::approvals::withdraw_outdated(tx, tenant, job)?
+    {
+        crate::checks::record_job(tx, tenant, job, now)?;
+        // What it waits for may have ended meanwhile, and then it asks at once.
+        release_after(tx, tenant, job, now)?;
+        next = jobs::get_job(tx, tenant, job)?.state;
     }
     Ok(next)
 }
@@ -2380,16 +2412,23 @@ pub fn reconcile_startup(
     })
 }
 
+const QUEUED_TOO_LONG_SQL: &str =
+    "SELECT tenant_id, id FROM jobs WHERE state_code = 1 AND queued_ms <= ?1
+     ORDER BY queued_ms LIMIT ?2";
+
+/// Whether [`sweep_queue_timeouts`] would find anything, so that a pass over nothing does not write.
+pub fn any_queued_too_long(conn: &Connection, now: UnixMillis) -> Result<bool> {
+    let cutoff = now.0.saturating_sub(QUEUE_TIMEOUT_MS);
+    Ok(conn
+        .prepare_cached(QUEUED_TOO_LONG_SQL)?
+        .exists([cutoff, 1])?)
+}
+
 pub fn sweep_queue_timeouts(tx: &Transaction<'_>, now: UnixMillis) -> Result<Swept> {
     let cutoff = now.0.saturating_sub(QUEUE_TIMEOUT_MS);
     let rows: Vec<([u8; 16], [u8; 16])> = tx
-        .prepare_cached(
-            "SELECT tenant_id, id FROM jobs WHERE state_code = ?1 AND queued_ms <= ?2
-             ORDER BY queued_ms LIMIT ?3",
-        )?
-        .query_map(params![READY, cutoff, SWEEP_BATCH as i64], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?
+        .prepare_cached(QUEUED_TOO_LONG_SQL)?
+        .query_map([cutoff, SWEEP_BATCH as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<_, _>>()?;
     sweep::each(tx, rows, |(tenant, job)| {
         let tenant = TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant_id"))?;
@@ -2451,10 +2490,11 @@ pub fn refuse(
     worker: WorkerId,
     attempt: AttemptId,
     fence: Fence,
+    class: FailureClass,
     summary: &[u8],
     now: UnixMillis,
 ) -> Result<JobState> {
-    let (event, machine) = (Event::Failed(FailureClass::Preparation), Reserved::Refused);
+    let (event, machine) = (Event::Failed(class), Reserved::Refused);
     let summary = Some(summary);
     judged(
         tx, worker, attempt, fence, event, summary, now, None, machine,
@@ -3070,7 +3110,14 @@ fn release_dependents_with(
         if event == Event::Skip {
             runs::set_skip(tx, tenant, job, why)?;
         }
-        let next = jobs::transition(tx, tenant, job, Actor::Controller, event, now)?;
+        let next = if event == Event::DependenciesSatisfied {
+            crate::approvals::proceed(tx, tenant, job, now)?
+        } else {
+            jobs::transition(tx, tenant, job, Actor::Controller, event, now)?
+        };
+        if next == JobState::Blocked {
+            continue;
+        }
         let ended_by_failure = next == JobState::Terminal(Outcome::Skipped)
             && compiled.needs.iter().any(|need| {
                 matches!(
@@ -3263,7 +3310,7 @@ macro_rules! waiting_columns {
                 j.memory_bytes, j.disk_bytes, j.cancel_requested, j.arch, j.labels,
                 j.image_digest, j.image_platform IS NOT NULL,
                 j.concurrency_group IS NOT NULL, j.pull_request, j.spec_index,
-                j.runtime, j.locks, j.name, j.lost_reruns, j.lost_worker
+                j.runtime, j.locks, j.name, j.lost_reruns, j.lost_worker, j.approval = 2
          FROM jobs j "
     };
 }
@@ -3319,6 +3366,8 @@ struct Waiting {
     /// How often the job was lost since it was last put to work, and which worker lost it last.
     lost: i64,
     lost_worker: Option<[u8; 16]>,
+    /// It asked, and nobody has answered.
+    asks: bool,
     pick: Pick,
 }
 
@@ -3346,7 +3395,7 @@ fn waiting_row(tenant: TenantId, r: &rusqlite::Row<'_>) -> rusqlite::Result<Resu
     );
     let locks = r.get::<_, i64>(17)?;
     let name = r.get(18)?;
-    let (lost, lost_worker) = (r.get(19)?, r.get(20)?);
+    let (lost, lost_worker, asks) = (r.get(19)?, r.get(20)?, r.get(21)?);
     Ok((|| {
         let job = JobId::from_bytes(job).map_err(|_| Error::Corrupt("job_id"))?;
         let run = RunId::from_bytes(run).map_err(|_| Error::Corrupt("run_id"))?;
@@ -3365,6 +3414,7 @@ fn waiting_row(tenant: TenantId, r: &rusqlite::Row<'_>) -> rusqlite::Result<Resu
             locks,
             lost,
             lost_worker,
+            asks,
             pick: Pick {
                 tenant,
                 repo,
@@ -3427,6 +3477,7 @@ impl<'c> Explainer<'c> {
 
     fn explain(&mut self, w: &Waiting) -> Result<WaitReason> {
         match decode_state(w.state).ok_or(Error::Corrupt("state_code"))? {
+            JobState::Blocked if w.asks => return Ok(WaitReason::Approval),
             JobState::Blocked => {
                 let index =
                     usize::try_from(w.pick.spec_index).map_err(|_| Error::Corrupt("spec_index"))?;
@@ -3768,7 +3819,7 @@ pub fn never_fits(
         return Ok(None);
     };
     let row = row?;
-    if row.state > READY || row.cancel {
+    if row.state > READY || row.cancel || row.asks {
         return Ok(None);
     }
     let workers = waiting::reachable(conn, tenant)?;
@@ -3829,6 +3880,10 @@ mod tests {
         ("group held", GROUP_HELD_SQL, "jobs_live_group"),
         ("prefetch head", PREFETCH_HEAD_SQL, "jobs_queued_since"),
         ("last fault", LAST_FAULT_SQL, "(job_id=?"),
+        ("queued too long", QUEUED_TOO_LONG_SQL, "jobs_queued_since"),
+        ("disk wanted", DISK_WANTED_SQL, "jobs_queued_since"),
+        ("any held", ANY_HELD_SQL, "attempts_held_by_"),
+        ("any queued", ANY_QUEUED_SQL, "jobs_"),
     ];
 
     fn migrated() -> Connection {

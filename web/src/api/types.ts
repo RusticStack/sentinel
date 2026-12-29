@@ -153,6 +153,8 @@ export interface RunSummary extends RunTimes {
   state: RunState;
   trigger: string | null;
   pipeline: string | null;
+  /** A job of it waits until somebody approves it. */
+  waits_for_approval: boolean;
   /** With `include=jobs`. */
   jobs?: JobShape[];
   /** With `include=failure`: of the first job that failed. */
@@ -193,6 +195,44 @@ export interface EarlierAttempt {
   failure?: FailureReason;
 }
 
+/** What a job asks before it goes on, and what became of it. */
+export interface Approval {
+  /** `unasked`: its turn has not come, or it ended before anybody answered. */
+  state: "unasked" | "waiting" | "approved" | "refused" | "expired";
+  /** Text of the pipeline. */
+  ask: string;
+  by: "members" | "admins";
+  not_author: boolean;
+  /** Somebody other than the author has to answer, and a machine caused the run: nobody can. */
+  author_unknown: boolean;
+  /** Names the question: an answer is for the one asked then. */
+  asked_ms: number | null;
+  /** Not for the first time. */
+  asked_again: boolean;
+  /** While it waits. */
+  expires_ms: number | null;
+  answered_ms: number | null;
+  answered_by?: Actor;
+  /** Of a refusal. */
+  reason: string | null;
+}
+
+/** The questions that the reader may answer. */
+export interface Approvals {
+  approvals: {
+    job: { id: JobId; name: string };
+    run: { id: RunId; number: number };
+    repository: Place;
+    ask: string;
+    asked_ms: number;
+    expires_ms: number;
+    /** What goes only to approved jobs and this one names. Only when asked about one run, like the next. */
+    secrets?: { name: string; approval: "admins" | "not_author" }[];
+    /** Of the run. Characters that nobody would see are written out. */
+    inputs?: { name: string; value: string }[];
+  }[];
+}
+
 export interface Job {
   id: JobId;
   name: string;
@@ -214,6 +254,7 @@ export interface Job {
   fence: number;
   outputs: Record<string, string>;
   lock_wait: string | null;
+  approval: Approval | null;
   timestamps: JobTimes;
   /** Of `attempt`. */
   worker: { id: string; name: string } | null;
@@ -574,12 +615,16 @@ export interface RunHistogram {
 export interface RepositorySummary {
   id: string;
   repository: Place;
-  /** Null until GitHub has named it; the row is then about every run of the repository. */
+  /** Null while nobody knows it; the row is then about every run of the repository. */
   branch: string | null;
   /** The pipeline that `usual_ms`, `days` and `change_ms` are about. */
   pipeline: string | null;
-  /** Of the newest commit with a verdict; null when none has one. */
+  /** Of the newest commit with a verdict; null when none has one. Without a `branch` it is only ever a failure. */
   state: Outcome | null;
+  /** Only without a `branch`: the one that `state` is of, or else the one with the newest verdict. */
+  instead: { branch: string; state: Outcome } | null;
+  /** The run that `state`, or else `instead`, is of. One started by hand decides only where no push and no schedule does. */
+  by: { run: RunId; trigger: "push" | "schedule" | "manual" } | null;
   last_run_ms: number | null;
   usual_ms: number | null;
   /** The last 60 finished runs, oldest first. */
@@ -624,8 +669,11 @@ export interface RepositoriesSummary {
 
 /** How many default branches are in which state. */
 export interface Standings {
+  /** With those whose default branch is not known and that have another one failing. */
   failing: number;
   not_failing: number;
+  /** Their default branch is not known, and no branch is seen failing. */
+  unnamed: number;
   /** Without a finished run. */
   none: number;
   /** Behind the 2,000 last used, which are not looked at. */

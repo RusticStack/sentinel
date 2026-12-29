@@ -13,13 +13,16 @@ use sentinel_pipeline::{
 use sentinel_store::{
     Error as StoreError, Store,
     intake::{self, Delivery, MergeDelivery, PrDelivery},
+    overview,
     provenance::Provenance,
     runner, runs,
+    secrets::{Login, guarded_login},
 };
 
 use crate::{
+    head::{self, Heads},
     images::{self, Images, Wanted},
-    poll::{Lister, TipRequest},
+    poll::{ListRequest, Lister, TipRequest},
     source,
 };
 
@@ -87,6 +90,8 @@ pub struct FileRequest<'a> {
     pub remote: &'a str,
     pub access: Option<&'a sentinel_protocol::source::Access>,
     pub sha: &'a str,
+    /// The ref that `sha` is or was on, if one is known.
+    pub ref_name: Option<&'a str>,
     pub path: &'a str,
     pub max_bytes: usize,
     pub budget: Duration,
@@ -98,6 +103,7 @@ pub struct MergeRequest<'a> {
     pub access: Option<&'a sentinel_protocol::source::Access>,
     pub merge_ref: &'a str,
     pub head: &'a str,
+    pub base: Option<sentinel_git::Base<'a>>,
     pub path: &'a str,
     pub max_bytes: usize,
     pub budget: Duration,
@@ -135,6 +141,14 @@ pub trait Fetch: Send + Sync {
         &self,
         request: MergeRequest<'_>,
     ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error>;
+    /// The file as the first parent of `sha` has it, where `sha` was read into `work` before.
+    fn parent_file(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        let _ = request;
+        Err(sentinel_git::Error::UnsupportedPlatform)
+    }
     fn is_ancestor(&self, request: AncestryRequest<'_>) -> Result<bool, sentinel_git::Error>;
     /// An error means that nobody knows what changed, never that nothing did.
     fn changed(&self, request: ChangedRequest<'_>) -> Result<Vec<String>, sentinel_git::Error> {
@@ -158,6 +172,9 @@ pub trait Fetch: Send + Sync {
         Err(sentinel_git::Error::UnsupportedPlatform)
     }
 }
+
+/// Longest that asking for a default branch holds a place of the lane.
+const HEAD_BUDGET: Duration = Duration::from_secs(20);
 
 /// A commit's pipeline file.
 pub struct Committed {
@@ -185,6 +202,7 @@ impl Fetch for GitFetch {
             request.remote,
             request.access,
             request.sha,
+            request.ref_name,
             request.path,
             request.max_bytes,
             request.budget,
@@ -202,7 +220,23 @@ impl Fetch for GitFetch {
             sentinel_git::Merge {
                 r#ref: request.merge_ref,
                 head: request.head,
+                base: request.base,
             },
+            request.path,
+            request.max_bytes,
+            request.budget,
+        )
+    }
+
+    fn parent_file(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        sentinel_git::file_at_parent(
+            request.work,
+            request.remote,
+            request.access,
+            request.sha,
             request.path,
             request.max_bytes,
             request.budget,
@@ -260,6 +294,29 @@ impl Fetch for GitFetch {
 struct Pinned {
     ready: Vec<(RunSpec, Vec<(String, String)>)>,
     refused: Vec<intake::Refusal>,
+    /// Those of the document that the event did not match.
+    others: Vec<CompiledPipeline>,
+}
+
+/// The pipelines of the base branch that run for pull requests and that a pull request keeps from running for itself.
+/// `others` are the pipelines of its merge that do not want it.
+fn dropped(
+    base: &str,
+    event: &Event<'_>,
+    others: Option<&[CompiledPipeline]>,
+) -> Vec<intake::Refusal> {
+    // One that does not compile there runs for nobody.
+    sentinel_pipeline::compile_document(base)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|was| was.on.admits(event))
+        .filter(|was| others.is_none_or(|now| now.iter().any(|now| now.name == was.name)))
+        .map(|was| intake::Refusal {
+            pipeline: was.name,
+            reason: "pull_request_dropped",
+            detail: "the pull request takes `pull_request` out of `on:`".into(),
+        })
+        .collect()
 }
 
 /// A pinned pipeline with the provenance its run records and the jobs its change does not concern, ready to create.
@@ -271,6 +328,7 @@ pub struct Resolver {
     apps: Apps,
     fetch: Arc<dyn Fetch>,
     lister: Arc<dyn Lister>,
+    heads: Heads,
     images: Arc<Images>,
     work_root: PathBuf,
     config: Config,
@@ -298,6 +356,7 @@ impl Resolver {
             apps,
             fetch,
             lister,
+            heads: Heads::default(),
             images: Arc::new(Images::of_store(Arc::clone(&store))),
             store,
             work_root,
@@ -335,6 +394,7 @@ impl Resolver {
                 remote: &binding.metadata.binding.remote,
                 access: Some(access),
                 sha,
+                ref_name: None,
                 path,
                 max_bytes,
                 budget,
@@ -357,14 +417,15 @@ impl Resolver {
         self.reading(binding, |work, access| {
             let remote = &*binding.metadata.binding.remote;
             let access = Some(access);
-            let Some(tip) = self.lister.tip(&TipRequest {
+            let asked = self.lister.tip(&TipRequest {
                 dir: work,
                 remote,
                 access,
                 ref_name,
                 budget,
-            })?
-            else {
+            })?;
+            self.heard(binding, asked.default.as_deref());
+            let Some(tip) = asked.tip else {
                 return Ok(Err(Uncommitted::NoRef));
             };
             let tip = tip.peeled.unwrap_or(tip.oid);
@@ -391,6 +452,7 @@ impl Resolver {
                 remote,
                 access,
                 sha,
+                ref_name: Some(ref_name),
                 path: &binding.metadata.binding.pipeline_path,
                 max_bytes: self.config.max_pipeline_bytes,
                 budget,
@@ -421,15 +483,18 @@ impl Resolver {
         budget: Duration,
     ) -> Result<Option<sentinel_git::Overview>, sentinel_git::Error> {
         self.reading(binding, |work, access| {
-            self.fetch.overview(FileRequest {
+            let found = self.fetch.overview(FileRequest {
                 work,
                 remote: &binding.metadata.binding.remote,
                 access: Some(access),
                 sha: "",
+                ref_name: None,
                 path: &binding.metadata.binding.pipeline_path,
                 max_bytes: self.config.max_pipeline_bytes,
                 budget,
-            })
+            })?;
+            self.heard(binding, found.as_ref().and_then(|of| of.branch.as_deref()));
+            Ok(found)
         })
     }
 
@@ -440,16 +505,51 @@ impl Resolver {
         budget: Duration,
     ) -> Result<sentinel_git::Branches, sentinel_git::Error> {
         self.reading(binding, |work, access| {
-            self.fetch.branches(FileRequest {
+            let found = self.fetch.branches(FileRequest {
                 work,
                 remote: &binding.metadata.binding.remote,
                 access: Some(access),
                 sha: "",
+                ref_name: None,
                 path: "",
                 max_bytes: 0,
                 budget,
-            })
+            })?;
+            self.heard(binding, found.default.as_deref());
+            Ok(found)
         })
+    }
+
+    /// Keeps the default branch a remote named beside what it was asked for. That a write failed is no reason to refuse
+    /// the answer: whoever hears it next writes it.
+    fn heard(&self, binding: &source::Binding, branch: Option<&str>) {
+        let _ = head::heard(&self.store, binding, branch);
+    }
+
+    /// Asks a Git server that only sends hooks for its default branch, which no hook names.
+    fn ask_head(&self, delivery: &Delivery) -> Result<(), StoreError> {
+        if delivery.provider != "generic" || !self.heads.due(delivery.repo) {
+            return Ok(());
+        }
+        let Some(binding) = self.source(delivery.repo)? else {
+            return Ok(());
+        };
+        let asked = self.reading(&binding, |work, access| {
+            self.lister.head(&ListRequest {
+                dir: work,
+                remote: &binding.metadata.binding.remote,
+                access: Some(access),
+                max_refs: 0,
+                budget: self.config.budget.min(HEAD_BUDGET),
+            })
+        });
+        match asked {
+            Ok(branch) => head::heard(&self.store, &binding, branch.as_deref()),
+            Err(_) => {
+                self.heads.failed(delivery.repo);
+                Ok(())
+            }
+        }
     }
 
     /// Reads a source with its own credential, in a directory that goes afterwards.
@@ -490,6 +590,15 @@ impl Resolver {
     }
 
     pub fn resolve(&self, delivery: &Delivery, now: UnixMillis) -> Result<Outcome, StoreError> {
+        let outcome = self.settled(delivery, now)?;
+        // Behind the run, which does not wait for it, and only once the server answered.
+        if !matches!(outcome, Outcome::Retried { .. } | Outcome::Skipped) {
+            let _ = self.ask_head(delivery);
+        }
+        Ok(outcome)
+    }
+
+    fn settled(&self, delivery: &Delivery, now: UnixMillis) -> Result<Outcome, StoreError> {
         if delivery.state != intake::State::Ready {
             return Ok(Outcome::Skipped);
         }
@@ -558,15 +667,18 @@ impl Resolver {
         // A merge group is its own stream: its ordering and duplication are the
         // group's (above), never the base branch push stream's — the queue branch
         // commit is not history of the base branch and must not be judged by it.
-        let prove_stale = if plan.kind == EventKind::MergeGroup {
+        // A pull request that comes back to a branch looks like the delivery that was built there, but the newest
+        // check on its head is about the branch between.
+        let unordered = plan.kind == EventKind::MergeGroup || pr.as_ref().is_some_and(retargeted);
+        let prove_stale = if unordered {
             None
         } else {
             let stream = plan.policy_ref.clone();
-            let is_pr = plan.kind == EventKind::PullRequest;
-            let (tenant, repo) = (delivery.tenant, delivery.repo);
-            let previous = self
-                .store
-                .read(move |c| intake::last_dispatched(c, tenant, repo, &stream, is_pr))?;
+            let (tenant, repo, number) = (delivery.tenant, delivery.repo, plan.pr_number);
+            let previous = self.store.read(move |c| match number {
+                Some(number) => intake::last_dispatched_pull(c, tenant, repo, number),
+                None => intake::last_dispatched(c, tenant, repo, &stream),
+            })?;
             match order(delivery, previous.as_ref(), plan.kind) {
                 Order::Settle(outcome) => return self.settle(delivery, outcome, now),
                 Order::New => None,
@@ -658,46 +770,62 @@ impl Resolver {
         let _scratch = Scratch(work.clone());
         fs::create_dir(&work)?;
         let fetched = match &plan.source {
-            Revision::Default => match self.fetch.overview(FileRequest {
-                work: &work,
-                remote: &binding.metadata.binding.remote,
-                access: Some(&access),
-                sha: "",
-                path: &binding.metadata.binding.pipeline_path,
-                max_bytes: self.config.max_pipeline_bytes,
-                budget: self.config.budget,
-            }) {
-                Ok(Some(sentinel_git::Overview {
-                    branch: Some(branch),
-                    commit,
-                    file: Some(bytes),
-                    ..
-                })) if binding
-                    .metadata
-                    .binding
-                    .allows(&format!("refs/heads/{branch}")) =>
-                {
-                    plan.checkout_ref = format!("refs/heads/{branch}");
-                    Ok(sentinel_git::FetchedFile { commit, bytes })
+            Revision::Default => {
+                let found = self.fetch.overview(FileRequest {
+                    work: &work,
+                    remote: &binding.metadata.binding.remote,
+                    access: Some(&access),
+                    sha: "",
+                    ref_name: None,
+                    path: &binding.metadata.binding.pipeline_path,
+                    max_bytes: self.config.max_pipeline_bytes,
+                    budget: self.config.budget,
+                });
+                if let Ok(found) = &found {
+                    self.heard(&binding, found.as_ref().and_then(|of| of.branch.as_deref()));
                 }
-                Ok(_) => return self.settle(delivery, Outcome::Ignored("ref_deleted"), now),
-                Err(error) => Err(error),
-            },
+                match found {
+                    Ok(Some(sentinel_git::Overview {
+                        branch: Some(branch),
+                        commit,
+                        file: Some(bytes),
+                        ..
+                    })) if binding
+                        .metadata
+                        .binding
+                        .allows(&format!("refs/heads/{branch}")) =>
+                    {
+                        plan.checkout_ref = format!("refs/heads/{branch}");
+                        Ok(sentinel_git::FetchedFile { commit, bytes })
+                    }
+                    Ok(_) => return self.settle(delivery, Outcome::Ignored("ref_deleted"), now),
+                    Err(error) => Err(error),
+                }
+            }
             Revision::Commit(sha) => self.fetch.file_at(FileRequest {
                 work: &work,
                 remote: &binding.metadata.binding.remote,
                 access: Some(&access),
                 sha,
+                ref_name: Some(&plan.checkout_ref),
                 path: &binding.metadata.binding.pipeline_path,
                 max_bytes: self.config.max_pipeline_bytes,
                 budget: self.config.budget,
             }),
-            Revision::Merge { merge_ref, head } => match self.fetch.merge_at(MergeRequest {
+            Revision::Merge {
+                merge_ref,
+                head,
+                base,
+            } => match self.fetch.merge_at(MergeRequest {
                 work: &work,
                 remote: &binding.metadata.binding.remote,
                 access: Some(&access),
                 merge_ref,
                 head,
+                base: base.as_deref().map(|sha| sentinel_git::Base {
+                    r#ref: &plan.policy_ref,
+                    sha,
+                }),
                 path: &binding.metadata.binding.pipeline_path,
                 max_bytes: self.config.max_pipeline_bytes,
                 budget: self.config.budget,
@@ -718,6 +846,9 @@ impl Resolver {
             Ok(fetched) => fetched,
             // Every repository of an account may be here, most of them without a pipeline.
             Err(sentinel_git::Error::Missing) => {
+                if plan.kind == EventKind::Push {
+                    self.note_pushed(delivery, &plan.policy_ref, Vec::new())?;
+                }
                 return self.settle(delivery, Outcome::Ignored("no_pipeline"), now);
             }
             Err(sentinel_git::Error::TooLarge(_)) => {
@@ -740,15 +871,24 @@ impl Resolver {
                     now,
                 );
             }
-            Err(e) => {
-                return self.retry(
-                    delivery,
-                    "source_unreachable",
-                    Some(e.to_string()),
-                    intake::Resolution::Failed("resolution_attempts"),
-                    now,
-                );
+            Err(e) => return self.unreachable(delivery, &e, now),
+        };
+        // The pipeline of the branch a pull request was merged into; empty where it has none that could run.
+        let before = |merge: &str| match self.fetch.parent_file(FileRequest {
+            work: &work,
+            remote: &binding.metadata.binding.remote,
+            access: Some(&access),
+            sha: merge,
+            ref_name: None,
+            path: &binding.metadata.binding.pipeline_path,
+            max_bytes: self.config.max_pipeline_bytes,
+            budget: self.config.budget,
+        }) {
+            Ok(file) => Ok(String::from_utf8(file.bytes).unwrap_or_default()),
+            Err(sentinel_git::Error::Missing | sentinel_git::Error::TooLarge(_)) => {
+                Ok(String::new())
             }
+            Err(e) => Err(e),
         };
 
         let Ok(text) = String::from_utf8(fetched.bytes) else {
@@ -787,6 +927,25 @@ impl Resolver {
                     now,
                 );
             }
+            Err(Outcome::Ignored("no_trigger")) if plan.kind == EventKind::PullRequest => {
+                let refusals = match before(&fetched.commit) {
+                    Ok(base) => dropped(&base, &plan.event(), None),
+                    Err(e) => return self.unreachable(delivery, &e, now),
+                };
+                if refusals.is_empty() {
+                    return self.settle(delivery, Outcome::Ignored("no_trigger"), now);
+                }
+                let id = delivery.id;
+                return match self
+                    .store
+                    .writer()
+                    .write(move |tx| intake::settle_refused(tx, id, &refusals, now))
+                {
+                    Ok(()) => Ok(Outcome::Ignored("pull_request_dropped")),
+                    Err(StoreError::Conflict) => Ok(Outcome::Skipped),
+                    Err(e) => Err(e),
+                };
+            }
             // Most deletions are of no interest to anybody, which is no fault of the pipeline.
             Err(Outcome::Ignored("no_trigger")) if plan.kind == EventKind::Delete => {
                 return self.settle(delivery, Outcome::Ignored("ref_deleted"), now);
@@ -807,7 +966,21 @@ impl Resolver {
                 budget: self.config.budget,
             },
         )?;
-        let refusals = pinned.refused;
+        let mut refusals = pinned.refused;
+        // Only one that runs for the push of the same commit can pass there in place of the pull request, so nothing is
+        // read for the others.
+        if let Some(pr) = &pr
+            && let head = format!("refs/heads/{}", pr.head_ref)
+            && pinned
+                .others
+                .iter()
+                .any(|other| other.on.admits(&Event::push(&head)))
+        {
+            match before(&fetched.commit) {
+                Ok(base) => refusals.extend(dropped(&base, &plan.event(), Some(&pinned.others))),
+                Err(e) => return self.unreachable(delivery, &e, now),
+            }
+        }
         let refused = detail_of(&refusals);
         let parts: Vec<Part> = pinned
             .ready
@@ -906,6 +1079,27 @@ impl Resolver {
         Ok(out)
     }
 
+    /// Keeps which pipelines a push to the default branch starts, so that one that failed and is not started again is told
+    /// from one that is gone.
+    fn note_pushed(
+        &self,
+        delivery: &Delivery,
+        ref_name: &str,
+        pipelines: Vec<Option<String>>,
+    ) -> Result<(), StoreError> {
+        let pushed = overview::Pushed {
+            tenant: delivery.tenant,
+            repo: delivery.repo,
+            ref_name: ref_name.to_owned(),
+            received: delivery.received,
+            pipelines,
+        };
+        if self.store.read(|c| pushed.is_new(c))? {
+            self.store.writer().write(move |tx| pushed.keep(tx))?;
+        }
+        Ok(())
+    }
+
     /// Compile the pipeline document fetched at `commit` and pin every pipeline it declares that
     /// matches the event, or say why none of them can run.
     ///
@@ -936,10 +1130,15 @@ impl Resolver {
                 }));
             }
         };
-        let admitted: Vec<_> = compiled
+        let (admitted, others): (Vec<_>, Vec<_>) = compiled
             .into_iter()
-            .filter(|pipeline| pipeline.on.admits(event))
-            .collect();
+            .partition(|pipeline| pipeline.on.admits(event));
+        if event.kind == EventKind::Push
+            && let Some(delivery) = delivery
+        {
+            let names = admitted.iter().map(|pipeline| pipeline.name.clone());
+            self.note_pushed(delivery, event.ref_name, names.collect())?;
+        }
         if admitted.is_empty() {
             return Ok(Err(Outcome::Ignored("no_trigger")));
         }
@@ -957,6 +1156,7 @@ impl Resolver {
         let mut pinned = Pinned {
             ready: Vec::with_capacity(admitted.len()),
             refused: Vec::new(),
+            others,
         };
         let mut specs = Vec::with_capacity(admitted.len());
         for pipeline in admitted {
@@ -1235,8 +1435,10 @@ impl Resolver {
         let mut wanted: Vec<Wanted> = Vec::new();
         // For each pipeline, the images asked for: the job, its service if it is one's, and the position in `wanted`.
         let mut asked: Vec<Vec<(usize, Option<usize>, usize)>> = Vec::with_capacity(specs.len());
+        let mut guarded: Vec<Option<String>> = Vec::with_capacity(specs.len());
         for spec in &specs {
             let mut jobs = Vec::new();
+            let mut refusal = None;
             for (index, job) in spec.pipeline.jobs.iter().enumerate() {
                 let services = spec.services[index].iter().enumerate();
                 let open: Vec<_> = std::iter::once((None, &spec.images[index]))
@@ -1247,7 +1449,15 @@ impl Resolver {
                     continue;
                 }
                 let auth = match &job.spec.registry_auth {
-                    Some(name) => self.registry_auth(repo, &job.name, name)?,
+                    Some(name) => match self.registry_auth(repo, &job.name, name)? {
+                        Login::Given(auth) => Some(auth),
+                        Login::Missing => None,
+                        Login::Guarded => {
+                            refusal = Some(guarded_login(&job.name, name));
+                            jobs.clear();
+                            break;
+                        }
+                    },
                     None => None,
                 };
                 for (service, image) in open {
@@ -1271,6 +1481,7 @@ impl Resolver {
                 }
             }
             asked.push(jobs);
+            guarded.push(refusal);
         }
         let answers = self.images.digests(&wanted);
         if patient
@@ -1291,9 +1502,9 @@ impl Resolver {
         let mut pinned = Pinned {
             ready: Vec::with_capacity(specs.len()),
             refused: Vec::new(),
+            others: Vec::new(),
         };
-        for (mut spec, jobs) in specs.drain(..).zip(asked) {
-            let mut refusal = None;
+        for ((mut spec, jobs), mut refusal) in specs.drain(..).zip(asked).zip(guarded) {
             for (job, service, answer) in jobs {
                 match &answers[answer] {
                     Ok(digest) => match service {
@@ -1334,9 +1545,9 @@ impl Resolver {
         repo: sentinel_core::RepoId,
         job: &str,
         name: &str,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
+    ) -> Result<Login, StoreError> {
         let Some(key) = &self.key else {
-            return Ok(None);
+            return Ok(Login::Missing);
         };
         let key = Arc::clone(key);
         let (job, name) = (job.to_owned(), name.to_owned());
@@ -1392,13 +1603,17 @@ impl Resolver {
             .join(format!("{}-{}", repo, claim.at_ms.div_euclid(60_000)));
         let _scratch = Scratch(work.clone());
         fs::create_dir(&work)?;
-        let tip = match self.lister.tip(&TipRequest {
+        let asked = self.lister.tip(&TipRequest {
             dir: &work,
             remote: &binding.metadata.binding.remote,
             access: Some(&access),
             ref_name: &claim.schedule.ref_name,
             budget: self.config.budget,
-        }) {
+        });
+        if let Ok(asked) = &asked {
+            self.heard(&binding, asked.default.as_deref());
+        }
+        let tip = match asked.map(|asked| asked.tip) {
             Ok(Some(tip)) => tip.peeled.unwrap_or(tip.oid),
             Ok(None) => return self.settle_scheduled(claim, "ref_missing", now),
             Err(sentinel_git::Error::UnsupportedPlatform) => {
@@ -1414,6 +1629,7 @@ impl Resolver {
             remote: &binding.metadata.binding.remote,
             access: Some(&access),
             sha: &tip,
+            ref_name: Some(&claim.schedule.ref_name),
             path: &binding.metadata.binding.pipeline_path,
             max_bytes: self.config.max_pipeline_bytes,
             budget: self.config.budget,
@@ -1473,6 +1689,7 @@ impl Resolver {
             Err(_) => return self.settle_scheduled(claim, "pipeline_invalid", now),
         };
         let refused = detail_of(&pinned.refused);
+        let complete = pinned.refused.is_empty();
         let parts: Vec<Part> = pinned
             .ready
             .into_iter()
@@ -1511,7 +1728,13 @@ impl Resolver {
                     left_out,
                 })
                 .collect();
-            sentinel_store::schedule::dispatch_all(tx, &dispatched, &parts, UnixMillis::steady())
+            sentinel_store::schedule::dispatch_all(
+                tx,
+                &dispatched,
+                &parts,
+                complete,
+                UnixMillis::steady(),
+            )
         }) {
             Ok(run) => Ok(Outcome::Dispatched { run, refused }),
             Err(StoreError::Conflict) => Ok(Outcome::Skipped),
@@ -1700,6 +1923,7 @@ impl Resolver {
                     source: Revision::Merge {
                         merge_ref: format!("refs/pull/{}/merge", pr.number),
                         head: pr.head_sha.clone(),
+                        base: retargeted(pr).then(|| pr.base_sha.clone()),
                     },
                     checkout_ref: format!("refs/heads/{}", pr.base_ref),
                     head_sha: Some(pr.head_sha.clone()),
@@ -1758,9 +1982,9 @@ impl Resolver {
     ) -> Result<Option<Outcome>, StoreError> {
         if merge.action == "destroyed" {
             let closed = delivery.clone();
-            let (head_ref, base_sha) = (merge.head_ref.clone(), merge.base_sha.clone());
+            let (head_ref, head_sha) = (merge.head_ref.clone(), merge.head_sha.clone());
             let reason = match self.store.writer().write(move |tx| {
-                intake::destroy_merge_group(tx, &closed, &head_ref, &base_sha, now)
+                intake::destroy_merge_group(tx, &closed, &head_ref, &head_sha, now)
             }) {
                 Ok(reason) => reason,
                 Err(StoreError::Conflict) => return Ok(Some(Outcome::Skipped)),
@@ -1770,7 +1994,7 @@ impl Resolver {
         }
         let state = self
             .store
-            .read(|c| intake::merge_group_state(c, delivery, &merge.head_ref, &merge.base_sha))?;
+            .read(|c| intake::merge_group_state(c, delivery, &merge.head_ref, &merge.head_sha))?;
         let outcome = if state.run.is_some() || state.earlier_open {
             Outcome::Ignored("merge_group_duplicate")
         } else if state.gone {
@@ -1832,6 +2056,21 @@ impl Resolver {
             Err(StoreError::Conflict) => Ok(Outcome::Skipped),
             Err(e) => Err(e),
         }
+    }
+
+    fn unreachable(
+        &self,
+        delivery: &Delivery,
+        error: &sentinel_git::Error,
+        now: UnixMillis,
+    ) -> Result<Outcome, StoreError> {
+        self.retry(
+            delivery,
+            "source_unreachable",
+            Some(error.to_string()),
+            intake::Resolution::Failed("resolution_attempts"),
+            now,
+        )
     }
 
     fn retry(
@@ -1908,6 +2147,11 @@ fn specify(
     })
 }
 
+/// Intake takes an `edited` event only for a new base branch.
+fn retargeted(pr: &PrDelivery) -> bool {
+    pr.action == "edited"
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Order {
     New,
@@ -1951,6 +2195,8 @@ enum Revision {
     Merge {
         merge_ref: String,
         head: String,
+        /// Set when the base branch changed: until GitHub has made the new merge, the ref holds the one before.
+        base: Option<String>,
     },
 }
 

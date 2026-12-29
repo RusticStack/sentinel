@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{assert_matches, sync::Arc};
 
 use sentinel_auth::sealed::Key;
 use sentinel_core::{
@@ -85,7 +85,7 @@ fn scoped_bindings_delegate_writes_and_resolve_only_explicit_versions() {
         })
         .unwrap();
     assert_eq!(repo_meta.version, 1);
-    assert!(matches!(
+    assert_matches!(
         store.writer().write({
             let k = key.clone();
             move |tx| {
@@ -104,7 +104,7 @@ fn scoped_bindings_delegate_writes_and_resolve_only_explicit_versions() {
             }
         }),
         Err(Error::NotFound)
-    ));
+    );
     assert_eq!(
         store
             .read(|c| secrets::describe(c, writer_principal, Scope::Repo(repo), "TOKEN"))
@@ -112,10 +112,10 @@ fn scoped_bindings_delegate_writes_and_resolve_only_explicit_versions() {
             .version,
         1
     );
-    assert!(matches!(
+    assert_matches!(
         store.read(|c| secrets::describe(c, admin_principal, Scope::Repo(other_repo), "TOKEN")),
         Err(Error::NotFound)
-    ));
+    );
     let tenant_meta = {
         let k = key.clone();
         store
@@ -136,7 +136,7 @@ fn scoped_bindings_delegate_writes_and_resolve_only_explicit_versions() {
             })
             .unwrap()
     };
-    assert!(matches!(
+    assert_matches!(
         store.writer().write({
             let k = key.clone();
             move |tx| {
@@ -155,7 +155,7 @@ fn scoped_bindings_delegate_writes_and_resolve_only_explicit_versions() {
             }
         }),
         Err(Error::NotFound)
-    ));
+    );
     store
         .writer()
         .write(move |tx| secrets::allow_repo(tx, admin_principal, tenant, "TOKEN", repo, true, NOW))
@@ -168,13 +168,13 @@ fn scoped_bindings_delegate_writes_and_resolve_only_explicit_versions() {
         secret: repo_meta.id,
         override_tenant: false,
     };
-    assert!(matches!(
+    assert_matches!(
         store.writer().write({
             let b = repo_binding.clone();
             move |tx| secrets::bind(tx, writer_principal, &b, NOW)
         }),
         Err(Error::Conflict)
-    ));
+    );
     let repo_binding = Binding {
         override_tenant: true,
         ..repo_binding
@@ -236,7 +236,7 @@ fn scoped_bindings_delegate_writes_and_resolve_only_explicit_versions() {
         })
         .unwrap();
     assert_eq!(rotated.version, 2);
-    assert!(matches!(
+    assert_matches!(
         store.writer().write({
             let k = key.clone();
             move |tx| {
@@ -255,7 +255,7 @@ fn scoped_bindings_delegate_writes_and_resolve_only_explicit_versions() {
             }
         }),
         Err(Error::Conflict)
-    ));
+    );
     assert_eq!(
         store
             .read(|c| secrets::resolve(c, repo, "build", "test", "TOKEN"))
@@ -264,12 +264,12 @@ fn scoped_bindings_delegate_writes_and_resolve_only_explicit_versions() {
         2
     );
     let stale_use = picked.clone();
-    assert!(matches!(
+    assert_matches!(
         store
             .writer()
             .write(move |tx| secrets::audit_use(tx, attempt, "test", &stale_use, NOW)),
         Err(Error::Conflict)
-    ));
+    );
     store
         .writer()
         .write(move |tx| {
@@ -283,10 +283,10 @@ fn scoped_bindings_delegate_writes_and_resolve_only_explicit_versions() {
             .version,
         2
     );
-    assert!(matches!(
+    assert_matches!(
         store.read(|c| secrets::resolve(c, repo, "other", "test", "TOKEN")),
         Err(Error::NotFound)
-    ));
+    );
     let step_binding = Binding {
         repo,
         job: "build".into(),
@@ -295,13 +295,13 @@ fn scoped_bindings_delegate_writes_and_resolve_only_explicit_versions() {
         secret: tenant_meta.id,
         override_tenant: false,
     };
-    assert!(matches!(
+    assert_matches!(
         store.writer().write({
             let b = step_binding.clone();
             move |tx| secrets::bind(tx, writer_principal, &b, NOW)
         }),
         Err(Error::Conflict)
-    ));
+    );
     store
         .writer()
         .write(move |tx| secrets::delete(tx, writer_principal, Scope::Repo(repo), "TOKEN", 2, NOW))
@@ -344,18 +344,18 @@ fn scoped_bindings_delegate_writes_and_resolve_only_explicit_versions() {
             secrets::allow_repo(tx, admin_principal, tenant, "TOKEN", repo, false, NOW)
         })
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         store.read(|c| secrets::resolve(c, repo, "build", "test", "TOKEN")),
         Err(Error::NotFound)
-    ));
+    );
     store
         .writer()
         .write(move |tx| secrets::allow_repo(tx, admin_principal, tenant, "TOKEN", repo, true, NOW))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         store.read(|c| secrets::resolve(c, repo, "build", "test", "TOKEN")),
         Err(Error::NotFound)
-    ));
+    );
     let (sealed, audit_values, use_step): (Vec<u8>, Vec<String>, String) = store
         .read(|c| {
             let sealed = c.query_row(
@@ -390,7 +390,7 @@ fn scoped_bindings_delegate_writes_and_resolve_only_explicit_versions() {
         .writer()
         .write(move |tx| auth::set_repo_grant(tx, admin_principal, repo, writer, P::NONE))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         store.writer().write({
             let k = key.clone();
             move |tx| {
@@ -409,5 +409,5 @@ fn scoped_bindings_delegate_writes_and_resolve_only_explicit_versions() {
             }
         }),
         Err(Error::NotFound)
-    ));
+    );
 }

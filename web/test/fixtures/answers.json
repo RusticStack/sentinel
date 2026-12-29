@@ -134,15 +134,49 @@
       "runs": [
         {
           "author": null,
-          "created_ms": 1798501662173,
+          "created_ms": 1798524117944,
+          "failure": null,
+          "finished_ms": null,
+          "head_ref": null,
+          "id": "run_7ef209f5-186e-4efa-982a-6557955f93e1",
+          "jobs": [
+            [
+              "fetch",
+              "queued",
+              0,
+              null,
+              null,
+              null
+            ]
+          ],
+          "number": 7,
+          "pipeline": null,
+          "pr": null,
+          "queued_ms": 1798524117954,
+          "ref": "refs/heads/main",
+          "repository": {
+            "name": "app",
+            "tenant": "acme"
+          },
+          "sha": "7777777777777777777777777777777777777777",
+          "started_ms": null,
+          "state": "pending",
+          "subject": null,
+          "trigger": "push",
+          "usual_ms": null,
+          "waits_for_approval": false
+        },
+        {
+          "author": null,
+          "created_ms": 1798524117771,
           "failure": {
-            "attempt": "att_dbc999d0-bd87-48fc-9901-19466b1c8c2e",
+            "attempt": "att_e419026c-1b9e-4e4c-9a89-3553152a0e5f",
             "end_line": 1,
             "failed_jobs": 1,
             "group": "620d6356071e9f92",
             "hint": "This job had no network. To give it one, let it run on a worker that allows it: runs_on: { labels: [egress] }",
             "job": {
-              "id": "job_2ae4859b-c700-4ccb-a807-dae065d94d09",
+              "id": "job_95eca018-90b2-4eb7-ab81-4def664c6e94",
               "name": "fetch"
             },
             "kind": "output",
@@ -161,46 +195,47 @@
             "test": null,
             "values": []
           },
-          "finished_ms": 1798501662173,
+          "finished_ms": 1798524117772,
           "head_ref": null,
-          "id": "run_8eeb0cc9-1d83-4b3f-a126-b4d421da8361",
+          "id": "run_e4e54e5b-3922-4550-9867-b2e7937a5326",
           "jobs": [
             [
               "fetch",
               "failed",
               0,
-              0,
-              0,
-              0
+              1,
+              1,
+              1
             ]
           ],
           "number": 6,
           "pipeline": null,
           "pr": null,
-          "queued_ms": 1798501662173,
+          "queued_ms": 1798524117771,
           "ref": "refs/heads/main",
           "repository": {
             "name": "app",
             "tenant": "acme"
           },
           "sha": "7777777777777777777777777777777777777777",
-          "started_ms": 1798501662172,
+          "started_ms": 1798524117772,
           "state": "failed",
           "subject": null,
           "trigger": "push",
-          "usual_ms": null
+          "usual_ms": null,
+          "waits_for_approval": false
         },
         {
           "author": null,
-          "created_ms": 1798501662172,
+          "created_ms": 1798524117768,
           "failure": {
-            "attempt": "att_d564157d-e097-4f0a-86a1-185124a445e6",
+            "attempt": "att_ffacd08b-dd13-41d6-916a-ece56955a42e",
             "end_line": 19,
             "failed_jobs": 1,
             "group": "13f294b8da868f35",
             "hint": null,
             "job": {
-              "id": "job_6a1b68b2-d80e-45e3-b8e5-2775eb7e9989",
+              "id": "job_1c89fecc-7626-4cdb-869b-be578fec4586",
               "name": "test"
             },
             "kind": "values",
@@ -224,75 +259,43 @@
               }
             ]
           },
-          "finished_ms": 1798501662172,
+          "finished_ms": 1798524117770,
           "head_ref": null,
-          "id": "run_34856d0d-f04e-4aa0-b1fc-2444d18f4dfd",
+          "id": "run_0028f4bc-3b1b-4d96-9a11-d235040ca735",
           "jobs": [
             [
               "test",
               "failed",
               0,
-              0,
-              0,
-              0
+              1,
+              1,
+              2
             ]
           ],
           "number": 5,
           "pipeline": null,
           "pr": null,
-          "queued_ms": 1798501662172,
+          "queued_ms": 1798524117768,
           "ref": "refs/heads/main",
           "repository": {
             "name": "app",
             "tenant": "acme"
           },
           "sha": "7777777777777777777777777777777777777777",
-          "started_ms": 1798501662171,
+          "started_ms": 1798524117769,
           "state": "failed",
           "subject": null,
           "trigger": "push",
-          "usual_ms": null
+          "usual_ms": null,
+          "waits_for_approval": false
         },
         {
           "author": null,
-          "created_ms": 1798501662151,
+          "created_ms": 1798524117713,
           "failure": null,
           "finished_ms": null,
           "head_ref": null,
-          "id": "run_6d744c30-b572-41d1-9e51-18f7692d5654",
-          "jobs": [
-            [
-              "huge",
-              "queued",
-              0,
-              null,
-              null,
-              null
-            ]
-          ],
-          "number": 4,
-          "pipeline": null,
-          "pr": null,
-          "queued_ms": 1798501662151,
-          "ref": "refs/heads/feature-x",
-          "repository": {
-            "name": "app",
-            "tenant": "acme"
-          },
-          "sha": "4444444444444444444444444444444444444444",
-          "started_ms": null,
-          "state": "pending",
-          "subject": null,
-          "trigger": "push",
-          "usual_ms": null
-        },
-        {
-          "author": null,
-          "created_ms": 1798501662150,
-          "failure": null,
-          "finished_ms": null,
-          "head_ref": null,
-          "id": "run_7295ec55-66d0-4f47-8308-7b0b6981cf34",
+          "id": "run_2ba9f26e-b8f7-47d0-ac3c-44a2400f0b9a",
           "jobs": [
             [
               "huge",
@@ -306,7 +309,7 @@
           "number": 3,
           "pipeline": null,
           "pr": 42,
-          "queued_ms": 1798501662150,
+          "queued_ms": 1798524117713,
           "ref": "refs/heads/main",
           "repository": {
             "name": "app",
@@ -317,15 +320,16 @@
           "state": "pending",
           "subject": null,
           "trigger": "pull_request",
-          "usual_ms": null
+          "usual_ms": null,
+          "waits_for_approval": false
         },
         {
           "author": null,
-          "created_ms": 1798501662144,
+          "created_ms": 1798524117704,
           "failure": null,
-          "finished_ms": 1798501662150,
+          "finished_ms": 1798524117711,
           "head_ref": null,
-          "id": "run_8d7d1625-8219-4e9f-a35d-ae144cce3526",
+          "id": "run_4c79b03a-3798-4401-90af-b4c251b64b7e",
           "jobs": [
             [
               "huge",
@@ -333,65 +337,67 @@
               0,
               0,
               0,
-              6
+              7
             ]
           ],
           "number": 2,
           "pipeline": null,
           "pr": null,
-          "queued_ms": 1798501662144,
+          "queued_ms": 1798524117704,
           "ref": "refs/heads/main",
           "repository": {
             "name": "app",
             "tenant": "acme"
           },
           "sha": "2222222222222222222222222222222222222222",
-          "started_ms": 1798501662144,
+          "started_ms": 1798524117704,
           "state": "passed",
           "subject": null,
           "trigger": "push",
-          "usual_ms": null
+          "usual_ms": null,
+          "waits_for_approval": false
         },
         {
           "author": null,
-          "created_ms": 1798501662139,
+          "created_ms": 1798524117688,
           "failure": null,
           "finished_ms": null,
           "head_ref": null,
-          "id": "run_192d1be2-ce85-4028-b41b-7c64b3535554",
+          "id": "run_5e4eb62d-b5fb-433b-a2c5-06c9549ad9d7",
           "jobs": [
             [
               "alpha",
               "passed",
               0,
-              2,
-              2,
-              3
+              9,
+              9,
+              12
             ],
             [
               "gamma",
               "running",
-              3,
-              5,
-              5,
+              12,
+              15,
+              15,
               null
             ]
           ],
           "number": 1,
           "pipeline": null,
           "pr": null,
-          "queued_ms": 1798501662139,
+          "queued_ms": 1798524117688,
           "ref": "refs/heads/main",
           "repository": {
             "name": "app",
             "tenant": "acme"
           },
           "sha": "1111111111111111111111111111111111111111",
-          "started_ms": 1798501662141,
+          "started_ms": 1798524117697,
           "state": "active",
           "subject": null,
           "trigger": "push",
-          "usual_ms": null
+          "usual_ms": null,
+          "waits_for_approval": false
         }
       ]
     },
@@ -401,18 +407,18 @@
   },
   {
     "answer": {
-      "next": "1798503945500.run_c007144b-3456-4002-8fa0-a47d47f9934b",
+      "next": "1798524117771.run_e4e54e5b-3922-4550-9867-b2e7937a5326",
       "runs": [
         {
           "author": null,
-          "created_ms": 1798503945675,
+          "created_ms": 1798524117944,
           "finished_ms": null,
           "head_ref": null,
-          "id": "run_a418f372-4d61-4796-8452-39022d5d3d57",
+          "id": "run_7ef209f5-186e-4efa-982a-6557955f93e1",
           "number": 7,
           "pipeline": null,
           "pr": null,
-          "queued_ms": 1798503945680,
+          "queued_ms": 1798524117954,
           "ref": "refs/heads/main",
           "repository": {
             "name": "app",
@@ -423,29 +429,31 @@
           "state": "pending",
           "subject": null,
           "trigger": "push",
-          "usual_ms": null
+          "usual_ms": null,
+          "waits_for_approval": false
         },
         {
           "author": null,
-          "created_ms": 1798503945500,
-          "finished_ms": 1798503945501,
+          "created_ms": 1798524117771,
+          "finished_ms": 1798524117772,
           "head_ref": null,
-          "id": "run_c007144b-3456-4002-8fa0-a47d47f9934b",
+          "id": "run_e4e54e5b-3922-4550-9867-b2e7937a5326",
           "number": 6,
           "pipeline": null,
           "pr": null,
-          "queued_ms": 1798503945500,
+          "queued_ms": 1798524117771,
           "ref": "refs/heads/main",
           "repository": {
             "name": "app",
             "tenant": "acme"
           },
           "sha": "7777777777777777777777777777777777777777",
-          "started_ms": 1798503945500,
+          "started_ms": 1798524117772,
           "state": "failed",
           "subject": null,
           "trigger": "push",
-          "usual_ms": null
+          "usual_ms": null,
+          "waits_for_approval": false
         }
       ]
     },
@@ -457,13 +465,14 @@
     "answer": {
       "author": null,
       "cancel_requested": false,
-      "created_ms": 1798522814861,
+      "created_ms": 1798524117688,
       "finished_ms": null,
       "head_ref": null,
-      "id": "run_182f6766-935d-44ca-b9df-563ed128023b",
+      "id": "run_5e4eb62d-b5fb-433b-a2c5-06c9549ad9d7",
       "jobs": [
         {
-          "attempt": "att_dd5d9cee-db17-47bd-9bdb-5efa5f49f842",
+          "approval": null,
+          "attempt": "att_4f8b13bb-4cde-44c2-92e7-f8bafebb4c98",
           "attempt_number": 1,
           "cancel_requested": false,
           "earlier": [],
@@ -471,7 +480,7 @@
           "failure_class": null,
           "failure_pending": false,
           "fence": 1,
-          "id": "job_93d14b23-223d-49e1-99cc-a9f726ee4c99",
+          "id": "job_706cac67-e8d0-4256-b327-76fa3144b269",
           "lock_wait": null,
           "log_state": "complete",
           "name": "alpha",
@@ -480,26 +489,27 @@
           "state": "passed",
           "terminal": true,
           "timestamps": {
-            "finalizing_ms": 1798522814881,
-            "leased_ms": 1798522814876,
-            "preparing_ms": 1798522814876,
-            "queued_ms": 1798522814861,
-            "running_ms": 1798522814876,
-            "terminal_ms": 1798522814881
+            "finalizing_ms": 1798524117700,
+            "leased_ms": 1798524117697,
+            "preparing_ms": 1798524117697,
+            "queued_ms": 1798524117688,
+            "running_ms": 1798524117697,
+            "terminal_ms": 1798524117700
           },
           "usual_ms": null,
           "worker": {
-            "id": "wrk_f42999b3-3467-4095-a263-d71528a38375",
+            "id": "wrk_a88f5fd2-3bd8-48f5-a9d5-b496df90a2d9",
             "name": "builder-1"
           }
         },
         {
-          "attempt": "att_2ed377cf-4414-4eed-927e-add54d8db4b8",
+          "approval": null,
+          "attempt": "att_4c38b9d3-3c15-4c93-813c-4475277addad",
           "attempt_number": 1,
           "cancel_requested": false,
           "earlier": [],
           "failure": {
-            "attempt": "att_2ed377cf-4414-4eed-927e-add54d8db4b8",
+            "attempt": "att_4c38b9d3-3c15-4c93-813c-4475277addad",
             "end_line": 405,
             "group": "058b1f98ebbbb6f9",
             "hint": null,
@@ -522,7 +532,7 @@
           "failure_class": "command_failed",
           "failure_pending": false,
           "fence": 1,
-          "id": "job_bacc9962-c6be-4be5-abf5-3a4eedd758f1",
+          "id": "job_2da8fbe4-9af2-48be-b61c-7a28b2a1d4f3",
           "lock_wait": null,
           "log_state": "complete",
           "name": "beta",
@@ -531,21 +541,22 @@
           "state": "failed",
           "terminal": true,
           "timestamps": {
-            "finalizing_ms": 1798522814885,
-            "leased_ms": 1798522814884,
-            "preparing_ms": 1798522814884,
-            "queued_ms": 1798522814881,
-            "running_ms": 1798522814884,
-            "terminal_ms": 1798522814885
+            "finalizing_ms": 1798524117702,
+            "leased_ms": 1798524117701,
+            "preparing_ms": 1798524117701,
+            "queued_ms": 1798524117700,
+            "running_ms": 1798524117701,
+            "terminal_ms": 1798524117702
           },
           "usual_ms": null,
           "worker": {
-            "id": "wrk_f42999b3-3467-4095-a263-d71528a38375",
+            "id": "wrk_a88f5fd2-3bd8-48f5-a9d5-b496df90a2d9",
             "name": "builder-1"
           }
         },
         {
-          "attempt": "att_c34b9a63-064c-4758-acfa-a52c46c03ddd",
+          "approval": null,
+          "attempt": "att_ba98e34c-247c-4b6f-a488-9e84a7679f60",
           "attempt_number": 1,
           "cancel_requested": false,
           "earlier": [],
@@ -553,7 +564,7 @@
           "failure_class": null,
           "failure_pending": false,
           "fence": 1,
-          "id": "job_064aedf8-f572-4b2c-9ac9-80f93ddda925",
+          "id": "job_bd516e09-fc9a-4820-b5e5-3278266073c3",
           "lock_wait": null,
           "log_state": "pending",
           "name": "gamma",
@@ -563,19 +574,20 @@
           "terminal": false,
           "timestamps": {
             "finalizing_ms": null,
-            "leased_ms": 1798522814886,
-            "preparing_ms": 1798522814886,
-            "queued_ms": 1798522814881,
-            "running_ms": 1798522814886,
+            "leased_ms": 1798524117703,
+            "preparing_ms": 1798524117703,
+            "queued_ms": 1798524117700,
+            "running_ms": 1798524117703,
             "terminal_ms": null
           },
           "usual_ms": null,
           "worker": {
-            "id": "wrk_f42999b3-3467-4095-a263-d71528a38375",
+            "id": "wrk_a88f5fd2-3bd8-48f5-a9d5-b496df90a2d9",
             "name": "builder-1"
           }
         },
         {
+          "approval": null,
           "attempt": null,
           "attempt_number": 1,
           "cancel_requested": false,
@@ -584,7 +596,7 @@
           "failure_class": null,
           "failure_pending": false,
           "fence": 0,
-          "id": "job_a2b5e007-e573-453a-9a89-35f3a1e5edb3",
+          "id": "job_8474c1fe-3d9d-438d-a884-6e08fb98e60f",
           "lock_wait": null,
           "log_state": null,
           "name": "zeta",
@@ -598,7 +610,7 @@
             "preparing_ms": null,
             "queued_ms": null,
             "running_ms": null,
-            "terminal_ms": 1798522814885
+            "terminal_ms": 1798524117702
           },
           "usual_ms": null,
           "worker": null
@@ -608,28 +620,28 @@
       "on_github": [
         {
           "app": "GitHub Actions",
-          "completed_ms": 1798522814958,
+          "completed_ms": 1798524117767,
           "conclusion": "success",
           "name": "windows",
-          "started_ms": 1798522754958,
+          "started_ms": 1798524057767,
           "status": "completed",
           "url": "https://github.com/account/widget/actions/runs/1/job/2"
         }
       ],
       "pipeline": null,
       "pr": null,
-      "queued_ms": 1798522814861,
+      "queued_ms": 1798524117688,
       "ref": "refs/heads/main",
-      "repo": "rep_012e861d-328f-4e2a-898f-60783f96dc30",
+      "repo": "rep_1000d143-d5ad-479a-b5a2-5291dc15c772",
       "repository": {
         "name": "app",
         "tenant": "acme"
       },
       "sha": "1111111111111111111111111111111111111111",
-      "started_ms": 1798522814876,
+      "started_ms": 1798524117697,
       "state": "active",
       "subject": null,
-      "tenant": "tnt_466c0998-5d7c-4daa-91a8-5d6691ecb8e1",
+      "tenant": "tnt_ad01471f-1068-4fa1-b7b3-5d664b921e88",
       "trigger": "push",
       "usual_ms": null,
       "web_page": null
@@ -642,18 +654,19 @@
     "answer": {
       "author": null,
       "cancel_requested": false,
-      "created_ms": 1798522814960,
-      "finished_ms": 1798522814962,
+      "created_ms": 1798524117768,
+      "finished_ms": 1798524117770,
       "head_ref": null,
-      "id": "run_edce7d60-6e1d-422e-9645-5d28b197fcb2",
+      "id": "run_0028f4bc-3b1b-4d96-9a11-d235040ca735",
       "jobs": [
         {
-          "attempt": "att_71c104b4-0c7e-48d8-9803-1667495b0a50",
+          "approval": null,
+          "attempt": "att_ffacd08b-dd13-41d6-916a-ece56955a42e",
           "attempt_number": 1,
           "cancel_requested": false,
           "earlier": [],
           "failure": {
-            "attempt": "att_71c104b4-0c7e-48d8-9803-1667495b0a50",
+            "attempt": "att_ffacd08b-dd13-41d6-916a-ece56955a42e",
             "end_line": 19,
             "group": "13f294b8da868f35",
             "hint": null,
@@ -681,7 +694,7 @@
           "failure_class": "command_failed",
           "failure_pending": false,
           "fence": 1,
-          "id": "job_dffef891-e3e4-47e2-958e-4516b2b18ecf",
+          "id": "job_1c89fecc-7626-4cdb-869b-be578fec4586",
           "lock_wait": null,
           "log_state": "incomplete",
           "name": "test",
@@ -690,16 +703,16 @@
           "state": "failed",
           "terminal": true,
           "timestamps": {
-            "finalizing_ms": 1798522814962,
-            "leased_ms": 1798522814960,
-            "preparing_ms": 1798522814960,
-            "queued_ms": 1798522814960,
-            "running_ms": 1798522814960,
-            "terminal_ms": 1798522814962
+            "finalizing_ms": 1798524117770,
+            "leased_ms": 1798524117769,
+            "preparing_ms": 1798524117769,
+            "queued_ms": 1798524117768,
+            "running_ms": 1798524117769,
+            "terminal_ms": 1798524117770
           },
           "usual_ms": null,
           "worker": {
-            "id": "wrk_f42999b3-3467-4095-a263-d71528a38375",
+            "id": "wrk_a88f5fd2-3bd8-48f5-a9d5-b496df90a2d9",
             "name": "builder-1"
           }
         }
@@ -708,18 +721,18 @@
       "on_github": [],
       "pipeline": null,
       "pr": null,
-      "queued_ms": 1798522814960,
+      "queued_ms": 1798524117768,
       "ref": "refs/heads/main",
-      "repo": "rep_012e861d-328f-4e2a-898f-60783f96dc30",
+      "repo": "rep_1000d143-d5ad-479a-b5a2-5291dc15c772",
       "repository": {
         "name": "app",
         "tenant": "acme"
       },
       "sha": "7777777777777777777777777777777777777777",
-      "started_ms": 1798522814960,
+      "started_ms": 1798524117769,
       "state": "failed",
       "subject": null,
-      "tenant": "tnt_466c0998-5d7c-4daa-91a8-5d6691ecb8e1",
+      "tenant": "tnt_ad01471f-1068-4fa1-b7b3-5d664b921e88",
       "trigger": "push",
       "usual_ms": null,
       "web_page": null
@@ -732,22 +745,23 @@
     "answer": {
       "author": null,
       "cancel_requested": false,
-      "created_ms": 1798522815099,
+      "created_ms": 1798524117944,
       "finished_ms": null,
       "head_ref": null,
-      "id": "run_fa271dc7-ca41-4b4c-95ca-0852d6401c13",
+      "id": "run_7ef209f5-186e-4efa-982a-6557955f93e1",
       "jobs": [
         {
+          "approval": null,
           "attempt": null,
           "attempt_number": 2,
           "cancel_requested": false,
           "earlier": [
             {
-              "attempt": "att_e650ebc9-1ed5-4b84-9c2a-1ab8089fcac9",
+              "attempt": "att_564955c5-15ae-4bc1-b9fc-a17351418824",
               "failure_class": "command_failed",
-              "finished_ms": 1798522815100,
+              "finished_ms": 1798524117945,
               "number": 1,
-              "started_ms": 1798522815100,
+              "started_ms": 1798524117944,
               "state": "failed"
             }
           ],
@@ -755,7 +769,7 @@
           "failure_class": null,
           "failure_pending": false,
           "fence": 1,
-          "id": "job_103466f0-e573-436d-9661-8f900f5fb6db",
+          "id": "job_efc6ef29-ca51-4a37-8bb2-27e58300cedd",
           "lock_wait": null,
           "log_state": null,
           "name": "fetch",
@@ -763,7 +777,7 @@
           "skip_reason": null,
           "started_by": {
             "display_name": "Root Admin",
-            "user_id": "usr_72569078-95c9-4899-b9b9-f8dd27d59b02"
+            "user_id": "usr_b53f2540-ccf6-4033-b609-37e5934b2767"
           },
           "state": "queued",
           "terminal": false,
@@ -771,7 +785,7 @@
             "finalizing_ms": null,
             "leased_ms": null,
             "preparing_ms": null,
-            "queued_ms": 1798522815104,
+            "queued_ms": 1798524117954,
             "running_ms": null,
             "terminal_ms": null
           },
@@ -783,9 +797,9 @@
       "on_github": [],
       "pipeline": null,
       "pr": null,
-      "queued_ms": 1798522815104,
+      "queued_ms": 1798524117954,
       "ref": "refs/heads/main",
-      "repo": "rep_012e861d-328f-4e2a-898f-60783f96dc30",
+      "repo": "rep_1000d143-d5ad-479a-b5a2-5291dc15c772",
       "repository": {
         "name": "app",
         "tenant": "acme"
@@ -794,7 +808,7 @@
       "started_ms": null,
       "state": "pending",
       "subject": null,
-      "tenant": "tnt_466c0998-5d7c-4daa-91a8-5d6691ecb8e1",
+      "tenant": "tnt_ad01471f-1068-4fa1-b7b3-5d664b921e88",
       "trigger": "push",
       "usual_ms": null,
       "web_page": null
@@ -810,13 +824,14 @@
       "run": {
         "author": null,
         "cancel_requested": false,
-        "created_ms": 1798522814861,
+        "created_ms": 1798524117688,
         "finished_ms": null,
         "head_ref": null,
-        "id": "run_182f6766-935d-44ca-b9df-563ed128023b",
+        "id": "run_5e4eb62d-b5fb-433b-a2c5-06c9549ad9d7",
         "jobs": [
           {
-            "attempt": "att_dd5d9cee-db17-47bd-9bdb-5efa5f49f842",
+            "approval": null,
+            "attempt": "att_4f8b13bb-4cde-44c2-92e7-f8bafebb4c98",
             "attempt_number": 1,
             "cancel_requested": false,
             "earlier": [],
@@ -824,7 +839,7 @@
             "failure_class": null,
             "failure_pending": false,
             "fence": 1,
-            "id": "job_93d14b23-223d-49e1-99cc-a9f726ee4c99",
+            "id": "job_706cac67-e8d0-4256-b327-76fa3144b269",
             "lock_wait": null,
             "log_state": "complete",
             "name": "alpha",
@@ -833,26 +848,27 @@
             "state": "passed",
             "terminal": true,
             "timestamps": {
-              "finalizing_ms": 1798522814881,
-              "leased_ms": 1798522814876,
-              "preparing_ms": 1798522814876,
-              "queued_ms": 1798522814861,
-              "running_ms": 1798522814876,
-              "terminal_ms": 1798522814881
+              "finalizing_ms": 1798524117700,
+              "leased_ms": 1798524117697,
+              "preparing_ms": 1798524117697,
+              "queued_ms": 1798524117688,
+              "running_ms": 1798524117697,
+              "terminal_ms": 1798524117700
             },
             "usual_ms": null,
             "worker": {
-              "id": "wrk_f42999b3-3467-4095-a263-d71528a38375",
+              "id": "wrk_a88f5fd2-3bd8-48f5-a9d5-b496df90a2d9",
               "name": "builder-1"
             }
           },
           {
-            "attempt": "att_2ed377cf-4414-4eed-927e-add54d8db4b8",
+            "approval": null,
+            "attempt": "att_4c38b9d3-3c15-4c93-813c-4475277addad",
             "attempt_number": 1,
             "cancel_requested": false,
             "earlier": [],
             "failure": {
-              "attempt": "att_2ed377cf-4414-4eed-927e-add54d8db4b8",
+              "attempt": "att_4c38b9d3-3c15-4c93-813c-4475277addad",
               "end_line": 405,
               "group": "058b1f98ebbbb6f9",
               "hint": null,
@@ -875,7 +891,7 @@
             "failure_class": "command_failed",
             "failure_pending": false,
             "fence": 1,
-            "id": "job_bacc9962-c6be-4be5-abf5-3a4eedd758f1",
+            "id": "job_2da8fbe4-9af2-48be-b61c-7a28b2a1d4f3",
             "lock_wait": null,
             "log_state": "complete",
             "name": "beta",
@@ -884,21 +900,22 @@
             "state": "failed",
             "terminal": true,
             "timestamps": {
-              "finalizing_ms": 1798522814885,
-              "leased_ms": 1798522814884,
-              "preparing_ms": 1798522814884,
-              "queued_ms": 1798522814881,
-              "running_ms": 1798522814884,
-              "terminal_ms": 1798522814885
+              "finalizing_ms": 1798524117702,
+              "leased_ms": 1798524117701,
+              "preparing_ms": 1798524117701,
+              "queued_ms": 1798524117700,
+              "running_ms": 1798524117701,
+              "terminal_ms": 1798524117702
             },
             "usual_ms": null,
             "worker": {
-              "id": "wrk_f42999b3-3467-4095-a263-d71528a38375",
+              "id": "wrk_a88f5fd2-3bd8-48f5-a9d5-b496df90a2d9",
               "name": "builder-1"
             }
           },
           {
-            "attempt": "att_c34b9a63-064c-4758-acfa-a52c46c03ddd",
+            "approval": null,
+            "attempt": "att_ba98e34c-247c-4b6f-a488-9e84a7679f60",
             "attempt_number": 1,
             "cancel_requested": false,
             "earlier": [],
@@ -906,7 +923,7 @@
             "failure_class": null,
             "failure_pending": false,
             "fence": 1,
-            "id": "job_064aedf8-f572-4b2c-9ac9-80f93ddda925",
+            "id": "job_bd516e09-fc9a-4820-b5e5-3278266073c3",
             "lock_wait": null,
             "log_state": "pending",
             "name": "gamma",
@@ -916,19 +933,20 @@
             "terminal": false,
             "timestamps": {
               "finalizing_ms": null,
-              "leased_ms": 1798522814886,
-              "preparing_ms": 1798522814886,
-              "queued_ms": 1798522814881,
-              "running_ms": 1798522814886,
+              "leased_ms": 1798524117703,
+              "preparing_ms": 1798524117703,
+              "queued_ms": 1798524117700,
+              "running_ms": 1798524117703,
               "terminal_ms": null
             },
             "usual_ms": null,
             "worker": {
-              "id": "wrk_f42999b3-3467-4095-a263-d71528a38375",
+              "id": "wrk_a88f5fd2-3bd8-48f5-a9d5-b496df90a2d9",
               "name": "builder-1"
             }
           },
           {
+            "approval": null,
             "attempt": null,
             "attempt_number": 1,
             "cancel_requested": false,
@@ -937,7 +955,7 @@
             "failure_class": null,
             "failure_pending": false,
             "fence": 0,
-            "id": "job_a2b5e007-e573-453a-9a89-35f3a1e5edb3",
+            "id": "job_8474c1fe-3d9d-438d-a884-6e08fb98e60f",
             "lock_wait": null,
             "log_state": null,
             "name": "zeta",
@@ -951,7 +969,7 @@
               "preparing_ms": null,
               "queued_ms": null,
               "running_ms": null,
-              "terminal_ms": 1798522814885
+              "terminal_ms": 1798524117702
             },
             "usual_ms": null,
             "worker": null
@@ -961,33 +979,33 @@
         "on_github": [
           {
             "app": "GitHub Actions",
-            "completed_ms": 1798522814958,
+            "completed_ms": 1798524117767,
             "conclusion": "success",
             "name": "windows",
-            "started_ms": 1798522754958,
+            "started_ms": 1798524057767,
             "status": "completed",
             "url": "https://github.com/account/widget/actions/runs/1/job/2"
           }
         ],
         "pipeline": null,
         "pr": null,
-        "queued_ms": 1798522814861,
+        "queued_ms": 1798524117688,
         "ref": "refs/heads/main",
-        "repo": "rep_012e861d-328f-4e2a-898f-60783f96dc30",
+        "repo": "rep_1000d143-d5ad-479a-b5a2-5291dc15c772",
         "repository": {
           "name": "app",
           "tenant": "acme"
         },
         "sha": "1111111111111111111111111111111111111111",
-        "started_ms": 1798522814876,
+        "started_ms": 1798524117697,
         "state": "active",
         "subject": null,
-        "tenant": "tnt_466c0998-5d7c-4daa-91a8-5d6691ecb8e1",
+        "tenant": "tnt_ad01471f-1068-4fa1-b7b3-5d664b921e88",
         "trigger": "push",
         "usual_ms": null,
         "web_page": null
       },
-      "version": "da4e0ff18d9ff79a"
+      "version": "d0fef0642c8474b0"
     },
     "module": "types",
     "request": "/runs/{run}/wait",
@@ -1001,6 +1019,7 @@
       "inputs": [],
       "jobs": [
         {
+          "approval": null,
           "artifacts": [],
           "caches": [
             {
@@ -1046,6 +1065,7 @@
           "timeout_secs": 3600
         },
         {
+          "approval": null,
           "artifacts": [],
           "caches": [],
           "checkouts": [],
@@ -1117,6 +1137,14 @@
   },
   {
     "answer": {
+      "approvals": []
+    },
+    "module": "types",
+    "request": "/approvals",
+    "type": "Approvals"
+  },
+  {
+    "answer": {
       "bucket_ms": 21600000,
       "buckets": [
         {},
@@ -1140,10 +1168,18 @@
       "repositories": [
         {
           "branch": null,
+          "by": {
+            "run": "run_6e3cbdfa-5548-4410-acb9-5d6038a6a819",
+            "trigger": "push"
+          },
           "change_ms": null,
           "days": [],
-          "id": "rep_acb8dfc1-1a82-4ad9-9425-42a097821378",
-          "last_run_ms": 1798513808316,
+          "id": "rep_5d687806-094b-499d-a7b5-3b6e40b0b4d0",
+          "instead": {
+            "branch": "main",
+            "state": "passed"
+          },
+          "last_run_ms": 1798527008458,
           "pipeline": null,
           "repository": {
             "name": "app",
@@ -1155,16 +1191,18 @@
               5
             ]
           ],
-          "state": "passed",
+          "state": null,
           "unstarted": null,
           "usual_ms": null
         },
         {
           "branch": null,
+          "by": null,
           "change_ms": null,
           "days": [],
-          "id": "rep_b8718ba6-3cc7-45ac-a11a-24c5b94dd928",
-          "last_run_ms": 1798513808099,
+          "id": "rep_ccc766ce-0b05-4424-8836-65725214b886",
+          "instead": null,
+          "last_run_ms": 1798527008244,
           "pipeline": null,
           "repository": {
             "name": "web",
@@ -1177,9 +1215,11 @@
         },
         {
           "branch": null,
+          "by": null,
           "change_ms": null,
           "days": [],
-          "id": "rep_912ba6a3-56ab-4f35-9fad-79bbfb0558f8",
+          "id": "rep_859c88e8-358e-4572-a097-2ab5e494bfea",
+          "instead": null,
           "last_run_ms": null,
           "pipeline": null,
           "repository": {
@@ -1205,28 +1245,39 @@
         {
           "failing": 0,
           "none": 1,
-          "not_failing": 1,
+          "not_failing": 0,
           "tenant": "acme",
+          "unnamed": 1,
           "unread": 0
         }
       ],
       "repositories": [
         {
           "branch": null,
-          "id": "rep_ebe0595b-d59a-4fd9-a714-0a79e8d3281d",
-          "last_run_ms": 1798518051523,
+          "by": {
+            "run": "run_6e3cbdfa-5548-4410-acb9-5d6038a6a819",
+            "trigger": "push"
+          },
+          "id": "rep_5d687806-094b-499d-a7b5-3b6e40b0b4d0",
+          "instead": {
+            "branch": "main",
+            "state": "passed"
+          },
+          "last_run_ms": 1798527008458,
           "pipeline": null,
           "repository": {
             "name": "app",
             "tenant": "acme"
           },
-          "state": "passed",
+          "state": null,
           "usual_ms": null
         },
         {
           "branch": null,
-          "id": "rep_e3c72792-4c83-4217-a42e-891e99a2521a",
-          "last_run_ms": 1798518051312,
+          "by": null,
+          "id": "rep_ccc766ce-0b05-4424-8836-65725214b886",
+          "instead": null,
+          "last_run_ms": 1798527008244,
           "pipeline": null,
           "repository": {
             "name": "web",
@@ -1237,7 +1288,9 @@
         },
         {
           "branch": null,
-          "id": "rep_d4147e36-7b6a-4f6c-aeed-322730d178df",
+          "by": null,
+          "id": "rep_859c88e8-358e-4572-a097-2ab5e494bfea",
+          "instead": null,
           "last_run_ms": null,
           "pipeline": null,
           "repository": {
@@ -1251,7 +1304,8 @@
       "standing": {
         "failing": 0,
         "none": 2,
-        "not_failing": 1,
+        "not_failing": 0,
+        "unnamed": 1,
         "unread": 0
       },
       "total": 3
@@ -1263,10 +1317,18 @@
   {
     "answer": {
       "branch": null,
+      "by": {
+        "run": "run_6e3cbdfa-5548-4410-acb9-5d6038a6a819",
+        "trigger": "push"
+      },
       "change_ms": null,
       "days": [],
-      "id": "rep_acb8dfc1-1a82-4ad9-9425-42a097821378",
-      "last_run_ms": 1798513808316,
+      "id": "rep_5d687806-094b-499d-a7b5-3b6e40b0b4d0",
+      "instead": {
+        "branch": "main",
+        "state": "passed"
+      },
+      "last_run_ms": 1798527008458,
       "pipeline": null,
       "repository": {
         "name": "app",
@@ -1278,7 +1340,7 @@
           5
         ]
       ],
-      "state": "passed",
+      "state": null,
       "unstarted": null,
       "usual_ms": null
     },
@@ -2270,19 +2332,20 @@
       "secrets": [
         {
           "active": true,
-          "created_ms": 1798508480867,
-          "id": "sec_57c08900-131e-4570-81bb-f6af533957f0",
+          "approval": "none",
+          "created_ms": 1798525169527,
+          "id": "sec_e362af46-9b6d-406e-a1cb-6ddb4954d9bf",
           "last_used_ms": null,
           "name": "NPM_TOKEN",
           "repo": null,
           "repositories": "chosen",
-          "tenant": "tnt_d33b545a-c22d-4394-94b4-2af0f53bfb1b",
+          "tenant": "tnt_09a372f0-f5c9-417c-b826-e2a801150dd2",
           "updated_by": "Root Admin",
-          "updated_ms": 1798508480867,
+          "updated_ms": 1798525169527,
           "version": 1
         }
       ],
-      "tenant": "tnt_d33b545a-c22d-4394-94b4-2af0f53bfb1b"
+      "tenant": "tnt_09a372f0-f5c9-417c-b826-e2a801150dd2"
     },
     "module": "administration",
     "request": "/tenants/acme/secrets",
@@ -2291,23 +2354,24 @@
   {
     "answer": {
       "next": null,
-      "repo": "rep_fd281902-d9b1-424e-90f0-f578d035c396",
+      "repo": "rep_1121673c-370b-441a-8b9a-8905c51c9e30",
       "secrets": [
         {
           "active": true,
-          "created_ms": 1798508480861,
-          "id": "sec_e8bdbad6-3025-4340-a487-e6e4af7f08ca",
+          "approval": "none",
+          "created_ms": 1798525169524,
+          "id": "sec_3e6935d9-e740-4c06-b131-66f8220fc40c",
           "last_used_ms": null,
           "name": "DEPLOY_TOKEN",
-          "repo": "rep_fd281902-d9b1-424e-90f0-f578d035c396",
+          "repo": "rep_1121673c-370b-441a-8b9a-8905c51c9e30",
           "repositories": null,
-          "tenant": "tnt_d33b545a-c22d-4394-94b4-2af0f53bfb1b",
+          "tenant": "tnt_09a372f0-f5c9-417c-b826-e2a801150dd2",
           "updated_by": "Root Admin",
-          "updated_ms": 1798508480861,
+          "updated_ms": 1798525169524,
           "version": 1
         }
       ],
-      "tenant": "tnt_d33b545a-c22d-4394-94b4-2af0f53bfb1b"
+      "tenant": "tnt_09a372f0-f5c9-417c-b826-e2a801150dd2"
     },
     "module": "administration",
     "request": "/tenants/acme/secrets?repo={repository}",

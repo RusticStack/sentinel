@@ -2,22 +2,18 @@ import type { Metadata } from "next";
 import { cache } from "react";
 import type { AllowedRepositories, SecretBindings, Secrets } from "@/api/administration";
 import { type Loaded, loaded } from "@/api/loaded";
-import type { Source } from "@/api/sources";
 import { WithRail } from "@/components/page/layouts";
 import { Problem } from "@/components/page/load";
 import { Section } from "@/components/page/section";
 import { StateGlyph } from "@/components/state";
 import { TableSkeleton } from "@/components/table/skeleton";
 import { Empty } from "@/components/ui/empty";
-import { TriangleAlertIcon } from "@/components/ui/icons";
-import { Link } from "@/components/ui/link";
 import { OrganizationPage } from "@/features/organization/page";
 import { secretPath } from "@/features/organization/secret-paths";
 import { AddSecret, SecretScope, SecretTable, type SecretsView } from "@/features/organization/secrets";
-import { namedRepositoryHref } from "@/lib/routes";
 import { read, required } from "@/server/controller";
 import { readAll } from "@/server/pages";
-import { repositoriesOf, repositoryPath, standing, tenantPath } from "@/server/organizations";
+import { repositoriesOf, standing, tenantPath } from "@/server/organizations";
 import { Soon } from "@/server/soon";
 
 export const metadata: Metadata = { title: "Secrets" };
@@ -66,7 +62,7 @@ export default async function SecretsPage({ params, searchParams }: PageProps<"/
             <div className="border-t px-(--gutter) py-3">
               <SecretScope slug={slug} repo={repo} repositories={repositories.map(({ name }) => name)} whole={admin} />
             </div>
-            <WithRail rail={<Rules slug={slug} repo={repo} />}>
+            <WithRail rail={<Rules />}>
               <div className="-mt-px max-xl:-mb-px">
                 {await List({ slug, repo })}
               </div>
@@ -100,15 +96,16 @@ async function List({ slug, repo }: { slug: string; repo: string | null }) {
 }
 
 const RUNS: { runs: string; gets: boolean; because?: string }[] = [
-  { runs: "Push, tag, merge queue", gets: true },
+  { runs: "Push, tag, merge queue", gets: true, because: "Also when polling or a hook found it." },
   { runs: "Pull request from a branch", gets: true },
+  { runs: "On a schedule", gets: true },
+  { runs: "Started by hand or by an agent", gets: true, because: "Whoever starts it: the pipeline is the one of the commit." },
+  { runs: "Started with a pipeline sent along", gets: false, because: "Whoever starts it may have written the pipeline." },
   { runs: "Pull request from a fork", gets: false, because: "It never runs here at all." },
-  { runs: "Started by hand or by an agent", gets: false, because: "Whoever starts it may have written the pipeline." },
-  { runs: "On a schedule, or found by polling", gets: false, because: "Nothing proves where it came from." },
 ];
 
 /** Which runs can get a secret at all, whatever the list says. */
-function Rules({ slug, repo }: { slug: string; repo: string | null }) {
+function Rules() {
   return (
     <>
       <Section title="Which runs get secrets">
@@ -123,34 +120,14 @@ function Rules({ slug, repo }: { slug: string; repo: string | null }) {
             </li>
           ))}
         </ul>
-        {repo ? (
-          <Soon fallback={null}>{() => Polled({ slug, repo })}</Soon>
-        ) : null}
       </Section>
       <Section title="Keep in mind">
         <ul className="flex list-disc flex-col gap-2 pr-(--gutter) pb-4 pl-[calc(var(--gutter)+1rem)] text-muted-foreground marker:text-faint">
-          <li>Whoever can push to a branch that may build can write a pipeline that uses its secrets.</li>
+          <li>Whoever can push to a branch that may build can write a pipeline that uses its secrets, except those that require an approval.</li>
           <li>In logs a value is replaced by ***. A program that prints half of it is not caught.</li>
           <li>If one leaked, replace it where it was issued first, then here.</li>
         </ul>
       </Section>
     </>
-  );
-}
-
-/** A repository that nothing reports pushes of has only runs that get no secret, however many are set. */
-async function Polled({ slug, repo }: { slug: string; repo: string }) {
-  const found = await read<Source>(`${repositoryPath(slug, repo)}/source`);
-  if (!found.ok || !found.value.bound || found.value.kind === "github" || found.value.hook_token_ms) return null;
-  return (
-    <p className="mx-(--gutter) mb-4 flex items-start gap-2.5 rounded-md bg-warn-tint px-3 py-2.5">
-      <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-warn" />
-      <span>
-        No run of {repo} gets a secret now: its Git server reports no pushes.{" "}
-        <Link href={namedRepositoryHref(slug, repo, "settings")} className="underline decoration-line-strong hover:decoration-current">
-          Set up a hook
-        </Link>
-      </span>
-    </p>
   );
 }

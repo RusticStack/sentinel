@@ -306,8 +306,13 @@ fn pull_request(
 ) -> Result<Github, Error> {
     let pr = sentinel_github::webhook::parse_pull_request(body)
         .map_err(|_| Error::InvalidRequest("payload"))?;
-    if !matches!(pr.action.as_str(), "opened" | "synchronize" | "reopened") {
-        return Ok(Github::Ignored("pr_action"));
+    match pr.action.as_str() {
+        "opened" | "synchronize" | "reopened" => {}
+        // It runs nothing, and its results no longer count for its commit.
+        "closed" => {}
+        // The checks on its head are about the merge into the branch it had before.
+        "edited" if pr.retargeted => {}
+        _ => return Ok(Github::Ignored("pr_action")),
     }
     if !valid_sha(&pr.head_sha) || !valid_sha(&pr.base_sha) {
         return Err(Error::InvalidRequest("payload object id"));
@@ -335,6 +340,7 @@ fn pull_request(
         base_ref: &pr.base_ref,
         base_sha: &pr.base_sha,
         merge_sha: pr.merge_sha.as_deref(),
+        updated: pr.updated_ms.map(UnixMillis),
     };
     accept(
         store,
@@ -537,6 +543,7 @@ fn accept(
         base_ref: pr.base_ref.to_owned(),
         base_sha: pr.base_sha.to_owned(),
         merge_sha: pr.merge_sha.map(str::to_owned),
+        updated: pr.updated,
     });
     let accepted = store.writer().write(move |tx| {
         let merge_terms = merge.as_ref().map(|merge| intake::MergeTerms {
@@ -558,6 +565,7 @@ fn accept(
             base_ref: &pr.base_ref,
             base_sha: &pr.base_sha,
             merge_sha: pr.merge_sha.as_deref(),
+            updated: pr.updated,
         });
         let delivery = intake::NewDelivery {
             authentication: delivery.authentication,
@@ -589,6 +597,9 @@ fn accept(
                     default_branch: about.default_branch.as_deref(),
                 },
             )?;
+            if terms.as_ref().is_some_and(|pr| pr.action == "closed") {
+                intake::settle(tx, id, intake::Resolution::Ignored("pr_closed"), now)?;
+            }
         }
         Ok(accepted)
     })?;
@@ -608,6 +619,7 @@ struct OwnedPr {
     base_ref: String,
     base_sha: String,
     merge_sha: Option<String>,
+    updated: Option<UnixMillis>,
 }
 
 struct OwnedMerge {

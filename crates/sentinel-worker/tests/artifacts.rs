@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use std::{
-    fs,
+    assert_matches, fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
@@ -319,8 +319,8 @@ fn capture_streams_sorted_files_in_bounded_order() {
     assert_eq!(outcome, Outcome::Published);
 
     let calls = sink.calls();
-    assert!(matches!(&calls[0], Call::Begin(n) if n == "dist"));
-    assert!(matches!(calls.last(), Some(Call::End(n)) if n == "dist"));
+    assert_matches!(&calls[0], Call::Begin(n) if n == "dist");
+    assert_matches!(calls.last(), Some(Call::End(n)) if n == "dist");
     let files: Vec<(&str, u64, u32)> = calls
         .iter()
         .filter_map(|c| match c {
@@ -372,7 +372,7 @@ fn no_match_records_absent_and_refusals_fail() {
     assert_eq!(outcome, Outcome::Absent);
     let calls = sink.calls();
     assert_eq!(calls.len(), 1);
-    assert!(matches!(&calls[0], Call::Absent { name, reason: 0 } if name == "cov"));
+    assert_matches!(&calls[0], Call::Absent { name, reason: 0 } if name == "cov");
 
     let sink = Scripted {
         grant: Some(ArtifactCode::NotDeclared),
@@ -385,7 +385,7 @@ fn no_match_records_absent_and_refusals_fail() {
         attempt_id(),
     );
     assert_eq!(outcome, Outcome::Failed);
-    assert!(matches!(sink.calls().as_slice(), [Call::Begin(_)]));
+    assert_matches!(sink.calls().as_slice(), [Call::Begin(_)]);
 
     let sink = Scripted {
         verdict: ArtifactCode::TooLarge,
@@ -414,14 +414,7 @@ fn escapes_and_unreadable_entries_fail_the_capture() {
         attempt_id(),
     );
     assert_eq!(outcome, Outcome::Unfit);
-    assert!(
-        matches!(
-            sink.calls().as_slice(),
-            [Call::Absent { name, reason: 1 }] if name == "evil"
-        ),
-        "{:?}",
-        sink.calls()
-    );
+    assert_matches!(sink.calls().as_slice(), [Call::Absent { name, reason: 1 }] if name == "evil", "{:?}", sink.calls());
 
     let sink = Scripted::stored();
     let outcome = artifacts::capture(
@@ -535,11 +528,11 @@ fn a_failed_frame_settles_instead_of_streaming_on() {
     );
     assert_eq!(outcome, Outcome::Failed);
     let calls = sink.calls();
-    assert!(matches!(&calls[0], Call::Begin(_)));
-    assert!(matches!(&calls[1], Call::Offer { .. }));
-    assert!(matches!(&calls[2], Call::Held));
-    assert!(matches!(&calls[3], Call::File { .. }));
-    assert!(matches!(&calls[4], Call::Settle(n) if n == "a"));
+    assert_matches!(&calls[0], Call::Begin(_));
+    assert_matches!(&calls[1], Call::Offer { .. });
+    assert_matches!(&calls[2], Call::Held);
+    assert_matches!(&calls[3], Call::File { .. });
+    assert_matches!(&calls[4], Call::Settle(n) if n == "a");
     assert_eq!(calls.len(), 5);
 }
 
@@ -730,7 +723,7 @@ fn capture_offers_every_file_by_content_and_sends_only_the_missing_bodies() {
         }
         other => panic!("the offer came second: {other:?}"),
     }
-    assert!(matches!(calls[2], Call::Held));
+    assert_matches!(calls[2], Call::Held);
     let paths: Vec<&str> = calls
         .iter()
         .filter_map(|call| match call {
@@ -739,7 +732,7 @@ fn capture_offers_every_file_by_content_and_sends_only_the_missing_bodies() {
         })
         .collect();
     assert_eq!(paths, ["out/a.txt", "out/z.txt"]);
-    assert!(matches!(calls.last(), Some(Call::End(name)) if name == "dist"));
+    assert_matches!(calls.last(), Some(Call::End(name)) if name == "dist");
 }
 
 #[test]
@@ -761,7 +754,7 @@ fn capture_fails_when_the_offer_or_its_answer_does_not_come() {
         Outcome::Failed
     );
     // A refused offer settles the artifact instead of leaving it in flight on the controller.
-    assert!(matches!(refused.calls().last(), Some(Call::Settle(_))));
+    assert_matches!(refused.calls().last(), Some(Call::Settle(_)));
 
     let silent = Scripted {
         held_refused: Some(ArtifactCode::Store),

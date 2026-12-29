@@ -19,12 +19,13 @@ const ASKED_AFTER_MS = 150;
 const MORE = 100;
 
 const PARTS: { of: keyof Standings; head: string }[] = [
-  { of: "failing", head: "Failing on the default branch" },
+  { of: "failing", head: "Failing" },
   { of: "not_failing", head: "Not failing" },
+  { of: "unnamed", head: "Default branch not known" },
   { of: "none", head: "No finished run yet" },
   { of: "unread", head: "Not used for long, state not read" },
 ];
-const sum = ({ failing, not_failing, none, unread }: Standings) => failing + not_failing + none + unread;
+const sum = ({ failing, not_failing, unnamed, none, unread }: Standings) => failing + not_failing + unnamed + none + unread;
 
 const hrefOf = (org: string | null, q: string, show?: number) => {
   const query = new URLSearchParams({ ...(org ? { org } : null), ...(q ? { q } : null), ...(show ? { show: String(show) } : null) });

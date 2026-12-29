@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use std::{
-    fs,
+    assert_matches, fs,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -61,7 +61,17 @@ impl Repo {
     fn changed(&self, base: Option<&str>, commit: &str, max: usize) -> Result<Vec<String>, Error> {
         let work = tempfile::tempdir_in(self.dir.path()).unwrap();
         let remote = self.path.to_str().unwrap();
-        file_at(work.path(), remote, None, commit, "ci.yml", 4096, BUDGET).unwrap();
+        file_at(
+            work.path(),
+            remote,
+            None,
+            commit,
+            None,
+            "ci.yml",
+            4096,
+            BUDGET,
+        )
+        .unwrap();
         let mut files = changed_files(work.path(), remote, None, base, commit, max, BUDGET)?;
         files.sort();
         Ok(files)
@@ -116,10 +126,7 @@ fn what_cannot_be_known_is_an_error_and_never_an_empty_list() {
     let base = repo.commit(&[("ci.yml", "x")]);
     let tip = repo.commit(&[("a", "x"), ("b", "x"), ("c", "x")]);
     assert_eq!(repo.changed(Some(&base), &tip, 3).unwrap().len(), 3);
-    assert!(matches!(
-        repo.changed(Some(&base), &tip, 2),
-        Err(Error::TooLarge(_))
-    ));
+    assert_matches!(repo.changed(Some(&base), &tip, 2), Err(Error::TooLarge(_)));
     assert!(repo.changed(Some(&"a".repeat(40)), &tip, 10).is_err());
     assert!(repo.changed(Some(&"0".repeat(40)), &tip, 10).is_err());
     assert!(repo.changed(Some("main"), &tip, 10).is_err());

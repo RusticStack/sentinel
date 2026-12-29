@@ -148,6 +148,8 @@ struct Bed {
     dir: tempfile::TempDir,
     executor: Executor,
     controller: Arc<Controller>,
+    /// The controller's end of the link.
+    socket: std::net::TcpStream,
 }
 
 fn attach(controller: Controller) -> Bed {
@@ -160,8 +162,10 @@ fn attach(controller: Controller) -> Bed {
     let listener: TcpListener = session::listen("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = listener.local_addr().unwrap();
     let serving = Arc::clone(&controller);
+    let (accepted, sockets) = std::sync::mpsc::channel();
     thread::spawn(move || {
         let (socket, _) = listener.accept().unwrap();
+        accepted.send(socket.try_clone().unwrap()).unwrap();
         let Accepted::Control(mut control) =
             session::accept(socket, &server, &AnyAdmission).unwrap()
         else {
@@ -202,6 +206,7 @@ fn attach(controller: Controller) -> Bed {
         dir,
         executor,
         controller,
+        socket: sockets.recv().unwrap(),
     }
 }
 
@@ -378,6 +383,32 @@ fn a_publication_whose_session_ends_goes_on_in_the_next_while_its_attempt_counts
         interrupt(attempt);
         canceled.store(true, Ordering::Release);
         assert_eq!(publishing.join().unwrap(), Outcome::Failed);
+    });
+}
+
+/// The connections of a session end one after another, so a publication can lose its own while the session still looks alive.
+#[test]
+fn a_publication_outlasts_a_session_that_is_dead_and_not_yet_known_to_be() {
+    let gone = attach(Controller::storing());
+    let dead = gone.executor.state().reporter.clone().unwrap();
+    gone.socket.shutdown(std::net::Shutdown::Both).unwrap();
+    let deadline = Instant::now() + PROMPT;
+    while gone.executor.state().reporter.is_some() {
+        assert!(Instant::now() < deadline, "the session outlived its link");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let bed = attach(Controller::storing());
+    let alive = bed.executor.state().reporter.clone().unwrap();
+    let attempt = AttemptId::new();
+    let _held = live(&bed.executor, attempt);
+    LinkExecutor::attached(&bed.executor, dead);
+    thread::scope(|scope| {
+        let publishing = scope.spawn(|| bed.publish(attempt, "dist"));
+        thread::sleep(LATER);
+        LinkExecutor::detached(&bed.executor);
+        LinkExecutor::attached(&bed.executor, alive);
+        assert_eq!(publishing.join().unwrap(), Outcome::Published);
     });
 }
 

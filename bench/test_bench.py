@@ -102,6 +102,15 @@ class EngineOverhead(unittest.TestCase):
         self.assertEqual(quietly(gates.g1, [pilot(l, 60, 57, n=5) for l in lanes])[0], 2)
         self.assertEqual(quietly(gates.g1, [pilot("cli", 60, 57)])[0], 2)
 
+    def test_microvms_are_told_beside_the_gate_and_never_judged(self):
+        guests = [pilot(l, 60, 50, at="2026-12-27T00:00:00Z") for l in LANES["lanes"]]
+        for r in guests:
+            r["params"]["isolation"] = "microvm"
+        code, told = quietly(gates.g1, [*(pilot(l, 60, 57) for l in LANES["lanes"]), *guests])
+        self.assertEqual(code, 0)
+        self.assertIn("cli in microVMs: overhead p50 10.00 s", told)
+        self.assertEqual(quietly(gates.g1, guests)[0], 2)
+
 
 class AgainstGitHub(unittest.TestCase):
     def test_the_gate(self):
@@ -224,6 +233,12 @@ class Verdicts(unittest.TestCase):
         for spec in jobs:
             self.assertEqual(spec["runs_on"]["isolation"], "container" if "services" in spec else "microvm")
         self.assertTrue(any("docker" in spec for spec in jobs))
+
+    def test_a_run_in_microvms_needs_no_kept_build_and_everything_else(self):
+        self.assertIn("kept build", verdicts.needed("container", False))
+        self.assertEqual(set(verdicts.needed("container", False)) - set(verdicts.needed("microvm", False)), {"kept build", *verdicts.TAKEN["container"]})
+        self.assertIn("guest killed", verdicts.needed("microvm", False))
+        self.assertEqual(verdicts.needed("microvm", True), ["cache hit", "cache miss", "rebuild"])
 
 
 class Cuts(unittest.TestCase):

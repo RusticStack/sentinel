@@ -26,8 +26,8 @@ use crate::{
     Cause, Checkout, Credential, Error, Result,
     remote::{authenticate, given},
     unix::{
-        Private, elapsed_ns, git, init, remote_step, step, transport, trim, valid_ref_name,
-        valid_sha,
+        EVERY_REF, Private, elapsed_ns, git, init, remote_step, step, transport, trim,
+        valid_ref_name, valid_sha,
     },
 };
 
@@ -480,10 +480,17 @@ impl Mirrors {
         }
         match self.fetch(dir, &source.repo, &wants, ctx) {
             Ok(()) => return self.verify(dir, &source.sha, ctx.deadline),
+            Err(Error::Remote {
+                cause: Cause::Unadvertised,
+                ..
+            }) if event_ref.is_none() => {
+                self.fetch(dir, &source.repo, &EVERY_REF.map(str::to_owned), ctx)?;
+                return self.verify(dir, &source.sha, ctx.deadline);
+            }
             Err(e) if event_ref.is_none() => return Err(e),
             // Narrower wants help only when the server refused a want; auth or network failures would repeat.
             Err(Error::Remote {
-                cause: Cause::RefMissing | Cause::ObjectMissing,
+                cause: Cause::RefMissing | Cause::ObjectMissing | Cause::Unadvertised,
                 ..
             }) => {}
             Err(e) => return Err(e),
@@ -513,6 +520,8 @@ impl Mirrors {
         }
         // Git knows nothing of the leases, so it must not collect on its own.
         fetch.args(["-c", "gc.auto=0", "-c", "maintenance.auto=0"]);
+        // A branch that is gone would be in the way of a new one below its name.
+        fetch.args(["-c", "fetch.prune=true"]);
         fetch.args(["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--"]);
         fetch.arg(given(remote));
         fetch.args(wants);
@@ -985,14 +994,11 @@ fn reflink_supported(root: &Path) -> Result<bool> {
     let dst = root.join(".reflink-probe-dst");
     let _ = fs::remove_file(&src);
     let _ = fs::remove_file(&dst);
-    struct Clean<'a>(&'a Path, &'a Path);
-    impl Drop for Clean<'_> {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(self.0);
-            let _ = fs::remove_file(self.1);
+    let _clean = std::mem::DropGuard::new([&src, &dst], |probes| {
+        for probe in probes {
+            let _ = fs::remove_file(probe);
         }
-    }
-    let _clean = Clean(&src, &dst);
+    });
     let mut from = OpenOptions::new()
         .read(true)
         .write(true)

@@ -14,13 +14,19 @@ An event delivered twice makes one run.
 
 ## Pull requests
 
-A pull request runs when it is opened, reopened or gets new commits. Sentinel builds the merge of its head into the base branch, as GitHub made it, and reads the pipeline from that merge. If GitHub has not made the merge yet, Sentinel waits for it; if there is none, because of a conflict, the delivery ends as `merge_unavailable`. The base branch decides whether a pipeline's filter matches.
+A pull request runs when it is opened, reopened, gets new commits or gets another base branch. Sentinel builds the merge of its head into the base branch, as GitHub made it, and reads the pipeline from that merge. If GitHub has not made the merge yet, Sentinel waits for it; if there is none, because of a conflict, the delivery ends as `merge_unavailable`: resolve the conflict and push. The base branch decides whether a pipeline's filter matches.
 
-A pull request from a fork never runs (`fork_pr`).
+A pull request from a fork never runs (`fork_pr`). To test it, somebody with write access looks through it, pushes its branch to this repository and opens a pull request from there.
+
+A pull request that takes `pull_request` out of `on:`, while the pipeline of its base branch has it, is not run (`pull_request_dropped`). If you want that change, somebody who may merge without the check has to do it.
+
+In all three cases the [check](checks.md#what-is-published) on GitHub says "Not tested" and does not satisfy a branch rule that requires it.
 
 ## Deletions
 
 A deleted branch or tag starts the pipelines that declare `delete` in `on:`. Sentinel reads them from the default branch as it is then and builds its newest commit, never the one the deleted ref had. The run has the secrets and permissions of the default branch, publishes no checks, and finds the deleted name in `event.deleted_ref`.
+
+**Do not check out `event.previous_sha` in a job that has secrets or a token that may write.** After a deletion it is the last commit of the deleted ref, which nobody has to have reviewed, while the job has what the default branch may have. Whoever can push a branch could put a script there, delete the branch and have it run. Use the name and the commit as text only. If a job must look at the old files, give it no `secrets`, no `permissions` with `write`, no `registry_auth` and no `cache` that other jobs use.
 
 It ends as `ref_deleted`, without a run, when no pipeline there wants it or when the source does not allow the deleted ref or the default branch. Finding that out costs one read of the default branch for each deletion.
 
@@ -33,7 +39,7 @@ It ends as `ref_deleted`, without a run, when no pipeline there wants it or when
 
 To run for a GitHub merge queue, the pipeline declares `merge_group` in `on:`, and the App needs one more permission and event ([GitHub App](github-app.md#permissions-and-events)). Without them GitHub sends nothing for a queued group.
 
-The run builds the commit GitHub made for the group and publishes the same [checks](checks.md#check-identity-for-merge-groups) as a pull request. The base branch decides whether the pipeline matches and whether the source allows it. One group makes one run, and when GitHub discards the group its run is cancelled. A group that will not run gets a neutral check, so the queue is not left waiting.
+The run builds the commit GitHub made for the group and publishes the same [checks](checks.md#check-identity-for-merge-groups) as a pull request. The base branch decides whether the pipeline matches and whether the source allows it. One group makes one run, and when GitHub discards the group its run is cancelled. A pull request that is queued again gets a new group, and so a new run. If its pipeline wants no merge groups, the group gets a neutral check, so the queue is not left waiting.
 
 ## Runner mode jobs
 
@@ -95,6 +101,12 @@ Where no hook can be installed, Sentinel can ask the Git server which branches a
 
 Changing the refs or the source starts again with a first look.
 
+## The default branch
+
+A repository's one state is that of its default branch. GitHub names that branch with every event. Any other Git server is asked for its HEAD: with every schedule, every deletion, every look at the repository's pipeline or branches, and else once a day, when a hook or polling brought something. Polling also asks when the branch is no longer there.
+
+While the branch is not known, because HEAD is detached or the server has not answered yet, the repository is never shown as passed. The interface names a branch that fails and ran within the last 7 days, else the newest run that ended, with its branch.
+
 ## Resolution
 
 Deliveries are handled oldest first, eight at a time, at most two of one tenant and one of a repository, so a slow Git server delays only its own tenant.
@@ -103,13 +115,15 @@ Deliveries are handled oldest first, eight at a time, at most two of one tenant 
 
 **Faults.** When a Git server or GitHub does not answer, the delivery is tried again with growing pauses, eight times, and then fails as `resolution_attempts`. For an image registry that does not answer or limits requests it waits up to 6 hours ([images](pipeline-schema.md#images)); a schedule does too, until its next occurrence takes over. `detail` says what it waits for, `next_attempt_ms` when it is looked at again.
 
-**Several pipelines.** Each [named pipeline](pipeline-schema.md#named-pipelines) that wants the event gets its own run. If some cannot run, the others do; the delivery is dispatched with the reason `pipelines_refused` and one failed check names those that were refused.
+**Several pipelines.** Each [named pipeline](pipeline-schema.md#named-pipelines) that wants the event gets its own run. If some cannot run, the others do; the delivery is dispatched with the reason `pipelines_refused` and each of those that were refused has a failed check.
 
 ### What a job does with its token
 
 GitHub sends a webhook for what a job does with its [GitHub token](pipeline-schema.md#github-token-permissions), as for a person's push. So that a job cannot start itself for ever, a push, tag or pull request made with a token of the repository's App starts no run **on a ref where jobs may write**: the reason is `own_token`, and no check is published. On every other ref it runs as usual, but that run gets no token that writes, so the chain ends there.
 
 With the default refs this means: a commit or tag that a job pushes to the default branch runs nothing, and a pull request that a job opens is tested. Publish from the job that makes the tag, not from a pipeline that waits for it. The rule goes by the App's bot account, so it holds for all tokens of the App and for nobody else's.
+
+Where jobs of pull requests may write, it also holds for a pull request that a job gives another base branch: nothing runs again, and the checks on its head stay the ones for the old base until somebody pushes to it.
 
 A push that [polling](#ref-polling) found names no author. If one of its jobs has `contents: write` on such a ref, Sentinel asks GitHub who pushed. For tags GitHub does not say, so the pipeline is refused as `pusher_unknown`.
 
@@ -127,7 +141,8 @@ A delivery is `dispatched`, `ignored` (understood, nothing to do) or `failed`. I
 | `app_permission` | A job declares a permission the GitHub App does not have; the detail says how to [grant it](github-app.md#let-jobs-write) |
 | `own_token` | A job did this with its token ([loops](#what-a-job-does-with-its-token)) |
 | `pusher_unknown` | Polling found a tag or a deletion, and a job has `contents: write`. Let GitHub send its events to the controller, or start the run by hand |
-| `fork_pr`, `merge_unavailable` | See [pull requests](#pull-requests) |
+| `fork_pr`, `merge_unavailable`, `pull_request_dropped` | See [pull requests](#pull-requests) |
+| `pr_closed` | A pull request was closed. Nothing runs, and its results no longer count for [the checks of its commit](checks.md#several-runs-of-one-commit) |
 | `duplicate`, `superseded` | This push, or a newer one that contains it, already ran |
 | `merge_group_duplicate`, `merge_group_merged`, `merge_group_destroyed` | The group already has a run, or is gone |
 | `merge_group_repository`, `merge_group_terms` | The group does not belong to this repository, or its details are missing |

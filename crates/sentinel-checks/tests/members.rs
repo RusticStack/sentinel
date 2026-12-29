@@ -201,7 +201,7 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
             Ok(n) => body.extend_from_slice(&chunk[..n]),
         }
     }
-    Some((method, path, String::from_utf8_lossy(&body).to_string()))
+    Some((method, path, String::from_utf8_lossy_owned(body)))
 }
 
 fn route(world: &World, method: &str, path: &str) -> (u16, Option<i64>, serde_json::Value) {

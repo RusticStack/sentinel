@@ -8,7 +8,7 @@
 //! is left unasserted rather than faked.
 
 use std::{
-    env,
+    assert_matches, env,
     io::{Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
@@ -759,7 +759,7 @@ fn a_repeatable_job_of_a_killed_worker_runs_again_on_another_and_only_that_one_c
         let now = UnixMillis::steady();
         dispatch::report(tx, from, lost, fence, Event::Passed, None, now, None)
     });
-    assert!(matches!(late, Err(sentinel_store::Error::NotFound)));
+    assert_matches!(late, Err(sentinel_store::Error::NotFound));
     assert!(!fixture.state(seed.job).is_terminal());
 
     let (attempt, fence) = (again.attempt, again.fence);

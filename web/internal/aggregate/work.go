@@ -77,6 +77,7 @@ type work struct {
 	// By the state they ended in: failed, timed out, failed by the infrastructure.
 	Failed       []Raw                            `json:"failed,omitzero"`
 	Mine         *Raw                             `json:"mine,omitzero"`
+	Approvals    *Raw                             `json:"approvals,omitzero"`
 	Day          *Raw                             `json:"day,omitzero"`
 	Repositories *Raw                             `json:"repositories,omitzero"`
 	Queue        []ofOrganization[jsontext.Value] `json:"queue,omitzero"`
@@ -131,6 +132,7 @@ func (r *reader) work(a asked) (out work) {
 			group.Wait()
 		},
 		"mine": func() { out.Mine = raw(fmt.Sprintf("/api/v1/runs?mine=1&include=jobs,failure&limit=%d", maxMine)) },
+		"approvals": func() { out.Approvals = raw("/api/v1/approvals?") },
 		"day":  func() { out.Day = raw("/api/v1/runs/histogram?buckets=96") },
 		"repositories": func() {
 			out.Repositories = raw(fmt.Sprintf("/api/v1/repositories/summary?order=standing&limit=%d", onOverview))

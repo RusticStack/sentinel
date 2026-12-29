@@ -1,6 +1,8 @@
 #[path = "support/web_fixture.rs"]
 mod fixture;
 
+use std::assert_matches;
+
 use fixture::{Fixture, PASSWORD, call};
 use sentinel_auth::mfa::Seed;
 use serde_json::{Value, json};
@@ -185,7 +187,7 @@ fn a_wrong_code_confirms_nothing_and_a_confirmed_code_cannot_step_up_again() {
             json!({ "code": bad }),
             &root,
         );
-        assert!(matches!(status, 400 | 403), "{bad}: {status}");
+        assert_matches!(status, 400 | 403, "{bad}: {status}");
         assert_eq!(
             body["details"]["reason"] == "wrong_code",
             status == 403,

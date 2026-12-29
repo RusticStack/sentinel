@@ -12,7 +12,7 @@ import { cn } from "@/lib/utils";
 import { CopyButton } from "./copy-button";
 
 // Seldom, and drawn by the server as well.
-const MachineFailed = dynamic(() => import("./machine-failed"));
+const BeforeSteps = dynamic(() => import("./before-steps"));
 
 /** From here on a message is body text: at the size of a heading it would push the log away. */
 const LONG = 160;
@@ -34,11 +34,34 @@ export function ending({ state, reason, pending, failure_class }: FailureGroup, 
   return "Nothing more is known about this failure";
 }
 
-/** Why a job failed: what was said, where in the repository, and what else failed so. The log below shows the line itself. */
-export function ErrorPanel({ run, group, job, pipeline, opened }: { run: Run; group: FailureGroup; job: string; pipeline: Pipeline | null; /** Null while it is read. */ opened: Opened | null }) {
+interface PanelProps {
+  run: Run;
+  group: FailureGroup;
+  job: string;
+  pipeline: Pipeline | null;
+  /** Null while it is read. */
+  opened: Opened | null;
+}
+
+/** Why a job failed. */
+export function ErrorPanel(props: PanelProps) {
+  const { run, group, pipeline } = props;
+  if (lookOf(group.state) === "infra") return <BeforeSteps run={run} group={group} title={ending(group, pipeline)} />;
+  // What a step wrote may read like a trouble Sentinel knows, so of a failure only one before the first step counts.
+  if (group.reason?.message && !group.reason.step) {
+    return (
+      <BeforeSteps run={run} group={group}>
+        <Said {...props} />
+      </BeforeSteps>
+    );
+  }
+  return <Said {...props} />;
+}
+
+/** What was said, where in the repository, and what else failed so. The log below shows the line itself. */
+function Said({ run, group, job, pipeline, opened }: PanelProps) {
   const { reason, pending, jobs, failure_class } = group;
   const own = jobs.find(({ id }) => id === job)!;
-  if (lookOf(group.state) === "infra") return <MachineFailed run={run} group={group} title={ending(group, pipeline)} />;
   const { step, test, path, line, values = [], hint } = reason ?? {};
   // The heading says it of a job that was stopped, and such a job did not end because of what it wrote.
   const stopped = lookOf(group.state) === "timed-out" || (step && step.outcome !== "failed");

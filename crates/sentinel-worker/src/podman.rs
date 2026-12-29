@@ -19,7 +19,7 @@ use sentinel_pipeline::run::StepCommand;
 use sentinel_protocol::agent::{HOST_NAME, HOSTS, container_args};
 
 use crate::{
-    Error, Result, process,
+    Error, Result, process, pull_error,
     silence::Silence,
     step_agent::{self, End, Step, StepAgent},
     step_files::StepFiles,
@@ -651,7 +651,7 @@ pub fn pull(
     timeout: Duration,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<bool> {
-    pull_checked(image, authfile, store, timeout, cancel, true)
+    pull_checked(image, authfile, store, timeout, cancel, true, &|_| {})
 }
 
 /// A credentialed pull, and any into a private store, asks the registry even for an image it holds: a warm digest must
@@ -660,6 +660,7 @@ pub fn registry_check_needed(anonymous: bool, store: &Store) -> bool {
     !(anonymous && *store == Store::Shared)
 }
 
+/// The error is for whoever may read the job's run. `tell` gets Podman's whole error, for the worker's journal.
 pub fn pull_checked(
     image: &str,
     authfile: &Path,
@@ -667,6 +668,7 @@ pub fn pull_checked(
     timeout: Duration,
     cancel: &std::sync::atomic::AtomicBool,
     recheck: bool,
+    tell: &dyn Fn(String),
 ) -> Result<bool> {
     if !image.contains("@sha256:") {
         return Err(Error::Preparation("image is not pinned by digest".into()));
@@ -725,9 +727,10 @@ pub fn pull_checked(
     if output.success() {
         Ok(present)
     } else {
+        tell(pull_error::for_the_operator(&output.stderr, image, &opaque));
         Err(Error::Preparation(format!(
             "image pull: {}",
-            output.stderr_excerpt()
+            pull_error::for_the_job(&output.stderr, image, &opaque)
         )))
     }
 }
@@ -1190,30 +1193,34 @@ impl Container {
         let mut cmd = with_overlays(cmd, mounts);
         let mut agent = step_agent::attach(&mut cmd)?;
         // In a canceled or timed-out call, and in one that failed, Podman may have come as far as making the container.
-        let run = match process::run_canceled(
+        let undone = |error: Error| match remove_named_within(&name, store, PATIENT_REMOVE_TIMEOUT)
+        {
+            Ok(()) => error,
+            Err(left) => Error::Unremoved(format!("{error}; its container is left: {left}")),
+        };
+        let run = process::run_canceled(
             cmd,
             deadline(CONTAINER_START_TIMEOUT),
             "podman run",
             Some(cancel),
-        ) {
-            Ok(run) => run,
-            Err(error) => {
-                let _ = remove_named(&name, store);
-                return Err(error);
-            }
-        };
+        )
+        .map_err(undone)?;
         if !run.success() {
-            let _ = remove_named(&name, store);
-            return Err(Error::Preparation(format!(
+            return Err(undone(Error::Preparation(format!(
                 "container start: {}",
                 run.stderr_excerpt()
+            ))));
+        }
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(undone(Error::Preparation(
+                "container start canceled".into(),
             )));
         }
         let (init_pid, cgroup) = started(&steps.pid_file(), &run.stdout).unzip();
         if let Some(pid) = init_pid {
             agent.watch(pid, cgroup.as_deref());
         }
-        let container = Container {
+        Ok(Container {
             name,
             attempt,
             cgroup,
@@ -1221,12 +1228,7 @@ impl Container {
             init_pid,
             store: store.clone(),
             steps: Some(Box::new((agent, steps))),
-        };
-        if cancel.load(std::sync::atomic::Ordering::Acquire) {
-            let _ = container.remove(STOP_TIMEOUT);
-            return Err(Error::Preparation("container start canceled".into()));
-        }
-        Ok(container)
+        })
     }
 
     pub fn exec(&self, step: &StepCommand, extra: &[(String, String)]) -> Result<Exit> {

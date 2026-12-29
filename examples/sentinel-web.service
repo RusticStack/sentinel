@@ -26,6 +26,8 @@ Environment=SENTINEL_CLIENT_IP_HEADER=x-forwarded-for
 ExecStart=/opt/sentinel/current/web/bin/node /opt/sentinel/current/web/server.mjs
 Restart=on-failure
 RestartSec=2s
+# How Node leaves after it was asked to stop; otherwise every update would be logged as a failure.
+SuccessExitStatus=143
 UMask=0077
 
 # Resource limits: starting points, not measured ceilings.
