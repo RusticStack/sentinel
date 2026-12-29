@@ -354,7 +354,8 @@ fn a_step_is_killed_for_memory_before_the_process_that_holds_the_container() {
     let exit = container
         .exec(
             &sh(
-                "sleep 1; echo 1000 > /proc/1/oom_score_adj; echo 0 > /proc/self/oom_score_adj; head -c 1000000000 /dev/zero | tail > /dev/null",
+                // Several share the memory: one that held all of it would score as high as the first process.
+                "sleep 1; echo 1000 > /proc/1/oom_score_adj; echo 0 > /proc/self/oom_score_adj; for i in 1 2 3 4; do head -c 1000000000 /dev/zero | tail > /dev/null & done; wait",
                 30,
             ),
             &[],

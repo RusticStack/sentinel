@@ -10,7 +10,7 @@
 //! that run this test may not have. The two mounts are therefore staged at their real paths but bound into this
 //! process's file system by substituting [`SECRET_ENV_MOUNT`] and [`SECRET_FILES_MOUNT`] with the directories the
 //! container would mount them from — the substitution a container makes, as `env_targets_reach_the_step_exactly_
-//! through_the_wrapper` above does for the env file alone. The container leg (`podman exec`, the read-only bind
+//! through_the_wrapper` above does for the env file alone. The container leg (the agent's step, the read-only bind
 //! mounts, `Container::clear_strays`) is covered by `tests/secret_isolation.rs` and `tests/end_to_end.rs` under
 //! `SENTINEL_PODMAN_TESTS=1`.
 
