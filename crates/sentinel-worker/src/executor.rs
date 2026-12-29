@@ -262,7 +262,8 @@ pub(crate) fn refused_delivery(
             .iter()
             .map(|step| step.secrets.len() + step.secret_files.len())
             .sum::<usize>()
-            + usize::from(job.registry_auth.is_some()),
+            + usize::from(job.registry_auth.is_some())
+            + usize::from(!job.permissions.is_empty()),
     );
     for (index, step) in job.steps.iter().enumerate() {
         for name in &step.secrets {
@@ -280,6 +281,13 @@ pub(crate) fn refused_delivery(
     }
     if let Some(name) = &job.registry_auth {
         expected.insert((0, name.clone(), TargetKind::RegistryAuth));
+    }
+    if !job.permissions.is_empty() {
+        expected.insert((
+            0,
+            sentinel_protocol::secrets::TOKEN_NAME.to_owned(),
+            TargetKind::Token,
+        ));
     }
     if expected.len() != bundle.targets.len() {
         return mismatch();
@@ -304,7 +312,7 @@ pub(crate) fn refused_delivery(
         } else {
             match &target.target {
                 // Line breaks are safe: the value reaches the step between single quotes (`write_export`).
-                TargetKind::Environment
+                TargetKind::Environment | TargetKind::Token
                     if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() =>
                 {
                     Some("not text, which only a secret file can hold".to_owned())
@@ -312,9 +320,10 @@ pub(crate) fn refused_delivery(
                 TargetKind::RegistryAuth if !registry_auth_shape(bytes) => {
                     Some("not a registry login of the form {\"auths\": {…}}".to_owned())
                 }
-                TargetKind::Environment | TargetKind::File { .. } | TargetKind::RegistryAuth => {
-                    None
-                }
+                TargetKind::Environment
+                | TargetKind::File { .. }
+                | TargetKind::RegistryAuth
+                | TargetKind::Token => None,
             }
         };
         if let Some(fault) = fault {

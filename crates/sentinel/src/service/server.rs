@@ -254,10 +254,10 @@ fn start(checked: Checked, link: TcpListener, api: TcpListener) -> Result<Runnin
         unusable = all.iter().filter(|app| app.app.is_none()).count(),
     );
     if !all.is_empty() {
-        let lanes = lanes::Github::start(&store, &apps, config.public_url.clone());
+        let lanes = lanes::Github::start(&store, &apps, &key, config.public_url.clone());
         *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(lanes);
     }
-    let on_activate = lanes::on_activate(&store, &slot, &apps, config.public_url.clone());
+    let on_activate = lanes::on_activate(&store, &slot, &apps, &key, config.public_url.clone());
     let mut parts = Vec::with_capacity(10);
     if let Some(backup) = &config.backup {
         let scheduler = sentinel_store::backup::Scheduler::new(

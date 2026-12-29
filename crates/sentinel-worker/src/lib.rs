@@ -15,6 +15,7 @@ pub mod handoff;
 pub mod host;
 #[cfg(target_os = "linux")]
 pub mod images;
+mod job_token;
 #[cfg(target_os = "linux")]
 pub mod logpipe;
 #[cfg(target_os = "linux")]

@@ -48,6 +48,7 @@ jobs:                           # 1 to 64; names [a-z0-9][a-z0-9_-]*, at most 64
       repositories: []
     secrets: [DEPLOY_TOKEN, CERT, OCI_AUTH]   # everything the job uses; at most 16
     registry_auth: OCI_AUTH     # the secret that opens the image's registry
+    permissions: {contents: write}   # a GitHub token for the job; none without it
     locks: [db/staging]         # at most 4
     repeatable: true            # default false; its steps may run twice after a fault
     cache: []                   # at most 8
@@ -124,6 +125,39 @@ Name an image as in Docker: `rust:1` is `docker.io/library/rust:1`, and no tag m
 A step's `env` overrides the job's. Sentinel's own `SENTINEL_*` variables cannot be overridden. [Variables](#variables) lists them and shows how a step gets the branch, the tag or an input. The root file system is read-only; the workspace, `/tmp` and cache paths are writable.
 
 Before and after a step that uses secrets, every process that earlier steps left running is stopped.
+
+## GitHub token (`permissions:`)
+
+A job that names permissions gets a GitHub token for its own repository with exactly these, in `GITHUB_TOKEN` and `GH_TOKEN` of every step. A job that names none gets no token. `git` and `gh` in the image use it without a word in the pipeline:
+
+```yaml
+jobs:
+  release:
+    image: ghcr.io/acme/release-tools:1
+    runs_on: {labels: [egress]}
+    permissions: {contents: write}
+    if: event.ref == 'refs/heads/main'
+    steps:
+      - id: release
+        run: gh release create "v$(cat VERSION)" --target "$SENTINEL_SHA" --generate-notes
+```
+
+| Permission | `read` | `write` | For example |
+|---|---|---|---|
+| `contents` | yes | yes | Push commits and tags, make releases |
+| `pull-requests`, `issues` | yes | yes | Open them and comment |
+| `packages` | yes | yes | See the note below |
+| `actions`, `attestations`, `deployments`, `discussions`, `pages`, `security-events` | yes | yes | |
+| `checks`, `statuses` | yes | no | A job that wrote them could turn its own result green |
+
+- **Who gets one.** The runs that get [secrets](secrets.md#which-runs-get-secrets). `write` also needs an event that GitHub signed, on a ref the repository's administrators allow: the default branch and all tags, unless they [chose others](sources.md#where-jobs-may-write). Otherwise the job fails before its first step and says which refs are allowed.
+- **The App must have the permission**, or the pipeline does not run and the check says how to [grant it](github-app.md#let-jobs-write).
+- **It ends with the job.** GitHub ends it after one hour in any case, so publish early in a long job, or in a job of its own.
+- **What a job pushes** starts no run on a ref where jobs may write, or a job that pushes would start itself for ever ([loops](intake.md#what-a-job-does-with-its-token)).
+- With `contents`, Git 2.31 or newer asks a credential helper that is set in the step's environment, and the checkout has a remote `origin`. The token is not in the address, in `.git` or in an argument. A job with its own `GIT_CONFIG_COUNT` keeps those entries.
+- `GITHUB_TOKEN`, `GH_TOKEN` and `GH_ENTERPRISE_TOKEN` cannot be names in `env` or `secrets` of a job. `finalize` does not get the token.
+- Changing files in `.github/workflows` needs a permission that jobs cannot have.
+- GitHub documents its package registry only for personal access tokens and the token of GitHub Actions, not for the tokens of an App. Try `packages` before you rely on it.
 
 ## Expressions
 
@@ -340,7 +374,7 @@ reuse:
 
 **List every file the job reads.** The result is found again by those files, the commands, the environment with the [values it takes from the run](#variables), the image and the rest of the job's declaration. A file you forget can change without the job running again. A pattern that matches nothing turns reuse off for that run.
 
-It cannot be combined with `secrets`, any `if`, `outputs`, `handoff`, `finalize`, `checkout.repositories` or an artifact with `when: step:ID`. A rerun, and a manual run with `fresh: true`, always executes. More is in [cache](cache.md#reuse-the-result-of-a-whole-job).
+It cannot be combined with `secrets`, `permissions`, any `if`, `outputs`, `handoff`, `finalize`, `checkout.repositories` or an artifact with `when: step:ID`. A rerun, and a manual run with `fresh: true`, always executes. More is in [cache](cache.md#reuse-the-result-of-a-whole-job).
 
 ## Matrices
 

@@ -2355,11 +2355,12 @@ impl Inner {
         }
     }
 
-    fn refuse_secrets(&self, request: &SpecRequest) {
+    fn refuse_secrets(&self, request: &SpecRequest, seen: Option<String>) {
         let (worker, attempt) = (request.worker, request.attempt);
         let settled = self.write(move |tx| {
             let now = UnixMillis::steady();
-            let Some(refusal) = sentinel_store::secrets::refuse_delivery(tx, worker, attempt)?
+            let Some(refusal) =
+                sentinel_store::secrets::refuse_delivery(tx, worker, attempt, seen)?
             else {
                 return Ok(None);
             };
@@ -2423,14 +2424,18 @@ impl Inner {
                     }
                     return;
                 }
-                Err(SpecFault::Refused) => {
+                Err(fault @ (SpecFault::Refused | SpecFault::Denied(_))) => {
+                    let seen = match fault {
+                        SpecFault::Denied(seen) => Some(seen),
+                        _ => None,
+                    };
                     match self.spec_gate(request) {
                         Some(dispatch::SpecGate::Canceled(fence)) => {
                             self.settle_canceled(request, fence);
                         }
                         None => {}
                         Some(_) => {
-                            self.refuse_secrets(request);
+                            self.refuse_secrets(request, seen);
                             Self::no_spec(request);
                         }
                     }
@@ -3454,9 +3459,11 @@ impl SessionHandler for Inner {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum SpecFault {
     Refused,
+    /// Refused, for a reason that the job's author can be told.
+    Denied(String),
     Transient,
 }
 
@@ -3787,14 +3794,83 @@ fn resolve_spec(
         let Some(key) = key else {
             return Err(SpecFault::Refused);
         };
-        Some(
-            secrets::deliver(store, key, worker, attempt, UnixMillis::now())
-                .map_err(SpecFault::from)?,
-        )
+        let token = job_token(store, apps, worker, attempt)?;
+        let (issued, ends) = token.map_or((None, None), |(issued, app)| {
+            let secret = issued.secret.as_slice().to_vec();
+            (Some(issued), Some((app, secret)))
+        });
+        match secrets::deliver(store, key, worker, attempt, issued, UnixMillis::now()) {
+            Ok(prepared) => Some(prepared),
+            Err(error) => {
+                // Nothing recorded it for sure, so nothing else would end it.
+                if let Some((app, secret)) = ends {
+                    let secret = sentinel_protocol::secrets::SecretBytes::new(secret);
+                    if let Ok(secret) = str::from_utf8(secret.as_slice()) {
+                        let _ = app.revoke(secret);
+                    }
+                }
+                return Err(error.into());
+            }
+        }
     } else {
         None
     };
     Ok((context, bytes, prepared))
+}
+
+/// The GitHub token a job declares, for its own repository and with exactly its permissions.
+fn job_token(
+    store: &Store,
+    apps: &Apps,
+    worker: WorkerId,
+    attempt: AttemptId,
+) -> std::result::Result<
+    Option<(
+        sentinel_store::job_tokens::Issued,
+        Arc<sentinel_github::app::App>,
+    )>,
+    SpecFault,
+> {
+    let wanted = store.read(|conn| {
+        sentinel_store::job_tokens::wanted(conn, worker, attempt, UnixMillis::steady())
+    })?;
+    let Some(wanted) = wanted else {
+        return Ok(None);
+    };
+    let grant = &wanted.grant;
+    let app = apps.app(grant.app).ok_or_else(|| {
+        SpecFault::Denied("permissions: the repository's GitHub App is not in force".into())
+    })?;
+    let permissions: Vec<(&str, &str)> = wanted
+        .permissions
+        .iter()
+        .map(|p| (p.scope.api(), p.access.as_str()))
+        .collect();
+    let mut token = app
+        .job_token(
+            grant.installation,
+            grant.account,
+            grant.repo,
+            &wanted.remote,
+            UnixMillis::now().0,
+            &permissions,
+        )
+        .map_err(|error| match error {
+            sentinel_github::Error::Refused(why) => {
+                SpecFault::Denied(format!("permissions: no GitHub token: {why}"))
+            }
+            _ => SpecFault::Transient,
+        })?;
+    Ok(Some((
+        sentinel_store::job_tokens::Issued {
+            app: grant.app,
+            expires_ms: token.expires_ms,
+            secret: sentinel_protocol::secrets::SecretBytes::new(
+                std::mem::take(&mut token.secret).into_bytes(),
+            ),
+        },
+        app,
+    )))
 }
 
 fn send_resolved(
