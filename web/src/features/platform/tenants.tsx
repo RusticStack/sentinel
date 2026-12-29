@@ -5,10 +5,10 @@ import type { PlatformTenant } from "@/api/administration";
 import { toast } from "@/components/form/messages";
 import { useChange, why } from "@/components/form/use-change";
 import { type Column, DataTable } from "@/components/table/data-table";
+import { RowLink } from "@/components/table/opens";
 import { Ago } from "@/components/time/elapsed";
 import { buttonVariants } from "@/components/ui/button";
 import { EllipsisIcon, LockIcon, PlayIcon, RulerIcon } from "@/components/ui/icons";
-import { Link } from "@/components/ui/link";
 import { MenuButton, type MenuEntry } from "@/components/ui/menu-button";
 import { bytes, count } from "@/lib/format";
 import { organizationHref } from "@/lib/places";
@@ -43,9 +43,9 @@ export function TenantTable({ tenants }: { tenants: PlatformTenant[] }) {
       width: "md:w-[30%]",
       cell: ({ slug, active }) =>
         active ? (
-          <Link href={organizationHref(slug)} title={slug} className="-my-1 truncate py-1 underline decoration-line-strong hover:decoration-current">
+          <RowLink href={organizationHref(slug)} title={slug} className="-my-1 truncate py-1">
             {slug}
-          </Link>
+          </RowLink>
         ) : (
           <span title={slug} className="truncate text-muted-foreground">
             {slug}
@@ -107,7 +107,7 @@ export function TenantTable({ tenants }: { tenants: PlatformTenant[] }) {
 
   return (
     <>
-      <DataTable label="Organizations by name" columns={columns} groups={groups.map((group) => ({ ...group, count: group.rows.length }))} rowKey={({ id }) => id} />
+      <DataTable label="Organizations by name" columns={columns} groups={groups.map((group) => ({ ...group, count: group.rows.length }))} rowKey={({ id }) => id} opens={({ slug, active }) => (active ? organizationHref(slug) : null)} />
       <Suspense fallback={null}>
         {suspending ? (
           <Confirm

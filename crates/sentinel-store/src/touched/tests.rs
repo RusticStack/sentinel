@@ -134,7 +134,7 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
         "memberships",
         &["tenant_id", "user_id", "synced_ms", "last_here_day"],
     ),
-    ("repos", &["id", "tenant_id", "created_ms"]),
+    ("repos", &["id", "tenant_id", "created_ms", "last_run"]),
     (
         "repo_grants",
         &["tenant_id", "repo_id", "user_id", "synced_ms"],
@@ -189,11 +189,13 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
             "source_sha",
             "created_ms",
             "reuse_fresh",
+            "number",
         ],
     ),
     (
         "run_provenance",
         &[
+            "author",
             "run_id",
             "tenant_id",
             "repo_id",

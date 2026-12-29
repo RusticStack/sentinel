@@ -38,7 +38,7 @@ test("a failed run opens at its error: the job, the step and the line", async ({
   await expect(page).toHaveTitle(/^Failed: Retry deliveries/);
   await expect(page).toHaveURL(new RegExp(`/runs/${FAILED}$`));
   await expect(page.getByText("Failed in 1 of 4 jobs, 1 skipped")).toBeVisible();
-  await expect(page.getByRole("navigation", { name: "Breadcrumb" }).getByRole("link", { name: "acme/app" })).toHaveAttribute("href", /^\/runs\?repository=acme/);
+  await expect(page.getByRole("navigation", { name: "Breadcrumb" }).getByRole("link", { name: "acme/app" })).toHaveAttribute("href", "/repositories/repo_app");
   await expect(jobs(page).getByRole("link")).toHaveText([/^Summary/, /^test/, /^lint/, /^build/, /^deploy-to-staging-environment/]);
   await expect(jobs(page).getByRole("link", { name: /test/ })).toHaveAttribute("aria-current", "page");
   const why = page.getByRole("region", { name: "Why it failed" });
@@ -151,7 +151,7 @@ test("on a phone the jobs are a menu", async ({ page }) => {
 });
 
 test("from the runs of a repository the error of a failed one is one press away", async ({ page }) => {
-  await page.goto("/runs?repository=acme/app");
+  await page.goto("/repositories/repo_app");
   await page.locator(`[data-run="${FAILED}"]`).getByRole("link", { name: /Retry deliveries/ }).click();
   await expect(log(page).getByText(REASON)).toBeInViewport();
 });
@@ -434,7 +434,7 @@ test("a run in every state can be opened, and says where it came from", async ({
     await page.goto(`/runs/${runId(n)}`);
     await expect(page.getByRole("banner").or(page.locator("header")).getByText(said).last()).toBeVisible();
   }
-  await expect(page.getByRole("navigation", { name: "Breadcrumb" })).toContainText("acme/storefront-web#41");
+  await expect(page.getByRole("navigation", { name: "Breadcrumb" })).toContainText("acme/storefront-web#890");
   await expect(heading(page)).toHaveText("Describe the release process");
   await page.goto(summary(runId(10)));
   await expect(page.getByRole("complementary", { name: "About this run" }).getByText("mina-h")).toBeVisible();

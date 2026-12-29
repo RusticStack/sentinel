@@ -43,6 +43,8 @@ pub struct JobStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunStatus {
     pub id: RunId,
+    /// The runs of a repository are counted from 1.
+    pub number: i64,
     pub tenant: TenantId,
     pub tenant_slug: String,
     pub repo: RepoId,
@@ -155,11 +157,12 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
         String,
         String,
         [Option<i64>; 4],
+        i64,
     );
     let head: Option<Head> = conn
         .prepare_cached(
             "SELECT r.repo_id, r.source_sha, r.created_ms, r.cancel_requested, r.pipeline, t.slug, p.name,
-                    r.started_ms, r.finished_ms, r.rerun_ms, r.usual_ms
+                    r.started_ms, r.finished_ms, r.rerun_ms, r.usual_ms, r.number
              FROM runs r JOIN tenants t ON t.id = r.tenant_id JOIN repos p ON p.id = r.repo_id
              WHERE r.id = ?1 AND r.tenant_id = ?2",
         )?
@@ -173,10 +176,12 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
                 r.get(5)?,
                 r.get(6)?,
                 [r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?],
+                r.get(11)?,
             ))
         })
         .optional()?;
-    let Some((repo, sha, created, cancel, pipeline, tenant_slug, repo_name, times)) = head else {
+    let Some((repo, sha, created, cancel, pipeline, tenant_slug, repo_name, times, number)) = head
+    else {
         return Err(Error::NotFound);
     };
     let mut stmt = conn.prepare_cached(
@@ -285,6 +290,7 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
     let state = aggregate(jobs.iter().map(|j| j.state));
     let origin = crate::provenance::origin(conn, tenant, run)?.unwrap_or_default();
     Ok(RunStatus {
+        number,
         id: run,
         tenant,
         tenant_slug,

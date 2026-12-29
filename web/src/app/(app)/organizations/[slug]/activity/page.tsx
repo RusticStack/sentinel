@@ -3,10 +3,10 @@ import type { OrganizationAudit } from "@/api/administration";
 import { Load } from "@/components/page/load";
 import { beforeOf, Pager } from "@/components/page/pager";
 import { type Column, DataTable } from "@/components/table/data-table";
+import { RowLink } from "@/components/table/opens";
 import { TableSkeleton } from "@/components/table/skeleton";
 import { Ago } from "@/components/time/elapsed";
 import { Empty } from "@/components/ui/empty";
-import { Link } from "@/components/ui/link";
 import { memberNames } from "@/features/organization/names";
 import { OrganizationPage } from "@/features/organization/page";
 import { shortId, words } from "@/lib/format";
@@ -41,9 +41,7 @@ async function Events({ slug, from }: { slug: string; from: string | null }) {
       cell: ({ action, target }) => {
         const what = ACTIONS[action] ?? words(action);
         return target?.startsWith("run_") ? (
-          <Link href={runHref(target)} className="underline decoration-line-strong hover:decoration-current">
-            {what}
-          </Link>
+          <RowLink href={runHref(target)} className="underline decoration-line-strong underline-offset-3">{what}</RowLink>
         ) : (
           <span title={target ?? undefined}>{what}</span>
         );
@@ -69,7 +67,7 @@ async function Events({ slug, from }: { slug: string; from: string | null }) {
       {({ events, next }) =>
         events.length || from ? (
           <>
-            {events.length ? <DataTable label={`Activity in ${slug}, newest first`} columns={columns} groups={[{ key: "all", rows: events }]} rowKey={({ seq }) => String(seq)} /> : null}
+            {events.length ? <DataTable label={`Activity in ${slug}, newest first`} columns={columns} groups={[{ key: "all", rows: events }]} rowKey={({ seq }) => String(seq)} opens={({ target }) => (target?.startsWith("run_") ? runHref(target) : null)} /> : null}
             <Pager newest={from ? organizationHref(slug, "activity") : null} older={next ? organizationHref(slug, "activity", { before: String(next) }) : null} />
           </>
         ) : (

@@ -661,6 +661,9 @@ pub(crate) fn route(
         ("GET", ["api", "v1", "repositories", "summary"]) => {
             overview::repositories(state, request, query)
         }
+        ("GET", ["api", "v1", "repositories", repository]) => {
+            overview::repository(state, request, repository)
+        }
         ("POST", ["api", "v1", "runs", run, "rerun"]) => overview::rerun(state, request, run),
         ("GET", ["api", "v1", "workers", worker, "jobs"]) => {
             overview::worker_jobs(state, request, worker, query)

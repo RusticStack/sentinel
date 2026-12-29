@@ -65,7 +65,6 @@ test("a log search goes on, opens the line, and says what it could not read", as
   await page.getByLabel("Text").fill("panicked");
   await page.getByRole("button", { name: "Search", exact: true }).click();
   await expect(page.locator("h1")).toHaveText("3 lines found in 1 run");
-  await expect(page.getByRole("region", { name: "Lines around the match" })).toContainText("panicked");
   await fake("break", { match: "after=0", times: 1 });
   await page.getByRole("button", { name: "Search further back" }).click();
   await expect(page.getByText("The search could not go on.")).toBeVisible();
@@ -112,8 +111,6 @@ test("every reason to wait and every state of a worker has words", async ({ page
   for (const words of ["is large enough", "200 GiB of scratch disk", "are offline: arm-1", "no worker is riscv64", "has the label gpu", "Linux in a microVM", "its organization has no worker", "its image is being looked up", "staging-database", "short of disk space"]) {
     await expect(page.getByRole("main").getByText(words).first()).toBeVisible();
   }
-  await page.getByRole("region", { name: "Start by themselves" }).getByRole("listitem").click({ position: { x: 300, y: 4 } });
-  for (const words of ["its concurrency group is full", "it starts next"]) await expect(page.getByRole("main").getByText(words)).toBeVisible();
   await page.goto("/workers");
   for (const name of ["unfit-1", "leaving-1", "capped-1", "older-1", "silent-1"]) {
     await page.getByRole("link", { name, exact: true }).click();

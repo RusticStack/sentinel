@@ -3,7 +3,7 @@ import { test } from "node:test";
 import type { WaitReason } from "../../src/api/work.ts";
 import type { Work } from "../../src/api/aggregate.ts";
 import { fitOf, fitsOf, kindOf } from "../../src/features/queue/fits.ts";
-import { sentenceOf, waitingOf } from "../../src/features/queue/waiting.ts";
+import { reasonsOf, sentenceOf, waitingOf, wordsOf } from "../../src/features/queue/waiting.ts";
 
 const waits = (run: string, age_ms: number, reason: Omit<WaitReason, "text">) => ({ job: "job_1", name: "test", run, repo: "repo_1", age_ms, reason: { ...reason, text: reason.code } });
 const queue = (...jobs: ReturnType<typeof waits>[]): Work => ({ queue: [{ organization: "acme", ok: true, value: { jobs, total: jobs.length, placement_paused: null } }] }) as unknown as Work;
@@ -57,4 +57,20 @@ test("workers are compared by what they lack, the nearest first", () => {
   assert.equal(fitsOf([named("small", "aarch64", ["ssd"])], size(12, 4), reason, true)[0]!.fit.text, "Lacks gpu, 4 cores short");
   const runtime: WaitReason = { code: "runtime_missing", text: "", os: "linux", isolation: "microvm", have: [] };
   assert.equal(fitsOf([named("any", "x86_64", [])], size(1, 1), runtime, true)[0]!.fit.text, "Lacks Linux in a microVM");
+});
+
+test("jobs that wait for the same are named together", () => {
+  const [run] = waitingOf(queue(waits("a", 1, { code: "capacity" }), { ...waits("a", 1, { code: "capacity" }), name: "build" }, waits("a", 1, { code: "label_missing" })));
+  assert.deepEqual(reasonsOf(run!.jobs).map(({ reason: { code }, stuck, names }) => [code, stuck, names]), [["label_missing", true, ["test"]], ["capacity", false, ["test", "build"]]]);
+});
+
+test("the workers that a reason names are cut out of it, and nothing that only looks like them", () => {
+  const near = { code: "label_missing", text: "no worker has the label arm; the closest, arm, lacks arm-big", closest: { id: "wrk_1", name: "arm" } };
+  assert.deepEqual(wordsOf(near), [{ text: "no worker has the label arm; the closest, " }, { text: "arm", worker: "wrk_1" }, { text: ", lacks arm-big" }]);
+  const away = { code: "worker_offline", text: "the workers that could run it are offline: arm-1, arm-10", workers: [{ id: "wrk_10", name: "arm-10" }, { id: "wrk_1", name: "arm-1" }] };
+  assert.deepEqual(wordsOf(away).map(({ worker }) => worker), [undefined, "wrk_1", undefined, "wrk_10"]);
+  assert.deepEqual(wordsOf({ code: "capacity", text: "the workers that could run it are busy" }), [{ text: "the workers that could run it are busy" }]);
+  const unnamed = { code: "label_missing", text: "no worker has the label gpu", closest: { id: "wrk_1", name: "build-1" } };
+  assert.deepEqual(wordsOf(unnamed), [{ text: "no worker has the label gpu" }, { text: "; the closest is " }, { text: "build-1", worker: "wrk_1" }]);
+  assert.deepEqual(wordsOf({ code: "drain", text: "all are draining", workers: [{ id: "wrk_1", name: "" }] }), [{ text: "all are draining" }]);
 });
