@@ -476,9 +476,9 @@ pub fn probe() -> Result<Runtime> {
 }
 
 /// Whether a container here can be shown a directory below `dir` through an overlay that the kernel mounts and whose
-/// upper layer this account can read: tried once in the user namespace Podman gives containers. A store that mounts
+/// upper layer this account can read, or why not: tried in the user namespace Podman gives containers. A store that mounts
 /// with a program of its own would do the same for these mounts, and such a program may mark removals its own way.
-pub fn mounts_overlays(dir: &Path) -> bool {
+pub fn mounts_overlays(dir: &Path) -> std::result::Result<(), String> {
     // These separate the options of a mount, and the layers of one.
     if dir
         .as_os_str()
@@ -486,7 +486,7 @@ pub fn mounts_overlays(dir: &Path) -> bool {
         .iter()
         .any(|b| b",:\\".contains(b))
     {
-        return false;
+        return Err("its path has a comma, a colon or a backslash".into());
     }
     let mut info = podman();
     info.args(["info", "--format", "{{json .Store.GraphOptions}}"]);
@@ -494,10 +494,16 @@ pub fn mounts_overlays(dir: &Path) -> bool {
         process::run(info, deadline(Duration::from_secs(30)), "podman info").is_ok_and(|out| {
             out.success() && !String::from_utf8_lossy(&out.stdout).contains("mount_program")
         });
-    native && try_overlay(&dir.join(".overlay-probe")).unwrap_or(false)
+    if !native {
+        return Err("Podman mounts its own with a program, not with the kernel".into());
+    }
+    let probe = dir.join(".overlay-probe");
+    let tried = try_overlay(&probe);
+    let _ = crate::workspace::remove_tree(&probe);
+    tried.map_err(|error| error.to_string())?
 }
 
-fn try_overlay(probe: &Path) -> Result<bool> {
+fn try_overlay(probe: &Path) -> Result<std::result::Result<(), String>> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     crate::workspace::remove_tree(probe)?;
     for layer in ["lower", "upper", "work", "shown"] {
@@ -515,9 +521,13 @@ fn try_overlay(probe: &Path) -> Result<bool> {
     let ran = process::run(cmd, deadline(Duration::from_secs(30)), "overlay probe")?;
     let whiteout = std::fs::symlink_metadata(probe.join("upper/removed"))
         .is_ok_and(|meta| meta.file_type().is_char_device() && meta.rdev() == 0);
-    let works = ran.success() && whiteout && probe.join("upper/made").is_file();
-    crate::workspace::remove_tree(probe)?;
-    Ok(works)
+    Ok(if !ran.success() {
+        Err(ran.stderr_excerpt())
+    } else if whiteout && probe.join("upper/made").is_file() {
+        Ok(())
+    } else {
+        Err("what a container removes there is not marked as the kernel marks it".into())
+    })
 }
 
 pub fn graph_root() -> Result<std::path::PathBuf> {

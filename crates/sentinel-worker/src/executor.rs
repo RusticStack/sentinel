@@ -76,6 +76,8 @@ pub enum Notice {
     KeepsNothing,
     /// It can, but the kernel did not take a tenant's key, so this time nothing of the tenant is kept.
     KeyRefused,
+    /// Containers here cannot be shown a cache through an overlay, so every job gets a copy of its own; and why.
+    CachesCopied(String),
     SpoolRefused {
         attempt: AttemptId,
         refused: Refused,
@@ -706,6 +708,8 @@ pub struct Inner {
     seals: Seals,
     /// Set before the worker is ready.
     overlays: std::sync::atomic::AtomicBool,
+    /// It was said that the caches of organizations are copied.
+    copies: std::sync::atomic::AtomicBool,
 }
 
 /// How often a publication that waits for a new session looks whether its attempt still counts.
@@ -960,6 +964,7 @@ impl Executor {
             costs: sentinel_cache::CostBook::new(),
             seals: Seals::default(),
             overlays: std::sync::atomic::AtomicBool::new(false),
+            copies: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -1284,6 +1289,16 @@ impl Executor {
         if self.tenants.plain() {
             (self.notify)(Notice::KeyRefused);
         }
+        if let Ok(Some(home)) = &home
+            && let Some(tried) = home.overlays()
+        {
+            runtime.overlays = tried.is_ok();
+            if let Err(why) = tried
+                && !self.copies.swap(true, Ordering::AcqRel)
+            {
+                (self.notify)(Notice::CachesCopied(why.clone()));
+            }
+        }
         // Decided once: the cancel, stop, lease-loss and shutdown paths run podman against this store, so the
         // attempt must run in the same one. A store that cannot be prepared fails the attempt; it never falls back.
         let prepared = home.map_err(crate::Error::from).and_then(|home| {
@@ -1452,9 +1467,11 @@ impl Inner {
                 return Some(retry);
             }
         };
-        inner
-            .overlays
-            .store(podman::mounts_overlays(&inner.root), Ordering::Release);
+        let overlays = podman::mounts_overlays(&inner.root);
+        inner.overlays.store(overlays.is_ok(), Ordering::Release);
+        if let Err(why) = overlays {
+            (inner.notify)(Notice::CachesCopied(why));
+        }
         inner.state().leftovers = leftovers;
         inner.ready.store(true, Ordering::Release);
         (inner.notify)(Notice::Ready { runtime, recovered });

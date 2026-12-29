@@ -66,8 +66,23 @@ struct RemoveKey {
     reserved: [u32; 5],
 }
 
+/// `struct fscrypt_get_key_status_arg`
+#[repr(C)]
+#[derive(Default)]
+struct KeyStatus {
+    specifier: Specifier,
+    reserved: [u32; 6],
+    status: u32,
+    flags: u32,
+    users: u32,
+    unused: [u32; 13],
+}
+
+const ABSENT: u32 = 1;
+
 const _: () = assert!(
     mem::size_of::<Policy>() == 24
+        && mem::size_of::<KeyStatus>() == 128
         && mem::size_of::<AddKey>() == 80 + mem::size_of::<RawKey>()
         && mem::size_of::<RemoveKey>() == 64
 );
@@ -81,6 +96,7 @@ const SET_POLICY: u32 = number(2, 19, 12);
 const GET_POLICY_EX: u32 = number(3, 22, 9);
 const ADD_KEY: u32 = number(3, 23, 80);
 const REMOVE_KEY: u32 = number(3, 24, 64);
+const KEY_STATUS: u32 = number(3, 26, 128);
 
 fn ioctl<T>(file: &File, request: u32, argument: &mut T) -> io::Result<()> {
     // SAFETY: the descriptor is open, and every caller passes the structure its request reads and writes, laid out as in
@@ -144,8 +160,24 @@ pub fn add_key(dir: &File, raw: &RawKey) -> io::Result<KeyId> {
     added.map(|()| argument.specifier.key)
 }
 
+/// Whether the file system of `dir` has the key, or still has files open that were read with it.
+pub fn holds_key(dir: &File, key: KeyId) -> io::Result<bool> {
+    let mut asked = KeyStatus {
+        specifier: Specifier {
+            kind: IDENTIFIER,
+            key,
+            ..Specifier::default()
+        },
+        ..KeyStatus::default()
+    };
+    ioctl(dir, KEY_STATUS, &mut asked).map(|()| asked.status != ABSENT)
+}
+
 /// Takes the key back, and with it every page and name the kernel holds in plain. False while a file is still open: that one
 /// stays readable until this is asked again after it was closed. False too while another account gave the same key.
+///
+/// The kernel first writes out everything of the file system that is not on the disk yet, whoever wrote it. Callers for whom
+/// somebody waits do most of that beforehand, with `syncfs`.
 pub fn remove_key(dir: &File, key: KeyId) -> io::Result<bool> {
     let mut argument = RemoveKey {
         specifier: Specifier {

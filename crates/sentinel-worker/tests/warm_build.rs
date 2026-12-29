@@ -155,7 +155,7 @@ fn build(recipe: &Recipe, worker_dir: &Path, repo_dir: &Path, sha: &str, repo: R
         prepare_hold: recipe.hold.clone(),
         network: Network::None,
         runtime: Runtime {
-            overlays: podman::mounts_overlays(worker_dir),
+            overlays: podman::mounts_overlays(worker_dir).is_ok(),
             ..isolation::runtime().unwrap_or_default()
         },
         store: Store::Shared,

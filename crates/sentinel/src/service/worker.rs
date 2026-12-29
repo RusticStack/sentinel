@@ -403,6 +403,13 @@ fn executor(
                     "the kernel did not take an organization's key, so its caches here go with this job; the worker's account may have as many keys as kernel.keys.maxkeys says, and keys that jobs left count until the file system is mounted again"
                 );
             }
+            Notice::CachesCopied(why) => {
+                tracing::warn!(
+                    event = "caches_copied",
+                    reason = %without_addresses(&why),
+                    "the kernel does not show containers a cache through an overlay here, so each job in a container gets a copy, which takes as long as the cache is large"
+                );
+            }
             Notice::SpoolRefused { attempt, refused } => {
                 tracing::warn!(event = "spool_refused", attempt = %attempt, cap = refused.cap, quota = refused.quota, low_space = refused.low_space, failed_writes = refused.failed, gap_limit = refused.gap_limit, "output the spool could not hold is declared as gaps in the attempt's log");
             }

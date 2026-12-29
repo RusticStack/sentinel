@@ -12,14 +12,14 @@
 //! opened, and a cache is read against its digests before it is served.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io,
     mem::DropGuard,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     thread,
@@ -68,6 +68,15 @@ impl Place {
         &self.dir
     }
 
+    /// What [`podman::mounts_overlays`] says of this directory: an encrypted one can differ from the worker's own. None where
+    /// it is not encrypted.
+    pub fn overlays(&self) -> Option<&Result<(), String>> {
+        let bound = File::open(&self.dir).and_then(|dir| fscrypt::policy(&dir));
+        bound.ok().flatten()?;
+        let tried = &self.tenants.overlays;
+        Some(tried.get_or_init(|| podman::mounts_overlays(&self.dir)))
+    }
+
     pub fn mirrors(&self) -> sentinel_git::Result<Mirrors> {
         Mirrors::open(&self.dir.join(MIRRORS_DIR))
     }
@@ -91,13 +100,23 @@ struct Open {
 #[derive(Default)]
 struct State {
     open: HashMap<String, Open>,
+    /// Without a job, and their keys are being taken back: whoever wants one waits.
+    locking: HashSet<String>,
     closing: usize,
     /// Bytes of the directories that are locked, counted when they were.
     bytes: HashMap<String, u64>,
-    /// A directory could not be locked, which nobody was told yet.
+    /// Could not be locked after their last job. The next sweep tries again before anybody is told.
+    late: HashSet<String>,
+    /// The sweep could not either, which nobody was told yet.
     stuck: bool,
-    /// The same of one that could not be encrypted although the file system can.
+    /// A directory could not be encrypted although the file system can, which nobody was told yet.
     plain: bool,
+}
+
+impl State {
+    fn is_empty(&self) -> bool {
+        self.open.is_empty() && self.locking.is_empty() && self.closing == 0
+    }
 }
 
 pub struct Tenants {
@@ -108,6 +127,8 @@ pub struct Tenants {
     /// Of caches and of mirrors, for each tenant that is open and for all together that are not.
     budgets: Mutex<(u64, u64)>,
     count: AtomicU64,
+    /// Whether containers can be shown an overlay on what is encrypted, tried with the first job.
+    overlays: OnceLock<Result<(), String>>,
 }
 
 impl Tenants {
@@ -118,6 +139,7 @@ impl Tenants {
             moved: Condvar::new(),
             budgets: Mutex::new((u64::MAX, u64::MAX)),
             count: AtomicU64::new(0),
+            overlays: OnceLock::new(),
         })
     }
 
@@ -140,15 +162,17 @@ impl Tenants {
         };
         let mut state = held(&self.state);
         loop {
-            match state.open.get_mut(&name) {
-                Some(open) if !open.moving => {
-                    open.jobs += 1;
-                    drop(state);
-                    return Ok(Arc::new(place(name)));
-                }
-                Some(_) => state = self.moved.wait(state).unwrap_or_else(|p| p.into_inner()),
-                None => break,
+            if let Some(open) = state.open.get_mut(&name)
+                && !open.moving
+            {
+                open.jobs += 1;
+                drop(state);
+                return Ok(Arc::new(place(name)));
             }
+            if !state.open.contains_key(&name) && !state.locking.contains(&name) {
+                break;
+            }
+            state = self.moved.wait(state).unwrap_or_else(|p| p.into_inner());
         }
         state.bytes.remove(&name);
         state.open.insert(
@@ -272,6 +296,14 @@ impl Tenants {
     }
 
     fn leave(&self, name: &str, dir: &Path) {
+        let last = held(&self.state)
+            .open
+            .get(name)
+            .is_some_and(|open| open.jobs == 1 && open.key.is_some());
+        if last {
+            // While the tenant's next job can still come in.
+            sync(dir);
+        }
         let (keys, key) = {
             let mut state = held(&self.state);
             let Some(open) = state.open.get_mut(name) else {
@@ -316,7 +348,7 @@ impl Tenants {
                 .into_iter()
                 .any(|wait| self.lock_later(name, dir, wait))
         {
-            held(&self.state).stuck = true;
+            held(&self.state).late.insert(name.to_owned());
         }
         // Where that fails, the end of the next job does it.
         let _ = podman::forget_removed();
@@ -324,21 +356,36 @@ impl Tenants {
 
     fn lock_later(&self, name: &str, dir: &Path, wait: Duration) -> bool {
         thread::sleep(wait);
-        let state = held(&self.state);
-        state.open.contains_key(name) || Self::lock_closed(&state, dir) == Some(true)
+        held(&self.state).open.contains_key(name) || self.lock_closed(name, dir) == Some(true)
     }
 
-    /// Takes a directory's key back unless a job may be about to use it; under the state's lock, so none gets it meanwhile.
-    /// The caller knows that the directory is not open.
-    fn lock_closed(state: &State, dir: &Path) -> Option<bool> {
-        // One that is being unlocked may have any key.
-        if state.open.values().any(|open| open.moving) {
-            return None;
+    /// Takes the key of a directory without a job back, unless a job has it or may be about to use the key. The disk can keep
+    /// this waiting for long, so only this tenant's next job waits with it.
+    fn lock_closed(&self, name: &str, dir: &Path) -> Option<bool> {
+        let bound = File::open(dir).and_then(|dir| {
+            let key = fscrypt::policy(&dir)?;
+            Ok(key.filter(|key| fscrypt::holds_key(&dir, *key).unwrap_or(true)))
+        });
+        let Ok(Some(key)) = bound else {
+            return Some(true);
+        };
+        sync(dir);
+        {
+            let mut state = held(&self.state);
+            // One that is being unlocked may have any key.
+            let used = |open: &Open| open.moving || open.key == Some(key);
+            if state.open.contains_key(name)
+                || state.open.values().any(used)
+                || !state.locking.insert(name.to_owned())
+            {
+                return None;
+            }
         }
-        match File::open(dir).and_then(|dir| fscrypt::policy(&dir)) {
-            Ok(Some(key)) => Some(lock(dir, key)),
-            _ => Some(true),
-        }
+        let _locked = DropGuard::new((), |()| {
+            held(&self.state).locking.remove(name);
+            self.moved.notify_all();
+        });
+        Some(lock(dir, key))
     }
 
     /// Whether a directory stayed readable because a file in it is still open, once for each.
@@ -366,7 +413,7 @@ impl Tenants {
     /// Whether nothing is open and nothing is being closed.
     pub fn is_empty(&self) -> bool {
         let state = held(&self.state);
-        state.open.is_empty() && state.closing == 0
+        state.is_empty()
     }
 
     /// Waits until nothing is open, at most `patience`.
@@ -374,9 +421,9 @@ impl Tenants {
         let state = held(&self.state);
         let (state, _) = self
             .moved
-            .wait_timeout_while(state, patience, |s| !s.open.is_empty() || s.closing > 0)
+            .wait_timeout_while(state, patience, |s| !s.is_empty())
             .unwrap_or_else(|p| p.into_inner());
-        state.open.is_empty() && state.closing == 0
+        state.is_empty()
     }
 
     /// Whether the disk holds what a machine in this state must not keep, or has no use for.
@@ -458,9 +505,13 @@ impl Tenants {
             let idle = used.is_some_and(|at| now.duration_since(at).is_ok_and(|age| age > IDLE));
             let goes = idle || kept > caches.saturating_add(mirrors);
             let name = dir.file_name().unwrap_or_default().to_string_lossy();
+            let Some(done) = self.lock_closed(&name, &dir) else {
+                continue;
+            };
             let mut state = held(&self.state);
+            state.stuck |= state.late.remove(&*name) && !done;
             // A job may have come for it.
-            if state.open.contains_key(&*name) || Self::lock_closed(&state, &dir).is_none() {
+            if state.open.contains_key(&*name) || state.locking.contains(&*name) {
                 continue;
             }
             if goes && let Ok(gone) = self.rename(&dir) {
@@ -503,6 +554,11 @@ pub fn recover(root: &Path) -> crate::Result<()> {
 }
 
 /// False while a file is open in it.
+/// Writes out what the file system of `dir` holds back. Whether it could is for others to notice.
+fn sync(dir: &Path) {
+    let _ = File::open(dir).map(rustix::fs::syncfs);
+}
+
 fn lock(dir: &Path, key: KeyId) -> bool {
     // Through the directory above: this one would count as a file that is open.
     dir.parent().is_some_and(|home| {
@@ -654,6 +710,29 @@ mod tests {
         publish(&place, BODY);
         drop(place);
         assert!(!holds(temp.path(), "whose"));
+    }
+
+    /// Says something only where the file system encrypts.
+    #[test]
+    fn a_file_that_stays_open_is_told_once_and_one_that_was_closed_in_time_never() {
+        let temp = tempfile::tempdir().unwrap();
+        let tenants = Tenants::new(temp.path().to_owned());
+        if !tenants.encrypts() {
+            return;
+        }
+        for closed in [true, false] {
+            let place = tenants.enter(&keys(1)).unwrap();
+            let open = File::create(place.dir().join("cache/open")).unwrap();
+            drop(place);
+            assert!(!tenants.stuck(), "nobody looked again");
+            let open = (!closed).then_some(open);
+            tenants.sweep(u64::MAX, 0);
+            assert_eq!(tenants.stuck(), !closed);
+            tenants.sweep(u64::MAX, 0);
+            assert!(!tenants.stuck());
+            assert_eq!(holds(temp.path(), "workspaces"), !closed);
+            drop(open);
+        }
     }
 
     #[test]
