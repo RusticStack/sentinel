@@ -194,6 +194,7 @@ impl Deployment {
 /// What the worker's executor did with a handoff: the stream's outcome, and the entries it wrote.
 struct Holder {
     offers: Mutex<mpsc::Sender<Offer>>,
+    taken: Mutex<Option<Offer>>,
     held: Mutex<Vec<AttemptId>>,
     reporter: Mutex<Option<session::Reporter>>,
     /// The attempt whose spec arrived for the consuming job, and what the handoff did.
@@ -209,6 +210,7 @@ impl Holder {
         (
             Arc::new(Holder {
                 offers: Mutex::new(tx),
+                taken: Mutex::new(None),
                 held: Mutex::new(Vec::new()),
                 reporter: Mutex::new(None),
                 requested: Arc::new(Mutex::new(Vec::new())),
@@ -289,10 +291,14 @@ impl HandoffSink for Collect {
 impl Executor for Holder {
     fn offered(&self, offer: &Offer) -> bool {
         self.held.lock().unwrap().push(offer.attempt);
-        let _ = self.offers.lock().unwrap().send(offer.clone());
+        *self.taken.lock().unwrap() = Some(offer.clone());
         true
     }
     fn accepted(&self, attempt: AttemptId) {
+        // Only now does the controller know that the attempt is held here, and what is reported before is stale.
+        if let Some(offer) = self.taken.lock().unwrap().take() {
+            let _ = self.offers.lock().unwrap().send(offer);
+        }
         // The worker asks for the spec as soon as it takes the attempt, which is what makes `spec` arrive.
         let reporter = self.reporter();
         let _ = reporter.need_spec(attempt);

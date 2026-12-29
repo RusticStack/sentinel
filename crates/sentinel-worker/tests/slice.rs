@@ -436,14 +436,16 @@ fn the_vertical_slice_survives_cancel_network_loss_and_controller_restart() {
     let held_job = api.job(&held_id, "held");
     assert_eq!(held_job["failure_class"], "canceled");
     let held_attempt = held_job["attempt"].as_str().unwrap();
-    let recorded = notices.lock().unwrap();
-    assert!(
-        recorded.iter().any(|n| {
-            n.starts_with(&format!("Finished({held_attempt},")) && n.contains("Failed(Canceled")
-        }),
-        "cancel during preparation did not finish as canceled: {recorded:?}"
+    // The worker says so after it has reported, which is when the controller shows the run as canceled.
+    eventually_described(
+        "the worker finished the held attempt as canceled",
+        || {
+            notices.lock().unwrap().iter().any(|n| {
+                n.starts_with(&format!("Finished({held_attempt},")) && n.contains("Failed(Canceled")
+            })
+        },
+        || format!("{:?}", notices.lock().unwrap()),
     );
-    drop(recorded);
 
     let long = api.dispatch(
         &pipeline("long", "echo start; sleep 4; echo end"),

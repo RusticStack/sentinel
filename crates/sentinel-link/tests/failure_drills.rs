@@ -240,6 +240,7 @@ fn server_of(dir: &Path) -> sentinel_auth::secret::Digest {
 /// The executor for a drill: it takes every offer, keeps the reporter the session hands it, and records what the
 /// controller said, so the drill can drive the attempt from a thread the session does not own.
 struct Rig {
+    taken: Mutex<Option<Offer>>,
     offers: Mutex<Vec<Offer>>,
     held: Mutex<Vec<AttemptId>>,
     reporter: Mutex<Option<Reporter>>,
@@ -254,6 +255,7 @@ struct Rig {
 impl Rig {
     fn new() -> Arc<Rig> {
         Arc::new(Rig {
+            taken: Mutex::new(None),
             offers: Mutex::new(Vec::new()),
             held: Mutex::new(Vec::new()),
             reporter: Mutex::new(None),
@@ -282,8 +284,13 @@ impl Rig {
 impl Executor for Rig {
     fn offered(&self, offer: &Offer) -> bool {
         self.held.lock().unwrap().push(offer.attempt);
-        self.offers.lock().unwrap().push(offer.clone());
+        *self.taken.lock().unwrap() = Some(offer.clone());
         true
+    }
+    fn accepted(&self, _: AttemptId) {
+        // Only now does the controller know that the attempt is held here, and what is reported before is stale.
+        let taken = self.taken.lock().unwrap().take();
+        self.offers.lock().unwrap().extend(taken);
     }
     fn stop(&self, attempt: AttemptId) {
         self.held.lock().unwrap().retain(|a| *a != attempt);
