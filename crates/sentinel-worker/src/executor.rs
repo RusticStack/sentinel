@@ -2017,9 +2017,13 @@ impl Inner {
     /// Takes an offer. From here on there is a lease to lose and a spec to ask for again.
     fn await_spec(&self, mut state: std::sync::MutexGuard<'_, State>, offer: Offer) {
         let now = Instant::now();
-        state
-            .lease_deadline
-            .get_or_insert_with(|| now + LEASE.saturating_sub(LEASE_GUARD));
+        let holds = !(state.awaiting.is_empty() && state.starting.is_empty())
+            || state.live.values().any(|live| !live.settling);
+        // A deadline that covers nothing may be from before the connection was lost, and the spec, which has a
+        // connection of its own, can be here before the first renewal of this one.
+        if !holds || state.lease_deadline.is_none() {
+            state.lease_deadline = Some(now + LEASE.saturating_sub(LEASE_GUARD));
+        }
         state.awaiting.insert(
             offer.attempt,
             Awaiting {
@@ -3533,6 +3537,25 @@ mod bookkeeping_tests {
             cancels.map(|cancel| cancel.load(Ordering::Acquire)),
             [true, false]
         );
+    }
+
+    #[test]
+    fn a_deadline_from_before_the_offer_does_not_end_its_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, _) = executor(dir.path());
+        let first = AttemptId::new();
+        executor.state().lease_deadline = Some(Instant::now());
+        executor.await_spec(executor.state(), offer(first, TenantId::new()));
+        executor.state().awaiting.clear();
+        let cancel = live(&executor, first);
+        executor.watch_lease();
+        assert!(!cancel.load(Ordering::Acquire));
+
+        // One that covers a job stays, whatever else is offered.
+        executor.state().lease_deadline = Some(Instant::now());
+        executor.await_spec(executor.state(), offer(AttemptId::new(), TenantId::new()));
+        executor.watch_lease();
+        assert!(cancel.load(Ordering::Acquire));
     }
 
     #[test]
