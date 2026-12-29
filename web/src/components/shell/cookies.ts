@@ -21,8 +21,8 @@ export const timesOf = (value: string | undefined): LogTimes => (value === "sinc
 export const ZONE_COOKIE = "sentinel-zone";
 export const zoneOf = (value: string | undefined) => (value && /^-?\d{1,3}$/.test(value) ? Number(value) : 0);
 
-/** In the browser, for a year unless `seconds` says otherwise. An empty value forgets it. */
-export function remember(name: string, value: string, seconds = 31536000) {
+/** In the browser. An empty value forgets it. */
+export function remember(name: string, value: string) {
   const secure = location.protocol === "https:" ? "; Secure" : "";
-  document.cookie = `${name}=${value}; Path=/; Max-Age=${value ? seconds : 0}; SameSite=Lax${secure}`;
+  document.cookie = `${name}=${value}; Path=/; Max-Age=${value ? 31536000 : 0}; SameSite=Lax${secure}`;
 }

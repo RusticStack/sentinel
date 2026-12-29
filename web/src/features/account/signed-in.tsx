@@ -54,7 +54,7 @@ export function Sessions({ sessions }: { sessions: Session[] }) {
     if (ending.current) {
       const result = await change(path, { method: "DELETE" });
       if (!result.ok) return why(result.error);
-      location.assign("/login");
+      location.assign("/login?reason=signed-out");
       return null;
     }
     const result = await send("end", path, { method: "DELETE" }, `${browserOf(ending)} is signed out.`);

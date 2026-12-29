@@ -5,14 +5,13 @@ import type { Fault } from "@/api/loaded";
 import { BusyButton } from "@/components/form/busy-button";
 import { Field } from "@/components/form/field";
 import { FormProblem } from "@/components/form/form-problem";
-import { remember } from "@/components/shell/cookies";
 import { buttonVariants } from "@/components/ui/button";
 import { GitHubMark } from "@/components/ui/github-mark";
 import { Input } from "@/components/ui/input";
 import { Link } from "@/components/ui/link";
 import { tooMany } from "@/lib/format";
 import { returnCookie } from "@/lib/path";
-import { type GithubWay, TRIED_COOKIE, WAY_COOKIE, wayAt } from "@/lib/sign-in-way";
+import { type GithubWay, keep, TRIED_COOKIE, WAY_COOKIE, WAY_SECONDS, wayAt } from "@/lib/sign-in-way";
 
 function refusal(fault: Fault): string {
   if (fault.status === 401) return "That name and password do not match an account. An email address works once it is confirmed.";
@@ -45,8 +44,8 @@ export function SignIn({ next, github, onLeave }: { next: string; /** Where sign
     // A whole new document: nothing rendered for the signed-out reader may stay.
     if (result.ok) {
       onLeave?.();
-      remember(WAY_COOKIE, "password");
-      remember(TRIED_COOKIE, "");
+      keep(WAY_COOKIE, "password", WAY_SECONDS);
+      keep(TRIED_COOKIE, "", 0);
       return location.assign(next);
     }
     setBusy(false);
@@ -83,7 +82,7 @@ export function SignIn({ next, github, onLeave }: { next: string; /** Where sign
           onClick={() => {
             onLeave?.();
             document.cookie = returnCookie(next, location.protocol === "https:");
-            remember(TRIED_COOKIE, wayAt(href), 600);
+            keep(TRIED_COOKIE, wayAt(href), 600);
           }}
         >
           <GitHubMark />

@@ -14,6 +14,7 @@ import { Link } from "@/components/ui/link";
 import { tooMany } from "@/lib/format";
 import { organizationHref } from "@/lib/places";
 import { stashInvitation, takeFragmentToken, unstashInvitation } from "@/lib/one-time";
+import { keep, WAY_COOKIE } from "@/lib/sign-in-way";
 import { CheckEmail } from "./check-email";
 import { type SignedUp, SignUp } from "./sign-up";
 
@@ -116,6 +117,7 @@ function Accept({ me, token, onLeave, onDone }: { me: string; token: string; onL
   async function switchAccount() {
     const result = await post("/api/v1/logout");
     if (!result.ok && result.error.status !== 401) return setProblems({ form: `You are still signed in. ${explain(result.error)}` });
+    keep(WAY_COOKIE, "", 0);
     onLeave();
     location.assign(HERE + location.search);
   }

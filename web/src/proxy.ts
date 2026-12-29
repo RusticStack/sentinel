@@ -1,7 +1,7 @@
 import { type NextRequest, NextResponse } from "next/server";
 import { GITHUB_RETURNS, githubReturn } from "@/lib/github-app";
 import { RETURN_COOKIE, sameOriginPath } from "@/lib/path";
-import { isWay, TRIED_COOKIE, WAY_COOKIE } from "@/lib/sign-in-way";
+import { isSignedOut, isWay, TRIED_COOKIE, WAY_COOKIE, WAY_SECONDS } from "@/lib/sign-in-way";
 
 const DEV = process.env.NODE_ENV === "development";
 
@@ -20,7 +20,7 @@ export function proxy(request: NextRequest) {
     response.cookies.set(RETURN_COOKIE, "", { path: "/", maxAge: 0 });
     if (tried === undefined) return;
     response.cookies.set(TRIED_COOKIE, "", { path: "/", maxAge: 0 });
-    if (arrived && isWay(tried)) response.cookies.set(WAY_COOKIE, tried, { path: "/", maxAge: 31536000, sameSite: "lax", secure: true });
+    if (arrived && isWay(tried)) response.cookies.set(WAY_COOKIE, tried, { path: "/", maxAge: WAY_SECONDS, sameSite: "lax", secure: true });
   };
   if (arrived && sameOriginPath(wanted) !== "/") {
     const response = NextResponse.redirect(new URL(sameOriginPath(wanted), request.nextUrl));
@@ -61,6 +61,8 @@ export function proxy(request: NextRequest) {
   response.headers.set("content-security-policy", policy);
   // Used up: by the arrival, or by the sign-in page, which says that the way through GitHub came to nothing.
   if (arrived || (wanted !== undefined && pathname === "/login")) settle(response);
+  // The next person at this browser must not be led to the organization of the last.
+  if (isSignedOut(pathname, searchParams.get("reason"))) for (const name of [WAY_COOKIE, TRIED_COOKIE]) response.cookies.set(name, "", { path: "/", maxAge: 0 });
   return response;
 }
 
