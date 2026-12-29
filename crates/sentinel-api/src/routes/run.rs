@@ -58,7 +58,7 @@ fn job_json(job: &JobStatus, logs: bool) -> Job<'_> {
         attempt: job.attempt.map(Id),
         attempt_number: job.attempt_number,
         started_by: named(job.started_by.as_ref()),
-        earlier: Attempts(&job.earlier),
+        earlier: Attempts(&job.earlier, logs),
         log_state: job.log_state.map(|state| state.as_str()),
         fence: job.fence,
         outputs: Outputs(&job.outputs),
@@ -150,18 +150,26 @@ impl Serialize for Outputs<'_> {
     }
 }
 
-struct Attempts<'a>(&'a [Earlier]);
+/// With whether the reader may see logs, which a failure is taken from.
+struct Attempts<'a>(&'a [Earlier], bool);
 
 impl Serialize for Attempts<'_> {
     fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
-        to.collect_seq(self.0.iter().map(|before| Attempt {
-            attempt: Id(before.attempt),
-            number: before.number,
-            state: before.state.as_str(),
-            failure_class: before.failure_class.map(|class| class.as_str()),
-            started_ms: before.started.0,
-            finished_ms: before.finished.0,
-            started_by: named(before.started_by.as_ref()),
+        to.collect_seq(self.0.iter().map(|before| {
+            Attempt {
+                attempt: Id(before.attempt),
+                number: before.number,
+                state: before.state.as_str(),
+                failure_class: before.failure_class.map(|class| class.as_str()),
+                started_ms: before.started.0,
+                finished_ms: before.finished.0,
+                started_by: named(before.started_by.as_ref()),
+                failure: before
+                    .failure
+                    .as_deref()
+                    .filter(|_| self.1)
+                    .and_then(|body| serde_json::from_str(body).ok()),
+            }
         }))
     }
 }
@@ -176,6 +184,8 @@ struct Attempt<'a> {
     finished_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     started_by: Option<Actor<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -262,4 +272,27 @@ struct Timestamps {
 struct Worker<'a> {
     id: Id<WorkerId>,
     name: &'a str,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sentinel_core::Outcome;
+
+    #[test]
+    fn the_fault_of_an_earlier_attempt_is_told_to_those_who_may_see_logs() {
+        let earlier = [Earlier {
+            attempt: AttemptId::new(),
+            number: 1,
+            state: JobState::Terminal(Outcome::InfraFailed),
+            failure_class: None,
+            started: UnixMillis(1),
+            finished: UnixMillis(2),
+            started_by: None,
+            failure: Some(r#"{"message":"image pull: no answer"}"#.into()),
+        }];
+        let told = |logs| serde_json::to_value(Attempts(&earlier, logs)).unwrap();
+        assert_eq!(told(true)[0]["failure"]["message"], "image pull: no answer");
+        assert!(told(false)[0].get("failure").is_none());
+    }
 }

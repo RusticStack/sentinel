@@ -7,9 +7,8 @@ use rusqlite::Connection;
 
 use crate::{Error, Result};
 
-/// Entry `n` brings a database from schema `n` to schema `n + 1`, in one transaction. Until the first release or the
-/// first installation whose data has to stay, a schema change edits the baseline, and databases of the one before are
-/// refused; from then on it is appended here and no entry ever changes.
+/// Entry `n` brings a database from schema `n` to schema `n + 1`, in one transaction. A change
+/// is appended here: databases have been made with what is there, so no entry ever changes.
 pub const MIGRATIONS: &[&str] = &[
     include_str!("migrations/001_baseline.sql"),
     include_str!("migrations/002_approvals.sql"),
@@ -36,8 +35,9 @@ pub fn version(conn: &Connection) -> Result<u32> {
     Ok(0)
 }
 
-/// Whether a database at schema `version` holds what these migrations make of an empty one. Before the first release the
-/// baseline changes without a new number, and a build that trusts the number would fail in the middle of its work.
+/// Whether a database at schema `version` holds what these migrations make of an empty one. A database of a
+/// development build may carry the number of a migration that changed afterwards, and a build that trusts the number would
+/// fail in the middle of its work.
 pub(crate) fn is_ours(conn: &Connection, version: u32, migrations: &[&str]) -> Result<bool> {
     let ours = Connection::open_in_memory()?;
     crate::register_functions(&ours)?;
@@ -60,11 +60,13 @@ fn objects(conn: &Connection) -> Result<Vec<(String, String)>> {
 pub(crate) mod tests {
     use super::*;
 
-    /// The BLAKE3 hash of each entry of [`MIGRATIONS`] that a database somewhere was made with. Empty, nothing is held to
-    /// it. From the first installation whose data has to stay it has a hash for every entry, and none of them changes
-    /// again. To freeze a schema, add what the test prints and run the ignored test `write_a_filled_database`, which keeps
+    /// The BLAKE3 hash of each entry of [`MIGRATIONS`]. Databases somewhere were made with them, so none of them changes
+    /// again. To freeze a new one, add what the test prints and run the ignored test `write_a_filled_database`, which keeps
     /// a filled database of it.
-    pub(crate) const FROZEN: &[&str] = &[];
+    pub(crate) const FROZEN: &[&str] = &[
+        "1d13af1f5c88d2164365f1e349e2a021395536852b5c7d294b68fd1133973b76",
+        "4e656e52a42c2f65360c2f5f7a8ee1e45182bb261da89eb36676f6944b54d21d",
+    ];
 
     fn hashes(migrations: &[&str]) -> Vec<String> {
         let hash = |sql: &&str| blake3::hash(sql.as_bytes()).to_hex().to_string();
@@ -74,7 +76,7 @@ pub(crate) mod tests {
     /// What is wrong with `migrations` where `frozen` holds.
     fn unfrozen(migrations: &[&str], frozen: &[&str]) -> Option<String> {
         let now = hashes(migrations);
-        if frozen.is_empty() || now == frozen {
+        if now == frozen {
             return None;
         }
         let edited = now.iter().zip(frozen).position(|(now, then)| now != then);
@@ -101,11 +103,6 @@ pub(crate) mod tests {
         let known = hashes(&release);
         let frozen: Vec<&str> = known.iter().map(String::as_str).collect();
         assert_eq!(unfrozen(&release, &frozen), None);
-        assert_eq!(
-            unfrozen(&["CREATE TABLE c(id INTEGER);"], &[]),
-            None,
-            "switched off"
-        );
         let edited = [release[0], "CREATE TABLE b(id INTEGER, more TEXT);"];
         assert!(unfrozen(&edited, &frozen).unwrap().contains("migration 2"));
         assert!(unfrozen(&release[..1], &frozen).is_some());

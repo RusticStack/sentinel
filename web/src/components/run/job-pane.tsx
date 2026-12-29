@@ -22,6 +22,7 @@ import { hasError, shownState, stateLabel } from "@/lib/states";
 import { Answered } from "./approvals";
 import { ErrorPanel, MACHINE } from "./error-panel";
 import { Took } from "./job-column";
+import { LastFault } from "./last-fault";
 import { Choose, PaneHead } from "./pane-head";
 
 // Most jobs have begun when somebody looks.
@@ -76,6 +77,7 @@ export function JobPane({ run, job, attempt, pipeline, opened, fault, onRetry, o
       </PaneHead>
       {job.approval && !earlier ? <Answered approval={job.approval} /> : null}
       {group ? <ErrorPanel run={run} group={group} job={job.id} pipeline={pipeline} opened={opened} /> : null}
+      {earlier ? null : <LastFault job={job} />}
       {attempt === null ? (
         <NotBegun run={run} job={job} pipeline={pipeline} />
       ) : opened ? (

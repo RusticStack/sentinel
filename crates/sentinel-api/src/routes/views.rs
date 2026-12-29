@@ -199,17 +199,31 @@ pub(super) fn feed(state: &State, request: &crate::http::Request, query: &str) -
     let tenant = decoded(query, "tenant")?;
     let include = Include::of(query, &who)?;
     let branch = decoded(query, "branch")?.map(full_ref);
-    let by = match (&branch, decoded(query, "mine")?.as_deref()) {
-        (branch, None | Some("0")) => branch.as_deref().map(feed::By::Ref),
-        (None, Some("1")) => Some(feed::By::Mine),
-        (Some(_), Some("1")) => {
-            return Err(err(
-                ErrorCode::InvalidRequest,
-                "mine and branch are exclusive",
-            ));
-        }
-        (_, Some(_)) => return Err(err(ErrorCode::InvalidRequest, "mine is 1 or 0")),
+    let mine = match decoded(query, "mine")?.as_deref() {
+        None | Some("0") => false,
+        Some("1") => true,
+        Some(_) => return Err(err(ErrorCode::InvalidRequest, "mine is 1 or 0")),
     };
+    let named = |key| {
+        decoded(query, key)?
+            .map(|value| number(&value, key))
+            .transpose()
+    };
+    let mut ways = [
+        branch.as_deref().map(feed::By::Ref),
+        mine.then_some(feed::By::Mine),
+        named("pr")?.map(feed::By::Pr),
+        named("number")?.map(feed::By::Number),
+    ]
+    .into_iter()
+    .flatten();
+    let by = ways.next();
+    if ways.next().is_some() {
+        return Err(err(
+            ErrorCode::InvalidRequest,
+            "branch, mine, pr and number are exclusive",
+        ));
+    }
     let (event, author) = (decoded(query, "event")?, decoded(query, "author")?);
     let pipeline = decoded(query, "pipeline")?;
     let page = state
