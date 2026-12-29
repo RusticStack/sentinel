@@ -1,16 +1,19 @@
 "use client";
+import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { explain } from "@/api/browser";
 import type { Installation } from "@/api/sources";
 import type { Tenant } from "@/api/types";
 import { BusyButton } from "@/components/form/busy-button";
 import { FormProblem } from "@/components/form/form-problem";
+import { why } from "@/components/form/use-change";
 import { buttonVariants } from "@/components/ui/button";
 import { Link } from "@/components/ui/link";
 import { useAccessChange } from "@/features/organization/reason";
 import { count, tooMany } from "@/lib/format";
 import { INSTALL_REFUSAL, isGithubUrl } from "@/lib/github-app";
 import { addRepositoriesHref } from "@/lib/places";
+import { leavesFor } from "./way-back";
 
 export interface Connectable {
   slug: string;
@@ -19,7 +22,8 @@ export interface Connectable {
   installations: Installation[] | null;
 }
 
-export function Install({ organizations }: { organizations: Connectable[] }) {
+/** Takes the browser to GitHub's page that installs the App, for the organization that is `going`. */
+function useInstall() {
   const { send } = useAccessChange();
   const [going, setGoing] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
@@ -28,13 +32,56 @@ export function Install({ organizations }: { organizations: Connectable[] }) {
     setGoing(slug);
     setProblem(null);
     const result = await send<{ install_url: string }>("install", `/api/v1/tenants/${encodeURIComponent(slug)}/github/installation-url`, { method: "POST" });
-    if (result.ok && isGithubUrl(result.value.install_url)) return location.assign(result.value.install_url);
+    if (result.ok && isGithubUrl(result.value.install_url)) {
+      leavesFor(slug);
+      return location.assign(result.value.install_url);
+    }
     setGoing(null);
     if (result.ok) return setProblem("The controller gave an address that is not GitHub's.");
     const why = INSTALL_REFUSAL[result.error.details?.reason ?? ""];
     setProblem(`${slug} was not connected. ${why ?? (result.error.status === 429 ? tooMany(result.error) : explain(result.error))}`);
   }
 
+  return { going, problem, install };
+}
+
+export function InstallButton({ slug }: { slug: string }) {
+  const { going, problem, install } = useInstall();
+  return (
+    <>
+      <BusyButton variant="primary" busy={going !== null} onClick={() => install(slug)}>
+        {going ? "Going to GitHub…" : "Install on GitHub"}
+      </BusyButton>
+      <FormProblem>{problem}</FormProblem>
+    </>
+  );
+}
+
+/** For an App that is installed already, though no browser came back to say so. */
+export function ConnectInstalled({ slug, account }: { slug: string; account: string }) {
+  const router = useRouter();
+  const { busy, send } = useAccessChange();
+  const [problem, setProblem] = useState<string | null>(null);
+
+  async function connect() {
+    setProblem(null);
+    const result = await send("connect", `/api/v1/tenants/${encodeURIComponent(slug)}/github/app/installation`, { method: "POST" }, `${account} is connected.`);
+    if (result.ok) return router.push(addRepositoriesHref(slug));
+    setProblem(INSTALL_REFUSAL[String(result.error.details?.reason)] ?? why(result.error));
+  }
+
+  return (
+    <>
+      <BusyButton variant="primary" busy={busy !== null} onClick={connect}>
+        {busy ? "Connecting…" : `Connect ${account}`}
+      </BusyButton>
+      <FormProblem>{problem}</FormProblem>
+    </>
+  );
+}
+
+export function Install({ organizations }: { organizations: Connectable[] }) {
+  const { going, problem, install } = useInstall();
   if (!organizations.length) return <p>You administer no organization. Ask an administrator of yours to connect it.</p>;
   const none = organizations.every(({ installations }) => !installations?.length);
   return (

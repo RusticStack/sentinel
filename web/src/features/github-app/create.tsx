@@ -12,7 +12,8 @@ import { useAccessChange } from "@/features/organization/reason";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { tooMany } from "@/lib/format";
-import { CREATE_REFUSAL, isGithubLogin } from "@/lib/github-app";
+import { CREATE_REFUSAL, githubLogin, isGithubLogin } from "@/lib/github-app";
+import { leavesFor } from "./way-back";
 
 /** For one organization, or without one for the App that organizations share. */
 export function CreateApp({ organization }: { organization?: { slug: string; kind: Tenant["kind"] } }) {
@@ -22,13 +23,17 @@ export function CreateApp({ organization }: { organization?: { slug: string; kin
   const { send } = useAccessChange();
   const [manifest, setManifest] = useState<GithubManifest | null>(null);
   const handover = useRef<HTMLFormElement>(null);
-  const { form, busy, problems } = useForm(async ({ login = "", shared, writes }) => {
-    if (owner === "organization" && !isGithubLogin(login.trim())) return { login: "Enter the organization's name as it is in its GitHub address, such as my-org." };
-    const by = owner === "user" ? { kind: "user" } : { kind: "organization", login: login.trim() };
+  const { form, busy, problems } = useForm(async ({ login: typed = "", shared, writes }) => {
+    const login = githubLogin(typed);
+    if (owner === "organization" && !isGithubLogin(login)) return { login: "Enter the organization's name as it is in its GitHub address, such as my-org." };
+    const by = owner === "user" ? { kind: "user" } : { kind: "organization", login };
     const result = organization
       ? await send<GithubManifest>("create", `/api/v1/tenants/${encodeURIComponent(organization.slug)}/github/app/manifest`, { method: "POST", body: { owner: by, public: Boolean(shared), jobs_write: Boolean(writes) } })
       : await withStepUp(() => post<GithubManifest>("/api/v1/github/app/manifest", { owner: by, jobs_write: Boolean(writes) }));
-    if (result.ok) return setManifest(result.value);
+    if (result.ok) {
+      leavesFor(organization?.slug ?? null);
+      return setManifest(result.value);
+    }
     const { error } = result;
     const why = CREATE_REFUSAL[error.details?.reason as NonNullable<GithubApp["create_refusal"]>];
     return { form: why ?? (error.status === 429 ? tooMany(error) : explain(error)) };
@@ -53,7 +58,7 @@ export function CreateApp({ organization }: { organization?: { slug: string; kin
           />
         ) : null}
         {owner === "organization" ? (
-          <Field label="Organization on GitHub" error={problems.login}>
+          <Field label="Organization on GitHub" hint="Its name as in github.com/NAME. You have to be one of its owners there." error={problems.login}>
             {(wiring) => <Input large {...wiring} name="login" autoComplete="off" autoCapitalize="none" spellCheck={false} className="max-w-80" />}
           </Field>
         ) : null}
