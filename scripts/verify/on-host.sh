@@ -10,7 +10,7 @@
 # -p builds without that cache and keeps nothing: for the suite before a merge. -x takes the host lock
 # exclusively, for measurements.
 # -f runs even when the host is under CPU pressure. A machine takes one run per three cores, kvm
-# one, and the others wait in the order they came. A name runs one command at a time; -k ends the one
+# one and reference two, and the others wait in the order they came. A name runs one command at a time; -k ends the one
 # that is running or waiting. A command that runs longer than SENTINEL_VERIFY_MAX seconds (5400) is ended.
 #
 # The hosts also run production services. Everything here stays in /var/tmp/sv, at idle CPU and I/O
@@ -41,13 +41,15 @@ env_file=.env
 # shellcheck disable=SC1090
 [ ! -f "$env_file" ] || . "$env_file"
 # What all runs of a host may use together: the processors, a third of the machine always left, the memory, and how many
-# runs are on at once (nothing: one per three cores). How much may wait to be written follows from the memory.
+# runs are on at once (nothing: one per three cores). `containers` bounds what the tests start beside their run. On
+# reference and arm64 both bounds, those of the worker there and what the services use add up to less than the memory,
+# because a service that finds none left is ended. How much may wait to be written follows from the memory.
 # On kvm 12 to 23 are the second threads of 0 to 11. Two processors cannot be divided by naming them.
 case $host in
-  kvm) dest=${SENTINEL_KVM_SSH:-} processors=0-7,12-19 quota=1600% memory='MemoryHigh=26% MemoryMax=30%' runs=1 ;;
-  reference) dest=${SENTINEL_REFERENCE_SSH:-} processors=0-7 quota=800% memory='MemoryHigh=45% MemoryMax=50%' runs= ;;
-  arm64) dest=${SENTINEL_ARM64_SSH:-} processors= quota=130% memory='MemoryHigh=45% MemoryMax=50%' runs= ;;
-  local) dest=${SENTINEL_LOCAL_SSH:-} processors= quota= memory='MemoryHigh=45% MemoryMax=50%' runs= ;;
+  kvm) dest=${SENTINEL_KVM_SSH:-} processors=0-7,12-19 quota=1600% memory='MemoryHigh=26% MemoryMax=30%' containers='MemoryHigh=20% MemoryMax=25%' runs=1 ;;
+  reference) dest=${SENTINEL_REFERENCE_SSH:-} processors=0-7 quota=800% memory='MemoryHigh=20% MemoryMax=25%' containers='MemoryHigh=5% MemoryMax=7%' runs=2 ;;
+  arm64) dest=${SENTINEL_ARM64_SSH:-} processors= quota=130% memory='MemoryHigh=25% MemoryMax=30%' containers='MemoryHigh=7% MemoryMax=10%' runs= ;;
+  local) dest=${SENTINEL_LOCAL_SSH:-} processors= quota= memory='MemoryHigh=45% MemoryMax=50%' containers='MemoryHigh=20% MemoryMax=25%' runs= ;;
   *) usage ;;
 esac
 [ -n "$dest" ] || { echo "no ssh destination for '$host' in $env_file" >&2; exit 2; }
@@ -153,7 +155,10 @@ if [ "$plain" = 0 ] && [ -x "$shims/cargo" ]; then
   export MBX_CACHE_DIR=/var/tmp/sv/.mbx MBX_SUMMARY=short MBX_SAVINGS=off MBX_GC_AUTO=0
   size=$(($(df --output=size -BG /var/tmp | tail -n 1 | tr -dc 0-9) / 5))
   export MBX_GC_MAX_TOTAL_SIZE=$((size < 100 ? size : 100))GiB
-  export MBX_SCHEDULER_CPUS=$((all * 2 / 3)) MBX_SCHEDULER_MEMORY=$(($(sed -n 's/^MemTotal: *\([0-9]*\).*/\1/p' /proc/meminfo) / 2560))MiB
+  # Not more memory than all runs may have, or the compilers it lets start hold each other up.
+  budget=$(($(sed -n 's/^MemTotal: *\([0-9]*\).*/\1/p' /proc/meminfo) / 2560)) high=$(cat /sys/fs/cgroup/sentinelverify.slice/memory.high 2>/dev/null)
+  case $high in '' | max) ;; *) high=$((high >> 20)); budget=$((high < budget ? high : budget)) ;; esac
+  export MBX_SCHEDULER_CPUS=$((all * 2 / 3)) MBX_SCHEDULER_MEMORY=${budget}MiB
   export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$MBX_SCHEDULER_CPUS}
 else
   shims=
@@ -275,14 +280,14 @@ script=$(printf %s "$remote" | base64 | tr -d '\n')
 slice=sentinelverify.slice
 bounds="bound() {
   $as_root systemctl set-property --runtime $slice CPUWeight=10 $memory \"\$@\" &&
-  $as_root systemctl set-property --runtime user-\$(id -u $user).slice CPUWeight=10 MemoryHigh=20% MemoryMax=25% \"\$@\"
+  $as_root systemctl set-property --runtime user-\$(id -u $user).slice CPUWeight=10 $containers \"\$@\"
 }"
 # Named processors leave whole cores to the services. A measurement chooses its own, so it gets as much time as a quota,
-# and the memory that its jobs are given.
+# and the memory that its jobs are given, but not where a worker is on the machine.
 ordinary="bound AllowedCPUs=$processors CPUQuota=$([ -n "$processors" ] || echo "$quota") IOWriteBandwidthMax="
 # It holds from when the measurement has the machine to itself until it ends. A run that comes to wait meanwhile leaves it.
 if [ $lock = -x ]; then
-  before="$as_root rm -f /var/tmp/sv/$name/alone; { until [ -e /var/tmp/sv/$name/alone ]; do sleep 1; done; bound AllowedCPUs= CPUQuota=$quota MemoryHigh=45% MemoryMax=50% IOWriteBandwidthMax=; } & lift=\$!"
+  before="$as_root rm -f /var/tmp/sv/$name/alone; { until [ -e /var/tmp/sv/$name/alone ]; do sleep 1; done; bound AllowedCPUs= CPUQuota=$quota $(case $host in reference | arm64) ;; *) echo MemoryHigh=45% MemoryMax=50% ;; esac) IOWriteBandwidthMax=; } & lift=\$!"
   after="kill \$lift 2>/dev/null; $ordinary"
 else
   before="{ [ -e /var/tmp/sentinel-verify.lock ] && ! (flock -n -s 9) 9</var/tmp/sentinel-verify.lock; } || $ordinary || exit 90"
