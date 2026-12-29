@@ -181,27 +181,31 @@ test("256 MiB of log are read end to end in bounded memory", async ({ page }) =>
 });
 
 test("reading backwards reaches earlier lines without a jump", async ({ page }) => {
+  // Some 330 steps, which wait for the browser to draw: 7 s on an idle machine, minutes on a starved one.
+  test.setTimeout(180_000);
   await page.goto(`/runs/${PASSED}?attempt=${BULK_ATTEMPT}&seq=1200`);
   await expect(log(page).locator("[aria-current]")).toContainText(bulkLine(1199 * 200 + 1));
-  // Each look must find lines from before the last one: the view never jumps while it grows at the top.
+  // Each look must find lines from before the last one, and no more of them than were scrolled: the view never jumps while it grows at the top.
   const jumps = await log(page).evaluate(async (port) => {
     const top = async () => {
       for (;;) {
-        const { top } = port.getBoundingClientRect();
+        const { top, bottom } = port.getBoundingClientRect();
         const row = [...port.querySelectorAll(".log-row")].find((each) => each.getBoundingClientRect().bottom > top + 1);
-        if (row) return Number(row.querySelector(".log-text")!.textContent!.slice(0, 9));
-        // On a busy machine the view may not have drawn yet.
+        if (row && row.getBoundingClientRect().top < bottom) return Number(row.querySelector(".log-text")!.textContent!.slice(0, 9));
+        // On a busy machine several steps pass before the view is drawn again, and its rows are still those far below.
         await new Promise(requestAnimationFrame);
       }
     };
     const jumps: string[] = [];
+    const rowHeight = port.querySelector(".log-row")!.getBoundingClientRect().height;
     let at = await top();
     for (const start = performance.now(); at > 180_000; ) {
-      if (performance.now() - start > 20_000) return [`only reached line ${at}`];
-      port.scrollBy(0, -port.clientHeight * 8);
+      if (performance.now() - start > 150_000) return [`only reached line ${at}`];
+      const by = port.clientHeight * 8;
+      port.scrollBy(0, -by);
       await new Promise((resolve) => setTimeout(resolve, 20));
       const now = await top();
-      if (now > at || at - now > 1000) jumps.push(`${at} to ${now}`);
+      if (now > at || at - now > by / rowHeight + 1) jumps.push(`${at} to ${now}`);
       at = now;
     }
     return jumps;
