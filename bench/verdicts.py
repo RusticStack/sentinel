@@ -395,6 +395,8 @@ def cancel_before(rng, p):
         answer = post(d, f"/jobs/{run.job(late)['id']}/cancel")
         run.said[late] = answer
         jobs[late].wants = [never]
+        if answer and answer.get("outcome") != "terminal":
+            jobs[late].when = "any"  # canceled it stays, however the job before it ends
     return Piece(jobs, act)
 
 
