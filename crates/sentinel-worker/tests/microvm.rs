@@ -413,7 +413,6 @@ fn a_guest_runs_steps_with_the_workspace_and_brings_back_what_the_host_reads() {
     );
     let brought =
         |until| vm.bring_caches(workspace.path(), &caches, &AtomicBool::new(false), until);
-    brought(Instant::now()).unwrap_err();
     vm.yield_cpu();
     brought(Instant::now() + Duration::from_secs(60)).unwrap();
     assert_eq!(
@@ -450,6 +449,8 @@ fn a_guest_runs_steps_with_the_workspace_and_brings_back_what_the_host_reads() {
         "the guest serves steps after a timeout"
     );
 
+    // Last, because a copy that is cut off ends the connection to the guest.
+    brought(Instant::now()).unwrap_err();
     vm.destroy().unwrap();
     assert!(!microvm::exists(root.path(), attempt));
     assert!(microvm::owned(root.path()).is_empty());
