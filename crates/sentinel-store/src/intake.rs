@@ -154,6 +154,8 @@ pub struct PrTerms<'a> {
     pub base_ref: &'a str,
     pub base_sha: &'a str,
     pub merge_sha: Option<&'a str>,
+    /// When it was as the event tells it, by GitHub's clock.
+    pub updated: Option<UnixMillis>,
 }
 
 fn check_pr(pr: &PrTerms<'_>) -> Result<()> {
@@ -306,8 +308,8 @@ pub fn accept_with_terms(
     if let Some(pr) = pr {
         tx.prepare_cached(
             "INSERT INTO pr_deliveries(delivery_id, tenant_id, repo_id, number, action, draft,
-                head_ref, head_sha, head_repo_id, base_ref, base_sha, merge_sha)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                head_ref, head_sha, head_repo_id, base_ref, base_sha, merge_sha, updated_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         )?
         .execute(params![
             id.as_bytes(),
@@ -321,7 +323,8 @@ pub fn accept_with_terms(
             pr.head_repo as i64,
             pr.base_ref,
             pr.base_sha,
-            pr.merge_sha
+            pr.merge_sha,
+            pr.updated.map(|at| at.0)
         ])?;
     }
     if let Some(merge) = merge {
@@ -921,26 +924,47 @@ pub fn last_dispatched(
     tenant: TenantId,
     repo: RepoId,
     ref_name: &str,
-    pull_request: bool,
 ) -> Result<Option<Delivery>> {
     let row = conn
         .prepare_cached(&format!(
             "SELECT {COLUMNS} FROM webhook_deliveries
              WHERE tenant_id = ?1 AND repo_id = ?2 AND ref_name = ?3 AND state = 4
-             AND (event = 'pull_request') = ?4
+             AND event != 'pull_request'
              ORDER BY settled_ms DESC, id DESC LIMIT 1"
         ))?
         .query_row(
-            params![
-                tenant.as_bytes(),
-                repo.as_bytes(),
-                ref_name,
-                i64::from(pull_request)
-            ],
+            params![tenant.as_bytes(), repo.as_bytes(), ref_name],
             map_row,
         )
         .optional()?;
     row.map(decode).transpose()
+}
+
+pub(crate) const LAST_OF_PULL_SQL: &str = "SELECT d.id FROM pr_deliveries p
+     CROSS JOIN webhook_deliveries d ON d.id = p.delivery_id
+     WHERE p.repo_id = ?1 AND p.number = ?2 AND p.tenant_id = ?3 AND d.state = 4
+     ORDER BY d.settled_ms DESC, d.id DESC LIMIT 1";
+
+/// The last event of a pull request that ran. Another one with the same head and base has a merge and a verdict of its
+/// own.
+pub fn last_dispatched_pull(
+    conn: &Connection,
+    tenant: TenantId,
+    repo: RepoId,
+    number: u64,
+) -> Result<Option<Delivery>> {
+    let number = i64::try_from(number).map_err(|_| Error::InvalidInput("pull request"))?;
+    let id: Option<[u8; 16]> = conn
+        .prepare_cached(LAST_OF_PULL_SQL)?
+        .query_row(params![repo.as_bytes(), number, tenant.as_bytes()], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    id.map(|id| {
+        let id = DeliveryId::from_bytes(id).map_err(|_| Error::Corrupt("delivery_id"))?;
+        get(conn, id)
+    })
+    .transpose()
 }
 
 pub fn due(conn: &Connection, state: State, now: UnixMillis, limit: u16) -> Result<Vec<Delivery>> {
@@ -1079,6 +1103,39 @@ pub fn settle_with(
     detail: Option<&str>,
     now: UnixMillis,
 ) -> Result<()> {
+    let (reason, detail) = end(tx, id, resolution, detail, now)?;
+    if let Some(reason) = reason {
+        crate::checks::record_delivery(tx, id, reason, detail.as_deref(), now)?;
+    }
+    Ok(())
+}
+
+/// Settles a delivery that runs nothing because each of these pipelines was refused, at least one.
+pub fn settle_refused(
+    tx: &Transaction<'_>,
+    id: DeliveryId,
+    refused: &[Refusal],
+    now: UnixMillis,
+) -> Result<()> {
+    let first = refused.first().ok_or(Error::Conflict)?;
+    let detail = describe_refusals(refused);
+    end(
+        tx,
+        id,
+        Resolution::Ignored(first.reason),
+        Some(&detail),
+        now,
+    )?;
+    crate::checks::record_refusals(tx, id, refused, now)
+}
+
+fn end(
+    tx: &Transaction<'_>,
+    id: DeliveryId,
+    resolution: Resolution,
+    detail: Option<&str>,
+    now: UnixMillis,
+) -> Result<(Option<&'static str>, Option<String>)> {
     let (state, reason) = match resolution {
         Resolution::Ready => (State::Ready, None),
         Resolution::Ignored(reason) => (State::Ignored, Some(reason)),
@@ -1102,10 +1159,7 @@ pub fn settle_with(
         )
         .optional()?
         .ok_or(Error::Conflict)?;
-    if let Some(reason) = reason {
-        crate::checks::record_delivery(tx, id, None, reason, detail.as_deref(), now)?;
-    }
-    Ok(())
+    Ok((reason, detail))
 }
 
 const MAX_DETAIL_CHARS: usize = 1024;
@@ -1191,16 +1245,16 @@ pub struct Refusal {
 pub const PIPELINES_REFUSED: &str = "pipelines_refused";
 
 /// Record the pipelines a dispatched delivery could not run, in the transaction that ran the others.
-/// A delivery publishes one check of its own, so it carries the first one's name and every detail.
+/// Each has a check of its own.
 pub fn refuse_pipelines(
     tx: &Transaction<'_>,
     id: DeliveryId,
     refused: &[Refusal],
     now: UnixMillis,
 ) -> Result<()> {
-    let Some(first) = refused.first() else {
+    if refused.is_empty() {
         return Ok(());
-    };
+    }
     let detail = describe_refusals(refused);
     tx.prepare_cached(
         "UPDATE webhook_deliveries SET reason = ?2, detail = ?3 WHERE id = ?1 AND state = 4",
@@ -1210,8 +1264,7 @@ pub fn refuse_pipelines(
         PIPELINES_REFUSED,
         bounded_detail(&detail)
     ])?;
-    let name = crate::checks::aggregate_name(first.pipeline.as_deref());
-    crate::checks::record_delivery(tx, id, Some(&name), first.reason, Some(&detail), now)
+    crate::checks::record_refusals(tx, id, refused, now)
 }
 
 pub fn describe_refusals(refused: &[Refusal]) -> String {
@@ -1492,6 +1545,11 @@ pub fn dispatch(
 }
 
 pub fn purge_settled(tx: &Transaction<'_>, before: UnixMillis, limit: u32) -> Result<usize> {
+    tx.prepare_cached(
+        "DELETE FROM check_pulls WHERE closed = 1 AND (repo_id, number, event) IN (
+            SELECT repo_id, number, event FROM check_pulls WHERE closed = 1 AND at_ms <= ?1 LIMIT ?2)",
+    )?
+    .execute(params![before.0, limit])?;
     Ok(tx
         .prepare_cached(
             "DELETE FROM webhook_deliveries WHERE id IN (

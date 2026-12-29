@@ -482,7 +482,7 @@ impl Fixture {
             .writer()
             .write(move |tx| {
                 let terms = PrTerms {
-                    number: 7,
+                    number: if id.contains("twin") { 8 } else { 7 },
                     action,
                     draft: false,
                     head_ref: "feature",
@@ -491,6 +491,7 @@ impl Fixture {
                     base_ref: "main",
                     base_sha: &base_sha,
                     merge_sha: merge.as_deref(),
+                    updated: None,
                 };
                 intake::accept(
                     tx,
@@ -805,6 +806,75 @@ pipelines:
     }
     // The delivery names one of the runs it produced.
     assert_eq!(runs[0].0, named_run);
+}
+
+#[test]
+fn a_push_to_the_default_branch_keeps_which_pipelines_it_starts() {
+    prerequisites();
+    let f = fixture();
+    let repo_git = Repo {
+        git: f.dir.path().join("repo"),
+    };
+    let repo = f.repo;
+    let known = || {
+        f.store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT pushed_ref, pushed_pipelines FROM repos WHERE id = ?1",
+                    [repo.as_bytes()],
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                        ))
+                    },
+                )?)
+            })
+            .unwrap()
+    };
+    let file = |pipelines: &[(&str, &str)]| {
+        let mut text = pipeline("[push]") + "pipelines:\n";
+        for (name, on) in pipelines {
+            text += &format!(
+                "  {name}:\n    on: {on}\n    jobs:\n      j: {{ image: {IMAGE}, steps: [{{ id: s, run: 'true' }}] }}\n"
+            );
+        }
+        text
+    };
+    let mut tip = repo_git.rev("HEAD");
+    let mut push = |id: &str, on: &str, text: Option<&str>| {
+        let new = match text {
+            Some(text) => repo_git.commit(id, &[(".sentinel.yml", text)]),
+            None => {
+                run(Command::new("git")
+                    .args(["rm", "-q", ".sentinel.yml"])
+                    .current_dir(&repo_git.git));
+                repo_git.commit(id, &[("src/gone.txt", "gone\n")])
+            }
+        };
+        let accepted = f.accept_push(id, on, &tip, &new);
+        let _ = f.validate(accepted);
+        tip = new;
+        f.resolve(accepted).0
+    };
+    f.store
+        .writer()
+        .write(move |tx| sentinel_store::forge_repos::set_default_branch(tx, repo, Some("main")))
+        .unwrap();
+    assert_eq!(known(), (None, None));
+    let two = file(&[("tests", "[push]"), ("review", "[pull_request]")]);
+    let is = |names: &str| (Some(REF.to_owned()), Some(names.to_owned()));
+    push("start", REF, Some(&two));
+    assert_eq!(known(), is(r#"[null,"tests"]"#));
+    let renamed = file(&[("unit", "[push]")]);
+    push("beside", "refs/heads/release/1", Some(&renamed));
+    assert_eq!(known(), is(r#"[null,"tests"]"#), "of another branch");
+    push("broken", REF, Some("schema: 1\njobs: []\n"));
+    assert_eq!(known(), is(r#"[null,"tests"]"#), "nobody can read the file");
+    push("renamed", REF, Some(&renamed));
+    assert_eq!(known(), is(r#"[null,"unit"]"#));
+    push("none", REF, None);
+    assert_eq!(known(), is("[]"));
 }
 
 #[test]
@@ -1583,7 +1653,7 @@ impl Fetch for FakeFetch {
         &self,
         request: sentinel_intake::resolve::MergeRequest<'_>,
     ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
-        assert_eq!(request.merge_ref, "refs/pull/7/merge");
+        assert_matches!(request.merge_ref, "refs/pull/7/merge" | "refs/pull/8/merge");
         assert_eq!(request.head, self.head, "the merge's required parent");
         assert_eq!(
             request.base,
@@ -1846,6 +1916,135 @@ fn a_same_repository_pull_request_dispatches_at_the_tested_merge() {
     assert_eq!(facts.key, "pr-7");
 }
 
+/// The merge of a pull request, and the pipeline of the branch it was merged into.
+struct Merged {
+    merge: String,
+    base: Result<String, ()>,
+}
+
+impl Fetch for Merged {
+    fn file_at(
+        &self,
+        _: sentinel_intake::resolve::FileRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        panic!("a pull request resolves the merge ref, not a payload sha");
+    }
+
+    fn merge_at(
+        &self,
+        _: sentinel_intake::resolve::MergeRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        Ok(sentinel_git::FetchedFile {
+            commit: "e".repeat(40),
+            bytes: self.merge.as_bytes().to_vec(),
+        })
+    }
+
+    fn parent_file(
+        &self,
+        request: sentinel_intake::resolve::FileRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        assert_eq!(request.sha, "e".repeat(40));
+        match &self.base {
+            Ok(text) if text.is_empty() => Err(sentinel_git::Error::Missing),
+            Ok(text) => Ok(sentinel_git::FetchedFile {
+                commit: "d".repeat(40),
+                bytes: text.as_bytes().to_vec(),
+            }),
+            Err(()) => Err(sentinel_git::Error::Preparation("no answer".into())),
+        }
+    }
+
+    fn is_ancestor(
+        &self,
+        _: sentinel_intake::resolve::AncestryRequest<'_>,
+    ) -> Result<bool, sentinel_git::Error> {
+        panic!("pull requests are never an ancestry question");
+    }
+}
+
+#[test]
+fn a_pull_request_that_takes_itself_out_of_the_pipeline_is_not_let_through() {
+    prerequisites();
+    let checks = |f: &Fixture, id: DeliveryId| {
+        f.store
+            .read(move |c| sentinel_store::checks::of_delivery(c, id))
+            .unwrap()
+            .map(|check| (check.name, check.conclusion.unwrap().as_str()))
+    };
+    let two = |lint: &str| {
+        let job =
+            format!("jobs: {{ build: {{ image: '{IMAGE}', steps: [{{ id: s, run: 'true' }}] }} }}");
+        format!(
+            "schema: 1\npipelines:\n  ci: {{ on: [pull_request], {job} }}\n  lint: {{ on: {lint}, {job} }}\n"
+        )
+    };
+    let named = |name: &str| Some((name.to_owned(), "action_required"));
+    for (id, merge, base, expected) in [
+        (
+            "dropped",
+            pipeline("[push]"),
+            pipeline("[push, pull_request]"),
+            named("sentinel / ci"),
+        ),
+        (
+            "never-wanted",
+            pipeline("[push]"),
+            pipeline("[push]"),
+            Some(("sentinel / ci".into(), "neutral")),
+        ),
+        (
+            "new-pipeline",
+            pipeline("[push]"),
+            String::new(),
+            Some(("sentinel / ci".into(), "neutral")),
+        ),
+        (
+            "one-of-two",
+            two("[push]"),
+            two("[push, pull_request]"),
+            named("sentinel / lint"),
+        ),
+        ("one-never-wanted", two("[push]"), two("[push]"), None),
+        // Nothing is asked where no push could pass in its place.
+        ("one-by-hand", two("[manual]"), "not read".into(), None),
+    ] {
+        // Each stands alone: the next one is not a second event of the same commit.
+        let f = fixture();
+        let fetch = Merged {
+            merge,
+            base: Ok(base),
+        };
+        let (resolver, _stub) = app_resolver(&f, id, Arc::new(fetch));
+        let accepted = f.accept_pr(id, GITHUB_REPO_ID, None);
+        let _ = f.validate(accepted);
+        let (outcome, _) = f.resolve_with(&resolver, accepted);
+        assert!(
+            !matches!(outcome, Outcome::Retried { .. }),
+            "{id}: {outcome:?}"
+        );
+        assert_eq!(checks(&f, accepted), expected, "{id}: {outcome:?}");
+    }
+    // Not knowing is no reason to let it through.
+    let f = fixture();
+    let fetch = Merged {
+        merge: pipeline("[push]"),
+        base: Err(()),
+    };
+    let (resolver, _stub) = app_resolver(&f, "unknown", Arc::new(fetch));
+    let accepted = f.accept_pr("unknown", GITHUB_REPO_ID, None);
+    let _ = f.validate(accepted);
+    let (outcome, _) = f.resolve_with(&resolver, accepted);
+    assert_matches!(
+        outcome,
+        Outcome::Retried {
+            reason: "source_unreachable",
+            ..
+        }
+    );
+    assert_eq!(checks(&f, accepted), None);
+}
+
 #[test]
 fn a_pull_request_that_gets_another_base_is_built_again_on_that_base() {
     prerequisites();
@@ -1939,6 +2138,7 @@ fn a_generic_binding_without_an_app_association_cannot_claim_a_pull_request() {
                 base_ref: "main",
                 base_sha: &base_sha,
                 merge_sha: Some(&merge),
+                updated: None,
             };
             intake::accept(
                 tx,
@@ -2989,4 +3189,24 @@ fn what_a_job_pushes_starts_no_run_when_polling_finds_it() {
         }
     );
     assert_eq!(f.runs(), 0);
+}
+
+/// Two pull requests can have one head and one base. Each has a merge and a verdict of its own.
+#[test]
+fn a_second_pull_request_of_the_same_commit_and_base_is_no_duplicate() {
+    prerequisites();
+    let f = fixture();
+    for id in ["first", "twin"] {
+        let fetch = Arc::new(FakeFetch {
+            pipeline: pipeline("[pull_request]"),
+            merge: "e".repeat(40),
+            head: "c".repeat(40),
+            base: None,
+        });
+        let (resolver, _stub) = app_resolver(&f, id, fetch);
+        let accepted = f.accept_pr_as(id, "opened", GITHUB_REPO_ID, None);
+        let _ = f.validate(accepted);
+        f.resolve_with(&resolver, accepted);
+    }
+    assert_eq!(f.runs(), 2);
 }

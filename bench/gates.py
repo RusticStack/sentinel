@@ -38,10 +38,18 @@ def report(name, reasons_missing, reasons_failed):
     return {"NO RESULT": 2, "FAIL": 1, "PASS": 0}[verdict]
 
 
-def latest(records, lane, fresh=True):
-    """The newest warm series of a lane."""
-    found = [r for r in records if r["params"]["lane"] == lane and r["params"]["condition"] == "warm" and r["params"]["fresh_tests"] == fresh]
+def latest(records, lane, fresh=True, isolation="container"):
+    """The newest warm series of a lane. One that names no isolation ran in containers."""
+    found = [r for r in records if r["params"]["lane"] == lane and r["params"]["condition"] == "warm" and r["params"]["fresh_tests"] == fresh
+             and r["params"].get("isolation", "container") == isolation]
     return max(found, key=lambda r: r["at"], default=None)
+
+
+def engine_overhead(name, r):
+    values = [overhead(s) for s in r["samples"]]
+    p95 = rank(values, 0.95)
+    say(f"{name}: overhead p50 {rank(values, 0.5):.2f} s, p95 {p95:.2f} s, n {len(values)}, at {r['build']['commit'][:9]}")
+    return len(values), p95
 
 
 def g1(records):
@@ -52,13 +60,13 @@ def g1(records):
         if not r:
             missing.append(f"{lane}: no record")
             continue
-        values = [overhead(s) for s in r["samples"]]
-        p95 = rank(values, 0.95)
-        say(f"{lane}: overhead p50 {rank(values, 0.5):.2f} s, p95 {p95:.2f} s, n {len(values)}, at {r['build']['commit'][:9]}")
-        if len(values) < least:
-            missing.append(f"{lane}: {len(values)} samples, {least} needed")
+        count, p95 = engine_overhead(lane, r)
+        if count < least:
+            missing.append(f"{lane}: {count} samples, {least} needed")
         if p95 > limit:
             failed.append(f"{lane}: p95 {p95:.2f} s is over {limit} s")
+        if guests := latest(records, lane, isolation="microvm"):  # published beside the gate, never part of it
+            engine_overhead(f"  {lane} in microVMs", guests)
     return report("G1 engine overhead", missing, failed)
 
 

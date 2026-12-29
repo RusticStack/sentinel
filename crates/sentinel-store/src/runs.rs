@@ -416,6 +416,11 @@ fn supersede(
     let mut cancelled = 0;
     for old in live {
         let old = RunId::from_bytes(old).map_err(|_| Error::Corrupt("run_id"))?;
+        // One that a person canceled before stays theirs.
+        tx.prepare_cached(
+            "UPDATE runs SET replaced_by = ?3 WHERE id = ?1 AND tenant_id = ?2 AND cancel_requested = 0",
+        )?
+        .execute(params![old.as_bytes(), tenant.as_bytes(), run.as_bytes()])?;
         cancelled += dispatch::cancel_run(tx, tenant, old, now)?;
     }
     Ok(cancelled)
@@ -756,7 +761,7 @@ pub(crate) fn begin_again(
     now: UnixMillis,
 ) -> Result<()> {
     tx.prepare_cached(
-        "UPDATE runs SET rerun_ms = ?3 WHERE id = ?1 AND tenant_id = ?2 AND state >= ?4",
+        "UPDATE runs SET rerun_ms = ?3, replaced_by = NULL WHERE id = ?1 AND tenant_id = ?2 AND state >= ?4",
     )?
     .execute(params![
         run.as_bytes(),

@@ -12,6 +12,8 @@ use crate::{Error, Result};
 pub const MIGRATIONS: &[&str] = &[
     include_str!("migrations/001_baseline.sql"),
     include_str!("migrations/002_approvals.sql"),
+    include_str!("migrations/003_pushed_pipelines.sql"),
+    include_str!("migrations/004_check_pulls.sql"),
 ];
 
 pub const LATEST: u32 = MIGRATIONS.len() as u32;
@@ -66,6 +68,8 @@ pub(crate) mod tests {
     pub(crate) const FROZEN: &[&str] = &[
         "1d13af1f5c88d2164365f1e349e2a021395536852b5c7d294b68fd1133973b76",
         "f1d9fd5547683418ea98379de360bce45ff65bc025228ef2c6684f84804b5d3f",
+        "b714d60bd2c3bfc7c049f0a846745e2a7ba679192d83eb2698f5fdeed3902585",
+        "b2dd18244b354c7986748646b5cfc817d42ceda15fcbcd5d52f2d76804c74993",
     ];
 
     fn hashes(migrations: &[&str]) -> Vec<String> {

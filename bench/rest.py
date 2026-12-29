@@ -2,22 +2,24 @@
 """What the controller and a worker take while nothing happens, and what a running job adds.
 
     SENTINEL_BENCH_HOST_LABEL=kvm-host python3 bench/rest.py --binary target/release/sentinel \
-        [--jobs 1 4] [--seconds 60] [--root DIR] [--out FILE]
+        [--web web/.next/standalone/server.mjs] [--jobs 1 4] [--seconds 60] [--root DIR] [--out FILE]
 
 Prints one record. The jobs only sleep, so all that is seen is Sentinel's. Memory is what the kernel says of the process:
 resident, and the part of it that is its own rather than pages of its executable and libraries. A wake-up is a
 voluntary context switch of one of its threads. The helpers are the worker's child processes, with shared pages divided
 among those that share them; a container's own processes and its monitor are not among them. The agents are the first
-processes of the containers, counted the same way.
+processes of the containers, counted the same way. The web interface has rendered its sign-in page before it is watched.
 """
 import argparse
 import os
+import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from deploy import Deployment, Worker  # noqa: E402
+from deploy import Deployment, Worker, free_port  # noqa: E402
 from latency import pipeline  # noqa: E402
 from record import emit, record, say, settle, stamp  # noqa: E402
 
@@ -73,6 +75,25 @@ def agents():
     return {"processes": len(rollups), "pss_kib": sum(kib(r, "Pss") for r in rollups), "own_kib": sum(kib(r, "Private_Dirty") for r in rollups)}
 
 
+def serve(server, api):
+    """The web interface beside the controller, once it has answered."""
+    port = free_port()
+    process = subprocess.Popen(["node", server], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               env={**os.environ, "SENTINEL_API": api, "HOST": "127.0.0.1", "PORT": str(port)})
+
+    def answered():
+        try:
+            return urllib.request.urlopen(f"http://127.0.0.1:{port}/login", timeout=10).status == 200
+        except OSError:
+            return False
+    try:
+        Deployment.until(answered, 60, "the web interface did not answer")
+    except BaseException:
+        process.kill()
+        raise
+    return process
+
+
 def watch(pids, seconds):
     before = {name: (wakes(pid), cpu_ms(pid)) for name, pid in pids.items()}
     time.sleep(seconds)
@@ -95,6 +116,7 @@ def main():
     p.add_argument("--binary", required=True)
     p.add_argument("--source", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."), help="the checkout it was built from")
     p.add_argument("--root", default=os.path.join(tempfile.gettempdir(), "bench-rest"))
+    p.add_argument("--web", help="the built web interface's server.mjs, to watch it too")
     p.add_argument("--jobs", type=int, nargs="*", default=[1, 4], help="how many jobs run at once, one sample each")
     p.add_argument("--seconds", type=int, default=60, help="how long each sample watches")
     p.add_argument("--quiet", type=float, default=2.0, help="the CPU pressure, in percent, it may start at")
@@ -108,6 +130,9 @@ def main():
     settle(a.quiet)
     with d:
         pids = {"controller": d.server.pid, "worker": int(d.file("w1/pid"))}
+        web = serve(a.web, d.api.removesuffix("/api/v1")) if a.web else None
+        if web:
+            pids["web"] = web.pid
         runs = []
         for count in [0, *counts]:
             while len(runs) < count:
@@ -116,6 +141,9 @@ def main():
             time.sleep(15)
             samples.append({"jobs": count, **watch(pids, a.seconds), "helpers": helpers(pids["worker"]), "agents": agents()})
             say(f"{count} jobs: done")
+        if web:
+            web.terminate()
+            web.wait(30)
         for run in runs:
             d.call("POST", f"/runs/{run}/cancel", {})
         for run in runs:
