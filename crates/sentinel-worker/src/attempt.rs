@@ -926,6 +926,7 @@ fn prepare(
     let resources = compiled.spec.resources;
     let timeout_secs = compiled.spec.timeout_secs;
     let stated_isolation = compiled.spec.runs_on.isolation;
+    let docker = compiled.spec.docker;
     let workspace = Workspace::create(root, job.attempt)?;
     let secret_directory = if job.secret_bundle.is_empty() {
         None
@@ -1236,12 +1237,22 @@ fn prepare(
                 let setup = job.runtime.microvm.as_deref().ok_or_else(|| {
                     Error::Preparation("this worker has no microVM executor".into())
                 })?;
+                let engine = docker.then_some(microvm::ENGINE_IMAGE);
+                if let Some(engine) = engine
+                    && !microvm::has_guest_image(root, engine, &podman::Store::Shared)
+                {
+                    let limit = podman::IMAGE_PULL_TIMEOUT;
+                    job.images.pull(engine, limit, cancel).map_err(|e| {
+                        Error::Preparation(format!("the Docker engine's image: {e}"))
+                    })?;
+                }
                 let vm = microvm::Vm::start_canceled(
                     root,
                     setup,
                     job.worker,
                     job.attempt,
                     &image,
+                    engine,
                     limits,
                     workspace.path(),
                     &mounts,

@@ -181,6 +181,10 @@ pub fn capabilities(selection: &Selection) -> sentinel_protocol::negotiate::Capa
     }
     if selection.microvm {
         bits = bits.union(C::ISOLATION_MICROVM);
+        // The engine's image is pinned for this architecture.
+        if cfg!(target_arch = "x86_64") {
+            bits = bits.union(C::DOCKER);
+        }
     }
     bits
 }
@@ -283,8 +287,12 @@ mod tests {
         }
     }
 
+    /// Without `docker`, which goes with a microVM on x86_64 and with nothing else.
     fn names(selection: &Selection) -> Vec<&'static str> {
-        capabilities(selection).runtime_names()
+        let mut names = capabilities(selection).runtime_names();
+        let docker = names.pop_if(|name| *name == "docker").is_some();
+        assert_eq!(docker, cfg!(target_arch = "x86_64") && selection.microvm);
+        names
     }
 
     #[test]
@@ -356,8 +364,9 @@ mod tests {
     #[test]
     fn the_check_record_names_detection_default_and_bits() {
         let s = select(Preference::Auto, KVM, None, Ok(())).unwrap();
+        let record = report(&s, None);
         assert_eq!(
-            report(&s, None),
+            record.trim_end_matches(",docker"),
             "runtime: kvm=true nested=false default=microvm capabilities=kvm,isolation.container,isolation.microvm,os.linux"
         );
         let none = Absent("/dev/kvm: No such file or directory".into());

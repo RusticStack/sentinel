@@ -35,7 +35,3 @@ Neither is worth it before a measurement shows one controller at its limit, or s
 ## Jobs on Windows
 
 Either natively on a Windows worker, or in a Windows guest on a Linux machine with KVM. Firecracker cannot start Windows, so guests need Cloud Hypervisor, and only a restored snapshot makes them start fast enough. Native jobs need an isolation of their own (a job object with an account per slot, an AppContainer or a Windows container), which nobody has measured. The pipeline language already accepts `runs_on.os: windows`; such a job waits, because no worker offers it.
-
-## Docker inside native jobs
-
-Only in a microVM, where the daemon is the job's own. Runner mode does this for GitHub jobs already.
