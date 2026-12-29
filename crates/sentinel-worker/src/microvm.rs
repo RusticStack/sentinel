@@ -2690,7 +2690,13 @@ impl Drop for Vm {
 
 /// Removes what a failed start left. A machine that does not stop keeps its directory, by which it is found.
 fn undo_start(systemctl: &OsStr, root: &Path, attempt: AttemptId, error: Error) -> Error {
-    match remove_named_with(systemctl, root, attempt) {
+    let dir = vm_dir(root, attempt);
+    // Nothing asks for the scope before the script is there, so without it systemd is not needed to say so.
+    let removed = match net::launch_script(&dir).try_exists() {
+        Ok(false) => remove_dir(&dir),
+        _ => remove_named_with(systemctl, root, attempt),
+    };
+    match removed {
         Ok(()) => error,
         Err(left) => Error::Unremoved(format!("{error}; its microVM is left: {left}")),
     }
@@ -3007,25 +3013,24 @@ fn last_lines(text: &[u8]) -> String {
     }
 }
 
-/// Whether `systemctl is-active` said the unit is up (or coming up or going down).
-fn unit_running(output: &std::process::Output) -> bool {
-    matches!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "active" | "activating" | "deactivating" | "reloading"
-    )
-}
-
 /// Kills and stops the VM's scope, then checks it is gone: a VM that may still be running must not have its
-/// files removed or its attempt abandoned. A `systemctl` that cannot run at all means no scope can exist.
+/// files removed or its attempt abandoned. A machine without `systemctl` has no scopes; one whose `systemctl` cannot
+/// say how the scope is may still run it.
 fn stop_unit(systemctl: &OsStr, unit: &str) -> Result<()> {
     let scope = format!("{unit}.scope");
     let _ = systemctl_user(systemctl, &["kill", "--signal=SIGKILL", &scope]);
     let _ = systemctl_user(systemctl, &["stop", &scope]);
-    match systemctl_user(systemctl, &["is-active", &scope]) {
-        Ok(status) if unit_running(&status) => {
-            Err(Error::Runtime("the VM's scope is still running".into()))
-        }
-        _ => Ok(()),
+    let answer = match systemctl_user(systemctl, &["is-active", &scope]) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        answer => answer?,
+    };
+    match answer.stdout.trim_ascii() {
+        b"inactive" | b"failed" | b"unknown" => Ok(()),
+        b"" => Err(Error::Runtime(format!(
+            "whether the VM's scope still runs is not known: {}",
+            String::from_utf8_lossy(&answer.stderr).trim()
+        ))),
+        _ => Err(Error::Runtime("the VM's scope is still running".into())),
     }
 }
 
@@ -3154,6 +3159,10 @@ pub(crate) fn stop_named(root: &Path, attempt: AttemptId) -> Result<()> {
 fn remove_named_with(systemctl: &OsStr, root: &Path, attempt: AttemptId) -> Result<()> {
     let dir = vm_dir(root, attempt);
     stop_vm(systemctl, &dir, &unit_name(root, attempt))?;
+    remove_dir(&dir)
+}
+
+fn remove_dir(dir: &Path) -> Result<()> {
     match fs::remove_dir_all(dir) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::Io(e)),
         _ => Ok(()),
@@ -4386,6 +4395,7 @@ mod tests {
         let running = FakeSystemctl::new(temp.path(), "active", "", 0);
         assert!(remove_named_with(running.program.as_os_str(), &root, attempt).is_err());
         assert!(dir.exists(), "the VM is still found by name");
+        net::install(&dir, None, false).unwrap();
         let failed = undo_start(
             running.program.as_os_str(),
             &root,
@@ -4395,6 +4405,10 @@ mod tests {
         std::assert_matches!(failed, Error::Unremoved(_));
         assert!(dir.exists(), "and after a failed start too");
         assert!(reconcile_with(running.program.as_os_str(), &root).is_err());
+        // Without the user's bus it answers nothing on its output.
+        let silent = FakeSystemctl::new(temp.path(), "", "", 0);
+        assert!(remove_named_with(silent.program.as_os_str(), &root, attempt).is_err());
+        assert!(dir.exists(), "nobody knows whether it still runs");
         let stopped = FakeSystemctl::new(temp.path(), "inactive", "", 0);
         remove_named_with(stopped.program.as_os_str(), &root, attempt).unwrap();
         assert!(!dir.exists());
