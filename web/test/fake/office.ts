@@ -578,7 +578,9 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     }
     const admins = list.filter(({ role }) => role === "admin");
     if (found && admins.length === 1 && admins[0] === found && body.role !== "admin") return refuse(409, "conflict", "the tenant's last administrator keeps the admin role"), true;
+    if (c === state.me.user && !roleIn(a)) state.tenants.push({ ...state.tenants[0]!, slug: a, role: body.role });
     if (found) found.role = body.role;
+    else if (c === state.me.user) list.push({ user: c, display_name: state.me.display_name, username: state.me.username, kind: "person", role: body.role, active: true, source: "app", synced_ms: null, last_here: null, second_factor: false });
     else if (c === NEWCOMER) list.push({ user: c, display_name: "New Person", username: null, kind: "person", role: body.role, active: true, source: "app", synced_ms: null, last_here: null, second_factor: false });
     else return missing();
     return ok({ user: c, role: body.role });

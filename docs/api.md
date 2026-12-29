@@ -310,7 +310,7 @@ For browser sessions, unless marked. Changes need the `x-sentinel-csrf` header.
 | `POST /identities/github/link` | `{organization?}` → `{authorize_url}` to open. Step-up |
 | `POST /me/email` | `{email}`: add or change the address. Always `202` |
 | `POST /me/email/resend` | |
-| `POST /invitations/accept` | `{token}` → joined, or `202` while the address has to be proven |
+| `POST /invitations/accept` | `{token}` → joined, or `202` while the address has to be proven. `not_found` whatever is wrong with it; only a platform administrator with an invitation made on the machine gets `403` with the reason `platform_administrator` and its `tenant` |
 | `GET /grants` | Clients and tokens you authorized. A token without `tenant:admin` sees only itself |
 | `DELETE /grants/{grt}` | Withdraw one. Also its organization's admin for a service account's, and any token for itself |
 
