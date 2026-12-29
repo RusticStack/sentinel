@@ -1811,6 +1811,8 @@ enum Told {
     Conflict,
     /// At another head, as of this time.
     OtherHead(&'static str),
+    /// Merged into another base, as of this time.
+    OtherBase(&'static str),
     Closed,
     /// With this `Retry-After`.
     Status(u16, Option<u32>),
@@ -1833,7 +1835,7 @@ impl Pull {
         let told = self.answers[self.asked.min(self.answers.len() - 1)];
         self.asked += 1;
         let (mut head, mut state, mut mergeable) = ("c".repeat(40), "open", None);
-        let mut updated = "2026-01-01T00:00:00Z";
+        let (mut updated, mut base) = ("2026-01-01T00:00:00Z", "main");
         match told {
             Told::Null => {}
             Told::Mergeable => {
@@ -1842,6 +1844,10 @@ impl Pull {
             }
             Told::Conflict => mergeable = Some(false),
             Told::OtherHead(at) => (head, updated) = ("9".repeat(40), at),
+            Told::OtherBase(at) => {
+                (base, updated, mergeable) = ("release", at, Some(true));
+                self.made = true;
+            }
             Told::Closed => state = "closed",
             Told::Status(status, retry) => {
                 return (status, retry, r#"{"message":"Refused"}"#.to_owned());
@@ -1850,7 +1856,7 @@ impl Pull {
         let body = serde_json::json!({
             "number": number.parse::<u64>().unwrap(), "state": state, "updated_at": updated,
             "head": {"ref": "feature", "sha": head},
-            "base": {"ref": "main", "sha": "d".repeat(40), "repo": {"id": 91}},
+            "base": {"ref": base, "sha": "d".repeat(40), "repo": {"id": 91}},
             "mergeable": mergeable,
             "merge_commit_sha": mergeable.unwrap_or(false).then(|| "e".repeat(40)),
         });
@@ -2405,6 +2411,12 @@ fn a_pull_request_is_asked_for_until_github_has_merged_it() {
         (
             "dated-later",
             &[Told::OtherHead("2026-01-01T00:00:01Z")],
+            0,
+            Some(&gone),
+        ),
+        (
+            "dated-base",
+            &[Told::OtherBase("2026-01-01T00:00:01Z")],
             0,
             Some(&gone),
         ),

@@ -473,8 +473,9 @@ pub fn pr_for(conn: &Connection, delivery: DeliveryId) -> Result<Option<PrDelive
     }))
 }
 
-/// Takes the event of a pull request in once more, because somebody asked for it: as an event of now, whose checks come
-/// in the place of the ones the first left.
+/// Takes the event of a pull request in once more, because somebody asked for it, as one right after the first: its checks
+/// come in the place of the ones the first left, and whatever happened to the pull request since is still newer, also
+/// when GitHub tells of it later.
 pub(crate) fn accept_again(
     tx: &Transaction<'_>,
     id: DeliveryId,
@@ -505,7 +506,9 @@ pub(crate) fn accept_again(
             base_ref: &pr.base_ref,
             base_sha: &pr.base_sha,
             merge_sha: pr.merge_sha.as_deref(),
-            updated: None,
+            updated: Some(UnixMillis(
+                pr.updated.unwrap_or(first.received).0.min(first.received.0) + 1,
+            )),
         }),
         now,
     )?

@@ -2217,7 +2217,8 @@ impl Resolver {
                 };
             }
         };
-        if !pull.open || pull.head != pr.head_sha || (retargeted(pr) && pull.base != pr.base_ref) {
+        // With another base it is a merge into a branch whose filters and policies this event is not judged by.
+        if !pull.open || pull.head != pr.head_sha || pull.base != pr.base_ref {
             // The answer can be from before the event. GitHub's times are whole seconds.
             let older =
                 matches!((pull.updated_ms, pr.updated), (Some(seen), Some(told)) if seen <= told.0);
