@@ -2611,11 +2611,8 @@ fn settle(
     {
         report.cleanup_failed(job.attempt, "sandbox", &error.to_string());
     }
-    if let Some(sandbox) = sandbox
-        && let Err(error) = sandbox.destroy()
-    {
-        report.cleanup_failed(job.attempt, "sandbox", &error.to_string());
-    }
+    // Before the sandbox is removed, which can take long: when `synced`, all its processes were seen to have ended before
+    // the verdict, and nothing else can write to what is sealed here. Sealing only reads it.
     let sealed = if synced {
         let sources = sources
             .filter(|_| cache_worthy(verdict, Class::Compiler))
@@ -2630,6 +2627,11 @@ fn settle(
         publish_result(root, job, report, cancel);
     } else {
         job.reuse_seal = None;
+    }
+    if let Some(sandbox) = sandbox
+        && let Err(error) = sandbox.destroy()
+    {
+        report.cleanup_failed(job.attempt, "sandbox", &error.to_string());
     }
     discard_workspace(report, job.attempt, workspace);
     sealed

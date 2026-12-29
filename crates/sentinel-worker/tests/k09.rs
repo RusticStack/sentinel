@@ -266,16 +266,18 @@ fn a_pull_request_attempt_never_touches_protected_state() {
 fn publish_runs_with_the_container_stopped() {
     isolation::require();
     struct Probe {
-        worker: WorkerId,
-        worker_dir: PathBuf,
-        container_alive_at_publish: Mutex<Vec<bool>>,
+        churn: PathBuf,
+        written_at_publish: Mutex<Vec<bool>>,
     }
     impl Report for Probe {
         fn event(&self, _: AttemptId, _: Fence, _: Event) {}
         fn finish(&self, _: AttemptId, _: Fence, _: Event, _: Vec<u8>) {}
-        fn cache_note(&self, attempt: AttemptId, _: CacheNote) {
-            let alive = isolation::sandbox_exists(self.worker, &self.worker_dir, attempt);
-            self.container_alive_at_publish.lock().unwrap().push(alive);
+        fn cache_note(&self, _: AttemptId, _: CacheNote) {
+            let changed = || fs::metadata(&self.churn).unwrap().modified().unwrap();
+            let before = changed();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let written = changed() != before;
+            self.written_at_publish.lock().unwrap().push(written);
         }
     }
     let temp = tempfile::tempdir().unwrap();
@@ -295,9 +297,11 @@ fn publish_runs_with_the_container_stopped() {
     );
     job.spec = RunSpec::new(job.spec.source.clone(), compile_str(&yaml).unwrap()).unwrap();
     let probe = Probe {
-        worker: job.worker,
-        worker_dir: worker_dir.clone(),
-        container_alive_at_publish: Mutex::new(Vec::new()),
+        churn: worker_dir
+            .join("workspaces")
+            .join(job.attempt.to_string())
+            .join("vendor/churn"),
+        written_at_publish: Mutex::new(Vec::new()),
     };
     let cancel: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
     let (verdict, summary) = attempt::run(
@@ -312,9 +316,9 @@ fn publish_runs_with_the_container_stopped() {
     assert_eq!(verdict, Verdict::Passed);
     assert_eq!(summary.caches[0].publish.as_deref(), Some("sealed"));
     assert_eq!(
-        *probe.container_alive_at_publish.lock().unwrap(),
+        *probe.written_at_publish.lock().unwrap(),
         [false],
-        "the {} must be gone before publication reads the views",
+        "nothing in the {} may run when publication reads the views",
         isolation::name()
     );
 }

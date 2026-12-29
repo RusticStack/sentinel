@@ -576,3 +576,45 @@ fn a_job_waits_for_an_image_that_is_being_prepared_and_says_so() {
     assert!(probe.noticed("RunnerImageReady"));
     live.stop();
 }
+
+/// The next job waits for the cache, and not for the end of the container that filled it.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_cache_is_there_for_the_next_job_before_the_container_that_filled_it_is_gone() {
+    require_podman();
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let slow = shim().join("slow-rm");
+    let (live, probe) = Live::start(|dir, worker| Probe::start(dir, worker, 0));
+    fs::write(&slow, "25").unwrap();
+    let _fast = std::mem::DropGuard::new((), |()| {
+        let _ = fs::remove_file(&slow);
+    });
+    let job = format!(
+        "{}    cache: [{{ name: deps, class: dependencies, key: one, paths: [/deps] }}]\n",
+        one_job(
+            "      - id: work\n        run: 'cat /deps/mark || echo it-was-cold; echo it-was-warm > /deps/mark'\n"
+        )
+    );
+    let ended = |job| live.job(job).state == JobState::Terminal(Outcome::Passed);
+    let (first_run, first) = live.enqueue(&job);
+    eventually("the first job ended", Duration::from_secs(120), || {
+        ended(first[0])
+    });
+    assert!(live.printed(first_run, first[0], "it-was-cold"));
+    let began = Instant::now();
+    let (run, second) = live.enqueue(&job);
+    eventually("the cache was found", Duration::from_secs(60), || {
+        live.printed(run, second[0], "it-was-warm")
+    });
+    // The first removal alone takes as long as this.
+    let waited = began.elapsed();
+    assert!(waited < podman::STOP_TIMEOUT, "waited {waited:?}");
+    eventually("the second job ended", Duration::from_secs(60), || {
+        ended(second[0])
+    });
+    fs::remove_file(&slow).unwrap();
+    eventually("nothing held", Duration::from_secs(90), || {
+        probe.inner.state_is_idle()
+    });
+    live.stop();
+}
