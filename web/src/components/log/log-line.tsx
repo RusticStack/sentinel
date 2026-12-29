@@ -1,6 +1,7 @@
 import { type CSSProperties, Fragment, memo, type ReactNode } from "react";
 import { SHOWN } from "@/features/logs/document";
 import { plain, settled, spans } from "@/features/logs/ansi";
+import { SERVICE_LOG } from "@/features/logs/services";
 import type { Line } from "@/features/logs/window";
 import { mayBreak, rowEnds } from "@/features/logs/wrap";
 import { cn } from "@/lib/utils";
@@ -53,7 +54,7 @@ export const LogLine = memo(function LogLine({ line, wrap, columns, whole, selec
         {line.number}
       </span>
       {time === null ? null : <span className="log-time w-(--time) shrink-0 text-faint select-none">{time}</span>}
-      <span className={cn("log-text pr-4", line.kind === "stderr" ? "pl-2" : "pl-2", wrap ? "min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]" : "whitespace-pre")} style={TABS}>
+      <span className={cn("log-text pr-4", line.kind === "stderr" && raw.startsWith(SERVICE_LOG) ? "font-medium text-foreground" : "", line.kind === "stderr" ? "pl-2" : "pl-2", wrap ? "min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]" : "whitespace-pre")} style={TABS}>
         {wrap ? wrapped(parts, columns) : inks(parts)}
         {more > 0 ? (
           <button type="button" data-extra onClick={() => onWhole(line)} className="ml-2 font-sans text-foreground underline decoration-line-strong underline-offset-2 select-none">

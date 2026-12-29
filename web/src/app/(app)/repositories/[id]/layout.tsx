@@ -6,6 +6,7 @@ import { ExternalLinkIcon } from "@/components/ui/icons";
 import { place } from "@/features/organization/source-words";
 import { BranchStanding } from "@/features/repository/standing";
 import { StartRun } from "@/features/repository/start-run";
+import { Unstarted } from "@/features/repository/unstarted";
 import { RepositoryTabs } from "@/features/repository/tabs";
 import { ALL_REPOSITORIES } from "@/lib/routes";
 import { standing } from "@/server/organizations";
@@ -47,6 +48,7 @@ export default async function RepositoryLayout({ children, params }: LayoutProps
         actions={admin || (role && role !== "reader") ? <StartRun slug={tenant} name={name} /> : null}
       />
       <RepositoryTabs id={id} name={name} admin={admin} />
+      {found.value.unstarted ? <Unstarted id={id} of={found.value.unstarted} admin={admin} /> : null}
       {children}
     </>
   );

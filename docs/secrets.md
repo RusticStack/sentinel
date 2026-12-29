@@ -53,7 +53,7 @@ jobs:
 - The binding for a step wins over the one for its job, and that over the repository's. If a repository and its organization both have a secret of the bound name, delivery fails until the binding says which: `--override-tenant` for the repository's.
 - Every attempt, a rerun included, gets the version that is current when it starts.
 
-If a secret cannot be delivered, the job fails before its first step with `secret NAME: reason`: not bound, deleted, revoked or ambiguous. A value that breaks a rule above, such as a binary one in an environment variable, gives the same message with that rule.
+If a secret cannot be delivered, the job fails before its first step with `secret NAME: reason`: not set for this job, deleted, revoked, or in the repository and the organization both. A value that breaks a rule above, such as a binary one in an environment variable, gives the same message with that rule.
 
 ### For every repository of the organization
 

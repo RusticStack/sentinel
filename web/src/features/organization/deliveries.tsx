@@ -1,6 +1,6 @@
 import type { Delivery } from "@/api/sources";
 import { type Column, DataTable } from "@/components/table/data-table";
-import { Ago } from "@/components/time/elapsed";
+import { Ago, At } from "@/components/time/elapsed";
 import { GitBranchIcon, GitPullRequestIcon } from "@/components/ui/icons";
 import { Link } from "@/components/ui/link";
 import { refName } from "@/lib/format";
@@ -42,6 +42,11 @@ const columns: Column<Delivery>[] = [
       ) : (
         <span className={delivery.state === "failed" ? "text-fail" : ""}>
           {outcomeOf(delivery)}
+          {delivery.next_attempt_ms && delivery.detail ? (
+            <>
+              , tried again <At ms={delivery.next_attempt_ms} />
+            </>
+          ) : null}
           {delivery.detail ? (
             <>
               <span className="md:hidden">: </span>

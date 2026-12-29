@@ -280,6 +280,8 @@ export interface Pipeline {
     cpu_millis: number;
     memory_bytes: number;
     steps: { id: string; timeout_secs: number; [field: string]: unknown }[];
+    /** The containers beside the job. */
+    services?: { name: string; [field: string]: unknown }[] | null;
     [field: string]: unknown;
   }[];
   [field: string]: unknown;
@@ -567,6 +569,21 @@ export interface RepositorySummary {
   /** The last 14 whole UTC days on which a run finished, oldest first. */
   days: { day_ms: number; median_ms: number | null; passed: number; failed: number }[];
   change_ms: number | null;
+  /** The newest push or pull request within a day that no run came of, unless its branch has started one since. */
+  unstarted: Unstarted | null;
+}
+
+/** A push or pull request that is in no list of runs. */
+export interface Unstarted {
+  event: string;
+  ref: string | null;
+  subject: string | null;
+  /** Null while it waits. */
+  reason: string | null;
+  detail: string | null;
+  received_ms: number;
+  /** When one that waits for somebody else's server is tried again. */
+  next_attempt_ms: number | null;
 }
 
 export interface RepositoriesSummary {

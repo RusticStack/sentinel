@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use sentinel_protocol::{
     diagnostics::{self as diag, Diagnostic, LabeledValue, Severity, StepReference, display_text},
-    logs::Frame,
+    logs::{Frame, SERVICE_LOG},
     summary::{AttemptSummary, StepOutcome},
 };
 use sentinel_store::{
@@ -112,6 +112,13 @@ pub(crate) fn of(
                 Err(Error::NotFound | Error::Corrupt(_)) => None,
                 Err(error) => return Err(error),
             };
+            // Its services wrote below the step, and what they say is not why it ended.
+            let page = page.map(|mut page| {
+                if summary.services_ns.is_some() {
+                    without_services(&mut page.frames);
+                }
+                page
+            });
             if let Some(page) = &page {
                 out.hint = hint::of(summary, failed, &page.frames);
                 // A step that was killed or ran out of time did not end because of what it printed.
@@ -227,6 +234,25 @@ fn state(out: &mut Failure<'_>, mut diagnostic: Diagnostic) {
 fn shown(text: &str, max: usize) -> String {
     let text = display_text(text);
     text[..text.floor_char_boundary(max)].to_owned()
+}
+
+fn without_services(frames: &mut Vec<Frame>) {
+    let head = SERVICE_LOG.as_bytes();
+    let found = frames.iter().enumerate().find_map(|(index, frame)| {
+        let mut start = 0;
+        frame
+            .bytes
+            .split_inclusive(|b| *b == b'\n')
+            .find_map(|line| {
+                let at = start;
+                start += line.len();
+                line.starts_with(head).then_some((index, at))
+            })
+    });
+    if let Some((index, at)) = found {
+        frames.truncate(index + 1);
+        frames[index].bytes.truncate(at);
+    }
 }
 
 /// Places in the log, each a frame and an offset in it.
