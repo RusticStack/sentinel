@@ -140,7 +140,12 @@ fn body_json(body: &str) -> Option<Value> {
 pub(super) fn repositories(state: &State, request: &Request, query: &str) -> Route {
     let who = identify(state, request, false)?;
     auth::require_scope(&who, Scopes::RUNS_READ)?;
-    let limit = number(query, "limit", DEFAULT_REPOSITORIES, 1, 100)?;
+    let limit = number(query, "limit", DEFAULT_REPOSITORIES, 1, overview::MAX_PAGE)?;
+    let brief = match super::decoded(query, "brief")?.as_deref() {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => return Err(err(ErrorCode::InvalidRequest, "brief is true or false")),
+    };
     let tenant = super::decoded(query, "tenant")?;
     let search = super::decoded(query, "q")?.unwrap_or_default();
     if search.len() > overview::MAX_SEARCH {
@@ -178,12 +183,13 @@ pub(super) fn repositories(state: &State, request: &Request, query: &str) -> Rou
                 search: &search,
                 organization,
                 by_standing,
+                brief,
             };
             overview::summary(c, principal, asked, UnixMillis::now())
         })
         .map_err(store_error)?;
     let mut value = json!({
-        "repositories": page.repositories.iter().map(summary_json).collect::<Vec<_>>(),
+        "repositories": page.repositories.iter().map(|row| summary_json(row, brief)).collect::<Vec<_>>(),
         "total": page.total,
         "next": page.next.map(|at| match at.standing {
             Some(standing) => format!("{}.{}.{}", standing as u8, at.last_ms, at.repo),
@@ -244,13 +250,14 @@ pub(super) fn repository(state: &State, request: &Request, text: &str) -> Route 
         .map_err(store_error)?
         .repositories;
     match rows.first() {
-        Some(row) => ok(summary_json(row)),
+        Some(row) => ok(summary_json(row, false)),
         None => Err(store_error(sentinel_store::Error::NotFound)),
     }
 }
 
-fn summary_json(r: &overview::Summary) -> Value {
-    json!({
+/// A part that was not asked for is absent: empty, it would say that there is nothing.
+fn summary_json(r: &overview::Summary, brief: bool) -> Value {
+    let mut value = json!({
             "id": r.repo.to_string(),
             "repository": { "tenant": r.tenant, "name": r.name },
             "branch": r.branch,
@@ -258,26 +265,37 @@ fn summary_json(r: &overview::Summary) -> Value {
             "state": r.state.map(run_state),
             "last_run_ms": r.last_run.map(|at| at.0),
             "usual_ms": r.usual_ms,
-            "results": r.results.iter()
-                .map(|(state, length)| json!([run_state(*state), length]))
-                .collect::<Vec<_>>(),
-            "days": r.days.iter().map(|day| json!({
-                "day_ms": day.day * overview::DAY_MS,
-                "median_ms": day.median_ms,
-                "passed": day.passed,
-                "failed": day.failed,
-            })).collect::<Vec<_>>(),
-            "change_ms": r.change_ms,
-            "unstarted": r.unstarted.as_ref().map(|came| json!({
-                "event": came.event,
-                "ref": came.ref_name,
-                "subject": came.subject,
-                "reason": came.reason,
-                "detail": came.detail,
-                "received_ms": came.received.0,
-                "next_attempt_ms": came.next_attempt.map(|at| at.0),
-            })),
-    })
+    });
+    if !brief {
+        value["results"] = r
+            .results
+            .iter()
+            .map(|(state, length)| json!([run_state(*state), length]))
+            .collect();
+        value["days"] = r
+            .days
+            .iter()
+            .map(|day| {
+                json!({
+                    "day_ms": day.day * overview::DAY_MS,
+                    "median_ms": day.median_ms,
+                    "passed": day.passed,
+                    "failed": day.failed,
+                })
+            })
+            .collect();
+        value["change_ms"] = json!(r.change_ms);
+        value["unstarted"] = json!(r.unstarted.as_ref().map(|came| json!({
+            "event": came.event,
+            "ref": came.ref_name,
+            "subject": came.subject,
+            "reason": came.reason,
+            "detail": came.detail,
+            "received_ms": came.received.0,
+            "next_attempt_ms": came.next_attempt.map(|at| at.0),
+        })));
+    }
+    value
 }
 
 pub(super) fn histogram(state: &State, request: &Request, query: &str) -> Route {

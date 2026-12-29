@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import type { Members } from "@/api/administration";
-import type { RepositoriesSummary, Tenant } from "@/api/types";
+import type { RepositoriesBrief, Tenant } from "@/api/types";
 import { PageHead } from "@/components/page/page-head";
 import { TopBar } from "@/components/shell/top-bar";
 import { type Column, DataTable } from "@/components/table/data-table";
@@ -70,7 +70,7 @@ async function People({ slug }: { slug: string }) {
 }
 
 async function Repositories({ slug }: { slug: string }) {
-  const found = await read<RepositoriesSummary>(`/api/v1/repositories/summary?limit=1&tenant=${encodeURIComponent(slug)}`);
+  const found = await read<RepositoriesBrief>(`/api/v1/repositories/summary?brief=true&limit=1&tenant=${encodeURIComponent(slug)}`);
   return found.ok ? <Counted n={found.value.total} one="repository" many="repositories" /> : null;
 }
 
