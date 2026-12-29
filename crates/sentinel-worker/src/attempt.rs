@@ -625,7 +625,15 @@ pub fn run(
         network: Some(job.network == podman::Network::Egress),
         ..AttemptSummary::default()
     };
-    let prepared = prepare(root, job, report, cancel, &mut summary, remote.as_deref());
+    let prepared = prepare(
+        root,
+        job,
+        report,
+        &*output,
+        cancel,
+        &mut summary,
+        remote.as_deref(),
+    );
     // Judged once, before publication rewrites the carrier's stats, so the notice and the summary agree.
     let costly: Vec<Option<sentinel_cache::Costly>> = job
         .caches
@@ -930,6 +938,7 @@ fn prepare(
     root: &Path,
     job: &mut Job,
     report: &dyn Report,
+    output: &dyn Output,
     cancel: &Cancel,
     summary: &mut AttemptSummary,
     remote: Option<&dyn sentinel_cache::remote::Remote>,
@@ -1147,6 +1156,11 @@ fn prepare(
         if co.as_ref().is_some_and(|co| co.is_finished()) {
             join_checkout(&mut co, summary)?;
         }
+        let waits = || {
+            output.write(0, Stream::Stderr, b"Waiting: this worker is preparing an image, and starts no container until it is done.\n");
+        };
+        // Looking for the image has to wait as well, and a pull may take as long as it likes.
+        drop(podman::turn(&job.store, cancel, &waits)?);
         let started = Instant::now();
         let pulled = job.images.pull_for_tenant(
             &image,
@@ -1289,6 +1303,9 @@ fn prepare(
             Some((services, _)) => Some(services.pod(cancel)?),
             None => None,
         };
+        // A guest does not start in the store, and building its image first can take minutes.
+        let _turn = podman::turn(&store, cancel, &waits)?
+            .filter(|_| matches!(isolation, Isolation::Container));
         let sandbox = match isolation {
             Isolation::Container => Sandbox::Container(Container::start_canceled(
                 root,
@@ -1307,14 +1324,8 @@ fn prepare(
                 let setup = job.runtime.microvm.as_deref().ok_or_else(|| {
                     Error::Preparation("this worker has no microVM executor".into())
                 })?;
-                let engine = docker.then_some(microvm::ENGINE_IMAGE);
-                if let Some(engine) = engine
-                    && !microvm::has_guest_image(root, engine, &podman::Store::Shared)
-                {
-                    let limit = podman::IMAGE_PULL_TIMEOUT;
-                    job.images.pull(engine, limit, cancel).map_err(|e| {
-                        Error::Preparation(format!("the Docker engine's image: {e}"))
-                    })?;
+                if docker {
+                    job.images.pull_engine(root, cancel)?;
                 }
                 let vm = microvm::Vm::start_canceled(
                     root,
@@ -1322,7 +1333,7 @@ fn prepare(
                     job.worker,
                     job.attempt,
                     &image,
-                    engine,
+                    docker.then_some(microvm::ENGINE_IMAGE),
                     limits,
                     workspace.path(),
                     &mounts,
@@ -3029,6 +3040,7 @@ mod tests {
             &root,
             &mut job,
             &Notes::default(),
+            &NoOutput,
             &cancel,
             &mut summary,
             None,

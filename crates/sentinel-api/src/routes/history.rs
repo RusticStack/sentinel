@@ -70,7 +70,7 @@ pub(super) fn durations(
     let found = state
         .store
         .read(|c| {
-            let tenant = lookup::tenant_by_slug(c, &slug)?;
+            let tenant = authz::member_tenant_by_slug(c, who.principal, &slug)?;
             let repo = lookup::repo_by_name(c, tenant, &name)?;
             authz::require_repo(c, who.principal, repo, Permissions::READ)?;
             history::durations(c, tenant, repo, runs, job.as_deref())
@@ -158,7 +158,7 @@ pub(super) fn compare(
     let found = state
         .store
         .read(|c| {
-            let tenant = lookup::tenant_by_slug(c, &slug)?;
+            let tenant = authz::member_tenant_by_slug(c, who.principal, &slug)?;
             let repo = lookup::repo_by_name(c, tenant, &name)?;
             authz::require_repo(c, who.principal, repo, Permissions::READ)?;
             history::compare(c, tenant, repo, base, head)
@@ -219,7 +219,7 @@ pub(super) fn flakes(
     let (repository, found) = state
         .store
         .read(|c| {
-            let tenant = lookup::tenant_by_slug(c, &slug)?;
+            let tenant = authz::member_tenant_by_slug(c, who.principal, &slug)?;
             let repo = lookup::repo_by_name(c, tenant, &name)?;
             authz::require_repo(c, who.principal, repo, Permissions::READ)?;
             let found = outcomes::flakes(c, tenant, repo, since_ms, limit)?;
@@ -303,7 +303,7 @@ pub(super) fn log_search(
     let (runs, first, target_runs) = state
         .store
         .read(|c| {
-            let tenant = lookup::tenant_by_slug(c, &slug)?;
+            let tenant = authz::member_tenant_by_slug(c, who.principal, &slug)?;
             let repo = lookup::repo_by_name(c, tenant, &name)?;
             authz::require_repo(c, who.principal, repo, Permissions::READ)?;
             let runs = history::search_runs(c, tenant, repo, resume, window)?;

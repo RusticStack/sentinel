@@ -2493,6 +2493,7 @@
           "id": "wrk_1293c24d-b28c-4647-9757-47544ec6b06e",
           "isolation": [],
           "last_seen_ms": null,
+          "missing_images": [],
           "name": "builder-1",
           "outdated": false,
           "pool": "pol_ad23464c-ddc3-49f4-aa89-e6ce4231ebd9",

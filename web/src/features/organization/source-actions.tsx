@@ -1,13 +1,14 @@
 "use client";
-import { lazy, Suspense, useState } from "react";
+import { useState } from "react";
 import type { BoundSource } from "@/api/sources";
 import { useChange, why } from "@/components/form/use-change";
 import { Button } from "@/components/ui/button";
+import { later } from "@/lib/later";
 import type { Asked } from "./source-dialogs";
 
 const load = () => import("./source-dialogs");
-const SourceDialogs = lazy(load);
-const Confirm = lazy(() => import("@/components/form/confirm"));
+const SourceDialogs = later(load);
+const Confirm = later(() => import("@/components/form/confirm"));
 
 /** What an administrator can change about where a repository comes from. */
 export function SourceActions({ slug, name, source }: { slug: string; name: string; source: BoundSource }) {
@@ -30,26 +31,24 @@ export function SourceActions({ slug, name, source }: { slug: string; name: stri
           Remove
         </Button>
       )}
-      <Suspense fallback={null}>
-        {asked === "remove" ? (
-          <Confirm
-            title={`Remove ${name}?`}
-            action="Remove"
-            keep="Cancel"
-            leaves
-            onClose={() => setAsked(null)}
-            onConfirm={async () => {
-              const result = await send("remove", path, { method: "DELETE" }, `${name} is removed. Its runs stay.`);
-              return result.ok ? null : why(result.error);
-            }}
-          >
-            <p>Pushes start no more runs here at once.{source.kind === "git" ? " The stored key or token and the hook's token are destroyed." : ""}</p>
-            <p>Its runs, secrets and settings stay. {source.kind === "github" ? "Adding it again brings them back." : "You can connect it again on this page."}</p>
-          </Confirm>
-        ) : asked ? (
-          <SourceDialogs asked={asked} path={path} name={name} source={source} onClose={() => setAsked(null)} />
-        ) : null}
-      </Suspense>
+      {asked === "remove" ? (
+        <Confirm
+          title={`Remove ${name}?`}
+          action="Remove"
+          keep="Cancel"
+          leaves
+          onClose={() => setAsked(null)}
+          onConfirm={async () => {
+            const result = await send("remove", path, { method: "DELETE" }, `${name} is removed. Its runs stay.`);
+            return result.ok ? null : why(result.error);
+          }}
+        >
+          <p>Pushes start no more runs here at once.{source.kind === "git" ? " The stored key or token and the hook's token are destroyed." : ""}</p>
+          <p>Its runs, secrets and settings stay. {source.kind === "github" ? "Adding it again brings them back." : "You can connect it again on this page."}</p>
+        </Confirm>
+      ) : asked ? (
+        <SourceDialogs asked={asked} path={path} name={name} source={source} onClose={() => setAsked(null)} />
+      ) : null}
     </div>
   );
 }

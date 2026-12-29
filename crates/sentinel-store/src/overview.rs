@@ -127,6 +127,14 @@ const REPO_NEWEST_SQL: &str = repo_runs!(
     "r.source_sha, r.pipeline, r.state, r.finished_ms - COALESCE(r.rerun_ms, r.created_ms), r.rerun_ms IS NULL",
     "ORDER BY r.created_ms DESC, r.id DESC LIMIT ?4"
 );
+const BRANCH_COMMIT_SQL: &str = "SELECT r.pipeline, r.state FROM runs r INDEXED BY runs_by_sha
+     CROSS JOIN run_provenance p ON p.run_id = r.id
+     WHERE r.tenant_id = ?1 AND r.repo_id = ?2 AND r.source_sha = ?5 AND p.ref_name = ?3
+       AND p.trigger NOT IN ('pull_request', 'merge_group')
+     ORDER BY r.created_ms DESC, r.id DESC LIMIT ?4";
+const REPO_COMMIT_SQL: &str = "SELECT r.pipeline, r.state FROM runs r INDEXED BY runs_by_sha
+     WHERE r.tenant_id = ?1 AND r.repo_id = ?2 AND r.source_sha = ?5 AND ?3 IS NULL
+     ORDER BY r.created_ms DESC, r.id DESC LIMIT ?4";
 const BRANCH_DAY_SQL: &str = branch_runs!(
     "r.pipeline, r.state, r.finished_ms - r.created_ms, r.rerun_ms IS NULL",
     "AND p.created_ms >= ?4 AND p.created_ms < ?5"
@@ -137,7 +145,6 @@ const REPO_DAY_SQL: &str = repo_runs!(
 );
 
 struct Newest {
-    sha: String,
     pipeline: Option<String>,
     state: RunState,
     length: Option<i64>,
@@ -346,12 +353,12 @@ fn by_standing(
             Standing::Unread
         } else {
             read += 1;
-            Standing::of(standing(&newest(
+            Standing::of(standing(
                 conn,
                 repo.tenant,
                 repo.repo,
                 repo.branch.as_deref(),
-            )?))
+            )?)
         };
         match organizations.get_mut(&repo.slug) {
             Some(counts) => counts.standing[is as usize] += 1,
@@ -385,6 +392,7 @@ fn by_standing(
 }
 
 fn summarize(conn: &Connection, of: Listed, today: i64) -> Result<Summary> {
+    let state = standing(conn, of.tenant, of.repo, of.branch.as_deref())?;
     let runs = newest(conn, of.tenant, of.repo, of.branch.as_deref())?;
     let pipeline = main_pipeline(&runs);
     let mut lengths: Vec<i64> = runs
@@ -417,7 +425,7 @@ fn summarize(conn: &Connection, of: Listed, today: i64) -> Result<Summary> {
         name: of.name,
         branch: of.branch,
         last_run: (of.last_ms >= 0).then_some(UnixMillis(of.last_ms)),
-        state: standing(&runs),
+        state,
         usual_ms: usual::median(&mut lengths),
         pipeline: pipeline.flatten(),
         results,
@@ -446,7 +454,6 @@ fn newest(
     let mut out = Vec::with_capacity(RUNS_READ as usize);
     while let Some(r) = rows.next()? {
         out.push(Newest {
-            sha: r.get(0)?,
             pipeline: r.get(1)?,
             state: decode_run_state(r.get(2)?).ok_or(Error::Corrupt("run state"))?,
             length: r.get::<_, Option<i64>>(3)?.map(|ms| ms.max(0)),
@@ -475,40 +482,74 @@ fn main_pipeline(runs: &[Newest]) -> Option<Option<String>> {
         .map(|(name, _)| name.clone())
 }
 
-/// How the branch stands: the newest commit that has a verdict. One failed pipeline fails it at once; it passed only when
-/// every pipeline that ran on it has ended well. Canceled and skipped runs say nothing.
-fn standing(runs: &[Newest]) -> Option<RunState> {
-    let mut commits: Vec<&str> = Vec::new();
-    for run in runs {
-        if commits.contains(&run.sha.as_str()) {
+/// How the branch stands: the newest commit that has a verdict. Asked for every repository of a reader at once, so it
+/// reads no further than that commit.
+fn standing(
+    conn: &Connection,
+    tenant: TenantId,
+    repo: RepoId,
+    branch: Option<&str>,
+) -> Result<Option<RunState>> {
+    let ref_name = branch.map(|branch| format!("refs/heads/{branch}"));
+    let (newest, of_commit) = match branch {
+        Some(_) => (BRANCH_NEWEST_SQL, BRANCH_COMMIT_SQL),
+        None => (REPO_NEWEST_SQL, REPO_COMMIT_SQL),
+    };
+    let mut newest = conn.prepare_cached(newest)?;
+    let mut of_commit = conn.prepare_cached(of_commit)?;
+    let mut runs = newest.query(params![
+        tenant.as_bytes(),
+        repo.as_bytes(),
+        ref_name,
+        RUNS_READ
+    ])?;
+    let mut seen: Vec<String> = Vec::new();
+    while let Some(r) = runs.next()? {
+        let sha: String = r.get(0)?;
+        if seen.contains(&sha) {
             continue;
         }
-        commits.push(&run.sha);
-        let mut pipelines: Vec<&Option<String>> = Vec::new();
-        let mut live = false;
-        let mut worst: Option<Outcome> = None;
-        for run in runs.iter().filter(|other| other.sha == run.sha) {
-            if pipelines.contains(&&run.pipeline) {
-                continue;
-            }
-            match run.state {
-                RunState::Terminal(Outcome::Canceled | Outcome::Skipped) => continue,
-                RunState::Terminal(outcome) => {
-                    if worst.is_none_or(|w| severity(outcome) > severity(w)) {
-                        worst = Some(outcome);
-                    }
-                }
-                RunState::Pending | RunState::Active => live = true,
-            }
-            pipelines.push(&run.pipeline);
+        let of = of_commit
+            .query_map(
+                params![tenant.as_bytes(), repo.as_bytes(), ref_name, RUNS_READ, sha],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+            .map(|row| {
+                let (pipeline, state) = row?;
+                let state = decode_run_state(state).ok_or(Error::Corrupt("run state"))?;
+                Ok((pipeline, state))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(outcome) = verdict(&of) {
+            return Ok(Some(RunState::Terminal(outcome)));
         }
-        match worst {
-            Some(Outcome::Passed | Outcome::AllowedFailure) if live => {}
-            Some(outcome) => return Some(RunState::Terminal(outcome)),
-            None => {}
-        }
+        seen.push(sha);
     }
-    None
+    Ok(None)
+}
+
+/// Of the runs of one commit, the newest first. One failed pipeline fails it at once; it passed only when every pipeline
+/// that ran on it has ended well. Canceled and skipped runs say nothing.
+fn verdict(runs: &[(Option<String>, RunState)]) -> Option<Outcome> {
+    let mut pipelines: Vec<&Option<String>> = Vec::new();
+    let mut live = false;
+    let mut worst: Option<Outcome> = None;
+    for (pipeline, state) in runs {
+        if pipelines.contains(&pipeline) {
+            continue;
+        }
+        match state {
+            RunState::Terminal(Outcome::Canceled | Outcome::Skipped) => continue,
+            RunState::Terminal(outcome) => {
+                if worst.is_none_or(|w| severity(*outcome) > severity(w)) {
+                    worst = Some(*outcome);
+                }
+            }
+            RunState::Pending | RunState::Active => live = true,
+        }
+        pipelines.push(pipeline);
+    }
+    worst.filter(|w| !(live && matches!(w, Outcome::Passed | Outcome::AllowedFailure)))
 }
 
 const fn severity(outcome: Outcome) -> u8 {

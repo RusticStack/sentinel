@@ -1,11 +1,12 @@
 "use client";
-import { type ComponentProps, lazy, Suspense, useRef, useState } from "react";
+import { type ComponentProps, useRef, useState } from "react";
 import { buttonVariants } from "@/components/ui/button";
 import { ChevronDownIcon } from "@/components/ui/icons";
+import { later } from "@/lib/later";
 import { cn } from "@/lib/utils";
 
 const load = () => import("./filter-list");
-const FilterList = lazy(load);
+const FilterList = later(load);
 
 /** A native select stops being one with a hundred entries, so this one has a field to type in. */
 export function FilterButton({ name, shown, ...list }: { /** "Branch". */ name: string; /** What is chosen, in words. */ shown?: string } & Omit<ComponentProps<typeof FilterList>, "open" | "onClose" | "button" | "what">) {
@@ -36,9 +37,7 @@ export function FilterButton({ name, shown, ...list }: { /** "Branch". */ name: 
         <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
       </button>
       {used ? (
-        <Suspense fallback={null}>
-          <FilterList open={open} onClose={() => setOpen(false)} button={button} what={name.toLowerCase()} {...list} />
-        </Suspense>
+        <FilterList open={open} onClose={() => setOpen(false)} button={button} what={name.toLowerCase()} {...list} />
       ) : null}
     </>
   );

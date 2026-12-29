@@ -19,6 +19,8 @@ pub const MAX_PREFETCH_IMAGES: usize = 8;
 pub const MAX_PREFETCH_REFERENCE_BYTES: usize = 512;
 
 pub const MAX_PROFILE_LABELS: usize = 16;
+const MAX_MISSING_IMAGES: usize = 4;
+const MAX_IMAGE_BYTES: usize = 512;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(transparent)]
@@ -140,6 +142,14 @@ impl Profile {
         if self.availability.images.len() > crate::limits::MAX_LIST_ITEMS {
             return Some("images");
         }
+        let missing = &self.availability.missing_images;
+        if missing.len() > MAX_MISSING_IMAGES
+            || missing
+                .iter()
+                .any(|i| i.len() > MAX_IMAGE_BYTES || i.bytes().any(|b| !b.is_ascii_graphic()))
+        {
+            return Some("missing images");
+        }
         None
     }
 }
@@ -150,6 +160,9 @@ pub struct Availability {
     pub images: Vec<[u8; 8]>,
     pub cache_bytes: u64,
     pub load_ns: u64,
+    /// Images the worker needs beside those that jobs name, and could not fetch or prepare at its last try: the Docker engine's, and
+    /// the one its runners start from.
+    pub missing_images: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,6 +343,15 @@ mod tests {
         assert_eq!(profile.invalid(), None);
         profile.availability.images = vec![[0u8; 8]; crate::limits::MAX_LIST_ITEMS + 1];
         assert_eq!(profile.invalid(), Some("images"));
+        profile.availability.images.clear();
+        for missing in [
+            vec!["i".to_owned(); 5],
+            vec!["i".repeat(513)],
+            vec!["a\nb".into()],
+        ] {
+            profile.availability.missing_images = missing;
+            assert_eq!(profile.invalid(), Some("missing images"));
+        }
     }
 
     #[test]
@@ -342,6 +364,7 @@ mod tests {
                 images: vec![[1, 2, 3, 4, 5, 6, 7, 8]],
                 cache_bytes: 1024,
                 load_ns: 5,
+                missing_images: vec!["registry.example/engine@sha256:1".into()],
             },
         };
         let bytes = postcard::to_allocvec(&profile).unwrap();

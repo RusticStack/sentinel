@@ -1,14 +1,15 @@
 "use client";
-import { lazy, Suspense, useState } from "react";
+import { useState } from "react";
 import type { RunnerSwitched } from "@/api/administration";
 import type { Fault } from "@/api/loaded";
 import { BusyButton } from "@/components/form/busy-button";
 import { FormProblem } from "@/components/form/form-problem";
 import { useChange, why } from "@/components/form/use-change";
 import { Button } from "@/components/ui/button";
+import { later } from "@/lib/later";
 import { permissions } from "./runner-words";
 
-const Confirm = lazy(() => import("@/components/form/confirm"));
+const Confirm = later(() => import("@/components/form/confirm"));
 
 function refusal(fault: Fault): string {
   const { reason, missing } = fault.details ?? {};
@@ -62,23 +63,21 @@ export function RunnerSwitch({ slug, enabled, admin }: { slug: string; enabled: 
           Not served, because GitHub does not call them private: <span className="text-foreground">{left.map((remote) => remote.replace(/^https:\/\/github\.com\//, "")).join(", ")}</span>.
         </p>
       ) : null}
-      <Suspense fallback={null}>
-        {stopping ? (
-          <Confirm
-            title="Turn off runners for GitHub Actions?"
-            action="Turn off"
-            keep="Keep them on"
-            onConfirm={async () => {
-              const result = await send("stop", path, { body: { enabled: false } }, "Runners for GitHub Actions are off.");
-              if (result.ok) setLeft([]);
-              return result.ok ? null : why(result.error);
-            }}
-            onClose={() => setStopping(false)}
-          >
-            <p>Workflow jobs that name one of the labels wait on GitHub until you turn this on again or change their label. GitHub cancels a job that waits for 24 hours.</p>
-          </Confirm>
-        ) : null}
-      </Suspense>
+      {stopping ? (
+        <Confirm
+          title="Turn off runners for GitHub Actions?"
+          action="Turn off"
+          keep="Keep them on"
+          onConfirm={async () => {
+            const result = await send("stop", path, { body: { enabled: false } }, "Runners for GitHub Actions are off.");
+            if (result.ok) setLeft([]);
+            return result.ok ? null : why(result.error);
+          }}
+          onClose={() => setStopping(false)}
+        >
+          <p>Workflow jobs that name one of the labels wait on GitHub until you turn this on again or change their label. GitHub cancels a job that waits for 24 hours.</p>
+        </Confirm>
+      ) : null}
     </div>
   );
 }
