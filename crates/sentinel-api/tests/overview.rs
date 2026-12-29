@@ -1052,7 +1052,10 @@ fn a_home_page_covers_what_its_reader_may_read_and_nothing_else() {
     );
     assert_eq!(w.get(&w.f.auth, "/repositories/summary?limit=501").0, 400);
     let brief = w.read("/repositories/summary?brief=true&limit=500&order=standing");
-    for of in home["repositories"].as_array().unwrap() {
+    for of in w.read("/repositories/summary")["repositories"]
+        .as_array()
+        .unwrap()
+    {
         let mut same = of.clone();
         for left_out in ["results", "days", "change_ms", "unstarted"] {
             same.as_object_mut().unwrap().remove(left_out).unwrap();
