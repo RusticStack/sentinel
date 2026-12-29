@@ -119,6 +119,17 @@ scripts/verify/on-host.sh NAME '
   TEXTS=1 cargo test --locked --all-features -p sentinel-api --test first_hour -- --ignored --nocapture'
 ```
 
+That one has no worker and no checks. The same way on a deployment as it is in use, with the binary itself, HTTPS under a public name, a worker that runs the job, the check on the commit, and the people who come in after the owner, needs what `deployment.ts` needs, and `openssl`:
+
+```sh
+scripts/verify/on-host.sh NAME '
+  pnpm -C web install --frozen-lockfile && pnpm -C web build
+  cargo build --release --locked -p sentinel-agent --target "$(uname -m)-unknown-linux-musl"
+  SENTINEL_AGENT=$PWD/target/$(uname -m)-unknown-linux-musl/release/sentinel-agent TEXTS=1 cargo test --locked --all-features -p sentinel --test first_green -- --ignored --nocapture'
+```
+
+After a change of what members see, walk through one deployment with three organizations that must not notice each other, with shared machines and an App for each. It is started like `deployment.ts`, as `web/test/three-worlds.ts`; `TEXTS=DIRECTORY` keeps what every page said to each person.
+
 There is no Chromium for Linux on arm64 that they could use.
 
 How somebody new comes in, with a mailbox in the place of the mail service: invited by address, an account, the confirmed address, a second factor, and then only what they were given (`web/test/newcomer.ts`):
