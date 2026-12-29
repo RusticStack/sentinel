@@ -1361,7 +1361,7 @@ fn a_tenant_eviction_takes_the_least_recently_served_first_and_only_its_own_repo
     served_ago(&kept_at(&store, &outsider), Duration::from_secs(7200));
 
     // Keep one entry's worth: the two that answered longest ago go, in that order.
-    let evicted = remote::evict_repos(&store, &[repo], 3000, 1000, UnixMillis::now().0);
+    let evicted = remote::evict_repos(&store, &[repo], 3000, 1000);
     assert!(evicted.complete, "{evicted:?}");
     assert_eq!(evicted.entries, 2, "{evicted:?}");
     assert_eq!(evicted.bytes, 6000);
@@ -1384,7 +1384,7 @@ fn a_tenant_eviction_takes_the_least_recently_served_first_and_only_its_own_repo
     let extra = tenant_scope(tenant, repo, "extra");
     receive(&store, &extra, &[5u8; 3000]);
     served_ago(&kept_at(&store, &extra), Duration::from_secs(30));
-    let partial = remote::evict_repos(&store, &[repo], 0, 1, UnixMillis::now().0);
+    let partial = remote::evict_repos(&store, &[repo], 0, 1);
     assert!(
         !partial.complete,
         "a walk that stopped at its bound does not pass for the whole tenant: {partial:?}"
@@ -1414,7 +1414,7 @@ fn a_tenant_eviction_never_removes_a_bundle_a_transfer_is_using() {
         remote::Receiving::begin(&store, &upload, remote::STORE_BUDGET_BYTES).unwrap();
     uploading.push(0, &stream[..1000]).unwrap();
 
-    let evicted = remote::evict_repos(&store, &[repo], 0, 1000, UnixMillis::now().0);
+    let evicted = remote::evict_repos(&store, &[repo], 0, 1000);
     assert_eq!(evicted.entries, 1, "{evicted:?}");
     assert!(!kept_at(&store, &other).exists());
     assert!(
@@ -1428,7 +1428,7 @@ fn a_tenant_eviction_never_removes_a_bundle_a_transfer_is_using() {
     );
     // Once the transfer has let go the entry is evictable again.
     drop(uploading);
-    let evicted = remote::evict_repos(&store, &[repo], 0, 1000, UnixMillis::now().0);
+    let evicted = remote::evict_repos(&store, &[repo], 0, 1000);
     assert_eq!(evicted.entries, 1, "{evicted:?}");
     assert!(!kept_at(&store, &in_use).exists());
 }

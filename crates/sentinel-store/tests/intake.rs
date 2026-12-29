@@ -291,7 +291,7 @@ fn a_groups_open_deliveries_see_each_other_as_duplicates_and_their_run() {
         .id();
     let state = |f: &Fixture, id: DeliveryId| {
         let row = fetch(f, id);
-        intake::merge_group_state(&f.conn, &row, QUEUE_A, SHA_B).unwrap()
+        intake::merge_group_state(&f.conn, &row, QUEUE_A, SHA_A).unwrap()
     };
     // Two deliveries of one group accepted in the same millisecond are ordered by
     // id, so exactly one stands for the group and the other is its duplicate,
@@ -306,7 +306,7 @@ fn a_groups_open_deliveries_see_each_other_as_duplicates_and_their_run() {
     assert_eq!(state(&f, first).run, None);
     assert!(!state(&f, first).gone);
     let other_row = fetch(&f, other);
-    let other_state = intake::merge_group_state(&f.conn, &other_row, QUEUE_B, SHA_B).unwrap();
+    let other_state = intake::merge_group_state(&f.conn, &other_row, QUEUE_B, SHA_A).unwrap();
     assert!(!other_state.earlier_open, "another group is another stream");
 
     // A destroyed group with no run leaves the group gone, which settles a
@@ -316,7 +316,7 @@ fn a_groups_open_deliveries_see_each_other_as_duplicates_and_their_run() {
         .id();
     let row = fetch(&f, destroyed);
     let tx = f.conn.unchecked_transaction().unwrap();
-    let reason = intake::destroy_merge_group(&tx, &row, QUEUE_A, SHA_B, NOW).unwrap();
+    let reason = intake::destroy_merge_group(&tx, &row, QUEUE_A, SHA_A, NOW).unwrap();
     tx.commit().unwrap();
     assert_eq!(reason, "merge_group_merged");
     assert!(state(&f, waiting).gone);

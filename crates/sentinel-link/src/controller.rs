@@ -2273,7 +2273,6 @@ impl Inner {
             &repos,
             0,
             sentinel_cache::gc::DEFAULT_PASS_WORK,
-            UnixMillis::now().0,
         );
         if evicted.entries > 0 || evicted.errors > 0 {
             self.stats

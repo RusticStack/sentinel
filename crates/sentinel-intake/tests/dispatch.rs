@@ -30,10 +30,10 @@ use sentinel_store::{
 };
 
 const REF: &str = "refs/heads/main";
-/// GitHub names a group's queue branch after the pull request and the merge it
-/// built, so a group is identified by that branch and the base commit.
-fn queue_ref(head: &str) -> String {
-    format!("refs/heads/gh-readonly-queue/main/pr-7-{}", &head[..16])
+/// The branch of a merge group of pull request 7. GitHub's page "Managing a merge queue" promises only the prefix
+/// `gh-readonly-queue/{base_branch}`; in practice the pull request and the base commit follow, never the group's own.
+fn queue_ref(base: &str) -> String {
+    format!("refs/heads/gh-readonly-queue/main/pr-7-{base}")
 }
 const GITHUB_REPO_ID: u64 = 91;
 const GONE: &str = "0000000000000000000000000000000000000000";
@@ -517,7 +517,7 @@ impl Fixture {
             .write(move |tx| {
                 let terms = intake::MergeTerms {
                     action: &action,
-                    head_ref: &queue_ref(&head_sha),
+                    head_ref: &queue_ref(&base_sha),
                     head_sha: &head_sha,
                     base_ref: "main",
                     base_sha: &base_sha,
@@ -1943,7 +1943,7 @@ fn a_checks_requested_merge_group_dispatches_one_run_at_the_stated_commit() {
     assert_eq!(spec.source.sha, head);
     assert_eq!(
         spec.source.ref_name.as_deref(),
-        Some(queue_ref(&head).as_str())
+        Some(queue_ref(&base).as_str())
     );
     let recorded = f.provenance_of(run);
     assert_eq!(recorded.trigger, "merge_group");
@@ -1952,7 +1952,7 @@ fn a_checks_requested_merge_group_dispatches_one_run_at_the_stated_commit() {
     assert_eq!(recorded.base_sha.as_deref(), Some(base.as_str()));
     assert_eq!(
         recorded.group_ref.as_deref(),
-        Some(queue_ref(&head).as_str())
+        Some(queue_ref(&base).as_str())
     );
     assert_eq!(recorded.ref_name.as_deref(), Some("refs/heads/main"));
     let facts = f
@@ -1960,11 +1960,11 @@ fn a_checks_requested_merge_group_dispatches_one_run_at_the_stated_commit() {
         .read(move |c| provenance::event_facts(c, run))
         .unwrap();
     assert_eq!(facts.name, "merge_group");
-    assert_eq!(facts.ref_name, queue_ref(&head));
+    assert_eq!(facts.ref_name, queue_ref(&base));
     assert_eq!(facts.base_ref.as_deref(), Some("main"));
     assert_eq!(
         facts.key,
-        queue_ref(&head)
+        queue_ref(&base)
             .strip_prefix("refs/heads/")
             .unwrap()
             .to_owned()
@@ -2093,6 +2093,56 @@ fn a_destroyed_merge_group_cancels_its_run_and_nothing_else() {
     assert_eq!(f.runs(), 2);
 }
 
+/// GitHub's page "Webhook events and payloads", `merge_group`: `checks_requested` asks for checks "on the head SHA",
+/// and `destroyed` ends those "running on the head SHA" when the group was merged, dequeued or invalidated. Nothing
+/// there orders the two events of different groups.
+#[test]
+fn a_pull_request_queued_again_on_the_same_base_is_a_group_of_its_own() {
+    prerequisites();
+    let f = fixture();
+    let base = "d".repeat(40);
+    let [first, second, third] = ["a", "b", "c"].map(|digit| digit.repeat(40));
+    let fetch = MergeFetch::new(pipeline("[merge_group, push]"));
+    let (resolver, _stub) = app_resolver(&f, "again", Arc::clone(&fetch) as Arc<dyn Fetch>);
+    let settle = |id| {
+        let _ = f.validate(id);
+        f.resolve_with(&resolver, id).0
+    };
+    let run_of = |outcome| match outcome {
+        Outcome::Dispatched { run, .. } => run,
+        other => panic!("the group did not run: {other:?}"),
+    };
+    let cancelled = |run| {
+        f.store
+            .read(move |c| status::run(c, f.tenant, run))
+            .unwrap()
+            .cancel_requested
+    };
+
+    let requested = f.accept_merge_group("mg-again-1", "checks_requested", &first, &base);
+    let first_run = run_of(settle(requested));
+    let destroyed = f.accept_merge_group("mg-again-2", "destroyed", &first, &base);
+    assert_eq!(settle(destroyed), Outcome::Ignored("merge_group_destroyed"));
+    assert!(cancelled(first_run));
+
+    let requested = f.accept_merge_group("mg-again-3", "checks_requested", &second, &base);
+    let second_run = run_of(settle(requested));
+
+    // The second group's end arrives after the third was asked for, and before it was looked at.
+    let requested = f.accept_merge_group("mg-again-4", "checks_requested", &third, &base);
+    let late = f.accept_merge_group("mg-again-5", "destroyed", &second, &base);
+    assert_eq!(settle(late), Outcome::Ignored("merge_group_destroyed"));
+    assert!(cancelled(second_run));
+    let third_run = run_of(settle(requested));
+
+    // The same end once more, now that the third group runs.
+    let later = f.accept_merge_group("mg-again-6", "destroyed", &second, &base);
+    settle(later);
+    assert!(!cancelled(third_run));
+    assert_eq!(fetch.seen(), [first, second, third]);
+    assert_eq!(f.runs(), 3);
+}
+
 #[test]
 fn unreadable_and_unknown_merge_groups_are_refused_with_a_reason() {
     prerequisites();
@@ -2155,7 +2205,7 @@ fn a_generic_binding_cannot_run_a_merge_group() {
         .store
         .writer()
         .write(move |tx| {
-            let queue = queue_ref(&head);
+            let queue = queue_ref(&base);
             let terms = intake::MergeTerms {
                 action: "checks_requested",
                 head_ref: &queue,
