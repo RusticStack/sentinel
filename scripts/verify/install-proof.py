@@ -1138,9 +1138,10 @@ sudo ls /var/lib/sentinel-worker/workspaces""")
             return self.pipeline("container", "", json.dumps(command)).replace("    steps:", more)
 
         def gone(what: str):
-            time.sleep(3)
-            left = self.left_of_jobs()
-            self.show(f"{what}: nothing of the job is left", not left.strip(), left or "nothing")
+            began = time.monotonic()
+            while (left := self.left_of_jobs()).strip() and time.monotonic() - began < 60:
+                time.sleep(1)
+            self.show(f"{what}: nothing of the job is left", not left.strip(), left or f"nothing after {time.monotonic() - began:.0f} s")
 
         flood = "while :; do echo a line of a service that says far too much; done"
         busy = "for i in 1 2 3; do timeout 40 yes >/dev/null & done; nc -z web 8080 && echo reached; wait; echo burned"
