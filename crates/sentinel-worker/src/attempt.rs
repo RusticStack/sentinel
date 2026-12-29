@@ -2468,6 +2468,9 @@ fn publish_caches(
             &canceled,
         );
         attached.stats.commit_ns = ns(started);
+        if let Some(seals) = report.seals() {
+            seals.release(job.attempt, &attached.entry_dir(&cache_root));
+        }
         let outcome = match committed {
             Ok(sentinel_cache::publish::Published::Sealed {
                 generation,
@@ -3086,8 +3089,12 @@ mod tests {
         cache_notes: Mutex<Vec<CacheNote>>,
         costly: Mutex<Vec<(String, sentinel_cache::Costly)>>,
         remote: Mutex<Option<Arc<dyn sentinel_cache::remote::Remote>>>,
+        seals: Seals,
     }
     impl Report for Notes {
+        fn seals(&self) -> Option<&Seals> {
+            Some(&self.seals)
+        }
         fn event(&self, _: AttemptId, _: Fence, _: Event) {}
         fn finish(&self, _: AttemptId, _: Fence, _: Event, _: Vec<u8>) {}
         fn cache_note(&self, _: AttemptId, note: CacheNote) {
@@ -3212,7 +3219,7 @@ mod tests {
     fn a_job_right_behind_the_first_one_finds_the_cache_that_one_is_still_sealing() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("worker");
-        let seals = Seals::default();
+        let notes = Notes::default();
         let restore = |job: &mut Job, ws: &Path| {
             fs::create_dir_all(ws).unwrap();
             fs::write(ws.join("f.lock"), b"locked").unwrap();
@@ -3226,7 +3233,7 @@ mod tests {
                 SystemTime::now(),
                 &image,
                 None,
-                Some(&seals),
+                Some(&notes.seals),
                 false,
                 &Cancel::default(),
             );
@@ -3238,15 +3245,19 @@ mod tests {
         restore(&mut first, &ws);
         fs::write(ws.join("vendor/lib"), b"new").unwrap();
         let entry = first.caches[0].entry_dir(&root.join(sentinel_cache::CACHE_DIR));
-        let sealing = seals.announce(first.attempt, first.context.run, "build", vec![entry]);
+        let run = first.context.run;
+        // Held to the end, as while the first job's sandbox and workspace are still being removed.
+        let _sealing = notes
+            .seals
+            .announce(first.attempt, run, "build", vec![entry]);
+        let began = Instant::now();
         std::thread::scope(|scope| {
             scope.spawn(|| restore(&mut second, &temp.path().join("second")));
             std::thread::sleep(Duration::from_millis(200));
             let flag: Cancel = Arc::new(AtomicBool::new(false));
-            let notes = Notes::default();
             publish_caches(&root, &mut first, &Verdict::Passed, None, &notes, &flag);
-            drop(sealing);
         });
+        assert!(began.elapsed() < EMPTY_CACHE_PATIENCE / 2);
         std::assert_matches!(second.caches[0].outcome, sentinel_cache::Outcome::Hit(_));
     }
 

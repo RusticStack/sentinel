@@ -1,6 +1,7 @@
 //! Caches are sealed after a job's verdict, and the verdict is what starts the jobs that need it. A job that restores
 //! an entry one of its needs is still sealing here waits for that seal, so it finds what its need left. Where an entry
-//! has nothing to restore yet, any job waits for the one that is sealing it: that ends sooner than doing without.
+//! has nothing to restore yet, any job waits for the one that is sealing it: that ends sooner than doing without. An entry
+//! is free as soon as its own seal ended, whatever else its job still has to put away.
 
 use std::{
     mem::DropGuard,
@@ -35,7 +36,7 @@ impl Seals {
         self.held.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// The entries one attempt is sealing, until what this returns is dropped.
+    /// The entries one attempt is sealing, each until [`Seals::release`], and all until what this returns is dropped.
     pub fn announce(
         &self,
         attempt: AttemptId,
@@ -53,6 +54,13 @@ impl Seals {
             self.held().retain(|h| h.attempt != attempt);
             self.changed.notify_all();
         })
+    }
+
+    /// The attempt is done with this entry: it holds a whole generation, or none will come.
+    pub fn release(&self, attempt: AttemptId, entry: &Path) {
+        self.held()
+            .retain(|h| h.attempt != attempt || h.entry != entry);
+        self.changed.notify_all();
     }
 
     /// Returns when none of `needs`, jobs of `run`, is sealing `entry` any more, or with `empty` when nobody is, or at
@@ -156,6 +164,27 @@ mod tests {
             done.store(true, Ordering::Release);
             drop(sealing);
         });
+    }
+
+    #[test]
+    fn a_released_entry_is_free_and_the_others_of_its_job_are_not() {
+        let seals = Seals::default();
+        let (first, second) = (PathBuf::from("/cache/deps"), PathBuf::from("/cache/target"));
+        let attempt = AttemptId::new();
+        let entries = vec![first.clone(), second.clone()];
+        let _sealing = seals.announce(attempt, RunId::new(), "build", entries);
+        seals.release(AttemptId::new(), &second);
+        seals.release(attempt, &first);
+        let free = |entry: &Path| {
+            let (until, never) = (
+                Instant::now() + Duration::from_millis(200),
+                AtomicBool::new(false),
+            );
+            seals.wait(RunId::new(), [].into_iter(), entry, true, until, &never);
+            Instant::now() < until
+        };
+        assert!(free(&first));
+        assert!(!free(&second));
     }
 
     #[test]
