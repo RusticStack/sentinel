@@ -251,7 +251,7 @@ fn a_cached_cargo_build_runs_the_program_the_sources_say() {
     assert!(back.contains("program says old"), "{back}");
 }
 
-const GO_DIGEST: &str = "sha256:8aa2821993207ae840ce09e4223217efcd14e01f71525db734faf4232bd59999";
+const GO_DIGEST: &str = "sha256:af1bfc2614ebb1dbd31af514b78740fd678850e76498762b425ecee4c5c6ea80";
 const GO_PIPELINE: &str = r#"
 schema: 1
 on: [push]
