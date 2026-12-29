@@ -169,7 +169,8 @@ impl Shared {
     fn of(error: &Error) -> Shared {
         match error {
             Error::Repository(what) | Error::Preparation(what) => Shared::Preparation(what.clone()),
-            Error::Runtime(what) => Shared::Runtime(what.clone()),
+            // A pull starts nothing that could be left.
+            Error::Runtime(what) | Error::Unremoved(what) => Shared::Runtime(what.clone()),
             Error::Timeout(what) => Shared::Timeout(what),
             Error::Workspace(what) => Shared::Workspace(what.clone()),
             Error::Io(e) => Shared::Io(e.kind(), e.to_string()),

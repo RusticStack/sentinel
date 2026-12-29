@@ -994,6 +994,7 @@ fn prepare(
     let has_token = !compiled.spec.permissions.is_empty();
     let mut served: Option<sentinel_protocol::summary::ReuseRecord> = None;
     let mut checkout: Option<Checkout> = None;
+    let mut services: Option<(Services, podman::Mount)> = None;
     let outcome: Result<Option<Started>> = (|| {
         // Everything that can fail on a plain error happens before the checkout thread exists: a return after
         // the spawn would destroy the workspace under a git process still writing into it.
@@ -1030,9 +1031,7 @@ fn prepare(
             lifetime_secs: timeout_secs.max(1),
         };
         let wanted = wanted_services(job)?;
-        let services = if wanted.is_empty() {
-            None
-        } else {
+        if !wanted.is_empty() {
             let hosts = crate::services::hosts_mount(workspace.path(), &wanted)?;
             let setting = crate::services::Setting {
                 worker: job.worker,
@@ -1046,8 +1045,8 @@ fn prepare(
                 credential,
                 hosts: hosts.clone(),
             };
-            Some((Services::start(setting, wanted)?, hosts))
-        };
+            services = Some((Services::start(setting, wanted)?, hosts));
+        }
         let checkout_began = SystemTime::now();
         let spawned = std::thread::Builder::new()
             .name(format!("sentinel-checkout-{}", job.attempt))
@@ -1367,14 +1366,13 @@ fn prepare(
             sandbox,
             outputs,
             summaries,
-            services: services.map(|(services, _)| services),
         }))
     })();
     match outcome {
         Ok(Some(started)) => Ok(Prepared::Executed(Box::new(PreparedExecution {
             workspace,
             sandbox: started.sandbox,
-            services: started.services,
+            services: services.map(|(services, _)| services),
             secret_directory,
             outputs: started.outputs,
             summaries: started.summaries,
@@ -1388,6 +1386,12 @@ fn prepare(
             }
         },
         Err(e) => {
+            if matches!(e, Error::Unremoved(_)) {
+                report.cleanup_failed(job.attempt, "sandbox", &e.to_string());
+            }
+            if let Some((services, _)) = services {
+                remove_services(report, job.attempt, services);
+            }
             discard_workspace(report, job.attempt, workspace);
             Err(e)
         }
@@ -2622,7 +2626,6 @@ struct Started {
     sandbox: Sandbox,
     outputs: Option<OutputExchange>,
     summaries: Option<SummaryDirectory>,
-    services: Option<Services>,
 }
 
 /// What preparation produced: a sandbox to run in, or a result already served into the workspace.
@@ -2668,10 +2671,8 @@ fn settle(
         synced,
         keeps_caches,
     } = remains;
-    if let Some(services) = services
-        && let Err(error) = services.destroy()
-    {
-        report.cleanup_failed(job.attempt, "sandbox", &error.to_string());
+    if let Some(services) = services {
+        remove_services(report, job.attempt, services);
     }
     let synced = match &sandbox {
         Some(sandbox) if keeps_caches => {
@@ -2703,6 +2704,12 @@ fn settle(
     }
     discard_workspace(report, job.attempt, workspace);
     sealed
+}
+
+fn remove_services(report: &dyn Report, attempt: AttemptId, services: Services) {
+    if let Err(error) = services.destroy() {
+        report.cleanup_failed(attempt, "sandbox", &error.to_string());
+    }
 }
 
 /// Seals this attempt's task result, so the next run of the same task serves it instead of running.
