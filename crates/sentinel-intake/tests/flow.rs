@@ -834,8 +834,16 @@ fn a_push_to_the_default_branch_and_an_open_pull_request_are_followed() {
     let pushed = (0, SHA_B.to_owned(), "Fix the build".to_owned());
     let opened = (7, "c".repeat(40), "Make it faster".to_owned());
     assert_eq!(followed(), [pushed.clone(), opened]);
-    send("pull_request", "follow-4", pull("closed"));
-    assert_eq!(followed(), [pushed]);
+    // GitHub's schema of the event allows null for the repository of the head: a fork can be gone by then.
+    let mut closed = pull("closed");
+    closed["pull_request"]["head"]["repo"] = serde_json::Value::Null;
+    closed["pull_request"]["updated_at"] = "2099-01-01T00:00:00Z".into();
+    send("pull_request", "follow-4", closed);
+    assert_eq!(followed(), std::slice::from_ref(&pushed));
+    let mut late = pull("synchronize");
+    late["pull_request"]["updated_at"] = "2099-01-01T00:00:00Z".into();
+    send("pull_request", "follow-5", late);
+    assert_eq!(followed(), [pushed], "it was closed in the same second");
 }
 
 /// The event is a recorded one (see `sentinel-github/tests/recorded.rs`), about this fixture's repository.

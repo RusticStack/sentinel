@@ -279,14 +279,15 @@ pub fn follow(tx: &Transaction<'_>, repo: RepoId, now: &At<'_>) -> Result<()> {
         }
         Vec::new()
     } else {
-        // Events arrive in any order. That one was closed is known for as long as its delivery is kept.
+        // Events arrive in any order, and GitHub tells whole seconds: of one second, closing is the last. That one was
+        // closed is known for as long as its delivery is kept.
         let newer = tx
             .prepare_cached(
                 "SELECT 1 FROM github_commits WHERE repo_id = ?1 AND pull = ?2 AND at_ms > ?3
                  UNION ALL SELECT 1 FROM pr_deliveries
-                 WHERE repo_id = ?1 AND number = ?2 AND action = 'closed' AND updated_ms > ?3",
+                 WHERE repo_id = ?1 AND number = ?2 AND action = 'closed' AND updated_ms >= ?3 + ?4",
             )?
-            .exists(params![repo.as_bytes(), pull, now.at.0])?;
+            .exists(params![repo.as_bytes(), pull, now.at.0, now.closed])?;
         if newer {
             return Ok(());
         }
