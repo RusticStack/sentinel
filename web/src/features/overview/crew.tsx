@@ -29,7 +29,7 @@ export function Crew({ work, workers }: { work: Work; workers: NonNullable<Work[
   const shown = machines.slice(0, MOST);
   const rest = machines.slice(MOST);
   const largest = Math.max(1, ...shown.map(({ cores }) => cores));
-  const crowded = queueOf(work).filter(({ reason }) => ["capacity", "free_worker", "own_jobs"].includes(reason.code)).length;
+  const crowded = queueOf(work).filter(({ reason }) => ["capacity", "free_worker", "own_jobs", "fairness_hold", "own_first"].includes(reason.code)).length;
   const sum = work.capacity?.ok && work.capacity.value.all_millis ? work.capacity.value : null;
   const broken = workers.find((answer) => !answer.ok);
   return (
