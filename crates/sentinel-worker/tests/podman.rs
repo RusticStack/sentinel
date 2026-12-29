@@ -1376,7 +1376,8 @@ fn what_a_step_runs_is_in_no_process_argument_and_nothing_podman_keeps() {
     let address = IMAGE.split_once('@').unwrap().0;
     assert_eq!(found_below(address, &[temp.path()]), "", "of its image");
     let events = std::process::Command::new("podman")
-        .args(["events", "--stream=false", "--since", "10m"])
+        .args(["--transient-store", "events", "--stream=false"])
+        .args(["--since", "10m"])
         .output()
         .unwrap();
     assert!(!String::from_utf8_lossy(&events.stdout).contains(&attempt.to_string()));

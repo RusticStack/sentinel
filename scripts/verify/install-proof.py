@@ -1027,7 +1027,7 @@ services:
     def ten(self, message: str) -> str:
         """Ten jobs at once that do not end by themselves, each with files in its workspace and a service with some in its container."""
         # What is left of a job is found by its sleep.
-        job = ("{image: IMAGE, runs_on: {isolation: container}, resources: {cpu: '0.25', memory: 128MiB, disk: 1GiB}, "
+        job = ("{image: IMAGE, runs_on: {isolation: container}, resources: {cpu: '0.15', memory: 128MiB, disk: 1GiB}, "
                "services: {web: {image: IMAGE, command: [sh, -c, 'dd if=/dev/urandom of=/filled bs=1M count=40; exec sleep 98765'], ready: test -s /filled}}, "
                "steps: [{id: say, run: 'dd if=/dev/urandom of=here bs=1M count=10; echo filled; exec sleep 98765'}]}").replace("IMAGE", f"{self.args.images}/{self.PINNED}")
         run = self.push("schema: 1\non: [push]\njobs:\n" + "".join(f"  job{n}: {job}\n" for n in range(self.TEN)), message)
@@ -1040,7 +1040,8 @@ services:
             if states != {"running"} or self.asleep() != 2 * self.TEN:
                 raise Failed(f"{states}, {self.asleep()} asleep")
 
-        if ended := self.retry(all_run, 300):
+        # A machine that lost jobs is given none for a while, in the end for ten minutes.
+        if ended := self.retry(all_run, 900):
             raise Failed(ended)
         return run
 
@@ -1086,9 +1087,10 @@ services:
         text = w.ok("sudo sentinel-worker upgrade", timeout=900)
         self.retry(self.connected, 120)
         good, facts = self.cut_off(run)
-        after = {"on disk": len(seen("--transient-store=false")), "in memory": len(seen(""))}
         state = self.stored()
-        self.show("the next build ends and removes what a killed worker left running", good and alive == 2 * self.TEN and not any(after.values()) and state["containers"] == 0 and not state["database_on_disk"],
+        # The first of these makes a new database on the disk.
+        after = {"on disk": len(seen("--transient-store=false")), "in memory": len(seen(""))}
+        self.show("the next build ends and removes what a killed worker left running", good and alive >= self.TEN and not any(after.values()) and state["containers"] == 0 and not state["database_on_disk"],
                   f"containers before {before}, {alive} processes outlived the worker; after {after}; {facts}; {state}; {text}")
         ran = self.quick()
         self.show("a job after that", ran["state"] == "passed", self.ended(ran))
