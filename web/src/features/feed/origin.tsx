@@ -8,7 +8,8 @@ import { refOf } from "./describe";
  */
 export function Origin({ run, single, author, className }: { run: RunSummary; single?: boolean; author?: boolean; className?: string }) {
   const { repository, pr } = run;
-  const ref = refOf(run);
+  // A number alone is a run's.
+  const ref = pr === null ? refOf(run) : `PR #${pr}`;
   return (
     <span className={cn("flex h-4.5 min-w-0 items-baseline gap-x-1.5 overflow-hidden text-xs text-muted-foreground lg:flex-wrap", className)} title={`${repository.tenant}/${repository.name}${ref ? ` ${ref}` : ""}`}>
       {single ? null : <span className="max-w-full shrink-0 truncate">{repository.name}</span>}

@@ -14,7 +14,7 @@ import { toast } from "@/components/form/messages";
 import { useRowKeys } from "@/components/table/use-row-keys";
 import { useStill } from "@/components/table/use-still";
 import { RunFilters } from "./filters";
-import { isMatch } from "./query";
+import { byNumber, isMatch } from "./query";
 import { type Feed, readRuns } from "./read";
 import { RunRow } from "./row";
 
@@ -37,7 +37,8 @@ function mergeInto(rows: RunSummary[], { runs, next }: Feed): RunSummary[] {
     return old && same(old, run) ? old : run;
   });
   // Within the reach of the answer, what it does not name is no longer part of the list.
-  const rest = next && last ? rows.filter(({ id, created_ms }) => created_ms < last.created_ms || (created_ms === last.created_ms && id < last.id)) : [];
+  const named = new Set(runs.map(({ id }) => id));
+  const rest = next && last ? rows.filter(({ id, created_ms }) => !named.has(id) && (created_ms < last.created_ms || (created_ms === last.created_ms && id < last.id))) : [];
   return [...first, ...rest];
 }
 
@@ -87,6 +88,15 @@ export function RunList({ initial, at: serverAt, filter, page, narrow }: { initi
     return null;
   });
 
+  const groups = byNumber(rows, words || filter.q);
+  const listOf = (runs: RunSummary[], label: string) => (
+    <ul aria-label={label}>
+      {runs.map((run) => (
+        <RunRow key={run.id} run={run} wait={feed.waits[run.id]} first={serverAt} mixed={!filter.repository} calm={filter.state === "failed"} fresh={fresh.has(run.id)} />
+      ))}
+    </ul>
+  );
+
   const more = feed.next && runsHref({ ...filter, after: feed.next }, page);
   const showOlder = () =>
     startOlder(async () => {
@@ -121,11 +131,14 @@ export function RunList({ initial, at: serverAt, filter, page, narrow }: { initi
             </div>
           ) : null}
           <div className="@container border-t">
-            <ul aria-label="Runs">
-              {rows.map((run) => (
-                <RunRow key={run.id} run={run} wait={feed.waits[run.id]} first={serverAt} mixed={!filter.repository} calm={filter.state === "failed"} fresh={fresh.has(run.id)} />
-              ))}
-            </ul>
+            {groups
+              ? groups.map(({ title, runs }) => (
+                  <section key={title}>
+                    <h2 className="flex h-8 items-center border-b px-(--gutter) text-xs text-muted-foreground">{title}</h2>
+                    {listOf(runs, title)}
+                  </section>
+                ))
+              : listOf(rows, "Runs")}
           </div>
         </div>
         {rows.length ? null : <p className="px-(--gutter) py-10 text-muted-foreground">None of these runs matches “{words}”.</p>}

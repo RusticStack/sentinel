@@ -143,7 +143,7 @@ test("a run of last week by its branch", async ({ page }) => {
   await page.goto("/");
   const { press, presses } = counted();
   await press(side(page, "Runs"));
-  await page.getByPlaceholder("Branch, #pull request, commit").fill("fix/invoice-rounding");
+  await page.getByPlaceholder("Branch, #number, commit").fill("fix/invoice-rounding");
   await page.keyboard.press("Enter");
   await press(link(page, "Round each line and not the sum"));
   await expect(page.locator("h1")).toHaveText("Round each line and not the sum");

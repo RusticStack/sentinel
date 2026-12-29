@@ -74,7 +74,7 @@ export function RunFilters({ filter, at, narrow, onType }: { filter: RunsFilter;
             name="q"
             type="search"
             aria-label="Search runs"
-            placeholder="Branch, #pull request, commit"
+            placeholder="Branch, #number, commit"
             defaultValue={q}
             autoComplete="off"
             autoCapitalize="none"
