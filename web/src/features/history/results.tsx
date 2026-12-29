@@ -7,7 +7,7 @@ import { sentence } from "@/components/page/load";
 import { PageHead } from "@/components/page/page-head";
 import { Link } from "@/components/ui/link";
 import { plain } from "@/features/logs/ansi";
-import { count, shortId } from "@/lib/format";
+import { count } from "@/lib/format";
 import { groupBy } from "@/lib/group";
 import { logHref, runHref } from "@/lib/routes";
 import { around, covered, foundSentence, joined, searchPath } from "./matches";
@@ -41,17 +41,17 @@ export function Results({ repository, q, runs, first, filters }: { repository: s
       {filters}
       <div className="border-t">
           {[...groups].map(([attempt, lines]) => {
-            const { run, job } = lines[0]!;
+            const { run, number, job } = lines[0]!;
             return (
-              <section key={attempt} aria-label={`${job} in run ${shortId(run).slice(4)}`} className="border-b">
+              <section key={attempt} aria-label={`${job} in run #${number}`} className="border-b">
                 <h2 className="flex h-9 items-center gap-2 px-(--gutter) text-sm">
                   <Link href={logHref(run, attempt)} className="truncate font-medium hover:underline">
                     {job}
                   </Link>
                   <span className="shrink-0 text-xs text-muted-foreground">
                     in{" "}
-                    <Link href={runHref(run)} className="font-mono hover:text-foreground hover:underline">
-                      run {shortId(run).slice(4)}
+                    <Link href={runHref(run)} className="hover:text-foreground hover:underline">
+                      run #{number}
                     </Link>
                     , {count(lines.length, "line")}
                   </span>

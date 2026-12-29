@@ -24,7 +24,7 @@ function asked(...answers: { runs: RunSummary[]; next?: string | null }[]) {
 }
 
 test("the filter of the address keeps only what makes sense", () => {
-  assert.deepEqual(JSON.parse(JSON.stringify(parseRunsFilter({ repository: "acme/app", state: "failed", q: " #12 ", mine: "1", event: "merge_group", branch: "release/2" }))), { repository: "acme/app", state: "failed", branch: "release/2", event: "merge_group", q: "#12", mine: true });
+  assert.deepEqual(JSON.parse(JSON.stringify(parseRunsFilter({ repository: "acme/app", state: "failed", q: " #12 ", mine: "1", event: "merge_group", branch: "release/2", pipeline: "nightly" }))), { repository: "acme/app", state: "failed", branch: "release/2", pipeline: "nightly", event: "merge_group", q: "#12", mine: true });
   assert.deepEqual(JSON.parse(JSON.stringify(parseRunsFilter({ repository: "../../etc", state: "green", after: "../../me", q: "  ", run: "x", mine: "yes" }))), { mine: false });
   assert.equal(parseRunsFilter({ repository: ["a/b", "c/d"] }).repository, undefined);
 });
@@ -35,6 +35,15 @@ test("a search is a number, a commit or text", () => {
   assert.deepEqual(searchOf("482"), { by: "text", text: "482" });
   assert.ok(isMatch(row({ pr: 482 }), "#482") && !isMatch(row({ pr: 4820 }), "#482"));
   assert.ok(isMatch(row(), "priya retry") && !isMatch(row(), "priya cache"));
+});
+
+test("a pipeline is asked for by its name, and looked for where the controller cannot", async () => {
+  const list = asked({ runs: [] });
+  await readRuns(list.read, { pipeline: "nightly" }, "acme");
+  assert.deepEqual(list.paths, ["/api/v1/runs?limit=50&include=jobs%2Cfailure&pipeline=nightly&tenant=acme"]);
+  const number = asked({ runs: [row({ pr: 12 }), row({ id: "run_2", pr: 12, pipeline: "nightly" })] });
+  const found = await readRuns(number.read, { repository: "acme/app", q: "#12", pipeline: "nightly" }, null);
+  assert.deepEqual(found.ok && found.value.runs.map(({ id }) => id), ["run_2"]);
 });
 
 test("a search goes to the list that knows it, and says when it only saw the newest runs", async () => {

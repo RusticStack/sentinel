@@ -206,6 +206,9 @@ fn trigger_kinds(on: &Triggers) -> Vec<&'static str> {
     if on.tag.is_some() {
         kinds.push("tag");
     }
+    if on.delete.is_some() {
+        kinds.push("delete");
+    }
     if on.manual {
         kinds.push("manual");
     }
@@ -219,6 +222,7 @@ fn trigger_filters(on: &Triggers) -> Vec<TriggerFilterExplanation> {
         ("pull_request", &on.pull_request),
         ("merge_group", &on.merge_group),
         ("tag", &on.tag),
+        ("delete", &on.delete),
     ] {
         if let Some(filter) = filter {
             out.push(TriggerFilterExplanation {

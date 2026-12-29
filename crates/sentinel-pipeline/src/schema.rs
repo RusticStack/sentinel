@@ -750,6 +750,7 @@ fn string_list(path: &str, node: &Node, max: usize, item_max: usize) -> Result<V
 ///   tag: {tags: ["v*"]}
 ///   pull_request: {branches: [main]}
 ///   merge_group: {branches: [main]}
+///   delete: {branches: ["feature/**"], tags: ["v*"]}
 ///   manual: true
 ///   schedule: true
 /// ```
@@ -760,8 +761,8 @@ fn parse_triggers(path: &str, node: &Node) -> Result<Triggers> {
             if items.is_empty() {
                 return Err(err(path, SchemaErrorKind::Empty));
             }
-            if items.len() > 6 {
-                return Err(err(path, SchemaErrorKind::TooMany { limit: 6 }));
+            if items.len() > 7 {
+                return Err(err(path, SchemaErrorKind::TooMany { limit: 7 }));
             }
             for (i, item) in items.iter().enumerate() {
                 let p = format!("{path}[{i}]");
@@ -771,6 +772,7 @@ fn parse_triggers(path: &str, node: &Node) -> Result<Triggers> {
                     "pull_request" => &mut triggers.pull_request,
                     "merge_group" => &mut triggers.merge_group,
                     "tag" => &mut triggers.tag,
+                    "delete" => &mut triggers.delete,
                     "schedule" => {
                         if triggers.schedule {
                             return Err(err(
@@ -795,7 +797,7 @@ fn parse_triggers(path: &str, node: &Node) -> Result<Triggers> {
                         return Err(err(
                             &p,
                             SchemaErrorKind::Invalid(
-                                "expected push, pull_request, merge_group, tag, manual or schedule"
+                                "expected push, pull_request, merge_group, tag, delete, manual or schedule"
                                     .into(),
                             ),
                         ));
@@ -814,18 +816,28 @@ fn parse_triggers(path: &str, node: &Node) -> Result<Triggers> {
         Node::Map(_) => {
             let mut map = Map::new(path, node)?;
             if let Some(n) = map.take("push") {
-                triggers.push = Some(ref_filter(&map.child("push"), n, RefKind::Branch)?);
+                triggers.push = Some(ref_filter(&map.child("push"), n, &[RefKind::Branch])?);
             }
             if let Some(n) = map.take("pull_request") {
-                triggers.pull_request =
-                    Some(ref_filter(&map.child("pull_request"), n, RefKind::Branch)?);
+                triggers.pull_request = Some(ref_filter(
+                    &map.child("pull_request"),
+                    n,
+                    &[RefKind::Branch],
+                )?);
             }
             if let Some(n) = map.take("merge_group") {
-                triggers.merge_group =
-                    Some(ref_filter(&map.child("merge_group"), n, RefKind::Branch)?);
+                triggers.merge_group = Some(ref_filter(
+                    &map.child("merge_group"),
+                    n,
+                    &[RefKind::Branch],
+                )?);
             }
             if let Some(n) = map.take("tag") {
-                triggers.tag = Some(ref_filter(&map.child("tag"), n, RefKind::Tag)?);
+                triggers.tag = Some(ref_filter(&map.child("tag"), n, &[RefKind::Tag])?);
+            }
+            if let Some(n) = map.take("delete") {
+                let kinds = [RefKind::Branch, RefKind::Tag];
+                triggers.delete = Some(ref_filter(&map.child("delete"), n, &kinds)?);
             }
             if let Some(n) = map.take("schedule") {
                 let p = map.child("schedule");
@@ -881,7 +893,7 @@ impl RefKind {
     }
 }
 
-fn ref_filter(path: &str, node: &Node, kind: RefKind) -> Result<RefFilter> {
+fn ref_filter(path: &str, node: &Node, kinds: &[RefKind]) -> Result<RefFilter> {
     let mut filter = RefFilter::default();
     let mut map = match node {
         Node::Null => return Ok(filter),
@@ -896,7 +908,10 @@ fn ref_filter(path: &str, node: &Node, kind: RefKind) -> Result<RefFilter> {
             ));
         }
     };
-    if let Some(n) = map.take(kind.accepted_key()) {
+    for kind in kinds {
+        let Some(n) = map.take(kind.accepted_key()) else {
+            continue;
+        };
         let p = map.child(kind.accepted_key());
         let patterns = string_list(&p, n, MAX_REF_PATTERNS, MAX_REF_PATTERN_BYTES)?;
         for (i, pattern) in patterns.iter().enumerate() {

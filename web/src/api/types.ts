@@ -607,7 +607,7 @@ export interface RepositorySummary {
   usual_ms: number | null;
   /** The last 60 finished runs, oldest first. */
   results: [state: Outcome, ms: number | null][];
-  /** The last 14 whole UTC days on which a run finished, oldest first. */
+  /** The last 14 whole UTC days on which a run finished, oldest first. A run with nothing but allowed failures counts as passed. */
   days: { day_ms: number; median_ms: number | null; passed: number; failed: number }[];
   change_ms: number | null;
   /** The newest push or pull request within a day that no run came of, unless its branch has started one since. */

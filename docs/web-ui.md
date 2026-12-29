@@ -24,7 +24,7 @@ No upload, stream or change passes through Next.js, so its limits on bodies and 
 | Address | Shows |
 |---|---|
 | `/` | What needs somebody, first the jobs whose approval waits for the reader, what runs now, and the state of the default branches |
-| `/runs` | The newest runs of every repository the reader may read, one press from the page of each; filters for repository, branch, state, event, author and what the search field takes: a commit, `#482` for a pull request, a branch |
+| `/runs` | The newest runs of every repository the reader may read, one press from the page of each; filters for repository, branch, pipeline, state, event, author and what the search field takes: a commit, `#482` for a pull request, a branch |
 | `/repositories`, `/repositories/{id}` | Every repository with the state of its default branch, those that fail first and those that never ran last, by name (`?q=`) and organization (`?org=`); of one, its runs with the same filters and, for people who may start one, a form that starts a run by hand on a branch, with the inputs the pipeline declares there. `/insights` tells how long it takes and what is flaky, `/settings` its source and access, for people who may change them. `/repositories?open={organization}/{name}` leads to the page of one whose id is not known |
 | `/runs/{run}` | State, origin and the jobs, open at what somebody comes for: the first failed job, else the one that runs, else the only one, else the summary; canceling and running again, and approving or refusing a job that [asks](pipeline-schema.md#approvals-approval) |
 | `/runs/{run}/jobs/{job}` | Why a job failed, and its steps with their log in one document; `?attempt=` names an earlier attempt, `#24` or `#24-31` lines of the log |

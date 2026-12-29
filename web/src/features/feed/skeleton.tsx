@@ -8,9 +8,9 @@ export const RunsSkeleton = () => (
   <div role="status">
     <span className="sr-only">Reading runs</span>
     <div aria-hidden="true">
-      <div className="flex gap-2 border-b px-(--gutter) py-3 max-md:flex-wrap">
-        <Skeleton className="h-8 w-80 max-md:w-full pointer-coarse:h-10" />
-        {["w-20", "w-20", "w-18", "w-20"].map((width, i) => (
+      <div className="flex gap-2 border-b px-(--gutter) py-3 max-lg:flex-wrap">
+        <Skeleton className="h-8 w-80 max-lg:w-full pointer-coarse:h-10" />
+        {["w-20", "w-22", "w-20", "w-18", "w-20"].map((width, i) => (
           <Skeleton key={i} className={`h-8 pointer-coarse:h-10 ${width}`} />
         ))}
       </div>

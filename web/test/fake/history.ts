@@ -58,7 +58,7 @@ export function addPast(state: World, { runs = 100, cells = 0 }: Past = {}) {
     }
     const [subject, author] = i === slower ? WORK[5]! : i === runs - 5 ? (["Build the images for arm64 too", "Rui Tavares"] as const) : WORK[i % 5]!;
     const origin = change ? pull(300 + i, `change-${i}`, subject, author.split(" ")[0]!.toLowerCase()) : push("main", subject, author);
-    const made: HeldRun = run(n, "repo_app", jobs.some(({ state }) => state === "failed") ? "failed" : "passed", created, origin, jobs);
+    const made: HeldRun = run(n, "repo_app", jobs.some(({ state }) => state === "failed") ? "failed" : "passed", created, origin, jobs, { number: 860 - runs + i });
     state.runs.set(made.id, { run: made, version: 1 });
   }
 }
@@ -75,15 +75,17 @@ function tell(state: World, { attempt, name }: HeldJob) {
   state.reasons.set(attempt!, { attempt: attempt!, kind: "message", step: null, message: null, test: null, path: null, line: null, values: [], log_seq: 1, log_line: 2, end_line: 2, hint: null, group: name, ...reason });
 }
 
-const phasesOf = ({ timestamps: { leased_ms, running_ms, finalizing_ms, terminal_ms } }: HeldJob): Partial<Record<Phase, number>> | null => {
+const phasesOf = ({ name, timestamps: { leased_ms, running_ms, finalizing_ms, terminal_ms } }: HeldJob): Partial<Record<Phase, number>> | null => {
   if (!leased_ms || !running_ms || !terminal_ms) return null;
   const ready = (running_ms - leased_ms) * 1e6;
   const done = (terminal_ms - (finalizing_ms ?? terminal_ms)) * 1e6;
-  return { checkout: ready * 0.5, checkout_fetch: ready * 0.3, checkout_materialize: ready * 0.2, image_pull: ready * 0.1, container_start: ready * 0.4, steps: (terminal_ms - running_ms) * 1e6 - done, finalize: done };
+  // Only the tests need a database beside them.
+  const services = name === "test" ? { services: ready * 0.3 } : null;
+  return { checkout: ready * 0.5, checkout_fetch: ready * 0.3, checkout_materialize: ready * 0.2, image_pull: ready * 0.1, container_start: ready * (services ? 0.1 : 0.4), ...services, steps: (terminal_ms - running_ms) * 1e6 - done, finalize: done };
 };
 const sampleOf = (of: HeldRun, held: HeldJob): Sample | null => {
   const timings_ns = phasesOf(held);
-  return timings_ns && held.attempt ? { run: of.id, attempt: held.attempt, fence: held.fence, created_ms: of.created_ms, timings_ns, total_ns: (held.timestamps.terminal_ms! - held.timestamps.leased_ms!) * 1e6 } : null;
+  return timings_ns && held.attempt ? { run: of.id, number: of.number, attempt: held.attempt, fence: held.fence, created_ms: of.created_ms, timings_ns, total_ns: (held.timestamps.terminal_ms! - held.timestamps.leased_ms!) * 1e6 } : null;
 };
 const ranked = (values: number[], share: number) => values.toSorted((a, b) => a - b)[Math.ceil(values.length * share) - 1]!;
 const percentiles = (values: number[]) => (values.length ? { count: values.length, p50_ns: ranked(values, 0.5), p95_ns: ranked(values, 0.95) } : null);

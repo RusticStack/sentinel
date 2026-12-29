@@ -819,7 +819,8 @@ pub fn record_delivery(
     let Some((tenant, repo, new_sha, ref_name, forge, revoked)) = row else {
         return Ok(());
     };
-    if forge != Some(1) || revoked == Some(1) {
+    // A deletion has no commit that a check could stand on.
+    if forge != Some(1) || revoked == Some(1) || sentinel_protocol::intake::is_zero_sha(&new_sha) {
         return Ok(());
     }
     if ref_name

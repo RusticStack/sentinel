@@ -178,22 +178,21 @@ test("a job that somebody runs again waits as a new attempt, and keeps those bef
   await expect(earlier.getByRole("link").last()).toHaveAttribute("href", `${TEST}?attempt=${EARLIER_ATTEMPT}`);
 });
 
-test("on a phone the line of the error is on the first screen, also between the bars of a browser", async ({ browser, baseURL, page: other, fake }) => {
-  const session = (await other.context().storageState()).cookies;
-  const context = await browser.newContext({ baseURL, viewport: { width: 390, height: 664 }, hasTouch: true, isMobile: true });
-  await context.addCookies(session);
-  const page = await context.newPage();
-  await fake("ugly", { workers: 1 });
-  for (const run of [FAILED, UGLY.matrix]) {
-    await context.addCookies([{ name: LOG_WRAP_COOKIE, value: "1", url: "http://127.0.0.1" }]);
-    await page.goto(`/runs/${run}`);
-    const line = log(page).locator(".log-row.bg-fail-tint");
-    await expect(line).toBeVisible();
-    const { y, height } = (await line.boundingBox())!;
-    expect(y + height, run).toBeLessThanOrEqual(664);
-    expect(await page.evaluate(() => scrollY)).toBe(0);
-  }
-  await context.close();
+test.describe("on a phone", () => {
+  test.use({ viewport: { width: 390, height: 664 }, hasTouch: true, isMobile: true });
+
+  test("the line of the error is on the first screen, also between the bars of a browser", async ({ page, context, fake }) => {
+    await fake("ugly", { workers: 1 });
+    for (const run of [FAILED, UGLY.matrix]) {
+      await context.addCookies([{ name: LOG_WRAP_COOKIE, value: "1", url: "http://127.0.0.1" }]);
+      await page.goto(`/runs/${run}`);
+      const line = log(page).locator(".log-row.bg-fail-tint");
+      await expect(line).toBeVisible();
+      const { y, height } = (await line.boundingBox())!;
+      expect(y + height, run).toBeLessThanOrEqual(664);
+      expect(await page.evaluate(() => scrollY)).toBe(0);
+    }
+  });
 });
 
 test("on a phone the jobs are a menu", async ({ page }) => {

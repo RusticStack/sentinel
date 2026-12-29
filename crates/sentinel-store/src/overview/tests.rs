@@ -824,6 +824,11 @@ fn days_are_written_once_and_medians_need_three_runs() {
         ..PUSH
     };
     w.finished(&lone, 70_000, 21);
+    let allowed = Made {
+        at: NOON - DAY_MS + 3 * HOUR,
+        ..PUSH
+    };
+    w.finished(&allowed, 1_010, 18);
     let pr = Made {
         at: NOON - DAY_MS,
         trigger: "pull_request",
@@ -858,9 +863,10 @@ fn days_are_written_once_and_medians_need_three_runs() {
         Day {
             day: today - 1,
             median_ms: Some(1_010),
-            passed: 3,
+            passed: 4,
             failed: 0
-        }
+        },
+        "an allowed failure is not a failure"
     );
     assert_eq!(
         row.pipeline, None,

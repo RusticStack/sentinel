@@ -21,6 +21,7 @@ test("a change has its sign in the text, and one that was not measured none", ()
   assert.equal(changeOf(2e9, 8e9), "+2.0 s (+25%)");
   assert.equal(changeOf(-2e9, 8e9), "−2.0 s (−25%)");
   assert.equal(changeOf(100, 8e9), "no change");
+  assert.equal(changeOf(-4e7, 3e9), "no change", "not −0.0 s");
   assert.equal(changeOf(undefined, 8e9), "—");
   assert.equal(changeOf(2e9, undefined), "+2.0 s");
   assert.equal(nanos(undefined), "—");
