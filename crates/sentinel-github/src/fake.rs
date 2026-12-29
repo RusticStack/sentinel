@@ -329,11 +329,6 @@ impl FakeGithub {
         self.lock().git.close(number);
     }
 
-    /// What each installation token that is still good may do, by token.
-    pub fn live_tokens(&self) -> HashMap<String, serde_json::Value> {
-        self.lock().installation_tokens.clone()
-    }
-
     /// Each manifest text a create page received, oldest first.
     pub fn manifests_posted(&self) -> Vec<String> {
         self.lock().posted.clone()
@@ -498,17 +493,6 @@ fn app_route(
                 })
                 .to_string(),
             )
-        }
-        // "Revokes the installation token you're using to authenticate as an installation and access this endpoint."
-        // (REST API, Apps, installations): 204, and 401 for a token that has ended.
-        ["installation", "token"] if method == "DELETE" => {
-            match authorization
-                .as_deref()
-                .and_then(|token| state.installation_tokens.remove(token))
-            {
-                Some(_) => (204, None, String::new()),
-                None => (401, None, r#"{"message":"Bad credentials"}"#.to_owned()),
-            }
         }
         ["installation", "repositories"] if get && authorization.is_some() => {
             let listed: Vec<serde_json::Value> = state

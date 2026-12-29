@@ -95,6 +95,7 @@ fn job(text: &str, outputs: Vec<(String, String, String)>) -> Job {
             outputs,
             checkouts: Vec::new(),
             reuse_fresh: false,
+            storage: Default::default(),
         },
         secret_bundle: sentinel_protocol::secrets::DeliveryBundle::empty(),
         images: Images::with_download(|_, _, _, _, _| Ok(false)),

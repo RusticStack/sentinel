@@ -208,7 +208,7 @@ async function Refused({ id, slug, name, admin }: { id: string; slug: string; na
   );
 }
 
-function SourceFacts({ source: { kind, remote, polling, hook_token_ms, allowed_refs, pipeline_path, write_refs, trust_pinned, revoked } }: { source: BoundSource }) {
+function SourceFacts({ source: { kind, remote, polling, hook_token_ms, allowed_refs, pipeline_path, trust_pinned, revoked } }: { source: BoundSource }) {
   return (
     <Facts>
       <Fact label="From">{kind === "github" ? "GitHub" : remote.startsWith("ssh:") ? "Git over SSH" : "Git over HTTPS"}</Fact>
@@ -229,7 +229,6 @@ function SourceFacts({ source: { kind, remote, polling, hook_token_ms, allowed_r
         </Fact>
       ) : null}
       <Fact label="May build">{refsSentence(allowed_refs)}</Fact>
-      {write_refs ? <Fact label="Jobs may write from">{write_refs.refs.length ? refsSentence(write_refs.refs) : "Nowhere"}</Fact> : null}
       <Fact label="Pipeline file" mono>
         {pipeline_path}
       </Fact>

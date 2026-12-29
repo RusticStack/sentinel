@@ -8,7 +8,6 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 
 pub struct App {
     id: u64,
@@ -107,21 +106,6 @@ pub struct Installation {
     pub pull_requests_write: bool,
     /// Workflows write: a commit may touch a file under `.github/workflows/`.
     pub workflows_write: bool,
-    /// Every permission its owner accepted, with its access.
-    pub granted: BTreeMap<String, String>,
-    /// The App's name in addresses and in its bot's login, as it is now.
-    pub app_slug: Option<String>,
-}
-
-impl Installation {
-    /// Whether it may do what this permission says.
-    pub fn grants(&self, permission: &str, access: &str) -> bool {
-        match self.granted.get(permission).map(String::as_str) {
-            Some("write") => matches!(access, "read" | "write"),
-            Some(granted) => granted == access,
-            None => false,
-        }
-    }
 }
 
 pub struct Token {
@@ -558,47 +542,6 @@ impl App {
         )
     }
 
-    /// A token for a job: this repository, these permissions, nothing else. GitHub ends it after an hour;
-    /// [`App::revoke`] ends it before.
-    #[allow(clippy::too_many_arguments)]
-    pub fn job_token(
-        &self,
-        installation: u64,
-        account: u64,
-        repo: u64,
-        remote: &str,
-        now_ms: i64,
-        permissions: &[(&str, &str)],
-    ) -> Result<Token> {
-        if permissions.is_empty() {
-            return Err(Error::Config("job token permissions"));
-        }
-        // GitHub refuses these too, but with an answer that a passing fault can give as well.
-        let installed = self.installation(installation, now_ms)?;
-        if permissions
-            .iter()
-            .any(|(name, access)| !installed.grants(name, access))
-        {
-            return Err(Error::Refused("the App lacks a permission"));
-        }
-        let installation = installed.id;
-        self.repository_token(installation, account, repo, remote, now_ms, permissions)
-    }
-
-    /// Ends an installation token. One that GitHub no longer knows has ended already.
-    pub fn revoke(&self, token: &str) -> Result<()> {
-        let reply = self.http.send_json(
-            "DELETE",
-            &format!("{}/installation/token", self.endpoint),
-            token,
-            None,
-        )?;
-        match reply.status {
-            204 | 401 => Ok(()),
-            _ => Err(reply.failure()),
-        }
-    }
-
     pub(crate) fn repository_token(
         &self,
         installation: u64,
@@ -741,7 +684,7 @@ fn parse_installation(v: &Value, app: u64, id: u64) -> Result<Installation> {
             v["permissions"]["contents"].as_str(),
             Some("read" | "write")
         ) && v["permissions"]["checks"].as_str() == Some("write"),
-        actions_read: matches!(v["permissions"]["actions"].as_str(), Some("read" | "write")),
+        actions_read: v["permissions"]["actions"].as_str() == Some("read"),
         registers_runners: if personal {
             v["permissions"]["administration"].as_str() == Some("write")
         } else {
@@ -750,16 +693,6 @@ fn parse_installation(v: &Value, app: u64, id: u64) -> Result<Installation> {
         contents_write: v["permissions"]["contents"].as_str() == Some("write"),
         pull_requests_write: v["permissions"]["pull_requests"].as_str() == Some("write"),
         workflows_write: v["permissions"]["workflows"].as_str() == Some("write"),
-        granted: v["permissions"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(name, access)| Some((name.clone(), access.as_str()?.to_owned())))
-            .collect(),
-        app_slug: v["app_slug"]
-            .as_str()
-            .filter(|slug| valid_slug(slug))
-            .map(str::to_owned),
     })
 }
 
@@ -832,8 +765,7 @@ mod tests {
         v["permissions"]["administration"] = json!("write");
         assert!(parse_installation(&v, 2, 4).unwrap().registers_runners);
         v["permissions"]["actions"] = json!("write");
-        // Write includes read, and an App whose jobs may start workflows has it.
-        assert!(parse_installation(&v, 2, 4).unwrap().actions_read);
+        assert!(!parse_installation(&v, 2, 4).unwrap().actions_read);
         v["permissions"].as_object_mut().unwrap().remove("actions");
         let without = parse_installation(&v, 2, 4).unwrap();
         assert!(!without.actions_read && without.registers_runners);

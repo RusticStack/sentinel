@@ -376,8 +376,6 @@ CREATE TABLE repos(
     created_ms INTEGER NOT NULL,
     -- As the newest webhook named it; NULL for a repository no webhook has spoken of.
     default_branch TEXT CHECK(default_branch IS NULL OR length(default_branch) BETWEEN 1 AND 512),
-    -- The ref patterns whose runs may have a GitHub token that writes, as a JSON array. NULL: the default branch and tags.
-    write_refs TEXT CHECK(write_refs IS NULL OR length(write_refs) <= 40000),
     -- The number of its newest run. It never falls, so a number names one run even after old ones are gone.
     last_run INTEGER NOT NULL DEFAULT 0,
     UNIQUE(tenant_id, name)
@@ -1018,8 +1016,6 @@ CREATE TABLE webhook_deliveries(
     author TEXT CHECK(author IS NULL OR length(author) BETWEEN 1 AND 128),
     -- The account the webhook names as its sender, so that a person linked to it finds the runs it made.
     sender_id INTEGER CHECK(sender_id IS NULL OR sender_id > 0),
-    -- The slug of the GitHub App whose bot is that account, where it is one.
-    sender_app TEXT CHECK(sender_app IS NULL OR length(sender_app) BETWEEN 1 AND 100),
     -- Why the delivery, or a pipeline it matched, did not run, in words for its author.
     detail TEXT CHECK(detail IS NULL OR length(detail) BETWEEN 1 AND 1024),
     CHECK((state = 0) = (settled_ms IS NULL)),
@@ -2102,18 +2098,6 @@ CREATE TABLE secret_idempotency(
     PRIMARY KEY(tenant_id,principal,route,key)
 ) WITHOUT ROWID;
 CREATE INDEX secret_idempotency_by_age ON secret_idempotency(created_ms);
-
--- The GitHub tokens of jobs that are still good. A row leaves when its token is revoked or has expired. It has no foreign
--- key to its attempt: a token outlives the row of an attempt that is deleted.
-CREATE TABLE job_tokens(
-    seq INTEGER PRIMARY KEY,
-    attempt_id BLOB NOT NULL CHECK(length(attempt_id) = 16),
-    tenant_id BLOB NOT NULL REFERENCES tenants(id),
-    app_id BLOB NOT NULL CHECK(length(app_id) = 16),
-    sealed BLOB NOT NULL CHECK(length(sealed) BETWEEN 1 AND 8192),
-    expires_ms INTEGER NOT NULL,
-    retry_ms INTEGER NOT NULL DEFAULT 0
-);
 
 CREATE TABLE secret_audit(
     seq INTEGER PRIMARY KEY,

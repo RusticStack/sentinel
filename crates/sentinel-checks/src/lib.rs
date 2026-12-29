@@ -3,12 +3,10 @@
 
 pub mod details;
 pub mod github;
-pub mod job_tokens;
 pub mod lane;
 pub mod members;
 pub mod reconcile;
 
-pub use job_tokens::JobTokens;
 pub use lane::{Batch, Config, Lane, Notice, Publish, Publisher};
 pub use members::Members;
 pub use reconcile::Reconcile;

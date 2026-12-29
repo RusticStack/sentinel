@@ -95,12 +95,6 @@ Deliveries are handled oldest first, eight at a time, at most two of one tenant 
 
 **Several pipelines.** Each [named pipeline](pipeline-schema.md#named-pipelines) that wants the event gets its own run. If some cannot run, the others do; the delivery is dispatched with the reason `pipelines_refused` and one failed check names those that were refused.
 
-### What a job does with its token
-
-GitHub sends a webhook for what a job does with its [GitHub token](pipeline-schema.md#github-token-permissions), as for a person's push. So that a job cannot start itself for ever, a push, tag or pull request made with a token of the repository's App starts no run **on a ref where jobs may write**: the reason is `own_token`, and no check is published. On every other ref it runs as usual, but that run gets no token that writes, so the chain ends there.
-
-With the default refs this means: a commit or tag that a job pushes to the default branch runs nothing, and a pull request that a job opens is tested. Publish from the job that makes the tag, not from a pipeline that waits for it. The rule goes by the App's bot account, so it holds for all tokens of the App and for nobody else's.
-
 ### Why did nothing run?
 
 A delivery is `dispatched`, `ignored` (understood, nothing to do) or `failed`. Its `detail` has the words for the author, such as the compile error with its line.
@@ -112,8 +106,6 @@ A delivery is `dispatched`, `ignored` (understood, nothing to do) or `failed`. I
 | `no_trigger` | No pipeline's `on:` names this event or branch |
 | `image_unresolved` | An image is not in its registry, or the registry did not answer for about a minute ([images](pipeline-schema.md#images)) |
 | `artifact_class_unknown` | The pipeline names an artifact class the deployment does not have |
-| `app_permission` | A job declares a permission the GitHub App does not have; the detail says how to [grant it](github-app.md#let-jobs-write) |
-| `own_token` | A job did this with its token ([loops](#what-a-job-does-with-its-token)) |
 | `fork_pr`, `merge_unavailable` | See [pull requests](#pull-requests) |
 | `duplicate`, `superseded` | This push, or a newer one that contains it, already ran |
 | `merge_group_duplicate`, `merge_group_merged`, `merge_group_destroyed` | The group already has a run, or is gone |

@@ -17,7 +17,7 @@ use sentinel_store::{
     Connection, Error as StoreError, Transaction,
     auth::{self as authz, Authority},
     forge_repos::{self, Seen},
-    intake, job_tokens, lookup, poll, sources,
+    intake, lookup, poll, sources,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -637,18 +637,12 @@ fn source_json(c: &Connection, repo: RepoId) -> Result<Value, StoreError> {
     };
     let hook_token = intake::token_issued(c, repo)?;
     let polling = poll::of_repo(c, repo)?;
-    let write_refs = job_tokens::write_refs(c, repo)?;
     Ok(json!({
         "bound": true,
         "kind": if meta.forge.is_some() { "github" } else { "git" },
         "remote": meta.binding.remote,
         "allowed_refs": meta.binding.allowed_refs,
         "pipeline_path": meta.binding.pipeline_path,
-        // Where a job's GitHub token may write. No other repository has one.
-        "write_refs": meta.forge.map(|_| json!({
-            "refs": write_refs.refs,
-            "chosen": write_refs.chosen,
-        })),
         "trust_pinned": !meta.binding.trust.is_empty(),
         "version": meta.version,
         "revoked": meta.revoked,
@@ -667,7 +661,7 @@ fn source_json(c: &Connection, repo: RepoId) -> Result<Value, StoreError> {
     }))
 }
 
-/// Tells `"polling": null`, which turns it off, and `"write_refs": null`, which is the default, from no word of it.
+/// Tells `"polling": null`, which turns it off, from no word of it.
 fn stated<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -692,8 +686,6 @@ struct ChangeBody {
     credential: Option<CredentialBody>,
     #[serde(default, deserialize_with = "stated")]
     polling: Option<Option<Polling>>,
-    #[serde(default, deserialize_with = "stated")]
-    write_refs: Option<Option<Vec<String>>>,
 }
 
 /// `PUT /tenants/{slug}/repos/{name}/source`: what is named changes, the rest stays.
@@ -728,9 +720,6 @@ fn change(state: &State, request: &mut Request, slug: &str, name: &str) -> Route
                 key.as_deref(),
                 now,
             )?;
-            if let Some(refs) = body.write_refs {
-                job_tokens::set_write_refs(tx, who.authority(), repo, refs.as_deref(), now)?;
-            }
             match body.polling {
                 None => {}
                 Some(Some(polling)) => configure(tx, who.authority(), repo, polling, now)?,

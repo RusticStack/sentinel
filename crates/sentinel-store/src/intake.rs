@@ -353,8 +353,6 @@ pub struct Said<'a> {
     pub author: Option<&'a str>,
     /// The sender's account number at the provider.
     pub sender: Option<u64>,
-    /// The slug of the App whose bot the sender is.
-    pub sender_app: Option<&'a str>,
     pub default_branch: Option<&'a str>,
 }
 
@@ -367,14 +365,13 @@ pub fn describe(
 ) -> Result<()> {
     if said.subject.is_some() || said.author.is_some() || said.sender.is_some() {
         tx.prepare_cached(
-            "UPDATE webhook_deliveries SET subject = ?2, author = ?3, sender_id = ?4, sender_app = ?5 WHERE id = ?1",
+            "UPDATE webhook_deliveries SET subject = ?2, author = ?3, sender_id = ?4 WHERE id = ?1",
         )?
         .execute(params![
             delivery.as_bytes(),
             said.subject,
             said.author,
-            said.sender.and_then(|id| i64::try_from(id).ok()),
-            said.sender_app
+            said.sender.and_then(|id| i64::try_from(id).ok())
         ])?;
     }
     if let Some(branch) = said.default_branch {
@@ -384,15 +381,6 @@ pub fn describe(
         .execute(params![repo.as_bytes(), branch])?;
     }
     Ok(())
-}
-
-/// The slug of the GitHub App whose bot caused the event.
-pub fn sender_app(conn: &Connection, delivery: DeliveryId) -> Result<Option<String>> {
-    Ok(conn
-        .prepare_cached("SELECT sender_app FROM webhook_deliveries WHERE id = ?1")?
-        .query_row([delivery.as_bytes()], |r| r.get(0))
-        .optional()?
-        .flatten())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
