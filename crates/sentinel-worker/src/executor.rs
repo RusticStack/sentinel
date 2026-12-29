@@ -699,6 +699,9 @@ pub struct Inner {
 
 /// How often a publication that waits for a new session looks whether its attempt still counts.
 const RESUME_CHECK: Duration = Duration::from_secs(1);
+/// What an interrupted publication waits while there is a session: it may be the one that is ending, and a publication may
+/// begin again only a few times.
+const RESUME_PAUSE: Duration = Duration::from_millis(250);
 
 const REFUSAL_NOTICE_EVERY: Duration = Duration::from_secs(30);
 
@@ -2359,6 +2362,7 @@ impl artifacts::Sink for Inner {
 
     fn resume(&self, attempt: AttemptId) -> bool {
         let mut state = self.state();
+        let mut waited = false;
         loop {
             // A lost lease cancels the attempt too, so this ends with it.
             if !state
@@ -2368,12 +2372,14 @@ impl artifacts::Sink for Inner {
             {
                 return false;
             }
-            if state.reporter.is_some() {
+            let linked = state.reporter.is_some();
+            if linked && waited {
                 return true;
             }
+            waited = true;
             (state, _) = self
                 .linked
-                .wait_timeout(state, RESUME_CHECK)
+                .wait_timeout(state, if linked { RESUME_PAUSE } else { RESUME_CHECK })
                 .unwrap_or_else(|p| p.into_inner());
         }
     }

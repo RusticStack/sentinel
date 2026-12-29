@@ -558,7 +558,7 @@ pub const ARTIFACT_MODE_BITS: u32 = 0o777;
 pub enum ArtifactCode {
     Stored,
     NotDeclared,
-    /// The worker's own word, never sent: the session ended before the controller had answered.
+    /// The worker's own word, never sent: the connection ended before the controller had answered.
     Interrupted,
     Invalid,
     TooLarge,
@@ -4556,7 +4556,8 @@ impl BulkLink {
         self.remote.router.fail(Some(&self.tx));
         self.remote.handoffs.fail(Some(&self.tx));
         for (attempt, name) in self.remote.stranded(&self.tx) {
-            executor.artifact_verdict(attempt, &name, ArtifactCode::Store);
+            // Nobody refused it: begun again, it takes the connection that is left or the next session.
+            executor.artifact_verdict(attempt, &name, ArtifactCode::Interrupted);
         }
         executor.bulk_detached();
         outcome

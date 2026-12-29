@@ -27,13 +27,13 @@ pub trait Sink: Send + Sync {
     fn end(&self, attempt: AttemptId, name: &str) -> ArtifactCode;
     fn absent(&self, attempt: AttemptId, name: &str, reason: u8) -> ArtifactCode;
     fn settle(&self, attempt: AttemptId, name: &str) -> ArtifactCode;
-    /// After [`ArtifactCode::Interrupted`]: waits for the next session. False once the attempt is over.
+    /// After [`ArtifactCode::Interrupted`]: waits until a session can take the artifact again. False once the attempt is over.
     fn resume(&self, _attempt: AttemptId) -> bool {
         false
     }
 }
 
-/// How often one artifact is begun again after its session ended. A link that never lasts for a whole upload must not keep
+/// How often one artifact is begun again after its connection ended. A link that never lasts for a whole upload must not keep
 /// the attempt for ever.
 const MAX_RESUMES: usize = 5;
 

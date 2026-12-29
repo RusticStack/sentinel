@@ -1756,7 +1756,7 @@ impl Drop for StopOnDrop<'_> {
 }
 
 #[test]
-fn an_artifact_ends_with_its_bulk_connection_and_the_session_goes_on() {
+fn an_artifact_is_interrupted_with_its_bulk_connection_and_the_session_goes_on() {
     let d = deployment();
     d.objects.set_deployment(limits(8));
     let (worker, identity) = (WorkerId::new(), Identity::generate("w").unwrap());
@@ -1806,8 +1806,8 @@ fn an_artifact_ends_with_its_bulk_connection_and_the_session_goes_on() {
         assert!(bulk.join().unwrap().is_err());
         assert_eq!(
             verdicts_of(&recorder, "dist"),
-            [session::ArtifactCode::Store],
-            "the artifact failed with its connection, not at a reply timeout"
+            [session::ArtifactCode::Interrupted],
+            "the worker learns at once that it has to begin the artifact again"
         );
         assert!(reporter.artifact_data(attempt, 1, b"5678").is_err());
         publish_cov(&recorder, &reporter, attempt);
