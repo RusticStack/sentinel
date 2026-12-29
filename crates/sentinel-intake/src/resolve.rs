@@ -722,31 +722,42 @@ impl Resolver {
         patient: bool,
     ) -> Result<Result<Pinned, Outcome>, StoreError> {
         let mut wanted: Vec<Wanted> = Vec::new();
-        // For each pipeline, the jobs whose image is asked for, by position in `wanted`.
-        let mut asked: Vec<Vec<(usize, usize)>> = Vec::with_capacity(specs.len());
+        // For each pipeline, the images asked for: the job, its service if it is one's, and the position in `wanted`.
+        let mut asked: Vec<Vec<(usize, Option<usize>, usize)>> = Vec::with_capacity(specs.len());
         for spec in &specs {
             let mut jobs = Vec::new();
-            for (index, (job, image)) in spec.pipeline.jobs.iter().zip(&spec.images).enumerate() {
-                if image.is_pinned() {
+            for (index, job) in spec.pipeline.jobs.iter().enumerate() {
+                let services = spec.services[index].iter().enumerate();
+                let open: Vec<_> = std::iter::once((None, &spec.images[index]))
+                    .chain(services.map(|(at, image)| (Some(at), image)))
+                    .filter(|(_, image)| !image.is_pinned())
+                    .collect();
+                if open.is_empty() {
                     continue;
                 }
                 let auth = match &job.spec.registry_auth {
                     Some(name) => self.registry_auth(repo, &job.name, name, delivery)?,
                     None => None,
                 };
-                let same = wanted
-                    .iter()
-                    .position(|known| known.image == *image && known.auth == auth);
-                jobs.push((
-                    index,
-                    same.unwrap_or_else(|| {
-                        wanted.push(Wanted {
-                            image: image.clone(),
-                            auth,
-                        });
-                        wanted.len() - 1
-                    }),
-                ));
+                for (service, image) in open {
+                    let same = wanted
+                        .iter()
+                        .position(|known| known.image == *image && known.auth == auth);
+                    jobs.push((
+                        index,
+                        service,
+                        same.unwrap_or_else(|| {
+                            wanted.push(Wanted {
+                                image: image.clone(),
+                                auth: auth.clone(),
+                            });
+                            wanted.len() - 1
+                        }),
+                    ));
+                }
+                if let Some(mut auth) = auth {
+                    sentinel_auth::secret::wipe(&mut auth);
+                }
             }
             asked.push(jobs);
         }
@@ -768,14 +779,20 @@ impl Resolver {
         };
         for (mut spec, jobs) in specs.drain(..).zip(asked) {
             let mut refusal = None;
-            for (job, answer) in jobs {
+            for (job, service, answer) in jobs {
                 match &answers[answer] {
-                    Ok(digest) => spec.images[job]
-                        .pin(digest)
-                        .map_err(|_| StoreError::InvalidInput("image digest"))?,
+                    Ok(digest) => match service {
+                        Some(service) => &mut spec.services[job][service],
+                        None => &mut spec.images[job],
+                    }
+                    .pin(digest)
+                    .map_err(|_| StoreError::InvalidInput("image digest"))?,
                     Err(images::Error::Refused(why) | images::Error::Unavailable(why)) => {
                         let job = &spec.pipeline.jobs[job];
-                        refusal = Some(format!("jobs.{}.image: {why}", job.name));
+                        let of = service.map_or_default(|service| {
+                            format!(".services.{}", job.spec.services[service].name)
+                        });
+                        refusal = Some(format!("jobs.{}{of}.image: {why}", job.name));
                         break;
                     }
                 }

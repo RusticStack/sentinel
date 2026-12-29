@@ -314,6 +314,7 @@ pub(super) fn attempt_steps(state: &State, request: &crate::http::Request, attem
         ("checkout_materialize", summary.checkout_materialize_ns),
         ("image_pull", summary.image_pull_ns),
         ("container_start", summary.container_start_ns),
+        ("services", summary.services_ns),
         ("steps", summary.steps_ns),
         ("finalize", summary.finalize_ns),
         ("settle", summary.settle_ns),

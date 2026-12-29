@@ -1000,6 +1000,58 @@ impl Fetch for Text {
 }
 
 #[test]
+fn a_services_tag_is_resolved_with_the_jobs_and_one_that_does_not_exist_is_named() {
+    prerequisites();
+    let f = fixture();
+    let digest = format!("sha256:{}", "d".repeat(64));
+    let resolver = Resolver::new(
+        Arc::clone(&f.store),
+        Some(Arc::clone(&f.key)),
+        sentinel_github::apps::Apps::default(),
+        Arc::new(Text(
+            "schema: 1\non: [push]\njobs:\n  build:\n    image: busybox\n    services: {db: {image: 'postgres:17'}}\n    steps: [{ id: s, run: 'true' }]\n",
+        )),
+        Arc::new(sentinel_intake::GitLister),
+        f.dir.path().join("work-services"),
+        Config::default(),
+    )
+    .unwrap()
+    .with_images(Arc::new(sentinel_intake::Images::of_origin(&f.registry.origin)));
+    let resolve = |id: &str, from: usize| {
+        let accepted = f.accept_push(id, REF, &f.commits[from], &f.commits[from + 1]);
+        let _ = f.validate(accepted);
+        let delivery = f.store.read(move |c| intake::get(c, accepted)).unwrap();
+        resolver.resolve(&delivery, UnixMillis::now()).unwrap()
+    };
+    f.registry.tag("library/busybox:latest", &digest);
+    let Outcome::Failed {
+        reason: "image_unresolved",
+        detail: Some(detail),
+    } = resolve("absent", 0)
+    else {
+        panic!("a run whose service has no image");
+    };
+    assert_eq!(
+        detail,
+        "jobs.build.services.db.image: registry-1.docker.io has no tag `17` of it"
+    );
+
+    f.registry.tag("library/postgres:17", &digest);
+    let Outcome::Dispatched { run, refused: None } = resolve("there", 1) else {
+        panic!("the service's image is there now");
+    };
+    assert_eq!(f.spec_of(run).services[0][0].digest, Some(digest.clone()));
+    let tenant = f.tenant;
+    let images = f
+        .store
+        .read(move |c| sentinel_store::runs::images(c, tenant, run))
+        .unwrap();
+    assert_eq!(images.len(), 2);
+    assert_eq!(images[1].service.as_deref(), Some("db"));
+    assert_eq!(images[1].digest, Some(digest));
+}
+
+#[test]
 fn a_private_image_is_resolved_with_the_job_s_credential_for_an_authenticated_event_only() {
     prerequisites();
     let f = fixture();

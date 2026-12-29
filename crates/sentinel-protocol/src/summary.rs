@@ -121,6 +121,8 @@ pub struct AttemptSummary {
     pub image_pull_ns: Option<u64>,
     pub image_present: Option<bool>,
     pub container_start_ns: Option<u64>,
+    /// How long the prepared job still waited for its services; absent for a job without any.
+    pub services_ns: Option<u64>,
     pub steps_ns: Option<u64>,
     /// From the last step to the verdict.
     pub finalize_ns: Option<u64>,
@@ -274,6 +276,7 @@ mod tests {
             image_pull_ns: None,
             image_present: Some(true),
             container_start_ns: Some(3),
+            services_ns: Some(6),
             steps_ns: Some(4),
             finalize_ns: Some(5),
             settle_ns: Some(6),

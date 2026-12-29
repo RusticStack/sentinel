@@ -198,6 +198,13 @@ fn substitute(name: &str, mut job: Job, cell: &Cell) -> Result<Job, CompileError
     for (key, value) in &mut job.env {
         *value = render_text(&at(&format!("env.{key}")), value, cell)?;
     }
+    for service in &mut job.services {
+        let at = |field: &str| at(&format!("services.{}.{field}", service.name));
+        service.image = render_text(&at("image"), &service.image, cell)?;
+        for (key, value) in &mut service.env {
+            *value = render_text(&at(&format!("env.{key}")), value, cell)?;
+        }
+    }
     let lookup = |axis: &str| cell.iter().find(|(n, _)| n == axis).map(|(_, v)| v.clone());
     if job.condition.is_some() {
         let path = at("if");
@@ -262,7 +269,7 @@ fn refuse_elsewhere(name: &str, job: &Job) -> Result<(), CompileError> {
             Some(axis) => Err(CompileError::Matrix {
                 path,
                 message: format!(
-                    "`matrix.{axis}` reaches a job's image, env, run, if and cache keys; it cannot be used here"
+                    "`matrix.{axis}` reaches a job's image, env, run, if and cache keys and a service's image and env; it cannot be used here"
                 ),
             }),
         }
@@ -318,6 +325,11 @@ fn refuse_elsewhere(name: &str, job: &Job) -> Result<(), CompileError> {
         }
         if let Some(workdir) = &finalize.workdir {
             refuse(at("finalize.workdir"), workdir)?;
+        }
+    }
+    for service in &job.services {
+        if let Some(ready) = &service.ready {
+            refuse(at(&format!("services.{}.ready", service.name)), ready)?;
         }
     }
     if let Some(reuse) = &job.reuse {

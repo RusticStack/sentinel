@@ -151,7 +151,10 @@ pub struct RunSpec {
     /// The values this run was given, ascending by name: the declarations' defaults plus whatever a
     /// manual dispatch supplied. They are not part of the digest or of any check identity.
     pub inputs: Vec<(String, InputValue)>,
+    /// Each job's image, in job order.
     pub images: Vec<ImageRef>,
+    /// The images of each job's services, in the order it declares them.
+    pub services: Vec<Vec<ImageRef>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,10 +171,18 @@ pub const SPEC_FORMAT: u8 = 1;
 impl RunSpec {
     pub fn new(source: PinnedSource, pipeline: CompiledPipeline) -> Result<Self, SpecError> {
         let mut images = Vec::with_capacity(pipeline.jobs.len());
+        let mut services = Vec::with_capacity(pipeline.jobs.len());
         for (i, job) in pipeline.jobs.iter().enumerate() {
-            images.push(
-                ImageRef::parse(&job.spec.image)
-                    .map_err(|error| SpecError::Image { job: i, error })?,
+            let parse = |image: &str| {
+                ImageRef::parse(image).map_err(|error| SpecError::Image { job: i, error })
+            };
+            images.push(parse(&job.spec.image)?);
+            services.push(
+                job.spec
+                    .services
+                    .iter()
+                    .map(|service| parse(&service.image))
+                    .collect::<Result<_, _>>()?,
             );
         }
         Ok(Self {
@@ -179,6 +190,7 @@ impl RunSpec {
             pipeline,
             inputs: Vec::new(),
             images,
+            services,
         })
     }
 

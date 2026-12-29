@@ -1,0 +1,19 @@
+schema: 1
+on: [push]
+jobs:
+  test:
+    image: rust:1-bookworm
+    matrix: {postgres: ["16", "17"]}
+    resources: {cpu: 4, memory: 8GiB}
+    env: {DATABASE_URL: "postgres://postgres:example@postgres/app"}
+    services:
+      postgres:
+        image: "postgres:${{ matrix.postgres }}"
+        env: {POSTGRES_PASSWORD: example, POSTGRES_DB: app}
+        ready: pg_isready -h localhost -U postgres
+      redis:
+        image: redis:7-alpine
+        ready: redis-cli ping
+        timeout: 30s
+    steps:
+      - {id: test, run: cargo test}

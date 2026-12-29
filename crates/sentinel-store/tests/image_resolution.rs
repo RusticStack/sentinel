@@ -213,4 +213,13 @@ fn pinned_images_is_the_only_digest_source_and_never_resolves_a_tag() {
         runs::pinned_images(&spec(&format!("ghcr.io/o/i@{DIGEST}"))).unwrap(),
         [(DIGEST.to_owned(), "linux/amd64".to_owned())]
     );
+    let beside = |image: &str| {
+        let yaml = format!(
+            "schema: 1\non: [push]\njobs:\n  build:\n    image: x@{DIGEST}\n    services: {{db: {{image: {image}}}}}\n    steps: [{{id: make, run: make}}]\n"
+        );
+        let source = PinnedSource::new("https://github.com/o/r.git", SHA, Some("main")).unwrap();
+        runs::pinned_images(&RunSpec::new(source, compile_str(&yaml).unwrap()).unwrap())
+    };
+    assert!(matches!(beside("redis:7"), Err(Error::Unresolved)));
+    assert_eq!(beside(&format!("redis@{DIGEST}")).unwrap().len(), 1);
 }

@@ -422,6 +422,7 @@ pub(super) fn attempt_failure(
             "checkout": summary.checkout_ns,
             "image_pull": summary.image_pull_ns,
             "container_start": summary.container_start_ns,
+            "services": summary.services_ns,
             "steps": summary.steps_ns,
             "finalize": summary.finalize_ns,
         },

@@ -703,6 +703,7 @@ pub(crate) fn route(
                     .iter()
                     .map(|image| json!({
                         "job": image.job,
+                        "service": image.service,
                         "image": image.image,
                         "digest": image.digest,
                         "platform": image.platform,

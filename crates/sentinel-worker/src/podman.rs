@@ -18,6 +18,8 @@ use crate::{Error, Result, process};
 pub const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 pub const CONTAINER_START_TIMEOUT: Duration = Duration::from_secs(60);
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Podman ends the containers of a pod one after the other.
+const POD_REMOVE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_PIDS_LIMIT: u32 = 4096;
 pub const KEEPALIVE_SLACK_SECS: u64 = 5 * 60;
 pub const KEEPALIVE_MAX_SECS: u64 = 24 * 60 * 60 + KEEPALIVE_SLACK_SECS;
@@ -25,6 +27,38 @@ pub const WORKSPACE_MOUNT: &str = "/workspace";
 pub const LABEL_WORKER: &str = "io.sentinel.worker";
 pub const LABEL_ATTEMPT: &str = "io.sentinel.attempt";
 const NAME_PREFIX: &str = "sentinel-";
+
+/// The pod of an attempt with services ([`crate::services`]), and the containers in it beside the job's.
+pub(crate) fn pod_name(attempt: AttemptId) -> String {
+    format!("{NAME_PREFIX}{attempt}{POD_SUFFIX}")
+}
+const POD_SUFFIX: &str = "-pod";
+
+pub(crate) fn infra_name(attempt: AttemptId) -> String {
+    format!("{NAME_PREFIX}{attempt}-net")
+}
+
+pub(crate) fn service_name(attempt: AttemptId, index: usize) -> String {
+    format!("{NAME_PREFIX}{attempt}-service{index}")
+}
+
+/// The attempt whose pod the container or pod of this name belongs to.
+fn pod_attempt(name: &str) -> Option<AttemptId> {
+    let (attempt, part) = name.strip_prefix(NAME_PREFIX)?.rsplit_once('-')?;
+    (matches!(part, "pod" | "net") || part.starts_with("service"))
+        .then(|| attempt.parse().ok())
+        .flatten()
+}
+
+/// What recovery finds the containers of a worker by.
+pub(crate) fn labels(worker: WorkerId, attempt: AttemptId) -> [String; 4] {
+    [
+        "--label".to_owned(),
+        format!("{LABEL_WORKER}={worker}"),
+        "--label".to_owned(),
+        format!("{LABEL_ATTEMPT}={attempt}"),
+    ]
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Runtime {
@@ -496,7 +530,7 @@ pub enum Network {
 }
 
 impl Network {
-    fn argument(self) -> &'static str {
+    pub(crate) fn argument(self) -> &'static str {
         match self {
             Network::None => "none",
             Network::Egress => "pasta:--no-map-gw",
@@ -514,11 +548,23 @@ pub struct Limits {
 }
 
 impl Limits {
-    fn keepalive_secs(&self) -> u64 {
+    pub(crate) fn keepalive_secs(&self) -> u64 {
         match self.lifetime_secs {
             0 => KEEPALIVE_MAX_SECS,
             secs => secs,
         }
+    }
+
+    /// CPU and memory, as `podman create` and `podman pod create` take them. There is no swap.
+    pub(crate) fn cgroup_arguments(&self) -> [String; 6] {
+        [
+            "--cpus".to_owned(),
+            format!("{}.{:03}", self.cpu_millis / 1000, self.cpu_millis % 1000),
+            "--memory".to_owned(),
+            format!("{}b", self.memory_bytes),
+            "--memory-swap".to_owned(),
+            format!("{}b", self.memory_bytes),
+        ]
     }
 }
 
@@ -600,7 +646,7 @@ pub struct Mount {
 }
 
 impl Mount {
-    fn volume(&self) -> String {
+    pub(crate) fn volume(&self) -> String {
         let (host, container) = (self.host.display(), &self.container);
         if let Some(overlay) = &self.overlay {
             return format!("{}:{container}:rw", shown(overlay).display());
@@ -677,7 +723,10 @@ pub enum Terminated {
     Gone,
 }
 
-fn inspect_named(name: &str, store: &Store) -> Result<(Option<i32>, Option<std::path::PathBuf>)> {
+pub(crate) fn inspect_named(
+    name: &str,
+    store: &Store,
+) -> Result<(Option<i32>, Option<std::path::PathBuf>)> {
     let mut inspect = podman_in(store);
     inspect.args([
         "inspect",
@@ -876,10 +925,12 @@ impl Container {
             mounts,
             store,
             network,
+            None,
             &std::sync::atomic::AtomicBool::new(false),
         )
     }
 
+    /// In `pod`, the container has that pod's network instead of one of its own.
     #[allow(clippy::too_many_arguments)]
     pub fn start_canceled(
         worker: WorkerId,
@@ -890,6 +941,7 @@ impl Container {
         mounts: &[Mount],
         store: &Store,
         network: Network,
+        pod: Option<&str>,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Container> {
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
@@ -898,23 +950,14 @@ impl Container {
         let name = format!("{NAME_PREFIX}{attempt}");
         let mut cmd = podman_in(store);
         cmd.args(["create", "--name", &name])
-            .arg("--label")
-            .arg(format!("{LABEL_WORKER}={worker}"))
-            .arg("--label")
-            .arg(format!("{LABEL_ATTEMPT}={attempt}"))
-            .arg("--cpus")
-            .arg(format!(
-                "{}.{:03}",
-                limits.cpu_millis / 1000,
-                limits.cpu_millis % 1000
-            ))
-            .arg("--memory")
-            .arg(format!("{}b", limits.memory_bytes))
-            .arg("--memory-swap")
-            .arg(format!("{}b", limits.memory_bytes))
+            .args(labels(worker, attempt))
+            .args(limits.cgroup_arguments())
             .arg("--pids-limit")
             .arg(limits.pids.to_string())
-            .args(["--network", network.argument()])
+            .args(match pod {
+                Some(pod) => ["--pod", pod],
+                None => ["--network", network.argument()],
+            })
             .args(["--hostname", HOST_NAME, "--no-hosts"])
             .args([
                 "--read-only",
@@ -1290,9 +1333,13 @@ pub fn owned(worker: WorkerId) -> Result<Vec<(AttemptId, String)>> {
         .collect())
 }
 
-/// The attempt a job container is named for; a runner's container is named for its lease and has none.
+/// The attempt a container of a job is named for, a service's too; a runner's container is named for its lease and has
+/// none.
 pub fn attempt_of(name: &str) -> Option<AttemptId> {
-    name.strip_prefix(NAME_PREFIX)?.parse().ok()
+    match name.strip_prefix(NAME_PREFIX)?.parse() {
+        Ok(attempt) => Some(attempt),
+        Err(_) => pod_attempt(name),
+    }
 }
 
 /// Every container this worker created in `store`, running or not, by name. The name says whose it is, and
@@ -1318,8 +1365,47 @@ pub fn names_in(worker: WorkerId, store: &Store) -> Result<Vec<String>> {
         .collect())
 }
 
-/// Removes a container by name. One that is gone when asked is the outcome wanted, whoever removed it.
+/// The pods this worker created in `store`, by name: one that was cut off while it was made may hold no container that
+/// [`names_in`] knows.
+pub fn pods_in(worker: WorkerId, store: &Store) -> Result<Vec<String>> {
+    let mut cmd = podman_in(store);
+    cmd.args(["pod", "ps", "--filter"])
+        .arg(format!("label={LABEL_WORKER}={worker}"))
+        .args(["--format", "{{.Name}}"]);
+    let output = process::run(cmd, deadline(Duration::from_secs(30)), "podman pod ps")?;
+    if !output.success() {
+        return Err(Error::Runtime(format!(
+            "podman pod ps: {}",
+            output.stderr_excerpt()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Removes a pod with every container in it. One that is gone when asked is the outcome wanted.
+pub fn remove_pod(name: &str, store: &Store) -> Result<()> {
+    let mut cmd = podman_in(store);
+    cmd.args(["pod", "rm", "-f", "--time=0", "--ignore", "--", name]);
+    let output = process::run(cmd, deadline(POD_REMOVE_TIMEOUT), "podman pod rm")?;
+    if output.success() {
+        Ok(())
+    } else {
+        Err(Error::Runtime(format!(
+            "pod remove: {}",
+            output.stderr_excerpt()
+        )))
+    }
+}
+
+/// Removes a container by name. One that is gone when asked is the outcome wanted, whoever removed it. A service's goes
+/// with its whole pod: Podman does not let the one that holds the network go before the others.
 pub fn remove_named(name: &str, store: &Store) -> Result<()> {
+    if let Some(attempt) = pod_attempt(name) {
+        return remove_pod(&pod_name(attempt), store);
+    }
     let container = Container {
         name: name.to_owned(),
         attempt: AttemptId::new(),
@@ -1368,6 +1454,22 @@ mod tests {
         assert!(registry_check_needed(false, &Store::Shared));
         assert!(registry_check_needed(true, &private));
         assert!(registry_check_needed(false, &private));
+    }
+
+    #[test]
+    fn every_container_of_a_pod_names_its_attempt() {
+        let attempt = AttemptId::new();
+        for name in [
+            format!("sentinel-{attempt}"),
+            pod_name(attempt),
+            infra_name(attempt),
+            service_name(attempt, 0),
+            service_name(attempt, 12),
+        ] {
+            assert_eq!(attempt_of(&name), Some(attempt), "{name}");
+        }
+        assert_eq!(pod_attempt(&format!("sentinel-{attempt}")), None);
+        assert_eq!(attempt_of("sentinel-runner-0011"), None);
     }
 
     #[test]

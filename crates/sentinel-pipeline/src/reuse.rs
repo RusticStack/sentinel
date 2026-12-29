@@ -165,6 +165,7 @@ mod tests {
             finalize: None,
             history: crate::schema::History::Shallow,
             checkouts: Vec::new(),
+            services: Vec::new(),
             reuse: Some(Reuse {
                 inputs: vec!["Cargo.lock".into()],
                 paths: vec!["target".into()],

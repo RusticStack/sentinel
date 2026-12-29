@@ -141,7 +141,7 @@ export interface Sync {
   next: string | null;
 }
 
-export type Phase = "checkout" | "checkout_fetch" | "checkout_materialize" | "image_pull" | "container_start" | "steps" | "finalize";
+export type Phase = "checkout" | "checkout_fetch" | "checkout_materialize" | "image_pull" | "container_start" | "services" | "steps" | "finalize";
 
 export interface Percentiles {
   count: number;

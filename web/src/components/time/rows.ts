@@ -45,7 +45,7 @@ export function barOf(job: Job, since: number): Bar {
   return { name: job.name, look: lookOf(job.state), ready: at(queued_ms), start: at(leased_ms), work: at(running_ms), wrap: at(finalizing_ms), end: at(terminal_ms) };
 }
 
-const PARTS: Record<string, string> = { checkout: "checkout", image_pull: "image", container_start: "container" };
+const PARTS: Record<string, string> = { checkout: "checkout", image_pull: "image", container_start: "container", services: "services" };
 /** Shorter than this the end of a job is not worth a row. */
 const WRAP_MS = 100;
 
