@@ -4633,7 +4633,7 @@ fn raw_request(
             Err(_) => break,
         }
     }
-    let text = String::from_utf8_lossy(&answer).into_owned();
+    let text = String::from_utf8_lossy_owned(answer);
     let status = text
         .split_whitespace()
         .nth(1)
