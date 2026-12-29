@@ -14,7 +14,7 @@ export const metadata: Metadata = { title: "Registration" };
 export default function RegistrationPage() {
   return (
     <PlatformPage section="registration" title="Registration" facts="Who gets in, and what they may set up by themselves." skeleton={<TableSkeleton label="Reading the registration policy" rows={6} columns={2} />}>
-      {Policy()}
+      {() => Policy()}
     </PlatformPage>
   );
 }

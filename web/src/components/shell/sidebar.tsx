@@ -1,5 +1,5 @@
 import type { Route } from "next";
-import { type ReactNode, Suspense } from "react";
+import type { ReactNode } from "react";
 import { Soon } from "@/server/soon";
 import type { Tenant } from "@/api/types";
 import { ActivityIcon, HistoryIcon, LayoutDashboardIcon, ListEndIcon, SettingsIcon, ServerIcon, ShieldIcon } from "@/components/ui/icons";
@@ -21,16 +21,14 @@ export interface Reader {
   mac: boolean;
 }
 
-function Place({ href, label, covers, icon, count }: { href: string; label: string; covers?: string; icon: ReactNode; count?: "stuck" | "offline" }) {
+function Place({ href, label, covers, icon, count }: { href: string; label: string; covers?: string; icon: ReactNode; count?: { of: "stuck" | "offline"; read: Promise<unknown> } }) {
   return (
     <li>
       <PlaceLink href={href} tip={label} covers={covers}>
         {icon}
         <span className={WORDS}>{label}</span>
         {count ? (
-          <Suspense fallback={null}>
-            <Count of={count} />
-          </Suspense>
+          <Soon fallback={null}>{() => count.read.then(() => <Count of={count.of} />)}</Soon>
         ) : null}
       </PlaceLink>
     </li>
@@ -56,10 +54,10 @@ export function Sidebar({ first, reader: { name, email, github, platform, tenant
           <Place href="/" label="Overview" icon={<LayoutDashboardIcon />} />
           <Place href="/runs" label="Runs" icon={<ActivityIcon />} />
         </ul>
-        <Soon fallback={<RepositoriesSoon />}>{first.then(() => <Repositories />)}</Soon>
+        <Soon fallback={<RepositoriesSoon />}>{() => first.then(() => <Repositories />)}</Soon>
         <Group title="Manage">
-          <Place href="/queue" label="Queue" icon={<ListEndIcon />} count="stuck" />
-          <Place href="/workers" label="Workers" icon={<ServerIcon />} count="offline" />
+          <Place href="/queue" label="Queue" icon={<ListEndIcon />} count={{ of: "stuck", read: first }} />
+          <Place href="/workers" label="Workers" icon={<ServerIcon />} count={{ of: "offline", read: first }} />
           <Place href="/history" label="History" icon={<HistoryIcon />} />
           <Place href={settings} covers="/organizations" label="Settings" icon={<SettingsIcon />} />
           {platform ? <Place href="/platform" label="Platform" icon={<ShieldIcon />} /> : null}

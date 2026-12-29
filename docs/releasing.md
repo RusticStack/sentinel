@@ -9,7 +9,6 @@ For whoever builds a release, and for whoever wants to check one. There has been
 | `sentinel-VERSION-ARCH-linux-server.tar.gz` | the controller, which [installs itself](deployment.md#install-the-controller); in `web/` the web interface with the Node that runs it; its service files and examples; and in `workers/` the worker packages it hands to machines that join |
 | `sentinel-VERSION-ARCH-linux-worker.tar.gz` | the worker, the static first process of its sandboxes and its service file; on x86_64 also `microvm/` |
 | `sentinel-VERSION-ARCH-linux-cli.tar.gz` | the command line alone |
-| `sentinel-agent-VERSION-ARCH-linux-musl.tar.gz` | the static first process of every sandbox |
 | `sentinel-VERSION-x86_64-windows-cli.zip` | the command line for Windows |
 | `SHA256SUMS`, `release-manifest.json` | the digests, for people and for programs |
 
@@ -67,7 +66,10 @@ sudo sentinel-worker upgrade                   # then on each worker
 
 Two builds may have the same version; the installer tells them apart by their content. Nothing of the configuration, the accounts or the data is touched, and [a build that does not come up is taken back](upgrades.md).
 
-**A changed schema.** Before the first release, a commit may change the baseline of the database instead of adding a migration. The upgrade then refuses with `made by a development build whose schema 1 is not the one this build has`, and the old build goes on with all its data. So once an installation holds data that has to stay, schema changes are [appended as migrations](compatibility.md#rules).
+**A changed schema.** Before the first release, a commit may change the baseline of the database instead of adding a migration. The upgrade then refuses with `made by a development build whose schema 1 is not the one this build has`, and the old build goes on with all its data. So once an installation holds data that has to stay, schema changes are [appended as migrations](compatibility.md#rules), and the schema is frozen in one commit, as after each migration that ships:
+
+1. `cargo nextest run --all-features -p sentinel-store --no-capture no_migration_that_made` prints the hashes: put them into `FROZEN` in `sentinel-store/src/schema.rs`.
+2. `cargo nextest run --all-features -p sentinel-store --run-ignored only write_a_filled_database` writes `tests/filled/001.sql`. Commit it, and never write it again.
 
 ## Qualify a release
 

@@ -19,6 +19,7 @@ sentinel-store = { path = "../sentinel-store" }
 aws-lc-rs.workspace = true
 base64.workspace = true
 serde_json.workspace = true
+time = { workspace = true, features = ["parsing"] }
 ureq.workspace = true
 
 [dev-dependencies]

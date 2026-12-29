@@ -788,3 +788,30 @@ fn an_account_sees_its_live_sessions_and_a_session_of_one_organization_only_thos
         .unwrap();
     assert!(plan[0].contains("sessions_by_user"), "{plan:?}");
 }
+
+/// Moves with every commit another connection made to the file.
+fn commits_seen(file: &rusqlite::Connection) -> i64 {
+    file.pragma_query_value(None, "data_version", |r| r.get(0))
+        .unwrap()
+}
+
+// A commit waits for the disk, which whoever asked can measure from outside.
+#[test]
+fn a_refused_sign_in_waits_for_the_disk_whether_or_not_there_is_such_an_account() {
+    let (dir, store) = store();
+    local_auth::bootstrap(&store, "root", "Root", PASSWORD, at(0)).unwrap();
+    let file = rusqlite::Connection::open(dir.path().join("metadata.sqlite")).unwrap();
+    let policy = Policy {
+        max_failures: 3,
+        lockout_ms: 60_000,
+        ..Policy::default()
+    };
+    // More of each than the audit trail keeps in one window; "root" is locked from its fourth on.
+    for name in ["nobody", "nobody@example.com", "root"] {
+        for attempt in 0..9 {
+            let before = commits_seen(&file);
+            local_auth::login(&store, name, OTHER, policy, at(attempt)).unwrap();
+            assert_ne!(commits_seen(&file), before, "{name}, attempt {attempt}");
+        }
+    }
+}

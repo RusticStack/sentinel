@@ -19,18 +19,62 @@ use sentinel_protocol::agent::{HOST_NAME, HOSTS, container_args};
 
 use crate::{
     Error, Result, process,
+    silence::Silence,
     step_agent::{self, End, Step, StepAgent},
     step_files::StepFiles,
 };
 
 pub const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// A pull ends when its registry has sent nothing for this long.
+pub const PULL_SILENCE: Duration = Duration::from_secs(60);
 pub const CONTAINER_START_TIMEOUT: Duration = Duration::from_secs(60);
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// For a removal nobody waits for, and for one that decides whether the job's processes are gone: on a busy machine Podman
+/// can queue behind its own lock for longer than [`STOP_TIMEOUT`], and one cut off each time would never finish.
+pub const PATIENT_REMOVE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_PIDS_LIMIT: u32 = 4096;
 pub const WORKSPACE_MOUNT: &str = "/workspace";
 pub const LABEL_WORKER: &str = "io.sentinel.worker";
 pub const LABEL_ATTEMPT: &str = "io.sentinel.attempt";
 const NAME_PREFIX: &str = "sentinel-";
+
+/// The pod of an attempt with services ([`crate::services`]), and the containers in it beside the job's.
+pub(crate) fn pod_name(attempt: AttemptId) -> String {
+    format!("{NAME_PREFIX}{attempt}{POD_SUFFIX}")
+}
+const POD_SUFFIX: &str = "-pod";
+
+pub(crate) fn infra_name(attempt: AttemptId) -> String {
+    format!("{NAME_PREFIX}{attempt}-net")
+}
+
+pub(crate) fn service_name(attempt: AttemptId, index: usize) -> String {
+    format!("{NAME_PREFIX}{attempt}-service{index}")
+}
+
+/// The attempt whose pod the container or pod of this name belongs to.
+fn pod_attempt(name: &str) -> Option<AttemptId> {
+    let (attempt, part) = name.strip_prefix(NAME_PREFIX)?.rsplit_once('-')?;
+    (matches!(part, "pod" | "net") || part.starts_with("service"))
+        .then(|| attempt.parse().ok())
+        .flatten()
+}
+
+/// What recovery finds the containers of a worker by.
+pub(crate) fn labels(worker: WorkerId, attempt: AttemptId) -> [String; 4] {
+    [
+        "--label".to_owned(),
+        format!("{LABEL_WORKER}={worker}"),
+        "--label".to_owned(),
+        format!("{LABEL_ATTEMPT}={attempt}"),
+    ]
+}
+
+/// GNU tar, run as root, gives every file the owner the archive names. Without the capability for that it unpacks
+/// everything and then fails, which most archives of other people's releases bring about. BusyBox does not read this.
+fn tar_options() -> (String, String) {
+    ("TAR_OPTIONS".into(), "--no-same-owner".into())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Runtime {
@@ -59,11 +103,12 @@ pub const STORES_DIR: &str = "image-stores";
 const IMAGE_HOST: &str = "image.invalid";
 
 impl Store {
+    pub(crate) fn private_path(root: &Path, names: &StorageKey) -> std::path::PathBuf {
+        root.join(STORES_DIR).join(names.name(&[b"image store"]))
+    }
+
     pub fn private(root: &Path, names: &StorageKey) -> Result<Store> {
-        let graph = root
-            .join(STORES_DIR)
-            .join(names.name(&[b"image store"]))
-            .join("graph");
+        let graph = Store::private_path(root, names).join("graph");
         let store = Store::Private {
             run: run_root(&graph),
             graph,
@@ -124,6 +169,17 @@ impl Store {
     }
 }
 
+/// Removes a tenant's store with everything in it. Nothing may run from it.
+pub(crate) fn remove_store(store: &Store) -> Result<()> {
+    let Store::Private { graph, run, .. } = store else {
+        return Err(Error::Preparation("the shared image store stays".into()));
+    };
+    let dir = graph.parent().unwrap_or(graph);
+    // Its layers belong to the ids of the user namespace.
+    remove_in_namespace(dir)?;
+    remove_in_namespace(run)
+}
+
 fn run_root(graph: &Path) -> std::path::PathBuf {
     use std::os::unix::ffi::OsStrExt;
     let key = blake3::hash(graph.as_os_str().as_bytes()).to_hex();
@@ -167,6 +223,16 @@ const PODMAN_ENV: [&str; 12] = [
     "CONTAINERS_REGISTRIES_CONF",
 ];
 
+/// The unit tests get `false`, a runtime that holds nothing and starts nothing: they sweep and remove, and would do it to
+/// the images and containers of whoever runs them. Those that ask for Podman by `SENTINEL_PODMAN_TESTS` get it.
+fn program() -> &'static str {
+    if cfg!(test) && std::env::var_os("SENTINEL_PODMAN_TESTS").is_none() {
+        "false"
+    } else {
+        "podman"
+    }
+}
+
 /// Before every subcommand. Podman would write each pull and start, with the image's address, to the journal or a file
 /// of its own, where it outlives the job; nothing here reads those events.
 pub(crate) const GLOBAL: [&str; 2] = ["--log-level=error", "--events-backend=none"];
@@ -175,7 +241,7 @@ pub(crate) const GLOBAL: [&str; 2] = ["--log-level=error", "--events-backend=non
 /// (a host without a systemd user session makes podman warn about its cgroup manager on every invocation). Errors
 /// still print, and the worker's own diagnostics are read from the command it ran, never from the job's stream.
 fn podman() -> Command {
-    let mut cmd = Command::new("podman");
+    let mut cmd = Command::new(program());
     cmd.args(GLOBAL);
     cmd.env_clear();
     cmd.envs(
@@ -231,7 +297,7 @@ fn podman_executable() -> Result<std::path::PathBuf> {
         ));
     };
     for dir in std::env::split_paths(&path) {
-        let candidate = dir.join("podman");
+        let candidate = dir.join(program());
         let Ok(metadata) = std::fs::metadata(&candidate) else {
             continue;
         };
@@ -535,9 +601,11 @@ pub fn pull_checked(
     let opaque = store.image(image);
     let _address = match opaque.split_once('@') {
         Some((opaque, _)) if opaque.starts_with(IMAGE_HOST) => {
-            let registries = authfile.with_extension("registries");
+            // By image: those of a job and its services are pulled at the same time with one `authfile`.
+            let name = opaque.rsplit('/').next().unwrap_or_default();
+            let registries = authfile.with_extension(format!("{name}.registries"));
             // Podman also notes in its data directory which registry and repository each layer came from.
-            let data = authfile.with_extension("data");
+            let data = authfile.with_extension(format!("{name}.data"));
             let repository = image.split_once('@').map_or(image, |(name, _)| name);
             crate::registries::write(&registries, opaque, repository)?;
             cmd.env("CONTAINERS_REGISTRIES_CONF", &registries);
@@ -549,7 +617,31 @@ pub fn pull_checked(
         }
         _ => None,
     };
-    let output = process::run_canceled(cmd, deadline(timeout), "podman pull", Some(cancel))?;
+    let mut silence = Silence::new(PULL_SILENCE);
+    let mut silent = false;
+    let ran = process::run_while(cmd, deadline(timeout), "podman pull", Some(cancel), |pid| {
+        silent = silence.lasted(pid);
+        !silent
+    });
+    let output = match ran {
+        Err(Error::Timeout(_)) => {
+            let registry = image
+                .split_once('/')
+                .map_or(image, |(registry, _)| registry);
+            return Err(Error::Preparation(if silent {
+                format!(
+                    "image pull: {registry} sent nothing for {} seconds",
+                    PULL_SILENCE.as_secs()
+                )
+            } else {
+                format!(
+                    "image pull: not complete after {} seconds from {registry}",
+                    timeout.as_secs()
+                )
+            }));
+        }
+        ran => ran?,
+    };
     if output.success() {
         Ok(present)
     } else {
@@ -573,7 +665,7 @@ pub enum Network {
 }
 
 impl Network {
-    fn argument(self) -> &'static str {
+    pub(crate) fn argument(self) -> &'static str {
         match self {
             Network::None => "none",
             Network::Egress => "pasta:--no-map-gw",
@@ -589,6 +681,20 @@ pub struct Limits {
     pub disk_bytes: u64,
     /// How long a runner may take. A job's steps have deadlines of their own.
     pub lifetime_secs: u64,
+}
+
+impl Limits {
+    /// CPU and memory, as `podman create` and `podman pod create` take them. There is no swap.
+    pub(crate) fn cgroup_arguments(&self) -> [String; 6] {
+        [
+            "--cpus".to_owned(),
+            format!("{}.{:03}", self.cpu_millis / 1000, self.cpu_millis % 1000),
+            "--memory".to_owned(),
+            format!("{}b", self.memory_bytes),
+            "--memory-swap".to_owned(),
+            format!("{}b", self.memory_bytes),
+        ]
+    }
 }
 
 /// Where a job sees its scratch directory; a [`Mount`] at this path replaces the default tmpfs.
@@ -625,7 +731,7 @@ pub struct Mount {
 }
 
 impl Mount {
-    fn volume(&self) -> String {
+    pub(crate) fn volume(&self) -> String {
         let (host, container) = (self.host.display(), &self.container);
         if let Some(overlay) = &self.overlay {
             return format!("{}:{container}:rw", shown(overlay).display());
@@ -700,7 +806,10 @@ pub enum Terminated {
     Gone,
 }
 
-fn inspect_named(name: &str, store: &Store) -> Result<(Option<i32>, Option<std::path::PathBuf>)> {
+pub(crate) fn inspect_named(
+    name: &str,
+    store: &Store,
+) -> Result<(Option<i32>, Option<std::path::PathBuf>)> {
     let mut inspect = podman_in(store);
     inspect.args([
         "inspect",
@@ -906,11 +1015,13 @@ impl Container {
             mounts,
             store,
             network,
+            None,
             &std::sync::atomic::AtomicBool::new(false),
         )
     }
 
     /// `root` is the worker's data directory, whose private runtime holds the steps' files.
+    /// In `pod`, the container has that pod's network instead of one of its own.
     #[allow(clippy::too_many_arguments)]
     pub fn start_canceled(
         root: &Path,
@@ -922,6 +1033,7 @@ impl Container {
         mounts: &[Mount],
         store: &Store,
         network: Network,
+        pod: Option<&str>,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Container> {
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
@@ -936,23 +1048,14 @@ impl Container {
             .arg("--pidfile")
             .arg(steps.pid_file())
             .args(step_agent::arguments())
-            .arg("--label")
-            .arg(format!("{LABEL_WORKER}={worker}"))
-            .arg("--label")
-            .arg(format!("{LABEL_ATTEMPT}={attempt}"))
-            .arg("--cpus")
-            .arg(format!(
-                "{}.{:03}",
-                limits.cpu_millis / 1000,
-                limits.cpu_millis % 1000
-            ))
-            .arg("--memory")
-            .arg(format!("{}b", limits.memory_bytes))
-            .arg("--memory-swap")
-            .arg(format!("{}b", limits.memory_bytes))
+            .args(labels(worker, attempt))
+            .args(limits.cgroup_arguments())
             .arg("--pids-limit")
             .arg(limits.pids.to_string())
-            .args(["--network", network.argument()])
+            .args(match pod {
+                Some(pod) => ["--pod", pod],
+                None => ["--network", network.argument()],
+            })
             .args(["--hostname", HOST_NAME, "--no-hosts"])
             .args([
                 "--read-only",
@@ -1036,7 +1139,7 @@ impl Container {
             steps: Some(Box::new((agent, steps))),
         };
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
-            let _ = container.remove();
+            let _ = container.remove(STOP_TIMEOUT);
             return Err(Error::Preparation("container start canceled".into()));
         }
         Ok(container)
@@ -1070,7 +1173,11 @@ impl Container {
             Step {
                 argv,
                 // The worker's variables come last and win, so a pipeline cannot spoof them.
-                env: step.env.iter().chain(extra).cloned().collect(),
+                env: std::iter::once(&tar_options())
+                    .chain(&step.env)
+                    .chain(extra)
+                    .cloned()
+                    .collect(),
                 workdir,
                 input: None,
                 deadline: deadline(Duration::from_secs(step.timeout_secs.max(1))),
@@ -1170,12 +1277,12 @@ impl Container {
         }
     }
 
-    fn remove(&self) -> Result<()> {
+    fn remove(&self, limit: Duration) -> Result<()> {
         let mut cmd = podman_in(&self.store);
         // Killed at once: Podman's own wait for a process that does not end on `TERM` is as long as this call's
         // deadline, and one that has only just started has no handler for it yet. Who wants grace stops it first.
         cmd.args(["rm", "-f", "--time=0", "--", &self.name]);
-        let output = process::run(cmd, deadline(STOP_TIMEOUT), "podman rm")?;
+        let output = process::run(cmd, deadline(limit), "podman rm")?;
         if output.success() {
             Ok(())
         } else {
@@ -1190,11 +1297,15 @@ impl Container {
     /// storage guard's stop removes it by name before the attempt's own teardown) is a clean outcome, not a leak:
     /// a failure is reported only while the runtime still knows the container.
     pub fn destroy(self) -> Result<()> {
-        self.remove_known()
+        self.destroy_within(STOP_TIMEOUT)
     }
 
-    fn remove_known(&self) -> Result<()> {
-        let removed = self.remove();
+    pub fn destroy_within(self, limit: Duration) -> Result<()> {
+        self.remove_known(limit)
+    }
+
+    fn remove_known(&self, limit: Duration) -> Result<()> {
+        let removed = self.remove(limit);
         if removed.is_err() && self.is_gone() {
             return Ok(());
         }
@@ -1209,7 +1320,7 @@ impl Container {
         {
             return Ok(());
         }
-        self.remove_known()
+        self.remove_known(PATIENT_REMOVE_TIMEOUT)
     }
 
     /// Whether the runtime reports that no such container exists (`podman container exists` exits 1). Any other
@@ -1311,9 +1422,13 @@ pub fn owned(worker: WorkerId) -> Result<Vec<(AttemptId, String)>> {
         .collect())
 }
 
-/// The attempt a job container is named for; a runner's container is named for its lease and has none.
+/// The attempt a container of a job is named for, a service's too; a runner's container is named for its lease and has
+/// none.
 pub fn attempt_of(name: &str) -> Option<AttemptId> {
-    name.strip_prefix(NAME_PREFIX)?.parse().ok()
+    match name.strip_prefix(NAME_PREFIX)?.parse() {
+        Ok(attempt) => Some(attempt),
+        Err(_) => pod_attempt(name),
+    }
 }
 
 /// Every container this worker created in `store`, running or not, by name. The name says whose it is, and
@@ -1339,8 +1454,51 @@ pub fn names_in(worker: WorkerId, store: &Store) -> Result<Vec<String>> {
         .collect())
 }
 
-/// Removes a container by name. One that is gone when asked is the outcome wanted, whoever removed it.
+/// The pods this worker created in `store`, by name: one that was cut off while it was made may hold no container that
+/// [`names_in`] knows.
+pub fn pods_in(worker: WorkerId, store: &Store) -> Result<Vec<String>> {
+    let mut cmd = podman_in(store);
+    cmd.args(["pod", "ps", "--filter"])
+        .arg(format!("label={LABEL_WORKER}={worker}"))
+        .args(["--format", "{{.Name}}"]);
+    let output = process::run(cmd, deadline(Duration::from_secs(30)), "podman pod ps")?;
+    if !output.success() {
+        return Err(Error::Runtime(format!(
+            "podman pod ps: {}",
+            output.stderr_excerpt()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Removes a pod with every container in it. One that is gone when asked is the outcome wanted.
+pub fn remove_pod(name: &str, store: &Store) -> Result<()> {
+    let mut cmd = podman_in(store);
+    cmd.args(["pod", "rm", "-f", "--time=0", "--ignore", "--", name]);
+    let output = process::run(cmd, deadline(PATIENT_REMOVE_TIMEOUT), "podman pod rm")?;
+    if output.success() {
+        Ok(())
+    } else {
+        Err(Error::Runtime(format!(
+            "pod remove: {}",
+            output.stderr_excerpt()
+        )))
+    }
+}
+
+/// Removes a container by name. One that is gone when asked is the outcome wanted, whoever removed it. A service's goes
+/// with its whole pod: Podman does not let the one that holds the network go before the others.
 pub fn remove_named(name: &str, store: &Store) -> Result<()> {
+    remove_named_within(name, store, STOP_TIMEOUT)
+}
+
+pub fn remove_named_within(name: &str, store: &Store, limit: Duration) -> Result<()> {
+    if let Some(attempt) = pod_attempt(name) {
+        return remove_pod(&pod_name(attempt), store);
+    }
     let container = Container {
         name: name.to_owned(),
         attempt: AttemptId::new(),
@@ -1350,10 +1508,7 @@ pub fn remove_named(name: &str, store: &Store) -> Result<()> {
         store: store.clone(),
         steps: None,
     };
-    match container.remove() {
-        Err(_) if container.is_gone() => Ok(()),
-        removed => removed,
-    }
+    container.remove_known(limit)
 }
 
 #[cfg(test)]
@@ -1391,6 +1546,22 @@ mod tests {
         assert!(registry_check_needed(false, &Store::Shared));
         assert!(registry_check_needed(true, &private));
         assert!(registry_check_needed(false, &private));
+    }
+
+    #[test]
+    fn every_container_of_a_pod_names_its_attempt() {
+        let attempt = AttemptId::new();
+        for name in [
+            format!("sentinel-{attempt}"),
+            pod_name(attempt),
+            infra_name(attempt),
+            service_name(attempt, 0),
+            service_name(attempt, 12),
+        ] {
+            assert_eq!(attempt_of(&name), Some(attempt), "{name}");
+        }
+        assert_eq!(pod_attempt(&format!("sentinel-{attempt}")), None);
+        assert_eq!(attempt_of("sentinel-runner-0011"), None);
     }
 
     #[test]

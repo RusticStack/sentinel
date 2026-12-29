@@ -2,13 +2,13 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use sentinel_protocol::cache::Class;
+use sentinel_protocol::{cache::Class, handoff::in_git_dir};
 
 use crate::{
-    expr::{Expr, Phase, Template, Value},
+    expr::{Expr, Part, Phase, Template, Value},
     input::{
         InputKind, InputSpec, InputValue, Inputs, MAX_CHOICE_BYTES, MAX_CHOICE_VALUES,
-        MAX_INPUT_STRING_BYTES, MAX_INPUTS, valid_input_name,
+        MAX_INPUT_DESCRIPTION_BYTES, MAX_INPUT_STRING_BYTES, MAX_INPUTS, valid_input_name,
     },
     paths::{MAX_PATH_PATTERN_BYTES, MAX_PATH_PATTERNS},
     permissions::{Access, Permission, Scope, TOKEN_VARIABLES},
@@ -23,6 +23,7 @@ pub const MAX_JOBS: usize = 64;
 pub const MAX_STEPS_PER_JOB: usize = 64;
 pub const MAX_NEEDS: usize = 32;
 pub const MAX_ENV_VARS: usize = 64;
+pub const MAX_SERVICE_VARIABLE_BYTES: usize = 32 << 10;
 pub const MAX_CACHES: usize = 8;
 pub const MAX_ARTIFACTS: usize = 8;
 pub const MAX_PATHS: usize = 32;
@@ -45,6 +46,10 @@ pub const MAX_CELLS_PER_JOB: usize = 32;
 pub const MAX_COMBINATIONS: usize = 256;
 /// One declared matrix value, before it renders into a job name, check name or container image.
 pub const MAX_MATRIX_VALUE_BYTES: usize = 64;
+/// The services one job may have beside it, and how long one may take to answer its health check.
+pub const MAX_SERVICES: usize = 8;
+pub const MAX_SERVICE_SECS: u64 = 10 * 60;
+pub const DEFAULT_SERVICE_SECS: u64 = 60;
 pub const MAX_REUSE_INPUTS: usize = 16;
 pub const MAX_REUSE_PATHS: usize = 8;
 pub const MAX_RUN_BYTES: usize = 4096;
@@ -193,6 +198,8 @@ pub struct Job {
     /// A failure of the job does not fail the run. Kept as `locks` are: only the store reads it.
     #[serde(skip)]
     pub may_fail: bool,
+    /// The job has a Docker engine of its own. It then runs in a microVM: `runs_on` says so whatever the document did.
+    pub docker: bool,
     /// Values never appear in YAML; the worker injects a secret only if the repository was granted it.
     pub secrets: Vec<String>,
     /// Never exposed to a step: it authorizes only this job's image pull.
@@ -214,6 +221,22 @@ pub struct Job {
     pub checkouts: Vec<Checkout>,
     /// Opt-in task-result reuse. Absent, the job always executes.
     pub reuse: Option<Reuse>,
+    /// Containers that run beside the job, reached by name. A job with any states container isolation.
+    pub services: Vec<Service>,
+}
+
+/// A server a job needs while it runs, such as a database, in a container of its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Service {
+    /// The host name the job reaches it by.
+    pub name: String,
+    pub image: String,
+    pub env: Vec<(String, String)>,
+    /// A shell command in the service's container that succeeds once it can be used. Without one it counts as ready
+    /// when it has started.
+    pub ready: Option<String>,
+    /// How long it may take until then.
+    pub timeout_secs: u64,
 }
 
 /// A job's opt-in to reusing its own result. The key covers every declared input, the command, the declared
@@ -409,8 +432,8 @@ pub struct Handoff {
     /// The job that published it; it must be one of this job's `needs`.
     pub from: String,
     pub artifact: String,
-    /// The workspace directory the artifact's entries are placed under.
-    pub into: String,
+    /// The workspace directory the entries are placed under, each with its whole path; the workspace itself without one.
+    pub into: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -991,6 +1014,50 @@ fn env(
     inputs: &Inputs,
     matrix: &[MatrixAxis],
 ) -> Result<Vec<(String, Template)>> {
+    variables(path, node, |s| {
+        if !s.contains("${{") {
+            return Ok(s.into());
+        }
+        let value = Template::parse(s).map_err(|e| format!("invalid template {e}"))?;
+        value.check_variable(inputs, matrix)?;
+        Ok(value)
+    })
+}
+
+/// A service starts before anything about the event is read, so its variables hold matrix values at most.
+fn service_env(path: &str, node: &Node) -> Result<Vec<(String, String)>> {
+    variables(path, node, |s| {
+        let value = Template::parse(s).map_err(|e| format!("invalid template {e}"))?;
+        let known = value.parts.iter().all(|part| match part {
+            Part::Lit(_) => true,
+            Part::Expr(Expr::Path(p)) => p.len() == 2 && p[0] == "matrix",
+            Part::Expr(_) => false,
+        });
+        if !known {
+            return Err(
+                "a service's variables take no expression but `${{ matrix.NAME }}`".to_owned(),
+            );
+        }
+        one_line(s)?;
+        Ok(s.to_owned())
+    })
+}
+
+/// Podman reads a service's variables from a file with one in each line, and no longer lines than this.
+pub(crate) fn one_line(value: &str) -> std::result::Result<(), String> {
+    if value.len() > MAX_SERVICE_VARIABLE_BYTES || value.contains(['\n', '\r', '\0']) {
+        return Err(format!(
+            "a service's variable is one line of at most {MAX_SERVICE_VARIABLE_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
+fn variables<T>(
+    path: &str,
+    node: &Node,
+    value: impl Fn(&str) -> std::result::Result<T, String>,
+) -> Result<Vec<(String, T)>> {
     let mut map = Map::new(path, node)?;
     if map.entries.len() > MAX_ENV_VARS {
         return Err(err(
@@ -1015,16 +1082,9 @@ fn env(
             ));
         }
         let value = match v {
-            Node::Str(s) if s.contains("${{") => {
-                let invalid = |m| err(&child, SchemaErrorKind::Invalid(m));
-                let value =
-                    Template::parse(s).map_err(|e| invalid(format!("invalid template {e}")))?;
-                value.check_variable(inputs, matrix).map_err(invalid)?;
-                value
-            }
-            Node::Str(s) => s.as_str().into(),
-            Node::Int(i) => i.to_string().into(),
-            Node::Bool(b) => b.to_string().into(),
+            Node::Str(s) => value(s),
+            Node::Int(i) => value(&i.to_string()),
+            Node::Bool(b) => value(&b.to_string()),
             other => {
                 return Err(err(
                     &child,
@@ -1035,6 +1095,7 @@ fn env(
                 ));
             }
         };
+        let value = value.map_err(|m| err(&child, SchemaErrorKind::Invalid(m)))?;
         map.take(k);
         out.push((k.clone(), value));
     }
@@ -1247,6 +1308,79 @@ fn output_names(path: &str, node: &Node, max: usize) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// One DNS label, so that every resolver and URL parser takes it for a host name.
+fn valid_host_label(s: &str) -> bool {
+    let edge = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    s.len() <= 63
+        && edge(s.as_bytes().first())
+        && edge(s.as_bytes().last())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn services(path: &str, node: &Node) -> Result<Vec<Service>> {
+    let mut map = Map::new(path, node)?;
+    if map.entries.len() > MAX_SERVICES {
+        return Err(err(
+            path,
+            SchemaErrorKind::TooMany {
+                limit: MAX_SERVICES,
+            },
+        ));
+    }
+    let mut out = Vec::with_capacity(map.entries.len());
+    for (name, node) in map.entries {
+        let child = map.child(name);
+        // The job's own names: a service would take them away from it.
+        if !valid_host_label(name)
+            || name == "localhost"
+            || name == sentinel_protocol::agent::HOST_NAME
+        {
+            return Err(err(
+                &child,
+                SchemaErrorKind::Invalid(
+                    "a service's name is the host name the job reaches it by: at most 63 of [a-z0-9-], \
+no dash at either end, not localhost or sentinel"
+                        .into(),
+                ),
+            ));
+        }
+        map.take(name);
+        let mut fields = Map::new(&child, node)?;
+        let image = image(&fields.child("image"), fields.take("image"))?;
+        let env = match fields.take("env") {
+            Some(n) => service_env(&fields.child("env"), n)?,
+            None => Vec::new(),
+        };
+        let ready = match fields.take("ready") {
+            Some(n) => Some(expect_str(&fields.child("ready"), n, MAX_RUN_BYTES)?.to_owned()),
+            None => None,
+        };
+        let timeout_secs = match fields.take("timeout") {
+            Some(n) => timeout(&fields.child("timeout"), n)?,
+            None => DEFAULT_SERVICE_SECS,
+        };
+        if timeout_secs > MAX_SERVICE_SECS {
+            return Err(err(
+                &fields.child("timeout"),
+                SchemaErrorKind::Invalid(format!(
+                    "exceeds the {MAX_SERVICE_SECS} seconds a service may take to be ready"
+                )),
+            ));
+        }
+        fields.finish()?;
+        out.push(Service {
+            name: name.clone(),
+            image,
+            env,
+            ready,
+            timeout_secs,
+        });
+    }
+    map.finish()?;
+    Ok(out)
+}
+
 /// The finalizer a job states: `run` and nothing the verdict could come from. It takes no outputs, no secrets and
 /// no `if`: what it does is an annotation, so it declares nothing a later step or job could read.
 fn finalize(path: &str, node: &Node, inputs: &Inputs, matrix: &[MatrixAxis]) -> Result<Finalize> {
@@ -1318,10 +1452,21 @@ fn handoffs(path: &str, node: &Node, needs: &[String]) -> Result<Vec<Handoff>> {
             .ok_or_else(|| err(&artifact_path, SchemaErrorKind::Missing))
             .and_then(|n| expect_id(&artifact_path, n))?
             .to_owned();
+        let into_path = map.child("into");
         let into = match map.take("into") {
-            Some(n) => relative_path(&map.child("into"), n)?,
-            None => return Err(err(&map.child("into"), SchemaErrorKind::Missing)),
+            Some(n) if expect_str(&into_path, n, 256)? != "." => {
+                Some(relative_path(&into_path, n)?)
+            }
+            _ => None,
         };
+        if into.as_deref().is_some_and(in_git_dir) {
+            return Err(err(
+                &into_path,
+                SchemaErrorKind::Invalid(
+                    "a handoff may not be placed in a `.git` directory".into(),
+                ),
+            ));
+        }
         map.finish()?;
         if !needs.contains(&from) {
             return Err(err(
@@ -2050,20 +2195,11 @@ fn matrix_value(at: &str, node: &Node) -> Result<Value> {
     }
 }
 
-fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Result<DeclaredJob> {
-    let mut map = Map::new(path, node)?;
-    let matrix = match map.take("matrix") {
-        None => Matrix::default(),
-        Some(n) => matrix(&map.child("matrix"), n)?,
-    };
-    let axes = matrix.values();
-    let image_path = map.child("image");
-    let image = map
-        .take("image")
-        .ok_or_else(|| err(&image_path, SchemaErrorKind::Missing))
-        .and_then(|n| expect_str(&image_path, n, 256))?;
-    // An image naming a matrix value is an OCI reference only once the cell has rendered it; anything
-    // else is the reference it always was, refused here if it is not one.
+/// An image naming a matrix value is an OCI reference only once the cell has rendered it; any other must be one here.
+fn image(path: &str, node: Option<&Node>) -> Result<String> {
+    let image = node
+        .ok_or_else(|| err(path, SchemaErrorKind::Missing))
+        .and_then(|n| expect_str(path, n, 256))?;
     let names_matrix = image.contains("${{")
         && Template::parse(image).is_ok_and(|t| {
             let mut used = Vec::new();
@@ -2072,10 +2208,21 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
         });
     if !names_matrix && !valid_image(image) {
         return Err(err(
-            &image_path,
+            path,
             SchemaErrorKind::Invalid("must be an OCI image reference".into()),
         ));
     }
+    Ok(image.to_owned())
+}
+
+fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Result<DeclaredJob> {
+    let mut map = Map::new(path, node)?;
+    let matrix = match map.take("matrix") {
+        None => Matrix::default(),
+        Some(n) => matrix(&map.child("matrix"), n)?,
+    };
+    let axes = matrix.values();
+    let image = image(&map.child("image"), map.take("image"))?;
     let needs = match map.take("needs") {
         None => Vec::new(),
         Some(n) => {
@@ -2093,7 +2240,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
         None => None,
     };
     let paths = paths(&mut map)?;
-    let runs_on = match map.take("runs_on") {
+    let mut runs_on = match map.take("runs_on") {
         None => RunsOn::default(),
         Some(n) => runs_on(&map.child("runs_on"), n)?,
     };
@@ -2155,6 +2302,27 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
         None => false,
         Some(n) => expect_bool(&map.child("may_fail"), n)?,
     };
+    let docker = match map.take("docker") {
+        None => false,
+        Some(n) => expect_bool(&map.child("docker"), n)?,
+    };
+    if docker {
+        let linux = runs_on.os.is_none_or(|os| os == Os::Linux);
+        let amd64 = runs_on.arch.is_none_or(|arch| arch == Arch::Amd64);
+        let vm = runs_on
+            .isolation
+            .is_none_or(|stated| stated == Isolation::Microvm);
+        if !(linux && amd64 && vm) {
+            return Err(err(
+                &map.child("docker"),
+                SchemaErrorKind::Invalid(
+                    "a Docker engine controls the machine it runs on, so a job has one only in a virtual machine of its own: leave out `isolation`, or say `isolation: microvm`; this needs an x86_64 Linux worker with KVM"
+                        .into(),
+                ),
+            ));
+        }
+        runs_on.isolation = Some(Isolation::Microvm);
+    }
     let registry_auth = match map.take("registry_auth") {
         None => None,
         Some(n) => {
@@ -2300,6 +2468,42 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
         None => Vec::new(),
         Some(n) => handoffs(&map.child("handoff"), n, &needs)?,
     };
+    let services = match map.take("services") {
+        None => Vec::new(),
+        Some(n) => services(&map.child("services"), n)?,
+    };
+    if !services.is_empty() {
+        if docker {
+            return Err(err(
+                &map.child("services"),
+                SchemaErrorKind::Invalid(
+                    "a job with `docker` runs in a microVM, and services run beside a container: start them with `docker compose` instead"
+                        .into(),
+                ),
+            ));
+        }
+        // Said here, so that placement and the worker's default follow it as they follow a job that states it.
+        if runs_on.os == Some(Os::Windows)
+            || *runs_on.isolation.get_or_insert(Isolation::Container) != Isolation::Container
+        {
+            return Err(err(
+                &map.child("services"),
+                SchemaErrorKind::Invalid(
+                    "services run beside a job in a container: leave out `isolation: microvm` and `os: windows`"
+                        .into(),
+                ),
+            ));
+        }
+        // What a service holds is not among the inputs a result is known by.
+        if map.entries.iter().any(|(key, _)| key == "reuse") {
+            return Err(err(
+                &map.child("services"),
+                SchemaErrorKind::Invalid(
+                    "a job with services cannot reuse an earlier result: remove `reuse`".into(),
+                ),
+            ));
+        }
+    }
     let reuse = match map.take("reuse") {
         None => None,
         Some(n) => {
@@ -2318,6 +2522,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
                     artifacts: &artifacts,
                     secrets: &secrets,
                     permissions: &permissions,
+                    docker,
                 },
             )?;
             Some(declared)
@@ -2326,7 +2531,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
     map.finish()?;
     Ok(DeclaredJob {
         job: Job {
-            image: image.to_owned(),
+            image,
             needs,
             condition,
             paths,
@@ -2341,6 +2546,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
             locks,
             repeatable,
             may_fail,
+            docker,
             secrets,
             registry_auth,
             permissions,
@@ -2352,6 +2558,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
             lfs,
             checkouts,
             reuse,
+            services,
         },
         matrix,
     })
@@ -2378,6 +2585,7 @@ struct Shapes<'a> {
     artifacts: &'a [Artifact],
     secrets: &'a [String],
     permissions: &'a [Permission],
+    docker: bool,
 }
 
 fn reuse(path: &str, node: &Node, shapes: &Shapes<'_>) -> Result<Reuse> {
@@ -2438,6 +2646,15 @@ fn reuse(path: &str, node: &Node, shapes: &Shapes<'_>) -> Result<Reuse> {
             path,
             SchemaErrorKind::Invalid(
                 "a job that opts into reuse cannot declare permissions: what it does with a token is not in its result"
+                    .into(),
+            ),
+        ));
+    }
+    if shapes.docker {
+        return Err(err(
+            path,
+            SchemaErrorKind::Invalid(
+                "a job that opts into reuse cannot have `docker`: the images it pulls are not in the key"
                     .into(),
             ),
         ));
@@ -2642,6 +2859,7 @@ fn job_env_has_name(env: &[(String, Template)], name: &str) -> bool {
 /// ```yaml
 /// inputs:
 ///   target: {type: string, max_length: 40}          # required of a manual dispatch
+///   tag: {type: string, max_length: 40, default: "", description: What to deploy}
 ///   worker_count: {type: integer, min: 1, max: 8, default: 2}
 ///   full: {type: boolean, default: false}
 ///   profile: {type: choice, values: [debug, release], default: debug}
@@ -2777,8 +2995,26 @@ fn input(path: &str, node: &Node) -> Result<InputSpec> {
             Some(value)
         }
     };
+    let description_path = map.child("description");
+    let description = match map.take("description") {
+        None => None,
+        Some(n) => {
+            let text = expect_str(&description_path, n, MAX_INPUT_DESCRIPTION_BYTES)?;
+            if text.contains(char::is_control) {
+                return Err(err(
+                    &description_path,
+                    SchemaErrorKind::Invalid("must be one line of text".into()),
+                ));
+            }
+            Some(text.to_owned())
+        }
+    };
     map.finish()?;
-    Ok(InputSpec { kind, default })
+    Ok(InputSpec {
+        kind,
+        default,
+        description,
+    })
 }
 
 fn expect_int(path: &str, node: &Node, lo: i64, hi: i64) -> Result<i64> {

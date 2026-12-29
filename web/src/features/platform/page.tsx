@@ -6,7 +6,7 @@ import { TopBar } from "@/components/shell/top-bar";
 import { Skeleton } from "@/components/ui/skeleton";
 import { type PlatformSection, platformHref } from "@/lib/places";
 import { read, required } from "@/server/controller";
-import { type Contents, mind, Soon } from "@/server/soon";
+import { type Contents, Soon } from "@/server/soon";
 
 const SECTIONS: { label: string; section: PlatformSection }[] = [
   { label: "Organizations", section: "" },
@@ -25,23 +25,23 @@ export const applicationsOf = cache(async () => required(await read<Applications
 interface PlatformPageProps {
   section: PlatformSection;
   title: string;
-  facts?: Awaited<ReactNode> | Contents;
+  /** Read while the rest of the page is already there. */
+  facts?: ReactNode | Contents;
   actions?: ReactNode;
-  /** Stands in the place of `children` if reading them takes long. */
+  /** Stands in the place of `children` until they are read. */
   skeleton: ReactNode;
   children: Contents;
 }
 
 /** The frame of the platform's sections, which only its administrators reach. */
 export async function PlatformPage({ section, title, facts, actions, skeleton, children }: PlatformPageProps) {
-  mind(children, facts);
   const applications = await applicationsOf();
   const waiting = applications.ok ? applications.value.pending.length : 0;
   return (
     <>
       <TopBar page="Platform">{actions}</TopBar>
       <SectionLinks label="Pages of the platform" current={platformHref(section)} sections={SECTIONS.map((each) => ({ label: each.label, href: platformHref(each.section), count: each.section === "applications" ? waiting : undefined }))} />
-      <PageHead title={title} facts={facts instanceof Promise ? <Soon fallback={<Skeleton className="mt-1.5 h-3 w-56" />}>{facts}</Soon> : facts} />
+      <PageHead title={title} facts={typeof facts === "function" ? <Soon fallback={<Skeleton className="mt-1.5 h-3 w-56" />}>{facts}</Soon> : facts} />
       <Soon fallback={skeleton}>{children}</Soon>
     </>
   );

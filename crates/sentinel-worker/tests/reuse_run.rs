@@ -153,6 +153,7 @@ fn make_job(worker_dir: &Path, repo_dir: &Path, sha: &str, repo: RepoId, yaml: &
         reuse_fresh: false,
         cache_budget_bytes: sentinel_cache::gc::DEFAULT_BUDGET_BYTES,
         mirrors: None,
+        open: None,
         prepare_hold: None,
         network: Network::None,
         runtime: isolation::runtime().unwrap_or_default(),
@@ -181,6 +182,7 @@ fn run_captured(worker_dir: &Path, job: &mut Job) -> (Verdict, AttemptSummary, S
         Arc::new(NoSink),
         &cancel,
     );
+    isolation::put_away(job.attempt, &job.store);
     (verdict, summary, recording.text())
 }
 

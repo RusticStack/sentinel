@@ -110,7 +110,7 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
       const step = { index: 1, id: reason?.step?.id ?? "test", outcome: outcome === "timed_out" ? ("timed_out" as const) : ("failed" as const), exit_code: outcome === "timed_out" ? null : (reason?.step?.exit_code ?? 1), signal: null };
       if (reason) {
         const { step: _, ...rest } = reason;
-        state.reasons.set(made.attempt, { attempt: made.attempt, kind: "message", step: after ? null : step, message: null, test: null, path: null, line: null, values: [], log_seq: log?.last() ?? null, log_line: log ? log.lineAt(log.last()) : null, end_line: log ? log.lineAt(log.last()) : null, no_network: null, group: `${n}-${i}`, ...rest });
+        state.reasons.set(made.attempt, { attempt: made.attempt, kind: "message", step: after ? null : step, message: null, test: null, path: null, line: null, values: [], log_seq: log?.last() ?? null, log_line: log ? log.lineAt(log.last()) : null, end_line: log ? log.lineAt(log.last()) : null, hint: null, group: `${n}-${i}`, ...rest });
       }
       if (outcome === "failed" || outcome === "timed_out") {
         const known = state.failures.get(FAILED_ATTEMPT)!;
@@ -118,7 +118,7 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
       }
       if (made.terminal && outcome !== "infra_failed" && work !== undefined && end !== undefined) {
         const bad = outcome !== "passed" && !after;
-        state.steps.set(made.attempt, { attempt: made.attempt, present: true, timings_ns: { checkout: 2.1e9, image_pull: 0.4e9, steps: (end - work) * 1e9 }, image_present: true, guest_image: null, reuse: null, detail: null, steps: [
+        state.steps.set(made.attempt, { attempt: made.attempt, present: true, timings_ns: { checkout: 2.1e9, image_pull: 0.4e9, steps: (end - work) * 1e9 }, image_present: true, guest_image: null, services_ended: [], reuse: null, detail: null, steps: [
           { index: 0, id: "install", outcome: "passed", duration_ns: (end - work) * 0.1e9 },
           { index: 1, id: step.id, outcome: bad ? (outcome === "canceled" ? "signaled" : step.outcome) : "passed", ...(bad && step.exit_code !== null ? { exit_code: step.exit_code } : null), duration_ns: (end - work) * 0.9e9 },
           { index: 2, id: "report", outcome: bad ? "not_run" : "passed" },
@@ -134,7 +134,7 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
     state.artifacts.set(made.id, []);
   };
 
-  const equal: Partial<FailureReason> = { kind: "values", step: { index: 1, id: "unit tests", outcome: "failed", exit_code: 101, signal: null }, message: "assertion `left == right` failed: a retried delivery must not start a second run", test: "delivery::tests::a_retry_starts_one_run", path: "crates/intake/src/delivery.rs", line: 214, values: [{ label: "left", value: "2" }, { label: "right", value: "1" }], log_seq: long.seq, log_line: long.line, end_line: long.line, no_network: null, group: "matrix" };
+  const equal: Partial<FailureReason> = { kind: "values", step: { index: 1, id: "unit tests", outcome: "failed", exit_code: 101, signal: null }, message: "assertion `left == right` failed: a retried delivery must not start a second run", test: "delivery::tests::a_retry_starts_one_run", path: "crates/intake/src/delivery.rs", line: 214, values: [{ label: "left", value: "2" }, { label: "right", value: "1" }], log_seq: long.seq, log_line: long.line, end_line: long.line, hint: null, group: "matrix" };
   const cells = Array.from({ length: 32 }, (_, i): Planned => {
     const failed = [4, 11, 27].includes(i);
     const start = 41 + Math.floor(i / 6) * 22 + (i % 6);
@@ -195,7 +195,7 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
     name: `e2e-${["cart", "search", "login", "address", "payment", "voucher", "refund", "profile", "wishlist", "returns", "invoice", "newsletter", "stock", "consent"][i]}`,
     state: i < 11 ? "failed" : "passed",
     marks: [0, 1 + i, 6 + i, 80 + i * 6],
-    ...(i < 11 ? { log: long.log, reason: { step: { index: 1, id: "playwright", outcome: "failed", exit_code: 1, signal: null }, message: `expect(locator).toHaveText(expected) failed\nLocator: getByRole('status')\nTimeout: 5000ms`, test: `checkout › step ${i + 1}`, no_network: i === 4 ? "This job had no network. To give it one, let it run on a worker that allows it: runs_on: { labels: [egress] }" : null, path: `e2e/checkout-${i + 1}.spec.ts`, line: 88 + i, kind: "values" as const, values: [{ label: "Expected", value: "Paid" }, { label: "Received", value: i % 2 ? "Waiting for the bank" : "" }] } } : null),
+    ...(i < 11 ? { log: long.log, reason: { step: { index: 1, id: "playwright", outcome: "failed", exit_code: 1, signal: null }, message: `expect(locator).toHaveText(expected) failed\nLocator: getByRole('status')\nTimeout: 5000ms`, test: `checkout › step ${i + 1}`, hint: i === 4 ? "This job had no network. To give it one, let it run on a worker that allows it: runs_on: { labels: [egress] }" : null, path: `e2e/checkout-${i + 1}.spec.ts`, line: 88 + i, kind: "values" as const, values: [{ label: "Expected", value: "Paid" }, { label: "Received", value: i % 2 ? "Waiting for the bank" : "" }] } } : null),
   })));
   // As the worker words it in `artifacts::required_missing`.
   add(215, "repo_app", "failed", ago(75), push("main", "Build the installer in its own folder", "Mina Haddad"), 120, [
@@ -207,7 +207,7 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
   Object.assign(state.reasons.get(FAILED_ATTEMPT)!, { log_seq: long.seq, log_line: long.line });
   state.histogram = Array.from({ length: 96 }, (_, i) => {
     const passed = Math.round(46 + 30 * Math.sin(((i - 30) / 96) * 2 * Math.PI) + ((i * 37) % 13));
-    return { passed, failed: Math.round((passed * ((i * 17) % 23)) / 140), ...(i % 11 === 4 ? { canceled: 3 } : null), ...(i === 95 ? { active: 4, pending: 1 } : null) };
+    return { passed, failed: Math.round((passed * ((i * 17) % 23)) / 140), ...(i % 9 === 2 ? { allowed_failure: 6 } : null), ...(i % 11 === 4 ? { canceled: 3 } : null), ...(i === 95 ? { active: 4, pending: 1 } : null) };
   });
 
   const acme = state.repositories.acme!;
@@ -229,7 +229,7 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
         state: quiet ? null : (["failed", "passed", "passed", "passed", "timed_out", "passed", "infra_failed"] as Outcome[])[n % 7]!,
         last_run_ms: quiet ? null : now - n * 11 * MINUTE,
         usual_ms: quiet ? null : usual,
-        results: quiet ? [] : Array.from({ length: n % 6 === 5 ? 4 : 60 }, (_, i) => (i === 41 ? ["canceled", length(i) / 3] : [bad(i) ? "failed" : "passed", i % 37 === 9 ? null : length(i)])),
+        results: quiet ? [] : Array.from({ length: n % 6 === 5 ? 4 : 60 }, (_, i) => (i === 41 ? ["canceled", length(i) / 3] : i % 23 === 5 ? ["allowed_failure", length(i)] : [bad(i) ? "failed" : "passed", i % 37 === 9 ? null : length(i)])),
         days: quiet ? [] : Array.from({ length: 14 }, (_, i) => ({ day_ms: today - (14 - i) * DAY, median_ms: i === 6 ? null : Math.round(usual * (n % 5 === 1 && i > 9 ? 1.3 : 1.1 - i * 0.012)), passed: 20 + ((i * 7) % 11), failed: (i + n) % 5 })),
         change_ms: quiet || n % 6 === 5 ? null : n % 5 === 1 ? 38_000 : -Math.round(usual * 0.08),
       };

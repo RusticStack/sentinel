@@ -8,6 +8,20 @@ use crate::host::{Host, Layout, Result, State, at, directory, must, replace, sta
 
 const CADDYFILE: &str = include_str!("../../../../examples/Caddyfile");
 const NGINX: &str = include_str!("../../../../examples/sentinel.nginx.conf");
+const TRAEFIK: &str = include_str!("../../../../examples/sentinel.traefik.yaml");
+/// How a proxy in a Docker network of its own reaches loopback.
+const BRIDGE: [(&str, &str); 2] = [
+    (
+        "sentinel-bridge@.socket",
+        include_str!("../../../../examples/sentinel-bridge@.socket"),
+    ),
+    (
+        "sentinel-bridge@.service",
+        include_str!("../../../../examples/sentinel-bridge@.service"),
+    ),
+];
+/// Where the bridge listens.
+const GATEWAY: &str = "172.30.71.1";
 const EXAMPLE: &str = "ci.example.com";
 /// The line in Caddy's configuration that brings in ours.
 const IMPORT: &str = "import sentinel.caddyfile";
@@ -28,7 +42,17 @@ pub fn write(layout: &Layout, site: &Site) -> Result<()> {
     directory(&dir, 0o755)?;
     replace(&dir.join("Caddyfile"), caddyfile(site).as_bytes(), 0o644)?;
     let nginx = NGINX.replace(EXAMPLE, site.name());
-    replace(&dir.join("nginx.conf"), nginx.as_bytes(), 0o644)
+    replace(&dir.join("nginx.conf"), nginx.as_bytes(), 0o644)?;
+    let dir = dir.join("coolify");
+    directory(&dir, 0o755)?;
+    let traefik = TRAEFIK.replace(EXAMPLE, site.name());
+    replace(&dir.join("sentinel.yaml"), traefik.as_bytes(), 0o644)?;
+    let caddy = caddyfile(site).replace("127.0.0.1", GATEWAY);
+    replace(&dir.join("sentinel.caddy"), caddy.as_bytes(), 0o644)?;
+    for (name, text) in BRIDGE {
+        replace(&dir.join(name), text.as_bytes(), 0o644)?;
+    }
+    Ok(())
 }
 
 /// Adds the site to Caddy. What Caddy serves already stays.

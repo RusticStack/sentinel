@@ -19,7 +19,7 @@ export default async function AuditPage({ searchParams }: PageProps<"/platform/a
   const { before } = await searchParams;
   return (
     <PlatformPage section="audit" title="Audit" facts="Sign-ins, and every change to accounts, access, credentials and the platform. Nothing here can be changed or removed." skeleton={<TableSkeleton label="Reading the audit" rows={12} columns={4} />}>
-      {Events({ from: beforeOf(before) })}
+      {() => Events({ from: beforeOf(before) })}
     </PlatformPage>
   );
 }

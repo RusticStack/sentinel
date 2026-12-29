@@ -1179,3 +1179,44 @@ fn an_invitation_opens_repositories_with_the_membership_and_never_later() {
     assert_eq!(left, 0);
     assert_eq!(sees(reader).len(), 1);
 }
+
+// A commit waits for the disk, which whoever asked can measure from outside.
+#[test]
+fn an_application_waits_for_the_disk_whether_or_not_its_address_is_taken() {
+    let f = fixture();
+    f.set_registration(Registration::ApprovalRequired);
+    let root = f.root;
+    f.store
+        .writer()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE users SET email = 'taken@example.com', email_verified_ms = 1 WHERE id = ?1",
+                [root.as_bytes()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let file = rusqlite::Connection::open(f._dir.path().join("metadata.sqlite")).unwrap();
+    let version = || -> i64 {
+        file.pragma_query_value(None, "data_version", |r| r.get(0))
+            .unwrap()
+    };
+    // More than the audit trail keeps in one window.
+    for attempt in 0..9 {
+        let before = version();
+        let answer = registration::register_with(
+            &f.store,
+            Applicant::Email {
+                display_name: "A Member",
+                email: "taken@example.com",
+                password: PASSWORD,
+            },
+            None,
+            None,
+            at(30 + attempt),
+        )
+        .unwrap();
+        std::assert_matches!(answer, Admission::Refused(Refusal::AlreadyRegistered));
+        assert_ne!(version(), before, "attempt {attempt}");
+    }
+}

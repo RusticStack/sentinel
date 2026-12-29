@@ -62,8 +62,20 @@ mod linux {
     use rustix::fs::{CWD, Dir, Mode, OFlags, ResolveFlags, openat2};
     use std::{collections::BTreeSet, fs::File, io::Read, os::unix::fs::MetadataExt, path::Path};
 
-    fn io(_: impl std::fmt::Debug) -> HashFilesError {
-        // Never expose a filesystem path, parser input or operating-system payload.
+    /// What the files' owner put in the way is told from a failure of the machine.
+    fn io(error: impl Into<std::io::Error>) -> HashFilesError {
+        use rustix::io::Errno;
+        match Errno::from_io_error(&error.into()) {
+            Some(Errno::LOOP | Errno::NOTDIR | Errno::XDEV | Errno::ACCESS) => {
+                HashFilesError::UnsafeFile
+            }
+            Some(Errno::NOENT) => HashFilesError::ChangedFile,
+            _ => failed(),
+        }
+    }
+
+    /// Never exposes a filesystem path, parser input or operating-system payload.
+    fn failed() -> HashFilesError {
         HashFilesError::Io("filesystem operation failed".into())
     }
 
@@ -248,7 +260,7 @@ mod linux {
             ResolveFlags::NO_SYMLINKS,
         )
         .map(File::from)
-        .map_err(io)?;
+        .map_err(|_| failed())?;
         let mut tree = Tree {
             root,
             visits: 0,
@@ -356,7 +368,7 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::{fs, io::Cursor, os::unix::fs::symlink};
+        use std::{assert_matches, fs, io::Cursor, os::unix::fs::symlink};
 
         #[test]
         fn deterministic_unique_records_and_recursive_patterns() {
@@ -394,10 +406,14 @@ mod linux {
             fs::write(outside.path().join("secret"), b"secret").unwrap();
             symlink(outside.path(), d.path().join("link")).unwrap();
             for pattern in ["link/secret", "**/secret", "*"] {
-                assert!(hash(d.path(), &[pattern]).is_err());
+                assert_eq!(hash(d.path(), &[pattern]), Err(HashFilesError::UnsafeFile));
             }
-            assert!(hash(&d.path().join("link"), &["secret"]).is_err());
-            assert!(hash(&d.path().join("missing"), &["*"]).is_err());
+            for root in ["link", "missing"] {
+                assert_matches!(
+                    hash(&d.path().join(root), &["secret"]),
+                    Err(HashFilesError::Io(_))
+                );
+            }
             rustix::fs::mknodat(
                 CWD,
                 d.path().join("fifo"),

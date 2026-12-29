@@ -40,6 +40,26 @@ impl Entry {
     }
 }
 
+/// Whether some part of this path is a repository's own `.git` for a file system that a worker or a developer's machine may
+/// have: in capital letters, as NTFS shortens and trims it, or with the characters HFS+ leaves out. Git runs programs that
+/// the files in there name, so nothing a job made is put there. The rules are those of Git's own `is_ntfs_dotgit` and
+/// `is_hfs_dotgit`.
+pub fn in_git_dir(path: &str) -> bool {
+    path.split(['/', '\\']).any(|part| {
+        let seen: String = part
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| {
+                !matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
+            })
+            .collect();
+        let seen = seen.trim_end_matches(['.', ' ']);
+        seen.eq_ignore_ascii_case(".git") || seen.eq_ignore_ascii_case("git~1")
+    })
+}
+
 /// Why a handoff did not arrive. A consuming job whose artifact could not be delivered cannot run: the artifact is
 /// an input it declared, not an optional result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +145,40 @@ mod tests {
         assert!(!entry("dist//app", 1).well_formed());
         assert!(!entry("dist/app", MAX_BYTES + 1).well_formed());
         assert!(!entry(&"a".repeat(MAX_ARTIFACT_PATH_BYTES + 1), 1).well_formed());
+    }
+
+    #[test]
+    fn every_spelling_of_the_git_directory_is_known() {
+        for path in [
+            ".git",
+            ".git/config",
+            "vendor/lib/.git/hooks/post-checkout",
+            ".GIT/config",
+            ".Git",
+            "git~1/config",
+            "GIT~1",
+            ".git./config",
+            ".git . ./config",
+            ".git::$INDEX_ALLOCATION/config",
+            ".git:x",
+            "a\\.git\\config",
+            ".g\u{200c}it/config",
+            "\u{feff}.git\u{206f}",
+        ] {
+            assert!(in_git_dir(path), "{path:?}");
+        }
+        for path in [
+            "dist/app.js",
+            ".github/workflows/ci.yml",
+            ".gitignore",
+            ".gitattributes",
+            "app.git/config",
+            "git/config",
+            "git~2",
+            "..git",
+        ] {
+            assert!(!in_git_dir(path), "{path:?}");
+        }
     }
 
     #[test]

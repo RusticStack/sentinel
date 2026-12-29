@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { type ReactNode, Suspense } from "react";
+import type { ReactNode } from "react";
 import type { RunnerMode } from "@/api/administration";
 import type { Workflows } from "@/api/sources";
 import { WithRail } from "@/components/page/layouts";
@@ -18,6 +18,7 @@ import { platformHref } from "@/lib/places";
 import { read, required } from "@/server/controller";
 import { syncOf } from "@/server/exchange";
 import { repositoryPath, standing, tenantPath } from "@/server/organizations";
+import { Soon } from "@/server/soon";
 
 export const metadata: Metadata = { title: "Runners for GitHub Actions" };
 
@@ -31,7 +32,7 @@ export default async function RunnerPage({ params, searchParams }: PageProps<"/o
       facts="GitHub goes on deciding what runs. Each job gets a clean machine on one of your workers, which is thrown away afterwards."
       skeleton={<TableSkeleton label="Reading whether it is on" rows={4} columns={2} />}
     >
-      {Runner({ slug, repo: typeof repo === "string" ? repo : null })}
+      {() => Runner({ slug, repo: typeof repo === "string" ? repo : null })}
     </OrganizationPage>
   );
 }
@@ -65,7 +66,7 @@ async function Runner({ slug, repo }: { slug: string; repo: string | null }) {
               <Need title="A private repository">Others are never served: anybody could open a pull request there and run code on your workers.</Need>
             </ul>
           )}
-          {admin && classes.length ? <Move slug={slug} repo={repo} /> : null}
+          {admin && classes.length ? <Soon fallback={null}>{() => Move({ slug, repo })}</Soon> : null}
         </WithRail>
       )}
     </Load>
@@ -137,9 +138,7 @@ async function Move({ slug, repo }: { slug: string; repo: string | null }) {
         <WorkflowRepository slug={slug} names={names} chosen={chosen} />
       </div>
       {chosen ? (
-        <Suspense key={chosen} fallback={<TableSkeleton label={`Reading the workflows of ${chosen}`} rows={5} columns={3} />}>
-          <Jobs slug={slug} repo={chosen} />
-        </Suspense>
+        <Soon key={chosen} fallback={<TableSkeleton label={`Reading the workflows of ${chosen}`} rows={5} columns={3} />}>{() => Jobs({ slug, repo: chosen })}</Soon>
       ) : null}
     </Section>
   );

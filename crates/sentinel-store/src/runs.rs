@@ -85,7 +85,7 @@ pub fn create_run_without(
             job_arch(job.spec.runs_on.arch),
             dispatch::encode_labels(&job.spec.runs_on.labels)?,
             group,
-            dispatch::job_runtime(&job.spec.runs_on),
+            dispatch::job_runtime(&job.spec),
             job.spec.locks.len() as i64,
             left_out.then_some(SkipReason::Paths.code()),
             job.spec.repeatable,
@@ -469,8 +469,16 @@ pub fn resolve_image(
     Ok(())
 }
 
-/// Each job's digest and platform, in job order. A tag has to be resolved into `RunSpec::images` before.
+/// Each job's digest and platform, in job order. Every tag, a service's too, has to be resolved into the spec before.
 pub fn pinned_images(spec: &RunSpec) -> Result<Vec<(String, String)>> {
+    if !spec
+        .services
+        .iter()
+        .flatten()
+        .all(|image| image.is_pinned())
+    {
+        return Err(Error::Unresolved);
+    }
     let mut out = Vec::with_capacity(spec.pipeline.jobs.len());
     for (job, image) in spec.pipeline.jobs.iter().zip(&spec.images) {
         let digest = image.digest.clone().ok_or(Error::Unresolved)?;
@@ -499,10 +507,12 @@ pub fn resolved_image(conn: &Connection, tenant: TenantId, job: JobId) -> Result
     }
 }
 
-/// What a job's image name meant when its run was created.
+/// What the image name of a job, or of one of its services, meant when its run was created.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobImage {
     pub job: String,
+    /// Absent for the image of the job itself.
+    pub service: Option<String>,
     /// As the pipeline names it.
     pub image: String,
     pub digest: Option<String>,
@@ -524,12 +534,23 @@ pub fn images(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Vec<Job
             .jobs
             .get(index)
             .ok_or(Error::Corrupt("job spec index"))?;
+        let (name, platform): (String, Option<String>) = (row.get(0)?, row.get(3)?);
         images.push(JobImage {
-            job: row.get(0)?,
+            job: name.clone(),
+            service: None,
             image: job.spec.image.clone(),
             digest: row.get(2)?,
-            platform: row.get(3)?,
+            platform: platform.clone(),
         });
+        for (service, image) in job.spec.services.iter().zip(&spec.services[index]) {
+            images.push(JobImage {
+                job: name.clone(),
+                service: Some(service.name.clone()),
+                image: service.image.clone(),
+                digest: image.digest.clone(),
+                platform: platform.clone(),
+            });
+        }
     }
     Ok(images)
 }
@@ -605,6 +626,32 @@ pub fn rerun_failed(
     }
     let states = run_jobs(tx, tenant, run)?;
     rerun(tx, tenant, run, &states, &failed, by, now)
+}
+
+/// Puts every job of a finished run back to work, whatever became of it; one that its condition skipped is decided again
+/// when a job it needs is among them. `Conflict` while the run goes on, and for one that somebody canceled: a canceled job
+/// does not run again, and without it this would be a part of the run.
+pub fn rerun_all(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    run: RunId,
+    by: UserId,
+    now: UnixMillis,
+) -> Result<Vec<(JobId, JobState)>> {
+    let mut every = Vec::new();
+    for (index, (_, row)) in jobs::for_run(tx, tenant, run)?.iter().enumerate() {
+        match row.state {
+            JobState::Terminal(_) if row.cancel_requested => return Err(Error::Conflict),
+            JobState::Terminal(sentinel_core::Outcome::Skipped) => {}
+            JobState::Terminal(_) => every.push(index),
+            _ => return Err(Error::Conflict),
+        }
+    }
+    if every.is_empty() {
+        return Err(Error::Conflict);
+    }
+    let states = run_jobs(tx, tenant, run)?;
+    rerun(tx, tenant, run, &states, &every, by, now)
 }
 
 /// Resets the `chosen` jobs, ascending indexes into `states`, and returns the state of each.

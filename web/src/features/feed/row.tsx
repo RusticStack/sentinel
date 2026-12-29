@@ -32,7 +32,7 @@ export function RunTime({ run, first, className }: { run: RunSummary; /** When t
     );
   }
   return (
-    <span className={cn(state === "passed" && overUsual(took, usual_ms) ? "text-warn" : took === null ? "text-faint" : "", className)} title={compared(took, usual_ms) ?? undefined}>
+    <span className={cn((state === "passed" || state === "allowed_failure") && overUsual(took, usual_ms) ? "text-warn" : took === null ? "text-faint" : "", className)} title={compared(took, usual_ms) ?? undefined}>
       {clock(took)}
       {took === null ? <span className="sr-only"> not measured</span> : null}
     </span>

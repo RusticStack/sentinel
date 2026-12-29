@@ -27,7 +27,12 @@ export default async function ServiceAccountsPage({ params }: PageProps<"/organi
       actions={admin ? <AskService of="create" slug={slug} label="Create account" primary size="sm" /> : null}
       skeleton={<TableSkeleton label="Reading the service accounts" rows={4} columns={5} />}
     >
-      {List({ slug })}
+      {async () => (
+        <>
+          <ReasonField />
+          {await List({ slug })}
+        </>
+      )}
     </OrganizationPage>
   );
 }
@@ -41,7 +46,6 @@ async function List({ slug }: { slug: string }) {
     <Load of={members} what="the service accounts" needs={`It takes the role administrator in ${slug}.`}>
       {({ complete }) => (
         <>
-          <ReasonField />
           {accounts.length ? (
             <ServiceAccountTable
               slug={slug}

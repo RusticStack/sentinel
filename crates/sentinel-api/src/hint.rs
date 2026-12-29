@@ -1,5 +1,6 @@
-//! Whether a job failed for want of the network, which it has only on a worker whose owner allows it. The answer is a
-//! hint beside the failure and decides nothing.
+//! What a person can do about a job that failed for something the sandbox does not give it: the network, which it has
+//! only on a worker whose owner allows it, or a system to install packages into. The answer is a hint beside the failure
+//! and decides nothing.
 
 use sentinel_protocol::{
     logs::Frame,
@@ -8,12 +9,16 @@ use sentinel_protocol::{
 
 use crate::{error_line, reason::Last};
 
-pub(crate) const WORDS: &str = "This job had no network. To give it one, let it run on a worker that allows it: \
+const NO_NETWORK: &str = "This job had no network. To give it one, let it run on a worker that allows it: \
      runs_on: { labels: [egress] }";
+
+const READ_ONLY: &str = "This job ran in a container, where only the checkout, /tmp and its caches can be written, so \
+     nothing can be installed into the system. Use an image that has what it needs, or let it run in a microVM: \
+     runs_on: { isolation: microvm }";
 
 /// How resolvers and network stacks say that nothing can be reached, in lower case. A refused connection or a timeout is
 /// not among them: a job without network has those with its own services too.
-const FORMS: [&str; 13] = [
+const UNREACHABLE: [&str; 13] = [
     "could not resolve host",
     "couldn't resolve host",
     "unable to resolve host address",
@@ -29,26 +34,46 @@ const FORMS: [&str; 13] = [
     "java.net.unknownhostexception",
 ];
 
-/// The words for the failed step whose log these frames end, or `None` when the network was not what it lacked.
+/// How package managers say, in lower case, that the image cannot be changed. apt-get without a package list says only
+/// that it knows no such package, and then this about its lock; npm says it of its global directory.
+const UNWRITABLE: [&str; 4] = [
+    "read-only file system",
+    "not using locking for read only lock file",
+    "/usr is configured to be read-only",
+    "enoent: no such file or directory, mkdir '/usr/",
+];
+
+/// The words for the failed step whose log these frames end, or `None` when it lacked neither.
 pub(crate) fn of(
     summary: &AttemptSummary,
     failed: Option<&StepRecord>,
     frames: &[Frame],
 ) -> Option<&'static str> {
-    if summary.network != Some(false) {
-        return None;
-    }
     if !matches!(failed?.outcome, StepOutcome::Failed { .. }) {
         return None;
     }
+    // A microVM's system can be written.
+    let container = summary.guest_image.is_none();
+    let offline = summary.network == Some(false);
+    if !container && !offline {
+        return None;
+    }
     let last = Last::of(frames);
-    last.lines
-        .iter()
-        .any(|line| unreachable(&last.bytes[line.clone()]))
-        .then_some(WORDS)
+    let says = |forms: &[&str]| {
+        last.lines
+            .iter()
+            .any(|line| says_one(&last.bytes[line.clone()], forms))
+    };
+    if container && says(&UNWRITABLE) {
+        Some(READ_ONLY)
+    } else if offline && says(&UNREACHABLE) {
+        Some(NO_NETWORK)
+    } else {
+        None
+    }
 }
 
-fn unreachable(line: &[u8]) -> bool {
+fn says_one(line: &[u8], forms: &[&str]) -> bool {
     let text = error_line::readable(line).to_ascii_lowercase();
     let text = text.trim();
     // A test that passed may have such words in its name.
@@ -57,17 +82,32 @@ fn unreachable(line: &[u8]) -> bool {
         || text.starts_with("pass")
         || text.starts_with('\u{2713}')
         || text.ends_with(" ok");
-    !passed && FORMS.iter().any(|form| text.contains(form))
+    !passed && forms.iter().any(|form| text.contains(form))
 }
 
 #[cfg(test)]
 mod tests {
-    use sentinel_protocol::logs::Stream;
+    use sentinel_protocol::{logs::Stream, summary::GuestImageRecord};
 
     use super::*;
 
     fn asked(network: Option<bool>, outcome: StepOutcome, log: &str) -> Option<&'static str> {
+        asked_in(false, network, outcome, log)
+    }
+
+    fn asked_in(
+        microvm: bool,
+        network: Option<bool>,
+        outcome: StepOutcome,
+        log: &str,
+    ) -> Option<&'static str> {
         let summary = AttemptSummary {
+            guest_image: microvm.then(|| GuestImageRecord {
+                digest: "sha256:0".into(),
+                rootfs_bytes: 1,
+                built: false,
+                build_ns: None,
+            }),
             network,
             steps: vec![StepRecord {
                 index: 0,
@@ -106,14 +146,14 @@ mod tests {
             "  dns error: failed to lookup address information: Try again",
             "\u{1b}[31mjava.net.UnknownHostException: example.com\u{1b}[0m",
         ] {
-            assert_eq!(asked(Some(false), FAILED, line), Some(WORDS), "{line}");
+            assert_eq!(asked(Some(false), FAILED, line), Some(NO_NETWORK), "{line}");
         }
     }
 
     #[test]
     fn nothing_is_said_of_a_job_that_had_the_network_or_failed_otherwise() {
         let line = "curl: (6) Could not resolve host: example.com\n";
-        assert_eq!(asked(Some(false), FAILED, line), Some(WORDS));
+        assert_eq!(asked(Some(false), FAILED, line), Some(NO_NETWORK));
         assert_eq!(asked(Some(true), FAILED, line), None);
         assert_eq!(asked(None, FAILED, line), None, "not known is not none");
         for outcome in [
@@ -133,11 +173,42 @@ mod tests {
         }
     }
 
+    /// Each line as the tool printed it in a job's container: Debian 13, Alpine 3, Fedora, UBI 9 and Node.js 24 images.
+    #[test]
+    fn a_container_that_cannot_be_installed_into_names_the_ways_out() {
+        for line in [
+            "E: List directory /var/lib/apt/lists/partial is missing. - Acquire (30: Read-only file system)",
+            "W: Not using locking for read only lock file /var/lib/dpkg/lock\nE: Unable to locate package ripgrep",
+            "dpkg: error: unable to access the dpkg database directory /var/lib/dpkg: Read-only file system",
+            "ERROR: Unable to open log: Read-only file system",
+            "Error: /usr is configured to be read-only. You may be running an image-based or immutable operating system.",
+            "Config error: [Errno 30] Read-only file system: '/var/log/dnf.log': '/var/log/dnf.log'",
+            "npm error enoent ENOENT: no such file or directory, mkdir '/usr/local/lib/node_modules/cowsay'",
+        ] {
+            for network in [Some(true), Some(false), None] {
+                assert_eq!(asked(network, FAILED, line), Some(READ_ONLY), "{line}");
+            }
+        }
+        assert_eq!(
+            asked(Some(true), FAILED, "E: Unable to locate package ripgrep"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_microvm_is_not_called_a_container() {
+        let line =
+            "touch: /proc/a: Read-only file system\ncurl: (6) Could not resolve host: example.com";
+        assert_eq!(asked(Some(false), FAILED, line), Some(READ_ONLY));
+        assert_eq!(asked_in(true, Some(false), FAILED, line), Some(NO_NETWORK));
+        assert_eq!(asked_in(true, Some(true), FAILED, line), None);
+    }
+
     #[test]
     fn only_the_end_of_a_log_is_read() {
         let mut log = "curl: (6) Could not resolve host: example.com\n".to_owned();
         log.push_str(&"building\n".repeat(19));
-        assert_eq!(asked(Some(false), FAILED, &log), Some(WORDS));
+        assert_eq!(asked(Some(false), FAILED, &log), Some(NO_NETWORK));
         log.push_str("building\n");
         assert_eq!(asked(Some(false), FAILED, &log), None);
         let long = format!("{}could not resolve host", "x".repeat(1 << 20));

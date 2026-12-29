@@ -325,7 +325,7 @@ test.describe("as an administrator", () => {
     expect(await fake("changes"), "choosing changes nothing yet").toEqual([]);
     await dialog.getByRole("button", { name: "Give it to all" }).click();
     await expect(page.getByText("Every repository of acme gets NPM_TOKEN, new ones too.")).toBeVisible();
-    await dialog.getByRole("button", { name: "Close" }).click();
+    await dialog.getByRole("button", { name: "Close" }).first().click();
     await expect(row).toContainText("All repositories, new ones too");
     expect((await fake("changes")).at(-1).body).toEqual({ repositories: "all" });
 

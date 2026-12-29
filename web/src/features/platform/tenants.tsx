@@ -2,7 +2,6 @@
 import type { Route } from "next";
 import { useState } from "react";
 import type { PlatformTenant } from "@/api/administration";
-import { toast } from "@/components/form/messages";
 import { useChange, why } from "@/components/form/use-change";
 import { type Column, DataTable } from "@/components/table/data-table";
 import { RowLink } from "@/components/table/opens";
@@ -115,11 +114,8 @@ export function TenantTable({ tenants }: { tenants: PlatformTenant[] }) {
           action="Suspend"
           keep="Keep it active"
           onConfirm={async () => {
-            const result = await send<{ tokens_revoked: number; jobs_canceled: number; jobs_cancel_requested: number }>("suspend", `${pathOf(suspending)}/suspend`, { body: {} });
-            if (!result.ok) return why(result.error);
-            const { tokens_revoked, jobs_canceled, jobs_cancel_requested } = result.value;
-            toast("done", `${suspending} is suspended: ${count(jobs_canceled + jobs_cancel_requested, "job")} stopped, ${count(tokens_revoked, "token")} revoked.`);
-            return null;
+            const result = await send<{ tokens_revoked: number; jobs_canceled: number; jobs_cancel_requested: number }>("suspend", `${pathOf(suspending)}/suspend`, { body: {} }, ({ tokens_revoked, jobs_canceled, jobs_cancel_requested }) => `${suspending} is suspended: ${count(jobs_canceled + jobs_cancel_requested, "job")} stopped, ${count(tokens_revoked, "token")} revoked.`);
+            return result.ok ? null : why(result.error);
           }}
           onClose={() => setSuspending(null)}
         >

@@ -6,7 +6,24 @@ A job runs in a fresh container, or in a virtual machine of its own (a microVM) 
 
 ## The image
 
-It needs `/bin/sh`, and `bash` for steps with `shell: bash`. Name it by digest; the root file system is read-only. A job can write to `/workspace`, `/tmp` and its cache paths.
+It needs `/bin/sh`, and `bash` for steps with `shell: bash`. Name it by digest. A job can write to `/workspace`, `/tmp` and its cache paths.
+
+What a job may do to the system it runs in differs:
+
+| | Container | microVM |
+|---|---|---|
+| `apt-get install` and other changes to the image | Fails: "Read-only file system" | Works, for this job alone |
+| `chown` to another user, `mount` | Fails, although the user is root: it has no capabilities | Works |
+
+There are no hosted machines with everything on them, and no `sudo`. For a tool that the image lacks, in this order:
+
+1. Use an image that has it. Most tools publish one, and a job can have its own image.
+2. Unpack the tool's release into `/tmp` or a cache path and call it from there.
+3. Ask for a microVM with `runs_on: { isolation: microvm }` and install it there, which takes its time in every run.
+
+A step that fails because a package cannot be installed into a container is marked with that reason and the ways out, in the run and in `sentinel status`.
+
+In a container `TAR_OPTIONS=--no-same-owner` is set, because GNU tar would otherwise fail on every archive that names another owner. A job's own value replaces it.
 
 These variables are always set and cannot be changed: `CI=true`, `SENTINEL_RUN`, `SENTINEL_JOB`, `SENTINEL_ATTEMPT`, `SENTINEL_SHA`, `SENTINEL_WORKSPACE`. The branch, the tag, the pull request or an input is there when the job [asks for it](pipeline-schema.md#variables).
 
@@ -48,7 +65,7 @@ Exit code 0 passes. Every other one fails the job, and the steps after it are le
 | `command_signaled` | A signal ended it. When a command inside the step was killed, the shell ends with 128 plus the signal's number, a plain code |
 | `out_of_memory` | It needed more memory than the job has |
 | `execution_timeout` | The step or the job took too long |
-| `artifact_missing` | The commands passed, but no file matches a [required artifact](pipeline-schema.md#artifacts) |
+| `artifact_missing` | The commands passed, but no file matches a [required artifact](pipeline-schema.md#artifacts), or what matches is a link or a pipe, or was still being written |
 | An infrastructure failure | Not your code: the worker, the image or the registry. |
 
 A canceled job gets 30 seconds to end by itself.

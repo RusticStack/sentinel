@@ -68,6 +68,7 @@ test("a run says why it did not pass, and nothing it does not know", () => {
   assert.equal(noteOf(row(), undefined), null);
   assert.equal(noteOf(row({ state: "allowed_failure", failure: { job: { name: "lint" }, step: { id: "clippy", exit_code: 1 }, message: null, failed_jobs: 1 } as never }), undefined), "lint, clippy: exit code 1");
   assert.equal(noteOf(row({ state: "failed", jobs: [["lint", "passed", 0, 1, 2, 3], ["test", "failed", 0, 1, 2, 3]] }), undefined), "test failed");
+  assert.equal(noteOf(row({ state: "allowed_failure", jobs: [["lint", "passed", 0, 1, 2, 3], ["next", "allowed_failure", 0, 1, 2, 3]] }), undefined), "next failed, which is allowed");
   assert.equal(noteOf(row({ state: "canceled", jobs: [["test", "canceled", 0, 1, 2, 3], ["build", "canceled", 0, null, null, 3]] }), undefined), "Stopped in test");
   assert.equal(noteOf(row({ state: "canceled", jobs: [["test", "canceled", 0, null, null, 3]] }), undefined), "Canceled before it began");
   assert.equal(noteOf(row({ state: "pending" }), "image: no worker is large enough"), "image: no worker is large enough");

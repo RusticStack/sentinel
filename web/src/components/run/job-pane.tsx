@@ -76,7 +76,7 @@ export function JobPane({ run, job, attempt, pipeline, opened, fault, onRetry, o
       {attempt === null ? (
         <NotBegun run={run} job={job} pipeline={pipeline} />
       ) : opened ? (
-        <LogPane key={attempt} run={run.id} job={job} attempt={attempt} opened={opened} reason={earlier ? null : job.failure} look={look} search={search} nonce={nonce} />
+        <LogPane key={attempt} run={run.id} job={job} image={pipeline?.jobs.find(({ name }) => name === job.name)?.image} attempt={attempt} opened={opened} reason={earlier ? null : job.failure} look={look} search={search} nonce={nonce} />
       ) : fault ? (
         <Problem fault={fault} what="this job" onRetry={onRetry} />
       ) : (

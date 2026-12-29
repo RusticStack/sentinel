@@ -34,6 +34,7 @@ pub struct InputExplanation {
     pub bound: String,
     pub default: Option<String>,
     pub required: bool,
+    pub description: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -69,6 +70,8 @@ pub struct JobExplanation {
     pub repeatable: bool,
     /// A failure of the job does not fail the run.
     pub may_fail: bool,
+    /// The job has a Docker engine of its own.
+    pub docker: bool,
     pub secrets: Vec<String>,
     /// What the job's GitHub token may do, each as scope and access; empty when it gets none.
     pub permissions: Vec<(&'static str, &'static str)>,
@@ -85,6 +88,17 @@ pub struct JobExplanation {
     pub lfs: bool,
     /// The task-result reuse declaration, when the job opted in: what a served result covers and restores.
     pub reuse: Option<ReuseExplanation>,
+    /// The containers that run beside the job, by the name it reaches them by.
+    pub services: Vec<ServiceExplanation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ServiceExplanation {
+    pub name: String,
+    pub image: String,
+    pub image_pinned: bool,
+    pub ready: Option<String>,
+    pub timeout_secs: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -97,7 +111,8 @@ pub struct ReuseExplanation {
 pub struct HandoffExplanation {
     pub from: String,
     pub artifact: String,
-    pub into: String,
+    /// Absent when the files go back to where they were.
+    pub into: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -326,7 +341,25 @@ impl Explanation {
             for name in s.repositories() {
                 push_unique(&mut requires.repositories, name);
             }
+            let services = s
+                .services
+                .iter()
+                .map(|service| {
+                    let image_pinned = ImageRef::parse(&service.image).is_ok_and(|r| r.is_pinned());
+                    if !image_pinned {
+                        push_unique(&mut requires.unpinned_images, &service.image);
+                    }
+                    ServiceExplanation {
+                        name: service.name.clone(),
+                        image: service.image.clone(),
+                        image_pinned,
+                        ready: service.ready.clone(),
+                        timeout_secs: service.timeout_secs,
+                    }
+                })
+                .collect();
             jobs.push(JobExplanation {
+                services,
                 name: j.name.clone(),
                 needs: j
                     .needs
@@ -354,6 +387,7 @@ impl Explanation {
                     .collect(),
                 repeatable: s.repeatable,
                 may_fail: s.may_fail,
+                docker: s.docker,
                 secrets: s.secrets.clone(),
                 permissions: s
                     .permissions
@@ -408,6 +442,7 @@ impl Explanation {
                         crate::input::InputValue::Int(i) => i.to_string(),
                     }),
                     required: spec.default.is_none(),
+                    description: spec.description.clone(),
                 }
             })
             .collect();
@@ -460,7 +495,7 @@ impl Explanation {
         for i in &self.inputs {
             let _ = writeln!(
                 s,
-                "input {}: {} ({}){}{}",
+                "input {}: {} ({}){}{}{}",
                 i.name,
                 i.kind,
                 i.bound,
@@ -468,7 +503,11 @@ impl Explanation {
                     Some(default) => format!(", default {default}"),
                     None => String::new(),
                 },
-                if i.required { ", required" } else { "" }
+                if i.required { ", required" } else { "" },
+                match &i.description {
+                    Some(text) => format!(": {text}"),
+                    None => String::new(),
+                }
             );
         }
         for j in &self.jobs {
@@ -486,6 +525,22 @@ impl Explanation {
                     " (unpinned: resolved at first pull)"
                 }
             );
+            for service in &j.services {
+                let _ = writeln!(
+                    s,
+                    "  service {}: {}{}",
+                    service.name,
+                    service.image,
+                    match &service.ready {
+                        Some(check) => format!(
+                            "; ready when `{}` succeeds, within {} s",
+                            check.trim(),
+                            service.timeout_secs
+                        ),
+                        None => "; ready when it has started".to_owned(),
+                    }
+                );
+            }
             if let Some(c) = &j.condition {
                 let _ = writeln!(s, "  if: {c}");
             }
@@ -540,6 +595,9 @@ impl Explanation {
             if j.may_fail {
                 let _ = writeln!(s, "  may fail without failing the run");
             }
+            if j.docker {
+                let _ = writeln!(s, "  has a Docker engine, in a microVM");
+            }
             if !j.secrets.is_empty() {
                 let _ = writeln!(s, "  secrets: {}", j.secrets.join(", "));
             }
@@ -555,7 +613,11 @@ impl Explanation {
                 let _ = writeln!(s, "  outputs: {}", j.outputs.join(", "));
             }
             for h in &j.handoff {
-                let _ = writeln!(s, "  handoff {}/{} into {}", h.from, h.artifact, h.into);
+                let _ = write!(s, "  handoff {}/{}", h.from, h.artifact);
+                let _ = match &h.into {
+                    Some(into) => writeln!(s, " into {into}"),
+                    None => writeln!(s),
+                };
             }
             if let Some(f) = &j.finalizer {
                 let _ = writeln!(

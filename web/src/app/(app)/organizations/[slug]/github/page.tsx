@@ -8,6 +8,7 @@ import { SignInAddress } from "@/features/github-app/address";
 import { AppFacts, Unreachable, Unusable } from "@/features/github-app/app";
 import { CreateApp } from "@/features/github-app/create";
 import { Install } from "@/features/github-app/install";
+import { NotInstalled } from "@/features/github-app/not-installed";
 import { RemoveApp } from "@/features/github-app/remove";
 import { OrganizationPage } from "@/features/organization/page";
 import { ReasonField } from "@/features/organization/reason";
@@ -21,7 +22,7 @@ export default async function OrganizationGithubPage({ params }: PageProps<"/org
   const { slug } = await params;
   return (
     <OrganizationPage slug={slug} section="github" title="GitHub" facts="The App through which pushes and pull requests start runs, and results appear on commits." skeleton={<TableSkeleton label="Reading the GitHub App" rows={4} columns={2} />}>
-      {Github({ slug })}
+      {() => Github({ slug })}
     </OrganizationPage>
   );
 }
@@ -47,12 +48,16 @@ async function Github({ slug }: { slug: string }) {
             {app ? (
               <>
                 {admin ? (
+                  installations.ok && !installations.value.installations.length && app.usable ? (
+                    <NotInstalled slug={slug} app={app} />
+                  ) : (
                   <Section title="Connected accounts">
                     <div className="flex flex-col gap-3 px-(--gutter) pb-4">
                       <p className="max-w-[72ch] text-muted-foreground">An owner of the account on GitHub installs the App there and chooses which repositories Sentinel may see. Here you choose which of them it builds.</p>
                       <Install organizations={[{ slug, kind, installations: installations.ok ? installations.value.installations : null }]} />
                     </div>
                   </Section>
+                  )
                 ) : null}
                 <AppFacts app={view} />
                 {view.sign_in_url ? <SignInAddress slug={slug} url={view.sign_in_url} /> : null}

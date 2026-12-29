@@ -15,7 +15,7 @@ export const metadata: Metadata = { title: "Pools" };
 export default function PoolsPage() {
   return (
     <PlatformPage section="pools" title="Pools" facts="A pool is a group of workers. It decides whose jobs they run, and so whose code and secrets reach them." actions={<CreatePool small />} skeleton={<TableSkeleton label="Reading the pools" rows={4} columns={3} />}>
-      {List()}
+      {() => List()}
     </PlatformPage>
   );
 }

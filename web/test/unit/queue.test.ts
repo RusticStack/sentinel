@@ -57,6 +57,7 @@ test("workers are compared by what they lack, the nearest first", () => {
   assert.equal(fitsOf([named("small", "aarch64", ["ssd"])], size(12, 4), reason, true)[0]!.fit.text, "Lacks gpu, 4 cores short");
   const runtime: WaitReason = { code: "runtime_missing", text: "", os: "linux", isolation: "microvm", have: [] };
   assert.equal(fitsOf([named("any", "x86_64", [])], size(1, 1), runtime, true)[0]!.fit.text, "Lacks Linux in a microVM");
+  assert.equal(fitsOf([named("any", "x86_64", [])], size(1, 1), { ...runtime, docker: true }, true)[0]!.fit.text, "Lacks a Docker engine");
 });
 
 test("jobs that wait for the same are named together", () => {

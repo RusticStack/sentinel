@@ -2,7 +2,10 @@ use std::{io::Read, path::Path, time::Duration};
 
 use sentinel_core::{AttemptId, FailureClass};
 use sentinel_link::session::{ArtifactCode, Offered};
-use sentinel_pipeline::schema::{Artifact, ArtifactWhen};
+use sentinel_pipeline::{
+    expr::HashFilesError,
+    schema::{Artifact, ArtifactWhen},
+};
 use sentinel_protocol::limits::{
     MAX_ARTIFACT_CHUNK_BYTES, MAX_ARTIFACT_ENTRIES, MAX_ARTIFACT_OFFER_ENTRIES,
 };
@@ -41,6 +44,8 @@ struct Interrupted;
 pub enum Outcome {
     Published,
     Absent,
+    /// What the job left cannot be an artifact: a link, a special file, a file that changed while it was read.
+    Unfit,
     Failed,
     /// The controller refused the publication at the tenant's hard storage threshold, after evicting its caches;
     /// the artifact's row records used, limit and the largest classes.
@@ -110,15 +115,21 @@ fn listed(paths: &[String]) -> String {
     text
 }
 
-/// The job failed when it made no such file; everything else that kept one from being stored is not its doing.
+/// The job failed when it made no such file or left something else in its place; whatever else kept one from being stored is
+/// not its doing.
 pub fn required_missing(decl: &Artifact, outcome: Outcome) -> Missing {
     let class = match outcome {
-        Outcome::Absent => FailureClass::ArtifactMissing,
+        Outcome::Absent | Outcome::Unfit => FailureClass::ArtifactMissing,
         _ => FailureClass::Publication,
     };
     let why = match outcome {
         Outcome::Absent => format!(
             "required artifact `{}` was not published: no file matches {}",
+            decl.name,
+            listed(&decl.paths)
+        ),
+        Outcome::Unfit => format!(
+            "required artifact `{}` was not published: what the job left at {} must be readable regular files, not links, that nothing changes any more",
             decl.name,
             listed(&decl.paths)
         ),
@@ -231,15 +242,26 @@ impl StepPublications {
     }
 }
 
+/// Whose doing it is that a file could not be found or opened.
+fn blame(error: &HashFilesError) -> Outcome {
+    match error {
+        HashFilesError::Io(_)
+        | HashFilesError::InvalidPattern(_)
+        | HashFilesError::UnsupportedPlatform => Outcome::Failed,
+        _ => Outcome::Unfit,
+    }
+}
+
 /// Has exactly `len` bytes and proves the file did not grow: one byte of lookahead, as the send pass does.
-fn hash_file(file: &mut std::fs::File, len: u64, buf: &mut [u8]) -> std::io::Result<[u8; 32]> {
+fn hash_file(file: &mut std::fs::File, len: u64, buf: &mut [u8]) -> Result<[u8; 32], Outcome> {
     let mut hasher = blake3::Hasher::new();
     let mut left = len;
     while left > 0 {
         let take = left.min(buf.len() as u64) as usize;
         let read = match file.read(&mut buf[..take]) {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Ok(0) | Err(_) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(0) => return Err(Outcome::Unfit),
+            Err(_) => return Err(Outcome::Failed),
             Ok(n) => n,
         };
         hasher.update(&buf[..read]);
@@ -250,7 +272,8 @@ fn hash_file(file: &mut std::fs::File, len: u64, buf: &mut [u8]) -> std::io::Res
         match file.read(&mut extra) {
             Ok(0) => return Ok(*hasher.finalize().as_bytes()),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Ok(_) | Err(_) => return Err(std::io::ErrorKind::InvalidData.into()),
+            Ok(_) => return Err(Outcome::Unfit),
+            Err(_) => return Err(Outcome::Failed),
         }
     }
 }
@@ -283,12 +306,15 @@ fn publish(
     sink: &dyn Sink,
     attempt: AttemptId,
 ) -> Result<Outcome, Interrupted> {
-    use sentinel_pipeline::expr::HashFilesError;
     use std::os::unix::fs::MetadataExt;
 
     if !sink.capable() {
         return Err(Interrupted);
     }
+    let refuse = |outcome| {
+        let _ = sink.absent(attempt, &decl.name, 1);
+        Ok(outcome)
+    };
     let patterns: Vec<&str> = decl.paths.iter().map(String::as_str).collect();
     let resolved = match sentinel_pipeline::hash_files::resolve_paths(
         workspace,
@@ -302,10 +328,7 @@ fn publish(
                 code => refused(code),
             };
         }
-        Err(_) => {
-            let _ = sink.absent(attempt, &decl.name, 1);
-            return Ok(Outcome::Failed);
-        }
+        Err(e) => return refuse(blame(&e)),
     };
     if let Some(code) = sink.begin(attempt, &decl.name) {
         return answered(code);
@@ -316,25 +339,19 @@ fn publish(
         // Pin under the resolved root first: a rename after resolve must not smuggle in a symlink.
         let (pinned, meta) = match resolved.pin(path) {
             Ok(pair) => pair,
-            Err(_) => {
-                let _ = sink.absent(attempt, &decl.name, 1);
-                return Ok(Outcome::Failed);
-            }
+            Err(e) => return refuse(blame(&e)),
         };
         if !meta.is_file() {
-            let _ = sink.absent(attempt, &decl.name, 1);
-            return Ok(Outcome::Failed);
+            return refuse(Outcome::Unfit);
         }
         let len = meta.len();
-        let digest = match resolved.readable(&pinned).and_then(|mut file| {
-            hash_file(&mut file, len, &mut buf)
-                .map_err(|_| HashFilesError::Io("artifact file read failed".into()))
-        }) {
+        let hashed = resolved
+            .readable(&pinned)
+            .map_err(|e| blame(&e))
+            .and_then(|mut file| hash_file(&mut file, len, &mut buf));
+        let digest = match hashed {
             Ok(digest) => digest,
-            Err(_) => {
-                let _ = sink.absent(attempt, &decl.name, 1);
-                return Ok(Outcome::Failed);
-            }
+            Err(outcome) => return refuse(outcome),
         };
         offered.push(Offered {
             path: path.clone(),
@@ -371,14 +388,10 @@ fn publish(
         }
         let (pinned, meta) = match resolved.pin(path) {
             Ok(pair) => pair,
-            Err(_) => {
-                let _ = sink.absent(attempt, &decl.name, 1);
-                return Ok(Outcome::Failed);
-            }
+            Err(e) => return refuse(blame(&e)),
         };
         if !meta.is_file() {
-            let _ = sink.absent(attempt, &decl.name, 1);
-            return Ok(Outcome::Failed);
+            return refuse(Outcome::Unfit);
         }
         let len = meta.len();
         let mode = meta.mode() & 0o777;
@@ -387,22 +400,16 @@ fn publish(
         }
         let mut file = match resolved.readable(&pinned) {
             Ok(file) => file,
-            Err(_) => {
-                let _ = sink.absent(attempt, &decl.name, 1);
-                return Ok(Outcome::Failed);
-            }
+            Err(e) => return refuse(blame(&e)),
         };
         let mut left = len;
         let mut seq = 0u32;
-        let mut io_failed = false;
         while left > 0 {
             let take = left.min(buf.len() as u64) as usize;
             let read = match file.read(&mut buf[..take]) {
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Ok(0) | Err(_) => {
-                    io_failed = true;
-                    break;
-                }
+                Ok(0) => return refuse(Outcome::Unfit),
+                Err(_) => return refuse(Outcome::Failed),
                 Ok(n) => n,
             };
             if !sink.data(attempt, seq, &buf[..read]) {
@@ -411,20 +418,14 @@ fn publish(
             seq += 1;
             left -= read as u64;
         }
-        if io_failed {
-            let _ = sink.absent(attempt, &decl.name, 1);
-            return Ok(Outcome::Failed);
-        }
         // One byte of lookahead: a file that grew mid-stream must not pass the length check.
         loop {
             let mut extra = [0u8; 1];
             match file.read(&mut extra) {
                 Ok(0) => break,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                _ => {
-                    let _ = sink.absent(attempt, &decl.name, 1);
-                    return Ok(Outcome::Failed);
-                }
+                Ok(_) => return refuse(Outcome::Unfit),
+                Err(_) => return refuse(Outcome::Failed),
             }
         }
     }
@@ -444,6 +445,8 @@ fn answered(code: ArtifactCode) -> Result<Outcome, Interrupted> {
 fn refused(code: ArtifactCode) -> Result<Outcome, Interrupted> {
     match code {
         ArtifactCode::QuotaExceeded => Ok(Outcome::QuotaExceeded),
+        // The files are not the ones offered, or one has a name no artifact may hold.
+        ArtifactCode::Invalid => Ok(Outcome::Unfit),
         ArtifactCode::Interrupted => Err(Interrupted),
         _ => Ok(Outcome::Failed),
     }

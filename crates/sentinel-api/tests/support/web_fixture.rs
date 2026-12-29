@@ -381,7 +381,7 @@ fn write_log(
 
 /// A controller that can enroll workers: they redeem at the web origin (a loopback address in tests), so the page can
 /// be driven end to end.
-fn worker_setup(
+pub fn worker_setup(
     dir: &std::path::Path,
     origin: Option<&str>,
     controller: &Controller,

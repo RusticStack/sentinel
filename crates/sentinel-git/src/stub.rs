@@ -118,6 +118,10 @@ pub fn overview(
     Err(Error::UnsupportedPlatform)
 }
 
+pub fn branches(_: &Path, _: &str, _: Option<&Access>, _: Duration) -> Result<crate::Branches> {
+    Err(Error::UnsupportedPlatform)
+}
+
 pub fn changed_files(
     _: &Path,
     _: &str,

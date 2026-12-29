@@ -30,7 +30,11 @@ const FOLLOWED_AFTER_MS = 4000;
 export function GithubRepositories({ slug, installations, repositories }: { slug: string; installations: Installation[]; repositories: GithubRepository[] }) {
   const router = useRouter();
   const { busy, send, press } = useChange();
-  const [chosen, setChosen] = useState<ReadonlySet<number>>(new Set());
+  const [chosen, setChosen] = useState<ReadonlySet<number>>(() => {
+    // The only one there is needs no choosing.
+    const [first, ...others] = repositories.filter(({ archived }) => !archived);
+    return new Set(first && !first.added && !others.length ? [first.id] : []);
+  });
   const [text, setText] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
   const [releasing, setReleasing] = useState<Installation | null>(null);

@@ -8,7 +8,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { type OrganizationSection, organizationHref } from "@/lib/places";
 import { read } from "@/server/controller";
 import { organization, standing, tenantPath } from "@/server/organizations";
-import { type Contents, mind, Soon } from "@/server/soon";
+import { type Contents, Soon } from "@/server/soon";
 
 /** `for`: who can do anything there. A section nobody may open is not offered; the controller refuses it anyway. */
 const SECTIONS: { label: string; section: OrganizationSection; for: "all" | "operator" | "admin" }[] = [
@@ -53,16 +53,16 @@ interface OrganizationPageProps {
   slug: string;
   section: OrganizationSection;
   title: string;
-  facts?: Awaited<ReactNode> | Contents;
+  /** Read while the rest of the page is already there. */
+  facts?: ReactNode | Contents;
   actions?: ReactNode;
-  /** Stands in the place of `children` if reading them takes long. */
+  /** Stands in the place of `children` until they are read. */
   skeleton: ReactNode;
   children: Contents;
 }
 
 /** The frame of an organization's section: where it is, the other sections, and its heading. */
 export async function OrganizationPage({ slug, section, title, facts, actions, skeleton, children }: OrganizationPageProps) {
-  mind(children, facts);
   const [found, offered, pending] = await Promise.all([organization(slug), offeredSections(slug), pendingInvitations(slug)]);
   return (
     <>
@@ -72,7 +72,7 @@ export async function OrganizationPage({ slug, section, title, facts, actions, s
       {found.ok ? (
         <>
           <SectionLinks label={`Pages of ${slug}`} current={organizationHref(slug, section)} sections={offered.map((each) => ({ label: each.label, href: organizationHref(slug, each.section), count: each.section === "invitations" ? pending : undefined }))} />
-          <PageHead title={title} facts={facts instanceof Promise ? <Soon fallback={<Skeleton className="mt-1.5 h-3 w-56" />}>{facts}</Soon> : facts} />
+          <PageHead title={title} facts={typeof facts === "function" ? <Soon fallback={<Skeleton className="mt-1.5 h-3 w-56" />}>{facts}</Soon> : facts} />
           <Soon fallback={skeleton}>{children}</Soon>
         </>
       ) : (

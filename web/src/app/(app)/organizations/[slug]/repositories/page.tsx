@@ -24,7 +24,7 @@ export default async function RepositoriesPage({ params, searchParams }: PagePro
       slug={slug}
       section="repositories"
       title="Repositories"
-      facts={RepositoryFacts({ slug, admin })}
+      facts={() => RepositoryFacts({ slug, admin })}
       actions={
         admin ? (
           <Link href={addRepositoriesHref(slug)} className={buttonVariants({ variant: "primary", size: "sm" })}>
@@ -34,7 +34,7 @@ export default async function RepositoriesPage({ params, searchParams }: PagePro
       }
       skeleton={<TableSkeleton label="Reading the repositories" rows={8} columns={4} />}
     >
-      {RepositoryList({ slug, admin, waiting: show === "waiting" })}
+      {() => RepositoryList({ slug, admin, waiting: show === "waiting" })}
     </OrganizationPage>
   );
 }

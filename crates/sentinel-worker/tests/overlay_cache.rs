@@ -136,7 +136,9 @@ impl Bench {
         let exit = container.exec(&step, &[]).unwrap();
         assert_eq!(exit.code, Some(0), "{}", exit.stderr_excerpt());
         container.halt().unwrap();
-        container.destroy().unwrap();
+        container
+            .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
+            .unwrap();
         let sealed = publish::commit(
             &self.root(),
             &at,
