@@ -16,6 +16,8 @@
 #
 #   RUNNER_IMAGE=ubuntu-2404 scripts/release/publish-runner-image.sh ghcr.io/rusticstack/sentinel-runner-ubuntu-2404
 #
+# RUNNER_IMAGE=guest puts the entry point for microVMs on top of that one (examples/Containerfile.runner-guest).
+#
 # PUBLISH=0 builds and checks without pushing, which is what a pull request's build does.
 #
 # PODMAN_BUILD_OPTIONS passes extra flags to the build, for a host whose build needs them (a container
@@ -54,37 +56,43 @@ digestfile=$(mktemp)
 trap 'rm -f "$digestfile"' EXIT
 
 flavor=${RUNNER_IMAGE:-runner}
-echo "building $repository:$version (actions/runner $version, $flavor)" >&2
+# Each architecture has a tag of its own, or the second one pushed would take the first one's.
+tag=$repository:$version-$(uname -m)
+echo "building $tag (actions/runner $version, $flavor)" >&2
 case $flavor in
   runner)
     # Deliberately unquoted: the variable carries flags, and an empty value must expand to nothing.
     # shellcheck disable=SC2086
-    podman build ${PODMAN_BUILD_OPTIONS:-} -f "$containerfile" -t "$repository:$version" .
+    podman build ${PODMAN_BUILD_OPTIONS:-} -f "$containerfile" -t "$tag" .
     ;;
-  ubuntu-2404)
+  ubuntu-2404 | guest)
     base="localhost/sentinel-runner-base:$version"
     # shellcheck disable=SC2086
     podman build ${PODMAN_BUILD_OPTIONS:-} -f "$containerfile" -t "$base" .
+    tools=$tag
+    [ "$flavor" = ubuntu-2404 ] || tools=localhost/sentinel-runner-ubuntu-2404:$version
     # shellcheck disable=SC2086
-    podman build ${PODMAN_BUILD_OPTIONS:-} -f examples/Containerfile.runner-ubuntu-2404       --build-arg "RUNNER=$base" -t "$repository:$version" .
+    podman build ${PODMAN_BUILD_OPTIONS:-} -f examples/Containerfile.runner-ubuntu-2404 --build-arg "RUNNER=$base" -t "$tools" .
+    # shellcheck disable=SC2086
+    [ "$flavor" = ubuntu-2404 ] || podman build ${PODMAN_BUILD_OPTIONS:-} -f examples/Containerfile.runner-guest --build-arg "RUNNER=$tools" -t "$tag" .
     ;;
   *)
-    echo "RUNNER_IMAGE is '$flavor': runner or ubuntu-2404" >&2
+    echo "RUNNER_IMAGE is '$flavor': runner, ubuntu-2404 or guest" >&2
     exit 2
     ;;
 esac
-built=$(podman inspect --format '{{index .Config.Labels "io.sentinel.runner.version"}}' "$repository:$version")
+built=$(podman inspect --format '{{index .Config.Labels "io.sentinel.runner.version"}}' "$tag")
 [ "$built" = "$version" ] || {
   echo "the image states runner $built, the Containerfile pins $version" >&2
   exit 1
 }
 
 if [ "${PUBLISH:-1}" = 0 ]; then
-  echo "built $repository:$version; PUBLISH=0, so nothing was pushed" >&2
+  echo "built $tag; PUBLISH=0, so nothing was pushed" >&2
   exit 0
 fi
 
-podman push --digestfile "$digestfile" "$@" "$repository:$version" >&2
+podman push --digestfile "$digestfile" "$@" "$tag" >&2
 digest=$(cat "$digestfile")
 case $digest in sha256:?*) ;; *) echo "podman push wrote no digest" >&2; exit 1 ;; esac
 reference="$repository@$digest"

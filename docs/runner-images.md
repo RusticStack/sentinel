@@ -48,7 +48,7 @@ scripts/release/publish-runner-image.sh ghcr.io/acme/sentinel-runner
 RUNNER_IMAGE=ubuntu-2404 scripts/release/publish-runner-image.sh ghcr.io/acme/sentinel-runner-ubuntu-2404
 ```
 
-The script builds the image, checks it, pushes it and prints the line for `worker.toml`. `PUBLISH=0` only builds and checks. Build on each architecture you serve; each has its own digest. The arm64 variant has not been built yet.
+The script builds the image, checks it, pushes it and prints the line for `worker.toml`. `PUBLISH=0` only builds and checks. `RUNNER_IMAGE=guest` makes the guest image on top of the one with toolchains. Build on each architecture you serve; each has its own tag and digest. The arm64 variant builds and passes the check of its tools, and has not run a job yet.
 
 ## Keep it current
 
