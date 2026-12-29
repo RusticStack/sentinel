@@ -316,6 +316,62 @@ fn procs(cgroup: &std::path::Path) -> Vec<i32> {
         .collect()
 }
 
+/// Linux 7 did so before the job had a `memory.high`: files it had not written out yet filled the limit.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_job_that_uses_most_of_its_memory_can_write_files_larger_than_the_rest() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    podman::pull(
+        IMAGE,
+        &authfile(temp.path()),
+        &podman::Store::Shared,
+        Duration::from_secs(600),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    let attempt = AttemptId::new();
+    let ws = Workspace::create(temp.path(), attempt).unwrap();
+    let container = Container::start(
+        temp.path(),
+        WorkerId::new(),
+        attempt,
+        IMAGE,
+        Limits {
+            cpu_millis: 2_000,
+            memory_bytes: 256 << 20,
+            pids: 32,
+            disk_bytes: 0,
+            lifetime_secs: 0,
+        },
+        ws.path(),
+        &[],
+        &podman::Store::Shared,
+        sentinel_worker::podman::Network::None,
+    )
+    .unwrap();
+    let _outer = RemoveOnFailure(container.name().to_owned());
+    let exit = container
+        .exec(
+            // Without a directory of the caller `/tmp` is memory.
+            &sh(
+                "dd if=/dev/zero of=/tmp/held bs=1M count=200; \
+                 for n in 1 2 3 4 5 6 7 8; do dd if=/dev/zero of=file$((n % 4)) bs=1M count=64; done",
+                120,
+            ),
+            &[],
+        )
+        .unwrap();
+    let kills = container.oom_kills().unwrap();
+    assert_eq!(
+        (exit.code, kills),
+        (Some(0), 0),
+        "{}",
+        String::from_utf8_lossy(&exit.stderr)
+    );
+    container.destroy().unwrap();
+}
+
 /// The kernel compares what processes use, and a step's shell uses little more than the agent.
 #[test]
 #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]

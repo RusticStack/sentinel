@@ -1477,7 +1477,10 @@ impl Plan<'_> {
             .arg(unit)
             .arg(format!("-pCPUQuota={}%", (limits.cpu_millis / 10).max(1)))
             .arg(format!("-pMemoryMax={memory}"))
-            .arg(format!("-pMemoryHigh={}", crate::podman::memory_high(memory)))
+            .arg(format!(
+                "-pMemoryHigh={}",
+                crate::podman::memory_high(memory)
+            ))
             .args(["--", "/bin/sh"])
             .arg(net::launch_script(dir))
             .arg(dir)
