@@ -19,11 +19,14 @@ use sentinel_protocol::agent::{HOST_NAME, HOSTS, container_args};
 
 use crate::{
     Error, Result, process,
+    silence::Silence,
     step_agent::{self, End, Step, StepAgent},
     step_files::StepFiles,
 };
 
 pub const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// A pull ends when its registry has sent nothing for this long.
+pub const PULL_SILENCE: Duration = Duration::from_secs(60);
 pub const CONTAINER_START_TIMEOUT: Duration = Duration::from_secs(60);
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_PIDS_LIMIT: u32 = 4096;
@@ -549,7 +552,31 @@ pub fn pull_checked(
         }
         _ => None,
     };
-    let output = process::run_canceled(cmd, deadline(timeout), "podman pull", Some(cancel))?;
+    let mut silence = Silence::new(PULL_SILENCE);
+    let mut silent = false;
+    let ran = process::run_while(cmd, deadline(timeout), "podman pull", Some(cancel), |pid| {
+        silent = silence.lasted(pid);
+        !silent
+    });
+    let output = match ran {
+        Err(Error::Timeout(_)) => {
+            let registry = image
+                .split_once('/')
+                .map_or(image, |(registry, _)| registry);
+            return Err(Error::Preparation(if silent {
+                format!(
+                    "image pull: {registry} sent nothing for {} seconds",
+                    PULL_SILENCE.as_secs()
+                )
+            } else {
+                format!(
+                    "image pull: not complete after {} seconds from {registry}",
+                    timeout.as_secs()
+                )
+            }));
+        }
+        ran => ran?,
+    };
     if output.success() {
         Ok(present)
     } else {
