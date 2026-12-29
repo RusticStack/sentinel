@@ -42,14 +42,18 @@ pub const GUEST_MAC: &str = "06:00:0a:d3:00:02";
 
 /// What a sandbox granted egress may never reach, whatever the operator grants: the unspecified, loopback,
 /// link-local (which holds the cloud metadata endpoints 169.254.169.254 and 169.254.170.2), Alibaba Cloud's
-/// metadata address, the IETF protocol block (192.0.0.192 is a metadata address on some clouds), multicast,
-/// reserved and broadcast ranges.
-const ALWAYS_DENIED: [Net; 7] = [
+/// metadata address, the IETF protocol block (192.0.0.192 is a metadata address on some clouds), the networks for
+/// measurements and examples, which only a local network can answer for, multicast, reserved and broadcast ranges.
+/// The third network for examples, 192.0.2.0/24, holds [`DNS`], which a container asks through the same rules.
+const ALWAYS_DENIED: [Net; 10] = [
     Net(Ipv4Addr::new(0, 0, 0, 0), 8),
     Net(Ipv4Addr::new(127, 0, 0, 0), 8),
     Net(Ipv4Addr::new(169, 254, 0, 0), 16),
     Net(Ipv4Addr::new(100, 100, 100, 200), 32),
     Net(Ipv4Addr::new(192, 0, 0, 0), 24),
+    Net(Ipv4Addr::new(198, 18, 0, 0), 15),
+    Net(Ipv4Addr::new(198, 51, 100, 0), 24),
+    Net(Ipv4Addr::new(203, 0, 113, 0), 24),
     Net(Ipv4Addr::new(224, 0, 0, 0), 4),
     Net(Ipv4Addr::new(240, 0, 0, 0), 4),
 ];
@@ -531,6 +535,9 @@ mod tests {
             "169.254.0.0/16",
             "100.100.100.200/32",
             "192.0.0.0/24",
+            "198.18.0.0/15",
+            "198.51.100.0/24",
+            "203.0.113.0/24",
             "224.0.0.0/4",
             "240.0.0.0/4",
             "10.211.0.0/30",

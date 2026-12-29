@@ -92,6 +92,8 @@ At most 16, each inside one of the four ranges and written with its first addres
 
 A job reaches no site on its own machine either, not even by its public name, because every address the machine holds is closed. A job that checks or triggers such a site belongs on a worker elsewhere, which also sees the site as the world does.
 
+Two things Sentinel cannot see. Some providers put a public address in front of the machine (1:1 NAT), and the machine itself holds only a private one. Where the provider's network leads such a connection back, a job reaches at the public address what the provider's firewall lets in, as any other machine on the internet does, except the controller's port for workers if the worker connects to it there. And the closed addresses are read when a job's container or microVM starts: one that the machine gets later, from a VPN for example, is open to that job until it ends, unless it is in a private network.
+
 ## What is on the machine
 
 | Path | Contents |
@@ -211,7 +213,7 @@ sudo sentinel-worker upgrade
 
 **Drain it first**, with *Drain* on the Workers page or `sentinel workers drain WORKER`, and wait until it has no job. New jobs wait or go to other workers. After the upgrade, choose *Take jobs again* or run `sentinel workers undrain WORKER`. An upgrade restarts the worker and cuts off the jobs that still run: those with [`repeatable: true`](pipeline-schema.md#running-again-after-a-fault-repeatable) run again, the others end as `infra_failed`.
 
-It downloads the controller's release over HTTPS, which also works when the two no longer understand each other on the link. A release that cannot run jobs is taken back by itself. `sudo sentinel-worker rollback` returns to the previous one.
+If jobs have the network and the machine lacks a program for it, the upgrade names the package and changes nothing. It downloads the controller's release over HTTPS, which also works when the two no longer understand each other on the link. A release that cannot run jobs is taken back by itself. `sudo sentinel-worker rollback` returns to the previous one.
 
 ## Remove
 
