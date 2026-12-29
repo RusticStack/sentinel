@@ -27,6 +27,7 @@ import { ReasonField } from "./reason";
 import { AccessTable, GiveAccess } from "./repository-access";
 import { settingsOf } from "./repository-links";
 import { SourceActions } from "./source-actions";
+import { WorkflowsHere } from "./workflows-here";
 import { every, refsSentence } from "./source-words";
 
 /** Events shown. Older ones have their run in the list of runs. */
@@ -253,6 +254,12 @@ async function Pipeline({ slug, name, platform }: { slug: string; name: string; 
       <>
         <Said>There is no {at} yet, so nothing runs. This one fits what is in the repository, and you can change it here.</Said>
         <FirstPipeline key={commit} slug={slug} name={name} platform={platform} of={found.value} />
+        {/* Only what comes from GitHub has a pull request to open. */}
+        {found.value.pull_request ? (
+          <Suspense fallback={null}>
+            <WorkflowsHere slug={slug} name={name} />
+          </Suspense>
+        ) : null}
       </>
     );
   }

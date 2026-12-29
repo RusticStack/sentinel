@@ -40,6 +40,8 @@ const SHOTS: Record<string, Shot> = {
   "runs-news": {
     path: "/runs",
     then: async (page) => {
+      // A pointer that moves before the list listens has not moved for it.
+      await page.waitForFunction(() => Object.keys(document.querySelector("li[data-run]") ?? {}).some((key) => key.startsWith("__react")));
       const row = (await page.locator("main li[data-run]").first().boundingBox())!;
       await page.mouse.move(row.x + 80, row.y + 20);
       await page.mouse.move(row.x + 90, row.y + 22);
