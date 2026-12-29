@@ -53,7 +53,7 @@ pub fn create_run_without(
     let mut mark_index = tx.prepare_cached(
         "UPDATE jobs SET spec_index = ?1, cpu_millis = ?3, memory_bytes = ?4, timeout_ms = ?5,
                 disk_bytes = ?6, arch = ?7, labels = ?8, concurrency_group = ?9,
-                runtime = ?10, locks = ?11, skip = ?12, repeatable = ?13
+                runtime = ?10, locks = ?11, skip = ?12, repeatable = ?13, may_fail = ?14
          WHERE id = ?2",
     )?;
     let mut insert_lock = tx.prepare_cached(
@@ -89,6 +89,7 @@ pub fn create_run_without(
             job.spec.locks.len() as i64,
             left_out.then_some(SkipReason::Paths.code()),
             job.spec.repeatable,
+            job.spec.may_fail,
         ])?;
         // The resources outlive this transaction only as rows: the placement statement and the bound
         // sweep read them, never the spec.
@@ -222,7 +223,8 @@ pub fn last_good_commit(
 
 const GOOD_WITHIN: i64 = 200;
 
-// The states are passed and skipped.
+// The states are passed and skipped. A run with an allowed failure is not among them: the job that failed would be left out
+// of the next one, which would then look as if everything had passed.
 const LAST_GOOD_SQL: &str = "SELECT source_sha FROM (
         SELECT r.source_sha, r.state, r.created_ms
         FROM run_provenance p INDEXED BY provenance_by_branch CROSS JOIN runs r ON r.id = p.run_id
@@ -574,7 +576,7 @@ pub fn rerun_job(
 }
 
 /// Puts every job of a run that failed, timed out or was lost to its worker back to work, and what was skipped because of
-/// them behind them. A job whose cancellation was asked for stays as it is. `Conflict` when that leaves no job.
+/// them behind them. A job whose failure is allowed stays as it is: its run did not fail by it. A job whose cancellation was asked for stays as it is. `Conflict` when that leaves no job.
 pub fn rerun_failed(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -643,6 +645,7 @@ fn rerun(
                 state: row.state,
                 fence: row.fence,
                 cancel_requested: row.cancel_requested,
+                may_fail: row.may_fail,
             };
             let mut next = control.apply(Actor::Controller, Event::Rerun)?;
             if behind {

@@ -19,7 +19,9 @@ use sentinel_protocol::{
 use sentinel_store::{Error as StoreError, auth as authz, dispatch, logs, lookup, secrets, status};
 use serde_json::{Value, json};
 
-use crate::evidence::{LogScope, Reports, json_len, log_reports, looks_binary, step_outcome_name};
+use crate::evidence::{
+    LogScope, Reports, json_len, log_reports, looks_binary, step_outcome_name, step_state,
+};
 use crate::no_network;
 
 use super::{
@@ -83,17 +85,14 @@ pub(super) fn attempt_evidence(
         .transpose()
         .map_err(|_| err(ErrorCode::Internal, "stored summary unreadable"))?
         .unwrap_or_default();
-    let step = summary
-        .steps
-        .iter()
-        .find(|record| is_failed(record.outcome));
+    let step = summary.failed_step(status.failure_class.is_some());
     let evidence = collect(state, run, job, attempt, step)?;
     let mut scrub = Scrub::new(&values);
     let mut steps = Vec::with_capacity(summary.steps.len().min(MAX_BUNDLE_STEPS));
     let mut omitted_steps = 0u64;
     for primary in [true, false] {
         for record in &summary.steps {
-            if is_failed(record.outcome) != primary {
+            if (record.outcome.is_failure() && !record.allowed) != primary {
                 continue;
             }
             if steps.len() == MAX_BUNDLE_STEPS {
@@ -121,7 +120,7 @@ pub(super) fn attempt_evidence(
         seeded = seeded.saturating_add(frames[first].bytes.len());
     }
     let page = &evidence.page;
-    let no_network = no_network::of(&summary, frames);
+    let no_network = no_network::of(&summary, step, frames);
     let mut body = json!({
         "schema": "sentinel.evidence/1",
         "attempt": attempt.to_string(),
@@ -161,17 +160,6 @@ pub(super) fn attempt_evidence(
     });
     fit_bundle(&mut body, budget);
     ok(body)
-}
-
-fn is_failed(outcome: StepOutcome) -> bool {
-    matches!(
-        outcome,
-        StepOutcome::Failed { .. }
-            | StepOutcome::Signaled { .. }
-            | StepOutcome::OutOfMemory
-            | StepOutcome::TimedOut
-            | StepOutcome::Runtime
-    )
 }
 
 fn is_failure(severity: Severity) -> bool {
@@ -320,10 +308,10 @@ fn shown(bytes: &[u8]) -> String {
 }
 
 fn step_json(record: &StepRecord, scrub: &mut Scrub) -> Value {
-    json!({
+    let mut step = json!({
         "index": record.index,
         "id": scrub.text(&record.id),
-        "outcome": step_outcome_name(record.outcome),
+        "outcome": step_state(record),
         "exit_code": match record.outcome {
             StepOutcome::Failed { code } => Some(code),
             _ => None,
@@ -333,7 +321,11 @@ fn step_json(record: &StepRecord, scrub: &mut Scrub) -> Value {
             _ => None,
         },
         "duration_ns": record.duration_ns,
-    })
+    });
+    if record.allowed {
+        step["allowed"] = json!(step_outcome_name(record.outcome));
+    }
+    step
 }
 
 /// A diagnostic keeps its first bytes: Go, Cargo and JUnit put the assertion at the start.
