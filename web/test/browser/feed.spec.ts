@@ -271,6 +271,25 @@ test("a tab that nobody sees asks for nothing and catches up when it is seen", a
   await expect(page.locator(`[data-run="${runId(1)}"]`).getByRole("img", { name: "Failed" })).toBeVisible();
 });
 
+test("a page about one organization follows it while another is chosen, and the rest of the work does not", async ({ page, context, fake, baseURL }) => {
+  await context.addCookies([{ name: "sentinel-scope", value: "dana", url: baseURL! }]);
+  const opened = async () => ((await fake("seen")) as string[]).filter((each) => each.includes("/api/v1/events"));
+  for (const address of ["/repositories/repo_app", "/runs?repository=acme/app"]) {
+    await fake("reset");
+    await page.goto(address);
+    const row = page.locator(`main [data-run="${runId(1)}"]`);
+    await expect(row.getByRole("img", { name: "Running" })).toBeVisible();
+    await expect.poll(opened).toContainEqual(expect.stringMatching(/\/api\/v1\/events$/));
+    await fake("settle", { run: runId(1), jobs: { test: "failed", build: "passed" }, state: "failed" });
+    await expect(row.getByRole("img", { name: "Failed" })).toBeVisible();
+  }
+  await fake("reset");
+  await page.goto("/runs");
+  await expect.poll(opened).toContainEqual(expect.stringMatching(/\/api\/v1\/events\?tenant=dana$/));
+  expect(await opened()).not.toContainEqual(expect.stringMatching(/\/api\/v1\/events$/));
+  await expect(page.locator("main")).not.toHaveText(/acme|storefront/, { useInnerText: true });
+});
+
 test("the tabs of a browser hear of changes over one connection, and a hidden one hands it on", async ({ page, context, fake }) => {
   const opened = async () => (await fake("seen")).filter((each: string) => each.includes("/api/v1/events")).length;
   const first = page.locator(`[data-run="${runId(1)}"]`);

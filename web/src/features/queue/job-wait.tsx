@@ -8,6 +8,7 @@ import type { Job, Pipeline } from "@/api/types";
 import type { WaitReason, Worker, Workers } from "@/api/work";
 import { Problem } from "@/components/page/load";
 import { useChanges } from "@/components/shell/changes";
+import { useFollows } from "@/components/shell/live";
 import { OPENS, RowLink } from "@/components/table/opens";
 import { CoreTicks } from "@/components/time/core-ticks";
 import { Link } from "@/components/ui/link";
@@ -45,6 +46,7 @@ export function JobWait({ job, tenant, pipeline, short }: { job: Pick<Job, "id" 
     return () => over.abort();
   }, [path]);
   useChanges(TOPICS, at, reread);
+  useFollows(tenant);
 
   if (!work) {
     return (
