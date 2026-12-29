@@ -935,6 +935,32 @@ fn a_job_may_change_its_system_and_the_next_one_finds_the_images() {
     }
 }
 
+/// Podman's runtime directory is in memory that all jobs share, and nothing measures what a job writes there.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_job_can_write_to_nothing_that_podman_keeps_in_its_runtime_directory() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    let (sandbox, _ws) = started_sandbox(temp.path(), 0);
+    let exit = sandbox
+        .exec(
+            &sh(
+                "awk '$4 ~ /overlay-containers/ && $6 ~ /^rw/ {print $5}' /proc/self/mountinfo; ls /run/secrets; \
+                 hostname; cat /etc/hostname; test -e /run/.containerenv && echo x > /run/secrets/mine && echo a container",
+                60,
+            ),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&exit.stdout),
+        "sentinel\nsentinel\na container\n",
+        "{}",
+        exit.stderr_excerpt()
+    );
+    sandbox.destroy().unwrap();
+}
+
 #[test]
 #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn what_a_job_changes_in_its_system_counts_against_the_declared_disk() {

@@ -191,8 +191,10 @@ fn a_job_reaches_its_services_by_name_with_and_without_a_network() {
         ready: pg_isready -h localhost -U postgres
       cache:
         image: {REDIS}
-        ready: redis-cli ping
+        ready: redis-cli ping && ! grep -E 'overlay-containers/[^ ]* [^ ]* rw' /proc/self/mountinfo
     steps:
+      - id: system
+        run: \"! grep -E 'overlay-containers/[^ ]* [^ ]* rw' /proc/self/mountinfo\"
       - id: database
         env: {{PGPASSWORD: example}}
         run: psql -h database -U postgres -d app -tc 'create table t (n int); insert into t values (41); select n + 1 from t'
@@ -490,6 +492,7 @@ fn setting(
         authfile: prepare_anonymous_authfile(root).unwrap(),
         credential: [0; 32],
         hosts: services::hosts_mount(workspace, wanted).unwrap(),
+        system: podman::system_mounts(root, Network::None).unwrap(),
     }
 }
 

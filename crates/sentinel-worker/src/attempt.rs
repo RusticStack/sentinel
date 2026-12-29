@@ -1063,6 +1063,7 @@ fn prepare(
                 authfile: authfile.clone(),
                 credential,
                 hosts: hosts.clone(),
+                system: podman::system_mounts(root, job.network)?,
             };
             services = Some((Services::start(setting, wanted)?, hosts));
         }

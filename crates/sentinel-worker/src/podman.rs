@@ -19,7 +19,9 @@ use sentinel_pipeline::run::StepCommand;
 use sentinel_protocol::agent::{HOST_NAME, HOSTS, container_args};
 
 use crate::{
-    Error, Result, process, pull_error,
+    Error, Result,
+    microvm::net,
+    process, pull_error,
     silence::Silence,
     step_agent::{self, End, Step, StepAgent},
     step_files::StepFiles,
@@ -748,12 +750,38 @@ pub enum Network {
 }
 
 impl Network {
-    pub(crate) fn argument(self) -> &'static str {
+    pub(crate) fn argument(self) -> String {
         match self {
-            Network::None => "none",
-            Network::Egress => "pasta:--no-map-gw",
+            Network::None => "none".to_owned(),
+            Network::Egress => format!("pasta:--no-map-gw,--dns-forward,{}", net::DNS),
         }
     }
+}
+
+/// What a container finds at paths where Podman would otherwise mount files of its own, by the name each has on the worker.
+/// Podman's can be written to without a bound, and they lie in the runtime directory: in memory that all jobs and the worker
+/// share.
+pub(crate) fn system_files(network: Network) -> Vec<(&'static str, &'static str, String)> {
+    let mut files = vec![
+        ("hostname", "/etc/hostname", format!("{HOST_NAME}\n")),
+        ("containerenv", "/run/.containerenv", String::new()),
+    ];
+    if network == Network::Egress {
+        let resolver = format!("nameserver {}\n", net::DNS);
+        files.push(("resolv.conf", "/etc/resolv.conf", resolver));
+    }
+    files
+}
+
+/// On distributions that give containers the machine's subscription, Podman mounts a directory of the same kind here.
+pub(crate) const SECRETS_TMPFS: &str = "/run/secrets:rw,nosuid,nodev,size=1m";
+
+/// [`system_files`] for the containers of the worker at `root`.
+pub fn system_mounts(root: &Path, network: Network) -> Result<Vec<Mount>> {
+    system_files(network)
+        .into_iter()
+        .map(|(name, container, text)| fixed_file(root, name, container, &text))
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -790,20 +818,25 @@ pub const TMP_MOUNT: &str = "/tmp";
 
 /// The `/etc/hosts` of every container of the worker at `root`, instead of the copy of the machine's that Podman makes.
 pub(crate) fn hosts_mount(root: &Path) -> Result<Mount> {
+    fixed_file(root, "hosts", "/etc/hosts", HOSTS)
+}
+
+/// A file of the worker at `root` that every container sees at `container`, with `text` in it.
+fn fixed_file(root: &Path, name: &str, container: &str, text: &str) -> Result<Mount> {
     static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let path = root.join("hosts");
+    let path = root.join(name);
     let _writing = WRITING.lock().unwrap_or_else(|p| p.into_inner());
-    if !std::fs::read(&path).is_ok_and(|held| held == HOSTS.as_bytes()) {
+    if !std::fs::read(&path).is_ok_and(|held| held == text.as_bytes()) {
         // Renamed into place: a running container may have the old file mounted.
-        let new = root.join("hosts.new");
-        std::fs::write(&new, HOSTS)?;
+        let new = root.join(format!("{name}.new"));
+        std::fs::write(&new, text)?;
         // Whatever user an image has must read it.
         std::fs::set_permissions(&new, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
         std::fs::rename(&new, &path)?;
     }
     Ok(Mount {
         host: path,
-        container: "/etc/hosts".into(),
+        container: container.to_owned(),
         read_only: true,
         overlay: None,
     })
@@ -1156,6 +1189,8 @@ impl Container {
         }
         let steps = StepFiles::create(root, attempt)?;
         let name = format!("{NAME_PREFIX}{attempt}");
+        let system = system_mounts(root, network)?;
+        let network_argument = network.argument();
         let mut cmd = podman_in(store);
         // What the first process prints is for nobody, and the default driver keeps it in the host's journal.
         cmd.args(["run", "--detach", "--name", &name])
@@ -1169,9 +1204,10 @@ impl Container {
             .arg(limits.pids.to_string())
             .args(match pod {
                 Some(pod) => ["--pod", pod],
-                None => ["--network", network.argument()],
+                None => ["--network", &network_argument],
             })
             .args(["--hostname", HOST_NAME, "--no-hosts"])
+            .args(["--tmpfs", SECRETS_TMPFS])
             .args([
                 // The container's own layer takes all that the job writes to its system, and is measured. In a volume, which
                 // Podman makes for each that an image declares, it would not be.
@@ -1211,7 +1247,7 @@ impl Container {
             ));
         }
         cmd.args(limits.file_size_argument());
-        for mount in mounts.iter().chain([&steps.mount()]) {
+        for mount in mounts.iter().chain(&system).chain([&steps.mount()]) {
             if let Some(overlay) = &mount.overlay {
                 std::fs::create_dir_all(shown(overlay))?;
             }

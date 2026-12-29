@@ -79,6 +79,8 @@ pub struct Setting {
     pub credential: [u8; 32],
     /// The `/etc/hosts` that names the services.
     pub hosts: Mount,
+    /// [`podman::system_mounts`]
+    pub system: Vec<Mount>,
 }
 
 #[derive(Default)]
@@ -457,13 +459,14 @@ impl Shared {
         let setting = &self.setting;
         let parent = cgroup_parent()?;
         let path = with_pause_program(&setting.hosts.host.with_file_name("pause"))?;
+        let network = setting.network.argument();
         let created = self.podman(
             |cmd| {
                 cmd.env("PATH", path)
                     .args(["pod", "create", "--name", &self.pod])
                     .args(["--infra-name", &podman::infra_name(setting.attempt)])
                     .args(podman::labels(setting.worker, setting.attempt))
-                    .args(["--share", "net", "--network", setting.network.argument()])
+                    .args(["--share", "net", "--network", &network])
                     // Nothing of it outlives its containers, which end by themselves should the worker never return.
                     .args(["--exit-policy", "stop"])
                     .args(setting.limits.cgroup_arguments());
@@ -529,6 +532,7 @@ impl Shared {
                     .arg("--env-file")
                     .arg(&env)
                     .args(["--image-volume", "tmpfs"])
+                    .args(["--tmpfs", podman::SECRETS_TMPFS])
                     .args(["--cap-drop", "ALL"])
                     // What an entry point needs to hand its data directory to the server's user and become that user.
                     // SETPCAP lets it give up capabilities for good, as that of Redis does; it gains none by it.
@@ -550,6 +554,9 @@ impl Shared {
                     .args(["--pull", "never"])
                     .arg("--volume")
                     .arg(setting.hosts.volume());
+                for mount in &setting.system {
+                    cmd.arg("--volume").arg(mount.volume());
+                }
                 if let Some(script) = &script {
                     cmd.arg("--volume").arg(script.volume());
                 }
