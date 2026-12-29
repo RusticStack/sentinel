@@ -45,8 +45,14 @@ export interface Stretch {
 
 const isOutput = (line: Line) => line.kind === "stdout" || line.kind === "stderr";
 
+/** What tools write around lines that belong together. */
+export const GROUP = "::group::";
+export const GROUP_END = "::endgroup::";
+
 export class LogWindow {
   lines: Line[] = [];
+  /** Some line begins or ends a group. */
+  grouped = false;
   chars = 0;
   /** Frames after `from` up to and including `to` are held. */
   from: number;
@@ -74,6 +80,7 @@ export class LogWindow {
         const before = row === 0 ? this.#openLine(frame.stream) : undefined;
         if (before && before.text.length < LIMITS.line) {
           before.text += pieces[row]!;
+          this.#mark(before.text);
           before.last = frame.seq;
           before.open = open;
           this.chars += pieces[row]!.length;
@@ -105,6 +112,7 @@ export class LogWindow {
     }
     this.lines = earlier.lines.concat(this.lines);
     this.chars += earlier.chars;
+    this.grouped ||= earlier.grouped;
     this.from = after;
     return this.lines.length - held;
   }
@@ -186,8 +194,13 @@ export class LogWindow {
   }
 
   #push(kind: LineKind, step: number, seq: number, row: number, text: string, open: boolean, number = 0) {
+    this.#mark(text);
     this.lines.push({ kind, step, seq, row, last: seq, text, open, number });
     this.chars += text.length;
+  }
+
+  #mark(text: string) {
+    this.grouped ||= text.startsWith(GROUP) || text.startsWith(GROUP_END);
   }
 
   #drop(at: number, n: number) {

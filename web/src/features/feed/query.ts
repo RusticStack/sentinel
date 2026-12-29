@@ -1,4 +1,4 @@
-import type { RunState, RunSummary } from "@/api/types.ts";
+import type { Place, RunState, RunSummary } from "@/api/types.ts";
 import type { RunsFilter } from "@/lib/routes.ts";
 import { refName } from "../../lib/format.ts";
 import { eventWords } from "../runs/names.ts";
@@ -36,18 +36,40 @@ export const statesOf = (state: string | undefined): (string | undefined)[] => (
 export const isWithin = (run: RunSummary, { branch, pipeline, state, event, author }: RunsFilter) =>
   (!state || statesOf(state).includes(run.state)) && (!branch || (run.ref !== null && refName(run.ref) === branch)) && (!pipeline || run.pipeline === pipeline) && (!event || run.trigger === event) && (!author || run.author === author);
 
-export type Search = { by: "pr"; number: number } | { by: "sha"; prefix: string } | { by: "text"; text: string };
+/** `number`: of a run or a pull request, since both are called so. `repository`: its name, with or without its organization. */
+export type Search = { by: "number"; number: number; repository?: string } | { by: "run"; id: string } | { by: "sha"; prefix: string } | { by: "text"; text: string };
+
+const NUMBER = /^(?:([\w.-]+(?:\/[\w.-]+)?) ?)?#([1-9]\d{0,9})$/;
+/** An ID alone, or any address of the run, also of one of its jobs. */
+const RUN = /^(?:https?:\/\/\S+?\/runs\/)?(run_[\w-]{36})(?:[/?#]\S*)?$/;
 
 export function searchOf(q: string): Search {
-  const number = q.match(/^#([1-9]\d{0,9})$/)?.[1];
-  if (number) return { by: "pr", number: Number(number) };
+  const [, repository, number] = q.match(NUMBER) ?? [];
+  if (number) return { by: "number", number: Number(number), ...(repository ? { repository } : null) };
+  const run = q.match(RUN)?.[1];
+  if (run) return { by: "run", id: run };
   return /^[0-9a-f]{7,64}$/i.test(q) ? { by: "sha", prefix: q.toLowerCase() } : { by: "text", text: q };
 }
 
+/** `app` and `acme/app` are both names of it. */
+export const isNamed = ({ tenant, name }: Place, said: string) => [name, `${tenant}/${name}`].some((each) => each.toLowerCase() === said.toLowerCase());
+
+/** What a number found, the run that has it first. Null for a search that is not one of a number. */
+export function byNumber(runs: RunSummary[], q: string | undefined): { title: string; runs: RunSummary[] }[] | null {
+  const search = q ? searchOf(q) : null;
+  if (search?.by !== "number") return null;
+  const own = runs.filter(({ number }) => number === search.number);
+  return [
+    { title: `Run #${search.number}`, runs: own },
+    { title: `Pull request #${search.number}`, runs: runs.filter((run) => !own.includes(run)) },
+  ].filter((group) => group.runs.length);
+}
+
 /** Whether a run in hand is one that `q` means: by its number or commit, or by every word in what it is called. */
-export function isMatch({ pr, sha, subject, author, ref, head_ref, repository, pipeline }: RunSummary, q: string): boolean {
+export function isMatch({ id, number, pr, sha, subject, author, ref, head_ref, repository, pipeline }: RunSummary, q: string): boolean {
   const search = searchOf(q);
-  if (search.by === "pr") return pr === search.number;
+  if (search.by === "number") return (number === search.number || pr === search.number) && (!search.repository || isNamed(repository, search.repository));
+  if (search.by === "run") return id === search.id;
   if (search.by === "sha" && sha.startsWith(search.prefix)) return true;
   const text = [subject, author, ref && refName(ref), head_ref, `${repository.tenant}/${repository.name}`, pipeline, pr && `#${pr}`].filter(Boolean).join(" ").toLowerCase();
   return q

@@ -67,6 +67,15 @@ test("jobs that wait for the same are named together", () => {
   assert.deepEqual(reasonsOf(run!.jobs).map(({ reason: { code }, stuck, names }) => [code, stuck, names]), [["label_missing", true, ["test"]], ["capacity", false, ["test", "build"]]]);
 });
 
+test("jobs that a fault ended are together only when it was the same", () => {
+  const again = (name: string, failure_class: string, message?: string) => ({ ...waits("run", 1, { code: "runs_again" }), name, stuck: false, fault: { failure_class, failure: message ? { message } : null } });
+  const jobs = [again("a", "worker_lost"), again("b", "preparation", "image pull: registry.example sent nothing for 30 s"), again("c", "worker_lost")];
+  assert.deepEqual(
+    reasonsOf(jobs as unknown as Parameters<typeof reasonsOf>[0]).map(({ names, fault }) => [names, fault]),
+    [[["a", "c"], "The worker was lost while the job ran."], [["b"], "The worker could not get the image from the registry."]],
+  );
+});
+
 test("the workers that a reason names are cut out of it, and nothing that only looks like them", () => {
   const near = { code: "label_missing", text: "no worker has the label arm; the closest, arm, lacks arm-big", closest: { id: "wrk_1", name: "arm" } };
   assert.deepEqual(wordsOf(near), [{ text: "no worker has the label arm; the closest, " }, { text: "arm", worker: "wrk_1" }, { text: ", lacks arm-big" }]);

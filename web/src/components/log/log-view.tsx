@@ -1,14 +1,16 @@
 "use client";
 import { type ClipboardEvent, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref, useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react";
+import type { LogTimes } from "@/components/shell/cookies";
 import { StateGlyph } from "@/components/state";
 import { ChevronRightIcon } from "@/components/ui/icons";
-import { HEAD, LEAD, type LogStep, ROW, type Section, SPARE } from "@/features/logs/document";
+import { FOLDED, HEAD, HIDDEN, LEAD, type LogStep, ROW, type Section, SPARE } from "@/features/logs/document";
 import { linesOf, storedAt } from "@/features/logs/outline";
 import { compare, FOOT, isOutput, type LogStore, type Spot } from "@/features/logs/store";
 import type { Line } from "@/features/logs/window";
-import { clock, count } from "@/lib/format";
+import { clock, count, exactly } from "@/lib/format";
 import { lookOf, stateLabel, TONE } from "@/lib/states";
 import { cn } from "@/lib/utils";
+import { useZone } from "@/lib/zone";
 import { LogLine } from "./log-line";
 
 export interface LogViewProps {
@@ -20,7 +22,7 @@ export interface LogViewProps {
   /** The line of the whole log that the failure is about. */
   error: number | null;
   wrap: boolean;
-  times: boolean;
+  times: LogTimes;
   /** What times are counted from. */
   since: number | null;
   needle: string;
@@ -48,12 +50,14 @@ export function LogView({ opens, nonce, store, label, steps, running, error, wra
   const probe = useRef<HTMLSpanElement>(null);
   const version = useSyncExternalStore(store.subscribe, store.version, store.version);
   const served = useSyncExternalStore(never, () => false, () => true);
+  const zone = useZone();
   const { doc } = store;
   const parts = store.visible();
   const { selection } = store;
   const [from, to] = !selection ? [null, null] : compare(selection.from, selection.to) <= 0 ? [selection.from, selection.to] : [selection.to, selection.from];
   const digits = Math.max(4, String(Math.max(store.points.at(-1)?.[1] ?? 0, doc.sections.at(-1)?.window?.lines.at(-1)?.number ?? 0)).length);
   const onWhole = useCallback((line: Line) => store.whole(line), [store]);
+  const onGroup = useCallback((line: Line) => store.toggleGroup(line), [store]);
 
   // Before the browser paints: the height of what is there now and the place in it belong together.
   // biome-ignore lint/correctness/useExhaustiveDependencies: after every drawing of the store
@@ -149,7 +153,7 @@ export function LogView({ opens, nonce, store, label, steps, running, error, wra
       onClick={press}
       onMouseDown={(event) => event.shiftKey && (event.target as Element).closest(".log-number") && event.preventDefault()}
       onCopy={copyMarked}
-      style={{ "--number": `calc(${digits}ch + 1.25rem)`, "--time": "7ch" } as CSSProperties}
+      style={{ "--number": `calc(${digits}ch + 1.25rem)`, "--time": times === "clock" ? "10ch" : "7ch" } as CSSProperties}
       className="log-port @container relative min-h-0 min-w-0 flex-1 overflow-auto overscroll-contain bg-well font-mono text-xs leading-5 text-log [font-size-adjust:ch-width_0.6] -outline-offset-2! [overflow-anchor:none]"
     >
       <div aria-hidden="true" className="flex h-0 overflow-hidden">
@@ -183,16 +187,18 @@ export function LogView({ opens, nonce, store, label, steps, running, error, wra
 
   function rows(section: Section, first: number, last: number) {
     let before = "";
-    return section.window?.lines.slice(first, last).map((line) => {
+    return section.window?.lines.slice(first, last).map((line, i) => {
+      const mark = section.marks?.[first + i];
+      if (mark === HIDDEN) return null;
       let time: string | null = null;
       if (times) {
         const at = isOutput(line) ? storedAt(store.points, line.seq) : null;
-        const said = at === null || since === null ? "" : clock(Math.max(0, Math.floor((at - since) / 1000)) * 1000);
+        const said = at === null || since === null ? "" : times === "clock" ? exactly(at, zone).slice(-8) : clock(Math.max(0, Math.floor((at - since) / 1000)) * 1000);
         time = said === before ? "" : said;
         before = said || before;
       }
       const chosen = from !== null && isOutput(line) && compare(line, from) >= 0 && compare(line, to) <= 0;
-      return <LogLine key={`${line.seq}.${line.row}`} line={line} chars={line.text.length} wrap={wrap} columns={doc.columns} whole={doc.isWhole(line)} selected={chosen} marked={error !== null && line.number === error} time={time} unsure={!doc.isSure(line)} onWhole={onWhole} />;
+      return <LogLine key={`${line.seq}.${line.row}`} line={line} chars={line.text.length} wrap={wrap} columns={doc.columns} whole={doc.isWhole(line)} selected={chosen} marked={error !== null && line.number === error} time={time} unsure={!mark && !doc.isSure(line)} group={mark ? (mark === FOLDED ? "folded" : "open") : null} onWhole={onWhole} onGroup={onGroup} />;
     });
   }
 }

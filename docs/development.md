@@ -101,7 +101,7 @@ scripts/verify/on-host.sh NAME '
   cargo test --locked --all-features -p sentinel-api --test web_browser -- --ignored the_web_interface'
 ```
 
-The fake controller only confirms what its authors believe. Before a release, and after a change of the API or of the pages that follow a run, drive a whole deployment as well: a new controller is set up in the browser, a worker with rootless Podman joins, and jobs that pass, fail, are canceled, find no worker or name an image or a secret that is not there come from pushes to a Git server over SSH. It needs the built interface, rootless Podman, `git`, `curl` and `sshd`, and removes everything it made. `KEEP=1` leaves it running at the end, to look around.
+The fake controller only confirms what its authors believe. Before a release, and after a change of the API or of the pages that follow a run, drive a whole deployment as well: a new controller is set up in the browser, a worker with rootless Podman joins, and jobs that pass, fail, are canceled, find no worker or name an image or a secret that is not there come from pushes to a Git server over SSH. A second organization stands beside the first, and hears nothing of it. It needs the built interface, rootless Podman, `git`, `curl` and `sshd`, and removes everything it made. `KEEP=1` leaves it running at the end, to look around.
 
 ```sh
 scripts/verify/on-host.sh NAME '
@@ -120,6 +120,14 @@ scripts/verify/on-host.sh NAME '
 ```
 
 There is no Chromium for Linux on arm64 that they could use.
+
+How somebody new comes in, with a mailbox in the place of the mail service: invited by address, an account, the confirmed address, a second factor, and then only what they were given (`web/test/newcomer.ts`):
+
+```sh
+scripts/verify/on-host.sh NAME '
+  pnpm -C web install --frozen-lockfile && pnpm -C web build
+  cargo test --locked --all-features -p sentinel-api --test web_browser -- --ignored --nocapture somebody_new'
+```
 
 How soon a page shows its first run, or the first line of a log, with 300 repositories and 30,000 runs behind it (`SENTINEL_SPEED_REPOS`, `SENTINEL_SPEED_RUNS`), in the built interface and a release build of the controller. It also times the reads behind the pages, and then walks through what somebody with that many repositories does, `web/test/many.ts`:
 
