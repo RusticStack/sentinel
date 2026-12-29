@@ -1470,6 +1470,9 @@ impl Serving {
     }
 }
 
+/// How much a copy that fell behind may write at once to be on time again.
+const ARREARS: u64 = 768 << 10;
+
 /// Spreads what the controller writes of all copies over time. The store mostly shares its file system with other
 /// programs, and there a burst of unwritten pages holds up every sync.
 pub struct Pace {
@@ -1499,14 +1502,17 @@ impl Pace {
     /// Returns once `bytes` may follow what was written before.
     pub fn wait(&self, bytes: u64) {
         let now = Instant::now();
-        let took = self.takes(bytes);
-        let from = {
-            let mut free_at = self.free_at.lock().unwrap_or_else(|p| p.into_inner());
-            let from = free_at.map_or(now, |at| at.max(now));
-            *free_at = Some(from + took);
-            from
-        };
-        std::thread::sleep(from - now);
+        std::thread::sleep(self.due(bytes, now).saturating_duration_since(now));
+    }
+
+    /// Counted from when the last bytes were due and not from when somebody came to ask: a thread that wakes up late
+    /// would otherwise lose that time with every piece.
+    fn due(&self, bytes: u64, now: Instant) -> Instant {
+        let earliest = now.checked_sub(self.takes(ARREARS)).unwrap_or(now);
+        let mut free_at = self.free_at.lock().unwrap_or_else(|p| p.into_inner());
+        let due = free_at.map_or(now, |at| at.max(earliest));
+        *free_at = Some(due + self.takes(bytes));
+        due
     }
 }
 
@@ -1923,6 +1929,21 @@ mod tests {
         for code in [0u8, 8, 255] {
             assert!(Refusal::from_code(code).is_none());
         }
+    }
+
+    #[test]
+    fn a_copy_keeps_its_rate_when_every_wait_ends_late_and_makes_up_for_no_more_than_its_arrears() {
+        const PIECE: u64 = 192 << 10;
+        let (pace, start) = (Pace::default(), Instant::now());
+        let (mut now, late) = (start, Duration::from_millis(5));
+        for _ in 0..100 {
+            now = pace.due(PIECE, now).max(now) + late;
+        }
+        assert!(now - start < pace.takes(99 * PIECE) + 2 * late);
+
+        now += Duration::from_secs(60);
+        let at_once = (0..100).take_while(|_| pace.due(PIECE, now) <= now).count() as u64;
+        assert_eq!(at_once, ARREARS / PIECE + 1);
     }
 
     #[test]
