@@ -667,13 +667,13 @@ impl Drop for Claim<'_> {
 
 #[cfg(test)]
 mod tests {
+    use sentinel_cache::remote::Remote;
+
     use super::*;
     use crate::session::tests::tls_pair;
 
-    #[test]
-    fn transport_bytes_count_every_bulk_connection_of_the_session() {
-        let (control, _control_peer) = tls_pair();
-        let remote = LinkRemote {
+    fn over(control: Sender) -> LinkRemote {
+        LinkRemote {
             control,
             bulk: Mutex::new(BulkSlot::default()),
             fences: Mutex::new(HashMap::new()),
@@ -681,7 +681,59 @@ mod tests {
             handoffs: Router::default(),
             artifacts: Mutex::default(),
             copies: true,
+        }
+    }
+
+    #[test]
+    fn a_log_line_never_waits_behind_a_megabyte_of_a_copy() {
+        let (control, mut peer) = tls_pair();
+        let remote = over(control);
+        let attempt = AttemptId::new();
+        let upload = Upload {
+            attempt: *attempt.as_bytes(),
+            tenant: [1; 16],
+            repo: [1; 16],
+            class: 0,
+            trust: 0,
+            os: sentinel_cache::remote::OS_LINUX,
+            arch: sentinel_cache::remote::ARCH_X86_64,
+            toolchain: [0; 32],
+            name: "deps".into(),
+            key: "key".into(),
+            total: 8 << 20,
         };
+        std::thread::scope(|scope| {
+            let copy = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                remote.offer(&upload, deadline, &mut std::io::repeat(7))
+            });
+            let ClientMessage::CacheOffer(_) = peer.recv(Duration::from_secs(10)).unwrap() else {
+                panic!("no offer");
+            };
+            remote.router.route(
+                attempt,
+                CacheAnswer::Grant(sentinel_cache::remote::Grant {
+                    attempt: upload.attempt,
+                    total: upload.total,
+                    offset: 0,
+                    prefix: [0; 32],
+                    digest: [0; 32],
+                }),
+            );
+            let mut ahead = 0;
+            while let Ok(ClientMessage::CachePush(push)) = peer.recv(Duration::from_millis(500)) {
+                ahead += push.bytes.len();
+            }
+            assert!((1..1 << 20).contains(&ahead), "{ahead} bytes");
+            remote.router.fail(None);
+            copy.join().unwrap().unwrap_err();
+        });
+    }
+
+    #[test]
+    fn transport_bytes_count_every_bulk_connection_of_the_session() {
+        let (control, _control_peer) = tls_pair();
+        let remote = over(control);
         let cancel = ClientMessage::CacheCancel { attempt: [3; 16] };
         let (first, _first_peer) = tls_pair();
         remote.attach_bulk(first.clone());
