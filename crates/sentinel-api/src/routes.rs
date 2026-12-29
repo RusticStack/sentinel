@@ -961,7 +961,7 @@ pub(crate) fn route(
             let (platform, page) = state
                 .store
                 .read(|c| {
-                    let tenant = lookup::tenant_by_slug(c, &slug)?;
+                    let tenant = authz::member_tenant_by_slug(c, who.principal, &slug)?;
                     authz::require_tenant_member(c, who.principal, tenant, false)?;
                     Ok((
                         sentinel_store::auth::is_platform_admin(c, who.principal)?,
@@ -1480,7 +1480,7 @@ fn committed(
     let (tenant, repo, default_branch) = state
         .store
         .read(|c| {
-            let tenant = lookup::tenant_by_slug(c, slug)?;
+            let tenant = authz::member_tenant_by_slug(c, who.principal, slug)?;
             let repo = lookup::repo_by_name(c, tenant, name)?;
             let tenant = authz::require_repo(c, who.principal, repo, Permissions::RUN)?;
             Ok((
@@ -1656,7 +1656,7 @@ fn resolve_tags(
     let tenant = state
         .store
         .read(|c| {
-            let tenant = lookup::tenant_by_slug(c, slug)?;
+            let tenant = authz::member_tenant_by_slug(c, who.principal, slug)?;
             let repo = lookup::repo_by_name(c, tenant, name)?;
             authz::require_repo(c, who.principal, repo, Permissions::RUN)
         })
@@ -1847,7 +1847,7 @@ fn dispatch_run(state: &State, request: &mut Request, slug: &str, name: &str) ->
         .store
         .writer()
         .write(move |tx| {
-            let tenant = lookup::tenant_by_slug(tx, &slug)?;
+            let tenant = authz::member_tenant_by_slug(tx, principal, &slug)?;
             let repo = lookup::repo_by_name(tx, tenant, &name)?;
             let scope = idempotency::Scope {
                 tenant,
@@ -2764,7 +2764,7 @@ fn upload_begin(state: &State, request: &mut Request, slug: &str) -> Route {
         .unwrap_or(sentinel_store::objects::MAX_UPLOAD_TTL_MS);
     let (name, principal, len) = (slug.to_owned(), who.principal, body.len);
     let scope = move |c: &sentinel_store::Connection| {
-        let tenant = lookup::tenant_by_slug(c, &name)?;
+        let tenant = authz::member_tenant_by_slug(c, principal, &name)?;
         authz::require_tenant_member(c, principal, tenant, true)?;
         Ok(tenant)
     };
@@ -2782,7 +2782,9 @@ fn upload_begin(state: &State, request: &mut Request, slug: &str) -> Route {
             // The tenant's caches give way before an upload is refused for good: the eviction runs outside the
             // writer, and a retry is admitted once the tenant's workers reported what they removed.
             if matches!(e, sentinel_store::Error::QuotaExceeded)
-                && let Ok(tenant) = state.store.read(|c| lookup::tenant_by_slug(c, slug))
+                && let Ok(tenant) = state
+                    .store
+                    .read(|c| authz::member_tenant_by_slug(c, principal, slug))
             {
                 state.controller.upload_refused(tenant, len);
             }
@@ -3436,7 +3438,7 @@ fn object_download(state: &State, request: &mut Request, slug: &str, digest: &st
     let (tenant, (mut reader, len)) = state
         .store
         .read(|c| {
-            let tenant = lookup::tenant_by_slug(c, &slug)?;
+            let tenant = authz::member_tenant_by_slug(c, principal, &slug)?;
             authz::require_object_read(c, principal, tenant, digest.as_bytes())?;
             Ok((tenant, state.objects.open_read(c, tenant, digest)?))
         })

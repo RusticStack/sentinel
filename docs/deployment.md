@@ -10,7 +10,7 @@ The server package has everything: the controller, the web interface with the No
 sudo sentinel-*/bin/sentinel server install --public-url https://ci.example.com
 ```
 
-It needs Linux on x86_64 or arm64 with systemd and glibc 2.39 or newer, `git` and an SSH client. It checks all of that, and that ports 7080, 3000 and 7443 are free, before it changes anything. Then it makes two accounts without a login, places the release, writes the configuration and two services, starts them, and says what is left to do. If any of it fails, everything it made is removed again. Exit status 0 is done, 1 failed and undone, 2 refused with nothing changed.
+It needs Linux on x86_64 or arm64 with systemd and glibc 2.39 or newer, `git` and an SSH client. It checks all of that, and that ports 7080, 7081 and 7443 are free, before it changes anything. Then it makes two accounts without a login, places the release, writes the configuration and two services, starts them, and says what is left to do. If any of it fails, everything it made is removed again. Exit status 0 is done, 1 failed and undone, 2 refused with nothing changed.
 
 | Option | |
 |---|---|
@@ -26,7 +26,7 @@ It needs Linux on x86_64 or arm64 with systemd and glibc 2.39 or newer, `git` an
 | `/opt/sentinel` | Releases (`current`, `previous`), and the record of what the installer made |
 | `/etc/sentinel/server.toml` | The [configuration](configuration.md) |
 | `/etc/sentinel/proxy/` | The configuration of a reverse proxy for this site, for Caddy, for nginx and for [Coolify's proxy](coolify.md) |
-| `/var/lib/sentinel` | Database, `master.key`, logs, artifacts; readable to the account `sentinel` alone |
+| `/var/lib/sentinel` | Database, `master.key`, logs, artifacts; readable to the account `sentinel-server` alone |
 | `/usr/local/bin/sentinel` | The command, for [administration](cli.md#host-administration) |
 | `sentinel-server.service`, `sentinel-web.service` | The controller and the web interface; change them with `systemctl edit` |
 
@@ -63,7 +63,7 @@ A reverse proxy ends TLS for the public address, and `public_url` in the [config
 | Traffic | Goes to |
 |---|---|
 | `/api/v1/`, `/oauth/`, `/auth/github/`, `/.well-known/`, `/dl/`, `/mcp`, `/device` | The controller, `127.0.0.1:7080` |
-| Everything else | The web interface, `127.0.0.1:3000` |
+| Everything else | The web interface, `127.0.0.1:7081` |
 | Workers | Port 7443, **not through the proxy**: the link has its own TLS with a pinned certificate ([workers](workers.md)) |
 
 Everybody who uses the deployment sees this name: in links, mails, GitHub checks, and on its certificate. If several organizations use it that are not to know of each other, choose a name that belongs to none of them, and do not let its certificate or DNS record list names of theirs.
@@ -72,7 +72,7 @@ For a proxy you configure yourself:
 
 - **One address for both.** The browser reads logs and makes changes at the controller directly, so a proxy that sends everything to the web interface leaves it unable to sign anyone in.
 - **HTTPS.** Browsers accept the session cookie only over HTTPS, or from `localhost`.
-- **Overwrite `X-Forwarded-For`**, never append to it. The controller limits requests per client and takes the last entry as the client.
+- **Overwrite `X-Forwarded-For`**, never append to it. The controller limits requests per client and takes the last entry of the last such header as the client.
 - **Do not buffer answers**, and allow reads of an hour: logs and events arrive as they are written.
 - **Allow bodies of 8 MiB**, the size of an upload chunk, and pass them on unchanged: webhook signatures cover the raw bytes.
 - **Keep few idle connections**, for less than 5 seconds. The controller serves 64 connections in all.
@@ -115,7 +115,7 @@ The [installer](workers.md) makes the account, writes the unit and starts it. If
 - a user manager, from `loginctl enable-linger`, because every job runs in a scope of its own there;
 - the group of `/dev/kvm`, for microVMs.
 
-The limits in the unit are for the worker itself. **Jobs are not in its cgroup:** they are held to their own limits and to those set [on the controller](workers.md#limits-and-priority). To cap the account as a whole, use `systemctl set-property user-<uid>.slice`.
+The limits in the unit are for the worker itself. **Jobs are not in its cgroup:** they are held to their own limits and to those set [on the controller](workers.md#limits-and-priority). To cap the account as a whole, see [beside other services](workers.md#beside-other-services).
 
 The sandbox is weaker than the controller's, because rootless Podman needs user namespaces and setuid helpers, and jobs would inherit a filter on system calls. A data directory below `/tmp` or `/var/tmp` does not work, since the unit has its own.
 
@@ -154,7 +154,7 @@ podman compose -f compose.server.yaml exec server sentinel admin status
 
 `--format docker` keeps the health check. The volume at `/var/lib/sentinel` holds the database and `master.key`; [back both up](operate.md#back-up), apart from each other. Set `public_url` in `server-container.toml`: without it no link the controller makes can be opened.
 
-- **Ports.** 7080 and 7443 are published on the host's loopback. Change the address of 7443 when workers on other machines have to reach it, and never publish 7080 or 3000 beyond the reverse proxy.
+- **Ports.** 7080 and 7443 are published on the host's loopback. Change the address of 7443 when workers on other machines have to reach it, and never publish 7080 or 7081 beyond the reverse proxy.
 - **Secrets.** Files such as the mail key must belong to uid 10001 with mode 0600. A bind mount from a rootless host cannot give that, so write them into the volume, from a container of the same image, and name them by their path in it.
 - **The proxy's address.** The controller sees the container network, not the proxy. The Compose file fixes the network, its gateway and the address of the web interface, and `server-container.toml` lists the last two in `trusted_proxies`; change them together.
 - **Quadlet.** Copy the `.container`, `.volume` and `.network` files to `~/.config/containers/systemd/` and `server-container.toml` to `~/.config/sentinel/`, then `systemctl --user daemon-reload` and start `sentinel-server`.
@@ -168,7 +168,7 @@ git clone --branch v<version> <repository> && cd sentinel
 podman build --format docker -f examples/Containerfile.web -t localhost/sentinel-web:<version> .
 ```
 
-Then, beside the controller's Compose file, `podman compose -f compose.server.yaml --profile web up -d`. It holds no credential and no volume: it reads with the session of the browser. It listens on port 3000 of the host's loopback, and trusts the `X-Forwarded-For` of whoever connects there, so only the proxy may reach that port.
+Then, beside the controller's Compose file, `podman compose -f compose.server.yaml --profile web up -d`. It holds no credential and no volume: it reads with the session of the browser. It listens on port 7081 of the host's loopback, and trusts the `X-Forwarded-For` of whoever connects there, so only the proxy may reach that port.
 
 ### A worker
 

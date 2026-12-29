@@ -1,6 +1,6 @@
 "use client";
 import dynamic from "next/dynamic";
-import { lazy, Suspense, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import type { RunDetails } from "@/api/aggregate";
 import type { Loaded } from "@/api/loaded";
 import type { Artifact, Job, Pipeline, Run } from "@/api/types";
@@ -15,16 +15,18 @@ import { tookOf } from "@/features/runs/names";
 import { useSteps } from "@/features/runs/use-run";
 import { useOverTime } from "@/lib/clock";
 import { duration } from "@/lib/format";
+import { later } from "@/lib/later";
 import { jobHref } from "@/lib/routes";
 import { askingOf, lookOf } from "@/lib/states";
 import { ending } from "./error-panel";
 import { FailureContext } from "./failure-context";
 import { JobSummaries } from "./job-summaries";
+import { OnGithub } from "./on-github";
 import { PaneHead } from "./pane-head";
 import { Rail } from "./rail";
 import { Section } from "./section";
 
-const ArtifactDialog = lazy(() => import("./artifact-dialog"));
+const ArtifactDialog = later(() => import("./artifact-dialog"));
 const JobWait = dynamic(() => import("@/features/queue/job-wait").then((all) => all.JobWait));
 /** A job that a worker takes at once has no reason to wait. */
 const WAITS_AFTER_MS = 3_000;
@@ -93,11 +95,12 @@ export default function RunSummary({ run, finished, pipeline: planned, details: 
             {planned.ok ? null : <p className="px-(--gutter) py-2 text-xs text-muted-foreground">What each job needs could not be read. {planned.error.message}</p>}
           </div>
         </Section>
+        <OnGithub checks={run.on_github} />
         <Rail run={run} details={details} failed={answer && !answer.ok ? answer.error : null} finished={finished} onRetry={onReread} onOpen={setArtifact} />
         {/* Last, because it comes later than the rest and would move what is under it. */}
         {details?.summaries.ok && details.summaries.value.jobs.length ? <JobSummaries run={run.id} jobs={details.summaries.value.jobs} /> : null}
       </div>
-      <Suspense fallback={null}>{artifact ? <ArtifactDialog run={run.id} artifact={artifact} onClose={() => setArtifact(null)} /> : null}</Suspense>
+      {artifact ? <ArtifactDialog run={run.id} artifact={artifact} onClose={() => setArtifact(null)} /> : null}
     </>
   );
 }

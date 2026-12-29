@@ -17,6 +17,24 @@ pub struct App {
     pub(crate) endpoint: String,
 }
 
+/// How a webhook fared on its way here, as GitHub tells it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Delivery {
+    pub event: Option<String>,
+    pub delivered_ms: Option<i64>,
+    /// GitHub's words, such as "timed out".
+    pub status: Option<String>,
+    /// Zero when nothing answered.
+    pub status_code: u16,
+}
+
+impl Delivery {
+    /// As GitHub counts it: "200-399 range (inclusive)" is a success.
+    pub fn arrived(&self) -> bool {
+        (200..400).contains(&self.status_code)
+    }
+}
+
 /// The public facts GitHub reports about the App itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Described {
@@ -372,6 +390,45 @@ impl App {
                 parse_installation(each, self.id, id)
             })
             .transpose()
+    }
+
+    /// The newest webhook of an installation, or of one of its repositories, in the order GitHub lists the App's
+    /// deliveries. Only the hundred newest are looked at.
+    pub fn last_delivery(
+        &self,
+        installation: u64,
+        repository: u64,
+        now_ms: i64,
+    ) -> Result<Option<Delivery>> {
+        let reply = self.http.send_json_bounded(
+            "GET",
+            &format!("{}/app/hook/deliveries?per_page=100", self.endpoint),
+            &self.jwt(now_ms)?,
+            None,
+            2 * 1024 * 1024,
+        )?;
+        if reply.status != 200 {
+            return Err(reply.failure());
+        }
+        let list = reply.body.as_array().ok_or(Error::Response("deliveries"))?;
+        let found = list.iter().find(|each| {
+            each["installation_id"].as_u64() == Some(installation)
+                && each["repository_id"]
+                    .as_u64()
+                    .is_none_or(|id| id == repository)
+        });
+        Ok(found.map(|each| Delivery {
+            event: each["event"]
+                .as_str()
+                .filter(|text| valid_text(text, 64))
+                .map(str::to_owned),
+            delivered_ms: each["delivered_at"].as_str().and_then(unix_ms),
+            status: each["status"]
+                .as_str()
+                .filter(|text| valid_text(text, 200))
+                .map(str::to_owned),
+            status_code: each["status_code"].as_u64().unwrap_or(0) as u16,
+        }))
     }
 
     pub fn reconciliation_token(&self, installation: &Installation, now_ms: i64) -> Result<Token> {
@@ -772,12 +829,14 @@ fn parse_listed(repo: &Value) -> Result<InstallationRepo> {
         private: repo["private"].as_bool().unwrap_or(true),
         fork: repo["fork"].as_bool().unwrap_or(false),
         archived: repo["archived"].as_bool().unwrap_or(false),
-        pushed_ms: repo["pushed_at"].as_str().and_then(|at| {
-            let at =
-                time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339);
-            at.ok().map(|at| at.unix_timestamp() * 1000)
-        }),
+        pushed_ms: repo["pushed_at"].as_str().and_then(unix_ms),
     })
+}
+
+fn unix_ms(at: &str) -> Option<i64> {
+    time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .map(|at| at.unix_timestamp() * 1000)
 }
 
 fn parse_installation(v: &Value, app: u64, id: u64) -> Result<Installation> {

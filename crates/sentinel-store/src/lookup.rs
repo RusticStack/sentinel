@@ -31,6 +31,8 @@ fn exists(conn: &Connection, user: UserId, predicate: &str) -> Result<()> {
     if found { Ok(()) } else { Err(Error::NotFound) }
 }
 
+/// Not for a caller who may be no member: what is asked after this answers later for a name that is taken than for one
+/// that is not. [`crate::auth::member_tenant_by_slug`] asks both at once.
 pub fn tenant_by_slug(conn: &Connection, slug: &str) -> Result<TenantId> {
     let bytes: [u8; 16] = conn
         .prepare_cached("SELECT id FROM tenants WHERE slug = ?1 AND active = 1")?

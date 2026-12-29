@@ -82,13 +82,28 @@ pub(super) fn status(client: &Client, output: Output, run: &str) -> Result<(), E
     let view = client.get(&format!("/api/v1/runs/{run}"))?;
     client::emit(output, &view, || {
         format!(
-            "{} {}\n{}",
+            "{} {}\n{}{}",
             text(&view, "id"),
             text(&view, "state"),
-            jobs_text(&view)
+            jobs_text(&view),
+            on_github_text(&view)
         )
     });
     Ok(())
+}
+
+/// How many checks of others ended how, in GitHub's words. They are not part of the run's state.
+fn on_github_text(run: &serde_json::Value) -> String {
+    let mut ends = std::collections::BTreeMap::new();
+    for check in run["on_github"].as_array().into_iter().flatten() {
+        let end = check["conclusion"].as_str().unwrap_or("no result yet");
+        *ends.entry(end.replace('_', " ")).or_insert(0usize) += 1;
+    }
+    if ends.is_empty() {
+        return String::new();
+    }
+    let counts: Vec<String> = ends.iter().map(|(end, n)| format!("{n} {end}")).collect();
+    format!("also on GitHub: {}\n", counts.join(", "))
 }
 
 pub(super) fn summary(
@@ -344,4 +359,22 @@ fn timed_out(run: &str, last: Option<&Value>) -> Error {
         Exit::Timeout,
         format!("deadline reached; run {run} is still {state}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_others_say_on_github_is_one_line_and_a_missing_result_is_no_success() {
+        let check = |conclusion: Option<&str>| serde_json::json!({ "conclusion": conclusion });
+        let run = serde_json::json!({ "on_github": [
+            check(Some("success")), check(None), check(Some("timed_out")), check(Some("success")),
+        ]});
+        assert_eq!(
+            on_github_text(&run),
+            "also on GitHub: 1 no result yet, 2 success, 1 timed out\n"
+        );
+        assert_eq!(on_github_text(&serde_json::json!({ "on_github": [] })), "");
+    }
 }

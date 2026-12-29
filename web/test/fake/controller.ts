@@ -449,7 +449,34 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
     }
     else if (what === "me") Object.assign(state.me, input);
     else if (what === "account") Object.assign(state.account, input);
-    else if (what === "calm") {
+    else if (what === "unstarted") {
+      // A push that no run came of.
+      state.unstarted.set(input.id, { event: "push", ref: "refs/heads/main", subject: null, reason: null, detail: null, received_ms: Date.now(), next_attempt_ms: null, ...input.of });
+      touch();
+    } else if (what === "services") {
+      // The first job of the run had containers beside it, of which `ended` did not last. The log is what the worker makes of it.
+      const [job] = state.runs.get(input.run)!.run.jobs;
+      const steps = state.steps.get(job!.attempt!)!;
+      const planned = state.pipelines.get(input.run)!.jobs.find(({ name }) => name === job!.name)!;
+      planned.services = input.names.map((name: string) => ({ name }));
+      const failed = job!.state !== "passed";
+      if (steps.present) steps.services_ended = input.ended;
+      const log = new GrowingLog().add(0, "Lockfile is up to date\n").add(1, failed ? "migrating\nError: could not connect to the database\n" : "migrating\nall is well\n");
+      for (const name of input.names) {
+        const early = input.ended.includes(name);
+        if (failed || early) log.add(failed ? 1 : 2, `--- service ${name}: ${early ? "ended with 137" : "running"}\n${Array.from({ length: 49 }, (_, i) => `${name} LOG:  checkpoint ${i} complete: wrote ${"9".repeat(i * 7)} buffers\n`).join("")}`, "stderr");
+      }
+      state.logs.set(job!.attempt!, log.finish());
+      if (failed) state.reasons.set(job!.attempt!, { attempt: job!.attempt!, kind: "output", step: { index: 1, id: "test", outcome: "failed", exit_code: 1, signal: null }, message: null, test: null, path: null, line: null, values: [], log_seq: 2, log_line: 3, end_line: 3, hint: null, group: "services" });
+      touch();
+    } else if (what === "trouble") {
+      // The first job of the run could not begin, and says why.
+      const { run } = state.runs.get(input.run)!;
+      const [job] = run.jobs;
+      Object.assign(job!, { failure_class: "preparation" });
+      state.reasons.set(job!.attempt!, { attempt: job!.attempt!, kind: "message", step: null, message: input.message, test: null, path: null, line: null, values: [], log_seq: null, log_line: null, end_line: null, hint: null, group: "trouble" });
+      touch();
+    } else if (what === "calm") {
       // Nothing failed, everything has a machine, and nothing runs.
       for (const [id, { run }] of state.runs) if (run.state !== "passed") state.runs.delete(id);
       books.queue = Object.fromEntries(Object.keys(books.queue).map((slug) => [slug, { jobs: [], total: 0, paused: null }]));

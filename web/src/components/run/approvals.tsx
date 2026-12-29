@@ -1,5 +1,5 @@
 "use client";
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { explain, get, post } from "@/api/browser";
 import type { Loaded } from "@/api/loaded";
 import type { Approval, Approvals as Open, Job, Run } from "@/api/types";
@@ -11,10 +11,11 @@ import { Ago } from "@/components/time/elapsed";
 import { Input } from "@/components/ui/input";
 import { Link } from "@/components/ui/link";
 import { exactly } from "@/lib/format";
+import { later } from "@/lib/later";
 import { jobHref } from "@/lib/routes";
 import { useZone } from "@/lib/zone";
 
-const Confirm = lazy(() => import("@/components/form/confirm"));
+const Confirm = later(() => import("@/components/form/confirm"));
 const REASON_CHARS = 500;
 
 /** What the jobs of a run ask before they go on, with the buttons for whoever may answer. */
@@ -43,7 +44,7 @@ export function Approvals({ run, first }: { run: Run; /** What the server read, 
           <Asking key={job.id} run={run} job={job} approval={job.approval!} may={mayAnswer(job)} onRefuse={() => setRefusing(job)} />
         ))}
       </ul>
-      <Suspense fallback={null}>{refusing ? <Refuse job={refusing} onClose={() => setRefusing(null)} /> : null}</Suspense>
+      {refusing ? <Refuse job={refusing} onClose={() => setRefusing(null)} /> : null}
     </section>
   );
 }

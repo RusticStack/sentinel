@@ -2,7 +2,7 @@
 import type { Route } from "next";
 import dynamic from "next/dynamic";
 import { usePathname, useSearchParams } from "next/navigation";
-import { lazy, type MouseEvent, type ReactNode, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { type MouseEvent, type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import type { Opened, RunDetails } from "@/api/aggregate";
 import { explain, post } from "@/api/browser";
 import type { Loaded } from "@/api/loaded";
@@ -19,6 +19,7 @@ import type { LogLook } from "@/features/logs/store";
 import { failureGroups } from "@/features/runs/failures";
 import { placeOf, titleOf } from "@/features/runs/names";
 import { type RunLink, useDetails, useOpened, useRun } from "@/features/runs/use-run";
+import { later } from "@/lib/later";
 import { jobHref, repositoryHref } from "@/lib/routes";
 import { isFailure, lookOf, stateLabel } from "@/lib/states";
 import { cn } from "@/lib/utils";
@@ -29,7 +30,7 @@ import { JobPane } from "./job-pane";
 import { Choose } from "./pane-head";
 import { RunHeader } from "./run-header";
 
-const Confirm = lazy(() => import("@/components/form/confirm"));
+const Confirm = later(() => import("@/components/form/confirm"));
 // Whoever comes for an error does not wait for the charts.
 const RunSummary = dynamic(() => import("./run-summary"));
 
@@ -164,25 +165,23 @@ export function RunView({ initial, pipeline: planned, first, asks, details: give
             )}
           </section>
         </div>
-        <Suspense fallback={null}>
-          {question ? (
-            <Confirm
-              title={question.ask === "rerun" ? (question.jobs === "all" ? "Run every job again?" : "Run the failed jobs again?") : question.job ? `Cancel ${question.job.name}?` : "Cancel this run?"}
-              action={question.ask === "rerun" ? (question.jobs === "all" ? "Run again" : "Run failed jobs again") : question.job ? "Cancel job" : "Cancel run"}
-              keep={question.ask === "rerun" ? "Not now" : "Keep running"}
-              onConfirm={confirmed}
-              onClose={() => setQuestion(null)}
-            >
-              <p>
-                {question.ask === "rerun" && question.jobs === "all"
-                  ? "The same commit, pipeline and inputs. What the jobs did outside, such as a deployment, they do again."
-                  : question.ask === "rerun"
-                  ? "This run belongs to a branch. Jobs that were skipped because of a failure, such as a deployment, run after the ones they need."
-                  : `${question.job ? "The job is stopped, and jobs that need it will not run." : "Every unfinished job is stopped."} What they wrote to their logs stays.`}
-              </p>
-            </Confirm>
-          ) : null}
-        </Suspense>
+        {question ? (
+          <Confirm
+            title={question.ask === "rerun" ? (question.jobs === "all" ? "Run every job again?" : "Run the failed jobs again?") : question.job ? `Cancel ${question.job.name}?` : "Cancel this run?"}
+            action={question.ask === "rerun" ? (question.jobs === "all" ? "Run again" : "Run failed jobs again") : question.job ? "Cancel job" : "Cancel run"}
+            keep={question.ask === "rerun" ? "Not now" : "Keep running"}
+            onConfirm={confirmed}
+            onClose={() => setQuestion(null)}
+          >
+            <p>
+              {question.ask === "rerun" && question.jobs === "all"
+                ? "The same commit, pipeline and inputs. What the jobs did outside, such as a deployment, they do again."
+                : question.ask === "rerun"
+                ? "This run belongs to a branch. Jobs that were skipped because of a failure, such as a deployment, run after the ones they need."
+                : `${question.job ? "The job is stopped, and jobs that need it will not run." : "Every unfinished job is stopped."} What they wrote to their logs stays.`}
+            </p>
+          </Confirm>
+        ) : null}
       </div>
     </Choose>
   );

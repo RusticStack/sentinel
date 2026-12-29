@@ -1,6 +1,6 @@
 "use client";
 import { useNow, useOverTime } from "@/lib/clock";
-import { ago, counter, duration, exactly } from "@/lib/format";
+import { ago, counter, duration, exactly, timeOfDay } from "@/lib/format";
 import { useZone } from "@/lib/zone";
 
 /** How long something has been going on, by the second. Only this text changes. */
@@ -22,6 +22,16 @@ export function Ago({ ms, className }: { ms: number; className?: string }) {
   return (
     <time dateTime={new Date(ms).toISOString()} title={exactly(ms, zone)} className={className} suppressHydrationWarning>
       {ago(ms, at, zone)}
+    </time>
+  );
+}
+
+/** Something that comes within hours: "at 14:20". */
+export function At({ ms }: { ms: number }) {
+  const zone = useZone();
+  return (
+    <time dateTime={new Date(ms).toISOString()} title={exactly(ms, zone)} suppressHydrationWarning>
+      at {timeOfDay(ms, zone)}
     </time>
   );
 }

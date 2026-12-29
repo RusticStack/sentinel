@@ -171,6 +171,7 @@ export function whole(state: World, books: Office, run: HeldRun): Run {
   return {
     ...run,
     ...times(state, run),
+    on_github: state.onGithub.get(run.id) ?? [],
     jobs: run.jobs.map((job) => {
       const worker = job.attempt ? workerOf(books, places, job.attempt) : null;
       return {
@@ -210,6 +211,7 @@ function summaries(state: World): RepositorySummary[] {
           results: main.slice(-60).map((run) => [run.state as Outcome, took(run)]),
           days,
           change_ms: week(7, 0) === null || week(14, 7) === null ? null : week(7, 0)! - week(14, 7)!,
+          unstarted: state.unstarted.get(id) ?? null,
         };
       }),
     )
@@ -265,7 +267,7 @@ export function read(state: World, books: Office, { method, parts, query, body, 
   if (area === "repositories" && a && !b) {
     const [slug, held] = Object.entries(state.repositories).flatMap(([slug, all]) => all.map((each) => [slug, each] as const)).find(([, { id }]) => id === a) ?? [];
     if (!slug || !held) return no(404, "not_found", "not found");
-    const none: RepositorySummary = { id: held.id, repository: { tenant: slug, name: held.name }, branch: null, pipeline: null, state: null, last_run_ms: null, usual_ms: null, results: [], days: [], change_ms: null };
+    const none: RepositorySummary = { id: held.id, repository: { tenant: slug, name: held.name }, branch: null, pipeline: null, state: null, last_run_ms: null, usual_ms: null, results: [], days: [], change_ms: null, unstarted: null };
     return ok(summaries(state).find(({ id }) => id === a) ?? none);
   }
   if (area === "runs" && a === "histogram") {

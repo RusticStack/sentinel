@@ -617,6 +617,17 @@
         }
       ],
       "number": 1,
+      "on_github": [
+        {
+          "app": "GitHub Actions",
+          "completed_ms": 1798505005431,
+          "conclusion": "success",
+          "name": "windows",
+          "started_ms": 1798504945431,
+          "status": "completed",
+          "url": "https://github.com/account/widget/actions/runs/1/job/2"
+        }
+      ],
       "pipeline": null,
       "pr": null,
       "queued_ms": 1798517684512,
@@ -706,6 +717,7 @@
         }
       ],
       "number": 5,
+      "on_github": [],
       "pipeline": null,
       "pr": null,
       "queued_ms": 1798517684572,
@@ -780,6 +792,7 @@
         }
       ],
       "number": 7,
+      "on_github": [],
       "pipeline": null,
       "pr": null,
       "queued_ms": 1798517684754,
@@ -960,6 +973,17 @@
           }
         ],
         "number": 1,
+        "on_github": [
+          {
+            "app": "GitHub Actions",
+            "completed_ms": 1798505005431,
+            "conclusion": "success",
+            "name": "windows",
+            "started_ms": 1798504945431,
+            "status": "completed",
+            "url": "https://github.com/account/widget/actions/runs/1/job/2"
+          }
+        ],
         "pipeline": null,
         "pr": null,
         "queued_ms": 1798517684512,
@@ -1142,8 +1166,8 @@
           "branch": null,
           "change_ms": null,
           "days": [],
-          "id": "rep_fd281902-d9b1-424e-90f0-f578d035c396",
-          "last_run_ms": 1798508480892,
+          "id": "rep_acb8dfc1-1a82-4ad9-9425-42a097821378",
+          "last_run_ms": 1798513808316,
           "pipeline": null,
           "repository": {
             "name": "app",
@@ -1152,18 +1176,19 @@
           "results": [
             [
               "passed",
-              9
+              5
             ]
           ],
-          "state": "failed",
+          "state": "passed",
+          "unstarted": null,
           "usual_ms": null
         },
         {
           "branch": null,
           "change_ms": null,
           "days": [],
-          "id": "rep_9eab6286-f480-4701-aeca-5e828ced123b",
-          "last_run_ms": 1798508480850,
+          "id": "rep_b8718ba6-3cc7-45ac-a11a-24c5b94dd928",
+          "last_run_ms": 1798513808099,
           "pipeline": null,
           "repository": {
             "name": "web",
@@ -1171,13 +1196,14 @@
           },
           "results": [],
           "state": null,
+          "unstarted": null,
           "usual_ms": null
         },
         {
           "branch": null,
           "change_ms": null,
           "days": [],
-          "id": "rep_a1f28a22-3dd5-43ae-94e2-eb77cedd9bd7",
+          "id": "rep_912ba6a3-56ab-4f35-9fad-79bbfb0558f8",
           "last_run_ms": null,
           "pipeline": null,
           "repository": {
@@ -1186,6 +1212,7 @@
           },
           "results": [],
           "state": null,
+          "unstarted": null,
           "usual_ms": null
         }
       ],
@@ -1200,8 +1227,8 @@
       "branch": null,
       "change_ms": null,
       "days": [],
-      "id": "rep_20118cc9-35fa-4f66-bc66-3cfda40737bf",
-      "last_run_ms": 1798502232693,
+      "id": "rep_acb8dfc1-1a82-4ad9-9425-42a097821378",
+      "last_run_ms": 1798513808316,
       "pipeline": null,
       "repository": {
         "name": "app",
@@ -1210,10 +1237,11 @@
       "results": [
         [
           "passed",
-          128
+          5
         ]
       ],
-      "state": "failed",
+      "state": "passed",
+      "unstarted": null,
       "usual_ms": null
     },
     "module": "types",

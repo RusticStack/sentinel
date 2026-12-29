@@ -719,6 +719,24 @@ fn a_compile_error_is_read_with_its_line_in_the_interface() {
     );
     assert_eq!(row["subject"], "Add CI");
     assert_eq!(row["next_attempt_ms"], Value::Null);
+    // No list of runs can show it, so the repository itself says it.
+    let (_, home) = d.get(&who, "/api/v1/repositories/summary");
+    let unstarted = &home["repositories"][0]["unstarted"];
+    assert_eq!(unstarted["reason"], "pipeline_invalid", "{home}");
+    assert_eq!(unstarted["detail"], row["detail"]);
+    assert_eq!(unstarted["ref"], "refs/heads/main");
+    d.shown.put(
+        &remote("widget"),
+        Some(
+            &broken
+                .replace("    timeuot: 5m\n", "")
+                .replace("busybox:1", &format!("busybox@sha256:{}", "a".repeat(64))),
+        ),
+        &[".sentinel.yml"],
+    );
+    let _ = d.push(91, COMMIT);
+    let (_, home) = d.get(&who, "/api/v1/repositories/summary");
+    assert_eq!(home["repositories"][0]["unstarted"], Value::Null, "{home}");
 
     let propose = format!("{TENANT}/repos/widget/pipeline/pull-request");
     d.step_up(&who);
@@ -728,6 +746,47 @@ fn a_compile_error_is_read_with_its_line_in_the_interface() {
         (400, &json!(7)),
         "{body}"
     );
+}
+
+/// The fields are those of "List deliveries for an app webhook" in GitHub's REST documentation, the words of `status` those
+/// of its page about troubleshooting webhooks.
+#[test]
+fn a_webhook_that_github_could_not_deliver_is_told_by_the_repository() {
+    let d = deployment();
+    let who = d.sign_in();
+    d.add(&who, &[91, 92]);
+    let ask = |name: &str| d.get(&who, &format!("{TENANT}/repos/{name}/undelivered"));
+    assert_eq!(ask("widget"), (200, json!({ "undelivered": null })));
+    let sent = |id: u64, installation: u64, repository: Option<u64>, status: &str, code: u16| {
+        json!({
+            "id": id, "guid": format!("guid-{id}"), "delivered_at": "2026-12-25T10:00:00Z", "redelivery": false,
+            "duration": 10.0, "status": status, "status_code": code, "event": "push", "action": null,
+            "installation_id": installation, "repository_id": repository, "throttled_at": null,
+        })
+    };
+    let listed = |list: &[Value]| {
+        d.github.replay(
+            "/app/hook/deliveries?per_page=100",
+            &json!(list).to_string(),
+        )
+    };
+    listed(&[
+        sent(9, INSTALLATION + 1, Some(91), "timed out", 504),
+        sent(8, INSTALLATION, Some(92), "OK", 200),
+        sent(7, INSTALLATION, Some(91), "failed to connect to host", 502),
+        sent(6, INSTALLATION, Some(91), "OK", 200),
+    ]);
+    assert_eq!(
+        ask("widget").1["undelivered"],
+        json!({
+            "event": "push", "at_ms": 1_798_192_800_000_i64,
+            "status": "failed to connect to host", "status_code": 502,
+        })
+    );
+    assert_eq!(ask("docs").1["undelivered"], Value::Null, "it arrived");
+    // One about the installation as a whole says it before the first push.
+    listed(&[sent(9, INSTALLATION, None, "timed out", 504)]);
+    assert_eq!(ask("docs").1["undelivered"]["status"], "timed out");
 }
 
 #[test]

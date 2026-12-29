@@ -9,6 +9,7 @@ use crate::{
     approvals::{self, Standing},
     codec::{decode_failure, decode_state},
     dispatch::LogState,
+    on_github,
     provenance::RunActor,
     runs::SkipReason,
 };
@@ -101,6 +102,8 @@ pub struct RunStatus {
     pub pipeline: Option<String>,
     pub actor: Option<RunActor>,
     pub jobs: Vec<JobStatus>,
+    /// What others say of its commit on GitHub. The state of the run does not depend on it.
+    pub on_github: Vec<on_github::Check>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -419,6 +422,7 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
         pipeline,
         actor: origin.actor,
         jobs,
+        on_github: on_github::of_run(conn, tenant, run)?,
     })
 }
 
@@ -509,6 +513,7 @@ pub fn run_version(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Ru
             JobState::Terminal(_)
         );
     }
+    on_github::mark(conn, tenant, run, |bytes| hash = fnv(hash, bytes))?;
     Ok(RunVersion {
         version: hash,
         finished: finished && any,

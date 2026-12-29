@@ -47,6 +47,13 @@ test("what waits for the reader's approval comes first and is named by itself", 
   assert.equal(sentenceOf(needs, null, false), "One job waits for your approval, one run failed");
 });
 
+test("a push that started no run is something to look at", () => {
+  const came = { event: "push", ref: "refs/heads/main", subject: "Try it", reason: "image_unresolved", detail: "jobs.test.image: no such tag", received_ms: 1, next_attempt_ms: null };
+  const needs = needsOf(work({ repositories: { ok: true, value: { repositories: [repository("r", { unstarted: came }), repository("s", { unstarted: null })], total: 2 } } }));
+  assert.deepEqual(kinds(needs), ["unstarted"]);
+  assert.equal(sentenceOf(needs, null, false), "One push started no run");
+});
+
 test("the sentence never says that all is well when something was not read", () => {
   assert.equal(sentenceOf([], { count: 0, more: false }, false), "Nothing needs you");
   assert.equal(sentenceOf([], { count: 2, more: false }, false), "Nothing needs you, two runs are in progress");

@@ -67,7 +67,7 @@ Commands that run at the same time share one sign-in safely: one of them renews 
 |---|---|
 | `run dispatch --repo NAME` | Starts a run of the newest commit of the default branch, or of `--ref`; `--sha` for an older one of that ref. The file needs `manual` in `on`. `--pipeline FILE --source URL --sha SHA` runs your own file instead, without a [GitHub token](pipeline-schema.md#github-token-permissions). `--name` if the file has several pipelines; `--input NAME=VALUE` for each [input](pipeline-schema.md#inputs) |
 | `run list --repo NAME` | Newest first. `--limit N` (20) or `--all` |
-| `status RUN` | The run and its jobs; also `run status` |
+| `status RUN` | The run and its jobs, and in one line what [others say of its commit](checks.md#what-others-say-of-the-commit) on GitHub; also `run status` |
 | `run summary RUN` | The [summaries](pipeline-schema.md#summaries) its steps wrote, as Markdown. `--job NAME` for one job |
 | `wait RUN [--timeout DURATION]` | Follows a run to its end; also `run wait`. The [exit status](#exit-codes) says how it ended |
 | `run cancel RUN`, `job cancel JOB`, `job rerun JOB` | |
