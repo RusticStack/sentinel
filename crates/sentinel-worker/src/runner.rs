@@ -519,8 +519,13 @@ impl Plan {
         workspace::remove_tree(&self.dir)
     }
 
+    /// The capacity stays held until this succeeds, so it may take its time: cut off early each time, it never would.
     fn remove(&self) -> Result<()> {
-        podman::remove_named(&self.name, &podman::Store::Shared)
+        podman::remove_named_within(
+            &self.name,
+            &podman::Store::Shared,
+            podman::PATIENT_REMOVE_TIMEOUT,
+        )
     }
 
     /// Puts the refusals into the container's namespace before anything in it can reach out.

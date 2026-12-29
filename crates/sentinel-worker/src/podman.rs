@@ -31,7 +31,7 @@ pub const CONTAINER_START_TIMEOUT: Duration = Duration::from_secs(60);
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// For a removal nobody waits for, and for one that decides whether the job's processes are gone: on a busy machine Podman
 /// can queue behind its own lock for longer than [`STOP_TIMEOUT`], and one cut off each time would never finish.
-pub(crate) const PATIENT_REMOVE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const PATIENT_REMOVE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_PIDS_LIMIT: u32 = 4096;
 pub const WORKSPACE_MOUNT: &str = "/workspace";
 pub const LABEL_WORKER: &str = "io.sentinel.worker";
@@ -1220,7 +1220,11 @@ impl Container {
     /// storage guard's stop removes it by name before the attempt's own teardown) is a clean outcome, not a leak:
     /// a failure is reported only while the runtime still knows the container.
     pub fn destroy(self) -> Result<()> {
-        self.remove_known(STOP_TIMEOUT)
+        self.destroy_within(STOP_TIMEOUT)
+    }
+
+    pub fn destroy_within(self, limit: Duration) -> Result<()> {
+        self.remove_known(limit)
     }
 
     fn remove_known(&self, limit: Duration) -> Result<()> {
@@ -1374,7 +1378,7 @@ pub fn remove_named(name: &str, store: &Store) -> Result<()> {
     remove_named_within(name, store, STOP_TIMEOUT)
 }
 
-pub(crate) fn remove_named_within(name: &str, store: &Store, limit: Duration) -> Result<()> {
+pub fn remove_named_within(name: &str, store: &Store, limit: Duration) -> Result<()> {
     let container = Container {
         name: name.to_owned(),
         attempt: AttemptId::new(),
