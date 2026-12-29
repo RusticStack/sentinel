@@ -36,8 +36,10 @@ use sentinel_core::{
 };
 use sentinel_protocol::{negotiate::Capabilities, summary::AttemptSummary};
 use sentinel_store::{
+    auth::Authority,
     dispatch,
     secrets::{self, Binding, Scope},
+    workers,
 };
 use sentinel_worker::{
     executor::Executor,
@@ -293,6 +295,17 @@ fn secret_delivery_holds_its_boundaries_in_rootless_podman() {
         &tag,
     ]);
     let private_digest = fs::read_to_string(&digest_file).unwrap().trim().to_owned();
+    podman_ok(&[
+        "push",
+        "-q",
+        "--authfile",
+        &good.display().to_string(),
+        "--digestfile",
+        &digest_file.display().to_string(),
+        &tag,
+        &format!("docker://127.0.0.1:{port}/acme/beside:1"),
+    ]);
+    let beside_digest = fs::read_to_string(&digest_file).unwrap().trim().to_owned();
     let private = format!("127.0.0.1:{port}/acme/private@{private_digest}");
     let _ = podman_cmd(&["rmi", "-f", &tag]);
     assert!(!exists_in(&Store::Shared, &private));
@@ -432,7 +445,9 @@ fn secret_delivery_holds_its_boundaries_in_rootless_podman() {
             executor
         },
         10,
-        Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
+        Capabilities::REQUIRED
+            .union(Capabilities::OS_LINUX)
+            .union(Capabilities::ISOLATION_CONTAINER),
         Some(Arc::clone(&key)),
     );
     let big = "v".repeat(65_000);
@@ -525,6 +540,14 @@ jobs:
     );
     assert_eq!(detail(&live, job("unbound")), "secret NEVER_BOUND: unbound");
 
+    // Its image is pulled together with the job's, with the same credential.
+    let service = if isolation::microvm() {
+        String::new()
+    } else {
+        format!(
+            "    services: {{ beside: {{ image: '127.0.0.1:{port}/acme/beside:1@{beside_digest}' }} }}\n"
+        )
+    };
     let yaml = format!(
         "schema: 1
 on: [push]
@@ -534,29 +557,56 @@ jobs:
     resources: {{ cpu: 1, memory: 128MiB }}
     secrets: [TOKEN, CERT, OCI_AUTH]
     registry_auth: OCI_AUTH
-    steps:
+{service}    steps:
       - id: read
         run: 'test \"$(id -u)\" = 65534 && grep -q {marker} /private.txt && grep -q line-two-secret /run/sentinel-secrets/tls/cert.pem && test \"$TOKEN\" = declared-step-secret-xyz'
         secrets: [TOKEN]
         secret_files: {{ CERT: tls/cert.pem }}
 "
     );
-    let (_, jobs) = live.enqueue_with(&yaml, &private_digest, Some("push"));
-    let private_job = settled(&live, jobs[0]);
-    assert_eq!(
-        private_job.state,
-        JobState::Terminal(Outcome::Passed),
-        "{:?}: {}",
-        private_job.failure_class,
-        detail(&live, jobs[0])
-    );
+    let run_private = || {
+        let (_, jobs) = live.enqueue_with(&yaml, &private_digest, Some("push"));
+        let job = settled(&live, jobs[0]);
+        assert_eq!(
+            job.state,
+            JobState::Terminal(Outcome::Passed),
+            "{:?}: {}",
+            job.failure_class,
+            detail(&live, jobs[0])
+        );
+    };
+    run_private();
     assert!(
         !exists_in(&Store::Shared, &private),
         "never in the shared store"
     );
     let tenant_store = Store::private(&live.worker_dir, &live.storage).unwrap();
     assert!(exists_in(&tenant_store, &private));
-    drop_store(&tenant_store);
+
+    // Where others have root the store is wiped, and from then on goes with the tenant's last job.
+    let Store::Private { graph, .. } = &tenant_store else {
+        panic!("a private store");
+    };
+    let kept = graph.parent().unwrap();
+    let marked = live.worker;
+    live.store
+        .writer()
+        .write(move |tx| workers::set_exposed(tx, Authority::HostLocal, marked, true))
+        .unwrap();
+    live.controller().wake();
+    for _ in 0..2 {
+        eventually(
+            "the private images are gone",
+            Duration::from_secs(60),
+            || !kept.exists(),
+        );
+        run_private();
+    }
+    eventually(
+        "the private images are gone",
+        Duration::from_secs(60),
+        || !kept.exists(),
+    );
     let runtime = sentinel_worker::runtime_dir(&live.worker_dir);
     let (worker, worker_dir) = (live.worker, live.worker_dir.clone());
     live.stop();

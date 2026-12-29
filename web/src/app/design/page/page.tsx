@@ -17,7 +17,7 @@ const ROWS = [
 
 const GIB = 2 ** 30;
 const worker = (id: string, name: string, cpu: number, busy: number, labels: string[], rest: Partial<Worker> = {}): Worker => ({
-  id, name, arch: "x86_64", protocol: 1, software: null, connected: true, last_seen_ms: null, draining: false, labels, held_attempts: busy ? 1 : 0,
+  id, name, arch: "x86_64", protocol: 1, software: null, connected: true, last_seen_ms: null, draining: false, exposed: false, labels, held_attempts: busy ? 1 : 0,
   held: { cpu_millis: busy * 1000, memory_bytes: 0, disk_bytes: 0 }, capacity: { cpu_millis: cpu * 1000, memory_bytes: cpu * 4 * GIB, disk_bytes: 200 * GIB }, ...rest,
 });
 const WORKERS = [worker("wrk_1", "build-1", 16, 9, []), worker("wrk_2", "build-2", 32, 0, ["ssd"]), worker("wrk_3", "arm-1", 8, 0, [], { arch: "aarch64" }), worker("wrk_4", "render-in-the-cellar-with-a-long-name", 24, 0, ["gpu"], { connected: false })];

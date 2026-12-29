@@ -155,6 +155,7 @@ export function office(now = Date.now()): Office {
     last_seen_ms: now - 4000,
     transport: { reconnects: 1, bytes_in: 4.1 * GIB, bytes_out: 22.7 * GIB, rtt_ns: 18_400_000 },
     draining: false,
+    exposed: false,
     labels: ["linux", "large"],
     held_attempts: 0,
     held: NOTHING,
@@ -181,6 +182,7 @@ export function office(now = Date.now()): Office {
       uninstall_requested_ms: null,
       host: {
         approved: { cpu_millis: null, memory_bytes: null, disk_bytes: null, priority: 0 },
+        exposed: false,
         reported: size,
         effective: size,
         reserved: NOTHING,
@@ -748,7 +750,8 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
         host.uninstall_requested_ms = now;
         return ok({ worker: b, uninstall: "requested" }, 202);
       }
-      host.host.approved = body;
+      if (c === "exposed") host.host.exposed = body.exposed;
+      else host.host.approved = body;
       return ok(host.host);
     }
     if (a === "worker-setup") return ok(it.setup);

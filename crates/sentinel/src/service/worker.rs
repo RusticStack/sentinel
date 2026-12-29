@@ -375,6 +375,15 @@ fn executor(
             Notice::MirrorsUnavailable(why) => {
                 tracing::warn!(event = "mirrors_unavailable", reason = %without_addresses(&why), "checkouts will fetch directly for this process");
             }
+            Notice::Wiped => {
+                tracing::info!(
+                    event = "storage_wiped",
+                    "what this machine kept before whether others can get root on it changed is gone"
+                );
+            }
+            Notice::WipeFailed(why) => {
+                tracing::error!(event = "storage_wipe_failed", reason = %without_addresses(&why), "no job is taken until what must not stay here is gone");
+            }
             Notice::SpoolRefused { attempt, refused } => {
                 tracing::warn!(event = "spool_refused", attempt = %attempt, cap = refused.cap, quota = refused.quota, low_space = refused.low_space, failed_writes = refused.failed, gap_limit = refused.gap_limit, "output the spool could not hold is declared as gaps in the attempt's log");
             }

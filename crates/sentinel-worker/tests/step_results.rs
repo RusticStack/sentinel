@@ -195,6 +195,7 @@ fn run_with(
         reuse_fresh: false,
         cache_budget_bytes: sentinel_cache::gc::DEFAULT_BUDGET_BYTES,
         mirrors: None,
+        open: None,
         prepare_hold: None,
         network: sentinel_worker::podman::Network::None,
         runtime: isolation::runtime().unwrap_or_default(),
@@ -221,6 +222,7 @@ fn run_with(
         let _ = sentinel_worker::sandbox::remove(&worker_dir, attempt, &store);
         panic!("the attempt did not end: the worker is stuck on what the job left");
     };
+    isolation::put_away(attempt, &store);
     assert_eq!(
         fs::read_dir(worker_dir.join("workspaces")).unwrap().count(),
         0,

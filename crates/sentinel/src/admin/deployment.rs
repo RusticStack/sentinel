@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 
 use super::{Error, Host, duration_ms, fail, note, out, resolve_target};
 use crate::cli::{
-    PolicyArgs, PolicyCommand, PoolArgs, PoolCommand, SettingsArgs, SettingsCommand, TenantArgs,
-    TenantCommand, WorkerArgs, WorkerCommand,
+    Answer, PolicyArgs, PolicyCommand, PoolArgs, PoolCommand, SettingsArgs, SettingsCommand,
+    TenantArgs, TenantCommand, WorkerArgs, WorkerCommand,
 };
 
 pub fn settings(host: &Host, args: &SettingsArgs, now: UnixMillis) -> Result<(), Error> {
@@ -203,6 +203,7 @@ pub fn worker(host: &Host, args: &WorkerArgs, now: UnixMillis) -> Result<(), Err
             memory_bytes,
             disk_bytes,
             priority,
+            others_have_root,
         } => {
             let store = &host.store;
             let lifetime_ms = duration_ms(expires_in, tokens::MAX_LIFETIME_MS)?;
@@ -222,6 +223,7 @@ pub fn worker(host: &Host, args: &WorkerArgs, now: UnixMillis) -> Result<(), Err
                     disk_bytes: *disk_bytes,
                     priority: *priority,
                 },
+                exposed: *others_have_root,
             };
             let enrollment = store
                 .writer()
@@ -240,6 +242,24 @@ pub fn worker(host: &Host, args: &WorkerArgs, now: UnixMillis) -> Result<(), Err
                 enrollment.id,
                 enrollment.pool,
                 enrollment.expires.0
+            );
+        }
+        WorkerCommand::OthersHaveRoot { id, answer } => {
+            let id: WorkerId = id
+                .parse()
+                .map_err(|_| fail("expected a wrk_ worker identifier"))?;
+            let exposed = *answer == Answer::Yes;
+            host.store
+                .writer()
+                .write(move |tx| workers::set_exposed(tx, Authority::HostLocal, id, exposed))
+                .map_err(|error| match error {
+                    sentinel_store::Error::NotFound => fail("no live worker with that identifier"),
+                    other => fail(format!("cannot change the worker: {other}")),
+                })?;
+            note!(
+                host,
+                "{id}: other people {} root; the machine follows as soon as it is connected",
+                if exposed { "can get" } else { "cannot get" }
             );
         }
         WorkerCommand::Revoke { id } => {

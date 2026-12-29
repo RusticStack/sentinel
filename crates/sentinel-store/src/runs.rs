@@ -469,8 +469,16 @@ pub fn resolve_image(
     Ok(())
 }
 
-/// Each job's digest and platform, in job order. A tag has to be resolved into `RunSpec::images` before.
+/// Each job's digest and platform, in job order. Every tag, a service's too, has to be resolved into the spec before.
 pub fn pinned_images(spec: &RunSpec) -> Result<Vec<(String, String)>> {
+    if !spec
+        .services
+        .iter()
+        .flatten()
+        .all(|image| image.is_pinned())
+    {
+        return Err(Error::Unresolved);
+    }
     let mut out = Vec::with_capacity(spec.pipeline.jobs.len());
     for (job, image) in spec.pipeline.jobs.iter().zip(&spec.images) {
         let digest = image.digest.clone().ok_or(Error::Unresolved)?;
@@ -499,10 +507,12 @@ pub fn resolved_image(conn: &Connection, tenant: TenantId, job: JobId) -> Result
     }
 }
 
-/// What a job's image name meant when its run was created.
+/// What the image name of a job, or of one of its services, meant when its run was created.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobImage {
     pub job: String,
+    /// Absent for the image of the job itself.
+    pub service: Option<String>,
     /// As the pipeline names it.
     pub image: String,
     pub digest: Option<String>,
@@ -524,12 +534,23 @@ pub fn images(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Vec<Job
             .jobs
             .get(index)
             .ok_or(Error::Corrupt("job spec index"))?;
+        let (name, platform): (String, Option<String>) = (row.get(0)?, row.get(3)?);
         images.push(JobImage {
-            job: row.get(0)?,
+            job: name.clone(),
+            service: None,
             image: job.spec.image.clone(),
             digest: row.get(2)?,
-            platform: row.get(3)?,
+            platform: platform.clone(),
         });
+        for (service, image) in job.spec.services.iter().zip(&spec.services[index]) {
+            images.push(JobImage {
+                job: name.clone(),
+                service: Some(service.name.clone()),
+                image: service.image.clone(),
+                digest: image.digest.clone(),
+                platform: platform.clone(),
+            });
+        }
     }
     Ok(images)
 }

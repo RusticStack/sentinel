@@ -78,7 +78,7 @@ test("one of them says itself what it lacks", async ({ page }) => {
 
 test("a server is added", async ({ page }) => {
   const { press, presses } = counted();
-  await press(side(page, "Workers"), page.getByRole("link", { name: "Add a worker" }), page.getByRole("radio", { name: /^Yes/ }), button(page, "Create command"));
+  await press(side(page, "Workers"), page.getByRole("link", { name: "Add a worker" }), page.getByRole("group", { name: /use the network/ }).getByRole("radio", { name: /^Yes/ }), button(page, "Create command"));
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Run this command on the machine");
   expect(presses()).toBe(4);
 });

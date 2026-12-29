@@ -747,6 +747,26 @@ fn an_administrator_reads_and_replaces_a_workers_host_policy_and_requests_its_un
         404
     );
 
+    // Whether others have root there: no unless somebody says so, and only a fresh proof changes it.
+    let exposed = format!("/api/v1/admin/workers/{worker}/exposed");
+    assert_eq!(body["exposed"], false);
+    let yes = json!({ "exposed": true });
+    assert_eq!(
+        send(&d, "PUT", &exposed, Some(&yes), &unsure.headers()).status,
+        403
+    );
+    let marked = send(&d, "PUT", &exposed, Some(&yes), &session.headers());
+    assert_eq!(marked.status, 200, "{}", marked.text);
+    assert_eq!(marked.json()["exposed"], true);
+    assert_eq!(
+        send(&d, "GET", &path, None, &session.headers()).json()["exposed"],
+        true
+    );
+    assert_eq!(
+        send(&d, "PUT", &exposed, Some(&json!({})), &session.headers()).status,
+        400
+    );
+
     // An uninstall request is accepted and audited; the controller settles it once the work has drained.
     let uninstall = format!("/api/v1/admin/workers/{worker}/uninstall");
     assert_eq!(

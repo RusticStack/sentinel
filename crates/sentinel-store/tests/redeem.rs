@@ -65,6 +65,7 @@ fn issue(store: &Store, pool: PoolId) -> workers::Enrollment {
             disk_bytes: None,
             priority: 3,
         },
+        exposed: false,
     };
     store
         .writer()

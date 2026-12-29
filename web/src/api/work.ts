@@ -73,6 +73,8 @@ export interface Worker {
   /** Platform administrators alone are told, as of the next ones that may be missing. */
   transport?: { reconnects: number; bytes_in: number; bytes_out: number; rtt_ns?: number } | null;
   draining: boolean;
+  /** Others than its operator can get root on the machine. */
+  exposed: boolean;
   draining_since_ms?: number;
   /** It lost several jobs in a row that others then ran. Until this time it gets none, then one at a time until one starts. */
   held_off_until_ms?: number;
@@ -142,7 +144,7 @@ export interface Sync {
   next: string | null;
 }
 
-export type Phase = "checkout" | "checkout_fetch" | "checkout_materialize" | "image_pull" | "container_start" | "steps" | "finalize";
+export type Phase = "checkout" | "checkout_fetch" | "checkout_materialize" | "image_pull" | "container_start" | "services" | "steps" | "finalize";
 
 export interface Percentiles {
   count: number;

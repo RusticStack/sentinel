@@ -392,6 +392,8 @@ struct Peer {
     logging: Mutex<HashMap<AttemptId, (RunId, JobId)>>,
     bulk: Mutex<Option<Sender>>,
     prefetch_sent: Mutex<Option<Vec<String>>>,
+    /// What the worker was told of other people's root on its machine. Absent until the first word after the welcome.
+    exposed_sent: Mutex<Option<bool>>,
 }
 
 struct OpenFile {
@@ -1040,6 +1042,7 @@ impl Inner {
             logging: Mutex::new(HashMap::new()),
             bulk: Mutex::new(None),
             prefetch_sent: Mutex::new(None),
+            exposed_sent: Mutex::new(None),
         });
         self.register(worker, Arc::clone(&peer));
         let revoked = || self.store.read(|c| workers::revoked(c, worker));
@@ -1048,6 +1051,7 @@ impl Inner {
         if revoked().is_ok_and(|revoked| !revoked)
             && !self.stop.load(Ordering::Acquire)
             && session.welcome().is_ok()
+            && self.state_exposure(worker, &peer)
         {
             self.wake();
             let _ = session.serve(&**self);
@@ -1206,6 +1210,7 @@ impl Inner {
         }
         self.uninstall_pass();
         self.revocation_pass(now);
+        self.exposure_pass();
         self.placement_pass();
         self.prefetch_pass();
     }
@@ -1245,6 +1250,45 @@ impl Inner {
         }
     }
 
+    /// Tells a worker that was just welcomed whether other people can get root on its machine. Without that it gets no
+    /// session: it would keep a tenant's files readable where it must not.
+    fn state_exposure(&self, worker: WorkerId, peer: &Peer) -> bool {
+        let mut sent = peer.exposed_sent.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(marked) = self.store.read(workers::exposed) else {
+            return false;
+        };
+        let exposed = marked.contains(&worker);
+        *sent = Some(exposed);
+        session::exposed(&peer.sender, exposed).is_ok()
+    }
+
+    /// Before placement, so that a job placed after a change runs under it.
+    fn exposure_pass(&self) {
+        let peers: Vec<(WorkerId, Arc<Peer>)> = self
+            .fleet
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(w, p)| (*w, Arc::clone(p)))
+            .collect();
+        if peers.is_empty() {
+            return;
+        }
+        let marked = match self.store.read(workers::exposed) {
+            Ok(marked) => marked,
+            Err(e) => return self.failed(false, "exposure", &e),
+        };
+        for (worker, peer) in peers {
+            let mut sent = peer.exposed_sent.lock().unwrap_or_else(|p| p.into_inner());
+            let exposed = marked.contains(&worker);
+            if sent.is_some_and(|told| told != exposed)
+                && session::exposed(&peer.sender, exposed).is_ok()
+            {
+                *sent = Some(exposed);
+            }
+        }
+    }
+
     fn prefetch_pass(&self) {
         let peers: Vec<(WorkerId, Arc<Peer>)> = self
             .fleet
@@ -1273,6 +1317,10 @@ impl Inner {
             Err(e) => return self.failed(true, "prefetch", &e),
         };
         for ((_, images), (_, peer)) in hints.into_iter().zip(&peers) {
+            // The names of other people's images are not for such a machine to hold when no job needs them.
+            if *peer.exposed_sent.lock().unwrap_or_else(|p| p.into_inner()) == Some(true) {
+                continue;
+            }
             let mut sent = peer.prefetch_sent.lock().unwrap_or_else(|p| p.into_inner());
             if sent.as_ref() == Some(&images) {
                 continue;

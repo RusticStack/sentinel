@@ -370,7 +370,27 @@ fn images_dir(root: &Path) -> PathBuf {
 /// The name both of an image's files share, one per (store, image): a tenant's private store never shares a
 /// root file system with the shared one.
 fn image_key(store: &Store, image: &str) -> String {
-    blake3::hash(format!("{store:?}\0{}", store.image(image)).as_bytes()).to_hex()[..32].to_owned()
+    let image = blake3::hash(store.image(image).as_bytes()).to_hex();
+    format!("{}{}", store_key(store), &image[..16])
+}
+
+/// What the keys of a store's images begin with.
+fn store_key(store: &Store) -> String {
+    let place = match store {
+        Store::Shared => &b"shared"[..],
+        Store::Private { graph, .. } => graph.as_os_str().as_encoded_bytes(),
+    };
+    blake3::hash(place).to_hex()[..16].to_owned()
+}
+
+/// Removes every root file system and snapshot that was made from images of this store.
+pub(crate) fn remove_images_of(root: &Path, store: &Store) {
+    let of = store_key(store);
+    for image in guest_images(root) {
+        if image.key.starts_with(&of) {
+            remove_guest_image(root, &image.key);
+        }
+    }
 }
 
 fn is_image_key(text: &str) -> bool {
