@@ -21,7 +21,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { errorHref, isUnderWay, refOf } from "@/features/feed/describe";
 import { titleOf, tookOf } from "@/features/runs/names";
 import { Origin } from "@/features/feed/origin";
-import { searchOf } from "@/features/feed/query";
+import { byNumber, isMatch, searchOf } from "@/features/feed/query";
 import { readRuns } from "@/features/feed/read";
 import { type Known, knownRepositories } from "@/features/feed/repositories";
 import { RunMark, RunTime } from "@/features/feed/row";
@@ -129,8 +129,8 @@ function Search({ onClose, places, tenant, slugs }: { onClose: () => void; place
 
   const text = query.trim();
   useEffect(() => {
-    // The controller finds a number, a commit and a branch by its whole name. The rest is found among what is here.
-    if (text.length < 2 || /\s/.test(text)) return setAsked([]);
+    // The controller finds a number, an address, a commit and a branch by its whole name. The rest is found among what is here.
+    if (text.length < 2 || (/\s/.test(text) && searchOf(text).by === "text")) return setAsked([]);
     let gone = false;
     const timer = setTimeout(async () => {
       const answer = await readRuns(get, { q: text }, tenant);
@@ -146,9 +146,12 @@ function Search({ onClose, places, tenant, slugs }: { onClose: () => void; place
   const runs = loaded?.runs ?? [];
   const known = new Set(runs.map(({ id }) => id));
   const more = text ? asked.filter(({ id }) => !known.has(id)) : [];
-  const shown = text ? runs.slice(0, LOADED) : runs.slice(0, NEWEST);
+  // Who types a number or an address means one thing, and it stands above everything that only has these letters in it.
+  const exact = ["number", "run"].includes(searchOf(text).by) ? [...runs, ...more].filter((each) => isMatch(each, text)) : null;
+  const named = exact && (byNumber(exact, text) ?? (exact.length ? [{ title: "Run", runs: exact }] : []));
+  const shown = exact ? [] : text ? runs.slice(0, LOADED) : runs.slice(0, NEWEST);
   const axis = useMemo(() => axisFor(runs.slice(0, NEWEST).map((run) => Math.max(tookOf(run) ?? 0, run.usual_ms ?? 0)), { cover: 0.9, ticks: 4 }).axis, [runs]);
-  const first = mine?.failure ? errorHref(mine) : shown[0] && runHref(shown[0].id);
+  const first = named?.[0] ? runHref(named[0].runs[0]!.id) : mine?.failure ? errorHref(mine) : shown[0] && runHref(shown[0].id);
   // What came after the list was there stands above what it had marked.
   useEffect(() => {
     if (first && !moved.current) command.setValue(first);
@@ -180,7 +183,7 @@ function Search({ onClose, places, tenant, slugs }: { onClose: () => void; place
       router.refresh();
     });
   }
-  const run = (each: RunSummary, extra?: string) => <RunItem key={each.id} run={each} axis={axis} extra={extra} />;
+  const run = (each: RunSummary, extra?: string) => <RunItem key={each.id} run={each} axis={axis} numbered={exact !== null} extra={extra} />;
 
   return (
     <div
@@ -208,7 +211,7 @@ function Search({ onClose, places, tenant, slugs }: { onClose: () => void; place
         onAction={(value) => act(value as string, false)}
       >
         <CommandInput aria-label="Jump to" placeholder="Run, branch, repository, worker or place" />
-        <CommandEmpty>{loaded?.whole ? `Nothing matches “${text}”. Try a branch, a #pull request or a commit.` : "Reading the names of the repositories…"}</CommandEmpty>
+        <CommandEmpty>{loaded?.whole ? `Nothing matches “${text}”. Try a branch, a #number or a commit.` : "Reading the names of the repositories…"}</CommandEmpty>
         <CommandList className="max-sm:max-h-[70dvh]!">
           {mine?.failure ? (
             <CommandGroup heading="Needs you">
@@ -230,6 +233,11 @@ function Search({ onClose, places, tenant, slugs }: { onClose: () => void; place
               </CommandItem>
             </CommandGroup>
           ) : null}
+          {named?.map(({ title, runs }) => (
+            <CommandGroup key={title} heading={title}>
+              {runs.slice(0, NEWEST).map((each) => run(each, text))}
+            </CommandGroup>
+          ))}
           {loaded === null ? (
             <div role="status" className="flex flex-col">
               <span className="px-2 pt-3 pb-1 text-xs text-faint">Runs</span>
@@ -321,7 +329,7 @@ function Search({ onClose, places, tenant, slugs }: { onClose: () => void; place
               ))}
             </CommandGroup>
           ) : null}
-          {more.length ? <CommandGroup heading={searchOf(text).by === "text" ? `Runs of ${text}` : "More runs"}>{more.map((each) => run(each, text))}</CommandGroup> : null}
+          {more.length && !exact ? <CommandGroup heading={searchOf(text).by === "text" ? `Runs of ${text}` : "More runs"}>{more.map((each) => run(each, text))}</CommandGroup> : null}
         </CommandList>
         <div className="flex h-9 shrink-0 items-center gap-4 border-t bg-well px-4 text-xs text-faint pointer-coarse:hidden">
           <span className="flex items-center gap-1.5">
@@ -350,7 +358,7 @@ const Keys = ({ children }: { children: string[] }) => (
   </span>
 );
 
-function RunItem({ run, axis, extra }: { run: RunSummary; axis: number; /** What found it, so that the filter keeps it. */ extra?: string }) {
+function RunItem({ run, axis, numbered, extra }: { run: RunSummary; axis: number; numbered?: boolean; /** What found it, so that the filter keeps it. */ extra?: string }) {
   const { repository, author, sha, state } = run;
   const ref = refOf(run);
   const title = titleOf(run);
@@ -360,7 +368,7 @@ function RunItem({ run, axis, extra }: { run: RunSummary; axis: number; /** What
       <Mark>
         <RunMark run={run} label />
       </Mark>
-      <Origin run={run} className="w-32 shrink-0 max-sm:hidden" />
+      <Origin run={run} numbered={numbered} className={numbered ? "max-w-32 shrink-0 sm:w-32" : "w-32 shrink-0 max-sm:hidden"} />
       <span className="min-w-0 flex-1 truncate">{title}</span>
       <span className="w-24 shrink-0 max-sm:hidden">{run.jobs ? <RunShape lanes={lanesOf(run.jobs)} axis={axis} usual={null} since={isUnderWay(run) ? run.queued_ms : null} size="sm" /> : null}</span>
       <RunTime run={run} className="w-12 shrink-0 text-right text-xs" />

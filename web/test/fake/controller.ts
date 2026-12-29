@@ -177,7 +177,7 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
   }
 
   function feed(mine: World["repositories"], query: URLSearchParams, send: Send, refuse: Refuse) {
-    const [repository, wanted, branch, pipeline, event, author] = ["repository", "state", "branch", "pipeline", "event", "author"].map((name) => query.get(name));
+    const [repository, wanted, branch, pipeline, event, author, pr, number] = ["repository", "state", "branch", "pipeline", "event", "author", "pr", "number"].map((name) => query.get(name));
     const may = (tenant: string, name: string) => mine[tenant]?.some((repo) => repo.name === name) ?? false;
     if (repository) {
       const [tenant = "", name] = repository.split("/");
@@ -188,12 +188,14 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
     const own = query.get("mine") === "1";
     const one = query.get("tenant");
     if (one && !mine[one]) return refuse(404, "not_found", "not found");
-    if (own && branch) return refuse(400, "invalid_request", "mine does not combine with branch");
+    if ([own, branch, pr, number].filter(Boolean).length > 1) return refuse(400, "invalid_request", "branch, mine, pr and number are exclusive");
     runs(query, send, refuse, (each) =>
       may(each.repository.tenant, each.repository.name) &&
       (!one || each.repository.tenant === one) &&
       (!repository || `${each.repository.tenant}/${each.repository.name}` === repository) &&
       (!wanted || each.state === wanted) &&
+      (!pr || each.pr === Number(pr)) &&
+      (!number || each.number === Number(number)) &&
       (!pipeline || each.pipeline === pipeline) &&
       (!event || each.trigger === event) &&
       (!author || each.author === author) &&

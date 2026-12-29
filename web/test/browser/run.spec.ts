@@ -238,8 +238,12 @@ test("the failed jobs run again together, and the run comes back to life", async
 });
 
 test("one job runs again by itself, from its page and from the timeline", async ({ page, fake }) => {
+  // The only one that failed goes again with the button of the run, and a second one would say the same.
   await page.goto(`/runs/${FAILED}`);
-  await opens(page.getByRole("button", { name: "Run job again" }), page.getByText("test runs again."));
+  await expect(page.getByRole("button", { name: "Run failed jobs again" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Run job again" })).toHaveCount(0);
+  await jobs(page).getByRole("link", { name: /lint/ }).click();
+  await opens(page.getByRole("button", { name: "Run job again" }), page.getByText("lint runs again."));
   await fake("reset");
   await page.goto(summary(FAILED));
   await row(page, /^Failed test/).hover();
