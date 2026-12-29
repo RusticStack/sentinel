@@ -1320,7 +1320,9 @@ pub struct Vm {
     stream_budget: u64,
     /// Keeps image GC off this VM's root file system until the VM is gone.
     _image: Arc<ImageLease>,
-    /// Set once the scope is confirmed stopped and the directory removed, so dropping the handle is then a no-op.
+    /// Set once the scope is confirmed stopped.
+    stopped: AtomicBool,
+    /// Set once the directory is removed too, so dropping the handle is then a no-op.
     gone: AtomicBool,
 }
 
@@ -1862,6 +1864,7 @@ impl Vm {
             writable: Vec::new(),
             stream_budget: stream_budget(limits.disk_bytes.max(1 << 30)),
             _image: guest.lease,
+            stopped: AtomicBool::new(false),
             gone: AtomicBool::new(false),
         };
         let prepared = (|| -> Result<()> {
@@ -1888,7 +1891,7 @@ impl Vm {
             Ok(())
         })();
         if let Err(e) = prepared {
-            let _ = vm.halt();
+            let _ = vm.remove();
             return Err(e);
         }
         Ok(vm)
@@ -2181,12 +2184,13 @@ impl Vm {
     }
 
     pub fn destroy(self) -> Result<()> {
-        self.halt()
+        self.remove()
     }
 
-    /// Stops the machine and removes what it ran from; once is enough.
+    /// Stops the machine; once is enough. What it ran from stays, so that files which cannot be removed are never
+    /// mistaken for a machine that still runs.
     pub fn halt(&self) -> Result<()> {
-        if self.gone.load(Ordering::Acquire) {
+        if self.stopped.load(Ordering::Acquire) {
             return Ok(());
         }
         let _ = self.client.send(&Request::Shutdown);
@@ -2202,6 +2206,15 @@ impl Vm {
         let _ = child.wait();
         // A scope that is still running keeps its directory: startup reconciliation finds the VM by it.
         stop_unit(OsStr::new(SYSTEMCTL), &self.unit)?;
+        self.stopped.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn remove(&self) -> Result<()> {
+        if self.gone.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.halt()?;
         fs::remove_dir_all(&self.dir).or_else(|e| {
             if e.kind() == io::ErrorKind::NotFound {
                 Ok(())
@@ -2219,7 +2232,7 @@ impl Vm {
 /// without running destructors (`kill -9`, power loss) leaves the VM to startup reconciliation instead.
 impl Drop for Vm {
     fn drop(&mut self) {
-        let _ = self.halt();
+        let _ = self.remove();
     }
 }
 
