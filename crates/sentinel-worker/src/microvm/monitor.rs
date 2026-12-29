@@ -8,6 +8,7 @@ use std::{
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
 };
 
 use super::{
@@ -89,10 +90,11 @@ impl Monitor {
     }
 
     /// Saves a machine and leaves it paused: the state and the memory, as files of the chroot `dir`.
-    pub(super) fn save(&self, dir: &Path) -> Result<()> {
+    /// Given up when `canceled` is set: the memory of a large machine takes a slow disk minutes.
+    pub(super) fn save(&self, dir: &Path, canceled: &AtomicBool) -> Result<()> {
         let api = dir.join("api.sock");
         let call = |method, path, body: Option<serde_json::Value>, timeout| {
-            fcapi::call(&api, method, path, body.as_ref(), timeout).map(drop)
+            fcapi::call_unless(canceled, &api, method, path, body.as_ref(), timeout).map(drop)
         };
         match self {
             Monitor::Firecracker(_) => {

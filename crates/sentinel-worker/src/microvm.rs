@@ -1862,7 +1862,7 @@ impl Plan<'_> {
             // The snapshot holds no connection: the host side closes its own and the guest sees the end.
             client.close();
             thread::sleep(Duration::from_millis(20));
-            self.setup.monitor.save(dir)
+            self.setup.monitor.save(dir, self.cancel)
         })();
         kill_vmm(&mut vmm.child, unit);
         saved?;

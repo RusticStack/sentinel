@@ -8,7 +8,8 @@ use std::{
         unix::{fs::OpenOptionsExt, net::UnixStream},
     },
     path::Path,
-    time::Duration,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 
 use crate::{Error, Result};
@@ -38,8 +39,20 @@ pub fn call(
     body: Option<&serde_json::Value>,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
+    call_unless(&AtomicBool::new(false), socket, method, path, body, timeout)
+}
+
+/// [`call`], given up soon after `canceled` is set. The VMM is not told and may still be at work.
+pub fn call_unless(
+    canceled: &AtomicBool,
+    socket: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
     let mut stream = dial(socket)?;
-    stream.set_read_timeout(Some(timeout))?;
+    stream.set_read_timeout(Some(timeout.min(LOOK_UP)))?;
     stream.set_write_timeout(Some(timeout))?;
     let body = match body {
         Some(value) => serde_json::to_vec(value).map_err(std::io::Error::other)?,
@@ -51,7 +64,11 @@ pub fn call(
     );
     stream.write_all(head.as_bytes())?;
     stream.write_all(&body)?;
-    let (status, answer) = read_answer(&mut stream)?;
+    let (status, answer) = read_answer(&mut Awaited {
+        stream,
+        deadline: Instant::now() + timeout,
+        canceled,
+    })?;
     if (200..300).contains(&status) {
         Ok(answer)
     } else {
@@ -59,6 +76,34 @@ pub fn call(
             "VMM {method} {path}: status {status}: {}",
             crate::redact::excerpt(&answer)
         )))
+    }
+}
+
+/// How often a wait for an answer looks whether it is still wanted.
+const LOOK_UP: Duration = Duration::from_millis(100);
+
+/// A connection whose reads wait until the deadline, or until nobody wants the answer any more.
+struct Awaited<'a> {
+    stream: UnixStream,
+    deadline: Instant,
+    canceled: &'a AtomicBool,
+}
+
+impl Read for Awaited<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            match self.stream.read(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if self.canceled.load(Ordering::Acquire) {
+                        return Err(std::io::Error::other("canceled while the VMM was at work"));
+                    }
+                    if Instant::now() >= self.deadline {
+                        return Err(e);
+                    }
+                }
+                done => return done,
+            }
+        }
     }
 }
 
@@ -214,5 +259,23 @@ mod tests {
         let started = std::time::Instant::now();
         assert!(call(&path, "PUT", "/x", None, Duration::from_millis(200)).is_err());
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_call_ends_soon_after_it_is_canceled_however_long_the_vmm_is_at_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("api.sock");
+        let _listener = UnixListener::bind(&path).unwrap();
+        let canceled = AtomicBool::new(false);
+        let began = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                canceled.store(true, Ordering::Release);
+            });
+            let limit = Duration::from_secs(20);
+            call_unless(&canceled, &path, "PUT", "/snapshot", None, limit).unwrap_err();
+        });
+        assert!(began.elapsed() < Duration::from_secs(2));
     }
 }
