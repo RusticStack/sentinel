@@ -21,7 +21,7 @@ export SENTINEL_AGENT=${CARGO_TARGET_DIR:-$PWD/target}/$triple/release/sentinel-
 left_out='binary(crash_consistency)'
 runner='test(=a_configuration_over_the_workers_bound_is_refused_before_anything_exists) or test(=a_runner_sandbox_runs_once_and_leaves_nothing_behind)'
 guests='test(=a_guest_runs_its_runner_once_and_leaves_nothing_behind)'
-only_guests="binary(microvm) or test(=the_verdict_of_a_microvm_job_does_not_wait_for_its_caches) or binary(docker) or $guests or test(=a_guest_runs_the_containers_that_a_runner_starts_for_a_job) or test(=a_condition_does_not_hash_the_checkout_when_the_copy_failed) or test(=an_artifact_that_could_not_be_copied_out_is_not_published_from_the_checkout) or test(=a_job_that_asks_for_docker_has_an_engine_in_every_step) or test(=docker_layers_come_back_from_the_cache_in_the_next_job) or test(=a_docker_job_names_the_engine_image_that_cannot_be_pulled) or test(=a_job_that_breaks_its_docker_engine_fails_by_itself)"
+only_guests="binary(microvm) or binary(cache_handover) or test(=the_verdict_of_a_microvm_job_does_not_wait_for_its_caches) or binary(docker) or $guests or test(=a_guest_runs_the_containers_that_a_runner_starts_for_a_job) or test(=a_condition_does_not_hash_the_checkout_when_the_copy_failed) or test(=an_artifact_that_could_not_be_copied_out_is_not_published_from_the_checkout) or test(=a_job_that_asks_for_docker_has_an_engine_in_every_step) or test(=docker_layers_come_back_from_the_cache_in_the_next_job) or test(=a_docker_job_names_the_engine_image_that_cannot_be_pulled) or test(=a_job_that_breaks_its_docker_engine_fails_by_itself)"
 if [ -z "${SENTINEL_RUNNER_IMAGE:-}" ]; then
   echo "left out: tests of a runner image (SENTINEL_RUNNER_IMAGE is not set)"
   left_out="$left_out or $runner or $guests"
