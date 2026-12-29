@@ -9,6 +9,7 @@ pub mod backup;
 pub mod bundle;
 pub mod checks;
 pub mod classes;
+pub mod cleanup;
 pub mod codec;
 pub mod dispatch;
 pub mod email;

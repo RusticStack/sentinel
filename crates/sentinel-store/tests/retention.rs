@@ -600,13 +600,13 @@ fn released_logs_are_stamped_counted_and_expired_from_the_database() {
                 retention::tenant_usage(c, f.tenant)?,
                 retention::repo_usage(c, f.tenant, f.repo)?,
                 retention::log_gone(c, attempt)?,
-                retention::log_expired(c, attempt)?,
+                retention::log_expired(c, attempt)?.map(|gone| (gone.at, gone.by)),
             ))
         })
         .unwrap();
     assert_eq!((usage.log_bytes, repo.log_bytes), (0, 0));
     assert!(gone);
-    assert_eq!(when, Some(at));
+    assert_eq!(when, Some((at, None)));
     assert!(
         due(at.0 + DAY).is_empty(),
         "an expired log is not due again"
@@ -1815,4 +1815,31 @@ fn concurrent_uploads_at_the_boundary_exceed_the_limit_by_at_most_one_charge() {
         used + charge > d.tenant_quota_bytes,
         "the boundary was reached, not passed: {used}"
     );
+}
+
+#[test]
+fn a_clean_up_reads_what_the_organization_has_and_no_whole_table() {
+    let f = fixture();
+    for (name, sql) in sentinel_store::cleanup::statements() {
+        let plan = f
+            .store
+            .read(|c| {
+                let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let count = stmt.parameter_count();
+                for at in 1..=count {
+                    stmt.raw_bind_parameter(at, rusqlite::types::Null)?;
+                }
+                let mut rows = stmt.raw_query();
+                let mut out = Vec::new();
+                while let Some(row) = rows.next()? {
+                    out.push(row.get::<_, String>(3)?);
+                }
+                Ok(out)
+            })
+            .unwrap();
+        assert!(
+            plan.iter().all(|step| !step.starts_with("SCAN")),
+            "{name}: {plan:#?}"
+        );
+    }
 }

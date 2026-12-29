@@ -14,6 +14,7 @@ import { BackUpNow } from "@/features/platform/backups";
 import { PlatformPage } from "@/features/platform/page";
 import { BACKUP_ROWS, STORAGE_ROWS } from "@/features/platform/settings";
 import { Link } from "@/components/ui/link";
+import { CleanUp } from "@/features/storage/clean-up";
 import { UsersLegend, UsersTable } from "@/features/storage/users";
 import { bytes, count, duration } from "@/lib/format";
 import { platformHref } from "@/lib/places";
@@ -53,11 +54,14 @@ async function Repositories({ slug }: { slug: string }) {
   const found = await read<StorageOfRepositories>(`/api/v1/admin/storage/usage?tenant=${encodeURIComponent(slug)}`).then(required);
   return (
     <Load of={found} what={`the storage of ${slug}`}>
-      {({ repos }) =>
+      {({ repos, cleanups }) =>
         repos.length ? (
           <>
             <UsersTable label={`Repositories of ${slug} by what they take`} of="repositories" users={repos.map(({ shared_cache, ...repo }) => ({ ...repo, shared: shared_cache }))} />
             <p className="px-(--gutter) py-4 text-muted-foreground">Artifacts are counted as the quota of a repository counts them: one of the class release twice, and what two repositories share for both.</p>
+            <Section title="Clean up" className="border-t">
+              <CleanUp slug={slug} path={`/api/v1/admin/tenants/${encodeURIComponent(slug)}/storage/cleanups`} platform repositories={repos.map(({ name }) => name)} cleanups={cleanups} />
+            </Section>
           </>
         ) : (
           <p className="border-t px-(--gutter) py-5 text-muted-foreground">It has no repository.</p>

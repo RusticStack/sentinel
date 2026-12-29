@@ -108,7 +108,7 @@ test("a log without its end, with a gap, or past its time says which", async ({ 
   await expect(page.getByText("Some of it was lost")).toBeVisible();
   await expect(log(page).getByText("Frames 10 to 13 were lost")).toBeVisible();
   await page.goto(`/runs/${runId(63)}?attempt=${attemptId(631)}`);
-  await expect(page.getByText("This log was removed")).toBeVisible();
+  await expect(page.getByText("This log was deleted")).toBeVisible();
 });
 
 test("a hidden log lets go of the controller and goes on when it is seen again", async ({ page, fake }) => {

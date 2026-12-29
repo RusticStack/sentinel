@@ -19,6 +19,7 @@ import type {
   Share,
   PlatformSettings,
   PlatformStorage,
+  CleanupPreview,
   StorageOfRepositories,
   StorageUsers,
   PlatformTenant,
@@ -40,6 +41,7 @@ import { createFrom, installationRoute, type Reply, sourceRoute, type Sources, s
 import type { Workflows } from "../../src/api/sources.ts";
 import type { Grant } from "../../src/api/types.ts";
 import type { Comparison, Durations, FlakyTests, JobDurations, QueuedJob, RepositoryMatch, RepositorySync, Sample, Sync, Worker, WorkerJob } from "../../src/api/work.ts";
+import { CODE, PASSWORD } from "./account.ts";
 import { attemptId, FAILED, FAILED_ATTEMPT, jobId, LIVE, PASSED, runId, type World } from "./data.ts";
 import { comparisonOf, durationsOf } from "./history.ts";
 import { hostOf, ownPart, wholeWorker } from "./reads.ts";
@@ -286,6 +288,10 @@ export function office(now = Date.now()): Office {
     },
     given: { app: [{ user: BOT, access: ["read", "run"] }] },
     storage: {
+      cleanups: [
+        { id: id("cln", 1), kind: "logs", repo: null, before_ms: now - 41 * DAY, by: { name: "Dana Okafor", platform: false }, created_ms: now - 11 * DAY, starts_ms: now - 11 * DAY + 600_000, state: "done", items: 1840, bytes: 5.1 * GIB, ended_ms: now - 11 * DAY + 660_000 },
+        { id: id("cln", 2), kind: "artifacts", repo: "app", before_ms: now - 70 * DAY, by: { name: null, platform: true }, created_ms: now - 40 * DAY, starts_ms: now - 40 * DAY + 600_000, state: "called_off", items: 0, bytes: 0, ended_ms: now - 40 * DAY + 120_000 },
+      ],
       usage: { object_bytes: 61.4 * GIB, log_bytes: 9.2 * GIB },
       classes,
       policy: NOTHING_SET,
@@ -512,6 +518,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (b === "github" && c !== "installation-url") return !admin ? denied() : a !== "acme" ? ok({ installations: [], repositories: [], truncated: false }) : answer(installationRoute(it.sources, state.repositories[a]!, method, c, d, query, body));
     if (b === "secrets" || b === "secret-bindings") return secrets();
     if (!admin) return denied();
+    if (b === "storage" && c === "cleanups") return cleanups(d, false);
     if (b === "storage") return ok(it.storage);
     if (b === "audit") return page(it.activity);
     if (b === "members" && d === "access") {
@@ -680,6 +687,35 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     return ok({ tenant: "ten_1", secret: list.find(({ name }) => name === c) });
   }
 
+  function cleanups(which: string, forPlatform: boolean): boolean {
+    const { storage } = it;
+    const { password, mfa } = state.account.security;
+    if (method === "DELETE") {
+      const open = storage.cleanups.find((each) => each.id === which);
+      if (!open) return missing();
+      Object.assign(open, { state: "called_off", ended_ms: now });
+      return ok({ called_off: true });
+    }
+    if (method === "GET") {
+      const days = Number(query.get("older_than_days"));
+      const kind = query.get("kind") as "logs" | "artifacts";
+      const share = 20 / (days + 20);
+      const repos = storage.repos
+        .filter(({ name }) => !query.get("repo") || name === query.get("repo"))
+        .map(({ name, usage }) => ({ name, items: Math.round(410 * share), bytes: Math.round((kind === "logs" ? usage.log_bytes : usage.artifact_bytes) * share) }))
+        .filter((each) => each.bytes && days < 1000);
+      const items = repos.reduce((sum, each) => sum + each.items, 0);
+      return ok({ kind, before_ms: now - days * DAY, items, bytes: repos.reduce((sum, each) => sum + each.bytes, 0), runs: Math.ceil(items / 3), pinned: kind === "artifacts" ? 1 : 0, oldest_ms: items ? now - 90 * DAY : null, newest_ms: items ? now - days * DAY : null, repos, more_repos: 0 } satisfies CleanupPreview);
+    }
+    if (body.confirm !== (body.repo ?? a) && body.confirm !== (body.repo ?? b)) return invalid("confirm must be the name of what is cleaned up");
+    if (!password && !mfa.enrolled) return refuse(403, "forbidden", "step-up required", { step_up: true }), true;
+    if (password && body.password !== PASSWORD) return refuse(403, "forbidden", "that password was not accepted", { reason: "wrong_password" }), true;
+    if (mfa.enrolled && body.code !== CODE) return refuse(403, "forbidden", "that code was not accepted", { reason: "wrong_code" }), true;
+    const made = { id: id("cln", 10 + storage.cleanups.length), kind: body.kind, repo: body.repo ?? null, before_ms: body.before_ms, by: { name: state.me.display_name, platform: forPlatform }, created_ms: now, starts_ms: now + 600_000, state: "open" as const, items: 0, bytes: 0, ended_ms: null };
+    storage.cleanups.unshift(made);
+    return ok({ id: made.id, starts_ms: made.starts_ms });
+  }
+
   function platform(): boolean {
     if (a === "tenants") {
       if (!b && method === "GET") return ok({ tenants: it.tenants, next: null });
@@ -693,6 +729,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       }
       const tenant = it.tenants.find(({ slug }) => slug === b);
       if (!tenant) return missing();
+      if (c === "storage" && d === "cleanups") return cleanups(e, true);
       if (c === "storage") {
         it.storage.policy = policyOf(body);
         it.storage.effective = { ...it.storage.effective, tenant_quota_bytes: body.quota_bytes ?? 100 * GIB };
@@ -721,7 +758,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (a === "policy") return change ? ok((it.policy = body)) : ok(it.policy);
     if (a === "storage" && b === "usage") {
       const of = query.get("tenant");
-      if (of) return ok({ repos: it.storage.repos.map(({ id, name, usage }) => ({ id, name, logs: usage.log_bytes, artifacts: usage.artifact_bytes, shared_cache: usage.shared_cache_bytes })) } satisfies StorageOfRepositories);
+      if (of) return ok({ repos: it.storage.repos.map(({ id, name, usage }) => ({ id, name, logs: usage.log_bytes, artifacts: usage.artifact_bytes, shared_cache: usage.shared_cache_bytes })), cleanups: it.storage.cleanups } satisfies StorageOfRepositories);
       const users = it.tenants
         .filter(({ usage_bytes }) => usage_bytes)
         .map(({ id, slug, kind, active, usage_bytes }) => ({ id, slug, kind, active, logs: usage_bytes * 0.13, artifacts: usage_bytes * 0.87, uploads: 0, shared_cache: usage_bytes * 0.09 }));

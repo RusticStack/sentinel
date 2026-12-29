@@ -1,5 +1,5 @@
 /** The controller's JSON behind the pages that administer an organization or the platform. Checked like `types.ts`. */
-import type { Tenant } from "./types.ts";
+import type { DeletedBy, Tenant } from "./types.ts";
 
 export type Role = Tenant["role"];
 
@@ -168,7 +168,43 @@ export interface StorageItem {
   pinned: boolean;
 }
 
+/** Logs or artifacts that somebody has deleted before their time. */
+export interface Cleanup {
+  id: string;
+  kind: "logs" | "artifacts";
+  /** Null for every repository. */
+  repo: string | null;
+  before_ms: number;
+  by: DeletedBy;
+  created_ms: number;
+  /** Until then nothing is deleted. */
+  starts_ms: number;
+  state: "open" | "done" | "called_off";
+  /** Deleted so far. */
+  items: number;
+  bytes: number;
+  ended_ms: number | null;
+}
+
+/** What a clean-up would delete now. */
+export interface CleanupPreview {
+  kind: Cleanup["kind"];
+  before_ms: number;
+  items: number;
+  /** Of artifacts the most that can come free: what two of them share goes with the last. */
+  bytes: number;
+  runs: number;
+  /** Old enough, and kept because something is pinned. */
+  pinned: number;
+  oldest_ms: number | null;
+  newest_ms: number | null;
+  repos: { name: string; items: number; bytes: number }[];
+  more_repos: number;
+}
+
 export interface Storage {
+  /** The newest first. */
+  cleanups: Cleanup[];
   usage: { object_bytes: number; log_bytes: number };
   classes: StorageClasses;
   policy: StoragePolicy;
@@ -333,6 +369,7 @@ export interface StorageUsers {
 }
 
 export interface StorageOfRepositories {
+  cleanups: Cleanup[];
   repos: { id: string; name: string; logs: number; artifacts: number; shared_cache: number | null }[];
 }
 

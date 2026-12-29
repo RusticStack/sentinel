@@ -120,11 +120,22 @@ Artifact classes: `debug` is kept at most 7 days, `standard` 30, `evidence` and 
 | 80 % | Its administrators are told once, by mail or on the storage page, and again only after use fell below 75 % |
 | 100 % | Its shared cache is dropped, then new artifacts and uploads are refused, with the numbers in the message. Jobs and logs go on |
 
-**The disk.** The controller holds back a reserve for its database: a 64th of the disk (1 to 16 GiB), or twice the size of the database if that is more. When free space falls to a 32nd of the disk (2 to 32 GiB) above the reserve, new jobs, uploads and artifacts wait until there is twice that. To make room, lower a retention or a quota, or use a larger disk. Do not delete files in the data directory yourself: they count as damage.
+**The disk.** The controller holds back a reserve for its database: a 64th of the disk (1 to 16 GiB), or twice the size of the database if that is more. When free space falls to a 32nd of the disk (2 to 32 GiB) above the reserve, new jobs, uploads and artifacts wait until there is twice that. To make room, clean up, lower a retention or a quota, or use a larger disk. Do not delete files in the data directory yourself: they count as damage.
 
 A changed retention also applies to what is stored: logs follow it in both directions, artifacts only get shorter. Expired content goes within minutes. The storage page shows what was removed.
 
 **Who takes it.** The page Storage and backups of the platform lists the organizations by what they take, the largest first, and each opens its repositories: artifacts, logs and shared cache. An organization's administrators see their own repositories on its storage page. The size of the database and of the backups stands beside it; backups are measured each time one is made.
+
+**Clean up before the time is over.** On its storage page an administrator of an organization deletes its logs or its artifacts older than a number of days, of one repository or of all; an administrator of the platform does so for any organization, from Storage and backups. The first dialog counts what would go. The second has the name typed in and asks for the password, and for a code where the account has a second factor, each time. An account that only signs in with GitHub needs an [authenticator app](accounts.md#confirm-it-is-you) for this. It begins ten minutes later and can be called off until it is done. The space of logs comes free at once, that of artifacts a day after they went. On the controller's machine:
+
+```sh
+sudo sentinel admin storage usage                      # by organization; --tenant NAME by repository
+sudo sentinel admin storage clean --tenant acme --kind logs --older-than 30d                  # only says what would go
+sudo sentinel admin storage clean --tenant acme --kind logs --older-than 30d --confirm acme   # deletes it
+sudo sentinel admin storage call-off --tenant acme ID
+```
+
+Runs, their results and what steps wrote about themselves stay. So does anything of a run that has not ended, a pinned artifact, and the log of a run that has one. The run says when its log was deleted and by whom, and the audit has the request.
 
 The database grows with every run and never shrinks. Watch `sentinel_storage_metadata_bytes`: each backup copies it whole, and the reserve grows with it.
 

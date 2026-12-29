@@ -15,7 +15,7 @@ use std::{
 use fixture::call;
 use sentinel_auth::secret::Secret;
 use sentinel_core::{
-    AttemptId, JobId, PoolId, RepoId, RunId, TenantId, UnixMillis, WorkerId,
+    AttemptId, CleanupId, JobId, PoolId, RepoId, RunId, TenantId, UnixMillis, WorkerId,
     auth::{Namespace, Permissions as P, Principal, Role},
 };
 use sentinel_link::{
@@ -27,6 +27,7 @@ use sentinel_protocol::negotiate::{Arch, Capabilities, Negotiated, ProtocolVersi
 use sentinel_store::{
     Durability, Store, artifacts,
     auth::{self as authz, Authority, NamespaceKind},
+    cleanup,
     dispatch::{self, Capacity},
     jobs,
     logs::LogStore,
@@ -59,6 +60,7 @@ struct Api {
     acme: TenantId,
     beta: TenantId,
     acme_repo: RepoId,
+    beta_repo: RepoId,
     pool: PoolId,
     /// The session cookie and the CSRF token every write carries.
     session: (String, String),
@@ -142,6 +144,7 @@ fn start() -> Api {
         acme,
         beta,
         acme_repo,
+        beta_repo,
         pool,
         session: (String::new(), String::new()),
     };
@@ -728,4 +731,213 @@ fn one_tenants_usage_notice_and_thresholds_move_nothing_of_anothers() {
         api.storage("acme")["thresholds"]["hard_limit_bytes"].as_u64(),
         Some(400)
     );
+}
+
+const DAY: i64 = 86_400_000;
+
+impl Api {
+    /// Ends the run, long ago or not, with everything it left.
+    fn ended(&self, run: RunId) {
+        self.store
+            .writer()
+            .write(move |tx| {
+                tx.execute(
+                    "UPDATE runs SET state = 16 WHERE id = ?1",
+                    [run.as_bytes().as_slice()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn ask(&self, kind: cleanup::Kind, before: UnixMillis) -> CleanupId {
+        let scope = cleanup::Scope {
+            tenant: self.acme,
+            repo: None,
+            kind,
+            before,
+        };
+        let asker = cleanup::Asker {
+            user: None,
+            platform: true,
+        };
+        self.store
+            .writer()
+            .write(move |tx| {
+                cleanup::request(
+                    tx,
+                    &sentinel_store::registration::Authority::HostLocal,
+                    asker,
+                    &scope,
+                    UnixMillis::now(),
+                )
+            })
+            .unwrap()
+    }
+
+    fn start_now(&self) {
+        self.store
+            .writer()
+            .write(|tx| {
+                tx.execute("UPDATE storage_cleanups SET starts_ms = 0", [])?;
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn logs_that_somebody_had_deleted_go_after_the_delay_and_nothing_a_run_still_needs_goes_with_them()
+{
+    let api = start();
+    let now = UnixMillis::now();
+    let old = UnixMillis(now.0 - 3 * DAY);
+    let stored = |released, end: bool| {
+        let (run, job, attempt) = api.released(api.acme, api.acme_repo, released);
+        if end {
+            api.ended(run);
+        }
+        (run, attempt, api.logs.attempt_dir(run, job, attempt))
+    };
+    let (_, gone, gone_dir) = stored(old, true);
+    let (_, _, running) = stored(old, false);
+    let (_, _, young) = stored(now, true);
+    let (pinned_run, _, pinned) = stored(old, true);
+    api.store
+        .writer()
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO artifacts(id, tenant_id, run_id, job_id, attempt_id, name, state_code, entries, bytes,
+                    retain_until_ms, created_ms, pinned_ms)
+                 SELECT randomblob(16), a.tenant_id, j.run_id, j.id, a.id, 'kept', 2, 0, 0, ?2, ?2, ?2
+                 FROM attempts a JOIN jobs j ON j.id = a.job_id WHERE j.run_id = ?1",
+                (pinned_run.as_bytes().as_slice(), now.0),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    api.until("the pass stamps the logs", || {
+        api.count("SELECT COUNT(*) FROM attempts WHERE log_bytes > 0") == 4
+    });
+
+    let before = UnixMillis(now.0 - DAY - 1);
+    let (called_off, wanted) = (
+        api.ask(cleanup::Kind::Logs, before),
+        api.ask(cleanup::Kind::Logs, before),
+    );
+    std::thread::sleep(EVERY * 8);
+    assert!(gone_dir.exists(), "it can still be called off");
+    let (status, _, body) = call(
+        &api.base,
+        "DELETE",
+        &format!("/api/v1/admin/tenants/acme/storage/cleanups/{called_off}"),
+        None,
+        &api.headers(),
+    );
+    assert_eq!(status, 200, "{body}");
+    api.start_now();
+    api.until("the pass deletes the log", || !gone_dir.exists());
+    api.until("the request ends", || {
+        api.count(
+            "SELECT COUNT(*) FROM storage_cleanups WHERE state = 1 AND items = 1 AND bytes > 0",
+        ) == 1
+    });
+    for kept in [&running, &young, &pinned] {
+        assert!(kept.exists(), "{}", kept.display());
+    }
+
+    let (status, body) = api.get(&format!("/api/v1/attempts/{gone}/logs"));
+    assert_eq!(status, 200, "{body}");
+    assert!(body["expired_ms"].is_i64(), "{body}");
+    assert_eq!(
+        body["deleted_by"],
+        json!({ "name": null, "platform": true })
+    );
+    let listed = api.storage("acme")["cleanups"].clone();
+    let state = |id: CleanupId| {
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id.to_string())
+            .unwrap()["state"]
+            .clone()
+    };
+    assert_eq!(
+        (state(called_off), state(wanted)),
+        (json!("called_off"), json!("done"))
+    );
+}
+
+#[test]
+fn artifacts_that_somebody_had_deleted_leave_the_pinned_ones_and_their_space_comes_back() {
+    let api = start();
+    let now = UnixMillis::now();
+    let old = UnixMillis(now.0 - 3 * DAY);
+    api.artifact(api.acme, api.acme_repo, "old", 100, old);
+    api.artifact(api.acme, api.acme_repo, "pinned", 101, old);
+    api.artifact(api.acme, api.acme_repo, "young", 102, now);
+    api.artifact(api.acme, api.acme_repo, "running", 103, old);
+    api.artifact(api.beta, api.beta_repo, "theirs", 104, old);
+    api.store
+        .writer()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE runs SET state = 16 WHERE id NOT IN (SELECT run_id FROM artifacts WHERE name = 'running')",
+                [],
+            )?;
+            tx.execute("UPDATE artifacts SET pinned_ms = 1 WHERE name = 'pinned'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let (status, body) =
+        api.get("/api/v1/tenants/acme/storage/cleanups?kind=artifacts&older_than_days=1");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        (
+            &body["items"],
+            &body["bytes"],
+            &body["runs"],
+            &body["pinned"]
+        ),
+        (&json!(1), &json!(100), &json!(1), &json!(1)),
+        "{body}"
+    );
+    assert_eq!(
+        body["repos"],
+        json!([{ "name": "app", "items": 1, "bytes": 100 }])
+    );
+
+    let before = UnixMillis(body["before_ms"].as_i64().unwrap());
+    let used = api.used(api.acme);
+    api.ask(cleanup::Kind::Artifacts, before);
+    api.start_now();
+    api.until("the request ends", || {
+        api.count(
+            "SELECT COUNT(*) FROM storage_cleanups WHERE state = 1 AND items = 1 AND bytes = 100",
+        ) == 1
+    });
+    let left = api
+        .store
+        .read(|c| {
+            let mut stmt = c.prepare("SELECT name FROM artifacts ORDER BY name")?;
+            Ok(stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(left, ["pinned", "running", "theirs", "young"]);
+    // An object stays a day after the last artifact that had it, for an upload that is about to name it.
+    assert_eq!(api.used(api.acme), used);
+    api.store
+        .writer()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE object_unreferenced SET created_ms = created_ms - ?1",
+                [25 * 3_600_000i64],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    api.until("the bytes come back", || api.used(api.acme) == used - 100);
 }
