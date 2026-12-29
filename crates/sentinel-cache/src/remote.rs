@@ -104,8 +104,18 @@ pub struct Need {
 }
 
 impl Need {
+    /// The cache, whatever its key.
+    pub fn family(&self) -> [u8; 32] {
+        Entry::of_need(self).family()
+    }
+
     pub fn cache(&self) -> [u8; 32] {
         Entry::of_need(self).id()
+    }
+
+    /// The size of the copy that lies below `root`.
+    pub fn stored(&self, root: &Path) -> Option<u64> {
+        Entry::of_need(self).stored(root)
     }
 
     pub fn of(attempt: [u8; 16], scope: &Scope, key: &str, offset: u64, have: [u8; 32]) -> Need {
@@ -143,6 +153,15 @@ pub struct Upload {
 }
 
 impl Upload {
+    /// The same as [`Need::family`] of a job that uses the cache.
+    pub fn family(&self) -> [u8; 32] {
+        Entry::of_upload(self).family()
+    }
+
+    pub fn stored(&self, root: &Path) -> Option<u64> {
+        Entry::of_upload(self).stored(root)
+    }
+
     /// The cache it is a copy of, the same as [`Need::cache`] of a job that asks for it.
     pub fn cache(&self) -> [u8; 32] {
         Entry::of_upload(self).id()
@@ -1337,6 +1356,14 @@ impl Entry {
 
     /// Names the entry without asking whether it is valid.
     fn id(&self) -> [u8; 32] {
+        self.digest(Some(&self.key))
+    }
+
+    fn family(&self) -> [u8; 32] {
+        self.digest(None)
+    }
+
+    fn digest(&self, key: Option<&str>) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         for part in [
             &self.tenant[..],
@@ -1344,12 +1371,22 @@ impl Entry {
             &[self.class, self.trust, self.os, self.arch],
             &self.toolchain,
             self.name.as_bytes(),
-            self.key.as_bytes(),
-        ] {
+        ]
+        .into_iter()
+        .chain(key.map(str::as_bytes))
+        {
             hasher.update(&(part.len() as u64).to_be_bytes());
             hasher.update(part);
         }
         *hasher.finalize().as_bytes()
+    }
+
+    fn stored(&self, root: &Path) -> Option<u64> {
+        let entry = self.dir(root).ok()?;
+        let id = read_current(&entry)?;
+        fs::metadata(bundle_path(&entry, &id))
+            .ok()
+            .map(|file| file.len())
     }
 
     fn dir(&self, root: &Path) -> Result<PathBuf, Refusal> {

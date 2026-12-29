@@ -432,7 +432,9 @@ impl SessionHandler for Inner {
             (need.tenant, need.repo, need.trust),
             None,
         )?;
-        self.demand.asked(worker, need);
+        let served = need.stored(&root).is_some();
+        self.demand
+            .asked(worker, need, served, UnixMillis::steady());
         Some(root)
     }
 
@@ -447,7 +449,25 @@ impl SessionHandler for Inner {
         let paced = self
             .peer(worker)
             .is_some_and(|peer| peer.protocol >= CACHE_CREDIT);
-        (paced && self.demand.take(worker, upload)).then_some(root)
+        if !paced {
+            return None;
+        }
+        let now = UnixMillis::steady();
+        let lacking = self.demand.lacking(worker, upload, now);
+        let wanted = !lacking.is_empty()
+            && upload.stored(&root) != Some(upload.total)
+            && self
+                .store
+                .read(|c| {
+                    for other in &lacking {
+                        if workers::awaited(c, *other, UnixMillis::now())? {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                })
+                .unwrap_or(false);
+        (wanted && self.demand.due(upload, now)).then_some(root)
     }
 
     fn cache_pace(&self) -> Arc<Pace> {

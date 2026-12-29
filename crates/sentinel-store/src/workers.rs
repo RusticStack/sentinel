@@ -1147,6 +1147,18 @@ fn parse_arch(text: &str) -> Option<Arch> {
     }
 }
 
+/// Whether the worker may get another job: it is neither removed nor drained, and was here within the last day.
+pub fn awaited(conn: &Connection, worker: WorkerId, now: UnixMillis) -> Result<bool> {
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM workers
+             WHERE id = ?1 AND revoked_ms IS NULL AND drain_ms IS NULL
+               AND COALESCE(last_seen_ms, enrolled_ms) > ?2)",
+        )?
+        .query_row(params![worker.as_bytes(), now.0 - DAY_MS], |r| r.get(0))?)
+}
+
 pub fn revoked(conn: &Connection, worker: WorkerId) -> Result<bool> {
     Ok(conn
         .prepare_cached("SELECT revoked_ms IS NOT NULL FROM workers WHERE id = ?1")?

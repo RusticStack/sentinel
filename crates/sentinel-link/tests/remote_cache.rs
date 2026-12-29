@@ -501,7 +501,7 @@ fn an_offer_after_the_terminal_report_is_stored_and_serves_the_next_attempt() {
 }
 
 #[test]
-fn a_copy_is_made_only_for_a_worker_that_looked_for_the_cache_and_once_each_time() {
+fn a_copy_is_made_only_for_a_worker_that_lacks_the_cache_and_once() {
     let d = deployment();
     let stream = b"what the job built".to_vec();
     another_worker_asks(&d, &upload(&d, AttemptId::new(), &stream));
@@ -522,7 +522,11 @@ fn a_copy_is_made_only_for_a_worker_that_looked_for_the_cache_and_once_each_time
         name: "own".into(),
         ..upload(&d, attempt, &stream)
     };
-    assert_eq!(offer(&own), Err(Refusal::Denied), "nobody asked");
+    assert_eq!(
+        offer(&own),
+        Err(Refusal::Denied),
+        "no other machine uses it"
+    );
     assert_eq!(fetch(&own), Err(Refusal::NoBundle));
     assert_eq!(
         offer(&own),
@@ -532,8 +536,77 @@ fn a_copy_is_made_only_for_a_worker_that_looked_for_the_cache_and_once_each_time
 
     let wanted = upload(&d, attempt, &stream);
     offer(&wanted).unwrap();
-    assert_eq!(offer(&wanted), Err(Refusal::Denied), "asked for once");
+    assert_eq!(
+        offer(&wanted),
+        Err(Refusal::Denied),
+        "the controller has it"
+    );
     fetch(&wanted).unwrap();
+}
+
+#[test]
+fn what_another_machine_will_miss_is_copied_before_it_asks() {
+    let d = deployment();
+    let stream = b"what the job built".to_vec();
+    let with = |attempt, key: &str| Upload {
+        key: key.into(),
+        ..upload(&d, attempt, &stream)
+    };
+    let (theirs, their_offers) = Holder::new();
+    let other = WorkerId::new();
+    let _other = WorkerProcess::start(&d, other, Arc::clone(&theirs));
+    let their_attempt = next_attempt(&d, &their_offers).attempt;
+    let (holder, offers) = Holder::new();
+    theirs.held.lock().unwrap().clear();
+    d.store
+        .writer()
+        .write(move |tx| workers::drain(tx, Authority::HostLocal, other, UnixMillis::now()))
+        .unwrap();
+    let _worker = WorkerProcess::start(&d, WorkerId::new(), Arc::clone(&holder));
+    let attempt = next_attempt(&d, &offers).attempt;
+    let (their_remote, remote) = (
+        theirs.reporter().remote_cache().unwrap(),
+        holder.reporter().remote_cache().unwrap(),
+    );
+    let soon = || Instant::now() + Duration::from_secs(20);
+    let offer = |remote: &dyn sentinel_cache::remote::Remote, cache: &Upload| {
+        remote
+            .offer(cache, soon(), &mut Cursor::new(stream.clone()))
+            .map(|_| ())
+    };
+
+    let cold = with(their_attempt, "lock-1");
+    assert_eq!(
+        their_remote.fetch(&need(&cold, their_attempt), soon(), &mut Collect::default()),
+        Err(Refusal::NoBundle)
+    );
+    assert_eq!(offer(&*their_remote, &cold), Err(Refusal::Denied));
+    assert_eq!(
+        offer(&*remote, &with(attempt, "lock-1")),
+        Err(Refusal::Denied),
+        "the other machine built it as well"
+    );
+    assert_eq!(
+        offer(&*remote, &with(attempt, "lock-2")),
+        Err(Refusal::Denied),
+        "a machine that takes no jobs needs none"
+    );
+
+    d.store
+        .writer()
+        .write(move |tx| workers::undrain(tx, Authority::HostLocal, other))
+        .unwrap();
+    offer(&*remote, &with(attempt, "lock-3")).unwrap();
+    offer(&*remote, &with(attempt, "lock-4")).unwrap();
+    let mut got = Collect::default();
+    their_remote
+        .fetch(
+            &need(&with(their_attempt, "lock-4"), their_attempt),
+            soon(),
+            &mut got,
+        )
+        .unwrap();
+    assert_eq!(got.bytes, stream);
 }
 
 #[test]
