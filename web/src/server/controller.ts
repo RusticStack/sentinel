@@ -11,6 +11,8 @@ import { shares } from "./shares";
 const CONTROLLER = process.env.SENTINEL_API || "http://127.0.0.1:7080";
 export const SESSION = "__Host-sentinel_session";
 const TIMEOUT_MS = 10_000;
+/** Somebody who saves a file waits longer than somebody who opens a page. */
+const PATIENT_MS = 30_000;
 /** The controller serves 64 connections in all; page renders may not take them from browsers and workers. */
 const AT_ONCE = 16;
 
@@ -27,13 +29,13 @@ async function caller(): Promise<Caller> {
 }
 
 /** `forward` names the header that tells the receiver which browser this is for. */
-async function send<T>(url: string, forward: string | undefined, by?: Caller): Promise<Loaded<T>> {
+async function send<T>(url: string, forward: string | undefined, by?: Caller, patience = TIMEOUT_MS): Promise<Loaded<T>> {
   const { session, address } = by ?? (await caller());
   try {
     return await slot(session ?? "", async () => {
       // Not `AbortSignal.timeout`: its timer runs on after the answer, and holds the whole page render until it ends.
       const stop = new AbortController();
-      const timer = setTimeout(() => stop.abort(), TIMEOUT_MS);
+      const timer = setTimeout(() => stop.abort(), patience);
       try {
         const response = await fetch(url, {
           // Personal data: never in a shared cache.
@@ -59,10 +61,17 @@ async function send<T>(url: string, forward: string | undefined, by?: Caller): P
 /** One read of the controller's API with the caller's session. */
 export const read = <T>(path: string) => send<T>(CONTROLLER + path, "x-forwarded-for");
 
-/** `read` for an answer that is still being written: by then Next.js no longer knows whose request it is. */
+/**
+ * `read` for a file that is still being written: by then Next.js no longer knows whose request it is. One read that
+ * fails cuts the whole file off, so each has longer, and what the controller did not refuse is asked for once more.
+ */
 export async function reader(): Promise<typeof read> {
   const by = await caller();
-  return (path) => send(CONTROLLER + path, "x-forwarded-for", by);
+  return async <T>(path: string) => {
+    const ask = () => send<T>(CONTROLLER + path, "x-forwarded-for", by, PATIENT_MS);
+    const first = await ask();
+    return first.ok || (first.error.status > 0 && first.error.status < 500) ? first : ask();
+  };
 }
 
 /** One read of an aggregate route of this same server. */
