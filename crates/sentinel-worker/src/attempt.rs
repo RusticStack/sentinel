@@ -2527,6 +2527,7 @@ fn publish_caches(
     job: &mut Job,
     verdict: &Verdict,
     sources: Option<sentinel_cache::Sources>,
+    finished: bool,
     report: &dyn Report,
     cancel: &Cancel,
 ) -> Vec<SealedCache> {
@@ -2549,6 +2550,7 @@ fn publish_caches(
         if !cache_worthy(verdict, attached.scope.class) {
             continue;
         }
+        attached.finished = finished;
         let compiler = attached.scope.class == Class::Compiler;
         if compiler {
             attached.basis = basis.clone();
@@ -2714,7 +2716,9 @@ fn settle(
     // the verdict, and nothing else can write to what is sealed here: a service has nothing of the workspace. Sealing only
     // reads it.
     let sealed = if synced {
-        publish_caches(root, job, verdict, sources, report, cancel)
+        // A job can hand an open file to a service, which still runs.
+        let finished = services.is_none();
+        publish_caches(root, job, verdict, sources, finished, report, cancel)
     } else {
         Vec::new()
     };
@@ -3376,7 +3380,7 @@ mod tests {
         fs::write(ws.join("vendor/lib"), b"new").unwrap();
         let notes = Notes::default();
         let flag: Cancel = Arc::new(AtomicBool::new(false));
-        let sealed = publish_caches(&root, &mut job, &Verdict::Passed, None, &notes, &flag);
+        let sealed = publish_caches(&root, &mut job, &Verdict::Passed, None, true, &notes, &flag);
         assert_eq!(sealed.len(), 1, "one sealed generation is one offer");
         assert_eq!(sealed[0].index, 0);
         assert!(sealed[0].generation.starts_with("gen-"));
@@ -3444,7 +3448,15 @@ mod tests {
             scope.spawn(|| restore(&mut second, &temp.path().join("second")));
             std::thread::sleep(Duration::from_millis(200));
             let flag: Cancel = Arc::new(AtomicBool::new(false));
-            publish_caches(&root, &mut first, &Verdict::Passed, None, &notes, &flag);
+            publish_caches(
+                &root,
+                &mut first,
+                &Verdict::Passed,
+                None,
+                true,
+                &notes,
+                &flag,
+            );
         });
         assert!(began.elapsed() < steps / 8);
         std::assert_matches!(second.caches[0].outcome, sentinel_cache::Outcome::Hit(_));
@@ -3478,7 +3490,7 @@ mod tests {
         huge.set_len(BUDGET / 4 + 1).unwrap();
         let notes = Notes::default();
         let flag: Cancel = Arc::new(AtomicBool::new(false));
-        let sealed = publish_caches(&root, &mut job, &Verdict::Passed, None, &notes, &flag);
+        let sealed = publish_caches(&root, &mut job, &Verdict::Passed, None, true, &notes, &flag);
 
         assert!(sealed.is_empty());
         assert!(matches!(
@@ -3586,7 +3598,7 @@ mod tests {
         fs::write(ws.join("vendor/lib"), b"new").unwrap();
         let notes = Notes::default();
         let flag: Cancel = Arc::new(AtomicBool::new(false));
-        let sealed = publish_caches(&root, &mut job, &Verdict::Passed, None, &notes, &flag);
+        let sealed = publish_caches(&root, &mut job, &Verdict::Passed, None, true, &notes, &flag);
         let generation = sealed[0].generation.clone();
 
         offer_caches(&root, &job, &sealed, None, &flag);
@@ -3686,7 +3698,15 @@ mod tests {
             }
             job.caches.retain(|c| publish.contains(&c.scope.class));
             let sources = Some(checkout.finish(&ws));
-            publish_caches(&root, &mut job, &Verdict::Passed, sources, &notes, &flag);
+            publish_caches(
+                &root,
+                &mut job,
+                &Verdict::Passed,
+                sources,
+                true,
+                &notes,
+                &flag,
+            );
             std::thread::sleep(TICK);
             ws
         };
@@ -3767,7 +3787,15 @@ mod tests {
                     dated.set_modified(written).unwrap();
                 }
                 let sources = checkout.map(|c| c.finish(&first));
-                publish_caches(&root, &mut job, &Verdict::Passed, sources, &notes, &flag);
+                publish_caches(
+                    &root,
+                    &mut job,
+                    &Verdict::Passed,
+                    sources,
+                    true,
+                    &notes,
+                    &flag,
+                );
 
                 let checkout = restore(&mut job, &later, began);
                 let case = format!("{class}, {ahead} ms ahead");
@@ -3851,7 +3879,7 @@ mod tests {
         fs::write(ws.join("vendor/lib"), b"half an install").unwrap();
         let (notes, flag) = (Notes::default(), Cancel::default());
         let failed = Verdict::Failed(FailureClass::CommandFailed, String::new());
-        assert!(publish_caches(&root, &mut job, &failed, None, &notes, &flag).is_empty());
+        assert!(publish_caches(&root, &mut job, &failed, None, true, &notes, &flag).is_empty());
         restore_caches(
             &root,
             &mut job,
@@ -4044,6 +4072,7 @@ mod tests {
             at: None,
             newest: None,
             targets: Vec::new(),
+            finished: false,
             lease: None,
             scope,
             compat,

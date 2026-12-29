@@ -65,6 +65,7 @@ fn attached(scope: Scope, targets: Vec<Target>) -> Attached {
         at: None,
         newest: None,
         targets,
+        finished: false,
         lease: None,
         stats: Stats::default(),
     }
@@ -443,6 +444,87 @@ fn incremental_publish_reuses_unchanged_files() {
     fs::write(&probe, b"p").unwrap();
     if fs::hard_link(&probe, tmp.path().join("probe-dst")).is_ok() {
         assert_eq!(reused_bytes, 24, "unchanged files should be reused");
+    }
+}
+
+/// The files of a job that has ended are taken as they are, except where something of the job would stay with them.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_files_of_a_finished_job_are_taken_unless_something_of_it_stays_with_them() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("cache");
+    let inode = |path: PathBuf| fs::metadata(path).unwrap().ino();
+    for finished in [false, true] {
+        let view = tmp.path().join(format!("view-{finished}"));
+        for name in [
+            "plain",
+            "one",
+            "outside",
+            "marked",
+            "copied-up",
+            "run",
+            "reserved",
+        ] {
+            put(&view, name, name.as_bytes());
+        }
+        let reserved = fs::File::options()
+            .write(true)
+            .open(view.join("reserved"))
+            .unwrap();
+        let past_the_end = rustix::fs::FallocateFlags::KEEP_SIZE;
+        rustix::fs::fallocate(&reserved, past_the_end, 0, 8 << 20).unwrap();
+        drop(reserved);
+        fs::hard_link(view.join("one"), view.join("other")).unwrap();
+        // Such as an object that a checkout shares with the mirror of its repository.
+        let elsewhere = tmp.path().join(format!("elsewhere-{finished}"));
+        fs::hard_link(view.join("outside"), elsewhere).unwrap();
+        fs::set_permissions(view.join("run"), fs::Permissions::from_mode(0o6755)).unwrap();
+        for (name, attribute) in [
+            ("marked", "user.note"),
+            ("copied-up", "user.overlay.origin"),
+        ] {
+            let flags = rustix::fs::XattrFlags::empty();
+            rustix::fs::setxattr(view.join(name), attribute, b"x", flags).unwrap();
+        }
+
+        let mut a = attached(test_scope(Trust::Protected), vec![target(view.clone())]);
+        a.finished = finished;
+        let Published::Sealed { generation, .. } = commit(&root, &a, 1_000).unwrap() else {
+            panic!()
+        };
+        let stored = entry_of(&root, &a).join(&generation);
+        let (_, blob) = sealed(&entry_of(&root, &a), &generation);
+        assert_eq!(blob.entries.len(), 8);
+        for file in &blob.entries {
+            let path = stored.join(&file.path);
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let (ours, theirs) = (
+                fs::metadata(&path).unwrap(),
+                fs::metadata(view.join(name)).unwrap(),
+            );
+            assert_eq!(
+                *blake3::hash(&fs::read(&path).unwrap()).as_bytes(),
+                file.digest,
+                "{name}"
+            );
+            assert_eq!(
+                ours.modified().unwrap(),
+                theirs.modified().unwrap(),
+                "{name}"
+            );
+            assert_eq!(ours.permissions().mode() & 0o7000, 0, "{name}");
+            assert!(ours.blocks() * 512 < 1 << 20, "{name} hides what it stores");
+            let taken = finished && !["outside", "marked", "reserved"].contains(&name);
+            assert_eq!(ours.ino() == theirs.ino(), taken, "{name}");
+        }
+        let payload = stored.join("payload/0");
+        assert_eq!(inode(payload.join("one")), inode(payload.join("other")));
+        let mut left = [0u8; 64];
+        assert_eq!(
+            rustix::fs::listxattr(payload.join("copied-up"), &mut left[..]).unwrap(),
+            0
+        );
     }
 }
 

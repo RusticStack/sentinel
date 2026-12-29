@@ -80,6 +80,7 @@ pub fn restore_remote(
         at: None,
         newest: None,
         targets: Vec::with_capacity(decl.paths.len()),
+        finished: false,
         lease: None,
         stats: Stats::default(),
     };
