@@ -138,9 +138,11 @@ impl Vault {
                     gate: Mutex::default(),
                     units: Mutex::default(),
                 });
+                let other = |e: crate::Error| io::Error::other(e.to_string());
+                crate::private_dir_all(&tenant.dir)?;
+                crate::selinux::open_to_containers([tenant.dir.as_path()]).map_err(other)?;
                 for dir in [sentinel_cache::CACHE_DIR, MIRRORS] {
-                    crate::private_dir_all(&tenant.dir.join(dir))
-                        .map_err(|e| io::Error::other(e.to_string()))?;
+                    crate::private_dir_all(&tenant.dir.join(dir))?;
                 }
                 tenants.open.insert(name, (Arc::clone(&tenant), 1));
                 tenant

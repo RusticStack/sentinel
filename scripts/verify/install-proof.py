@@ -404,7 +404,7 @@ class Proof:
             self.worker = Machine(*both, "build-1", 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, memory=6144)
             try:
                 if self.step("start", self.start) and self.step("server", self.install_server) and self.step("worker", self.install_worker):
-                    for name in ("job", "beside", "journal", "coolify", "network", "microvm", "reboot", "weekly", "upgrade", "remove"):
+                    for name in ("job", "selinux", "beside", "journal", "coolify", "network", "microvm", "reboot", "weekly", "upgrade", "remove"):
                         self.step(name, getattr(self, name))
             finally:
                 self.server.stop()
@@ -990,6 +990,34 @@ services:
         run = self.quick("microvm")
         inside, outside = self.log(run), self.worker.ok("uname -r")
         self.show("a job in a microVM", run["state"] == "passed" and outside.strip() not in inside, f"{run['state']}; kernel and output in the job: {inside}; kernel of the machine: {outside}")
+
+    def selinux(self):
+        """What one job can use of another's where SELinux is on, and what it could reach out of its container."""
+        w = self.worker
+        if w.run("[ -e /sys/fs/selinux/enforce ]")[0] != 0:
+            return
+        cache = "    cache:\n      - {name: labels, class: downloads, key: labels, paths: [/cache/labels]}\n    steps:"
+        command = "cat /proc/self/attr/current && ls /cache/labels && cat /cache/labels/* /dev/null && date +%s >/cache/labels/$(date +%s) && echo of the job >mine && sleep SECONDS"
+        run = lambda seconds: self.push(self.pipeline("container", "", command.replace("SECONDS", str(seconds))).replace("    steps:", cache), "labels")
+        first, second = (self.wait(run(1)) for _ in range(2))
+        level = re.findall(r"container_t:(s0:c\d+,c\d+)", self.log(first) + self.log(second))
+        self.show("jobs of one organization have the same categories and read each other's cache",
+                  first["state"] == second["state"] == "passed" and len(level) == 2 and level[0] == level[1], f"{self.ended(first)}; {self.ended(second)}")
+        running = run(60)
+        self.wait(running, ("running",))
+        data = "/var/lib/sentinel-worker"
+        mine = self.retry(lambda: w.ok(f"sudo find {data}/workspaces -name mine | grep .").strip(), 30).removeprefix(data)
+
+        def reads(categories: str, path: str) -> bool:
+            """Whether a container with everything of the worker's account in it, and only SELinux in its way, reads the file."""
+            return w.run(f"""cd / && as="sudo -H -u sentinel-worker XDG_RUNTIME_DIR=/run/user/$(id -u sentinel-worker) podman"
+$as run --rm --pull never --network none --security-opt label=level:{categories} --volume {data}:/d:ro $($as images --quiet | head -n 1) cat /d{path}""")[0] == 0
+
+        other = "s0:c1,c2" if level[0] != "s0:c1,c2" else "s0:c1,c3"
+        self.show("a container of the same organization reads the job's file, one of another does not", reads(level[0], mine) and not reads(other, mine), mine)
+        self.show("no container reads the worker's own files", not any(reads(level[0], path) for path in ("/worker.key", "/registry-auth/anonymous.json")),
+                  w.ok(f"sudo ls -lZ {data} {data}/registry-auth"))
+        self.wait(running)
 
     def reboot(self):
         s, w = self.server, self.worker

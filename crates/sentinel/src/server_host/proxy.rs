@@ -103,7 +103,8 @@ pub fn set_up(layout: &Layout, host: &mut dyn Host, site: &Site) -> Result<()> {
     )?;
     if packages::has(layout, "semanage") {
         // Caddy's administration port. Its package allows it only when `semanage` was there first, and otherwise SELinux
-        // ends Caddy at its start. Fails where the port is allowed already.
+        // ends Caddy at its start. Fails where the port is allowed already. An uninstall leaves it, as it leaves Caddy:
+        // Caddy could not start again without it, and its package takes it back when that is removed.
         host.run(&[
             "semanage",
             "port",

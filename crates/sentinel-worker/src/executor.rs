@@ -828,9 +828,9 @@ impl Executor {
         ] {
             crate::private_dir_all(&root.join(dir))?;
         }
+        // Not `root`: it also holds the key of this machine.
         crate::selinux::open_to_containers([
-            root.as_path(),
-            &root.join(crate::workspace::WORKSPACES_DIR),
+            root.join(crate::workspace::WORKSPACES_DIR).as_path(),
             &root.join(sentinel_cache::attach::ROOT_DIR),
         ])?;
         let mirrors = if git_mirrors {

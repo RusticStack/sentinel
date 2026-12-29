@@ -277,9 +277,9 @@ fn declares_outputs(compiled: &CompiledJob, reads_dependencies: bool) -> bool {
 pub(crate) fn create_delivery_root(base: &Path) -> Result<()> {
     if let Some(runtime) = base.parent() {
         create_private_dir(runtime, true)?;
-        crate::selinux::open_to_containers([runtime])?;
     }
-    create_private_dir(base, true)
+    create_private_dir(base, true)?;
+    crate::selinux::open_to_containers([base])
 }
 
 pub(crate) fn create_private_dir(path: &Path, allow_existing: bool) -> Result<()> {
@@ -1355,6 +1355,7 @@ fn prepare(
                 &store,
                 job.network,
                 pod,
+                job.context.tenant.as_bytes(),
                 cancel,
             )?),
             Isolation::Microvm => {

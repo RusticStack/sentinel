@@ -346,9 +346,6 @@ impl Plan {
         ] {
             text(&mut args, pair.to_owned());
         }
-        for argument in crate::selinux::container_arguments() {
-            text(&mut args, (*argument).to_owned());
-        }
         text(&mut args, "--userns".to_owned());
         text(&mut args, user_mapping());
         // No host path backs either tmpfs, so neither a job's output nor the runner's settings

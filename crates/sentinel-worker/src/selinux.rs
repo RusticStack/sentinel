@@ -19,13 +19,27 @@ fn on() -> bool {
 }
 
 /// Podman gives each container categories of its own, and what a job writes carries them: the next job could not read
-/// the cache. Without them a container is still confined to its type.
-pub(crate) fn container_arguments() -> &'static [&'static str] {
-    if on() {
-        &["--security-opt", "label=level:s0"]
-    } else {
-        &[]
-    }
+/// the cache. With those of its organization a job reads what an earlier one left, and what the worker made, which has
+/// none. Out of its container it would still reach neither what a job of another organization wrote nor its processes; what
+/// the worker made for that one, such as a checkout or a stored cache, has no category to keep it out.
+pub(crate) fn container_arguments(tenant: &[u8; 16]) -> impl Iterator<Item = String> {
+    on().then(|| {
+        [
+            "--security-opt".to_owned(),
+            format!("label=level:{}", level(tenant)),
+        ]
+    })
+    .into_iter()
+    .flatten()
+}
+
+/// Two different categories of the 1024 there are. One alone would be shared by far more organizations.
+fn level(tenant: &[u8; 16]) -> String {
+    let hash = blake3::hash(tenant);
+    let [a, b, c, d, ..] = *hash.as_bytes();
+    let first = u16::from_le_bytes([a, b]) % 1024;
+    let second = (first + 1 + u16::from_le_bytes([c, d]) % 1023) % 1024;
+    format!("s0:c{},c{}", first.min(second), first.max(second))
 }
 
 /// A connection of which a container may inherit an end. A socket has the label of the process that makes it, and that of
@@ -101,6 +115,22 @@ fn for_containers(context: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_organization_has_two_categories_of_its_own() {
+        let mut levels = std::collections::HashSet::new();
+        for number in 0..1000u128 {
+            let level = level(&number.to_le_bytes());
+            let (first, second) = level
+                .strip_prefix("s0:c")
+                .and_then(|level| level.split_once(",c"))
+                .unwrap();
+            let (first, second): (u16, u16) = (first.parse().unwrap(), second.parse().unwrap());
+            assert!(first < second && second < 1024, "{level}");
+            levels.insert(level);
+        }
+        assert!(levels.len() > 980, "{}", levels.len());
+    }
 
     #[test]
     fn a_label_keeps_its_user_and_role_and_loses_its_categories() {
