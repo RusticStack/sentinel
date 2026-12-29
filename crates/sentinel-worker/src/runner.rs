@@ -574,11 +574,6 @@ pub(crate) fn reap_dirs(root: &Path, active: impl Fn(&str) -> bool) {
     }
 }
 
-/// The lease, in hex, of a container [`container_name`] named.
-pub(crate) fn lease_of(container: &str) -> Option<&str> {
-    container.strip_prefix(NAME_PREFIX)
-}
-
 /// Makes the lease's directory, which is the worker account's alone, and in it the one that the runner works in. That one
 /// is open as on GitHub's machines: a container of the job can have a user of its own.
 fn stage_dirs(dir: &Path, work: &Path) -> Result<()> {

@@ -34,7 +34,7 @@ It listens nowhere else. The address may appear after the server started, for ex
 
 ## Add a machine
 
-It needs Linux on x86_64 or arm64 with systemd and cgroup v2, root for the installation, Git, an SSH client, and Podman 4.9 or newer with its `overlay` storage driver, `newuidmap` and a D-Bus user session. The installer checks all of it before it changes anything and prints the package command for what is missing. Keep Podman current through your distribution: jobs choose their images, and its 2026 releases (5.8.11 and 6.1.3 onwards) fix ways a hostile image could reach past its container.
+It needs Linux on x86_64 or arm64 with systemd and cgroup v2, root for the installation, Git, an SSH client, and Podman 4.9 or newer with its `overlay` storage driver, `newuidmap` and a systemd user session with D-Bus for the worker's account. Without that session a worker takes no jobs, because they could not be held to their limits, and it starts to take them once the session is there. The installer checks all of it before it changes anything and prints the package command for what is missing. Keep Podman current through your distribution: jobs choose their images, and its 2026 releases (5.8.11 and 6.1.3 onwards) fix ways a hostile image could reach past its container.
 
 1. On the Workers page choose **Add a worker**, a pool and a name. Limits (CPU, memory, disk) and a priority are optional.
    The network of jobs is a choice of its own: see [below](#network-of-jobs).

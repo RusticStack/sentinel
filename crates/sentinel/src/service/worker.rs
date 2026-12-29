@@ -463,7 +463,13 @@ fn executor(
                 what,
                 error,
             } => {
-                tracing::warn!(event = "attempt_cleanup_failed", attempt = %attempt, what, error = %without_addresses(&error), "a tree the attempt left could not be removed; the worker retries while it runs, and its disk stays held until it succeeds");
+                tracing::warn!(event = "attempt_cleanup_failed", attempt = %attempt, what, error = %without_addresses(&error), "what the attempt left could not be removed; the worker retries while it runs, and what it takes stays held until it succeeds");
+            }
+            Notice::ContainerUnseen(attempt) => {
+                tracing::warn!(event = "container_unseen", attempt = %attempt, "the cgroup of this job's container was not found; if its lease is lost, only Podman can end it");
+            }
+            Notice::SandboxStuck { attempt, error } => {
+                tracing::warn!(event = "sandbox_stuck", attempt = %attempt, error = %without_addresses(&error), "the sandbox of this attempt could not be removed for ten minutes; its disk stays taken until it is");
             }
             Notice::RunnerStarted { lease, start } => {
                 tracing::info!(

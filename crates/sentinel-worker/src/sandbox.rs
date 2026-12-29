@@ -11,7 +11,7 @@ use sentinel_pipeline::run::StepCommand;
 
 use crate::{
     Result, microvm,
-    podman::{self, Container, Exit, Store, Terminated},
+    podman::{self, Container, Exit, Footprint, Store, Terminated},
     process,
 };
 
@@ -150,10 +150,32 @@ impl Sandbox {
     }
 
     pub fn destroy(self) -> Result<()> {
+        self.remove()
+    }
+
+    /// The same for a caller that tries again after an error.
+    pub(crate) fn remove(&self) -> Result<()> {
         match self {
             // The verdict stands and nothing of the job runs any more.
-            Sandbox::Container(c) => c.destroy_within(crate::podman::PATIENT_REMOVE_TIMEOUT),
-            Sandbox::Vm(vm) => vm.destroy(),
+            Sandbox::Container(c) => c.remove_known(crate::podman::PATIENT_REMOVE_TIMEOUT),
+            Sandbox::Vm(vm) => vm.remove(),
+        }
+    }
+
+    /// What of a container takes memory, for who has to end it without this handle.
+    pub(crate) fn footprint(&self) -> Option<&Footprint> {
+        match self {
+            Sandbox::Container(c) => c.footprint(),
+            Sandbox::Vm(_) => None,
+        }
+    }
+
+    /// Ends what still runs, the services of the job too, and answers whether nothing takes memory any more. What is
+    /// not known counts as taken.
+    pub(crate) fn spent(&self) -> bool {
+        match self {
+            Sandbox::Container(c) => c.footprint().is_some_and(Footprint::spent),
+            Sandbox::Vm(vm) => vm.halt().is_ok(),
         }
     }
 
@@ -206,6 +228,15 @@ impl Sandbox {
     }
 }
 
+/// [`Sandbox::spent`] by attempt, from another thread.
+pub(crate) fn spent(root: &Path, attempt: AttemptId, footprint: Option<&Footprint>) -> bool {
+    if microvm::exists(root, attempt) {
+        microvm::stop_named(root, attempt).is_ok()
+    } else {
+        footprint.is_some_and(Footprint::spent)
+    }
+}
+
 /// A cancel by attempt, from another thread: the VM if one exists for it, else the container.
 pub fn terminate(
     root: &Path,
@@ -220,21 +251,15 @@ pub fn terminate(
     }
 }
 
-/// Removes an attempt's sandbox by name: shutdown and lease loss.
-pub fn remove(root: &Path, attempt: AttemptId, store: &Store) -> Result<()> {
-    remove_within(root, attempt, store, podman::STOP_TIMEOUT)
-}
-
-/// The same with a limit for Podman, whose removals wait for each other.
-pub(crate) fn remove_within(
-    root: &Path,
-    attempt: AttemptId,
-    store: &Store,
-    limit: Duration,
-) -> Result<()> {
+/// Removes an attempt's sandbox by name. Podman gets its time, because its removals wait for each other.
+/// With `pod`, its services go too.
+pub fn remove(root: &Path, attempt: AttemptId, store: &Store, pod: bool) -> Result<()> {
     if microvm::exists(root, attempt) {
         microvm::remove_named(root, attempt)
+    } else if pod {
+        podman::remove_pod(&podman::pod_name(attempt), store)
     } else {
-        podman::remove_named_within(&format!("sentinel-{attempt}"), store, limit)
+        let name = format!("sentinel-{attempt}");
+        podman::remove_named_within(&name, store, podman::PATIENT_REMOVE_TIMEOUT)
     }
 }

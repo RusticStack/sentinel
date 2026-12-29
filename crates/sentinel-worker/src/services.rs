@@ -350,19 +350,20 @@ impl Services {
         self.remove()
     }
 
-    fn remove(&mut self) -> Result<()> {
+    /// Can be called again after an error.
+    pub(crate) fn remove(&mut self) -> Result<()> {
         if self.removed {
             return Ok(());
         }
-        self.removed = true;
         self.shared.stop.store(true, Ordering::Release);
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
         let setting = &self.shared.setting;
-        let removed = podman::remove_pod(&self.shared.pod, &setting.store);
+        podman::remove_pod(&self.shared.pod, &setting.store)?;
         let _ = std::fs::remove_dir_all(&setting.logs);
-        removed
+        self.removed = true;
+        Ok(())
     }
 }
 
