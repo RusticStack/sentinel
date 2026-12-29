@@ -99,13 +99,21 @@ impl Lister for RoutedLister {
     fn tip(
         &self,
         request: &sentinel_intake::poll::TipRequest<'_>,
-    ) -> Result<Option<sentinel_git::RefTip>, sentinel_git::Error> {
+    ) -> Result<sentinel_git::Asked, sentinel_git::Error> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        match self.answers.lock().unwrap().get(request.remote) {
-            Some(Ok(tips)) => Ok(tips.iter().find(|t| t.name == request.ref_name).cloned()),
-            Some(Err(why)) => Err(sentinel_git::Error::Preparation(why.clone())),
-            None => Ok(None),
-        }
+        let tip = match self.answers.lock().unwrap().get(request.remote) {
+            Some(Ok(tips)) => tips.iter().find(|t| t.name == request.ref_name).cloned(),
+            Some(Err(why)) => return Err(sentinel_git::Error::Preparation(why.clone())),
+            None => None,
+        };
+        Ok(sentinel_git::Asked { tip, default: None })
+    }
+
+    fn head(
+        &self,
+        _: &sentinel_intake::ListRequest<'_>,
+    ) -> Result<Option<String>, sentinel_git::Error> {
+        Ok(None)
     }
 }
 
@@ -801,8 +809,15 @@ impl<F: Fn() + Send + Sync> Lister for Troubled<F> {
     fn tip(
         &self,
         request: &sentinel_intake::poll::TipRequest<'_>,
-    ) -> Result<Option<sentinel_git::RefTip>, sentinel_git::Error> {
+    ) -> Result<sentinel_git::Asked, sentinel_git::Error> {
         self.lists.tip(request)
+    }
+
+    fn head(
+        &self,
+        request: &sentinel_intake::ListRequest<'_>,
+    ) -> Result<Option<String>, sentinel_git::Error> {
+        self.lists.head(request)
     }
 }
 

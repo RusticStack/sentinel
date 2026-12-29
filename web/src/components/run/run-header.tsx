@@ -8,10 +8,12 @@ import { LiveGlyph, StateGlyph, StateWord } from "@/components/state";
 import { compared, overUsual } from "@/features/runs/compare";
 import { branchOf, listed, titleOf, tookOf, triggerOf } from "@/features/runs/names";
 import { tallyOf } from "@/features/runs/said";
+import { sourceOf } from "@/features/runs/web-page";
 import { useOverTime } from "@/lib/clock";
 import { clock, duration, shortSha } from "@/lib/format";
 import { isFailure, isLive, lookOf } from "@/lib/states";
 import { cn } from "@/lib/utils";
+import { Outside } from "./outside";
 
 /** Until the font has come another one stands in: at the same width the line wraps where it will. */
 const MONO = "font-mono [font-size-adjust:ch-width_0.6]";
@@ -135,13 +137,14 @@ function Running({ run, pipeline }: { run: Run; pipeline: Pipeline | null }) {
 /** Who and what. */
 function Change({ run }: { run: Run }) {
   const branch = branchOf(run);
+  const source = sourceOf(run);
   // A phone shows the way to the error first. The summary has the rest.
   const parts: [string, ReactNode][] = [];
-  if (branch) parts.push(["branch", <span title={branch} className={cn(MONO, "[overflow-wrap:anywhere]")}>{branch}</span>]);
-  parts.push(["commit", <span title={run.sha} className={MONO}>{shortSha(run.sha)}</span>]);
+  if (branch) parts.push(["branch", <span title={branch} className={cn(MONO, "[overflow-wrap:anywhere]")}><Outside href={source.branch}>{branch}</Outside></span>]);
+  parts.push(["commit", <span title={run.sha} className={MONO}><Outside href={source.commit}>{shortSha(run.sha)}</Outside></span>]);
   if (run.author) parts.push(["author", run.author]);
   const trigger = triggerOf(run);
-  if (trigger) parts.push(["trigger", run.actor?.display_name ? `${trigger}, started by ${run.actor.display_name}` : trigger]);
+  if (trigger) parts.push(["trigger", <><Outside href={source.pull}>{trigger}</Outside>{run.actor?.display_name ? `, started by ${run.actor.display_name}` : null}</>]);
   parts.push(["when", <Ago ms={run.created_ms} />]);
   return (
     <p className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted-foreground max-md:h-5 max-md:flex-nowrap max-md:leading-5 md:pl-6">

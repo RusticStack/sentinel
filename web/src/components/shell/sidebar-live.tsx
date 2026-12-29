@@ -41,7 +41,7 @@ export function Count({ of }: { of: keyof typeof SAYS }) {
   );
 }
 
-/** Those with the newest runs. The mark is that of the default branch. */
+/** Those with the newest runs. The mark is that of the default branch, or of one that fails while that is not known. */
 export function Repositories() {
   const group = useRef<HTMLDivElement>(null);
   const { repositories } = useStill(group, useStanding());
@@ -52,7 +52,7 @@ export function Repositories() {
         <li key={id}>
           <Link href={repositoryHref(id)} data-tip={full} title={full} aria-current={isAt(repositoryHref(id), path) ? "page" : undefined} className={ROW}>
             <span className="flex w-4 shrink-0 justify-center">
-              {state ? <StateGlyph state={state} label={`${branch ?? "Newest run"}: ${WORD[state] ?? state}`} /> : <span className="size-1 rounded-full bg-trace-dim" />}
+              {state ? <StateGlyph state={state} label={`${branch}: ${WORD[state] ?? state}`} /> : <span className="size-1 rounded-full bg-trace-dim" />}
             </span>
             <span className={WORDS}>{name}</span>
           </Link>

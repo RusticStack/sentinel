@@ -2,7 +2,6 @@
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { fetchMenu } from "@/components/ui/menu-button";
-import { correct } from "@/lib/clock";
 import { later } from "@/lib/later";
 import { type Place } from "@/lib/nav";
 import { going, Going } from "./going";
@@ -22,9 +21,7 @@ const PhoneMenu = later(load.menu);
 const Tips = later(load.tips);
 
 /** Everything of the shell that is not there until somebody asks for it, and the keys that ask. */
-export function Host({ serverMs, places, mac, tenant, slugs, children }: { serverMs: number; places: Place[]; mac: boolean; /** The one organization of several that the pages are about. */ tenant: string | null; /** The organizations they are about. */ slugs: string[]; /** The sidebar, for the sheet. */ children: ReactNode }) {
-  // Before anything reads the clock.
-  useState(() => correct(serverMs));
+export function Host({ places, mac, tenant, slugs, children }: { places: Place[]; mac: boolean; /** The one organization of several that the pages are about. */ tenant: string | null; /** The organizations they are about. */ slugs: string[]; /** The sidebar, for the sheet. */ children: ReactNode }) {
   const router = useRouter();
   const shown = useShown();
   const [used, setUsed] = useState<Record<Layer, boolean>>({ palette: false, help: false, menu: false });

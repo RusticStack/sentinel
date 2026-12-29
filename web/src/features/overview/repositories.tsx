@@ -6,7 +6,7 @@ import { Ago } from "@/components/time/elapsed";
 import { Link } from "@/components/ui/link";
 import { clock, percent } from "@/lib/format";
 import { ALL_REPOSITORIES, repositoryHref } from "@/lib/routes";
-import { stateLabel } from "@/lib/states";
+import { insteadWords, stateLabel } from "@/lib/states";
 import { cn } from "@/lib/utils";
 import { by } from "./by";
 import { isSlower } from "./needs";
@@ -70,22 +70,24 @@ export function Repositories({ of: { repositories, total } }: { of: Repositories
 export const Rows = ({ of, mixed, shown }: { of: RepositorySummary[]; /** Of several organizations, so each says whose it is. */ mixed: boolean; shown: Shown }) => of.map((each) => <Row key={each.id} of={each} mixed={mixed} shown={shown} />);
 
 function Row({ of, mixed, shown }: { of: RepositorySummary; mixed: boolean; shown: Shown }) {
-  const { repository, branch, state, usual_ms, change_ms, results, last_run_ms } = of;
+  const { repository, branch, state, instead, usual_ms, change_ms, results, last_run_ms } = of;
   const full = `${repository.tenant}/${repository.name}`;
+  // Without a mark of its own it says in words which branch it speaks of.
+  const about = branch ?? (instead ? insteadWords(instead) : null);
   const passed = passedOf(results);
   const slower = isSlower(of);
   return (
     // Drawn when it comes near the window, as high as it is where the list is wide; elsewhere the browser learns the height.
     <li className="border-t [contain-intrinsic-height:auto_2.75rem] [content-visibility:auto] last:border-b hover:bg-muted">
-      <Link href={repositoryHref(of.id)} title={branch ? `${full}, ${branch}` : full} className={cn(GRID, "grid-cols-[14px_minmax(0,1fr)_auto] gap-y-1.5 py-2.5 focus-visible:outline-offset-[-2px] @xl:h-11 @xl:py-0")}>
+      <Link href={repositoryHref(of.id)} title={about ? `${full}, ${about}` : full} className={cn(GRID, "grid-cols-[14px_minmax(0,1fr)_auto] gap-y-1.5 py-2.5 focus-visible:outline-offset-[-2px] @xl:h-11 @xl:py-0")}>
         {state ? <StateGlyph state={state} label={stateLabel(state)} /> : <span className="mx-auto size-1 rounded-full bg-trace-dim" />}
-        {/* A branch that does not fit beside the name goes to a second line, which nobody sees: a letter of it says nothing. */}
-        <span className="flex h-5 min-w-0 flex-wrap items-baseline gap-x-1.5 overflow-hidden leading-5">
+        {/* A branch that does not fit beside the name goes to a second line, which nobody sees: a letter of it says nothing. What stands instead of one has a line of its own. */}
+        <span className={cn("flex min-w-0 leading-5", instead ? "flex-col" : "h-5 flex-wrap items-baseline gap-x-1.5 overflow-hidden")}>
           <span className="max-w-full truncate font-medium">
             {mixed ? <span className="font-normal text-muted-foreground">{repository.tenant}/</span> : null}
             {repository.name}
           </span>
-          {branch ? <span className="max-w-full truncate text-xs text-faint">{branch}</span> : null}
+          {about ? <span className={cn("max-w-full text-xs text-faint", instead ? "line-clamp-3 leading-4 wrap-anywhere @xl:line-clamp-1" : "truncate")}>{about}</span> : null}
         </span>
         {results.length ? <Stems results={results} className="@max-xl:order-last @max-xl:col-span-3" /> : <span className="text-xs text-faint @max-xl:order-last @max-xl:col-span-3 @max-xl:pl-6.5">No finished run yet</span>}
         <span className="text-right text-xs text-faint @max-4xl:hidden">{passed === null ? null : percent(passed)}</span>

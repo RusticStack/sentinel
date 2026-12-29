@@ -162,7 +162,11 @@ pub fn ls_remote_ref(
     _: Option<&Access>,
     _: &str,
     _: Duration,
-) -> Result<Option<RefTip>> {
+) -> Result<crate::Asked> {
+    Err(Error::UnsupportedPlatform)
+}
+
+pub fn head(_: &Path, _: &str, _: Option<&Access>, _: Duration) -> Result<Option<String>> {
     Err(Error::UnsupportedPlatform)
 }
 

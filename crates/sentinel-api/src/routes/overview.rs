@@ -211,8 +211,14 @@ pub(super) fn repositories(state: &State, request: &Request, query: &str) -> Rou
 }
 
 fn counts_json(counts: &overview::Counts) -> Value {
-    let [failing, not_failing, none, unread] = counts.standing;
-    json!({ "failing": failing, "not_failing": not_failing, "none": none, "unread": unread })
+    let [failing, not_failing, unnamed, none, unread] = counts.standing;
+    json!({
+        "failing": failing,
+        "not_failing": not_failing,
+        "unnamed": unnamed,
+        "none": none,
+        "unread": unread,
+    })
 }
 
 /// `next` of a page, given back: `standing.last_ms.repository`, in the order newest without the first part.
@@ -263,6 +269,10 @@ fn summary_json(r: &overview::Summary, brief: bool) -> Value {
             "branch": r.branch,
             "pipeline": r.pipeline,
             "state": r.state.map(run_state),
+            "instead": r.instead.as_ref().map(|of| json!({
+                "branch": of.branch,
+                "state": run_state(of.state),
+            })),
             "last_run_ms": r.last_run.map(|at| at.0),
             "usual_ms": r.usual_ms,
     });

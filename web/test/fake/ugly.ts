@@ -222,11 +222,14 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
     .map(({ id, tenant, name }, n): RepositorySummary => {
       const usual = [158_000, 156_000, 219_000, 71_000, 43_000, 1_200, 2_412_000][n % 7]!;
       const quiet = n % 13 === 12;
+      const unnamed = !quiet && n % 9 === 7;
+      const state = (["failed", "passed", "passed", "passed", "timed_out", "passed", "infra_failed"] as Outcome[])[n % 7]!;
       const bad = (i: number) => (i * 31 + n * 7) % 19 === 0;
       const length = (i: number) => Math.round(usual * (0.85 + ((i * 13 + n * 5) % 30) / 100));
       return {
-        ...{ id, repository: { tenant, name }, branch: quiet ? null : n % 9 === 5 ? "trunk" : "main", pipeline: null },
-        state: quiet ? null : (["failed", "passed", "passed", "passed", "timed_out", "passed", "infra_failed"] as Outcome[])[n % 7]!,
+        ...{ id, repository: { tenant, name }, branch: quiet || unnamed ? null : n % 9 === 5 ? "trunk" : "main", pipeline: null },
+        state: quiet || (unnamed && state === "passed") ? null : state,
+        instead: unnamed ? { branch: "feature/a-branch-beside-the-others", state } : null,
         last_run_ms: quiet ? null : now - n * 11 * MINUTE,
         usual_ms: quiet ? null : usual,
         results: quiet ? [] : Array.from({ length: n % 6 === 5 ? 4 : 60 }, (_, i) => (i === 41 ? ["canceled", length(i) / 3] : i % 23 === 5 ? ["allowed_failure", length(i)] : [bad(i) ? "failed" : "passed", i % 37 === 9 ? null : length(i)])),

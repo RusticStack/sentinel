@@ -15,11 +15,12 @@ import { MenuButton, type MenuEntry } from "@/components/ui/menu-button";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { LogLook } from "@/features/logs/store";
 import { failureGroups } from "@/features/runs/failures";
+import { MACHINE } from "@/features/runs/fault";
 import { causeOf, endedAs } from "@/features/runs/said";
 import { clock } from "@/lib/format";
 import { jobHref } from "@/lib/routes";
 import { hasError, stateLabel } from "@/lib/states";
-import { ErrorPanel, MACHINE } from "./error-panel";
+import { ErrorPanel } from "./error-panel";
 import { Took } from "./job-column";
 import { LastFault } from "./last-fault";
 import { Choose, PaneHead } from "./pane-head";
@@ -142,7 +143,7 @@ function NotBegun({ run, job, pipeline }: { run: Run; job: Job; pipeline: Pipeli
   const said = noteOf(job, barOf(job, run.queued_ms), run, pipeline);
   if (job.state === "queued") {
     return (
-      <div className="min-h-0 flex-1 md:overflow-y-auto">
+      <div className="relative min-h-0 flex-1 md:overflow-y-auto">
         <p className="px-(--gutter) pt-4 font-medium">
           Waits for a worker{queued !== null ? <> for <Elapsed since={queued} words /></> : null}
         </p>

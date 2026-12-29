@@ -2,7 +2,7 @@
  * The controller's JSON behind the pages about waiting work, machines and history, as it is on the wire. Checked like
  * `types.ts`.
  */
-import type { AttemptId, JobId, JobState, LogFrame, Place, RunId } from "./types.ts";
+import type { AttemptId, FailureReason, JobId, JobState, LogFrame, Place, RunId } from "./types.ts";
 
 interface Named {
   id: string;
@@ -33,6 +33,8 @@ export interface WaitReason {
   cpu_short?: number;
   memory_short?: number;
   disk_short?: number;
+  /** It asks for what a job gets that names no resources. */
+  usual_size?: boolean;
   closest?: (Named & { lacks?: string[]; cpu_millis?: number; memory_bytes?: number; disk_bytes?: number }) | null;
   /** The ones that could run it and are away, draining or held off, and how many more. */
   workers?: Named[];
@@ -46,6 +48,14 @@ export interface QueuedJob {
   repo: string;
   age_ms: number;
   reason: WaitReason;
+  /** What ended its last attempt, of a job that runs again by itself. */
+  fault?: Fault;
+}
+
+export interface Fault {
+  failure_class: string | null;
+  /** Null until it is known. */
+  failure?: FailureReason | null;
 }
 
 export interface Queue {
