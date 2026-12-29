@@ -376,7 +376,9 @@ fn refuse_elsewhere(name: &str, job: &Job) -> Result<(), CompileError> {
     }
     for handoff in &job.handoff {
         refuse(at("handoff"), &handoff.artifact)?;
-        refuse(at("handoff"), &handoff.into)?;
+        if let Some(into) = &handoff.into {
+            refuse(at("handoff"), into)?;
+        }
     }
     if let Some(finalize) = &job.finalize {
         refuse(at("finalize.run"), &finalize.run)?;

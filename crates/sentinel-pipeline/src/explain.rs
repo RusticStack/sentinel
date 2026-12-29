@@ -111,7 +111,8 @@ pub struct ReuseExplanation {
 pub struct HandoffExplanation {
     pub from: String,
     pub artifact: String,
-    pub into: String,
+    /// Absent when the files go back to where they were.
+    pub into: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -612,7 +613,11 @@ impl Explanation {
                 let _ = writeln!(s, "  outputs: {}", j.outputs.join(", "));
             }
             for h in &j.handoff {
-                let _ = writeln!(s, "  handoff {}/{} into {}", h.from, h.artifact, h.into);
+                let _ = write!(s, "  handoff {}/{}", h.from, h.artifact);
+                let _ = match &h.into {
+                    Some(into) => writeln!(s, " into {into}"),
+                    None => writeln!(s),
+                };
             }
             if let Some(f) = &j.finalizer {
                 let _ = writeln!(
