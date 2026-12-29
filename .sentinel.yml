@@ -60,6 +60,8 @@ jobs:
     timeout: 1h
     env:
       HOME: /tmp
+      # /tmp is memory in a microVM, and one test writes 4 GiB.
+      SENTINEL_TEST_DISK: /var/tmp
       TAR_OPTIONS: "--no-same-owner"
       CARGO_HOME: /cache/cargo
       RUSTUP_TOOLCHAIN: "1.101.0"
@@ -186,6 +188,8 @@ pipelines:
         image: "buildpack-deps:trixie-scm"
         timeout: 5m
         steps:
+          # A microVM does not have this yet, and the script reads from it.
+          - { id: devices, run: "[ -e /dev/fd ] || ln -s /proc/self/fd /dev/fd" }
           - { id: check, run: scripts/release/check-runner-toolset.sh }
       ubuntu-2404:
         image: "debian:13"
@@ -204,6 +208,8 @@ pipelines:
               printf '#!/bin/sh\nexec docker "$@"\n' > /tmp/bin/podman
               chmod +x /tmp/bin/podman
               apt-get -qq update && apt-get -qq install -y --no-install-recommends git
+          # The checkout is readable by its owner only, and the image keeps the modes of what it copies.
+          - { id: modes, run: "chmod -R go+rX ." }
           - id: build
             run: |
               out=$(RUNNER_IMAGE=ubuntu-2404 PUBLISH=0 scripts/release/publish-runner-image.sh localhost/sentinel-runner-ubuntu-2404)
