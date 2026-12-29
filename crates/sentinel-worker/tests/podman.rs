@@ -118,7 +118,7 @@ fn a_container_is_limited_unprivileged_offline_read_only_and_owned() {
     let exit = container
         .exec(
             &sh(
-                "cat /sys/fs/cgroup/cpu.max; cat /sys/fs/cgroup/memory.max; cat /sys/fs/cgroup/pids.max; \
+                "cat /sys/fs/cgroup/cpu.max; cat /sys/fs/cgroup/memory.max; cat /sys/fs/cgroup/memory.high; cat /sys/fs/cgroup/pids.max; \
                  grep CapEff /proc/self/status; ls /sys/class/net; \
                  (touch /etc/x && echo ROOT_WRITABLE) || echo ROOT_RO; \
                  touch /tmp/x && echo TMP_OK; echo hello > /workspace/out.txt && echo WS_OK; \
@@ -141,6 +141,11 @@ fn a_container_is_limited_unprivileged_offline_read_only_and_owned() {
         lines.next().unwrap(),
         (64u64 << 20).to_string(),
         "memory.max"
+    );
+    assert_eq!(
+        lines.next().unwrap(),
+        (62u64 << 20).to_string(),
+        "memory.high"
     );
     assert_eq!(lines.next().unwrap(), "32", "pids.max");
     assert_eq!(lines.next().unwrap().trim(), "CapEff:\t0000000000000000");

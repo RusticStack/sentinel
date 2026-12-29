@@ -1470,15 +1470,14 @@ impl Plan<'_> {
         // that, this worker leaves a process no scope names yet ([`stop_vm`]).
         let launching = fs::File::open(net::launch_script(dir))?;
         launching.lock_shared()?;
+        let memory = limits.memory_bytes.saturating_add(VMM_OVERHEAD);
         let mut command = systemd_user("systemd-run");
         command
             .args(["--scope", "--quiet", "--collect", "--unit"])
             .arg(unit)
             .arg(format!("-pCPUQuota={}%", (limits.cpu_millis / 10).max(1)))
-            .arg(format!(
-                "-pMemoryMax={}",
-                limits.memory_bytes.saturating_add(VMM_OVERHEAD)
-            ))
+            .arg(format!("-pMemoryMax={memory}"))
+            .arg(format!("-pMemoryHigh={}", crate::podman::memory_high(memory)))
             .args(["--", "/bin/sh"])
             .arg(net::launch_script(dir))
             .arg(dir)

@@ -524,6 +524,7 @@ impl Shared {
                 cmd.args(["create", "--name", name, "--pod", &self.pod])
                     .args(podman::labels(setting.worker, setting.attempt))
                     .args(setting.limits.cgroup_arguments())
+                    .arg(setting.limits.memory_high_argument())
                     .arg("--pids-limit")
                     .arg(setting.limits.pids.to_string())
                     .args(["--hostname", HOST_NAME, "--no-hosts"])
@@ -718,6 +719,10 @@ fn pod_cgroup<'a>(container: &'a Path, id: &str) -> Option<&'a Path> {
 fn hold(cgroup: &Path, limits: &Limits) -> Result<()> {
     let wanted = [
         ("memory.max", limits.memory_bytes.to_string()),
+        (
+            "memory.high",
+            podman::memory_high(limits.memory_bytes).to_string(),
+        ),
         ("memory.swap.max", "0".to_owned()),
         (
             "cpu.max",
@@ -734,7 +739,7 @@ fn hold(cgroup: &Path, limits: &Limits) -> Result<()> {
     // The kernel rounds the memory limit down to whole pages.
     let memory = read("memory.max").trim().parse::<u64>();
     if memory.is_ok_and(|bytes| bytes <= limits.memory_bytes)
-        && read("cpu.max").trim() == wanted[2].1
+        && read("cpu.max").trim() == wanted[3].1
     {
         return Ok(());
     }
@@ -840,6 +845,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for (file, value) in [
             ("memory.max", "max\n"),
+            ("memory.high", "max\n"),
             ("memory.swap.max", "max\n"),
             ("cpu.max", "max 100000\n"),
             ("pids.max", "max\n"),
@@ -849,6 +855,7 @@ mod tests {
         hold(dir.path(), &limits).unwrap();
         let read = |file: &str| std::fs::read_to_string(dir.path().join(file)).unwrap();
         assert_eq!(read("memory.max"), (256 << 20).to_string());
+        assert_eq!(read("memory.high"), (248 << 20).to_string());
         assert_eq!(read("memory.swap.max"), "0");
         assert_eq!(read("cpu.max"), "150000 100000");
         assert_eq!(read("pids.max"), "64");

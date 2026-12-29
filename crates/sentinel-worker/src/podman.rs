@@ -766,6 +766,14 @@ pub struct Limits {
     pub lifetime_secs: u64,
 }
 
+/// From here on the kernel writes a job's files out before it gives the job more memory. Without it Linux 7 ends a job
+/// at `memory.max` although all it did was write a file. A job that needs too much is slowed down between the two, so
+/// they are close: with a tenth it takes longer than half a minute to end. Closer than this, jobs near their limit are
+/// ended again.
+pub(crate) fn memory_high(max: u64) -> u64 {
+    max - (max / 32).min(64 << 20)
+}
+
 impl Limits {
     /// CPU and memory, as `podman create` and `podman pod create` take them. There is no swap.
     pub(crate) fn cgroup_arguments(&self) -> [String; 6] {
@@ -777,6 +785,14 @@ impl Limits {
             "--memory-swap".to_owned(),
             format!("{}b", self.memory_bytes),
         ]
+    }
+
+    /// [`memory_high`] as `podman create` takes it. `podman pod create` does not.
+    pub(crate) fn memory_high_argument(&self) -> String {
+        format!(
+            "--cgroup-conf=memory.high={}",
+            memory_high(self.memory_bytes)
+        )
     }
 
     /// No single file can be larger than the whole declared disk.
@@ -1138,6 +1154,7 @@ impl Container {
             .args(step_agent::arguments())
             .args(labels(worker, attempt))
             .args(limits.cgroup_arguments())
+            .arg(limits.memory_high_argument())
             .arg("--pids-limit")
             .arg(limits.pids.to_string())
             .args(match pod {

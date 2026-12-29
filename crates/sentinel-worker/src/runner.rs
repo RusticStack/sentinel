@@ -312,6 +312,10 @@ impl Plan {
             ),
             ("--memory", format!("{}b", limits.memory_bytes)),
             ("--memory-swap", format!("{}b", limits.memory_bytes)),
+            (
+                "--cgroup-conf",
+                format!("memory.high={}", podman::memory_high(limits.memory_bytes)),
+            ),
             ("--pids-limit", limits.pids.to_string()),
             ("--network", network_argument(network)),
         ] {
