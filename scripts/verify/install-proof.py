@@ -1037,36 +1037,110 @@ services:
 
         return self.retry(look, 120)
 
+    # Every process of the worker's account and its subordinate ids, by name and control group, while something runs.
+    WATCH = """import os, sys, time
+uid, first = int(sys.argv[1]), int(sys.argv[2])
+seen = set()
+open("/tmp/watch", "w").close()
+while os.path.exists("/tmp/watch"):
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            owner, name = os.stat("/proc/" + pid).st_uid, open("/proc/" + pid + "/comm").read().strip()
+            if owner == uid or first <= owner < first + 65536 or name in ("newuidmap", "newgidmap", "firecracker"):
+                seen.add((name, open("/proc/" + pid + "/cgroup").read().strip().removeprefix("0::")))
+        except OSError:
+            pass
+    time.sleep(0.02)
+for name, group in sorted(seen):
+    print(name, group, sep="\\t")
+"""
+
     def beside(self):
         """The limits of a worker that shares its machine, on a smaller machine than the page's."""
         w = self.worker
         section = (Path("/repo/docs/workers.md")).read_text().split("## Beside other services")[1].split("\n## ")[0]
-        slices, disk, self.apart = re.findall(r"```sh\n(.*?)```", section, re.S)
-        w.ok("set -e\n" + slices.replace("1200%", "150%").replace("48G", "3G"))
-        w.ok("set -e\n" + disk.replace("200G", "8G"))
-        self.retry(lambda: "connected to" in w.ok("systemctl show sentinel-worker -p StatusText") or 1 / 0, 120)
-        cgroup = "/sys/fs/cgroup/user.slice/user-$(id -u sentinel-worker).slice"
-        self.show("the worker's slice and its file system are set", True, w.ok(f"cat {cgroup}/cpu.max {cgroup}/memory.max; df -h --output=source,size,target /var/lib/sentinel-worker | tail -n 1"))
-        for kind in ("container", "microvm") if "KVM available" in w.ok("ls /dev/kvm >/dev/null 2>&1 && echo KVM available || echo none") else ("container",):
-            usage = f"sudo cat {cgroup}/cpu.stat | awk '$1 == \"usage_usec\" {{print $2}}'"
-            # The first microVM of an image is made ready before the job runs.
-            self.quick(kind)
-            run = self.push(self.pipeline(kind, "", "for i in 1 2 3 4; do timeout 25 yes >/dev/null & done; wait; echo burned").replace("    steps:", "    resources: {cpu: 3, memory: 1GiB, disk: 2GiB}\n    steps:"), f"burns {kind}")
-            self.wait(run, ("running",))
-            time.sleep(8)
-            used = int(w.ok(usage))
-            time.sleep(10)
-            cores = (int(w.ok(usage)) - used) / 10e6
-            ended = self.wait(run)
-            self.show(f"a job ({kind}) that takes all it can stays in the worker's share", 0.5 < cores < 1.65 and ended["state"] == "passed", f"{cores:.2f} processors of 1.5; {self.ended(ended)}")
+        limits, disk, self.apart = re.findall(r"^```sh\n(.*?)^```$", section, re.S | re.M)
+        w.ok("set -e\n" + limits.replace("1200%", "150%").replace("48G", "4G"))
+        w.ok("set -e\n" + disk.replace("200G", "12G"))
+
+        def connected():
+            if "connected to" not in w.ok("systemctl show sentinel-worker -p StatusText"):
+                raise Failed("not connected")
+
+        self.retry(connected, 120)
+        uid = int(w.ok("id -u sentinel-worker"))
+        slice_ = f"/user.slice/user-{uid}.slice"
+        self.show("the worker's slice and its file system are set", True, w.ok(f"cat /sys/fs/cgroup{slice_}/cpu.max /sys/fs/cgroup{slice_}/memory.max; df -h --output=source,size,target /var/lib/sentinel-worker | tail -n 1"))
+        w.ok("cat >watch.py", self.WATCH)
+        first = w.ok("sed -n 's/^sentinel-worker:\\([0-9]*\\):.*/\\1/p' /etc/subuid").strip()
+        worker = self.api.call("GET", "/api/v1/workers?tenant=acme")["pools"][0]["workers"][0]["id"]
+        small = "    resources: {cpu: 1, memory: 1GiB, disk: 3GiB}\n"
+        cache = small + "    cache:\n      - {name: kept, class: downloads, key: kept, paths: [/cache/kept]}\n"
+        service = small + f"    services:\n      web: {{image: {self.args.images}/busybox:1, command: httpd -f -p 8080, ready: nc -z localhost 8080}}\n"
+        burn = "for i in 1 2 3 4; do timeout 20 yes >/dev/null & done; wait; echo burned"
+        fill = "dd if=/dev/urandom of=/cache/kept/$(date +%s) bs=1M count=64 2>/dev/null; echo filled"
+        reach = "wget -q -O /dev/null https://index.crates.io/config.json && echo reached"
+        work = [("a container", "container", "", small, burn), ("a container with the network", "container", self.EGRESS, small, reach),
+                ("services", "container", self.EGRESS, service, "nc -z web 8080 && echo reached the service"), ("a cache", "container", "", cache, fill)]
+        if w.run("test -c /dev/kvm")[0] == 0:
+            work += [("a microVM, with its guest image", "microvm", self.EGRESS, small, burn), ("docker: true", "microvm", self.EGRESS, small + "    docker: true\n", "docker info >/dev/null && echo docker answers"),
+                     ("a cache of a microVM", "microvm", "", cache, fill)]
+        sealed = [(f"{what}, sealed", *rest) for what, *rest in work if "cache" in what]
+        record = []
+        for at, (what, kind, labels, more, command) in enumerate(work + sealed):
+            if at == len(work):
+                self.api.call("POST", "/api/v1/step-up", {"method": "password", "code": PASSWORD})
+                self.api.call("PUT", f"/api/v1/admin/workers/{worker}/exposed", {"exposed": True}, want=(200, 201, 202, 204))
+            w.ok(f"nohup sudo python3 watch.py {uid} {first} >watched 2>&1 </dev/null & until [ -e /tmp/watch ]; do sleep 0.1; done")
+            run = self.wait(self.push(self.pipeline(kind, labels, command).replace("    steps:", more + "    steps:"), what))
+            time.sleep(3)
+            seen = [line.split("\t") for line in w.ok("sudo rm /tmp/watch; sleep 1; cat watched").splitlines()]
+            record += [f"{what}\t{name}\t{group}" for name, group in seen]
+            outside = sorted({f"{name} in {group}" for name, group in seen if not group.startswith(slice_ + "/")})
+            self.show(f"everything of {what} is in the worker's slice", run["state"] == "passed" and not outside and len(seen) > 3,
+                      f"outside: {outside or 'nothing'}; inside: {', '.join(sorted({name for name, _ in seen}))}; {self.ended(run)}")
+        (self.record / "slice").write_text("\n".join(record))
+        self.api.call("PUT", f"/api/v1/admin/workers/{worker}/exposed", {"exposed": False}, want=(200, 201, 202, 204))
+
+        usage = f"awk '$1 == \"usage_usec\" {{print $2}}' /sys/fs/cgroup{slice_}/cpu.stat"
+        run = self.push(self.pipeline("container", "", burn).replace("    steps:", "    resources: {cpu: 3, memory: 1GiB, disk: 2GiB}\n    steps:"), "burns")
+        self.wait(run, ("running",))
+        time.sleep(5)
+        used = int(w.ok(usage))
+        time.sleep(10)
+        cores = (int(w.ok(usage)) - used) / 10e6
+        ended = self.wait(run)
+        self.show("a job that takes all it can stays in the worker's share", 1 < cores < 1.6 and ended["state"] == "passed", f"{cores:.2f} processors of 1.5; {self.ended(ended)}")
+
         host = "df --output=avail -BM / | tail -n 1 | tr -dc 0-9"
         before = int(w.ok(host))
-        # As root of the worker's file system: whatever writes there, the machine's own disk does not notice.
         w.run("sudo dd if=/dev/zero of=/var/lib/sentinel-worker/fill bs=1M 2>&1 | tail -n 1")
         lost = before - int(w.ok(host))
-        full = w.ok("df --output=avail -BM /var/lib/sentinel-worker | tail -n 1; sudo rm /var/lib/sentinel-worker/fill")
+        full = w.ok("df --output=avail -BM /var/lib/sentinel-worker | tail -n 1; sudo rm /var/lib/sentinel-worker/fill").strip()
         ran = self.quick()
-        self.show("a worker whose disk is full takes nothing from the machine", lost < 100 and ran["state"] == "passed", f"worker had {full} left, the machine lost {lost} MiB; {self.ended(ran)}")
+        self.show("a worker whose disk is full takes nothing from the machine", lost < 100 and ran["state"] == "passed", f"the worker had {full} left, the machine lost {lost} MiB; {self.ended(ran)}")
+
+        # The file system is broken, and the machine starts.
+        image = "/var/lib/sentinel-worker.img"
+        w.ok(f"sudo systemctl stop sentinel-worker user@{uid}.service; sudo umount /var/lib/sentinel-worker; sudo dd if={image} of=/var/tmp/head bs=1M count=16 2>&1; "
+             f"sudo dd if=/dev/zero of={image} bs=1M count=16 conv=notrunc 2>&1; sync")
+        below = "sudo find /var/lib/sentinel-worker | sort | sha256sum; sudo du -sm /var/lib/sentinel-worker"
+        bare, boot = w.ok(below), w.boot_id()
+        w.run("sudo systemctl reboot", timeout=30)
+        w.up(boot)
+        w.run("systemctl is-system-running --wait", timeout=300)
+        time.sleep(20)
+        state = w.run("systemctl show sentinel-worker -p ActiveState --value; systemctl --failed --no-legend --plain | awk '{print $1}'; systemctl status --no-pager sentinel-worker | tail -n 4; mountpoint /var/lib/sentinel-worker")[1]
+        self.show("without its file system the worker stays down, and the machine starts", state.startswith(("inactive", "failed")) and "is not a mountpoint" in state and w.ok(below) == bare,
+                  f"{state}; the directory below is as it was; other services: {w.run('systemctl is-active ssh cron')[1]}")
+        w.ok(f"sudo dd if=/var/tmp/head of={image} bs=1M conv=notrunc 2>&1; sudo rm /var/tmp/head; sync")
+        boot = w.boot_id()
+        w.run("sudo systemctl reboot", timeout=30)
+        w.up(boot)
+        self.retry(connected, 120)
+        ran = self.quick()
+        inside = w.ok("cat /proc/$(systemctl show -p MainPID --value sentinel-worker)/cgroup").strip()
+        self.show("with it the worker comes back, with its limits", ran["state"] == "passed" and slice_ in inside and "150000 100000" in w.ok(f"cat /sys/fs/cgroup{slice_}/cpu.max"), f"{inside}; {self.ended(ran)}")
 
     def journal(self):
         """What both machines write by themselves, for a reader to judge."""

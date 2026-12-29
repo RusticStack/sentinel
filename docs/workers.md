@@ -134,13 +134,22 @@ A lower limit never stops running work: the machine gets nothing new until what 
 
 On a machine that also runs other things, jobs share processors, memory and disk with them. Do both of the following: the [limits](#limits-and-priority) on the Workers page decide how many jobs the machine is offered, and the limits here hold whatever a job does.
 
-**Processors and memory.** Everything a job runs, microVMs and image builds included, is in the slice of the worker's account. Give it a part of the machine, here 12 processors and 48 GiB:
+**Processors and memory.** Give the worker's account a part of the machine, here 12 processors and 48 GiB, and put the worker's service into it. Then everything is inside, jobs with their services and microVMs as well as what the worker does itself: pulling images, building guests, Git and caches. The service then also refuses to start without the file system of the second part, so do both.
 
 ```sh
-sudo systemctl set-property user-$(id -u sentinel-worker).slice CPUQuota=1200% MemoryMax=48G MemorySwapMax=0
+slice=user-$(id -u sentinel-worker).slice
+sudo systemctl set-property $slice CPUQuota=1200% MemoryMax=48G MemorySwapMax=0
+sudo mkdir /etc/systemd/system/sentinel-worker.service.d
+sudo tee /etc/systemd/system/sentinel-worker.service.d/beside.conf <<END
+[Unit]
+RequiresMountsFor=/var/lib/sentinel-worker
+AssertPathIsMountPoint=/var/lib/sentinel-worker
+[Service]
+Slice=$slice
+END
 ```
 
-It takes effect at once and lasts. Set the limits of the worker on the page below that, for example 12 cores and 40 GiB, so that a job meets its own limit first.
+It lasts, over restarts and upgrades, and holds from the start of the worker at the end of the next block. Set the limits of the worker on the page below that, for example 12 cores and 40 GiB, so that a job meets its own limit first.
 
 **Disk.** The worker leaves only 2 GiB free, and jobs and caches together can fill the rest. A file system of its own, here of 200 GiB, is a border nothing crosses. Make it when no job runs:
 
@@ -160,7 +169,7 @@ sudo mount /var/lib/sentinel-worker
 sudo systemctl start sentinel-worker
 ```
 
-Without the file system the service does not start, so jobs never fall back to the machine's own disk. Before you uninstall the worker, take both away:
+If the file system cannot be mounted one day, the machine starts without it and the worker does not: `systemctl status sentinel-worker` says `Dependency failed` or `Assertion failed`. Jobs never fall back to the machine's own disk. Before you uninstall the worker, take both away:
 
 ```sh
 uid=$(id -u sentinel-worker)
@@ -168,6 +177,7 @@ sudo systemctl stop sentinel-worker user@$uid.service
 sudo umount /var/lib/sentinel-worker
 sudo sed -i '\|^/var/lib/sentinel-worker.img |d' /etc/fstab
 sudo rm /var/lib/sentinel-worker.img
+sudo rm -r /etc/systemd/system/sentinel-worker.service.d
 sudo systemctl revert user-$uid.slice
 sudo systemctl daemon-reload
 ```
