@@ -288,6 +288,23 @@ build:
     - {id: build, run: "mvn verify -Dtarget=${{ matrix.target }}"}
 ```
 
+`exclude` takes combinations away and `include` adds some:
+
+```yaml
+  matrix:
+    jdk: ["17", "21", "25"]
+    target: [x86_64, aarch64]
+    exclude:
+      - {jdk: "17", target: aarch64}   # this one
+      - {jdk: "25"}                    # every one with 25
+    include:
+      - {jdk: "26", target: x86_64}    # one more
+```
+
+- An `exclude` entry names one or more axes. One that matches nothing is an error, and `17` does not match `"17"`.
+- An `include` entry is always one more combination and states every axis. Unlike on GitHub it never adds a value to an existing combination. For such a value, leave the axes out and write every combination under `include`.
+- The 32 count what is left. Before `exclude`, the axes may make at most 256.
+
 Every combination is a job of its own with its own check, such as `build (17, x86_64)`. They count towards the 64 jobs of a pipeline.
 
 `matrix.NAME` works in `image`, `env`, `run`, `if` and a cache `key`, and is an error anywhere else. `needs: [build]` waits for all combinations. `needs.build.result` and `handoff` from `build` are errors, because they would mean several jobs.
