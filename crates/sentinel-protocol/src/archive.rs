@@ -190,6 +190,42 @@ pub fn unpack_layer(stream: impl Read, root: &Path) -> io::Result<()> {
     unpack_as(stream, root, true)
 }
 
+/// An entry that could not be put in place. The error under it can hold the entry's name, which is the job's; what is
+/// said here does not.
+#[derive(Debug)]
+pub struct Refused {
+    /// What it was, for example "a hard link".
+    pub entry: &'static str,
+    source: io::Error,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.entry, self.source)
+    }
+}
+
+impl std::error::Error for Refused {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+fn refused(entry: &'static str) -> impl FnOnce(io::Error) -> io::Error {
+    move |source| io::Error::new(source.kind(), Refused { entry, source })
+}
+
+fn entry_kind(kind: tar::EntryType) -> &'static str {
+    match kind {
+        tar::EntryType::Symlink => "a symbolic link",
+        tar::EntryType::Link => "a hard link",
+        tar::EntryType::GNUSparse => "a sparse file",
+        tar::EntryType::Directory => "a directory",
+        tar::EntryType::Fifo | tar::EntryType::Char | tar::EntryType::Block => "a special file",
+        _ => "a file",
+    }
+}
+
 fn unpack_as(stream: impl Read, root: &Path, layer: bool) -> io::Result<()> {
     fs::create_dir_all(root)?;
     let root = &root.canonicalize()?;
@@ -224,12 +260,17 @@ fn unpack_as(stream: impl Read, root: &Path, layer: bool) -> io::Result<()> {
             kind,
             tar::EntryType::Fifo | tar::EntryType::Char | tar::EntryType::Block
         ) {
-            special(root, &path, layer && kind == tar::EntryType::Char)?;
+            special(root, &path, layer && kind == tar::EntryType::Char)
+                .map_err(refused(entry_kind(kind)))?;
         } else if !kind.is_dir() {
             // A link shares the time its file came with.
-            if entry.unpack_in(root)? && kind != tar::EntryType::Link {
-                set_times(&path, time)?;
-            }
+            entry
+                .unpack_in(root)
+                .and_then(|there| match there && kind != tar::EntryType::Link {
+                    true => set_times(&path, time),
+                    false => Ok(()),
+                })
+                .map_err(refused(entry_kind(kind)))?;
         } else if directories.len() < MAX_STREAM_DIRS {
             directories.push((path, time, layer && hides, entry));
         } else {
@@ -239,12 +280,19 @@ fn unpack_as(stream: impl Read, root: &Path, layer: bool) -> io::Result<()> {
     // Children first: writing into a directory renews its time, and its mode may forbid it.
     directories.sort_by(|a, b| b.0.cmp(&a.0));
     for (path, time, hides, mut entry) in directories {
-        if entry.unpack_in(root)? {
-            if hides {
-                hide_below(&path)?;
-            }
-            set_times(&path, time)?;
-        }
+        entry
+            .unpack_in(root)
+            .and_then(|there| {
+                if there && hides {
+                    hide_below(&path)?;
+                }
+                if there {
+                    set_times(&path, time)
+                } else {
+                    Ok(())
+                }
+            })
+            .map_err(refused(entry_kind(tar::EntryType::Directory)))?;
     }
     Ok(())
 }

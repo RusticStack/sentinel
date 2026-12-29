@@ -63,7 +63,7 @@ pub enum Notice {
         retry: Duration,
     },
     MirrorsUnavailable(String),
-    /// The machine gives microVMs other memory bounds than this worker set. Said once.
+    /// The machine gives jobs other memory bounds than this worker set. Said once.
     OtherBounds(String),
     /// Podman's whole error, mirrors and proxies included. What the job is told leaves those out.
     PullFailed(String),

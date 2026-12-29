@@ -142,6 +142,19 @@ pub enum PublishError {
     Io(std::io::Error),
 }
 
+impl PublishError {
+    /// For the job's record.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::TimedOut => "too_slow",
+            Self::TooLarge => "too_large",
+            Self::TooManyFiles | Self::FileListTooLarge => "too_many_files",
+            Self::NoSpace => "no_space",
+            Self::TrustMismatch | Self::Lock(_) | Self::Io(_) => "failed",
+        }
+    }
+}
+
 impl std::fmt::Display for PublishError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
