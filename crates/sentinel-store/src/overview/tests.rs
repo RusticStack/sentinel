@@ -772,12 +772,23 @@ fn a_branch_stands_as_its_newest_judged_commit_and_no_pull_request_counts() {
     w.finished(&made(70, &b, None), 100, 16);
     assert_eq!(row(&w).state, passed);
 
+    // The same pipeline cleans up after a deleted branch, from the commit whose push failed.
+    w.finished(&made(80, &b, None), 100, 21);
+    assert_eq!(row(&w).state, failed);
+    let cleanup = Made {
+        trigger: "delete",
+        ..made(90, &b, None)
+    };
+    w.finished(&cleanup, 100, 16);
+    assert_eq!(row(&w).state, failed, "a deletion is no verdict");
+
     // While nobody has named the branch the results are those of every run.
     w.conn
         .execute("UPDATE repos SET default_branch = NULL", [])
         .unwrap();
     assert_eq!(row(&w).branch, None);
-    assert_eq!(row(&w).results.len(), 9 - 1);
+    assert_eq!(row(&w).state, failed);
+    assert_eq!(row(&w).results.len(), 10 - 1);
 }
 
 #[test]

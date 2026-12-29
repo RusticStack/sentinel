@@ -288,6 +288,16 @@ fn a_check_of_another_app_is_read_from_its_event() {
         hostile.url.unwrap().starts_with("https://github.com/"),
         "GitHub's own page instead"
     );
+    event["check_run"]["details_url"] = "https://github.com@example.com/runs/1".into();
+    assert!(
+        parse(&event)
+            .unwrap()
+            .unwrap()
+            .url
+            .unwrap()
+            .starts_with("https://github.com/"),
+        "an address that looks like another"
+    );
     event["check_run"]["html_url"] = "http://example.com/".into();
     assert_eq!(parse(&event).unwrap().unwrap().url, None);
     // Without an end it is not one, whatever else it says.
