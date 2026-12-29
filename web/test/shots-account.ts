@@ -76,6 +76,7 @@ export function accountShots(fake: Fake): Record<string, Shot> {
     invitation: { path: `/invitations/accept#token=${INVITATION}` },
     "invitation-joined": { path: `/invitations/accept#token=${INVITATION}`, then: (page) => press(page, "Accept the invitation") },
     "invitation-unusable": { path: `/invitations/accept#token=${INVITATION}`, before: account({ invitation: null }), then: (page) => press(page, "Accept the invitation") },
+    "invitation-platform": { path: `/invitations/accept#token=${INVITATION}`, before: account({ invitation: "platform_administrator" }), then: (page) => press(page, "Accept the invitation") },
     "setup-1-token": { path: "/setup", signedOut: true, before: open(false), then: (page) => press(page, "Next") },
     "setup-2-administrator": { path: "/setup", signedOut: true, whole: true, before: open(false), then: wizard(2) },
     "setup-3-accounts": { path: "/setup", signedOut: true, whole: true, before: open(false), then: wizard(3) },

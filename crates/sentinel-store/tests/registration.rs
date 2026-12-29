@@ -980,7 +980,10 @@ fn a_host_local_invitation_is_not_a_way_for_a_platform_administrator_to_join_a_t
     let outcome =
         registration::accept_invitation(&f.store, f.root, None, &invitation.secret, None, at(20))
             .unwrap();
-    assert_eq!(outcome, registration::Accepted::Unusable);
+    assert_eq!(
+        outcome,
+        registration::Accepted::NotForPlatformAdmins(f.tenant)
+    );
     assert_eq!(memberships_of(&f, f.root), 0);
     assert!(
         !f.events().contains(&Event::InvitationRedeemed),
