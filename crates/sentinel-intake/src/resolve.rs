@@ -799,8 +799,9 @@ impl Resolver {
                 EventKind::Push => {
                     let (tenant, repo) = (binding.tenant, binding.repo);
                     let (branch, name) = (plan.policy_ref.clone(), spec.pipeline.name.clone());
+                    let file = &binding.metadata.binding.pipeline_path;
                     let good = self.store.read(move |c| {
-                        runs::last_good_commit(c, tenant, repo, &branch, name.as_deref())
+                        runs::last_good_commit(c, tenant, repo, &branch, name.as_deref(), file)
                     })?;
                     if good.is_none() {
                         continue;

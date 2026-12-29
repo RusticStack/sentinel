@@ -197,13 +197,15 @@ pub(crate) fn left_out(conn: &Connection, tenant: TenantId, run: RunId) -> Resul
 
 /// The commit of the newest run of this pipeline for a push to `branch` in which nothing failed. Such a run left out only
 /// jobs that nothing concerned since the one before it, so every job was fine at this commit or at one that is the same to
-/// it. `None` when the last [`GOOD_WITHIN`] pushes have none.
+/// it. The run of another `file` had other jobs and says nothing about these. `None` when the last [`GOOD_WITHIN`]
+/// pushes have none.
 pub fn last_good_commit(
     conn: &Connection,
     tenant: TenantId,
     repo: RepoId,
     branch: &str,
     pipeline: Option<&str>,
+    file: &str,
 ) -> Result<Option<String>> {
     Ok(conn
         .prepare_cached(LAST_GOOD_SQL)?
@@ -213,6 +215,7 @@ pub fn last_good_commit(
                 repo.as_bytes(),
                 branch,
                 pipeline,
+                file,
                 GOOD_WITHIN
             ],
             |r| r.get(0),
@@ -228,8 +231,8 @@ const LAST_GOOD_SQL: &str = "SELECT source_sha FROM (
         FROM run_provenance p INDEXED BY provenance_by_branch CROSS JOIN runs r ON r.id = p.run_id
         WHERE p.tenant_id = ?1 AND p.repo_id = ?2 AND p.ref_name = ?3
           AND p.trigger NOT IN ('pull_request', 'merge_group')
-          AND p.trigger = 'push' AND r.pipeline IS ?4
-        ORDER BY p.created_ms DESC LIMIT ?5)
+          AND p.trigger = 'push' AND r.pipeline IS ?4 AND p.pipeline_path = ?5
+        ORDER BY p.created_ms DESC LIMIT ?6)
     WHERE state IN (16, 17) ORDER BY created_ms DESC LIMIT 1";
 
 /// Spelled as `workers.arch` is, because placement compares the two as text.
@@ -759,7 +762,14 @@ mod tests {
             .prepare(&format!("EXPLAIN QUERY PLAN {LAST_GOOD_SQL}"))
             .unwrap()
             .query_map(
-                params![id, id, "refs/heads/main", None::<&str>, GOOD_WITHIN],
+                params![
+                    id,
+                    id,
+                    "refs/heads/main",
+                    None::<&str>,
+                    "ci.yml",
+                    GOOD_WITHIN
+                ],
                 |r| r.get(3),
             )
             .unwrap()

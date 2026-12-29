@@ -2341,6 +2341,33 @@ fn a_push_leaves_out_what_did_not_change_since_the_last_good_run() {
     assert_eq!(left_out(&f.jobs_of(unknown)), [""; 0]);
 }
 
+/// An administrator can choose another file, and no commit changes with that.
+#[test]
+fn a_good_run_of_another_pipeline_file_leaves_nothing_out() {
+    prerequisites();
+    let f = fixture();
+    let git = Repo {
+        git: f.dir.path().join("repo"),
+    };
+    let text = filtered("[push]");
+    let base = git.commit("p1", &[(".sentinel.yml", &text), ("ci.yml", &text)]);
+    let first = f.push(&f.resolver, "p1", &f.commits[4], &base);
+    f.end(first, 16);
+    f.store
+        .writer()
+        .write(move |tx| {
+            tx.execute_batch(
+                "DROP TRIGGER provenance_immutable;
+                 UPDATE run_provenance SET pipeline_path = 'ci.yml'",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let next = git.commit("p2", &[("README", "1")]);
+    let run = f.push(&f.resolver, "p2", &base, &next);
+    assert_eq!(left_out(&f.jobs_of(run)), [""; 0]);
+}
+
 #[test]
 fn a_rerun_keeps_the_decision_and_a_person_can_overrule_it() {
     prerequisites();
