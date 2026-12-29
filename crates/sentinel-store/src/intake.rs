@@ -1042,8 +1042,15 @@ pub fn validate(conn: &Connection, delivery: &Delivery) -> Result<Resolution> {
     let (Some(ref_name), Some(new_sha)) = (&delivery.ref_name, &delivery.new_sha) else {
         return Ok(Resolution::Ignored("no_ref"));
     };
+    // Whether a pipeline wants to hear of a deletion stands on the default branch, which only the resolver reads.
     if sentinel_protocol::intake::is_zero_sha(new_sha) {
-        return Ok(Resolution::Ignored("ref_deleted"));
+        return Ok(
+            if delivery.event != "merge_group" && metadata.binding.allows(ref_name) {
+                Resolution::Ready
+            } else {
+                Resolution::Ignored("ref_deleted")
+            },
+        );
     }
     // A merge group's ref is GitHub's own queue branch, which names the group and
     // the base commit it was built on; no binding can list it, so the base branch it

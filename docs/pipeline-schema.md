@@ -21,7 +21,7 @@ jobs:
 
 ```yaml
 schema: 1                       # required
-on: [push, pull_request, merge_group, tag, manual, schedule]   # required; one or more
+on: [push, pull_request, merge_group, tag, delete, manual, schedule]   # required; one or more
 concurrency:
   group: "${{ repo.id }}:${{ event.key }}"
   cancel_in_progress: true
@@ -111,11 +111,16 @@ on:
   tag: {tags: ["v*"]}
   pull_request: {branches: [main]}     # the base branch
   merge_group: {branches: [main]}      # the base branch
+  delete: {branches: ["feature/*"]}    # the deleted branch; `tags` for tags, without both every one
   manual: true                         # a person or the API starts it
   schedule: true                       # a schedule may start it
 ```
 
 `*` matches within one part of a name, `**` across parts: `release/*` does not match `release/1.0/x`, `release/**` does. A filter has at most 32 patterns; leave the key out to take every ref.
+
+`delete` runs after a branch or tag was deleted, for example to take down its preview. The file on the default branch decides, and its newest commit is built ([deletions](intake.md#deletions)).
+
+There is no counterpart to GitHub's `workflow_run`: a job that has to wait for others names them in `needs`, in the same pipeline.
 
 When a schedule fires is set for the repository, not in the file ([schedules](schedules.md)). If GitHub's merge queue requires the check, declare `merge_group` beside `pull_request` ([merge groups](intake.md#merge-groups)).
 
@@ -241,18 +246,19 @@ jobs:
 
 | Value | Meaning |
 |---|---|
-| `event.name` | `push`, `tag`, `pull_request`, `merge_group`, `manual` or `schedule` |
+| `event.name` | `push`, `tag`, `pull_request`, `merge_group`, `delete`, `manual` or `schedule` |
 | `event.sha` | The commit that is built; for a pull request, its merge into the base branch |
 | `event.ref` | The full ref: `refs/heads/main`, `refs/tags/v1`, `refs/pull/7/merge` |
-| `event.branch` | The branch whose own commit is built (`main`): a push, a manual run or a schedule, else `null` |
+| `event.branch` | The branch whose own commit is built (`main`): a push, a manual run, a schedule or a deletion (the default branch), else `null` |
 | `event.tag` | The tag that is built (`v1`), else `null` |
 | `event.base_ref` | The base branch of a pull request or merge group (`main`), else `null` |
 | `event.head_ref` | The branch a pull request wants to merge, else `null` |
 | `event.pr_number` | The number of the pull request, else `null` |
 | `event.base_sha` | The commit of the base branch that GitHub named for a pull request or merge group, else `null` |
-| `event.previous_sha` | The commit the pushed branch had before; `null` for a new branch and for every other event |
+| `event.previous_sha` | The commit the pushed branch had before, or the deleted branch or tag at its end; `null` for a new branch and for every other event |
+| `event.deleted_ref` | The full ref that was deleted (`refs/heads/feature/a`), else `null` |
 | `event.actor` | The display name of the account that started a manual run, else `null`. Accounts choose it themselves: show it, do not decide by it |
-| `event.key` | A short name for the event's stream: the branch, the tag, `pr-7`, `manual` |
+| `event.key` | A short name for the event's stream: the branch, the tag, `pr-7`, `manual`; after a deletion the name that is gone |
 | `repo.id`, `repo.name`, `run.id`, `job.id`, `job.name` | |
 | `needs.JOB.result` | How a job in `needs` ended |
 | `inputs.NAME`, `matrix.NAME` | See [inputs](#inputs) and [matrices](#matrices) |
