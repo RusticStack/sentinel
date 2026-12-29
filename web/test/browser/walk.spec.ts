@@ -222,6 +222,32 @@ test("a list longer than a page goes on, and the search finds what is not shown"
   await expect(page.getByText("1 with “old-151” in the name")).toBeVisible();
 });
 
+test("rows that are not drawn yet are found, reached with the keyboard, and stand where they stood", async ({ page, fake }) => {
+  await fake("ninety", { more: 151 });
+  await page.goto("/repositories?show=241");
+  const last = page.getByRole("link", { name: /old-151/ });
+  await expect(last).toBeAttached();
+  const height = () => page.evaluate(() => document.documentElement.scrollHeight);
+  const before = await height();
+  // As the browser's own search does it.
+  expect(await page.evaluate(() => (window as unknown as { find: (text: string) => boolean }).find("old-77"))).toBe(true);
+  await expect(page.getByRole("link", { name: /old-77\b/ })).toBeInViewport();
+  await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+  await expect(last).toBeInViewport();
+  expect(await height(), "a row is as high before it is drawn").toBe(before);
+  await page.evaluate(() => scrollTo(0, 0));
+  await page.getByRole("link", { name: /old-90\b/ }).focus();
+  await expect(page.getByRole("link", { name: /old-90\b/ })).toBeInViewport();
+  await page.keyboard.press("Tab");
+  await expect(page.locator(":focus")).toBeInViewport();
+  const from = await page.evaluate(() => scrollY);
+  expect(from).toBeGreaterThan(1000);
+  await page.locator(":focus").press("Enter");
+  await expect(page).toHaveURL(/\/repositories\/repo_/);
+  await page.goBack();
+  await expect.poll(() => page.evaluate(() => scrollY)).toBe(from);
+});
+
 test("a coworker learns of one organization only", async ({ page, fake }) => {
   await fake("ninety", { as: "reader" });
   for (const path of ["/", "/repositories", "/runs", "/queue", "/workers", "/organizations/northwind"]) {

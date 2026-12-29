@@ -597,6 +597,11 @@ export interface Unstarted {
   next_attempt_ms: number | null;
 }
 
+/** With `brief=true`: without what a list of names does not draw. */
+export interface RepositoriesBrief extends Omit<RepositoriesSummary, "repositories"> {
+  repositories: Omit<RepositorySummary, "results" | "days" | "change_ms" | "unstarted">[];
+}
+
 export interface RepositoriesSummary {
   /** The newest run first; asked for by standing, what fails before the others. */
   repositories: RepositorySummary[];

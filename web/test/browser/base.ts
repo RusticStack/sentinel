@@ -8,6 +8,9 @@ export interface Fake {
   (what: string, body?: object): Promise<any>;
 }
 
+/** Keys do something once the page's script runs, which is after the page is drawn. */
+export const listening = (page: Page) => page.waitForFunction(() => Object.keys(document.querySelector('[aria-keyshortcuts="["]') ?? {}).some((key) => key.startsWith("__react")));
+
 interface Fixtures {
   fake: Fake;
   /** Whether the browser starts with a session. */

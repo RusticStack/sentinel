@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import type { ReactNode } from "react";
 import type { Organization, OrganizationAudit, RunnerMode, Secrets, Storage } from "@/api/administration";
 import type { Loaded } from "@/api/loaded";
-import type { RepositoriesSummary } from "@/api/types";
+import type { RepositoriesBrief } from "@/api/types";
 import { WithRail } from "@/components/page/layouts";
 import { Fact, Facts, Section } from "@/components/page/section";
 import { Ago } from "@/components/time/elapsed";
@@ -89,7 +89,7 @@ const Warn = ({ children }: { children: ReactNode }) => <span className="text-wa
 const said = <T,>(of: Loaded<T>, say: (value: T) => Awaited<ReactNode>) => (of.ok ? say(of.value) : of.error.status === 403 ? "You may not see this." : "Could not be read.");
 
 async function Repositories({ slug }: { slug: string }) {
-  const [summary, sync] = await Promise.all([read<RepositoriesSummary>(`/api/v1/repositories/summary?limit=1&order=standing&tenant=${encodeURIComponent(slug)}`), syncOf(slug)]);
+  const [summary, sync] = await Promise.all([read<RepositoriesBrief>(`/api/v1/repositories/summary?brief=true&limit=1&order=standing&tenant=${encodeURIComponent(slug)}`), syncOf(slug)]);
   const late = sync ? [...sync.of.values()].filter((each) => reported(each, sync.now).late).length : 0;
   return said(summary, ({ total, standing }) => {
     const failing = standing?.failing ?? 0;

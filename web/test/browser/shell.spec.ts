@@ -1,10 +1,7 @@
 import AxeBuilder from "@axe-core/playwright";
 import { FAILED, jobId, runId } from "../fake/data.ts";
-import { expect, test } from "./base.ts";
+import { expect, listening, test } from "./base.ts";
 
-type Page = import("@playwright/test").Page;
-/** The keys are listened to once the page's script runs. */
-const listening = (page: Page) => page.waitForFunction(() => Object.keys(document.querySelector('[aria-keyshortcuts="["]') ?? {}).some((key) => key.startsWith("__react")));
 
 test("the sidebar leads to the runs of a repository, and counts only what somebody has to do", async ({ page }) => {
   await page.goto("/runs");
@@ -24,6 +21,20 @@ test("the frame stands although the sidebar's reads fail", async ({ page, fake }
   await page.goto("/runs");
   await expect(page.locator("main li[data-run]").first()).toBeVisible();
   await expect(page.getByRole("list", { name: "Repositories" }).getByRole("link")).toHaveText(["All repositories"]);
+});
+
+test("the page is drawn before its script runs", async ({ page }) => {
+  await page.clock.install();
+  await page.clock.pauseAt(Date.now() + 60_000);
+  await page.goto("/runs");
+  await expect(page.locator("main li[data-run]").first()).toBeVisible();
+  // No frame begins and no timer ends here until the clock goes on, and React needs neither to start.
+  await page.waitForLoadState("load");
+  const started = () => page.evaluate(() => Object.keys(document.querySelector('[aria-keyshortcuts="["]') ?? {}).some((key) => key.startsWith("__react")));
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  expect(await started()).toBe(false);
+  await page.clock.resume();
+  await listening(page);
 });
 
 test("what a press opens for the first time waits for its script and for nothing else", async ({ page }) => {
