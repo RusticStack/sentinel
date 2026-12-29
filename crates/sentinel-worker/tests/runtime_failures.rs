@@ -352,7 +352,7 @@ fn a_worker_whose_recovery_failed_takes_no_work_until_a_retry_succeeds() {
     let _turn = INFO.lock().unwrap_or_else(|p| p.into_inner());
     let dir = shim();
     let info = dir.join("info");
-    fs::write(&info, "true v2 crun cgroupfs 5.1.0").unwrap();
+    fs::write(&info, "true v2 crun systemd 5.1.0").unwrap();
     let root = tempfile::tempdir().unwrap();
     let (worker, orphan) = (WorkerId::new(), AttemptId::new());
     recovery::mark(root.path(), orphan, Fence(4)).unwrap();
@@ -386,6 +386,34 @@ fn a_worker_whose_recovery_failed_takes_no_work_until_a_retry_succeeds() {
         matches!(notice, Notice::Ready { recovered, .. } if recovered.leftovers == [(orphan, Fence(4))])
     }) {
         assert!(Instant::now() < deadline, "{:?}", notices.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = fs::remove_file(&info);
+}
+
+/// At the start of a machine the worker can be there before the user session of its account.
+#[test]
+fn a_worker_without_a_user_session_takes_work_once_it_is_there() {
+    let _turn = INFO.lock().unwrap_or_else(|p| p.into_inner());
+    let info = shim().join("info");
+    fs::write(&info, "true v2 runc cgroupfs 4.9.3").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&notices);
+    let executor = Executor::start(
+        root.path().to_path_buf(),
+        WorkerId::new(),
+        move |notice| seen.lock().unwrap().push(notice),
+        false,
+    )
+    .unwrap();
+    assert!(!LinkExecutor::ready(&executor));
+    assert_matches!(&notices.lock().unwrap()[..], [Notice::NotReady { error, .. }] if error.contains("no systemd user session"), "{:?}", notices.lock().unwrap());
+
+    fs::write(&info, "true v2 runc systemd 4.9.3").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !LinkExecutor::ready(&executor) {
+        assert!(Instant::now() < deadline, "the worker never became ready");
         std::thread::sleep(Duration::from_millis(20));
     }
     let _ = fs::remove_file(&info);
@@ -427,10 +455,12 @@ fn a_runtime_that_is_not_rootless_on_cgroup_v2_is_refused_with_the_reason() {
             .contains("cgroup v1 is not supported"),
         "{cgroup_refused}"
     );
-    let probed = probe_with(Some("true v2 crun cgroupfs 5.1.0")).unwrap();
+    let unheld = probe_with(Some("true v2 crun cgroupfs 5.1.0")).unwrap_err();
+    assert!(unheld.contains("enable-linger"), "{unheld}");
+    let probed = probe_with(Some("true v2 runc systemd 5.1.0")).unwrap();
     assert_eq!(probed.version, "5.1.0");
-    assert_eq!(probed.oci_runtime, "crun");
-    assert_eq!(probed.cgroup_manager, "cgroupfs");
+    assert_eq!(probed.oci_runtime, "runc");
+    assert_eq!(probed.cgroup_manager, "systemd");
     assert_eq!(probed.cgroup_version, "v2");
 }
 

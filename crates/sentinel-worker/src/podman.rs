@@ -567,6 +567,15 @@ pub fn probe() -> Result<Runtime> {
             "cgroup {cgroups} is not supported; cgroup v2 is required for enforced limits"
         )));
     }
+    // Every container is then beside the worker's own processes and those of other jobs, one of a pod too: nothing holds a
+    // job to its limits with its services, and nothing ends it when Podman does not.
+    if manager != "systemd" {
+        return Err(Error::Runtime(
+            "this account has no systemd user session, which Podman needs to hold jobs to their limits; let it have one with \
+             `loginctl enable-linger` and a D-Bus user session. The worker tries again by itself"
+                .into(),
+        ));
+    }
     Ok(Runtime {
         version: version.to_owned(),
         oci_runtime: oci.to_owned(),
@@ -2191,7 +2200,7 @@ fn kill_all(cgroup: &Path) -> bool {
 }
 
 /// What takes memory for a job, its services included: their processes with all that is mounted for them alone, and the
-/// `/dev/shm` they share, which Podman mounts beside them.
+/// `/dev/shm` of each, which Podman mounts beside them.
 #[derive(Clone, Debug)]
 pub struct Footprint {
     /// Of the pod when the job has one.
@@ -2211,14 +2220,16 @@ impl Footprint {
                 .filter(|pod| pod.to_str().is_some_and(|path| path.contains("pod_")))?,
             false => cgroup,
         };
-        Some(Footprint {
+        let footprint = Footprint {
             cgroup: cgroup.to_owned(),
             ids: Arc::new(Mutex::new(BTreeSet::from([own]))),
-        })
+        };
+        footprint.ids();
+        Some(footprint)
     }
 
     /// The containers known so far. A service can start after the job's container, and its cgroup goes with it.
-    fn ids(&self) -> BTreeSet<String> {
+    pub(crate) fn ids(&self) -> BTreeSet<String> {
         let mut ids = self.ids.lock().unwrap_or_else(|p| p.into_inner());
         if let Ok(entries) = std::fs::read_dir(&self.cgroup) {
             ids.extend(
@@ -2493,7 +2504,7 @@ mod tests {
         assert_eq!(alone.ids(), BTreeSet::from([own.clone()]));
         let whole = Footprint::of(&container, true).unwrap();
         assert_eq!(whole.cgroup, pod);
-        whole.clone().ids();
+        // Podman may remove the cgroup and fail with the rest.
         std::fs::remove_dir_all(&pod).unwrap();
         assert_eq!(whole.ids(), BTreeSet::from([own, net]));
         assert!(Footprint::of(dir.path(), true).is_none());

@@ -405,7 +405,10 @@ fn a_container_that_could_not_be_removed_goes_with_the_next_start() {
     eventually("the removal failed", Duration::from_secs(120), || {
         probe.noticed("CleanupFailed")
     });
-    assert_eq!(live.job(jobs[0]).state, JobState::Terminal(Outcome::Passed));
+    // The worker says so without waiting until the controller has its verdict.
+    eventually("the job ended", Duration::from_secs(30), || {
+        live.job(jobs[0]).state == JobState::Terminal(Outcome::Passed)
+    });
     live.leave();
     drop(probe);
     assert_eq!(podman::owned(live.worker).unwrap().len(), 1);

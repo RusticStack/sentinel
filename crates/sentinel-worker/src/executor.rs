@@ -119,6 +119,8 @@ pub enum Notice {
         what: &'static str,
         error: String,
     },
+    /// Where the processes of an attempt's container are is not known, so only Podman can end it.
+    ContainerUnseen(AttemptId),
     /// The sandbox of an attempt could not be removed for [`STUCK_AFTER`].
     SandboxStuck {
         attempt: AttemptId,
@@ -2425,7 +2427,10 @@ impl Report for Inner {
             spent
         });
     }
-    fn runs_in(&self, attempt: AttemptId, footprint: podman::Footprint) {
+    fn runs_in(&self, attempt: AttemptId, footprint: Option<podman::Footprint>) {
+        let Some(footprint) = footprint else {
+            return (self.notify)(Notice::ContainerUnseen(attempt));
+        };
         if let Some(live) = self.state().live.get_mut(&attempt) {
             live.footprint = Some(footprint);
             if live.overdue {

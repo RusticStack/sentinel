@@ -575,8 +575,8 @@ pub trait Report: Send + Sync {
             self.cleanup_failed(attempt, "sandbox", &error.to_string());
         }
     }
-    /// The attempt's container has started.
-    fn runs_in(&self, _attempt: AttemptId, _footprint: podman::Footprint) {}
+    /// The attempt's container has started. Without a footprint only Podman can end it and say that it is gone.
+    fn runs_in(&self, _attempt: AttemptId, _footprint: Option<podman::Footprint>) {}
     /// The storage guard did not see all of the attempt's storage: part of it was unreadable, or a sample ran
     /// out of its time budget. The figures it acted on were lower bounds.
     fn storage_unmeasured(&self, _attempt: AttemptId, _unreadable: bool, _timed_out: bool) {}
@@ -1419,8 +1419,8 @@ fn prepare(
                 Sandbox::Vm(Box::new(vm))
             }
         };
-        if let Some(footprint) = sandbox.footprint() {
-            report.runs_in(job.attempt, footprint.clone());
+        if matches!(sandbox, Sandbox::Container(_)) {
+            report.runs_in(job.attempt, sandbox.footprint().cloned());
         }
         summary.container_start_ns = ns(started);
         Ok(Some(Started {
@@ -2921,6 +2921,10 @@ fn remove_services(
     mut services: Services,
     sandbox: Option<&Sandbox>,
 ) {
+    // Its cgroup may be gone before a removal fails, and with it the names of services that started last.
+    if let Some(footprint) = sandbox.and_then(Sandbox::footprint) {
+        footprint.ids();
+    }
     report.remove(
         attempt,
         Stuck::new(store.clone(), true),
