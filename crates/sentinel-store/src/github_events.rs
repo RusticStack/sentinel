@@ -259,7 +259,7 @@ fn rerequest(
         Err(e) => return Err(e),
     }
     let mut stmt = tx.prepare_cached(RERUN_CANDIDATES_SQL)?;
-    let ids = stmt
+    let mut ids = stmt
         .query_map(
             params![
                 repo.as_bytes(),
@@ -276,6 +276,12 @@ fn rerequest(
     }
     if ids.is_empty() {
         return Ok("unknown_check".into());
+    }
+    // The check may show the verdict of another run: that is the one to run again.
+    if let Some((check, _)) = check
+        && let Some(run) = checks::decided_by(tx, repo, head, *check)?
+    {
+        ids = vec![*run.as_bytes()];
     }
     let mut reran = false;
     let mut forbidden = false;

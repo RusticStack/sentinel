@@ -143,6 +143,20 @@ fn spec(remote: &str) -> RunSpec {
 }
 
 fn create_run(f: &mut Fixture, repo: RepoId, event: bool) -> (RunId, Vec<JobId>) {
+    create_run_for(f, repo, event.then_some(None))
+}
+
+/// `about`: a pull request with its number, or the push of the branch. Every run is about the same commit, and each came
+/// after the one before.
+fn create_run_for(
+    f: &mut Fixture,
+    repo: RepoId,
+    about: Option<Option<u64>>,
+) -> (RunId, Vec<JobId>) {
+    let before: i64 = f
+        .conn
+        .query_row("SELECT count(*) FROM runs", [], |r| r.get(0))
+        .unwrap();
     let run = RunId::new();
     let remote = sources::metadata_trusted(&f.conn, repo)
         .unwrap()
@@ -151,29 +165,29 @@ fn create_run(f: &mut Fixture, repo: RepoId, event: bool) -> (RunId, Vec<JobId>)
     let spec = spec(&remote);
     let tx = f.conn.transaction().unwrap();
     let jobs = runs::create_run(&tx, f.tenant, repo, run, &spec, NOW).unwrap();
-    if event {
+    if let Some(pull) = about {
         provenance::insert(
             &tx,
             &Provenance {
                 tenant: f.tenant,
                 repo,
-                trigger: "push".into(),
+                trigger: pull.map_or("push", |_| "pull_request").into(),
                 delivery: None,
                 provider: None,
                 ref_name: Some(REF.into()),
                 old_sha: Some(SHA_A.into()),
                 new_sha: Some(SHA_B.into()),
-                head_sha: None,
-                base_sha: None,
-                merge_sha: None,
+                head_sha: pull.map(|_| SHA_B.into()),
+                base_sha: pull.map(|_| SHA_A.into()),
+                merge_sha: pull.map(|_| "c".repeat(40)),
                 pipeline_sha: SHA_B.into(),
                 pipeline_path: Some(".sentinel.yml".into()),
                 pipeline_digest: spec.pipeline.digest.to_le_bytes(),
-                pr_number: None,
+                pr_number: pull,
                 group_ref: None,
             },
             run,
-            NOW,
+            UnixMillis(NOW.0 + before),
         )
         .unwrap();
     }
@@ -226,6 +240,17 @@ fn accept(f: &mut Fixture, repo: RepoId, id: &str, ref_name: &str) -> DeliveryId
 }
 
 fn accept_pull(f: &mut Fixture, id: &str, head: &str) -> DeliveryId {
+    accept_pull_as(f, id, "opened", 7, head, NOW)
+}
+
+fn accept_pull_as(
+    f: &mut Fixture,
+    id: &str,
+    action: &str,
+    number: u64,
+    head: &str,
+    at: UnixMillis,
+) -> DeliveryId {
     let merge = "c".repeat(40);
     let tx = f.conn.transaction().unwrap();
     let accepted = intake::accept(
@@ -241,8 +266,8 @@ fn accept_pull(f: &mut Fixture, id: &str, head: &str) -> DeliveryId {
             new_sha: &merge,
         },
         Some(&PrTerms {
-            number: 7,
-            action: "opened",
+            number,
+            action,
             draft: false,
             head_ref: "feature",
             head_sha: head,
@@ -251,7 +276,7 @@ fn accept_pull(f: &mut Fixture, id: &str, head: &str) -> DeliveryId {
             base_sha: SHA_A,
             merge_sha: Some(&merge),
         }),
-        NOW,
+        at,
     )
     .unwrap()
     .id();
@@ -278,7 +303,7 @@ fn a_transition_rolls_back_with_the_publication_it_could_not_write() {
     let before = publication(&f, run, &scope);
     f.conn
         .execute_batch(
-            "CREATE TRIGGER refuse_publication BEFORE INSERT ON check_publications
+            "CREATE TRIGGER refuse_publication BEFORE UPDATE ON check_publications
              BEGIN SELECT RAISE(ABORT, 'publication lane down'); END;",
         )
         .unwrap();
@@ -833,23 +858,202 @@ fn a_required_check_is_not_satisfied_by_what_nothing_tested() {
     assert_eq!(conclusion(6, "no_trigger").unwrap().0, "neutral");
 }
 
-/// GitHub goes by the newest check of a name.
 #[test]
-fn an_event_that_did_not_run_never_takes_the_place_of_a_runs_check() {
+fn an_event_that_did_not_run_adds_nothing_where_a_run_speaks_but_a_merge_that_cannot_be_tested() {
     let mut f = fixture();
     let repo = f.repo;
     let (run, _) = create_run(&mut f, repo, true);
-    let head = publication(&f, run, checks::AGGREGATE_SCOPE).head_sha;
-    for reason in ["no_trigger", "fork_pr", "merge_unavailable"] {
-        let beside = accept_pull(&mut f, reason, &head);
+    for reason in ["no_trigger", "fork_pr"] {
+        let beside = accept_pull(&mut f, reason, SHA_B);
         settle(&mut f, beside, intake::Resolution::Ignored(reason));
         assert!(checks::of_delivery(&f.conn, beside).unwrap().is_none());
     }
+    let beside = accept_pull(&mut f, "conflict", SHA_B);
+    settle(
+        &mut f,
+        beside,
+        intake::Resolution::Ignored("merge_unavailable"),
+    );
+    let shown = publication(&f, run, checks::AGGREGATE_SCOPE);
+    assert_eq!(shown.conclusion, Some(Conclusion::ActionRequired));
+    assert!(
+        shown.summary.starts_with("Decided by pull request #7"),
+        "{}",
+        shown.summary
+    );
 
     let alone = accept_pull(&mut f, "alone", &"d".repeat(40));
     settle(&mut f, alone, intake::Resolution::Ignored("no_trigger"));
     let row = checks::of_delivery(&f.conn, alone).unwrap().unwrap();
     assert_eq!(row.conclusion, Some(Conclusion::Neutral));
+}
+
+/// The check runs of one App as GitHub keeps them. "List check runs for a Git reference" says of its `filter`: "Filters
+/// check runs by their `completed_at` timestamp. `latest` returns the most recent check runs." Which of several with one
+/// name a branch rule takes is not written down, so both orders are asked. A required check is satisfied by `success`,
+/// `skipped` and `neutral` ("Troubleshooting required status checks").
+#[derive(Default)]
+struct Hub {
+    checks: Vec<(String, Option<Conclusion>, usize)>,
+    clock: usize,
+}
+
+impl Hub {
+    /// Sends what is due, and answers whether a branch that requires `name` can be merged into: by the check run created
+    /// last, and by the one completed last.
+    fn deliver(&mut self, f: &mut Fixture, name: &str) -> (bool, bool) {
+        let due = checks::due(&f.conn, UnixMillis(i64::MAX), 100).unwrap();
+        for row in due.publications {
+            self.clock += 1;
+            let at = match row.check_run_id {
+                Some(id) => usize::try_from(id).unwrap() - 1,
+                None => {
+                    self.checks.push((row.name.clone(), None, 0));
+                    self.checks.len() - 1
+                }
+            };
+            assert_eq!(
+                self.checks[at].1, None,
+                "a completed check run stays completed"
+            );
+            self.checks[at].1 = row.conclusion;
+            self.checks[at].2 = self.clock;
+            let tx = f.conn.transaction().unwrap();
+            let id = i64::try_from(at).unwrap() + 1;
+            assert!(checks::published(&tx, row.id, row.seq, id, None, NOW, row.status).unwrap());
+            tx.commit().unwrap();
+        }
+        let passes = |conclusion: Option<Conclusion>| {
+            matches!(
+                conclusion,
+                Some(Conclusion::Success | Conclusion::Skipped | Conclusion::Neutral)
+            )
+        };
+        let named = || self.checks.iter().filter(|check| check.0 == name);
+        (
+            named().last().is_some_and(|check| passes(check.1)),
+            named()
+                .filter(|check| check.1.is_some())
+                .max_by_key(|check| check.2)
+                .is_some_and(|check| passes(check.1)),
+        )
+    }
+}
+
+fn finish(f: &mut Fixture, job: JobId, fence: u64, event: Event) {
+    step(f, job, Event::Leased(Fence(fence)), NOW.0 + 1);
+    let worker = Actor::Worker(Fence(fence));
+    for event in [
+        Event::PreparationStarted,
+        Event::StepsStarted,
+        Event::FinalizationStarted,
+        event,
+    ] {
+        step_as(f, job, worker, event, NOW.0 + 1);
+    }
+}
+
+const FAILED: Event = Event::Failed(FailureClass::CommandFailed);
+const BUILD: &str = "sentinel / build";
+
+#[test]
+fn of_two_runs_of_a_commit_a_failure_is_never_hidden_whichever_ends_or_is_sent_last() {
+    for bits in 0..16 {
+        let [push_fails, push_ends_first, sent_at_once, sent_between] =
+            [1, 2, 4, 8].map(|bit| bits & bit != 0);
+        let mut f = fixture();
+        let repo = f.repo;
+        let mut hub = Hub::default();
+        let (_, push) = create_run_for(&mut f, repo, Some(None));
+        if sent_at_once {
+            hub.deliver(&mut f, BUILD);
+        }
+        let (_, pull) = create_run_for(&mut f, repo, Some(Some(7)));
+        if sent_at_once {
+            hub.deliver(&mut f, BUILD);
+        }
+        let (failed, passed) = if push_fails {
+            (push[0], pull[0])
+        } else {
+            (pull[0], push[0])
+        };
+        let mut ends = [(failed, FAILED), (passed, Event::Passed)];
+        if push_ends_first != push_fails {
+            ends.reverse();
+        }
+        for (job, event) in ends {
+            finish(&mut f, job, 1, event);
+            if sent_between {
+                assert_eq!(hub.deliver(&mut f, BUILD), (false, false), "{bits:04b}");
+            }
+        }
+        assert_eq!(hub.deliver(&mut f, BUILD), (false, false), "{bits:04b}");
+
+        // Whoever failed runs again and passes: now everything did.
+        let tx = f.conn.transaction().unwrap();
+        runs::rerun_job(&tx, f.tenant, failed, f.alice.user, NOW).unwrap();
+        tx.commit().unwrap();
+        assert!(!hub.deliver(&mut f, BUILD).0, "{bits:04b}");
+        finish(&mut f, failed, 2, Event::Passed);
+        assert_eq!(hub.deliver(&mut f, BUILD), (true, true), "{bits:04b}");
+    }
+}
+
+#[test]
+fn a_run_that_was_overtaken_or_whose_pull_request_is_closed_does_not_count() {
+    let mut f = fixture();
+    let repo = f.repo;
+    let mut hub = Hub::default();
+    // Its base branch changed: the old run fails late, after the new one passed.
+    let (old, old_jobs) = create_run_for(&mut f, repo, Some(Some(7)));
+    let (_, new_jobs) = create_run_for(&mut f, repo, Some(Some(7)));
+    finish(&mut f, new_jobs[0], 1, Event::Passed);
+    assert_eq!(hub.deliver(&mut f, BUILD), (true, true));
+    finish(&mut f, old_jobs[0], 1, FAILED);
+    assert_eq!(hub.deliver(&mut f, BUILD), (true, true));
+    let shown = publication(&f, old, &old_jobs[0].to_string());
+    assert_eq!(shown.conclusion, Some(Conclusion::Success));
+    assert!(
+        shown.summary.contains("This one: Failed"),
+        "{}",
+        shown.summary
+    );
+
+    // Another pull request of the same commit fails, until it is closed.
+    let (_, other) = create_run_for(&mut f, repo, Some(Some(8)));
+    assert!(!hub.deliver(&mut f, BUILD).0);
+    finish(&mut f, other[0], 1, FAILED);
+    assert_eq!(hub.deliver(&mut f, BUILD), (false, false));
+    let at = UnixMillis(NOW.0 + 10);
+    let closed = accept_pull_as(&mut f, "closed", "closed", 8, SHA_B, at);
+    settle(&mut f, closed, intake::Resolution::Ignored("pr_closed"));
+    assert_eq!(hub.deliver(&mut f, BUILD), (true, true));
+    assert!(checks::of_delivery(&f.conn, closed).unwrap().is_none());
+
+    // Opened again without a new commit, the same run counts again.
+    let at = UnixMillis(NOW.0 + 11);
+    let opened = accept_pull_as(&mut f, "again", "reopened", 8, SHA_B, at);
+    settle(&mut f, opened, intake::Resolution::Ignored("duplicate"));
+    assert_eq!(hub.deliver(&mut f, BUILD), (false, false));
+}
+
+/// A tag can be pushed as often as somebody likes.
+#[test]
+fn a_commit_with_more_runs_than_are_looked_at_is_not_let_through() {
+    let mut f = fixture();
+    let repo = f.repo;
+    let (run, jobs) = create_run_for(&mut f, repo, Some(None));
+    for number in 1..=256 {
+        create_run_for(&mut f, repo, Some(Some(number)));
+    }
+    finish(&mut f, jobs[0], 1, Event::Passed);
+    let shown = publication(&f, run, &jobs[0].to_string());
+    assert_eq!(shown.conclusion, Some(Conclusion::ActionRequired));
+    assert!(
+        shown.summary.contains("push a new commit"),
+        "{}",
+        shown.summary
+    );
 }
 
 #[test]

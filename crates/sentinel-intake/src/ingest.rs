@@ -306,7 +306,11 @@ fn pull_request(
 ) -> Result<Github, Error> {
     let pr = sentinel_github::webhook::parse_pull_request(body)
         .map_err(|_| Error::InvalidRequest("payload"))?;
-    if !matches!(pr.action.as_str(), "opened" | "synchronize" | "reopened") {
+    // One that is closed runs nothing, and its results no longer count for its commit.
+    if !matches!(
+        pr.action.as_str(),
+        "opened" | "synchronize" | "reopened" | "closed"
+    ) {
         return Ok(Github::Ignored("pr_action"));
     }
     if !valid_sha(&pr.head_sha) || !valid_sha(&pr.base_sha) {
@@ -589,6 +593,9 @@ fn accept(
                     default_branch: about.default_branch.as_deref(),
                 },
             )?;
+            if terms.as_ref().is_some_and(|pr| pr.action == "closed") {
+                intake::settle(tx, id, intake::Resolution::Ignored("pr_closed"), now)?;
+            }
         }
         Ok(accepted)
     })?;

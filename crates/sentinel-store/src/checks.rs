@@ -5,6 +5,10 @@ use sentinel_core::{CheckId, DeliveryId, JobId, RepoId, RunId, TenantId, UnixMil
 
 use crate::{Error, Result, runs::SkipReason};
 
+mod slot;
+use slot::Content;
+pub(crate) use slot::decided_by;
+
 pub const AGGREGATE_SCOPE: &str = "aggregate";
 pub const AGGREGATE_NAME: &str = "sentinel / ci";
 pub const JOB_PREFIX: &str = "sentinel / ";
@@ -120,7 +124,9 @@ impl Conclusion {
     fn of_reason(reason: &str) -> Option<Conclusion> {
         Some(match reason {
             // Nothing ran and nothing is owed: the transition already has a check.
-            "ref_deleted" | "duplicate" | "superseded" | "merge_group_duplicate" => return None,
+            "ref_deleted" | "duplicate" | "superseded" | "merge_group_duplicate" | "pr_closed" => {
+                return None;
+            }
             // A job pushed or opened it with its token. A neutral check would satisfy a branch that requires one, for a
             // commit nothing has tested.
             "own_token" => return None,
@@ -233,9 +239,9 @@ fn job_content(
     skip: Option<SkipReason>,
     lost: bool,
     job: &str,
-) -> (Status, Option<Conclusion>, &'static str, String) {
+) -> Content {
     use sentinel_core::JobState as S;
-    match state {
+    let (status, conclusion, title, summary) = match state {
         S::Queued if lost => (
             Status::InProgress,
             None,
@@ -314,6 +320,12 @@ fn job_content(
                 format!("job {job}: {why}"),
             )
         }
+    };
+    Content {
+        status,
+        conclusion,
+        title: title.into(),
+        summary,
     }
 }
 
@@ -372,7 +384,7 @@ pub fn waits_said(
 
 fn aggregate_content(
     states: impl Iterator<Item = (sentinel_core::JobState, bool)>,
-) -> Result<(Status, Option<Conclusion>, &'static str, String)> {
+) -> Result<Content> {
     use sentinel_core::{JobState, Outcome as O};
     let (mut total, mut passed, mut failed, mut skipped, mut cancelled) = (0usize, 0, 0, 0, 0);
     let mut allowed = 0usize;
@@ -401,7 +413,7 @@ fn aggregate_content(
     if allowed > 0 {
         summary.push_str(&format!(" · {allowed} with allowed failures"));
     }
-    Ok(match state {
+    let (status, conclusion, title, summary) = match state {
         sentinel_core::RunState::Pending if again => {
             (Status::InProgress, None, RUNNING_AGAIN, summary)
         }
@@ -429,6 +441,12 @@ fn aggregate_content(
                 summary,
             )
         }
+    };
+    Ok(Content {
+        status,
+        conclusion,
+        title: title.into(),
+        summary,
     })
 }
 
@@ -480,57 +498,50 @@ struct Draft<'a> {
     name: &'a str,
     head_sha: &'a str,
     external: String,
-    status: Status,
-    conclusion: Option<Conclusion>,
-    title: &'static str,
-    summary: String,
+    content: Content,
 }
 
-/// GitHub keeps a completed run completed, so a run that may have been sent as completed is never named again: the
-/// generation after it drops the handle and the create mark, and the publisher creates a new run. `create_seq` equal to
-/// `seq` is that evidence before the answer is recorded ([`completion_started`], [`create_started`]). A completion that
-/// never left keeps its live run.
-fn upsert(tx: &Transaction<'_>, draft: Draft<'_>, now: UnixMillis) -> Result<()> {
-    let id = CheckId::new();
-    tx.prepare_cached(
-        "INSERT INTO check_publications(id, tenant_id, repo_id, run_id, delivery_id, scope, name,
-            head_sha, external_id, status, conclusion, title, summary, seq, state, created_ms, updated_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, 0, ?14, ?14)
-         ON CONFLICT(run_id, scope) WHERE run_id IS NOT NULL DO UPDATE SET
-            status = excluded.status, conclusion = excluded.conclusion,
-            title = excluded.title, summary = excluded.summary,
-            check_run_id = CASE WHEN check_publications.status = 'completed'
-                AND check_publications.seq IN (check_publications.published_seq, check_publications.create_seq)
-                THEN NULL ELSE check_publications.check_run_id END,
-            create_seq = CASE WHEN check_publications.status = 'completed'
-                AND check_publications.seq IN (check_publications.published_seq, check_publications.create_seq)
-                THEN NULL ELSE check_publications.create_seq END,
-            seq = check_publications.seq + 1, state = 0, reason = NULL, attempts = 0,
-            next_attempt_ms = NULL, settled_ms = NULL, waits = NULL, updated_ms = excluded.updated_ms
-         WHERE check_publications.state = 2
-            OR check_publications.status IS NOT excluded.status
-            OR check_publications.conclusion IS NOT excluded.conclusion
-            OR check_publications.title IS NOT excluded.title
-            OR check_publications.summary IS NOT excluded.summary",
-    )?
-    .execute(params![
-            id.as_bytes(),
-            draft.tenant.as_bytes(),
-            draft.repo.as_bytes(),
-            draft.run.map(|r| r.as_bytes().to_vec()),
-            draft.delivery.map(|d| d.as_bytes().to_vec()),
-            draft.scope,
-            draft.name,
-            draft.head_sha,
-            draft.external,
-            draft.status.as_str(),
-            draft.conclusion.map(Conclusion::as_str),
-            draft.title,
-            draft.summary,
-            now.0
-        ],
-    )?;
-    Ok(())
+/// Records what a run, a job or an event has to say, and with it what every check of that name on the commit says.
+fn publish(tx: &Transaction<'_>, draft: Draft<'_>, now: UnixMillis) -> Result<()> {
+    let known: Option<[u8; 16]> = match (draft.run, draft.delivery) {
+        (Some(run), _) => tx
+            .prepare_cached("SELECT id FROM check_publications WHERE run_id = ?1 AND scope = ?2")?
+            .query_row(params![run.as_bytes(), draft.scope], |r| r.get(0)),
+        (None, delivery) => tx
+            .prepare_cached("SELECT id FROM check_publications WHERE delivery_id = ?1")?
+            .query_row([delivery.map(|d| d.as_bytes().to_vec())], |r| r.get(0)),
+    }
+    .optional()?;
+    let id = match known {
+        Some(id) => id,
+        None => {
+            let id = CheckId::new();
+            tx.prepare_cached(
+                "INSERT INTO check_publications(id, tenant_id, repo_id, run_id, delivery_id, scope, name,
+                    head_sha, external_id, status, conclusion, title, summary, seq, state, created_ms, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, 0, ?14, ?14)",
+            )?
+            .execute(params![
+                id.as_bytes(),
+                draft.tenant.as_bytes(),
+                draft.repo.as_bytes(),
+                draft.run.map(|r| r.as_bytes().to_vec()),
+                draft.delivery.map(|d| d.as_bytes().to_vec()),
+                draft.scope,
+                draft.name,
+                draft.head_sha,
+                draft.external,
+                draft.content.status.as_str(),
+                draft.content.conclusion.map(Conclusion::as_str),
+                draft.content.title,
+                draft.content.summary,
+                now.0
+            ])?;
+            *id.as_bytes()
+        }
+    };
+    let changed = Some((id, draft.content));
+    slot::settle(tx, draft.repo, draft.head_sha, draft.name, changed, now)
 }
 
 fn external_id(run: RunId, scope: &str) -> String {
@@ -588,17 +599,10 @@ fn state_and_lost(row: &rusqlite::Row<'_>) -> Result<(sentinel_core::JobState, b
     Ok((state, row.get(1)?))
 }
 
-fn record_aggregate(
-    tx: &Transaction<'_>,
-    tenant: TenantId,
-    run: RunId,
-    facts: &RunFacts,
-    now: UnixMillis,
-) -> Result<usize> {
-    let mut stmt = tx.prepare_cached(
-        "SELECT state_code, lost_reruns > 0 FROM jobs WHERE run_id = ?1 AND tenant_id = ?2",
-    )?;
-    let mut rows = stmt.query(params![run.as_bytes(), tenant.as_bytes()])?;
+fn aggregate_of(conn: &Connection, run: RunId) -> Result<Content> {
+    let mut stmt =
+        conn.prepare_cached("SELECT state_code, lost_reruns > 0 FROM jobs WHERE run_id = ?1")?;
+    let mut rows = stmt.query([run.as_bytes()])?;
     let mut fault = None;
     let content = aggregate_content(std::iter::from_fn(|| match rows.next() {
         Ok(Some(row)) => match state_and_lost(row) {
@@ -614,12 +618,22 @@ fn record_aggregate(
             None
         }
     }));
-    if let Some(e) = fault {
-        return Err(e);
+    match fault {
+        Some(e) => Err(e),
+        None => content,
     }
-    let (status, conclusion, title, summary) = content?;
+}
+
+fn record_aggregate(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    run: RunId,
+    facts: &RunFacts,
+    now: UnixMillis,
+) -> Result<usize> {
+    let content = aggregate_of(tx, run)?;
     let name = aggregate_name(facts.pipeline.as_deref());
-    upsert(
+    publish(
         tx,
         Draft {
             tenant,
@@ -630,10 +644,7 @@ fn record_aggregate(
             name: &name,
             head_sha: &facts.head_sha,
             external: external_id(run, AGGREGATE_SCOPE),
-            status,
-            conclusion,
-            title,
-            summary,
+            content,
         },
         now,
     )?;
@@ -666,10 +677,9 @@ fn upsert_job(
     let class = class
         .map(|code| crate::codec::decode_failure(code).ok_or(Error::Corrupt("failure_class")))
         .transpose()?;
-    let (status, conclusion, title, summary) =
-        job_content(state, class, SkipReason::decode(skip)?, lost, &name);
+    let content = job_content(state, class, SkipReason::decode(skip)?, lost, &name);
     let scope = job.to_string();
-    upsert(
+    publish(
         tx,
         Draft {
             tenant,
@@ -680,10 +690,7 @@ fn upsert_job(
             name: &qualified_name_for(facts.pipeline.as_deref(), &name),
             head_sha: &facts.head_sha,
             external: external_id(run, &scope),
-            status,
-            conclusion,
-            title,
-            summary,
+            content,
         },
         now,
     )
@@ -716,15 +723,6 @@ pub fn record_job(
     Ok(())
 }
 
-fn has_run_check(tx: &Transaction<'_>, repo: RepoId, head_sha: &str, name: &str) -> Result<bool> {
-    Ok(tx
-        .prepare_cached(
-            "SELECT 1 FROM check_publications
-             WHERE repo_id = ?1 AND head_sha = ?2 AND run_id IS NOT NULL AND name = ?3",
-        )?
-        .exists(params![repo.as_bytes(), head_sha, name])?)
-}
-
 /// The bound the table puts on a summary, in characters.
 const MAX_SUMMARY_CHARS: usize = 1024;
 
@@ -746,16 +744,15 @@ pub fn record_delivery(
         Option<i64>,
         Option<i64>,
         bool,
+        Option<bool>,
     );
-    let Some(conclusion) = Conclusion::of_reason(reason) else {
-        return Ok(());
-    };
     // A runner-mode delivery publishes no Sentinel check at all: GitHub reports that job
     // under the workflow's own name, so no outcome here is Sentinel's to report.
     let row: Option<Row> = tx
         .prepare_cached(
             "SELECT d.tenant_id, d.repo_id, COALESCE(p.head_sha, d.new_sha), d.ref_name,
-                    (b.installation_id IS NOT NULL), b.revoked, d.event IN ('push', 'ref_update')
+                    (b.installation_id IS NOT NULL), b.revoked, d.event IN ('push', 'ref_update'),
+                    p.action IN ('closed', 'reopened')
              FROM webhook_deliveries d
              LEFT JOIN pr_deliveries p ON p.delivery_id = d.id
              LEFT JOIN source_bindings b ON b.repo_id = d.repo_id
@@ -770,10 +767,11 @@ pub fn record_delivery(
                 r.get(4)?,
                 r.get(5)?,
                 r.get(6)?,
+                r.get(7)?,
             ))
         })
         .optional()?;
-    let Some((tenant, repo, new_sha, ref_name, forge, revoked, push)) = row else {
+    let Some((tenant, repo, new_sha, ref_name, forge, revoked, push, turned)) = row else {
         return Ok(());
     };
     // A deletion has no commit that a check could stand on.
@@ -788,14 +786,48 @@ pub fn record_delivery(
     }
     let tenant = TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant_id"))?;
     let repo = RepoId::from_bytes(repo).map_err(|_| Error::Corrupt("repo_id"))?;
+    let Some(conclusion) = Conclusion::of_reason(reason) else {
+        // A pull request that was closed no longer counts for its commit, and one that was opened again does.
+        if turned == Some(true) {
+            slot::settle_head(tx, repo, &new_sha, now)?;
+        }
+        return Ok(());
+    };
     let name = name.unwrap_or(AGGREGATE_NAME);
-    // The push of a branch comes with the event of its pull request, and GitHub goes by the newest check of a name and
-    // accepts a neutral one: it would let through what is not tested yet, or hide the failure of the run beside it.
-    if (push && reason == "no_trigger")
-        || (conclusion != Conclusion::Failure && has_run_check(tx, repo, &new_sha, name)?)
-    {
+    // Where a run speaks for the commit, these have nothing to add; the push of a branch comes with the event of its
+    // pull request, which may be yet to come.
+    let silent = match reason {
+        "no_trigger" => push || slot::spoken_for(tx, repo, &new_sha, name)?,
+        "fork_pr" => slot::spoken_for(tx, repo, &new_sha, name)?,
+        _ => false,
+    };
+    if silent {
         return Ok(());
     }
+    publish(
+        tx,
+        Draft {
+            tenant,
+            repo,
+            run: None,
+            delivery: Some(delivery),
+            scope: AGGREGATE_SCOPE,
+            name,
+            head_sha: &new_sha,
+            external: format!("{EXTERNAL_PREFIX}dlv:{delivery}"),
+            content: delivery_content(conclusion, reason, ref_name.as_deref(), detail),
+        },
+        now,
+    )
+}
+
+/// What the check of an event says that did not run.
+fn delivery_content(
+    conclusion: Conclusion,
+    reason: &str,
+    ref_name: Option<&str>,
+    detail: Option<&str>,
+) -> Content {
     let (title, why) = match reason {
         "no_trigger" => ("Not run", "the pipeline does not declare this event"),
         "fork_pr" => (
@@ -842,7 +874,7 @@ pub fn record_delivery(
         "resolution_attempts" => ("Not run", "source resolution failed repeatedly"),
         _ => ("Not run", "the event did not produce a run"),
     };
-    let mut summary = match ref_name.as_deref() {
+    let mut summary = match ref_name {
         Some(reference) => format!("{why} ({reason}): {reference}"),
         None => format!("{why} ({reason})"),
     };
@@ -853,24 +885,12 @@ pub fn record_delivery(
     if let Some((end, _)) = summary.char_indices().nth(MAX_SUMMARY_CHARS) {
         summary.truncate(end);
     }
-    upsert(
-        tx,
-        Draft {
-            tenant,
-            repo,
-            run: None,
-            delivery: Some(delivery),
-            scope: AGGREGATE_SCOPE,
-            name,
-            head_sha: &new_sha,
-            external: format!("{EXTERNAL_PREFIX}dlv:{delivery}"),
-            status: Status::Completed,
-            conclusion: Some(conclusion),
-            title,
-            summary,
-        },
-        now,
-    )
+    Content {
+        status: Status::Completed,
+        conclusion: Some(conclusion),
+        title: title.into(),
+        summary,
+    }
 }
 
 pub fn due(conn: &Connection, now: UnixMillis, limit: u16) -> Result<Due> {
@@ -1261,6 +1281,29 @@ pub fn refused(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_checks_of_one_name_on_a_commit_are_found_by_index() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrate(&mut conn).unwrap();
+        for (sql, index) in [
+            (slot::SLOT_SQL, "check_publications_head"),
+            (slot::CLOSED_SQL, "pr_deliveries_head"),
+        ] {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let values = vec![rusqlite::types::Value::Null; stmt.parameter_count()];
+            let plan: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(values), |r| r.get(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(plan.iter().any(|step| step.contains(index)), "{plan:?}");
+            assert!(
+                plan.iter().all(|step| !step.starts_with("SCAN")),
+                "{plan:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_change_of_a_worker_finds_the_checks_it_concerns_by_index() {

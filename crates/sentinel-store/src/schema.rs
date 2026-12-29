@@ -9,7 +9,10 @@ use crate::{Error, Result};
 
 /// Entry `n` brings a database from schema `n` to schema `n + 1`, in one transaction. A change
 /// is appended here: databases have been made with what is there, so no entry ever changes.
-pub const MIGRATIONS: &[&str] = &[include_str!("migrations/001_baseline.sql")];
+pub const MIGRATIONS: &[&str] = &[
+    include_str!("migrations/001_baseline.sql"),
+    include_str!("migrations/004_check_names.sql"),
+];
 
 pub const LATEST: u32 = MIGRATIONS.len() as u32;
 
