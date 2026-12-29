@@ -121,7 +121,7 @@ export function RunView({ initial, pipeline: planned, first, details: given, loo
   return (
     <Choose value={choose}>
       {/* biome-ignore lint/a11y/noStaticElementInteractions lint/a11y/useKeyWithClickEvents: links inside it are followed */}
-      <div data-stale={!finished && stale ? "" : undefined} onClickCapture={follow} className="flex flex-col md:h-[calc(100dvh-1rem)] md:min-h-120">
+      <div data-wide data-stale={!finished && stale ? "" : undefined} onClickCapture={follow} className="flex flex-col md:h-[calc(100dvh-1rem)] md:min-h-120">
         <TopBar trail={[{ label: placeOf(run), href: repositoryHref(run.repo) }]} page={`#${run.number}`}>
           {again ? (
             <Button size="sm" onClick={() => void rerunFailed()} aria-keyshortcuts="r">
