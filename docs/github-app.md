@@ -148,7 +148,7 @@ sudo sentinel admin github remove --app gha_...
 | `409`, reason `configured` | Someone else was faster. Delete the second App on GitHub |
 | `409`, reason `not_connectable` | The account cannot be connected here. The audit log of the platform says why |
 | `403`, reason `link_github` | Link your GitHub account to your Sentinel account first |
-| `400` after asking to install | An owner of the GitHub organization has to approve the request; then bind it from the organization's settings |
+| The tab was closed on GitHub, or an owner there had to approve the request | Open *GitHub* or *Add repositories* of the organization. An App of its own that is installed meanwhile is shown there, with a button that connects it. For a shared App, follow the installation link again |
 | An App is shown as not usable | `master.key` does not open its private key: [give it a new one](#from-the-machine). Only what comes through this App waits |
 | The controller does not start: `master.key` is missing or does not match | Restore the key, or a backup made before the App was created |
 
@@ -166,6 +166,7 @@ Paths are under `/api/v1`. All need a browser session, not an API credential; a 
 | `GET /github/apps` | | `{apps}`: every App with its `organization`. Platform administrators |
 | `POST /github/app/conversion` | `{code, state}` | `{app, install_url}`. The state says whose App it is |
 | `POST /tenants/{slug}/github/installation-url` | `{}` or `{reason}` | `{install_url, expires_ms}` |
+| `GET\|POST /tenants/{slug}/github/app/installation` | optional `{reason}` | The organization's own App on the account that owns it. `GET`: `{account}`, `null` while it is not installed. `POST` binds it: `{tenant, account}`, or `409` with `not_installed` |
 | `POST /github/app/installation` | `{installation_id, state, setup_action}` | `{tenant, account}`; `403` with `foreign_installation`, `cross_account`, `not_org_owner`, `link_github` or `tenant_mismatch`; `409` with `not_connectable` or `not_configured` |
 
 GitHub returns the browser to `/setup/github/created` and `/setup/github/installed` in the web interface, which call the conversion and the installation route.

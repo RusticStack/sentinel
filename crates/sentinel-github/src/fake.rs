@@ -446,6 +446,15 @@ fn app_route(
             Some(app) => (200, None, app.clone()),
             None => not_found(),
         },
+        // "List installations for the authenticated app" (REST API, Apps): an array of the objects that one id answers.
+        ["app", "installations"] if get && jwt => {
+            let own: Vec<serde_json::Value> = state
+                .installations
+                .keys()
+                .filter_map(|id| own_installation(state, &id.to_string(), app))
+                .collect();
+            (200, None, serde_json::json!(own).to_string())
+        }
         ["app", "installations", id] if get && jwt => match own_installation(state, id, app) {
             Some(found) => (200, None, found.to_string()),
             None => not_found(),

@@ -30,6 +30,9 @@ export function isGithubUrl(text: string): boolean {
   }
 }
 
+/** The account in what somebody typed: its name, or the address of its page. */
+export const githubLogin = (text: string) => text.trim().replace(/^(https?:\/\/)?(www\.)?github\.com\/(orgs\/|organizations\/)?/i, "").replace(/[/?#].*$/, "").replace(/^@/, "");
+
 export const isGithubLogin = (text: string) => /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i.test(text);
 
 export const CREATE_REFUSAL: Record<NonNullable<GithubApp["create_refusal"]>, string> = {
@@ -55,6 +58,7 @@ export const INSTALL_REFUSAL: Record<string, string> = {
   link_github: "Link your GitHub account first, so that Sentinel can see the installation is yours.",
   tenant_mismatch: "A GitHub organization can only be connected to an organization you administer, not to a personal namespace.",
   not_connectable: "This GitHub account cannot be connected here. Ask the administrator of this Sentinel.",
+  not_installed: "It is not installed there any more. Install it on GitHub first.",
   not_configured: "There is no GitHub App that works. Create one first, or ask the administrator of this Sentinel.",
 };
 
