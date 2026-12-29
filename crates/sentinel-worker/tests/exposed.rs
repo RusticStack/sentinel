@@ -89,7 +89,9 @@ fn warm(live: &Live, executor: &Executor) -> bool {
 fn readable(worker_dir: &Path) -> Vec<String> {
     let output = Command::new("podman")
         // By zero bytes instead of lines: the disk of a microVM is mostly a hole, which is one line of gigabytes.
-        .args(["unshare", "grep", "-rlazF", "-e", SOURCE, "-e", CACHED, "--"])
+        .args([
+            "unshare", "grep", "-rlazF", "-e", SOURCE, "-e", CACHED, "--",
+        ])
         .arg(worker_dir)
         .args(
             [sentinel_worker::runtime_dir(worker_dir)]
