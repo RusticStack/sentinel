@@ -1744,7 +1744,7 @@ fn execute(
     let own_guard;
     let guard = match services {
         // Its services were being measured already.
-        Some(services) => Some(services.guard_with(crate::sandbox::storage_of(workspace, outputs))),
+        Some(services) => Some(services.guard_with(container.storage(workspace, outputs))),
         None => {
             let limit = compiled.resources.disk_bytes;
             own_guard = container.guard_storage_with(workspace, limit, outputs);

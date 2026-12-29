@@ -29,7 +29,7 @@ dir="$(dirname "$0")"
 # Global flags (`--log-level=error` and, for a private store, `--root` and `--runroot`) precede the subcommand, so
 # find it before relying on the positions below.
 while [ "$#" -gt 0 ]; do
-  case "$1" in ps|container|rm|stop|run|info) break ;; esac
+  case "$1" in ps|container|rm|stop|run|info|inspect) break ;; esac
   shift
 done
 case "$1" in
@@ -48,6 +48,10 @@ case "$1" in
       *"|{{.Names}}") cat "$dir/owned-$id" 2>/dev/null ;;
       *) sed -e 's/^sentinel-\(att_.*\)$/& \1/' -e 's/^sentinel-runner-.*$/& /' "$dir/owned-$id" 2>/dev/null ;;
     esac
+    exit 0 ;;
+  # The one question asked of it, for a container on Podman's overlay driver.
+  inspect)
+    echo "$dir/overlay/$5/diff"
     exit 0 ;;
   container)
     name="$4"

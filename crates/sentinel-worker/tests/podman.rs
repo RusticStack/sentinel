@@ -64,7 +64,7 @@ fn sh(script: &str, timeout_secs: u64) -> StepCommand {
 
 #[test]
 #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
-fn a_container_is_limited_unprivileged_offline_read_only_and_owned() {
+fn a_container_is_limited_unprivileged_offline_and_owned() {
     require_podman();
     let runtime = podman::probe().unwrap();
     assert_eq!(runtime.cgroup_version, "v2");
@@ -120,7 +120,6 @@ fn a_container_is_limited_unprivileged_offline_read_only_and_owned() {
             &sh(
                 "cat /sys/fs/cgroup/cpu.max; cat /sys/fs/cgroup/memory.max; cat /sys/fs/cgroup/pids.max; \
                  grep CapEff /proc/self/status; ls /sys/class/net; \
-                 (touch /etc/x && echo ROOT_WRITABLE) || echo ROOT_RO; \
                  touch /tmp/x && echo TMP_OK; echo hello > /workspace/out.txt && echo WS_OK; \
                  echo $SENTINEL_ATTEMPT; pwd",
                 30,
@@ -145,7 +144,6 @@ fn a_container_is_limited_unprivileged_offline_read_only_and_owned() {
     assert_eq!(lines.next().unwrap(), "32", "pids.max");
     assert_eq!(lines.next().unwrap().trim(), "CapEff:\t0000000000000000");
     assert_eq!(lines.next().unwrap(), "lo");
-    assert_eq!(lines.next().unwrap(), "ROOT_RO");
     assert_eq!(lines.next().unwrap(), "TMP_OK");
     assert_eq!(lines.next().unwrap(), "WS_OK");
     assert_eq!(lines.next().unwrap(), attempt.to_string());
@@ -890,6 +888,63 @@ fn stopped_at(limit: u64, script: &str) -> Option<u64> {
     let _ = sandbox.destroy();
     ws.destroy().unwrap();
     used
+}
+
+/// What tools do first in a job: npm makes `/root/.npm`, Maven and Gradle go to the home that `/etc/passwd` names.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_job_may_change_its_system_and_the_next_one_finds_the_images() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    let (first, _ws) = started_sandbox(temp.path(), 0);
+    let layer = |sandbox: &sentinel_worker::sandbox::Sandbox| match sandbox {
+        sentinel_worker::sandbox::Sandbox::Container(container) => {
+            container.layer().unwrap().to_owned()
+        }
+        _ => unreachable!("started as a container"),
+    };
+    let gone = layer(&first);
+    let exit = first
+        .exec(
+            &sh(
+                "mkdir -p ~/.npm /usr/local/lib/new && echo mine > ~/.npm/a && echo mine >> /etc/passwd && rm /etc/group \
+                 && cat ~/.npm/a && echo $HOME",
+                60,
+            ),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(exit.code, Some(0), "{}", exit.stderr_excerpt());
+    assert_eq!(String::from_utf8_lossy(&exit.stdout), "mine\n/root\n");
+    assert!(gone.join("root/.npm/a").is_file());
+    let (second, _ws) = started_sandbox(temp.path(), 0);
+    let exit = second
+        .exec(
+            &sh(
+                "test ! -e ~/.npm && test ! -e /usr/local/lib/new && test -s /etc/group && ! grep mine /etc/passwd",
+                60,
+            ),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(exit.code, Some(0), "{}", exit.stderr_excerpt());
+    for sandbox in [first, second] {
+        let layer = layer(&sandbox);
+        sandbox.destroy().unwrap();
+        assert!(!layer.exists());
+    }
+}
+
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn what_a_job_changes_in_its_system_counts_against_the_declared_disk() {
+    let limit = 64 << 20;
+    let used = stopped_at(
+        limit,
+        "i=0; while [ $i -lt 4 ]; do dd if=/dev/zero of=/root/part$i bs=1M count=32 conv=fsync 2>/dev/null; \
+         i=$((i+1)); done; sleep 50",
+    );
+    assert!(used.is_some_and(|used| used > limit), "{used:?}");
 }
 
 #[test]

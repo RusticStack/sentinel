@@ -882,6 +882,9 @@ pub struct Container {
     /// Memory ended the container, as was seen from its cgroup before that was gone.
     ended_by_oom: AtomicBool,
     init_pid: Option<i32>,
+    /// The directory on the worker's disk that takes what the job writes beside its mounts. All in it is the job's word.
+    /// Absent in a handle that only removes.
+    layer: Option<std::path::PathBuf>,
     store: Store,
     /// Who starts its steps, and where their files are put. Absent in a handle that only removes.
     steps: Option<Box<(StepAgent, StepFiles)>>,
@@ -948,6 +951,25 @@ fn started(pid_file: &Path, id: &[u8]) -> Option<(i32, std::path::PathBuf)> {
         .join("memory.events")
         .exists()
         .then_some((pid, cgroup))
+}
+
+/// Where the root of the process `pid` takes changes, as the kernel tells it: Podman takes 50 ms to answer that.
+fn layer_of(pid: i32) -> Option<std::path::PathBuf> {
+    upper_dir(&std::fs::read_to_string(format!("/proc/{pid}/mountinfo")).ok()?)
+}
+
+/// `None` too for a path that is escaped, or relative, as Podman gives it when an image has very many layers.
+fn upper_dir(mounts: &str) -> Option<std::path::PathBuf> {
+    let root = mounts
+        .lines()
+        .find(|line| line.split(' ').nth(4) == Some("/"))?;
+    let (_, source) = root.split_once(" - overlay ")?;
+    let dir = source
+        .rsplit(' ')
+        .next()?
+        .split(',')
+        .find_map(|option| option.strip_prefix("upperdir="))?;
+    (dir.starts_with('/') && !dir.contains('\\')).then(|| dir.into())
 }
 
 fn cgroup_pids(cgroup: &std::path::Path, init: Option<i32>) -> (Vec<i32>, bool) {
@@ -1081,6 +1103,11 @@ impl Container {
         &self.name
     }
 
+    /// Where on the worker's disk the job's changes to its system are. Only for measuring them.
+    pub fn layer(&self) -> Option<&Path> {
+        self.layer.as_deref()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         root: &Path,
@@ -1146,7 +1173,10 @@ impl Container {
             })
             .args(["--hostname", HOST_NAME, "--no-hosts"])
             .args([
-                "--read-only",
+                // The container's own layer takes all that the job writes to its system, and is measured. In a volume, which
+                // Podman makes for each that an image declares, it would not be.
+                "--image-volume",
+                "ignore",
                 "--cap-drop",
                 "ALL",
                 "--security-opt",
@@ -1217,6 +1247,10 @@ impl Container {
             )));
         }
         let (init_pid, cgroup) = started(&steps.pid_file(), &run.stdout).unzip();
+        let layer = match init_pid.and_then(layer_of) {
+            Some(layer) => layer,
+            None => writable_layer(&name, store).map_err(undone)?,
+        };
         if let Some(pid) = init_pid {
             agent.watch(pid, cgroup.as_deref());
         }
@@ -1226,6 +1260,7 @@ impl Container {
             cgroup,
             ended_by_oom: AtomicBool::new(false),
             init_pid,
+            layer: Some(layer),
             store: store.clone(),
             steps: Some(Box::new((agent, steps))),
         })
@@ -1627,6 +1662,7 @@ pub fn remove_named_within(name: &str, store: &Store, limit: Duration) -> Result
         cgroup: None,
         ended_by_oom: AtomicBool::new(false),
         init_pid: None,
+        layer: None,
         store: store.clone(),
         steps: None,
     };
@@ -1636,6 +1672,24 @@ pub fn remove_named_within(name: &str, store: &Store, limit: Duration) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lines of Podman 5.7 on Linux 6.17, shortened.
+    #[test]
+    fn the_layer_of_a_container_is_read_from_its_mounts() {
+        let root = |upper: &str| {
+            format!(
+                "9487 9486 0:23 / /proc rw,nosuid - proc proc rw\n\
+                 9486 7859 0:812 / / rw,relatime - overlay overlay rw,lowerdir=/s/overlay/l/A:/s/overlay/l/B,upperdir={upper},workdir=/s/overlay/c1/work,uuid=on,userxattr\n"
+            )
+        };
+        assert_eq!(
+            upper_dir(&root("/s/overlay/c1/diff")).as_deref(),
+            Some(Path::new("/s/overlay/c1/diff"))
+        );
+        assert_eq!(upper_dir(&root("c1/diff")), None, "not from here");
+        assert_eq!(upper_dir(&root("/a\\040b/diff")), None, "escaped");
+        assert_eq!(upper_dir("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"), None);
+    }
 
     #[test]
     fn killed_processes_get_time_to_end_and_a_cgroup_that_is_gone_holds_none() {
