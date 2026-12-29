@@ -12,6 +12,8 @@ export const INVITATION = `sntl_${"cd".repeat(32)}`;
 export const SETUP_TOKEN = "ef".repeat(32);
 /** The random part of the sign-in address of an organization with an App of its own. */
 export const SIGN_IN_CODE = "5e".repeat(16);
+/** The deployment's public address, which the controller puts in front of its own. */
+const PUBLIC = "https://ci.example.test";
 export const GITHUB_STATE = "s".repeat(43);
 const KEY = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
 const CODES = Array.from({ length: 10 }, (_, i) => `K7WM${i}-9QXT${i}`);
@@ -161,8 +163,8 @@ export function publicRoute(state: World, key: string, url: URL, input: any, sig
     }
     case "GET /api/v1/sign-in": {
       const code = url.searchParams.get("organization");
-      if (code && Object.values(account.own).some((own) => own.sign_in_url?.endsWith(`=${code}`))) return answer(200, { github: `/auth/github/start?organization=${code}` });
-      return answer(200, { github: account.github === "nowhere" ? null : "/auth/github/start" });
+      if (code && Object.values(account.own).some((own) => own.sign_in_url?.endsWith(`=${code}`))) return answer(200, { github: `${PUBLIC}/auth/github/start?organization=${code}` });
+      return answer(200, { github: account.github === "nowhere" ? null : `${PUBLIC}/auth/github/start` });
     }
     case "GET /auth/github/start":
       return page(200, `<p><a href="/auth/github/finish">Approve</a></p>`);

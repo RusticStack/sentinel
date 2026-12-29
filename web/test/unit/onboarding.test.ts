@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { EMPTY, packDraft, unpackDraft } from "../../src/features/setup/draft.ts";
 import { emailProblem, originProblem, slugProblem } from "../../src/lib/fields.ts";
 import { tooMany } from "../../src/lib/format.ts";
-import { githubReturn, isGithubUrl } from "../../src/lib/github-app.ts";
+import { githubReturn, isGithubUrl, signInStart } from "../../src/lib/github-app.ts";
 import { fragmentToken, packInvitation, unpackInvitation } from "../../src/lib/one-time.ts";
 import { passwordAdvice, passwordProblem } from "../../src/lib/password.ts";
 
@@ -66,4 +66,12 @@ test("only what GitHub sends goes on from its return, and only GitHub is gone to
   assert.deepEqual(githubReturn("/runs", new URLSearchParams({ code: "abc" })), {});
   assert.ok(isGithubUrl("https://github.com/apps/x/installations/new?state=1"));
   for (const bad of ["http://github.com/", "javascript:alert(1)", "https://user:pass@github.com/", "/apps/x", ""]) assert.ok(!isGithubUrl(bad), bad);
+});
+
+test("the way to GitHub is the controller's own, which it names with its public address", () => {
+  const code = "5e".repeat(16);
+  assert.equal(signInStart(`https://ci.example.test/auth/github/start?organization=${code}`), `/auth/github/start?organization=${code}`);
+  assert.equal(signInStart("https://ci.example.test/auth/github/start"), "/auth/github/start");
+  assert.equal(signInStart("/auth/github/start"), "/auth/github/start");
+  for (const bad of [null, undefined, "", "javascript:/auth/github/start", "https://ci.example.test/elsewhere", "//evil.test/x", "https://ci.example.test/auth/github/start#x", "https://evil.test/?/auth/github/start"]) assert.equal(signInStart(bad), null, String(bad));
 });
