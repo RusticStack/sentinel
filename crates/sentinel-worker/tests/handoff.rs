@@ -23,9 +23,8 @@ fn a_job_finds_the_files_of_another_where_they_were_or_where_it_asks() {
         isolation::apply(&executor);
         executor
     });
-    let head = format!(
-        "    image: {IMAGE}@{DIGEST}\n    resources: {{ cpu: 1, memory: 256MiB }}\n"
-    );
+    let head =
+        format!("    image: {IMAGE}@{DIGEST}\n    resources: {{ cpu: 1, memory: 256MiB }}\n");
     let (run, jobs) = live.enqueue(&format!(
         "schema: 1
 on: [push]
@@ -85,7 +84,10 @@ jobs:
     }
     assert_ne!(live.job(jobs[3]).state, JobState::Terminal(Outcome::Passed));
     let why = detail(jobs[3]);
-    assert!(why.contains("`make/nested`") && why.contains("`.git`"), "{why}");
+    assert!(
+        why.contains("`make/nested`") && why.contains("`.git`"),
+        "{why}"
+    );
     eventually("nothing held", Duration::from_secs(60), || {
         executor.state_is_idle()
     });

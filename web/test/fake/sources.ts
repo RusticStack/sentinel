@@ -20,8 +20,8 @@ export interface Sources {
 
 export const STARTER = `schema: 1
 on:
-  push: {branches: ["main"]}
-  pull_request: {branches: ["main"]}
+  push: { branches: ["main"] }
+  pull_request: { branches: ["main"] }
 jobs:
   test:
     image: rust:1
