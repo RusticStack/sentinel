@@ -165,7 +165,7 @@ try {
     await look("workers-empty");
     await page.goto("/workers/add");
     clicks++;
-    await page.getByRole("radio", { name: /^Yes/ }).check();
+    await page.getByRole("radio", { name: /^Yes Builds can download/ }).check();
     await press("Create command");
     await expect(page.getByText("Waiting for the machine")).toBeVisible();
     await look("worker-command");
