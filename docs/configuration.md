@@ -66,7 +66,7 @@ sudo sentinel admin settings set source_destinations '["https://git.example.com"
 sudo sentinel admin settings reset storage.log_retention_secs
 ```
 
-A change is checked as a whole, recorded in the audit log and in force when the command returns. In the web interface and the API a shorter time for logs or artifacts is [confirmed first and waits ten minutes](operate.md#storage). Keeping fewer backups is confirmed too, and the next backup deletes those above the number. A setting nobody stated follows the default of the release.
+A change is checked as a whole, recorded in the audit log and in force when the command returns. In the web interface and the API a shorter time for logs or artifacts is [confirmed first and waits ten minutes](operate.md#storage). So is a smaller `backup.keep`, or a `backup.interval_secs` with which the backups reach back less far: that holds at once, and each new backup deletes those above the number. A setting nobody stated follows the default of the release.
 
 | Setting | Default | Meaning |
 |---|---|---|

@@ -800,7 +800,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       const { proof, ...patch } = body;
       const next = merged(shown().settings, patch, DEFAULTS) as PlatformSettings;
       const waits = (["log_retention_secs", "artifact_retention_secs"] as const).filter((key) => next.storage[key] < it.deployment.storage[key]);
-      if ((waits.length || next.backup.keep < it.deployment.backup.keep) && !proof) return invalid("proof: this deletes what is stored, so it has to be confirmed");
+      if ((waits.length || next.backup.keep < it.deployment.backup.keep || next.backup.keep * next.backup.interval_secs < it.deployment.backup.keep * it.deployment.backup.interval_secs) && !proof) return invalid("proof: this deletes what is stored, so it has to be confirmed");
       const refused = proof && wrong("platform");
       if (refused) return refused;
       for (const key of waits) {

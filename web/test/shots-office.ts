@@ -190,6 +190,15 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
     "platform-pools": { path: "/platform/pools", whole, before: platform },
     "platform-storage": { path: "/platform/storage", whole, before: platform },
     "platform-backups-fewer": { path: "/platform/storage", before: platform, then: fewer },
+    "platform-backups-sooner": {
+      path: "/platform/storage",
+      before: platform,
+      then: async (page) => {
+        await page.getByLabel("Make one every").fill("1");
+        await press("Save schedule")(page);
+        await page.getByText(/of 3 backups/).waitFor();
+      },
+    },
     "platform-backups-fewer-last": {
       path: "/platform/storage",
       before: platform,

@@ -320,7 +320,7 @@ test("fewer backups are kept after saying which go, the typed word and the passw
   await page.goto("/platform/storage");
   const form = page.getByRole("form", { name: "Backups" });
   await form.getByLabel("Keep the newest").fill("2");
-  await expect(form.getByText("With the next backup the older ones are deleted for good")).toBeVisible();
+  await expect(form.getByText("Older backups are deleted for good sooner than now")).toBeVisible();
   await form.getByRole("button", { name: "Save schedule" }).click();
   await expect(page.getByRole("dialog", { name: "Keep fewer backups?" })).toContainText("2 of 3 backups");
   expect(await fake("changes")).toEqual([]);
@@ -330,4 +330,18 @@ test("fewer backups are kept after saying which go, the typed word and the passw
   await form.getByLabel("Keep the newest").fill("30");
   await form.getByRole("button", { name: "Save schedule" }).click();
   await expect.poll(async () => (await fake("changes")).at(-1).body).toEqual({ backup: { keep: 30 } });
+});
+
+test("backups made more often reach back less far, which asks like fewer of them", async ({ page, fake }) => {
+  await page.goto("/platform/storage");
+  const form = page.getByRole("form", { name: "Backups" });
+  await form.getByLabel("Make one every").fill("1");
+  await form.getByRole("button", { name: "Save schedule" }).click();
+  const dialog = page.getByRole("dialog", { name: "Keep backups for less time?" });
+  await expect(dialog).toContainText("Within 14 h, as new ones push out the old, this goes:");
+  await expect(dialog).toContainText("3 of 3 backups");
+  await expect(dialog).toContainText("Backups then reach back 14 h, now 3.5 days.");
+  await confirmed(page, "platform", "Keep less");
+  await expect(page.getByText("Saved. It holds from now on.")).toBeVisible();
+  expect((await fake("changes")).at(-1).body).toEqual({ backup: { interval_secs: 3600 }, proof: { confirm: "platform", password: "correct horse" } });
 });

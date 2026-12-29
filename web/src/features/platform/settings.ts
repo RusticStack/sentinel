@@ -16,7 +16,7 @@ export interface AmountRow {
   /** Seconds, shown in hours where they are whole ones. */
   time?: boolean;
   /** What a smaller value deletes. */
-  deletes?: "logs" | "artifacts" | "backups";
+  deletes?: "logs" | "artifacts";
 }
 
 const HOUR = 3600;
@@ -36,7 +36,7 @@ export const STORAGE_ROWS: AmountRow[] = [
 
 export const BACKUP_ROWS: AmountRow[] = [
   { key: "backup.interval_secs", label: "Make one every", unit: 60, after: "min", least: 300, most: 604_800, time: true },
-  { key: "backup.keep", label: "Keep the newest", hint: "Older ones are deleted after each backup.", unit: 1, after: "", least: 1, most: 1000, whole: true, deletes: "backups" },
+  { key: "backup.keep", label: "Keep the newest", hint: "Older ones are deleted after each backup.", unit: 1, after: "", least: 1, most: 1000, whole: true },
 ];
 
 export const GROUP_ROWS: AmountRow[] = [{ key: "runners.group_id", label: "Runner group at GitHub", hint: "The number of the group in which the runners appear. One that admits public repositories gets none.", unit: 1, after: "", least: 1, whole: true }];
@@ -81,8 +81,8 @@ export interface ReadRows {
   problems: Record<string, string>;
   /** What a smaller value deletes, and how old it may get from then on. */
   deletes: { kind: "logs" | "artifacts"; ms: number }[];
-  /** How many backups are kept from then on, where that is fewer than now. */
-  fewer: number | null;
+  /** How backups are made from then on, where that deletes some sooner than now. */
+  fewer: PlatformSettings["backup"] | null;
 }
 
 /** `rows` in the units in which they were typed, as `rowOf` gives them. */
@@ -90,7 +90,6 @@ export function readRows(rows: AmountRow[], typed: AllTyped, of: Settings): Read
   const problems: Record<string, string> = {};
   const deletes: ReadRows["deletes"] = [];
   const next: Record<string, number | null> = {};
-  let fewer: ReadRows["fewer"] = null;
   let patch: ReadRows["patch"] = null;
   for (const row of rows) {
     const now = valueOf(of.settings, row.key);
@@ -113,14 +112,19 @@ export function readRows(rows: AmountRow[], typed: AllTyped, of: Settings): Read
     const [group, name] = row.key.split(".") as [string, string];
     // Null takes a setting back to its default, so that it follows when the default changes.
     ((patch ??= {})[group] ??= {})[name] = value === standard ? null : value;
-    if (!row.deletes || value === null || now === null || value >= now) continue;
-    if (row.deletes === "backups") fewer = value;
-    else deletes.push({ kind: row.deletes, ms: value * 1000 });
+    if (row.deletes && value !== null && now !== null && value < now) deletes.push({ kind: row.deletes, ms: value * 1000 });
   }
   const [soft, hard] = [next["storage.soft_percent"], next["storage.hard_percent"]];
   if (soft && hard && soft > hard) problems["storage.soft_percent"] = "Warn before new artifacts are refused, not after.";
+  const { backup } = of.settings;
+  const made = { interval_secs: next["backup.interval_secs"] ?? backup.interval_secs, keep: next["backup.keep"] ?? backup.keep };
+  // The rule of the controller.
+  const fewer = made.keep < backup.keep || reachOf(made) < reachOf(backup) ? made : null;
   return { patch, problems, deletes, fewer };
 }
+
+/** How far back the oldest backup goes, in ms. */
+export const reachOf = ({ interval_secs, keep }: PlatformSettings["backup"]) => interval_secs * keep * 1000;
 
 /** The backups, the newest first, that are above `keep` once the next one is made. */
 export const overNumber = <T>(backups: T[], keep: number): T[] => backups.slice(keep - 1);

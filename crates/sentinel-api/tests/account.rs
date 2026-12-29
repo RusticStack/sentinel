@@ -770,21 +770,36 @@ fn five_wrong_proofs_of_the_last_step_end_the_session_and_change_nothing() {
 }
 
 #[test]
-fn fewer_backups_need_the_proof_and_more_do_not() {
+fn backups_that_go_sooner_need_the_proof_and_more_do_not() {
     let f = Fixture::new(1);
     let s = session(&f, "root");
-    let keep = |keep: Value, proof: Option<Value>| {
-        let mut body = json!({ "backup": { "keep": keep } });
+    let set = |backup: Value, proof: Option<Value>| {
+        let mut body = json!({ "backup": backup });
         if let Some(proof) = proof {
             body["proof"] = proof;
         }
         let (status, _, body) = send(&f, "PATCH", "/api/v1/admin/settings", Some(body), &s);
-        (status, body["settings"]["backup"]["keep"].clone())
+        (status, body["settings"]["backup"].clone())
+    };
+    let keep = |keep: Value, proof: Option<Value>| {
+        let (status, backup) = set(json!({ "keep": keep }), proof);
+        (status, backup["keep"].clone())
     };
     let proof = json!({ "confirm": "platform", "password": PASSWORD });
     assert_eq!(keep(json!(30), None), (200, json!(30)));
     assert_eq!(keep(json!(3), None).0, 400);
     assert_eq!(keep(Value::Null, None).0, 400, "the default is fewer too");
+    // Of 25 hours only two and a half are left.
+    let often = json!({ "interval_secs": 300 });
+    assert_eq!(set(often.clone(), None).0, 400);
+    let both = json!({ "interval_secs": 300, "keep": 200 });
+    assert_eq!(set(both, None).0, 400, "more of them, over less time");
+    let rare = json!({ "interval_secs": 30_000, "keep": 12 });
+    assert_eq!(set(rare, None).0, 400, "the next one deletes 18");
+    let as_far = json!({ "interval_secs": 1500, "keep": 60 });
+    assert_eq!(set(as_far.clone(), None), (200, as_far));
+    let (status, backup) = set(often, Some(proof.clone()));
+    assert_eq!((status, &backup["interval_secs"]), (200, &json!(300)));
     assert_eq!(keep(json!(3), Some(proof)), (200, json!(3)), "at once");
     assert_eq!(keep(json!(4), None), (200, json!(4)));
     assert_eq!(keep(json!(4), None), (200, json!(4)), "as it was");

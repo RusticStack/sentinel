@@ -102,6 +102,15 @@ impl Default for Backup {
     }
 }
 
+impl Backup {
+    /// Whether backups go that would still be there under `was`: with a smaller number at once, and as soon as they reach
+    /// back less far, because each new one pushes out the oldest.
+    fn loses_some_of(&self, was: &Backup) -> bool {
+        let reach = |of: &Backup| of.interval_secs.saturating_mul(of.keep as u64);
+        self.keep < was.keep || reach(self) < reach(was)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Storage {
@@ -397,8 +406,8 @@ fn apply(store: &Store, by: By, patch: Value, now: UnixMillis) -> Result<Deploym
         let mut settings = read_stated(&stated)?;
         let joins = settings.check()?;
         if let By::Asked(authority, how) = &by {
-            // The next backup deletes those above the number, so a proof is enough: until then a higher one keeps them.
-            if settings.backup.keep < was.backup.keep && *how == Shorten::Refused {
+            // Backups go one by one as new ones are made, so a proof is enough: until then the old values keep them.
+            if settings.backup.loses_some_of(&was.backup) && *how == Shorten::Refused {
                 return Err(shorter::UNCONFIRMED);
             }
             let times = (&was.storage, &settings.storage);

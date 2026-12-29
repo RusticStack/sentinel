@@ -38,10 +38,13 @@ test("a shorter time says what it deletes, a longer one does not", () => {
   assert.deepEqual(readRows(STORAGE_ROWS, all, settings).deletes, [{ kind: "logs", ms: 3 * 86_400_000 }]);
 });
 
-test("fewer backups delete the oldest once the next is made, more delete none", () => {
+test("fewer backups, or as many that reach back less far, delete the oldest sooner", () => {
   const settings = of();
-  const keep = (text: string) => readRows(BACKUP_ROWS, { ...Object.fromEntries(BACKUP_ROWS.map((row) => [row.key, typedOf(row, settings)])), "backup.keep": { choice: "own", text } }, settings).fewer;
-  assert.deepEqual([keep("3"), keep("24"), keep("30"), keep("")], [3, null, null, null]);
+  const asks = (minutes: string, keep: string) => readRows(BACKUP_ROWS, { "backup.interval_secs": { choice: "own", text: minutes }, "backup.keep": { choice: "own", text: keep } }, settings).fewer;
+  assert.deepEqual(asks("", "3"), { interval_secs: 3000, keep: 3 });
+  assert.deepEqual(asks("5", "30"), { interval_secs: 300, keep: 30 }, "more of them, but over a shorter time");
+  assert.deepEqual(asks("500", "12"), { interval_secs: 30_000, keep: 12 }, "the next one still deletes twelve");
+  assert.deepEqual([asks("", ""), asks("", "30"), asks("60", ""), asks("25", "48")], [null, null, null, null]);
   assert.deepEqual(overNumber(["d", "c", "b", "a"], 3), ["b", "a"]);
   assert.deepEqual(overNumber(["b", "a"], 3), []);
 });

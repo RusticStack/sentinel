@@ -96,7 +96,7 @@ export function AmountsForm({ label, action, rows: all, of }: { label: string; a
         action={action}
         changed={changed}
         busy={busy === "save"}
-        effect={deletes.length ? `${deletes.map(({ kind, ms }, i) => `${i ? kind : kind === "logs" ? "Logs" : "Artifacts"} older than ${days(ms)}`).join(" and ")} are deleted for good, ten minutes after you have confirmed it, wherever no other limit is set.` : fewer !== null ? "With the next backup the older ones are deleted for good, after you have confirmed it." : undefined}
+        effect={deletes.length ? `${deletes.map(({ kind, ms }, i) => `${i ? kind : kind === "logs" ? "Logs" : "Artifacts"} older than ${days(ms)}`).join(" and ")} are deleted for good, ten minutes after you have confirmed it, wherever no other limit is set.` : fewer !== null ? "Older backups are deleted for good sooner than now, after you have confirmed it." : undefined}
         problem={problems.form}
         onDiscard={() => {
           setEdits({});
@@ -104,7 +104,7 @@ export function AmountsForm({ label, action, rows: all, of }: { label: string; a
         }}
       />
     </form>
-    {asking && fewer !== null ? <FewerDialog keep={fewer} onConfirm={confirm} onClose={() => setAsking(false)} /> : null}
+    {asking && fewer !== null ? <FewerDialog was={of.settings.backup} next={fewer} onConfirm={confirm} onClose={() => setAsking(false)} /> : null}
     {asking && deletes.length ? (
       <ShorterDialog
         path="/api/v1/admin/storage/shorter"
