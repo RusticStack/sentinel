@@ -1280,6 +1280,9 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
+/// Repository, scope and entry.
+const ENTRY_DEPTH: u32 = 3;
+
 struct Entry {
     tenant: [u8; 16],
     repo: [u8; 16],
@@ -1340,7 +1343,8 @@ impl Entry {
             &self.name,
         )
         .map_err(|_| Refusal::WrongScope)?;
-        Ok(scope.entry_dir(root, &self.key))
+        // The controller's own copies lie below their repository, which is what a tenant's eviction walks.
+        Ok(scope.entry_dir(&root.join(repo.to_string()), &self.key))
     }
 }
 
@@ -1573,7 +1577,7 @@ pub fn sweep_store(root: &Path, budget_bytes: u64, max_entries: u64, now_ms: i64
             out.complete = false;
             break;
         }
-        if depth == 7 {
+        if depth == ENTRY_DEPTH {
             out.entries += 1;
             if lease::writing_lock_live(&dir, now_ms) {
                 continue;
@@ -1683,7 +1687,7 @@ pub fn evict_repos(
                 out.complete = false;
                 break;
             }
-            if depth == 7 {
+            if depth == ENTRY_DEPTH {
                 if lease::writing_lock_live(&dir, now_ms) {
                     continue;
                 }

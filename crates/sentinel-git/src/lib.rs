@@ -5,6 +5,9 @@
 mod destination;
 
 #[cfg(unix)]
+mod remote;
+
+#[cfg(unix)]
 mod unix;
 
 #[cfg(unix)]

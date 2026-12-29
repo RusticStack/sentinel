@@ -78,6 +78,7 @@ pub struct Live {
     pub pool: PoolId,
     pub root: UserId,
     pub worker: WorkerId,
+    pub storage: sentinel_auth::storage::StorageKey,
     pub worker_dir: PathBuf,
     pub repo: PathBuf,
     pub sha: String,
@@ -176,8 +177,8 @@ impl Live {
             "127.0.0.1:0".parse().unwrap(),
         )
         .unwrap();
-        if let Some(key) = key {
-            controller.set_source_key(key);
+        if let Some(key) = &key {
+            controller.set_source_key(Arc::clone(key));
         }
         let enrollment = store
             .writer()
@@ -236,6 +237,11 @@ impl Live {
                 pool,
                 root,
                 worker: worker_id,
+                storage: sentinel_auth::storage::StorageKey::derive(
+                    key.as_deref(),
+                    worker_id.as_bytes(),
+                    tenant.as_bytes(),
+                ),
                 worker_dir,
                 repo,
                 sha,

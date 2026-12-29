@@ -38,7 +38,9 @@ export async function FirstSteps({ work, tenants, platform, at }: { work: Work; 
   const repositories = (work.repositories?.ok ? work.repositories.value.repositories : []).map(({ repository }) => repository);
   const steps = [repositoryStep({ github: github?.ok ? github.value : null, own, platform, repositories, tenants }), workerStep(work, platform)];
   const left = steps.filter(({ done }) => !done).length + 1;
-  const next = steps.findIndex(({ done }) => !done);
+  const undone = steps.findIndex(({ done }) => !done);
+  // Somebody else brings the worker, and the pipeline need not wait for that.
+  const next = undone === 1 && !steps[1]!.act ? -1 : undone;
   return (
     <>
       <Refresh on={["runs", "repositories", "workers", "shown"]} at={at} />
@@ -88,7 +90,7 @@ function workerStep(work: Work, platform: boolean): Step {
     const is = { offline: "is offline", unfit: "cannot run jobs", "held-off": "is held off after it lost several jobs", removing: "is being removed", draining: "takes no new jobs", ready: "" }[standingOf(broken)];
     return { title: "Get a worker ready", done: false, says: `${broken.name} ${is}, and there is no other.`, act: { say: `See ${broken.name}`, href: workerHref(broken.id) }, or: platform ? { say: "Add another", href: "/workers/add" } : undefined };
   }
-  return { title, done: false, says: platform ? "A Linux machine that does the jobs. It takes one command." : "A machine that does the jobs. A platform administrator adds it.", act: platform ? { say: "Add a worker", href: "/workers/add" } : null };
+  return { title, done: false, says: platform ? "A Linux machine that does the jobs. It takes one command." : "A machine that does the jobs. Somebody who administers this Sentinel has to add one that your organization may use. Runs wait until then.", act: platform ? { say: "Add a worker", href: "/workers/add" } : null };
 }
 
 const RANK: PipelineState["state"][] = ["valid", "missing", "invalid", "empty"];
