@@ -1039,7 +1039,9 @@ fn read_list(path: &Path) -> Result<Vec<u8>> {
 }
 
 fn entries(list: &[u8]) -> Result<Vec<serde_json::Value>> {
-    serde_json::from_slice(list)
+    // Go writes an empty list as `null` too.
+    serde_json::from_slice::<Option<_>>(list)
+        .map(Option::unwrap_or_default)
         .map_err(|e| Error::Runtime(format!("podman's lists of images: {e}")))
 }
 
@@ -2461,6 +2463,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let list = dir.path().join("images.json");
         assert_eq!(read_list(&list).unwrap(), b"[]");
+        assert!(entries(b"null").unwrap().is_empty());
         std::fs::File::create(&list)
             .unwrap()
             .set_len(MAX_LIST + 1)
