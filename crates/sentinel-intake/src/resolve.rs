@@ -13,6 +13,7 @@ use sentinel_pipeline::{
 use sentinel_store::{
     Error as StoreError, Store,
     intake::{self, Delivery, MergeDelivery, PrDelivery},
+    overview,
     provenance::Provenance,
     runner, runs,
     secrets::{Login, guarded_login},
@@ -790,6 +791,9 @@ impl Resolver {
             Ok(fetched) => fetched,
             // Every repository of an account may be here, most of them without a pipeline.
             Err(sentinel_git::Error::Missing) => {
+                if plan.kind == EventKind::Push {
+                    self.note_pushed(delivery, &plan.policy_ref, Vec::new())?;
+                }
                 return self.settle(delivery, Outcome::Ignored("no_pipeline"), now);
             }
             Err(sentinel_git::Error::TooLarge(_)) => {
@@ -978,6 +982,27 @@ impl Resolver {
         Ok(out)
     }
 
+    /// Keeps which pipelines a push to the default branch starts, so that one that failed and is not started again is told
+    /// from one that is gone.
+    fn note_pushed(
+        &self,
+        delivery: &Delivery,
+        ref_name: &str,
+        pipelines: Vec<Option<String>>,
+    ) -> Result<(), StoreError> {
+        let pushed = overview::Pushed {
+            tenant: delivery.tenant,
+            repo: delivery.repo,
+            ref_name: ref_name.to_owned(),
+            received: delivery.received,
+            pipelines,
+        };
+        if self.store.read(|c| pushed.is_new(c))? {
+            self.store.writer().write(move |tx| pushed.keep(tx))?;
+        }
+        Ok(())
+    }
+
     /// Compile the pipeline document fetched at `commit` and pin every pipeline it declares that
     /// matches the event, or say why none of them can run.
     ///
@@ -1012,6 +1037,12 @@ impl Resolver {
             .into_iter()
             .filter(|pipeline| pipeline.on.admits(event))
             .collect();
+        if event.kind == EventKind::Push
+            && let Some(delivery) = delivery
+        {
+            let names = admitted.iter().map(|pipeline| pipeline.name.clone());
+            self.note_pushed(delivery, event.ref_name, names.collect())?;
+        }
         if admitted.is_empty() {
             return Ok(Err(Outcome::Ignored("no_trigger")));
         }
