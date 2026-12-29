@@ -48,7 +48,7 @@ use sentinel_protocol::{
 };
 
 use crate::{
-    Error, Result,
+    Error, Result, memory,
     outputs::{Contents, Unread, Violation},
     podman::{Exit, Limits, Mount, Network, Store, Terminated, WORKSPACE_MOUNT},
     process,
@@ -1571,17 +1571,15 @@ impl Plan<'_> {
         // that, this worker leaves a process no scope names yet ([`stop_vm`]).
         let launching = fs::File::open(net::launch_script(dir))?;
         launching.lock_shared()?;
-        let memory = limits.memory_bytes.saturating_add(VMM_OVERHEAD);
+        // The guest has the job's own limit. What it and the VMM can hold is below this one, so no [`memory::Relief`].
+        let (high, max) = memory::bounds(limits.memory_bytes.saturating_add(VMM_OVERHEAD));
         let mut command = systemd_user("systemd-run");
         command
             .args(["--scope", "--quiet", "--collect", "--unit"])
             .arg(unit)
             .arg(format!("-pCPUQuota={}%", (limits.cpu_millis / 10).max(1)))
-            .arg(format!("-pMemoryMax={memory}"))
-            .arg(format!(
-                "-pMemoryHigh={}",
-                crate::podman::memory_high(memory)
-            ))
+            .arg(format!("-pMemoryMax={max}"))
+            .args(high.map(|high| format!("-pMemoryHigh={high}")))
             .args(["--", "/bin/sh"])
             .arg(net::launch_script(dir))
             .arg(dir)

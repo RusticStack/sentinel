@@ -1,0 +1,170 @@
+//! How a job is held to its memory.
+//!
+//! From some release after 6.8 on, Linux ends a job at `memory.max` although all it did was write files: those not yet
+//! written out fill the limit faster than they can be reclaimed. There the job's limit is its `memory.high`, from which
+//! on the kernel writes files out before it gives more memory, and `memory.max` lies [`GAP`] above it. A job that really
+//! needs more would be slowed down for minutes between the two, so [`Relief`] takes `memory.high` away from it.
+
+use std::{
+    fs::{self, File},
+    io::{self, PipeWriter, Write},
+    os::fd::{AsRawFd, OwnedFd},
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    thread::JoinHandle,
+    time::Duration,
+};
+
+/// Room for files that are being written out. With 16 MiB jobs of 512 MiB are ended, with 32 MiB those of 2 GiB and
+/// with 48 MiB those of 4 GiB.
+const GAP: u64 = 64 << 20;
+/// What a job at its limit always keeps that counts as reclaimable: the pages of the programs it runs.
+const PROGRAMS: u64 = 8 << 20;
+/// Tasks waited for memory for a tenth of two seconds. Without privileges the window is a multiple of two seconds.
+const STALLED: &[u8] = b"some 200000 2000000\0";
+/// How often a job without its bound is looked at, and one whose kernel reports no pressure.
+const LOOK: Duration = Duration::from_secs(1);
+
+/// The `memory.high` and `memory.max` of a job that asked for `limit` bytes.
+pub(crate) fn bounds(limit: u64) -> (Option<u64>, u64) {
+    static WRITES_COUNT: OnceLock<bool> = OnceLock::new();
+    let writes_count = *WRITES_COUNT.get_or_init(|| {
+        fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|release| ends_writers(&release))
+    });
+    if writes_count {
+        (Some(limit), limit.saturating_add(GAP))
+    } else {
+        (None, limit)
+    }
+}
+
+/// Whether this kernel ends jobs for what they write. 6.8 does not and 7.0 does; between them it is assumed.
+fn ends_writers(release: &str) -> bool {
+    let mut numbers = release
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|number| number.parse::<u32>().unwrap_or(0));
+    (numbers.next(), numbers.next()) > (Some(6), Some(8))
+}
+
+/// Watches one cgroup for as long as it lives. It sleeps until the kernel reports that the job waits for memory.
+#[derive(Debug)]
+pub(crate) struct Relief {
+    stop: Option<PipeWriter>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Relief {
+    /// Nothing where a job of `limit` bytes has no `memory.high`.
+    pub fn start(cgroup: &Path, limit: u64) -> io::Result<Option<Relief>> {
+        let Some(high) = bounds(limit).0 else {
+            return Ok(None);
+        };
+        let (stopped, stop) = io::pipe()?;
+        let cgroup = cgroup.to_owned();
+        let thread = std::thread::Builder::new()
+            .name("sentinel-memory".into())
+            .stack_size(64 << 10)
+            .spawn(move || watch(&cgroup, high, &stopped.into()))?;
+        Ok(Some(Relief {
+            stop: Some(stop),
+            thread: Some(thread),
+        }))
+    }
+}
+
+impl Drop for Relief {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn watch(cgroup: &Path, high: u64, stopped: &OwnedFd) {
+    let bound = cgroup.join("memory.high");
+    let stalled = stalled(cgroup).ok();
+    let mut lifted = false;
+    loop {
+        let mut wait = [
+            (stopped.as_raw_fd(), libc::POLLIN),
+            (stalled.as_ref().map_or(-1, File::as_raw_fd), libc::POLLPRI),
+        ]
+        .map(|(fd, events)| libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        });
+        let limit = (lifted || stalled.is_none()).then_some(LOOK);
+        if crate::step_agent::poll(&mut wait, limit).is_err()
+            || wait[0].revents != 0
+            || wait[1].revents & libc::POLLERR != 0
+        {
+            return;
+        }
+        // The cgroup is gone once its files are.
+        let Ok(needed) = needed(cgroup) else { return };
+        let exceeded = needed.saturating_add(PROGRAMS) >= high;
+        if exceeded != lifted {
+            let value = if exceeded {
+                "max".into()
+            } else {
+                high.to_string()
+            };
+            if fs::write(&bound, value).is_err() {
+                return;
+            }
+            lifted = exceeded;
+        }
+    }
+}
+
+/// Readable by `POLLPRI` each time the cgroup's tasks were [`STALLED`], for as long as it is open.
+fn stalled(cgroup: &Path) -> io::Result<File> {
+    let mut file = File::options()
+        .read(true)
+        .write(true)
+        .open(cgroup.join("memory.pressure"))?;
+    file.write_all(STALLED)?;
+    Ok(file)
+}
+
+/// The bytes the job cannot do without: all but the files the kernel could write out and drop.
+fn needed(cgroup: &Path) -> io::Result<u64> {
+    let read = |file: &str| fs::read_to_string(PathBuf::from(cgroup).join(file));
+    let current = read("memory.current")?.trim().parse().unwrap_or(0);
+    Ok(unreclaimable(current, &read("memory.stat")?))
+}
+
+fn unreclaimable(current: u64, stat: &str) -> u64 {
+    stat.lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(name, _)| matches!(*name, "inactive_file" | "active_file" | "slab_reclaimable"))
+        .filter_map(|(_, bytes)| bytes.parse::<u64>().ok())
+        .fold(current, u64::saturating_sub)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_kernels_after_6_8_end_jobs_for_what_they_write() {
+        for (release, ends) in [
+            ("5.15.0-100-generic", false),
+            ("6.8.0-90-generic", false),
+            ("6.9.1", true),
+            ("6.12.0-55.el10.x86_64", true),
+            ("7.0.0-42-generic", true),
+            ("", false),
+        ] {
+            assert_eq!(ends_writers(release), ends, "{release}");
+        }
+    }
+
+    #[test]
+    fn files_that_can_be_written_out_are_not_needed() {
+        let stat = "anon 700\nfile 250\nshmem 50\ninactive_file 150\nactive_file 50\nslab_reclaimable 10\n";
+        assert_eq!(unreclaimable(1000, stat), 790);
+    }
+}

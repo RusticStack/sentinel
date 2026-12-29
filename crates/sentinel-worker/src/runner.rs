@@ -49,6 +49,7 @@ use sentinel_protocol::agent::{HOST_NAME, HOSTS, container_args};
 
 use crate::{
     Error, Result,
+    memory::Relief,
     microvm::net,
     podman::{self, LABEL_WORKER, Limits, Network},
     process,
@@ -269,6 +270,7 @@ pub struct Plan {
     rules: Option<String>,
     lifetime_secs: u64,
     disk_bytes: u64,
+    memory_bytes: u64,
 }
 
 impl Plan {
@@ -301,21 +303,9 @@ impl Plan {
             text(&mut args, "--label".to_owned());
             text(&mut args, label);
         }
+        args.extend(limits.cgroup_arguments());
+        args.extend(limits.memory_high_argument());
         for (flag, value) in [
-            (
-                "--cpus",
-                format!(
-                    "{}.{:03}",
-                    limits.cpu_millis / 1000,
-                    limits.cpu_millis % 1000
-                ),
-            ),
-            ("--memory", format!("{}b", limits.memory_bytes)),
-            ("--memory-swap", format!("{}b", limits.memory_bytes)),
-            (
-                "--cgroup-conf",
-                format!("memory.high={}", podman::memory_high(limits.memory_bytes)),
-            ),
             ("--pids-limit", limits.pids.to_string()),
             ("--network", network_argument(network)),
         ] {
@@ -385,6 +375,7 @@ impl Plan {
             rules,
             lifetime_secs: limits.lifetime_secs,
             disk_bytes: limits.disk_bytes,
+            memory_bytes: limits.memory_bytes,
         })
     }
 
@@ -462,9 +453,13 @@ impl Plan {
             }
             let (pid, layer) = self.inspect(&store)?;
             self.confine(pid, cancel)?;
-            Ok((pid, layer))
+            let relief = match podman::cgroup_of(pid) {
+                Some(cgroup) => Relief::start(&cgroup, self.memory_bytes)?,
+                None => None,
+            };
+            Ok((pid, layer, relief))
         });
-        let (pid, layer) = match started {
+        let (pid, layer, _relief) = match started {
             Ok(started) => started,
             // The runtime may have made the container before a timed-out or canceled client left.
             Err(e) => {

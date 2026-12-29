@@ -137,15 +137,12 @@ fn a_container_is_limited_unprivileged_offline_read_only_and_owned() {
     );
     let mut lines = text.lines();
     assert_eq!(lines.next().unwrap(), "50000 100000", "cpu.max");
-    assert_eq!(
-        lines.next().unwrap(),
-        (64u64 << 20).to_string(),
-        "memory.max"
-    );
-    assert_eq!(
-        lines.next().unwrap(),
-        (62u64 << 20).to_string(),
-        "memory.high"
+    let memory = [lines.next().unwrap(), lines.next().unwrap()];
+    // Which of the two it is depends on the kernel.
+    let (asked, above) = ((64 << 20).to_string(), (128 << 20).to_string());
+    assert!(
+        memory == [&*asked, "max"] || memory == [&*above, &*asked],
+        "memory.max and memory.high: {memory:?}"
     );
     assert_eq!(lines.next().unwrap(), "32", "pids.max");
     assert_eq!(lines.next().unwrap().trim(), "CapEff:\t0000000000000000");
@@ -314,6 +311,81 @@ fn procs(cgroup: &std::path::Path) -> Vec<i32> {
         .lines()
         .map(|l| l.trim().parse().unwrap())
         .collect()
+}
+
+/// Below its `memory.max` the kernel would slow it down for minutes.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_job_that_needs_more_than_its_memory_ends_soon() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    podman::pull(
+        IMAGE,
+        &authfile(temp.path()),
+        &podman::Store::Shared,
+        Duration::from_secs(600),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    for (mib, held) in [(256, 0), (1024, 0), (2048, 1900)] {
+        let attempt = AttemptId::new();
+        let ws = Workspace::create(temp.path(), attempt).unwrap();
+        let container = Container::start(
+            temp.path(),
+            WorkerId::new(),
+            attempt,
+            IMAGE,
+            Limits {
+                cpu_millis: 2_000,
+                memory_bytes: mib << 20,
+                pids: 32,
+                disk_bytes: 0,
+                lifetime_secs: 0,
+            },
+            ws.path(),
+            &[],
+            &podman::Store::Shared,
+            sentinel_worker::podman::Network::None,
+        )
+        .unwrap();
+        let _outer = RemoveOnFailure(container.name().to_owned());
+        let began = std::time::Instant::now();
+        let exit = container
+            .exec(
+                &sh(
+                    &format!(
+                        "dd if=/dev/zero of=file bs=1M count=512; \
+                         dd if=/dev/zero of=/tmp/held bs=1M count={held}; tail /dev/zero"
+                    ),
+                    60,
+                ),
+                &[],
+            )
+            .unwrap();
+        let took = began.elapsed();
+        assert!(!exit.timed_out, "{mib} MiB: still running after {took:?}");
+        assert_ne!(exit.code, Some(0));
+        assert!(container.oom_kills().unwrap() > 0, "{exit:?}");
+        assert!(took < Duration::from_secs(20), "{mib} MiB: {took:?}");
+        eprintln!("{mib} MiB: {took:?}");
+        // The next step has the bound again.
+        let exit = container
+            .exec(
+                &sh(
+                    "rm -f /tmp/held; sleep 3; cat /sys/fs/cgroup/memory.high",
+                    30,
+                ),
+                &[],
+            )
+            .unwrap();
+        let high = String::from_utf8_lossy(&exit.stdout).trim().to_owned();
+        let max = fs::read_to_string(host_cgroup(container.name()).join("memory.max")).unwrap();
+        if max.trim() != (mib << 20).to_string() {
+            assert_eq!(high, (mib << 20).to_string());
+        }
+        container.destroy().unwrap();
+        ws.destroy().unwrap();
+    }
 }
 
 /// Linux 7 did so before the job had a `memory.high`: files it had not written out yet filled the limit.

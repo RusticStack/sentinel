@@ -19,6 +19,8 @@ mod job_token;
 #[cfg(target_os = "linux")]
 pub mod logpipe;
 #[cfg(target_os = "linux")]
+mod memory;
+#[cfg(target_os = "linux")]
 pub mod microvm;
 /// Declared outputs: what a step wrote for the steps after it, bounded and plain text.
 pub mod outputs;

@@ -1227,23 +1227,24 @@ sudo ls /var/lib/sentinel-worker/workspaces""")
         # What `dd` read stays in its memory until somebody takes it from the pipe.
         hold = "dd if=/dev/zero bs={}M count=1 2>/dev/null | {{ " + writes.format("var/tmp/w$((n%4))") + "; wc -c; }}"
         service = f"    services:\n      web: {{image: {image}/busybox:1, command: httpd -f -p 8080, ready: nc -z localhost 8080}}\n      other:\n        image: {image}/busybox:1\n        command: [sh, -c, {json.dumps(writes.format('var/w$((n%4))') + '; sleep 60')}]\n"
-        work = [("container", 512, ""), ("container", 2048, ""), ("container", 4096, ""), ("container", 1024, service)]
+        work = [("container", 512, "", 87), ("container", 2048, "", 87), ("container", 2048, "", 97), ("container", 4096, "", 87), ("container", 1024, service, 87)]
         if "microvm" in self.kinds():
-            work += [("microvm", 1024, "")]
-        for kind, mib, more in work:
             # A guest has a kernel of its own in its memory.
-            held, ends = mib * (70 if kind == "microvm" else 87) // 100, []
+            work += [("microvm", 1024, "", 70)]
+        for kind, mib, more, share in work:
+            held, ends, began = mib * share // 100, [], time.monotonic()
             for _ in range(5):
                 run = self.wait(self.push(job(kind, mib, "mkdir -p /var/tmp; " + hold.format(held), more), "near its limit"))
                 ends.append(run["state"])
                 if ends[-1] != "passed":
                     ends.append(self.ended(run)[-600:])
                     break
-            self.show(f"jobs of {mib} MiB that hold {held} and write 1 GiB, {kind}{' with services' if more else ''}", set(ends) == {"passed"}, "; ".join(ends))
-        for mib in (512, 2048, 4096):
+            self.show(f"jobs of {mib} MiB that hold {held} and write 1 GiB, {kind}{' with services' if more else ''}", set(ends) == {"passed"}, f"{time.monotonic() - began:.0f} s: {'; '.join(ends)}")
+        for kind, mib, more, _ in work:
             began = time.monotonic()
-            run = self.wait(self.push(job("container", mib, "tail /dev/zero"), "needs too much"))
-            self.show(f"a job that needs more than {mib} MiB fails for that", run["state"] == "failed", f"after {time.monotonic() - began:.0f} s, class {run['jobs'][0].get('failure_class')}: {self.ended(run)[-300:]}")
+            run = self.wait(self.push(job(kind, mib, "tail /dev/zero", more), "needs too much"))
+            took, why = time.monotonic() - began, self.ended(run)
+            self.show(f"a job that needs more than {mib} MiB fails for that soon, {kind}{' with services' if more else ''}", run["state"] == "failed" and "out_of_memory" in why and took < 30, f"after {took:.0f} s: {why[-300:]}")
 
     def cached(self):
         more = self.SMALL + "    cache:\n      - {name: kept, class: downloads, key: kept, paths: [/cache/kept]}\n"
