@@ -2421,7 +2421,7 @@ fn end_with(
                 dispatch::report(tx, w, attempt, fence, event, None, now, None)?;
             }
             match end {
-                Event::Failed(_) => {
+                Event::Failed(_) | Event::Passed | Event::AllowedFailure => {
                     let summary = AttemptSummary::default().encode().unwrap();
                     dispatch::report(tx, w, attempt, fence, end, Some(&summary), now, None)
                 }
@@ -2573,7 +2573,8 @@ fn a_job_that_was_run_again_many_times_tells_the_newest_attempts_and_counts_all(
 fn an_earlier_attempt_keeps_the_state_its_job_ended_in() {
     let f = fixture();
     let w = worker(&f, f.pool, ROOMY);
-    let (run_id, jobs) = run(&f, CHAIN, at(1_000));
+    let alone = CHAIN.split_once("  second:").unwrap().0;
+    let (run_id, jobs) = run(&f, alone, at(1_000));
     let (tenant, job, who) = (f.tenant, jobs[0], sentinel_core::UserId::new());
     let done = [
         Event::PreparationStarted,
