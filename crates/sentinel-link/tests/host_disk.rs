@@ -236,26 +236,28 @@ fn a_hosts_load_is_restated_as_it_changes() {
     let d = deployment();
     let executor = Measured::new(100 * GIB, false);
     let (_process, id) = start(&d, Arc::clone(&executor), 100 * GIB);
-    let stated = || {
-        d.store
-            .read(move |c| {
-                Ok(c.query_row(
-                    "SELECT load_ns FROM workers WHERE id = ?1",
-                    [id.as_bytes().as_slice()],
-                    |row| row.get::<_, i64>(0),
-                )?)
-            })
-            .unwrap_or(-1)
-    };
     eventually("the connect-time profile", Duration::from_secs(20), || {
         d.offered_disk(id) == Some((100 * GIB) as i64)
     });
-    for cores in [3, 1] {
-        executor.load.store(cores * 100_000_000, Ordering::SeqCst);
-        eventually("the changed load", Duration::from_secs(20), || {
-            stated() == (cores * 100_000_000) as i64
-        });
-    }
+    let handle = d.controller.handle();
+    let finish = || handle.placement_ranking()[0].expected_finish_ns;
+    let idle = finish();
+    // The first beat records when the worker was seen.
+    thread::sleep(Duration::from_secs(1));
+    let commits = d.store.changes().generation();
+    executor.load.store(300_000_000, Ordering::SeqCst);
+    eventually("three busy cores", Duration::from_secs(20), || {
+        finish() > idle
+    });
+    let busy = finish();
+    executor.load.store(100_000_000, Ordering::SeqCst);
+    eventually("one busy core", Duration::from_secs(20), || finish() < busy);
+    assert!(finish() > idle);
+    assert_eq!(
+        d.store.changes().generation(),
+        commits,
+        "a load is no reason to write, nor to wake whoever waits for a commit"
+    );
 }
 
 #[test]

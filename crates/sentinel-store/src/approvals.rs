@@ -452,6 +452,17 @@ pub fn any_due(conn: &Connection, now: UnixMillis) -> Result<bool> {
         .is_some())
 }
 
+const NEXT_DUE_SQL: &str =
+    "SELECT due_ms FROM approvals WHERE due_ms IS NOT NULL ORDER BY due_ms LIMIT 1";
+
+/// When the first unanswered question runs out.
+pub fn next_due(conn: &Connection) -> Result<Option<UnixMillis>> {
+    Ok(conn
+        .prepare_cached(NEXT_DUE_SQL)?
+        .query_row([], |r| r.get(0).map(UnixMillis))
+        .optional()?)
+}
+
 /// Ends the jobs nobody answered in time.
 pub fn sweep_due(tx: &Transaction<'_>, now: UnixMillis) -> Result<Swept> {
     let rows: Vec<([u8; 16], [u8; 16])> = tx
@@ -693,6 +704,8 @@ mod tests {
     fn questions_are_found_without_reading_other_jobs() {
         let due = plan(DUE_SQL);
         assert!(due.iter().all(|p| p.contains("approvals_due")), "{due:?}");
+        let next = plan(NEXT_DUE_SQL);
+        assert!(next.iter().all(|p| p.contains("approvals_due")), "{next:?}");
         let open = plan(OPEN_SQL);
         assert!(
             open.iter().any(|p| p.contains("jobs_to_approve"))
