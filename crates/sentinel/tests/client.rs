@@ -194,11 +194,8 @@ fn json_mode_reports_one_error_document_on_stderr_only() {
 fn an_unreachable_server_is_busy_after_retries() {
     let dir = tempfile::tempdir().unwrap();
     let token = token_file(&dir);
-    let closed = {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
-    };
-    let output = api(&closed, &token, &[]);
+    // A port that only root can open: one that was free a moment ago may belong to the next test by now.
+    let output = api("http://127.0.0.1:1", &token, &[]);
     assert_eq!(output.status.code(), Some(6));
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot reach"));
 }
