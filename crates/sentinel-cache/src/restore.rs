@@ -1258,6 +1258,70 @@ mod tests {
         }
     }
 
+    /// It is shown that directory by its path, so even a moment without it could end the job.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_copy_stays_where_it_is_for_a_job_that_comes_while_another_is_put_away() {
+        use std::{cell::RefCell, os::unix::fs::MetadataExt};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("cache");
+        let (cs, cd) = compiler();
+        let (ds, dd) = (scope(), decl(&["/vendor"]));
+        let names: Vec<String> = (0..600).map(|i| format!("f{i}")).collect();
+        let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"lib"[..])).collect();
+        let (entry, gdir) = seal(&root, &Seal::at(&ds, KEY, &dd, &[&files]));
+        let job = |branch: i64| {
+            let _ = fs::remove_dir_all(cs.entry_dir(&root, attach::entry_key(cs.class, KEY)));
+            let payloads: &[&[(&str, &[u8])]] = &[&[("app", b"built")]];
+            seal(
+                &root,
+                &Seal {
+                    mtime: (1_750_000_000 + 10 * branch) * 1_000_000_000,
+                    ..Seal::at(&cs, KEY, &cd, payloads)
+                },
+            );
+            beside_output(&root, &temp.path().join(branch.to_string()), &cs, &ds)
+        };
+        let mut kept = Vec::new();
+        for branch in [1, 2] {
+            let mut deps = job(branch);
+            put_away(&root, &mut deps);
+            kept.push(settled::dated(&gdir, deps.at.unwrap()));
+        }
+        let moved = || kept.iter().map(|copy| fs::metadata(copy).unwrap());
+        let before: Vec<_> = moved().map(|m| (m.ctime(), m.ctime_nsec())).collect();
+
+        let mut third = job(3);
+        third.finished = true;
+        let came = RefCell::new(None);
+        let staged = || {
+            let writing = fs::read_dir(entry.join(scope::WRITING_NAME));
+            writing.is_ok_and(|mut found| {
+                found.any(|f| f.unwrap().file_name().to_string_lossy().starts_with("gen-"))
+            })
+        };
+        crate::publish::commit(
+            &root,
+            &third,
+            Trust::Protected,
+            UnixMillis(1_700_000_009_000),
+            Instant::now() + Duration::from_secs(60),
+            &|| {
+                if came.borrow().is_none() && staged() {
+                    let lease = Lease::acquire(&entry, "attempt-2", lease::DEFAULT_TTL);
+                    came.replace(Some(lease.unwrap()));
+                }
+                false
+            },
+        )
+        .unwrap();
+        assert!(came.borrow().is_some());
+        assert!(!settled::dated(&gdir, third.at.unwrap()).exists());
+        let after: Vec<_> = moved().map(|m| (m.ctime(), m.ctime_nsec())).collect();
+        assert_eq!(before, after, "none was moved meanwhile");
+    }
+
     #[cfg(unix)]
     #[test]
     fn dependencies_that_got_another_time_are_copied_for_one_job_only() {

@@ -621,6 +621,10 @@ fn keep_dated(
     if let Some(beside) = place.parent() {
         fs::create_dir_all(beside)?;
     }
+    // A job is shown its copy by the path, so none is moved when one is known to have come during the work above.
+    if full && others() {
+        return Ok(());
+    }
     if full && let Some(old) = settled::oldest_dated(dir) {
         let aside = staging.with_extension("old");
         fs::rename(&old, &aside)?;
