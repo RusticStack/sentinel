@@ -77,7 +77,7 @@ test("outages neither repeat nor lose a line", async ({ page, fake }) => {
 test("a log that has not begun is waited for", async ({ page, fake }) => {
   await page.goto(`/runs/${LIVE}?attempt=${attemptId(13)}`);
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Keep deliveries in order when GitHub sends them twice");
-  await expect(page.getByText("The job has not written anything yet.")).toBeVisible();
+  await expect(page.getByText(/^The job is being set up, for .+ now: its code, the image \S+ and its caches\.$/)).toBeVisible();
   await fake("log", { attempt: attemptId(13), step: 0, lines: ["first words"] });
   await expect(log(page).getByText("first words")).toBeVisible();
   await expect(page.getByText("New lines appear here.")).toBeVisible();
