@@ -33,7 +33,7 @@ sentinel secret rotate DEPLOY_TOKEN --tenant acme --repo app --if-version 3 --st
 
 `--if-version` names the version it replaces, from `secret describe`; if somebody else was faster, nothing changes. Give the new value to the service first and withdraw the old one there last, once the jobs that began with it have ended.
 
-Deleting is for people: on the Secrets page, after the name is typed in and the password given. It destroys every version. No token can do it, so there is no command for it.
+Deleting is for people: on the Secrets page, after the name is typed in and the password given. It destroys every version. A token cannot do it, so there is no command for it; one that may write secrets can still replace the value and destroy the versions before.
 
 ## Give it to a job
 

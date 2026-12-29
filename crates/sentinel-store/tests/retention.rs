@@ -1989,7 +1989,7 @@ fn a_shorter_time_waits_and_can_be_called_off_until_it_reaches_what_is_stored() 
 
         f.shorten(d, repo, logs_for(ms), Shorten::Later).unwrap();
         assert_eq!(f.waiting(level), [Some(ms)]);
-        assert_eq!(shorter::put_in_force(&f.store, &d, early).unwrap(), None);
+        assert_matches!(shorter::put_in_force(&f.store, &d, early), (None, Ok(())));
         assert_eq!(
             f.expires(attempt),
             was,
@@ -1997,7 +1997,7 @@ fn a_shorter_time_waits_and_can_be_called_off_until_it_reaches_what_is_stored() 
         );
         f.call_off(level, early).unwrap();
         assert_matches!(f.call_off(level, early), Err(Error::NotFound));
-        shorter::put_in_force(&f.store, &d, start).unwrap();
+        shorter::put_in_force(&f.store, &d, start).1.unwrap();
         assert_eq!(f.expires(attempt), was, "it was called off");
 
         f.shorten(d, repo, logs_for(ms), Shorten::Later).unwrap();
@@ -2012,10 +2012,10 @@ fn a_shorter_time_waits_and_can_be_called_off_until_it_reaches_what_is_stored() 
             "another limit leaves it alone"
         );
         assert_matches!(f.call_off(level, start), Err(Error::Conflict));
-        shorter::put_in_force(&f.store, &d, start).unwrap();
+        shorter::put_in_force(&f.store, &d, start).1.unwrap();
         assert_eq!(f.waiting(level), []);
         assert_eq!(f.expires(attempt), expires(ms));
-        shorter::put_in_force(&f.store, &d, start).unwrap();
+        shorter::put_in_force(&f.store, &d, start).1.unwrap();
         let policy = f.store.read(|c| retention::policy(c, f.tenant, repo));
         let policy = policy.unwrap();
         assert_eq!(
@@ -2058,7 +2058,7 @@ fn a_changed_time_of_the_platform_reaches_the_logs_that_are_stored() {
     assert_eq!(d.log_retention_ms, 20 * DAY);
     assert_eq!(f.waiting(Level::Platform), [Some(2 * DAY)]);
     let now = UnixMillis(NOW.0 + DELAY_MS);
-    let limits = shorter::put_in_force(&f.store, &d, now).unwrap().unwrap();
+    let limits = shorter::put_in_force(&f.store, &d, now).0.unwrap();
     assert_eq!(limits.log_retention_ms, 2 * DAY);
     assert_eq!(f.store.settings().storage.log_retention_secs, 2 * 86_400);
     assert_eq!(f.expires(attempt), Some(NOW.0 + 2 * DAY));

@@ -120,14 +120,16 @@ impl Inner {
         removed.logs = self.log_retention(now);
         removed += self.clean_ups(now);
         // What it stamps goes with the next pass.
-        match shorter::put_in_force(&self.store, &self.objects.deployment(), now) {
-            Ok(Some(limits)) => self.objects.set_deployment(limits),
-            Ok(None) => {}
-            Err(error) => tracing::warn!(
+        let (limits, outcome) = shorter::put_in_force(&self.store, &self.objects.deployment(), now);
+        if let Some(limits) = limits {
+            self.objects.set_deployment(limits);
+        }
+        if let Err(error) = outcome {
+            tracing::warn!(
                 event = "retention_change_failed",
                 %error,
                 "a shorter retention is not in force yet; the next pass retries"
-            ),
+            );
         }
         self.class_snapshots(now);
         if removed.any() {

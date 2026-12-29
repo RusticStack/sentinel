@@ -860,7 +860,6 @@ impl HostView {
     }
 }
 
-/// The policy, report and effective size of one live worker (platform administration only).
 /// The name of a worker that has not been removed.
 pub fn name_of(conn: &Connection, authority: Authority, worker: WorkerId) -> Result<String> {
     authority.require_platform(conn)?;
@@ -870,6 +869,7 @@ pub fn name_of(conn: &Connection, authority: Authority, worker: WorkerId) -> Res
         .ok_or(Error::NotFound)
 }
 
+/// The policy, report and effective size of one live worker (platform administration only).
 pub fn host_view(conn: &Connection, authority: Authority, worker: WorkerId) -> Result<HostView> {
     authority.require_platform(conn)?;
     let reserved = crate::dispatch::reserved_on_host(conn, worker)?;

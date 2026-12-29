@@ -320,29 +320,58 @@ fn due(conn: &Connection, now: UnixMillis) -> Result<Vec<(Level, Waiting)>> {
     Ok(out)
 }
 
-/// Puts in force what has waited long enough. The row goes last, so a controller that stops in between does all of it
-/// again. Returns the platform's limits when they changed, for the caller to hand to its object store.
-pub fn put_in_force(store: &Store, d: &Deployment, now: UnixMillis) -> Result<Option<Deployment>> {
+/// Puts in force what has waited long enough: the platform's limits when they changed, for the caller to hand to its object
+/// store, and what went wrong. One that fails holds up no other. The row goes last, so a controller that stops in between
+/// does all of it again.
+pub fn put_in_force(
+    store: &Store,
+    d: &Deployment,
+    now: UnixMillis,
+) -> (Option<Deployment>, Result<()>) {
     let mut limits = None;
-    for (level, one) in store.read(|conn| due(conn, now))? {
-        let d = limits.unwrap_or(*d);
-        match level {
-            Level::Platform => {
-                limits = Some(settings::shorten(store, one.kind, one.retention_ms, now)?)
-            }
-            Level::Tenant(tenant) => set(store, d, tenant, None, one, now)?,
-            Level::Repo(tenant, repo) => set(store, d, tenant, Some(repo), one, now)?,
+    let mut outcome = Ok(());
+    let due = match store.read(|conn| due(conn, now)) {
+        Ok(due) => due,
+        Err(error) => return (None, Err(error)),
+    };
+    for (level, one) in due {
+        if let Err(error) = begin(store, d, &mut limits, level, one, now)
+            && !matches!(store.read(|conn| waits(conn, level, one)), Ok(false))
+        {
+            outcome = Err(error);
         }
-        store.writer().write(move |tx| {
-            let (tenant, repo) = level.keys();
-            tx.execute(
-                "DELETE FROM retention_changes WHERE tenant_id = ?1 AND repo_id = ?2 AND kind = ?3 AND starts_ms = ?4",
-                params![tenant, repo, one.kind as u8, one.starts.0],
-            )?;
-            Ok(())
-        })?;
     }
-    Ok(limits)
+    (limits, outcome)
+}
+
+/// Whether nobody has set another time since `one` was read.
+pub(crate) fn waits(conn: &Connection, level: Level, one: Waiting) -> Result<bool> {
+    Ok(waiting(conn, level)?.contains(&one))
+}
+
+/// `Conflict` when another time was set in the meantime.
+fn begin(
+    store: &Store,
+    d: &Deployment,
+    limits: &mut Option<Deployment>,
+    level: Level,
+    one: Waiting,
+    now: UnixMillis,
+) -> Result<()> {
+    let d = limits.unwrap_or(*d);
+    match level {
+        Level::Platform => *limits = Some(settings::shorten(store, one, now)?),
+        Level::Tenant(tenant) => set(store, d, tenant, None, one, now)?,
+        Level::Repo(tenant, repo) => set(store, d, tenant, Some(repo), one, now)?,
+    }
+    store.writer().write(move |tx| {
+        let (tenant, repo) = level.keys();
+        tx.execute(
+            "DELETE FROM retention_changes WHERE tenant_id = ?1 AND repo_id = ?2 AND kind = ?3 AND starts_ms = ?4",
+            params![tenant, repo, one.kind as u8, one.starts.0],
+        )?;
+        Ok(())
+    })
 }
 
 fn set(
@@ -354,6 +383,9 @@ fn set(
     now: UnixMillis,
 ) -> Result<()> {
     store.writer().write(move |tx| {
+        if !waits(tx, Level::of(tenant, repo), one)? {
+            return Err(Error::Conflict);
+        }
         let mut policy = retention::policy(tx, tenant, repo)?;
         match one.kind {
             Kind::Logs => policy.log_retention_ms = one.retention_ms,
@@ -403,4 +435,110 @@ pub(crate) fn split(
         }
     }
     Ok(wanted)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use super::*;
+    use crate::{Durability, settings::Settings};
+
+    const NOW: UnixMillis = UnixMillis(1_800_000_000_000);
+    const DAY: i64 = 86_400;
+
+    fn store(dir: &tempfile::TempDir) -> (Store, Deployment, TenantId) {
+        let store = Store::open(dir.path().join(crate::METADATA_FILE), Durability::Normal).unwrap();
+        let tenant = TenantId::new();
+        store
+            .writer()
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO tenants(id, slug, created_ms) VALUES(?1, 'acme', 0)",
+                    [tenant.as_bytes()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let d = settings::start(&store).unwrap();
+        (store, d, tenant)
+    }
+
+    fn platform(store: &Store, days: i64, how: Shorten) -> Deployment {
+        let patch = serde_json::json!({ "storage": { "log_retention_secs": days * DAY } });
+        settings::change_with(store, Authority::HostLocal, patch, how, NOW).unwrap()
+    }
+
+    fn organization(store: &Store, d: Deployment, tenant: TenantId, days: i64, how: Shorten) {
+        let policy = Policy {
+            log_retention_ms: Some(days * DAY * 1_000),
+            ..Policy::default()
+        };
+        let set = move |tx: &Transaction<'_>| {
+            retention::set_with(
+                tx,
+                &Authority::HostLocal,
+                &d,
+                (tenant, None),
+                policy,
+                how,
+                NOW,
+            )
+        };
+        let rest = store.writer().write(set).unwrap();
+        retention::finish_reapply(store, &d, tenant, None, rest).unwrap();
+    }
+
+    #[test]
+    fn a_time_set_while_a_shorter_one_begins_is_the_one_that_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, d, tenant) = store(&dir);
+        platform(&store, 2, Shorten::Later);
+        organization(&store, d, tenant, 3, Shorten::Later);
+        let later = UnixMillis(NOW.0 + DELAY_MS);
+        let read = store.read(|c| due(c, later)).unwrap();
+        assert_eq!(read.len(), 2);
+
+        let d = platform(&store, 40, Shorten::Now);
+        organization(&store, d, tenant, 50, Shorten::Now);
+        for (level, one) in read {
+            assert_matches!(
+                begin(&store, &d, &mut None, level, one, later),
+                Err(Error::Conflict)
+            );
+        }
+        assert_eq!(store.settings().storage.log_retention_secs, 40 * 86_400);
+        let policy = store.read(|c| retention::policy(c, tenant, None)).unwrap();
+        assert_eq!(policy.log_retention_ms, Some(50 * DAY * 1_000));
+    }
+
+    #[test]
+    fn a_change_that_fails_holds_up_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, d, tenant) = store(&dir);
+        platform(&store, 2, Shorten::Later);
+        organization(&store, d, tenant, 1, Shorten::Later);
+        store
+            .writer()
+            .write(move |tx| {
+                for (at, starts) in [(TenantId::new(), 0), (TenantId::new(), NOW.0 + DELAY_MS)] {
+                    tx.execute(
+                        "INSERT INTO retention_changes VALUES(?1, X'', 1, 3600000, 0, ?2)",
+                        params![at.as_bytes(), starts],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let (limits, outcome) = put_in_force(&store, &d, UnixMillis(NOW.0 + DELAY_MS));
+        assert!(outcome.is_err(), "an organization that is not there");
+        assert_eq!(
+            limits.map(|d| d.log_retention_ms),
+            Some(2 * DAY * 1_000),
+            "the caller learns the limits that hold now"
+        );
+        assert_ne!(*store.settings(), Settings::default());
+        let policy = store.read(|c| retention::policy(c, tenant, None)).unwrap();
+        assert_eq!(policy.log_retention_ms, Some(DAY * 1_000));
+    }
 }

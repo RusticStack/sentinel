@@ -16,7 +16,7 @@ use crate::{
     local_auth::{Event, audit},
     registration::Authority,
     retention::{self, Classes, Deployment},
-    shorter::{self, Level, Shorten},
+    shorter::{self, Level, Shorten, Waiting},
 };
 
 const MAX_DESTINATIONS: usize = 128;
@@ -300,18 +300,21 @@ pub fn change_with(
     how: Shorten,
     now: UnixMillis,
 ) -> Result<Deployment> {
-    apply(store, Some((authority, how)), patch, now)
+    apply(store, By::Asked(authority, how), patch, now)
 }
 
-/// Puts a shorter time in force that has waited long enough. All of it is done again when it is called again.
-pub(crate) fn shorten(
-    store: &Store,
-    kind: Kind,
-    retention_ms: Option<i64>,
-    now: UnixMillis,
-) -> Result<Deployment> {
-    let patch = json!({ "storage": { key_of(kind): retention_ms.map(|ms| ms / 1_000) } });
-    apply(store, None, patch, now)
+/// Puts a shorter time in force that has waited long enough. All of it is done again when it is called again. `Conflict` when
+/// another one was set in the meantime.
+pub(crate) fn shorten(store: &Store, one: Waiting, now: UnixMillis) -> Result<Deployment> {
+    let secs = one.retention_ms.map(|ms| ms / 1_000);
+    let patch = json!({ "storage": { key_of(one.kind): secs } });
+    apply(store, By::Waited(one), patch, now)
+}
+
+enum By {
+    Asked(Authority, Shorten),
+    /// It carries out what was asked for before.
+    Waited(Waiting),
 }
 
 const fn key_of(kind: Kind) -> &'static str {
@@ -324,7 +327,7 @@ const fn key_of(kind: Kind) -> &'static str {
 /// Takes a shorter retention out of `stated` again and has it wait, or refuses it.
 fn hold_back(
     tx: &Transaction<'_>,
-    (authority, how): &(Authority, Shorten),
+    (authority, how): (&Authority, Shorten),
     before: &Map<String, Value>,
     stated: &mut Map<String, Value>,
     (was, wanted): (&Storage, &Storage),
@@ -371,13 +374,7 @@ fn read_stated(stated: &Map<String, Value>) -> Result<Settings> {
         .map_err(|_| Error::InvalidInput("setting: unknown name or wrong type"))
 }
 
-/// Without somebody who asks, it carries out what was asked for before.
-fn apply(
-    store: &Store,
-    asked: Option<(Authority, Shorten)>,
-    patch: Value,
-    now: UnixMillis,
-) -> Result<Deployment> {
+fn apply(store: &Store, by: By, patch: Value, now: UnixMillis) -> Result<Deployment> {
     let Value::Object(patch) = patch else {
         return Err(Error::InvalidInput("settings: an object of what to change"));
     };
@@ -385,8 +382,12 @@ fn apply(
     // Two changes take effect in the order they were committed.
     let _order = store.changing.lock().unwrap_or_else(|p| p.into_inner());
     let (settings, installed, restamp) = store.writer().write(move |tx| {
-        if let Some((authority, _)) = &asked {
-            authority.require_privileged(tx)?;
+        match &by {
+            By::Asked(authority, _) => authority.require_privileged(tx)?,
+            By::Waited(one) if !shorter::waits(tx, Level::Platform, *one)? => {
+                return Err(Error::Conflict);
+            }
+            By::Waited(_) => {}
         }
         let names = patch.keys().cloned().collect::<Vec<_>>().join(" ");
         let before = stated(tx)?;
@@ -395,9 +396,9 @@ fn apply(
         merge(&mut stated, patch);
         let mut settings = read_stated(&stated)?;
         let joins = settings.check()?;
-        if let Some(asked) = &asked {
+        if let By::Asked(authority, how) = &by {
             let times = (&was.storage, &settings.storage);
-            hold_back(tx, asked, &before, &mut stated, times, now)?;
+            hold_back(tx, (authority, *how), &before, &mut stated, times, now)?;
             settings = read_stated(&stated)?;
         }
         if let Some(refused) = auto_join::record(tx, &joins.rules)?.first() {
@@ -409,7 +410,7 @@ fn apply(
              ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_ms = excluded.updated_ms",
             params![Value::Object(stated).to_string(), now.0],
         )?;
-        if let Some((authority, _)) = &asked {
+        if let By::Asked(authority, _) = &by {
             audit(
                 tx,
                 Event::PolicyChanged,
@@ -420,7 +421,7 @@ fn apply(
             )?;
         }
         let logs = was.storage.log_retention_secs != settings.storage.log_retention_secs;
-        Ok((settings, installed, asked.is_none() || logs))
+        Ok((settings, installed, matches!(by, By::Waited(_)) || logs))
     })?;
     *store.settings.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(settings);
     reapply(store, &installed)?;

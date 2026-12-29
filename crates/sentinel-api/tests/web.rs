@@ -1207,7 +1207,9 @@ fn storage_policy_is_administered_per_level_and_an_expired_log_says_so() {
         let later = sentinel_core::UnixMillis(
             sentinel_core::UnixMillis::now().0 + sentinel_store::shorter::DELAY_MS,
         );
-        sentinel_store::shorter::put_in_force(&f.store, &f.objects.deployment(), later).unwrap();
+        sentinel_store::shorter::put_in_force(&f.store, &f.objects.deployment(), later)
+            .1
+            .unwrap();
         with_session(&f, "PUT", path, Some(wanted), &root).1
     };
     let body = shorten(
