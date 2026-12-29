@@ -238,7 +238,7 @@ fn a_cancel_recorded_while_offered_ends_the_job_when_the_offer_goes_back() {
 }
 
 #[test]
-fn a_decline_is_fenced_and_hands_back_an_acknowledged_attempt_that_never_started() {
+fn a_decline_is_fenced_and_hands_back_an_acknowledged_attempt_that_began_no_step() {
     let f = fixture();
     let (w, other) = (worker(&f), worker(&f));
     let (_, ids) = run(&f, CHAIN);
@@ -280,7 +280,7 @@ fn a_decline_is_fenced_and_hands_back_an_acknowledged_attempt_that_never_started
                 w,
                 attempt,
                 fence,
-                Event::PreparationStarted,
+                Event::StepsStarted,
                 None,
                 at(2_600),
                 None,
@@ -293,7 +293,7 @@ fn a_decline_is_fenced_and_hands_back_an_acknowledged_attempt_that_never_started
             .write(move |tx| dispatch::decline(tx, w, attempt, fence, at(2_700))),
         Err(Error::Conflict)
     );
-    assert_eq!(state(&f, ids[0]), JobState::Preparing);
+    assert_eq!(state(&f, ids[0]), JobState::Running);
 }
 
 #[test]
@@ -356,7 +356,7 @@ fn expiry_rechecks_the_lease_in_its_write() {
     let offer = place(&f, w, at(2_100));
     ack(&f, w, &offer, at(2_200));
     let attempt = offer.attempt;
-    let late = at(2_100 + dispatch::DEFAULT_LEASE_MS + 1);
+    let late = at(2_200 + dispatch::DEFAULT_LEASE_MS + 1);
     let due = f
         .store
         .read(|c| dispatch::expired_scoped(c, f.store.leases(), late))

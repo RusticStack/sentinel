@@ -137,6 +137,9 @@ struct Peer {
     stated: Mutex<Option<Profile>>,
     /// The newest profile, while the store could not take it.
     unstated: Mutex<Option<(Profile, session::Capacity)>>,
+    /// It did not take the last offer. It gets no other before its next beat, so that a worker which is short of disk or
+    /// about to stop is not asked again and again.
+    declined: AtomicBool,
     /// Whether the session has stated the profile placement reads; set by the `profiled` handler.
     profiled: AtomicBool,
     seen_recorded_ms: AtomicI64,

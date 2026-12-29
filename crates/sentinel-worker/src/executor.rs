@@ -249,7 +249,10 @@ const REPORT_KEEP: Duration = Duration::from_secs(600);
 pub const SPEC_DEADLINE: Duration = Duration::from_secs(60);
 
 struct Live {
+    fence: Fence,
     cancel: Cancel,
+    /// The word that a step began is out, or on its way.
+    stepped: bool,
     logs: Arc<LogPipe>,
     canceling: bool,
     lost: bool,
@@ -1099,34 +1102,50 @@ impl Executor {
                 cancel.store(true, Ordering::Release);
             }
         }
-        let (waiting, live, reporter) = {
+        let (mut unbegun, mut begun, live, reporter) = {
             let mut state = self.state();
+            let state = &mut *state;
             state.draining = true;
-            let waiting: Vec<(AttemptId, Fence)> = state
+            let mut unbegun: Vec<(AttemptId, Fence)> = state
                 .awaiting
                 .drain()
                 .map(|(attempt, waiting)| (attempt, waiting.offer.fence))
                 .collect();
+            let mut begun = Vec::new();
             let live: Vec<(AttemptId, Option<podman::Store>)> = state
                 .live
                 .iter_mut()
                 .map(|(attempt, live)| {
-                    live.lost = !live.settling;
+                    let judged = state.unconfirmed.contains_key(attempt);
+                    // From here on no word of its own gets out, so none can say that a step began after all.
+                    if !live.settling && !live.lost && !judged {
+                        let list = if live.stepped {
+                            &mut begun
+                        } else {
+                            &mut unbegun
+                        };
+                        list.push((*attempt, live.fence));
+                    }
+                    live.lost |= !live.settling;
                     (*attempt, live.end())
                 })
                 .collect();
-            (waiting, live, state.reporter.clone())
+            (unbegun, begun, live, state.reporter.clone())
         };
-        let mut handed_back = 0;
-        if let Some(reporter) = reporter {
-            for (attempt, fence) in waiting {
-                if reporter.decline(attempt, fence).is_ok() {
-                    handed_back += 1;
-                    (self.notify)(Notice::HandedBack(attempt));
-                }
+        // At once: the job can start elsewhere while its remains are put away here.
+        unbegun.retain(|(attempt, fence)| {
+            let told = |reporter: &Reporter| reporter.decline(*attempt, *fence).is_ok();
+            let back = reporter.as_ref().is_some_and(told);
+            if back {
+                (self.notify)(Notice::HandedBack(*attempt));
             }
-        }
-        let ended = live.len();
+            back
+        });
+        let handed_back = unbegun.len();
+        let ended = live
+            .iter()
+            .filter(|(attempt, _)| !unbegun.iter().any(|(back, _)| back == attempt))
+            .count();
         for (attempt, store) in live {
             if let Some(store) = store {
                 Inner::remove_beside(&self.0, attempt, store);
@@ -1136,11 +1155,25 @@ impl Executor {
         // guest or container left behind once the worker exits would have none.
         let until = Instant::now() + grace;
         let (left, sandboxes) = loop {
-            let (left, sandboxes) = {
+            let (left, sandboxes, gone, reporter) = {
                 let state = self.state();
                 let sandboxes = state.runners.values().filter(|r| r.running.is_some());
-                (state.live.len(), sandboxes.count())
+                let gone: Vec<(AttemptId, Fence)> = begun
+                    .extract_if(.., |(attempt, _)| !state.live.contains_key(attempt))
+                    .collect();
+                (
+                    state.live.len(),
+                    sandboxes.count(),
+                    gone,
+                    state.reporter.clone(),
+                )
             };
+            // Nothing of it runs any more, so the controller need not wait for its lease to run out.
+            if let Some(reporter) = reporter {
+                for (attempt, fence) in gone {
+                    let _ = reporter.abandon(attempt, fence);
+                }
+            }
             if (left == 0 && sandboxes == 0) || Instant::now() >= until {
                 break (left, sandboxes);
             }
@@ -1284,7 +1317,9 @@ impl Executor {
             state.live.insert(
                 attempt,
                 Live {
+                    fence: waiting.offer.fence,
                     cancel: Arc::clone(&cancel),
+                    stepped: false,
                     logs: Arc::clone(&logs),
                     canceling: false,
                     lost: false,
@@ -1305,7 +1340,18 @@ impl Executor {
                     executor.prepare(&offer, context, &bytes, secret_bundle, &logs)
                 }))
                 .unwrap_or_else(|_| Err(Unprepared::of(sentinel_core::FailureClass::Runtime)));
+                // Lost or given back meanwhile: it is not begun, and nobody waits for a word about it.
+                let wanted = || {
+                    let state = executor.state();
+                    state.live.get(&attempt).is_some_and(|live| !live.lost)
+                };
                 match prepared {
+                    Ok(job) if !wanted() => {
+                        drop(job);
+                        logs.discard();
+                        recovery::unmark(&executor.root, attempt);
+                        executor.state().live.remove(&attempt);
+                    }
                     Ok(job) => Inner::run_attempt(&executor, job, &cancel, &logs),
                     Err(why) => {
                         logs.discard();
@@ -2286,6 +2332,7 @@ impl Inner {
                 return;
             }
             live.settling |= matches!(word, Word::Verdict(..));
+            live.stepped |= matches!(word, Word::Report(Event::StepsStarted, _));
         }
         let sent = state
             .reporter
@@ -3357,7 +3404,7 @@ mod tests {
 
     #[test]
     #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
-    fn a_shutdown_ends_the_running_attempt_without_reporting_it() {
+    fn a_shutdown_ends_the_running_attempt_and_says_that_it_was_cut_off() {
         require_podman();
         let (live, executor) = Live::start(|dir, worker| {
             Executor::start(dir.to_path_buf(), worker, |_| {}, false).unwrap()
@@ -3382,10 +3429,44 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert!(
-            !matches!(live.job(job).state, JobState::Terminal(_)),
-            "a leaving worker reported a verdict"
+        eventually("the job ended", Duration::from_secs(5), || {
+            matches!(live.job(job).state, JobState::Terminal(_))
+        });
+        assert_eq!(
+            live.job(job).state,
+            JobState::Terminal(Outcome::InfraFailed),
+            "it was cut off, which is neither its verdict nor a cancel"
         );
+        live.stop();
+    }
+
+    #[test]
+    #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+    fn a_shutdown_gives_back_at_once_what_has_begun_no_step() {
+        require_podman();
+        let (live, executor) = Live::start(|dir, worker| {
+            Executor::start(dir.to_path_buf(), worker, |_| {}, false).unwrap()
+        });
+        executor.set_prepare_hold(Duration::from_secs(120));
+        let yaml = format!(
+            "schema: 1\non: [push]\njobs:\n  work:\n    image: {IMAGE}@{DIGEST}\n    resources: {{ cpu: 1, memory: 128MiB }}\n    steps:\n      - id: say\n        run: 'echo ran'\n"
+        );
+        let (_, jobs) = live.enqueue(&yaml);
+        eventually("it prepares", Duration::from_secs(60), || {
+            live.job(jobs[0]).state == JobState::Preparing
+        });
+        let began = Instant::now();
+        executor.shutdown(Duration::from_secs(60));
+        // It may be offered here again for a moment, and is not taken.
+        eventually("the queue", Duration::from_secs(5), || {
+            live.job(jobs[0]).state == JobState::Queued
+        });
+        assert!(
+            began.elapsed() < Duration::from_secs(20),
+            "not by its lease"
+        );
+        assert!(podman::owned(live.worker).unwrap().is_empty());
+        assert!(recovery::leftovers(&live.worker_dir).unwrap().is_empty());
         live.stop();
     }
 
@@ -3644,7 +3725,9 @@ mod bookkeeping_tests {
         executor.state().live.insert(
             attempt,
             Live {
+                fence: Fence(1),
                 cancel: Arc::clone(&cancel),
+                stepped: false,
                 logs: Arc::new(logs),
                 canceling: false,
                 lost: false,

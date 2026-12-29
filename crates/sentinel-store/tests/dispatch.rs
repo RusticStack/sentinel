@@ -1133,7 +1133,7 @@ jobs:
         .writer()
         .write(move |tx| dispatch::acknowledge(tx, w, a2, f2, at(100_200)))
         .unwrap();
-    let lapsed = at(100_100 + dispatch::DEFAULT_LEASE_MS + 1);
+    let lapsed = at(100_200 + dispatch::DEFAULT_LEASE_MS + 1);
     assert_eq!(
         f.store
             .read(|c| dispatch::expired(c, f.store.leases(), lapsed))
@@ -1214,7 +1214,7 @@ jobs:
         at(32_000),
     )
     .unwrap();
-    let restart = at(2_100 + dispatch::DEFAULT_LEASE_MS + 1);
+    let restart = at(2_200 + dispatch::DEFAULT_LEASE_MS + 1);
     let settled = f
         .store
         .writer()
@@ -2421,8 +2421,12 @@ fn a_worker_that_goes_silent_after_a_verdict_loses_the_machine_and_not_the_verdi
     let ends: [(&str, End); 4] = [
         ("its lease ran out", |tx, leases, _, offer| {
             let late = at(1_400 + 2 * dispatch::DEFAULT_LEASE_MS);
-            assert_eq!(dispatch::expired(tx, leases, late).unwrap(), [offer.attempt]);
-            let swept = dispatch::expire_batch(tx, leases, &[(offer.attempt, false)], late).unwrap();
+            assert_eq!(
+                dispatch::expired(tx, leases, late).unwrap(),
+                [offer.attempt]
+            );
+            let swept =
+                dispatch::expire_batch(tx, leases, &[(offer.attempt, false)], late).unwrap();
             assert_eq!((swept.done, swept.failed), (1, 0));
         }),
         ("a beat no longer names it", |tx, _, w, offer| {
@@ -3280,6 +3284,40 @@ fn no_heartbeat_renews_what_a_committed_transaction_has_ended() {
             assert!(left.is_none() || what == "a revoked worker", "{what}");
         }
     }
+}
+
+#[test]
+fn what_a_stopping_worker_gives_back_before_the_first_step_starts_elsewhere_at_once() {
+    let f = fixture();
+    let (stopping, other) = (worker(&f, f.pool, ROOMY), worker(&f, f.pool, ROOMY));
+    let give_back = |offer: &dispatch::Offer, now| {
+        let (attempt, fence) = (offer.attempt, offer.fence);
+        f.store
+            .writer()
+            .write(move |tx| dispatch::decline(tx, stopping, attempt, fence, at(now)))
+    };
+    // More often than a job that was lost runs again.
+    for phases in [&[][..], &[Event::PreparationStarted]] {
+        let (_, ids) = run(&f, ONE_JOB, at(2_000));
+        for turn in 0..=dispatch::MAX_LOST_RERUNS {
+            let offer = hold(&f, stopping, at(2_100 + turn));
+            for event in phases {
+                phase(&f, stopping, &offer, *event, at(2_110 + turn));
+            }
+            assert_eq!(give_back(&offer, 2_120 + turn).unwrap(), JobState::Queued);
+            assert_eq!(f.store.leases().until(stopping, offer.attempt), None);
+        }
+        let offer = hold(&f, other, at(2_130));
+        assert_eq!(offer.job, ids[0]);
+        pass(&f, other, &offer, at(2_140));
+        assert_eq!(state(&f, ids[0]), JobState::Terminal(Outcome::Passed));
+    }
+
+    let (_, ids) = run(&f, ONE_JOB, at(3_000));
+    let offer = hold(&f, stopping, at(3_100));
+    phase(&f, stopping, &offer, Event::StepsStarted, at(3_200));
+    assert_matches!(give_back(&offer, 3_300), Err(Error::Conflict));
+    assert_eq!(state(&f, ids[0]), JobState::Running);
 }
 
 #[test]

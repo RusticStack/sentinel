@@ -15,6 +15,7 @@ use super::Inner;
 #[derive(Clone)]
 pub(super) enum Deferred {
     Ack,
+    Decline,
     Report {
         event: Event,
         summary: Option<Arc<Vec<u8>>>,
@@ -33,7 +34,7 @@ impl Deferred {
     /// already holds adds nothing, while the phase after it has to wait its turn behind it.
     fn same(&self, other: &Deferred) -> bool {
         match (self, other) {
-            (Deferred::Ack, Deferred::Ack) => true,
+            (Deferred::Ack, Deferred::Ack) | (Deferred::Decline, Deferred::Decline) => true,
             (Deferred::Report { event: mine, .. }, Deferred::Report { event: theirs, .. }) => {
                 mine == theirs
             }
@@ -256,6 +257,15 @@ impl Inner {
                     dispatch::acknowledge(tx, worker, attempt, fence, UnixMillis::steady())
                 })?;
                 self.stats.acknowledged.fetch_add(1, Ordering::Relaxed);
+            }
+            Deferred::Decline => {
+                self.write_store(move |tx| {
+                    dispatch::decline(tx, worker, attempt, fence, UnixMillis::steady())
+                })?;
+                self.stats.lapsed.fetch_add(1, Ordering::Relaxed);
+                self.stats.handed_back.fetch_add(1, Ordering::Relaxed);
+                self.released(worker, attempt);
+                self.wake();
             }
             Deferred::Report { event, summary } => {
                 let event = *event;

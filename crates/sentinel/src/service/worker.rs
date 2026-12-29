@@ -363,7 +363,7 @@ fn executor(
                 tracing::warn!(event = "attempt_spec_refused", attempt = %attempt);
             }
             Notice::HandedBack(attempt) => {
-                tracing::warn!(event = "attempt_handed_back", attempt = %attempt, "the run spec never arrived; the attempt was returned to the queue unstarted");
+                tracing::warn!(event = "attempt_handed_back", attempt = %attempt, "the attempt went back to the queue; no step of it had begun");
             }
             Notice::Stopped(attempt) => {
                 tracing::info!(event = "attempt_stopped", attempt = %attempt);

@@ -199,6 +199,9 @@ impl SessionHandler for Inner {
             }
         }
         if let Some(peer) = &peer {
+            if peer.declined.swap(false, Ordering::AcqRel) {
+                self.wake();
+            }
             let unstated = peer.unstated().take();
             if let Some((profile, capacity)) = unstated {
                 let _ = self.profiled(worker, &profile, capacity);
@@ -595,15 +598,11 @@ impl SessionHandler for Inner {
     }
 
     fn declined(&self, worker: WorkerId, attempt: AttemptId, fence: Fence) {
-        if let Ok(state) = self
-            .write(move |tx| dispatch::decline(tx, worker, attempt, fence, UnixMillis::steady()))
-        {
-            self.stats.lapsed.fetch_add(1, Ordering::Relaxed);
-            self.stats.handed_back.fetch_add(1, Ordering::Relaxed);
-            if state.is_terminal() {
-                self.wake();
-            }
+        // Before the job is in the queue again, or it would be offered to the same worker at once.
+        if let Some(peer) = self.peer(worker) {
+            peer.declined.store(true, Ordering::Release);
         }
+        self.receive(worker, attempt, fence, Deferred::Decline);
     }
 
     fn artifact_begin(&self, worker: WorkerId, attempt: AttemptId, name: &str) -> ArtifactReply {

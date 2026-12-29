@@ -119,13 +119,22 @@ fn give_back(
     now: UnixMillis,
 ) -> Result<JobState> {
     let current = jobs::get_job(tx, tenant, job)?;
-    if current.fence != fence || current.state != JobState::Leased {
+    let preparing = current.state == JobState::Preparing;
+    if current.fence != fence || !(preparing || current.state == JobState::Leased) {
         return Err(Error::Conflict);
     }
     let mut next = jobs::transition(tx, tenant, job, Actor::Controller, Event::OfferLapsed, now)?;
-    tx.prepare_cached("UPDATE jobs SET leased_ms = NULL WHERE id = ?1 AND tenant_id = ?2")?
-        .execute(params![job.as_bytes(), tenant.as_bytes()])?;
-    end(tx, attempt, now, End::default())?;
+    tx.prepare_cached(
+        "UPDATE jobs SET leased_ms = NULL, preparing_ms = NULL WHERE id = ?1 AND tenant_id = ?2",
+    )?
+    .execute(params![job.as_bytes(), tenant.as_bytes()])?;
+    // What preparing it said is there, and no end of that log will come.
+    let log = preparing.then_some(LogState::Incomplete);
+    let given_back = End {
+        log,
+        ..End::default()
+    };
+    end(tx, attempt, now, given_back)?;
     // Placement passes a cancelled job over, so in the queue it would wait until the queue timeout.
     if current.cancel_requested {
         next = jobs::transition(
@@ -149,6 +158,8 @@ fn give_back(
     Ok(next)
 }
 
+/// The worker does not take the attempt, or gives it back before its first step. Nothing was lost, so it counts neither as
+/// a rerun of the job nor against the worker, and the job may start elsewhere at once. After the first step it is refused.
 pub fn decline(
     tx: &Transaction<'_>,
     worker: WorkerId,

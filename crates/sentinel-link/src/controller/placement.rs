@@ -414,7 +414,7 @@ impl Inner {
         // waited on by [`session::offer`], which bounds the wait.
         let mut peers: Vec<(WorkerId, Arc<Peer>)> = fleet
             .iter()
-            .filter(|(_, p)| p.ranked())
+            .filter(|(_, p)| p.ranked() && !p.declined.load(Ordering::Acquire))
             .map(|(w, p)| (*w, Arc::clone(p)))
             .collect();
         if peers.is_empty() {
