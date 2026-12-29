@@ -54,19 +54,24 @@ pub(crate) struct Relief {
 impl Relief {
     /// Nothing where a job of `limit` bytes has no `memory.high`.
     pub fn start(cgroup: &Path, limit: u64) -> io::Result<Option<Relief>> {
-        let Some(high) = bounds(limit).0 else {
-            return Ok(None);
-        };
+        bounds(limit)
+            .0
+            .map(|high| Relief::from(cgroup, high))
+            .transpose()
+    }
+
+    /// For a cgroup whose `memory.high` is `high`.
+    pub fn from(cgroup: &Path, high: u64) -> io::Result<Relief> {
         let (stopped, stop) = io::pipe()?;
         let cgroup = cgroup.to_owned();
         let thread = std::thread::Builder::new()
             .name("sentinel-memory".into())
             .stack_size(64 << 10)
             .spawn(move || watch(&cgroup, high, &stopped.into()))?;
-        Ok(Some(Relief {
+        Ok(Relief {
             stop: Some(stop),
             thread: Some(thread),
-        }))
+        })
     }
 }
 

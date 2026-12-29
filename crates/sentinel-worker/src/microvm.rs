@@ -49,6 +49,7 @@ use sentinel_protocol::{
 
 use crate::{
     Error, Result,
+    memory::Relief,
     outputs::{Contents, Unread, Violation},
     podman::{Exit, Limits, Mount, Network, Store, Terminated, WORKSPACE_MOUNT},
     process,
@@ -1478,6 +1479,7 @@ pub struct Vm {
     guest: GuestImageRecord,
     start: StartReport,
     child: Mutex<Child>,
+    _relief: Option<Relief>,
     console: Console,
     client: Client,
     env: Vec<(String, String)>,
@@ -2090,14 +2092,17 @@ impl Vm {
             None => plan.cold()?,
         };
         report.ready_ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        report.other_bounds = crate::podman::cgroup_of(vmm.child.id() as i32).and_then(|scope| {
+        let mut relief = None;
+        if let Some(scope) = crate::podman::cgroup_of(vmm.child.id() as i32) {
             let bound = |name| fs::read_to_string(scope.join(name)).unwrap_or_default();
-            other_bounds(
+            report.other_bounds = other_bounds(
                 limits.memory_bytes,
                 bound("memory.high").trim(),
                 bound("memory.max").trim(),
-            )
-        });
+            );
+            // Best effort: only a VMM that holds more than it ever should has any use for it.
+            relief = Relief::from(&scope, memory::high_bytes(limits.memory_bytes)).ok();
+        }
         let mut vm = Vm {
             attempt,
             dir: dir.to_path_buf(),
@@ -2105,6 +2110,7 @@ impl Vm {
             guest: guest.record,
             start: report,
             child: Mutex::new(vmm.child),
+            _relief: relief,
             console: vmm.console,
             client,
             env: guest.env,
