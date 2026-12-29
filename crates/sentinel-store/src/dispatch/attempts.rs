@@ -466,9 +466,9 @@ fn runs_again(
 /// - **settling**: the job has its outcome, which is final: everything that could still change it (log, required
 ///   artifacts, a lost lease, a cancel) was decided in the transaction that set `released_ms`. The jobs that need this
 ///   one may start, its locks and its concurrency group are open, and nothing more is accepted from the worker for it
-///   except `Settled`. No process of the job runs any more; the worker made sure before it sent the verdict.
-/// - **free**: what the attempt reserved can be given away. Until then no capacity sum leaves it out, so the cleanup
-///   never competes with a job placed on top of it.
+///   except `Settled`. No process of the job runs any more; the worker made sure before it sent the verdict. Its cores
+///   can be given away: the cleanup takes only what running jobs leave of them.
+/// - **free**: its memory and its disk can be given away too. Until then no sum of either leaves it out.
 ///
 /// A worker keeps naming an attempt in its heartbeats until it is done with it, so a `Settled` that is lost costs one
 /// beat, and a worker that dies in between costs what its lease has left. Neither touches the outcome.

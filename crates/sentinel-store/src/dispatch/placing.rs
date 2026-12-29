@@ -224,9 +224,9 @@ pub(super) const READY_REPOS_SQL: &str = "WITH RECURSIVE ready(repo) AS (
 /// How many attempts take up a worker, those still putting their work away among them.
 pub const HELD_COUNT_SQL: &str = "SELECT COUNT(*) FROM attempts WHERE freed_ms IS NULL";
 pub(super) const TENANT_HELD_SQL: &str = "SELECT COALESCE(SUM(cpu_millis), 0) FROM attempts
-     WHERE tenant_id = ?1 AND freed_ms IS NULL";
+     WHERE tenant_id = ?1 AND freed_ms IS NULL AND released_ms IS NULL";
 pub(super) const REPO_HELD_SQL: &str = "SELECT COALESCE(SUM(cpu_millis), 0) FROM attempts
-     WHERE tenant_id = ?1 AND repo_id = ?2 AND freed_ms IS NULL";
+     WHERE tenant_id = ?1 AND repo_id = ?2 AND freed_ms IS NULL AND released_ms IS NULL";
 
 #[derive(Clone, Debug)]
 struct Stream {

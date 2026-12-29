@@ -2268,7 +2268,7 @@ impl Settling {
             .store
             .read(|c| dispatch::free_capacity(c, worker))
             .unwrap()
-            .cpu_millis
+            .memory_bytes
     }
 
     fn passed(&self) -> bool {
@@ -2277,11 +2277,32 @@ impl Settling {
 }
 
 #[test]
-fn a_verdict_starts_the_next_job_but_keeps_the_machine_until_the_worker_is_done_with_it() {
+fn a_verdict_frees_the_cores_and_the_worker_being_done_frees_the_rest() {
     let s = settling();
     assert!(s.passed());
     assert_eq!(state(&s.f, s.jobs[1]), JobState::Queued);
-    assert_eq!(s.free(), 0, "the machine is still busy with the first job");
+    let (worker, tenant) = (s.worker, s.f.tenant);
+    let held = || {
+        s.f.store
+            .read(|c| {
+                Ok((
+                    dispatch::free_capacity(c, worker)?,
+                    dispatch::held_by_tenant(c, worker, tenant)?,
+                    dispatch::reserved_on_host(c, worker)?,
+                    dispatch::held_by_worker(c)?.get(&worker).copied(),
+                ))
+            })
+            .unwrap()
+    };
+    let (free, tenants, host, ranked) = held();
+    let putting_away = Capacity {
+        cpu_millis: 0,
+        memory_bytes: 1 << 30,
+        disk_bytes: tenants.disk_bytes,
+    };
+    assert_eq!((free.cpu_millis, free.memory_bytes), (1_000, 0));
+    assert_eq!((tenants, host), (putting_away, putting_away));
+    assert_eq!(ranked, None);
     assert!(place(&s.f, s.worker, s.f.pool, at(1_500)).is_none());
 
     let (w, attempt, fence) = (s.worker, s.offer.attempt, s.offer.fence);
@@ -2305,7 +2326,7 @@ fn a_verdict_starts_the_next_job_but_keeps_the_machine_until_the_worker_is_done_
     assert_eq!(s.free(), 0);
     assert!(settled(fence));
     assert!(!settled(fence), "once");
-    assert_eq!(s.free(), 1_000);
+    assert_eq!(s.free(), 1 << 30);
     let tenant = s.f.tenant;
     let summary =
         s.f.store

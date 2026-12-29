@@ -167,6 +167,33 @@ fn a_commit_seals_a_generation_and_swaps_current() {
 }
 
 #[test]
+fn a_cache_past_its_time_is_noted_until_it_is_stored() {
+    use sentinel_cache::publish::{commit as store, too_slow};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("cache");
+    let view = tmp.path().join("view");
+    put(&view, "f", b"v1");
+    let a = attached(test_scope(Trust::Protected), vec![target(view)]);
+    let entry = entry_of(&root, &a);
+    let until = Instant::now() + Duration::from_secs(1);
+    let asked = AtomicU32::new(0);
+    // The disk is what takes the time in life.
+    let slowly = || {
+        if asked.fetch_add(1, Ordering::Relaxed) > 0 {
+            std::thread::sleep(until.saturating_duration_since(Instant::now()));
+        }
+        false
+    };
+    let late = store(&root, &a, a.scope.trust, UnixMillis(1_000), until, &slowly);
+    assert_matches!(late, Err(PublishError::TimedOut));
+    assert!(too_slow(&entry));
+    assert_eq!(current_gen(&entry), None);
+
+    assert_matches!(commit(&root, &a, 2_000), Ok(Published::Sealed { .. }));
+    assert!(!too_slow(&entry));
+}
+
+#[test]
 fn a_second_publish_makes_a_distinct_generation_and_swaps() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");

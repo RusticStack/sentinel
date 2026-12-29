@@ -82,6 +82,9 @@ pub fn report_capacity(tx: &Transaction<'_>, worker: WorkerId, capacity: Capacit
     Ok(())
 }
 
+/// An attempt whose verdict is in holds its memory and its disk until the worker has put away what the job left, but no
+/// cores: that work leaves them to the jobs (`released_ms` is set, `freed_ms` is not).
+///
 /// Counted per machine: every identity on a host reports the whole host. A running job's bytes are missing from the
 /// measured disk and in its reservation, so disk errs towards offering less. Negative when a report shrinks below it.
 pub(super) const FREE_CAPACITY_SQL: &str =
@@ -89,8 +92,8 @@ pub(super) const FREE_CAPACITY_SQL: &str =
             w.memory_bytes - COALESCE(s.memory, 0) - COALESCE(l.memory, 0),
             CASE WHEN w.disk_bytes = 0 THEN 0 ELSE w.disk_bytes - COALESCE(s.disk, 0) END
      FROM workers w,
-          (SELECT SUM(a.cpu_millis) AS cpu, SUM(a.memory_bytes) AS memory,
-                  SUM(a.disk_bytes) AS disk
+          (SELECT SUM(a.cpu_millis) FILTER (WHERE a.released_ms IS NULL) AS cpu,
+                  SUM(a.memory_bytes) AS memory, SUM(a.disk_bytes) AS disk
            FROM workers me JOIN workers h
                 ON ((me.host_id IS NOT NULL AND h.host_id = me.host_id)
                     OR (me.host_id IS NULL AND h.id = me.id))
@@ -127,7 +130,8 @@ pub(super) const HELD_BY_TENANT_SQL: &str = "WITH machine(id) AS (
                   OR (me.host_id IS NULL AND h.id = me.id))
          WHERE me.id = ?1)
      SELECT COALESCE(SUM(cpu), 0), COALESCE(SUM(memory), 0), COALESCE(SUM(disk), 0) FROM (
-         SELECT a.cpu_millis AS cpu, a.memory_bytes AS memory, a.disk_bytes AS disk
+         SELECT CASE WHEN a.released_ms IS NULL THEN a.cpu_millis ELSE 0 END AS cpu,
+                a.memory_bytes AS memory, a.disk_bytes AS disk
          FROM machine m CROSS JOIN attempts a INDEXED BY attempts_held_by_worker
               ON a.worker_id = m.id AND a.freed_ms IS NULL
          WHERE a.tenant_id = ?2
@@ -491,7 +495,7 @@ pub(super) fn worker_facts(
 pub fn held_by_worker(conn: &Connection) -> Result<HashMap<WorkerId, i64>> {
     let mut stmt = conn.prepare_cached(
         "SELECT worker_id, SUM(cpu_millis) FROM attempts
-         WHERE freed_ms IS NULL GROUP BY worker_id",
+         WHERE freed_ms IS NULL AND released_ms IS NULL GROUP BY worker_id",
     )?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, i64>(1)?)))?;
     let mut out = HashMap::new();
@@ -550,7 +554,8 @@ pub fn approved_by_worker(conn: &Connection) -> Result<HashMap<WorkerId, Approve
 /// worker measured; compare it with the effective size only when that is non-zero.
 pub fn reserved_on_host(conn: &Connection, worker: WorkerId) -> Result<Capacity> {
     conn.prepare_cached(
-        "SELECT COALESCE(SUM(a.cpu_millis), 0), COALESCE(SUM(a.memory_bytes), 0),
+        "SELECT COALESCE(SUM(a.cpu_millis) FILTER (WHERE a.released_ms IS NULL), 0),
+                COALESCE(SUM(a.memory_bytes), 0),
                 COALESCE(SUM(a.disk_bytes), 0)
          FROM workers me JOIN workers h
               ON ((me.host_id IS NOT NULL AND h.host_id = me.host_id)
