@@ -520,6 +520,90 @@ fn a_cached_go_test_is_run_again_when_anything_it_read_changed() {
     );
 }
 
+/// Every job downloads one more version of a module, which `proxy.go` offers to it as a module proxy does.
+const MODULES_PIPELINE: &str = r#"
+schema: 1
+on: [push]
+jobs:
+  download:
+    image: docker.io/library/golang:1.27.3-trixie
+    resources: { cpu: 2, memory: 2GiB }
+    timeout: 10m
+    env: { GOTOOLCHAIN: local, GOCACHE: /tmp/cache, HOME: /tmp, GOPROXY: "file:///tmp/proxy", GOSUMDB: "off" }
+    cache:
+      - { name: modules, class: downloads, key: "modules-1", paths: [/go/pkg/mod] }
+    steps:
+      - id: download
+        run: |
+          set -e
+          cd /tmp
+          had=$(cd /go/pkg/mod/example.test 2>/dev/null && echo *) || had=
+          echo "had: $had."
+          version=v1.0.$(echo $had | wc -w)
+          go run /workspace/proxy.go $version
+          go mod download example.test/m@$version
+          stat -c '%a %n' /go/pkg/mod/example.test/m@$version/deep
+"#;
+
+const PROXY: &str = r#"package main
+
+import (
+	"archive/zip"
+	"os"
+)
+
+func main() {
+	version, dir := os.Args[1], "/tmp/proxy/example.test/m/@v/"
+	mod := []byte("module example.test/m\n")
+	check(os.MkdirAll(dir, 0o755))
+	check(os.WriteFile(dir+version+".info", []byte(`{"Version":"`+version+`"}`), 0o644))
+	check(os.WriteFile(dir+version+".mod", mod, 0o644))
+	file, err := os.Create(dir + version + ".zip")
+	check(err)
+	archive := zip.NewWriter(file)
+	for name, body := range map[string][]byte{"go.mod": mod, "deep/m.go": []byte("package deep\n")} {
+		entry, err := archive.Create("example.test/m@" + version + "/" + name)
+		check(err)
+		_, err = entry.Write(body)
+		check(err)
+	}
+	check(archive.Close())
+	check(file.Close())
+}
+
+func check(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+"#;
+
+/// Go takes the right to write from every directory of a module it unpacks.
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn the_modules_go_downloads_stay_in_the_cache() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let (origin, worker) = (temp.path().join("origin"), temp.path().join("worker"));
+    let sha = commit(&origin, &[("proxy.go", PROXY)]);
+    let recipe = Recipe {
+        digest: GO_DIGEST,
+        pipeline: MODULES_PIPELINE,
+        hold: None,
+    };
+    let repo = RepoId::new();
+    let mut had = String::new();
+    for version in 0..3 {
+        let printed = build(&recipe, &worker, &origin, &sha, repo);
+        assert!(printed.contains(&format!("had: {had}.\n")), "{printed}");
+        assert!(
+            printed.contains("555 /go/pkg/mod/example.test"),
+            "{printed}"
+        );
+        had = format!("{had} m@v1.0.{version}").trim_start().to_owned();
+    }
+}
+
 const MAKE_PIPELINE: &str = r#"
 schema: 1
 on: [push]

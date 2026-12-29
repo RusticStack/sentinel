@@ -20,7 +20,7 @@ pub mod net;
 mod snapshot;
 
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::HashSet,
     ffi::{OsStr, OsString},
     fs,
     io::{self, BufRead, BufReader, Read, Write},
@@ -1036,18 +1036,17 @@ impl Client {
         self.expect_done("note")
     }
 
-    /// What was written below `guest_root` since [`Request::Note`], as NUL-ended paths; at most `max` bytes of them.
-    fn touched(&self, guest_root: &str, max: usize) -> Result<Vec<u8>> {
+    /// Hands `each` the paths below `guest_root` that were written since [`Request::Note`], as they come. An error leaves
+    /// it with a part of them. The connection stays usable until the list is longer than `budget`.
+    fn touched(&self, guest_root: &str, budget: u64, each: &mut dyn FnMut(&[u8])) -> Result<()> {
         let request = Request::Touched {
             root: guest_root.to_owned(),
         };
         self.receive(guest_root, &request, |stream| {
-            let mut names = Vec::new();
-            stream.take(max as u64 + 1).read_to_end(&mut names)?;
-            if names.len() > max || names.last().is_some_and(|last| *last != 0) {
-                return Err(io::Error::other("not a list of names"));
-            }
-            Ok(names)
+            let mut names = BufReader::new(Capped::new(stream, budget));
+            let told = names_of(&mut names, MAX_TOUCHED_BYTES, each);
+            io::copy(&mut names, &mut io::sink())?;
+            told
         })
     }
 
@@ -1302,8 +1301,50 @@ fn stream_budget(scratch_bytes: u64) -> u64 {
         .saturating_add(STREAM_SLACK)
 }
 
-/// The names a guest may list as touched; past it every source counts as new.
-const MAX_TOUCHED_BYTES: usize = 64 << 20;
+/// The names a guest may list as touched; past it every source counts as new. Each one is looked up.
+const MAX_TOUCHED_BYTES: u64 = 64 << 20;
+
+/// Hands `each` the names in a list where a NUL byte ends every one, and fails after `max` bytes of them.
+fn names_of(list: &mut impl BufRead, max: u64, each: &mut dyn FnMut(&[u8])) -> io::Result<()> {
+    let mut list = list.take(max);
+    let mut name = Vec::new();
+    loop {
+        name.clear();
+        let longest = libc::PATH_MAX as u64;
+        if (&mut list).take(longest).read_until(0, &mut name)? == 0 {
+            break;
+        }
+        match name.split_last() {
+            Some((0, name)) => each(name),
+            _ => return Err(io::Error::other("not a list of names")),
+        }
+    }
+    if list.limit() == 0 && !list.into_inner().fill_buf()?.is_empty() {
+        return Err(io::Error::other("a list of too many names"));
+    }
+    Ok(())
+}
+
+/// Hands `each` everything below `root`, a directory before what it holds, with its name from there and whether it is a
+/// directory.
+fn walk(
+    root: &Path,
+    mut each: impl FnMut(PathBuf, bool, &fs::DirEntry) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut unread = vec![PathBuf::from(".")];
+    while let Some(dir) = unread.pop() {
+        for entry in fs::read_dir(root.join(&dir))? {
+            let entry = entry?;
+            let name = dir.join(entry.file_name());
+            let is_dir = entry.file_type()?.is_dir();
+            if is_dir {
+                unread.push(name.clone());
+            }
+            each(name, is_dir, &entry)?;
+        }
+    }
+    Ok(())
+}
 
 const STREAM_EXCEEDED: &str = "the guest streamed more than its declared disk";
 
@@ -1420,6 +1461,8 @@ const MAX_PUT_STREAMS: u32 = 4;
 const STREAM_WEIGHT: u64 = 32 << 20;
 /// The bytes that take as long as making one file.
 const FILE_WEIGHT: u64 = 64 << 10;
+/// Files that wait for one connection.
+const PUT_QUEUE: usize = 256;
 
 /// A directory of the host that the guest got a copy of and may change.
 struct Writable {
@@ -2079,90 +2122,85 @@ impl Vm {
     }
 
     /// Copies each directory of the host below its guest path. One connection keeps one processor busy at each end, so
-    /// what is large goes over several, at most `cpus`.
+    /// what is large goes over several, at most `cpus`. The files are handed out while they are found: a cache can have
+    /// a million of them.
     fn put_trees(&self, trees: &[(String, &Path)], cpus: u32) -> Result<()> {
-        let mut dirs: Vec<Vec<(PathBuf, PathBuf)>> = Vec::new();
-        let mut files = Vec::new();
-        for (tree, (_, host)) in trees.iter().enumerate() {
-            let mut found = vec![(PathBuf::from("."), host.to_path_buf())];
-            let mut at = 0;
-            while at < found.len() {
-                let (name, path) = found[at].clone();
-                for entry in fs::read_dir(path)? {
-                    let entry = entry?;
-                    let (name, path) = (name.join(entry.file_name()), entry.path());
-                    if entry.file_type()?.is_dir() {
-                        found.push((name, path));
-                    } else {
-                        files.push((tree, name, entry.metadata()?, path));
-                    }
-                }
-                at += 1;
-            }
-            dirs.push(found);
-        }
-        let weight = |meta: &fs::Metadata| meta.len() + FILE_WEIGHT;
-        let total: u64 = files.iter().map(|(_, _, meta, _)| weight(meta)).sum();
-        let streams = (total / STREAM_WEIGHT + 1).min(u64::from(cpus.clamp(1, MAX_PUT_STREAMS)));
-        // Each file to the stream with the least to do, the names of one file to the same.
-        let mut shares = vec![(0, vec![Vec::new(); trees.len()]); streams as usize];
-        let mut linked: HashMap<(u64, u64), usize> = HashMap::new();
-        for (tree, name, meta, path) in files {
-            let least = (0..shares.len())
-                .min_by_key(|at| shares[*at].0)
-                .unwrap_or(0);
-            let (at, new) = if meta.nlink() > 1 {
-                match linked.entry((meta.dev(), meta.ino())) {
-                    Entry::Occupied(first) => (*first.get(), false),
-                    Entry::Vacant(first) => (*first.insert(least), true),
-                }
-            } else {
-                (least, true)
-            };
-            shares[at].0 += if new { weight(&meta) } else { FILE_WEIGHT };
-            shares[at].1[tree].push((name, path));
-        }
-
-        // The directories come first, so that no two streams make the same one, and again last, because every file put
-        // into one renews its time.
-        let put = |client: &Client, share: &[Vec<(PathBuf, PathBuf)>]| -> Result<()> {
-            for ((root, _), entries) in trees.iter().zip(share) {
-                if entries.is_empty() {
-                    continue;
-                }
+        let most = cpus.clamp(1, MAX_PUT_STREAMS) as usize;
+        let carry = |client: &Client, queue: mpsc::Receiver<(usize, PathBuf)>| -> Result<()> {
+            let mut next = queue.recv().ok();
+            while let Some((tree, name)) = next.take() {
+                let (root, host) = &trees[tree];
                 client.put(root, |packer| {
-                    entries
-                        .iter()
-                        .try_for_each(|(name, path)| packer.append(name, path).map(drop))
+                    packer.append(&name, &host.join(&name))?;
+                    for (at, name) in &queue {
+                        if at != tree {
+                            next = Some((at, name));
+                            break;
+                        }
+                        packer.append(&name, &host.join(&name))?;
+                    }
+                    Ok(())
                 })?;
             }
             Ok(())
         };
-        put(&self.client, &dirs)?;
-        let (_, own) = shares.swap_remove(0);
         thread::scope(|scope| {
-            let others: Vec<_> = shares
-                .iter()
-                .map(|(_, share)| {
-                    scope.spawn(|| {
+            let mut streams: Vec<(u64, mpsc::SyncSender<_>)> = Vec::with_capacity(most);
+            let mut ends = Vec::with_capacity(most);
+            let mut total = 0;
+            let mut hand_out = |tree: usize, name: PathBuf, meta: &fs::Metadata| {
+                let weight = meta.len() + FILE_WEIGHT;
+                total += weight;
+                // All names of one file take the same way, so that it stays one.
+                let linked = (meta.nlink() > 1).then(|| meta.ino() as usize % most);
+                let wanted = linked.map_or(total / STREAM_WEIGHT, |at| at as u64);
+                while streams.len() < most && streams.len() as u64 <= wanted {
+                    let (to, queue) = mpsc::sync_channel(PUT_QUEUE);
+                    let own = streams.is_empty();
+                    streams.push((0, to));
+                    let carry = &carry;
+                    ends.push(scope.spawn(move || {
+                        if own {
+                            return carry(&self.client, queue);
+                        }
                         let deadline = Instant::now() + CONTROL_TIMEOUT;
                         let client = connect(&self.dir.join("vsock.sock"), deadline, &mut || {
                             let child = self.child.lock();
                             child.is_ok_and(|mut child| matches!(child.try_wait(), Ok(None)))
                         })?;
-                        put(&client, share)
-                    })
+                        carry(&client, queue)
+                    }));
+                }
+                let least = || (0..streams.len()).min_by_key(|at| streams[*at].0);
+                let at = linked.or_else(least).unwrap_or(0);
+                streams[at].0 += weight;
+                let sent = streams[at].1.send((tree, name));
+                // Its own error says more, and comes first below.
+                sent.map_err(|_| io::Error::other("a copy into the guest ended early"))
+            };
+            let walked = trees.iter().enumerate().try_for_each(|(tree, (_, host))| {
+                walk(host, |name, is_dir, entry| match is_dir {
+                    true => Ok(()),
+                    false => hand_out(tree, name, &entry.metadata()?),
                 })
-                .collect();
-            let own = put(&self.client, &own);
-            others.into_iter().fold(own, |all, other| {
-                let other = other
-                    .join()
-                    .unwrap_or_else(|_| Err(Error::Runtime("a copy into the guest".into())));
-                all.and(other)
-            })
+            });
+            drop(streams);
+            for end in ends {
+                end.join()
+                    .unwrap_or_else(|_| Err(Error::Runtime("a copy into the guest".into())))?;
+            }
+            walked.map_err(Error::Io)
         })?;
-        put(&self.client, &dirs)
+        // Last, because every file put into a directory renews its time. The files have made those they are in.
+        trees.iter().try_for_each(|(root, host)| {
+            self.client.put(root, |packer| {
+                packer.append(Path::new("."), host)?;
+                walk(host, |name, is_dir, entry| match is_dir {
+                    true => packer.append(&name, &entry.path()).map(drop),
+                    false => Ok(()),
+                })
+            })
+        })
     }
 
     /// How this VM's guest came up and how long it took to be ready.
@@ -2406,11 +2444,12 @@ impl Vm {
         self.client.note(&guest_path(WORKSPACE_MOUNT))
     }
 
-    /// The paths in the workspace, each ended by a NUL byte, that the job has written since. The word of a guest: a false
-    /// one can only spoil what its own tenant's next build is given.
-    pub fn touched_sources(&self) -> Result<Vec<u8>> {
+    /// Hands `each` the paths in the workspace that the job has written since. The word of a guest: a false one can only
+    /// spoil what its own tenant's next build is given. After an error not all of them were told, and the caches can
+    /// still be brought.
+    pub fn touched_sources(&self, each: &mut dyn FnMut(&[u8])) -> Result<()> {
         self.client
-            .touched(&guest_path(WORKSPACE_MOUNT), MAX_TOUCHED_BYTES)
+            .touched(&guest_path(WORKSPACE_MOUNT), 4 * MAX_TOUCHED_BYTES, each)
     }
 
     /// Replaces the host's copy of each of `caches` by the guest's, so that a file the job deleted is gone.
@@ -4297,6 +4336,40 @@ mod tests {
         // Not even once there is room again: the last frame is incomplete.
         assert!(client.send(&Request::End).is_err());
         drop(done);
+        agent.join().unwrap();
+    }
+
+    #[test]
+    fn a_list_of_too_many_names_ends_as_an_error_and_not_with_the_connection() {
+        const NAME: &[u8] = b"a/name/of/a/source\0";
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("a.sock");
+        let agent = serve_agent(&socket, |mut stream| {
+            // More than are looked up, then two that are fine, then one without its end.
+            let many = NAME.repeat(agent::CHUNK / NAME.len());
+            let frames = MAX_TOUCHED_BYTES as usize / many.len() + 1;
+            for (count, bytes) in [(frames, &many[..]), (1, b"one\0\0".as_slice()), (1, b"one")] {
+                let _: Option<Request> = agent::read(&mut stream).unwrap();
+                for _ in 0..count {
+                    agent::write(&mut stream, &Reply::Data(bytes.to_vec())).unwrap();
+                }
+                agent::write(&mut stream, &Reply::End).unwrap();
+            }
+        });
+        let client = client_of(&socket);
+        let told = || {
+            let (mut count, mut last) = (0, Vec::new());
+            let end = client.touched("/job/workspace", 1 << 30, &mut |name| {
+                count += 1;
+                last = name.to_vec();
+            });
+            (end.map_err(|e| e.to_string()), count, last)
+        };
+        let (end, count, _) = told();
+        assert!(end.unwrap_err().contains("not a list of names"));
+        assert_eq!(count, MAX_TOUCHED_BYTES as usize / NAME.len());
+        assert_eq!(told(), (Ok(()), 2, Vec::new()));
+        assert!(told().0.is_err());
         agent.join().unwrap();
     }
 

@@ -74,12 +74,12 @@ impl Sandbox {
         matches!(self, Sandbox::Vm(_)) && *caches != Caches::default()
     }
 
-    /// What the job wrote in its copy of the workspace, as [`microvm::Vm::touched_sources`] tells it; `None` for a container,
-    /// which has the workspace itself.
-    pub fn touched_sources(&self) -> Option<Result<Vec<u8>>> {
+    /// Hands `each` what the job wrote in its copy of the workspace, as [`microvm::Vm::touched_sources`] does; `None` for a
+    /// container, which has the workspace itself.
+    pub fn touched_sources(&self, each: &mut dyn FnMut(&[u8])) -> Option<Result<()>> {
         match self {
             Sandbox::Container(_) => None,
-            Sandbox::Vm(vm) => Some(vm.touched_sources()),
+            Sandbox::Vm(vm) => Some(vm.touched_sources(each)),
         }
     }
 

@@ -2694,10 +2694,18 @@ fn settle(
         keeps_caches,
     } = remains;
     // Asked before the guest stops. Without an answer every source counts as new.
-    let touched = sandbox
-        .as_ref()
-        .filter(|_| keeps_caches && sources.is_some())
-        .and_then(Sandbox::touched_sources);
+    let sources = sources
+        .filter(|_| (synced || keeps_caches) && cache_worthy(verdict, Class::Compiler))
+        .and_then(|mut checkout| {
+            let told = sandbox
+                .as_ref()
+                .filter(|_| keeps_caches)
+                .and_then(|sandbox| sandbox.touched_sources(&mut |name| checkout.touched(name)));
+            match told {
+                None => Some(checkout.finish(workspace.path())),
+                Some(told) => told.is_ok().then(|| checkout.into_sources()),
+            }
+        });
     let synced = match &sandbox {
         Some(sandbox) if keeps_caches => {
             bring_caches(job, verdict, report, sandbox, workspace.path(), cancel)
@@ -2708,18 +2716,6 @@ fn settle(
     // the verdict, and nothing else can write to what is sealed here: a service has nothing of the workspace. Sealing only
     // reads it.
     let sealed = if synced {
-        let sources = sources
-            .filter(|_| cache_worthy(verdict, Class::Compiler))
-            .and_then(|checkout| match touched {
-                None => Some(checkout.finish(workspace.path())),
-                Some(names) => {
-                    let names = names.ok()?;
-                    // Every name ends in its NUL: the workspace itself is a lone one, and nothing after the last is a name.
-                    let names = names.split_inclusive(|byte| *byte == 0);
-                    let names = names.map(|name| &name[..name.len() - 1]);
-                    Some(checkout.finish_without(&names.collect()))
-                }
-            });
         // A job can hand an open file to a service, which still runs.
         let finished = services.is_none();
         publish_caches(root, job, verdict, sources, finished, report, cancel)

@@ -65,8 +65,11 @@ struct Directory {
 /// root first.
 pub(crate) struct Checkout {
     index: Vec<u8>,
+    /// In the order of their names, as Git writes them.
     files: Vec<Tracked>,
     dirs: Vec<Directory>,
+    /// `dirs` in the order of their names.
+    dirs_by_name: Vec<usize>,
     tree: [u8; 32],
 }
 
@@ -97,6 +100,7 @@ impl Checkout {
         let mut seen: HashMap<&[u8], usize> = HashMap::from([(&[][..], 0)]);
         let mut tree = blake3::Hasher::new();
         let mut at = 12;
+        let mut last = None;
         for _ in 0..count {
             let mode = word(at + 24)?;
             let id: [u8; 20] = index.get(at + 40..at + 60)?.try_into().ok()?;
@@ -110,6 +114,11 @@ impl Checkout {
                 return None;
             }
             let name = &index[path.clone()];
+            // [`Checkout::touched`] searches by name.
+            if last.is_some_and(|last: Range<usize>| index[last] >= *name) {
+                return None;
+            }
+            last = Some(path.clone());
             tree.update(&(len as u64).to_le_bytes());
             tree.update(name);
             tree.update(&mode.to_le_bytes());
@@ -142,7 +151,9 @@ impl Checkout {
             // Entries are padded with one to eight NUL bytes to a multiple of eight.
             at += (start - at + len + 8) & !7;
         }
-        drop(seen);
+        let mut dirs_by_name: Vec<(&[u8], usize)> = seen.into_iter().collect();
+        dirs_by_name.sort_unstable();
+        let dirs_by_name = dirs_by_name.into_iter().map(|(_, dir)| dir).collect();
         let directory = |path| Directory {
             path,
             stamp: None,
@@ -152,6 +163,7 @@ impl Checkout {
             tree: *tree.finalize().as_bytes(),
             files,
             dirs: dirs.into_iter().map(directory).collect(),
+            dirs_by_name,
             index,
         })
     }
@@ -276,20 +288,35 @@ impl Checkout {
     /// What the job's outputs were built from. What was written since matches no later checkout.
     pub(crate) fn finish(mut self, workspace: &Path) -> Sources {
         self.recheck(workspace);
-        self.finish_without(&HashSet::new())
+        self.into_sources()
     }
 
-    /// The same for a job that had a copy of the workspace, which `recheck` saw as it was sent: `touched` names what is
-    /// no longer in that copy as it arrived, the workspace itself by the empty name.
-    pub(crate) fn finish_without(self, touched: &HashSet<&[u8]>) -> Sources {
-        let kept = |path: &Range<usize>, stamp: Option<Stamp>| {
-            let mtime = stamp?.mtime_ns();
-            (!touched.contains(&self.index[path.clone()])).then_some(mtime)
-        };
-        let files = self.files.iter().map(|file| {
-            kept(&file.path, file.stamp).map_or_default(|mtime| Source { id: file.id, mtime })
-        });
-        let dirs = self.dirs.iter().map(|dir| kept(&dir.path, dir.stamp));
+    /// Forgets the file or directory of this name, the workspace itself by the empty one: a job that had a copy of the
+    /// workspace has written to it there.
+    pub(crate) fn touched(&mut self, name: &[u8]) {
+        let index = &self.index;
+        if let Ok(at) = self
+            .files
+            .binary_search_by(|file| index[file.path.clone()].cmp(name))
+        {
+            self.files[at].stamp = None;
+        } else if let Ok(at) = self
+            .dirs_by_name
+            .binary_search_by(|dir| index[self.dirs[*dir].path.clone()].cmp(name))
+        {
+            self.dirs[self.dirs_by_name[at]].stamp = None;
+        }
+    }
+
+    /// The same as [`Checkout::finish`] where nothing else has to be looked at: `recheck` saw the workspace as it was
+    /// copied, and [`Checkout::touched`] was told of every change to the copy.
+    pub(crate) fn into_sources(self) -> Sources {
+        let kept = |stamp: Option<Stamp>| Some(stamp?.mtime_ns());
+        let files = self
+            .files
+            .iter()
+            .map(|file| kept(file.stamp).map_or_default(|mtime| Source { id: file.id, mtime }));
+        let dirs = self.dirs.iter().map(|dir| kept(dir.stamp));
         Sources {
             tree: self.tree,
             files: files.collect(),
@@ -471,8 +498,10 @@ mod tests {
         // Replaced on the host before the copy was made.
         fs::write(first.join("src/lib.rs"), "two").unwrap();
         built.recheck(&first);
-        let touched: HashSet<&[u8]> = [&b"src/main.rs"[..], b"src", b"src/not-tracked"].into();
-        let built = built.finish_without(&touched);
+        for name in [&b"src/main.rs"[..], b"src", b"src/not-tracked"] {
+            built.touched(name);
+        }
+        let built = built.into_sources();
         let second = repo.checkout("second");
         Checkout::read(&second).unwrap().date(&second, &[&built]);
         let same = "a-name-as-long-as-the-padding-needs/x";

@@ -240,10 +240,15 @@ fn a_large_mount_arrives_with_every_file_link_mode_and_time() {
     for index in 0..10 {
         fs::hard_link(tree.join("a/f1"), tree.join(format!("a/b/link{index}"))).unwrap();
     }
+    // More than wait for a connection at once.
+    fs::create_dir(tree.join("many")).unwrap();
+    for index in 0..1000 {
+        fs::write(tree.join(format!("many/{index}")), format!("{index}")).unwrap();
+    }
     std::os::unix::fs::symlink("a/f1", tree.join("soft")).unwrap();
     let mode = |mode| fs::Permissions::from_mode(mode);
     fs::set_permissions(tree.join("locked"), mode(0o555)).unwrap();
-    for (at, dir) in ["empty", "a/b/c", "a/b", "a", "locked", "."]
+    for (at, dir) in ["empty", "a/b/c", "a/b", "a", "locked", "many", "."]
         .iter()
         .enumerate()
     {
@@ -253,7 +258,7 @@ fn a_large_mount_arrives_with_every_file_link_mode_and_time() {
             .set_modified(time)
             .unwrap();
     }
-    let script = "cd \"$DIR\" && find . | sort | xargs stat -c '%n %a %h %F %Y' && find . -type f | sort | xargs cksum";
+    let script = "cd \"$DIR\" && find . ! -path './many/*' | sort | xargs stat -c '%n %a %h %F %Y' && find . -type f ! -path './many/*' | sort | xargs cksum && find many | sort | xargs stat -c '%n %a %Y' | cksum && find many -type f | sort | xargs cat | cksum";
     let here = std::process::Command::new("sh")
         .args(["-c", script])
         .env("DIR", tree)
