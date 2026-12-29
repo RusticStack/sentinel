@@ -232,6 +232,7 @@ impl Policy {
         create.args(["--userns", &user_mapping(), "--network", "none"]);
         create.args(["--pull", "never", "--entrypoint", "/bin/sh"]);
         create.args(["--", image.as_str()]);
+        let _new = podman::note_new_layers(&store)?;
         let alone = podman::copying();
         let created = process::run(create, deadline(PREPARE_TIMEOUT), "runner image");
         drop(alone);

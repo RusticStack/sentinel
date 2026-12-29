@@ -36,6 +36,7 @@ case "$1" in
   info)
     env >"$dir/environment"
     if [ -e "$dir/info-error" ]; then echo "Error: cannot connect to the Podman socket" >&2; exit 125; fi
+    case "$3" in *Store*) echo /nonexistent; exit 0 ;; esac
     cat "$dir/info" 2>/dev/null
     exit 0 ;;
   ps)

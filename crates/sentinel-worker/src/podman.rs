@@ -3,7 +3,7 @@
 
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{self, Seek as _, Write as _},
     mem::DropGuard,
@@ -33,6 +33,7 @@ use crate::{
     silence::Silence,
     step_agent::{self, End, Step, StepAgent},
     step_files::StepFiles,
+    unwritten::{self, Writing},
 };
 
 pub const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -241,7 +242,7 @@ impl Store {
     pub fn private(root: &Path, names: &StorageKey) -> Result<Store> {
         let graph = Store::private_path(root, names).join("graph");
         let store = Store::Private {
-            run: run_root(&graph),
+            run: private_run_root(&graph),
             graph,
             names: Some(Arc::new(names.clone())),
         };
@@ -268,7 +269,7 @@ impl Store {
                 if entry.file_type().is_ok_and(|t| t.is_dir()) {
                     let graph = entry.path().join("graph");
                     stores.push(Store::Private {
-                        run: run_root(&graph),
+                        run: private_run_root(&graph),
                         graph,
                         names: None,
                     });
@@ -319,7 +320,7 @@ pub(crate) fn remove_store(store: &Store) -> Result<()> {
     remove_in_namespace(run)
 }
 
-fn run_root(graph: &Path) -> std::path::PathBuf {
+fn private_run_root(graph: &Path) -> std::path::PathBuf {
     use std::os::unix::ffi::OsStrExt;
     let key = blake3::hash(graph.as_os_str().as_bytes()).to_hex();
     crate::xdg_runtime_dir()
@@ -374,7 +375,19 @@ fn program() -> &'static str {
 
 /// Before every subcommand. Podman would write each pull and start, with the image's address, to the journal or a file
 /// of its own, where it outlives the job; nothing here reads those events.
-pub(crate) const GLOBAL: [&str; 2] = ["--log-level=error", "--events-backend=none"];
+///
+/// What it knows of containers it keeps in the runtime directory, in memory, and images on the disk as ever. On the disk
+/// every change would wait for a sync, some 80 for a plain job, and behind whatever else writes there.
+///
+/// Every call beside jobs needs the option, `unshare` too: a Podman that knows of no mounted container takes the mount
+/// below the store away when it ends, and with it the files of a container that is just starting.
+pub(crate) const GLOBAL: [&str; 3] = [
+    "--log-level=error",
+    "--events-backend=none",
+    "--transient-store",
+];
+/// After [`GLOBAL`]: Podman as the account's owner calls it. Only while no job runs.
+const PERSISTENT: &str = "--transient-store=false";
 
 /// The runtime's own warnings would otherwise land in the job's stderr frames, where they read as the job's output
 /// (a host without a systemd user session makes podman warn about its cgroup manager on every invocation). Errors
@@ -413,8 +426,12 @@ pub(crate) fn unshare_command() -> Command {
 /// Removes the tree at `path` from inside the user namespace, for the files the worker account itself cannot
 /// delete. One attempt under [`NAMESPACE_REMOVE_TIMEOUT`]; `rm` does not follow symbolic links.
 pub(crate) fn remove_in_namespace(path: &Path) -> Result<()> {
+    remove_all_in_namespace(&[path])
+}
+
+fn remove_all_in_namespace(paths: &[impl AsRef<std::ffi::OsStr>]) -> Result<()> {
     let mut cmd = unshare_command();
-    cmd.args(["rm", "-rf", "--"]).arg(path);
+    cmd.args(["rm", "-rf", "--"]).args(paths);
     let removed = process::run(
         cmd,
         deadline(NAMESPACE_REMOVE_TIMEOUT),
@@ -510,6 +527,13 @@ pub fn probe() -> Result<Runtime> {
             "{} is not an executable file; it belongs beside the worker's own",
             agent.display()
         )));
+    }
+    // The first call after a boot brings the containers in its database up to date, and no later one does so in another
+    // database: the account's own, if it has any, come first.
+    if crate::xdg_runtime_dir().is_some_and(|dir| !dir.join("libpod/tmp/alive").exists()) {
+        let mut first = command();
+        first.args([PERSISTENT, "ps", "-q"]);
+        let _ = process::run(first, deadline(ANSWER_TIMEOUT), "podman ps");
     }
     let mut cmd = command();
     cmd.args([
@@ -607,8 +631,22 @@ fn try_overlay(probe: &Path) -> Result<std::result::Result<(), String>> {
 }
 
 pub fn graph_root() -> Result<std::path::PathBuf> {
+    static ROOT: OnceLock<std::path::PathBuf> = OnceLock::new();
+    if let Some(root) = ROOT.get() {
+        return Ok(root.clone());
+    }
+    let root = shared_dir("{{.Store.GraphRoot}}")?;
+    Ok(ROOT.get_or_init(|| root).clone())
+}
+
+/// Where Podman keeps what it knows of the containers of the shared store.
+pub fn run_root() -> Result<std::path::PathBuf> {
+    shared_dir("{{.Store.RunRoot}}")
+}
+
+fn shared_dir(which: &str) -> Result<std::path::PathBuf> {
     let mut cmd = command();
-    cmd.args(["info", "--format", "{{.Store.GraphRoot}}"]);
+    cmd.args(["info", "--format", which]);
     let output = process::run(cmd, deadline(Duration::from_secs(30)), "podman info")?;
     let text = String::from_utf8_lossy(&output.stdout);
     let root = text.trim();
@@ -623,28 +661,307 @@ pub fn graph_root() -> Result<std::path::PathBuf> {
 
 /// Makes the shared store's database forget the containers it removed. Podman deletes their rows, and pieces of them, with
 /// names, mounted paths and images, stay in the file until something else needs the room.
-///
-/// SQLite's own lock keeps this and Podman's other commands apart, so jobs may run meanwhile.
 pub(crate) fn forget_removed() -> Result<()> {
     static DATABASE: OnceLock<std::path::PathBuf> = OnceLock::new();
     let path = match DATABASE.get() {
         Some(path) => path,
         None => {
-            let path = graph_root()?.join("db.sql");
+            let path = run_root()?.join(DATABASE_FILE);
             DATABASE.get_or_init(|| path)
         }
     };
-    if !path.exists() {
+    rebuild(path)
+}
+
+const DATABASE_FILE: &str = "db.sql";
+
+/// SQLite's own lock keeps this and Podman's commands apart, so jobs may run meanwhile.
+fn rebuild(database: &Path) -> Result<()> {
+    if !database.exists() {
         return Ok(());
     }
     let failed = |e: rusqlite::Error| Error::Runtime(format!("podman's database: {e}"));
-    let database =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .map_err(failed)?;
+    let database = rusqlite::Connection::open_with_flags(
+        database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .map_err(failed)?;
     database
         .busy_timeout(Duration::from_secs(30))
         .map_err(failed)?;
     database.execute_batch("VACUUM").map_err(failed)
+}
+
+/// Removes this worker's containers from a store's database on the disk, where a worker from before kept them, and the
+/// database with the last thing in it. Returns how many there were.
+pub(crate) fn retire_database(worker: WorkerId, store: &Store) -> Result<usize> {
+    let graph = graph_of(store)?;
+    // The second one is what installations that began before Podman 4.8 have.
+    let databases = [DATABASE_FILE, "libpod/bolt_state.db"].map(|name| graph.join(name));
+    if !databases.iter().any(|path| path.exists()) {
+        return Ok(0);
+    }
+    let ask = |args: &[&str]| -> Result<Vec<String>> {
+        let mut cmd = podman_in(store);
+        cmd.arg(PERSISTENT).args(args);
+        let output = process::run(cmd, deadline(PATIENT_REMOVE_TIMEOUT), "podman")?;
+        if !output.success() {
+            return Err(Error::Runtime(format!(
+                "podman {}: {}",
+                args[0],
+                output.stderr_excerpt()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect())
+    };
+    let ours = format!("label={LABEL_WORKER}={worker}");
+    let mut removed = 0;
+    for (list, remove) in [
+        (&["pod", "ps", "-q"][..], &["pod", "rm"][..]),
+        (&["ps", "-aq"], &["rm"]),
+    ] {
+        let found = ask(&[list, &["--filter", &ours]].concat())?;
+        if !found.is_empty() {
+            let found: Vec<&str> = found.iter().map(String::as_str).collect();
+            ask(&[remove, &["-f", "--time=0", "--"], &found].concat())?;
+            removed += found.len();
+        }
+    }
+    let mut empty = true;
+    for list in [
+        &["ps", "-aq"][..],
+        &["pod", "ps", "-q"],
+        &["volume", "ls", "-q"],
+    ] {
+        empty = empty && ask(list)?.is_empty();
+    }
+    if empty {
+        for path in databases.iter().filter(|path| path.exists()) {
+            std::fs::remove_file(path)?;
+        }
+    } else if removed > 0 {
+        rebuild(&databases[0])?;
+    }
+    Ok(removed)
+}
+
+/// Notes in `store` which layers it has, to be held while Podman may add some.
+pub(crate) fn note_new_layers(store: &Store) -> Result<Writing> {
+    let graph = graph_of(store)?;
+    // No job waits for a list that cannot be read: then every layer counts as new.
+    let layers = listed(&graph, LAYERS).unwrap_or_default();
+    let known = Vec::from_iter(layers.iter().filter_map(|l| text(l, "id"))).join(" ");
+    Ok(unwritten::note(&graph, &known)?)
+}
+
+/// The stores in which a pod was made. Podman 4 builds an image of its own for the first one.
+static PODS_IN: Mutex<Vec<Store>> = Mutex::new(Vec::new());
+
+/// To be held while a pod is made.
+pub(crate) fn note_first_pod(store: &Store) -> Result<Option<Writing>> {
+    {
+        let mut known = PODS_IN.lock().unwrap_or_else(PoisonError::into_inner);
+        if known.contains(store) {
+            return Ok(None);
+        }
+        known.push(store.clone());
+    }
+    note_new_layers(store)
+        .inspect_err(|_| next_pod_is_first(store))
+        .map(Some)
+}
+
+/// The image of the pods may be missing: none was made, or an image was removed.
+pub(crate) fn next_pod_is_first(store: &Store) {
+    PODS_IN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|known| known != store);
+}
+
+const LAYERS: &str = "overlay-layers/layers.json";
+
+/// One of the lists containers/storage keeps in a graph root.
+fn listed(graph: &Path, list: &str) -> Result<Vec<serde_json::Value>> {
+    entries(&read_list(&graph.join(list))?)
+}
+
+fn text<'a>(entry: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    entry.get(key)?.as_str()
+}
+
+/// Removes the layers that were new when the machine crashed, and every image that has one: Podman lists them, and some
+/// of their files are empty. A pull would take them for good ones.
+pub(crate) fn remove_damaged_images(store: &Store) -> Result<()> {
+    let graph = graph_of(store)?;
+    let notes = unwritten::damaged(&graph)?;
+    if notes.is_empty() {
+        return Ok(());
+    }
+    let layers = listed(&graph, LAYERS)?;
+    let mut new = HashSet::new();
+    for (_, known) in &notes {
+        let known: HashSet<&str> = known.split(' ').collect();
+        new.extend(
+            layers
+                .iter()
+                .filter_map(|l| text(l, "id"))
+                .filter(|id| !known.contains(id)),
+        );
+    }
+    let parents: HashMap<&str, &str> = layers
+        .iter()
+        .filter_map(|layer| Some((text(layer, "id")?, text(layer, "parent")?)))
+        .collect();
+    let is_damaged = |image: &serde_json::Value| {
+        let mapped = image.get("mapped-layers").and_then(|tops| tops.as_array());
+        mapped
+            .into_iter()
+            .flatten()
+            .filter_map(|top| top.as_str())
+            .chain(text(image, "layer"))
+            .any(|top| {
+                std::iter::successors(Some(top), |id| parents.get(id).copied())
+                    .take(layers.len())
+                    .any(|id| new.contains(id))
+            })
+    };
+    let images = listed(&graph, "overlay-images/images.json")?;
+    let damaged = Vec::from_iter(
+        images
+            .iter()
+            .filter(|i| is_damaged(i))
+            .filter_map(|i| text(i, "id")),
+    );
+    if !damaged.is_empty() {
+        // The worker's own containers are gone by now, and `--force` would remove those of others.
+        let containers = listed(&graph, "overlay-containers/containers.json")?;
+        if let Some(image) = containers
+            .iter()
+            .filter_map(|c| text(c, "image"))
+            .find(|image| damaged.contains(image))
+        {
+            return Err(Error::Runtime(format!(
+                "a crash of the machine damaged the image {image}, and a container that is not Sentinel's uses it: \
+                 remove that container"
+            )));
+        }
+        let mut remove = podman_in(store);
+        // An image with several names is only removed with it.
+        remove.args(["rmi", "--force", "--"]).args(&damaged);
+        let removed = process::run(remove, deadline(PATIENT_REMOVE_TIMEOUT), "podman rmi")?;
+        if !removed.success() {
+            return Err(Error::Runtime(format!(
+                "podman rmi: {}",
+                removed.stderr_excerpt()
+            )));
+        }
+    }
+    forget_layers(&graph, &new)?;
+    for (note, _) in notes {
+        std::fs::remove_file(note)?;
+    }
+    Ok(())
+}
+
+/// Takes layers without an image off Podman's list, for [`remove_lost_layers`]: what a pull that never ended left. No
+/// command of Podman does that.
+fn forget_layers(graph: &Path, forget: &HashSet<&str>) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut layers = listed(graph, LAYERS)?;
+    let before = layers.len();
+    layers.retain(|layer| !text(layer, "id").is_some_and(|id| forget.contains(id)));
+    if layers.len() == before {
+        return Ok(());
+    }
+    let list = graph.join(LAYERS);
+    let dir = list.with_file_name("");
+    let new = dir.join(".layers.json.sentinel");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&new)?;
+    serde_json::to_writer(&mut file, &layers).map_err(std::io::Error::from)?;
+    file.sync_data()?;
+    std::fs::rename(new, list)?;
+    crate::sync_dir(&dir)?;
+    for id in forget {
+        let _ = std::fs::remove_file(dir.join(format!("{id}.tar-split.gz")));
+    }
+    Ok(())
+}
+
+/// Removes what containers that a boot ended left on the disk: it empties the runtime directory, and with it goes all that
+/// Podman knew of them. `podman system prune --external` would do it, but takes what Podman without the option made
+/// meanwhile for the same, as a build does.
+pub(crate) fn remove_lost_layers(store: &Store) -> Result<()> {
+    let (graph, run) = match store {
+        Store::Shared => (graph_root()?, run_root()?),
+        Store::Private { graph, run, .. } => (graph.clone(), run.clone()),
+    };
+    // Podman makes it with its first call after a boot, beside the run root of the shared store.
+    let booted = run_root()?
+        .with_file_name("libpod/tmp/alive")
+        .metadata()?
+        .modified()?;
+    let mut lost = Vec::new();
+    for (dir, lists) in [("overlay", "layers"), ("overlay-containers", "containers")] {
+        let old: Vec<String> = std::fs::read_dir(graph.join(dir))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .metadata()
+                    .is_ok_and(|m| m.is_dir() && m.modified().is_ok_and(|at| at < booted))
+            })
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect();
+        if old.is_empty() {
+            continue;
+        }
+        let mut known = String::new();
+        for list in [
+            graph.join(format!("overlay-{lists}/{lists}.json")),
+            graph.join(format!("overlay-{lists}/volatile-{lists}.json")),
+            run.join(format!("overlay-{lists}/volatile-{lists}.json")),
+        ] {
+            match std::fs::read_to_string(list) {
+                Ok(list) => known += &list,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let known: HashSet<&str> = known.split('"').collect();
+        for id in old.iter().filter(|id| !known.contains(id.as_str())) {
+            lost.push(graph.join(dir).join(id));
+        }
+    }
+    // As many as fit into the arguments of one call with ease.
+    for lost in lost.chunks(500) {
+        remove_all_in_namespace(lost)?;
+    }
+    // A layer's short name is a link to it. The file that says which is empty after a power cut.
+    for link in std::fs::read_dir(graph.join("overlay/l"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if link
+            .metadata()
+            .is_ok_and(|m| m.is_symlink() && m.modified().is_ok_and(|at| at < booted))
+            && matches!(link.path().try_exists(), Ok(false))
+        {
+            std::fs::remove_file(link.path())?;
+        }
+    }
+    Ok(())
 }
 
 pub fn image_bytes(image: &str) -> Option<u64> {
@@ -721,6 +1038,11 @@ fn read_list(path: &Path) -> Result<Vec<u8>> {
     ))
 }
 
+fn entries(list: &[u8]) -> Result<Vec<serde_json::Value>> {
+    serde_json::from_slice(list)
+        .map_err(|e| Error::Runtime(format!("podman's lists of images: {e}")))
+}
+
 /// What a store holds, by the lists Podman's storage keeps beside the layers. Podman itself tells the size of a layer only by
 /// walking through the files of all.
 pub fn stored(store: &Store, graph: &Path) -> Result<Stored> {
@@ -743,7 +1065,7 @@ pub fn stored(store: &Store, graph: &Path) -> Result<Stored> {
     parse_stored(
         &output.stdout,
         &read_list(&kept.join("images.json"))?,
-        &read_list(&graph.join("overlay-layers/layers.json"))?,
+        &read_list(&graph.join(LAYERS))?,
         |id| kept.join(id).metadata()?.modified(),
     )
 }
@@ -756,7 +1078,7 @@ pub fn graph_of(store: &Store) -> Result<PathBuf> {
     }
 }
 
-/// The id of the image `reference` names in `store`, as [`list_images`] lists it.
+/// The id of the image `reference` names in `store`, as [`stored`] lists it.
 pub fn image_id(store: &Store, reference: &str) -> Option<String> {
     let mut cmd = podman_in(store);
     cmd.args(["image", "inspect", "--format", "{{.Id}}", "--", reference]);
@@ -772,11 +1094,7 @@ fn parse_stored(
     layers: &[u8],
     arrived: impl Fn(&str) -> std::io::Result<SystemTime>,
 ) -> Result<Stored> {
-    let read = |list: &[u8]| -> Result<Vec<serde_json::Value>> {
-        serde_json::from_slice(list)
-            .map_err(|e| Error::Runtime(format!("podman's lists of images: {e}")))
-    };
-    let (images, layers) = (read(images)?, read(layers)?);
+    let (images, layers) = (entries(images)?, entries(layers)?);
     let by_id = |list| -> HashMap<&str, &serde_json::Value> {
         let list: &[serde_json::Value] = list;
         let ids = list
@@ -849,6 +1167,7 @@ pub fn remove_image(store: &Store, id: &str) -> bool {
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
+    next_pod_is_first(store);
     let mut cmd = podman_in(store);
     cmd.args(["rmi", "--", id]);
     process::run(cmd, deadline(Duration::from_secs(60)), "podman rmi").is_ok_and(|o| o.success())
@@ -891,6 +1210,7 @@ pub fn pull_checked(
     }
     let mut cmd = podman_pull_command(image, authfile, store)?;
     let opaque = store.image(image);
+    let _new = (!present).then(|| note_new_layers(store)).transpose()?;
     let _address = match opaque.split_once('@') {
         Some((opaque, _)) if opaque.starts_with(IMAGE_HOST) => {
             // By image: those of a job and its services are pulled at the same time with one `authfile`.
@@ -2227,7 +2547,7 @@ mod tests {
         ) else {
             return;
         };
-        let env: std::collections::HashMap<_, _> = cmd
+        let env: HashMap<_, _> = cmd
             .get_envs()
             .map(|(name, value)| (name.to_string_lossy().into_owned(), value))
             .collect();
@@ -2282,6 +2602,7 @@ mod tests {
             vec![
                 GLOBAL[0].to_owned(),
                 GLOBAL[1].to_owned(),
+                GLOBAL[2].to_owned(),
                 "--root".to_owned(),
                 graph.display().to_string(),
                 "--runroot".to_owned(),

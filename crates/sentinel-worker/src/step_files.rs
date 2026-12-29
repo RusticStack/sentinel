@@ -23,6 +23,24 @@ pub fn root(data_dir: &Path) -> PathBuf {
     crate::runtime_dir(data_dir).join("step-delivery")
 }
 
+/// The directory of an attempt's files, or with `beside` one next to it, made for it alone.
+fn private_dir(data_dir: &Path, attempt: AttemptId, beside: &str) -> Result<PathBuf> {
+    let base = root(data_dir);
+    if let Some(runtime) = base.parent() {
+        create_private_dir(runtime, true)?;
+    }
+    create_private_dir(&base, true)?;
+    let private = base.join(format!("{attempt}{beside}"));
+    create_private_dir(&private, false)?;
+    Ok(private)
+}
+
+/// Where the services of an attempt write their logs: Podman waits until the end of one is on the disk before it
+/// removes the container.
+pub fn service_logs(data_dir: &Path, attempt: AttemptId) -> Result<PathBuf> {
+    private_dir(data_dir, attempt, "-services")
+}
+
 #[derive(Debug)]
 pub struct StepFiles {
     /// The worker's alone. The directory in it is the one mounted, readable by whatever user the image runs as.
@@ -33,13 +51,7 @@ pub struct StepFiles {
 
 impl StepFiles {
     pub fn create(data_dir: &Path, attempt: AttemptId) -> Result<StepFiles> {
-        let base = root(data_dir);
-        if let Some(runtime) = base.parent() {
-            create_private_dir(runtime, true)?;
-        }
-        create_private_dir(&base, true)?;
-        let private = base.join(attempt.to_string());
-        create_private_dir(&private, false)?;
+        let private = private_dir(data_dir, attempt, "")?;
         let files = StepFiles {
             mounted: private.join("step"),
             private,

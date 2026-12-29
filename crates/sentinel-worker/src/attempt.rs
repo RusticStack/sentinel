@@ -1069,6 +1069,7 @@ fn prepare(
                 credential,
                 hosts: hosts.clone(),
                 system: podman::system_mounts(root, &job.network)?,
+                logs: crate::step_files::service_logs(root, job.attempt)?,
             };
             services = Some((Services::start(setting, wanted)?, hosts));
         }

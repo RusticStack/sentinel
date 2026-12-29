@@ -26,13 +26,14 @@ RUN apt-get update \
  && echo 'sentinel-worker:20000:30000' >/etc/subuid \
  && echo 'sentinel-worker:20000:30000' >/etc/subgid \
  && install -d -o sentinel-worker -g sentinel-worker -m 0700 \
-      /var/lib/sentinel-worker /var/lib/sentinel-worker/tmp
+      /var/lib/sentinel-worker /var/lib/sentinel-worker/tmp /run/user/10002
 COPY --chmod=0755 bin/sentinel bin/sentinel-agent /usr/local/bin/
 COPY --chmod=0644 LICENSE THIRD-PARTY-LICENSES.md BUILD-INFO /usr/share/doc/sentinel/
 USER sentinel-worker
 WORKDIR /var/lib/sentinel-worker
 ENV HOME=/var/lib/sentinel-worker \
-    TMPDIR=/var/lib/sentinel-worker/tmp
+    TMPDIR=/var/lib/sentinel-worker/tmp \
+    XDG_RUNTIME_DIR=/run/user/10002
 # Podman's images and containers live under $HOME/.local/share/containers: the
 # volume holds them with the worker's own state.
 VOLUME /var/lib/sentinel-worker

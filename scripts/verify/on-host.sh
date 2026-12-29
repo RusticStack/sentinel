@@ -131,7 +131,7 @@ runroot = "$runtime/containers"
 graphroot = "$root/containers"
 CONF
 # Containers leave files of other users behind.
-rm -rf "${root:?}/tmp" 2>/dev/null || PATH=$HOME/.local/bin:$PATH podman unshare rm -rf "$root/tmp"
+rm -rf "${root:?}/tmp" 2>/dev/null || PATH=$HOME/.local/bin:$PATH podman --transient-store unshare rm -rf "$root/tmp"
 mkdir -p "$root/tmp" || exit 90
 # Tests with a store of their own pull their images anew, and Docker Hub's anonymous limit is per
 # address. The account's file, not the environment: the worker starts Podman with a clean one.

@@ -20,7 +20,11 @@ fn empty_runtime() {
     SHIM.get_or_init(|| {
         let dir = shim_dir::create("recovery");
         let path = dir.join("podman");
-        fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(
+            &path,
+            "#!/bin/sh\ncase \"$*\" in *info*) echo /nonexistent ;; esac\n",
+        )
+        .unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         let joined = format!(
             "{}:{}",

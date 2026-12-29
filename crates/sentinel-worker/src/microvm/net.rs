@@ -447,9 +447,9 @@ exec </dev/null
 dir=$1
 shift
 if [ ! -f "$dir/uplink" ]; then
-	exec podman unshare unshare --mount --net --fork -- /bin/sh "$dir/netns.sh" "$dir" "$@"
+	exec podman --transient-store unshare unshare --mount --net --fork -- /bin/sh "$dir/netns.sh" "$dir" "$@"
 fi
-podman unshare unshare --mount --net --fork -- /bin/sh "$dir/netns.sh" "$dir" "$@" &
+podman --transient-store unshare unshare --mount --net --fork -- /bin/sh "$dir/netns.sh" "$dir" "$@" &
 inner=$!
 until [ -s "$dir/netns.pid" ]; do
 	if ! kill -0 "$inner" 2>/dev/null; then
@@ -530,6 +530,19 @@ mod tests {
         assert_eq!(complaint(said), "conflicting intervals specified");
         assert_eq!(complaint(b"10.20.0.0/16\n"), "nft refused them");
         assert!(NETNS_SCRIPT.contains("sed -n 's/^.*Error: /"));
+    }
+
+    #[test]
+    fn the_launcher_calls_podman_as_the_worker_does() {
+        let calls = LAUNCH_SCRIPT
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .filter(|words| words[0] == "podman")
+            .map(|words| words[1].to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(calls, ["--transient-store"; 2]);
+        assert!(crate::podman::GLOBAL.contains(&"--transient-store"));
     }
 
     #[test]

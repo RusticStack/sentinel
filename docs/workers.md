@@ -107,6 +107,17 @@ Two things Sentinel cannot see. Some providers put a public address in front of 
 
 It runs as the account `sentinel-worker`, which has no login, its own range of subordinate ids and, on a machine with `/dev/kvm`, that group. Firewalls, sysctls, Docker, sshd and other services are not touched.
 
+The worker calls Podman with `--transient-store`: images are on the disk, and what Podman knows of containers is in the account's runtime directory, in memory. A start and a removal then wait for no disk, however much jobs write to it, and a reboot leaves no containers. The worker removes their layers when it starts. It never makes the disk write an image at once, because that would wait for the data of everybody on the machine. What was pulled or built in the last 20 minutes before a crash or a power cut can therefore be damaged: the worker removes it at its next start and the next job pulls it again.
+
+To look at the containers and images of jobs, use `sudo sentinel-worker podman`, with what you would ask Podman after it:
+
+```sh
+sudo sentinel-worker podman ps
+sudo sentinel-worker podman images
+```
+
+It calls Podman as the worker's account and with that option. Do not call `podman` under that account in any other way, and use the account for nothing else: without the option even `podman ps` can take the files from a container that is just starting, whose job then fails.
+
 `systemctl status sentinel-worker` shows where it stands: `connected to ...`, `retrying ...` with the reason, or `cannot run jobs: ...`. A worker that loses its controller keeps trying, in the end about every 30 seconds. One that was removed on the controller stops for good with status 3.
 
 ### What somebody with root on it can read
@@ -128,7 +139,7 @@ On such a machine nothing of an organization stays readable once its last job th
 - Caches, Git mirrors and workspaces of an organization are in a directory of its own, which the file system encrypts (fscrypt, AES-256-XTS). The controller sends the key with each job, one for each organization and machine. The worker keeps it in memory only, gives it to the kernel with the organization's first job and takes it back after the last. Without it no file opens and names are unreadable.
 - Encryption does not notice a changed byte. Each time the directory is opened, a cache is read against its recorded digests before a job gets it, and one that differs counts as a miss. Git mirrors have only the checks Git makes itself.
 - Private images are removed with the organization's last job, so the next one pulls them again.
-- Podman's database is rebuilt after that job, so it no longer holds names, paths and images of containers that are gone.
+- What Podman knows of containers is in memory only. Its database there is rebuilt after that job, so it no longer holds names, paths and images of containers that are gone.
 - The machine is not told which images to fetch ahead.
 
 This needs a file system that can encrypt. The [disk the installer makes](#beside-other-services) can. Without one the machine keeps no cache and no mirror for the next job, and the worker's journal says so (`storage_not_encrypted`). An ext4 file system that you made for the worker learns it while it is not mounted; `/var/lib/sentinel-worker.img` is the file or device it is in. Go on to the next command only when the one before it succeeded: `tune2fs` can damage a file system that is still mounted.

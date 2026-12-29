@@ -27,6 +27,18 @@ if [ -z "${SENTINEL_RUNNER_IMAGE:-}" ]; then
   left_out="$left_out or $runner or $guests"
 fi
 
+# Podman without --transient-store, beside the tests, takes the image from containers that are just starting ("no /bin/sh").
+# The first worker to start does call it so when a build from before left its database, which only matters here, where other
+# tests run meanwhile.
+database=$(podman --transient-store info --format '{{.Store.GraphRoot}}')/db.sql || exit 1
+if [ -e "$database" ]; then
+  if [ -n "$(podman --transient-store=false ps -aq; podman --transient-store=false pod ps -q; podman --transient-store=false volume ls -q)" ]; then
+    echo "Podman has containers, pods or volumes in $database: remove them first (podman --transient-store=false ps -a)" >&2
+    exit 1
+  fi
+  rm "$database"
+fi
+
 failed=0
 if [ "$which" != microvm ]; then
   SENTINEL_PODMAN_TESTS=1 "${suite[@]}" -E "not ($left_out or $only_guests)" "$@" || failed=1
