@@ -171,6 +171,7 @@ fn build(recipe: &Recipe, worker_dir: &Path, repo_dir: &Path, sha: &str, repo: R
         Arc::new(NoSink),
         &cancel,
     );
+    isolation::put_away(job.attempt, &job.store);
     let text = String::from_utf8_lossy(&printed.0.lock().unwrap()).into_owned();
     // Shown when the test fails: whether a cold build had no cache, or had one that was no use.
     for cache in &job.caches {

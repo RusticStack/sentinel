@@ -222,6 +222,7 @@ fn run_with(
         let _ = sentinel_worker::sandbox::remove(&worker_dir, attempt, &store);
         panic!("the attempt did not end: the worker is stuck on what the job left");
     };
+    isolation::put_away(attempt, &store);
     assert_eq!(
         fs::read_dir(worker_dir.join("workspaces")).unwrap().count(),
         0,
