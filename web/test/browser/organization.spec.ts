@@ -640,7 +640,7 @@ test.describe("as an administrator", () => {
     await expect(first.getByText(/Nothing is that old/)).toBeVisible();
     await expect(first.getByRole("button", { name: "Continue" })).toBeDisabled();
     await first.getByLabel("Older than, in days").fill("60");
-    await first.getByLabel("Repository").selectOption("app");
+    await first.getByLabel("Repository", { exact: true }).selectOption("app");
     await expect(first.getByText("1.8 GiB in 35 runs")).toBeVisible();
     await first.getByRole("button", { name: "Continue" }).click();
 
