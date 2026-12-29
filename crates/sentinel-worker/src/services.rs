@@ -68,6 +68,8 @@ pub struct Setting {
 struct Progress {
     /// The pod runs, so a container can join it.
     pod: bool,
+    /// The pod's cgroup, below which everything of the services belongs.
+    cgroup: Option<PathBuf>,
     pulling: usize,
     /// What the job waits for: every service, and that the pod is held to its limits.
     starting: usize,
@@ -241,6 +243,7 @@ impl Services {
                 && read.success()
             {
                 for lines in [&read.stdout, &read.stderr] {
+                    let lines = whole_lines(lines);
                     if let Some(last) = lines.last() {
                         write(lines);
                         if *last != b'\n' {
@@ -390,6 +393,7 @@ impl Shared {
                     .into(),
             )
         })?;
+        self.update(|state| state.cgroup = Some(cgroup.to_owned()));
         hold(cgroup, &setting.limits)
     }
 
@@ -412,6 +416,7 @@ impl Shared {
             .host
             .with_file_name(format!("service{index}.env"));
         env_file(&env, &service.env)?;
+        let monitor = env.with_extension("pid");
         let script = match &service.ready {
             Some(check) => Some(ready_script(&env.with_extension("ready"), check)?),
             None => None,
@@ -431,8 +436,13 @@ impl Shared {
                     // What an entry point needs to hand its data directory to the server's user and become that user.
                     .args(["--cap-add", "CHOWN,DAC_OVERRIDE,FOWNER,SETGID,SETUID"])
                     .args(["--security-opt", "no-new-privileges"])
+                    // Podman would run the image's own check outside the job's limits, as often as the image says, and give
+                    // an image that starts an init the cgroups to write to.
+                    .args(["--no-healthcheck", "--systemd=false"])
                     .args(["--ulimit", "core=0:0"])
                     .args(["--log-driver", "k8s-file", "--log-opt", LOG_BYTES])
+                    .arg("--conmon-pidfile")
+                    .arg(&monitor)
                     .arg("--timeout")
                     .arg(lifetime_secs(setting.limits.lifetime_secs).to_string())
                     .args(["--pull", "never"])
@@ -448,10 +458,14 @@ impl Shared {
         std::fs::remove_file(&env)?;
         self.podman(
             |cmd| {
-                cmd.args(["start", "--", &name]);
+                // With it Podman leaves the monitor in the worker's own cgroup (`moveConmonToCgroupAndSignal`).
+                cmd.args(["start", "--", &name]).env_remove("INVOCATION_ID");
             },
             "podman start",
         )?;
+        self.wait(&self.stop, |state| state.cgroup.is_some())?;
+        let cgroup = self.state().cgroup.clone().unwrap_or_default();
+        confine_monitor(&monitor, &cgroup)?;
         if service.ready.is_some() {
             self.await_ready(&name, service.timeout)?;
         }
@@ -514,6 +528,16 @@ impl Shared {
         };
         containers.iter().map(state).collect()
     }
+}
+
+/// Without the first line when its start is missing: a secret cut in two there would not be recognized in the job's log.
+fn whole_lines(output: &[u8]) -> &[u8] {
+    if output.len() < process::OUTPUT_TAIL_BYTES {
+        return output;
+    }
+    output
+        .split_once(|byte| *byte == b'\n')
+        .map_or(&[], |(_, rest)| rest)
 }
 
 /// What became of a service.
@@ -596,6 +620,30 @@ fn hold(cgroup: &Path, limits: &Limits) -> Result<()> {
     ))
 }
 
+/// Puts Podman's monitor of a service below the job's limits: it works as hard as the service writes its log. Podman's
+/// systemd manager has done so already; on cgroups of version 2 its cgroupfs manager makes the directory and leaves the
+/// process where it was (`AddPid` in containers/common).
+fn confine_monitor(pidfile: &Path, pod: &Path) -> Result<()> {
+    let pid = std::fs::read_to_string(pidfile)?;
+    let pid = pid.trim();
+    let Ok(now) = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+        // The service has ended, and its monitor with it.
+        return Ok(());
+    };
+    let pod_name = pod.file_name().unwrap_or_default().to_string_lossy();
+    if now.trim().split('/').any(|part| part == pod_name) {
+        return Ok(());
+    }
+    let dir = pod.join("conmon");
+    std::fs::create_dir_all(&dir)?;
+    match std::fs::write(dir.join("cgroup.procs"), pid) {
+        Err(error) if error.raw_os_error() != Some(libc::ESRCH) => Err(Error::Runtime(format!(
+            "the log of the services cannot be held to the job's limits: {error}"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Where a pod's cgroup goes when Podman manages cgroups itself: beside the worker's own, where the containers of
 /// other jobs are. Without a parent it would give a rootless pod no cgroup at all.
 fn cgroup_parent() -> Result<Option<&'static str>> {
@@ -636,6 +684,17 @@ mod tests {
             pod_cgroup(Path::new("/sys/fs/cgroup/system.slice/w.service/2fb5"), id),
             None
         );
+    }
+
+    #[test]
+    fn a_log_whose_start_was_cut_away_begins_with_a_whole_line() {
+        assert_eq!(whole_lines(b"all of it"), b"all of it");
+        let mut long = vec![b'x'; process::OUTPUT_TAIL_BYTES - 6];
+        long[2] = b'\n';
+        long.extend_from_slice(b"\nlast\n");
+        assert_eq!(long.len(), process::OUTPUT_TAIL_BYTES);
+        assert_eq!(whole_lines(&long), &long[3..]);
+        assert_eq!(whole_lines(&vec![b'x'; process::OUTPUT_TAIL_BYTES]), b"");
     }
 
     #[test]
