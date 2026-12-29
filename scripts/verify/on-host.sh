@@ -107,20 +107,21 @@ done 2>/dev/null
 exit 0
 CLEAN
 # Every name has its own Podman storage, and every run a fresh runtime directory, like a reboot. With
-# the unit's private /dev/shm, where Podman keeps one lock table per account, no run can block another.
-rm -rf "${root:?}/run"
+# the unit's private /dev/shm, where Podman keeps one lock table per account, no run can block another. The
+# directory is in the unit's private /tmp: AppArmor lets pasta open namespaces only there and in /run/user.
+runtime=/tmp/run
 # Containers leave files of other users behind.
 rm -rf "${root:?}/tmp" 2>/dev/null || podman unshare rm -rf "$root/tmp"
 mkdir -p "$root/tmp" || exit 90
 # microVMs run in scopes of the account's own service manager, when it is up. Nothing here starts it: a
 # login session would, along with whatever else that account has enabled.
 [ ! -S "/run/user/$(id -u)/bus" ] || export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus
-export XDG_RUNTIME_DIR=$root/run CONTAINERS_STORAGE_CONF=$root/storage.conf
+export XDG_RUNTIME_DIR=$runtime CONTAINERS_STORAGE_CONF=$root/storage.conf
 mkdir -p -m 700 "$XDG_RUNTIME_DIR" || exit 90
 cat >"$CONTAINERS_STORAGE_CONF" <<CONF
 [storage]
 driver = "overlay"
-runroot = "$root/run/containers"
+runroot = "$runtime/containers"
 graphroot = "$root/containers"
 CONF
 # Tests with a store of their own pull their images anew, and Docker Hub's anonymous limit is per
@@ -214,7 +215,7 @@ timeout -k 5 "$limit" bash -lc '
     esac
   }
   eval "$2"
-' command "$root/run" "$command" "$shims" </dev/null >"$root/log" 2>&1 9<&- 7<&- 6>&- &
+' command "$runtime" "$command" "$shims" </dev/null >"$root/log" 2>&1 9<&- 7<&- 6>&- &
 tail -n +1 -f --pid=$! "$root/log" 9<&- 7<&- 6>&-
 wait $!
 code=$?
@@ -233,7 +234,7 @@ run_on_host() {
   git bundle create -q "$work/bundle" "refs/verify/$name" "$@"
   on_host "if systemctl -q is-active $unit; then echo '$name is still running a command: use another name, or end it with -k $name' >&2; exit 75; fi; \
     $as_root systemd-run -q --pipe --wait --collect --unit=$unit --description=$unit \
-    -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p TemporaryFileSystem=/dev/shm:mode=1777 -p WorkingDirectory=/var/tmp \
+    -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p 'TemporaryFileSystem=/dev/shm:mode=1777 /tmp:mode=1777' -p WorkingDirectory=/var/tmp \
     -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=12h -p TimeoutStopSec=5 \
     -p 'ExecStopPost=-/bin/bash /var/tmp/sv/$name/clean-up /var/tmp/sv/$name' \
     /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $plain $encoded" <"$work/bundle"
