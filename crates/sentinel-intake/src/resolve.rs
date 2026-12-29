@@ -1535,6 +1535,7 @@ impl Resolver {
             Err(_) => return self.settle_scheduled(claim, "pipeline_invalid", now),
         };
         let refused = detail_of(&pinned.refused);
+        let complete = pinned.refused.is_empty();
         let parts: Vec<Part> = pinned
             .ready
             .into_iter()
@@ -1573,7 +1574,13 @@ impl Resolver {
                     left_out,
                 })
                 .collect();
-            sentinel_store::schedule::dispatch_all(tx, &dispatched, &parts, UnixMillis::steady())
+            sentinel_store::schedule::dispatch_all(
+                tx,
+                &dispatched,
+                &parts,
+                complete,
+                UnixMillis::steady(),
+            )
         }) {
             Ok(run) => Ok(Outcome::Dispatched { run, refused }),
             Err(StoreError::Conflict) => Ok(Outcome::Skipped),
