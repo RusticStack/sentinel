@@ -2,7 +2,6 @@ import type { Work } from "@/api/aggregate.ts";
 import type { RunSummary } from "@/api/types.ts";
 import type { QueuedJob, WaitReason } from "@/api/work.ts";
 import { capital, inWords } from "../../lib/in-words.ts";
-import { faultOf } from "../runs/fault.ts";
 import { isStuck } from "./stuck.ts";
 
 export interface Waiting {
@@ -39,28 +38,6 @@ export function sentenceOf(total: number, waiting: Waiting[], unread = false): s
   // The answer is cut at its oldest jobs, so there may be more of these.
   const least = !unread && waiting.reduce((sum, { jobs }) => sum + jobs.length, 0) < total ? "at least " : "";
   return `${unread ? `At least ${inWords(total)}` : capital(inWords(total))} ${total === 1 ? "job waits" : "jobs wait"}${stuck ? `, ${least}${inWords(stuck)} ${stuck === 1 ? "needs" : "need"} somebody` : ""}`;
-}
-
-export interface Reason {
-  key: string;
-  reason: WaitReason;
-  stuck: boolean;
-  names: string[];
-  /** What ended their last attempt, where they run again by themselves. */
-  fault: string | null;
-}
-
-/** The jobs that wait for the same, in the order of `jobs`. */
-export function reasonsOf(jobs: Waiting["jobs"]): Reason[] {
-  const by = new Map<string, Reason>();
-  for (const { name, reason, stuck, fault: ended } of jobs) {
-    const fault = ended ? faultOf(ended).title : null;
-    const key = `${reason.text}\n${fault ?? ""}`;
-    const same = by.get(key);
-    if (same) same.names.push(name);
-    else by.set(key, { key, reason, stuck, names: [name], fault });
-  }
-  return [...by.values()];
 }
 
 const IN_NAME = /[\p{L}\p{N}_.-]/u;
