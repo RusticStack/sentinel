@@ -8,7 +8,7 @@ use sentinel_core::{
 };
 use sentinel_protocol::idempotency::{Fingerprint, IDEMPOTENCY_TTL_MS, IdempotencyKey};
 
-use crate::{Error, Result, Store, auth, dispatch};
+use crate::{Error, Result, Store, auth, dispatch, job_tokens::Issued};
 
 pub const MAX_VALUE: usize = 65_536;
 
@@ -1143,7 +1143,7 @@ pub fn prepare_delivery(
     attempt: AttemptId,
     now: UnixMillis,
 ) -> Result<PreparedDelivery> {
-    prepare_recorded(tx, key, worker, attempt, now)?
+    prepare_recorded(tx, key, worker, attempt, None, now)?
 }
 
 pub fn deliver(
@@ -1151,11 +1151,12 @@ pub fn deliver(
     key: Arc<Key>,
     worker: WorkerId,
     attempt: AttemptId,
+    token: Option<Issued>,
     now: UnixMillis,
 ) -> Result<PreparedDelivery> {
     store
         .writer()
-        .write(move |tx| prepare_recorded(tx, &key, worker, attempt, now))?
+        .write(move |tx| prepare_recorded(tx, &key, worker, attempt, token.as_ref(), now))?
 }
 
 fn prepare_recorded(
@@ -1163,11 +1164,12 @@ fn prepare_recorded(
     key: &Key,
     worker: WorkerId,
     attempt: AttemptId,
+    token: Option<&Issued>,
     now: UnixMillis,
 ) -> Result<Result<PreparedDelivery>> {
     tx.execute_batch("SAVEPOINT secret_delivery")?;
     let mut refusal = None;
-    match prepare(tx, key, worker, attempt, now, &mut refusal) {
+    match prepare(tx, key, worker, attempt, token, now, &mut refusal) {
         Ok(prepared) => {
             tx.execute_batch("RELEASE secret_delivery")?;
             Ok(Ok(prepared))
@@ -1213,10 +1215,13 @@ fn prepare(
     key: &Key,
     worker: WorkerId,
     attempt: AttemptId,
+    token: Option<&Issued>,
     now: UnixMillis,
     refusal: &mut Option<AuditedRefusal>,
 ) -> Result<PreparedDelivery> {
-    use sentinel_protocol::secrets::{DeliveryBundle, DeliveryTarget, DeliveryValue, TargetKind};
+    use sentinel_protocol::secrets::{
+        DeliveryBundle, DeliveryTarget, DeliveryValue, TOKEN_NAME, TargetKind,
+    };
 
     if dispatch::spec_gate(tx, worker, attempt)? != dispatch::SpecGate::Ready {
         return Err(Error::NotFound);
@@ -1262,21 +1267,25 @@ fn prepare(
     }
     // Bindings match any job and step, so only a verified delivery keeps caller-authored and polled runs from receiving secrets.
     if !crate::provenance::may_receive_secrets(tx, run)? {
-        let (step, name) = declared_targets(compiled)
-            .next()
-            .map(|(step, name)| (step.to_owned(), name.to_owned()))
-            .ok_or(Error::Corrupt("secret declaration"))?;
-        *refusal = Some(AuditedRefusal {
-            tenant,
-            repo,
-            step,
-            name,
-            refused: Refused {
-                secret: None,
-                version: 0,
-                denied: true,
-            },
-        });
+        if let Some((step, name)) = declared_targets(compiled).next() {
+            *refusal = Some(AuditedRefusal {
+                tenant,
+                repo,
+                step: step.to_owned(),
+                name: name.to_owned(),
+                refused: Refused {
+                    secret: None,
+                    version: 0,
+                    denied: true,
+                },
+            });
+        }
+        return Err(Error::Forbidden);
+    }
+    let permissions = &compiled.spec.permissions;
+    if permissions.is_empty() != token.is_none()
+        || (token.is_some() && crate::job_tokens::withheld(tx, run, repo, permissions)?.is_some())
+    {
         return Err(Error::Forbidden);
     }
     let mut resolve_target = |step: &str, name: &str| -> Result<Resolved> {
@@ -1389,6 +1398,20 @@ fn prepare(
             )?;
         }
     }
+    if let Some(token) = token {
+        let value = u16::try_from(bundle.values.len())
+            .map_err(|_| Error::InvalidInput("secret delivery values"))?;
+        bundle
+            .values
+            .push(DeliveryValue::new(token.secret.as_slice().to_vec()));
+        bundle.targets.push(DeliveryTarget {
+            step: 0,
+            name: TOKEN_NAME.to_owned(),
+            value,
+            target: TargetKind::Token,
+        });
+        crate::job_tokens::record(tx, key, tenant, attempt, token)?;
+    }
     if !bundle.valid() {
         return Err(Error::Corrupt("secret delivery bundle"));
     }
@@ -1439,10 +1462,13 @@ pub struct Refusal {
     pub detail: String,
 }
 
+/// What keeps the attempt from its secrets and its token, in words for the job's author. `seen` is what the caller met
+/// outside the store, told when nothing here is at fault.
 pub fn refuse_delivery(
     tx: &Transaction<'_>,
     worker: WorkerId,
     attempt: AttemptId,
+    seen: Option<String>,
 ) -> Result<Option<Refusal>> {
     if dispatch::spec_gate(tx, worker, attempt)? != dispatch::SpecGate::Ready {
         return Ok(None);
@@ -1524,7 +1550,16 @@ pub fn refuse_delivery(
             detail: format!("secret {name}: {reason}"),
         }));
     }
-    Ok(None)
+    let permissions = &compiled.spec.permissions;
+    let detail = if permissions.is_empty() {
+        seen
+    } else {
+        crate::job_tokens::withheld(tx, run, repo, permissions)?.or(seen)
+    };
+    Ok(detail.map(|detail| Refusal {
+        fence: Fence(fence as u64),
+        detail,
+    }))
 }
 
 /// The values an attempt was registered, for the evidence bundle's second redaction pass.

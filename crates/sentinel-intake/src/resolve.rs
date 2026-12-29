@@ -431,6 +431,9 @@ impl Resolver {
             Ok(plan) => plan,
             Err(outcome) => return self.settle(delivery, outcome, now),
         };
+        if self.own_doing(delivery, &binding, &plan.event(), None)? {
+            return self.settle(delivery, Outcome::Ignored("own_token"), now);
+        }
 
         // A merge group is its own stream: its ordering and duplication are the
         // group's (above), never the base branch push stream's — the queue branch
@@ -803,6 +806,10 @@ impl Resolver {
             }
         }
         let patient = delivery.is_none_or(|d| d.attempts + 1 < REGISTRY_ATTEMPTS);
+        match self.granted(binding, &mut specs, event, delivery)? {
+            Ok(mut refused) => pinned.refused.append(&mut refused),
+            Err(outcome) => return Ok(Err(outcome)),
+        }
         match self.pin(binding.repo, specs, delivery, patient)? {
             Ok(mut resolved) => {
                 pinned.ready.append(&mut resolved.ready);
@@ -817,6 +824,130 @@ impl Resolver {
             }));
         }
         Ok(Ok(pinned))
+    }
+
+    /// Whether a job of the repository caused the event with its token, on a ref whose runs may have one that writes.
+    ///
+    /// What an App's token does sends webhooks, unlike what GitHub's own `GITHUB_TOKEN` does, so a job that pushes would
+    /// start itself for ever. Everywhere else the run it starts cannot write, and the chain ends there by itself.
+    /// `slug` is the App's name on GitHub now, where it was asked: a renamed App has a new bot.
+    fn own_doing(
+        &self,
+        delivery: &Delivery,
+        binding: &source::Binding,
+        event: &Event<'_>,
+        slug: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let Some(app) = binding.forge.as_ref().map(|grant| grant.app) else {
+            return Ok(false);
+        };
+        let reference = match event.kind {
+            // A merge queue waits for the runs of its group, whoever filled it.
+            EventKind::MergeGroup => return Ok(false),
+            EventKind::PullRequest => sentinel_store::job_tokens::PULL_REQUESTS,
+            _ => event.ref_name,
+        };
+        self.store.read(|conn| {
+            let Some(sender) = intake::sender_app(conn, delivery.id)? else {
+                return Ok(false);
+            };
+            let own = slug == Some(&*sender)
+                || sentinel_store::github_app::facts(conn, app)?
+                    .is_some_and(|app| app.slug == sender);
+            Ok(
+                own && sentinel_store::job_tokens::write_refs(conn, delivery.repo)?
+                    .allow(reference),
+            )
+        })
+    }
+
+    /// Takes out the pipelines whose jobs declare a permission the App does not have, so that they are refused before a run
+    /// exists and with the way to grant it. GitHub is asked: a permission counts once the account's owner accepted it.
+    fn granted(
+        &self,
+        binding: &source::Binding,
+        specs: &mut Vec<RunSpec>,
+        event: &Event<'_>,
+        delivery: Option<&Delivery>,
+    ) -> Result<Result<Vec<intake::Refusal>, Outcome>, StoreError> {
+        let declares = |spec: &RunSpec| {
+            let mut jobs = spec.pipeline.jobs.iter();
+            jobs.any(|job| !job.spec.permissions.is_empty())
+        };
+        if !specs.iter().any(declares) {
+            return Ok(Ok(Vec::new()));
+        }
+        let installed = match &binding.forge {
+            None => None,
+            Some(grant) => {
+                let Some(app) = self.apps.app(grant.app) else {
+                    return Ok(Err(Outcome::Failed {
+                        reason: "github_unconfigured",
+                        detail: None,
+                    }));
+                };
+                match app.installation(grant.installation, UnixMillis::now().0) {
+                    Ok(installed) => Some((installed, grant.app)),
+                    Err(error) => {
+                        return Ok(Err(Outcome::Retried {
+                            reason: "github_unavailable",
+                            detail: Some(error.to_string()),
+                        }));
+                    }
+                }
+            }
+        };
+        let mut web = String::new();
+        if let Some((at, app)) = &installed {
+            if let Some(delivery) = delivery
+                && self.own_doing(delivery, binding, event, at.app_slug.as_deref())?
+            {
+                return Ok(Err(Outcome::Ignored("own_token")));
+            }
+            let facts = self
+                .store
+                .read(|conn| sentinel_store::github_app::facts(conn, *app))?;
+            web = facts.map_or_default(|app| app.web_url);
+        }
+        let mut refused = Vec::new();
+        specs.retain(|spec| {
+            let lacking = spec.pipeline.jobs.iter().find_map(|job| {
+                let permission = job.spec.permissions.iter().find(|permission| {
+                    installed.as_ref().is_none_or(|(at, _)| {
+                        !at.grants(permission.scope.api(), permission.access.as_str())
+                    })
+                })?;
+                Some((&job.name, permission))
+            });
+            let Some((job, permission)) = lacking else {
+                return true;
+            };
+            let detail = match &installed {
+                None => format!(
+                    "jobs.{job}.permissions: only a repository connected through a GitHub App can have a token"
+                ),
+                Some((at, _)) => {
+                    let owner = if at.personal {
+                        String::new()
+                    } else {
+                        format!("/organizations/{}", at.login)
+                    };
+                    format!(
+                        "jobs.{job}.permissions: the GitHub App does not have `{permission}`. Its owner adds it under \"Permissions & events\" in the App's settings on GitHub, then {} accepts it at {}{owner}/settings/installations/{}",
+                        at.login,
+                        web.trim_end_matches('/'),
+                        at.id
+                    )
+                }
+            };
+            refused.push(intake::Refusal {
+                pipeline: spec.pipeline.name.clone(),
+                reason: "app_permission",
+                detail,
+            });
+            false
+        });
+        Ok(Ok(refused))
     }
 
     /// Gives every image named by tag the digest its registry has for it now: one digest for one name, whichever jobs and

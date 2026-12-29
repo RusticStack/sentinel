@@ -421,6 +421,47 @@ impl Fixture {
             .unwrap()
     }
 
+    /// A push GitHub signed, caused by the bot of the App `app` or by a person.
+    fn accept_github_push(
+        &self,
+        id: &str,
+        reference: &str,
+        head: &str,
+        app: Option<&str>,
+    ) -> DeliveryId {
+        let (id, reference) = (id.to_owned(), reference.to_owned());
+        let (head, app) = (head.to_owned(), app.map(str::to_owned));
+        let repo = self.github_repo;
+        self.store
+            .writer()
+            .write(move |tx| {
+                let accepted = intake::accept(
+                    tx,
+                    repo,
+                    &NewDelivery {
+                        authentication: sentinel_store::intake::Authentication::SignedWebhook,
+                        provider: "github",
+                        external_id: &id,
+                        event: "push",
+                        ref_name: &reference,
+                        old_sha: &"0".repeat(40),
+                        new_sha: &head,
+                    },
+                    None,
+                    UnixMillis::now(),
+                )?;
+                let said = intake::Said {
+                    sender: Some(7),
+                    sender_app: app.as_deref(),
+                    default_branch: Some("main"),
+                    ..intake::Said::default()
+                };
+                intake::describe(tx, repo, accepted.id(), &said)?;
+                Ok(accepted.id())
+            })
+            .unwrap()
+    }
+
     fn accept_pr(&self, id: &str, head_repo: u64, merge: Option<&str>) -> DeliveryId {
         let (id, merge) = (id.to_owned(), merge.map(str::to_owned));
         let head_sha = "c".repeat(40);
@@ -2097,6 +2138,94 @@ fn a_dispatched_job_is_ready_from_its_creation_not_from_resolution_start() {
         created >= before.0,
         "created_ms {created} predates the resolution's end"
     );
+}
+
+fn declaring(access: &str) -> String {
+    pipeline("[push, pull_request]").replace(
+        "    steps:",
+        &format!("    permissions: {{contents: {access}}}\n    steps:"),
+    )
+}
+
+/// The stub answers as GitHub documents "Get an installation for the authenticated app": `permissions` holds what the
+/// account's owner accepted, here `contents: read`.
+#[test]
+fn a_permission_the_app_lacks_refuses_the_pipeline_and_says_how_to_grant_it() {
+    prerequisites();
+    let f = fixture();
+    let head = "e".repeat(40);
+    for (name, access) in [("lacks", "write"), ("has", "read")] {
+        let fetch = MergeFetch::new(declaring(access));
+        let (resolver, _stub) = app_resolver(&f, name, fetch);
+        let reference = format!("refs/heads/{name}");
+        let accepted = f.accept_github_push(name, &reference, &head, None);
+        let _ = f.validate(accepted);
+        let (outcome, _) = f.resolve_with(&resolver, accepted);
+        if access == "read" {
+            assert!(matches!(outcome, Outcome::Dispatched { .. }), "{outcome:?}");
+            continue;
+        }
+        let Outcome::Failed {
+            reason: "app_permission",
+            detail: Some(detail),
+        } = outcome
+        else {
+            panic!("expected a refusal, got {outcome:?}");
+        };
+        for part in [
+            "jobs.build.permissions",
+            "contents: write",
+            "https://github.com/organizations/account/settings/installations/42",
+        ] {
+            assert!(detail.contains(part), "{detail}");
+        }
+        assert_eq!(f.runs(), 0);
+    }
+}
+
+/// GitHub: "events triggered by the `GITHUB_TOKEN` will not create a new workflow run", and to trigger one "you can use a
+/// GitHub App installation access token": what an App's token pushes does send webhooks.
+#[test]
+fn what_a_job_pushes_starts_no_run_where_jobs_may_write() {
+    prerequisites();
+    let f = fixture();
+    // The App is named "shared" (`stand_in`), and the default branch is main.
+    let cases = [
+        ("own-main", REF, Some("shared"), false),
+        ("own-tag", "refs/tags/v2", Some("shared"), false),
+        ("own-topic", "refs/heads/topic", Some("shared"), true),
+        ("other-app", REF, Some("renovate"), true),
+        ("person", "refs/tags/v3", None, true),
+    ];
+    for (n, (name, reference, app, runs)) in cases.into_iter().enumerate() {
+        let on = "{push: {}, tag: {}}";
+        let (resolver, _stub) = app_resolver(&f, name, MergeFetch::new(pipeline(on)));
+        let head = format!("{:x}", n + 1).repeat(40);
+        let accepted = f.accept_github_push(name, reference, &head, app);
+        let _ = f.validate(accepted);
+        let (outcome, _) = f.resolve_with(&resolver, accepted);
+        if runs {
+            assert!(
+                matches!(outcome, Outcome::Dispatched { .. }),
+                "{name}: {outcome:?}"
+            );
+        } else {
+            assert_eq!(outcome, Outcome::Ignored("own_token"), "{name}");
+        }
+    }
+    // Neutral would count as passed where a branch requires the check.
+    let checks: i64 = f
+        .store
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT count(*) FROM check_publications p JOIN webhook_deliveries d
+                 ON d.id = p.delivery_id WHERE d.reason = 'own_token'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(checks, 0);
 }
 
 fn filtered(on: &str) -> String {
