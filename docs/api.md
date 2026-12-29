@@ -410,7 +410,7 @@ Platform admin.
 | `GET /admin/registrations?limit` | Accounts that wait for approval |
 | `POST /admin/registrations/{usr}/approve\|reject` | Rejecting an approved account needs step-up |
 | `GET\|PUT /admin/policy` | `{registration, installation_binding}`. `PUT`: step-up |
-| `GET\|PATCH /admin/settings` | The [settings](configuration.md#settings), their defaults, and what follows from the disk. `PATCH` takes what to change; `null` returns one to its default. Step-up. A shorter time for logs or artifacts also takes `proof`, the [last step](#the-last-step) with the word `platform`, and is in `waiting` for ten minutes |
+| `GET\|PATCH /admin/settings` | The [settings](configuration.md#settings), their defaults, and what follows from the disk. `PATCH` takes what to change; `null` returns one to its default. Step-up. A shorter time for logs or artifacts also takes `proof`, the [last step](#the-last-step) with the word `platform`, and is in `waiting` for ten minutes. A smaller `backup.keep` takes it too and holds at once: the next backup deletes those above it |
 | `GET\|DELETE /admin/storage/shorter` | As for a repository. The preview lists organizations in `repos` |
 | `GET /admin/audit?before&limit` | `subject` is the account, organization, pool or worker an event is about. `actor_name` and `subject_name` are what these are called now, null once they are gone |
 | `GET /admin/storage` | The disk, what is stored, the size of the backups as of the last one since the start, `forecast` (`{full_ms, bytes_per_day, since_ms}`: when nothing new starts any more at the rate of the last week; null beyond 90 days or without a day of figures), the limits, and what was removed since the start |

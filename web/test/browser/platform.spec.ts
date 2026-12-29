@@ -315,3 +315,19 @@ test("storage, backups and the audit", async ({ page, fake }) => {
     await expect(page.locator("#main").getByText(`Could not read ${what}.`)).toBeVisible();
   }
 });
+
+test("fewer backups are kept after saying which go, the typed word and the password, more at once", async ({ page, fake }) => {
+  await page.goto("/platform/storage");
+  const form = page.getByRole("form", { name: "Backups" });
+  await form.getByLabel("Keep the newest").fill("2");
+  await expect(form.getByText("With the next backup the older ones are deleted for good")).toBeVisible();
+  await form.getByRole("button", { name: "Save schedule" }).click();
+  await expect(page.getByRole("dialog", { name: "Keep fewer backups?" })).toContainText("2 of 3 backups");
+  expect(await fake("changes")).toEqual([]);
+  await confirmed(page, "platform", "Keep fewer");
+  await expect(page.getByText("Saved. It holds from now on.")).toBeVisible();
+  expect((await fake("changes")).at(-1).body).toEqual({ backup: { keep: 2 }, proof: { confirm: "platform", password: "correct horse" } });
+  await form.getByLabel("Keep the newest").fill("30");
+  await form.getByRole("button", { name: "Save schedule" }).click();
+  await expect.poll(async () => (await fake("changes")).at(-1).body).toEqual({ backup: { keep: 30 } });
+});

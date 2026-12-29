@@ -651,7 +651,6 @@ fn a_clean_up_wants_the_name_and_the_whole_proof_each_time() {
 #[test]
 fn what_cannot_be_taken_back_wants_the_name_and_the_password_whatever_was_proved_before() {
     let f = Fixture::new(1);
-    let root = session(&f, "root");
     let shorter = json!({ "log_retention_secs": 86_400 });
     let headers = [("if-match", "0"), ("idempotency-key", "delete")];
     for (method, path, body, name) in [
@@ -661,6 +660,12 @@ fn what_cannot_be_taken_back_wants_the_name_and_the_password_whatever_was_proved
             "PATCH",
             "/admin/settings",
             json!({ "storage": shorter }),
+            "platform",
+        ),
+        (
+            "PATCH",
+            "/admin/settings",
+            json!({ "backup": { "keep": 3 } }),
             "platform",
         ),
         (
@@ -677,6 +682,8 @@ fn what_cannot_be_taken_back_wants_the_name_and_the_password_whatever_was_proved
         ),
     ] {
         let path = format!("/api/v1{path}");
+        // Five wrong proofs end a session.
+        let root = session(&f, "root");
         let ask = |proof: Option<Value>, bearer: bool| {
             let mut body = body.clone();
             if let Some(proof) = proof {
@@ -725,4 +732,60 @@ fn what_cannot_be_taken_back_wants_the_name_and_the_password_whatever_was_proved
             "a token cannot prove who holds it: {path}: {body}"
         );
     }
+}
+
+#[test]
+fn five_wrong_proofs_of_the_last_step_end_the_session_and_change_nothing() {
+    let f = Fixture::new(1);
+    let s = session(&f, "root");
+    let suspend = |password: &str| {
+        let proof = json!({ "confirm": "beta", "password": password });
+        post(
+            &f,
+            "/api/v1/admin/tenants/beta/suspend",
+            json!({ "proof": proof }),
+            &s,
+        )
+        .0
+    };
+    for _ in 0..5 {
+        assert_eq!(send(&f, "GET", "/api/v1/me", None, &s).0, 200);
+        assert_eq!(suspend("not it at all"), 403);
+    }
+    assert_eq!(send(&f, "GET", "/api/v1/me", None, &s).0, 401);
+    assert_eq!(suspend(PASSWORD), 401, "the right one comes too late");
+    let (_, _, tenants) = send(
+        &f,
+        "GET",
+        "/api/v1/admin/tenants",
+        None,
+        &session(&f, "root"),
+    );
+    let beta = tenants["tenants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tenant| tenant["slug"] == "beta");
+    assert_eq!(beta.unwrap()["active"], true, "{tenants}");
+}
+
+#[test]
+fn fewer_backups_need_the_proof_and_more_do_not() {
+    let f = Fixture::new(1);
+    let s = session(&f, "root");
+    let keep = |keep: Value, proof: Option<Value>| {
+        let mut body = json!({ "backup": { "keep": keep } });
+        if let Some(proof) = proof {
+            body["proof"] = proof;
+        }
+        let (status, _, body) = send(&f, "PATCH", "/api/v1/admin/settings", Some(body), &s);
+        (status, body["settings"]["backup"]["keep"].clone())
+    };
+    let proof = json!({ "confirm": "platform", "password": PASSWORD });
+    assert_eq!(keep(json!(30), None), (200, json!(30)));
+    assert_eq!(keep(json!(3), None).0, 400);
+    assert_eq!(keep(Value::Null, None).0, 400, "the default is fewer too");
+    assert_eq!(keep(json!(3), Some(proof)), (200, json!(3)), "at once");
+    assert_eq!(keep(json!(4), None), (200, json!(4)));
+    assert_eq!(keep(json!(4), None), (200, json!(4)), "as it was");
 }

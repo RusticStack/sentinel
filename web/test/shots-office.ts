@@ -27,6 +27,11 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
     await press("Save limits")(page);
     await page.getByText(/in \d+ runs/).first().waitFor();
   };
+  const fewer = async (page: Page) => {
+    await page.getByLabel("Keep the newest").fill("2");
+    await press("Save schedule")(page);
+    await page.getByText(/of 3 backups/).waitFor();
+  };
   const org = (section: string, before = admin, then?: Shot["then"]): Shot => ({ path: `/organizations/acme${section}`, whole, before, then });
   return {
     queue: { path: "/queue", whole },
@@ -184,6 +189,16 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
     "platform-registration": { path: "/platform/registration", whole, before: platform },
     "platform-pools": { path: "/platform/pools", whole, before: platform },
     "platform-storage": { path: "/platform/storage", whole, before: platform },
+    "platform-backups-fewer": { path: "/platform/storage", before: platform, then: fewer },
+    "platform-backups-fewer-last": {
+      path: "/platform/storage",
+      before: platform,
+      then: async (page) => {
+        await fewer(page);
+        await press("Continue")(page);
+        await page.getByLabel("Your password").waitFor();
+      },
+    },
     "platform-storage-organization": { path: "/platform/storage?organization=acme", whole, before: platform },
     "platform-servers": { path: "/platform/servers", whole, before: platform },
     "platform-audit": { path: "/platform/audit", before: platform },

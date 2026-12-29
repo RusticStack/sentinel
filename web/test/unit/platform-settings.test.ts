@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Settings } from "../../src/api/administration.ts";
-import { BACKUP_ROWS, destinationProblem, domainProblem, inWords, joinOf, readRows, refusedField, rowOf, STORAGE_ROWS, typedOf } from "../../src/features/platform/settings.ts";
+import { BACKUP_ROWS, destinationProblem, domainProblem, inWords, joinOf, overNumber, readRows, refusedField, rowOf, STORAGE_ROWS, typedOf } from "../../src/features/platform/settings.ts";
 import { GIB } from "../../src/lib/amounts.ts";
 
 const defaults: Settings["defaults"] = {
@@ -17,7 +17,7 @@ const typed = (settings: Settings) => Object.fromEntries(STORAGE_ROWS.map((row) 
 
 test("what nobody touched is not sent", () => {
   const settings = of({ tenant_quota_bytes: 100 * GIB, log_retention_secs: 1234 });
-  assert.deepEqual(readRows(STORAGE_ROWS, typed(settings), settings), { patch: null, problems: {}, deletes: [] });
+  assert.deepEqual(readRows(STORAGE_ROWS, typed(settings), settings), { patch: null, problems: {}, deletes: [], fewer: null });
 });
 
 test("an emptied field goes back to the default, and no limit is not the default", () => {
@@ -36,6 +36,14 @@ test("a shorter time says what it deletes, a longer one does not", () => {
   all["storage.log_retention_secs"]!.text = "3";
   all["storage.artifact_retention_secs"]!.text = "120";
   assert.deepEqual(readRows(STORAGE_ROWS, all, settings).deletes, [{ kind: "logs", ms: 3 * 86_400_000 }]);
+});
+
+test("fewer backups delete the oldest once the next is made, more delete none", () => {
+  const settings = of();
+  const keep = (text: string) => readRows(BACKUP_ROWS, { ...Object.fromEntries(BACKUP_ROWS.map((row) => [row.key, typedOf(row, settings)])), "backup.keep": { choice: "own", text } }, settings).fewer;
+  assert.deepEqual([keep("3"), keep("24"), keep("30"), keep("")], [3, null, null, null]);
+  assert.deepEqual(overNumber(["d", "c", "b", "a"], 3), ["b", "a"]);
+  assert.deepEqual(overNumber(["b", "a"], 3), []);
 });
 
 test("a chosen limit needs an amount, and the warning comes before the refusal", () => {

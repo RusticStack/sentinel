@@ -81,7 +81,7 @@ pub struct Waiting {
 }
 
 pub(crate) const UNCONFIRMED: Error =
-    Error::InvalidInput("proof: a shorter time deletes what is stored, so it has to be confirmed");
+    Error::InvalidInput("proof: this deletes what is stored, so it has to be confirmed");
 
 /// Writes a shorter time down, in place of one that waits already.
 pub(crate) fn wait(

@@ -14,6 +14,7 @@ import { later } from "@/lib/later";
 import { useZone } from "@/lib/zone";
 import { type AllTyped, type AmountRow, inWords, readRows, refusedField, rowOf, type Typed, typedOf, valueOf } from "./settings";
 
+const FewerDialog = later(() => import("./fewer-dialog"));
 const ShorterDialog = later(() => import("@/features/storage/shorter-dialog"));
 
 export const SETTINGS = "/api/v1/admin/settings";
@@ -35,11 +36,11 @@ export function AmountsForm({ label, action, rows: all, of }: { label: string; a
     setEdits(Object.fromEntries(Object.entries(edits).filter(([key, edit]) => edit !== sent.edits[key])));
   }
   const typed: AllTyped = { ...start, ...edits };
-  const { patch, problems: wrong, deletes } = readRows(rows, typed, of);
+  const { patch, problems: wrong, deletes, fewer } = readRows(rows, typed, of);
   const { form, problems, setProblems } = useForm(async (): Promise<Problems | void> => {
     if (Object.keys(wrong).length) return wrong;
     if (!patch) return;
-    if (deletes.length) return setAsking(true);
+    if (deletes.length || fewer !== null) return setAsking(true);
     const result = await save();
     if (result.ok) return;
     const field = refusedField(result.error.message);
@@ -47,10 +48,14 @@ export function AmountsForm({ label, action, rows: all, of }: { label: string; a
   });
   const save = async (proof?: Proof) => {
     const result = await send<Settings>("save", SETTINGS, { method: "PATCH", body: { ...patch, proof } }, ({ waiting }) =>
-      proof && waiting[0] ? `Saved. What is too old goes from ${timeOfDay(waiting[0].starts_ms, zone)} on. Until then it can be called off.` : "Saved. It holds from now on.",
+      deletes.length && waiting[0] ? `Saved. What is too old goes from ${timeOfDay(waiting[0].starts_ms, zone)} on. Until then it can be called off.` : "Saved. It holds from now on.",
     );
     if (result.ok) setSent({ start: shows, edits });
     return result;
+  };
+  const confirm = async (proof: Proof) => {
+    const result = await save(proof);
+    return result.ok ? null : result.error;
   };
   const changed = patch !== null || Object.keys(wrong).length > 0;
   const set = (key: string, part: Partial<Typed>) => setEdits((was) => ({ ...was, [key]: { ...(was[key] ?? start[key]!), ...part } }));
@@ -91,7 +96,7 @@ export function AmountsForm({ label, action, rows: all, of }: { label: string; a
         action={action}
         changed={changed}
         busy={busy === "save"}
-        effect={deletes.length ? `${deletes.map(({ kind, ms }, i) => `${i ? kind : kind === "logs" ? "Logs" : "Artifacts"} older than ${days(ms)}`).join(" and ")} are deleted for good, ten minutes after you have confirmed it, wherever no other limit is set.` : undefined}
+        effect={deletes.length ? `${deletes.map(({ kind, ms }, i) => `${i ? kind : kind === "logs" ? "Logs" : "Artifacts"} older than ${days(ms)}`).join(" and ")} are deleted for good, ten minutes after you have confirmed it, wherever no other limit is set.` : fewer !== null ? "With the next backup the older ones are deleted for good, after you have confirmed it." : undefined}
         problem={problems.form}
         onDiscard={() => {
           setEdits({});
@@ -99,17 +104,15 @@ export function AmountsForm({ label, action, rows: all, of }: { label: string; a
         }}
       />
     </form>
-    {asking ? (
+    {asking && fewer !== null ? <FewerDialog keep={fewer} onConfirm={confirm} onClose={() => setAsking(false)} /> : null}
+    {asking && deletes.length ? (
       <ShorterDialog
         path="/api/v1/admin/storage/shorter"
         subject="everybody"
         name="platform"
         everybody
         shortened={deletes.map(({ kind, ms }) => ({ kind, ms, secs: ms / 1000 }))}
-        onConfirm={async (proof) => {
-          const result = await save(proof);
-          return result.ok ? null : result.error;
-        }}
+        onConfirm={confirm}
         onClose={() => setAsking(false)}
       />
     ) : null}

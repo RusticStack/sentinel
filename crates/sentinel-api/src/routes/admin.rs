@@ -623,7 +623,7 @@ fn set_storage(state: &State, request: &mut Request, slug: &str, repo: Option<&s
     }))
 }
 
-/// Without a proof a change that shortens a time is refused, with one it waits.
+/// Without a proof a change that deletes is refused. With one a shorter time waits, and fewer backups hold from the next one on.
 fn confirmed(
     state: &State,
     request: &Request,

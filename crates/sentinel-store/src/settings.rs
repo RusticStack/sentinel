@@ -397,6 +397,10 @@ fn apply(store: &Store, by: By, patch: Value, now: UnixMillis) -> Result<Deploym
         let mut settings = read_stated(&stated)?;
         let joins = settings.check()?;
         if let By::Asked(authority, how) = &by {
+            // The next backup deletes those above the number, so a proof is enough: until then a higher one keeps them.
+            if settings.backup.keep < was.backup.keep && *how == Shorten::Refused {
+                return Err(shorter::UNCONFIRMED);
+            }
             let times = (&was.storage, &settings.storage);
             hold_back(tx, (authority, *how), &before, &mut stated, times, now)?;
             settings = read_stated(&stated)?;
