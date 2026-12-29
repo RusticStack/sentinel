@@ -1033,24 +1033,27 @@ services:
             return
         s, w = self.server, self.worker
         kinds = ["container"] + (["microvm"] if w.run("test -c /dev/kvm")[0] == 0 else [])
-        kept = self.quick()["id"]
+        # The first microVM of an image takes longer than the jobs below run.
+        kept = [self.quick(kind)["id"] for kind in kinds][0]
 
         def begin(what):
             # One job writes all the time, so that a line lost on the way shows.
             command = "'i=0; while [ $i -lt 90 ]; do i=$((i+1)); echo tick $i; sleep 1; done; echo slept'"
-            started = [self.push(self.pipeline(kind, "", command), f"{what} {kind}") for kind in kinds]
+            # Small enough to run beside each other.
+            small = "    resources: {cpu: 1, memory: 1GiB, disk: 2GiB}\n    steps:"
+            started = [self.push(self.pipeline(kind, "", command).replace("    steps:", small), f"{what} {kind}") for kind in kinds]
             for run in started:
                 self.wait(run, ("running",))
             time.sleep(5)
             return started
 
-        def whole(started, first=True):
-            """Whether every job ended well, with the whole log of its last attempt."""
+        def whole(started):
+            """Whether every job ended well in its first attempt, with its whole log."""
             seen = [self.wait(run) for run in started]
             for run in seen:
                 run["ticks"] = re.findall(r"tick (\d+)", self.log(run))
             facts = "; ".join(f"{run['state']}, fence {run['jobs'][0]['fence']}, {len(run['ticks'])} ticks" for run in seen)
-            return all(run["state"] == "passed" and (run["jobs"][0]["fence"] == 1 or not first) and run["ticks"] == [str(n + 1) for n in range(90)] for run in seen), facts
+            return all(run["state"] == "passed" and run["jobs"][0]["fence"] == 1 and run["ticks"] == [str(n + 1) for n in range(90)] for run in seen), facts
 
         old = self.release()
         archive = next((Path("/data") / "one").glob("*-linux-server.tar.gz"))
@@ -1065,12 +1068,22 @@ services:
                   f"exit {code} after {took:.1f} s: {text}; {old} -> {self.release()}; jobs {running}")
         good, facts = whole(started)
         self.show("the jobs that ran meanwhile ended well, with every line", good and self.intact(kept), facts)
-        started = begin("a worker's update")
-        code, text = w.run("sudo sentinel-worker upgrade", timeout=900)
-        good, facts = whole(started, first=False)
-        self.show("the jobs a worker's update hands back run again and end well", code == 0 and good, f"exit {code}: {text}; {facts}")
+        worker = self.api.call("GET", "/api/v1/workers?tenant=acme")["pools"][0]["workers"][0]["id"]
+        started = begin("a drained worker's update")
+        self.api.call("POST", "/api/v1/step-up", {"method": "password", "code": PASSWORD})
+        self.api.call("POST", f"/api/v1/workers/{worker}/drain")
+        waits = self.push(self.pipeline("container", "", "echo waited"), "waits for the update")
+        good, facts = whole(started)
+        text = w.ok("sudo sentinel-worker upgrade", timeout=900)
+        self.api.call("POST", f"/api/v1/workers/{worker}/undrain")
+        ran = self.wait(waits)
+        self.show("a drained worker finishes its jobs, is updated, and takes the ones that waited", good and ran["state"] == "passed", f"{text}; {facts}; {self.ended(ran)}")
+        started = begin("a busy worker's restart")
+        w.ok("sudo systemctl restart sentinel-worker")
+        cut = [self.wait(run) for run in started]
+        self.show("a worker that is restarted without that cuts its jobs off, and none of them is green", all(run["state"] == "infra_failed" for run in cut), "; ".join(self.ended(run) for run in cut))
         ran = self.quick()
-        self.show("a job after the update", ran["state"] == "passed", self.ended(ran))
+        self.show("a job after the restart", ran["state"] == "passed", self.ended(ran))
 
     def upgrade(self):
         s = self.server
