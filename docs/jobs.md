@@ -33,7 +33,7 @@ These variables are always set and cannot be changed: `CI=true`, `SENTINEL_RUN`,
 |---|---|---|
 | CPU | 2 | A microVM gets whole CPUs, rounded up |
 | Memory | 4 GiB | No swap. In a microVM `/tmp` is part of it |
-| Disk | 10 GiB, 1 to 1000 | The workspace, `/tmp`, outputs and restored caches together. No single file can be larger |
+| Disk | 10 GiB, 1 to 1000 | The workspace, `/tmp`, outputs, restored caches and what [services](pipeline-schema.md#services-services) write together. No single file can be larger |
 | Processes | 4096 in a container | |
 | Time of the job | 1 hour, at most 24 | A step's own timeout never goes past it |
 

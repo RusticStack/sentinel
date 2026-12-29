@@ -1,6 +1,6 @@
 "use client";
 import { useRouter } from "next/navigation";
-import { lazy, type ReactNode, Suspense, useState } from "react";
+import { type ReactNode, useState } from "react";
 import type { Secret, SecretBinding } from "@/api/administration";
 import { useChange, why } from "@/components/form/use-change";
 import { type Column, DataTable } from "@/components/table/data-table";
@@ -10,13 +10,14 @@ import { Empty } from "@/components/ui/empty";
 import { EllipsisIcon, KeyRoundIcon, ListEndIcon, PencilIcon, Trash2Icon } from "@/components/ui/icons";
 import { MenuButton, type MenuEntry } from "@/components/ui/menu-button";
 import { NativeSelect } from "@/components/ui/native-select";
+import { later } from "@/lib/later";
 import { organizationHref } from "@/lib/places";
 import type { SecretQuestion } from "./secret-dialogs";
 import { MOVED, once, receiver, secretPath } from "./secret-paths";
 
 const load = () => import("./secret-dialogs");
-const Dialogs = lazy(load);
-const Confirm = lazy(() => import("@/components/form/confirm"));
+const Dialogs = later(load);
+const Confirm = later(() => import("@/components/form/confirm"));
 
 export interface SecretsView {
   slug: string;
@@ -34,7 +35,7 @@ export interface SecretsView {
 /** One dialog about secrets at a time, and the way to open it. */
 function useQuestions(view: SecretsView): [ask: (question: SecretQuestion) => void, dialog: ReactNode] {
   const [asked, ask] = useState<SecretQuestion | null>(null);
-  return [ask, <Suspense key="dialog" fallback={null}>{asked ? <Dialogs {...view} asked={asked} onAsk={ask} onClose={() => ask(null)} /> : null}</Suspense>];
+  return [ask, asked ? <Dialogs key="dialog" {...view} asked={asked} onAsk={ask} onClose={() => ask(null)} /> : null];
 }
 
 export function AddSecret({ size, ...view }: SecretsView & { size?: "sm" }) {
@@ -203,22 +204,20 @@ export function SecretTable({ given: allowed, ...view }: SecretsView & { /** For
       )}
       {useShared && any ? <div className="px-(--gutter) py-3">{useShared}</div> : null}
       {dialog}
-      <Suspense fallback={null}>
-        {deleting ? (
-          <Confirm
-            title={`Delete ${deleting.name}?`}
-            action="Delete secret"
-            onConfirm={async () => {
-              const result = await send("delete", secretPath(slug, deleting.name, repo), { method: "DELETE", headers: once(deleting.version) }, `${deleting.name} is deleted.`);
-              return result.ok ? null : result.error.status === 409 ? MOVED : why(result.error);
-            }}
-            onClose={() => setDeleting(null)}
-          >
-            <p>Every version of its value is destroyed and cannot be brought back.</p>
-            <p>{lost(deleting.name)}</p>
-          </Confirm>
-        ) : null}
-      </Suspense>
+      {deleting ? (
+        <Confirm
+          title={`Delete ${deleting.name}?`}
+          action="Delete secret"
+          onConfirm={async () => {
+            const result = await send("delete", secretPath(slug, deleting.name, repo), { method: "DELETE", headers: once(deleting.version) }, `${deleting.name} is deleted.`);
+            return result.ok ? null : result.error.status === 409 ? MOVED : why(result.error);
+          }}
+          onClose={() => setDeleting(null)}
+        >
+          <p>Every version of its value is destroyed and cannot be brought back.</p>
+          <p>{lost(deleting.name)}</p>
+        </Confirm>
+      ) : null}
     </>
   );
 

@@ -219,7 +219,10 @@ impl Policy {
         };
         let store = podman::Store::Shared;
         if self.sandbox == Sandbox::Microvm {
-            return crate::microvm::guest_image(root, image.as_str(), &store).map(drop);
+            for image in [image.as_str(), crate::microvm::ENGINE_IMAGE] {
+                crate::microvm::guest_image(root, image, &store)?;
+            }
+            return Ok(());
         }
         // Named and labeled like a lease's container, so the next start removes one a crash left.
         let lease = RunnerLeaseId::new();
@@ -231,7 +234,9 @@ impl Policy {
         create.args(["--userns", &user_mapping(), "--network", "none"]);
         create.args(["--pull", "never", "--entrypoint", "/bin/sh"]);
         create.args(["--", image.as_str()]);
+        let alone = podman::copying();
         let created = process::run(create, deadline(PREPARE_TIMEOUT), "runner image");
+        drop(alone);
         let removed = podman::remove_named(&name, &store);
         let out = created?;
         if !out.success() {

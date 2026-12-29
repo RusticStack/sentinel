@@ -178,6 +178,7 @@
 }
 
 @theme {
+  --breakpoint-3xl: 120rem;
   --text-*: initial;
   --text-2xs: 0.75rem;
   --text-2xs--line-height: 1rem;
@@ -342,15 +343,14 @@
  * under a fixed hole with round corners that paints everything around itself.
  */
 /*
- * How wide a page gets: what a screen of 1920 px has beside the sidebar. Beyond that a row's end is too far from its
- * beginning, so the page stands in the middle. Only a log takes all there is, with `data-wide` on the page.
+ * The page always begins at the sidebar. On a screen wider than this it ends before the window does, because the end of
+ * a row would be too far from its beginning. Only a log takes all there is, with `data-wide` on the page.
  */
 .shell {
   --sidebar-width: 0px;
-  --page-most: 105rem;
-  --page-spare: 0px;
-  --page-left: calc(var(--sidebar-width) + var(--page-spare));
-  --page-right: calc(0.5rem + var(--page-spare));
+  --page-most: 150rem;
+  --page-left: var(--sidebar-width);
+  --page-right: 0.5rem;
 }
 .shell-frame {
   display: none;
@@ -359,10 +359,10 @@
   .shell {
     --sidebar-width: 3rem;
     /* A percentage is of the window for what is fixed and for the page alike, without a scroll bar. */
-    --page-spare: max(0px, (100% - var(--sidebar-width) - 0.5rem - var(--page-most)) / 2);
+    --page-right: max(0.5rem, 100% - var(--sidebar-width) - var(--page-most));
   }
   .shell:has([data-wide]) {
-    --page-spare: 0px;
+    --page-right: 0.5rem;
   }
   .shell-frame {
     position: fixed;

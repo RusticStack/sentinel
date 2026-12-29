@@ -620,7 +620,7 @@ fn source(state: &State, request: &Request, slug: &str, name: &str) -> Route {
     let found = state
         .store
         .read(|c| {
-            let tenant = lookup::tenant_by_slug(c, slug)?;
+            let tenant = authz::member_tenant_by_slug(c, who.principal, slug)?;
             let repo = lookup::repo_by_name(c, tenant, name)?;
             authz::require_repo(c, who.principal, repo, Permissions::READ)?;
             source_json(c, repo)
@@ -808,7 +808,7 @@ fn deliveries(state: &State, request: &Request, slug: &str, name: &str, query: &
     let records = state
         .store
         .read(|c| {
-            let tenant = lookup::tenant_by_slug(c, slug)?;
+            let tenant = authz::member_tenant_by_slug(c, who.principal, slug)?;
             let repo = lookup::repo_by_name(c, tenant, name)?;
             authz::require_repo(c, who.principal, repo, Permissions::READ)?;
             intake::records(c, tenant, repo, limit)

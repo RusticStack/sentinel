@@ -59,6 +59,8 @@ const PLATFORM = [
 
 interface Loaded {
   at: number;
+  /** Whether the names of repositories and workers are in it. */
+  whole: boolean;
   runs: RunSummary[];
   /** The reader's newest run that failed. */
   mine: RunSummary | null;
@@ -68,18 +70,18 @@ interface Loaded {
 
 let kept: { of: string; value: Loaded } | null = null;
 
-async function load(tenant: string | null, slugs: string[]): Promise<Loaded> {
-  const [runs, mine, repositories, workers] = await Promise.all([
-    readRuns(get, {}, tenant),
-    get<RunPage>(inScope("/api/v1/runs?mine=1&state=failed&limit=1&include=jobs,failure", tenant)),
-    knownRepositories(),
-    Promise.all(slugs.map((slug) => get<Workers>(`/api/v1/workers?tenant=${encodeURIComponent(slug)}`))),
-  ]);
+/** The runs first, which it opens with. All names of hundreds of repositories take longer, and are only found by typing. */
+async function load(tenant: string | null, slugs: string[], began: (value: Loaded) => void): Promise<Loaded> {
+  const names = Promise.all([knownRepositories(), Promise.all(slugs.map((slug) => get<Workers>(`/api/v1/workers?tenant=${encodeURIComponent(slug)}`)))]);
+  const [runs, mine] = await Promise.all([readRuns(get, {}, tenant), get<RunPage>(inScope("/api/v1/runs?mine=1&state=failed&limit=1&include=jobs,failure", tenant))]);
   const newest = mine.ok ? mine.value.runs[0] : undefined;
+  const first: Loaded = { at: Date.now(), whole: false, runs: runs.ok ? runs.value.runs : [], mine: newest?.failure ? newest : null, repositories: [], workers: [] };
+  began(first);
+  const [repositories, workers] = await names;
   return {
+    ...first,
     at: Date.now(),
-    runs: runs.ok ? runs.value.runs : [],
-    mine: newest?.failure ? newest : null,
+    whole: true,
     repositories,
     workers: [...new Map(workers.flatMap((answer) => (answer.ok ? answer.value.pools.flatMap((pool) => pool.workers) : [])).map(({ id, name, arch, connected }) => [id, { id, name, arch, connected }])).values()],
   };
@@ -114,7 +116,9 @@ function Search({ onClose, places, tenant, slugs }: { onClose: () => void; place
   useEffect(() => {
     if (kept?.of === of && Date.now() - kept.value.at < FRESH_MS) return;
     let gone = false;
-    void load(tenant, slugList ? slugList.split(" ") : []).then((value) => {
+    // What it had last time stays until all of the new is there.
+    const began = (value: Loaded) => gone || setLoaded((before) => (before?.whole ? before : value));
+    void load(tenant, slugList ? slugList.split(" ") : [], began).then((value) => {
       kept = { of, value };
       if (!gone) setLoaded(value);
     });
@@ -204,7 +208,7 @@ function Search({ onClose, places, tenant, slugs }: { onClose: () => void; place
         onAction={(value) => act(value as string, false)}
       >
         <CommandInput aria-label="Jump to" placeholder="Run, branch, repository, worker or place" />
-        <CommandEmpty>Nothing matches “{text}”. Try a branch, a #pull request or a commit.</CommandEmpty>
+        <CommandEmpty>{loaded?.whole ? `Nothing matches “${text}”. Try a branch, a #pull request or a commit.` : "Reading the names of the repositories…"}</CommandEmpty>
         <CommandList className="max-sm:max-h-[70dvh]!">
           {mine?.failure ? (
             <CommandGroup heading="Needs you">

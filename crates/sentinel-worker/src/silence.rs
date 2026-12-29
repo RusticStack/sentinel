@@ -6,9 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Less than this moved in the whole time is silence: the Go runtime's own wakeups are a few bytes each, and an answer
-/// of a registry with its headers is more.
-const LEAST_BYTES: u64 = 1024;
+/// Less than this moved in the whole time is silence. The threads of an idle Podman wake each other with 8 bytes at a time
+/// and come to 2 KiB a minute that way on two processors.
+const LEAST_BYTES: u64 = 16 << 10;
 
 /// Processes of one pull that are looked at.
 const MAX_PROCESSES: usize = 64;
@@ -17,7 +17,7 @@ pub(crate) struct Silence {
     bound: Duration,
     moved: u64,
     since: Instant,
-    look: Instant,
+    looked: Instant,
 }
 
 impl Silence {
@@ -27,30 +27,30 @@ impl Silence {
             bound,
             moved: 0,
             since: now,
-            look: now,
+            looked: now,
         }
     }
 
-    /// Whether `pid` and what it started have moved nothing for the whole bound. What cannot be read is not silence, and
-    /// neither is waiting for the disk or for a lock another Podman holds on the image store.
+    /// Whether `pid` and what it started have moved nothing for the whole bound. Time in which that cannot be read does not
+    /// count, nor does waiting for the disk or for a lock another Podman holds on the image store. Neither starts the
+    /// bound anew: on a machine short of memory even an idle Podman waits for the disk now and then.
     pub(crate) fn lasted(&mut self, pid: u32) -> bool {
         let now = Instant::now();
-        if now < self.look {
+        let passed = now.duration_since(self.looked);
+        if passed < self.bound / 12 {
             return false;
         }
-        self.look = now + self.bound / 12;
-        let Some(processes) = tree(pid) else {
-            self.since = now;
-            return false;
-        };
-        let Some(moved) = processes.iter().map(|pid| transferred(*pid)).sum() else {
-            self.since = now;
-            return false;
-        };
-        // A child that ended takes its share out of the sum: that is a change too.
-        if self.moved.abs_diff(moved) >= LEAST_BYTES || processes.iter().any(|pid| held_up(*pid)) {
-            self.moved = moved;
-            self.since = now;
+        self.looked = now;
+        let processes = tree(pid).unwrap_or_default();
+        let moved: Option<u64> = processes.iter().map(|pid| transferred(*pid)).sum();
+        match moved.filter(|_| !processes.is_empty()) {
+            // A child that ended takes its share out of the sum: that is a change too.
+            Some(moved) if self.moved.abs_diff(moved) >= LEAST_BYTES => {
+                self.moved = moved;
+                self.since = now;
+            }
+            Some(_) if !processes.iter().any(|pid| held_up(*pid)) => {}
+            _ => self.since += passed,
         }
         now.duration_since(self.since) >= self.bound
     }
@@ -180,5 +180,27 @@ mod tests {
         file.as_file().lock().unwrap();
         let shell = Shell::new(&format!("flock '{}' true; true", file.path().display()));
         assert!(!shell.silent_within(BOUND * 4));
+    }
+
+    #[test]
+    fn short_waits_do_not_start_the_bound_anew() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().lock().unwrap();
+        let shell = Shell::new(&format!(
+            r#"exec python3 -c '
+import fcntl, signal, time
+class Enough(Exception): pass
+def enough(*_): raise Enough
+signal.signal(signal.SIGALRM, enough)
+lock = open("{}")
+while True:
+    signal.setitimer(signal.ITIMER_REAL, 0.25)
+    try: fcntl.flock(lock, fcntl.LOCK_EX)
+    except Enough: pass
+    time.sleep(0.5)
+'"#,
+            file.path().display()
+        ));
+        assert!(shell.silent_within(BOUND * 10));
     }
 }

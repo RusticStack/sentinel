@@ -1,3 +1,7 @@
+# A test that waits for ever is a failure with a name, and not a suite that never ends.
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 10 }
+
 # The fleet tests drive a real controller and real worker sessions over sockets, and several of them
 # assert on placement and throughput, which other tests sharing the CPU distort. They run one at a
 # time; everything else keeps the default parallelism.
@@ -41,6 +45,7 @@ max-threads = 1
 [[profile.default.overrides]]
 filter = "binary(web_browser)"
 test-group = "browser"
+slow-timeout = { period = "60s", terminate-after = 30 }
 
 # With SENTINEL_PODMAN_TESTS=1 each of these starts real containers, up to four at a time, all of them in one
 # rootless store behind Podman's one lock. One test per core queues so long there that the worker's own
@@ -49,5 +54,5 @@ test-group = "browser"
 max-threads = 4
 
 [[profile.default.overrides]]
-filter = "package(sentinel-worker) and (binary(compiler_cache) or binary(end_to_end) or binary(executor_faults) or binary(exposed) or binary(handoff) or binary(k09) or binary(overlay_cache) or binary(podman) or binary(prefetch) or binary(registry_silence) or binary(reuse_run) or binary(runner_sandbox) or binary(secret_isolation) or binary(settling) or binary(slice) or binary(step_results))"
+filter = "package(sentinel-worker) and (binary(compiler_cache) or binary(end_to_end) or binary(executor_faults) or binary(exposed) or binary(handoff) or binary(k09) or binary(overlay_cache) or binary(podman) or binary(prefetch) or binary(registry_silence) or binary(reuse_run) or binary(runner_sandbox) or binary(secret_isolation) or binary(settling) or binary(slice) or binary(step_results) or binary(warm_build))"
 test-group = "containers"

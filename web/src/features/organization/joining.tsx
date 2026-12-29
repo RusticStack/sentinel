@@ -1,10 +1,11 @@
 "use client";
-import { lazy, Suspense, useState } from "react";
+import { useState } from "react";
 import type { Organization } from "@/api/administration";
 import { Button } from "@/components/ui/button";
+import { later } from "@/lib/later";
 
 const load = () => import("./joining-dialog");
-const JoiningDialog = lazy(load);
+const JoiningDialog = later(load);
 
 /** Where members come from, in one line above the list of them, with the way to change it. */
 export function Joining({ slug, membership, connected, domains, platform }: { slug: string; membership: Organization["membership"]; /** To an organization on GitHub. */ connected: boolean; domains: string[]; platform: boolean }) {
@@ -23,7 +24,7 @@ export function Joining({ slug, membership, connected, domains, platform }: { sl
       <Button size="sm" variant="ghost" className="-mr-2.5" aria-haspopup="dialog" onPointerEnter={load} onFocus={load} onClick={() => setOpen(true)}>
         Change<span className="sr-only"> who may join</span>
       </Button>
-      <Suspense fallback={null}>{open ? <JoiningDialog slug={slug} membership={membership} connected={connected} platform={platform} onClose={() => setOpen(false)} /> : null}</Suspense>
+      {open ? <JoiningDialog slug={slug} membership={membership} connected={connected} platform={platform} onClose={() => setOpen(false)} /> : null}
     </div>
   );
 }

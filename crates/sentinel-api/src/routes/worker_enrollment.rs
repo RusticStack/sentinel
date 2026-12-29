@@ -511,8 +511,9 @@ fn host_json(state: &State, w: &workers::Worker, view: &workers::HostView) -> Va
         "last_seen_ms": w.last_seen.map(|t| t.0),
         "connected": session.is_some(),
         // Whether its runtime works: a connected worker that cannot run jobs is not ready.
-        "ready": session.is_some_and(|s| s.ready),
-        "source": session.map(|s| s.source.to_string()),
+        "ready": session.as_ref().is_some_and(|s| s.ready),
+        "source": session.as_ref().map(|s| s.source.to_string()),
+        "missing_images": session.map_or_default(|s| s.missing_images),
         "isolation": isolation(w.negotiated.capabilities),
         "software": w.software,
         "outdated": w.software.as_deref().is_some_and(|s| s != worker_setup::SOFTWARE),

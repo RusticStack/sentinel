@@ -117,8 +117,9 @@ BuildKit decides itself which layers still fit. Writing to a new directory drops
 | `mysql:9` | `MYSQL_ROOT_PASSWORD`, `MYSQL_DATABASE` | `mysqladmin ping -h 127.0.0.1 -pexample` |
 | `mariadb:12` | `MARIADB_ROOT_PASSWORD`, `MARIADB_DATABASE` | `healthcheck.sh --connect --innodb_initialized` |
 | `mongo:8` | | `mongosh --quiet --eval "db.runCommand({ping: 1})"` |
+| `redis:8` | | `redis-cli ping` |
 | `valkey/valkey:9` | | `valkey-cli ping` |
-| `rabbitmq:4` | | `rabbitmq-diagnostics -q check_port_connectivity` |
+| `rabbitmq:4` | | `test -s /var/lib/rabbitmq/.erlang.cookie && rabbitmq-diagnostics -q check_port_connectivity` |
 | `nats:2-alpine` | | `nc -z localhost 4222` |
 
 Name the host in the test's configuration, not `localhost`: `postgres://postgres:example@postgres/app`. Some test suites accept only `localhost` as a test database; let those read the host from a variable. An image without a shell, such as `nats:2`, cannot answer `ready`; take the variant that has one.

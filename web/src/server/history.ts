@@ -22,7 +22,9 @@ export async function summaryOf(limit: number): Promise<Loaded<RepositoriesSumma
 }
 
 /** Rows of the list of all repositories that are read at once. */
-export const ROWS = 100;
+export const ROWS = 50;
+/** The most that the controller gives in one answer. */
+const ANSWER = 100;
 
 /** Those whose default branch fails first. `show` of them, in as many reads as that takes. */
 export async function standingsOf({ org, q, show }: { org: string | null; q: string; show: number }): Promise<Loaded<RepositoriesSummary>> {
@@ -31,7 +33,7 @@ export async function standingsOf({ org, q, show }: { org: string | null; q: str
   const rows: RepositoriesSummary["repositories"] = [];
   let after: string | null = null;
   for (;;) {
-    const query = new URLSearchParams({ order: "standing", limit: String(ROWS), ...(tenant ? { tenant } : null), ...(q ? { q } : null), ...(after ? { after } : null) });
+    const query = new URLSearchParams({ order: "standing", limit: String(Math.min(ANSWER, show - rows.length)), ...(tenant ? { tenant } : null), ...(q ? { q } : null), ...(after ? { after } : null) });
     const page: Loaded<RepositoriesSummary> = await required(await read<RepositoriesSummary>(`/api/v1/repositories/summary?${query}`));
     if (!page.ok) return page;
     rows.push(...page.value.repositories);

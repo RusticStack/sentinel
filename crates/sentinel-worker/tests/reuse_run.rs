@@ -182,6 +182,7 @@ fn run_captured(worker_dir: &Path, job: &mut Job) -> (Verdict, AttemptSummary, S
         Arc::new(NoSink),
         &cancel,
     );
+    isolation::put_away(job.attempt, &job.store);
     (verdict, summary, recording.text())
 }
 

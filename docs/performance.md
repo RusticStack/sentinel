@@ -16,10 +16,26 @@ v0.1 is released when all four pass on hardware the project owns. The thresholds
 |---|---|---|
 | G1 engine overhead | wall time less the job's own steps is at most 4 s at p95 on every pilot lane, 20 samples each | **Passes.** ripgrep 1.89 s; gson 2.05 s; cli 2.61 s. gson was measured on an earlier build than the other two |
 | G2 against a GitHub runner | every pilot lane takes at most 0.75x the time of a self-hosted GitHub Actions runner on the same host at the same commit, fresh tests forced on both sides | **No result.** The only GitHub series is two months older and has five samples; against it the lanes stand at 0.45, 0.48 and 0.63 |
-| G3 right verdicts | 500 jobs on three workers, while workers and the controller are killed and links are cut, end with no wrong verdict | **No result.** A rehearsal with three worker processes on one host had none wrong in 500 |
+| G3 right verdicts | 500 jobs on three workers, while workers and the controller are killed and links are cut, end with no wrong verdict | **Passes** with three worker processes on one host: none wrong in 1,542 ([below](#verdicts-under-faults)). Not run with three machines |
 | G4 first run | a fresh install reaches its first green run in 30 minutes by [the guide](onboarding.md) | Not measured |
 
 Blacksmith is a comparison to publish when access exists, never a gate.
+
+### Verdicts under faults
+
+G3 starts a controller and three workers with rootless Podman, pushes pipelines made from a seed, and compares what Sentinel recorded of every job with what the job was built to do: its state and failure class, the outcome and exit code of each step, its log, outputs and the digests of its artifacts. A few seconds after one fault the next begins. A job lost to a fault may end as `infra_failed`, and only when a fault on its worker at that time explains it.
+
+| Seed | Host | Jobs | Faults | As built | Lost to a fault | Wrong |
+|---|---|---|---|---|---|---|
+| 3 | `kvm-host` | all kinds | 31 | 497 | 24 | 0 |
+| 2 | `reference-host` | all kinds | 13 | 511 | 10 | 0 |
+| 14 | `kvm-host` | the same few caches, with inputs that change | 37 | 477 | 23 | 0 |
+
+- **Faults:** the worker killed alone, with its Podman processes, and with its containers too; its link silent or refused, for 8 seconds and for longer than its lease; the controller killed and restarted.
+- **All kinds:** steps that pass, fail, run out of time or memory, die of a signal, may fail, run after a failure, or leave a process behind; cancels before, during and after a job; a container that is removed or whose first process is killed from outside; needs, matrices, reruns, services, large logs, artifacts, outputs, locks, concurrency groups, caches and reused results.
+- **Caches:** overlapping pushes change the input of the same caches, and the build in them compares times in whole seconds. A result that hides a change counts as wrong.
+
+The records are in [`gates.jsonl`](../bench/records/gates.jsonl), taken on 2026-12-29 on hosts that did other work at the time.
 
 ### Pilot lanes
 
@@ -153,7 +169,16 @@ Each measurement prints its record as the one line on standard output that start
 
 Take `g1` on the same day: its records are Sentinel's side. For the unflattering case, take a second cli series by hand with `bench/github.py` and `GOFLAGS` left out, and collect it with `--test-cache`; the gate prints it and never judges it. The gate compares medians and passes a lane only when the 95 % upper bound of the ratio, from resampling both series, is within the threshold.
 
-**G3** with real machines runs on the controller's host and takes a file that names the workers:
+**G3** starts its three workers on this host. It kills a worker with all it started, so it needs a delegated cgroup, which `on-host.sh` provides; elsewhere `systemd-run --user --pipe --wait -p Delegate=yes -p DelegateSubgroup=command` does.
+
+```sh
+python3 bench/gates.py g3 --binary $B/sentinel --seed 3 --fault-every 5
+python3 bench/gates.py g3 --binary $B/sentinel --seed 14 --fault-every 5 --caches
+```
+
+It prints one table and every difference, and exits with 1 when there is one. The seed repeats the jobs and the order of the faults, not the moment at which one strikes.
+
+With real machines it runs on the controller's host and takes a file that names the workers:
 
 ```json
 [{"name": "w1", "ssh": ["ssh", "worker-1"], "binary": "/var/tmp/bench/sentinel", "root": "/var/tmp/bench", "arch": "amd64"}]
@@ -163,7 +188,7 @@ Take `g1` on the same day: its records are Sentinel's side. For the unflattering
 python3 bench/gates.py g3 --binary $B/sentinel --fleet fleet.json
 ```
 
-The `ssh` command must open a shell without a prompt, as an account with rootless Podman, and the binary must be the same commit built for that machine. Link and Git traffic come back through the ssh session, so no port is opened. The gate kills only the processes it started. Without `--fleet` it runs three local workers, which is a rehearsal and never passes the gate. The fleet path has not been run yet.
+The `ssh` command must open a shell without a prompt, as an account with rootless Podman, and the binary must be the same commit built for that machine. Link and Git traffic come back through the ssh session, so no port is opened. The gate kills only the processes it started. The fleet path has not been run yet.
 
 ## Not measured
 

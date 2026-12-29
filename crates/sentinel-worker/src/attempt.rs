@@ -625,7 +625,15 @@ pub fn run(
         network: Some(job.network == podman::Network::Egress),
         ..AttemptSummary::default()
     };
-    let prepared = prepare(root, job, report, cancel, &mut summary, remote.as_deref());
+    let prepared = prepare(
+        root,
+        job,
+        report,
+        &*output,
+        cancel,
+        &mut summary,
+        remote.as_deref(),
+    );
     // Judged once, before publication rewrites the carrier's stats, so the notice and the summary agree.
     let costly: Vec<Option<sentinel_cache::Costly>> = job
         .caches
@@ -930,6 +938,7 @@ fn prepare(
     root: &Path,
     job: &mut Job,
     report: &dyn Report,
+    output: &dyn Output,
     cancel: &Cancel,
     summary: &mut AttemptSummary,
     remote: Option<&dyn sentinel_cache::remote::Remote>,
@@ -1147,6 +1156,11 @@ fn prepare(
         if co.as_ref().is_some_and(|co| co.is_finished()) {
             join_checkout(&mut co, summary)?;
         }
+        let waits = || {
+            output.write(0, Stream::Stderr, b"Waiting: this worker is preparing an image, and starts no container until it is done.\n");
+        };
+        // Looking for the image has to wait as well, and a pull may take as long as it likes.
+        drop(podman::turn(&job.store, cancel, &waits)?);
         let started = Instant::now();
         let pulled = job.images.pull_for_tenant(
             &image,
@@ -1289,6 +1303,9 @@ fn prepare(
             Some((services, _)) => Some(services.pod(cancel)?),
             None => None,
         };
+        // A guest does not start in the store, and building its image first can take minutes.
+        let _turn = podman::turn(&store, cancel, &waits)?
+            .filter(|_| matches!(isolation, Isolation::Container));
         let sandbox = match isolation {
             Isolation::Container => Sandbox::Container(Container::start_canceled(
                 root,
@@ -1307,14 +1324,8 @@ fn prepare(
                 let setup = job.runtime.microvm.as_deref().ok_or_else(|| {
                     Error::Preparation("this worker has no microVM executor".into())
                 })?;
-                let engine = docker.then_some(microvm::ENGINE_IMAGE);
-                if let Some(engine) = engine
-                    && !microvm::has_guest_image(root, engine, &podman::Store::Shared)
-                {
-                    let limit = podman::IMAGE_PULL_TIMEOUT;
-                    job.images.pull(engine, limit, cancel).map_err(|e| {
-                        Error::Preparation(format!("the Docker engine's image: {e}"))
-                    })?;
+                if docker {
+                    job.images.pull_engine(root, cancel)?;
                 }
                 let vm = microvm::Vm::start_canceled(
                     root,
@@ -1322,7 +1333,7 @@ fn prepare(
                     job.worker,
                     job.attempt,
                     &image,
-                    engine,
+                    docker.then_some(microvm::ENGINE_IMAGE),
                     limits,
                     workspace.path(),
                     &mounts,
@@ -1386,6 +1397,7 @@ fn wanted_services(job: &Job) -> Result<Vec<crate::services::Wanted>> {
                 name: service.name.clone(),
                 image: format!("{repository}@{digest}"),
                 env: service.env.clone(),
+                command: service.command.clone(),
                 ready: service.ready.clone(),
                 timeout: Duration::from_secs(service.timeout_secs),
             })
@@ -1412,7 +1424,7 @@ fn await_services(
             FailureClass::Canceled,
             "canceled before the services were ready".into(),
         )),
-        Err(error) => Some((FailureClass::Preparation, error.to_string())),
+        Err(failed) => Some((failed.class, failed.why)),
     }
 }
 
@@ -1692,13 +1704,19 @@ fn execute(
     }
     // A container's workspace has no kernel quota: the guard measures it and stops the container once it passes
     // the declared disk. A microVM's scratch disk is the bound there.
-    let guard = container.guard_storage_with(
-        workspace,
-        compiled.resources.disk_bytes,
-        Some(crate::workspace::outputs_beside(workspace)),
-    );
+    let outputs = Some(crate::workspace::outputs_beside(workspace));
+    let own_guard;
+    let guard = match services {
+        // Its services were being measured already.
+        Some(services) => Some(services.guard_with(crate::sandbox::storage_of(workspace, outputs))),
+        None => {
+            let limit = compiled.resources.disk_bytes;
+            own_guard = container.guard_storage_with(workspace, limit, outputs);
+            own_guard.as_ref()
+        }
+    };
     let over_disk = |index: usize| {
-        guard.as_ref().and_then(|g| {
+        guard.and_then(|g| {
             g.exceeded().map(|used| {
                 (
                     FailureClass::CommandFailed,
@@ -1902,7 +1920,7 @@ fn execute(
                     course.end((FailureClass::Canceled, format!("step {index} canceled")));
                     continue;
                 }
-                // The guard removed the container under the running step: that is the disk limit, not a fault.
+                // The guard ended the container under the running step: that is the disk limit, not a fault.
                 if let Some(over) = over_disk(index) {
                     record.outcome = StepOutcome::Failed { code: -1 };
                     summary.steps.push(record);
@@ -2090,7 +2108,7 @@ fn execute(
             output.step_done(step);
         }
     }
-    if let Some(g) = &guard
+    if let Some(g) = guard
         && (g.unreadable() || g.timed_out())
     {
         report.storage_unmeasured(job.attempt, g.unreadable(), g.timed_out());
@@ -2319,7 +2337,7 @@ fn settle_artifacts(
 /// stays `command_failed` (the job's own writes did it); this text is what names the limit.
 fn disk_exceeded(step: usize, used: u64, limit: u64) -> String {
     format!(
-        "step {step} exceeded the job's disk limit: the workspace and /tmp held {used} bytes of the {limit} declared as resources.disk"
+        "step {step} exceeded the job's disk limit: the workspace, /tmp and the files of its services held {used} bytes of the {limit} declared as resources.disk"
     )
 }
 
@@ -3024,6 +3042,7 @@ mod tests {
             &root,
             &mut job,
             &Notes::default(),
+            &NoOutput,
             &cancel,
             &mut summary,
             None,

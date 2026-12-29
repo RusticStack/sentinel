@@ -49,6 +49,8 @@ test("a worker that lost several jobs says so, and an administrator lets it try 
   await page.getByRole("link", { name: "flaky-machine-1" }).click();
   await expect(page.locator("#main").getByText("It lost several jobs in a row")).toBeVisible();
   await expect(page.locator("#main")).toContainText(/It gets no job for another \d+ s, and then one job at a time until the steps of one start/);
+  await expect(page.locator("#main").getByText("An image cannot be used")).toBeVisible();
+  await expect(page.locator("#main").getByText(/registry\.example\.com\/library\/docker@sha256:/)).toBeVisible();
   await page.getByRole("button", { name: "Take jobs again" }).click();
   await expect(page.locator("#main").getByText("It lost several jobs in a row")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Drain" })).toBeVisible();
@@ -138,12 +140,12 @@ test.describe("as a platform administrator", () => {
     expect((await fake("changes"))[0].body).toMatchObject({ exposed: true });
     await page.goto(`/workers/${REMOTE_WORKER}`);
     const root = page.getByRole("region", { name: "Other people can get root on this machine" });
-    await root.getByRole("button", { name: "Others can" }).click();
+    await root.getByRole("button", { name: "Change to yes" }).click();
     await expect(page.getByText("build-1 keeps nothing readable between jobs from now on.")).toBeVisible();
-    await expect(root.getByRole("button", { name: "Nobody else can" })).toBeVisible();
+    await expect(root.getByRole("button", { name: "Change to no" })).toBeVisible();
     expect((await fake("changes")).at(-1)).toMatchObject({ method: "PUT", body: { exposed: true } });
     await page.goto("/workers");
-    await expect(page.getByRole("row", { name: /build-1/ })).toContainText("Other people can get root on it");
+    await expect(page.getByRole("row", { name: /build-1/ })).toContainText("Others can get root");
   });
 
   test("a refused drain says that nothing changed", async ({ page, fake }) => {

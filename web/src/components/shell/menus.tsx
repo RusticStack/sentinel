@@ -51,8 +51,11 @@ export function AccountMenu({ name, email, github }: { name: string; email: stri
   async function signOut() {
     const result = await post("/api/v1/logout");
     // Only an answer that there is no session left counts as signed out; anything else must not look like it.
-    if (result.ok || result.error.status === 401) location.assign("/login?reason=signed-out");
-    else toast("failed", `You are still signed in. ${explain(result.error)}`);
+    if (result.ok || result.error.status === 401) {
+      // Whoever uses this browser next must not read the name of an organization in it.
+      remember(SCOPE_COOKIE, "");
+      location.assign("/login?reason=signed-out");
+    } else toast("failed", `You are still signed in. ${explain(result.error)}`);
   }
 
   return (
