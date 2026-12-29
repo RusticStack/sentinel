@@ -915,7 +915,8 @@ impl Container {
         let name = format!("{NAME_PREFIX}{attempt}");
         let mut cmd = podman_in(store);
         // What the first process prints is for nobody, and the default driver keeps it in the host's journal.
-        cmd.args(["run", "--detach", "--log-driver", "none", "--name", &name])
+        cmd.args(["run", "--detach", "--name", &name])
+            .args(["--log-driver", "none"])
             .arg("--pidfile")
             .arg(steps.pid_file())
             .args(step_agent::arguments())
