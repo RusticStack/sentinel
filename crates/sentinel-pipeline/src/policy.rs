@@ -10,6 +10,7 @@ pub struct Triggers {
     pub pull_request: Option<RefFilter>,
     pub merge_group: Option<RefFilter>,
     pub tag: Option<RefFilter>,
+    pub delete: Option<RefFilter>,
     pub manual: bool,
     /// A stored schedule may run this pipeline. The crons themselves are a stored per-repository
     /// row (`sentinel_store::schedule`), not part of the pipeline: the pipeline says it accepts a
@@ -31,6 +32,15 @@ impl RefFilter {
     pub fn accepts_tag(&self, tag: &str) -> bool {
         self.tags.is_empty() || self.tags.iter().any(|p| pattern_matches(p, tag))
     }
+
+    /// For the one event that is about branches and tags alike: a filter that names only one kind means only that kind.
+    fn accepts_either(&self, event: &Event<'_>) -> bool {
+        let any =
+            |patterns: &[String], name: &str| patterns.iter().any(|p| pattern_matches(p, name));
+        (self.branches.is_empty() && self.tags.is_empty())
+            || event.branch().is_some_and(|b| any(&self.branches, b))
+            || event.tag_name().is_some_and(|t| any(&self.tags, t))
+    }
 }
 
 impl Triggers {
@@ -39,6 +49,7 @@ impl Triggers {
             && self.pull_request.is_none()
             && self.merge_group.is_none()
             && self.tag.is_none()
+            && self.delete.is_none()
             && !self.manual
             && !self.schedule
     }
@@ -50,6 +61,7 @@ impl Triggers {
             && self.pull_request.is_none()
             && self.merge_group.is_none()
             && self.tag.is_none()
+            && self.delete.is_none()
             && !self.schedule
     }
 
@@ -73,6 +85,10 @@ impl Triggers {
                 .tag
                 .as_ref()
                 .is_some_and(|f| event.tag_name().is_some_and(|t| f.accepts_tag(t))),
+            EventKind::Delete => self
+                .delete
+                .as_ref()
+                .is_some_and(|f| f.accepts_either(event)),
             EventKind::Manual => self.manual,
             EventKind::Schedule => self.schedule,
         }
@@ -87,6 +103,7 @@ pub enum EventKind {
     Manual = 3,
     MergeGroup = 4,
     Schedule = 5,
+    Delete = 6,
 }
 
 impl EventKind {
@@ -98,6 +115,7 @@ impl EventKind {
             Self::Tag => "tag",
             Self::Manual => "manual",
             Self::Schedule => "schedule",
+            Self::Delete => "delete",
         }
     }
 
@@ -109,6 +127,7 @@ impl EventKind {
             "tag" => Self::Tag,
             "manual" => Self::Manual,
             "schedule" => Self::Schedule,
+            "delete" => Self::Delete,
             _ => return None,
         })
     }
@@ -162,6 +181,14 @@ impl<'a> Event<'a> {
     pub const fn schedule(ref_name: &'a str) -> Self {
         Self {
             kind: EventKind::Schedule,
+            ref_name,
+        }
+    }
+
+    /// `ref_name` is the branch or tag that is gone, not the one the run builds.
+    pub const fn delete(ref_name: &'a str) -> Self {
+        Self {
+            kind: EventKind::Delete,
             ref_name,
         }
     }
@@ -273,6 +300,30 @@ mod tests {
         assert!(t.admits(&Event::push("refs/heads/anything/at/all")));
         assert!(t.admits(&Event::manual()));
         assert!(!t.admits(&Event::tag("refs/tags/v1")));
+    }
+
+    #[test]
+    fn a_deletion_is_matched_by_the_ref_that_is_gone() {
+        let of = |branches: &[&str], tags: &[&str]| Triggers {
+            delete: Some(RefFilter {
+                branches: branches.iter().map(|s| s.to_string()).collect(),
+                tags: tags.iter().map(|s| s.to_string()).collect(),
+            }),
+            ..Triggers::default()
+        };
+        let (branch, tag) = ("refs/heads/feature/a", "refs/tags/v1");
+        for (triggers, branch_runs, tag_runs) in [
+            (of(&[], &[]), true, true),
+            (of(&["feature/*"], &[]), true, false),
+            (of(&["other"], &[]), false, false),
+            (of(&[], &["v*"]), false, true),
+            (of(&["feature/*"], &["v*"]), true, true),
+        ] {
+            assert_eq!(triggers.admits(&Event::delete(branch)), branch_runs);
+            assert_eq!(triggers.admits(&Event::delete(tag)), tag_runs);
+            assert!(!triggers.admits(&Event::push(branch)) && !triggers.is_empty());
+        }
+        assert!(!push(&[]).admits(&Event::delete(branch)));
     }
 
     #[test]

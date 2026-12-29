@@ -47,7 +47,7 @@ http:
     sentinel-web:
       loadBalancer:
         servers:
-          - url: http://172.30.71.1:3000
+          - url: http://172.30.71.1:7081
         serversTransport: sentinel
         responseForwarding:
           flushInterval: -1ms

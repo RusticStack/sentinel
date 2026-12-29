@@ -7,7 +7,7 @@ use std::{
     path::Path,
     process::Command,
     sync::{
-        Arc, Condvar, Mutex, PoisonError,
+        Arc, Condvar, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -533,6 +533,32 @@ pub fn graph_root() -> Result<std::path::PathBuf> {
         )));
     }
     Ok(std::path::PathBuf::from(root))
+}
+
+/// Makes the shared store's database forget the containers it removed. Podman deletes their rows, and pieces of them, with
+/// names, mounted paths and images, stay in the file until something else needs the room.
+///
+/// SQLite's own lock keeps this and Podman's other commands apart, so jobs may run meanwhile.
+pub(crate) fn forget_removed() -> Result<()> {
+    static DATABASE: OnceLock<std::path::PathBuf> = OnceLock::new();
+    let path = match DATABASE.get() {
+        Some(path) => path,
+        None => {
+            let path = graph_root()?.join("db.sql");
+            DATABASE.get_or_init(|| path)
+        }
+    };
+    if !path.exists() {
+        return Ok(());
+    }
+    let failed = |e: rusqlite::Error| Error::Runtime(format!("podman's database: {e}"));
+    let database =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(failed)?;
+    database
+        .busy_timeout(Duration::from_secs(30))
+        .map_err(failed)?;
+    database.execute_batch("VACUUM").map_err(failed)
 }
 
 pub fn image_bytes(image: &str) -> Option<u64> {

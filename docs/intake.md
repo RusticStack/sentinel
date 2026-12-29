@@ -10,13 +10,24 @@ Every event is stored before it is acknowledged. Sentinel then reads the pipelin
 | [Git hook](#the-git-hook) on your own server | `POST /api/v1/intake/{repo}` with the repository's hook secret | no | yes |
 | [Polling](#ref-polling) | Sentinel asks the server | no | yes |
 
-An event delivered twice makes one run. Deleting a branch or tag starts nothing.
+An event delivered twice makes one run.
 
 ## Pull requests
 
 A pull request runs when it is opened, reopened or gets new commits. Sentinel builds the merge of its head into the base branch, as GitHub made it, and reads the pipeline from that merge. If GitHub has not made the merge yet, Sentinel waits for it; if there is none, because of a conflict, the delivery ends as `merge_unavailable`. The base branch decides whether a pipeline's filter matches.
 
 A pull request from a fork never runs (`fork_pr`).
+
+## Deletions
+
+A deleted branch or tag starts the pipelines that declare `delete` in `on:`. Sentinel reads them from the default branch as it is then and builds its newest commit, never the one the deleted ref had. The run has the secrets and permissions of the default branch, publishes no checks, and finds the deleted name in `event.deleted_ref`.
+
+It ends as `ref_deleted`, without a run, when no pipeline there wants it or when the source does not allow the deleted ref or the default branch. Finding that out costs one read of the default branch for each deletion.
+
+- What a job deletes with its token starts nothing (`own_token`).
+- When polling finds the deletion, nobody can say who did it, so a pipeline with `contents: write` is refused (`pusher_unknown`).
+- GitHub sends no event when more than three tags are deleted at once.
+- Branches of a fork are never seen: the App hears of its own repositories only.
 
 ## Merge groups
 
@@ -115,12 +126,12 @@ A delivery is `dispatched`, `ignored` (understood, nothing to do) or `failed`. I
 | `artifact_class_unknown` | The pipeline names an artifact class the deployment does not have |
 | `app_permission` | A job declares a permission the GitHub App does not have; the detail says how to [grant it](github-app.md#let-jobs-write) |
 | `own_token` | A job did this with its token ([loops](#what-a-job-does-with-its-token)) |
-| `pusher_unknown` | Polling found a tag, and a job has `contents: write`. Let GitHub send its events to the controller, or start the run by hand |
+| `pusher_unknown` | Polling found a tag or a deletion, and a job has `contents: write`. Let GitHub send its events to the controller, or start the run by hand |
 | `fork_pr`, `merge_unavailable` | See [pull requests](#pull-requests) |
 | `duplicate`, `superseded` | This push, or a newer one that contains it, already ran |
 | `merge_group_duplicate`, `merge_group_merged`, `merge_group_destroyed` | The group already has a run, or is gone |
 | `merge_group_repository`, `merge_group_terms` | The group does not belong to this repository, or its details are missing |
-| `ref_deleted` | The branch or tag was deleted |
+| `ref_deleted` | The branch or tag was deleted, and no pipeline on the default branch declares `delete` for it |
 | `ref_not_allowed` | The source does not allow this ref |
 | `binding_revoked`, `access_removed` | The repository was removed here, or GitHub no longer gives access to it |
 | `destination_refused` | The deployment no longer approves this Git server |

@@ -101,7 +101,8 @@ impl Sandbox {
 
     pub fn destroy(self) -> Result<()> {
         match self {
-            Sandbox::Container(c) => c.destroy(),
+            // The verdict stands and nothing of the job runs any more.
+            Sandbox::Container(c) => c.destroy_within(crate::podman::PATIENT_REMOVE_TIMEOUT),
             Sandbox::Vm(vm) => vm.destroy(),
         }
     }

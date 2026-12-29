@@ -164,7 +164,7 @@ impl StepPublications {
         sink: &std::sync::Arc<dyn Sink>,
         attempt: AttemptId,
     ) {
-        self.join();
+        self.wait();
         self.started |= 1 << index;
         let owned = decl.clone();
         let dir = workspace.to_path_buf();
@@ -187,7 +187,7 @@ impl StepPublications {
 
     /// Records `decl` as failed: its step completed, but the files could not be brought out of the sandbox.
     pub fn withhold(&mut self, index: usize, decl: &Artifact, sink: &dyn Sink, attempt: AttemptId) {
-        self.join();
+        self.wait();
         self.started |= 1 << index;
         let outcome = withhold(decl, sink, attempt);
         self.record(decl, outcome);
@@ -202,7 +202,7 @@ impl StepPublications {
         steps: &[sentinel_pipeline::schema::Step],
         passed: bool,
     ) -> Option<Missing> {
-        self.join();
+        self.wait();
         if passed {
             for (index, decl) in declared.iter().enumerate() {
                 let Some(step) = decl.when.step() else {
@@ -225,7 +225,8 @@ impl StepPublications {
         self.failure.take()
     }
 
-    fn join(&mut self) {
+    /// Until nothing reads the workspace any more.
+    pub fn wait(&mut self) {
         let Some(handle) = self.running.take() else {
             return;
         };
@@ -244,11 +245,10 @@ impl StepPublications {
 
 /// Whose doing it is that a file could not be found or opened.
 fn blame(error: &HashFilesError) -> Outcome {
-    match error {
-        HashFilesError::Io(_)
-        | HashFilesError::InvalidPattern(_)
-        | HashFilesError::UnsupportedPlatform => Outcome::Failed,
-        _ => Outcome::Unfit,
+    if error.is_of_the_files() {
+        Outcome::Unfit
+    } else {
+        Outcome::Failed
     }
 }
 

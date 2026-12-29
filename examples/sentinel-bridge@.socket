@@ -1,7 +1,7 @@
 # Lets a reverse proxy in a Docker container reach a port of the controller's machine that listens on loopback only
 # (docs/coolify.md). For the controller and the web interface:
 #
-#   systemctl enable --now sentinel-bridge@7080.socket sentinel-bridge@3000.socket
+#   systemctl enable --now sentinel-bridge@7080.socket sentinel-bridge@7081.socket
 #
 # The Docker network has the bridge `sentinel0` and holds the proxy alone. BindToDevice= makes the kernel drop what comes
 # by any other way: from other containers, from the machine's networks, from the internet.
