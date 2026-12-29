@@ -640,7 +640,11 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     }
     if (d === "allow") {
       const allowed = (it.allowed[c] ??= []);
-      if (method === "GET") return ok({ tenant: "ten_1", secret: c, repos: allowed.map((name) => ({ id: `repo_${name}`, name })), next: null });
+      if (method === "GET") {
+        const from = allowed.findIndex((name) => `repo_${name}` === query.get("after")) + 1;
+        const repos = allowed.slice(from, from + 100).map((name) => ({ id: `repo_${name}`, name }));
+        return ok({ tenant: "ten_1", secret: c, repos, next: repos.length === 100 ? repos.at(-1)!.id : null });
+      }
       it.allowed[c] = method === "PUT" ? [...allowed, repo] : allowed.filter((name) => name !== repo);
       return ok({ allowed: method === "PUT" });
     }

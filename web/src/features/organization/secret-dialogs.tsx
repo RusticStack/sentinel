@@ -1,8 +1,8 @@
 "use client";
 import { useEffect, useState } from "react";
 import type { AllowedRepositories, Secret, SecretBinding } from "@/api/administration";
-import { get } from "@/api/browser";
-import type { Loaded } from "@/api/loaded";
+import { every } from "@/api/every";
+import { type Loaded, loaded } from "@/api/loaded";
 import { BusyButton } from "@/components/form/busy-button";
 import { Field } from "@/components/form/field";
 import { FormProblem } from "@/components/form/form-problem";
@@ -279,12 +279,13 @@ function Repositories({ secrets, ...props }: SecretDialogProps & { name: string 
 function Chosen({ slug, name, repositories }: Pick<SecretDialogProps, "slug" | "repositories"> & { name: string }) {
   const { busy, press, sendEach } = useChange();
   const [problem, setProblem] = useState<string | null>(null);
-  const [allowed, setAllowed] = useState<Loaded<AllowedRepositories> | null>(null);
+  const [allowed, setAllowed] = useState<Loaded<AllowedRepositories["repos"]> | null>(null);
   const [asked, setAsked] = useState(0);
   const [text, setText] = useState("");
   useEffect(() => {
     const stop = new AbortController();
-    get<AllowedRepositories>(secretPath(slug, name, null, "/allow"), stop.signal).then(setAllowed, () => {});
+    const repos: AllowedRepositories["repos"] = [];
+    every<AllowedRepositories>(secretPath(slug, name, null, "/allow"), stop.signal, (page) => repos.push(...page.repos)).then((read) => setAllowed(read.ok ? loaded(repos) : read), () => {});
     return () => stop.abort();
   }, [slug, name, asked]);
 
@@ -312,7 +313,7 @@ function Chosen({ slug, name, repositories }: Pick<SecretDialogProps, "slug" | "
 
   return allowed ? (
         <Load of={allowed} what="which repositories may use it" inside onRetry={() => setAsked((n) => n + 1)}>
-          {({ repos, next }) => {
+          {(repos) => {
             const has = new Set(repos.map((repo) => repo.name));
             const all = [...new Set([...repos.map((repo) => repo.name), ...repositories])].sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
             const shown = all.filter((repo) => repo.toLowerCase().includes(text.trim().toLowerCase()));
@@ -333,7 +334,7 @@ function Chosen({ slug, name, repositories }: Pick<SecretDialogProps, "slug" | "
                 </ul>
                 <div className="flex min-h-7 flex-wrap items-center justify-between gap-x-4 gap-y-2">
                   <p className="text-xs text-muted-foreground">
-                    {has.size ? `${has.size}${next ? " or more" : ""} of ${all.length} may use it.` : "None may use it yet, so no job gets it."}
+                    {has.size ? `${has.size} of ${all.length} may use it.` : "None may use it yet, so no job gets it."}
                   </p>
                   {without.length > 1 ? (
                     <BusyButton size="sm" busy={busy === "all"} onClick={() => allow("all", without)}>

@@ -112,7 +112,7 @@ scripts/verify/on-host.sh NAME '
 
 There is no Chromium for Linux on arm64 that they could use.
 
-How soon a page shows its first run, or the first line of a log, with 300 repositories and 30,000 runs behind it (`SENTINEL_SPEED_REPOS`, `SENTINEL_SPEED_RUNS`), in the built interface and a release build of the controller. Before that it walks through what somebody with that many repositories does, `web/test/many.ts`:
+How soon a page shows its first run, or the first line of a log, with 90 repositories and 20,000 runs behind it, in the built interface and a release build of the controller:
 
 ```sh
 scripts/verify/on-host.sh -x NAME '

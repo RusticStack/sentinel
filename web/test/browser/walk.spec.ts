@@ -196,8 +196,8 @@ test("a list longer than a page goes on, and the search finds what is not shown"
   await page.getByRole("button", { name: "Show 100 more" }).click();
   await rowsOf(200);
   await page.getByRole("button", { name: "Show 41 more" }).click();
+  await expect(rows.filter({ hasText: "acme/old-" })).toHaveCount(151);
   await expect(page.getByRole("button", { name: /^Show/ })).toHaveCount(0);
-  expect(await rows.filter({ hasText: "acme/old-" }).count()).toBe(151);
   await page.goto("/repositories");
   await page.getByLabel("Find a repository").fill("old-151");
   await expect(page.getByText("1 with “old-151” in the name")).toBeVisible();

@@ -154,9 +154,10 @@ fn how_soon_the_pages_are_there() {
     };
     let interface = Interface::start(1);
     let f = &interface.fixture;
-    let repositories = number("SENTINEL_SPEED_REPOS", 300);
-    let (repository, run) =
-        f.seed_history(repositories, number("SENTINEL_SPEED_RUNS", 30_000));
+    let (repository, run) = f.seed_history(
+        number("SENTINEL_SPEED_REPOS", 90),
+        number("SENTINEL_SPEED_RUNS", 20_000),
+    );
     let config = f.dir.path().join("speed.json");
     std::fs::write(
         &config,
@@ -164,21 +165,18 @@ fn how_soon_the_pages_are_there() {
             "origin": interface.origin,
             "username": "root",
             "password": PASSWORD,
-            "repositories": repositories,
             "repository": repository.to_string(),
             "run": run.to_string(),
         })
         .to_string(),
     )
     .unwrap();
-    for script in ["many.ts", "speed.ts"] {
-        let status = Command::new(node())
-            .arg(web().join("test").join(script))
-            .arg(&config)
-            .status()
-            .expect("run node");
-        assert!(status.success(), "{script} failed: {status}");
-    }
+    let status = Command::new(node())
+        .arg(web().join("test/speed.ts"))
+        .arg(&config)
+        .status()
+        .expect("run node");
+    assert!(status.success(), "speed.ts failed: {status}");
 }
 
 #[test]

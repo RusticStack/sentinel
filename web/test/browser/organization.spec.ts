@@ -342,6 +342,20 @@ test.describe("as an administrator", () => {
     expect((await fake("changes")).at(-1).body).toEqual({ repositories: "chosen", keep: true });
   });
 
+  test("the list of a secret is whole with more repositories than one answer holds", async ({ page, fake }) => {
+    await fake("ninety", { more: 151 });
+    await page.goto(org("/secrets"));
+    await page.getByRole("button", { name: "More about REGISTRY_LOGIN" }).click();
+    await page.getByRole("menuitem", { name: "Repositories that get it" }).click();
+    const dialog = page.getByRole("dialog", { name: "Repositories that get REGISTRY_LOGIN" });
+    await dialog.getByRole("radio", { name: /^All repositories/ }).check();
+    await dialog.getByRole("button", { name: "Give it to all" }).click();
+    await dialog.getByRole("radio", { name: /^Chosen ones/ }).check();
+    await dialog.getByRole("button", { name: "Only chosen ones" }).click();
+    await expect(dialog.getByText("192 of 192 may use it.")).toBeVisible();
+    await expect(dialog.getByRole("switch", { name: "old-151 may use REGISTRY_LOGIN" })).toBeChecked();
+  });
+
   test("a secret goes in and never comes out", async ({ page, fake }) => {
     await page.goto(org("/secrets?repo=app"));
     await page.getByRole("button", { name: "Add a secret" }).click();
