@@ -131,12 +131,7 @@ The controller decides how much of a machine it uses. A machine reports its size
 
 A lower limit never stops running work: the machine gets nothing new until what it holds fits. By default the machine expected to finish first gets the job. With `placement_order` set to `priority` in the [settings](configuration.md#settings) a higher priority goes first. Neither gives a job to a machine that lacks its architecture, isolation, labels, pool or room. `GET /api/v1/admin/placement` shows the order and what decided it.
 
-**Linux 7.0, as in Ubuntu 26.04,** can end a job for want of memory although it only writes a file that is larger than its memory limit. It was seen with a limit of 512 MiB, not with Linux 6.8 of Ubuntu 24.04. Lower the amount of unwritten data on such a machine, which holds for everything that runs on it:
-
-```sh
-printf 'vm.dirty_bytes = 134217728\nvm.dirty_background_bytes = 67108864\n' | sudo tee /etc/sysctl.d/60-sentinel-worker.conf
-sudo sysctl --system
-```
+**Close to its memory limit a job slows down.** In the last 32nd of the limit, at most 64 MiB, the kernel writes its files out before it gives it more memory. A job that really needs more than its limit therefore ends some seconds later than at once, and in the worst case a minute or two. A larger limit helps both.
 
 ## Beside other services
 

@@ -769,9 +769,9 @@ pub struct Limits {
 /// From here on the kernel writes a job's files out before it gives the job more memory. Without it Linux 7 ends a job
 /// at `memory.max` although all it did was write a file. A job that needs too much is slowed down between the two, so
 /// they are close: with a tenth it takes longer than half a minute to end. Closer than this, jobs near their limit are
-/// ended again.
+/// ended again: 32 MiB are too few for 2 GiB, and 48 MiB for 4 GiB.
 pub(crate) fn memory_high(max: u64) -> u64 {
-    max - (max / 32).min(32 << 20)
+    max - (max / 32).min(64 << 20)
 }
 
 impl Limits {
