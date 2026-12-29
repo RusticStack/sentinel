@@ -186,6 +186,12 @@ fi
 flock "$lock" 9
 exec 8<&-
 set +e
+# The cache's cleaning takes the target directory of a checkout once no build is on in it, though the command may still need
+# what it built. A build holds this lock, so the run does too. Any command of cargo makes the link, even one that fails.
+if [ -n "$shims" ]; then
+  [ -L target ] || PATH=$shims:$HOME/.cargo/bin:$PATH cargo check -q --offline --locked -p none >/dev/null 2>&1
+  ! kept=$(readlink target) || { exec 6>>"$kept.lock" && flock -s 6; }
+fi
 # Through a file: a container the command leaves behind would hold a pipe, and this connection, open.
 : >"$root/log"
 # The limit counts from here, so that waiting for the machine costs a run nothing.
@@ -208,8 +214,8 @@ timeout -k 5 "$limit" bash -lc '
     esac
   }
   eval "$2"
-' command "$root/run" "$command" "$shims" </dev/null >"$root/log" 2>&1 9<&- 7<&- &
-tail -n +1 -f --pid=$! "$root/log" 9<&- 7<&-
+' command "$root/run" "$command" "$shims" </dev/null >"$root/log" 2>&1 9<&- 7<&- 6>&- &
+tail -n +1 -f --pid=$! "$root/log" 9<&- 7<&- 6>&-
 wait $!
 code=$?
 [ "$plain" = 0 ] || rm -rf "${root:?}/src/target"

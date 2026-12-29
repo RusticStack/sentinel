@@ -42,6 +42,12 @@ jobs:                           # 1 to 64; names [a-z0-9][a-z0-9_-]*, at most 64
     resources: {cpu: 4, memory: 8GiB, disk: 20GiB}
     timeout: 20m                # default 1h, at most 24h
     env: {NAME: value}          # at most 64
+    services:                   # at most 8 containers beside the job
+      postgres:                 # the host name the job reaches it by
+        image: postgres:17
+        env: {POSTGRES_PASSWORD: example}
+        ready: pg_isready -h localhost   # succeeds once it can be used
+        timeout: 1m             # until then; at most 10m
     workdir: crates/app
     checkout:
       history: shallow          # or full, or {depth: 50}
@@ -119,7 +125,38 @@ Name an image as in Docker: `rust:1` is `docker.io/library/rust:1`, and no tag m
 
 - An answer is used for 60 seconds. If the registry is down or limits requests, the last answer of the past 24 hours counts. Without one, the event waits, for up to 6 hours: a registry that limits requests is asked again when it says, and one that says nothing after a minute. Then the pipelines that need the image fail with `image_unresolved`. Docker Hub limits each address, and an account by itself: a login in `registry_auth` counts apart from everybody else on the controller's address.
 - A private image needs `registry_auth`, a [secret](secrets.md) the job also lists under `secrets`. A run started with a [pipeline that was sent along](secrets.md#which-runs-get-secrets) can use public images only.
+- The same holds for the images of `services:`; a private one uses the job's `registry_auth`.
 - Registries are asked over HTTPS at public addresses. An internal registry has to be approved in the setting `source_destinations`, as `https://host[:port]` ([settings](configuration.md#settings)); otherwise name its images by digest.
+
+## Services (`services:`)
+
+A database or another server that runs beside the job in a container of its own:
+
+```yaml
+test:
+  image: rust:1
+  env: {DATABASE_URL: "postgres://postgres:example@postgres/app"}
+  services:
+    postgres:
+      image: postgres:17
+      env: {POSTGRES_PASSWORD: example, POSTGRES_DB: app}
+      ready: pg_isready -h localhost
+    redis:
+      image: redis:8
+      ready: redis-cli ping
+  steps:
+    - {id: test, run: cargo test}
+```
+
+The job reaches each service by its name, on the port the server listens on, also without a network. Nothing has to be published. Services start while the job's checkout and image are prepared, and the first step waits until `ready` has succeeded in every one of them. `ready` is a command for the service's own shell; without it a service counts as ready once it has started. For PostgreSQL say `-h localhost`: while it sets itself up it answers on its socket only.
+
+- **Limits.** The job and its services share the job's `resources`.
+- **Data.** The file system of a service is read-only except for `/tmp`, `/run` and the volumes its image declares. These are kept in memory, count against `memory` and are gone when the job ends.
+- **Ports.** All containers of a job share one network, so two services cannot listen on the same port. Give the second another one, for PostgreSQL with `PGPORT`.
+- **Rights.** A service gets what it needs to prepare its data directory and then become another user, and nothing more.
+- **Failure.** When a job fails, the last 50 lines of each service's log stand under the step that failed. A service that ends before it is ready, or is not ready in time, fails the job before its first step. One that ends later does not fail the job by itself; a step that needs it does. Its log is shown also when the job passes.
+- **Values.** `env` is plain text in the file, in which only `${{ matrix.NAME }}` is replaced. A service cannot have secrets, so use made-up passwords.
+- A job with services runs in a container, whatever the worker's default is. `isolation: microvm` is refused, and so are `reuse` and [`docker`](#docker-docker); a job with `docker` starts its servers with Compose.
 
 ## Steps and shells
 
@@ -127,7 +164,7 @@ Name an image as in Docker: `rust:1` is `docker.io/library/rust:1`, and no tag m
 
 A step's `env` overrides the job's. Sentinel's own `SENTINEL_*` variables cannot be overridden. [Variables](#variables) lists them and shows how a step gets the branch, the tag or an input. The workspace, `/tmp` and cache paths are writable; the rest is [only in a microVM](jobs.md#the-image).
 
-Before and after a step that uses secrets, every process that earlier steps left running is stopped.
+Before and after a step that uses secrets, every process that earlier steps left running is stopped. The job's [services](#services-services) keep running.
 
 ## Docker (`docker:`)
 
@@ -416,10 +453,10 @@ artifacts:
 package:
   needs: [build]
   handoff:
-    - {from: build, artifact: release, into: built}
+    - {from: build, artifact: release}
 ```
 
-The files are there before the first step runs. Each keeps its whole path in the workspace it came from, below `into`: `dist/app.js` of the artifact above is `built/dist/app.js` here, and with `into: dist` it would be `dist/dist/app.js`. `into` is a directory in the workspace and cannot be `.`. If the artifact is missing, expired or damaged, the job fails without running. Each may have at most 1 GiB.
+Before the first step runs, the files are back where they were in the job that made them: `dist/app.js` is `dist/app.js` again, in place of a file of that name in the checkout. With `into: built` the whole path goes below that directory, `built/dist/app.js`, which keeps two artifacts apart. Nothing is written in a `.git` directory: an `into` that names one is an error in the file, and an artifact that holds one fails the job. If the artifact is missing, expired or damaged, the job fails without running. Each may have at most 1 GiB.
 
 ## Declared outputs
 
@@ -559,4 +596,4 @@ A rerun repeats jobs of the same run: the same commit, pipeline, images, inputs 
 | `sentinel pipeline validate FILE` | Prints nothing and exits 0, or prints where and why it does not compile and exits 1 |
 | `sentinel pipeline explain FILE [--json]` | Shows the jobs in order with everything that applies to them, the secrets and registries they need, and which expressions are only known at run time |
 
-Not in the schema: service containers (a job with [`docker`](#docker-docker) can use Compose; otherwise a step can start a server in the background and the later steps reach it at `localhost`, but in a container a server that has to change its user, such as PostgreSQL started as root, does not start), calling a pipeline of another repository (check that repository out and run its scripts), and OIDC tokens for cloud providers (use a secret).
+Not in the schema: calling a pipeline of another repository (check that repository out and run its scripts), and OIDC tokens for cloud providers (use a secret).

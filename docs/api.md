@@ -132,7 +132,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 | `GET /events?tenant` | signed in | Event stream of what changed in the lists, for everything you may read or one organization |
 | `GET /runs/{id}/wait?since&timeout_ms` | read | Long poll → `{version, changed, finished, run}`; without `since` it answers at once |
 | `GET /runs/{id}/pipeline` | read | The compiled pipeline it runs, `sentinel.explain/1`, with names of secrets only |
-| `GET /runs/{id}/sources` | read | The commit of every checkout of every job, and the digest of every job's image |
+| `GET /runs/{id}/sources` | read | The commit of every checkout of every job, and the digest of the image of every job and of its services (`service` has its name) |
 | `POST /runs/{id}/cancel` | run, `runs:write` | Cancel all of it |
 | `POST /jobs/{id}/cancel` | run, `runs:write` | → `terminal`, `requested` or `alreadyterminal` |
 | `POST /jobs/{id}/rerun` | run, `runs:write` | A new attempt of a finished job. Jobs after it that were skipped are decided again. `conflict` while it runs |
@@ -195,7 +195,7 @@ The secrets a job was given are blanked in every log. The bundle also blanks tex
 
 | Route | Who | |
 |---|---|---|
-| `GET /attempts/{id}/steps` | read | Outcome, exit code and duration of each step (`allowed` says how a step with the outcome `allowed_failure` ended), and how long checkout, image and container took |
+| `GET /attempts/{id}/steps` | read | Outcome, exit code and duration of each step (`allowed` says how a step with the outcome `allowed_failure` ended), how long checkout, image and container took, and in `services_ended` the [services](pipeline-schema.md#services-services) that ended before the job did |
 | `GET /attempts/{id}/summary` | read, `cache:read` | What each [cache](cache.md#see-whether-it-helps) did |
 | `GET /tenants/{slug}/repos/{name}/durations?runs&job` | read | Median and 95th percentile of each job over the newest runs (100, at most 500). With `job`, also the single values |
 | `GET /tenants/{slug}/repos/{name}/compare?base&head` | read | Two attempts of the same job side by side, and the difference |

@@ -184,6 +184,7 @@ mod tests {
             submodules: None,
             lfs: false,
             checkouts: Vec::new(),
+            services: Vec::new(),
             reuse: Some(Reuse {
                 inputs: vec!["Cargo.lock".into()],
                 paths: vec!["target".into()],
