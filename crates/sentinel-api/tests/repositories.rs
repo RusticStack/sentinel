@@ -795,6 +795,19 @@ fn a_webhook_that_github_could_not_deliver_is_told_by_the_repository() {
     // One about the installation as a whole says it before the first push.
     listed(&[sent(9, INSTALLATION, None, "timed out", 504)]);
     assert_eq!(ask("docs").1["undelivered"]["status"], "timed out");
+
+    // The App is the platform's, and its list as long as the work of every organization.
+    let root = d.root;
+    d.store
+        .writer()
+        .write(move |tx| {
+            let now = UnixMillis::now();
+            auth::provisioning::insert_human(tx, UserId::new(), "other", true, now)?;
+            let demote = "UPDATE users SET super_admin = 0 WHERE id = ?1";
+            Ok(tx.execute(demote, [root.as_bytes()])?)
+        })
+        .unwrap();
+    assert_eq!(ask("docs"), (200, json!({ "undelivered": null })));
 }
 
 #[test]

@@ -24,6 +24,8 @@ In both cases the [check](checks.md#what-is-published) on GitHub says "Not teste
 
 A deleted branch or tag starts the pipelines that declare `delete` in `on:`. Sentinel reads them from the default branch as it is then and builds its newest commit, never the one the deleted ref had. The run has the secrets and permissions of the default branch, publishes no checks, and finds the deleted name in `event.deleted_ref`.
 
+**Do not check out `event.previous_sha` in a job that has secrets or a token that may write.** After a deletion it is the last commit of the deleted ref, which nobody has to have reviewed, while the job has what the default branch may have. Whoever can push a branch could put a script there, delete the branch and have it run. Use the name and the commit as text only. If a job must look at the old files, give it no `secrets`, no `permissions` with `write`, no `registry_auth` and no `cache` that other jobs use.
+
 It ends as `ref_deleted`, without a run, when no pipeline there wants it or when the source does not allow the deleted ref or the default branch. Finding that out costs one read of the default branch for each deletion.
 
 - What a job deletes with its token starts nothing (`own_token`).

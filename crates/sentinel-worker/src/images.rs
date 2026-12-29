@@ -212,12 +212,20 @@ pub struct Images {
 
 impl Images {
     pub fn new(anonymous_authfile: PathBuf) -> Self {
+        Self::telling(anonymous_authfile, |_| {})
+    }
+
+    /// `tell` gets what Podman says of every pull that fails, in words that are not for the job.
+    pub fn telling(
+        anonymous_authfile: PathBuf,
+        tell: impl Fn(String) + Send + Sync + 'static,
+    ) -> Self {
         let anonymous = anonymous_authfile.clone();
         Self::with_authfile_and_download(
             anonymous_authfile,
             move |image, authfile, store, timeout, cancel| {
                 let recheck = podman::registry_check_needed(authfile == anonymous, store);
-                podman::pull_checked(image, authfile, store, timeout, cancel, recheck)
+                podman::pull_checked(image, authfile, store, timeout, cancel, recheck, &tell)
             },
         )
     }

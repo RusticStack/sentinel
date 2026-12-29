@@ -92,7 +92,7 @@ The run's page and `sentinel cache show` list each cache of a job: whether it wa
 | `corrupt`, `unsealed` | It was damaged or incomplete, and is replaced |
 | `unavailable` | It could not be read or fetched in time |
 
-A cache is stored after the job has its verdict. A job that finds none while another one on the same worker is still storing the first waits for it, for at most 30 seconds.
+A cache is stored after the job has its verdict. A job that finds none while another one on the same worker is still storing the first waits for it, but no longer than a quarter of the time the steps of that other job took: past that the wait could cost more than the cache saves.
 
 A cache marked **costly** took longer to restore than it saved. That happens with many small files that install quickly: a `node_modules` beside an npm cache is often not worth it. Keep only the download cache then.
 
