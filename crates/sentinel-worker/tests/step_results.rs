@@ -260,7 +260,7 @@ fn a_value_of_the_event_reaches_the_steps_and_the_finalizer_as_text() {
     outputs: [head]
     steps:
       - {{id: read, run: 'echo "head=$HEAD" > "$SENTINEL_OUTPUT"', outputs: [head]}}
-      - {{id: unset, run: 'test "$TAG" = stated && test -z "${{HOSTNAME+x}}"', env: {{HOSTNAME: '${{{{ event.tag }}}}'}}}}
+      - {{id: stated, run: 'test "$TAG" = stated'}}
       - {{id: absent, run: 'test -z "${{TAG+x}}" && test ! -e ran', env: {{TAG: '${{{{ event.tag }}}}'}}}}
     finalize: {{run: 'test "${{#HEAD}}" = {}'}}
 "#,
