@@ -249,6 +249,7 @@ pub(super) fn whole_proof(
     super::account::admit(state, request)?;
     let password = password.map(str::as_bytes);
     let Some(refused) = prove_again(state, request, password, code)? else {
+        crate::oauth::login_succeeded(state, request);
         return Ok(());
     };
     let (reason, message) = match refused {

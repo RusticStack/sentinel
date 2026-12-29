@@ -265,9 +265,11 @@ export function office(now = Date.now()): Office {
       dana: [{ ...member(1, "dana", "Dana Okafor", "admin"), user: "usr_1" }],
     },
     invitations: [
-      { id: id("inv", 1), email: "new.colleague@example.test", role: "operator", expires_ms: now + 5 * DAY, state: "pending", repositories: { all: false, count: 2, names: ["app", "docs"], access: ["read", "run"] } },
-      { id: id("inv", 2), email: "mina@example.test", role: "reader", expires_ms: now - 20 * DAY, state: "redeemed", repositories: { all: true, count: 0, names: [], access: ["read"] } },
-      { id: id("inv", 3), email: "typo@example.test", role: "reader", expires_ms: now - 30 * DAY, state: "expired", repositories: null },
+      { id: id("inv", 1), email: "new.colleague@example.test", github_account: null, role: "operator", expires_ms: now + 5 * DAY, state: "pending", repositories: { all: false, count: 2, names: ["app", "docs"], access: ["read", "run"] } },
+      { id: id("inv", 2), email: "mina@example.test", github_account: null, role: "reader", expires_ms: now - 20 * DAY, state: "redeemed", repositories: { all: true, count: 0, names: [], access: ["read"] } },
+      { id: id("inv", 4), email: null, github_account: "6161", role: "operator", expires_ms: now - 10 * DAY, state: "expired", repositories: null },
+      { id: id("inv", 5), email: null, github_account: null, role: "operator", expires_ms: now - 15 * DAY, state: "revoked", repositories: null },
+      { id: id("inv", 3), email: "typo@example.test", github_account: null, role: "reader", expires_ms: now - 30 * DAY, state: "expired", repositories: null },
     ],
     mail: false,
     domains: [],
@@ -545,7 +547,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
         invitation.state = "revoked";
         return ok({ id: c, revoked: true });
       }
-      it.invitations.unshift({ id: id("inv", 100 + it.invitations.length), email: body.email, role: body.role, expires_ms: now + body.expires_in_secs * 1000, state: "pending", repositories: !body.repositories ? null : body.repositories === "all" ? { all: true, count: 0, names: [], access: body.access } : { all: false, count: body.repositories.length, names: body.repositories.toSorted().slice(0, 5), access: body.access } });
+      it.invitations.unshift({ id: id("inv", 100 + it.invitations.length), email: body.email, github_account: null, role: body.role, expires_ms: now + body.expires_in_secs * 1000, state: "pending", repositories: !body.repositories ? null : body.repositories === "all" ? { all: true, count: 0, names: [], access: body.access } : { all: false, count: body.repositories.length, names: body.repositories.toSorted().slice(0, 5), access: body.access } });
       return ok({ id: it.invitations[0]!.id, role: body.role, expires_ms: it.invitations[0]!.expires_ms, delivery: it.mail ? "email" : "link", ...(it.mail ? null : { token: `sntl_${"5e".repeat(32)}` }) }, 201);
     }
     if (b === "service-accounts") {

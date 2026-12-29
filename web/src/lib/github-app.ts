@@ -1,4 +1,5 @@
 import type { GithubApp } from "@/api/types";
+import { codeOf } from "./sign-in-way.ts";
 
 /** What GitHub sends back to the two return pages; anything of another shape is not passed on. */
 export const GITHUB_RETURNS: Record<string, Record<string, RegExp>> = {
@@ -62,11 +63,11 @@ export const INSTALL_REFUSAL: Record<string, string> = {
   not_configured: "There is no GitHub App that works. Create one first, or ask the administrator of this Sentinel.",
 };
 
-/** The random part of an organization's sign-in address. */
-const SIGN_IN_CODE = /^[0-9a-f]{32}$/;
-
 /** What to read to learn how people sign in at an address. Without a code, or with something else in its place, it is the general one. */
-export const signInWays = (code: unknown) => (typeof code === "string" && SIGN_IN_CODE.test(code) ? `/api/v1/sign-in?organization=${code}` : "/api/v1/sign-in");
+export const signInWays = (code: unknown) => {
+  const known = codeOf(code);
+  return known ? `/api/v1/sign-in?organization=${known}` : "/api/v1/sign-in";
+};
 
 /** The link that accepts an invitation, and offers the way in through the organization's own App. */
 export const invitationLink = (origin: string, token: string, code: string | null | undefined) => `${origin}/invitations/accept${code ? `?organization=${code}` : ""}#token=${token}`;

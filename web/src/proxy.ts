@@ -1,6 +1,7 @@
 import { type NextRequest, NextResponse } from "next/server";
 import { GITHUB_RETURNS, githubReturn } from "@/lib/github-app";
 import { RETURN_COOKIE, sameOriginPath } from "@/lib/path";
+import { isSignedOut, isWay, TRIED_COOKIE, WAY_COOKIE, WAY_SECONDS } from "@/lib/sign-in-way";
 
 const DEV = process.env.NODE_ENV === "development";
 
@@ -13,9 +14,17 @@ export function proxy(request: NextRequest) {
   const wanted = request.cookies.get(RETURN_COOKIE)?.value;
   // GitHub sign-in always comes back to "/": take the reader on to the page they had asked for, once.
   const arrived = wanted !== undefined && pathname === "/" && request.cookies.has("__Host-sentinel_session");
+  /** The way through GitHub is over. Only one that signed the person in is offered again. */
+  const settle = (response: NextResponse) => {
+    const tried = request.cookies.get(TRIED_COOKIE)?.value;
+    response.cookies.set(RETURN_COOKIE, "", { path: "/", maxAge: 0 });
+    if (tried === undefined) return;
+    response.cookies.set(TRIED_COOKIE, "", { path: "/", maxAge: 0 });
+    if (arrived && isWay(tried)) response.cookies.set(WAY_COOKIE, tried, { path: "/", maxAge: WAY_SECONDS, sameSite: "lax", secure: true });
+  };
   if (arrived && sameOriginPath(wanted) !== "/") {
     const response = NextResponse.redirect(new URL(sameOriginPath(wanted), request.nextUrl));
-    response.cookies.set(RETURN_COOKIE, "", { path: "/", maxAge: 0 });
+    settle(response);
     return response;
   }
   const fromGithub = pathname in GITHUB_RETURNS;
@@ -51,7 +60,9 @@ export function proxy(request: NextRequest) {
   const response = NextResponse.next({ request: { headers } });
   response.headers.set("content-security-policy", policy);
   // Used up: by the arrival, or by the sign-in page, which says that the way through GitHub came to nothing.
-  if (arrived || (wanted !== undefined && pathname === "/login")) response.cookies.set(RETURN_COOKIE, "", { path: "/", maxAge: 0 });
+  if (arrived || (wanted !== undefined && pathname === "/login")) settle(response);
+  // The next person at this browser must not be led to the organization of the last.
+  if (isSignedOut(pathname, searchParams.get("reason"))) for (const name of [WAY_COOKIE, TRIED_COOKIE]) response.cookies.set(name, "", { path: "/", maxAge: 0 });
   return response;
 }
 

@@ -62,6 +62,8 @@ export interface RepositoryGrants {
 export interface Invitation {
   id: string;
   email: string | null;
+  /** GitHub's number of the one account that can use it. */
+  github_account: string | null;
   role: Role | null;
   expires_ms: number;
   state: "pending" | "redeemed" | "revoked" | "expired";

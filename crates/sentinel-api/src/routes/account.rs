@@ -251,6 +251,7 @@ fn enroll(state: &State, request: &mut Request) -> Route {
                 return Err(err(ErrorCode::Forbidden, "enrollment refused")
                     .with_detail("reason", "wrong_password"));
             }
+            crate::oauth::login_succeeded(state, request);
         }
         (Some(_), None) => {
             return Err(err(
@@ -338,11 +339,14 @@ fn change_password(state: &State, request: &mut Request) -> Route {
         now,
     );
     match changed {
-        Ok(true) => Ok(Reply::Json(
-            200,
-            json!({ "ok": true, "signed_out": true }),
-            vec![header("set-cookie", &cookie::clear(cookie::SESSION_COOKIE))],
-        )),
+        Ok(true) => {
+            crate::oauth::login_succeeded(state, request);
+            Ok(Reply::Json(
+                200,
+                json!({ "ok": true, "signed_out": true }),
+                vec![header("set-cookie", &cookie::clear(cookie::SESSION_COOKIE))],
+            ))
+        }
         Ok(false) | Err(StoreError::NotFound) => {
             Err(err(ErrorCode::Forbidden, "password change refused")
                 .with_detail("reason", "wrong_password"))
