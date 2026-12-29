@@ -3,6 +3,8 @@
 //!
 //!     sentinel-bench store|logs|cache|fleet|shares --dir DIR [--quick]
 //!
+//! `history` and `workers` are the two halves of `bench/scale.py`, beside a real controller.
+//!
 //! DIR picks the file system under test; everything written there is removed. `--quick` runs tiny sizes to show that a
 //! bench still works, and measures nothing.
 
@@ -12,6 +14,7 @@ use std::{fs, path::PathBuf, process::ExitCode};
 mod cache;
 mod fleet;
 mod logs;
+mod scale;
 mod store;
 
 fn err<E: std::fmt::Debug>(what: &'static str) -> impl FnOnce(E) -> String {
@@ -28,7 +31,10 @@ fn spread(mut ns: Vec<u64>) -> serde_json::Value {
 fn run() -> Result<serde_json::Value, String> {
     let usage = "usage: sentinel-bench store|logs|cache|fleet|shares --dir DIR [--quick]";
     let (mut name, mut dir, mut quick) = (None, None, false);
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    if let Some(name) = args.next_if(|name| name == "history" || name == "workers") {
+        return scale::run(&name, args);
+    }
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--dir" => dir = args.next().map(PathBuf::from),
