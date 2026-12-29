@@ -426,7 +426,6 @@ pub fn filled(route: &str, t: &Target) -> String {
             ("{}", Some("versions")) => "1".into(),
             ("{}", Some("invitations")) => sentinel_core::InvitationId::new().to_string(),
             ("{}", Some("github")) => sentinel_core::GithubAppId::new().to_string(),
-            ("{}", Some("sessions")) => sentinel_core::SessionId::new().to_string(),
             ("{}", Some("installations")) => sentinel_core::InstallationId::new().to_string(),
             ("{}", Some("worker-enrollments")) => sentinel_core::TokenId::new().to_string(),
             ("{}", before) => panic!("{route}: what is the parameter after {before:?}?"),

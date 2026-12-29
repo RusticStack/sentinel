@@ -42,7 +42,8 @@ export function PoolTable({ pools }: { pools: Pool[] }) {
       cell: ({ kind, owner, grants, shares }) =>
         kind === "dedicated" ? (
           <>
-            Only <span className="text-foreground">{owner}</span>
+            <span className="max-md:hidden">Only</span>
+            <span className="md:hidden">only</span> <span className="text-foreground">{owner}</span>
           </>
         ) : grants.length ? (
           <span className="break-words">

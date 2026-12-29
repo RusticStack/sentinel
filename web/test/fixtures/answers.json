@@ -1036,6 +1036,31 @@
   },
   {
     "answer": {
+      "branch": null,
+      "change_ms": null,
+      "days": [],
+      "id": "rep_20118cc9-35fa-4f66-bc66-3cfda40737bf",
+      "last_run_ms": 1798502232693,
+      "pipeline": null,
+      "repository": {
+        "name": "app",
+        "tenant": "acme"
+      },
+      "results": [
+        [
+          "passed",
+          128
+        ]
+      ],
+      "state": "failed",
+      "usual_ms": null
+    },
+    "module": "types",
+    "request": "/repositories/{repository_id}",
+    "type": "RepositorySummary"
+  },
+  {
+    "answer": {
       "artifacts": [
         {
           "attempt": "att_d6c30df7-1edd-45b8-9e2c-cbbd37bbaaf9",

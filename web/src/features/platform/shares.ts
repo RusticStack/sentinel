@@ -39,9 +39,12 @@ export function readShare(values: Record<string, string>, left: Room, now?: Shar
 
 export const startOf = (share: Room, key: keyof Share, unit: number) => (share[key] ? shown(share[key], unit) : "");
 
-export const shareWords = (share: Share) => [cores(share.cpu_millis), bytes(share.memory_bytes), `${bytes(share.disk_bytes)} disk`].join(", ");
+/** "8 GiB": beside whole numbers a zero after the point says nothing. */
+const size = (value: number) => bytes(value).replace(".0 ", " ");
+
+export const shareWords = (share: Share) => [cores(share.cpu_millis), size(share.memory_bytes), `${size(share.disk_bytes)} disk`].join(", ");
 
 export function roomWords(room: Room): string {
-  const said = [room.cpu_millis === null ? null : cores(room.cpu_millis), room.memory_bytes === null ? null : `${bytes(room.memory_bytes)} memory`, room.disk_bytes === null ? null : `${bytes(room.disk_bytes)} disk`];
+  const said = [room.cpu_millis === null ? null : cores(room.cpu_millis), room.memory_bytes === null ? null : `${size(room.memory_bytes)} memory`, room.disk_bytes === null ? null : `${size(room.disk_bytes)} disk`];
   return said.filter((each) => each !== null).join(", ");
 }
