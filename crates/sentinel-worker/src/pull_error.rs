@@ -265,7 +265,7 @@ mod tests {
 
     const HUB: &str = "docker.io/library/busybox@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
 
-    /// What Podman 4.9.3 and 5.7.0 wrote for `podman pull -q` of an image that is not there, by the operator's
+    /// What Podman 4.9.3, 5.7.0 and 6.1.3 wrote for `podman pull -q` of an image that is not there, by the operator's
     /// configuration: the file names the case after `###`.
     fn recorded() -> Vec<(&'static str, &'static str, &'static str)> {
         include_str!("../tests/recorded/podman-pull-errors.txt")
@@ -298,7 +298,7 @@ mod tests {
     #[test]
     fn a_failed_pull_tells_the_job_nothing_of_the_operators_network() {
         let cases = recorded();
-        assert_eq!(cases.len(), 36);
+        assert_eq!(cases.len(), 54);
         for (version, name, text) in cases {
             let (image, stored) = image(name);
             let told = for_the_job(text.as_bytes(), &image, &stored);
@@ -338,6 +338,9 @@ mod tests {
                     "in docker.io/acme-none/app: requested access to the resource is denied"
                 }
                 "moved" | "blocked" => "lookup (address) on (address): no such host",
+                "http-server" if version == "6.1" => {
+                    "http: server gave HTTP response to HTTPS client"
+                }
                 "http-server" => "tls: first record does not look like a TLS handshake",
                 "broken-conf" => "expected value but found '\\n' instead",
                 "proxy-refused" => {
@@ -346,6 +349,7 @@ mod tests {
                 "proxy-unknown" | "mirrored-proxy" => {
                     "proxyconnect tcp: dial tcp: lookup (address) on (address): no such host"
                 }
+                "proxy-bare" if version == "6.1" => "lookup (address): no such host",
                 "proxy-bare" => "lookup (address) on (address): server misbehaving",
                 "helper" => {
                     "exec: \"(credential helper)\": executable file not found in $PATH, out: ``"
@@ -357,7 +361,12 @@ mod tests {
                 "ip" => "StatusCode: 404",
                 other => panic!("no expectation for {other}"),
             };
-            assert!(told.ends_with(why), "{version} {name}: {told}");
+            // That of 6.1 is Fedora's, which asks the C library and is not told which server answered.
+            let why = match version {
+                "6.1" => why.replace(" on (address)", ""),
+                _ => why.to_owned(),
+            };
+            assert!(told.ends_with(&why), "{version} {name}: {told}");
         }
     }
 
@@ -375,10 +384,10 @@ mod tests {
                     "dial tcp 127.0.0.1:5999: connect: connection refused",
                     "manifest unknown",
                 ],
-                "moved" => &["lookup registry.corp.invalid on 127.0.0.53:53"],
+                "moved" => &["lookup registry.corp.invalid"],
                 "opaque-mirror" => &["lookup mirror-one.corp.invalid", "manifest unknown"],
                 "proxy-refused" => &["registry-1.docker.io", "dial tcp 127.0.0.1:3199"],
-                "proxy-bare" => &["lookup squid on"],
+                "proxy-bare" => &["lookup squid"],
                 "helper" => &["docker-credential-corp-vault"],
                 "bad-auth" => &["/DIR/bad.json"],
                 _ => &[],
