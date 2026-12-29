@@ -1547,7 +1547,7 @@ print(json.dumps(seen))
         text = s.ok("sudo sentinel server uninstall --delete-data")
         if self.behind:
             s.ok(f"sudo tee {self.proxy_dir()}/docker-compose.yml >/dev/null; sudo rm {self.proxy_dir()}/dynamic/sentinel.*", self.COOLIFY[self.behind])
-            s.ok("set -e\n" + self.page("coolify.md")[4])
+            s.ok("set -e\n" + self.page("coolify.md")[5])
             self.show("the application outlives Sentinel", self.retry(lambda: self.old_site() or 1 / 0), "https://old.example.com/ answers as before")
         elif not caddy:
             s.ok("sudo rm /etc/nginx/conf.d/sentinel.conf && sudo systemctl reload nginx")
