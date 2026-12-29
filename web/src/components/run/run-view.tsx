@@ -17,7 +17,7 @@ import { Kbd } from "@/components/ui/kbd";
 import { MenuButton, type MenuEntry } from "@/components/ui/menu-button";
 import type { LogLook } from "@/features/logs/store";
 import { failureGroups } from "@/features/runs/failures";
-import { placeOf, refOf, titleOf } from "@/features/runs/names";
+import { placeOf, titleOf } from "@/features/runs/names";
 import { type RunLink, useDetails, useOpened, useRun } from "@/features/runs/use-run";
 import { jobHref, repositoryHref } from "@/lib/routes";
 import { lookOf, stateLabel } from "@/lib/states";
@@ -122,7 +122,7 @@ export function RunView({ initial, pipeline: planned, first, details: given, loo
     <Choose value={choose}>
       {/* biome-ignore lint/a11y/noStaticElementInteractions lint/a11y/useKeyWithClickEvents: links inside it are followed */}
       <div data-stale={!finished && stale ? "" : undefined} onClickCapture={follow} className="flex flex-col md:h-[calc(100dvh-1rem)] md:min-h-120">
-        <TopBar trail={[{ label: placeOf(run), href: repositoryHref(run.repo) }]} page={refOf(run)}>
+        <TopBar trail={[{ label: placeOf(run), href: repositoryHref(run.repo) }]} page={`#${run.number}`}>
           {again ? (
             <Button size="sm" onClick={() => void rerunFailed()} aria-keyshortcuts="r">
               <RotateCcwIcon className="size-3.5 sm:hidden" />

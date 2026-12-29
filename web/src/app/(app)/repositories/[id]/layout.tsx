@@ -4,13 +4,12 @@ import { Problem } from "@/components/page/load";
 import { PageHead } from "@/components/page/page-head";
 import { TopBar } from "@/components/shell/top-bar";
 import { ExternalLinkIcon } from "@/components/ui/icons";
-import { sourceOf } from "@/features/organization/repository-settings";
 import { place } from "@/features/organization/source-words";
 import { BranchStanding } from "@/features/repository/standing";
 import { RepositoryTabs } from "@/features/repository/tabs";
 import { ALL_REPOSITORIES } from "@/lib/routes";
 import { standing } from "@/server/organizations";
-import { repositoryOf, repositorySummaryPath } from "@/server/repositories";
+import { repositoryOf, repositorySummaryPath, sourceOf } from "@/server/repositories";
 
 export async function generateMetadata({ params }: { params: Promise<{ id: string }> }): Promise<Metadata> {
   const found = await repositoryOf((await params).id);

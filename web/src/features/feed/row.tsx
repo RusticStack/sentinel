@@ -60,7 +60,7 @@ export const RunRow = memo(function RunRow({ run, first, mixed, wait, calm, fres
   const title = titleOf(run);
   const zone = useZone();
   const why = noteOf(run, wait);
-  const where = [mixed && run.repository.name, `#${run.number}`, run.pr === null ? branchOf(run) : `PR #${run.pr}`].filter(Boolean).join(" · ");
+  const branch = run.pr === null ? branchOf(run) : `PR #${run.pr}`;
   return (
     <ListRow
       data-run={run.id}
@@ -70,8 +70,12 @@ export const RunRow = memo(function RunRow({ run, first, mixed, wait, calm, fres
       title={title}
       line={
         <>
-          {where}
-          {run.author ? <span className={why ? "max-sm:hidden" : ""}> · {run.author}</span> : null}
+          {mixed ? `${run.repository.name} · ` : ""}#{run.number}
+          {/* A phone has room for one of them, and the reason says more. */}
+          <span className={why ? "max-sm:hidden" : ""}>
+            {branch ? ` · ${branch}` : ""}
+            {run.author ? ` · ${run.author}` : ""}
+          </span>
           {why ? (
             <>
               {" · "}
