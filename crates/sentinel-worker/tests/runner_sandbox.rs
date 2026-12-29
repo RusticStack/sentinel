@@ -8,6 +8,9 @@
 //! `SENTINEL_MICROVM_TESTS=1` and that suite's settings, and the tests of the real listener `SENTINEL_RUNNER_IMAGE` naming a digest-pinned runner image the runtime already holds, because
 //! [`Plan`] pulls never. The others build an image whose runner is a script of the test.
 
+#[path = "support/monitor.rs"]
+mod monitor;
+
 use std::{
     assert_matches, fs,
     path::{Path, PathBuf},
@@ -440,7 +443,7 @@ fn guest_setup() -> microvm::Setup {
     );
     let path = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
     microvm::Setup {
-        firecracker: path("SENTINEL_FIRECRACKER"),
+        monitor: monitor::monitor(),
         kernel: path("SENTINEL_GUEST_KERNEL"),
         agent: path("SENTINEL_AGENT"),
         snapshots: true,

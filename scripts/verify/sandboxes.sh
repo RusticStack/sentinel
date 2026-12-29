@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Runs the worker's tests that start real sandboxes: in rootless Podman, in microVMs, or first one, then the other.
 #
-#   scripts/verify/on-host.sh NAME 'scripts/verify/sandboxes.sh [podman|microvm] [-- nextest arguments]'
+#   scripts/verify/on-host.sh NAME 'scripts/verify/sandboxes.sh [podman|microvm|cloud-hypervisor] [-- nextest arguments]'
 #
 # MicroVMs need /dev/kvm, and firecracker and a vmlinux-VERSION in SENTINEL_ASSETS (/var/tmp/sv/assets on the
-# verification hosts). SENTINEL_RUNNER_IMAGE, a digest-pinned runner image, adds the tests of runner mode.
+# verification hosts). cloud-hypervisor runs the same guests with the program of that name in SENTINEL_ASSETS, which is
+# no part of a run without arguments. SENTINEL_RUNNER_IMAGE, a digest-pinned runner image, adds the tests of runner mode.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 
 which=all
-case ${1:-} in podman | microvm) which=$1; shift ;; esac
+case ${1:-} in podman | microvm | cloud-hypervisor) which=$1; shift ;; esac
 [ "${1:-}" != -- ] || shift
 suite=(cargo nextest run --locked --all-features -p sentinel-worker --run-ignored only --no-fail-fast)
 
@@ -28,14 +29,19 @@ if [ -z "${SENTINEL_RUNNER_IMAGE:-}" ]; then
 fi
 
 failed=0
-if [ "$which" != microvm ]; then
+if [ "$which" = all ] || [ "$which" = podman ]; then
   SENTINEL_PODMAN_TESTS=1 "${suite[@]}" -E "not ($left_out or $only_guests)" "$@" || failed=1
 fi
 if [ "$which" != podman ]; then
   assets=${SENTINEL_ASSETS:-/var/tmp/sv/assets}
   # Its configuration and build record lie beside it under the same name.
   kernels=("$assets"/vmlinux-*[0-9])
-  for need in /dev/kvm "$assets/firecracker" "${kernels[-1]}"; do
+  monitor=firecracker
+  if [ "$which" = cloud-hypervisor ]; then
+    monitor=$which
+    export SENTINEL_CLOUD_HYPERVISOR=$assets/$monitor
+  fi
+  for need in /dev/kvm "$assets/$monitor" "${kernels[-1]}"; do
     [ -e "$need" ] || { echo "microVM tests need $need" >&2; exit 1; }
   done
   SENTINEL_MICROVM_TESTS=1 SENTINEL_FIRECRACKER=$assets/firecracker SENTINEL_GUEST_KERNEL=${kernels[-1]} \

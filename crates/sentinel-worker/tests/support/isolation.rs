@@ -7,6 +7,9 @@
 
 #![allow(dead_code)]
 
+#[path = "monitor.rs"]
+mod monitor;
+
 use std::{path::Path, process::Command, sync::Arc};
 
 use sentinel_core::{AttemptId, WorkerId};
@@ -51,7 +54,7 @@ fn setup() -> Option<Arc<Setup>> {
         )
     };
     let setup = Setup {
-        firecracker: path("SENTINEL_FIRECRACKER"),
+        monitor: monitor::monitor(),
         kernel: path("SENTINEL_GUEST_KERNEL"),
         agent: path("SENTINEL_AGENT"),
         snapshots: true,

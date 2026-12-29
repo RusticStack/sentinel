@@ -286,8 +286,8 @@ pub fn interface() -> serde_json::Value {
 /// takes a mount namespace of its own or its bind mounts would be every other VM's): builds the tap and loads the
 /// rules when the VM has a network, then puts the VMM in a chroot that is the VM's directory and becomes it.
 /// The chroot holds exactly what the VMM opens, as bind mounts made in this mount namespace: the VMM binary,
-/// the guest kernel and initramfs, the guest image, `/dev/kvm`, `/dev/net/tun` (a VM with a network) and, for a
-/// restore, the snapshot's directory at `/snap`; the VM's own files (scratch disk, sockets, configuration) are
+/// the guest kernel and initramfs, the guest image, `/dev/kvm`, `/dev/net/tun` (a VM with a network), `/dev/urandom` (a VMM that
+/// reads it) and, for a restore, the snapshot's directory at `/snap`; the VM's own files (scratch disk, sockets, configuration) are
 /// the directory itself. Every path a snapshot saves is therefore the same in every VM and independent of where
 /// the worker's data directory is.
 /// Arguments: the VM directory, the kernel, the initramfs, the guest image, the Docker engine's image and the
@@ -339,6 +339,9 @@ if [ "$snap" != "-" ]; then
 	mkdir "$dir/snap"
 	mount --bind "$snap" "$dir/snap"
 	mount -o remount,bind,ro "$dir/snap" 2>/dev/null || true
+fi
+if [ -f "$dir/random" ]; then
+	jail_file /dev/urandom dev/urandom
 fi
 exec chroot "$dir" /firecracker "$@"
 "#;
@@ -405,6 +408,11 @@ pub fn install(dir: &Path, rules: Option<&str>, uplink: bool) -> io::Result<()> 
         fs::write(dir.join("uplink"), b"")?;
     }
     Ok(())
+}
+
+/// Lets the VMM of `dir` read `/dev/urandom` in its chroot.
+pub(super) fn allow_random(dir: &Path) -> io::Result<()> {
+    fs::write(dir.join("random"), b"")
 }
 
 #[cfg(test)]

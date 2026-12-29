@@ -1,5 +1,5 @@
-//! A minimal client for Firecracker's API socket: one HTTP/1.1 request per connection, JSON bodies. Only the
-//! calls the snapshot path makes (`PATCH /vm`, `PUT /snapshot/create`, `PUT /snapshot/load`) go through it.
+//! A minimal client for a VMM's API socket: one HTTP/1.1 request per connection, JSON bodies. Only the calls of
+//! [`super::monitor`] go through it.
 
 use std::{
     io::{Read, Write},
@@ -13,7 +13,7 @@ use std::{
 
 use crate::{Error, Result};
 
-/// Answers larger than this are not read: Firecracker's replies are a status line and a short fault message.
+/// Answers larger than this are not read: a VMM's replies are a status line and a short fault message.
 const MAX_ANSWER: usize = 64 << 10;
 
 /// Connects to a socket file at a path of any length. A socket address holds 107 bytes of path, less than a data
@@ -56,7 +56,7 @@ pub fn call(
         Ok(answer)
     } else {
         Err(Error::Runtime(format!(
-            "firecracker {method} {path}: status {status}: {}",
+            "VMM {method} {path}: status {status}: {}",
             crate::redact::excerpt(&answer)
         )))
     }
@@ -72,12 +72,12 @@ fn read_answer(stream: &mut impl Read) -> std::io::Result<(u16, Vec<u8>)> {
             break at + 4;
         }
         if buf.len() > MAX_ANSWER {
-            return Err(std::io::Error::other("firecracker: answer head too large"));
+            return Err(std::io::Error::other("VMM: answer head too large"));
         }
         let n = stream.read(&mut chunk)?;
         if n == 0 {
             return Err(std::io::Error::other(
-                "firecracker closed the connection without an answer",
+                "the VMM closed the connection without an answer",
             ));
         }
         buf.extend_from_slice(&chunk[..n]);
@@ -88,7 +88,7 @@ fn read_answer(stream: &mut impl Read) -> std::io::Result<(u16, Vec<u8>)> {
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| std::io::Error::other("firecracker: unreadable status line"))?;
+        .ok_or_else(|| std::io::Error::other("VMM: unreadable status line"))?;
     let length = head
         .lines()
         .skip(1)

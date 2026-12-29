@@ -2,14 +2,14 @@
 //! reclaimed. The VM-driving flows (building a snapshot, restoring one) are in the parent module.
 //!
 //! A snapshot is a booted, idle guest of one *shape* (image, vCPUs, memory, scratch size, network or not)
-//! that has not seen any job data: Firecracker's `state` file, its `mem` file (mapped copy-on-write by every
+//! that has not seen any job data: the VMM's files of its state and of its memory (the latter mapped copy-on-write by every
 //! restore, so the page cache backs all of them and each VM pays only for the pages it touches) and the
 //! scratch disk as it was at that moment, which every attempt clones before its restore. `meta.json` is
 //! written last and is the marker that the snapshot is complete; its modification time is the last use.
 //!
 //! A snapshot is only ever valid against the exact bytes it was taken from: the root file system file
 //! (rebuilt images are new files with new identities), the guest kernel, the agent (its initramfs name carries
-//! the agent's digest), Firecracker and the host CPU and kernel that saved the device and CPU state. All of
+//! the agent's digest), the VMM and the host CPU and kernel that saved the device and CPU state. All of
 //! them are in the snapshot's name, so a changed input is a miss and the old directory is reclaimed.
 
 use std::{
@@ -26,7 +26,9 @@ use std::{
 use super::{DIR, STAMP_AFTER};
 
 /// Changes with what a snapshot saves or where it expects to find it. A snapshot is a cache: another format is swept.
-const FORMAT: u64 = 1;
+const FORMAT: u64 = 2;
+/// The scratch disk as it was when the state was saved.
+pub(super) const SCRATCH: &str = "scratch.ext4";
 /// A guest with more memory than this boots cold: its memory file would be written whole at every build.
 pub(super) const MAX_MEMORY_MIB: u64 = 8192;
 /// Whether a snapshot of a guest with this much memory leaves the disk with room for a job that asks for no size, and half
@@ -63,8 +65,8 @@ pub(super) struct Shape {
 /// A usable snapshot's files.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Snapshot {
-    pub state: PathBuf,
-    pub mem: PathBuf,
+    /// Holds what the monitor saved, under the names it knows.
+    pub dir: PathBuf,
     pub scratch: PathBuf,
 }
 
@@ -114,7 +116,7 @@ pub(super) fn name(
     rootfs: &str,
     initrd: &Path,
     kernel: &Path,
-    firecracker: &Path,
+    monitor: &Path,
     shape: &Shape,
     boot_args: &str,
 ) -> io::Result<String> {
@@ -123,7 +125,7 @@ pub(super) fn name(
         super::CPU_CONFIG,
         initrd.file_name().and_then(|n| n.to_str()).unwrap_or(""),
         file_identity(kernel)?,
-        file_identity(firecracker)?,
+        file_identity(monitor)?,
         host_identity(),
         shape.vcpus,
         shape.mib,
@@ -151,17 +153,36 @@ fn allocated(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-fn meta_json(bytes: u64) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({ "format": FORMAT, "bytes": bytes }))
-        .expect("a JSON value serializes")
+/// What a complete snapshot says of itself.
+struct Meta {
+    bytes: u64,
+    /// Every file it consists of.
+    files: Vec<String>,
 }
 
-fn parse_meta(bytes: &[u8]) -> Option<u64> {
-    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    if value.get("format")?.as_u64()? != FORMAT {
-        return None;
+impl Meta {
+    fn to_json(&self) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "format": FORMAT,
+            "bytes": self.bytes,
+            "files": self.files,
+        }))
+        .expect("a JSON value serializes")
     }
-    value.get("bytes")?.as_u64()
+
+    fn parse(bytes: &[u8]) -> Option<Meta> {
+        let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        if value.get("format")?.as_u64()? != FORMAT {
+            return None;
+        }
+        let files = value.get("files")?.as_array()?.iter();
+        Some(Meta {
+            bytes: value.get("bytes")?.as_u64()?,
+            files: files
+                .map(|name| name.as_str().map(str::to_owned))
+                .collect::<Option<_>>()?,
+        })
+    }
 }
 
 /// The complete snapshot `name`, stamping its last use when the stamp is old. A directory that is not complete
@@ -178,14 +199,13 @@ pub(super) fn open(root: &Path, name: &str) -> Option<Snapshot> {
         .ok()?;
     let mut text = Vec::new();
     marker.read_to_end(&mut text).ok()?;
-    parse_meta(&text)?;
+    let meta = Meta::parse(&text)?;
     let snapshot = Snapshot {
-        state: base.join("state"),
-        mem: base.join("mem"),
-        scratch: base.join("scratch.ext4"),
+        scratch: base.join(SCRATCH),
+        dir: base,
     };
-    for file in [&snapshot.state, &snapshot.mem, &snapshot.scratch] {
-        if fs::metadata(file).ok()?.len() == 0 {
+    for file in &meta.files {
+        if fs::metadata(snapshot.dir.join(file)).ok()?.len() == 0 {
             return None;
         }
     }
@@ -207,13 +227,19 @@ pub(super) fn staging(root: &Path, name: &str, nonce: &str) -> io::Result<PathBu
 /// Completes a staged snapshot: the marker is written after the files are in place, then the directory takes
 /// the snapshot's name. Another build of the same name that finished first wins and this one is removed.
 pub(super) fn publish(root: &Path, name: &str, staged: &Path) -> io::Result<()> {
-    let bytes: u64 = ["state", "mem", "scratch.ext4"]
-        .iter()
-        .map(|f| allocated(&staged.join(f)))
-        .sum();
+    let mut meta = Meta {
+        bytes: 0,
+        files: Vec::new(),
+    };
+    for entry in fs::read_dir(staged)? {
+        let entry = entry?;
+        meta.bytes += allocated(&entry.path());
+        meta.files
+            .push(entry.file_name().to_string_lossy().into_owned());
+    }
     let marker = staged.join("meta.json");
     let tmp = staged.join("meta.json.tmp");
-    fs::write(&tmp, meta_json(bytes))?;
+    fs::write(&tmp, meta.to_json())?;
     fs::rename(&tmp, &marker)?;
     let target = dir(root).join(name);
     match fs::rename(staged, &target) {
@@ -263,14 +289,14 @@ pub(super) fn bytes_by_image(root: &Path) -> HashMap<String, u64> {
         if !is_name(&name) {
             continue;
         }
-        let Some(bytes) = fs::read(entry.path().join("meta.json"))
+        let Some(meta) = fs::read(entry.path().join("meta.json"))
             .ok()
-            .and_then(|text| parse_meta(&text))
+            .and_then(|text| Meta::parse(&text))
         else {
             continue;
         };
         if let Some((key, _)) = name.split_once('-') {
-            *out.entry(key.to_owned()).or_default() += bytes;
+            *out.entry(key.to_owned()).or_default() += meta.bytes;
         }
     }
     out
@@ -301,7 +327,7 @@ pub(super) fn sweep(root: &Path, has_image: impl Fn(&str) -> bool, max_age: Dura
             // the budget, so nothing else would remove it).
             let stale = fs::read(entry.path().join("meta.json"))
                 .ok()
-                .and_then(|text| parse_meta(&text))
+                .and_then(|text| Meta::parse(&text))
                 .is_none();
             (stale || !name.split_once('-').is_some_and(|(key, _)| has_image(key)))
                 && age >= max_age
@@ -555,9 +581,9 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
         plant(root.path(), &n, 8);
         let snapshot = open(root.path(), &n).unwrap();
-        assert!(snapshot.mem.is_file() && snapshot.state.is_file() && snapshot.scratch.is_file());
+        assert!(snapshot.scratch.is_file());
         // A truncated memory file (a crash after the marker, a full disk) is not used.
-        fs::write(&snapshot.mem, b"").unwrap();
+        fs::write(snapshot.dir.join("mem"), b"").unwrap();
         assert!(open(root.path(), &n).is_none());
         // A name that is not a snapshot's never reaches the file system.
         assert!(open(root.path(), "../../etc").is_none());
@@ -575,7 +601,7 @@ mod tests {
         publish(root.path(), &n, &second).unwrap();
         assert!(!second.exists());
         let kept = open(root.path(), &n).unwrap();
-        assert_eq!(fs::read(&kept.mem).unwrap(), vec![7u8; 8]);
+        assert_eq!(fs::read(kept.dir.join("mem")).unwrap(), vec![7u8; 8]);
         let leftovers: Vec<_> = fs::read_dir(dir(root.path()))
             .unwrap()
             .flatten()

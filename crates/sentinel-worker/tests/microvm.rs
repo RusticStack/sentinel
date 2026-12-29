@@ -3,6 +3,9 @@
 //! Runs only with SENTINEL_MICROVM_TESTS=1 and the setup in SENTINEL_FIRECRACKER, SENTINEL_GUEST_KERNEL and
 //! SENTINEL_AGENT, as an account that can use /dev/kvm and rootless Podman.
 
+#[path = "support/monitor.rs"]
+mod monitor;
+
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -33,13 +36,9 @@ fn setup() -> Setup {
     let path = |name: &str| {
         PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name} is required")))
     };
-    let (firecracker, kernel, agent) = (
-        path("SENTINEL_FIRECRACKER"),
-        path("SENTINEL_GUEST_KERNEL"),
-        path("SENTINEL_AGENT"),
-    );
+    let (kernel, agent) = (path("SENTINEL_GUEST_KERNEL"), path("SENTINEL_AGENT"));
     let setup = Setup {
-        firecracker,
+        monitor: monitor::monitor(),
         kernel,
         agent,
         snapshots: true,
@@ -1433,7 +1432,10 @@ fn a_snapshot_that_cannot_be_restored_falls_back_to_a_cold_boot_and_is_rebuilt()
     first.destroy().unwrap();
     let snap = snapshots(root.path()).remove(0);
     // Damage the saved VM state in a way the marker and the sizes do not show.
-    let state = snap.join("state");
+    let state = match &setup.monitor {
+        microvm::Monitor::Firecracker(_) => snap.join("state"),
+        microvm::Monitor::CloudHypervisor(_) => snap.join("state.json"),
+    };
     let len = fs::metadata(&state).unwrap().len() as usize;
     fs::write(&state, vec![0xA5u8; len]).unwrap();
 

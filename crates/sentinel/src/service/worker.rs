@@ -124,7 +124,7 @@ fn stop(running: Running, reason: Reason) -> Result<(), Error> {
 
 fn setup(config: &WorkerConfig, guard: Guard) -> Option<Setup> {
     config.microvm.as_ref().map(|files| Setup {
-        firecracker: files.firecracker.clone(),
+        monitor: sentinel_worker::microvm::Monitor::Firecracker(files.firecracker.clone()),
         kernel: files.kernel.clone(),
         agent: sentinel_worker::step_agent::program().to_owned(),
         snapshots: true,

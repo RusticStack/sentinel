@@ -16,6 +16,7 @@
 //! that goes wrong with a warm start falls back to a cold boot of the same attempt.
 
 mod fcapi;
+mod monitor;
 pub mod net;
 mod snapshot;
 
@@ -47,6 +48,8 @@ use sentinel_protocol::{
     summary::GuestImageRecord,
 };
 
+pub use monitor::Monitor;
+
 use crate::{
     Error, Result,
     outputs::{Contents, Unread, Violation},
@@ -75,7 +78,6 @@ const JAIL_SCRATCH: &str = "/scratch.ext4";
 const JAIL_VSOCK: &str = "/vsock.sock";
 const JAIL_CPU_CONFIG: &str = "/cpu.json";
 const JAIL_API: &str = "/api.sock";
-const JAIL_CONFIG: &str = "/vm.json";
 /// Where a restoring VMM sees the snapshot's directory.
 const JAIL_SNAPSHOT: &str = "/snap";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -111,10 +113,10 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long the restored VMM has to bring up its API socket and load a snapshot.
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The operator's `[microvm]` setup: Firecracker, the pinned guest kernel and the static agent binary.
+/// The operator's `[microvm]` setup: the program that runs the guests, the pinned guest kernel and the static agent binary.
 #[derive(Clone, Debug)]
 pub struct Setup {
-    pub firecracker: PathBuf,
+    pub monitor: Monitor,
     pub kernel: PathBuf,
     pub agent: PathBuf,
     /// Whether VMs start from snapshots of a booted guest. Off, every VM boots cold.
@@ -131,10 +133,11 @@ impl Setup {
             fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         };
         let mut missing = Vec::new();
-        if !executable(&self.firecracker) {
+        if !executable(self.monitor.program()) {
             missing.push(format!(
-                "firecracker {}: not an executable file",
-                self.firecracker.display()
+                "{} {}: not an executable file",
+                self.monitor.name(),
+                self.monitor.program().display()
             ));
         }
         if !fs::metadata(&self.kernel).is_ok_and(|m| m.is_file()) {
@@ -1508,20 +1511,6 @@ impl std::fmt::Debug for Vm {
     }
 }
 
-/// The kernel command line of a guest.
-fn boot_args(shape: &snapshot::Shape) -> String {
-    let mut args = String::from(
-        "console=ttyS0 reboot=k panic=1 pci=off i8042.noaux i8042.nomux i8042.dumbkbd quiet",
-    );
-    if shape.net {
-        args.push_str(&net::boot_args());
-    }
-    if shape.engine {
-        args.push_str(&format!(" {}=1", agent::ENGINE_ARG));
-    }
-    args
-}
-
 /// A VM start in progress: everything the cold boot, the snapshot build and the restore share.
 struct Plan<'a> {
     root: &'a Path,
@@ -1591,14 +1580,14 @@ impl Plan<'_> {
                     .map_or(OsStr::new("-"), |engine| engine.rootfs.as_os_str()),
             )
             .arg(snapshot.map_or(OsStr::new("-"), Path::as_os_str))
-            .arg(&self.setup.firecracker)
+            .arg(self.setup.monitor.program())
             .args(args)
             .stdin(launching)
             .stdout(output.try_clone()?)
             .stderr(output);
         let child = command
             .spawn()
-            .map_err(|e| Error::Preparation(format!("firecracker: {e}")))?;
+            .map_err(|e| Error::Preparation(format!("{}: {e}", self.setup.monitor.name())))?;
         Ok(Vmm { child, console })
     }
 
@@ -1630,7 +1619,7 @@ impl Plan<'_> {
     /// The cold boot: the pinned kernel, the initramfs, the image and a fresh scratch disk.
     fn cold(&self) -> Result<(Vmm, Client)> {
         scratch_disk(&self.dir.join("scratch.ext4"), self.shape.scratch_bytes)?;
-        self.write_config(self.dir)?;
+        let args = self.setup.monitor.boot(self.dir, &self.shape)?;
         let rules = self.rules()?;
         let mut vmm = self.spawn(
             self.dir,
@@ -1638,12 +1627,7 @@ impl Plan<'_> {
             self.limits,
             None,
             rules.as_deref().map(|r| (r, true)),
-            &[
-                "--api-sock".into(),
-                JAIL_API.into(),
-                "--config-file".into(),
-                JAIL_CONFIG.into(),
-            ],
+            &args,
         )?;
         let client = self.await_agent(&mut vmm, self.dir, self.unit)?;
         if let Err(e) = self.await_engine(&client) {
@@ -1651,16 +1635,6 @@ impl Plan<'_> {
             return Err(e);
         }
         Ok((vmm, client))
-    }
-
-    /// The VMM's configuration and CPU template, as files of the VM directory (the chroot).
-    fn write_config(&self, dir: &Path) -> Result<()> {
-        fs::write(dir.join("cpu.json"), CPU_CONFIG)?;
-        fs::write(
-            dir.join("vm.json"),
-            serde_json::to_vec_pretty(&vm_config(&self.shape)).map_err(io::Error::other)?,
-        )?;
-        Ok(())
     }
 
     /// The warm start. `Ok(None)` when no snapshot is usable right now and the VM should boot cold without
@@ -1681,9 +1655,9 @@ impl Plan<'_> {
             &rootfs_id,
             self.initrd,
             &self.setup.kernel,
-            &self.setup.firecracker,
+            self.setup.monitor.program(),
             &self.shape,
-            &boot_args(&self.shape),
+            &self.setup.monitor.boot_args(&self.shape),
         )?;
         let snap = match snapshot::open(self.root, &name) {
             Some(snap) => snap,
@@ -1772,7 +1746,7 @@ impl Plan<'_> {
 
     fn build_in(&self, dir: &Path, unit: &str, name: &str, builder: AttemptId) -> Result<()> {
         scratch_disk(&dir.join("scratch.ext4"), self.shape.scratch_bytes)?;
-        self.write_config(dir)?;
+        let args = self.setup.monitor.boot(dir, &self.shape)?;
         // The template has the tap and the rules a VM of its shape has, but no uplink: it never runs a job.
         let rules = self
             .shape
@@ -1789,12 +1763,7 @@ impl Plan<'_> {
             limits,
             None,
             rules.as_deref().map(|r| (r, false)),
-            &[
-                "--api-sock".into(),
-                JAIL_API.into(),
-                "--config-file".into(),
-                JAIL_CONFIG.into(),
-            ],
+            &args,
         )?;
         let saved = (|| -> Result<()> {
             let client = self.await_agent(&mut vmm, dir, unit)?;
@@ -1803,35 +1772,14 @@ impl Plan<'_> {
             // The snapshot holds no connection: the host side closes its own and the guest sees the end.
             client.close();
             thread::sleep(Duration::from_millis(20));
-            let api = dir.join("api.sock");
-            fcapi::call(
-                &api,
-                "PATCH",
-                "/vm",
-                Some(&serde_json::json!({ "state": "Paused" })),
-                CONTROL_TIMEOUT,
-            )?;
-            fcapi::call(
-                &api,
-                "PUT",
-                "/snapshot/create",
-                Some(&serde_json::json!({
-                    "snapshot_type": "Full",
-                    "snapshot_path": "/state",
-                    "mem_file_path": "/mem",
-                })),
-                SNAPSHOT_TIMEOUT,
-            )?;
-            Ok(())
+            self.setup.monitor.save(dir)
         })();
         kill_vmm(&mut vmm.child, unit);
         saved?;
         stop_unit(OsStr::new(SYSTEMCTL), unit)?;
         let staged = snapshot::staging(self.root, name, &builder.to_string())?;
         let moved = (|| -> Result<()> {
-            for file in ["state", "mem", "scratch.ext4"] {
-                fs::rename(dir.join(file), staged.join(file))?;
-            }
+            monitor::stage(&self.setup.monitor, dir, &staged)?;
             snapshot::publish(self.root, name, &staged)?;
             Ok(())
         })();
@@ -1845,28 +1793,19 @@ impl Plan<'_> {
     /// with no configuration that loads the snapshot, then the agent told the time and given fresh entropy.
     fn restore(&self, snap: &snapshot::Snapshot) -> Result<(Vmm, Client)> {
         snapshot::clone_file(&snap.scratch, &self.dir.join("scratch.ext4"))?;
+        let args = self.setup.monitor.wait(self.dir)?;
         let rules = self.rules()?;
         let mut vmm = self.spawn(
             self.dir,
             self.unit,
             self.limits,
-            snap.state.parent(),
+            Some(&snap.dir),
             rules.as_deref().map(|r| (r, true)),
-            &["--api-sock".into(), JAIL_API.into()],
+            &args,
         )?;
         let resumed = (|| -> Result<Client> {
             self.await_api(&mut vmm)?;
-            fcapi::call(
-                &self.dir.join("api.sock"),
-                "PUT",
-                "/snapshot/load",
-                Some(&serde_json::json!({
-                    "snapshot_path": format!("{JAIL_SNAPSHOT}/state"),
-                    "mem_backend": { "backend_path": format!("{JAIL_SNAPSHOT}/mem"), "backend_type": "File" },
-                    "resume_vm": true,
-                })),
-                RESTORE_TIMEOUT,
-            )?;
+            self.setup.monitor.load(self.dir)?;
             let client = self.await_agent(&mut vmm, self.dir, self.unit)?;
             let mut entropy = vec![0u8; 64];
             fs::File::open("/dev/urandom")?.read_exact(&mut entropy)?;
@@ -1909,7 +1848,7 @@ impl Plan<'_> {
                 )));
             }
             if Instant::now() >= deadline {
-                return Err(Error::Timeout("firecracker API"));
+                return Err(Error::Timeout("the API of the VMM"));
             }
             thread::sleep(Duration::from_millis(1));
         }
@@ -2592,38 +2531,6 @@ pub(crate) const CPU_CONFIG: &str = r#"{
 }
 "#;
 
-/// The Firecracker configuration of one VM. The guest gets the image (read-only), its scratch disk, the vsock
-/// the agent speaks on and the CPU configuration above, so it sees no hardware virtualization (`/dev/kvm` and
-/// nested KVM stay off). A network interface is attached only to a guest the worker granted egress; nothing
-/// else is.
-fn vm_config(shape: &snapshot::Shape) -> serde_json::Value {
-    let mut config = serde_json::json!({
-        "boot-source": {
-            "kernel_image_path": JAIL_KERNEL,
-            "initrd_path": JAIL_INITRD,
-            "boot_args": boot_args(shape),
-        },
-        "drives": [
-            { "drive_id": "image", "path_on_host": JAIL_IMAGE, "is_root_device": false, "is_read_only": true },
-            { "drive_id": "scratch", "path_on_host": JAIL_SCRATCH, "is_root_device": false, "is_read_only": false },
-        ],
-        "machine-config": { "vcpu_count": shape.vcpus, "mem_size_mib": shape.mib, "smt": false },
-        "cpu-config": JAIL_CPU_CONFIG,
-        "vsock": { "guest_cid": GUEST_CID, "uds_path": JAIL_VSOCK },
-    });
-    if shape.engine
-        && let Some(drives) = config["drives"].as_array_mut()
-    {
-        drives.push(serde_json::json!({
-            "drive_id": "engine", "path_on_host": JAIL_ENGINE, "is_root_device": false, "is_read_only": true
-        }));
-    }
-    if shape.net {
-        config["network-interfaces"] = net::interface();
-    }
-    config
-}
-
 /// The literal paths to fetch for glob `patterns`: each pattern's leading components that hold no glob
 /// character (the whole pattern when it has none), `.` when it starts with a glob. Paths under another
 /// fetched path are dropped, so nothing travels twice.
@@ -3133,7 +3040,7 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
         };
         let setup = Setup {
-            firecracker: dir.path().join("firecracker"),
+            monitor: Monitor::Firecracker(dir.path().join("firecracker")),
             kernel: dir.path().join("vmlinux"),
             agent: dir.path().join("sentinel-agent"),
             snapshots: true,
@@ -3180,7 +3087,7 @@ mod tests {
         let agent = root.path().join("agent");
         fs::write(&agent, vec![7u8; 256 << 10]).unwrap();
         let setup = Setup {
-            firecracker: "/nonexistent/firecracker".into(),
+            monitor: Monitor::Firecracker("/nonexistent/firecracker".into()),
             kernel: "/nonexistent/vmlinux".into(),
             agent,
             snapshots: true,
@@ -3207,7 +3114,7 @@ mod tests {
     #[test]
     fn a_setup_with_missing_files_says_which() {
         let setup = Setup {
-            firecracker: "/nonexistent/firecracker".into(),
+            monitor: Monitor::Firecracker("/nonexistent/firecracker".into()),
             kernel: "/nonexistent/vmlinux".into(),
             agent: "/nonexistent/agent".into(),
             snapshots: true,
@@ -3907,93 +3814,6 @@ mod tests {
         assert_eq!(config["cpuid_modifiers"].as_array().unwrap().len(), 2);
     }
 
-    #[test]
-    fn the_guest_is_given_no_way_to_nest_virtualization() {
-        let mut shape = snapshot::Shape {
-            vcpus: 2,
-            mib: 512,
-            scratch_bytes: 1 << 30,
-            net: false,
-            engine: false,
-        };
-        let config = vm_config(&shape);
-        // A new top-level section (a device could carry /dev/kvm) must be reviewed against the isolation
-        // contract before this test is changed.
-        let mut sections: Vec<&str> = config
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        sections.sort_unstable();
-        assert_eq!(
-            sections,
-            [
-                "boot-source",
-                "cpu-config",
-                "drives",
-                "machine-config",
-                "vsock"
-            ]
-        );
-        assert_eq!(config["cpu-config"], "/cpu.json");
-        // Every path is inside the VMM's chroot: nothing names the worker's data directory, so a snapshot
-        // that saves them restores wherever that directory has gone.
-        assert_eq!(config["boot-source"]["kernel_image_path"], "/kernel");
-        assert_eq!(config["boot-source"]["initrd_path"], "/initrd");
-        assert_eq!(config["vsock"]["uds_path"], "/vsock.sock");
-        let machine = config["machine-config"].as_object().unwrap();
-        assert!(!machine.contains_key("cpu_template"));
-        assert!(!config.to_string().to_ascii_lowercase().contains("kvm"));
-        let drives = config["drives"].as_array().unwrap();
-        assert_eq!(drives.len(), 2);
-        assert_eq!(
-            drives[0]["is_read_only"], true,
-            "the job image is read-only"
-        );
-        assert_eq!(drives[0]["path_on_host"], "/image.ext4");
-        assert_eq!(drives[1]["path_on_host"], "/scratch.ext4");
-        assert_eq!(config["machine-config"]["vcpu_count"], 2);
-        assert_eq!(config["machine-config"]["mem_size_mib"], 512);
-        assert!(
-            !config["boot-source"]["boot_args"]
-                .as_str()
-                .unwrap()
-                .contains("sentinel.ip")
-        );
-
-        // A guest granted egress gets exactly one more section: its one network interface, backed by the tap.
-        shape.net = true;
-        let granted = vm_config(&shape);
-        let mut sections: Vec<&str> = granted
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        sections.sort_unstable();
-        assert_eq!(
-            sections,
-            [
-                "boot-source",
-                "cpu-config",
-                "drives",
-                "machine-config",
-                "network-interfaces",
-                "vsock"
-            ]
-        );
-        assert_eq!(granted["network-interfaces"].as_array().unwrap().len(), 1);
-        assert_eq!(granted["network-interfaces"][0]["host_dev_name"], net::TAP);
-        assert!(
-            granted["boot-source"]["boot_args"]
-                .as_str()
-                .unwrap()
-                .contains("sentinel.ip=10.211.0.2/30")
-        );
-        assert!(!granted.to_string().to_ascii_lowercase().contains("kvm"));
-    }
-
     // ------------------------------------------------------------ reconciliation, without a KVM host
 
     /// A stand-in for `systemctl`: logs every call and answers `is-active` and `list-units` as told.
@@ -4676,7 +4496,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("d");
         let setup = Setup {
-            firecracker: "/nonexistent/firecracker".into(),
+            monitor: Monitor::Firecracker("/nonexistent/firecracker".into()),
             kernel: "/nonexistent/vmlinux".into(),
             agent: "/nonexistent/agent".into(),
             snapshots: true,
