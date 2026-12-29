@@ -479,10 +479,10 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       if (input.finish) log.finish();
       wake();
     } else if (what === "lose") {
-      // The machines failed so often before the attempt there is now.
+      // The machines failed so often before the attempt there is now; `message` is what the newest fault said, in the worker's words.
       const job = state.runs.get(input.run)!.run.jobs.find((each) => each.name === input.job)!;
       const { length } = input.attempts;
-      const earlier = input.attempts.map((attempt: string, i: number) => ({ attempt, number: length - i, state: "infra_failed", failure_class: "worker_lost", started_ms: job.timestamps.queued_ms! - (i + 2) * 60_000, finished_ms: job.timestamps.queued_ms! - (i + 1) * 60_000 }));
+      const earlier = input.attempts.map((attempt: string, i: number) => ({ attempt, number: length - i, state: "infra_failed", failure_class: input.message ? "preparation" : "worker_lost", ...(input.message && i === 0 ? { failure: { attempt, kind: "message", step: null, message: input.message, test: null, path: null, line: null, values: [], log_seq: null, log_line: null, end_line: null, hint: null, group: "lost" } } : {}), started_ms: job.timestamps.queued_ms! - (i + 2) * 60_000, finished_ms: job.timestamps.queued_ms! - (i + 1) * 60_000 }));
       Object.assign(job, { earlier, fence: length + 1, attempt_number: (input.of ?? length) + 1, started_by: undefined });
       bump(input.run);
     } else if (what === "settle") {

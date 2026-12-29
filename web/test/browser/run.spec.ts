@@ -527,6 +527,25 @@ test("a job that waits names the workers that could take it", async ({ page }) =
   await expect(page.getByRole("region", { name: "Workers for lint" })).toBeVisible();
 });
 
+test("a job that runs again by itself names the fault that ended its last attempt", async ({ page, fake }) => {
+  const fault = page.getByRole("region", { name: "Its last fault" });
+  await page.goto(`/runs/${runId(4)}`);
+  await jobs(page).getByRole("link", { name: /lint/ }).click();
+  await expect(page.getByText(/^Waits for a worker for/)).toBeVisible();
+  await expect(fault).toHaveCount(0);
+  await fake("lose", { run: runId(4), job: "lint", attempts: [EARLIER_ATTEMPT], message: "image pull: registry-1.docker.io sent nothing for 30 s" });
+  await expect(fault).toContainText("Attempt 1 ended by a fault. The worker could not get the image from the registry.");
+  await expect(fault).toContainText("registry-1.docker.io sent nothing for 30 s");
+  await page.goto(summary(runId(4)));
+  await expect(page.getByRole("region", { name: "Why lint waits" })).toContainText("The worker could not get the image from the registry.");
+
+  // Also while it runs, and where the machine can no longer say what happened.
+  await fake("lose", { run: LIVE, job: "test", attempts: [EARLIER_ATTEMPT] });
+  await page.goto(`/runs/${LIVE}`);
+  await expect(fault).toContainText("Attempt 1 ended by a fault. The worker was lost while the job ran.");
+  await expect(log(page)).toBeVisible();
+});
+
 test("a run that waits says why before anybody opens a job", async ({ page, fake }) => {
   await fake("ugly");
   await page.goto(`/runs/${UGLY.waiting}`);
