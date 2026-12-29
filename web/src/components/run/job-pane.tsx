@@ -1,21 +1,30 @@
+import dynamic from "next/dynamic";
+import { useContext } from "react";
 import type { Opened } from "@/api/aggregate";
 import type { Fault } from "@/api/loaded";
-import type { AttemptId, Job, Pipeline, Run } from "@/api/types";
+import type { AttemptId, EarlierAttempt, Job, Pipeline, Run } from "@/api/types";
 import { LogPane, Nothing } from "@/components/log/log-pane";
 import { Problem } from "@/components/page/load";
-import { StateWord } from "@/components/state";
-import { Elapsed } from "@/components/time/elapsed";
+import { StateGlyph, StateWord } from "@/components/state";
+import { Ago, Elapsed } from "@/components/time/elapsed";
 import { barOf, noteOf } from "@/components/time/rows";
+import { Button, buttonVariants } from "@/components/ui/button";
+import { ChevronDownIcon, RotateCcwIcon } from "@/components/ui/icons";
 import { Link } from "@/components/ui/link";
+import { MenuButton, type MenuEntry } from "@/components/ui/menu-button";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { LogLook } from "@/features/logs/store";
 import { failureGroups } from "@/features/runs/failures";
-import { words } from "@/lib/format";
+import { causeOf } from "@/features/runs/names";
+import { clock } from "@/lib/format";
 import { jobHref } from "@/lib/routes";
-import { isFailure } from "@/lib/states";
+import { hasError, stateLabel } from "@/lib/states";
 import { ErrorPanel, MACHINE } from "./error-panel";
 import { Took } from "./job-column";
-import { PaneHead } from "./pane-head";
+import { Choose, PaneHead } from "./pane-head";
+
+// Most jobs have begun when somebody looks.
+const JobWait = dynamic(() => import("@/features/queue/job-wait").then((all) => all.JobWait));
 
 export interface JobPaneProps {
   run: Run;
@@ -26,35 +35,43 @@ export interface JobPaneProps {
   opened: Opened | null;
   fault: Fault | null;
   onRetry: () => void;
+  onRerun: () => void;
+  onCancel: () => void;
   look: LogLook;
   search: string;
   nonce: string | undefined;
 }
 
 /** One job: how it stands, why it failed, and its steps with their log. */
-export function JobPane({ run, job, attempt, pipeline, opened, fault, onRetry, look, search, nonce }: JobPaneProps) {
+export function JobPane({ run, job, attempt, pipeline, opened, fault, onRetry, onRerun, onCancel, look, search, nonce }: JobPaneProps) {
   const earlier = attempt !== job.attempt;
-  const before = lostOf(job);
-  const lost = before.find((each) => each.attempt === attempt);
-  const group = !earlier && isFailure(job.state) ? failureGroups(run.jobs).find(({ jobs }) => jobs.some(({ id }) => id === job.id)) : undefined;
+  const before = earlier ? job.earlier.find((each) => each.attempt === attempt) : undefined;
+  const cause = before ? causeOf(before, before.number) : causeOf(job, job.attempt_number);
+  const group = !earlier && hasError(job.state) ? failureGroups(run.jobs).find(({ jobs }) => jobs.some(({ id }) => id === job.id)) : undefined;
   return (
     <>
-      <PaneHead run={run} job={job}>
+      <PaneHead run={run} job={job} mark={before ? <StateGlyph state={before.state} size={12} label /> : undefined} action={earlier ? undefined : <Act job={job} onRerun={onRerun} onCancel={onCancel} />}>
         {earlier ? (
-          <>
-            {lost ? `Attempt ${lost.number}. ${lost.why}` : "An earlier attempt."}{" "}
-            <Link href={jobHref(run.id, job.id)} className="text-foreground underline decoration-line-strong underline-offset-3 hover:decoration-current">
-              See the newest
-            </Link>
-          </>
+          before ? (
+            <span>
+              <StateWord state={before.state} /> {clock(before.finished_ms - before.started_ms)}
+            </span>
+          ) : (
+            "An earlier attempt."
+          )
         ) : (
-          <>
+          <span>
             <StateWord state={job.state} /> <Took job={job} />
-            {job.fence > 1 ? `, attempt ${job.fence}` : null}
-          </>
+          </span>
         )}
+        {job.earlier.length ? <Attempts run={run} job={job} attempt={attempt} /> : null}
+        {before && MACHINE[before.failure_class ?? ""] ? <span>{MACHINE[before.failure_class!]}</span> : cause && !(earlier && !before) ? <span className="max-md:hidden">{sentence(cause)}</span> : null}
+        {earlier ? (
+          <Link href={jobHref(run.id, job.id)} className="text-foreground underline decoration-line-strong underline-offset-3 hover:decoration-current">
+            See the newest
+          </Link>
+        ) : null}
       </PaneHead>
-      {!earlier && before.length ? <RanAgain run={run} job={job} before={before} /> : null}
       {group ? <ErrorPanel run={run} group={group} job={job.id} pipeline={pipeline} opened={opened} /> : null}
       {attempt === null ? (
         <NotBegun run={run} job={job} pipeline={pipeline} />
@@ -75,26 +92,60 @@ export function JobPane({ run, job, attempt, pipeline, opened, fault, onRetry, l
   );
 }
 
-/** The attempts before this one that a fault of the machines ended, newest first. */
-const lostOf = ({ fence, lost }: Job) => lost.map(({ attempt, failure_class }, i) => ({ attempt, number: fence - 1 - i, why: MACHINE[failure_class] ?? `${words(failure_class)}.` }));
+const sentence = (text: string) => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
 
-/** Why a job that nobody ran again has several attempts, and where the logs of the others are. */
-const RanAgain = ({ run, job, before }: { run: Run; job: Job; before: ReturnType<typeof lostOf> }) => (
-  <section aria-label="Earlier attempts" className="flex shrink-0 flex-wrap items-baseline gap-x-3 gap-y-1 border-b bg-warn-tint px-(--gutter) py-2 text-xs">
-    <p>{before.length === 1 ? before[0]!.why : `The machines failed ${before.length} times, last: ${before[0]!.why}`} It ran again by itself.</p>
-    {before.map(({ attempt, number, why }) => (
-      <Link key={attempt} href={jobHref(run.id, job.id, { attempt })} title={why} className="py-1 underline decoration-line-strong underline-offset-3 hover:decoration-current">
-        Log of attempt {number}
-      </Link>
-    ))}
-  </section>
-);
+/** What can be done about this one job. */
+const Act = ({ job, onRerun, onCancel }: { job: Job; onRerun: () => void; onCancel: () => void }) =>
+  job.terminal ? (
+    // A job that was skipped has nothing to run again: the one it needed has.
+    job.state !== "skipped" ? (
+      <Button variant="ghost" size="sm" onClick={onRerun}>
+        <RotateCcwIcon className="size-3.5" />
+        <span className="max-sm:sr-only">Run job again</span>
+      </Button>
+    ) : null
+  ) : (
+    <Button size="sm" disabled={job.cancel_requested} onClick={onCancel}>
+      {job.cancel_requested ? "Canceling…" : "Cancel job"}
+    </Button>
+  );
+
+/** Which attempt is shown, and the others with how each ended, when, and who asked for it. */
+function Attempts({ run, job, attempt }: { run: Run; job: Job; attempt: AttemptId | null }) {
+  const choose = useContext(Choose);
+  const of = ({ attempt, number, started_by }: Pick<EarlierAttempt, "number" | "started_by"> & { attempt: AttemptId | null }) => {
+    const cause = causeOf({ started_by }, number);
+    return { value: attempt ?? "", label: `Attempt ${number}`, about: cause ? sentence(cause) : undefined };
+  };
+  const { terminal_ms } = job.timestamps;
+  const newest = { ...of({ attempt: job.attempt, number: job.attempt_number, started_by: job.started_by }), icon: <StateGlyph state={job.state} size={12} label className="mt-1" />, hint: terminal_ms === null ? stateLabel(job.state) : <Ago ms={terminal_ms} /> };
+  const options = [newest, ...job.earlier.map((each) => ({ ...of(each), icon: <StateGlyph state={each.state} size={12} label className="mt-1" />, hint: <Ago ms={each.finished_ms} /> }))];
+  const older = job.attempt_number - 1 - job.earlier.length;
+  const items: MenuEntry[] = [{ choice: older > 0 ? `The newest ${options.length} of ${job.attempt_number} attempts` : "Attempts", value: attempt ?? "", closes: true, options, onChange: (value) => choose(jobHref(run.id, job.id, value && value !== job.attempt ? { attempt: value as AttemptId } : {})) }];
+  const shown = options.find(({ value }) => value === (attempt ?? ""));
+  return (
+    <MenuButton items={items} align="start" menuLabel="Attempts of this job" menuClassName="max-w-96" className={buttonVariants({ variant: "ghost", size: "sm", className: "-mx-2 text-xs" })}>
+      {shown?.label ?? "Attempts"}
+      <ChevronDownIcon className="size-3.5 text-faint" />
+    </MenuButton>
+  );
+}
 
 /** A job that no worker has taken: what it waits for, or why it never ran. */
 function NotBegun({ run, job, pipeline }: { run: Run; job: Job; pipeline: Pipeline | null }) {
   const steps = pipeline?.jobs.find(({ name }) => name === job.name)?.steps ?? [];
   const queued = job.timestamps.queued_ms;
   const said = noteOf(job, barOf(job, run.queued_ms), run, pipeline);
+  if (job.state === "queued") {
+    return (
+      <div className="min-h-0 flex-1 md:overflow-y-auto">
+        <p className="px-(--gutter) pt-4 font-medium">
+          Waits for a worker{queued !== null ? <> for <Elapsed since={queued} words /></> : null}
+        </p>
+        <JobWait job={job} tenant={run.repository.tenant} pipeline={pipeline} />
+      </div>
+    );
+  }
   return (
     <Nothing title={said ?? (job.terminal ? "It never began" : "Waits for a worker")}>
       {!said && !job.terminal && queued !== null ? (

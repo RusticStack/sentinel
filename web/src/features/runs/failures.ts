@@ -1,6 +1,6 @@
 import type { Opened } from "@/api/aggregate.ts";
 import type { FailureReason, Job, JobId, RunSummary } from "@/api/types.ts";
-import { isFailure, lookOf } from "../../lib/states.ts";
+import { hasError, isFailure, lookOf } from "../../lib/states.ts";
 import { plain, settled } from "../logs/ansi.ts";
 
 /** A matrix names its jobs `test (linux, stable)`: what stands before the bracket is the group, the rest is the cell. */
@@ -59,17 +59,20 @@ export interface FailureGroup {
   pending: boolean;
 }
 
-/** The failures of a run, each reason once, in the order of the pipeline. A failure of the machine comes last. */
+/** What comes first of the failures: those of the change, then those of the machine, then those that are allowed. */
+const weight = ({ state }: FailureGroup) => ["infra", "allowed"].indexOf(lookOf(state));
+
+/** The failures of a run, each reason once, in the order of the pipeline. */
 export function failureGroups(jobs: Job[]): FailureGroup[] {
   const groups = new Map<string, FailureGroup>();
   for (const { id, name, attempt, state, failure_class, failure, failure_pending } of jobs) {
-    if (!isFailure(state)) continue;
+    if (!hasError(state)) continue;
     const key = failure ? `${state} ${failure.group}` : failure_pending ? "pending" : `${state} ${failure_class}`;
     let group = groups.get(key);
     if (!group) groups.set(key, (group = { key, jobs: [], state, failure_class, reason: failure, pending: failure_pending }));
     group.jobs.push({ id, name, attempt, logSeq: failure?.log_seq ?? null, logLine: failure?.log_line ?? null });
   }
-  return [...groups.values()].sort((a, b) => Number(lookOf(a.state) === "infra") - Number(lookOf(b.state) === "infra"));
+  return [...groups.values()].sort((a, b) => weight(a) - weight(b));
 }
 
 /** Where a group failed: "test", "3 of 32 test jobs", "11 jobs". */

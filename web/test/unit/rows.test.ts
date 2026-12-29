@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { barOf, cellLabels, countOf, neededBy, type Row, rowsOf, spansOf, visible } from "../../src/components/time/rows.ts";
+import { barOf, cellLabels, countOf, neededBy, type Row, rowsOf, spansOf, togetherAs, visible } from "../../src/components/time/rows.ts";
 import { FAILED, FAILED_ATTEMPT, LIVE, world } from "../fake/data.ts";
 import { office } from "../fake/office.ts";
 import { whole } from "../fake/reads.ts";
@@ -80,4 +80,11 @@ test("a job hangs on the last of those it needed", () => {
   const [lint, , build] = run(FAILED).jobs;
   assert.deepEqual([needed.get(build!.id)?.job.id, needed.get(build!.id)?.at], [lint!.id, 39_000]);
   assert.equal(needed.has(lint!.id), false);
+});
+
+test("a matrix with an allowed failure in it does not look passed", () => {
+  const of = (...states: string[]) => togetherAs(states.map((state) => ({ state })) as never);
+  assert.equal(of("passed", "allowed_failure", "passed"), "allowed_failure");
+  assert.equal(of("allowed_failure", "failed"), "failed");
+  assert.equal(of("skipped", "passed"), "passed");
 });
