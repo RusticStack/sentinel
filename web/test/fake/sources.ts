@@ -2,9 +2,18 @@
  * The part of the fake controller that adds repositories: GitHub installations, other Git servers, first pipelines and
  * deliveries. Shapes and refusals are those of the running controller, as its own tests recorded them.
  */
-import type { BoundSource, Delivery, GithubRepository, Installation, PipelineState, Source, Undelivered } from "../../src/api/sources.ts";
+import type { BoundSource, Delivery, GithubCommit, GithubRepository, Installation, OnlyOnGithub, PipelineState, Source, Undelivered } from "../../src/api/sources.ts";
+import { onGithub } from "./data.ts";
 
 const MINUTE = 60_000;
+const onlyOnGithub = (now: number): GithubCommit[] => {
+  const commit = (n: number, pr: number | null, ref: string, subject: string | null, minutes: number, on_github: GithubCommit["on_github"]): GithubCommit => ({ sha: `${n}`.repeat(40), pr, ref, subject, author: "dana", at_ms: now - minutes * MINUTE, on_github });
+  return [
+    commit(4, 31, "notarize", "Sign the macOS build", 9, [onGithub("GitHub Actions", "build (macos-15)", null, now - 9 * MINUTE), onGithub("GitHub Actions", "build (windows-2025)", "failure", now - 9 * MINUTE, 184_000)]),
+    commit(3, null, "refs/heads/main", "Build the installer for arm64 too", 190, [onGithub("GitHub Actions", "build (macos-15)", "success", now - 190 * MINUTE, 312_000)]),
+    commit(2, 12, "stale", null, 4000, [onGithub("GitHub Actions", "build (macos-15)", null, now - 4000 * MINUTE)]),
+  ];
+};
 const DAY = 86_400_000;
 const INSTALLATION = "ins_019b4c7e-0001-7000-8000-000000000001";
 
@@ -15,6 +24,7 @@ export interface Sources {
   pipelines: Record<string, PipelineState>;
   deliveries: Record<string, Delivery[]>;
   undelivered: Undelivered["undelivered"];
+  onGithub: Record<string, GithubCommit[]>;
   /** Git servers that repositories may come from. */
   destinations: string[];
 }
@@ -128,6 +138,8 @@ export function sources(now: number): Sources {
     },
     pipelines: { infrastructure: NO_PIPELINE },
     undelivered: null,
+    // Only a repository that never ran shows them.
+    onGithub: { app: onlyOnGithub(now), docs: onlyOnGithub(now) },
     deliveries: {
       app: [
         delivery(1, { event: "pull_request", ref: "refs/pull/482/merge", subject: "Renew leases without the global lock" }),
@@ -202,10 +214,11 @@ export function createFrom(it: Sources, name: string, source: any): Reply | null
   return null;
 }
 
-/** `/tenants/{t}/repos/{r}/{source,pipeline,deliveries}`; null when it is none of them. */
+/** `/tenants/{t}/repos/{r}/{source,pipeline,deliveries,on-github}`; null when it is none of them. */
 export function sourceRoute(it: Sources, name: string, method: string, what: string, more: string, body: any, admin: boolean): Reply | null {
   const source = it.of[name];
   if (what === "deliveries") return ok({ deliveries: it.deliveries[name] ?? [] });
+  if (what === "on-github") return ok({ commits: it.onGithub[name] ?? [] } satisfies OnlyOnGithub);
   if (what === "undelivered") return admin ? ok({ undelivered: it.undelivered } satisfies Undelivered) : refuse(403, "forbidden", "not permitted");
   if (what === "pipeline") {
     if (!admin) return refuse(403, "forbidden", "not permitted");

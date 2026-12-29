@@ -17,6 +17,9 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("migrations/005_storage_cleanups.sql"),
     include_str!("migrations/006_disk_forecast.sql"),
     include_str!("migrations/007_retention_changes.sql"),
+    include_str!("migrations/008_github_commits.sql"),
+    include_str!("migrations/009_held_indexes.sql"),
+    include_str!("migrations/010_repository_bound.sql"),
 ];
 
 pub const LATEST: u32 = MIGRATIONS.len() as u32;
@@ -76,6 +79,9 @@ pub(crate) mod tests {
         "f9a6b83403b6959085170ca20c20dda7fe6dc84b1118a27ecc95d733889ca84f",
         "69f65394a6fc7c9957cb0a2a08b1b8199948b0332ad4958d8abe5e6967ca677d",
         "f9f704edf77e55fb335efea87f8f8c4538e99c758a36f1945156a8a41378c0ca",
+        "83dfe4fd1a2569a8de8fd3c4c99302a1956274cc541f350278fc790202f19931",
+        "e44d4b6054080c33b38969d6d0a3193c5ff15e93c4173667bf6c8656e1c202d6",
+        "36bdb2d070e9dbe7ca42dce714fd6da0c44c868a9ce512de8345b566a3145d92",
     ];
 
     fn hashes(migrations: &[&str]) -> Vec<String> {

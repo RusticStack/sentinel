@@ -111,7 +111,7 @@ export function ninety(state: World, books: Office, { as, more = 0 }: Ninety = {
   ];
   books.hosts = books.workers.map(({ id, name, arch, capacity }) => ({ ...structuredClone(firstHost!), id, name, arch, host: { ...firstHost!.host, reported: { ...capacity!, disk_bytes: capacity!.disk_bytes! }, effective: { ...capacity!, disk_bytes: capacity!.disk_bytes! } } }));
   books.elsewhere = {};
-  books.pools = [{ id: "pool_shared", name: "default", kind: "shared", owner: null, grants: slugs, shares: {}, workers: 4 }];
+  books.pools = [{ id: "pool_shared", name: "default", kind: "shared", owner: null, grants: slugs, shares: {}, hold_percent: 67, workers: 4 }];
 
   const { sources, storage } = books;
   sources.of = {};

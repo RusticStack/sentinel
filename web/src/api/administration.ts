@@ -338,6 +338,8 @@ export interface Pool {
   grants: string[];
   /** By organization: everybody in `grants` has one, or nobody has. */
   shares: Record<string, Share>;
+  /** What the jobs of one repository may hold together of each worker; 100 is no bound. */
+  hold_percent: number;
   workers: number;
 }
 

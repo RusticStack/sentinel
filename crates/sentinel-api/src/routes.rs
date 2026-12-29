@@ -69,7 +69,7 @@ use launch::dispatch_run;
 use login::{login, logout, session_csrf};
 use logs::{attempt_logs, log_search};
 pub(crate) use logs::{no_log, stream_name};
-pub(crate) use run::run_json;
+pub(crate) use run::{OnGithub, run_json};
 use uploads::{
     artifact_json, artifact_pin, run_artifact_attach, upload_abort, upload_begin, upload_chunk,
     upload_commit, upload_status,

@@ -169,6 +169,7 @@ pub(super) fn route(
         ("PUT" | "DELETE", ["api", "v1", "admin", "pools", pool, "grants", slug]) => {
             pool_grant(state, request, pool, slug, method == "PUT")
         }
+        ("PUT", ["api", "v1", "admin", "pools", pool, "bound"]) => bound_pool(state, request, pool),
         ("PUT", ["api", "v1", "admin", "pools", pool, "shares"]) => {
             share_pool_out(state, request, pool)
         }
@@ -1179,6 +1180,7 @@ fn list_pools(state: &State, request: &Request) -> Route {
                 "disk_bytes": g.share?.disk_bytes,
             })))).collect::<serde_json::Map<_, _>>(),
             "workers": p.workers,
+            "hold_percent": p.hold_percent,
         })).collect::<Vec<_>>(),
     }))
 }
@@ -1288,6 +1290,27 @@ fn pool_grant(state: &State, request: &mut Request, pool: &str, slug: &str, gran
         .map_err(store_error)?;
     state.controller.wake();
     ok(json!({ "pool": pool.to_string(), "granted": grant }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoundBody {
+    percent: i64,
+}
+
+fn bound_pool(state: &State, request: &mut Request, pool: &str) -> Route {
+    let who = platform(state, request, true)?;
+    let pool: PoolId = id(pool, "pool")?;
+    let BoundBody { percent } = parse(&body(request)?)?;
+    let authority = who.authority();
+    state
+        .store
+        .writer()
+        .write(move |tx| tenancy::bound_pool(tx, authority, pool, percent))
+        .map_err(store_error)?;
+    // What waited for the bound may start now.
+    state.controller.wake();
+    ok(json!({ "pool": pool.to_string(), "hold_percent": percent }))
 }
 
 #[derive(Deserialize)]

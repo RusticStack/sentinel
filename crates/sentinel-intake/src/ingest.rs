@@ -597,6 +597,33 @@ fn accept(
                     default_branch: about.default_branch.as_deref(),
                 },
             )?;
+            let at = on_github::At {
+                pull: 0,
+                closed: false,
+                head: delivery.new_sha,
+                ref_name: delivery.ref_name,
+                subject: about.subject.as_deref(),
+                author: about.author.as_deref(),
+                at: now,
+            };
+            match &terms {
+                Some(pr) => on_github::follow(
+                    tx,
+                    repo,
+                    &on_github::At {
+                        pull: pr.number,
+                        closed: pr.action == "closed",
+                        head: pr.head_sha,
+                        ref_name: pr.head_ref,
+                        at: pr.updated.unwrap_or(now),
+                        ..at
+                    },
+                )?,
+                None if delivery.provider == "github" && delivery.event == "push" => {
+                    on_github::follow(tx, repo, &at)?;
+                }
+                None => {}
+            }
             if terms.as_ref().is_some_and(|pr| pr.action == "closed") {
                 intake::settle(tx, id, intake::Resolution::Ignored("pr_closed"), now)?;
             }

@@ -220,12 +220,17 @@ pub fn parse_pull_request(body: &[u8]) -> Result<PullRequest> {
         draft: pull.get("draft").and_then(Value::as_bool).unwrap_or(false),
         head_ref: text(head, "ref", 512)?,
         head_sha: text(head, "sha", 64)?,
-        head_repo: map_number(
-            head.get("repo")
-                .and_then(Value::as_object)
-                .ok_or(Error::Response("head repository"))?,
-            "id",
-        )?,
+        head_repo: match head.get("repo") {
+            // The fork may be gone when its pull request is closed. Then it is only told from every other repository.
+            Some(Value::Null) if object.get("action").and_then(Value::as_str) == Some("closed") => {
+                i64::MAX as u64
+            }
+            repo => map_number(
+                repo.and_then(Value::as_object)
+                    .ok_or(Error::Response("head repository"))?,
+                "id",
+            )?,
+        },
         base_ref: text(base, "ref", 512)?,
         base_sha: text(base, "sha", 64)?,
         merge_sha,
@@ -801,6 +806,10 @@ mod tests {
                 .head_repo,
             999
         );
+        fork["pull_request"]["head"]["repo"] = Value::Null;
+        assert!(parse_pull_request(&serde_json::to_vec(&fork).unwrap()).is_err());
+        fork["action"] = Value::from("closed");
+        assert!(parse_pull_request(&serde_json::to_vec(&fork).unwrap()).is_ok());
         for (path, value) in [
             ("pull_request", Value::Null),
             ("number", Value::Null),
