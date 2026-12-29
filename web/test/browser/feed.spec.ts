@@ -15,7 +15,7 @@ test("the list says how each run did, why it did not pass and how long it took",
   await expect(failed).toContainText("test, unit tests: assertion `left == right` failed");
   await expect(failed).toContainText("3:24");
   await expect(failed.getByRole("img", { name: "Failed" })).toBeVisible();
-  await expect(failed).toContainText("PR #482");
+  await expect(failed).toContainText("PR #128");
   // One that does not start says why.
   await expect(page.locator(`[data-run="${runId(4)}"]`)).toContainText("no worker is large enough for 32 cores and 16 GiB of memory; the closest, build-1, has 16 cores and 64 GiB");
 });
@@ -70,7 +70,8 @@ test("filters are addresses", async ({ page }) => {
   await expect(page).toHaveURL("/runs?event=pull_request");
   await expect(page.locator(rows).first()).toContainText("PR #");
   await expect(page.locator(rows).filter({ hasNotText: "PR #" })).toHaveCount(0);
-  await page.goBack();
+  await page.getByRole("link", { name: "Clear", exact: true }).click();
+  await expect(page).toHaveURL("/runs");
   await choose("Author", "Me");
   await expect(page).toHaveURL("/runs?mine=1");
 

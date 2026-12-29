@@ -2,7 +2,7 @@ import AxeBuilder from "@axe-core/playwright";
 import { FAILED, FAILED_ATTEMPT, LIVE, LIVE_ATTEMPT } from "../fake/data.ts";
 import { expect, shiftOf, test } from "./base.ts";
 
-const PAGES = { runs: "/runs", repository: "/runs?repository=acme/app", run: `/runs/${FAILED}`, "live run": `/runs/${LIVE}`, log: `/runs/${FAILED}?attempt=${FAILED_ATTEMPT}&seq=25`, "live log": `/runs/${LIVE}?attempt=${LIVE_ATTEMPT}`, summary: `/runs/${FAILED}/summary`, "live summary": `/runs/${LIVE}/summary`, "not found": "/nowhere" };
+const PAGES = { runs: "/runs", repository: "/repositories/repo_app", run: `/runs/${FAILED}`, "live run": `/runs/${LIVE}`, log: `/runs/${FAILED}?attempt=${FAILED_ATTEMPT}&seq=25`, "live log": `/runs/${LIVE}?attempt=${LIVE_ATTEMPT}`, summary: `/runs/${FAILED}/summary`, "live summary": `/runs/${LIVE}/summary`, "not found": "/nowhere" };
 
 for (const theme of ["light", "dark"] as const) {
   test(`every page passes the accessibility rules in the ${theme} theme`, async ({ page }) => {

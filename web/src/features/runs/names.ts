@@ -36,13 +36,13 @@ export function tallyOf(jobs: Pick<Job, "state">[]): string {
 
 const TRIGGERS: Record<string, string> = { push: "Push", pull_request: "Pull request", merge_group: "Merge queue", schedule: "Schedule", manual: "By hand", poll: "New commit" };
 /** What started a run, in the middle of a line. */
+export const eventName = (trigger: string) => TRIGGERS[trigger] ?? words(trigger).replace(/^./, (first) => first.toUpperCase());
+/** The same within a sentence. */
 export const eventWords = (trigger: string) => TRIGGERS[trigger]?.toLowerCase() ?? words(trigger);
 
 export function triggerOf({ trigger, pr }: Pick<Run, "trigger" | "pr">): string | null {
   if (trigger === null) return null;
-  const said = words(trigger);
-  const name = TRIGGERS[trigger] ?? said.charAt(0).toUpperCase() + said.slice(1);
-  return pr === null ? name : `${name} #${pr}`;
+  return pr === null ? eventName(trigger) : `${eventName(trigger)} #${pr}`;
 }
 
 /** How long the last round of a run took. Null while it goes on, and when nothing of it was measured. */

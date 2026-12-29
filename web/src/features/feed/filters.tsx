@@ -11,7 +11,7 @@ import { SearchIcon, XIcon } from "@/components/ui/icons";
 import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { Kbd } from "@/components/ui/kbd";
 import { Link } from "@/components/ui/link";
-import { eventWords } from "@/features/runs/names";
+import { eventName } from "@/features/runs/names";
 import { refName } from "@/lib/format";
 import { type RunsFilter, runsHref } from "@/lib/routes";
 import { FilterButton } from "./filter-button";
@@ -20,7 +20,7 @@ import { knownRepositories } from "./repositories";
 
 const STATUS = { active: "Running or waiting", passed: "Passed", failed: "Failed", canceled: "Canceled", skipped: "Skipped" };
 const STATUSES: Choice[] = Object.entries(STATUS).map(([value, label]) => ({ value, label, mark: <StateGlyph state={value} /> }));
-const EVENTS: Choice[] = ["push", "pull_request", "merge_group", "tag", "schedule", "manual", "poll"].map((value) => ({ value, label: eventWords(value) }));
+const EVENTS: Choice[] = ["push", "pull_request", "merge_group", "tag", "schedule", "manual", "poll"].map((value) => ({ value, label: eventName(value) }));
 /** Stands for the reader among the authors. No author is called so: an author's name has no control characters. */
 const ME = "\u0000me";
 /** The controller lists neither branches nor authors, so what is offered comes from the newest runs. */
@@ -113,7 +113,7 @@ export function RunFilters({ filter, at, narrow, onType }: { filter: RunsFilter;
         {/* The controller looks for a branch or for what the reader started, not for both. */}
         <FilterButton name="Branch" shown={branch} chosen={branch} any="Every branch" free choices={async () => values((await newest(filter, narrow)).map(({ ref }) => (ref?.startsWith("refs/heads/") ? refName(ref) : null)))} onChoose={(branch) => open({ branch, ...(branch ? { mine: undefined } : null) })} />
         <FilterButton name="Status" shown={state && (STATUS[state as keyof typeof STATUS] ?? state.replaceAll("_", " "))} chosen={state} any="Every status" choices={STATUSES} onChoose={(state) => open({ state })} />
-        <FilterButton name="Event" shown={event && eventWords(event)} chosen={event} any="Every event" choices={EVENTS} onChoose={(event) => open({ event })} />
+        <FilterButton name="Event" shown={event && eventName(event)} chosen={event} any="Every event" choices={EVENTS} onChoose={(event) => open({ event })} />
         <FilterButton
           name="Author"
           shown={mine ? "Me" : author}

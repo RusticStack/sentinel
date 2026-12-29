@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Loaded } from "../../src/api/loaded.ts";
 import type { RunSummary } from "../../src/api/types.ts";
-import { endOfPath, noteOf } from "../../src/features/feed/describe.ts";
+import { noteOf } from "../../src/features/feed/describe.ts";
 import { isMatch, parseRunsFilter, searchOf } from "../../src/features/feed/query.ts";
 import { readRuns } from "../../src/features/feed/read.ts";
 
@@ -80,9 +80,4 @@ test("every filter is asked of the controller, and only a number or a commit is 
   const page = await readRuns(read, { repository: "acme/app", q: "#7", author: "Priya Raman", branch: "main" }, null);
   assert.ok(page.ok);
   assert.deepEqual(page.value.runs.map(({ id }) => id), ["run_a"]);
-});
-
-test("a path keeps its end", () => {
-  assert.equal(endOfPath("src/app.ts", 34), "src/app.ts");
-  assert.equal(endOfPath("packages/checkout/src/server/handlers/notification.handler.test.ts", 40), "…/handlers/notification.handler.test.ts");
 });

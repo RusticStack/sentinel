@@ -31,12 +31,3 @@ export function noteOf(run: Row, wait: string | undefined): string | null {
   if (run.state === "infra_failed") return failed.length ? `${listed(failed)}: the worker failed, not the change` : "The worker failed, not the change";
   return failed.length ? `${listed(failed)} failed` : null;
 }
-
-/** The end of a path, whose beginning says least: `…/handlers/delivery.test.ts`. */
-export function endOfPath(path: string, most: number): string {
-  if (path.length <= most) return path;
-  const parts = path.split("/");
-  let end = parts.pop()!;
-  while (parts.length && end.length + parts.at(-1)!.length + 3 <= most) end = `${parts.pop()}/${end}`;
-  return `…/${end}`;
-}
