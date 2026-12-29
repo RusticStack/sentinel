@@ -796,7 +796,12 @@ pub(crate) struct Runner {
 /// The overdue jobs that room is kept for on one worker, for all runners that one pass looks at: with their shares by
 /// organization, else together.
 #[derive(Default)]
-pub(crate) struct OlderJobs(Vec<(Option<TenantId>, Vec<Older>)>);
+pub(crate) struct OlderJobs {
+    of: Vec<(Option<TenantId>, Vec<Older>)>,
+    /// What [`cores_held`] said. Each runner is compared with each job, so asking every time takes a fifth of a second
+    /// where a few hundred of both wait.
+    held: HashMap<TenantId, i64>,
+}
 
 struct Older {
     tenant: TenantId,
@@ -810,13 +815,21 @@ pub(super) const RUNNERS_HELD_SQL: &str = "SELECT COALESCE(SUM(cpu_millis), 0) F
      WHERE tenant_id = ?1 AND released_ms IS NULL";
 
 /// All the cores an organization holds. Its place in the order of the jobs counts those of its jobs alone.
-fn cores_held(conn: &Connection, tenant: TenantId) -> Result<i64> {
+fn cores_held(
+    conn: &Connection,
+    known: &mut HashMap<TenantId, i64>,
+    tenant: TenantId,
+) -> Result<i64> {
+    if let Some(held) = known.get(&tenant) {
+        return Ok(*held);
+    }
     let mut held = 0i64;
     for sql in [TENANT_HELD_SQL, RUNNERS_HELD_SQL] {
         held += conn
             .prepare_cached(sql)?
             .query_row([tenant.as_bytes()], |r| r.get::<_, i64>(0))?;
     }
+    known.insert(tenant, held);
     Ok(held)
 }
 
@@ -867,29 +880,25 @@ impl OlderJobs {
         bounds: &mut Bounds<'_>,
     ) -> Result<bool> {
         let own = share.then_some(runner.tenant);
-        let at = match self.0.iter().position(|(of, _)| *of == own) {
+        let at = match self.of.iter().position(|(of, _)| *of == own) {
             Some(at) => at,
             None => {
-                self.0.push((own, older_jobs(conn, own, bounds)?));
-                self.0.len() - 1
+                self.of.push((own, older_jobs(conn, own, bounds)?));
+                self.of.len() - 1
             }
         };
-        let mut held = None;
         let (mut repository, mut organization, mut machine) = (None, None, None);
-        for job in &self.0[at].1 {
+        for job in &self.of[at].1 {
             if job.tenant == runner.tenant {
                 organization = older(organization, job.path);
                 if job.repo == *runner.repo.as_bytes() {
                     repository = Some(job.path);
                 }
-            } else if job.admitted {
-                let held = match held {
-                    Some(held) => held,
-                    None => *held.insert(cores_held(conn, runner.tenant)?),
-                };
-                if cores_held(conn, job.tenant)? > held {
-                    continue;
-                }
+            } else if job.admitted
+                && cores_held(conn, &mut self.held, job.tenant)?
+                    > cores_held(conn, &mut self.held, runner.tenant)?
+            {
+                continue;
             }
             if job.admitted {
                 machine = older(machine, job.path);
