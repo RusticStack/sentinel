@@ -143,7 +143,7 @@ function NotBegun({ run, job, pipeline }: { run: Run; job: Job; pipeline: Pipeli
   const said = noteOf(job, barOf(job, run.queued_ms), run, pipeline);
   if (job.state === "queued") {
     return (
-      <div className="min-h-0 flex-1 md:overflow-y-auto">
+      <div className="relative min-h-0 flex-1 md:overflow-y-auto">
         <p className="px-(--gutter) pt-4 font-medium">
           Waits for a worker{queued !== null ? <> for <Elapsed since={queued} words /></> : null}
         </p>

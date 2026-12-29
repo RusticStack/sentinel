@@ -1,5 +1,5 @@
 "use client";
-import { type ReactNode, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { type ReactNode, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { Finding, Opened } from "@/api/aggregate";
 import { get } from "@/api/browser";
 import { logChunks } from "@/api/live";
@@ -17,7 +17,7 @@ import { SERVICE_LOG } from "@/features/logs/services";
 import { type LogLook, LogStore, type Spot } from "@/features/logs/store";
 import { useSearch } from "@/features/logs/use-search";
 import { clock, count } from "@/lib/format";
-import { jobHref, logTextHref } from "@/lib/routes";
+import { jobHref, logTextHref, stepHash } from "@/lib/routes";
 import { lookOf, stateLabel } from "@/lib/states";
 import { cn } from "@/lib/utils";
 import { LogMap } from "./log-map";
@@ -97,13 +97,18 @@ export function LogPane({ run, job, image, services, attempt, opened, reason, lo
     if (seq) void store.show({ seq, row: row! });
   }, [store, goal]);
 
-  // The browser alone knows the part of the address that names lines.
+  // The browser alone knows the part of the address that names lines or a step.
+  const go = useEffectEvent(() => {
+    const step = steps.find(({ id }) => stepHash(id) === location.hash);
+    if (step) store.toStep(step.index);
+    else void linesOf(location.hash, attempt).then((lines) => lines && store.show(lines.from, { select: lines }));
+  });
   useEffect(() => {
     if (expired !== null) return;
-    const go = () => void linesOf(location.hash, attempt).then((lines) => lines && store.show(lines.from, { select: lines }));
-    go();
-    addEventListener("hashchange", go);
-    return () => removeEventListener("hashchange", go);
+    const follow = () => go();
+    follow();
+    addEventListener("hashchange", follow);
+    return () => removeEventListener("hashchange", follow);
   }, [store, attempt, expired]);
 
   // The address always names the selected lines, without a history entry for each. A line belongs to one attempt, so
@@ -122,8 +127,10 @@ export function LogPane({ run, job, image, services, attempt, opened, reason, lo
   const leased = job.attempt === attempt ? job.timestamps.leased_ms : null;
   const since = Math.min(leased ?? Number.POSITIVE_INFINITY, store.points[0]?.[3] ?? Number.POSITIVE_INFINITY);
   const empty = store.complete && !store.points.length && store.doc.sections.every(({ window }) => !window?.lines.length);
-  const onStep = (step: number) => {
-    store.toStep(step);
+  const stepAddress = (step: string) => jobHref(run, job.id, { attempt, step });
+  const onStep = ({ index, id }: LogStep) => {
+    store.toStep(index);
+    if (!chosen) history.replaceState(null, "", stepAddress(id));
     port.current?.focus({ preventScroll: true });
   };
   /** The failure itself: its own reason knows its line better. */
@@ -137,7 +144,7 @@ export function LogPane({ run, job, image, services, attempt, opened, reason, lo
   const toService = (name: string) => search.setText(`${SERVICE_LOG}${name}:`);
 
   const menus: { label: string; items: MenuEntry[] }[] = [
-    { label: "Steps", items: steps.length > 1 ? steps.map((step) => ({ label: step.id, icon: <StepMark step={step} running={running === step.index} />, hint: step.duration_ns === undefined ? undefined : clock(step.duration_ns / 1e6), onSelect: () => onStep(step.index) })) : [] },
+    { label: "Steps", items: steps.length > 1 ? steps.map((step) => ({ label: step.id, icon: <StepMark step={step} running={running === step.index} />, hint: step.duration_ns === undefined ? undefined : clock(step.duration_ns / 1e6), onSelect: () => onStep(step) })) : [] },
     { label: "Services", items: written.map((name) => ({ label: name, hint: ended.includes(name) ? "Ended early" : undefined, onSelect: () => toService(name) })) },
     { label: "Found", items: others.map(({ severity, message, seq }) => ({ label: message, icon: <StateGlyph state={severity === "error" ? "failed" : "warning"} size={12} />, onSelect: () => void store.show({ seq, row: 0 }) })) },
   ].filter(({ items }) => items.length);
@@ -187,7 +194,7 @@ export function LogPane({ run, job, image, services, attempt, opened, reason, lo
         menus={menus}
         onLeave={() => port.current?.focus({ preventScroll: true })}
       />
-      <div className="flex min-h-0 flex-1">
+      <div className="log-frame relative flex min-h-0 flex-1">
         <LogView
           ref={port}
           store={store}
@@ -195,6 +202,7 @@ export function LogPane({ run, job, image, services, attempt, opened, reason, lo
           nonce={nonce}
           label={`Log of ${job.name}`}
           steps={steps}
+          stepAddress={stepAddress}
           running={running}
           error={error && reason ? reason.log_line : null}
           wrap={wrap}
