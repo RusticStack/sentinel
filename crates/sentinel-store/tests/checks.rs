@@ -1393,3 +1393,54 @@ fn a_job_that_runs_again_after_a_fault_keeps_its_checks_in_progress() {
         (Status::InProgress, checks::RUNNING_AGAIN)
     );
 }
+
+/// GitHub counts a neutral check as good enough for a required one, and shows it as neither passed nor failed:
+/// <https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/about-status-checks>.
+#[test]
+fn a_failure_that_is_allowed_is_neutral_on_github_and_says_what_happened() {
+    let mut f = fixture();
+    let repo = f.repo;
+    let (run, jobs) = create_run(&mut f, repo, true);
+    let (build, test) = (jobs[0], jobs[1]);
+    f.conn
+        .execute(
+            "UPDATE jobs SET may_fail = 1 WHERE id = ?1",
+            [build.as_bytes()],
+        )
+        .unwrap();
+    let worker = Actor::Worker(Fence(1));
+    for (job, last, first) in [
+        (build, Event::Failed(FailureClass::CommandFailed), false),
+        (test, Event::AllowedFailure, true),
+    ] {
+        if first {
+            step(&mut f, job, Event::DependenciesSatisfied, NOW.0 + 1);
+        }
+        step(&mut f, job, Event::Leased(Fence(1)), NOW.0 + 2);
+        for event in [Event::StepsStarted, Event::FinalizationStarted, last] {
+            step_as(&mut f, job, worker, event, NOW.0 + 3);
+        }
+    }
+    for (scope, title, says) in [
+        (
+            build.to_string(),
+            "Failed, and allowed to",
+            "command_failed",
+        ),
+        (
+            test.to_string(),
+            "Passed, with allowed failures",
+            "a step failed",
+        ),
+        (
+            checks::AGGREGATE_SCOPE.to_owned(),
+            "Passed, with allowed failures",
+            "0/2 jobs passed",
+        ),
+    ] {
+        let check = publication(&f, run, &scope);
+        assert_eq!(check.conclusion, Some(Conclusion::Neutral));
+        assert_eq!(check.title, title);
+        assert!(check.summary.contains(says), "{}", check.summary);
+    }
+}

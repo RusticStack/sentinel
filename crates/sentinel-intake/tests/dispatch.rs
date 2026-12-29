@@ -964,7 +964,7 @@ fn a_tag_becomes_the_digest_it_had_when_the_run_was_created() {
         .write(move |tx| {
             let job = sentinel_store::runs::run_jobs(tx, tenant, run)?[0].0;
             tx.execute(
-                "UPDATE jobs SET state_code = 18 WHERE id = ?1",
+                "UPDATE jobs SET state_code = 19 WHERE id = ?1",
                 [job.as_bytes()],
             )?;
             sentinel_store::runs::rerun_job(tx, tenant, job, UnixMillis::now())

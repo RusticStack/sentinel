@@ -1146,6 +1146,7 @@ fn parse_run_state(name: &str) -> Option<RunState> {
             [
                 O::Passed,
                 O::Skipped,
+                O::AllowedFailure,
                 O::Canceled,
                 O::TimedOut,
                 O::Failed,

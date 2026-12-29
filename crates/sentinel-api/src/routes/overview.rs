@@ -1,7 +1,7 @@
 //! What a home page, a list and a worker's page read of many runs at once.
 
 use sentinel_core::{
-    AttemptId, JobId, JobState, RunId, RunState, UnixMillis, WorkerId,
+    AttemptId, JobId, JobState, Outcome, RunId, RunState, UnixMillis, WorkerId,
     auth::{Permissions, Scopes},
 };
 use sentinel_protocol::error::{ApiError, ErrorCode};
@@ -106,7 +106,9 @@ impl Include {
         }
         if self.failure {
             into["failure"] = match run.state {
-                RunState::Terminal(outcome) if !outcome.is_success() => {
+                RunState::Terminal(outcome)
+                    if !outcome.is_success() || outcome == Outcome::AllowedFailure =>
+                {
                     first_failure(&failures::of_run(conn, run.tenant_id, run.id)?)
                 }
                 _ => Value::Null,
@@ -123,7 +125,8 @@ fn first_failure(failed: &[failures::FailedJob]) -> Value {
         .find_map(|job| {
             let mut failure = body_json(job.body.as_deref()?)?;
             failure["job"] = json!({ "id": job.job.to_string(), "name": job.name });
-            failure["failed_jobs"] = json!(failed.len());
+            let real = failed.iter().filter(|job| !job.allowed).count();
+            failure["failed_jobs"] = json!(if real > 0 { real } else { failed.len() });
             Some(failure)
         })
         .unwrap_or(Value::Null)

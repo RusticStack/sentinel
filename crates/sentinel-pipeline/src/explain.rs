@@ -65,6 +65,8 @@ pub struct JobExplanation {
     pub locks: Vec<LockExplanation>,
     /// The steps may run again after an infrastructure fault.
     pub repeatable: bool,
+    /// A failure of the job does not fail the run.
+    pub may_fail: bool,
     pub secrets: Vec<String>,
     /// The step outputs this job publishes to the jobs that need it.
     pub outputs: Vec<String>,
@@ -116,6 +118,8 @@ pub struct StepExplanation {
     pub id: String,
     pub condition: Option<String>,
     pub timeout_secs: u64,
+    /// A failure of the step does not fail the job.
+    pub may_fail: bool,
     pub outputs: Vec<String>,
 }
 
@@ -271,6 +275,7 @@ impl Explanation {
                         id: st.id.clone(),
                         condition: st.condition.as_ref().map(ToString::to_string),
                         timeout_secs: st.timeout_secs.unwrap_or(s.timeout_secs),
+                        may_fail: st.may_fail,
                         outputs: st.outputs.clone(),
                     }
                 })
@@ -328,6 +333,7 @@ impl Explanation {
                     })
                     .collect(),
                 repeatable: s.repeatable,
+                may_fail: s.may_fail,
                 secrets: s.secrets.clone(),
                 outputs: s.outputs.clone(),
                 handoff: s
@@ -496,6 +502,9 @@ impl Explanation {
             }
             if j.repeatable {
                 let _ = writeln!(s, "  runs again after an infrastructure fault");
+            }
+            if j.may_fail {
+                let _ = writeln!(s, "  may fail without failing the run");
             }
             if !j.secrets.is_empty() {
                 let _ = writeln!(s, "  secrets: {}", j.secrets.join(", "));

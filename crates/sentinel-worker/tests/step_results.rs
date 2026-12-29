@@ -134,7 +134,7 @@ impl Ran {
     fn failure(&self) -> (FailureClass, &str) {
         match &self.verdict {
             Verdict::Failed(class, why) => (*class, why),
-            Verdict::Passed => panic!("the job passed"),
+            verdict => panic!("the job did not fail: {verdict:?}"),
         }
     }
 }
@@ -418,6 +418,55 @@ fn steps_after_a_failure_run_when_their_condition_asks_for_it_and_never_undo_it(
             StepOutcome::Passed,
         ]
     );
+}
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn a_step_that_may_fail_stops_nothing_and_the_job_does_not_count_as_passed() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        r#"    steps:
+      - {id: lint, run: 'exit 3', may_fail: true}
+      - {id: broken, run: 'exit 9', if: failure()}
+      - {id: test, run: 'true'}
+"#,
+    );
+    assert_eq!(ran.verdict, Verdict::AllowedFailure);
+    assert_eq!(
+        outcomes(&ran),
+        [
+            StepOutcome::Failed { code: 3 },
+            StepOutcome::Skipped,
+            StepOutcome::Passed
+        ]
+    );
+    assert!(ran.summary.steps[0].allowed && !ran.summary.steps[2].allowed);
+}
+
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn a_step_that_may_fail_may_use_up_its_own_time_but_not_the_jobs() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        r#"    steps:
+      - {id: slow, run: 'sleep 60', may_fail: true, timeout: 3s}
+      - {id: test, run: 'true'}
+"#,
+    );
+    assert_eq!(ran.verdict, Verdict::AllowedFailure);
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        r#"    timeout: 5s
+    steps:
+      - {id: slow, run: 'sleep 60', may_fail: true}
+"#,
+    );
+    assert_eq!(ran.failure().0, FailureClass::ExecutionTimeout);
 }
 
 #[test]

@@ -649,6 +649,7 @@ impl World {
                 index: 0,
                 id: "s".into(),
                 outcome: StepOutcome::Failed { code: 1 },
+                allowed: false,
                 duration_ns: Some(1_000_000),
             }],
             ..AttemptSummary::default()

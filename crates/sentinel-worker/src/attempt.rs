@@ -547,7 +547,16 @@ impl Output for NoOutput {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Passed,
+    /// Every step ended, and one failed that may.
+    AllowedFailure,
     Failed(FailureClass, String),
+}
+
+impl Verdict {
+    /// Whether the job came to its end, so that what it made is its result.
+    fn completed(&self) -> bool {
+        !matches!(self, Verdict::Failed(..))
+    }
 }
 
 pub type Cancel = Arc<AtomicBool>;
@@ -669,7 +678,7 @@ pub fn run(
             let step_failure = publications.settle(
                 declared,
                 &job.spec.pipeline.jobs[job.job_index].spec.steps,
-                matches!(verdict, Verdict::Passed),
+                verdict.completed(),
             );
             if let Some(sandbox) = &remains.sandbox {
                 let paths: Vec<String> = declared
@@ -705,7 +714,7 @@ pub fn run(
             }
             // Both run: a step-triggered publication that failed says nothing about the declarations the verdict
             // decides, and they publish here whether or not it did.
-            let passed = matches!(verdict, Verdict::Passed);
+            let passed = verdict.completed();
             let captured = if remains.synced {
                 capture_artifacts(job.attempt, workspace, declared, passed, &*sink)
             } else {
@@ -719,12 +728,13 @@ pub fn run(
             }
             summary.finalize_ns = ns(started);
             let verdict = match (verdict, published, step_failure.or(captured)) {
-                (Verdict::Passed, false, _) => Verdict::Failed(
+                (verdict @ Verdict::Failed(..), _, _) => verdict,
+                (_, false, _) => Verdict::Failed(
                     FailureClass::Publication,
                     "log frames were not acknowledged in time".into(),
                 ),
-                (Verdict::Passed, _, Some(why)) => Verdict::Failed(FailureClass::Publication, why),
-                (Verdict::Passed, _, None) if running => Verdict::Failed(
+                (_, _, Some(why)) => Verdict::Failed(FailureClass::Publication, why),
+                (_, _, None) if running => Verdict::Failed(
                     FailureClass::Runtime,
                     "the job's processes could not be stopped".into(),
                 ),
@@ -748,6 +758,7 @@ pub fn run(
     }
     let event = match &verdict {
         Verdict::Passed => Event::Passed,
+        Verdict::AllowedFailure => Event::AllowedFailure,
         Verdict::Failed(class, why) => {
             summary.detail = failure_detail(why, &summary.detail);
             Event::Failed(*class)
@@ -1440,6 +1451,7 @@ fn execute(
             index: index as u32,
             id: step.id.clone(),
             outcome: StepOutcome::NotRun,
+            allowed: false,
             duration_ns: None,
         };
         // Only a condition that asks how the steps before went lets a step run after a failure.
@@ -1517,8 +1529,10 @@ fn execute(
             ));
             continue;
         }
-        let remaining = course.remaining();
-        command.timeout_secs = command.timeout_secs.min(remaining.as_secs().max(1));
+        let remaining = course.remaining().as_secs().max(1);
+        // Then a timeout is the job's and not the step's own.
+        let last = remaining < command.timeout_secs;
+        command.timeout_secs = command.timeout_secs.min(remaining);
         let started = Instant::now();
         let secret_step = !command.secrets.is_empty() || !command.secret_files.is_empty();
         let step_secrets = if !secret_step {
@@ -1738,10 +1752,24 @@ fn execute(
             }
         }
         record.outcome = outcome;
-        summary.steps.push(record);
-        if let Some(why) = why {
+        // Only what the step itself did is allowed: not a cancel, a fault of the machine, or a limit of the job.
+        record.allowed = step.may_fail
+            && match why {
+                Some((FailureClass::ExecutionTimeout, _)) => !last,
+                Some((
+                    FailureClass::CommandFailed
+                    | FailureClass::CommandSignaled
+                    | FailureClass::OutOfMemory,
+                    _,
+                )) => over_disk(index).is_none(),
+                _ => false,
+            };
+        if record.allowed {
+            course.allowed = true;
+        } else if let Some(why) = why {
             course.fail(why);
         }
+        summary.steps.push(record);
         if outcome == StepOutcome::Passed
             && !cancel.load(Ordering::Acquire)
             && let Ok(step) = u8::try_from(index)
@@ -1785,6 +1813,7 @@ fn execute(
         course.deadline,
     );
     match course.failure {
+        None if course.allowed => Verdict::AllowedFailure,
         None => Verdict::Passed,
         Some((class, why)) => Verdict::Failed(class, why),
     }
@@ -1793,6 +1822,8 @@ fn execute(
 /// How the steps of a job went so far. The first failure is the job's: what a later step does never replaces it.
 struct Course {
     failure: Option<(FailureClass, String)>,
+    /// A step failed that may.
+    allowed: bool,
     /// No step can run any more, whatever its condition says.
     over: bool,
     deadline: Instant,
@@ -1802,6 +1833,7 @@ impl Course {
     fn new(timeout: Duration) -> Course {
         Course {
             failure: None,
+            allowed: false,
             over: false,
             deadline: Instant::now() + timeout,
         }
@@ -2007,6 +2039,8 @@ fn describe(error: &EvalError) -> String {
 fn cache_worthy(verdict: &Verdict, class: Class) -> bool {
     match verdict {
         Verdict::Passed => true,
+        // The step that failed may be the one that fills the cache.
+        Verdict::AllowedFailure => matches!(class, Class::Downloads | Class::Compiler),
         Verdict::Failed(failure, _) => {
             matches!(class, Class::Downloads | Class::Compiler)
                 && matches!(

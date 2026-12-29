@@ -184,6 +184,9 @@ pub struct Job {
     /// only the store reads it.
     #[serde(skip)]
     pub repeatable: bool,
+    /// A failure of the job does not fail the run. Kept as `locks` are: only the store reads it.
+    #[serde(skip)]
+    pub may_fail: bool,
     /// Values never appear in YAML; the worker injects a secret only if the repository was granted it.
     pub secrets: Vec<String>,
     /// Never exposed to a step: it authorizes only this job's image pull.
@@ -342,6 +345,8 @@ pub struct Step {
     pub secret_files: Vec<SecretFile>,
     pub workdir: Option<String>,
     pub timeout_secs: Option<u64>,
+    /// When the step fails the job goes on, and ends as an allowed failure instead of passed.
+    pub may_fail: bool,
     /// Names this step writes into its output file; each value is bounded and plain text.
     pub outputs: Vec<String>,
 }
@@ -1139,8 +1144,13 @@ fn step(path: &str, node: &Node, inputs: &Inputs, matrix: &[MatrixAxis]) -> Resu
         None => Vec::new(),
         Some(n) => output_names(&map.child("outputs"), n, MAX_STEP_OUTPUTS)?,
     };
+    let may_fail = match map.take("may_fail") {
+        None => false,
+        Some(n) => expect_bool(&map.child("may_fail"), n)?,
+    };
     map.finish()?;
     Ok(Step {
+        may_fail,
         id,
         run,
         condition,
@@ -1982,6 +1992,10 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
         None => false,
         Some(n) => expect_bool(&map.child("repeatable"), n)?,
     };
+    let may_fail = match map.take("may_fail") {
+        None => false,
+        Some(n) => expect_bool(&map.child("may_fail"), n)?,
+    };
     let registry_auth = match map.take("registry_auth") {
         None => None,
         Some(n) => {
@@ -2144,6 +2158,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
             artifacts,
             locks,
             repeatable,
+            may_fail,
             secrets,
             registry_auth,
             outputs,
@@ -2246,6 +2261,16 @@ fn reuse(path: &str, node: &Node, shapes: &Shapes<'_>) -> Result<Reuse> {
             path,
             SchemaErrorKind::Invalid(format!(
                 "a job that opts into reuse cannot state a step `if`, found one on `{}`",
+                step.id
+            )),
+        ));
+    }
+    // A result is reused as passed, so nothing of the job that made it may have failed.
+    if let Some(step) = shapes.steps.iter().find(|step| step.may_fail) {
+        return Err(err(
+            path,
+            SchemaErrorKind::Invalid(format!(
+                "a job that opts into reuse cannot have a step that may fail, found `{}`",
                 step.id
             )),
         ));

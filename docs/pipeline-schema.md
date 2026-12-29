@@ -48,6 +48,7 @@ jobs:                           # 1 to 64; names [a-z0-9][a-z0-9_-]*, at most 64
     registry_auth: OCI_AUTH     # the secret that opens the image's registry
     locks: [db/staging]         # at most 4
     repeatable: true            # default false; its steps may run twice after a fault
+    may_fail: true              # default false; a failure does not fail the run
     cache: []                   # at most 8
     steps:                      # required; 1 to 64, in order, in one container and workspace
       - id: test                # required, unique in the job
@@ -57,6 +58,7 @@ jobs:                           # 1 to 64; names [a-z0-9][a-z0-9_-]*, at most 64
         env: {NAME: value}
         workdir: tests          # below the job's
         timeout: 5m             # at most the job's
+        may_fail: true          # default false; a failure does not fail the job
         secrets: [DEPLOY_TOKEN] # as an environment variable of that name
         secret_files: {CERT: tls/client.pem}   # as /run/sentinel-secrets/tls/client.pem
         outputs: [version]
@@ -179,6 +181,26 @@ steps:
 - Such steps also run after a step or the job ran out of time. After the first failure the remaining steps together have what is left of the job's `timeout`, and at least 10 minutes; each also keeps its own `timeout`.
 - They do not run after a cancellation, when the job used more disk than it declared, or when its container or microVM is gone.
 
+## Allowed failures
+
+A job or a step with `may_fail: true` holds nothing up when it fails:
+
+```yaml
+nightly: {image: "rust:nightly", may_fail: true, steps: [{id: test, run: cargo test}]}
+test:
+  image: rust:1
+  steps:
+    - {id: lint, run: cargo clippy -- -D warnings, may_fail: true}
+    - {id: test, run: cargo test}
+```
+
+The result is `allowed_failure`, for the step, for its job and for the run. It is not `passed`, and is never shown as that; it is not `failed` either. A worse result of another job wins.
+
+- **After such a step** the next ones run as if it had passed: `success()` stays true and `failure()` false. Its outputs and the artifacts that wait for it are missing.
+- **After such a job** the jobs that need it run, and `failure()` is false for them. `needs.nightly.result == 'allowed_failure'` tells the difference.
+- **For a job** every failure is allowed, also a timeout or a lost worker; the reason is kept. **For a step** only its own: a command that fails, is killed, runs out of memory or exceeds the step's `timeout`. A cancellation, the job's own time and disk limits, and faults of the machine are not.
+- On GitHub the checks are [neutral](checks.md#conclusions), which a required check accepts.
+
 ## Concurrency
 
 A run waits until the older runs of its repository with the same `group` have ended. With `cancel_in_progress: true` a newer run cancels the older one.
@@ -292,7 +314,7 @@ reuse:
 
 **List every file the job reads.** The result is found again by those files, the commands, the environment, the image and the rest of the job's declaration. A file you forget can change without the job running again. A pattern that matches nothing turns reuse off for that run.
 
-It cannot be combined with `secrets`, any `if`, `outputs`, `handoff`, `finalize`, `checkout.repositories` or an artifact with `when: step:ID`. A rerun, and a manual run with `fresh: true`, always executes. More is in [cache](cache.md#reuse-the-result-of-a-whole-job).
+It cannot be combined with `secrets`, any `if`, a step with `may_fail`, `outputs`, `handoff`, `finalize`, `checkout.repositories` or an artifact with `when: step:ID`. A rerun, and a manual run with `fresh: true`, always executes. More is in [cache](cache.md#reuse-the-result-of-a-whole-job).
 
 ## Matrices
 

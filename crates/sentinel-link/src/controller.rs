@@ -2002,8 +2002,10 @@ impl Inner {
                 let event = *event;
                 let summary = summary.clone();
                 // The marker on disk decides, not the worker. Read here, so the writer touches no file.
-                let ended = matches!(event, Event::Passed | Event::Failed(_))
-                    && self.log_has_end(worker, attempt);
+                let ended = matches!(
+                    event,
+                    Event::Passed | Event::AllowedFailure | Event::Failed(_)
+                ) && self.log_has_end(worker, attempt);
                 let state = self.write_store(move |tx| {
                     let state = dispatch::report(
                         tx,

@@ -340,7 +340,7 @@ fn a_run_keeps_when_it_began_and_ended_and_a_rerun_counts_anew() {
     w.play(jobs[0], NOON + 10, NOON + 50, 16);
     w.play(jobs[3], NOON + 5, NOON + 20, 16);
     assert_eq!(times(&w), ([Some(10), None], 0), "the first lease stays");
-    w.play(jobs[1], NOON + 60, NOON + 90, 20);
+    w.play(jobs[1], NOON + 60, NOON + 90, 21);
     w.play(jobs[2], NOON + 90, NOON + 90, 17);
     assert_eq!(times(&w), ([Some(10), Some(90)], 0));
 
@@ -405,7 +405,7 @@ fn the_usual_time_is_the_median_of_comparable_passed_runs_or_nothing() {
     ] {
         w.finished(&made, 9_000, 16);
     }
-    w.finished(&at(2), 9_000, 20);
+    w.finished(&at(2), 9_000, 21);
     let rerun = w.finished(&at(2), 9_000, 16);
     w.conn
         .execute(
@@ -450,8 +450,8 @@ fn failed_jobs_run_again_together_each_behind_what_it_needs() {
         Ok::<_, Error>(again)
     };
     assert!(matches!(rerun(&mut w), Err(Error::Conflict)), "none failed");
-    w.play(jobs[0], NOON, NOON + 10, 20);
-    w.play(jobs[1], NOON, NOON + 10, 19);
+    w.play(jobs[0], NOON, NOON + 10, 21);
+    w.play(jobs[1], NOON, NOON + 10, 20);
     w.play(jobs[2], NOON, NOON + 10, 17);
     w.play(jobs[3], NOON, NOON + 10, 16);
     let again = rerun(&mut w).unwrap();
@@ -478,7 +478,7 @@ fn failed_jobs_run_again_together_each_behind_what_it_needs() {
 
     let (run, jobs) = w.create(&PUSH);
     for job in &jobs {
-        w.play(*job, NOON, NOON + 10, 20);
+        w.play(*job, NOON, NOON + 10, 21);
         w.conn
             .execute(
                 "UPDATE jobs SET cancel_requested = 1 WHERE id = ?1",
@@ -579,7 +579,7 @@ fn a_worker_shows_what_it_ran_and_only_counts_what_the_reader_may_not_see() {
     let (_, theirs) = w.create_in(TenantId::from_bytes(other).unwrap(), foreign, &PUSH, None);
     w.play(ours[0], NOON, NOON + 100, 16);
     let old = w.attempt(ours[0], NOON, Some(NOON + 100));
-    w.play(ours[3], NOON + 50, NOON + 400, 20);
+    w.play(ours[3], NOON + 50, NOON + 400, 21);
     let ended = w.attempt(ours[3], NOON + 50, Some(NOON + 400));
     w.conn
         .execute(
@@ -666,7 +666,7 @@ fn a_branch_stands_as_its_newest_judged_commit_and_no_pull_request_counts() {
         trigger: "pull_request",
         ..made(9, &c, None)
     };
-    w.finished(&pr, 100, 20);
+    w.finished(&pr, 100, 21);
     assert_eq!(row(&w).state, passed);
     assert_eq!(row(&w).results.len(), 1);
     assert_eq!(row(&w).last_run, Some(UnixMillis(NOON + 9)));
@@ -675,7 +675,7 @@ fn a_branch_stands_as_its_newest_judged_commit_and_no_pull_request_counts() {
     w.finished(&made(20, &b, None), 100, 16);
     let (live, jobs) = w.create(&made(21, &b, Some("e2e")));
     assert_eq!(row(&w).state, passed, "the commit before");
-    w.finished(&made(5, &a, Some("e2e")), 100, 20);
+    w.finished(&made(5, &a, Some("e2e")), 100, 21);
     assert_eq!(row(&w).state, failed, "of the commit before");
     for job in &jobs {
         w.play(*job, NOON + 30, NOON + 40, 16);
@@ -683,9 +683,9 @@ fn a_branch_stands_as_its_newest_judged_commit_and_no_pull_request_counts() {
     assert_eq!(Some(w.status(live).state), passed);
     assert_eq!(row(&w).state, passed);
     // The same pipeline again on the same commit replaces its own verdict only; canceled says nothing.
-    w.finished(&made(50, &b, None), 100, 20);
+    w.finished(&made(50, &b, None), 100, 21);
     assert_eq!(row(&w).state, failed);
-    w.finished(&made(60, &b, None), 100, 18);
+    w.finished(&made(60, &b, None), 100, 19);
     assert_eq!(row(&w).state, failed);
     w.finished(&made(70, &b, None), 100, 16);
     assert_eq!(row(&w).state, passed);
@@ -718,7 +718,7 @@ fn days_are_written_once_and_medians_need_three_runs() {
         pipeline: Some("nightly"),
         ..PUSH
     };
-    w.finished(&lone, 70_000, 20);
+    w.finished(&lone, 70_000, 21);
     let pr = Made {
         at: NOON - DAY_MS,
         trigger: "pull_request",
@@ -783,8 +783,8 @@ fn a_histogram_counts_readable_runs_by_state() {
     };
     w.finished(&at(-1), 5, 16);
     w.finished(&at(0), 5, 16);
-    w.finished(&at(9), 5, 20);
-    w.finished(&at(9), 5, 20);
+    w.finished(&at(9), 5, 21);
+    w.finished(&at(9), 5, 21);
     w.create(&at(29));
     w.finished(&at(30), 5, 16);
     let read =
@@ -815,8 +815,8 @@ fn a_failure_is_told_of_the_newest_attempt_and_goes_with_its_log() {
     let mut w = world();
     let (tenant, other) = (w.tenant, TenantId::new());
     let (run, jobs) = w.create(&PUSH);
-    w.play(jobs[0], NOON, NOON + 10, 20);
-    w.play(jobs[3], NOON, NOON + 10, 20);
+    w.play(jobs[0], NOON, NOON + 10, 21);
+    w.play(jobs[3], NOON, NOON + 10, 21);
     let attempt = w.attempt(jobs[3], NOON, Some(NOON + 10));
     let before = status::run_version(&w.conn, tenant, run).unwrap().version;
     let tx = w.conn.transaction().unwrap();
@@ -846,7 +846,7 @@ fn a_failure_is_told_of_the_newest_attempt_and_goes_with_its_log() {
         Some((w.worker, "build-1".into()))
     );
     // A newer attempt fails too: the old one's reason is not its reason.
-    w.play(jobs[3], NOON + 20, NOON + 30, 20);
+    w.play(jobs[3], NOON + 20, NOON + 30, 21);
     let newer = w.attempt(jobs[3], NOON + 20, Some(NOON + 30));
     assert_eq!(read(&w, tenant)[1].1, None);
     let expire = |w: &World, attempt: AttemptId| {

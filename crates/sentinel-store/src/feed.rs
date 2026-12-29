@@ -805,6 +805,7 @@ mod tests {
             JobState::Finalizing,
             JobState::Terminal(Outcome::Passed),
             JobState::Terminal(Outcome::Skipped),
+            JobState::Terminal(Outcome::AllowedFailure),
             JobState::Terminal(Outcome::Canceled),
             JobState::Terminal(Outcome::TimedOut),
             JobState::Terminal(Outcome::Failed),

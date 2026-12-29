@@ -2,7 +2,7 @@ import type { RunState, RunSummary } from "@/api/types.ts";
 import type { RunsFilter } from "@/lib/routes.ts";
 import { refName } from "../../lib/format.ts";
 
-const STATES: RunState[] = ["pending", "active", "passed", "failed", "infra_failed", "timed_out", "canceled", "skipped"];
+const STATES: RunState[] = ["pending", "active", "passed", "allowed_failure", "failed", "infra_failed", "timed_out", "canceled", "skipped"];
 const REPOSITORY = /^[A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,128}$/;
 /** The controller's own mark for a place in the list, which it judges itself. */
 const CURSOR = /^[\w.-]{1,200}$/;

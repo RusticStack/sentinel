@@ -135,6 +135,8 @@ impl Conclusion {
         use sentinel_core::Outcome;
         match outcome {
             Outcome::Passed => Self::Success,
+            // GitHub accepts it for a required check, and does not show it as passed.
+            Outcome::AllowedFailure => Self::Neutral,
             Outcome::Failed | Outcome::InfraFailed => Self::Failure,
             Outcome::TimedOut => Self::TimedOut,
             Outcome::Canceled => Self::Cancelled,
@@ -259,6 +261,14 @@ fn job_content(
             let (title, why) = match (outcome, class) {
                 (O::Passed, _) => ("Passed", "passed".to_owned()),
                 (O::Skipped, _) => ("Skipped", "a dependency did not pass".to_owned()),
+                (O::AllowedFailure, "-") => (
+                    "Passed, with allowed failures",
+                    "a step failed that is allowed to fail".to_owned(),
+                ),
+                (O::AllowedFailure, class) => (
+                    "Failed, and allowed to",
+                    format!("failed ({class}), which the pipeline allows"),
+                ),
                 (O::Canceled, _) => ("Cancelled", "cancellation was requested".to_owned()),
                 (O::TimedOut, "queue_timeout") => {
                     ("Timed out", "waited too long for a worker".to_owned())
@@ -345,6 +355,7 @@ fn aggregate_content(
 ) -> Result<(Status, Option<Conclusion>, &'static str, String)> {
     use sentinel_core::{JobState, Outcome as O};
     let (mut total, mut passed, mut failed, mut skipped, mut cancelled) = (0usize, 0, 0, 0, 0);
+    let mut allowed = 0usize;
     let mut again = false;
     let state = sentinel_core::aggregate(states.map(|(state, lost)| {
         total += 1;
@@ -354,6 +365,7 @@ fn aggregate_content(
                 O::Passed => passed += 1,
                 O::Failed | O::InfraFailed => failed += 1,
                 O::Skipped => skipped += 1,
+                O::AllowedFailure => allowed += 1,
                 O::Canceled => cancelled += 1,
                 O::TimedOut => {}
             }
@@ -363,9 +375,12 @@ fn aggregate_content(
     if total == 0 {
         return Err(Error::Corrupt("run has no jobs"));
     }
-    let summary = format!(
+    let mut summary = format!(
         "{passed}/{total} jobs passed · {failed} failed · {skipped} skipped · {cancelled} cancelled",
     );
+    if allowed > 0 {
+        summary.push_str(&format!(" · {allowed} with allowed failures"));
+    }
     Ok(match state {
         sentinel_core::RunState::Pending if again => {
             (Status::InProgress, None, RUNNING_AGAIN, summary)
@@ -381,6 +396,7 @@ fn aggregate_content(
             let title = match outcome {
                 O::Passed => "Passed",
                 O::Skipped => "Skipped",
+                O::AllowedFailure => "Passed, with allowed failures",
                 O::Canceled => "Cancelled",
                 O::TimedOut => "Timed out",
                 O::Failed => "Failed",

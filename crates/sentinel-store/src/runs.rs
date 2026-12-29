@@ -39,7 +39,7 @@ pub fn create_run(
     let mut mark_index = tx.prepare_cached(
         "UPDATE jobs SET spec_index = ?1, cpu_millis = ?3, memory_bytes = ?4, timeout_ms = ?5,
                 disk_bytes = ?6, arch = ?7, labels = ?8, concurrency_group = ?9,
-                runtime = ?10, locks = ?11, repeatable = ?12
+                runtime = ?10, locks = ?11, repeatable = ?12, may_fail = ?13
          WHERE id = ?2",
     )?;
     let mut insert_lock = tx.prepare_cached(
@@ -73,6 +73,7 @@ pub fn create_run(
             dispatch::job_runtime(&job.spec.runs_on),
             job.spec.locks.len() as i64,
             job.spec.repeatable,
+            job.spec.may_fail,
         ])?;
         // The resources outlive this transaction only as rows: the placement statement and the bound
         // sweep read them, never the spec.
@@ -472,7 +473,7 @@ pub fn rerun_job(
 }
 
 /// Puts every job of a run that failed, timed out or was lost to its worker back to work, and what was skipped because of
-/// them behind them. A job whose cancellation was asked for stays as it is. `Conflict` when that leaves no job.
+/// them behind them. A job whose failure is allowed stays as it is: its run did not fail by it. A job whose cancellation was asked for stays as it is. `Conflict` when that leaves no job.
 pub fn rerun_failed(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -541,6 +542,7 @@ fn rerun(
                 state: row.state,
                 fence: row.fence,
                 cancel_requested: row.cancel_requested,
+                may_fail: row.may_fail,
             };
             let mut next = control.apply(Actor::Controller, Event::Rerun)?;
             if behind {

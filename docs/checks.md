@@ -10,7 +10,7 @@ Runs of a repository added from GitHub report to the commit and the pull request
 | One job | `sentinel / <job>` | From the creation of the run until the job ends |
 | An event that could not run | `sentinel / ci` | When the pipeline wants it, or might have, but nothing ran |
 
-**Protect `sentinel / ci`** in your branch rules. It passes only when the run passed, and it has the same name on every run.
+**Protect `sentinel / ci`** in your branch rules. It passes only when the run passed, or when nothing but [allowed failures](pipeline-schema.md#allowed-failures) kept it from passing, and it has the same name on every run.
 
 A [named pipeline](pipeline-schema.md#named-pipelines) publishes `sentinel / <pipeline>` and `sentinel / <pipeline> / <job>` instead. Each combination of a [matrix](pipeline-schema.md#matrices) is a job with its own check, such as `sentinel / build (17)`.
 
@@ -27,6 +27,7 @@ A run for a merge queue publishes the same names on the commit GitHub made for t
 | Result in Sentinel | On GitHub |
 |---|---|
 | passed | `success` |
+| allowed failure | `neutral`, with what failed in the summary |
 | failed | `failure` |
 | infrastructure failure | `failure`, with the cause in the summary |
 | timed out | `timed_out` |
@@ -35,7 +36,9 @@ A run for a merge queue publishes the same names on the commit GitHub made for t
 
 The check of a job that no worker can run says what is missing, such as "test is waiting: no worker has the label arm64-large". It names no worker, since a check can be public, and when a change of the workers makes the words untrue, the check says once more that the job waits, without a reason, and then nothing until the job starts. Scratch disk that becomes free on a worker is not noticed. The [queue](api.md#workers-and-queue) says more.
 
-The check of the run takes the worst result of its jobs: infrastructure failure, then failed, timed out, cancelled, passed. It is skipped only if every job was.
+GitHub accepts a neutral check where a check is required, so an allowed failure does not hold up a merge.
+
+The check of the run takes the worst result of its jobs: infrastructure failure, then failed, timed out, cancelled, allowed failure, passed. It is skipped only if every job was.
 
 ## Details link contract
 

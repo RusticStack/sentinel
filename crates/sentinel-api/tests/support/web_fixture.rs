@@ -341,6 +341,7 @@ fn step(index: u32, id: &str, outcome: StepOutcome, ms: u64) -> StepRecord {
         index,
         id: id.into(),
         outcome,
+        allowed: false,
         duration_ns: Some(ms * 1_000_000),
     }
 }

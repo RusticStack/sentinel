@@ -741,7 +741,7 @@ pub fn jobs_text(run: &Value) -> String {
 }
 
 fn passed(run: &Value) -> bool {
-    matches!(text(run, "state"), "passed" | "skipped")
+    matches!(text(run, "state"), "passed" | "skipped" | "allowed_failure")
 }
 
 #[cfg(test)]
