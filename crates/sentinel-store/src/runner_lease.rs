@@ -130,7 +130,8 @@ pub fn place(
             }
             let tenant =
                 TenantId::from_bytes(row.get(0)?).map_err(|_| Error::Corrupt("tenant_id"))?;
-            if let Some(share) = dispatch::share_of(row.get(3)?, row.get(4)?, row.get(5)?) {
+            let share = dispatch::share_of(row.get(3)?, row.get(4)?, row.get(5)?);
+            if let Some(share) = share {
                 let room = dispatch::room_in_share(tx, worker, tenant, size, free, share)?;
                 if cpu > room.cpu_millis || reserved > room.memory_bytes {
                     continue;
@@ -143,6 +144,14 @@ pub fn place(
             }
             let repo = RepoId::from_bytes(row.get(1)?).map_err(|_| Error::Corrupt("repo_id"))?;
             if skip.contains(&repo) {
+                continue;
+            }
+            let need = Capacity {
+                cpu_millis: cpu,
+                memory_bytes: reserved,
+                disk_bytes: 0,
+            };
+            if !dispatch::admits_runner(tx, worker, share, (tenant, repo), need, now)? {
                 continue;
             }
             let placed = Placed {

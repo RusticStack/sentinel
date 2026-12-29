@@ -36,7 +36,7 @@ The organization then sees machines of exactly that size. Its jobs are placed wi
 
 ## What one repository may hold
 
-The jobs of one repository together hold at most 67 % of a machine's cores and memory, so that whoever comes next finds a place. On a machine with 12 cores and 40 GiB that is 8 cores and 26.8 GiB. In a shared pool without shares the same holds for each organization together; within a share, the percentage is of the share.
+The jobs and [GitHub runners](runner-mode.md) of one repository together hold at most 67 % of a machine's cores and memory, so that whoever comes next finds a place. On a machine with 12 cores and 40 GiB that is 8 cores and 26.8 GiB. In a shared pool without shares the same holds for each organization together; within a share, the percentage is of the share.
 
 It holds **also while nobody else waits**: a job that runs is not stopped for one that comes a minute later. The price is that a third of the machine stays idle, and a large run takes longer, whenever only one repository has work. If you would rather have that third, set 100, which is no bound:
 

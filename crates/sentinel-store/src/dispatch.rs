@@ -27,6 +27,7 @@ pub use capacity::{
     approved_by_worker, encode_labels, free_capacity, held_by_tenant, held_by_worker, job_runtime,
     labels_subset, report_capacity, report_profile, reserved_on_host, scope_host,
 };
+pub(crate) use bound::admits_runner;
 pub(crate) use capacity::{room_in_share, share_of};
 pub use context::{
     HandoffSource, JobContext, attempt_log_scope, attempt_scope, cache_scope, handoff_source,

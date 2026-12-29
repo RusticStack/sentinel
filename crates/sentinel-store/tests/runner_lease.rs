@@ -60,6 +60,7 @@ fn fixture() -> Fixture {
     )
     .unwrap();
     tenancy::grant_pool(&tx, Authority::HostLocal, pool, tenant, NOW).unwrap();
+    tenancy::bound_pool(&tx, Authority::HostLocal, pool, 100).unwrap();
     tx.execute(
         "UPDATE tenants SET runner_mode = 1 WHERE id = ?1",
         [tenant.as_bytes()],
@@ -301,6 +302,60 @@ fn a_runner_in_a_microvm_holds_what_its_vm_takes_and_an_older_worker_is_counted_
     let older = worker(&f, 4_000, class, &[CLASS]);
     assert_eq!(place(&f, older).unwrap().memory_bytes, class);
     assert_eq!(free(older), 0);
+}
+
+#[test]
+fn the_runners_of_a_repository_leave_room_for_whoever_comes_next() {
+    let f = fixture();
+    let bound = |percent| {
+        write(&f, |tx| {
+            tenancy::bound_pool(tx, Authority::HostLocal, f.pool, percent)
+        });
+    };
+    bound(67);
+    let w = worker(&f, 12_000, 64 << 30, &[CLASS]);
+    for id in 1..=3 {
+        queued(&f, id);
+    }
+    assert!(place(&f, w).is_some());
+    assert!(place(&f, w).is_some());
+    assert!(place(&f, w).is_none(), "8 of its 8 cores");
+    bound(100);
+    assert!(place(&f, w).is_some());
+    let small = worker(&f, 4_000, 8 << 30, &[CLASS]);
+    bound(67);
+    queued(&f, 4);
+    assert!(place(&f, small).is_some(), "it holds nothing there");
+}
+
+#[test]
+fn a_repository_that_runs_only_at_github_counts_as_one_that_needs_a_place() {
+    let f = fixture();
+    let owned = PoolId::new();
+    let busy = RepoId::new();
+    write(&f, |tx| {
+        let host = Authority::HostLocal;
+        tenancy::create_pool(tx, host, owned, "own", PoolKind::Dedicated(f.tenant), NOW)?;
+        sentinel_store::jobs::insert_repo(tx, f.tenant, busy, "busy", NOW)
+    });
+    let f = Fixture { pool: owned, ..f };
+    let w = worker(&f, 12_000, 64 << 30, &[CLASS]);
+    for id in 2..=4 {
+        job(&f, busy, id, JobState::Queued, None);
+    }
+    assert!(place(&f, w).is_some());
+    assert!(place(&f, w).is_some());
+    let alone = write(&f, |tx| runner_lease::place(tx, w, &[], NOW));
+    assert!(alone.is_some(), "no other repository had work");
+    job(&f, f.repo, 1, JobState::Queued, None);
+    let second = worker(&f, 12_000, 64 << 30, &[CLASS]);
+    for id in 5..=7 {
+        job(&f, busy, id, JobState::Queued, None);
+    }
+    let held = (0..4)
+        .filter_map(|_| write(&f, |tx| runner_lease::place(tx, second, &[], NOW)))
+        .collect::<Vec<_>>();
+    assert_eq!(held.iter().filter(|p| p.repo == busy).count(), 2);
 }
 
 #[test]

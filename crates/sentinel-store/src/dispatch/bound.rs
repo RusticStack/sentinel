@@ -1,12 +1,13 @@
-//! What the jobs of one repository may hold together of a worker, so that whoever comes next finds a place.
+//! What the jobs and GitHub runners of one repository may hold together of a worker, so that whoever comes next finds a
+//! place.
 //!
 //! It holds while nobody waits, too: who comes in a minute is not known, and a running job is not stopped for them. A job
 //! that is larger than the bound runs when its repository holds nothing on the machine.
 
 use rusqlite::{Connection, params};
-use sentinel_core::{TenantId, UnixMillis, WorkerId};
+use sentinel_core::{RepoId, TenantId, UnixMillis, WorkerId};
 
-use super::capacity::{Capacity, WorkerFacts, held_by_tenant};
+use super::capacity::{Capacity, WorkerFacts, held_by_tenant, worker_facts};
 use crate::Result;
 
 /// How long after its last run a repository counts as one that needs a place. Where there is no other, the bound would
@@ -91,13 +92,42 @@ pub(super) const HELD_BY_REPO_SQL: &str = "WITH machine(id) AS (
                   OR (me.host_id IS NULL AND h.id = me.id))
          WHERE me.id = ?1)
      SELECT (SELECT hold_percent FROM repos WHERE id = ?3),
-            COALESCE(SUM(a.cpu_millis), 0), COALESCE(SUM(a.memory_bytes), 0)
-     FROM machine m CROSS JOIN attempts a INDEXED BY attempts_held_by_repo
-          ON a.tenant_id = ?2 AND a.repo_id = ?3 AND a.worker_id = m.id AND a.released_ms IS NULL";
+            COALESCE(SUM(cpu), 0), COALESCE(SUM(memory), 0) FROM (
+         SELECT a.cpu_millis AS cpu, a.memory_bytes AS memory
+         FROM machine m CROSS JOIN attempts a INDEXED BY attempts_held_by_repo
+              ON a.tenant_id = ?2 AND a.repo_id = ?3 AND a.worker_id = m.id AND a.released_ms IS NULL
+         UNION ALL
+         SELECT r.cpu_millis, r.memory_bytes
+         FROM machine m CROSS JOIN runner_leases r INDEXED BY runner_leases_held
+              ON r.worker_id = m.id AND r.released_ms IS NULL
+         WHERE r.tenant_id = ?2 AND r.repo_id = ?3)";
 
+/// GitHub numbers its jobs in the order it makes them, so a repository's last is its newest.
 pub(super) const OTHERS_LATELY_SQL: &str = "SELECT EXISTS(
-         SELECT 1 FROM repos r WHERE r.tenant_id = ?1 AND r.id <> ?2 AND EXISTS(
-             SELECT 1 FROM runs x WHERE x.tenant_id = ?1 AND x.repo_id = r.id AND x.created_ms >= ?3))";
+         SELECT 1 FROM repos r WHERE r.tenant_id = ?1 AND r.id <> ?2 AND (EXISTS(
+             SELECT 1 FROM runs x WHERE x.tenant_id = ?1 AND x.repo_id = r.id AND x.created_ms >= ?3)
+           OR (SELECT q.queued_ms FROM runner_jobs q WHERE q.tenant_id = ?1 AND q.repo_id = r.id
+               ORDER BY q.job_id DESC LIMIT 1) >= ?3))";
+
+/// Whether the bounds let a GitHub runner start on the worker, or in the organization's share of it.
+pub(crate) fn admits_runner(
+    conn: &Connection,
+    worker: WorkerId,
+    share: Option<Capacity>,
+    (tenant, repo): (TenantId, RepoId),
+    need: Capacity,
+    now: UnixMillis,
+) -> Result<bool> {
+    let Some((_, facts)) = worker_facts(conn, worker)? else {
+        return Ok(false);
+    };
+    let size = facts.size().within(share);
+    let mut bounds = Bounds::new(worker, &facts, size, share.is_some(), now);
+    Ok(bounds
+        .repository(conn, tenant, repo.as_bytes())?
+        .admits(need)
+        && bounds.organization(conn, tenant)?.admits(need))
+}
 
 impl<'a> Bounds<'a> {
     pub(super) fn new(
