@@ -4268,6 +4268,7 @@ mod bookkeeping_tests {
             trust: Trust::Protected,
             reuse_fresh: false,
             storage: Default::default(),
+            usual: None,
         }
     }
 

@@ -542,11 +542,22 @@ jobs:
             .read(|c| dispatch::job_context(c, WorkerId::new(), attempt)),
         Err(Error::NotFound)
     ));
+    f.store
+        .writer()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE jobs SET usual_ms = 170000 WHERE id = ?1",
+                [build.as_bytes()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let context = f
         .store
         .read(|c| dispatch::job_context(c, w, attempt))
         .unwrap();
     assert_eq!((context.job, context.job_name.as_str()), (build, "build"));
+    assert_eq!(context.usual_ms, Some(170_000));
     assert_eq!(context.repo_name, "app");
     assert_eq!(context.sha, SHA);
     assert!(context.needs.is_empty() && !context.cancelled);

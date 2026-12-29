@@ -15,8 +15,8 @@ use sentinel_protocol::{
     },
     logs::{Frame, Stream},
     negotiate::{
-        CACHE_CREDIT, Hello, MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES, MAX_PREFETCH_REFERENCE_BYTES,
-        Negotiated, Profile,
+        CACHE_CREDIT, FETCH_CREDIT, Hello, MAX_CANCEL_PUSH, MAX_PREFETCH_IMAGES,
+        MAX_PREFETCH_REFERENCE_BYTES, Negotiated, Profile,
     },
     summary::MAX_SUMMARY_BYTES,
 };
@@ -153,6 +153,7 @@ pub fn connect(
                 handoffs: Router::default(),
                 artifacts: Mutex::default(),
                 copies: negotiated.protocol >= CACHE_CREDIT,
+                credits: negotiated.protocol >= FETCH_CREDIT,
             }),
             transport: None,
             load_source: None,
@@ -191,7 +192,8 @@ pub fn connect(
         | ServerMessage::SecretChunk { .. }
         | ServerMessage::Handoff { .. }
         | ServerMessage::Cancel { .. }
-        | ServerMessage::ContextOutputs { .. } => Err(Error::Protocol("message before welcome")),
+        | ServerMessage::ContextOutputs { .. }
+        | ServerMessage::ContextUsual { .. } => Err(Error::Protocol("message before welcome")),
     }
 }
 
@@ -969,6 +971,14 @@ fn handle_bulk_message(
                 .ok_or(Error::Protocol("outputs without context"))?;
             append_outputs(&mut context.outputs, outputs)?;
         }
+        ServerMessage::ContextUsual { attempt, ms } => {
+            let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
+            let context = state
+                .contexts
+                .get_mut(&attempt)
+                .ok_or(Error::Protocol("usual time without context"))?;
+            context.usual = Some(Duration::from_millis(ms));
+        }
         ServerMessage::Handoff { attempt, part } => {
             let attempt = AttemptId::from_bytes(attempt).map_err(|_| Error::Protocol("id"))?;
             remote.handoffs.route(attempt, part);
@@ -1436,6 +1446,7 @@ mod tests {
             handoffs: Router::default(),
             artifacts: Mutex::default(),
             copies: true,
+            credits: true,
         };
         let attempt = AttemptId::new();
         let executor = Awaiting {

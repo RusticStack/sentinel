@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import type { Me } from "@/api/types";
-import { HelpLink, SignedOut } from "@/components/page/signed-out";
+import { HelpLink } from "@/components/page/help-link";
+import { SignedOut } from "@/components/page/signed-out";
 import { VerifyEmail } from "@/features/onboarding/verify-email";
 import { read } from "@/server/controller";
 

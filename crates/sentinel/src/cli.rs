@@ -505,6 +505,9 @@ pub struct BackupArgs {
 #[derive(Subcommand)]
 pub enum BackupCommand {
     /// Back up now; a running controller also does it on its own schedule
+    ///
+    /// In the directory of a running controller the newest 3 made by hand stay, beside those of the schedule. In any other
+    /// nothing is deleted.
     Create {
         /// Directory to hold the backups (outside the data directory)
         #[arg(long, value_name = "DIR")]
