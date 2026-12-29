@@ -100,6 +100,18 @@ A cache is stored after the job has its verdict. A job that `needs` that one on 
 
 A job gives back its cores with the verdict, and its memory and disk when its caches are stored and its workspace is gone. A microVM that hands its caches over uses only the processor time that running jobs leave; storing them can take up to one core for each job that is being put away. A cache has 3 minutes plus one second for every 20 MB, and everything a job leaves has 30 minutes, the small caches first. One that takes longer is not stored, and for 6 hours the worker does not try it again; `sentinel cache show` then has `too_slow` for it. A faster disk helps, or a smaller cache.
 
+The run's page and `sentinel cache show` say why a cache was not stored:
+
+| Not stored | |
+|---|---|
+| `too_slow` | See above |
+| `too_large`, `too_many_files` | More than one cache may have, or more than fits on the job's disk |
+| `no_space` | The worker's disk is full |
+| `unreadable`, `not_copied` | A file could not be read in the microVM, or not be made on the worker. Such a cache is left out whole, because half of one would pass for a whole one |
+| `vm_lost` | The microVM stopped answering while it was copied |
+| `behind_another` | A cache of the same job that is copied before it failed; that one has the reason |
+| `failed` | Something else; the line `cache_published` in the worker's log has more, as it has for all of these |
+
 If the worker stops while it stores a cache, that cache is not kept and the verdict stands. The same goes for a microVM job that leaves a process which cannot be ended: the job's page then says that its caches are not stored.
 
 A cache marked **costly** took longer to restore than it saved. That happens with many small files that install quickly: a `node_modules` beside an npm cache is often not worth it. Keep only the download cache then.

@@ -448,7 +448,7 @@ export interface CacheUse {
   name: string;
   outcome: string;
   bytes?: number | null;
-  /** What storing it afterwards came to: "sealed", "unchanged", "too_slow" and others. */
+  /** What storing it afterwards came to: "sealed", "unchanged", "too_slow" and others (docs/cache.md). */
   publish?: string | null;
   [field: string]: unknown;
 }

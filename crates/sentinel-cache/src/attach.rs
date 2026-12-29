@@ -107,7 +107,8 @@ pub enum Committed {
         reused_bytes: u64,
     },
     Skipped(SkipReason),
-    Failed,
+    /// Why, in one word of ours for the job's record.
+    Failed(&'static str),
 }
 
 impl Attached {

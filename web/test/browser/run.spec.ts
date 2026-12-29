@@ -633,6 +633,15 @@ test("a cache that was too large to store says what comes of it", async ({ page,
   await expect(section.getByText("Not stored")).toHaveCount(1);
 });
 
+test("a cache that did not come out of its microVM says what kept it", async ({ page, fake }) => {
+  const caches = [{ name: "gradle", outcome: "absent", bytes: 0, publish: "unreadable" }, { name: "cargo", outcome: "hit", bytes: 5, publish: "unchanged" }];
+  await fake("caches", { attempt: FAILED_ATTEMPT, caches });
+  await page.goto(summary(FAILED));
+  const section = page.getByRole("region", { name: "Caches" });
+  await expect(section.getByRole("listitem").filter({ hasText: "gradle" })).toContainText("Not stored: the microVM could not read all of it. The next job starts without it.");
+  await expect(section.getByText("Not stored")).toHaveCount(1);
+});
+
 test("an outage is said and mends itself", async ({ page, fake }) => {
   await page.goto(summary(LIVE));
   await expect(page.getByRole("heading", { name: "Caches" })).toBeVisible();

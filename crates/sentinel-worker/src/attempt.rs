@@ -48,7 +48,7 @@ use crate::{
     outputs::Unread,
     podman::{self, Container, DEFAULT_PIDS_LIMIT, Limits},
     recovery,
-    sandbox::{Caches, Sandbox},
+    sandbox::{Caches, NotCopied, Sandbox},
     seals::Seals,
     services::{Services, State},
     sources::Checkout,
@@ -2611,34 +2611,36 @@ fn bring_caches(
     let brought = sandbox.bring_caches(workspace, &wanted, away.cancel, away.until);
     // The copy was all it was up for. A failure is reported when the sandbox is removed.
     let _ = sandbox.halt();
-    let late = Instant::now() >= away.until;
-    leave_behind(
-        job,
-        order.get(brought..).unwrap_or_default(),
-        late,
-        cache_root,
-        away.report,
-    );
-    brought == wanted.len()
+    if let Some(why) = brought.stopped {
+        let left = order.get(brought.whole..).unwrap_or_default();
+        leave_behind(job, left, why, cache_root, away.report);
+    }
+    brought.whole == wanted.len()
 }
 
-/// Notes of `left` that they were not copied out of the microVM. Of those that the time was too short for, only the
-/// first was being copied; the others may well fit next time, when that one is left out.
-fn leave_behind(job: &mut Job, left: &[usize], late: bool, cache_root: &Path, report: &dyn Report) {
+/// Notes of `left` that they were not copied out of the microVM. Only the first was being copied: when the time was too
+/// short for it, the others may well fit next time, when that one is left out.
+fn leave_behind(
+    job: &mut Job,
+    left: &[usize],
+    stopped: NotCopied,
+    cache_root: &Path,
+    report: &dyn Report,
+) {
     for (at, index) in left.iter().enumerate() {
         let attached = &mut job.caches[*index];
-        if late && at == 0 {
+        let why = if at == 0 { stopped } else { NotCopied::Behind };
+        if why == NotCopied::Late {
             sentinel_cache::publish::note_too_slow(&attached.entry_dir(cache_root));
             too_slow(job.attempt, attached, report);
             continue;
         }
-        attached.stats.committed = Some(sentinel_cache::Committed::Failed);
+        attached.stats.committed = Some(sentinel_cache::Committed::Failed(why.as_str()));
         report.cache_note(
             job.attempt,
             CacheNote {
                 name: attached.name.clone(),
-                // Without the error, which can quote the guest and passes no redaction here.
-                outcome: CacheOutcome::Failed("not copied out of the microVM".into()),
+                outcome: CacheOutcome::Failed(why.to_string()),
             },
         );
     }
@@ -2659,7 +2661,7 @@ fn cache_record(attached: &sentinel_cache::attach::Attached, costly_hit: bool) -
         Some(sentinel_cache::Committed::Skipped(why)) => {
             (None, None, None, Some(why.as_str().to_owned()))
         }
-        Some(sentinel_cache::Committed::Failed) => (None, None, None, Some("failed".to_owned())),
+        Some(sentinel_cache::Committed::Failed(why)) => (None, None, None, Some(why.to_owned())),
         None => (None, None, None, None),
     };
     CacheRecord {
@@ -2782,7 +2784,7 @@ fn publish_caches(
                 continue;
             }
             Err(e) => {
-                attached.stats.committed = Some(sentinel_cache::Committed::Failed);
+                attached.stats.committed = Some(sentinel_cache::Committed::Failed(e.as_str()));
                 CacheOutcome::Failed(e.to_string())
             }
         };
@@ -3784,7 +3786,7 @@ mod tests {
         assert!(sealed.is_empty());
         assert!(matches!(
             job.caches[0].stats.committed,
-            Some(sentinel_cache::Committed::Failed)
+            Some(sentinel_cache::Committed::Failed(_))
         ));
         assert!(matches!(
             notes.cache_notes.lock().unwrap().as_slice(),
@@ -3856,10 +3858,10 @@ mod tests {
         assert_eq!(smallest_first(&job, &Verdict::Passed), [2, 1, 0]);
 
         let notes = Notes::default();
-        leave_behind(&mut job, &[1, 0], true, temp.path(), &notes);
+        leave_behind(&mut job, &[1, 0], NotCopied::Late, temp.path(), &notes);
         let publish = |at: usize| cache_record(&job.caches[at], false).publish;
         assert_eq!(publish(1).as_deref(), Some("too_slow"));
-        assert_eq!(publish(0).as_deref(), Some("failed"));
+        assert_eq!(publish(0).as_deref(), Some("behind_another"));
         assert_eq!(publish(2), None);
         let paused =
             |at: usize| sentinel_cache::publish::too_slow(&job.caches[at].entry_dir(temp.path()));
