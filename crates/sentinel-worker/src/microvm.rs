@@ -49,7 +49,7 @@ use sentinel_protocol::{
 
 use crate::{
     Error, Result,
-    outputs::{Unread, Violation},
+    outputs::{Contents, Unread, Violation},
     podman::{Exit, Limits, Mount, Network, Store, Terminated, WORKSPACE_MOUNT},
     process,
 };
@@ -1042,13 +1042,7 @@ impl Client {
     /// The bytes of the file `name` in the guest's `guest_root`, at most `max` of them, without a file of the host
     /// in between; empty when the guest has no such file. The stream may be as long as `budget`, so that a file far
     /// past `max` is read off and the connection stays usable.
-    fn get_file(
-        &self,
-        guest_root: &str,
-        name: &str,
-        max: usize,
-        budget: u64,
-    ) -> Result<std::result::Result<Vec<u8>, Violation>> {
+    fn get_file(&self, guest_root: &str, name: &str, max: usize, budget: u64) -> Result<Contents> {
         self.get(guest_root, vec![name.to_owned()], |stream| {
             let mut capped = Capped::new(stream, budget);
             let file = archive::read_file(&mut capped, max);
@@ -1090,7 +1084,7 @@ impl Client {
     }
 }
 
-fn contents(file: archive::Single) -> std::result::Result<Vec<u8>, Violation> {
+fn contents(file: archive::Single) -> Contents {
     match file {
         archive::Single::Missing => Ok(Vec::new()),
         archive::Single::File(bytes) => Ok(bytes),
@@ -2106,7 +2100,7 @@ impl Vm {
         mount: &str,
         names: Vec<String>,
         max: usize,
-    ) -> Result<Vec<(String, std::result::Result<Vec<u8>, Violation>)>> {
+    ) -> Result<Vec<(String, Contents)>> {
         let count = names.len();
         self.client.get(&guest_path(mount), names, |stream| {
             let mut capped = Capped::new(stream, self.stream_budget);

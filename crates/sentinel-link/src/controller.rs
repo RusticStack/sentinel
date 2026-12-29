@@ -3447,11 +3447,7 @@ impl SessionHandler for Inner {
 }
 
 /// What a job may publish under `name`: an artifact it declares, or the summaries its steps wrote.
-fn declaration(
-    spec: &[u8],
-    index: u32,
-    name: &str,
-) -> Option<sentinel_pipeline::schema::Artifact> {
+fn declaration(spec: &[u8], index: u32, name: &str) -> Option<sentinel_pipeline::schema::Artifact> {
     if name == sentinel_protocol::step_summary::ARTIFACT {
         return Some(sentinel_pipeline::schema::Artifact::step_summaries());
     }

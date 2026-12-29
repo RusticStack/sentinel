@@ -399,12 +399,51 @@ fn a_step_of_an_image_with_its_own_user_writes_its_outputs() {
     steps:
       - {id: write, run: 'test "$(id -u)" = 1000 && echo version=2 > "$SENTINEL_OUTPUT"', outputs: [version]}
       - {id: read, run: 'test "$SENTINEL_OUTPUT_VERSION" = 2 && echo channel=3 > "$SENTINEL_OUTPUT"', outputs: [channel]}
+      - {id: tell, run: 'echo mine > "$SENTINEL_SUMMARY"'}
 "#,
         ),
         &digest,
         Some(Images::with_download(|_, _, _, _, _| Ok(true))),
     );
     assert_eq!(ran.verdict, Verdict::Passed, "{:?}", ran.summary);
+    let stored = ran.sink.stored.lock().unwrap();
+    assert_eq!(stored[".summary"]["002-tell.md"], b"mine\n");
+}
+
+/// Every step has a file of its own, needs no declaration for it, and is read whatever it ended as.
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn what_steps_write_about_themselves_is_published_and_a_planted_link_is_not_followed() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        r##"    finalize: {run: 'test -z "${SENTINEL_SUMMARY+x}"'}
+    steps:
+      - {id: test, run: 'echo "# 3 passed" >> "$SENTINEL_SUMMARY"'}
+      - {id: quiet, run: 'true'}
+      - {id: link, run: 'ln -s /etc/hostname "$SENTINEL_SUMMARY"'}
+      - {id: pipe, run: 'mkfifo "$SENTINEL_SUMMARY"'}
+      - {id: huge, run: 'yes | head -c 9000000 > "$SENTINEL_SUMMARY"'}
+      - {id: fails, run: 'echo broken > "$SENTINEL_SUMMARY"; exit 3'}
+      - {id: never, run: 'echo no > "$SENTINEL_SUMMARY"'}
+"##,
+    );
+    let (class, why) = ran.failure();
+    assert_eq!(class, FailureClass::CommandFailed, "{why}");
+    let finalizer = ran.summary.finalizer.as_ref().unwrap();
+    assert_eq!(finalizer.outcome, StepOutcome::Passed, "{finalizer:?}");
+    let stored = ran.sink.stored.lock().unwrap();
+    let texts: BTreeMap<&str, String> = stored[".summary"]
+        .iter()
+        .map(|(name, text)| (name.as_str(), String::from_utf8_lossy(text).into_owned()))
+        .collect();
+    assert_eq!(texts["000-test.md"], "# 3 passed\n");
+    assert_eq!(texts["005-fails.md"], "broken\n");
+    assert!(texts["002-link.md"].starts_with("*This summary is not a file"));
+    assert!(texts["003-pipe.md"].starts_with("*This summary is not a file"));
+    assert!(texts["004-huge.md"].starts_with("*This summary is larger"));
+    assert_eq!(texts.len(), 5, "{texts:?}");
 }
 
 /// A step that ran out of time is when a report matters most: what it wrote is published, not the checkout's copy.

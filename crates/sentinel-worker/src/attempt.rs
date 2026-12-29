@@ -1183,14 +1183,16 @@ fn prepare(
         Ok(Some((sandbox, outputs, summaries)))
     })();
     match outcome {
-        Ok(Some((sandbox, outputs, summaries))) => Ok(Prepared::Executed(Box::new(PreparedExecution {
-            workspace,
-            sandbox,
-            secret_directory,
-            outputs,
-            summaries,
-            checkout,
-        }))),
+        Ok(Some((sandbox, outputs, summaries))) => {
+            Ok(Prepared::Executed(Box::new(PreparedExecution {
+                workspace,
+                sandbox,
+                secret_directory,
+                outputs,
+                summaries,
+                checkout,
+            })))
+        }
         Ok(None) => match served {
             Some(record) => Ok(Prepared::Served { workspace, record }),
             None => {

@@ -18,6 +18,7 @@ import { jobHref } from "@/lib/routes";
 import { lookOf } from "@/lib/states";
 import { ending } from "./error-panel";
 import { FailureContext } from "./failure-context";
+import { JobSummaries } from "./job-summaries";
 import { PaneHead } from "./pane-head";
 import { Rail } from "./rail";
 import { Section } from "./section";
@@ -79,6 +80,7 @@ export default function RunSummary({ run, finished, pipeline: planned, details: 
             {planned.ok ? null : <p className="px-(--gutter) py-2 text-xs text-muted-foreground">What each job needs could not be read. {planned.error.message}</p>}
           </div>
         </Section>
+        {details?.summaries.ok && details.summaries.value.jobs.length ? <JobSummaries run={run.id} jobs={details.summaries.value.jobs} /> : null}
         <Rail run={run} details={details} failed={answer && !answer.ok ? answer.error : null} finished={finished} onRetry={onReread} onOpen={setArtifact} />
       </div>
       <Suspense fallback={null}>{artifact ? <ArtifactDialog run={run.id} artifact={artifact} onClose={() => setArtifact(null)} /> : null}</Suspense>

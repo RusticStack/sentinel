@@ -1359,6 +1359,41 @@ fn artifact_publication_commits_and_refusals_are_terminal() {
             .any(|r| r.name == "cov" && r.state == sentinel_store::artifacts::State::Absent)
     );
 
+    // What the steps wrote about themselves needs no declaration, and is no artifact of the run's list.
+    use sentinel_protocol::step_summary;
+    let text = b"## 3 passed";
+    let entry = step_summary::entry(0, "test");
+    let name = step_summary::ARTIFACT;
+    reporter.artifact_begin(offer.attempt, name).unwrap();
+    offer_files(&reporter, offer.attempt, name, &[(&entry, 11, text)]);
+    reporter
+        .artifact_file(offer.attempt, &entry, 11, 0o644)
+        .unwrap();
+    reporter.artifact_data(offer.attempt, 0, text).unwrap();
+    reporter.artifact_end(offer.attempt, name).unwrap();
+    eventually("stored summaries", || {
+        recorder
+            .artifact_verdicts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|v| v.1 == name && v.2 == session::ArtifactCode::Stored)
+    });
+    let (listed, reports, summaries) = d
+        .store
+        .read(move |c| {
+            use sentinel_store::artifacts;
+            Ok((
+                artifacts::for_run(c, tenant, run)?.len(),
+                artifacts::captured_for_attempt(c, tenant, offer.attempt, 8)?.len(),
+                artifacts::step_summaries(c, tenant, run, None)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!((listed, reports), (2, 1));
+    assert_eq!(summaries.len(), 1);
+    assert_eq!((summaries[0].bytes, summaries[0].entries), (11, 1));
+
     reporter
         .artifact_begin(offer.attempt, "undeclared")
         .unwrap();

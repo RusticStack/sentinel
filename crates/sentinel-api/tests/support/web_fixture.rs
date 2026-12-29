@@ -1005,6 +1005,25 @@ impl Fixture {
         );
     }
 
+    /// What a step of `beta` wrote about itself.
+    pub fn seed_summary(&self) {
+        use sentinel_protocol::step_summary;
+        publish_artifact(
+            &self.store,
+            &self.objects,
+            self.acme,
+            self.diamond,
+            self.jobs["beta"],
+            self.attempts["beta"].0,
+            step_summary::ARTIFACT,
+            "standard",
+            &[(
+                step_summary::entry(1, "test").as_str(),
+                b"### 41 of 42 passed\n\n| Suite | Failed |\n|---|--:|\n| api | 1 |\n".to_vec(),
+            )],
+        );
+    }
+
     /// Accounts for the step-up and shown-once browser checks (`web/test/ui.mjs`), kept out of `serving` because
     /// they add members to `acme` that other tests count. Both administer `acme` and sign in with `PASSWORD`:
     /// `ivy`'s session is the one the five-wrong-proofs scenario ends, `mia` has an enrolled authenticator.

@@ -47,7 +47,10 @@ enum End {
     /// A link: another one inside it would not be HTML.
     Anchor,
     /// A picture, with where its description starts.
-    Picture { linked: bool, from: usize },
+    Picture {
+        linked: bool,
+        from: usize,
+    },
     Raw,
 }
 
@@ -117,12 +120,12 @@ impl Page {
             Tag::Item => self.tag("<li>", "</li>"),
             Tag::Table(columns) => {
                 self.columns = columns;
-                self.tag("<table>", "</tbody></table>")
+                self.tag("<table>", "</table>")
             }
             Tag::TableHead => {
                 self.in_head = true;
                 self.column = 0;
-                self.tag("<thead><tr>", "</tr></thead><tbody>")
+                self.tag("<thead><tr>", "</tr></thead>")
             }
             Tag::TableRow => {
                 self.in_head = false;
@@ -262,7 +265,7 @@ mod tests {
         assert_eq!(
             page(text),
             "<h4>Coverage</h4><table><thead><tr><th>File</th><th data-align=\"right\">Lines</th></tr></thead>\
-             <tbody><tr><td><code>a.rs</code></td><td data-align=\"right\">91 %</td></tr></tbody></table>\
+             <tr><td><code>a.rs</code></td><td data-align=\"right\">91 %</td></tr></table>\
              <ul><li>☑ done</li></ul><pre><code>make &lt;all&gt;\n</code></pre>\
              <p>see <a href=\"https://ci.example/log?a=1&amp;b=2\" target=\"_blank\" \
              rel=\"nofollow noopener noreferrer\">the log</a></p>"
@@ -279,7 +282,10 @@ mod tests {
             page("a <img src=x onerror=alert(1)> b"),
             "<p>a &lt;img src=x onerror=alert(1)&gt; b</p>"
         );
-        assert_eq!(page("<!-- for a bot\n\nstill -->\n\nx<br>y<!-- z -->"), "<p>x<br>y</p>");
+        assert_eq!(
+            page("<!-- for a bot\n\nstill -->\n\nx<br>y<!-- z -->"),
+            "<p>x<br>y</p>"
+        );
         for target in [
             "javascript:alert(1)",
             "JaVaScRiPt:alert(1)",
@@ -299,16 +305,30 @@ mod tests {
         // A badge: one link, never one inside another.
         let badge = page("[![build](https://x.example/b.svg)](https://x.example/)");
         assert_eq!(badge.matches("<a ").count(), 1);
-        assert_eq!(page("a\u{202e}b\u{0}c\u{1b}[31m"), "<p>ab\u{fffd}c[31m</p>");
+        assert_eq!(page("a\u{202e}b\u{0}c\u{1b}[31m"), "<p>abc[31m</p>");
     }
 
     #[test]
     fn deep_nesting_and_a_cut_page_leave_every_element_closed() {
         let balanced = |html: &str| {
-            for name in ["blockquote", "p", "table", "tbody", "thead", "tr", "td", "em", "li", "a"] {
+            for name in [
+                "blockquote",
+                "p",
+                "table",
+                "thead",
+                "tr",
+                "td",
+                "em",
+                "li",
+                "a",
+            ] {
                 let opened = html.matches(&format!("<{name}>")).count()
                     + html.matches(&format!("<{name} ")).count();
-                assert_eq!(opened, html.matches(&format!("</{name}>")).count(), "{name}");
+                assert_eq!(
+                    opened,
+                    html.matches(&format!("</{name}>")).count(),
+                    "{name}"
+                );
             }
         };
         let deep = page(&format!("{}x", "> ".repeat(500)));
@@ -316,7 +336,10 @@ mod tests {
         assert!(deep.contains('x'));
         balanced(&deep);
         for max in [1, 40, 90, 400] {
-            let cut = html(&"| a | *b* |\n|---|---|\n| [c](https://x.example) | d |\n".repeat(20), max);
+            let cut = html(
+                &"| a | *b* |\n|---|---|\n| [c](https://x.example) | d |\n".repeat(20),
+                max,
+            );
             assert!(cut.ends_with(CUT));
             balanced(&cut);
         }
@@ -327,8 +350,17 @@ mod tests {
         let size = sentinel_protocol::limits::MAX_STEP_SUMMARY_BYTES;
         let fill = |unit: &str| unit.repeat(size / unit.len());
         let half = size / 2;
-        let wide = format!("{}\n{}\n{}", "|a".repeat(half / 4), "|-".repeat(half / 4), "|\n".repeat(half / 2));
-        let references = format!("[a]: https://x.example/{}\n\n{}", "u".repeat(half), "[a] ".repeat(half / 4));
+        let wide = format!(
+            "{}\n{}\n{}",
+            "|a".repeat(half / 4),
+            "|-".repeat(half / 4),
+            "|\n".repeat(half / 2)
+        );
+        let references = format!(
+            "[a]: https://x.example/{}\n\n{}",
+            "u".repeat(half),
+            "[a] ".repeat(half / 4)
+        );
         for text in [
             fill("["),
             fill("![["),
@@ -347,8 +379,17 @@ mod tests {
             let began = Instant::now();
             let out = html(&text, 1 << 20);
             let took = began.elapsed();
-            assert!(out.len() < 2 << 20, "{} bytes from {:?}", out.len(), &text[..8]);
-            assert!(took < Duration::from_secs(10), "{took:?} for {:?}", &text[..8]);
+            assert!(
+                out.len() < 2 << 20,
+                "{} bytes from {:?}",
+                out.len(),
+                &text[..8]
+            );
+            assert!(
+                took < Duration::from_secs(10),
+                "{took:?} for {:?}",
+                &text[..8]
+            );
             println!("{:?}: {took:?}, {} bytes", &text[..8], out.len());
         }
     }

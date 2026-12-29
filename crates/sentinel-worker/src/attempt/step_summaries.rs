@@ -20,7 +20,7 @@ use sentinel_protocol::{
 use super::{Output, create_mounted_dir, output_exchange};
 use crate::{
     Error, Result, artifacts,
-    outputs::{Unread, Violation},
+    outputs::{Contents, Unread, Violation},
     podman::Mount,
     sandbox::Sandbox,
     workspace::outputs_beside,
@@ -28,8 +28,7 @@ use crate::{
 
 const TOO_LARGE: &str =
     "*This summary is larger than the 256 KiB a step may write, so it was not kept.*";
-const TOO_MUCH: &str =
-    "*The summaries of this job are larger than the 512 KiB they may take together, so this one was not kept.*";
+const TOO_MUCH: &str = "*The summaries of this job are larger than the 512 KiB they may take together, so this one was not kept.*";
 const NOT_A_FILE: &str = "*This summary is not a file that can be read, so it was not kept.*";
 const _: () = assert!(MAX_STEP_SUMMARY_BYTES == 256 << 10 && MAX_JOB_SUMMARY_BYTES == 512 << 10);
 
@@ -58,7 +57,7 @@ impl SummaryDirectory {
 /// The directory of an attempt's exchanges, which declared outputs may have made already.
 fn ensure_dir(base: &Path) -> Result<()> {
     match create_mounted_dir(base) {
-        Err(Error::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(Error::Io(ref e)) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         made => made,
     }
 }
@@ -107,9 +106,7 @@ pub(super) fn collect(
     Ok(keep(&ran, left, output))
 }
 
-type Left = std::result::Result<Vec<u8>, Violation>;
-
-fn from_directory(directory: &SummaryDirectory, ran: &[&StepRecord]) -> Result<Vec<Left>> {
+fn from_directory(directory: &SummaryDirectory, ran: &[&StepRecord]) -> Result<Vec<Contents>> {
     ran.iter()
         .map(|record| {
             let name = CString::new(step_summary::file(record.index as usize))
@@ -124,7 +121,7 @@ fn from_directory(directory: &SummaryDirectory, ran: &[&StepRecord]) -> Result<V
 }
 
 /// Masks the texts and holds them to their bounds. One that is not kept says so in its place.
-fn keep(ran: &[&StepRecord], left: Vec<Left>, output: &dyn Output) -> Vec<Written> {
+fn keep(ran: &[&StepRecord], left: Vec<Contents>, output: &dyn Output) -> Vec<Written> {
     let mut total = 0;
     let mut kept = Vec::new();
     for (record, left) in ran.iter().zip(left) {

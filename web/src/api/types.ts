@@ -276,6 +276,22 @@ export interface Artifacts {
   artifacts: Artifact[];
 }
 
+/** What the steps of a run wrote about themselves, as the controller made HTML of it. Its markup is the controller's own. */
+export interface Summaries {
+  tenant: string;
+  untrusted: boolean;
+  jobs: JobSummary[];
+}
+
+export interface JobSummary {
+  job: JobId;
+  name: string;
+  attempt: AttemptId;
+  bytes: number;
+  /** Null when the answer had no room for it. */
+  steps: { index: number; id: string; bytes: number; html: string }[] | null;
+}
+
 export interface ArtifactFile {
   path: string;
   digest: string;

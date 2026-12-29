@@ -1143,6 +1143,31 @@
   },
   {
     "answer": {
+      "jobs": [
+        {
+          "attempt": "att_705ce19d-d8c2-4306-abd7-870e8d685406",
+          "bytes": 62,
+          "job": "job_fab279e9-5c81-4164-898f-b9966d327446",
+          "name": "beta",
+          "steps": [
+            {
+              "bytes": 62,
+              "html": "<h6>41 of 42 passed</h6><table><thead><tr><th>Suite</th><th data-align=\"right\">Failed</th></tr></thead><tbody><tr><td>api</td><td data-align=\"right\">1</td></tr></tbody></table>",
+              "id": "test",
+              "index": 1
+            }
+          ]
+        }
+      ],
+      "tenant": "acme",
+      "untrusted": true
+    },
+    "module": "types",
+    "request": "/runs/{run}/summaries?format=html",
+    "type": "Summaries"
+  },
+  {
+    "answer": {
       "attempt": "att_415fcab7-225f-485c-9607-3bb8d2650d60",
       "detail": "step unit exited 1",
       "guest_image": null,

@@ -121,6 +121,7 @@ func aRun() *controller {
 			{"id":"job_3","name":"build","state":"running","terminal":false,"attempt":"att_3"},
 			{"id":"job_4","name":"ship","state":"skipped","terminal":true,"attempt":null}]}`,
 		run + "/artifacts":                      `{"artifacts":[{"id":"a"}]}`,
+		run + "/summaries":                      `{"jobs":[{"name":"test"}]}`,
 		"/api/v1/attempts/att_1/summary":        `{"present":true,"caches":[]}`,
 		"/api/v1/attempts/att_2/summary":        `{"present":true,"caches":[]}`,
 		"/api/v1/attempts/att_2/steps":          `{"present":true,"steps":[{"id":"unit"}]}`,
@@ -136,6 +137,7 @@ func TestRunBringsEveryPart(t *testing.T) {
 	equal(t, "status", status, 200)
 	equal(t, "cache", header.Get("Cache-Control"), "private, no-store")
 	equal(t, "artifact", dig(t, body, "artifacts", "value", "artifacts", 0, "id"), "a")
+	equal(t, "summary", dig(t, body, "summaries", "value", "jobs", 0, "name"), "test")
 	equal(t, "steps", len(dig(t, body, "steps").([]any)), 1)
 	equal(t, "step", dig(t, body, "steps", 0, "part", "value", "steps", 0, "id"), "unit")
 	equal(t, "failed job", dig(t, body, "steps", 0, "name"), "test")

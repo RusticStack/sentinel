@@ -49,6 +49,7 @@ mod history;
 mod overview;
 mod run;
 mod setup;
+mod summaries;
 mod views;
 mod waiting;
 mod worker_enrollment;

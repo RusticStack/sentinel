@@ -68,6 +68,7 @@ Commands that run at the same time share one sign-in safely: one of them renews 
 | `run dispatch --repo NAME --pipeline FILE --source URL --sha SHA` | Starts a run. `--ref`; `--name` if the file has several pipelines; `--input NAME=VALUE` for each [input](pipeline-schema.md#inputs) |
 | `run list --repo NAME` | Newest first. `--limit N` (20) or `--all` |
 | `status RUN` | The run and its jobs; also `run status` |
+| `run summary RUN` | The [summaries](pipeline-schema.md#summaries) its steps wrote, as Markdown. `--job NAME` for one job |
 | `wait RUN [--timeout DURATION]` | Follows a run to its end; also `run wait`. The [exit status](#exit-codes) says how it ended |
 | `run cancel RUN`, `job cancel JOB`, `job rerun JOB` | |
 | `log show ATTEMPT [--follow] [--step N]` | The log as the job wrote it |

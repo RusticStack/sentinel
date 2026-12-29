@@ -2,8 +2,12 @@ use std::sync::{LazyLock, OnceLock};
 
 use serde_json::{Map, Value, json};
 
+use crate::limits::MAX_JOB_SUMMARY_BYTES;
+
 pub const PROTOCOL_VERSION: &str = "2025-11-25";
 pub const MAX_LOG_FRAMES: u64 = 10;
+/// What `get_summaries` reads unless told otherwise: an agent pays for every byte.
+const DEFAULT_SUMMARY_BUDGET: u64 = 32 << 10;
 pub const MAX_MESSAGE_BYTES: usize = 2 << 20;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1089,6 +1093,14 @@ mod tests {
             ToolAction::ArtifactFile { run, artifact, entry }
                 if run == "run_0123" && artifact == "arf_0123" && entry == "out/report.txt"
         ));
+        assert_eq!(
+            api(
+                "get_summaries",
+                json!({"run":"run_0123","job":"test (a b)"})
+            )
+            .1,
+            "/api/v1/runs/run_0123/summaries?job=test+%28a+b%29&budget=32768"
+        );
         assert_eq!(
             api(
                 "get_artifact_link",

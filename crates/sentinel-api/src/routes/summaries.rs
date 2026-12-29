@@ -8,7 +8,7 @@ use sentinel_core::{
 };
 use sentinel_protocol::{error::ErrorCode, limits::MAX_JOB_SUMMARY_BYTES, step_summary};
 use sentinel_store::{
-    Error as StoreError, artifacts, auth as authz, lookup,
+    Connection, Error as StoreError, artifacts, auth as authz, lookup,
     objects::{Kind, Reader},
 };
 use serde_json::{Value, json};
@@ -48,10 +48,7 @@ pub(super) fn of_run(
         None | Some("markdown") => false,
         Some("html") => true,
         Some(_) => {
-            return Err(err(
-                ErrorCode::InvalidRequest,
-                "format is markdown or html",
-            ));
+            return Err(err(ErrorCode::InvalidRequest, "format is markdown or html"));
         }
     };
     let budget = match query_param(query, "budget") {
@@ -115,7 +112,7 @@ pub(super) fn of_run(
 /// `None` when the store no longer has what the row names: one job's loss does not hide the others.
 fn open(
     state: &State,
-    c: &rusqlite::Connection,
+    c: &Connection,
     tenant: sentinel_core::TenantId,
     row: &artifacts::Row,
 ) -> sentinel_store::Result<Option<Vec<Step>>> {
