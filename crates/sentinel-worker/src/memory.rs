@@ -18,8 +18,6 @@ use std::{
 /// Room for files that are being written out. With 16 MiB jobs of 512 MiB are ended, with 32 MiB those of 2 GiB and
 /// with 48 MiB those of 4 GiB.
 const GAP: u64 = 64 << 20;
-/// What a job at its limit always keeps that counts as reclaimable: the pages of the programs it runs.
-const PROGRAMS: u64 = 8 << 20;
 /// Tasks waited for memory for a tenth of two seconds. Without privileges the window is a multiple of two seconds.
 const STALLED: &[u8] = b"some 200000 2000000\0";
 /// How often a job without its bound is looked at, and one whose kernel reports no pressure.
@@ -104,7 +102,7 @@ fn watch(cgroup: &Path, high: u64, stopped: &OwnedFd) {
         }
         // The cgroup is gone once its files are.
         let Ok(needed) = needed(cgroup) else { return };
-        let exceeded = needed.saturating_add(PROGRAMS) >= high;
+        let exceeded = needed > high;
         if exceeded != lifted {
             let value = if exceeded {
                 "max".into()
@@ -136,12 +134,15 @@ fn needed(cgroup: &Path) -> io::Result<u64> {
     Ok(unreclaimable(current, &read("memory.stat")?))
 }
 
+/// `inactive_file` and `active_file` lack the pages that are being written out: the kernel takes those off its lists.
 fn unreclaimable(current: u64, stat: &str) -> u64 {
-    stat.lines()
-        .filter_map(|line| line.split_once(' '))
-        .filter(|(name, _)| matches!(*name, "inactive_file" | "active_file" | "slab_reclaimable"))
-        .filter_map(|(_, bytes)| bytes.parse::<u64>().ok())
-        .fold(current, u64::saturating_sub)
+    let of = |name| {
+        let mut entries = stat.lines().filter_map(|line| line.split_once(' '));
+        let found = entries.find(|(key, _)| *key == name);
+        found.and_then(|(_, bytes)| bytes.parse().ok()).unwrap_or(0)
+    };
+    let files = u64::saturating_sub(of("file"), of("shmem"));
+    current.saturating_sub(files + of("slab_reclaimable"))
 }
 
 #[cfg(test)]
@@ -164,7 +165,7 @@ mod tests {
 
     #[test]
     fn files_that_can_be_written_out_are_not_needed() {
-        let stat = "anon 700\nfile 250\nshmem 50\ninactive_file 150\nactive_file 50\nslab_reclaimable 10\n";
-        assert_eq!(unreclaimable(1000, stat), 790);
+        let stat = "anon 650\nfile 350\nshmem 50\nfile_writeback 200\ninactive_file 50\nactive_file 50\nslab_reclaimable 10\n";
+        assert_eq!(unreclaimable(1000, stat), 690);
     }
 }
