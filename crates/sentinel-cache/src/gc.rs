@@ -369,7 +369,10 @@ impl Gc {
                 continue;
             }
             let bytes = match manifest::read(&child.path()) {
-                crate::outcome::Outcome::Hit(hit) => hit.bytes,
+                crate::outcome::Outcome::Hit(hit) => {
+                    let copies = crate::settled::count_dated(&child.path()) as u64;
+                    hit.bytes.saturating_mul(copies + 1)
+                }
                 _ => 0,
             };
             gens.push(Candidate {
