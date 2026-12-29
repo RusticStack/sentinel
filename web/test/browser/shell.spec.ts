@@ -26,6 +26,16 @@ test("the frame stands although the sidebar's reads fail", async ({ page, fake }
   await expect(page.getByRole("list", { name: "Repositories" }).getByRole("link")).toHaveText(["All repositories"]);
 });
 
+test("what a press opens for the first time waits for its script and for nothing else", async ({ page }) => {
+  await page.clock.install();
+  await page.goto("/runs");
+  await listening(page);
+  // From here on no timer ends, so what React holds back for 300 ms never comes.
+  await page.clock.pauseAt(Date.now() + 60_000);
+  await page.keyboard.press("ControlOrMeta+k");
+  await expect(page.getByRole("dialog", { name: "Jump to" })).toBeVisible();
+});
+
 test("the browser takes over what the server sent instead of drawing it again", async ({ page }) => {
   test.setTimeout(60_000);
   await page.addInitScript(() => {

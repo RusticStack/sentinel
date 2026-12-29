@@ -72,7 +72,7 @@ For a proxy you configure yourself:
 
 - **One address for both.** The browser reads logs and makes changes at the controller directly, so a proxy that sends everything to the web interface leaves it unable to sign anyone in.
 - **HTTPS.** Browsers accept the session cookie only over HTTPS, or from `localhost`.
-- **Overwrite `X-Forwarded-For`**, never append to it. The controller limits requests per client and takes the last entry as the client.
+- **Overwrite `X-Forwarded-For`**, never append to it. The controller limits requests per client and takes the last entry of the last such header as the client.
 - **Do not buffer answers**, and allow reads of an hour: logs and events arrive as they are written.
 - **Allow bodies of 8 MiB**, the size of an upload chunk, and pass them on unchanged: webhook signatures cover the raw bytes.
 - **Keep few idle connections**, for less than 5 seconds. The controller serves 64 connections in all.

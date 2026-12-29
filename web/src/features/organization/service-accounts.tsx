@@ -1,5 +1,5 @@
 "use client";
-import { lazy, Suspense, useState } from "react";
+import { useState } from "react";
 import type { Member, MemberAccess } from "@/api/administration";
 import type { Grant } from "@/api/types";
 import { useChange, why } from "@/components/form/use-change";
@@ -11,6 +11,7 @@ import { FolderGit2Icon, KeyRoundIcon, SquareTerminalIcon } from "@/components/u
 import { DAY, days } from "@/lib/amounts";
 import { useOverTime } from "@/lib/clock";
 import { count, shortId, utc } from "@/lib/format";
+import { later } from "@/lib/later";
 import { serviceAccountHref } from "@/lib/places";
 import { namedRepositoryHref } from "@/lib/routes";
 import type { ServiceQuestion } from "./service-dialogs";
@@ -18,8 +19,8 @@ import { SOON, scopeWords } from "./service-words";
 import { accessWords, memberName, roleName } from "./words";
 
 const load = () => import("./service-dialogs");
-const Dialogs = lazy(load);
-const Confirm = lazy(() => import("@/components/form/confirm"));
+const Dialogs = later(load);
+const Confirm = later(() => import("@/components/form/confirm"));
 
 /** A button that leads to one of the questions about service accounts. */
 export function AskService({ label, primary, size, ...question }: ServiceQuestion & { label: string; primary?: boolean; size?: "sm" }) {
@@ -29,7 +30,7 @@ export function AskService({ label, primary, size, ...question }: ServiceQuestio
       <Button variant={primary ? "primary" : "secondary"} size={size} aria-haspopup="dialog" onPointerEnter={load} onFocus={load} onClick={() => setOpen(true)}>
         {label}
       </Button>
-      <Suspense fallback={null}>{open ? <Dialogs {...question} onClose={() => setOpen(false)} /> : null}</Suspense>
+      {open ? <Dialogs {...question} onClose={() => setOpen(false)} /> : null}
     </>
   );
 }
@@ -192,21 +193,19 @@ export function Tokens({ account, grants, repositories, at }: { account: string;
         rowKey={({ id }) => id}
         mark={() => <KeyRoundIcon className="text-faint" />}
       />
-      <Suspense fallback={null}>
-        {revoking ? (
-          <Confirm
-            title={`Revoke ${nameOf(revoking)}?`}
-            action="Revoke token"
-            onConfirm={async () => {
-              const result = await send("revoke", `/api/v1/grants/${revoking.id}`, { method: "DELETE" }, `${nameOf(revoking)} no longer works.`);
-              return result.ok ? null : why(result.error);
-            }}
-            onClose={() => setRevoking(null)}
-          >
-            <p>Whatever uses it loses access at once{revoking.last_used_ms ? <>; it was last used <Ago ms={revoking.last_used_ms} /></> : null}. The machine then needs a new token.</p>
-          </Confirm>
-        ) : null}
-      </Suspense>
+      {revoking ? (
+        <Confirm
+          title={`Revoke ${nameOf(revoking)}?`}
+          action="Revoke token"
+          onConfirm={async () => {
+            const result = await send("revoke", `/api/v1/grants/${revoking.id}`, { method: "DELETE" }, `${nameOf(revoking)} no longer works.`);
+            return result.ok ? null : why(result.error);
+          }}
+          onClose={() => setRevoking(null)}
+        >
+          <p>Whatever uses it loses access at once{revoking.last_used_ms ? <>; it was last used <Ago ms={revoking.last_used_ms} /></> : null}. The machine then needs a new token.</p>
+        </Confirm>
+      ) : null}
     </>
   );
 }

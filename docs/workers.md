@@ -78,7 +78,7 @@ The command from the page carries the choice as `--job-network egress`, which wh
 sudo sentinel-worker job-network egress --with-packages   # or none
 ```
 
-This restarts the worker, as an upgrade does, and jobs that run at that moment are handed back. If it then cannot run jobs, the old setting comes back. `egress` needs `ip`, `nft` and `pasta`; with `--with-packages` they are installed if they are missing. The same install command with another value also works on a machine that is a worker already.
+This restarts the worker, as an upgrade does, which [cuts off the jobs that run at that moment](#upgrade). If it then cannot run jobs, the old setting comes back. `egress` needs `ip`, `nft` and `pasta`; with `--with-packages` they are installed if they are missing. The same install command with another value also works on a machine that is a worker already.
 
 ## What is on the machine
 
@@ -117,6 +117,8 @@ This costs time on each job with a cache, and more for larger ones: about 5 % on
 Not covered:
 
 - Root sees everything of a job while it runs, and can change it.
+- An older sealed copy of the same cache or mirror that somebody puts back opens. A job then works with what an earlier one left.
+- Podman's own database keeps parts of the containers it removed until it needs the room: when they started, their random names, their public image and the cache paths of the job.
 - What is removed is not overwritten. Until the disk reuses the space, somebody who reads the raw disk can find parts of it. The opened files are on the disk and not in memory because they can be larger than the memory. Put `/var/lib/sentinel-worker` on a disk you encrypt if the machine may be taken away; it does not help against root while it is mounted.
 - Images that are pulled without credentials keep their public names.
 - While the controller cannot be reached, logs that it has not confirmed wait on the machine.
@@ -141,6 +143,8 @@ Upgrade the controller first. The page marks workers of another release; on each
 ```sh
 sudo sentinel-worker upgrade
 ```
+
+**Drain it first**, with *Drain* on the Workers page or `sentinel workers drain WORKER`, and wait until it has no job. New jobs wait or go to other workers. After the upgrade, choose *Take jobs again* or run `sentinel workers undrain WORKER`. An upgrade restarts the worker and cuts off the jobs that still run: those with [`repeatable: true`](pipeline-schema.md#running-again-after-a-fault-repeatable) run again, the others end as `infra_failed`.
 
 It downloads the controller's release over HTTPS, which also works when the two no longer understand each other on the link. A release that cannot run jobs is taken back by itself. `sudo sentinel-worker rollback` returns to the previous one.
 

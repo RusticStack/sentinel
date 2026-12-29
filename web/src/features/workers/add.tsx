@@ -1,5 +1,5 @@
 "use client";
-import { lazy, type ReactNode, Suspense, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { Enrollment, IssuedEnrollment, JobNetwork, Pool, WorkerSetup } from "@/api/administration";
 import { BusyButton } from "@/components/form/busy-button";
 import { Choices } from "@/components/form/choices";
@@ -16,6 +16,7 @@ import { listed } from "@/features/runs/names";
 import { DAY } from "@/lib/amounts";
 import { useNow } from "@/lib/clock";
 import { duration } from "@/lib/format";
+import { later } from "@/lib/later";
 import { now } from "@/lib/now";
 import { cn } from "@/lib/utils";
 import { Address } from "./command";
@@ -24,7 +25,7 @@ import { readPolicy } from "./policy";
 
 const load = () => import("./issued");
 /** What comes after the form. It is fetched while the form is filled in. */
-const Issued = lazy(load);
+const Issued = later(load);
 
 const HOUR = 3_600_000;
 const NAME = /^(?!-)[A-Za-z0-9._-]{1,64}$/;
@@ -48,9 +49,7 @@ interface AddProps {
 export function AddWorker(props: AddProps) {
   const [issued, setIssued] = useState<{ of: IssuedEnrollment; network: JobNetwork; at: number } | null>(null);
   return issued ? (
-    <Suspense fallback={null}>
-      <Issued key={issued.of.id} issued={issued.of} network={issued.network} at={issued.at} address={props.setup.address ?? null} onAgain={() => setIssued(null)} />
-    </Suspense>
+    <Issued key={issued.of.id} issued={issued.of} network={issued.network} at={issued.at} address={props.setup.address ?? null} onAgain={() => setIssued(null)} />
   ) : (
     <Terms {...props} onIssued={(of, network) => setIssued({ of, network, at: now() })} />
   );

@@ -1401,6 +1401,7 @@ fn wanted_services(job: &Job) -> Result<Vec<crate::services::Wanted>> {
                 name: service.name.clone(),
                 image: format!("{repository}@{digest}"),
                 env: service.env.clone(),
+                command: service.command.clone(),
                 ready: service.ready.clone(),
                 timeout: Duration::from_secs(service.timeout_secs),
             })
@@ -1427,7 +1428,7 @@ fn await_services(
             FailureClass::Canceled,
             "canceled before the services were ready".into(),
         )),
-        Err(error) => Some((FailureClass::Preparation, error.to_string())),
+        Err(failed) => Some((failed.class, failed.why)),
     }
 }
 
@@ -1709,13 +1710,19 @@ fn execute(
     }
     // A container's workspace has no kernel quota: the guard measures it and stops the container once it passes
     // the declared disk. A microVM's scratch disk is the bound there.
-    let guard = container.guard_storage_with(
-        workspace,
-        compiled.resources.disk_bytes,
-        Some(crate::workspace::outputs_beside(workspace)),
-    );
+    let outputs = Some(crate::workspace::outputs_beside(workspace));
+    let own_guard;
+    let guard = match services {
+        // Its services were being measured already.
+        Some(services) => Some(services.guard_with(crate::sandbox::storage_of(workspace, outputs))),
+        None => {
+            let limit = compiled.resources.disk_bytes;
+            own_guard = container.guard_storage_with(workspace, limit, outputs);
+            own_guard.as_ref()
+        }
+    };
     let over_disk = |index: usize| {
-        guard.as_ref().and_then(|g| {
+        guard.and_then(|g| {
             g.exceeded().map(|used| {
                 (
                     FailureClass::CommandFailed,
@@ -1916,7 +1923,7 @@ fn execute(
                     course.end((FailureClass::Canceled, format!("step {index} canceled")));
                     continue;
                 }
-                // The guard removed the container under the running step: that is the disk limit, not a fault.
+                // The guard ended the container under the running step: that is the disk limit, not a fault.
                 if let Some(over) = over_disk(index) {
                     record.outcome = StepOutcome::Failed { code: -1 };
                     summary.steps.push(record);
@@ -2109,7 +2116,7 @@ fn execute(
             output.step_done(step);
         }
     }
-    if let Some(g) = &guard
+    if let Some(g) = guard
         && (g.unreadable() || g.timed_out())
     {
         report.storage_unmeasured(job.attempt, g.unreadable(), g.timed_out());
@@ -2339,7 +2346,7 @@ fn settle_artifacts(
 /// stays `command_failed` (the job's own writes did it); this text is what names the limit.
 fn disk_exceeded(step: usize, used: u64, limit: u64) -> String {
     format!(
-        "step {step} exceeded the job's disk limit: the workspace and /tmp held {used} bytes of the {limit} declared as resources.disk"
+        "step {step} exceeded the job's disk limit: the workspace, /tmp and the files of its services held {used} bytes of the {limit} declared as resources.disk"
     )
 }
 

@@ -1,12 +1,13 @@
 "use client";
-import { lazy, type ReactNode, Suspense, useState } from "react";
+import { type ReactNode, useState } from "react";
 import { useChange } from "@/components/form/use-change";
 import { CopyIcon, PlayIcon, SquareIcon, Trash2Icon } from "@/components/ui/icons";
 import type { MenuEntry } from "@/components/ui/menu-button";
 import { toast } from "@/components/form/messages";
+import { later } from "@/lib/later";
 import { type Machine, standingOf } from "./machines";
 
-const Removal = lazy(() => import("./removal"));
+const Removal = later(() => import("./removal"));
 
 /**
  * What a platform administrator does with a worker. `changed` is called once something was. `dialog` belongs into the
@@ -40,9 +41,7 @@ export function useWorkerActions(changed: () => void): { busy: string | null; dr
   }
 
   const dialog = asking ? (
-    <Suspense fallback={null}>
-      <Removal of={asking} onRemoved={changed} onClose={() => setAsking(null)} />
-    </Suspense>
+    <Removal of={asking} onRemoved={changed} onClose={() => setAsking(null)} />
   ) : null;
   return { busy, drain, entriesOf, remove: setAsking, dialog };
 }

@@ -1,5 +1,5 @@
 "use client";
-import { lazy, Suspense, useState } from "react";
+import { useState } from "react";
 import type { Invitation } from "@/api/administration";
 import { why } from "@/components/form/use-change";
 import { type Column, DataTable } from "@/components/table/data-table";
@@ -7,10 +7,11 @@ import { Ago } from "@/components/time/elapsed";
 import { Button } from "@/components/ui/button";
 import { MailIcon } from "@/components/ui/icons";
 import { count, utc } from "@/lib/format";
+import { later } from "@/lib/later";
 import { ReasonQuestion, useAccessChange } from "./reason";
 import { invitationsPath, roleName } from "./words";
 
-const Confirm = lazy(() => import("@/components/form/confirm"));
+const Confirm = later(() => import("@/components/form/confirm"));
 
 const DAY_MS = 86_400_000;
 const ENDED: Record<Exclude<Invitation["state"], "pending">, string> = { redeemed: "Accepted", revoked: "Withdrawn", expired: "Expired" };
@@ -87,23 +88,21 @@ export function InvitationTable({ slug, invitations, now }: { slug: string; invi
           { key: "past", head: "Ended", count: past.length, rows: past },
         ].filter(({ rows }) => rows.length)}
       />
-      <Suspense fallback={null}>
-        {ending ? (
-          <Confirm
-            title={`Withdraw the invitation of ${ending.email ?? "anybody with the link"}?`}
-            action="Withdraw"
-            onConfirm={async () => {
-              const result = await send("withdraw", `${invitationsPath(slug)}/${ending.id}`, { method: "DELETE" }, "The invitation is withdrawn. Its link no longer works.");
-              return result.ok ? null : why(result.error);
-            }}
-            onClose={() => setEnding(null)}
-            question={<ReasonQuestion />}
-            leaves
-          >
-            <p>Its link stops working at once. You can invite the same person again.</p>
-          </Confirm>
-        ) : null}
-      </Suspense>
+      {ending ? (
+        <Confirm
+          title={`Withdraw the invitation of ${ending.email ?? "anybody with the link"}?`}
+          action="Withdraw"
+          onConfirm={async () => {
+            const result = await send("withdraw", `${invitationsPath(slug)}/${ending.id}`, { method: "DELETE" }, "The invitation is withdrawn. Its link no longer works.");
+            return result.ok ? null : why(result.error);
+          }}
+          onClose={() => setEnding(null)}
+          question={<ReasonQuestion />}
+          leaves
+        >
+          <p>Its link stops working at once. You can invite the same person again.</p>
+        </Confirm>
+      ) : null}
     </>
   );
 }

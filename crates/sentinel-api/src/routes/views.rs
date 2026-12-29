@@ -267,7 +267,7 @@ pub(super) fn runs(
     let page = state
         .store
         .read(|c| {
-            let tenant = lookup::tenant_by_slug(c, slug)?;
+            let tenant = authz::member_tenant_by_slug(c, who.principal, slug)?;
             let repo = lookup::repo_by_name(c, tenant, name)?;
             authz::require_repo(c, who.principal, repo, Permissions::READ)?;
             let filter = feed::Filter {
@@ -372,7 +372,7 @@ pub(super) fn workers_view(state: &State, request: &crate::http::Request, query:
     let (platform, pools) = state
         .store
         .read(|c| {
-            let tenant = lookup::tenant_by_slug(c, &slug)?;
+            let tenant = authz::member_tenant_by_slug(c, who.principal, &slug)?;
             let authority = Authority::credential(who.principal);
             let platform = sentinel_store::auth::is_platform_admin(c, who.principal)?;
             let pools = tenancy::pools_for_tenant(c, authority, tenant)?;
