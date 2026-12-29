@@ -1,12 +1,12 @@
 use sentinel_auth::{secret::Secret, token};
 use sentinel_core::{
     InvitationId, UnixMillis,
-    auth::{Role, Scopes},
+    auth::{Permissions, Role, Scopes},
 };
 use sentinel_protocol::error::{ApiError, ErrorCode};
 use sentinel_store::{
     Error as StoreError, auth as authz, email,
-    registration::{self, Accepted, Admission, Applicant, Refusal, Terms},
+    registration::{self, Accepted, Admission, Applicant, Opens, Refusal, Terms},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -19,6 +19,8 @@ use super::{
 use crate::{State, auth, http::Request, oauth::Budget};
 
 const MAX_BODY_BYTES: usize = 8 << 10;
+/// Names `registration::MAX_INVITED_REPOS` repositories.
+const MAX_INVITE_BYTES: usize = 160 << 10;
 const MAX_PASSWORD_BYTES: usize = sentinel_auth::password::MAX_LEN;
 
 pub(super) fn route(
@@ -365,12 +367,31 @@ const fn role_name(role: Role) -> &'static str {
     }
 }
 
+/// `"all"`, or the names.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Opened {
+    Named(Vec<String>),
+    All(AllOfThem),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum AllOfThem {
+    All,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InviteBody {
     email: String,
     #[serde(default)]
     role: Option<String>,
+    #[serde(default)]
+    repositories: Option<Opened>,
+    /// What the person may do there; to read them unless it says more.
+    #[serde(default)]
+    access: Option<Vec<String>>,
     #[serde(default)]
     expires_in_secs: Option<u64>,
     #[serde(default)]
@@ -386,7 +407,18 @@ struct RevokeBody {
 
 fn invite(state: &State, request: &mut Request, slug: &str) -> Route {
     let who = tenant_admin(state, request, true)?;
-    let body: InviteBody = parse(&super::body_limit(request, MAX_BODY_BYTES)?)?;
+    let body: InviteBody = parse(&super::body_limit(request, MAX_INVITE_BYTES)?)?;
+    let opens = body.repositories;
+    let access = body
+        .access
+        .as_deref()
+        .map_or(Ok(Permissions::READ), super::admin::access_of)?;
+    if opens.is_none() && body.access.is_some() {
+        return Err(err(
+            ErrorCode::InvalidRequest,
+            "access needs the repositories it is for",
+        ));
+    }
     let role = body.role.as_deref().map_or(Ok(Role::Reader), parse_role)?;
     let lifetime_ms = match body.expires_in_secs {
         None => registration::DEFAULT_INVITATION_MS,
@@ -412,7 +444,7 @@ fn invite(state: &State, request: &mut Request, slug: &str) -> Route {
             let tenant = authz::member_tenant_by_slug(tx, principal, &slug)?;
             let strict = role == Role::TenantAdmin;
             authority.require_tenant_access_change(tx, tenant, strict, reason.as_deref())?;
-            registration::invite_by_email(
+            let invited = registration::invite_by_email(
                 tx,
                 authority,
                 Terms {
@@ -424,7 +456,22 @@ fn invite(state: &State, request: &mut Request, slug: &str) -> Route {
                 &address,
                 key.as_deref(),
                 now,
-            )
+            )?;
+            if let Some(opens) = &opens {
+                let opens = match opens {
+                    Opened::All(AllOfThem::All) => Opens::All,
+                    Opened::Named(names) => Opens::Named(names),
+                };
+                registration::open_with_invitation(
+                    tx,
+                    authority,
+                    tenant,
+                    invited.invitation.id,
+                    opens,
+                    access,
+                )?;
+            }
+            Ok(invited)
         })
         .map_err(|e| match e {
             StoreError::InvalidInput("organization backed by GitHub") => err(
@@ -464,6 +511,12 @@ fn list_invitations(state: &State, request: &Request, slug: &str) -> Route {
             "email": r.email,
             "role": r.role.map(role_name),
             "expires_ms": r.expires.0,
+            "repositories": r.opened.as_ref().map(|opened| json!({
+                "all": opened.all,
+                "count": opened.count,
+                "names": opened.names,
+                "access": super::admin::access_names(opened.permissions),
+            })),
             "state": if r.redeemed { "redeemed" }
                 else if r.revoked { "revoked" }
                 else if r.expires <= now { "expired" }

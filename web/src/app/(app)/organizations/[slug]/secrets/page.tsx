@@ -32,13 +32,13 @@ const viewOf = cache(async (slug: string, repo: string | null): Promise<Loaded<S
   const [{ admin }, { repositories }] = await Promise.all([standing(slug), repositoriesOf(slug)]);
   const [secrets, bindings, shared] = await Promise.all([
     readAll(`${base}/secrets${of}`, ({ secrets }: Secrets) => secrets),
-    repo ? readAll(`${base}/secret-bindings${of}`, ({ bindings }: SecretBindings) => bindings) : loaded([]),
+    repo ? readAll(`${base}/secret-bindings${of}`, (page: SecretBindings) => [page]) : loaded([]),
     // Only an administrator can read which the organization has.
     repo && admin ? readAll(`${base}/secrets`, ({ secrets }: Secrets) => secrets) : loaded([]),
   ]);
   if (!secrets.ok) return secrets;
   if (!bindings.ok) return bindings;
-  return loaded({ slug, repo, secrets: secrets.value, bindings: bindings.value, shared: shared.ok ? shared.value.filter(({ active }) => active) : [], repositories: repositories.map(({ name }) => name) });
+  return loaded({ slug, repo, secrets: secrets.value, bindings: bindings.value.flatMap((page) => page.bindings), forAll: bindings.value[0]?.from_organization ?? [], shared: shared.ok ? shared.value.filter(({ active }) => active) : [], repositories: repositories.map(({ name }) => name) });
 });
 
 export default async function SecretsPage({ params, searchParams }: PageProps<"/organizations/[slug]/secrets">) {
@@ -90,7 +90,7 @@ async function Add({ slug, repo }: { slug: string; repo: string | null }) {
 async function List({ slug, repo }: { slug: string; repo: string | null }) {
   const view = await required(await viewOf(slug, repo));
   if (!view.ok) return <Problem fault={view.error} what={`the secrets of ${repo ?? slug}`} needs={repo ? `It takes the access to set the secrets of ${repo}. An administrator of ${slug} gives it.` : `It takes the role administrator in ${slug}.`} />;
-  const own = repo ? [] : view.value.secrets.filter(({ active }) => active).slice(0, ASKED);
+  const own = repo ? [] : view.value.secrets.filter(({ active, repositories }) => active && repositories !== "all").slice(0, ASKED);
   const allowed = await Promise.all(own.map(({ name }) => read<AllowedRepositories>(secretPath(slug, name, null, "/allow"))));
   const given = Object.fromEntries(own.flatMap(({ name }, i) => {
     const found = allowed[i]!;

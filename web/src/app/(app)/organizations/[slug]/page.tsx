@@ -89,10 +89,10 @@ const Warn = ({ children }: { children: ReactNode }) => <span className="text-wa
 const said = <T,>(of: Loaded<T>, say: (value: T) => Awaited<ReactNode>) => (of.ok ? say(of.value) : of.error.status === 403 ? "You may not see this." : "Could not be read.");
 
 async function Repositories({ slug }: { slug: string }) {
-  const [summary, sync] = await Promise.all([read<RepositoriesSummary>(`/api/v1/repositories/summary?limit=100&tenant=${encodeURIComponent(slug)}`), syncOf(slug)]);
+  const [summary, sync] = await Promise.all([read<RepositoriesSummary>(`/api/v1/repositories/summary?limit=1&order=standing&tenant=${encodeURIComponent(slug)}`), syncOf(slug)]);
   const late = sync ? [...sync.of.values()].filter((each) => reported(each, sync.now).late).length : 0;
-  return said(summary, ({ total, repositories }) => {
-    const failing = repositories.filter(({ state }) => state === "failed").length;
+  return said(summary, ({ total, standing }) => {
+    const failing = standing?.failing ?? 0;
     return total ? (
       <>
         {total.toLocaleString("en")}

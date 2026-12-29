@@ -1104,13 +1104,14 @@
   },
   {
     "answer": {
+      "next": null,
       "repositories": [
         {
           "branch": null,
           "change_ms": null,
           "days": [],
-          "id": "rep_be518ee1-c6d0-4014-91cf-0d0f19bd83e7",
-          "last_run_ms": 1798394059216,
+          "id": "rep_fd281902-d9b1-424e-90f0-f578d035c396",
+          "last_run_ms": 1798508480892,
           "pipeline": null,
           "repository": {
             "name": "app",
@@ -1119,7 +1120,7 @@
           "results": [
             [
               "passed",
-              106
+              9
             ]
           ],
           "state": "failed",
@@ -1129,8 +1130,8 @@
           "branch": null,
           "change_ms": null,
           "days": [],
-          "id": "rep_7124efc5-770c-4153-ba8e-edab9d3739f2",
-          "last_run_ms": 1798394059140,
+          "id": "rep_9eab6286-f480-4701-aeca-5e828ced123b",
+          "last_run_ms": 1798508480850,
           "pipeline": null,
           "repository": {
             "name": "web",
@@ -1144,7 +1145,7 @@
           "branch": null,
           "change_ms": null,
           "days": [],
-          "id": "rep_f1658409-0601-4c13-8b49-da3fa1d233de",
+          "id": "rep_a1f28a22-3dd5-43ae-94e2-eb77cedd9bd7",
           "last_run_ms": null,
           "pipeline": null,
           "repository": {
@@ -2135,15 +2136,17 @@
       "invitations": [
         {
           "email": "new@example.invalid",
-          "expires_ms": 1798998859201,
-          "id": "inv_7f9d6e56-dedb-4873-926a-5c4c57845352",
+          "expires_ms": 1799113280888,
+          "id": "inv_489da46f-15ba-4bc0-97c2-c3068ef4b48a",
+          "repositories": null,
           "role": "reader",
           "state": "pending"
         },
         {
           "email": null,
-          "expires_ms": 1798397658866,
-          "id": "inv_d3c5968e-b544-476b-b683-88e82b4690fd",
+          "expires_ms": 1798512080748,
+          "id": "inv_2d6ca0d9-c12a-4ed8-8d8e-69ccc97751dd",
+          "repositories": null,
           "role": "reader",
           "state": "redeemed"
         }
@@ -2160,18 +2163,19 @@
       "secrets": [
         {
           "active": true,
-          "created_ms": 1798394059186,
-          "id": "sec_3355cefe-8175-45bc-94a7-aea885c46de6",
+          "created_ms": 1798508480867,
+          "id": "sec_57c08900-131e-4570-81bb-f6af533957f0",
           "last_used_ms": null,
           "name": "NPM_TOKEN",
           "repo": null,
-          "tenant": "tnt_bacf1794-f501-4c3a-bd4a-5f70fcb94533",
+          "repositories": "chosen",
+          "tenant": "tnt_d33b545a-c22d-4394-94b4-2af0f53bfb1b",
           "updated_by": "Root Admin",
-          "updated_ms": 1798394059186,
+          "updated_ms": 1798508480867,
           "version": 1
         }
       ],
-      "tenant": "tnt_bacf1794-f501-4c3a-bd4a-5f70fcb94533"
+      "tenant": "tnt_d33b545a-c22d-4394-94b4-2af0f53bfb1b"
     },
     "module": "administration",
     "request": "/tenants/acme/secrets",
@@ -2180,22 +2184,23 @@
   {
     "answer": {
       "next": null,
-      "repo": "rep_be518ee1-c6d0-4014-91cf-0d0f19bd83e7",
+      "repo": "rep_fd281902-d9b1-424e-90f0-f578d035c396",
       "secrets": [
         {
           "active": true,
-          "created_ms": 1798394059182,
-          "id": "sec_5fd53faa-9feb-477b-a8dc-e0f1c327d0c9",
+          "created_ms": 1798508480861,
+          "id": "sec_e8bdbad6-3025-4340-a487-e6e4af7f08ca",
           "last_used_ms": null,
           "name": "DEPLOY_TOKEN",
-          "repo": "rep_be518ee1-c6d0-4014-91cf-0d0f19bd83e7",
-          "tenant": "tnt_bacf1794-f501-4c3a-bd4a-5f70fcb94533",
+          "repo": "rep_fd281902-d9b1-424e-90f0-f578d035c396",
+          "repositories": null,
+          "tenant": "tnt_d33b545a-c22d-4394-94b4-2af0f53bfb1b",
           "updated_by": "Root Admin",
-          "updated_ms": 1798394059182,
+          "updated_ms": 1798508480861,
           "version": 1
         }
       ],
-      "tenant": "tnt_bacf1794-f501-4c3a-bd4a-5f70fcb94533"
+      "tenant": "tnt_d33b545a-c22d-4394-94b4-2af0f53bfb1b"
     },
     "module": "administration",
     "request": "/tenants/acme/secrets?repo={repository}",
@@ -2224,14 +2229,15 @@
           "job": "beta",
           "name": "DEPLOY_TOKEN",
           "override_tenant": false,
-          "repo": "rep_be518ee1-c6d0-4014-91cf-0d0f19bd83e7",
-          "secret": "sec_5fd53faa-9feb-477b-a8dc-e0f1c327d0c9",
+          "repo": "rep_fd281902-d9b1-424e-90f0-f578d035c396",
+          "secret": "sec_e8bdbad6-3025-4340-a487-e6e4af7f08ca",
           "step": ""
         }
       ],
+      "from_organization": [],
       "next": null,
-      "repo": "rep_be518ee1-c6d0-4014-91cf-0d0f19bd83e7",
-      "tenant": "tnt_bacf1794-f501-4c3a-bd4a-5f70fcb94533"
+      "repo": "rep_fd281902-d9b1-424e-90f0-f578d035c396",
+      "tenant": "tnt_d33b545a-c22d-4394-94b4-2af0f53bfb1b"
     },
     "module": "administration",
     "request": "/tenants/acme/secret-bindings?repo={repository}",

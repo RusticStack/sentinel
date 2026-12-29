@@ -2,7 +2,7 @@
  * What lists, dashboards and the run page read beside a run itself: its times, its usual time, why it failed, how the
  * repositories do, what a worker ran, the outline of a log, lines of a file. Worked out from the world where it can be.
  */
-import type { FailureReason, JobShape, LogOutline, Outcome, RepositorySummary, Run, RunHistogram, RunSummary, RunTimes, Summaries } from "../../src/api/types.ts";
+import type { FailureReason, JobShape, LogOutline, Outcome, RepositoriesSummary, RepositorySummary, Run, RunHistogram, RunSummary, RunTimes, Summaries } from "../../src/api/types.ts";
 import type { Host } from "../../src/api/administration.ts";
 import type { Worker, WorkerJob } from "../../src/api/work.ts";
 import { again, FAILED as FAILED_RUN, type HeldJob, type HeldRun, type World } from "./data.ts";
@@ -244,8 +244,22 @@ export function read(state: World, books: Office, { method, parts, query, body, 
   const jobOf = (attempt: string) => [...state.runs.values()].flatMap(({ run }) => run.jobs.map((job) => ({ run, job }))).find(({ job }) => job.attempt === attempt);
 
   if (area === "repositories" && a === "summary") {
-    const all = summaries(state).filter(({ repository }) => !query.has("tenant") || repository.tenant === query.get("tenant"));
-    return ok({ repositories: all.slice(0, Math.min(100, Number(query.get("limit") ?? 12))), total: all.length });
+    const every = summaries(state);
+    const wanted = (query.get("q") ?? "").toLowerCase();
+    const found = every.filter(({ repository: { tenant, name } }) => (!query.has("tenant") || tenant === query.get("tenant")) && `${tenant}/${name}`.toLowerCase().includes(wanted));
+    const byStanding = query.get("order") === "standing";
+    const rank = ({ state }: RepositorySummary) => (state === null ? 2 : ["failed", "timed_out", "infra_failed"].includes(state) ? 0 : 1);
+    if (byStanding) found.sort((a, b) => rank(a) - rank(b));
+    const count = (of: RepositorySummary[]) => ({ failing: of.filter((each) => rank(each) === 0).length, not_failing: of.filter((each) => rank(each) === 1).length, none: of.filter((each) => rank(each) === 2).length, unread: 0 });
+    // The controller's marks where a repository stands; here the number of those before it will do.
+    const from = Number(query.get("after") ?? 0);
+    const to = from + Math.min(100, Number(query.get("limit") ?? 12));
+    return ok({
+      repositories: found.slice(from, to),
+      total: found.length,
+      next: to < found.length ? String(to) : null,
+      ...(byStanding ? { standing: count(found), organizations: Object.keys(state.repositories).sort().map((tenant) => ({ tenant, ...count(every.filter(({ repository }) => repository.tenant === tenant)) })) } : null),
+    } satisfies RepositoriesSummary);
   }
   if (area === "repositories" && a && !b) {
     const [slug, held] = Object.entries(state.repositories).flatMap(([slug, all]) => all.map((each) => [slug, each] as const)).find(([, { id }]) => id === a) ?? [];

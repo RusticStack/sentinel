@@ -201,7 +201,7 @@ The secrets a job was given are blanked in every log. The bundle also blanks tex
 | `GET /tenants/{slug}/repos/{name}/compare?base&head` | read | Two attempts of the same job side by side, and the difference |
 | `GET /tenants/{slug}/repos/{name}/flakes?days&limit` | read | [Flaky tests](flaky-tests.md), worst first |
 | `GET /runs/histogram?tenant&since_ms&buckets&repository` | signed in | How many runs were created over time, by state; at most 7 days. `tenant` and `repository` as in `GET /runs` |
-| `GET /repositories/summary?tenant&limit` | signed in | The repositories with the newest runs: state of the default branch, recent results, usual duration. `tenant` as in `GET /runs` |
+| `GET /repositories/summary?tenant&q&order&after&limit` | signed in | The repositories: state of the default branch, recent results, usual duration → `{repositories, total, next}`. Those with the newest runs come first; `limit` is 12, at most 100, and `next` goes back as `after`. `q` is a part of `organization/name`. `tenant` as in `GET /runs`. With `order=standing` those whose default branch fails come first, and the answer counts all of them: `standing` those that were asked for, `organizations` every organization of the reader, each `{failing, not_failing, none, unread}`. `none` has no finished run, `unread` are those behind the 2,000 last used |
 | `GET /repositories/{id}` | read | One of them |
 
 ### Artifacts
@@ -261,7 +261,7 @@ Needs `secrets:metadata` to read and `secrets:write` to change. A value is never
 
 | Route | |
 |---|---|
-| `GET /tenants/{slug}/secrets?repo&after&limit` | Names, versions and dates; `updated_by`, the display name of who set the current version; `last_used_ms`, when a job was last given the secret, or null for never |
+| `GET /tenants/{slug}/secrets?repo&after&limit` | Names, versions and dates; `repositories`, `all` or `chosen`, null for a repository's own; `updated_by`, the display name of who set the current version; `last_used_ms`, when a job was last given the secret, or null for never |
 | `GET /tenants/{slug}/secrets/{name}?repo` | One of them |
 | `PUT /tenants/{slug}/secrets/{name}?repo` | The value as the raw body. `If-Match` has the current version, `0` to create |
 | `DELETE /tenants/{slug}/secrets/{name}?repo` | Also with `If-Match`; destroys every version |
@@ -269,7 +269,8 @@ Needs `secrets:metadata` to read and `secrets:write` to change. A value is never
 | `POST /tenants/{slug}/secrets/{name}/versions/{version}/revoke?repo` | Destroy one version |
 | `GET /tenants/{slug}/secrets/{name}/allow?after&limit` | The repositories that may use the organization's secret |
 | `PUT\|DELETE /tenants/{slug}/secrets/{name}/allow?repo` | Allow one, or stop. Org admin |
-| `GET /tenants/{slug}/secret-bindings?repo&after&limit` | Which job and step gets what |
+| `PUT /tenants/{slug}/secrets/{name}/reach` | `{repositories: "all"}`: every repository of the organization, also one added later. `{repositories: "chosen", keep?}`: only those on the list, which starts with all there are now if `keep`, else empty. Org admin |
+| `GET /tenants/{slug}/secret-bindings?repo&after&limit` | Which job and step gets what. `from_organization` names the organization's secrets for all repositories, which every job gets that names one |
 | `PUT\|DELETE /tenants/{slug}/secret-bindings/{name}?repo&job&step` | Bind, or remove. `PUT` takes `{from_tenant?, override_tenant?}` |
 
 `PUT`, `DELETE` and import of a secret need an `Idempotency-Key`. A version that is not current is `conflict`.
@@ -322,8 +323,8 @@ Org admin, unless marked.
 | `GET /tenants/{slug}/members/{user}/access?after&limit` | Also the member, about themselves (`me`): the repositories they may use → `{user, role, repositories: [{name, access, may, source}], next}` |
 | `PUT\|DELETE /tenants/{slug}/members/{user}` | `{role}`: `reader`, `operator` or `admin` (step-up). `{user}` is a `usr_` id, or the name of somebody who is a member already |
 | `PUT /tenants/{slug}/membership-source` | `{source: "github"}` or `"app"`: [follow GitHub](accounts.md#take-the-members-from-github). Step-up |
-| `GET /tenants/{slug}/invitations` | |
-| `POST /tenants/{slug}/invitations` | `{email, role?, expires_in_secs?}`; the answer has a `token` to pass on when no mail is sent, and `sign_in_code` for `/invitations/accept?organization={sign_in_code}#token={token}`, null without an App of its own. Step-up for `admin` |
+| `GET /tenants/{slug}/invitations` | `repositories` says what it opens: `{all, count, names, access}`, with the first five names, or null |
+| `POST /tenants/{slug}/invitations` | `{email, role?, repositories?, access?, expires_in_secs?}`; `repositories` is `"all"`, which means all there are when the person joins, or up to 1,000 names, and `access` what they may do there, `["read"]` unless stated; the answer has a `token` to pass on when no mail is sent, and `sign_in_code` for `/invitations/accept?organization={sign_in_code}#token={token}`, null without an App of its own. Step-up for `admin` |
 | `DELETE /tenants/{slug}/invitations/{inv}` | |
 | `POST /tenants/{slug}/service-accounts` | `{name, role?}` → `{user, name, role}`. Step-up |
 | `PUT /tenants/{slug}/service-accounts/{usr}/repos/{name}` | `{access}`, any of `read`, `run`, `publish` and `secrets` → `{user, repo, access}`. Step-up |

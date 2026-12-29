@@ -26,7 +26,7 @@ Writing needs the `secrets` access to the repository, which is granted apart fro
 
 ## Give it to a job
 
-Two things have to agree: a **binding**, set by somebody who may write secrets, and the pipeline, which names the secret.
+Two things have to agree: a **binding**, set by somebody who may write secrets, and the pipeline, which names the secret. Only a secret [for every repository](#for-every-repository-of-the-organization) needs no binding.
 
 ```sh
 sentinel secret bind DEPLOY_TOKEN --tenant acme --repo app --job deploy     # without --job, every job that names it
@@ -48,12 +48,16 @@ jobs:
           CLIENT_CERT: tls/client.pem       # /run/sentinel-secrets/tls/client.pem
 ```
 
-- Only the step that names a secret gets it. Before and after such a step every other process of the job is ended, so a service started in an earlier step does not survive it.
+- Only the step that names a secret gets it. Before and after such a step every other process of the job is ended, so a service started in an earlier step does not survive it. That is no wall between the steps of one job: an earlier step can change the files a later one runs, and in a microVM, where steps are root, the whole system. If you do not trust what runs before, such as the install scripts of packages, use the secret in a job of its own.
 - `registry_auth` takes a registry login file that holds nothing but `{"auths": {...}}`. The job never sees it. The image is stored for your organization alone, and access is asked of the registry at every pull.
 - The binding for a step wins over the one for its job, and that over the repository's. If a repository and its organization both have a secret of the bound name, delivery fails until the binding says which: `--override-tenant` for the repository's.
 - Every attempt, a rerun included, gets the version that is current when it starts.
 
 If a secret cannot be delivered, the job fails before its first step with `secret NAME: reason`: not bound, deleted, revoked or ambiguous. A value that breaks a rule above, such as a binary one in an environment variable, gives the same message with that rule.
+
+### For every repository of the organization
+
+A secret of the organization goes to chosen repositories, or to all of them. On the Secrets page, "All repositories, new ones too" gives it to every job of the organization that names it, also in a repository that is added later, and needs no binding. Whoever can change a pipeline in any of the repositories can then use it, so keep a secret that one team or one deployment needs with chosen ones. A repository that has a secret of that name of its own keeps using that. Only an administrator of the organization can switch, and the record of the secret says when it went to all and when back.
 
 ## Which runs get secrets
 
