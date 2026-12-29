@@ -138,7 +138,7 @@ impl Conclusion {
             // The repository's own pipeline says that nothing has to run.
             "no_trigger" => Conclusion::Neutral,
             // Nothing is wrong with the change, but nothing tested it: it must not satisfy a required check.
-            "fork_pr" | "merge_unavailable" => Conclusion::ActionRequired,
+            "fork_pr" | "merge_unavailable" | "pull_request_dropped" => Conclusion::ActionRequired,
             _ => Conclusion::Failure,
         })
     }
@@ -315,7 +315,15 @@ fn job_content(
             };
             (
                 Status::Completed,
-                Some(Conclusion::of_outcome(outcome)),
+                Some(match skip {
+                    // GitHub accepts `skipped` for a required check, and here something was not tested that should be.
+                    Some(SkipReason::Dependency | SkipReason::Canceled)
+                        if outcome == O::Skipped =>
+                    {
+                        Conclusion::Cancelled
+                    }
+                    _ => Conclusion::of_outcome(outcome),
+                }),
                 title,
                 format!("job {job}: {why}"),
             )
@@ -837,6 +845,10 @@ fn delivery_content(
         "merge_unavailable" => (
             "Not tested",
             "GitHub made no merge of this pull request that could be tested; resolve the conflict with the base branch and push",
+        ),
+        "pull_request_dropped" => (
+            "Not tested",
+            "the base branch runs this pipeline for pull requests, and the pull request takes that out of it; somebody who may merge without the check has to look at it",
         ),
         "merge_group_repository" => (
             "Not run",

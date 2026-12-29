@@ -19,10 +19,20 @@ These publish nothing: runs started by hand or by a [schedule](schedules.md), so
 An event that did not run gets a completed check, so a required check does not stay pending. GitHub accepts a *neutral* check where one is required, so there are three kinds:
 
 - *Neutral* when the repository's own pipeline does not want the pull request or [merge group](#check-identity-for-merge-groups).
-- *Action required*, which blocks the merge, when nothing tested the change: the pull request comes from a fork, or conflicts with its base branch. The summary says what helps ([pull requests](intake.md#pull-requests)).
+- *Action required*, which blocks the merge, when nothing tested the change: the pull request comes from a fork, or conflicts with its base branch, or takes `pull_request` out of the pipeline that its base branch runs for pull requests. The summary says what helps ([pull requests](intake.md#pull-requests)).
 - *Failure* when something is wrong, and its summary says what: a pipeline that does not compile is shown with the line and the message.
 
-Where a run already has the check of that name on the commit, only a failure is written beside it.
+## Several runs of one commit
+
+One commit can have several runs: its push, and each pull request with that head. Their checks have the same names, and GitHub shows and requires a check by its name. So a check never says anything better than the worst of the runs that count:
+
+- What counts is the newest event of each branch, tag, merge group and open pull request with that commit. A run that a newer one of the same pull request has overtaken does not, nor does one whose pull request was closed or merged.
+- If one of them did not pass, all checks of the name say so at once. Otherwise they wait for the last of them.
+- The summary names the one that decides, such as "Decided by pull request #7", and how this run ended. *Re-run* on such a check runs the one that decides again. The page of each run in Sentinel shows its own result.
+- A pull request from a fork, or one that no pipeline wants, changes nothing where another event of the commit already has a check.
+- With more than 256 events for one commit the check asks for action. Push a new commit.
+
+Between opening a pull request and its first check, GitHub shows what the push of the same commit got. Let the pipeline run on `push` only for the default branch, as the examples do, and no earlier check is there.
 
 ## Check identity for merge groups
 
@@ -38,7 +48,8 @@ A run for a merge queue publishes the same names on the commit GitHub made for t
 | infrastructure failure | `failure`, with the cause in the summary |
 | timed out | `timed_out` |
 | cancelled | `cancelled` |
-| skipped | `skipped` |
+| skipped, because of its paths or its condition | `skipped` |
+| skipped, because a job it needs did not pass or the run was canceled | `cancelled`, which does not satisfy a required check |
 
 The check of a job that no worker can run says what is missing, such as "test is waiting: no worker has the label arm64-large". It names no worker, since a check can be public, and when a change of the workers makes the words untrue, the check says once more that the job waits, without a reason, and then nothing until the job starts. Scratch disk that becomes free on a worker is not noticed. The [queue](api.md#workers-and-queue) says more.
 
@@ -56,7 +67,7 @@ The address is `public_url` in `server.toml`. It must be the origin of the web i
 
 ## Rerequests and lifecycle reconciliation
 
-*Re-run* on GitHub starts the run again, or for a suite every run of that commit, at most 64. The run must have ended, still be the newest for its ref, and its repository must still be allowed to build it. The new attempt appears as new checks. It uses the same commit, pipeline and images; a new push is what picks up changes.
+*Re-run* on GitHub starts the run again (or the one that [decides](#several-runs-of-one-commit)), or for a suite every run of that commit, at most 64. The run must have ended, still be the newest for its ref, and its repository must still be allowed to build it. The new attempt appears as new checks. It uses the same commit, pipeline and images; a new push is what picks up changes.
 
 Changes to the App's installation and its repositories arrive the same way. Losing access takes effect at once; gaining it is confirmed with GitHub first ([repositories](sources.md#repositories-of-a-github-installation)).
 

@@ -18,10 +18,23 @@ fn check(data: &Path) -> (std::process::Output, serde_json::Value) {
     (output, report)
 }
 
-/// A database at this build's schema with a worker that enrolled from a newer release.
+/// A database at the schema before this build's, with a worker that enrolled from a newer release.
 fn populate(path: &Path) {
     drop(Store::open(path, Durability::Normal).unwrap());
+    // By the mark in it a database is known as Sentinel's.
+    let mark: i32 = Connection::open(path)
+        .unwrap()
+        .query_row("PRAGMA application_id", [], |r| r.get(0))
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
     let conn = Connection::open(path).unwrap();
+    conn.execute_batch(&format!(
+        "PRAGMA journal_mode = WAL; PRAGMA application_id = {mark};"
+    ))
+    .unwrap();
+    for sql in &schema::MIGRATIONS[..schema::LATEST as usize - 1] {
+        conn.execute_batch(sql).unwrap();
+    }
     conn.execute(
         "INSERT INTO pools(id, name, kind, created_ms) VALUES(?1, 'builders', 1, 1)",
         [[2_u8; 16].as_slice()],

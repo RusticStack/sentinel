@@ -63,8 +63,10 @@ pub(crate) mod tests {
     /// The BLAKE3 hash of each entry of [`MIGRATIONS`]. Databases somewhere were made with them, so none of them changes
     /// again. To freeze a new one, add what the test prints and run the ignored test `write_a_filled_database`, which keeps
     /// a filled database of it.
-    pub(crate) const FROZEN: &[&str] =
-        &["1d13af1f5c88d2164365f1e349e2a021395536852b5c7d294b68fd1133973b76"];
+    pub(crate) const FROZEN: &[&str] = &[
+        "1d13af1f5c88d2164365f1e349e2a021395536852b5c7d294b68fd1133973b76",
+        "4f3b0e55586b8103af070d85af53513f7c046f1447a5eaa6654bbf0aa1caf6e3",
+    ];
 
     fn hashes(migrations: &[&str]) -> Vec<String> {
         let hash = |sql: &&str| blake3::hash(sql.as_bytes()).to_hex().to_string();

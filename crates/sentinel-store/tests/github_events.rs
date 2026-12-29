@@ -131,6 +131,15 @@ fn create_run(f: &mut Fixture, at: UnixMillis) -> (RunId, Vec<JobId>) {
 }
 
 fn create_run_on(f: &mut Fixture, at: UnixMillis, reference: &str) -> (RunId, Vec<JobId>) {
+    create_run_for(f, at, reference, None)
+}
+
+fn create_run_for(
+    f: &mut Fixture,
+    at: UnixMillis,
+    reference: &str,
+    pull: Option<u64>,
+) -> (RunId, Vec<JobId>) {
     let (tenant, repo) = (f.tenant, f.repo);
     let run = RunId::new();
     let spec = spec_at(reference);
@@ -141,19 +150,19 @@ fn create_run_on(f: &mut Fixture, at: UnixMillis, reference: &str) -> (RunId, Ve
         &Provenance {
             tenant,
             repo,
-            trigger: "push".into(),
+            trigger: pull.map_or("push", |_| "pull_request").into(),
             delivery: None,
             provider: None,
             ref_name: Some(reference.into()),
             old_sha: None,
             new_sha: Some(SHA_B.into()),
-            head_sha: None,
+            head_sha: pull.map(|_| SHA_B.into()),
             base_sha: None,
             merge_sha: None,
             pipeline_sha: SHA_B.into(),
             pipeline_path: Some(".sentinel.yml".into()),
             pipeline_digest: spec.pipeline.digest.to_le_bytes(),
-            pr_number: None,
+            pr_number: pull,
             group_ref: None,
         },
         run,
@@ -278,6 +287,52 @@ fn a_receipt_replays_identically_and_a_changed_body_conflicts() {
         Err(Error::Conflict)
     );
     tx.rollback().unwrap();
+}
+
+#[test]
+fn a_rerequest_of_a_check_that_another_run_decides_starts_that_run() {
+    let mut f = fixture();
+    let (push, push_jobs) = create_run(&mut f, NOW);
+    let (pull, pull_jobs) = create_run_for(&mut f, UnixMillis(NOW.0 + 1), REF, Some(7));
+    finish(&mut f, &pull_jobs);
+    let shown = checks::of_run(&f.conn, f.tenant, push)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.scope == push_jobs[0].to_string())
+        .unwrap();
+    assert!(
+        shown.summary.starts_with("Decided by pull request #7"),
+        "{shown:?}"
+    );
+    let tx = f.conn.transaction().unwrap();
+    checks::create_started(&tx, shown.id, shown.seq, NOW).unwrap();
+    checks::published(
+        &tx,
+        shown.id,
+        shown.seq,
+        4242,
+        Some(9001),
+        NOW,
+        shown.status,
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let event = Event::Rerequest {
+        installation: INSTALLATION,
+        repository: GITHUB_REPO_ID,
+        head: SHA_B.into(),
+        check: Some((4242, checks::create_identity(&shown.external_id, shown.seq))),
+        suite: 9001,
+    };
+    assert_eq!(accept(&mut f, "d-other", 1, &event).0, "rerequested");
+    assert_eq!(
+        states(&f, pull, &pull_jobs),
+        vec![JobState::Queued, JobState::Blocked]
+    );
+    assert_eq!(
+        states(&f, push, &push_jobs),
+        vec![JobState::Queued, JobState::Blocked]
+    );
 }
 
 #[test]

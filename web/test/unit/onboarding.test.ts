@@ -56,6 +56,7 @@ test("fields say what to change", () => {
   for (const bad of ["ci.example.com", "ftp://x.test", "https://a:b@x.test", "https://x.test/?a", "https://x.test/#a"]) assert.ok(originProblem(bad), bad);
   assert.equal(tooMany({ retry_after_ms: 900 }), "Too many attempts. Try again in 1 second.");
   assert.equal(tooMany({ retry_after_ms: 900_000 }), "Too many attempts. Try again in 15 minutes.");
+  assert.equal(tooMany({ retry_after_ms: 900_000 }, "invitations in an hour"), "Too many invitations in an hour. Try again in 15 minutes.");
 });
 
 test("only what GitHub sends goes on from its return, and only GitHub is gone to", () => {

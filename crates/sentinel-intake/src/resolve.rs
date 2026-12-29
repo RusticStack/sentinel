@@ -99,6 +99,7 @@ pub struct MergeRequest<'a> {
     pub access: Option<&'a sentinel_protocol::source::Access>,
     pub merge_ref: &'a str,
     pub head: &'a str,
+    pub base: Option<sentinel_git::Base<'a>>,
     pub path: &'a str,
     pub max_bytes: usize,
     pub budget: Duration,
@@ -136,6 +137,14 @@ pub trait Fetch: Send + Sync {
         &self,
         request: MergeRequest<'_>,
     ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error>;
+    /// The file as the first parent of `sha` has it, where `sha` was read into `work` before.
+    fn parent_file(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        let _ = request;
+        Err(sentinel_git::Error::UnsupportedPlatform)
+    }
     fn is_ancestor(&self, request: AncestryRequest<'_>) -> Result<bool, sentinel_git::Error>;
     /// An error means that nobody knows what changed, never that nothing did.
     fn changed(&self, request: ChangedRequest<'_>) -> Result<Vec<String>, sentinel_git::Error> {
@@ -206,7 +215,23 @@ impl Fetch for GitFetch {
             sentinel_git::Merge {
                 r#ref: request.merge_ref,
                 head: request.head,
+                base: request.base,
             },
+            request.path,
+            request.max_bytes,
+            request.budget,
+        )
+    }
+
+    fn parent_file(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        sentinel_git::file_at_parent(
+            request.work,
+            request.remote,
+            request.access,
+            request.sha,
             request.path,
             request.max_bytes,
             request.budget,
@@ -264,6 +289,29 @@ impl Fetch for GitFetch {
 struct Pinned {
     ready: Vec<(RunSpec, Vec<(String, String)>)>,
     refused: Vec<intake::Refusal>,
+    /// Those of the document that the event did not match.
+    others: Vec<CompiledPipeline>,
+}
+
+/// The pipelines of the base branch that run for pull requests and that a pull request keeps from running for itself.
+/// `others` are the pipelines of its merge that do not want it.
+fn dropped(
+    base: &str,
+    event: &Event<'_>,
+    others: Option<&[CompiledPipeline]>,
+) -> Vec<intake::Refusal> {
+    // One that does not compile there runs for nobody.
+    sentinel_pipeline::compile_document(base)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|was| was.on.admits(event))
+        .filter(|was| others.is_none_or(|now| now.iter().any(|now| now.name == was.name)))
+        .map(|was| intake::Refusal {
+            pipeline: was.name,
+            reason: "pull_request_dropped",
+            detail: "the pull request takes `pull_request` out of `on:`".into(),
+        })
+        .collect()
 }
 
 /// A pinned pipeline with the provenance its run records and the jobs its change does not concern, ready to create.
@@ -610,7 +658,10 @@ impl Resolver {
         // A merge group is its own stream: its ordering and duplication are the
         // group's (above), never the base branch push stream's — the queue branch
         // commit is not history of the base branch and must not be judged by it.
-        let prove_stale = if plan.kind == EventKind::MergeGroup {
+        // A pull request that comes back to a branch looks like the delivery that was built there, but the newest
+        // check on its head is about the branch between.
+        let unordered = plan.kind == EventKind::MergeGroup || pr.as_ref().is_some_and(retargeted);
+        let prove_stale = if unordered {
             None
         } else {
             let stream = plan.policy_ref.clone();
@@ -750,12 +801,20 @@ impl Resolver {
                 max_bytes: self.config.max_pipeline_bytes,
                 budget: self.config.budget,
             }),
-            Revision::Merge { merge_ref, head } => match self.fetch.merge_at(MergeRequest {
+            Revision::Merge {
+                merge_ref,
+                head,
+                base,
+            } => match self.fetch.merge_at(MergeRequest {
                 work: &work,
                 remote: &binding.metadata.binding.remote,
                 access: Some(&access),
                 merge_ref,
                 head,
+                base: base.as_deref().map(|sha| sentinel_git::Base {
+                    r#ref: &plan.policy_ref,
+                    sha,
+                }),
                 path: &binding.metadata.binding.pipeline_path,
                 max_bytes: self.config.max_pipeline_bytes,
                 budget: self.config.budget,
@@ -798,15 +857,23 @@ impl Resolver {
                     now,
                 );
             }
-            Err(e) => {
-                return self.retry(
-                    delivery,
-                    "source_unreachable",
-                    Some(e.to_string()),
-                    intake::Resolution::Failed("resolution_attempts"),
-                    now,
-                );
+            Err(e) => return self.unreachable(delivery, &e, now),
+        };
+        // The pipeline of the branch a pull request was merged into; empty where it has none that could run.
+        let before = |merge: &str| match self.fetch.parent_file(FileRequest {
+            work: &work,
+            remote: &binding.metadata.binding.remote,
+            access: Some(&access),
+            sha: merge,
+            path: &binding.metadata.binding.pipeline_path,
+            max_bytes: self.config.max_pipeline_bytes,
+            budget: self.config.budget,
+        }) {
+            Ok(file) => Ok(String::from_utf8(file.bytes).unwrap_or_default()),
+            Err(sentinel_git::Error::Missing | sentinel_git::Error::TooLarge(_)) => {
+                Ok(String::new())
             }
+            Err(e) => Err(e),
         };
 
         let Ok(text) = String::from_utf8(fetched.bytes) else {
@@ -845,6 +912,25 @@ impl Resolver {
                     now,
                 );
             }
+            Err(Outcome::Ignored("no_trigger")) if plan.kind == EventKind::PullRequest => {
+                let refusals = match before(&fetched.commit) {
+                    Ok(base) => dropped(&base, &plan.event(), None),
+                    Err(e) => return self.unreachable(delivery, &e, now),
+                };
+                if refusals.is_empty() {
+                    return self.settle(delivery, Outcome::Ignored("no_trigger"), now);
+                }
+                let id = delivery.id;
+                return match self
+                    .store
+                    .writer()
+                    .write(move |tx| intake::settle_refused(tx, id, &refusals, now))
+                {
+                    Ok(()) => Ok(Outcome::Ignored("pull_request_dropped")),
+                    Err(StoreError::Conflict) => Ok(Outcome::Skipped),
+                    Err(e) => Err(e),
+                };
+            }
             // Most deletions are of no interest to anybody, which is no fault of the pipeline.
             Err(Outcome::Ignored("no_trigger")) if plan.kind == EventKind::Delete => {
                 return self.settle(delivery, Outcome::Ignored("ref_deleted"), now);
@@ -865,7 +951,21 @@ impl Resolver {
                 budget: self.config.budget,
             },
         )?;
-        let refusals = pinned.refused;
+        let mut refusals = pinned.refused;
+        // Only one that runs for the push of the same commit can pass there in place of the pull request, so nothing is
+        // read for the others.
+        if let Some(pr) = &pr
+            && let head = format!("refs/heads/{}", pr.head_ref)
+            && pinned
+                .others
+                .iter()
+                .any(|other| other.on.admits(&Event::push(&head)))
+        {
+            match before(&fetched.commit) {
+                Ok(base) => refusals.extend(dropped(&base, &plan.event(), Some(&pinned.others))),
+                Err(e) => return self.unreachable(delivery, &e, now),
+            }
+        }
         let refused = detail_of(&refusals);
         let parts: Vec<Part> = pinned
             .ready
@@ -994,10 +1094,9 @@ impl Resolver {
                 }));
             }
         };
-        let admitted: Vec<_> = compiled
+        let (admitted, others): (Vec<_>, Vec<_>) = compiled
             .into_iter()
-            .filter(|pipeline| pipeline.on.admits(event))
-            .collect();
+            .partition(|pipeline| pipeline.on.admits(event));
         if admitted.is_empty() {
             return Ok(Err(Outcome::Ignored("no_trigger")));
         }
@@ -1015,6 +1114,7 @@ impl Resolver {
         let mut pinned = Pinned {
             ready: Vec::with_capacity(admitted.len()),
             refused: Vec::new(),
+            others,
         };
         let mut specs = Vec::with_capacity(admitted.len());
         for pipeline in admitted {
@@ -1349,6 +1449,7 @@ impl Resolver {
         let mut pinned = Pinned {
             ready: Vec::with_capacity(specs.len()),
             refused: Vec::new(),
+            others: Vec::new(),
         };
         for (mut spec, jobs) in specs.drain(..).zip(asked) {
             let mut refusal = None;
@@ -1762,6 +1863,7 @@ impl Resolver {
                     source: Revision::Merge {
                         merge_ref: format!("refs/pull/{}/merge", pr.number),
                         head: pr.head_sha.clone(),
+                        base: retargeted(pr).then(|| pr.base_sha.clone()),
                     },
                     checkout_ref: format!("refs/heads/{}", pr.base_ref),
                     head_sha: Some(pr.head_sha.clone()),
@@ -1896,6 +1998,21 @@ impl Resolver {
         }
     }
 
+    fn unreachable(
+        &self,
+        delivery: &Delivery,
+        error: &sentinel_git::Error,
+        now: UnixMillis,
+    ) -> Result<Outcome, StoreError> {
+        self.retry(
+            delivery,
+            "source_unreachable",
+            Some(error.to_string()),
+            intake::Resolution::Failed("resolution_attempts"),
+            now,
+        )
+    }
+
     fn retry(
         &self,
         delivery: &Delivery,
@@ -1970,6 +2087,11 @@ fn specify(
     })
 }
 
+/// Intake takes an `edited` event only for a new base branch.
+fn retargeted(pr: &PrDelivery) -> bool {
+    pr.action == "edited"
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Order {
     New,
@@ -2013,6 +2135,8 @@ enum Revision {
     Merge {
         merge_ref: String,
         head: String,
+        /// Set when the base branch changed: until GitHub has made the new merge, the ref holds the one before.
+        base: Option<String>,
     },
 }
 

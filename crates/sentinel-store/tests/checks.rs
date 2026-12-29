@@ -858,6 +858,55 @@ fn a_required_check_is_not_satisfied_by_what_nothing_tested() {
     assert_eq!(conclusion(6, "no_trigger").unwrap().0, "neutral");
 }
 
+/// GitHub's "Troubleshooting required status checks": "Successful check statuses are `success`, `skipped`, and
+/// `neutral`".
+#[test]
+fn a_job_that_a_failure_kept_from_running_does_not_satisfy_a_required_check() {
+    let mut f = fixture();
+    let repo = f.repo;
+    let (run, jobs) = create_run(&mut f, repo, true);
+    let (build, test) = (jobs[0], jobs[1]);
+    step(&mut f, build, Event::Leased(Fence(1)), NOW.0 + 1);
+    for event in [
+        Event::PreparationStarted,
+        Event::Failed(FailureClass::ExecutionTimeout),
+    ] {
+        step_as(&mut f, build, Actor::Worker(Fence(1)), event, NOW.0 + 2);
+    }
+    let tx = f.conn.transaction().unwrap();
+    sentinel_store::dispatch::release_dependents(&tx, f.tenant, run, NOW).unwrap();
+    checks::record_run(&tx, f.tenant, run, NOW).unwrap();
+    tx.commit().unwrap();
+    let check = publication(&f, run, &test.to_string());
+    assert_eq!(check.title, "Skipped");
+    assert!(
+        check.summary.contains("a job it needs did not pass"),
+        "{}",
+        check.summary
+    );
+    assert_eq!(check.conclusion, Some(Conclusion::Cancelled));
+}
+
+/// The run's check is about the merge into the branch the pull request had before.
+#[test]
+fn a_pull_request_that_cannot_be_merged_into_its_new_base_loses_the_check_of_the_old_one() {
+    let mut f = fixture();
+    let repo = f.repo;
+    let (run, _) = create_run(&mut f, repo, true);
+    let head = publication(&f, run, checks::AGGREGATE_SCOPE).head_sha;
+    let moved = accept_pull_as(&mut f, "moved", "edited", 7, &head, NOW);
+    settle(
+        &mut f,
+        moved,
+        intake::Resolution::Ignored("merge_unavailable"),
+    );
+    let row = checks::of_delivery(&f.conn, moved).unwrap().unwrap();
+    assert_eq!(row.conclusion, Some(Conclusion::ActionRequired));
+    let unwanted = accept_pull_as(&mut f, "unwanted", "edited", 7, &head, NOW);
+    settle(&mut f, unwanted, intake::Resolution::Ignored("no_trigger"));
+    assert!(checks::of_delivery(&f.conn, unwanted).unwrap().is_none());
+}
+
 #[test]
 fn an_event_that_did_not_run_adds_nothing_where_a_run_speaks_but_a_merge_that_cannot_be_tested() {
     let mut f = fixture();
@@ -931,7 +980,7 @@ impl Hub {
         };
         let named = || self.checks.iter().filter(|check| check.0 == name);
         (
-            named().last().is_some_and(|check| passes(check.1)),
+            named().next_back().is_some_and(|check| passes(check.1)),
             named()
                 .filter(|check| check.1.is_some())
                 .max_by_key(|check| check.2)
@@ -1035,6 +1084,24 @@ fn a_run_that_was_overtaken_or_whose_pull_request_is_closed_does_not_count() {
     let opened = accept_pull_as(&mut f, "again", "reopened", 8, SHA_B, at);
     settle(&mut f, opened, intake::Resolution::Ignored("duplicate"));
     assert_eq!(hub.deliver(&mut f, BUILD), (false, false));
+}
+
+/// The check of the unnamed pipeline is called `sentinel / ci`, and so is that of its job `ci`.
+#[test]
+fn a_job_with_the_name_of_the_runs_check_shares_its_verdict() {
+    let mut f = fixture();
+    let repo = f.repo;
+    let (run, jobs) = create_run(&mut f, repo, true);
+    // Two checks of one run with one name, as a job called `ci` makes them.
+    f.conn
+        .execute_batch(
+            "DROP TRIGGER check_identity_immutable;
+             UPDATE check_publications SET name = 'sentinel / ci' WHERE name = 'sentinel / build';",
+        )
+        .unwrap();
+    finish(&mut f, jobs[0], 1, Event::Passed);
+    let job = publication(&f, run, &jobs[0].to_string());
+    assert_eq!(job.conclusion, None, "{job:?}");
 }
 
 /// A tag can be pushed as often as somebody likes.

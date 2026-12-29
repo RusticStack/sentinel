@@ -306,12 +306,13 @@ fn pull_request(
 ) -> Result<Github, Error> {
     let pr = sentinel_github::webhook::parse_pull_request(body)
         .map_err(|_| Error::InvalidRequest("payload"))?;
-    // One that is closed runs nothing, and its results no longer count for its commit.
-    if !matches!(
-        pr.action.as_str(),
-        "opened" | "synchronize" | "reopened" | "closed"
-    ) {
-        return Ok(Github::Ignored("pr_action"));
+    match pr.action.as_str() {
+        "opened" | "synchronize" | "reopened" => {}
+        // It runs nothing, and its results no longer count for its commit.
+        "closed" => {}
+        // The checks on its head are about the merge into the branch it had before.
+        "edited" if pr.retargeted => {}
+        _ => return Ok(Github::Ignored("pr_action")),
     }
     if !valid_sha(&pr.head_sha) || !valid_sha(&pr.base_sha) {
         return Err(Error::InvalidRequest("payload object id"));

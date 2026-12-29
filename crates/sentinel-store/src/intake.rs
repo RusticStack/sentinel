@@ -1079,6 +1079,31 @@ pub fn settle_with(
     detail: Option<&str>,
     now: UnixMillis,
 ) -> Result<()> {
+    end(tx, id, resolution, None, detail, now)
+}
+
+/// Settles a delivery that runs nothing because each of these pipelines was refused, at least one.
+pub fn settle_refused(
+    tx: &Transaction<'_>,
+    id: DeliveryId,
+    refused: &[Refusal],
+    now: UnixMillis,
+) -> Result<()> {
+    let first = refused.first().ok_or(Error::Conflict)?;
+    let name = crate::checks::aggregate_name(first.pipeline.as_deref());
+    let detail = describe_refusals(refused);
+    let resolution = Resolution::Ignored(first.reason);
+    end(tx, id, resolution, Some(&name), Some(&detail), now)
+}
+
+fn end(
+    tx: &Transaction<'_>,
+    id: DeliveryId,
+    resolution: Resolution,
+    name: Option<&str>,
+    detail: Option<&str>,
+    now: UnixMillis,
+) -> Result<()> {
     let (state, reason) = match resolution {
         Resolution::Ready => (State::Ready, None),
         Resolution::Ignored(reason) => (State::Ignored, Some(reason)),
@@ -1103,7 +1128,7 @@ pub fn settle_with(
         .optional()?
         .ok_or(Error::Conflict)?;
     if let Some(reason) = reason {
-        crate::checks::record_delivery(tx, id, None, reason, detail.as_deref(), now)?;
+        crate::checks::record_delivery(tx, id, name, reason, detail.as_deref(), now)?;
     }
     Ok(())
 }

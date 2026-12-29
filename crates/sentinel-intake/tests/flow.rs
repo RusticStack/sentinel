@@ -552,6 +552,36 @@ fn the_github_path_verifies_the_raw_body_and_maps_the_installation() {
         .unwrap(),
         Github::Ignored("pr_action")
     );
+    // octokit/webhooks, pull_request/edited.schema.json: `changes` holds `title`, `body` or `base`, the last with the
+    // `ref` and the `sha` it had `from`.
+    let edited = |delivery: &str, changes: serde_json::Value| {
+        let (body, _) = signed_pr("edited", delivery);
+        let mut payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        payload["changes"] = changes;
+        let (body, signature, _) = sign(payload, Some(delivery));
+        ingest::github(
+            &f.store,
+            (sentinel_store::github_app::stand_in_id(), WEBHOOK_SECRET),
+            "pull_request",
+            Some(delivery),
+            Some(&signature),
+            &body,
+            now,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        edited("gh-6", serde_json::json!({"title": {"from": "Before"}})),
+        Github::Ignored("pr_action")
+    );
+    let retargeted = edited(
+        "gh-7",
+        serde_json::json!({"base": {"ref": {"from": "old"}, "sha": {"from": "a".repeat(40)}}}),
+    );
+    assert!(
+        matches!(retargeted, Github::Ingested(_)),
+        "another base branch is another merge: {retargeted:?}"
+    );
     let delivery_id = f
         .store
         .read(|c| {
@@ -563,6 +593,22 @@ fn the_github_path_verifies_the_raw_body_and_maps_the_installation() {
         })
         .map(|bytes| sentinel_core::DeliveryId::from_bytes(bytes).unwrap())
         .unwrap();
+    let closed = signed_pr("closed", "gh-8");
+    let Github::Ingested(closed) = ingest::github(
+        &f.store,
+        (sentinel_store::github_app::stand_in_id(), WEBHOOK_SECRET),
+        "pull_request",
+        Some("gh-8"),
+        Some(&closed.1),
+        &closed.0,
+        now,
+    )
+    .unwrap() else {
+        panic!("the end of a pull request is an event");
+    };
+    let row = f.store.read(move |c| intake::get(c, closed.id)).unwrap();
+    assert_eq!(row.state, State::Ignored, "nothing is left to resolve");
+    assert_eq!(row.reason.as_deref(), Some("pr_closed"));
     let row = f.store.read(move |c| intake::get(c, delivery_id)).unwrap();
     assert_eq!(row.event, "pull_request");
     assert_eq!(row.ref_name.as_deref(), Some("refs/heads/main"));
@@ -607,10 +653,10 @@ fn the_github_path_verifies_the_raw_body_and_maps_the_installation() {
             ..accepted
         })
     );
-    assert_eq!(
-        state(&f, f.github_repo),
-        vec![State::Pending, State::Pending]
-    );
+    // Those of one millisecond come in any order.
+    let all = state(&f, f.github_repo);
+    let pending = all.iter().filter(|state| **state == State::Pending);
+    assert_eq!((pending.count(), all.len()), (3, 4), "{all:?}");
     assert_eq!(
         ingest::github(
             &f.store,
