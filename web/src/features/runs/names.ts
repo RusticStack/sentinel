@@ -1,5 +1,5 @@
-import type { Job, Run, RunSummary } from "@/api/types.ts";
-import { refName, shortSha, words } from "../../lib/format.ts";
+import type { Actor, EarlierAttempt, Job, Run, RunSummary } from "@/api/types.ts";
+import { refName, shortId, shortSha, words } from "../../lib/format.ts";
 import { isFailure } from "../../lib/states.ts";
 
 type Named = Pick<RunSummary, "subject" | "pipeline" | "ref" | "head_ref" | "pr" | "repository">;
@@ -29,10 +29,9 @@ export const listed = (names: string[]) => (names.length > 3 ? `${names.slice(0,
 export function tallyOf(jobs: Pick<Job, "state">[]): string {
   if (jobs.length < 2) return "";
   const count = (is: (state: string) => boolean) => jobs.filter(({ state }) => is(state)).length;
-  const allowed = count((state) => state === "allowed_failure");
-  const [failed, passed, skipped, canceled] = [count(isFailure), count((state) => state === "passed"), count((state) => state === "skipped"), count((state) => state === "canceled")];
-  const first = failed ? ` in ${failed} of ${jobs.length} jobs` : allowed && passed + allowed + skipped === jobs.length ? ` in ${allowed} of ${jobs.length} jobs` : passed ? ` after ${passed} of ${jobs.length} jobs had passed` : "";
-  return [first, failed && allowed ? `${allowed} failed as allowed` : "", failed && canceled ? `${canceled} canceled` : "", failed && skipped ? `${skipped} skipped` : ""].filter(Boolean).join(", ");
+  const [failed, allowed, passed, skipped, canceled] = [count(isFailure), ...["allowed_failure", "passed", "skipped", "canceled"].map((is) => count((state) => state === is))] as [number, number, number, number, number];
+  const first = failed || allowed ? ` in ${failed || allowed} of ${jobs.length} jobs` : passed ? ` after ${passed} of ${jobs.length} jobs had passed` : "";
+  return [first, failed && allowed ? `${allowed} allowed to fail` : "", failed && canceled ? `${canceled} canceled` : "", failed && skipped ? `${skipped} skipped` : ""].filter(Boolean).join(", ");
 }
 
 const TRIGGERS: Record<string, string> = { push: "Push", pull_request: "Pull request", merge_group: "Merge queue", schedule: "Schedule", manual: "By hand", poll: "New commit" };
@@ -48,3 +47,11 @@ export function triggerOf({ trigger, pr }: Pick<Run, "trigger" | "pr">): string 
 
 /** How long the last round of a run took. Null while it goes on, and when nothing of it was measured. */
 export const tookOf = ({ finished_ms, queued_ms }: Pick<Run, "finished_ms" | "queued_ms">) => (finished_ms === null ? null : Math.max(0, finished_ms - queued_ms));
+
+export const nameOf = ({ display_name, user_id }: Actor) => display_name ?? shortId(user_id);
+
+/** How an attempt came about. Null of a first one, which the run itself started. */
+export function causeOf({ started_by }: Pick<EarlierAttempt, "started_by">, number: number): string | null {
+  if (started_by) return `run again by ${nameOf(started_by)}`;
+  return number > 1 ? "ran again by itself after a fault" : null;
+}

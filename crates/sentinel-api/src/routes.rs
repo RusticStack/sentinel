@@ -840,7 +840,7 @@ pub(crate) fn route(
                 .writer()
                 .write(move |tx| {
                     let now = UnixMillis::now();
-                    let next = runs::rerun_job(tx, tenant, job, UnixMillis::steady())?;
+                    let next = runs::rerun_job(tx, tenant, job, who.user, UnixMillis::steady())?;
                     operations::record(
                         tx,
                         tenant,

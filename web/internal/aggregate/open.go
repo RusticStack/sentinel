@@ -258,7 +258,8 @@ func (r *reader) chosen(id string, run snapshot, job, attempt string) (*openJob,
 }
 
 // firstLook is the job a run is opened for: the first that failed, while it runs the one that has run the longest, or
-// the only one. A failure of the machine comes after those of the change.
+// the only one. A failure of the machine comes after those of the change, and one that is allowed after
+// both.
 func firstLook(run snapshot) *openJob {
 	jobs := run.Run.Jobs
 	var best *openJob
@@ -273,6 +274,10 @@ func firstLook(run snapshot) *openJob {
 		case "infra_failed":
 			if run.Finished {
 				at = 1
+			}
+		case "allowed_failure":
+			if run.Finished {
+				at = 2
 			}
 		case "leased", "preparing", "running", "finalizing":
 			at = int(job.Timestamps.Leased)

@@ -174,6 +174,23 @@ export interface JobTimes {
   terminal_ms: number | null;
 }
 
+/** An account that did something. The name is null once it is not a member of the organization. */
+export interface Actor {
+  user_id: string;
+  display_name: string | null;
+}
+
+export interface EarlierAttempt {
+  attempt: AttemptId;
+  number: number;
+  state: JobState;
+  failure_class: string | null;
+  started_ms: number;
+  finished_ms: number;
+  /** Absent of the first one, and of one that followed a fault by itself. */
+  started_by?: Actor;
+}
+
 export interface Job {
   id: JobId;
   name: string;
@@ -183,16 +200,20 @@ export interface Job {
   /** Of a skipped job: nothing changed that it is about, its `if` was false, a job it needs did not pass, or the run was canceled. */
   skip_reason: "paths" | "condition" | "dependency" | "canceled" | null;
   cancel_requested: boolean;
-  /** The current attempt; a re-run replaces it and raises `fence`. */
+  /** The one a worker holds or that ended the job. Null while the job waits, also for another one. */
   attempt: AttemptId | null;
+  /** Which one that is, or the one it waits for will be, from 1. */
+  attempt_number: number;
+  /** Who ran the job again to get it. */
+  started_by?: Actor;
+  /** Those before it, newest first and at most 20. */
+  earlier: EarlierAttempt[];
   log_state: "pending" | "incomplete" | "complete" | null;
   fence: number;
   outputs: Record<string, string>;
   lock_wait: string | null;
-  /** Attempts lost to infrastructure faults that the job was run again after by itself, newest first. */
-  lost: { attempt: AttemptId; failure_class: string }[];
   timestamps: JobTimes;
-  /** Of the newest attempt. */
+  /** Of `attempt`. */
   worker: { id: string; name: string } | null;
   /** From getting a worker to its end, over the runs that `usual_ms` of the run is about. */
   usual_ms: number | null;
@@ -219,8 +240,8 @@ export interface Run extends RunTimes {
   state: RunState;
   trigger: string | null;
   pipeline: string | null;
-  /** The Sentinel account that started a manual run; `display_name` is null once it left the tenant. */
-  actor?: { user_id: string; display_name: string | null };
+  /** The account that started a manual run. */
+  actor?: Actor;
   jobs: Job[];
 }
 
@@ -269,7 +290,7 @@ export interface Artifact {
   pinned_ms: number | null;
   created_ms: number;
   failure: string | null;
-  uploader?: { user_id: string; display_name: string | null };
+  uploader?: Actor;
 }
 
 export interface Artifacts {

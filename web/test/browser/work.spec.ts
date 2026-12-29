@@ -91,7 +91,8 @@ test("flaky tests are listed worst first, broken ones apart", async ({ page }) =
 
 test("history that could not be read is a failure, not an empty history", async ({ page, fake }) => {
   for (const [address, match, what] of [
-    ["/history", "/repositories/summary", "the repositories"],
+    // The sidebar reads eight of them, and would take the failure meant for the page.
+    ["/history", "/repositories/summary?limit=100", "the repositories"],
     ["/history?repo=acme/app", "/runs?repository", "the runs of acme/app"],
     ["/history?repo=acme/app&job=test", "/durations", "the attempts of test"],
     ["/history/failures?repo=acme/app", "/runs?repository", "the runs of acme/app"],

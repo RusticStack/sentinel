@@ -344,8 +344,8 @@ pub(super) fn rerun(state: &State, request: &mut Request, run: &str) -> Route {
             let now = UnixMillis::now();
             let steady = UnixMillis::steady();
             let again = match jobs {
-                Which::Failed => runs::rerun_failed(tx, tenant, run, steady),
-                Which::All => runs::rerun_all(tx, tenant, run, steady),
+                Which::Failed => runs::rerun_failed(tx, tenant, run, who.user, steady),
+                Which::All => runs::rerun_all(tx, tenant, run, who.user, steady),
             }?;
             for (job, _) in &again {
                 operations::record(

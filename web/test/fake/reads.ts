@@ -5,7 +5,7 @@
 import type { FailureReason, JobShape, LogOutline, Outcome, RepositorySummary, Run, RunHistogram, RunSummary, RunTimes, Summaries } from "../../src/api/types.ts";
 import type { Host } from "../../src/api/administration.ts";
 import type { Worker, WorkerJob } from "../../src/api/work.ts";
-import { FAILED as FAILED_RUN, type HeldJob, type HeldRun, type World } from "./data.ts";
+import { again, FAILED as FAILED_RUN, type HeldJob, type HeldRun, type World } from "./data.ts";
 import type { FakeLog } from "./log.ts";
 import type { Asked, Office } from "./office.ts";
 
@@ -37,7 +37,7 @@ function usualOf(state: World, run: HeldRun): { run: number | null; jobs: Record
 }
 
 function reasonOf(state: World, job: HeldJob): FailureReason | null {
-  if (!FAILED.includes(job.state) || !job.attempt || state.unread.has(job.attempt)) return null;
+  if (![...FAILED, "allowed_failure"].includes(job.state) || !job.attempt || state.unread.has(job.attempt)) return null;
   const said = state.reasons.get(job.attempt);
   const log = state.logs.get(job.attempt);
   if (said || !log || log.expired_ms) return said ?? null;
@@ -69,7 +69,8 @@ function shape(run: HeldRun, { name, state, terminal, timestamps }: HeldJob): Jo
 /** A row of a list of runs, with the parts that `include` names. */
 export function row(state: World, run: HeldRun, include: string[]): RunSummary {
   const { id, number, repository, sha, ref, pr, subject, author, created_ms, state: is, trigger, pipeline } = run;
-  const failed = run.jobs.filter((job) => FAILED.includes(job.state));
+  const real = run.jobs.filter((job) => FAILED.includes(job.state));
+  const failed = real.length ? real : run.jobs.filter((job) => job.state === "allowed_failure");
   const reason = is !== "active" && failed[0] ? reasonOf(state, failed[0]) : null;
   return {
     ...{ id, number, repository, sha, ref, pr, subject, author, created_ms, state: is, trigger, pipeline },
@@ -272,7 +273,10 @@ export function read(state: World, books: Office, { method, parts, query, body, 
     const failed = held.run.jobs.filter(({ state }) => (body.jobs === "all" ? state !== "skipped" : FAILED.includes(state) && state !== "allowed_failure"));
     if (!failed.length) return no(409, "conflict", "no job of this run failed", { reason: "nothing_failed" });
     const none = { leased_ms: null, preparing_ms: null, running_ms: null, finalizing_ms: null, terminal_ms: null };
-    for (const job of failed) Object.assign(job, { state: "queued", terminal: false, attempt: null, log_state: null, failure_class: null, fence: job.fence + 1, timestamps: { ...none, queued_ms: now } });
+    for (const job of failed) {
+      again(job, { user_id: state.me.user, display_name: state.me.display_name });
+      Object.assign(job, { state: "queued", terminal: false, attempt: null, log_state: null, failure_class: null, timestamps: { ...none, queued_ms: now } });
+    }
     for (const job of held.run.jobs) if (job.state === "skipped") Object.assign(job, { state: "blocked", terminal: false, timestamps: { ...none, queued_ms: null } });
     if (!LIVE.includes(held.run.state)) held.run.queued_ms = now;
     held.run.state = "active";

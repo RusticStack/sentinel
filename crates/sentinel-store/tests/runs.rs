@@ -161,8 +161,14 @@ fn rerun_is_a_new_attempt_of_the_same_spec() {
     })
     .unwrap();
     assert_eq!(
-        w.write(move |tx| runs::rerun_job(tx, tenant, job, UnixMillis(50)))
-            .unwrap(),
+        w.write(move |tx| runs::rerun_job(
+            tx,
+            tenant,
+            job,
+            sentinel_core::UserId::new(),
+            UnixMillis(50)
+        ))
+        .unwrap(),
         JobState::Queued
     );
     let row = f.store.read(|c| jobs::get_job(c, tenant, job)).unwrap();
@@ -218,7 +224,13 @@ fn rerun_refuses_running_and_cancelled_jobs() {
     let (queued, blocked) = (ids[0], ids[1]);
     let w = f.store.writer();
     assert!(matches!(
-        w.write(move |tx| runs::rerun_job(tx, tenant, queued, UnixMillis(20))),
+        w.write(move |tx| runs::rerun_job(
+            tx,
+            tenant,
+            queued,
+            sentinel_core::UserId::new(),
+            UnixMillis(20)
+        )),
         Err(Error::Transition(
             sentinel_core::TransitionError::Forbidden { .. }
         ))
@@ -236,7 +248,13 @@ fn rerun_refuses_running_and_cancelled_jobs() {
     })
     .unwrap();
     assert!(matches!(
-        w.write(move |tx| runs::rerun_job(tx, tenant, blocked, UnixMillis(22))),
+        w.write(move |tx| runs::rerun_job(
+            tx,
+            tenant,
+            blocked,
+            sentinel_core::UserId::new(),
+            UnixMillis(22)
+        )),
         Err(Error::Transition(
             sentinel_core::TransitionError::Invalid { .. }
         ))

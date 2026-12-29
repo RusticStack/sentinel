@@ -510,7 +510,7 @@ struct State {
     pending: Vec<(AttemptId, Fence, Word)>,
     lease_deadline: Option<Instant>,
     cancel_grace: Duration,
-    prepare_hold: Duration,
+    prepare_hold: Option<attempt::Hold>,
     network: podman::Network,
     runtime: attempt::Runtime,
     leftovers: Vec<Leftover>,
@@ -874,7 +874,7 @@ impl Executor {
                 cancel_grace: DEFAULT_CANCEL_GRACE,
                 network: podman::Network::None,
                 runtime: attempt::Runtime::default(),
-                prepare_hold: Duration::ZERO,
+                prepare_hold: None,
                 leftovers: Vec::new(),
                 recovering: HashMap::new(),
                 artifact_waits: HashMap::new(),
@@ -1054,7 +1054,7 @@ impl Executor {
     }
 
     pub fn set_prepare_hold(&self, hold: Duration) {
-        self.state().prepare_hold = hold;
+        self.state().prepare_hold = Some(Arc::new(move |waited| waited < hold));
     }
 
     pub fn register_secret(&self, attempt: AttemptId, value: &[u8]) -> bool {
@@ -1188,7 +1188,11 @@ impl Executor {
         // the statement.
         let (prepare_hold, network, mut runtime) = {
             let state = self.state();
-            (state.prepare_hold, state.network, state.runtime.clone())
+            (
+                state.prepare_hold.clone(),
+                state.network,
+                state.runtime.clone(),
+            )
         };
         runtime.overlays = self.overlays.load(Ordering::Acquire);
         let cache_budget_bytes = self

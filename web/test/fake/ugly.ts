@@ -183,7 +183,7 @@ export function uglify(state: World, books: Office, { workers = 40, repositories
   add(210, "repo_dots", "active", ago(0.7), push("try/new-shell", "Try another shell", "Dana Okafor"), null, [{ name: "install", state: "running", marks: [0, 0.3, 1] }, { name: "check", state: "blocked", marks: [], needs: ["install"] }]);
   add(211, "repo_web", "timed_out", ago(52), schedule, 480, [
     { name: "build", state: "passed", marks: [0, 0.4, 5, 71] },
-    { name: "nightly-browser-suite", state: "timed_out", marks: [71, 72, 75, 675], needs: ["build"], extra: { failure_class: "timed_out", fence: 2 }, log: new GrowingLog().add(1, "Running 418 of 770 tests using 4 workers\n  ✓ checkout › pays with a saved card (4.1s)\n  - checkout › waits for the bank's page\n").finish() },
+    { name: "nightly-browser-suite", state: "timed_out", marks: [71, 72, 75, 675], needs: ["build"], extra: { failure_class: "timed_out", fence: 2, attempt_number: 2 }, log: new GrowingLog().add(1, "Running 418 of 770 tests using 4 workers\n  ✓ checkout › pays with a saved card (4.1s)\n  - checkout › waits for the bank's page\n").finish() },
   ], { pipeline: "nightly" });
   add(212, "repo_infra", "infra_failed", ago(66), schedule, 70, [{ name: "drift", state: "infra_failed", marks: [0, 0.5, 4, 95], extra: { failure_class: "worker_lost", log_state: "incomplete" }, log: Object.assign(new GrowingLog().add(1, "Refreshing state...\n"), { overdue: true }) }]);
   add(213, "repo_web", "failed", now - 41_000, push("main", "Read prices from the new service", "Ines Carvalho"), 90, [{ name: "unit", state: "failed", marks: [0, 0.4, 4, 40], log: long.log }]);

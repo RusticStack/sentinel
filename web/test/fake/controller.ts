@@ -5,7 +5,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { JobState, RunState } from "../../src/api/types.ts";
 import { accountRoute, type Answer, publicRoute } from "./account.ts";
-import { FAILED, runId, type HeldRun, type World, world } from "./data.ts";
+import { again, FAILED, type HeldRun, runId, type World, world } from "./data.ts";
 import { GrowingLog, page, search, stretch } from "./log.ts";
 import { arrange, handle, office } from "./office.ts";
 import { read, row, summariesOf, whole } from "./reads.ts";
@@ -297,7 +297,8 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       if (what === "cancel") found.cancel_requested = true;
       else {
         const now = Date.now();
-        const attempt = found.attempt!.replace(/.{4}$/, String(++found.fence).padStart(4, "0"));
+        again(found, { user_id: state.me.user, display_name: state.me.display_name });
+        const attempt = found.attempt!.replace(/.{4}$/, String(found.fence).padStart(4, "0"));
         Object.assign(found, { state: "running", terminal: false, attempt, log_state: "pending", failure_class: null });
         found.timestamps = { queued_ms: now, leased_ms: now, preparing_ms: now, running_ms: now, finalizing_ms: null, terminal_ms: null };
         // A finished run begins a new round.
@@ -449,7 +450,9 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
     } else if (what === "lose") {
       // The machines failed so often before the attempt there is now.
       const job = state.runs.get(input.run)!.run.jobs.find((each) => each.name === input.job)!;
-      Object.assign(job, { lost: input.attempts.map((attempt: string) => ({ attempt, failure_class: "worker_lost" })), fence: input.attempts.length + 1 });
+      const { length } = input.attempts;
+      const earlier = input.attempts.map((attempt: string, i: number) => ({ attempt, number: length - i, state: "infra_failed", failure_class: "worker_lost", started_ms: job.timestamps.queued_ms! - (i + 2) * 60_000, finished_ms: job.timestamps.queued_ms! - (i + 1) * 60_000 }));
+      Object.assign(job, { earlier, fence: length + 1, attempt_number: (input.of ?? length) + 1, started_by: undefined });
       bump(input.run);
     } else if (what === "settle") {
       const { run } = state.runs.get(input.run)!;

@@ -76,8 +76,8 @@ const SHOTS: Record<string, Shot> = {
     path: `/runs/${FAILED}/summary`,
     whole: true,
     then: async (page) => {
-      await page.getByRole("button", { name: /Show files/ }).click();
-      await page.getByRole("button", { name: /View junit\/intake/ }).click();
+      await page.getByRole("button", { name: /^test-report/ }).click();
+      await page.getByRole("button", { name: /view junit\/store/ }).click();
       await page.getByText("contents of").waitFor();
     },
   },
@@ -90,7 +90,7 @@ const SHOTS: Record<string, Shot> = {
     path: `/runs/${FAILED}?attempt=${FAILED_ATTEMPT}`,
     then: async (page) => {
       await page.getByRole("searchbox").fill("case_01");
-      await page.getByRole("button", { name: "Find" }).click();
+      await page.getByRole("searchbox").press("Enter");
     },
   },
   "not-found": { path: "/runs/run_00000000-0000-0000-0000-000000000000" },
@@ -111,11 +111,17 @@ try {
         if (!shot.signedOut) await context.addCookies([{ name: "sentinel-scope", value: "*", url: "http://127.0.0.1" }, { name: "__Host-sentinel_session", value: "fake", url: "https://127.0.0.1", secure: true }]);
         for (const [name, value] of Object.entries(shot.cookies ?? {})) await context.addCookies([{ name, value: encodeURIComponent(value), url: origin }]);
         const page = await context.newPage();
-        page.on("console", (message) => message.type() === "error" && console.log(name, theme, width, message.text()));
+        page.setDefaultTimeout(5000);
+        // An event stream that the server ends is opened again.
+        page.on("console", (message) => message.type() === "error" && !message.text().includes("ERR_INCOMPLETE_CHUNKED_ENCODING") && console.log(name, theme, width, message.text()));
         page.on("pageerror", (error) => console.log(name, theme, width, error.message));
         await page.goto(origin + shot.path);
         await page.waitForTimeout(500);
-        await shot.then?.(page);
+        // One page that has changed must not keep the others from being looked at.
+        await shot.then?.(page).catch((error: Error) => {
+          console.log(name, theme, width, error.message);
+          process.exitCode = 1;
+        });
         await page.waitForTimeout(400);
         const sideways = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
         if (sideways > 0) console.log(name, theme, width, `scrolls sideways by ${sideways} px`);

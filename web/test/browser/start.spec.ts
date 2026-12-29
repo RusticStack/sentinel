@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { runId } from "../fake/data.ts";
+import { FAILED, runId } from "../fake/data.ts";
 import { audit } from "./audit.ts";
 import { expect, test } from "./base.ts";
 
@@ -114,4 +114,16 @@ test("a passed run goes again as a whole, after a question", async ({ page }) =>
   await question.getByRole("button", { name: "Run again" }).click();
   await expect(page.getByText("test runs again.")).toBeVisible();
   await expect(page.getByRole("button", { name: "Cancel run" })).toBeVisible();
+});
+
+test("a failed run goes again as a whole from its menu", async ({ page }) => {
+  await page.goto(`/runs/${FAILED}`);
+  const question = page.getByRole("alertdialog", { name: "Run every job again?" });
+  await expect(async () => {
+    await page.getByRole("button", { name: "More", exact: true }).click({ timeout: 1000 });
+    await page.getByRole("menuitem", { name: "Run all jobs again" }).click({ timeout: 1000 });
+    await expect(question).toBeVisible({ timeout: 1000 });
+  }).toPass();
+  await question.getByRole("button", { name: "Run again" }).click();
+  await expect(page.getByText(/^\d+ jobs run again\.$/)).toBeVisible();
 });

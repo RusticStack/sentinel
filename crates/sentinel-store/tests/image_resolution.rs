@@ -163,7 +163,7 @@ fn a_tag_only_image_is_not_executable_until_resolved_and_resolution_is_written_o
                 Event::Passed,
                 NOW,
             )?;
-            runs::rerun_job(tx, tenant, job, NOW)
+            runs::rerun_job(tx, tenant, job, sentinel_core::UserId::new(), NOW)
         })
         .unwrap();
     assert_eq!(

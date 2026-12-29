@@ -367,7 +367,15 @@ fn a_cancelled_run_records_it_and_a_rerun_resumes_it() {
     assert!(flag(&f), "cancelling the run is durable desired state");
     f.store
         .writer()
-        .write(move |tx| runs::rerun_job(tx, tenant, test, UnixMillis(50)))
+        .write(move |tx| {
+            runs::rerun_job(
+                tx,
+                tenant,
+                test,
+                sentinel_core::UserId::new(),
+                UnixMillis(50),
+            )
+        })
         .unwrap();
     assert!(!flag(&f), "a rerun resumes the run");
 }
@@ -400,7 +408,15 @@ fn a_rerun_revives_the_dependents_skipped_for_the_failure_it_replaces() {
 
     f.store
         .writer()
-        .write(move |tx| runs::rerun_job(tx, tenant, test, UnixMillis(40)))
+        .write(move |tx| {
+            runs::rerun_job(
+                tx,
+                tenant,
+                test,
+                sentinel_core::UserId::new(),
+                UnixMillis(40),
+            )
+        })
         .unwrap();
     assert_eq!(state(&f, test), JobState::Queued);
     assert_eq!(
@@ -448,7 +464,15 @@ fn a_rerun_that_fails_again_skips_the_revived_dependents_again() {
     let tenant = f.tenant;
     f.store
         .writer()
-        .write(move |tx| runs::rerun_job(tx, tenant, test, UnixMillis(30)))
+        .write(move |tx| {
+            runs::rerun_job(
+                tx,
+                tenant,
+                test,
+                sentinel_core::UserId::new(),
+                UnixMillis(30),
+            )
+        })
         .unwrap();
     assert_eq!(state(&f, deploy), JobState::Blocked);
     finish(&f, run, test, false, 40);
