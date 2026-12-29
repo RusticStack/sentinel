@@ -101,7 +101,8 @@ pub type Hold = Arc<dyn Fn(std::time::Duration) -> bool + Send + Sync>;
 pub struct Runtime {
     pub default: Option<Isolation>,
     pub microvm: Option<Arc<microvm::Setup>>,
-    /// Whether containers here can be shown a sealed cache through an overlay ([`podman::mounts_overlays`]).
+    /// Whether containers here can be shown a sealed cache through an overlay ([`podman::mounts_overlays`]). The host can then
+    /// also keep what a microVM changed as the upper layer of one.
     pub overlays: bool,
 }
 
@@ -1255,12 +1256,10 @@ fn prepare(
             &image,
             remote,
             report.seals(),
-            job.runtime.overlays && matches!(isolation, Isolation::Container),
+            job.runtime.overlays,
             cancel,
         );
-        if matches!(isolation, Isolation::Container) {
-            checkout = date_sources(&job.caches, workspace.path());
-        }
+        checkout = date_sources(&job.caches, workspace.path());
         renew_sources(
             &job.caches,
             workspace.path(),
@@ -1368,6 +1367,10 @@ fn prepare(
                 )?;
                 // The digest the guest ran is the one it was built and checked against.
                 summary.guest_image = Some(vm.guest_image().clone());
+                if let Some(checkout) = &mut checkout {
+                    checkout.recheck(workspace.path());
+                    vm.note_sources()?;
+                }
                 Sandbox::Vm(Box::new(vm))
             }
         };
@@ -2626,7 +2629,7 @@ struct PreparedExecution {
     outputs: Option<OutputExchange>,
     /// Absent for a microVM.
     summaries: Option<SummaryDirectory>,
-    /// Kept when the job declares a compiler cache and builds in this very checkout.
+    /// Kept when the job declares a compiler cache.
     checkout: Option<Checkout>,
 }
 
@@ -2688,6 +2691,19 @@ fn settle(
         synced,
         keeps_caches,
     } = remains;
+    // Asked before the guest stops. Without an answer every source counts as new.
+    let sources = sources
+        .filter(|_| (synced || keeps_caches) && cache_worthy(verdict, Class::Compiler))
+        .and_then(|mut checkout| {
+            let told = sandbox
+                .as_ref()
+                .filter(|_| keeps_caches)
+                .and_then(|sandbox| sandbox.touched_sources(&mut |name| checkout.touched(name)));
+            match told {
+                None => Some(checkout.finish(workspace.path())),
+                Some(told) => told.is_ok().then(|| checkout.into_sources()),
+            }
+        });
     let synced = match &sandbox {
         Some(sandbox) if keeps_caches => {
             bring_caches(job, verdict, report, sandbox, workspace.path(), cancel)
@@ -2698,9 +2714,6 @@ fn settle(
     // the verdict, and nothing else can write to what is sealed here: a service has nothing of the workspace. Sealing only
     // reads it.
     let sealed = if synced {
-        let sources = sources
-            .filter(|_| cache_worthy(verdict, Class::Compiler))
-            .map(|checkout| checkout.finish(workspace.path()));
         publish_caches(root, job, verdict, sources, report, cancel)
     } else {
         Vec::new()

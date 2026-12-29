@@ -84,6 +84,8 @@ pub const STEP_TRIGGER_PREFIX: &str = "step:";
 /// The workspace directory the worker owns (`sentinel_cache::attach::PRIVATE_DIR`): cache views live in it,
 /// so no declared outcome may name it.
 pub const PRIVATE_WORKSPACE_DIR: &str = ".sentinel-cache";
+/// Where a job has its workspace.
+const WORKSPACE: &str = "/workspace";
 
 /// One pipeline of a document: what `on:`/`concurrency:`/`jobs:` state at the top level, or one
 /// entry of `pipelines:`.
@@ -1791,6 +1793,40 @@ fn cache(path: &str, node: &Node) -> Result<Cache> {
     })
 }
 
+/// Two caches that hold the same files would each be stored with what the other one restored, and which of them a job
+/// then finds would be left to chance.
+fn caches_lie_apart(path: &str, caches: &[Cache]) -> Result<()> {
+    let absolute = |path: &str| match path.starts_with('/') {
+        true => path.to_owned(),
+        false => format!("{WORKSPACE}/{path}"),
+    };
+    let mut seen: Vec<(String, &str, &str)> = Vec::new();
+    for (i, cache) in caches.iter().enumerate() {
+        for (j, declared) in cache.paths.iter().enumerate() {
+            let full = absolute(declared);
+            let within = |inner: &str, outer: &str| {
+                inner
+                    .strip_prefix(outer)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            };
+            if let Some((_, name, other)) = seen
+                .iter()
+                .find(|(other, ..)| within(&full, other) || within(other, &full))
+            {
+                return Err(err(
+                    &format!("{path}[{i}].paths[{j}]"),
+                    SchemaErrorKind::Invalid(format!(
+                        "`{declared}` of cache `{}` and `{other}` of cache `{name}` hold the same files; the paths must not contain one another",
+                        cache.name
+                    )),
+                ));
+            }
+            seen.push((full, &cache.name, declared));
+        }
+    }
+    Ok(())
+}
+
 fn artifact(path: &str, node: &Node, steps: &[Step]) -> Result<Artifact> {
     let mut map = Map::new(path, node)?;
     let name = map
@@ -2440,6 +2476,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
                 .collect::<Result<Vec<_>>>()?
         }
     };
+    caches_lie_apart(&map.child("cache"), &cache)?;
     let secrets = match map.take("secrets") {
         None => Vec::new(),
         Some(n) => secret_names(&map.child("secrets"), n)?,
@@ -3743,6 +3780,40 @@ jobs:
             "schema: 1\non: [push]\njobs:\n  a:\n    image: busybox\n    cache:\n{text}    steps:\n      - id: s\n        run: echo\n"
         );
         crate::compile_str(&doc).map(|p| p.jobs[0].spec.cache[0].clone())
+    }
+
+    #[test]
+    fn a_cache_path_inside_another_is_refused_with_both() {
+        let two = |one: &str, two: &str| {
+            cache_of(&format!(
+                "      - {{ name: one, key: k, paths: [{one}] }}\n      - {{ name: two, key: k, paths: [{two}] }}\n"
+            ))
+        };
+        for (outer, inner) in [
+            ("/cache/a", "/cache/a/b"),
+            ("/cache/a/b", "/cache/a"),
+            ("/cache/a", "/cache/a"),
+            ("vendor", "vendor/deep/er"),
+            ("/workspace/vendor/deep", "vendor"),
+        ] {
+            let error = two(outer, inner).unwrap_err().to_string();
+            for part in [
+                "cache[1].paths[0]",
+                &format!("`{inner}` of cache `two`"),
+                &format!("`{outer}` of cache `one`"),
+            ] {
+                assert!(error.contains(part), "{error}");
+            }
+        }
+        for (one, other) in [
+            ("/cache/a", "/cache/ab"),
+            ("vendor", "/vendor"),
+            ("web/node_modules", "node_modules"),
+        ] {
+            two(one, other).unwrap();
+        }
+        let error = cache_of("      - { name: c, key: k, paths: [a, a/b] }\n").unwrap_err();
+        assert!(error.to_string().contains("cache[0].paths[1]"), "{error}");
     }
 
     #[test]
