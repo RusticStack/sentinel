@@ -308,6 +308,7 @@ pub(super) fn attempt_steps(state: &State, request: &crate::http::Request, attem
         ("checkout_materialize", summary.checkout_materialize_ns),
         ("image_pull", summary.image_pull_ns),
         ("container_start", summary.container_start_ns),
+        ("services", summary.services_ns),
         ("steps", summary.steps_ns),
         ("finalize", summary.finalize_ns),
         ("settle", summary.settle_ns),
@@ -322,6 +323,7 @@ pub(super) fn attempt_steps(state: &State, request: &crate::http::Request, attem
         "timings_ns": timings,
         "image_present": summary.image_present,
         "guest_image": summary.guest_image,
+        "services_ended": summary.services_ended,
         "reuse": summary.reuse.map(|reuse| json!({
             "entry": reuse.entry,
             "key": reuse.key,

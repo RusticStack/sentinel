@@ -48,6 +48,7 @@ use crate::{
     recovery,
     sandbox::Sandbox,
     seals::Seals,
+    services::{Services, State},
     sources::Checkout,
     workspace::Workspace,
 };
@@ -657,6 +658,12 @@ pub fn run(
             (verdict, None)
         }
         Ok(prepared) => {
+            let unready = match &prepared {
+                Prepared::Executed(executed) => {
+                    await_services(job, executed.services.as_ref(), cancel, &mut summary)
+                }
+                Prepared::Served { .. } => None,
+            };
             report.event(job.attempt, job.fence, Event::StepsStarted);
             let started = Instant::now();
             let mut publications = artifacts::StepPublications::default();
@@ -669,6 +676,7 @@ pub fn run(
                     let remains = Remains {
                         workspace,
                         sandbox: None,
+                        services: None,
                         sources: None,
                         served: true,
                         synced: true,
@@ -683,6 +691,8 @@ pub fn run(
                         executed.workspace.path(),
                         executed.secret_directory.as_ref(),
                         executed.outputs.as_ref(),
+                        executed.services.as_ref(),
+                        unready,
                         &output,
                         &sink,
                         &mut publications,
@@ -707,6 +717,7 @@ pub fn run(
                     let PreparedExecution {
                         workspace,
                         sandbox,
+                        services,
                         secret_directory,
                         outputs: _,
                         summaries: _,
@@ -716,6 +727,7 @@ pub fn run(
                     let remains = Remains {
                         workspace,
                         sandbox: Some(sandbox),
+                        services,
                         sources: checkout,
                         served: false,
                         synced: true,
@@ -957,7 +969,6 @@ fn prepare(
     let has_token = !compiled.spec.permissions.is_empty();
     let mut served: Option<sentinel_protocol::summary::ReuseRecord> = None;
     let mut checkout: Option<Checkout> = None;
-    type Started = (Sandbox, Option<OutputExchange>, Option<SummaryDirectory>);
     let outcome: Result<Option<Started>> = (|| {
         // Everything that can fail on a plain error happens before the checkout thread exists: a return after
         // the spawn would destroy the workspace under a git process still writing into it.
@@ -985,6 +996,32 @@ fn prepare(
                 )
             }
             None => (job.images.anonymous_authfile().to_path_buf(), [0; 32]),
+        };
+        let limits = Limits {
+            cpu_millis: resources.cpu_millis,
+            memory_bytes: resources.memory_bytes,
+            pids: DEFAULT_PIDS_LIMIT,
+            disk_bytes: resources.disk_bytes,
+            lifetime_secs: timeout_secs.max(1),
+        };
+        let wanted = wanted_services(job)?;
+        let services = if wanted.is_empty() {
+            None
+        } else {
+            let hosts = crate::services::hosts_mount(workspace.path(), &wanted)?;
+            let setting = crate::services::Setting {
+                worker: job.worker,
+                attempt: job.attempt,
+                tenant: *job.context.tenant.as_bytes(),
+                store: job.store.clone(),
+                network: job.network,
+                limits,
+                images: job.images.clone(),
+                authfile: authfile.clone(),
+                credential,
+                hosts: hosts.clone(),
+            };
+            Some((Services::start(setting, wanted)?, hosts))
         };
         let checkout_began = SystemTime::now();
         let spawned = std::thread::Builder::new()
@@ -1120,6 +1157,10 @@ fn prepare(
             podman::IMAGE_PULL_TIMEOUT,
             cancel,
         );
+        let services_pulled = match &services {
+            Some((services, _)) if has_registry_auth => services.pulled(cancel),
+            _ => Ok(()),
+        };
         if has_registry_auth {
             wipe_file(&authfile);
             let _ = fs::remove_file(&authfile);
@@ -1133,8 +1174,14 @@ fn prepare(
             return Err(Error::Preparation("canceled".into()));
         }
         checked_out.and(pulled)?;
+        services_pulled?;
         take_handoffs(job, report, workspace.path(), cancel)?;
         let isolation = job.runtime.for_job(stated_isolation);
+        if services.is_some() && !matches!(isolation, Isolation::Container) {
+            return Err(Error::Preparation(
+                "services run beside a job in a container only".into(),
+            ));
+        }
         let platform = sentinel_cache::Platform {
             os: sentinel_cache::Os::Linux,
             arch: if cfg!(target_arch = "aarch64") {
@@ -1232,15 +1279,15 @@ fn prepare(
                 read_only: false,
                 overlay: None,
             });
-            mounts.push(podman::hosts_mount(root)?);
+            mounts.push(match &services {
+                Some((_, hosts)) => hosts.clone(),
+                None => podman::hosts_mount(root)?,
+            });
         }
         let started = Instant::now();
-        let limits = Limits {
-            cpu_millis: resources.cpu_millis,
-            memory_bytes: resources.memory_bytes,
-            pids: DEFAULT_PIDS_LIMIT,
-            disk_bytes: resources.disk_bytes,
-            lifetime_secs: timeout_secs.max(1),
+        let pod = match &services {
+            Some((services, _)) => Some(services.pod(cancel)?),
+            None => None,
         };
         let sandbox = match isolation {
             Isolation::Container => Sandbox::Container(Container::start_canceled(
@@ -1253,6 +1300,7 @@ fn prepare(
                 &mounts,
                 &store,
                 job.network,
+                pod,
                 cancel,
             )?),
             Isolation::Microvm => {
@@ -1288,19 +1336,23 @@ fn prepare(
             }
         };
         summary.container_start_ns = ns(started);
-        Ok(Some((sandbox, outputs, summaries)))
+        Ok(Some(Started {
+            sandbox,
+            outputs,
+            summaries,
+            services: services.map(|(services, _)| services),
+        }))
     })();
     match outcome {
-        Ok(Some((sandbox, outputs, summaries))) => {
-            Ok(Prepared::Executed(Box::new(PreparedExecution {
-                workspace,
-                sandbox,
-                secret_directory,
-                outputs,
-                summaries,
-                checkout,
-            })))
-        }
+        Ok(Some(started)) => Ok(Prepared::Executed(Box::new(PreparedExecution {
+            workspace,
+            sandbox: started.sandbox,
+            services: started.services,
+            secret_directory,
+            outputs: started.outputs,
+            summaries: started.summaries,
+            checkout,
+        }))),
         Ok(None) => match served {
             Some(record) => Ok(Prepared::Served { workspace, record }),
             None => {
@@ -1312,6 +1364,55 @@ fn prepare(
             discard_workspace(report, job.attempt, workspace);
             Err(e)
         }
+    }
+}
+
+/// The services the job declares, each with the image its spec pins.
+fn wanted_services(job: &Job) -> Result<Vec<crate::services::Wanted>> {
+    let declared = &job.spec.pipeline.jobs[job.job_index].spec.services;
+    let images = job.spec.services.get(job.job_index);
+    let images = images.map_or_default(Vec::as_slice);
+    declared
+        .iter()
+        .enumerate()
+        .map(|(index, service)| {
+            let pinned = images
+                .get(index)
+                .and_then(|image| Some((image.repository(), image.digest.as_ref()?)));
+            let (repository, digest) = pinned.ok_or_else(|| {
+                Error::Preparation(format!("service {}: image reference", service.name))
+            })?;
+            Ok(crate::services::Wanted {
+                name: service.name.clone(),
+                image: format!("{repository}@{digest}"),
+                env: service.env.clone(),
+                ready: service.ready.clone(),
+                timeout: Duration::from_secs(service.timeout_secs),
+            })
+        })
+        .collect()
+}
+
+/// Waits for the services once everything else is prepared, and answers why the steps cannot run.
+fn await_services(
+    job: &Job,
+    services: Option<&Services>,
+    cancel: &Cancel,
+    summary: &mut AttemptSummary,
+) -> Option<(FailureClass, String)> {
+    let services = services?;
+    let started = Instant::now();
+    let limit = Duration::from_secs(job.spec.pipeline.jobs[job.job_index].spec.timeout_secs);
+    match services.ready(cancel, limit) {
+        Ok(()) => {
+            summary.services_ns = ns(started);
+            None
+        }
+        Err(_) if cancel.load(Ordering::Acquire) => Some((
+            FailureClass::Canceled,
+            "canceled before the services were ready".into(),
+        )),
+        Err(error) => Some((FailureClass::Preparation, error.to_string())),
     }
 }
 
@@ -1523,6 +1624,8 @@ fn execute(
     workspace: &Path,
     secret_directory: Option<&SecretDirectory>,
     exchange: Option<&OutputExchange>,
+    services: Option<&Services>,
+    unready: Option<(FailureClass, String)>,
     output: &Arc<dyn Output>,
     sink: &Arc<dyn artifacts::Sink>,
     publications: &mut artifacts::StepPublications,
@@ -1584,6 +1687,9 @@ fn execute(
         .with_steps(&failed);
     let mut oom_seen = container.oom_kills().unwrap_or(0);
     let mut course = Course::new(Duration::from_secs(compiled.timeout_secs.max(1)));
+    if let Some(why) = unready {
+        course.end(why);
+    }
     // A container's workspace has no kernel quota: the guard measures it and stops the container once it passes
     // the declared disk. A microVM's scratch disk is the bound there.
     let guard = container.guard_storage_with(
@@ -1959,6 +2065,34 @@ fn execute(
                     &format!("copying step {index}'s results out of the microVM: {e}"),
                 );
             }
+        }
+    }
+    if let Some(services) = services
+        && !cancel.load(Ordering::Acquire)
+    {
+        let states = services.states();
+        summary.services_ended = states
+            .iter()
+            .filter(|(_, state)| state.ended())
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+        let shown = |state: &State| course.failure.is_some() || state.ended();
+        if states.iter().any(|(_, state)| shown(state)) {
+            // Below what the step that failed the job said last: a failure often has its reason there.
+            let failed = |record: &&StepRecord| record.outcome.is_failure() && !record.allowed;
+            let ran = |record: &&StepRecord| {
+                !matches!(record.outcome, StepOutcome::NotRun | StepOutcome::Skipped)
+            };
+            let steps = &summary.steps;
+            let step = steps
+                .iter()
+                .find(failed)
+                .or_else(|| steps.iter().rfind(ran));
+            let step = step.map_or(0, |record| record.index);
+            services.logs(&states, shown, |bytes| {
+                output.write(step, Stream::Stderr, bytes)
+            });
+            output.step_done(step);
         }
     }
     if let Some(g) = &guard
@@ -2378,12 +2512,21 @@ fn publish_caches(
 struct PreparedExecution {
     workspace: Workspace,
     sandbox: Sandbox,
+    services: Option<Services>,
     secret_directory: Option<SecretDirectory>,
     outputs: Option<OutputExchange>,
     /// Absent for a microVM.
     summaries: Option<SummaryDirectory>,
     /// Kept when the job declares a compiler cache and builds in this very checkout.
     checkout: Option<Checkout>,
+}
+
+/// The sandbox a job runs in, with what it needs beside it.
+struct Started {
+    sandbox: Sandbox,
+    outputs: Option<OutputExchange>,
+    summaries: Option<SummaryDirectory>,
+    services: Option<Services>,
 }
 
 /// What preparation produced: a sandbox to run in, or a result already served into the workspace.
@@ -2399,6 +2542,7 @@ enum Prepared {
 struct Remains {
     workspace: Workspace,
     sandbox: Option<Sandbox>,
+    services: Option<Services>,
     sources: Option<Checkout>,
     /// The declared trees were restored from a sealed result, so there is nothing to seal again.
     served: bool,
@@ -2420,10 +2564,16 @@ fn settle(
     let Remains {
         workspace,
         sandbox,
+        services,
         sources,
         served,
         synced,
     } = remains;
+    if let Some(services) = services
+        && let Err(error) = services.destroy()
+    {
+        report.cleanup_failed(job.attempt, "sandbox", &error.to_string());
+    }
     if let Some(sandbox) = sandbox
         && let Err(error) = sandbox.destroy()
     {

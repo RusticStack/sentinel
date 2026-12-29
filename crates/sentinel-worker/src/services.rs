@@ -1,0 +1,674 @@
+//! The services of a job: containers beside it in one Podman pod. They share its network, so the job reaches each on
+//! its own ports, and the pod's cgroup, which holds all of them together to the job's limits. The pod is started while
+//! the job's checkout and image are still on their way. What a service writes is kept in memory and goes with it.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+use sentinel_core::{AttemptId, WorkerId};
+use sentinel_pipeline::schema::{AFTER_FAILURE_SECS, MAX_FINALIZE_SECS};
+use sentinel_protocol::agent::HOST_NAME;
+
+use crate::{
+    Error, Result,
+    attempt::Cancel,
+    images::Images,
+    podman::{self, CONTAINER_START_TIMEOUT, Limits, Mount, Network, Store},
+    process,
+};
+
+/// How often a wait looks at the attempt's cancellation.
+const POLL: Duration = Duration::from_millis(50);
+/// The lines of a service's log that a failed job shows.
+const LOG_LINES: &str = "50";
+/// How long a service may wait for the job's own checkout, images and caches before the first step.
+const PREPARATION_SECS: u64 = 60 * 60;
+/// Where a service finds the script that waits for it to be ready.
+const READY_MOUNT: &str = "/.sentinel-ready";
+/// What one service keeps of its log on the worker's disk.
+const LOG_BYTES: &str = "max-size=1mb";
+/// Runs the health check until it succeeds. Not every image has a `sleep` that takes fractions.
+const UNTIL_READY: &str = r#"until (eval "$check") </dev/null >/dev/null 2>&1; do sleep 0.05 2>/dev/null || sleep 1; done"#;
+
+/// One service as the worker runs it.
+#[derive(Clone, Debug)]
+pub struct Wanted {
+    pub name: String,
+    /// Pinned to a digest.
+    pub image: String,
+    pub env: Vec<(String, String)>,
+    pub ready: Option<String>,
+    pub timeout: Duration,
+}
+
+/// What every service of an attempt is started with.
+pub struct Setting {
+    pub worker: WorkerId,
+    pub attempt: AttemptId,
+    pub tenant: [u8; 16],
+    pub store: Store,
+    pub network: Network,
+    /// For the pod as a whole.
+    pub limits: Limits,
+    pub images: Images,
+    pub authfile: PathBuf,
+    pub credential: [u8; 32],
+    /// The `/etc/hosts` that names the services.
+    pub hosts: Mount,
+}
+
+#[derive(Default)]
+struct Progress {
+    /// The pod runs, so a container can join it.
+    pod: bool,
+    pulling: usize,
+    /// What the job waits for: every service, and that the pod is held to its limits.
+    starting: usize,
+    failed: Option<String>,
+}
+
+struct Shared {
+    setting: Setting,
+    pod: String,
+    state: Mutex<Progress>,
+    changed: Condvar,
+    /// Ends what is still being pulled or started.
+    stop: Cancel,
+}
+
+pub struct Services {
+    shared: Arc<Shared>,
+    wanted: Vec<Wanted>,
+    threads: Vec<JoinHandle<()>>,
+    removed: bool,
+}
+
+/// How long a service lasts whose worker does not come back to remove it: past everything the job may still do. Its
+/// time starts before the job's, whose `timeout_secs` count from the first step.
+fn lifetime_secs(timeout_secs: u64) -> u64 {
+    PREPARATION_SECS + timeout_secs + AFTER_FAILURE_SECS + MAX_FINALIZE_SECS
+}
+
+/// The `/etc/hosts` of a job with these services, written beside its workspace.
+pub fn hosts_mount(workspace: &Path, wanted: &[Wanted]) -> Result<Mount> {
+    use std::{fmt::Write, os::unix::fs::PermissionsExt};
+    let dir = crate::workspace::overlays_beside(workspace);
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("hosts");
+    let mut text = sentinel_protocol::agent::HOSTS.to_owned();
+    for service in wanted {
+        let _ = writeln!(text, "127.0.0.1\t{}", service.name);
+    }
+    std::fs::write(&path, text)?;
+    // Whatever user an image has must read it.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+    Ok(Mount {
+        host: path,
+        container: "/etc/hosts".into(),
+        read_only: true,
+        overlay: None,
+    })
+}
+
+/// The variables of a service in a file for Podman, whose arguments every account of the machine can read.
+fn env_file(path: &Path, env: &[(String, String)]) -> Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let mut text = String::new();
+    for (key, value) in env {
+        text.extend([key, "=", value, "\n"]);
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(text.as_bytes())?;
+    Ok(())
+}
+
+/// The health check in a loop, in a file: Podman's arguments are for every account of the machine to read.
+fn ready_script(path: &Path, check: &str) -> Result<Mount> {
+    use std::os::unix::fs::PermissionsExt;
+    let check = check.replace('\'', r"'\''");
+    std::fs::write(path, format!("check='{check}'\n{UNTIL_READY}\n"))?;
+    // Whatever user an image has must read it.
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))?;
+    Ok(Mount {
+        host: path.to_owned(),
+        container: READY_MOUNT.into(),
+        read_only: true,
+        overlay: None,
+    })
+}
+
+impl Services {
+    /// Starts the services and returns at once.
+    pub fn start(setting: Setting, wanted: Vec<Wanted>) -> Result<Services> {
+        let shared = Arc::new(Shared {
+            pod: podman::pod_name(setting.attempt),
+            setting,
+            state: Mutex::new(Progress {
+                pulling: wanted.len(),
+                starting: wanted.len() + 1,
+                ..Progress::default()
+            }),
+            changed: Condvar::new(),
+            stop: Arc::new(AtomicBool::new(false)),
+        });
+        let mut services = Services {
+            shared: Arc::clone(&shared),
+            threads: Vec::with_capacity(wanted.len() + 1),
+            wanted,
+            removed: false,
+        };
+        services
+            .threads
+            .push(shared.spawn("services".into(), |shared| {
+                shared.start_pod()?;
+                shared.update(|state| state.starting -= 1);
+                Ok(())
+            })?);
+        for (index, service) in services.wanted.iter().cloned().enumerate() {
+            services.threads.push(
+                shared.spawn(format!("service {}", service.name), move |shared| {
+                    shared.run(index, &service)
+                })?,
+            );
+        }
+        Ok(services)
+    }
+
+    /// The pod the job's container has to join, once it runs.
+    pub fn pod(&self, cancel: &AtomicBool) -> Result<&str> {
+        self.shared.wait(cancel, |state| state.pod)?;
+        Ok(&self.shared.pod)
+    }
+
+    /// Waits until no image is being pulled, so that the registry credential can go.
+    pub fn pulled(&self, cancel: &AtomicBool) -> Result<()> {
+        self.shared.wait(cancel, |state| state.pulling == 0)
+    }
+
+    /// Waits until every service answered its health check.
+    pub fn ready(&self, cancel: &AtomicBool, limit: Duration) -> Result<()> {
+        let until = Instant::now() + limit;
+        self.shared.wait(cancel, |state| {
+            state.starting == 0 || Instant::now() >= until
+        })?;
+        if self.shared.state().starting == 0 {
+            return Ok(());
+        }
+        Err(Error::Preparation(
+            "the services were not ready within the job's timeout".into(),
+        ))
+    }
+
+    /// What became of each service, by its name.
+    pub fn states(&self) -> Vec<(&str, State)> {
+        let attempt = self.shared.setting.attempt;
+        let containers: Vec<String> = (0..self.wanted.len())
+            .map(|index| podman::service_name(attempt, index))
+            .collect();
+        let states = self.shared.inspect(&containers);
+        let names = self.wanted.iter().map(|service| service.name.as_str());
+        names.zip(states).collect()
+    }
+
+    /// The end of the log of each service that is `shown`, for the job's.
+    pub fn logs(
+        &self,
+        states: &[(&str, State)],
+        shown: impl Fn(&State) -> bool,
+        mut write: impl FnMut(&[u8]),
+    ) {
+        for (index, (name, state)) in states.iter().enumerate() {
+            if !shown(state) {
+                continue;
+            }
+            let container = podman::service_name(self.shared.setting.attempt, index);
+            write(format!("--- service {name}: {state}\n").as_bytes());
+            let mut cmd = podman::podman_in(&self.shared.setting.store);
+            cmd.args(["logs", "--tail", LOG_LINES, "--", &container]);
+            let deadline = Instant::now() + CONTAINER_START_TIMEOUT;
+            if let Ok(read) = process::run(cmd, deadline, "podman logs")
+                && read.success()
+            {
+                for lines in [&read.stdout, &read.stderr] {
+                    if let Some(last) = lines.last() {
+                        write(lines);
+                        if *last != b'\n' {
+                            write(b"\n");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Removes the pod and everything in it, the job's container too.
+    pub fn destroy(mut self) -> Result<()> {
+        self.remove()
+    }
+
+    fn remove(&mut self) -> Result<()> {
+        if self.removed {
+            return Ok(());
+        }
+        self.removed = true;
+        self.shared.stop.store(true, Ordering::Release);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+        podman::remove_pod(&self.shared.pod, &self.shared.setting.store)
+    }
+}
+
+impl Drop for Services {
+    /// A preparation that failed, or a panic: whatever cannot be removed here is found by the next recovery.
+    fn drop(&mut self) {
+        let _ = self.remove();
+    }
+}
+
+impl Shared {
+    /// Does `work` on a thread of its own; how it fails is what everybody who waits is told.
+    fn spawn(
+        self: &Arc<Self>,
+        name: String,
+        work: impl FnOnce(&Shared) -> Result<()> + Send + 'static,
+    ) -> Result<JoinHandle<()>> {
+        let shared = Arc::clone(self);
+        let thread = std::thread::Builder::new()
+            .name("sentinel-service".into())
+            .spawn(move || {
+                let ended =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&shared)));
+                let why = match &ended {
+                    Ok(Ok(())) => return,
+                    Ok(Err(Error::Preparation(why) | Error::Runtime(why))) => why.clone(),
+                    Ok(Err(error)) => error.to_string(),
+                    Err(_) => "its thread panicked".to_owned(),
+                };
+                shared.update(|state| {
+                    state.failed.get_or_insert_with(|| format!("{name}: {why}"));
+                });
+            })?;
+        Ok(thread)
+    }
+
+    fn state(&self) -> MutexGuard<'_, Progress> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn update(&self, change: impl FnOnce(&mut Progress)) {
+        change(&mut self.state());
+        self.changed.notify_all();
+    }
+
+    fn wait(&self, cancel: &AtomicBool, reached: impl Fn(&Progress) -> bool) -> Result<()> {
+        let mut state = self.state();
+        loop {
+            if let Some(why) = &state.failed {
+                return Err(Error::Preparation(why.clone()));
+            }
+            if reached(&state) {
+                return Ok(());
+            }
+            if cancel.load(Ordering::Acquire) {
+                return Err(Error::Preparation("canceled".into()));
+            }
+            state = self
+                .changed
+                .wait_timeout(state, POLL)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    fn podman(
+        &self,
+        args: impl FnOnce(&mut std::process::Command),
+        what: &'static str,
+    ) -> Result<process::Output> {
+        let mut cmd = podman::podman_in(&self.setting.store);
+        args(&mut cmd);
+        let output = process::run_canceled(
+            cmd,
+            Instant::now() + CONTAINER_START_TIMEOUT,
+            what,
+            Some(&self.stop),
+        )?;
+        if output.success() {
+            return Ok(output);
+        }
+        Err(Error::Runtime(format!(
+            "{what}: {}",
+            output.stderr_excerpt()
+        )))
+    }
+
+    fn start_pod(&self) -> Result<()> {
+        let setting = &self.setting;
+        let parent = cgroup_parent()?;
+        let created = self.podman(
+            |cmd| {
+                cmd.args(["pod", "create", "--name", &self.pod])
+                    .args(["--infra-name", &podman::infra_name(setting.attempt)])
+                    .args(podman::labels(setting.worker, setting.attempt))
+                    .args(["--share", "net", "--network", setting.network.argument()])
+                    // Nothing of it outlives its containers, which end by themselves should the worker never return.
+                    .args(["--exit-policy", "stop"])
+                    .args(setting.limits.cgroup_arguments());
+                if let Some(parent) = parent {
+                    cmd.arg("--cgroup-parent").arg(parent);
+                }
+            },
+            "podman pod create",
+        )?;
+        let id = String::from_utf8_lossy(created.stdout.trim_ascii()).into_owned();
+        self.podman(
+            |cmd| {
+                cmd.args(["pod", "start", "--", &self.pod]);
+            },
+            "podman pod start",
+        )?;
+        self.update(|state| state.pod = true);
+        let (_, infra) =
+            podman::inspect_named(&podman::infra_name(setting.attempt), &setting.store)?;
+        let cgroup = infra.as_deref().and_then(|path| pod_cgroup(path, &id));
+        let cgroup = cgroup.ok_or_else(|| {
+            Error::Runtime(
+                "the services' cgroup is not visible, so they cannot be held to the job's limits"
+                    .into(),
+            )
+        })?;
+        hold(cgroup, &setting.limits)
+    }
+
+    fn run(&self, index: usize, service: &Wanted) -> Result<()> {
+        let setting = &self.setting;
+        setting.images.pull_for_tenant(
+            &service.image,
+            setting.tenant,
+            setting.credential,
+            &setting.authfile,
+            &setting.store,
+            podman::IMAGE_PULL_TIMEOUT,
+            &self.stop,
+        )?;
+        self.update(|state| state.pulling -= 1);
+        self.wait(&self.stop, |state| state.pod)?;
+        let name = podman::service_name(setting.attempt, index);
+        let env = setting
+            .hosts
+            .host
+            .with_file_name(format!("service{index}.env"));
+        env_file(&env, &service.env)?;
+        let script = match &service.ready {
+            Some(check) => Some(ready_script(&env.with_extension("ready"), check)?),
+            None => None,
+        };
+        self.podman(
+            |cmd| {
+                cmd.args(["create", "--name", &name, "--pod", &self.pod])
+                    .args(podman::labels(setting.worker, setting.attempt))
+                    .args(setting.limits.cgroup_arguments())
+                    .arg("--pids-limit")
+                    .arg(setting.limits.pids.to_string())
+                    .args(["--hostname", HOST_NAME, "--no-hosts"])
+                    .arg("--env-file")
+                    .arg(&env)
+                    .args(["--read-only", "--image-volume", "tmpfs"])
+                    .args(["--cap-drop", "ALL"])
+                    // What an entry point needs to hand its data directory to the server's user and become that user.
+                    .args(["--cap-add", "CHOWN,DAC_OVERRIDE,FOWNER,SETGID,SETUID"])
+                    .args(["--security-opt", "no-new-privileges"])
+                    .args(["--ulimit", "core=0:0"])
+                    .args(["--log-driver", "k8s-file", "--log-opt", LOG_BYTES])
+                    .arg("--timeout")
+                    .arg(lifetime_secs(setting.limits.lifetime_secs).to_string())
+                    .args(["--pull", "never"])
+                    .arg("--volume")
+                    .arg(setting.hosts.volume());
+                if let Some(script) = &script {
+                    cmd.arg("--volume").arg(script.volume());
+                }
+                cmd.arg("--").arg(&*setting.store.image(&service.image));
+            },
+            "podman create",
+        )?;
+        std::fs::remove_file(&env)?;
+        self.podman(
+            |cmd| {
+                cmd.args(["start", "--", &name]);
+            },
+            "podman start",
+        )?;
+        if service.ready.is_some() {
+            self.await_ready(&name, service.timeout)?;
+        }
+        self.update(|state| state.starting -= 1);
+        Ok(())
+    }
+
+    fn await_ready(&self, container: &str, timeout: Duration) -> Result<()> {
+        let mut cmd = podman::podman_in(&self.setting.store);
+        cmd.args(["exec", "--", container, "/bin/sh", READY_MOUNT]);
+        let answer = process::run_canceled(
+            cmd,
+            Instant::now() + timeout,
+            "health check",
+            Some(&self.stop),
+        );
+        match answer {
+            Ok(output) if output.success() => Ok(()),
+            Err(Error::Timeout(_)) => Err(Error::Runtime(format!(
+                "not ready within {} s",
+                timeout.as_secs()
+            ))),
+            Err(error) => Err(error),
+            // The check only ends by itself when it succeeds: the container ended, or it has no shell.
+            Ok(output) => {
+                let state = &self.inspect(&[container.to_owned()])[0];
+                Err(Error::Runtime(if state.ended() {
+                    format!("{state} before it was ready")
+                } else {
+                    format!("its health check cannot run: {}", output.stderr_excerpt())
+                }))
+            }
+        }
+    }
+
+    /// What became of these containers, in one call.
+    fn inspect(&self, containers: &[String]) -> Vec<State> {
+        let mut cmd = podman::podman_in(&self.setting.store);
+        cmd.args([
+            "inspect",
+            "--format",
+            "{{.Name}} {{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}",
+            "--",
+        ])
+        .args(containers);
+        let deadline = Instant::now() + CONTAINER_START_TIMEOUT;
+        // It fails when one of them does not exist, and still answers for the others.
+        let output = match process::run(cmd, deadline, "podman inspect") {
+            Ok(output) => output,
+            Err(error) => {
+                let unknown = format!("in an unknown state ({error})");
+                return vec![State::Other(unknown); containers.len()];
+            }
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        let state = |container: &String| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(container.as_str())?.strip_prefix(' '))
+                .map_or_else(|| State::Other("never started".into()), State::parse)
+        };
+        containers.iter().map(state).collect()
+    }
+}
+
+/// What became of a service.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum State {
+    Ended { code: String, out_of_memory: bool },
+    Other(String),
+}
+
+impl State {
+    /// From Podman's status, exit code and whether the kernel killed it for memory.
+    fn parse(text: &str) -> State {
+        let mut fields = text.split_whitespace();
+        let mut next = || fields.next().unwrap_or_default().to_owned();
+        let (status, code, oom) = (next(), next(), next());
+        match status.as_str() {
+            "exited" | "stopped" => State::Ended {
+                code,
+                out_of_memory: oom == "true",
+            },
+            _ => State::Other(status),
+        }
+    }
+
+    pub fn ended(&self) -> bool {
+        matches!(self, State::Ended { .. })
+    }
+}
+
+impl std::fmt::Display for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            State::Ended {
+                out_of_memory: true,
+                ..
+            } => f.write_str("ended for want of memory"),
+            State::Ended { code, .. } => write!(f, "ended with {code}"),
+            State::Other(state) => f.write_str(state),
+        }
+    }
+}
+
+/// The cgroup of the pod `id`, above one of its containers.
+fn pod_cgroup<'a>(container: &'a Path, id: &str) -> Option<&'a Path> {
+    container.ancestors().skip(1).find(|dir| {
+        !id.is_empty()
+            && dir
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().contains(id))
+    })
+}
+
+/// Holds everything below `cgroup` to the job's limits. Podman passes them to systemd, but with its cgroupfs manager
+/// it leaves a rootless pod without any, so they are read back and written here.
+fn hold(cgroup: &Path, limits: &Limits) -> Result<()> {
+    let wanted = [
+        ("memory.max", limits.memory_bytes.to_string()),
+        ("memory.swap.max", "0".to_owned()),
+        (
+            "cpu.max",
+            format!("{} 100000", u64::from(limits.cpu_millis) * 100),
+        ),
+        ("pids.max", limits.pids.to_string()),
+    ];
+    let read = |file: &str| std::fs::read_to_string(cgroup.join(file)).unwrap_or_default();
+    for (file, value) in &wanted {
+        if read(file).trim() != value {
+            let _ = std::fs::write(cgroup.join(file), value);
+        }
+    }
+    // The kernel rounds the memory limit down to whole pages.
+    let memory = read("memory.max").trim().parse::<u64>();
+    if memory.is_ok_and(|bytes| bytes <= limits.memory_bytes)
+        && read("cpu.max").trim() == wanted[2].1
+    {
+        return Ok(());
+    }
+    Err(Error::Runtime(
+        "the services cannot be held to the job's limits: this account's cgroup has no memory or cpu controller".into(),
+    ))
+}
+
+/// Where a pod's cgroup goes when Podman manages cgroups itself: beside the worker's own, where the containers of
+/// other jobs are. Without a parent it would give a rootless pod no cgroup at all.
+fn cgroup_parent() -> Result<Option<&'static str>> {
+    static PARENT: OnceLock<Option<String>> = OnceLock::new();
+    if let Some(parent) = PARENT.get() {
+        return Ok(parent.as_deref());
+    }
+    let parent = if podman::probe()?.cgroup_manager == "cgroupfs" {
+        let own = std::fs::read_to_string("/proc/self/cgroup")?;
+        let own = own.lines().find_map(|line| line.strip_prefix("0::"));
+        own.and_then(|own| Path::new(own.trim()).parent())
+            .map(|parent| parent.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    Ok(PARENT.get_or_init(|| parent).as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pods_cgroup_is_found_under_either_cgroup_manager() {
+        let id = "ca6419b25b654508cba988e76a9f273f0124f935f8ed167f25d5fda0de62bd7c";
+        let cgroupfs = format!("/sys/fs/cgroup/system.slice/w.service/{id}/libpod-2fb5");
+        assert_eq!(
+            pod_cgroup(Path::new(&cgroupfs), id).unwrap(),
+            Path::new("/sys/fs/cgroup/system.slice/w.service").join(id)
+        );
+        let slice = format!("/sys/fs/cgroup/user.slice/user-libpod_pod_{id}.slice");
+        let systemd = format!("{slice}/libpod-2fb5.scope/container");
+        assert_eq!(
+            pod_cgroup(Path::new(&systemd), id).unwrap(),
+            Path::new(&slice)
+        );
+        assert_eq!(
+            pod_cgroup(Path::new("/sys/fs/cgroup/system.slice/w.service/2fb5"), id),
+            None
+        );
+    }
+
+    #[test]
+    fn a_service_outlasts_everything_its_job_may_still_run() {
+        let job = 6 * 60 * 60;
+        // The first step waits for the images too, and what runs after a failure has time beyond the job's own.
+        let preparation = podman::IMAGE_PULL_TIMEOUT.as_secs();
+        assert!(lifetime_secs(job) > preparation + job + AFTER_FAILURE_SECS + MAX_FINALIZE_SECS);
+    }
+
+    #[test]
+    fn a_pod_is_held_to_the_limits_podman_left_out_and_refused_without_controllers() {
+        let limits = Limits {
+            cpu_millis: 1_500,
+            memory_bytes: 256 << 20,
+            pids: 64,
+            disk_bytes: 0,
+            lifetime_secs: 60,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for (file, value) in [
+            ("memory.max", "max\n"),
+            ("memory.swap.max", "max\n"),
+            ("cpu.max", "max 100000\n"),
+            ("pids.max", "max\n"),
+        ] {
+            std::fs::write(dir.path().join(file), value).unwrap();
+        }
+        hold(dir.path(), &limits).unwrap();
+        let read = |file: &str| std::fs::read_to_string(dir.path().join(file)).unwrap();
+        assert_eq!(read("memory.max"), (256 << 20).to_string());
+        assert_eq!(read("memory.swap.max"), "0");
+        assert_eq!(read("cpu.max"), "150000 100000");
+        assert_eq!(read("pids.max"), "64");
+        assert!(hold(&dir.path().join("none"), &limits).is_err());
+    }
+}

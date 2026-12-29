@@ -8,6 +8,7 @@ export const PHASES: { key: Phase; label: string; part?: true }[] = [
   { key: "checkout_materialize", label: "Write files", part: true },
   { key: "image_pull", label: "Image pull" },
   { key: "container_start", label: "Start" },
+  { key: "services", label: "Services" },
   { key: "steps", label: "Steps" },
   { key: "finalize", label: "Finish" },
 ];
