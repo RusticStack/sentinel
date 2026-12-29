@@ -63,6 +63,8 @@ pub enum Notice {
         retry: Duration,
     },
     MirrorsUnavailable(String),
+    /// Podman's whole error, mirrors and proxies included. What the job is told leaves those out.
+    PullFailed(String),
     /// What this machine may not keep any more is gone. It took no job until then.
     Wiped,
     /// It is not, so this machine takes no job; the worker tries again.
@@ -832,14 +834,24 @@ impl Executor {
         } else {
             None
         };
-        let images = Images::for_worker_data_dir(&root)?;
+        let notify = Arc::new(notify);
+        let images = Images::telling(crate::images::prepare_anonymous_authfile(&root)?, {
+            let notify = Arc::clone(&notify);
+            move |error| notify(Notice::PullFailed(error))
+        });
         let prefetch = crate::prefetch::Prefetcher::new(
             images.clone(),
             crate::prefetch::Bounds::default(),
             crate::prefetch::PodmanProbe::new(),
         );
-        let executor =
-            Executor::assemble(root, worker, images, prefetch, mirrors, Box::new(notify));
+        let executor = Executor::assemble(
+            root,
+            worker,
+            images,
+            prefetch,
+            mirrors,
+            Box::new(move |notice| notify(notice)),
+        );
         // The first try is made here, so a healthy worker states its capacity in its first hello.
         let first = Inner::get_ready(&executor.0, READY_RETRY_MIN);
         let watched = Arc::downgrade(&executor.0);
