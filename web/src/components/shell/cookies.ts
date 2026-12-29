@@ -12,7 +12,10 @@ export const SIDEBAR_COOKIE = "sentinel-sidebar";
 
 /** How the lines of a log are shown: "1" or "0". */
 export const LOG_WRAP_COOKIE = "sentinel-log-wrap";
+/** The times beside the lines of a log: since the job began, by the reader's clock, or none. */
+export type LogTimes = "since" | "clock" | null;
 export const LOG_TIMES_COOKIE = "sentinel-log-times";
+export const timesOf = (value: string | undefined): LogTimes => (value === "since" || value === "clock" ? value : null);
 
 /** Minutes the reader's clock is behind UTC, for the hours and days the server writes. */
 export const ZONE_COOKIE = "sentinel-zone";

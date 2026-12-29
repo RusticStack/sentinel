@@ -296,6 +296,27 @@ test("a folded step keeps its place, and wrapping keeps the line that is read", 
   // The choice is there before the page is.
   await page.reload();
   await expect(page.getByRole("button", { name: "Wrap long lines" })).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: "Show the time of day" }).click();
+  await expect(log(page).locator(".log-time").filter({ hasText: /^\d\d:\d\d:\d\d$/ }).first()).toBeVisible();
+  await page.getByRole("button", { name: "Hide times" }).click();
+  await expect(log(page).locator(".log-time")).toHaveCount(0);
+});
+
+test("a log takes the whole window, and nothing under it is reached", async ({ page }) => {
+  await page.goto(`/runs/${PASSED}?attempt=${BULK_ATTEMPT}&seq=1200`);
+  await expect(log(page).locator("[aria-current]")).toBeInViewport();
+  await page.keyboard.press("z");
+  const window = page.viewportSize()!;
+  await expect.poll(async () => (await page.getByRole("toolbar", { name: "Log" }).boundingBox())).toMatchObject({ x: 0, y: 0, width: window.width });
+  const lines = (await log(page).boundingBox())!;
+  expect(lines.y + lines.height).toBe(window.height);
+  await expect(log(page).locator("[aria-current]")).toBeInViewport();
+  await expect(page.getByRole("heading", { level: 1 })).toBeHidden();
+  // The first Escape ends the selection, which was there before.
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("heading", { level: 1 })).toBeHidden();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
 });
 
 test("the line is on the screen before the page listens", async ({ page }) => {

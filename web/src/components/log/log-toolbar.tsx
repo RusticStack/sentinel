@@ -1,11 +1,12 @@
 import type { KeyboardEvent, ReactNode } from "react";
 import { useRef } from "react";
 import { Button, buttonVariants } from "@/components/ui/button";
-import { ChevronDownIcon, ChevronUpIcon, ClockIcon, DownloadIcon, EllipsisIcon, FileTextIcon, SearchIcon, WrapTextIcon, XIcon } from "@/components/ui/icons";
+import { ChevronDownIcon, ChevronUpIcon, ClockIcon, DownloadIcon, EllipsisIcon, FileTextIcon, MaximizeIcon, MinimizeIcon, SearchIcon, WrapTextIcon, XIcon } from "@/components/ui/icons";
 import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { MenuButton, type MenuEntry } from "@/components/ui/menu-button";
 import { StateGlyph } from "@/components/state";
 import { summary, type useSearch } from "@/features/logs/use-search";
+import type { LogTimes } from "@/components/shell/cookies";
 import { useShortcut } from "@/components/shell/keys";
 import { cn } from "@/lib/utils";
 
@@ -13,8 +14,11 @@ export interface LogToolbarProps {
   search: ReturnType<typeof useSearch>;
   wrap: boolean;
   onWrap: (on: boolean) => void;
-  times: boolean;
-  onTimes: (on: boolean) => void;
+  times: LogTimes;
+  onTimes: (on: LogTimes) => void;
+  /** Over the whole window. */
+  full: boolean;
+  onFull: (on: boolean) => void;
   /** Null: nothing is written any more. */
   following: boolean | null;
   onFollow: (on: boolean) => void;
@@ -28,9 +32,14 @@ export interface LogToolbarProps {
   onLeave: () => void;
 }
 
+const NEXT: Record<"none" | "since" | "clock", { label: string; times: LogTimes }> = {
+  none: { label: "Show times", times: "since" },
+  since: { label: "Show the time of day", times: "clock" },
+  clock: { label: "Hide times", times: null },
+};
 const TOGGLE = "aria-pressed:bg-accent aria-pressed:text-foreground";
 
-export function LogToolbar({ search, wrap, onWrap, times, onTimes, following, onFollow, onError, text, menus, onLeave }: LogToolbarProps) {
+export function LogToolbar({ search, wrap, onWrap, times, onTimes, full, onFull, following, onFollow, onError, text, menus, onLeave }: LogToolbarProps) {
   const input = useRef<HTMLInputElement>(null);
   useShortcut("/", "Search this log", () => {
     input.current?.focus();
@@ -39,7 +48,9 @@ export function LogToolbar({ search, wrap, onWrap, times, onTimes, following, on
   useShortcut("n", "Next match", () => search.next(1), { action: false });
   useShortcut("N", "Previous match", () => search.next(-1), { action: false });
   useShortcut("w", "Wrap long lines", () => onWrap(!wrap));
-  useShortcut("t", "Show times", () => onTimes(!times));
+  const next = NEXT[times ?? "none"];
+  useShortcut("t", next.label, () => onTimes(next.times));
+  useShortcut("z", full ? "Leave full screen" : "Full screen", () => onFull(!full));
   useShortcut("f", "Follow the newest line", () => onFollow(!following), { on: following !== null });
   useShortcut("e", "Jump to the error", () => onError?.(), { on: onError !== null });
 
@@ -56,7 +67,8 @@ export function LogToolbar({ search, wrap, onWrap, times, onTimes, following, on
   const more: MenuEntry[] = [
     ...(onError ? [{ label: "Jump to the error", icon: <StateGlyph state="failed" />, onSelect: onError }] : []),
     { label: wrap ? "Do not wrap lines" : "Wrap long lines", icon: <WrapTextIcon />, onSelect: () => onWrap(!wrap) },
-    { label: times ? "Hide times" : "Show times", icon: <ClockIcon />, onSelect: () => onTimes(!times) },
+    { label: next.label, icon: <ClockIcon />, onSelect: () => onTimes(next.times) },
+    { label: full ? "Leave full screen" : "Full screen", icon: full ? <MinimizeIcon /> : <MaximizeIcon />, onSelect: () => onFull(!full) },
     ...(text
       ? [
           { label: "Download the log", icon: <DownloadIcon />, onSelect: () => location.assign(text.file) },
@@ -102,9 +114,13 @@ export function LogToolbar({ search, wrap, onWrap, times, onTimes, following, on
         <Toggle on={wrap} label="Wrap long lines" keyName="W" onChange={onWrap}>
           <WrapTextIcon className="size-4" />
         </Toggle>
-        <Toggle on={times} label="Show times" keyName="T" onChange={onTimes}>
+        {/* Three states, so its name says what a press does. */}
+        <Button variant="ghost" size="icon-sm" aria-label={next.label} title={`${next.label} (T)`} className={cn("max-md:hidden", times ? "bg-accent text-foreground" : "")} onClick={() => onTimes(next.times)}>
           <ClockIcon className="size-4" />
-        </Toggle>
+        </Button>
+        <Button variant="ghost" size="icon-sm" aria-label={full ? "Leave full screen" : "Full screen"} title={full ? "Leave full screen (Escape)" : "Full screen (Z)"} className="max-md:hidden" onClick={() => onFull(!full)}>
+          {full ? <MinimizeIcon className="size-4" /> : <MaximizeIcon className="size-4" />}
+        </Button>
         {text ? (
           <>
             <a href={text.file} download aria-label="Download the log" title="Download the log" className={cn(buttonVariants({ variant: "ghost", size: "icon-sm" }), "max-md:hidden")}>

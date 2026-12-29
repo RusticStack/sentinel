@@ -355,6 +355,16 @@
 .shell-frame {
   display: none;
 }
+/* A log over the whole window: what is under it cannot be reached, by the keyboard either. */
+.shell:has([data-full]) {
+  visibility: hidden;
+}
+[data-full] {
+  visibility: visible;
+}
+html:has([data-full]) {
+  overflow: hidden;
+}
 @media (width >= 48rem) {
   .shell {
     --sidebar-width: 3rem;
