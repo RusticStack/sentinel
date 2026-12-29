@@ -257,7 +257,7 @@ mirror = "https://downloads.example.invalid"
     const [list, adding] = [await context.newPage(), await context.newPage()];
     await list.goto("/workers");
     await adding.goto("/workers/add");
-    await adding.getByRole("radio", { name: /^Yes/ }).check();
+    await adding.getByRole("radio", { name: "Yes Builds can download" }).check();
     await adding.getByRole("button", { name: "Create command" }).click();
     await expect(heading(adding)).toHaveText("Run this command on the machine");
     const [, enrollment] = (await adding.getByRole("region", { name: "Command that adds the worker" }).innerText()).match(/<<'EOF'\n(.+)\nEOF/)!;
@@ -343,6 +343,47 @@ mirror = "https://downloads.example.invalid"
     await expect(heading(page)).toHaveText(/failed, one job has nowhere to run/);
     await expect(heading(watcher)).toHaveText(/failed, one job has nowhere to run/, { timeout: 30_000 });
     await picture("overview");
+  });
+
+  await step("what people get wrong names its cause and its remedy", async () => {
+    // Docker Hub answers alike for an image that is private and for one that does not exist.
+    push("no-image", "Name an image nobody has", { ".sentinel.yml": PASSES.replace(BUSYBOX, "docker.io/library/sentinel-has-no-such-image:1") });
+    push("no-tag", "Name a tag that is not there", { ".sentinel.yml": PASSES.replace(BUSYBOX, "docker.io/library/busybox:0.0.0-none") });
+    push("no-digest", "Pin an image that is not there", { ".sentinel.yml": PASSES.replace(/sha256:[0-9a-f]+/, `sha256:${"a1".repeat(32)}`) });
+    push("no-secret", "Use a secret that nobody set", { ".sentinel.yml": PASSES.replace("    steps:\n", "    secrets: [DEPLOY_TOKEN]\n    steps:\n").replace("        run:", "        secrets: [DEPLOY_TOKEN]\n        run:") });
+    const ended = async (branch: string) => {
+      for (const until = Date.now() + 120_000; Date.now() < until; await page.waitForTimeout(500)) {
+        const { runs } = (await json(context, `/api/v1/runs?repository=acme/ledger&branch=${branch}&limit=1`)) as { runs: { id: string; finished_ms: number | null }[] };
+        if (runs[0]?.finished_ms) return runs[0].id;
+      }
+      throw new Error(`the run of ${branch} did not end`);
+    };
+    await page.goto(`/runs/${await ended("no-secret")}`);
+    await page.getByRole("heading", { name: "The secret DEPLOY_TOKEN is not set for this job" }).waitFor();
+    await page.getByRole("link", { name: "Open the secrets" }).waitFor();
+    await picture("no-secret");
+    await page.goto(`/runs/${await ended("no-digest")}`);
+    await page.getByRole("region", { name: "Why it failed" }).waitFor();
+    await page.getByRole("heading", { name: "The registry does not have this image" }).waitFor();
+    await picture("no-digest");
+
+    // A shell without input ends at once, so this service does not last as long as the job.
+    push("no-service", "Lose a service", { ".sentinel.yml": PASSES.replace("    steps:\n", `    services: {database: {image: ${BUSYBOX}}}\n    steps:\n`).replace(/run: .*/, `run: "sleep 2; echo 'Error: could not connect to the database'; exit 1"`) });
+    await page.goto(`/runs/${await ended("no-service")}`);
+    await page.getByText("The service database ended before the job did.").waitFor();
+    await page.getByRole("heading", { name: "could not connect to the database" }).waitFor();
+    await page.getByRole("button", { name: "See its log" }).click();
+    await page.getByText("--- service database: ended with 0", { exact: true }).waitFor();
+    await picture("no-service");
+
+    // These two have no run to open: the overview and the repository say it.
+    await page.goto("/");
+    await page.getByRole("listitem").filter({ hasText: "has no tag" }).getByRole("link", { name: "acme/ledger" }).click();
+    await page.getByRole("region", { name: "What did not start" }).getByText(/has no tag `0\.0\.0-none` of it/).waitFor();
+    await picture("no-tag");
+    await page.getByRole("link", { name: "See everything that came" }).click();
+    await page.getByText(/no such public image; a private one needs `registry_auth`/).waitFor();
+    await picture("settings");
   });
 
   await step("a run is started by hand with its inputs, and goes again as a whole", async () => {

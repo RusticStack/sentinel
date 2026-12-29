@@ -475,6 +475,7 @@ fn the_profile_carries_and_refreshes_measured_availability() {
             images: vec![[0xaa; 8]],
             cache_bytes: 4096,
             load_ns: 0,
+            missing_images: Vec::new(),
         },
     ));
     let id = WorkerId::new();
@@ -498,6 +499,7 @@ fn the_profile_carries_and_refreshes_measured_availability() {
             images: vec![[0xbb; 8], [0xaa; 8]],
             cache_bytes: 8192,
             load_ns: 0,
+            missing_images: Vec::new(),
         },
     ));
     eventually("the refreshed profile", || {

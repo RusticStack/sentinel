@@ -3,6 +3,7 @@
 //! so the controller knows every artifact's fate when the attempt ends.
 
 use std::{
+    cell::RefCell,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -243,12 +244,11 @@ fn take_handoffs(job: &Job, report: &dyn Report, workspace: &Path, cancel: &Canc
                 &mut sink,
             )
             .map_err(|e| {
-                Error::Preparation(format!(
-                    "handoff `{}/{}`: {}",
-                    declaration.from,
-                    declaration.artifact,
-                    sink.refused().unwrap_or(e.reason())
-                ))
+                let named = format!("handoff `{}/{}`", declaration.from, declaration.artifact);
+                match sink.refused() {
+                    Some(why) => Error::Repository(format!("{named}: {why}")),
+                    None => Error::Preparation(format!("{named}: {}", e.reason())),
+                }
             })?;
     }
     Ok(())
@@ -625,7 +625,15 @@ pub fn run(
         network: Some(job.network == podman::Network::Egress),
         ..AttemptSummary::default()
     };
-    let prepared = prepare(root, job, report, cancel, &mut summary, remote.as_deref());
+    let prepared = prepare(
+        root,
+        job,
+        report,
+        &*output,
+        cancel,
+        &mut summary,
+        remote.as_deref(),
+    );
     // Judged once, before publication rewrites the carrier's stats, so the notice and the summary agree.
     let costly: Vec<Option<sentinel_cache::Costly>> = job
         .caches
@@ -653,7 +661,11 @@ pub fn run(
             let verdict = if cancel.load(Ordering::Acquire) {
                 Verdict::Failed(FailureClass::Canceled, "canceled during preparation".into())
             } else {
-                Verdict::Failed(FailureClass::Preparation, e.to_string())
+                let class = match e {
+                    Error::Repository(_) => FailureClass::CommandFailed,
+                    _ => FailureClass::Preparation,
+                };
+                Verdict::Failed(class, e.to_string())
             };
             (verdict, None)
         }
@@ -930,6 +942,7 @@ fn prepare(
     root: &Path,
     job: &mut Job,
     report: &dyn Report,
+    output: &dyn Output,
     cancel: &Cancel,
     summary: &mut AttemptSummary,
     remote: Option<&dyn sentinel_cache::remote::Remote>,
@@ -1147,6 +1160,11 @@ fn prepare(
         if co.as_ref().is_some_and(|co| co.is_finished()) {
             join_checkout(&mut co, summary)?;
         }
+        let waits = || {
+            output.write(0, Stream::Stderr, b"Waiting: this worker is preparing an image, and starts no container until it is done.\n");
+        };
+        // Looking for the image has to wait as well, and a pull may take as long as it likes.
+        drop(podman::turn(&job.store, cancel, &waits)?);
         let started = Instant::now();
         let pulled = job.images.pull_for_tenant(
             &image,
@@ -1289,6 +1307,9 @@ fn prepare(
             Some((services, _)) => Some(services.pod(cancel)?),
             None => None,
         };
+        // A guest does not start in the store, and building its image first can take minutes.
+        let _turn = podman::turn(&store, cancel, &waits)?
+            .filter(|_| matches!(isolation, Isolation::Container));
         let sandbox = match isolation {
             Isolation::Container => Sandbox::Container(Container::start_canceled(
                 root,
@@ -1307,14 +1328,8 @@ fn prepare(
                 let setup = job.runtime.microvm.as_deref().ok_or_else(|| {
                     Error::Preparation("this worker has no microVM executor".into())
                 })?;
-                let engine = docker.then_some(microvm::ENGINE_IMAGE);
-                if let Some(engine) = engine
-                    && !microvm::has_guest_image(root, engine, &podman::Store::Shared)
-                {
-                    let limit = podman::IMAGE_PULL_TIMEOUT;
-                    job.images.pull(engine, limit, cancel).map_err(|e| {
-                        Error::Preparation(format!("the Docker engine's image: {e}"))
-                    })?;
+                if docker {
+                    job.images.pull_engine(root, cancel)?;
                 }
                 let vm = microvm::Vm::start_canceled(
                     root,
@@ -1322,7 +1337,7 @@ fn prepare(
                     job.worker,
                     job.attempt,
                     &image,
-                    engine,
+                    docker.then_some(microvm::ENGINE_IMAGE),
                     limits,
                     workspace.path(),
                     &mounts,
@@ -1386,6 +1401,7 @@ fn wanted_services(job: &Job) -> Result<Vec<crate::services::Wanted>> {
                 name: service.name.clone(),
                 image: format!("{repository}@{digest}"),
                 env: service.env.clone(),
+                command: service.command.clone(),
                 ready: service.ready.clone(),
                 timeout: Duration::from_secs(service.timeout_secs),
             })
@@ -1412,7 +1428,7 @@ fn await_services(
             FailureClass::Canceled,
             "canceled before the services were ready".into(),
         )),
-        Err(error) => Some((FailureClass::Preparation, error.to_string())),
+        Err(failed) => Some((failed.class, failed.why)),
     }
 }
 
@@ -1674,12 +1690,14 @@ fn execute(
     // A VM works on its own copy of the workspace: before `hash_files` reads one, bring back what the steps
     // that already ran changed there. Nothing ran before the first step, and a container shares the directory.
     let ran = AtomicBool::new(false);
+    let publications = RefCell::new(publications);
     let refresh = |patterns: &[&str]| {
-        if ran.load(Ordering::Acquire) {
-            container.pull_workspace(workspace, patterns)
-        } else {
-            Ok(())
+        if !ran.load(Ordering::Acquire) || matches!(container, Sandbox::Container(_)) {
+            return Ok(());
         }
+        // The files are replaced, and an upload may still be reading them.
+        publications.borrow_mut().wait();
+        container.pull_workspace(workspace, patterns)
     };
     let failed = std::cell::Cell::new(false);
     let context = WorkerContext::new(&job.context, &job.spec, workspace)
@@ -1692,13 +1710,19 @@ fn execute(
     }
     // A container's workspace has no kernel quota: the guard measures it and stops the container once it passes
     // the declared disk. A microVM's scratch disk is the bound there.
-    let guard = container.guard_storage_with(
-        workspace,
-        compiled.resources.disk_bytes,
-        Some(crate::workspace::outputs_beside(workspace)),
-    );
+    let outputs = Some(crate::workspace::outputs_beside(workspace));
+    let own_guard;
+    let guard = match services {
+        // Its services were being measured already.
+        Some(services) => Some(services.guard_with(crate::sandbox::storage_of(workspace, outputs))),
+        None => {
+            let limit = compiled.resources.disk_bytes;
+            own_guard = container.guard_storage_with(workspace, limit, outputs);
+            own_guard.as_ref()
+        }
+    };
     let over_disk = |index: usize| {
-        guard.as_ref().and_then(|g| {
+        guard.and_then(|g| {
             g.exceeded().map(|used| {
                 (
                     FailureClass::CommandFailed,
@@ -1759,17 +1783,14 @@ fn execute(
                 Ok(None) => {
                     summary.steps.push(record);
                     course.fail((
-                        FailureClass::Preparation,
+                        FailureClass::CommandFailed,
                         format!("step {index} `if` did not evaluate to a boolean"),
                     ));
                     continue;
                 }
                 Err(e) => {
                     summary.steps.push(record);
-                    course.fail((
-                        FailureClass::Preparation,
-                        format!("step {index} `if`: {}", describe(&e)),
-                    ));
+                    course.fail((class_of(&e), format!("step {index} `if`: {}", describe(&e))));
                     continue;
                 }
             }
@@ -1787,7 +1808,7 @@ fn execute(
             Ok(values) => values,
             Err(e) => {
                 summary.steps.push(record);
-                course.fail((FailureClass::Preparation, format!("step {index} {e}")));
+                course.fail((class_of(&e.error), format!("step {index} {e}")));
                 continue;
             }
         };
@@ -1902,7 +1923,7 @@ fn execute(
                     course.end((FailureClass::Canceled, format!("step {index} canceled")));
                     continue;
                 }
-                // The guard removed the container under the running step: that is the disk limit, not a fault.
+                // The guard ended the container under the running step: that is the disk limit, not a fault.
                 if let Some(over) = over_disk(index) {
                     record.outcome = StepOutcome::Failed { code: -1 };
                     summary.steps.push(record);
@@ -1931,12 +1952,7 @@ fn execute(
                 Some((FailureClass::Canceled, format!("step {index} canceled"))),
             )
         } else if let Some(over) = over_disk(index) {
-            (
-                StepOutcome::Failed {
-                    code: exit.code.unwrap_or(-1),
-                },
-                Some(over),
-            )
+            (StepOutcome::Failed { code: -1 }, Some(over))
         } else if exit.timed_out {
             (
                 StepOutcome::TimedOut,
@@ -2056,7 +2072,7 @@ fn execute(
                 step,
                 workspace,
                 sink,
-                publications,
+                &publications,
                 &refresh,
             );
             if let Err(e) = published {
@@ -2095,7 +2111,7 @@ fn execute(
             output.step_done(step);
         }
     }
-    if let Some(g) = &guard
+    if let Some(g) = guard
         && (g.unreadable() || g.timed_out())
     {
         report.storage_unmeasured(job.attempt, g.unreadable(), g.timed_out());
@@ -2262,7 +2278,7 @@ fn publish_step_artifacts(
     step: u8,
     workspace: &Path,
     sink: &Arc<dyn artifacts::Sink>,
-    publications: &mut artifacts::StepPublications,
+    publications: &RefCell<&mut artifacts::StepPublications>,
     pull: &dyn Fn(&[&str]) -> Result<()>,
 ) -> Result<()> {
     // Two passes over at most `MAX_ARTIFACTS` declarations: the pull needs every path first, because one upload
@@ -2277,6 +2293,7 @@ fn publish_step_artifacts(
         return Ok(());
     }
     let pulled = pull(&patterns);
+    let mut publications = publications.borrow_mut();
     for (index, decl) in compiled.artifacts.iter().enumerate() {
         if decl.when.step() == Some(step) {
             match &pulled {
@@ -2324,7 +2341,7 @@ fn settle_artifacts(
 /// stays `command_failed` (the job's own writes did it); this text is what names the limit.
 fn disk_exceeded(step: usize, used: u64, limit: u64) -> String {
     format!(
-        "step {step} exceeded the job's disk limit: the workspace and /tmp held {used} bytes of the {limit} declared as resources.disk"
+        "step {step} exceeded the job's disk limit: the workspace, /tmp and the files of its services held {used} bytes of the {limit} declared as resources.disk"
     )
 }
 
@@ -2337,6 +2354,14 @@ fn too_deep(step: usize) -> String {
     )
 }
 
+/// What the pipeline or the files at hand make impossible is the job's own failure, as a command's is.
+fn class_of(error: &EvalError) -> FailureClass {
+    match error {
+        EvalError::HashFiles(e) if !e.is_of_the_files() => FailureClass::Preparation,
+        _ => FailureClass::CommandFailed,
+    }
+}
+
 fn describe(error: &EvalError) -> String {
     match error {
         EvalError::Unresolved { needs, .. } => {
@@ -2345,7 +2370,7 @@ fn describe(error: &EvalError) -> String {
         EvalError::TypeMismatch { expected, found } => {
             format!("expected {expected}, found {found}")
         }
-        EvalError::HashFiles(e) => format!("hash_files: {e:?}"),
+        EvalError::HashFiles(e) => format!("hash_files: {e}"),
     }
 }
 
@@ -3029,6 +3054,7 @@ mod tests {
             &root,
             &mut job,
             &Notes::default(),
+            &NoOutput,
             &cancel,
             &mut summary,
             None,

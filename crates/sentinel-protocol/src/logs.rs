@@ -7,6 +7,9 @@ use crate::{
     limits::MAX_LOG_FRAME_BYTES,
 };
 
+/// Begins the line that a worker writes above the log of a service, in the log of the step that failed: its name follows.
+pub const SERVICE_LOG: &str = "--- service ";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Stream {

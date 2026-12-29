@@ -2,7 +2,7 @@
 //! An anonymous pull into the shared store is the exception ([`podman::registry_check_needed`]).
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
@@ -11,7 +11,12 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use crate::{Error, Result, attempt::Cancel, microvm::GuestEntry, podman};
+use crate::{
+    Error, Result,
+    attempt::Cancel,
+    microvm::{self, GuestEntry},
+    podman,
+};
 
 /// Digests remembered from pulls. A reclaimed image stays in the list: it ranks this worker for placement and never
 /// proves that an image is there.
@@ -163,7 +168,7 @@ enum Shared {
 impl Shared {
     fn of(error: &Error) -> Shared {
         match error {
-            Error::Preparation(what) => Shared::Preparation(what.clone()),
+            Error::Repository(what) | Error::Preparation(what) => Shared::Preparation(what.clone()),
             Error::Runtime(what) => Shared::Runtime(what.clone()),
             Error::Timeout(what) => Shared::Timeout(what),
             Error::Workspace(what) => Shared::Workspace(what.clone()),
@@ -190,6 +195,8 @@ struct State {
     version: u64,
     prefetching: HashSet<PullKey>,
     used: HashMap<Box<str>, Instant>,
+    /// Images this worker needs beside those that jobs name, and could not fetch or prepare at its last try.
+    missing: BTreeSet<Box<str>>,
 }
 
 struct Inner {
@@ -249,6 +256,7 @@ impl Images {
                     version: 0,
                     prefetching: HashSet::new(),
                     used: HashMap::new(),
+                    missing: BTreeSet::new(),
                 }),
                 download: Arc::new(download),
                 anonymous_authfile,
@@ -446,6 +454,38 @@ impl Images {
             .collect();
         held.sort_unstable();
         held
+    }
+
+    /// Gets the image of the Docker engine into the shared store, unless a guest can already boot with it.
+    pub fn pull_engine(&self, root: &Path, cancel: &Cancel) -> Result<()> {
+        let image = microvm::ENGINE_IMAGE;
+        if !microvm::has_guest_image(root, image, &podman::Store::Shared)
+            && let Err(e) = self.pull(image, podman::IMAGE_PULL_TIMEOUT, cancel)
+        {
+            if !cancel.load(Ordering::Acquire) {
+                self.note_missing(image, true);
+            }
+            return Err(Error::Preparation(format!(
+                "this worker could not pull the image of the Docker engine, {image}: {e}"
+            )));
+        }
+        self.note_missing(image, false);
+        Ok(())
+    }
+
+    /// Whether an image that no job names could not be fetched or prepared. The controller is told with the next heartbeat.
+    pub fn note_missing(&self, image: &str, missing: bool) {
+        let mut state = self.state();
+        let changed = if missing {
+            state.missing.insert(image.into())
+        } else {
+            state.missing.remove(image)
+        };
+        state.version += u64::from(changed);
+    }
+
+    pub fn missing(&self) -> Vec<String> {
+        self.state().missing.iter().map(|i| i.to_string()).collect()
     }
 
     pub fn version(&self) -> u64 {
@@ -1206,6 +1246,40 @@ mod tests {
         assert_eq!(held.len(), MAX_HELD);
         assert!(!images.holds(&format!("sha256:{:064}", 0)));
         assert!(images.holds(&format!("sha256:{:064}", MAX_HELD)));
+    }
+
+    #[test]
+    fn an_engine_that_cannot_be_pulled_is_named_until_it_can() {
+        let reachable = Arc::new(AtomicBool::new(false));
+        let images = Images::with_download({
+            let reachable = Arc::clone(&reachable);
+            move |_, _, _, _, _| {
+                if reachable.load(Ordering::SeqCst) {
+                    Ok(false)
+                } else {
+                    Err(Error::Preparation("the registry is out of reach".into()))
+                }
+            }
+        });
+        let root = tempfile::tempdir().unwrap();
+        let before = images.version();
+        for _ in 0..2 {
+            let why = images.pull_engine(root.path(), &cancel()).unwrap_err();
+            let why = why.to_string();
+            assert!(why.contains(microvm::ENGINE_IMAGE), "{why}");
+            assert!(why.contains("the registry is out of reach"), "{why}");
+        }
+        assert_eq!(images.missing(), [microvm::ENGINE_IMAGE]);
+        assert_eq!(images.version(), before + 1, "said once");
+        // A job that was canceled says nothing about the registry.
+        images.note_missing(microvm::ENGINE_IMAGE, false);
+        let canceled = Arc::new(AtomicBool::new(true));
+        assert!(images.pull_engine(root.path(), &canceled).is_err());
+        assert!(images.missing().is_empty());
+        images.note_missing(microvm::ENGINE_IMAGE, true);
+        reachable.store(true, Ordering::SeqCst);
+        images.pull_engine(root.path(), &cancel()).unwrap();
+        assert!(images.missing().is_empty());
     }
 
     #[test]

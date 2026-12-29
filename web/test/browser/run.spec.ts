@@ -118,6 +118,17 @@ test("another job opens in place, and the browser goes back to the one before", 
   await fake("calm");
 });
 
+test("what others say of the commit on GitHub stands beside the run and changes nothing about it", async ({ page }) => {
+  await page.goto(summary(FAILED));
+  const others = page.getByRole("region", { name: "Also on GitHub" });
+  await expect(others.getByRole("listitem")).toHaveText([/^review.*Neutral/, /^check \(windows-2025\).*Not finished$/, /Action required/, /^test \(macos-15\).*Passed5:12$/, /^test \(windows-2025\).*Failed/]);
+  await expect(others.getByRole("link")).toHaveCount(4);
+  await expect(others.getByRole("link").first()).toHaveAttribute("href", /^https:\/\/github\.com\//);
+  await page.goto(summary(PASSED));
+  await expect(page.getByRole("region", { name: "Timeline" })).toBeVisible();
+  await expect(others).toHaveCount(0);
+});
+
 test("a job has an address, for a line and for an earlier attempt too", async ({ page }) => {
   await page.goto(TEST);
   await expect(log(page).getByText(REASON)).toBeInViewport();
@@ -166,22 +177,21 @@ test("a job that somebody runs again waits as a new attempt, and keeps those bef
   await expect(earlier.getByRole("link").last()).toHaveAttribute("href", `${TEST}?attempt=${EARLIER_ATTEMPT}`);
 });
 
-test("on a phone the line of the error is on the first screen, also between the bars of a browser", async ({ browser, baseURL, page: other, fake }) => {
-  const session = (await other.context().storageState()).cookies;
-  const context = await browser.newContext({ baseURL, viewport: { width: 390, height: 664 }, hasTouch: true, isMobile: true });
-  await context.addCookies(session);
-  const page = await context.newPage();
-  await fake("ugly", { workers: 1 });
-  for (const run of [FAILED, UGLY.matrix]) {
-    await context.addCookies([{ name: LOG_WRAP_COOKIE, value: "1", url: "http://127.0.0.1" }]);
-    await page.goto(`/runs/${run}`);
-    const line = log(page).locator(".log-row.bg-fail-tint");
-    await expect(line).toBeVisible();
-    const { y, height } = (await line.boundingBox())!;
-    expect(y + height, run).toBeLessThanOrEqual(664);
-    expect(await page.evaluate(() => scrollY)).toBe(0);
-  }
-  await context.close();
+test.describe("on a phone", () => {
+  test.use({ viewport: { width: 390, height: 664 }, hasTouch: true, isMobile: true });
+
+  test("the line of the error is on the first screen, also between the bars of a browser", async ({ page, context, fake }) => {
+    await fake("ugly", { workers: 1 });
+    for (const run of [FAILED, UGLY.matrix]) {
+      await context.addCookies([{ name: LOG_WRAP_COOKIE, value: "1", url: "http://127.0.0.1" }]);
+      await page.goto(`/runs/${run}`);
+      const line = log(page).locator(".log-row.bg-fail-tint");
+      await expect(line).toBeVisible();
+      const { y, height } = (await line.boundingBox())!;
+      expect(y + height, run).toBeLessThanOrEqual(664);
+      expect(await page.evaluate(() => scrollY)).toBe(0);
+    }
+  });
 });
 
 test("on a phone the jobs are a menu", async ({ page }) => {
@@ -298,13 +308,52 @@ test("a failure that nobody recognised is named by its line of the log", async (
   await page.goto(`/runs/${UGLY.exitCode}`);
   await expect(page.getByRole("heading", { name: "operation error S3: PutBucketVersioning, https response error StatusCode: 403", exact: true })).toBeVisible();
   await expect(page.getByText("Found in the log. No test or compiler format was recognized.")).toBeVisible();
-  await expect(page.getByText("The service postgres had ended before the job did.")).toBeVisible();
+  await expect(page.getByText("The service postgres ended before the job did.")).toBeVisible();
   await expect(log(page).getByText("error: operation error S3")).toBeInViewport();
   await page.goto(`/runs/${UGLY.timedOut}`);
   await expect(page.getByRole("heading", { name: /Stopped after its limit of 10 min/ })).toBeVisible();
   await page.goto(`/runs/${UGLY.workerLost}`);
   await expect(page.getByRole("heading", { name: "The worker failed, not your change." })).toBeVisible();
   await expect(page.getByRole("button", { name: "Copy" })).toHaveCount(0);
+});
+
+test("a job that could not begin says what is missing and who can add it", async ({ page, fake }) => {
+  await fake("ugly", { workers: 1 });
+  await fake("trouble", { run: UGLY.workerLost, message: "secret DEPLOY_TOKEN: not set for this job" });
+  await page.goto(`/runs/${UGLY.workerLost}`);
+  await expect(page.getByRole("heading", { name: "The secret DEPLOY_TOKEN is not set for this job" })).toBeVisible();
+  await expect(page.getByText("not your change")).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Open the secrets" })).toHaveAttribute("href", /\/organizations\/acme\/secrets\?repo=/);
+});
+
+const LONG_SERVICE = "a-database-with-a-name-as-long-as-one-may-be-for-the-integration-tests";
+
+test("a service that ended early is named near the error, with its log", async ({ page, fake }) => {
+  await fake("ugly", { workers: 1 });
+  await fake("services", { run: UGLY.exitCode, names: ["postgres", LONG_SERVICE], ended: [LONG_SERVICE] });
+  await page.goto(`/runs/${UGLY.exitCode}`);
+  await expect(page.getByText(`The service ${LONG_SERVICE} ended before the job did.`)).toBeVisible();
+  // The log opens at the error, not at what the services wrote below it.
+  await expect(page.locator(".log-text", { hasText: "Error: could not connect to the database" })).toBeInViewport();
+  await page.getByRole("button", { name: "See its log" }).click();
+  await expect(page.getByText(`--- service ${LONG_SERVICE}: ended with 137`, { exact: true })).toBeInViewport();
+  // The one that lasted has its log too.
+  await page.getByRole("button", { name: "Services" }).click();
+  await page.getByRole("menuitem", { name: "postgres" }).click();
+  await expect(page.getByText("--- service postgres: running", { exact: true })).toBeInViewport();
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+});
+
+test("a service that ended early is said quietly of a job that passed", async ({ page, fake }) => {
+  await fake("ugly", { workers: 1 });
+  await fake("services", { run: UGLY.uneven, names: ["postgres", "redis"], ended: ["redis"] });
+  const { run } = (await (await page.request.get(`/api/v1/runs/${UGLY.uneven}/wait`)).json()) as { run: { jobs: { id: string }[] } };
+  await page.goto(`/runs/${UGLY.uneven}/jobs/${run.jobs[0]!.id}`);
+  await expect(page.getByText("The service redis ended before the job did.")).toBeVisible();
+  await expect(page.getByRole("region", { name: "Why it failed" })).toHaveCount(0);
+  await page.getByRole("button", { name: "See its log" }).click();
+  await expect(page.getByText("--- service redis: ended with 137", { exact: true })).toBeInViewport();
 });
 
 test("a reason that is still being read is asked for until it is there", async ({ page, fake }) => {
@@ -476,6 +525,25 @@ test("a job that waits names the workers that could take it", async ({ page }) =
   await jobs(page).getByRole("link", { name: /lint/ }).click();
   await expect(page.getByText(/^Waits for a worker for/)).toBeVisible();
   await expect(page.getByRole("region", { name: "Workers for lint" })).toBeVisible();
+});
+
+test("a job that runs again by itself names the fault that ended its last attempt", async ({ page, fake }) => {
+  const fault = page.getByRole("region", { name: "Its last fault" });
+  await page.goto(`/runs/${runId(4)}`);
+  await jobs(page).getByRole("link", { name: /lint/ }).click();
+  await expect(page.getByText(/^Waits for a worker for/)).toBeVisible();
+  await expect(fault).toHaveCount(0);
+  await fake("lose", { run: runId(4), job: "lint", attempts: [EARLIER_ATTEMPT], message: "image pull: registry-1.docker.io sent nothing for 30 s" });
+  await expect(fault).toContainText("Attempt 1 ended by a fault. The worker could not get the image from the registry.");
+  await expect(fault).toContainText("registry-1.docker.io sent nothing for 30 s");
+  await page.goto(summary(runId(4)));
+  await expect(page.getByRole("region", { name: "Why lint waits" })).toContainText("The worker could not get the image from the registry.");
+
+  // Also while it runs, and where the machine can no longer say what happened.
+  await fake("lose", { run: LIVE, job: "test", attempts: [EARLIER_ATTEMPT] });
+  await page.goto(`/runs/${LIVE}`);
+  await expect(fault).toContainText("Attempt 1 ended by a fault. The worker was lost while the job ran.");
+  await expect(log(page)).toBeVisible();
 });
 
 test("a run that waits says why before anybody opens a job", async ({ page, fake }) => {

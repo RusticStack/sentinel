@@ -8,6 +8,7 @@ import type { Job, Pipeline } from "@/api/types";
 import type { WaitReason, Worker, Workers } from "@/api/work";
 import { Problem } from "@/components/page/load";
 import { useChanges } from "@/components/shell/changes";
+import { useFollows } from "@/components/shell/live";
 import { OPENS, RowLink } from "@/components/table/opens";
 import { CoreTicks } from "@/components/time/core-ticks";
 import { Link } from "@/components/ui/link";
@@ -19,6 +20,7 @@ import { workerHref, workersHref } from "@/lib/places";
 import { cn } from "@/lib/utils";
 import { fitsOf, kindOf, type Size } from "./fits";
 import { ReasonText } from "./reason-text";
+import { Remedy } from "./remedy";
 
 const MOST_WORKERS = 10;
 /** Where the reason is a part of a page and not the page. */
@@ -45,6 +47,7 @@ export function JobWait({ job, tenant, pipeline, short }: { job: Pick<Job, "id" 
     return () => over.abort();
   }, [path]);
   useChanges(TOPICS, at, reread);
+  useFollows(tenant);
 
   if (!work) {
     return (
@@ -63,7 +66,7 @@ export function JobWait({ job, tenant, pipeline, short }: { job: Pick<Job, "id" 
   return (
     <>
       <p className="px-(--gutter) pt-4 pb-3 text-pretty first-letter:uppercase">
-        <ReasonText of={reason} />.
+        <ReasonText of={reason} />. <Remedy of={reason} className="text-muted-foreground" />
       </p>
       {needs && ABOUT_WORKERS.includes(reason.code) ? (
         <WorkersFor lists={(work.value.workers ?? []).flatMap((answer) => (answer.ok ? [answer.value] : []))} name={job.name} needs={{ cpu_millis: needs.cpu_millis, memory_bytes: needs.memory_bytes, disk_bytes: typeof needs.disk_bytes === "number" ? needs.disk_bytes : undefined }} reason={reason} most={short ? FEW_WORKERS : undefined} />

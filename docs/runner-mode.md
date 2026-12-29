@@ -23,12 +23,12 @@ In a private repository the same risk remains if its Actions settings let workfl
    image = "ghcr.io/acme/sentinel-runner-ubuntu-2404@sha256:<digest>"
    ```
 
-   The [runner images](runner-images.md) page says which tools an image has and how to build one; there is no published one yet. The worker fetches it when it starts; `runner_image_ready` in its log says that it can take jobs.
+   The [runner images](runner-images.md) page says which tools an image has and how to build one. A release names the ones it published; there is none yet. The worker fetches it when it starts; `runner_image_ready` in its log says that it can take jobs.
 3. **Allow it on GitHub.** The [GitHub App](github-app.md#runner-mode-permissions) needs two more permissions. If one is missing, the next step names it.
 4. **Switch it on** on the organization's runner page. It is refused when none of its repositories is private, and lists the ones it will not serve.
 5. **Change the workflows**, below.
 
-Jobs with `container:`, `services:` or Docker actions need a Docker daemon, which only a microVM has: add `sandbox = "microvm"` to `[runner]` and use the guest image.
+Jobs with `container:`, `services:` or Docker actions need a Docker engine, which only a microVM has: add `sandbox = "microvm"` to `[runner]` and use the guest image. The worker fetches the engine's image itself; its page says when it cannot.
 
 ## Move the jobs
 

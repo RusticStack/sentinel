@@ -251,7 +251,7 @@ fn a_cached_cargo_build_runs_the_program_the_sources_say() {
     assert!(back.contains("program says old"), "{back}");
 }
 
-const GO_DIGEST: &str = "sha256:8aa2821993207ae840ce09e4223217efcd14e01f71525db734faf4232bd59999";
+const GO_DIGEST: &str = "sha256:af1bfc2614ebb1dbd31af514b78740fd678850e76498762b425ecee4c5c6ea80";
 const GO_PIPELINE: &str = r#"
 schema: 1
 on: [push]
@@ -346,11 +346,13 @@ fn a_cached_go_test_is_run_again_when_anything_it_read_changed() {
 
     // A file beside them that the test does not read leaves its result valid.
     let settled = commit(&origin, &[]);
-    run(&settled);
+    // Go keeps no result of a test that read a file younger than this.
+    std::thread::sleep(Duration::from_secs(2));
+    let before = run(&settled);
     let again = run(&settled);
     assert!(
         again.contains("entries=2") && cached(&again) == kept,
-        "{again}"
+        "{before}\n{again}"
     );
 }
 
@@ -567,4 +569,53 @@ fn output_of_a_build_that_ran_beside_the_checkout_does_not_hide_a_change() {
             });
         }
     });
+}
+
+/// The recipe for Docker layers as docs/recipes.md has it: the next job takes a layer from the cache and does not run
+/// its command again, also when a later line of the Dockerfile changed.
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn docker_layers_come_back_from_the_cache_in_the_next_job() {
+    isolation::require();
+    let recipes = include_str!("../../../docs/recipes.md");
+    let (_, section) = recipes.split_once("## Docker layers").unwrap();
+    let (_, block) = section.split_once("```yaml\n").unwrap();
+    let (keys, _) = block.split_once("```").unwrap();
+    // The base comes from the job's own image, so nothing needs a network.
+    let base = "steps:\n  - {id: base, run: 'tar -c /bin /lib /lib64 >root.tar'}\n";
+    let keys = keys.replacen("steps:\n", base, 1);
+    let keys: String = keys.lines().map(|line| format!("    {line}\n")).collect();
+    let pipeline = format!(
+        "schema: 1\non: [push]\njobs:\n  build:\n    image: docker.io/library/busybox:1.36\n    resources: {{cpu: 2, memory: 1GiB}}\n\
+         {keys}      - {{id: show, run: docker run --rm app cat /made /source}}\n"
+    );
+    let recipe = Recipe {
+        digest: "sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662",
+        pipeline: pipeline.leak(),
+        hold: None,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let (repo_dir, worker) = (temp.path().join("repo"), temp.path().join("worker"));
+    let repo = RepoId::new();
+    let dockerfile = "FROM scratch\nADD root.tar /\nRUN cat /proc/sys/kernel/random/uuid >/made\nCOPY source /\n";
+    let changed = format!("{dockerfile}ENV A=1\n");
+    let made: Vec<String> = [
+        [("Dockerfile", dockerfile), ("source", "source one\n")],
+        [("Dockerfile", dockerfile), ("source", "source two\n")],
+        [("Dockerfile", &changed), ("source", "source three\n")],
+    ]
+    .into_iter()
+    .map(|files| {
+        let sha = commit(&repo_dir, &files);
+        let said = build(&recipe, &worker, &repo_dir, &sha, repo);
+        let (_, source) = files[1];
+        let (before, _) = said
+            .rsplit_once(source)
+            .expect("the image has the new file");
+        before.trim_end().rsplit('\n').next().unwrap().to_owned()
+    })
+    .collect();
+    assert_eq!(made[0].len(), 36, "{made:?}");
+    assert_eq!(made[0], made[1], "the layer was made again");
+    assert_eq!(made[0], made[2], "the layer was made again");
 }

@@ -35,6 +35,8 @@ export interface RunsFilter {
   repository?: string;
   /** The base branch for pull requests. */
   branch?: string;
+  /** The name of the one that ran. */
+  pipeline?: string;
   state?: string;
   /** What started them, as the controller names it. */
   event?: string;
@@ -50,9 +52,9 @@ export interface RunsFilter {
 const ALL_RUNS = "/runs" as Route;
 
 /** `at`: the page of the one repository that the list is about, which its address then does not name again. */
-export function runsHref({ repository, branch, state, event, author, mine, q, after }: RunsFilter = {}, at: Route = ALL_RUNS): Route {
+export function runsHref({ repository, branch, pipeline, state, event, author, mine, q, after }: RunsFilter = {}, at: Route = ALL_RUNS): Route {
   const query = new URLSearchParams();
-  const named = { repository: at === ALL_RUNS ? repository : undefined, branch, state, event, author, mine: mine && "1", q, after };
+  const named = { repository: at === ALL_RUNS ? repository : undefined, branch, pipeline, state, event, author, mine: mine && "1", q, after };
   for (const [name, value] of Object.entries(named)) if (value) query.set(name, value);
   return (query.size ? `${at}?${query}` : at) as Route;
 }

@@ -49,6 +49,8 @@ test("a worker that lost several jobs says so, and an administrator lets it try 
   await page.getByRole("link", { name: "flaky-machine-1" }).click();
   await expect(page.locator("#main").getByText("It lost several jobs in a row")).toBeVisible();
   await expect(page.locator("#main")).toContainText(/It gets no job for another \d+ s, and then one job at a time until the steps of one start/);
+  await expect(page.locator("#main").getByText("An image cannot be used")).toBeVisible();
+  await expect(page.locator("#main").getByText(/registry\.example\.com\/library\/docker@sha256:/)).toBeVisible();
   await page.getByRole("button", { name: "Take jobs again" }).click();
   await expect(page.locator("#main").getByText("It lost several jobs in a row")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Drain" })).toBeVisible();
@@ -240,6 +242,7 @@ test.describe("as a platform administrator", () => {
     await expect(page.getByText("Nothing has come from the machine yet.")).toHaveCount(0);
     await page.clock.runFor(65_000);
     await expect(page.getByText("Nothing has come from the machine yet.")).toBeVisible();
+    await expect(page.getByText("the clock of the machine is wrong")).toBeVisible();
   });
 
   test("an unused command can be withdrawn, and one that expired is replaced", async ({ page, fake }) => {

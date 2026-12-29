@@ -21,8 +21,10 @@ pub struct EventValues {
     pub pr_number: Option<u64>,
     /// The commit of the base branch a pull request or merge group is built on.
     pub base_sha: Option<String>,
-    /// Where the pushed branch stood before.
+    /// Where the pushed branch, or the deleted ref, stood before.
     pub previous_sha: Option<String>,
+    /// The branch or tag that was deleted, as a full ref. The run itself builds the default branch.
+    pub deleted_ref: Option<String>,
     /// The account that started a manual run. A webhook names people too, but as text their author chose.
     pub actor: Option<String>,
 }
@@ -32,7 +34,7 @@ pub(crate) fn nullable(field: &str) -> Option<bool> {
     match field {
         "name" | "ref" | "sha" | "key" => Some(false),
         "branch" | "tag" | "head_ref" | "base_ref" | "pr_number" | "base_sha" | "previous_sha"
-        | "actor" => Some(true),
+        | "deleted_ref" | "actor" => Some(true),
         _ => None,
     }
 }
@@ -56,6 +58,7 @@ impl EventValues {
                 .map_or(Value::Null, Value::Int),
             "base_sha" => text(&self.base_sha),
             "previous_sha" => text(&self.previous_sha),
+            "deleted_ref" => text(&self.deleted_ref),
             "actor" => text(&self.actor),
             _ => return None,
         })
@@ -80,6 +83,7 @@ mod tests {
             "pr_number",
             "base_sha",
             "previous_sha",
+            "deleted_ref",
             "actor",
             "sender",
         ];

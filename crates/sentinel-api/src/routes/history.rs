@@ -70,7 +70,7 @@ pub(super) fn durations(
     let found = state
         .store
         .read(|c| {
-            let tenant = lookup::tenant_by_slug(c, &slug)?;
+            let tenant = authz::member_tenant_by_slug(c, who.principal, &slug)?;
             let repo = lookup::repo_by_name(c, tenant, &name)?;
             authz::require_repo(c, who.principal, repo, Permissions::READ)?;
             history::durations(c, tenant, repo, runs, job.as_deref())
@@ -100,6 +100,7 @@ pub(super) fn durations(
                 out["samples"] = j.samples.iter().map(|s| {
                     let mut sample = json!({
                         "run": s.run.to_string(),
+                        "number": s.number,
                         "attempt": s.attempt.to_string(),
                         "fence": s.fence,
                         "created_ms": s.created_ms,
@@ -122,6 +123,7 @@ fn side(side: &history::Side) -> Value {
     let mut out = json!({
         "attempt": side.attempt.to_string(),
         "run": side.run.to_string(),
+        "number": side.number,
         "fence": side.fence,
         "created_ms": side.created_ms,
         "present": side.phases.is_some(),
@@ -156,7 +158,7 @@ pub(super) fn compare(
     let found = state
         .store
         .read(|c| {
-            let tenant = lookup::tenant_by_slug(c, &slug)?;
+            let tenant = authz::member_tenant_by_slug(c, who.principal, &slug)?;
             let repo = lookup::repo_by_name(c, tenant, &name)?;
             authz::require_repo(c, who.principal, repo, Permissions::READ)?;
             history::compare(c, tenant, repo, base, head)
@@ -217,7 +219,7 @@ pub(super) fn flakes(
     let (repository, found) = state
         .store
         .read(|c| {
-            let tenant = lookup::tenant_by_slug(c, &slug)?;
+            let tenant = authz::member_tenant_by_slug(c, who.principal, &slug)?;
             let repo = lookup::repo_by_name(c, tenant, &name)?;
             authz::require_repo(c, who.principal, repo, Permissions::READ)?;
             let found = outcomes::flakes(c, tenant, repo, since_ms, limit)?;
@@ -301,7 +303,7 @@ pub(super) fn log_search(
     let (runs, first, target_runs) = state
         .store
         .read(|c| {
-            let tenant = lookup::tenant_by_slug(c, &slug)?;
+            let tenant = authz::member_tenant_by_slug(c, who.principal, &slug)?;
             let repo = lookup::repo_by_name(c, tenant, &name)?;
             authz::require_repo(c, who.principal, repo, Permissions::READ)?;
             let runs = history::search_runs(c, tenant, repo, resume, window)?;
@@ -309,7 +311,11 @@ pub(super) fn log_search(
                 (Some(run), Some(attempt)) => Some(history::log_target(c, tenant, run, attempt)?),
                 _ => None,
             };
-            let target_runs = history::log_targets_for_runs(c, tenant, &runs)?;
+            let target_runs = history::log_targets_for_runs(
+                c,
+                tenant,
+                &runs.iter().map(|(run, _)| *run).collect::<Vec<_>>(),
+            )?;
             Ok((runs, first, target_runs))
         })
         .map_err(store_error)?;
@@ -318,7 +324,7 @@ pub(super) fn log_search(
     let (mut scanned, mut attempts, mut expired, mut missing) = (0u64, 0, 0u32, 0u32);
     let mut next: Option<Value> = None;
     let mut resumed = first;
-    'runs: for (at, run) in runs.iter().enumerate() {
+    'runs: for (at, (run, number)) in runs.iter().enumerate() {
         let left = runs.len() - at;
         let combined;
         let targets: &[history::LogTarget] = match resumed.take() {
@@ -379,6 +385,7 @@ pub(super) fn log_search(
             matches.extend(found.matches.iter().map(|m| {
                 json!({
                     "run": run.to_string(),
+                    "number": number,
                     "job": target.name,
                     "attempt": target.attempt.to_string(),
                     "seq": m.seq,

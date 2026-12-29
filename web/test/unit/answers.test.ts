@@ -38,6 +38,7 @@ const SELDOM = [
   "Queue.jobs[].reason",
   "Workers.pools[].workers[].draining_since_ms",
   "Durations.jobs[].phases.checkout_",
+  "Durations.jobs[].phases.services",
   "Comparison.base",
   "Comparison.head",
   "Comparison.delta_ns",

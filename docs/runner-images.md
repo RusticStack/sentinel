@@ -6,7 +6,7 @@ What the images of [runner mode](runner-mode.md) contain, how to build them and 
 |---|---|---|
 | Base | [`Containerfile.runner`](../examples/Containerfile.runner) | GitHub's runner, with `bash`, `curl`, `git`, `gzip`, `jq`, `tar` and `unzip` |
 | Ubuntu 24.04 | [`Containerfile.runner-ubuntu-2404`](../examples/Containerfile.runner-ubuntu-2404), on the base | Workflows written for `ubuntu-24.04`: common toolchains are there already |
-| Guest | [`Containerfile.runner-guest`](../examples/Containerfile.runner-guest), on either | `sandbox = "microvm"`: adds Docker for `container:`, `services:` and Docker actions |
+| Guest | [`Containerfile.runner-guest`](../examples/Containerfile.runner-guest), on either | `sandbox = "microvm"`: starts the runner in a microVM, where the worker gives it Docker for `container:`, `services:` and Docker actions |
 
 ## Tools in the Ubuntu 24.04 image
 
@@ -48,7 +48,7 @@ scripts/release/publish-runner-image.sh ghcr.io/acme/sentinel-runner
 RUNNER_IMAGE=ubuntu-2404 scripts/release/publish-runner-image.sh ghcr.io/acme/sentinel-runner-ubuntu-2404
 ```
 
-The script builds the image, checks it, pushes it and prints the line for `worker.toml`. `PUBLISH=0` only builds and checks. Build on each architecture you serve; each has its own digest. The arm64 variant has not been built yet.
+The script builds the image, checks it, pushes it and prints the line for `worker.toml`. `PUBLISH=0` only builds and checks. `RUNNER_IMAGE=guest` makes the guest image on top of the one with toolchains. Build on each architecture you serve; each has its own tag and digest. The arm64 variant builds and passes the check of its tools, and has not run a job yet.
 
 ## Keep it current
 

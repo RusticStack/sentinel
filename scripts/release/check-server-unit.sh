@@ -7,7 +7,7 @@
 #   scripts/release/check-server-unit.sh <path to a sentinel binary built with --features server>
 #
 # Run it as an unprivileged user (as root SQLite calls fchown, which the
-# unit's system call filter kills; the sentinel account never makes that call).
+# unit's system call filter kills; the service account never makes that call).
 # Needs that user's systemd instance (`systemctl --user`, XDG_RUNTIME_DIR set)
 # and curl. Only the test copy differs from the shipped unit: no User=/Group=
 # and the directives that work by dropping capabilities (the capability sets,
@@ -24,7 +24,7 @@ die() { echo "error: $*" >&2; exit 1; }
 bin=${1:?usage: check-server-unit.sh <sentinel binary built with --features server>}
 [ -x "$bin" ] || die "$bin is not an executable file"
 bin=$(readlink -f "$bin")
-[ "$(id -u)" != 0 ] || die "run this as an unprivileged user with a user systemd instance: as root SQLite calls fchown, which the unit's system call filter (correctly, for the sentinel account) kills"
+[ "$(id -u)" != 0 ] || die "run this as an unprivileged user with a user systemd instance: as root SQLite calls fchown, which the unit's system call filter (correctly, for the service account) kills"
 root=$(cd "$(dirname "$0")/../.." && pwd)
 unit=$root/examples/sentinel-server.service
 # The worst exposure score `systemd-analyze security` may report (0 = best, 10 = worst).

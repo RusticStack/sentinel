@@ -2,6 +2,7 @@ import type { Route } from "next";
 import type { ReactNode } from "react";
 import { Problem } from "@/components/page/load";
 import { Refresh } from "@/components/shell/changes";
+import { Follows } from "@/components/shell/live";
 import { buttonVariants } from "@/components/ui/button";
 import { Empty } from "@/components/ui/empty";
 import { Link } from "@/components/ui/link";
@@ -18,9 +19,18 @@ export async function runs({ filter, page, none }: { filter: RunsFilter; page: R
   const { narrow } = await scope();
   const at = Date.now();
   const feed = await required(await readRuns(read, filter, narrow));
-  if (feed.ok && feed.value.runs.length) return <RunList key={JSON.stringify({ ...filter, narrow })} initial={feed.value} at={at} filter={filter} page={page} narrow={narrow} />;
+  const follows = filter.repository ? <Follows tenant={filter.repository.split("/")[0]!} /> : null;
+  if (feed.ok && feed.value.runs.length) {
+    return (
+      <>
+        {follows}
+        <RunList key={JSON.stringify({ ...filter, narrow })} initial={feed.value} at={at} filter={filter} page={page} narrow={narrow} />
+      </>
+    );
+  }
   return (
     <>
+      {follows}
       <RunFilters filter={filter} at={page} narrow={narrow} />
       {feed.ok ? (
         <>

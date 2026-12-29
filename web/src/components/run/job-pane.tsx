@@ -21,6 +21,7 @@ import { jobHref } from "@/lib/routes";
 import { hasError, stateLabel } from "@/lib/states";
 import { ErrorPanel, MACHINE } from "./error-panel";
 import { Took } from "./job-column";
+import { LastFault } from "./last-fault";
 import { Choose, PaneHead } from "./pane-head";
 
 // Most jobs have begun when somebody looks.
@@ -47,6 +48,7 @@ export function JobPane({ run, job, attempt, pipeline, opened, fault, onRetry, o
   const earlier = attempt !== job.attempt;
   const before = earlier ? job.earlier.find((each) => each.attempt === attempt) : undefined;
   const cause = before ? causeOf(before, before.number) : causeOf(job, job.attempt_number);
+  const planned = pipeline?.jobs.find(({ name }) => name === job.name);
   const group = !earlier && hasError(job.state) ? failureGroups(run.jobs).find(({ jobs }) => jobs.some(({ id }) => id === job.id)) : undefined;
   return (
     <>
@@ -73,10 +75,11 @@ export function JobPane({ run, job, attempt, pipeline, opened, fault, onRetry, o
         ) : null}
       </PaneHead>
       {group ? <ErrorPanel run={run} group={group} job={job.id} pipeline={pipeline} opened={opened} /> : null}
+      {earlier ? null : <LastFault job={job} />}
       {attempt === null ? (
         <NotBegun run={run} job={job} pipeline={pipeline} />
       ) : opened ? (
-        <LogPane key={attempt} run={run.id} job={job} image={pipeline?.jobs.find(({ name }) => name === job.name)?.image} attempt={attempt} opened={opened} reason={earlier ? null : job.failure} look={look} search={search} nonce={nonce} />
+        <LogPane key={attempt} run={run.id} job={job} image={planned?.image} services={planned?.services?.map(({ name }) => name) ?? []} attempt={attempt} opened={opened} reason={earlier ? null : job.failure} look={look} search={search} nonce={nonce} />
       ) : fault ? (
         <Problem fault={fault} what="this job" onRetry={onRetry} />
       ) : (

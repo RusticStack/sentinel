@@ -46,16 +46,16 @@ services:
     environment:
       NODE_ENV: production
       HOST: 0.0.0.0
-      PORT: "3000"
+      PORT: "7081"
       SENTINEL_API: http://server:7080
       # The reverse proxy on the host overwrites X-Forwarded-For (examples/sentinel.nginx.conf,
-      # Caddyfile); safe only while 3000 is published on loopback, as below.
+      # Caddyfile); safe only while 7081 is published on loopback, as below.
       SENTINEL_CLIENT_IP_HEADER: x-forwarded-for
     restart: on-failure
     stop_grace_period: 10s
     ports:
       # The reverse proxy on this host terminates TLS and forwards here.
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:7081:7081"
     networks:
       default:
         # trusted_proxies in server-container.toml names this address.

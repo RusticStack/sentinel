@@ -648,7 +648,7 @@ fn quadlet_and_compose_describe_the_same_web_deployment() {
     assert_eq!(web_tag, tag(&server, "localhost/sentinel-server:"));
     assert_eq!(
         quadlet_values(&unit, "PublishPort"),
-        ["127.0.0.1:3000:3000"]
+        ["127.0.0.1:7081:7081"]
     );
     assert_eq!(quadlet_values(&unit, "ReadOnly"), ["true"]);
     assert_eq!(quadlet_values(&unit, "DropCapability"), ["ALL"]);
@@ -663,7 +663,7 @@ fn quadlet_and_compose_describe_the_same_web_deployment() {
         environment.contains(&"SENTINEL_API=http://sentinel-server:7080"),
         "{environment:?}"
     );
-    assert!(environment.contains(&"PORT=3000"), "{environment:?}");
+    assert!(environment.contains(&"PORT=7081"), "{environment:?}");
     for setting in &environment {
         let name = setting.split('=').next().unwrap_or("");
         assert!(
@@ -852,14 +852,14 @@ fn a_weakened_web_service_is_refused() {
     rejects(&add_env("SENTINEL_API_KEY: abc"), &toml, "SENTINEL_API_KEY");
     rejects(&add_env("EXTRA_SETTING: 1"), &toml, "EXTRA_SETTING");
 
-    let port = "\"127.0.0.1:3000:3000\"";
+    let port = "\"127.0.0.1:7081:7081\"";
     rejects(
-        &mutate_web(&compose, port, "\"0.0.0.0:3000:3000\""),
+        &mutate_web(&compose, port, "\"0.0.0.0:7081:7081\""),
         &toml,
         "127.0.0.1 only",
     );
     rejects(
-        &mutate_web(&compose, port, "\"3000:3000\""),
+        &mutate_web(&compose, port, "\"7081:7081\""),
         &toml,
         "127.0.0.1 only",
     );
@@ -869,7 +869,11 @@ fn a_weakened_web_service_is_refused() {
         "service `server`",
     );
 
-    let image = "image: localhost/sentinel-web:${SENTINEL_VERSION:-0.1.0-dev}";
+    let image = concat!(
+        "image: localhost/sentinel-web:${SENTINEL_VERSION:-",
+        env!("CARGO_PKG_VERSION"),
+        "}"
+    );
     rejects(
         &mutate_web(&compose, image, "image: localhost/sentinel-web:${TAG}"),
         &toml,
@@ -1020,7 +1024,7 @@ fn a_loosened_containerfile_web_is_refused() {
         &ignore,
         "NODE_ENV",
     );
-    refused(&change("EXPOSE 3000", "EXPOSE 8080"), &ignore, "EXPOSE");
+    refused(&change("EXPOSE 7081", "EXPOSE 8080"), &ignore, "EXPOSE");
     refused(
         &change("/opt/sentinel/web/server.mjs\"]", "/srv/app.mjs\"]"),
         &ignore,

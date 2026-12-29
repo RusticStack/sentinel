@@ -5,6 +5,7 @@
 //! declared disk bounds it, and it runs in the job's cgroup, so the job's memory does.
 
 use std::{
+    env::consts::ARCH,
     ffi::CString,
     fs::File,
     io::{self, Read, Write},
@@ -79,7 +80,7 @@ pub fn prepare() -> io::Result<()> {
         std::fs::write(
             &path,
             format!(
-                "#!/bin/sh\nexec {IMAGE}/lib/ld-musl-x86_64.so.1 --library-path {IMAGE}/lib:{IMAGE}/usr/lib \
+                "#!/bin/sh\nexec {IMAGE}/lib/ld-musl-{ARCH}.so.1 --library-path {IMAGE}/lib:{IMAGE}/usr/lib \
                  {IMAGE}/usr/sbin/xtables-nft-multi {name} \"$@\"\n"
             ),
         )?;

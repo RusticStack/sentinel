@@ -20,6 +20,7 @@ import { runHref } from "@/lib/routes";
 import { cn } from "@/lib/utils";
 import { ReasonText } from "./reason-text";
 import { pauseText } from "./reasons";
+import { Remedy } from "./remedy";
 import { reasonsOf, sentenceOf, type Waiting, waitingOf } from "./waiting";
 
 const TOPICS: readonly Topic[] = ["queue"];
@@ -123,6 +124,7 @@ function Row({ of: { run, known, jobs, age_ms, stuck }, at }: { of: Waiting; at:
             <span className="font-medium text-foreground">{listed(names)}</span>
             {": "}
             <ReasonText of={reason} />
+            {is ? <Remedy of={reason} className="text-muted-foreground before:content-['._']" /> : null}
           </li>
         ))}
         {rest ? <li className="text-faint">{count(rest, "more job")} for other reasons</li> : null}

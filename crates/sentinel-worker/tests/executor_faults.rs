@@ -22,7 +22,7 @@ use sentinel_link::session::{ArtifactCode, Executor as LinkExecutor, JobContext,
 use sentinel_store::dispatch;
 use sentinel_worker::{
     executor::{Executor, Notice},
-    podman,
+    podman, runner,
 };
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -45,7 +45,14 @@ for arg in "$@"; do
   esac
 done
 if [ "$sub" = run ]; then echo "$line" >> "$dir/creates"; fi
+if [ -e "$dir/copying" ]; then echo "$line" >> "$dir/beside-copy"; fi
 case "$sub $after" in
+  "create "*)
+    if [ -e "$dir/slow-copy" ]; then
+      touch "$dir/copying"
+      while [ -e "$dir/slow-copy" ]; do sleep 0.1; done
+      rm "$dir/copying"
+    fi ;;
   "rm "*|rm)
     if [ -e "$dir/slow-rm" ]; then sleep "$(cat "$dir/slow-rm")"; fi ;;
 esac
@@ -455,8 +462,32 @@ fn a_cancel_that_arrives_before_the_spec_cancels_the_attempt() {
     live.stop();
 }
 
+/// A busy machine takes a while to remove a container. That is no failure to report and leaves none behind.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_removal_that_takes_its_time_is_waited_for() {
+    require_podman();
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let slow = shim().join("slow-rm");
+    let (live, probe) = Live::start(|dir, worker| Probe::start(dir, worker, 0));
+    fs::write(&slow, "15").unwrap();
+    let _fast = std::mem::DropGuard::new((), |()| {
+        let _ = fs::remove_file(&slow);
+    });
+    let (_, jobs) = live.enqueue(&one_job("      - id: work\n        run: 'echo done'\n"));
+    eventually("the job ended", Duration::from_secs(120), || {
+        live.job(jobs[0]).state == JobState::Terminal(Outcome::Passed)
+    });
+    eventually("nothing held", Duration::from_secs(60), || {
+        probe.inner.state_is_idle()
+    });
+    assert!(!probe.noticed("CleanupFailed"));
+    assert!(podman::owned(live.worker).unwrap().is_empty());
+    live.stop();
+}
+
 /// The removal takes longer than the worker waits for one after a verdict: the job stays passed, what it reserved is given
-/// back, and the container goes later although every removal stays that slow.
+/// back, and the container goes once removals work again.
 #[test]
 #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_slow_removal_fails_no_job_and_keeps_no_capacity() {
@@ -464,7 +495,7 @@ fn a_slow_removal_fails_no_job_and_keeps_no_capacity() {
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let slow = shim().join("slow-rm");
     let (live, probe) = Live::start(|dir, worker| Probe::start(dir, worker, 0));
-    fs::write(&slow, "15").unwrap();
+    fs::write(&slow, "75").unwrap();
     let _fast = std::mem::DropGuard::new((), |()| {
         let _ = fs::remove_file(&slow);
     });
@@ -475,13 +506,14 @@ fn a_slow_removal_fails_no_job_and_keeps_no_capacity() {
     });
     let ended = Instant::now();
     assert_eq!(live.job(jobs[0]).state, JobState::Terminal(Outcome::Passed));
-    eventually("the capacity is free", Duration::from_secs(40), || {
+    eventually("the capacity is free", Duration::from_secs(90), || {
         let settling = live.store.read(|c| dispatch::settling(c, worker)).unwrap();
         settling.is_empty() && probe.inner.state_is_idle()
     });
     println!("free after {:?}", ended.elapsed());
     assert!(probe.noticed("CleanupFailed"), "the removal was not slow");
     assert!(!podman::owned(worker).unwrap().is_empty());
+    fs::write(&slow, "15").unwrap();
     let (_, jobs) = live.enqueue(&one_job("      - id: work\n        run: 'echo again'\n"));
     eventually("the next job ended", Duration::from_secs(120), || {
         live.job(jobs[0]).state == JobState::Terminal(Outcome::Passed)
@@ -491,5 +523,56 @@ fn a_slow_removal_fails_no_job_and_keeps_no_capacity() {
     });
     println!("gone after {:?}", ended.elapsed());
     assert_eq!(live.controller().connected(), vec![worker]);
+    live.stop();
+}
+
+/// While Podman copies an image for a user mapping, every other call of it waits for the store's lock: `ps`, `image exists`
+/// and `run` took as long as the copy, 88 s for a Go toolchain with Podman 5.7.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_job_waits_for_an_image_that_is_being_prepared_and_says_so() {
+    require_podman();
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = shim();
+    let (slow, beside) = (dir.join("slow-copy"), dir.join("beside-copy"));
+    let _ = fs::remove_file(&beside);
+    let (live, probe) = Live::start(|dir, worker| Probe::start(dir, worker, 0));
+    let (_, jobs) = live.enqueue(&one_job("      - id: work\n        run: 'true'\n"));
+    eventually("the image is here", Duration::from_secs(120), || {
+        live.job(jobs[0]).state == JobState::Terminal(Outcome::Passed)
+            && podman::owned(live.worker).unwrap().is_empty()
+    });
+
+    fs::write(&slow, "").unwrap();
+    let _fast = std::mem::DropGuard::new((), |()| {
+        let _ = fs::remove_file(&slow);
+    });
+    probe.inner.set_runner_policy(runner::Policy {
+        image: runner::Image::parse(&format!("{IMAGE}@{DIGEST}")),
+        ..Default::default()
+    });
+    probe.inner.prepare_runner_image();
+    eventually("the copy began", Duration::from_secs(30), || {
+        dir.join("copying").exists()
+    });
+    let (run, jobs) = live.enqueue(&one_job("      - id: work\n        run: 'echo done'\n"));
+    eventually("the job says why it waits", Duration::from_secs(30), || {
+        live.printed(run, jobs[0], "preparing an image")
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    let calls = fs::read_to_string(&beside).unwrap_or_default();
+    assert!(
+        !calls.contains("sentinel-"),
+        "started beside the copy: {calls}"
+    );
+    assert!(!matches!(live.job(jobs[0]).state, JobState::Terminal(_)));
+
+    fs::remove_file(&slow).unwrap();
+    eventually("the job ended", Duration::from_secs(60), || {
+        matches!(live.job(jobs[0]).state, JobState::Terminal(_))
+    });
+    assert_eq!(live.job(jobs[0]).state, JobState::Terminal(Outcome::Passed));
+    assert!(live.printed(run, jobs[0], "done"));
+    assert!(probe.noticed("RunnerImageReady"));
     live.stop();
 }

@@ -101,7 +101,8 @@ impl Sandbox {
 
     pub fn destroy(self) -> Result<()> {
         match self {
-            Sandbox::Container(c) => c.destroy(),
+            // The verdict stands and nothing of the job runs any more.
+            Sandbox::Container(c) => c.destroy_within(crate::podman::PATIENT_REMOVE_TIMEOUT),
             Sandbox::Vm(vm) => vm.destroy(),
         }
     }
@@ -124,11 +125,7 @@ impl Sandbox {
     ) -> Option<crate::quota::Guard> {
         match self {
             Sandbox::Container(c) => {
-                let mut paths = vec![
-                    workspace.to_path_buf(),
-                    crate::workspace::tmp_beside(workspace),
-                ];
-                paths.extend(outputs);
+                let paths = storage_of(workspace, outputs);
                 Some(crate::quota::Guard::start(paths, limit, c.stopper()))
             }
             Sandbox::Vm(_) => None,
@@ -141,6 +138,19 @@ impl Sandbox {
             Sandbox::Vm(vm) => vm.attempt(),
         }
     }
+}
+
+/// The directories on the worker's disk that a container's steps write to.
+pub(crate) fn storage_of(
+    workspace: &Path,
+    outputs: Option<std::path::PathBuf>,
+) -> Vec<std::path::PathBuf> {
+    let mut paths = vec![
+        workspace.to_path_buf(),
+        crate::workspace::tmp_beside(workspace),
+    ];
+    paths.extend(outputs);
+    paths
 }
 
 /// A cancel by attempt, from another thread: the VM if one exists for it, else the container.

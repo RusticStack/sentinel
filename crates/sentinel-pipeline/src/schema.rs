@@ -48,6 +48,7 @@ pub const MAX_COMBINATIONS: usize = 256;
 pub const MAX_MATRIX_VALUE_BYTES: usize = 64;
 /// The services one job may have beside it, and how long one may take to answer its health check.
 pub const MAX_SERVICES: usize = 8;
+pub const MAX_SERVICE_ARGUMENTS: usize = 64;
 pub const MAX_SERVICE_SECS: u64 = 10 * 60;
 pub const DEFAULT_SERVICE_SECS: u64 = 60;
 pub const MAX_REUSE_INPUTS: usize = 16;
@@ -232,6 +233,8 @@ pub struct Service {
     pub name: String,
     pub image: String,
     pub env: Vec<(String, String)>,
+    /// What the image starts with instead of its own command; its entry point stays. Empty for the image's own.
+    pub command: Vec<String>,
     /// A shell command in the service's container that succeeds once it can be used. Without one it counts as ready
     /// when it has started.
     pub ready: Option<String>,
@@ -713,6 +716,7 @@ fn string_list(path: &str, node: &Node, max: usize, item_max: usize) -> Result<V
 ///   tag: {tags: ["v*"]}
 ///   pull_request: {branches: [main]}
 ///   merge_group: {branches: [main]}
+///   delete: {branches: ["feature/**"], tags: ["v*"]}
 ///   manual: true
 ///   schedule: true
 /// ```
@@ -723,8 +727,8 @@ fn parse_triggers(path: &str, node: &Node) -> Result<Triggers> {
             if items.is_empty() {
                 return Err(err(path, SchemaErrorKind::Empty));
             }
-            if items.len() > 6 {
-                return Err(err(path, SchemaErrorKind::TooMany { limit: 6 }));
+            if items.len() > 7 {
+                return Err(err(path, SchemaErrorKind::TooMany { limit: 7 }));
             }
             for (i, item) in items.iter().enumerate() {
                 let p = format!("{path}[{i}]");
@@ -734,6 +738,7 @@ fn parse_triggers(path: &str, node: &Node) -> Result<Triggers> {
                     "pull_request" => &mut triggers.pull_request,
                     "merge_group" => &mut triggers.merge_group,
                     "tag" => &mut triggers.tag,
+                    "delete" => &mut triggers.delete,
                     "schedule" => {
                         if triggers.schedule {
                             return Err(err(
@@ -758,7 +763,7 @@ fn parse_triggers(path: &str, node: &Node) -> Result<Triggers> {
                         return Err(err(
                             &p,
                             SchemaErrorKind::Invalid(
-                                "expected push, pull_request, merge_group, tag, manual or schedule"
+                                "expected push, pull_request, merge_group, tag, delete, manual or schedule"
                                     .into(),
                             ),
                         ));
@@ -777,18 +782,28 @@ fn parse_triggers(path: &str, node: &Node) -> Result<Triggers> {
         Node::Map(_) => {
             let mut map = Map::new(path, node)?;
             if let Some(n) = map.take("push") {
-                triggers.push = Some(ref_filter(&map.child("push"), n, RefKind::Branch)?);
+                triggers.push = Some(ref_filter(&map.child("push"), n, &[RefKind::Branch])?);
             }
             if let Some(n) = map.take("pull_request") {
-                triggers.pull_request =
-                    Some(ref_filter(&map.child("pull_request"), n, RefKind::Branch)?);
+                triggers.pull_request = Some(ref_filter(
+                    &map.child("pull_request"),
+                    n,
+                    &[RefKind::Branch],
+                )?);
             }
             if let Some(n) = map.take("merge_group") {
-                triggers.merge_group =
-                    Some(ref_filter(&map.child("merge_group"), n, RefKind::Branch)?);
+                triggers.merge_group = Some(ref_filter(
+                    &map.child("merge_group"),
+                    n,
+                    &[RefKind::Branch],
+                )?);
             }
             if let Some(n) = map.take("tag") {
-                triggers.tag = Some(ref_filter(&map.child("tag"), n, RefKind::Tag)?);
+                triggers.tag = Some(ref_filter(&map.child("tag"), n, &[RefKind::Tag])?);
+            }
+            if let Some(n) = map.take("delete") {
+                let kinds = [RefKind::Branch, RefKind::Tag];
+                triggers.delete = Some(ref_filter(&map.child("delete"), n, &kinds)?);
             }
             if let Some(n) = map.take("schedule") {
                 let p = map.child("schedule");
@@ -844,7 +859,7 @@ impl RefKind {
     }
 }
 
-fn ref_filter(path: &str, node: &Node, kind: RefKind) -> Result<RefFilter> {
+fn ref_filter(path: &str, node: &Node, kinds: &[RefKind]) -> Result<RefFilter> {
     let mut filter = RefFilter::default();
     let mut map = match node {
         Node::Null => return Ok(filter),
@@ -859,7 +874,10 @@ fn ref_filter(path: &str, node: &Node, kind: RefKind) -> Result<RefFilter> {
             ));
         }
     };
-    if let Some(n) = map.take(kind.accepted_key()) {
+    for kind in kinds {
+        let Some(n) = map.take(kind.accepted_key()) else {
+            continue;
+        };
         let p = map.child(kind.accepted_key());
         let patterns = string_list(&p, n, MAX_REF_PATTERNS, MAX_REF_PATTERN_BYTES)?;
         for (i, pattern) in patterns.iter().enumerate() {
@@ -1024,30 +1042,63 @@ fn env(
     })
 }
 
-/// A service starts before anything about the event is read, so its variables hold matrix values at most.
-fn service_env(path: &str, node: &Node) -> Result<Vec<(String, String)>> {
-    variables(path, node, |s| {
-        let value = Template::parse(s).map_err(|e| format!("invalid template {e}"))?;
-        let known = value.parts.iter().all(|part| match part {
-            Part::Lit(_) => true,
-            Part::Expr(Expr::Path(p)) => p.len() == 2 && p[0] == "matrix",
-            Part::Expr(_) => false,
-        });
-        if !known {
-            return Err(
-                "a service's variables take no expression but `${{ matrix.NAME }}`".to_owned(),
-            );
+/// A service starts before anything about the event is read, so what it is given holds matrix values at most.
+fn service_value(s: &str) -> std::result::Result<String, String> {
+    let value = Template::parse(s).map_err(|e| format!("invalid template {e}"))?;
+    let known = value.parts.iter().all(|part| match part {
+        Part::Lit(_) => true,
+        Part::Expr(Expr::Path(p)) => p.len() == 2 && p[0] == "matrix",
+        Part::Expr(_) => false,
+    });
+    if !known {
+        return Err(
+            "a service's env and command take no expression but `${{ matrix.NAME }}`".to_owned(),
+        );
+    }
+    one_line(s)?;
+    Ok(s.to_owned())
+}
+
+/// The arguments of a service: a list, or words between spaces. No shell reads them, so a line that only a shell
+/// would take apart as it was meant is refused.
+fn service_command(path: &str, node: &Node) -> Result<Vec<String>> {
+    let argument = |path: &str, text: &str| {
+        service_value(text).map_err(|message| err(path, SchemaErrorKind::Invalid(message)))
+    };
+    if let Node::Str(line) = node {
+        if line.contains(['\'', '"', '\\', '$']) {
+            return Err(err(
+                path,
+                SchemaErrorKind::Invalid(
+                    "no shell reads a service's command: write one with quotes or `$` as a list of its arguments"
+                        .into(),
+                ),
+            ));
         }
-        one_line(s)?;
-        Ok(s.to_owned())
-    })
+        let words: Vec<Node> = line
+            .split_whitespace()
+            .map(|word| Node::Str(word.to_owned()))
+            .collect();
+        return service_command(path, &Node::Seq(words));
+    }
+    expect_seq(path, node, MAX_SERVICE_ARGUMENTS)?
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let path = format!("{path}[{i}]");
+            match item {
+                Node::Int(i) => argument(&path, &i.to_string()),
+                item => argument(&path, expect_str(&path, item, MAX_SERVICE_VARIABLE_BYTES)?),
+            }
+        })
+        .collect()
 }
 
 /// Podman reads a service's variables from a file with one in each line, and no longer lines than this.
 pub(crate) fn one_line(value: &str) -> std::result::Result<(), String> {
     if value.len() > MAX_SERVICE_VARIABLE_BYTES || value.contains(['\n', '\r', '\0']) {
         return Err(format!(
-            "a service's variable is one line of at most {MAX_SERVICE_VARIABLE_BYTES} bytes"
+            "a value for a service is one line of at most {MAX_SERVICE_VARIABLE_BYTES} bytes"
         ));
     }
     Ok(())
@@ -1349,7 +1400,11 @@ no dash at either end, not localhost or sentinel"
         let mut fields = Map::new(&child, node)?;
         let image = image(&fields.child("image"), fields.take("image"))?;
         let env = match fields.take("env") {
-            Some(n) => service_env(&fields.child("env"), n)?,
+            Some(n) => variables(&fields.child("env"), n, service_value)?,
+            None => Vec::new(),
+        };
+        let command = match fields.take("command") {
+            Some(n) => service_command(&fields.child("command"), n)?,
             None => Vec::new(),
         };
         let ready = match fields.take("ready") {
@@ -1373,6 +1428,7 @@ no dash at either end, not localhost or sentinel"
             name: name.clone(),
             image,
             env,
+            command,
             ready,
             timeout_secs,
         });
@@ -1840,14 +1896,24 @@ fn submodules(path: &str, node: &Node, left: usize) -> Result<Option<Submodules>
         .and_then(|n| string_list(&child, n, left, MAX_REPO_NAME_BYTES))?;
     map.finish()?;
     for (i, name) in private.iter().enumerate() {
-        if name.is_empty() || name.bytes().any(|b| b < 32 || b == 127) {
-            return Err(err(
-                &format!("{child}[{i}]"),
-                SchemaErrorKind::Invalid("must name a repository of the run's tenant".into()),
-            ));
-        }
+        repo_name(&format!("{child}[{i}]"), name)?;
     }
     Ok(Some(Submodules { private }))
+}
+
+/// The name of a repository of the run's own tenant. `owner/name`, as GitHub writes it, would be found nowhere, and only
+/// once the job starts.
+fn repo_name(path: &str, name: &str) -> Result<()> {
+    let why = match name.rsplit_once('/') {
+        Some((_, name)) => {
+            format!("must be the repository's name in this organization, without its owner: {name}")
+        }
+        None if name.is_empty() || name.bytes().any(|b| b < 32 || b == 127) => {
+            "must name a repository of the run's tenant".into()
+        }
+        None => return Ok(()),
+    };
+    Err(err(path, SchemaErrorKind::Invalid(why)))
 }
 
 const GIT_DIR: &str = ".git";
@@ -1859,12 +1925,7 @@ fn repository(path: &str, node: &Node) -> Result<Checkout> {
         .take("repo")
         .ok_or_else(|| err(&repo_path, SchemaErrorKind::Missing))
         .and_then(|n| expect_str(&repo_path, n, MAX_REPO_NAME_BYTES))?;
-    if repo.bytes().any(|b| b < 32 || b == 127) {
-        return Err(err(
-            &repo_path,
-            SchemaErrorKind::Invalid("must name a repository of the run's tenant".into()),
-        ));
-    }
+    repo_name(&repo_path, repo)?;
     let destination_path = format!("{path}.path");
     let destination = map
         .take("path")
@@ -3262,6 +3323,7 @@ mod tests {
             "checkout: {submodules: recursive}",
             "checkout: {submodules: {}}",
             "checkout: {submodules: {private: ['']}}",
+            "checkout: {submodules: {private: [acme/engine]}}",
             "checkout: {submodules: {private: [a, b, c, d, e, f, g, h, i]}}",
             "checkout: {lfs: 1}",
             "checkout: {submodules: true}\n    reuse: {inputs: [Cargo.lock], paths: [dist]}",
@@ -3301,6 +3363,10 @@ mod tests {
             ),
             (
                 "checkout: {repositories: [{repo: 'a\u{7}b', path: vendor, ref: refs/heads/main}]}",
+                "repo",
+            ),
+            (
+                "checkout: {repositories: [{repo: acme/shared, path: vendor, ref: refs/heads/main}]}",
                 "repo",
             ),
             (

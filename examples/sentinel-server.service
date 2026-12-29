@@ -1,9 +1,9 @@
 # The controller. `sentinel server install` writes this file as /etc/systemd/system/sentinel-server.service, beside the
 # one of the web interface (docs/deployment.md). By hand:
 #
-#   useradd --system --user-group --no-create-home --home-dir /var/lib/sentinel --shell /usr/sbin/nologin sentinel
-#   install -d -o root -g sentinel -m 0750 /etc/sentinel
-#   install -o root -g sentinel -m 0640 server.toml /etc/sentinel/server.toml
+#   useradd --system --user-group --no-create-home --home-dir /var/lib/sentinel --shell /usr/sbin/nologin sentinel-server
+#   install -d -o root -g sentinel-server -m 0750 /etc/sentinel
+#   install -o root -g sentinel-server -m 0640 server.toml /etc/sentinel/server.toml
 #   # the unpacked server package: /opt/sentinel/current
 #
 # Files the controller reads as secrets (the GitHub App key, the sign-in client secret, the mail key) must be owned by
@@ -26,8 +26,8 @@ StartLimitBurst=5
 # says so.
 Type=notify
 TimeoutStartSec=1800s
-User=sentinel
-Group=sentinel
+User=sentinel-server
+Group=sentinel-server
 ExecStart=/opt/sentinel/current/bin/sentinel server --config /etc/sentinel/server.toml --data-dir /var/lib/sentinel
 Restart=on-failure
 RestartSec=2s

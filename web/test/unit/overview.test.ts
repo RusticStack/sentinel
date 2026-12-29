@@ -40,6 +40,17 @@ test("jobs that waiting will not start are one entry for their run", () => {
   assert.equal(sentenceOf(needs, null, false), "Two jobs have nowhere to run");
 });
 
+test("a push that started no run is something to look at", () => {
+  const came = { event: "push", ref: "refs/heads/main", subject: "Try it", reason: "image_unresolved", detail: "jobs.test.image: no such tag", received_ms: 1, next_attempt_ms: null };
+  const needs = needsOf(work({ repositories: { ok: true, value: { repositories: [repository("r", { unstarted: came }), repository("s", { unstarted: null })], total: 2 } } }));
+  assert.deepEqual(kinds(needs), ["unstarted"]);
+  assert.equal(sentenceOf(needs, null, false), "One push started no run");
+  // One that is tried again may still start its run.
+  const waits = needsOf(work({ repositories: { ok: true, value: { repositories: [repository("r", { unstarted: { ...came, next_attempt_ms: 2 } })], total: 1 } } }));
+  assert.equal(sentenceOf(waits, null, false), "One push waits to be tried again");
+  assert.equal(sentenceOf([...needs, ...waits], null, false), "One push started no run, one push waits to be tried again");
+});
+
 test("the sentence never says that all is well when something was not read", () => {
   assert.equal(sentenceOf([], { count: 0, more: false }, false), "Nothing needs you");
   assert.equal(sentenceOf([], { count: 2, more: false }, false), "Nothing needs you, two runs are in progress");

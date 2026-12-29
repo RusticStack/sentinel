@@ -1,5 +1,5 @@
 "use client";
-import { lazy, Suspense, useDeferredValue, useEffect, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useRef, useState } from "react";
 import type { Member, Role } from "@/api/administration";
 import { why } from "@/components/form/use-change";
 import { toast } from "@/components/form/messages";
@@ -12,13 +12,14 @@ import { Link } from "@/components/ui/link";
 import { MenuButton, type MenuEntry } from "@/components/ui/menu-button";
 import { Ago } from "@/components/time/elapsed";
 import { day } from "@/lib/format";
+import { later } from "@/lib/later";
 import { memberHref, serviceAccountHref } from "@/lib/places";
 
 import { ReasonQuestion, useAccessChange } from "./reason";
 import { memberName, memberPath, ROLES, roleName } from "./words";
 
-const Confirm = lazy(() => import("@/components/form/confirm"));
-const GiveRepositories = lazy(() => import("./give-repositories"));
+const Confirm = later(() => import("@/components/form/confirm"));
+const GiveRepositories = later(() => import("./give-repositories"));
 
 const NOW: Record<Role, string> = { reader: "a reader", operator: "an operator", admin: "an administrator" };
 const RANK: Record<Role, number> = { admin: 0, operator: 1, reader: 2 };
@@ -210,28 +211,26 @@ export function MemberTable({ slug, members, me, q }: MemberTableProps) {
           {rows.length} of {matching.length}
         </div>
       ) : null}
-      <Suspense fallback={null}>
-        {asking ? (
-          asking.role ? (
-            <Confirm
-              title={`Give up administering ${slug}?`}
-              action="Give it up"
-              keep="Stay administrator"
-              onConfirm={async () => {
-                const result = await send("demote", ...setRole(asking.member, asking.role!));
-                return result.ok ? null : why(result.error);
-              }}
-              onClose={() => setAsking(null)}
-              question={<ReasonQuestion />}
-            >
-              <p>You become {NOW[asking.role]} and can no longer manage people, secrets and storage of {slug}. Only another administrator can undo this.</p>
-            </Confirm>
-          ) : (
-            <Removal slug={slug} member={asking.member} own={asking.member.user === me} onClose={() => setAsking(null)} send={send} />
-          )
-        ) : null}
-        {giving ? <GiveRepositories slug={slug} user={giving.user} name={memberName(giving)} role={giving.role} onClose={() => setGiving(null)} /> : null}
-      </Suspense>
+      {asking ? (
+        asking.role ? (
+          <Confirm
+            title={`Give up administering ${slug}?`}
+            action="Give it up"
+            keep="Stay administrator"
+            onConfirm={async () => {
+              const result = await send("demote", ...setRole(asking.member, asking.role!));
+              return result.ok ? null : why(result.error);
+            }}
+            onClose={() => setAsking(null)}
+            question={<ReasonQuestion />}
+          >
+            <p>You become {NOW[asking.role]} and can no longer manage people, secrets and storage of {slug}. Only another administrator can undo this.</p>
+          </Confirm>
+        ) : (
+          <Removal slug={slug} member={asking.member} own={asking.member.user === me} onClose={() => setAsking(null)} send={send} />
+        )
+      ) : null}
+      {giving ? <GiveRepositories slug={slug} user={giving.user} name={memberName(giving)} role={giving.role} onClose={() => setGiving(null)} /> : null}
     </>
   );
 

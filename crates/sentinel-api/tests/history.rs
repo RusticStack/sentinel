@@ -106,6 +106,10 @@ fn percentiles_and_a_comparison_follow_the_stored_phases() {
         "an unmeasured phase is absent"
     );
     assert_eq!(alpha_job["samples"][0]["attempt"], alpha.to_string());
+    let (_, named) = get(&f, &format!("/api/v1/runs/{}", f.diamond), &f.auth);
+    let number = named["number"].as_i64().unwrap();
+    assert!(number > 0, "{named}");
+    assert_eq!(alpha_job["samples"][0]["number"], number);
 
     // A rerun that was faster replaces the first attempt in the figures: only the newest counts.
     let rerun = add_attempt(
@@ -148,6 +152,10 @@ fn percentiles_and_a_comparison_follow_the_stored_phases() {
     );
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["job"], "alpha");
+    assert_eq!(
+        [&body["base"]["number"], &body["head"]["number"]],
+        [number, number]
+    );
     assert_eq!(
         (
             body["base"]["fence"].as_u64(),
@@ -299,6 +307,8 @@ fn a_search_across_runs_reports_where_each_line_was_found_and_pages_like_one_sca
     assert_eq!(body["matches"].as_array().unwrap().len(), 1);
     let hit = &body["matches"][0];
     assert_eq!(hit["run"], f.diamond.to_string());
+    let (_, run) = get(&f, &format!("/api/v1/runs/{}", f.diamond), &f.auth);
+    assert_eq!(hit["number"], run["number"]);
     assert_eq!(hit["job"], "beta");
     assert_eq!(hit["attempt"], f.attempts["beta"].0.to_string());
     assert!(

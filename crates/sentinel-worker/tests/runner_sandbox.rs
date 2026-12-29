@@ -281,6 +281,11 @@ impl Scripted {
             ),
         )
         .unwrap();
+        Scripted::tagged(&["build", "-q"], dir.path())
+    }
+
+    /// Builds what `build` says from the context, under a name of its own.
+    fn tagged(build: &[&str], context: &Path) -> Scripted {
         let tag = format!("localhost/sentinel-test-runner:{}", RunnerLeaseId::new());
         let podman = |args: &[&str]| {
             let out = Command::new("podman").args(args).output().unwrap();
@@ -291,7 +296,7 @@ impl Scripted {
             );
             String::from_utf8_lossy(&out.stdout).trim().to_owned()
         };
-        podman(&["build", "-q", "-t", &tag, dir.path().to_str().unwrap()]);
+        podman(&[build, &["-t", &tag, context.to_str().unwrap()]].concat());
         let digest = podman(&["image", "inspect", "--format", "{{.Digest}}", &tag]);
         let name = tag.rsplit_once(':').unwrap().0;
         let image = Image::parse(&format!("{name}@{digest}")).unwrap();
@@ -431,23 +436,27 @@ fn a_runner_that_fills_its_disk_is_stopped() {
     plan.destroy().unwrap();
 }
 
-/// The same lease in a Firecracker guest: the configuration is in its memory, the policy is the container's, and
-/// nothing is left on the host.
-#[test]
-#[ignore = "needs a KVM host and an outbound network: SENTINEL_MICROVM_TESTS=1"]
-fn a_guest_runs_its_runner_once_and_leaves_nothing_behind() {
+fn guest_setup() -> microvm::Setup {
     assert!(
         std::env::var_os("SENTINEL_MICROVM_TESTS").is_some(),
         "set SENTINEL_MICROVM_TESTS=1 on a host with /dev/kvm"
     );
     let path = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
-    let setup = microvm::Setup {
+    microvm::Setup {
         firecracker: path("SENTINEL_FIRECRACKER"),
         kernel: path("SENTINEL_GUEST_KERNEL"),
         agent: path("SENTINEL_AGENT"),
         snapshots: true,
         guard: net::Guard::default(),
-    };
+    }
+}
+
+/// The same lease in a Firecracker guest: the configuration is in its memory, the policy is the container's, and
+/// nothing is left on the host.
+#[test]
+#[ignore = "needs a KVM host and an outbound network: SENTINEL_MICROVM_TESTS=1"]
+fn a_guest_runs_its_runner_once_and_leaves_nothing_behind() {
+    let setup = guest_setup();
     let service = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
     let port = service.local_addr().unwrap().port();
     let mut script = String::from(
@@ -490,4 +499,88 @@ fn a_guest_runs_its_runner_once_and_leaves_nothing_behind() {
     plan.destroy().unwrap();
     assert_eq!(exit.unwrap().code, Some(7));
     assert!(!dir.exists());
+}
+
+/// What GitHub's runner does for a job with `container:` and a service, in the guest image of this repository. The
+/// commands have the form its source gives them (actions/runner: `DockerCommandManager.cs`, `ContainerOperationProvider.cs`
+/// and `StepHost.cs`); the listener that runs them is a script, as GitHub gives a real one its job.
+#[test]
+#[ignore = "needs a KVM host and an outbound network: SENTINEL_MICROVM_TESTS=1"]
+fn a_guest_runs_the_containers_that_a_runner_starts_for_a_job() {
+    let setup = guest_setup();
+    let listener = r#"#!/bin/sh
+[ "$*" = "run --jitconfig configuration" ] && [ "$(id -un)" = runner ] || exit 20
+image=public.ecr.aws/docker/library/alpine:3
+work=/home/runner/_work
+mkdir -p $work/app/app $work/_temp/_github_home || exit 20
+docker version --format '{{.Server.APIVersion}}' || exit 21
+docker network create --label abc123 github_network_1 || exit 22
+docker pull $image || exit 23
+id=$(docker create --name job --label abc123 --workdir /__w/app/app --network github_network_1 -e "HOME=/github/home" \
+  -e GITHUB_ACTIONS=true -e CI=true -v "/var/run/docker.sock":"/var/run/docker.sock" -v "$work":"/__w" \
+  -v "/home/runner/externals":"/__e":ro -v "$work/_temp":"/__w/_temp" -v "$work/_temp/_github_home":"/github/home" \
+  --entrypoint "tail" $image "-f" "/dev/null") || exit 24
+docker start $id || exit 25
+[ "$(docker exec $id sh -c "cat /etc/*release | grep ^ID")" = ID=alpine ] || exit 26
+echo 'echo "$STEP $(cat /__e/tool)" >made' >$work/_temp/step.sh
+STEP=written docker exec -i --workdir /__w/app/app -e STEP $id sh -e /__w/_temp/step.sh || exit 27
+[ "$(cat $work/app/app/made)" = "written by a step" ] || exit 28
+docker create --name service --network github_network_1 --network-alias web $image sh -c 'while :; do echo up | nc -l -p 80; done' || exit 29
+docker start service || exit 29
+docker exec $id sh -c 'until [ "$(nc web 80 </dev/null)" = up ]; do sleep 0.1; done' || exit 30
+[ "$(docker run --name action --workdir /github/workspace --rm -v "$work/app/app":"/github/workspace" $image cat made)" = "written by a step" ] || exit 31
+docker rm --force $id service && docker network rm github_network_1 || exit 32
+exit 7
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("listener"), listener).unwrap();
+    fs::write(
+        dir.path().join("Containerfile"),
+        "FROM public.ecr.aws/docker/library/debian:13-slim\nRUN useradd -m -u 1001 runner && cd /home/runner \
+         && mkdir _work externals bin && echo by a step >externals/tool && chown -R runner .\n\
+         COPY --chmod=0755 listener /home/runner/bin/Runner.Listener\nUSER runner\n",
+    )
+    .unwrap();
+    let base = Scripted::tagged(&["build", "-q"], dir.path());
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let file = repository.join("examples/Containerfile.runner-guest");
+    let runner = format!("RUNNER={}", base.tag);
+    let image = Scripted::tagged(
+        &[
+            "build",
+            "-q",
+            "-f",
+            file.to_str().unwrap(),
+            "--build-arg",
+            &runner,
+        ],
+        &repository,
+    );
+    let temp = tempfile::tempdir().unwrap();
+    // As the worker does before each runner.
+    sentinel_worker::images::Images::for_worker_data_dir(temp.path())
+        .unwrap()
+        .pull_engine(temp.path(), &Arc::default())
+        .unwrap();
+    let plan = guest::Plan::new(
+        temp.path(),
+        Arc::new(setup),
+        WorkerId::new(),
+        RunnerLeaseId::new(),
+        &image.image,
+        Limits {
+            cpu_millis: 2_000,
+            memory_bytes: 2 << 30,
+            pids: 1024,
+            disk_bytes: 8 << 30,
+            lifetime_secs: 240,
+        },
+        Network::Egress,
+    )
+    .unwrap();
+    let exit = plan.start(b"configuration", &AtomicBool::new(false), &|start| {
+        eprintln!("{start:?}");
+    });
+    plan.destroy().unwrap();
+    assert_eq!(exit.unwrap().code, Some(7));
 }

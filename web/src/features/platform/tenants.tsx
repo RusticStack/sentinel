@@ -1,6 +1,6 @@
 "use client";
 import type { Route } from "next";
-import { lazy, Suspense, useState } from "react";
+import { useState } from "react";
 import type { PlatformTenant } from "@/api/administration";
 import { useChange, why } from "@/components/form/use-change";
 import { type Column, DataTable } from "@/components/table/data-table";
@@ -10,9 +10,10 @@ import { buttonVariants } from "@/components/ui/button";
 import { EllipsisIcon, LockIcon, PlayIcon, RulerIcon } from "@/components/ui/icons";
 import { MenuButton, type MenuEntry } from "@/components/ui/menu-button";
 import { bytes, count } from "@/lib/format";
+import { later } from "@/lib/later";
 import { organizationHref } from "@/lib/places";
 
-const Confirm = lazy(() => import("@/components/form/confirm"));
+const Confirm = later(() => import("@/components/form/confirm"));
 
 const FILL = { ok: "bg-trace", soft: "bg-warn", hard: "bg-fail" };
 
@@ -107,23 +108,21 @@ export function TenantTable({ tenants }: { tenants: PlatformTenant[] }) {
   return (
     <>
       <DataTable label="Organizations by name" columns={columns} groups={groups.map((group) => ({ ...group, count: group.rows.length }))} rowKey={({ id }) => id} opens={({ slug, active }) => (active ? organizationHref(slug) : null)} />
-      <Suspense fallback={null}>
-        {suspending ? (
-          <Confirm
-            title={`Suspend ${suspending}?`}
-            action="Suspend"
-            keep="Keep it active"
-            onConfirm={async () => {
-              const result = await send<{ tokens_revoked: number; jobs_canceled: number; jobs_cancel_requested: number }>("suspend", `${pathOf(suspending)}/suspend`, { body: {} }, ({ tokens_revoked, jobs_canceled, jobs_cancel_requested }) => `${suspending} is suspended: ${count(jobs_canceled + jobs_cancel_requested, "job")} stopped, ${count(tokens_revoked, "token")} revoked.`);
-              return result.ok ? null : why(result.error);
-            }}
-            onClose={() => setSuspending(null)}
-          >
-            <p>Its members lose access at once and its running jobs are canceled. Its tokens and open invitations are revoked for good: reactivating it does not bring them back.</p>
-            <p>Runs, logs, artifacts and settings stay.</p>
-          </Confirm>
-        ) : null}
-      </Suspense>
+      {suspending ? (
+        <Confirm
+          title={`Suspend ${suspending}?`}
+          action="Suspend"
+          keep="Keep it active"
+          onConfirm={async () => {
+            const result = await send<{ tokens_revoked: number; jobs_canceled: number; jobs_cancel_requested: number }>("suspend", `${pathOf(suspending)}/suspend`, { body: {} }, ({ tokens_revoked, jobs_canceled, jobs_cancel_requested }) => `${suspending} is suspended: ${count(jobs_canceled + jobs_cancel_requested, "job")} stopped, ${count(tokens_revoked, "token")} revoked.`);
+            return result.ok ? null : why(result.error);
+          }}
+          onClose={() => setSuspending(null)}
+        >
+          <p>Its members lose access at once and its running jobs are canceled. Its tokens and open invitations are revoked for good: reactivating it does not bring them back.</p>
+          <p>Runs, logs, artifacts and settings stay.</p>
+        </Confirm>
+      ) : null}
     </>
   );
 }

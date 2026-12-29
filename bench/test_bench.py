@@ -212,7 +212,7 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(text(7), text(7))
         self.assertNotEqual(text(7), text(8))
         met = {one.kind for pieces in verdicts.deal(7, 500)[0] for piece in pieces for one in piece.jobs.values()}
-        self.assertGreaterEqual(met, {"pass", "exit code", "allowed", "step flow", "signal", "out of memory", "timeout", "cancel", "dependency", "matrix", "rerun", "service",
+        self.assertGreaterEqual(met, {"pass", "exit code", "allowed", "step flow", "signal", "out of memory", "timeout", "background", "vanishes", "cancel", "dependency", "matrix", "rerun", "service",
                                       "large log", "cache", "reuse", "concurrency", "artifact", "output", "lock", "finalizer"})
 
 

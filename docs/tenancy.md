@@ -45,6 +45,7 @@ The organization then sees machines of exactly that size. Its jobs are placed wi
 
 - Jobs run slower or faster than usual: processor caches, the disk and the network are not divided.
 - An image it never used is there already, and its job starts sooner.
+- A job with `docker: true` can recognize a machine it was on, and read since when others may have used the same image there, from the ID of its Docker engine and the dates of the engine's files.
 - In a container, a job can read how busy the machine is and how full its disk; in a microVM it cannot. [The whole list](architecture.md#what-a-job-can-tell-about-its-neighbours).
 
 **In what the controller does for all**
