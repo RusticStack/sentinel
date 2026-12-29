@@ -67,7 +67,10 @@ sudo sentinel-worker upgrade                   # then on each worker
 
 Two builds may have the same version; the installer tells them apart by their content. Nothing of the configuration, the accounts or the data is touched, and [a build that does not come up is taken back](upgrades.md).
 
-**A changed schema.** Before the first release, a commit may change the baseline of the database instead of adding a migration. The upgrade then refuses with `made by a development build whose schema 1 is not the one this build has`, and the old build goes on with all its data. So once an installation holds data that has to stay, schema changes are [appended as migrations](compatibility.md#rules).
+**A changed schema.** Before the first release, a commit may change the baseline of the database instead of adding a migration. The upgrade then refuses with `made by a development build whose schema 1 is not the one this build has`, and the old build goes on with all its data. So once an installation holds data that has to stay, schema changes are [appended as migrations](compatibility.md#rules), and the schema is frozen in one commit, as after each migration that ships:
+
+1. `cargo nextest run --all-features -p sentinel-store --no-capture no_migration_that_made` prints the hashes: put them into `FROZEN` in `sentinel-store/src/schema.rs`.
+2. `cargo nextest run --all-features -p sentinel-store --run-ignored only write_a_filled_database` writes `tests/filled/001.sql`. Commit it, and never write it again.
 
 ## Qualify a release
 
