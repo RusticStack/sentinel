@@ -695,6 +695,11 @@ impl Limits {
             format!("{}b", self.memory_bytes),
         ]
     }
+
+    /// No single file can be larger than the whole declared disk.
+    pub(crate) fn file_size_argument(&self) -> Option<String> {
+        (self.disk_bytes > 0).then(|| format!("--ulimit=fsize={0}:{0}", self.disk_bytes))
+    }
 }
 
 /// Where a job sees its scratch directory; a [`Mount`] at this path replaces the default tmpfs.
@@ -1090,10 +1095,7 @@ impl Container {
                 "{WORKSPACE_MOUNT}/{private}:ro,size=4k,mode=0555,notmpcopyup"
             ));
         }
-        if limits.disk_bytes > 0 {
-            cmd.arg("--ulimit")
-                .arg(format!("fsize={0}:{0}", limits.disk_bytes));
-        }
+        cmd.args(limits.file_size_argument());
         for mount in mounts.iter().chain([&steps.mount()]) {
             if let Some(overlay) = &mount.overlay {
                 std::fs::create_dir_all(shown(overlay))?;
@@ -1472,6 +1474,42 @@ pub fn pods_in(worker: WorkerId, store: &Store) -> Result<Vec<String>> {
         .split_whitespace()
         .map(str::to_owned)
         .collect())
+}
+
+/// Ends these containers at once and keeps them. One that does not exist or has ended is as good.
+pub(crate) fn stop_named(names: &[String], store: &Store) -> Result<()> {
+    let mut cmd = podman_in(store);
+    cmd.args(["stop", "--time=0", "--ignore", "--"]).args(names);
+    let output = process::run(cmd, deadline(PATIENT_REMOVE_TIMEOUT), "podman stop")?;
+    if output.success() {
+        Ok(())
+    } else {
+        Err(Error::Runtime(format!(
+            "podman stop: {}",
+            output.stderr_excerpt()
+        )))
+    }
+}
+
+/// The directory a container's own files are written to on the worker's disk.
+pub(crate) fn writable_layer(name: &str, store: &Store) -> Result<std::path::PathBuf> {
+    let mut cmd = podman_in(store);
+    cmd.args([
+        "inspect",
+        "--format",
+        "{{.GraphDriver.Data.UpperDir}}",
+        "--",
+        name,
+    ]);
+    let output = process::run(cmd, deadline(CONTAINER_START_TIMEOUT), "podman inspect")?;
+    let layer = std::path::PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    if layer.is_absolute() {
+        return Ok(layer);
+    }
+    Err(Error::Runtime(format!(
+        "what it writes cannot be held to the job's disk limit: Podman does not use the overlay storage driver {}",
+        output.stderr_excerpt()
+    )))
 }
 
 /// Removes a pod with every container in it. One that is gone when asked is the outcome wanted.

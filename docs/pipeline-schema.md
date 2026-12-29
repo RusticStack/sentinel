@@ -148,14 +148,15 @@ test:
     - {id: test, run: cargo test}
 ```
 
-The job reaches each service by its name, on the port the server listens on, also without a network. Nothing has to be published. Services start while the job's checkout and image are prepared, and the first step waits until `ready` has succeeded in every one of them. `ready` is a command for the service's own shell; without it a service counts as ready once it has started. For PostgreSQL say `-h localhost`: while it sets itself up it answers on its socket only.
+The job reaches each service by its name, on the port the server listens on, also without a network. Nothing has to be published. Services start while the job's checkout and image are prepared, and the first step waits until `ready` has succeeded in every one of them. `ready` is a command for the service's own shell; without it a service counts as ready once it has started. For PostgreSQL say `-h localhost`: while it sets itself up it answers on its socket only. For RabbitMQ say `test -s /var/lib/rabbitmq/.erlang.cookie && rabbitmq-diagnostics -q ping`: its tools would otherwise make that file before the server does, and the server could not read it.
 
 - **Limits.** The job and its services share the job's `resources`.
-- **Data.** The file system of a service is read-only except for `/tmp`, `/run` and the volumes its image declares. These are kept in memory, count against `memory` and are gone when the job ends.
+- **Data.** What a service writes counts against the job's `disk` and is gone when the job ends. The volumes its image declares are kept in memory and count against `memory`.
+- **Command.** `command` replaces the image's own and is given to its entry point: `command: -c max_connections=200` for PostgreSQL, `command: -js` for NATS. No shell reads it. An argument with a space, a quote or a `$` needs a list: `command: [redis-server, --requirepass, "a b"]`.
 - **Ports.** All containers of a job share one network, so two services cannot listen on the same port. Give the second another one, for PostgreSQL with `PGPORT`.
 - **Rights.** A service gets what it needs to prepare its data directory and then become another user, and nothing more.
-- **Failure.** When a job fails, the last 50 lines of each service's log stand under the step that failed. A service that ends before it is ready, or is not ready in time, fails the job before its first step. One that ends later does not fail the job by itself; a step that needs it does. Its log is shown also when the job passes.
-- **Values.** `env` is plain text in the file, in which only `${{ matrix.NAME }}` is replaced. A service cannot have secrets, so use made-up passwords.
+- **Failure.** When a job fails, the last 50 lines of each service's log stand under the step that failed. A service that ends before it is ready, is not ready in time or cannot start fails the job before its first step. One that ends later does not fail the job by itself; a step that needs it does. Its log is shown also when the job passes.
+- **Values.** `env` and `command` are plain text in the file, in which only `${{ matrix.NAME }}` is replaced. A service cannot have secrets, so use made-up passwords.
 - A job with services runs in a container, whatever the worker's default is. `isolation: microvm` is refused, and so are `reuse` and [`docker`](#docker-docker); a job with `docker` starts its servers with Compose.
 
 ## Steps and shells
@@ -550,7 +551,7 @@ build:
 
 Every combination is a job of its own with its own check, such as `build (17, x86_64)`. They count towards the 64 jobs of a pipeline.
 
-`matrix.NAME` works in `image`, `env`, `paths`, `run`, `if` and a cache `key`, and is an error anywhere else. `needs: [build]` waits for all combinations. `needs.build.result` and `handoff` from `build` are errors, because they would mean several jobs.
+`matrix.NAME` works in `image`, `env`, `paths`, `run`, `if`, a cache `key` and the `image`, `env` and `command` of a service, and is an error anywhere else. `needs: [build]` waits for all combinations. `needs.build.result` and `handoff` from `build` are errors, because they would mean several jobs.
 
 ## Named pipelines
 
