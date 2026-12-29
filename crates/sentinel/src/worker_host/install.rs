@@ -304,7 +304,7 @@ pub fn set_job_network(
     }
     if wanted == JobNetwork::Egress {
         let lacks = preflight::network_lacks(layout);
-        let mut installed = packages::provide(layout, host, lacks, with_packages)?;
+        let mut installed = packages::provide(layout, host, lacks, with_packages, Vec::new())?;
         if !installed.is_empty() {
             let before = state.get(State::PACKAGES).unwrap_or("").to_owned();
             installed.splice(..0, before.split_whitespace());

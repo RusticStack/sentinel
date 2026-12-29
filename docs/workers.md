@@ -130,6 +130,48 @@ The controller decides how much of a machine it uses. A machine reports its size
 
 A lower limit never stops running work: the machine gets nothing new until what it holds fits. By default the machine expected to finish first gets the job. With `placement_order` set to `priority` in the [settings](configuration.md#settings) a higher priority goes first. Neither gives a job to a machine that lacks its architecture, isolation, labels, pool or room. `GET /api/v1/admin/placement` shows the order and what decided it.
 
+## Beside other services
+
+On a machine that also runs other things, jobs share processors, memory and disk with them. Do both of the following: the [limits](#limits-and-priority) on the Workers page decide how many jobs the machine is offered, and the limits here hold whatever a job does.
+
+**Processors and memory.** Everything a job runs, microVMs and image builds included, is in the slice of the worker's account. Give it a part of the machine, here 12 processors and 48 GiB:
+
+```sh
+sudo systemctl set-property user-$(id -u sentinel-worker).slice CPUQuota=1200% MemoryMax=48G MemorySwapMax=0
+```
+
+It takes effect at once and lasts. Set the limits of the worker on the page below that, for example 12 cores and 40 GiB, so that a job meets its own limit first.
+
+**Disk.** The worker leaves only 2 GiB free, and jobs and caches together can fill the rest. A file system of its own, here of 200 GiB, is a border nothing crosses. Make it when no job runs:
+
+```sh
+sudo systemctl stop sentinel-worker
+sudo fallocate -l 200G /var/lib/sentinel-worker.img
+sudo chmod 600 /var/lib/sentinel-worker.img
+sudo mkfs.ext4 -q -m 0 /var/lib/sentinel-worker.img
+sudo mkdir /var/lib/sentinel-worker.new
+sudo mount -o loop /var/lib/sentinel-worker.img /var/lib/sentinel-worker.new
+sudo cp -a /var/lib/sentinel-worker/. /var/lib/sentinel-worker.new/
+sudo umount /var/lib/sentinel-worker.new
+sudo rmdir /var/lib/sentinel-worker.new
+echo '/var/lib/sentinel-worker.img /var/lib/sentinel-worker ext4 loop,nofail,noatime 0 0' | sudo tee -a /etc/fstab
+sudo systemctl daemon-reload
+sudo mount /var/lib/sentinel-worker
+sudo systemctl start sentinel-worker
+```
+
+Without the file system the service does not start, so jobs never fall back to the machine's own disk. Before you uninstall the worker, take both away:
+
+```sh
+uid=$(id -u sentinel-worker)
+sudo systemctl stop sentinel-worker user@$uid.service
+sudo umount /var/lib/sentinel-worker
+sudo sed -i '\|^/var/lib/sentinel-worker.img |d' /etc/fstab
+sudo rm /var/lib/sentinel-worker.img
+sudo systemctl revert user-$uid.slice
+sudo systemctl daemon-reload
+```
+
 ## A worker that loses jobs
 
 When a job is lost on a worker and then starts on another one, the fault was the worker's. After three such jobs in a row, with none of its own that started in between, it is held off: it gets no job for a minute, then one at a time. As soon as the steps of one start, it works as before. Each further loss holds it off longer, up to ten minutes. The worker list says so (`held_off_until_ms`), and so do the jobs that wait for it and the metric `sentinel_workers{state="held_off"}`. Look at the worker's journal for the cause. `workers undrain` gives it jobs again at once.

@@ -84,7 +84,7 @@ pub fn check(
             ));
         }
     }
-    host::leftovers(layout, host, false)?;
+    let in_the_way = host::leftovers(layout, host, false)?;
 
     let packager = packages::of(layout);
     let named = |select: fn(&Packager) -> Vec<&'static str>| {
@@ -132,7 +132,7 @@ pub fn check(
     if network == JobNetwork::Egress {
         lacks.extend(network_lacks(layout));
     }
-    let installed = packages::provide(layout, host, lacks, with_packages)?;
+    let installed = packages::provide(layout, host, lacks, with_packages, in_the_way)?;
     let printed = host.run(&["podman", "--version"]).out;
     let podman = match podman_version(&printed) {
         Some((numbers, version)) if numbers >= PODMAN => version,

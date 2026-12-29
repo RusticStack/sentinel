@@ -214,8 +214,8 @@ pub fn hand_over(path: &Path, to: Account) -> io::Result<()> {
 }
 
 /// Refuses a machine that has the product, and clears what an unfinished run left. `adopts` says that data without an
-/// installation is welcome.
-pub fn leftovers(layout: &Layout, host: &mut dyn Host, adopts: bool) -> Result<()> {
+/// installation is welcome. Returns what else is in the way, for a refusal that names everything at once.
+pub fn leftovers(layout: &Layout, host: &mut dyn Host, adopts: bool) -> Result<Vec<String>> {
     let Product {
         what, installer, ..
     } = layout.product;
@@ -228,11 +228,12 @@ pub fn leftovers(layout: &Layout, host: &mut dyn Host, adopts: bool) -> Result<(
         say("cleaning", "an unfinished installation of an earlier run");
         remove::everything(layout, host, &state, false)?;
     }
+    let mut in_the_way = Vec::new();
     for account in layout.product.accounts {
         if host.run(&["getent", "passwd", account]).ok {
-            return Err(Failure::refused(format!(
+            in_the_way.push(format!(
                 "an account named {account} exists that this installer did not create; remove it first with `userdel {account}` if nothing uses it"
-            )));
+            ));
         }
     }
     let mut paths = vec![
@@ -246,13 +247,13 @@ pub fn leftovers(layout: &Layout, host: &mut dyn Host, adopts: bool) -> Result<(
     }
     for path in paths {
         if path.symlink_metadata().is_ok() {
-            return Err(Failure::refused(format!(
+            in_the_way.push(format!(
                 "{path} exists, but no installation record does. It may belong to a {what} that was removed; delete it first with `rm -r {path}`",
                 path = path.display()
-            )));
+            ));
         }
     }
-    Ok(())
+    Ok(in_the_way)
 }
 
 /// The install record. A key is written before the thing it names is created, so that a removal knows of everything
