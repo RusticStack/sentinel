@@ -374,7 +374,7 @@ impl<'c> Explainer<'c> {
                     left
                 }
             };
-            if left.holds(pick) {
+            if left.holds(pick, facts.runtime) {
                 return Ok(WaitReason::FreeWorker);
             }
             own = true;
@@ -432,7 +432,7 @@ impl<'c> Explainer<'c> {
                     free
                 }
             };
-            if !free.holds(pick) {
+            if !free.holds(pick, facts.runtime) {
                 continue;
             }
             let fairness = match self.fairness.get(id) {

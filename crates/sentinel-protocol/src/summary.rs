@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 
 /// The leading byte of an encoded [`AttemptSummary`]; a reader refuses every value but this and the next.
 pub const SUMMARY_FORMAT: u8 = 1;
-/// Followed by [`AttemptSummary::oom_kills`]. Written only where there were any, so that a controller that does not know
-/// it loses the details of those attempts alone.
+/// Followed by [`AttemptSummary::oom_kills`] and [`AttemptSummary::machine_lost`]. Written only where one of them says
+/// something, so that a controller that does not know it loses the details of those attempts alone.
 const SUMMARY_FORMAT_KILLS: u8 = 2;
 /// The outputs one attempt may report: the job's own declared outputs, bounded by the schema.
 pub const MAX_OUTPUT_RECORDS: usize = 8;
@@ -172,6 +172,10 @@ pub struct AttemptSummary {
     /// How many processes of the job the kernel killed for lack of memory, whatever became of their steps.
     #[serde(skip)]
     pub oom_kills: u32,
+    /// The virtual machine around the steps was ended from outside while they ran. A job cannot bring this about by what
+    /// it writes or how it exits.
+    #[serde(skip)]
+    pub machine_lost: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,13 +247,13 @@ impl AttemptSummary {
         {
             return Err(SummaryError::TooLarge);
         }
-        let (format, kills) = match self.oom_kills {
-            0 => (SUMMARY_FORMAT, None),
-            kills => (SUMMARY_FORMAT_KILLS, Some(kills)),
+        let (format, more) = match (self.oom_kills, self.machine_lost) {
+            (0, false) => (SUMMARY_FORMAT, None),
+            more => (SUMMARY_FORMAT_KILLS, Some(more)),
         };
         let mut out = postcard::to_extend(self, vec![format]).map_err(|_| SummaryError::Encode)?;
-        if let Some(kills) = kills {
-            out = postcard::to_extend(&kills, out).map_err(|_| SummaryError::Encode)?;
+        if let Some(more) = more {
+            out = postcard::to_extend(&more, out).map_err(|_| SummaryError::Encode)?;
         }
         if out.len() > MAX_SUMMARY_BYTES {
             return Err(SummaryError::TooLarge);
@@ -268,7 +272,7 @@ impl AttemptSummary {
         let (mut summary, mut rest) =
             postcard::take_from_bytes::<AttemptSummary>(body).map_err(|_| SummaryError::Decode)?;
         if format == SUMMARY_FORMAT_KILLS {
-            (summary.oom_kills, rest) =
+            ((summary.oom_kills, summary.machine_lost), rest) =
                 postcard::take_from_bytes(rest).map_err(|_| SummaryError::Decode)?;
         }
         if !rest.is_empty() {
@@ -390,6 +394,7 @@ mod tests {
                 restore_ns: Some(1_500_000),
             }),
             oom_kills: 0,
+            machine_lost: false,
         };
         let bytes = summary.encode().unwrap();
         assert_eq!(bytes[0], SUMMARY_FORMAT);
@@ -445,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn kills_for_memory_are_a_second_format_and_none_are_the_first() {
+    fn kills_and_a_lost_machine_are_a_second_format_and_none_are_the_first() {
         let mut summary = AttemptSummary {
             detail: "x".into(),
             ..AttemptSummary::default()
@@ -456,7 +461,11 @@ mod tests {
         let second = summary.encode().unwrap();
         assert_eq!(second[0], 2);
         assert_eq!(second[1..first.len()], first[1..]);
-        assert_eq!(AttemptSummary::decode(&second), Ok(summary));
+        assert_eq!(AttemptSummary::decode(&second).as_ref(), Ok(&summary));
+        (summary.oom_kills, summary.machine_lost) = (0, true);
+        let lost = summary.encode().unwrap();
+        assert_eq!(lost[0], 2);
+        assert_eq!(AttemptSummary::decode(&lost), Ok(summary));
         assert_eq!(
             AttemptSummary::decode(&second[..second.len() - 1]),
             Err(SummaryError::Decode)

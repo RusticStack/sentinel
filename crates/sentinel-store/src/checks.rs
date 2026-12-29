@@ -1,7 +1,9 @@
 //! Rows hold coalesced desired state; the seq guard keeps a publisher that read an older generation from overwriting a newer one.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use sentinel_core::{CheckId, DeliveryId, JobId, RepoId, RunId, TenantId, UnixMillis};
+use sentinel_core::{
+    CheckId, DeliveryId, JobId, JobState, Outcome, RepoId, RunId, TenantId, UnixMillis,
+};
 use sentinel_protocol::summary::AttemptSummary;
 
 use crate::{Error, Result, approvals::Standing, runs::SkipReason};
@@ -146,8 +148,7 @@ impl Conclusion {
         })
     }
 
-    const fn of_outcome(outcome: sentinel_core::Outcome) -> Conclusion {
-        use sentinel_core::Outcome;
+    const fn of_outcome(outcome: Outcome) -> Conclusion {
         match outcome {
             Outcome::Passed => Self::Success,
             // GitHub accepts it for a required check, and does not show it as passed.
@@ -237,7 +238,7 @@ fn terminal_backoff_ms(attempts: u32) -> i64 {
 /// `lost`: a fault ended an attempt of the job, and it runs again by itself. The check stays in progress until then: on
 /// GitHub a check that goes back to queued looks like a new one.
 fn job_content(
-    state: sentinel_core::JobState,
+    state: JobState,
     class: Option<sentinel_core::FailureClass>,
     skip: Option<SkipReason>,
     lost: bool,
@@ -422,10 +423,8 @@ pub fn waits_said(
     Ok(())
 }
 
-fn aggregate_content(
-    states: impl Iterator<Item = (sentinel_core::JobState, bool, bool)>,
-) -> Result<Content> {
-    use sentinel_core::{JobState, Outcome as O};
+fn aggregate_content(states: impl Iterator<Item = (JobState, bool, bool)>) -> Result<Content> {
+    use sentinel_core::Outcome as O;
     let (mut total, mut passed, mut failed, mut skipped, mut cancelled) = (0usize, 0, 0, 0, 0);
     let mut allowed = 0usize;
     let mut again = false;
@@ -761,7 +760,7 @@ pub fn aggregate_name(pipeline: Option<&str>) -> String {
 }
 
 /// The state of a job, whether it was lost before, and whether it waits for an approval.
-fn standing(row: &rusqlite::Row<'_>) -> Result<(sentinel_core::JobState, bool, bool)> {
+fn standing(row: &rusqlite::Row<'_>) -> Result<(JobState, bool, bool)> {
     let state = crate::codec::decode_state(row.get(0)?).ok_or(Error::Corrupt("state_code"))?;
     Ok((state, row.get(1)?, row.get(2)?))
 }
@@ -835,8 +834,8 @@ fn job_row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<JobRow> {
     ))
 }
 
-/// How many processes the kernel killed for memory in the job's last attempt, by what its worker reported.
-fn oom_kills(conn: &Connection, job: JobId) -> Result<u32> {
+/// What the worker reported of the job's last attempt.
+fn last_summary(conn: &Connection, job: JobId) -> Result<Option<AttemptSummary>> {
     let summary: Option<Vec<u8>> = conn
         .prepare_cached(
             "SELECT summary FROM attempts WHERE job_id = ?1 ORDER BY fence DESC LIMIT 1",
@@ -844,8 +843,7 @@ fn oom_kills(conn: &Connection, job: JobId) -> Result<u32> {
         .query_row([job.as_bytes()], |r| r.get(0))
         .optional()?
         .flatten();
-    let summary = summary.and_then(|summary| AttemptSummary::decode(&summary).ok());
-    Ok(summary.map_or(0, |summary| summary.oom_kills))
+    Ok(summary.and_then(|summary| AttemptSummary::decode(&summary).ok()))
 }
 
 fn upsert_job(
@@ -865,16 +863,23 @@ fn upsert_job(
         ask,
     };
     let mut content = job_content(state, class, SkipReason::decode(skip)?, lost, &asks, &name);
-    // A green check would hide it, and what the job tested may not be all it was to test.
-    if let sentinel_core::JobState::Terminal(
-        sentinel_core::Outcome::Passed | sentinel_core::Outcome::AllowedFailure,
-    ) = state
-        && let killed @ 1.. = oom_kills(tx, job)?
+    if let JobState::Terminal(outcome) = state
+        && let Outcome::Passed | Outcome::AllowedFailure | Outcome::InfraFailed = outcome
+        && let Some(summary) = last_summary(tx, job)?
     {
-        content.summary.push_str(&match killed {
-            1 => ", but the kernel killed a process of it for lack of memory".to_owned(),
-            n => format!(", but the kernel killed {n} processes of it for lack of memory"),
-        });
+        if outcome == Outcome::InfraFailed {
+            if summary.machine_lost {
+                content.summary.push_str(
+                    ": the virtual machine around it was ended from outside, which is no fault of the job",
+                );
+            }
+        // A green check would hide it, and what the job tested may not be all it was to test.
+        } else if let killed @ 1.. = summary.oom_kills {
+            content.summary.push_str(&match killed {
+                1 => ", but the kernel killed a process of it for lack of memory".to_owned(),
+                n => format!(", but the kernel killed {n} processes of it for lack of memory"),
+            });
+        }
     }
     let scope = job.to_string();
     publish(

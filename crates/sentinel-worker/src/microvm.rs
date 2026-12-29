@@ -43,12 +43,12 @@ use sentinel_core::{AttemptId, WorkerId};
 use sentinel_pipeline::run::StepCommand;
 use sentinel_protocol::{
     agent::{self, Reply, Request},
-    archive,
+    archive, microvm as memory,
     summary::GuestImageRecord,
 };
 
 use crate::{
-    Error, Result, memory,
+    Error, Result,
     outputs::{Contents, Unread, Violation},
     podman::{Exit, Limits, Mount, Network, Store, Terminated, WORKSPACE_MOUNT},
     process,
@@ -85,13 +85,6 @@ const ENGINE_TIMEOUT: Duration = Duration::from_secs(70);
 /// Bytes a guest has to stream for a second more of the worker's patience. A disk it can use streams many times that.
 const LEAST_STREAM_RATE: u64 = 256 << 10;
 const IMAGE_BUILD_TIMEOUT: Duration = Duration::from_secs(900);
-/// Memory the VMM process needs beyond the guest's RAM, in the scope's cap.
-const VMM_OVERHEAD: u64 = 256 << 20;
-/// Memory a guest has beyond its job's reservation: the kernel, the agent and the file system caches they
-/// need. The steps share a memory cgroup capped at the reservation itself ([`Request::MemoryLimit`]), so a job
-/// that outgrows it is OOM-killed inside the guest and the agent stays able to say so, the way a container
-/// is, instead of the whole guest running out of memory with it.
-const GUEST_OVERHEAD_MIB: u64 = 64;
 /// How long a cancel waits for the guest agent to confirm a signal before it kills the VM instead. A healthy
 /// agent answers in milliseconds; the bound keeps cancel to VM gone under 2 s when it cannot.
 const CANCEL_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -1453,6 +1446,8 @@ pub struct StartReport {
     pub snapshot_built: bool,
     /// Why a warm start was not used when one was wanted: a snapshot that failed to build or to restore.
     pub fallback: Option<String>,
+    /// The memory bounds the VM's scope really has, when they are not the worker's.
+    pub other_bounds: Option<String>,
 }
 
 /// Connections that a copy into a guest may use. More than this were no faster.
@@ -1571,15 +1566,19 @@ impl Plan<'_> {
         // that, this worker leaves a process no scope names yet ([`stop_vm`]).
         let launching = fs::File::open(net::launch_script(dir))?;
         launching.lock_shared()?;
-        // The guest has the job's own limit. What it and the VMM can hold is below this one, so no [`memory::Relief`].
-        let (high, max) = memory::bounds(limits.memory_bytes.saturating_add(VMM_OVERHEAD));
+        // The steps share a cgroup in the guest that is capped at what the job asked for ([`Request::MemoryLimit`]), so a
+        // job that outgrows it is OOM-killed there and the agent stays able to say so. Out here only the files the
+        // guest's disk is written to can fill the scope: Firecracker writes them through the page cache, which counts
+        // to it. `MemoryHigh` makes the VMM wait for the disk instead of the kernel ending it.
+        let high = memory::high_bytes(self.limits.memory_bytes);
+        let max = memory::reserved_bytes(self.limits.memory_bytes);
         let mut command = systemd_user("systemd-run");
         command
             .args(["--scope", "--quiet", "--collect", "--unit"])
             .arg(unit)
             .arg(format!("-pCPUQuota={}%", (limits.cpu_millis / 10).max(1)))
             .arg(format!("-pMemoryMax={max}"))
-            .args(high.map(|high| format!("-pMemoryHigh={high}")))
+            .arg(format!("-pMemoryHigh={high}"))
             .args(["--", "/bin/sh"])
             .arg(net::launch_script(dir))
             .arg(dir)
@@ -1780,7 +1779,6 @@ impl Plan<'_> {
             .then(|| net::Policy::new(&[], &net::Guard::default()).rules());
         let limits = Limits {
             cpu_millis: u32::try_from(self.shape.vcpus * 1000).unwrap_or(u32::MAX),
-            memory_bytes: self.shape.mib << 20,
             ..self.limits
         };
         let mut vmm = self.spawn(
@@ -1916,6 +1914,35 @@ impl Plan<'_> {
     }
 }
 
+/// A drop-in for the scopes of the account goes before what `systemd-run` was told, and nothing else says so.
+fn other_bounds(job: u64, high: &str, max: &str) -> Option<String> {
+    // The kernel keeps whole pages.
+    let same = |bound: u64, found: &str| {
+        found
+            .parse::<u64>()
+            .is_ok_and(|found| found.abs_diff(bound) <= 64 << 10)
+    };
+    let (own_high, own_max) = (memory::high_bytes(job), memory::reserved_bytes(job));
+    (!same(own_high, high) || !same(own_max, max)).then(|| {
+        format!("memory.high {high} instead of {own_high}, memory.max {max} instead of {own_max}")
+    })
+}
+
+/// What the launch script says of a VMM that ended: its exit code and how many processes of its scope the kernel killed
+/// for memory.
+fn lost_by(ended: &str) -> Option<&'static str> {
+    let (code, killed) = ended.trim().split_once(' ')?;
+    match (code, killed) {
+        ("137", "0") => Some(
+            "the virtual machine around the job was killed from outside. This is not the job's fault: run it again if it may run twice",
+        ),
+        ("137", _) => Some(
+            "Linux ended the virtual machine around the job because it reached its memory limit on the worker. This is Sentinel's fault and not the job's, which can only fill the memory inside: run it again if it may run twice",
+        ),
+        _ => None,
+    }
+}
+
 /// Ends a VMM that failed or finished its work: the process, then its scope.
 fn kill_vmm(child: &mut Child, unit: &str) {
     let _ = child.kill();
@@ -2022,7 +2049,7 @@ impl Vm {
             limits,
             shape: snapshot::Shape {
                 vcpus: u64::from(limits.cpu_millis.div_ceil(1000).max(1)),
-                mib: ((limits.memory_bytes >> 20) + GUEST_OVERHEAD_MIB).max(128),
+                mib: (memory::guest_bytes(limits.memory_bytes) >> 20).max(128),
                 scratch_bytes: limits.disk_bytes.max(1 << 30),
                 net: network == Network::Egress,
                 engine: engine.is_some(),
@@ -2037,6 +2064,7 @@ impl Vm {
             ready_ns: 0,
             snapshot_built: false,
             fallback: None,
+            other_bounds: None,
         };
         let mut launched = None;
         if setup.snapshots && plan.shape.mib <= snapshot::MAX_MEMORY_MIB {
@@ -2062,6 +2090,14 @@ impl Vm {
             None => plan.cold()?,
         };
         report.ready_ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        report.other_bounds = crate::podman::cgroup_of(vmm.child.id() as i32).and_then(|scope| {
+            let bound = |name| fs::read_to_string(scope.join(name)).unwrap_or_default();
+            other_bounds(
+                limits.memory_bytes,
+                bound("memory.high").trim(),
+                bound("memory.max").trim(),
+            )
+        });
         let mut vm = Vm {
             attempt,
             dir: dir.to_path_buf(),
@@ -2314,6 +2350,21 @@ impl Vm {
                 }
             }
         }
+    }
+
+    /// Why the VM is gone when nobody here ended it: somebody or the kernel killed the VMM, which nothing inside the
+    /// guest can do. `None` for a VM that runs or that ended by itself. For a step that could not be run.
+    pub fn lost(&self) -> Option<&'static str> {
+        // The guest's connection ends before the scope has said how.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let ended = loop {
+            match fs::read_to_string(self.dir.join("ended")) {
+                Ok(ended) => break ended,
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                Err(_) => return None,
+            }
+        };
+        lost_by(&ended)
     }
 
     pub fn oom_kills(&self) -> Result<u64> {
@@ -4048,6 +4099,28 @@ mod tests {
             fs::write(dir.join(file), b"x").unwrap();
         }
         dir
+    }
+
+    #[test]
+    fn bounds_that_a_drop_in_changed_are_noticed() {
+        let job = (1 << 30) + 1_000;
+        let page = |bytes: u64| (bytes / 4096 * 4096).to_string();
+        let high = page(memory::high_bytes(job));
+        let max = page(memory::reserved_bytes(job));
+        assert_eq!(other_bounds(job, &high, &max), None);
+        let told = other_bounds(job, &high, "max").unwrap();
+        assert!(told.contains("memory.max max instead of"), "{told}");
+        assert!(other_bounds(job, "max", &max).is_some());
+    }
+
+    #[test]
+    fn only_a_vmm_that_was_killed_is_one_that_was_lost() {
+        assert!(lost_by("137 1\n").unwrap().contains("memory limit"));
+        assert!(lost_by("137 0\n").unwrap().contains("from outside"));
+        // Shut down by the guest, ended by an error of its own, and stopped.
+        for own in ["0 0", "1 0", "148 0", "143 0", "0 2", ""] {
+            assert_eq!(lost_by(own), None, "{own}");
+        }
     }
 
     #[test]

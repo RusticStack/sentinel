@@ -188,6 +188,9 @@ pub fn capabilities(selection: &Selection) -> sentinel_protocol::negotiate::Capa
     }
     if selection.microvm {
         bits = bits.union(C::ISOLATION_MICROVM);
+        if selection.default == Isolation::Microvm {
+            bits = bits.union(C::MICROVM_DEFAULT);
+        }
         // The engine's image is pinned for this architecture.
         if cfg!(target_arch = "x86_64") {
             bits = bits.union(C::DOCKER);

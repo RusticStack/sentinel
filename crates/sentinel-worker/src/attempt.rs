@@ -550,6 +550,8 @@ pub trait Report: Send + Sync {
     fn remote(&self) -> Option<Arc<dyn sentinel_cache::remote::Remote>> {
         None
     }
+    /// A VM has other memory bounds than this worker gave it.
+    fn other_bounds(&self, _found: &str) {}
     /// The worker's measured restore and rebuild costs; without one the fixed default rule applies.
     fn cost_book(&self) -> Option<&sentinel_cache::CostBook> {
         None
@@ -1372,6 +1374,9 @@ fn prepare(
                     job.network,
                     cancel,
                 )?;
+                if let Some(bounds) = &vm.start_report().other_bounds {
+                    report.other_bounds(bounds);
+                }
                 // The digest the guest ran is the one it was built and checked against.
                 summary.guest_image = Some(vm.guest_image().clone());
                 if let Some(checkout) = &mut checkout {
@@ -1962,7 +1967,10 @@ fn execute(
                 }
                 record.outcome = StepOutcome::Runtime;
                 summary.steps.push(record);
-                course.end((FailureClass::Runtime, format!("step {index}: {e}")));
+                let lost = container.lost();
+                summary.machine_lost = lost.is_some();
+                let why = lost.map_or_else(|| format!("step {index}: {e}"), str::to_owned);
+                course.end((FailureClass::Runtime, why));
                 continue;
             }
         };

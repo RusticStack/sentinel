@@ -34,9 +34,10 @@ impl Capacity {
         }
     }
 
-    pub(super) fn holds(self, pick: &Pick) -> bool {
+    /// Whether `pick` fits into this room of a worker with these runtime bits.
+    pub(super) fn holds(self, pick: &Pick, worker: i64) -> bool {
         self.cpu_millis >= pick.cpu_millis
-            && self.memory_bytes >= pick.memory_bytes
+            && largest_job(self.memory_bytes, pick.runtime, worker) >= pick.memory_bytes
             && (pick.disk_bytes == 0 || self.disk_bytes >= pick.disk_bytes)
     }
 }
@@ -332,6 +333,17 @@ pub(super) struct WorkerFacts {
 }
 
 impl WorkerFacts {
+    /// What `pick` takes of the machine's memory.
+    pub(super) fn reserves(&self, pick: &Pick) -> i64 {
+        match u64::try_from(pick.memory_bytes) {
+            Ok(memory) if in_microvm(pick.runtime, self.runtime) => {
+                i64::try_from(sentinel_protocol::microvm::reserved_bytes(memory))
+                    .unwrap_or(i64::MAX)
+            }
+            _ => pick.memory_bytes,
+        }
+    }
+
     pub(super) fn size(&self) -> Capacity {
         Capacity {
             cpu_millis: self.cpu_millis,
@@ -388,6 +400,35 @@ pub(super) fn runtime_fits(job: i64, worker: i64) -> bool {
     } else {
         worker & job == job
     }
+}
+
+/// Whether a worker with these runtime bits runs a job that requires `job` in a microVM (the SQL in `eligible_sql`).
+fn in_microvm(job: i64, worker: i64) -> bool {
+    use sentinel_protocol::negotiate::Capabilities as C;
+    let any = C::ISOLATION_CONTAINER
+        .union(C::ISOLATION_MICROVM)
+        .union(C::ISOLATION_NATIVE);
+    let (job, worker) = (C(job as u64), C(worker as u64));
+    if job.intersection(any) == C::NONE {
+        worker.contains(C::MICROVM_DEFAULT)
+    } else {
+        job.contains(C::ISOLATION_MICROVM)
+    }
+}
+
+/// The most memory a job that requires `job` may ask for to fit into `room` bytes of such a worker.
+pub(super) fn largest_job(room: i64, job: i64, worker: i64) -> i64 {
+    if in_microvm(job, worker) {
+        largest_vm_job(room)
+    } else {
+        room
+    }
+}
+
+pub(super) fn largest_vm_job(room: i64) -> i64 {
+    u64::try_from(room).map_or(room, |room| {
+        sentinel_protocol::microvm::largest_job(room) as i64
+    })
 }
 
 pub(super) fn worker_facts(

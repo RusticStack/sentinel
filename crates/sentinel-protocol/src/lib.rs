@@ -13,6 +13,7 @@ pub mod intake;
 pub mod limits;
 pub mod logs;
 pub mod mcp;
+pub mod microvm;
 pub mod negotiate;
 pub mod oauth;
 pub mod patterns;
