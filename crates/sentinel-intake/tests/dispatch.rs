@@ -1546,6 +1546,104 @@ fn a_registry_that_stays_silent_is_named_to_the_author_in_the_end() {
     );
 }
 
+struct Refusing(fn() -> sentinel_git::Error);
+
+impl Fetch for Refusing {
+    fn file_at(
+        &self,
+        _: FileRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        Err((self.0)())
+    }
+
+    fn merge_at(
+        &self,
+        _: MergeRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        panic!("a push is a commit");
+    }
+
+    fn is_ancestor(&self, _: AncestryRequest<'_>) -> Result<bool, sentinel_git::Error> {
+        Ok(false)
+    }
+}
+
+fn refusing(f: &Fixture, name: &str, error: fn() -> sentinel_git::Error) -> Resolver {
+    Resolver::new(
+        Arc::clone(&f.store),
+        Some(Arc::clone(&f.key)),
+        sentinel_github::apps::Apps::default(),
+        Arc::new(Refusing(error)),
+        Arc::new(sentinel_intake::GitLister),
+        f.dir.path().join(format!("work-{name}")),
+        Config::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn what_the_next_attempt_would_not_change_is_final_and_says_why() {
+    prerequisites();
+    let f = fixture();
+    // The words of `sentinel-git`, whose tests meet both with a real sshd.
+    let cases: [(_, fn() -> sentinel_git::Error, _, _); 2] = [
+        (
+            "forced",
+            || sentinel_git::Error::Remote {
+                cause: sentinel_git::Cause::NotOnRef,
+                what: "the commit is no longer on refs/heads/main".into(),
+            },
+            "commit_not_on_ref",
+            "no longer on refs/heads/main",
+        ),
+        (
+            "large",
+            || sentinel_git::Error::FetchLimit(512 << 20),
+            "source_too_large",
+            "512 MiB",
+        ),
+    ];
+    for (at, (id, error, reason, words)) in cases.into_iter().enumerate() {
+        let resolver = refusing(&f, id, error);
+        let accepted = f.accept_push(id, REF, &f.commits[at], &f.commits[at + 1]);
+        let _ = f.validate(accepted);
+        let (outcome, row) = f.resolve_with(&resolver, accepted);
+        assert_matches!(outcome, Outcome::Failed { reason: r, .. } if r == reason);
+        assert_eq!(row.reason.as_deref(), Some(reason));
+        assert!(f.told(id).1.unwrap().contains(words));
+        let left = fs::read_dir(f.dir.path().join(format!("work-{id}"))).unwrap();
+        assert_eq!(left.count(), 0, "what was fetched is gone");
+    }
+}
+
+#[test]
+fn a_disk_that_is_too_full_is_waited_for_and_nothing_is_fetched() {
+    prerequisites();
+    let f = fixture();
+    let marks = sentinel_store::space::default_watermarks(100 << 30);
+    let free = Arc::new(std::sync::atomic::AtomicU64::new(marks.reserve));
+    let probed = Arc::clone(&free);
+    let space = sentinel_store::space::Admission::with_probe(marks, move || {
+        Ok(probed.load(std::sync::atomic::Ordering::Relaxed))
+    })
+    .unwrap();
+    let resolver = refusing(&f, "full", || panic!("the disk has no room for a fetch"))
+        .with_space(Arc::new(space));
+    let accepted = f.accept_push("full", REF, &f.commits[0], &f.commits[1]);
+    let _ = f.validate(accepted);
+    let (outcome, row) = f.resolve_with(&resolver, accepted);
+    assert_matches!(
+        outcome,
+        Outcome::Retried {
+            reason: "storage_full",
+            pause: Some(_),
+            ..
+        }
+    );
+    assert_eq!((row.state, row.attempts), (State::Ready, 0));
+    assert_eq!(f.told("full").1.as_deref(), Some("storage_full"));
+}
+
 #[test]
 fn an_unreachable_remote_retries_within_the_attempt_budget() {
     prerequisites();
