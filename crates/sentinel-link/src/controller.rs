@@ -2290,6 +2290,16 @@ impl Inner {
     }
 }
 
+/// The answer to a worker that asks again about an artifact that is recorded: the session that should have told it ended
+/// first. A row never changes.
+fn already(state: artifacts::State) -> ArtifactCode {
+    match state {
+        artifacts::State::Captured => ArtifactCode::Stored,
+        artifacts::State::Absent => ArtifactCode::Absent,
+        artifacts::State::Failed => ArtifactCode::CaptureFailed,
+    }
+}
+
 /// How long a held object outlives a controller that died with the publication; a live one releases it sooner.
 const HELD_LEASE_MS: i64 = 24 * 3_600_000;
 
@@ -2944,7 +2954,7 @@ impl SessionHandler for Inner {
             let tx = c.unchecked_transaction()?;
             let (tenant, run, job, index) = dispatch::attempt_scope(&tx, worker, attempt)?;
             let spec = dispatch::spec_bytes(&tx, worker, attempt)?;
-            let duplicate = artifacts::exists(&tx, attempt, name)?;
+            let recorded = artifacts::state(&tx, attempt, name)?;
             let committed = artifacts::run_bytes(&tx, tenant, run)?;
             let repo_full = matches!(
                 retention::check_run_repo(&tx, &deployment, tenant, run, 1),
@@ -2960,23 +2970,23 @@ impl SessionHandler for Inner {
                 job,
                 index,
                 spec,
-                duplicate,
+                recorded,
                 committed,
                 repo_full,
                 tenant_full,
             ))
         });
-        let Ok((tenant, run, job, index, spec, duplicate, committed, repo_full, tenant_full)) =
+        let Ok((tenant, run, job, index, spec, recorded, committed, repo_full, tenant_full)) =
             scope
         else {
             return Verdict(ArtifactCode::Stale);
         };
+        if let Some(state) = recorded {
+            return Verdict(already(state));
+        }
         if tenant_full {
             self.evict_remote_cache(tenant);
             return Verdict(ArtifactCode::QuotaExceeded);
-        }
-        if duplicate {
-            return Verdict(ArtifactCode::Duplicate);
         }
         let Some(decl) = declaration(&spec, index, name) else {
             return Verdict(ArtifactCode::NotDeclared);
@@ -3406,14 +3416,14 @@ impl SessionHandler for Inner {
             let tx = c.unchecked_transaction()?;
             let (tenant, run, job, index) = dispatch::attempt_scope(&tx, worker, attempt)?;
             let spec = dispatch::spec_bytes(&tx, worker, attempt)?;
-            let duplicate = artifacts::exists(&tx, attempt, name)?;
-            Ok((tenant, run, job, index, spec, duplicate))
+            let recorded = artifacts::state(&tx, attempt, name)?;
+            Ok((tenant, run, job, index, spec, recorded))
         });
-        let Ok((tenant, run, job, index, spec, duplicate)) = scope else {
+        let Ok((tenant, run, job, index, spec, recorded)) = scope else {
             return ArtifactCode::Stale;
         };
-        if duplicate {
-            return ArtifactCode::Duplicate;
+        if let Some(state) = recorded {
+            return already(state);
         }
         let Some(decl) = declaration(&spec, index, name) else {
             return ArtifactCode::NotDeclared;

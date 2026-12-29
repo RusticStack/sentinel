@@ -655,6 +655,8 @@ pub struct Inner {
     /// The runner image is not ready to start from yet: every offer is declined.
     runner_waits: AtomicBool,
     state: Mutex<State>,
+    /// Told of every new session.
+    linked: std::sync::Condvar,
     gc_lock: Mutex<sentinel_cache::gc::Cursor>,
     cache_bytes: std::sync::atomic::AtomicU64,
     cache_version: std::sync::atomic::AtomicU64,
@@ -675,6 +677,9 @@ pub struct Inner {
     /// Set before the worker is ready.
     overlays: std::sync::atomic::AtomicBool,
 }
+
+/// How often a publication that waits for a new session looks whether its attempt still counts.
+const RESUME_CHECK: Duration = Duration::from_secs(1);
 
 const REFUSAL_NOTICE_EVERY: Duration = Duration::from_secs(30);
 
@@ -882,6 +887,7 @@ impl Executor {
             runner_policy: std::sync::OnceLock::new(),
             runner_waits: AtomicBool::new(false),
             notify,
+            linked: std::sync::Condvar::new(),
             gc_lock: Mutex::new(sentinel_cache::gc::Cursor::default()),
             cache_bytes: std::sync::atomic::AtomicU64::new(0),
             cache_version: std::sync::atomic::AtomicU64::new(0),
@@ -1924,11 +1930,11 @@ impl Inner {
             return false;
         }
         let Some(reporter) = self.state().reporter.clone() else {
-            watch.resolve(Reply::Done(ArtifactCode::Store));
+            watch.resolve(Reply::Done(ArtifactCode::Interrupted));
             return false;
         };
         if send(&reporter).is_err() {
-            watch.resolve(Reply::Done(ArtifactCode::Store));
+            watch.resolve(Reply::Done(ArtifactCode::Interrupted));
             return false;
         }
         true
@@ -2086,14 +2092,14 @@ impl artifacts::Sink for Inner {
         let reporter = {
             let mut state = self.state();
             let Some(reporter) = state.reporter.clone() else {
-                return Some(ArtifactCode::Stale);
+                return Some(ArtifactCode::Interrupted);
             };
             state.artifact_waits.insert(attempt, Arc::clone(&watch));
             reporter
         };
         if reporter.artifact_begin(attempt, name).is_err() {
             self.state().artifact_waits.remove(&attempt);
-            return Some(ArtifactCode::Store);
+            return Some(ArtifactCode::Interrupted);
         }
         match watch.wait_reply(REPLY_TIMEOUT) {
             Some(Reply::Granted) => None,
@@ -2116,7 +2122,7 @@ impl artifacts::Sink for Inner {
 
     fn held(&self, attempt: AttemptId, name: &str) -> std::result::Result<Vec<u32>, ArtifactCode> {
         let Some(watch) = self.state().artifact_waits.get(&attempt).cloned() else {
-            return Err(ArtifactCode::Stale);
+            return Err(ArtifactCode::Interrupted);
         };
         match watch.wait_reply(REPLY_TIMEOUT) {
             Some(Reply::Held(held)) => Ok(held),
@@ -2145,7 +2151,7 @@ impl artifacts::Sink for Inner {
 
     fn end(&self, attempt: AttemptId, name: &str) -> ArtifactCode {
         let Some(watch) = self.state().artifact_waits.get(&attempt).cloned() else {
-            return ArtifactCode::Stale;
+            return ArtifactCode::Interrupted;
         };
         {
             let _gate = watch.gate.lock().unwrap_or_else(|p| p.into_inner());
@@ -2156,10 +2162,10 @@ impl artifacts::Sink for Inner {
             match self.state().reporter.clone() {
                 Some(reporter) => {
                     if reporter.artifact_end(attempt, name).is_err() {
-                        watch.resolve(Reply::Done(ArtifactCode::Store));
+                        watch.resolve(Reply::Done(ArtifactCode::Interrupted));
                     }
                 }
-                None => watch.resolve(Reply::Done(ArtifactCode::Store)),
+                None => watch.resolve(Reply::Done(ArtifactCode::Interrupted)),
             }
         }
         let code = watch
@@ -2176,7 +2182,7 @@ impl artifacts::Sink for Inner {
                 Some(watch) => Arc::clone(watch),
                 None => {
                     if state.reporter.is_none() {
-                        return ArtifactCode::Stale;
+                        return ArtifactCode::Interrupted;
                     }
                     let watch = Watch::new(name);
                     state.artifact_waits.insert(attempt, Arc::clone(&watch));
@@ -2193,10 +2199,10 @@ impl artifacts::Sink for Inner {
             match self.state().reporter.clone() {
                 Some(reporter) => {
                     if reporter.artifact_absent(attempt, name, reason).is_err() {
-                        watch.resolve(Reply::Done(ArtifactCode::Store));
+                        watch.resolve(Reply::Done(ArtifactCode::Interrupted));
                     }
                 }
-                None => watch.resolve(Reply::Done(ArtifactCode::Store)),
+                None => watch.resolve(Reply::Done(ArtifactCode::Interrupted)),
             }
         }
         let code = watch
@@ -2208,13 +2214,34 @@ impl artifacts::Sink for Inner {
 
     fn settle(&self, attempt: AttemptId, _name: &str) -> ArtifactCode {
         let Some(watch) = self.state().artifact_waits.get(&attempt).cloned() else {
-            return ArtifactCode::Store;
+            return ArtifactCode::Interrupted;
         };
         let code = watch
             .wait_done(REPLY_TIMEOUT)
             .unwrap_or(ArtifactCode::Store);
         self.state().artifact_waits.remove(&attempt);
         code
+    }
+
+    fn resume(&self, attempt: AttemptId) -> bool {
+        let mut state = self.state();
+        loop {
+            // A lost lease cancels the attempt too, so this ends with it.
+            if !state
+                .live
+                .get(&attempt)
+                .is_some_and(|live| !live.cancel.load(Ordering::Acquire))
+            {
+                return false;
+            }
+            if state.reporter.is_some() {
+                return true;
+            }
+            (state, _) = self
+                .linked
+                .wait_timeout(state, RESUME_CHECK)
+                .unwrap_or_else(|p| p.into_inner());
+        }
     }
 }
 
@@ -2576,6 +2603,7 @@ impl LinkExecutor for Executor {
                     .collect::<Vec<_>>(),
             )
         };
+        self.linked.notify_all();
         for pipe in pipes {
             pipe.attached(reporter.clone());
         }
@@ -2638,7 +2666,7 @@ impl LinkExecutor for Executor {
             pipe.detached();
         }
         for watch in watches {
-            watch.resolve(Reply::Done(ArtifactCode::Store));
+            watch.resolve(Reply::Done(ArtifactCode::Interrupted));
         }
     }
 
@@ -3084,7 +3112,7 @@ mod bookkeeping_tests {
         parent.join(attempt.to_string()).exists() || parent.join(format!("{attempt}.tmp")).exists()
     }
 
-    fn live(executor: &Executor, attempt: AttemptId) -> Cancel {
+    pub(super) fn live(executor: &Executor, attempt: AttemptId) -> Cancel {
         let spool = SpoolSpace::new(&executor.root, 0, u64::MAX);
         let logs = LogPipe::open_in(&spool, attempt, Redactor::new(), None).unwrap();
         let cancel = Cancel::default();
