@@ -9,6 +9,7 @@
 //! In a container ([`container`]) the runtime has set everything up.
 //!
 //! In a Windows machine ([`windows`]) it is a service that listens on TCP and has each connection prove itself.
+//! The worker reaches it through this program again ([`relay`]), which runs in the machine's network namespace on the host.
 //!
 //! [`agent::PORT`]: sentinel_protocol::agent::PORT
 
@@ -18,6 +19,8 @@ mod container;
 mod linux;
 #[cfg(any(target_os = "linux", windows))]
 mod pump;
+#[cfg(target_os = "linux")]
+mod relay;
 #[cfg(any(target_os = "linux", windows))]
 mod stream;
 #[cfg(any(target_os = "linux", windows))]
@@ -40,12 +43,17 @@ fn not_started(error: &std::io::Error) -> (i32, String) {
 
 fn main() {
     #[cfg(target_os = "linux")]
-    if std::env::args()
-        .skip(1)
-        .eq(sentinel_protocol::agent::container_args())
     {
-        container::main();
-    } else {
+        let mut args = std::env::args().skip(1);
+        if args.next().as_deref() == Some(sentinel_protocol::agent::RELAY_ARG) {
+            relay::main(args);
+        }
+        if std::env::args()
+            .skip(1)
+            .eq(sentinel_protocol::agent::container_args())
+        {
+            container::main();
+        }
         linux::main();
     }
     #[cfg(windows)]

@@ -43,7 +43,11 @@ pub fn container_args() -> [String; 2] {
     ["container".to_owned(), VERSION.to_string()]
 }
 
-/// The vsock port the agent listens on.
+/// The first argument of an agent that is the host's way to the agent of a Windows machine; the socket to listen on and the
+/// machine's address follow.
+pub const RELAY_ARG: &str = "relay";
+
+/// The port the agent listens on, of vsock in a Linux guest and of TCP in a Windows one.
 pub const PORT: u32 = 1024;
 
 /// Upper bound of one frame body; `Data` and `Output` chunks stay well below it.
