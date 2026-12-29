@@ -690,3 +690,35 @@ fn an_account_linked_after_the_run_and_a_machine_behind_it_prove_nobody_a_strang
         Err(Denied::AuthorUnknown)
     );
 }
+
+#[test]
+fn a_run_whose_question_was_refused_or_never_answered_is_not_green() {
+    for (refuse, rest) in [
+        (true, "may_fail: true,"),
+        (false, "may_fail: true,"),
+        (true, ""),
+        (false, ""),
+    ] {
+        let label = format!("refuse={refuse} {rest}");
+        let mut w = world();
+        let ship = format!("{rest} approval: {{ ask: 'Deploy?', timeout: 1d }},");
+        let (run, ids) = w.run(
+            "",
+            &(job("ship", &ship) + &job("last", "needs: [ship], if: always(),")),
+            NOW,
+        );
+        let end = UnixMillis(NOW.0 + DAY_MS);
+        if refuse {
+            w.answer(w.admin, ids[0], false, NOW).unwrap().unwrap();
+        } else {
+            w.tx(|tx| approvals::sweep_due(tx, end).unwrap());
+        }
+        assert_eq!(w.state(ids[0]).0, CANCELED, "{label}");
+        w.pass(run, ids[1], end);
+        assert_eq!(
+            status::run(&w.conn, w.tenant, run).unwrap().state,
+            sentinel_core::RunState::Terminal(Outcome::Canceled),
+            "{label}"
+        );
+    }
+}
