@@ -40,7 +40,7 @@ import type {
 } from "../../src/api/administration.ts";
 import { workflowRoute, workflows } from "./workflows.ts";
 import { createFrom, installationRoute, type Reply, sourceRoute, type Sources, sources } from "./sources.ts";
-import type { Workflows } from "../../src/api/sources.ts";
+import type { RepositoryBound, Workflows } from "../../src/api/sources.ts";
 import type { Grant } from "../../src/api/types.ts";
 import type { Comparison, Durations, FlakyTests, JobDurations, QueuedJob, RepositoryMatch, RepositorySync, Sample, Sync, Worker, WorkerJob } from "../../src/api/work.ts";
 import { unproven } from "./account.ts";
@@ -65,6 +65,8 @@ export const NEWCOMER = id("usr", 42);
 export interface Office {
   queue: Record<string, { jobs: QueuedJob[]; total: number; paused: string | null }>;
   pools: Pool[];
+  /** What a repository may hold, by its name, where it has a value of its own. */
+  bounds: Record<string, number | null>;
   workers: (Worker & { pool: string })[];
   hosts: Host[];
   setup: WorkerSetup;
@@ -245,10 +247,11 @@ export function office(now = Date.now()): Office {
       },
       dana: { jobs: [], total: 0, paused: null },
     },
+    bounds: {},
     pools: [
-      { id: "pool_shared", name: "default", kind: "shared", owner: null, grants: ["acme", "dana"], shares: {}, workers: 2 },
-      { id: "pool_acme", name: "acme-arm", kind: "dedicated", owner: "acme", grants: [], shares: {}, workers: 1 },
-      { id: "pool_spare", name: "spare", kind: "shared", owner: null, grants: [], shares: {}, workers: 1 },
+      { id: "pool_shared", name: "default", kind: "shared", owner: null, grants: ["acme", "dana"], shares: {}, hold_percent: 67, workers: 2 },
+      { id: "pool_acme", name: "acme-arm", kind: "dedicated", owner: "acme", grants: [], shares: {}, hold_percent: 67, workers: 1 },
+      { id: "pool_spare", name: "spare", kind: "shared", owner: null, grants: [], shares: {}, hold_percent: 100, workers: 1 },
     ],
     workers,
     hosts: [
@@ -625,6 +628,12 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       const refused = wrong(c);
       if (refused) return refused;
     }
+    if (d === "bound") {
+      if (change && !admin) return denied();
+      if (change) it.bounds[c] = body.percent;
+      const pools = it.pools.filter((pool) => pool.owner === a || pool.grants.includes(a));
+      return ok({ percent: it.bounds[c] ?? null, pools: pools.map(({ name, hold_percent }) => ({ name, percent: hold_percent })) } satisfies RepositoryBound);
+    }
     const reply = sourceRoute(it.sources, c, method, d, e, body, admin);
     if (reply) return answer(reply);
     if (d === "grants" && method === "GET") return admin ? ok({ grants: grantsOf(it.members[a]!, it.given[c] ?? []), next: null } satisfies RepositoryGrants) : missing();
@@ -848,10 +857,14 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       if (!b && !change) return ok({ pools: it.pools });
       if (!b) {
         if (it.pools.some(({ name }) => name === body.name)) return refuse(409, "conflict", "pool name already taken"), true;
-        it.pools.push({ id: `pool_${body.name}`, name: body.name, kind: body.kind, owner: body.tenant ?? null, grants: [], shares: {}, workers: 0 });
+        it.pools.push({ id: `pool_${body.name}`, name: body.name, kind: body.kind, owner: body.tenant ?? null, grants: [], shares: {}, hold_percent: 67, workers: 0 });
         return ok({ id: `pool_${body.name}`, name: body.name }, 201);
       }
       const pool = it.pools.find((each) => each.id === b)!;
+      if (c === "bound") {
+        pool.hold_percent = body.percent;
+        return ok({ pool: b, hold_percent: body.percent });
+      }
       if (c === "shares") {
         const shares = body.shares as Record<string, Share>;
         // The refusals of `share_pool_out`.
@@ -1020,6 +1033,8 @@ function everything(it: Office, now = Date.now()) {
     { code: "storage", detail: "disk_below_watermark", text: "the controller is short of disk space" },
     { code: "dependency", text: "other jobs of the run have to end first" },
     { code: "capacity", text: "the workers that could run it are busy" },
+    { code: "repository_bound", text: "this repository already uses 8 of its 8 cores on a worker" },
+    { code: "organization_bound", text: "this organization already uses 24 GiB of its 26.8 GiB of memory on a worker" },
     { code: "drain", workers: [{ id: id("wrk", 1), name: "build-1" }], more: 0, text: "the workers that could run it are draining: build-1" },
     { code: "runs_again", text: "a fault ended its last attempt, and it runs again in a moment" },
     { code: "held_off", workers: [{ id: id("wrk", 25), name: "flaky-machine-1" }], more: 0, text: "the workers that could run it have lost several jobs in a row and are held off: flaky-machine-1" },

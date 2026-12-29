@@ -154,6 +154,20 @@ test("each organization of a pool gets a share that fits its smallest worker", a
   await expect(row).toContainText("northwind: 12 cores");
 });
 
+test("what one repository may use of a pool is changed, and switched off", async ({ page, fake }) => {
+  await page.goto("/platform/pools");
+  const row = page.getByRole("row", { name: /^default/ });
+  await row.getByRole("button", { name: /^67%/ }).click();
+  const dialog = page.getByRole("dialog", { name: "What one repository may use of default" });
+  await dialog.getByLabel("At most").fill("0");
+  await dialog.getByRole("button", { name: "Save" }).click();
+  await expect(dialog.getByLabel("At most")).toHaveAccessibleDescription(/from 1 to 100/);
+  await dialog.getByLabel("At most").fill("100");
+  await dialog.getByRole("button", { name: "Save" }).click();
+  await expect(row.getByRole("button", { name: /^No bound/ })).toBeVisible();
+  expect((await fake("changes")).at(-1)).toMatchObject({ method: "PUT", path: "/admin/pools/pool_shared/bound", body: { percent: 100 } });
+});
+
 test("a pool that several use is divided among all of them at once", async ({ page, fake }) => {
   await fake("ninety");
   await page.goto("/platform/pools");

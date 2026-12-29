@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_core::{
-    Actor, Event as JobEvent, JobId, PoolId, TenantId, UnixMillis, UserId, auth::Namespace,
+    Actor, Event as JobEvent, JobId, PoolId, RepoId, TenantId, UnixMillis, UserId, auth::Namespace,
 };
 
 use crate::{
@@ -461,6 +461,76 @@ pub fn has_another_share(
         )?)
 }
 
+/// How much of each worker of the pool the jobs of one repository may hold together, in percent; 100 is no bound. Where
+/// organizations share the pool without shares it bounds each of them too.
+pub fn bound_pool(
+    tx: &Transaction<'_>,
+    authority: Authority,
+    pool: PoolId,
+    percent: i64,
+) -> Result<()> {
+    authority.require_platform(tx)?;
+    if !(1..=100).contains(&percent) {
+        return Err(Error::InvalidInput(BOUND_PERCENT));
+    }
+    let changed = tx.execute(
+        "UPDATE pools SET hold_percent = ?2 WHERE id = ?1",
+        params![pool.as_bytes(), percent],
+    )?;
+    if changed == 0 {
+        return Err(Error::NotFound);
+    }
+    audit_about(
+        tx,
+        Event::PoolBounded,
+        authority.actor(),
+        About::Pool(pool),
+        authority.host_local(),
+        Some(&percent.to_string()),
+    )
+}
+
+pub const BOUND_PERCENT: &str = "percent: from 1 to 100";
+
+/// A repository's own value instead of its pools'; `None` goes back to theirs. It cannot take anything from another
+/// organization: those are kept apart by the pool's.
+pub fn bound_repository(
+    tx: &Transaction<'_>,
+    authority: Authority,
+    repo: RepoId,
+    percent: Option<i64>,
+    now: UnixMillis,
+) -> Result<()> {
+    let tenant = crate::sources::administered(tx, authority, repo)?;
+    if percent.is_some_and(|percent| !(1..=100).contains(&percent)) {
+        return Err(Error::InvalidInput(BOUND_PERCENT));
+    }
+    let changed = tx.execute(
+        "UPDATE repos SET hold_percent = ?2 WHERE id = ?1 AND hold_percent IS NOT ?2",
+        params![repo.as_bytes(), percent],
+    )?;
+    if changed != 0 {
+        tx.execute(
+            "INSERT INTO source_audit(tenant_id, repo_id, version, actor, action, at_ms)
+             VALUES (?1, ?2, COALESCE((SELECT version FROM source_bindings WHERE repo_id = ?2), 0), ?3, 'bound', ?4)",
+            params![
+                tenant.as_bytes(),
+                repo.as_bytes(),
+                authority.actor().map(|user| *user.as_bytes()),
+                now.0
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn repository_bound(conn: &Connection, repo: RepoId) -> Result<Option<i64>> {
+    conn.prepare_cached("SELECT hold_percent FROM repos WHERE id = ?1")?
+        .query_row([repo.as_bytes()], |r| r.get(0))
+        .optional()?
+        .ok_or(Error::NotFound)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct PoolRecord {
     pub id: PoolId,
@@ -468,6 +538,7 @@ pub struct PoolRecord {
     pub kind: PoolKind,
     /// What of each worker is this organization's alone.
     pub share: Option<Capacity>,
+    pub hold_percent: i64,
 }
 
 pub fn pools_for_tenant(
@@ -481,7 +552,7 @@ pub fn pools_for_tenant(
     }
     let mut stmt = conn.prepare_cached(
         "SELECT p.id, p.name, p.kind, p.owner_tenant_id, g.share_cpu_millis,
-                g.share_memory_bytes, g.share_disk_bytes FROM pools p
+                g.share_memory_bytes, g.share_disk_bytes, p.hold_percent FROM pools p
          LEFT JOIN pool_grants g ON g.pool_id = p.id AND g.tenant_id = ?1
          WHERE p.owner_tenant_id = ?1 OR g.tenant_id IS NOT NULL
          ORDER BY p.name",
@@ -493,12 +564,14 @@ pub fn pools_for_tenant(
             r.get::<_, i64>(2)?,
             r.get::<_, Option<[u8; 16]>>(3)?,
             share_of(r.get(4)?, r.get(5)?, r.get(6)?),
+            r.get(7)?,
         ))
     })?;
     rows.map(|row| {
         let row = row?;
         Ok(PoolRecord {
             share: row.4,
+            hold_percent: row.5,
             id: PoolId::from_bytes(row.0).map_err(|_| Error::Corrupt("pool id"))?,
             name: row.1,
             kind: match (row.2, row.3) {

@@ -6,7 +6,7 @@ use sentinel_store::{
     auth, intake, lookup, poll,
     registration::{self, Authority},
     schedule::{self, Overlap, Spec},
-    sources, sources_forge,
+    sources, sources_forge, tenancy,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -131,6 +131,13 @@ pub fn source(host: &Host, args: &SourceArgs, now: UnixMillis) -> Result<(), Err
                 "{}",
                 serde_json::json!({"revoked":true,"version":expected+1})
             );
+        }
+        SourceCommand::Bound { repo: r, percent } => {
+            let (repo, percent) = (repo(r)?, *percent);
+            store
+                .writer()
+                .write(move |tx| tenancy::bound_repository(tx, local, repo, percent, now))
+                .map_err(denied)?;
         }
         SourceCommand::HookToken { repo: r, revoke } => {
             let repo = repo(r)?;

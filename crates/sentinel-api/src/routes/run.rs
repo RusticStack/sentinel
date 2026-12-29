@@ -122,7 +122,7 @@ impl Serialize for Jobs<'_> {
     }
 }
 
-struct OnGithub<'a>(&'a [Check]);
+pub(crate) struct OnGithub<'a>(pub(crate) &'a [Check]);
 
 impl Serialize for OnGithub<'_> {
     fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {

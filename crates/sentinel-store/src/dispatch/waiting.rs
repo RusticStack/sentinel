@@ -65,6 +65,38 @@ impl First {
     }
 }
 
+/// What a repository, or its organization where several share a pool, may hold together of a worker and holds. The job
+/// asks for more than is left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bound {
+    Cpu {
+        organization: bool,
+        held: i64,
+        most: i64,
+    },
+    Memory {
+        organization: bool,
+        held: i64,
+        most: i64,
+    },
+}
+
+impl Bound {
+    pub fn organization(self) -> bool {
+        match self {
+            Self::Cpu { organization, .. } | Self::Memory { organization, .. } => organization,
+        }
+    }
+
+    fn whose(self) -> &'static str {
+        if self.organization() {
+            "this organization"
+        } else {
+            "this repository"
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WaitReason {
     Dependency,
@@ -112,6 +144,8 @@ pub enum WaitReason {
     },
     /// Every worker that could run it is offline.
     WorkerOffline(Machines),
+    /// Its repository or its organization holds as much of the workers as it may.
+    Bound(Bound),
     /// The organization's own jobs leave no connected worker that could run it the room.
     OwnJobs,
     /// The same as [`FairnessHold`](Self::FairnessHold), and it is a job of the organization itself that goes first.
@@ -184,6 +218,19 @@ impl WaitReason {
 
     /// The reason in words, to follow "the job is waiting: ".
     pub fn text(&self) -> String {
+        if let Self::Bound(bound) = self {
+            // A part of a machine is seldom a whole number of cores: a tenth is close enough to read.
+            let (held, most) = match *bound {
+                Bound::Cpu { held, most, .. } => (tenths(held, 1000), cores(most / 100 * 100)),
+                Bound::Memory { held, most, .. } => {
+                    (bytes(held), format!("{} of memory", bytes(most)))
+                }
+            };
+            return format!(
+                "{} already uses {held} of its {most} on a worker",
+                bound.whose()
+            );
+        }
         let mut text = self.public_text();
         let known = match self {
             Self::ArchMismatch { have, .. } if !have.is_empty() => {
@@ -310,6 +357,12 @@ impl WaitReason {
                 format!("another job is using {resource}")
             }
             Self::WorkerOffline(_) => "the workers that could run it are offline".into(),
+            Self::Bound(bound) => {
+                format!(
+                    "{} already uses as much of the workers as it may",
+                    bound.whose()
+                )
+            }
             Self::OwnJobs => "its organization's own jobs use the workers that could run it".into(),
             Self::FreeWorker => "waiting for a free worker".into(),
             Self::Capacity => "the workers that could run it are busy".into(),
@@ -413,7 +466,8 @@ pub(super) fn reachable(conn: &Connection, tenant: TenantId) -> Result<Vec<Reach
                 g.share_cpu_millis, g.share_memory_bytes, g.share_disk_bytes,
                 w.held_off_until_ms,
                 p.owner_tenant_id = t.id AND NOT EXISTS(
-                    SELECT 1 FROM pool_grants o WHERE o.pool_id = p.id AND o.tenant_id <> t.id)
+                    SELECT 1 FROM pool_grants o WHERE o.pool_id = p.id AND o.tenant_id <> t.id),
+                p.owner_tenant_id IS NULL, p.hold_percent
          FROM workers w
          JOIN pools p ON p.id = w.pool_id
          JOIN tenants t ON t.id = ?1 AND t.active = 1
@@ -444,6 +498,8 @@ pub(super) fn reachable(conn: &Connection, tenant: TenantId) -> Result<Vec<Reach
                 cpu_millis: size.cpu_millis,
                 memory_bytes: size.memory_bytes,
                 runtime: worker_runtime(r.get(9)?),
+                pool_shared: r.get(16)?,
+                pool_percent: r.get(17)?,
             },
             shared: share.is_some(),
             alone: r.get::<_, Option<bool>>(15)?.unwrap_or(false),

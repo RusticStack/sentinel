@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import type { RepositoryGrants } from "@/api/administration";
 import type { Fault } from "@/api/loaded";
-import type { BoundSource, Deliveries, Installations, PipelineState, Undelivered } from "@/api/sources";
+import type { BoundSource, Deliveries, Installations, PipelineState, RepositoryBound, Undelivered } from "@/api/sources";
 import type { GithubApp } from "@/api/types";
 import { WithRail } from "@/components/page/layouts";
 import { Problem, sentence } from "@/components/page/load";
@@ -28,6 +28,8 @@ import { ReasonField } from "./reason";
 import { AccessTable, GiveAccess } from "./repository-access";
 import { settingsOf } from "./repository-links";
 import { SourceActions } from "./source-actions";
+import { BoundButton } from "../workers/bound";
+import { boundWords } from "../workers/bound-words";
 import { WorkflowsHere } from "./workflows-here";
 import { every, refsSentence, undeliveredBecause } from "./source-words";
 import { Soon } from "@/server/soon";
@@ -57,6 +59,9 @@ export async function RepositorySettings({ id, slug, name }: { id: string; slug:
               ) : (
                 <Broken fault={found.error} what={`where the code of ${name} comes from`} />
               )}
+            </Section>
+            <Section title="Workers">
+              <Soon fallback={<Waiting>Reading what it may use…</Waiting>}>{() => MayUse({ slug, name, admin })}</Soon>
             </Section>
             {admin ? (
               <Section title="More settings">
@@ -231,6 +236,35 @@ function SourceFacts({ source: { kind, remote, polling, hook_token_ms, allowed_r
       </Fact>
       {kind === "git" ? <Fact label="Server identity">{trust_pinned ? "Pinned" : "Public certificate"}</Fact> : null}
     </Facts>
+  );
+}
+
+/** What its jobs may hold together, and where that is said. */
+async function MayUse({ slug, name, admin }: { slug: string; name: string; admin: boolean }) {
+  const path = `${repositoryPath(slug, name)}/bound`;
+  const found = await read<RepositoryBound>(path);
+  if (!found.ok) return <Broken fault={found.error} what={`how much of the workers ${name} may use`} />;
+  const { percent, pools } = found.value;
+  const said = [...new Set(pools.map((pool) => pool.percent))];
+  const words = percent !== null ? boundWords(percent) : said.length === 1 ? boundWords(said[0]!) : said.length ? "What each pool says" : "No pool yet";
+  return (
+    <>
+      <Facts>
+        <Fact label="May use">{words}</Fact>
+        {percent === null && said.length > 1
+          ? pools.map((pool) => (
+              <Fact key={pool.name} label={pool.name}>
+                {boundWords(pool.percent)}
+              </Fact>
+            ))
+          : null}
+      </Facts>
+      {admin ? (
+        <div className="px-(--gutter) pb-4">
+          <BoundButton path={path} name={name} percent={percent} optional />
+        </div>
+      ) : null}
+    </>
   );
 }
 

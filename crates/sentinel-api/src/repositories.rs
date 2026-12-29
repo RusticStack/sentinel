@@ -17,7 +17,7 @@ use sentinel_store::{
     Connection, Error as StoreError, Transaction,
     auth::{self as authz, Authority},
     forge_repos::{self, Seen},
-    github_app, intake, job_tokens, lookup, poll, sources,
+    github_app, intake, job_tokens, lookup, on_github, poll, sources, tenancy,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use crate::auth::{self, Identity};
 use crate::http::Request;
 use crate::routes::{
-    Reply, Route, body_limit, err, id, identify, ok, parse,
+    OnGithub, Reply, Route, body_limit, err, id, identify, ok, parse,
     proof::{Final, last_step},
     query_param, store_error,
 };
@@ -84,6 +84,12 @@ pub(crate) fn route(
         ("PUT", ["api", "v1", "tenants", slug, "repos", name, "source"]) => {
             change(state, request, slug, name)
         }
+        ("GET", ["api", "v1", "tenants", slug, "repos", name, "bound"]) => {
+            bound(state, request, slug, name)
+        }
+        ("PUT", ["api", "v1", "tenants", slug, "repos", name, "bound"]) => {
+            set_bound(state, request, slug, name)
+        }
         ("DELETE", ["api", "v1", "tenants", slug, "repos", name, "source"]) => {
             remove(state, request, slug, name)
         }
@@ -115,6 +121,9 @@ pub(crate) fn route(
         ) => forget_hook_token(state, request, slug, name),
         ("GET", ["api", "v1", "tenants", slug, "repos", name, "deliveries"]) => {
             deliveries(state, request, slug, name, query)
+        }
+        ("GET", ["api", "v1", "tenants", slug, "repos", name, "on-github"]) => {
+            on_github_only(state, request, slug, name)
         }
         ("GET", ["api", "v1", "tenants", slug, "repos", name, "undelivered"]) => {
             undelivered(state, request, slug, name)
@@ -750,6 +759,66 @@ fn change(state: &State, request: &mut Request, slug: &str, name: &str) -> Route
     ok(changed)
 }
 
+/// `GET /tenants/{slug}/repos/{name}/bound`
+fn bound(state: &State, request: &Request, slug: &str, name: &str) -> Route {
+    let who = identify(state, request, false)?;
+    auth::require_scope(&who, Scopes::RUNS_READ)?;
+    let found = state
+        .store
+        .read(|c| {
+            let tenant = authz::member_tenant_by_slug(c, who.principal, slug)?;
+            let repo = lookup::repo_by_name(c, tenant, name)?;
+            authz::require_repo(c, who.principal, repo, Permissions::READ)?;
+            bound_json(c, &who, tenant, repo)
+        })
+        .map_err(store_error)?;
+    ok(found)
+}
+
+/// The pools are those that the organization's jobs reach.
+fn bound_json(
+    c: &Connection,
+    who: &Identity,
+    tenant: TenantId,
+    repo: RepoId,
+) -> Result<Value, StoreError> {
+    let pools = tenancy::pools_for_tenant(c, who.authority(), tenant)?;
+    Ok(json!({
+        "percent": tenancy::repository_bound(c, repo)?,
+        "pools": pools.iter().map(|pool| json!({
+            "name": pool.name,
+            "percent": pool.hold_percent,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoundBody {
+    /// `null` goes back to what the pools say.
+    percent: Option<i64>,
+}
+
+/// `PUT /tenants/{slug}/repos/{name}/bound`
+fn set_bound(state: &State, request: &mut Request, slug: &str, name: &str) -> Route {
+    let who = administrator(state, request, true)?;
+    let BoundBody { percent } = parse(&body_limit(request, MAX_SOURCE_BYTES)?)?;
+    let (slug, name) = (slug.to_owned(), name.to_owned());
+    let changed = state
+        .store
+        .writer()
+        .write(move |tx| {
+            let tenant = tenant_of(tx, &who, &slug)?;
+            let repo = repo_of(tx, &who, &slug, &name)?;
+            tenancy::bound_repository(tx, who.authority(), repo, percent, UnixMillis::now())?;
+            bound_json(tx, &who, tenant, repo)
+        })
+        .map_err(store_error)?;
+    // What waited for the bound may start now.
+    state.controller.wake();
+    ok(changed)
+}
+
 /// `DELETE /tenants/{slug}/repos/{name}/source`: nothing builds any more; the runs stay.
 fn remove(state: &State, request: &mut Request, slug: &str, name: &str) -> Route {
     let who = administrator(state, request, true)?;
@@ -847,6 +916,45 @@ fn deliveries(state: &State, request: &Request, slug: &str, name: &str, query: &
         })
         .collect();
     ok(json!({ "deliveries": rows }))
+}
+
+/// `GET /tenants/{slug}/repos/{name}/on-github`: the newest commits that have no run here, with what others say of them on
+/// GitHub. It states no result of its own: nothing of ours looked at these commits.
+fn on_github_only(state: &State, request: &Request, slug: &str, name: &str) -> Route {
+    #[derive(serde::Serialize)]
+    struct Commit<'a> {
+        sha: &'a str,
+        pr: Option<u64>,
+        r#ref: &'a str,
+        subject: Option<&'a str>,
+        author: Option<&'a str>,
+        at_ms: i64,
+        on_github: OnGithub<'a>,
+    }
+    let who = identify(state, request, false)?;
+    auth::require_scope(&who, Scopes::RUNS_READ)?;
+    let commits = state
+        .store
+        .read(|c| {
+            let tenant = authz::member_tenant_by_slug(c, who.principal, slug)?;
+            let repo = lookup::repo_by_name(c, tenant, name)?;
+            authz::require_repo(c, who.principal, repo, Permissions::READ)?;
+            on_github::commits(c, tenant, repo)
+        })
+        .map_err(store_error)?;
+    let commits: Vec<Commit> = commits
+        .iter()
+        .map(|commit| Commit {
+            sha: &commit.head,
+            pr: commit.pull,
+            r#ref: &commit.ref_name,
+            subject: commit.subject.as_deref(),
+            author: commit.author.as_deref(),
+            at_ms: commit.at.0,
+            on_github: OnGithub(&commit.checks),
+        })
+        .collect();
+    ok(json!({ "commits": commits }))
 }
 
 /// `GET /tenants/{slug}/repos/{name}/undelivered`: what GitHub says about the last webhook for the repository, if that

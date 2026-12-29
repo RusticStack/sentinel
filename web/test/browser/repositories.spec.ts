@@ -197,6 +197,22 @@ test.describe("as an administrator", () => {
     await expect(page.getByText("Nowhere", { exact: true })).toBeVisible();
   });
 
+  test("a repository gets a bound of its own, and gives it back", async ({ page, fake }) => {
+    await page.goto(settings("app"));
+    const change = page.getByRole("button", { name: "Change what app may use" });
+    await expect(page.getByText("67% of each worker", { exact: true })).toBeVisible();
+    await change.click();
+    const dialog = page.getByRole("dialog", { name: "What app may use" });
+    await dialog.getByLabel("At most").fill("40");
+    await dialog.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByText("40% of each worker", { exact: true })).toBeVisible();
+    await change.click();
+    await dialog.getByLabel("At most").fill("");
+    await dialog.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByText("67% of each worker", { exact: true })).toBeVisible();
+    expect((await fake("changes")).map(({ body }: { body: unknown }) => body)).toEqual([{ percent: 40 }, { percent: null }]);
+  });
+
   test("one that cannot be read says so, and a removed one stays readable", async ({ page }) => {
     await page.goto(settings("storefront-web"));
     await expect(page.getByText("The last 3 tries failed: the server did not accept the deploy key.")).toBeVisible();

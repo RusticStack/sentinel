@@ -44,7 +44,7 @@ Before the first step the worker puts the cached files in place. Once the job ha
 
 If two jobs store the same cache at the same time, one wins and the other's changes are left out. Any problem with a cache means that the job builds from nothing. It never fails a job, and it never skips a step: tests run even if everything else was cached.
 
-**Files keep their times.** Files that came out of a cache, and sources that did not change, have the times they had when the cache was made. Tools that compare times, such as Cargo, Maven and make, therefore rebuild only what changed. A source that did change is always newer than everything that was restored, by at least a full second for tools that compare no finer; after a job that built at the same time, a job may wait up to 3 seconds for that. A source that the job itself changed counts as new in the next one.
+**Files keep their times.** Files that came out of a cache, and sources that did not change, have the times they had when the cache was made. Tools that compare times, such as Cargo, Maven and make, therefore rebuild only what changed. A source that did change is always newer than everything that was restored, by at least a full second for tools that compare no finer; after a job that built at the same time, a job may wait up to 3 seconds for that. A source that the job itself changed counts as new in the next one. Dependencies that a restored compiler output was not built with, because another job filled them first, count as new for that output and are copied once to get their time. The copy stays beside the cache for the jobs after that, needs as much room again and counts towards the size of the caches. There are at most two of them for one cache, and the one not used for longest makes room for a new one.
 
 **Links are not stored.** Only files and directories are. That breaks a `.venv`, `node_modules/.bin` and pnpm's default layout; [recipes](recipes.md#symlinks-are-not-cached) shows what to do.
 
@@ -99,6 +99,18 @@ The run's page and `sentinel cache show` list each cache of a job: whether it wa
 A cache is stored after the job has its verdict. A job that `needs` that one on the same worker waits until its caches are stored, at most 10 minutes for all of them together; then it starts with what was stored before, or without. Any other job that finds no cache while the first is still being stored waits too, but no longer than a quarter of the time the steps of the storing job took: past that the wait could cost more than the cache saves.
 
 A job gives back its cores with the verdict, and its memory and disk when its caches are stored and its workspace is gone. A microVM that hands its caches over uses only the processor time that running jobs leave; storing them can take up to one core for each job that is being put away. A cache has 3 minutes plus one second for every 20 MB, and everything a job leaves has 30 minutes, the small caches first. One that takes longer is not stored, and for 6 hours the worker does not try it again; `sentinel cache show` then has `too_slow` for it. A faster disk helps, or a smaller cache.
+
+The run's page and `sentinel cache show` say why a cache was not stored:
+
+| Not stored | |
+|---|---|
+| `too_slow` | See above |
+| `too_large`, `too_many_files` | More than one cache may have, or more than fits on the job's disk |
+| `no_space` | The worker's disk is full |
+| `unreadable`, `not_copied` | A file could not be read in the microVM, or not be made on the worker. Such a cache is left out whole, because half of one would pass for a whole one |
+| `vm_lost` | The microVM stopped answering while it was copied |
+| `behind_another` | A cache of the same job that is copied before it failed; that one has the reason |
+| `failed` | Something else; the line `cache_published` in the worker's log has more, as it has for all of these |
 
 If the worker stops while it stores a cache, that cache is not kept and the verdict stands. The same goes for a microVM job that leaves a process which cannot be ended: the job's page then says that its caches are not stored.
 

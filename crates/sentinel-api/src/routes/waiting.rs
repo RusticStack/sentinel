@@ -82,6 +82,9 @@ pub(super) fn wait_reason_json(reason: &WaitReason) -> Value {
         R::ConcurrencyLimit => json!({ "code": "concurrency_limit" }),
         R::ResourceLock { resource } => json!({ "code": "resource_lock", "resource": resource }),
         R::WorkerOffline(machines) => of_machines("worker_offline", machines),
+        R::Bound(bound) => json!({
+            "code": if bound.organization() { "organization_bound" } else { "repository_bound" }
+        }),
         R::OwnJobs => json!({ "code": "own_jobs" }),
         R::FreeWorker => json!({ "code": "free_worker" }),
         R::Capacity => json!({ "code": "capacity" }),
@@ -112,7 +115,7 @@ fn of_machines(code: &str, machines: &Machines) -> Value {
 #[cfg(test)]
 mod tests {
     use sentinel_core::WorkerId;
-    use sentinel_store::dispatch::First;
+    use sentinel_store::dispatch::{Bound, First};
 
     use super::*;
 
@@ -303,6 +306,22 @@ mod tests {
             (R::Dependency, "dependency"),
             (R::Approval, "approval"),
             (R::ConcurrencyLimit, "concurrency_limit"),
+            (
+                R::Bound(Bound::Cpu {
+                    organization: false,
+                    held: 8_000,
+                    most: 8_040,
+                }),
+                "repository_bound",
+            ),
+            (
+                R::Bound(Bound::Memory {
+                    organization: true,
+                    held: 1 << 30,
+                    most: 1 << 31,
+                }),
+                "organization_bound",
+            ),
             (R::OwnJobs, "own_jobs"),
             (R::FreeWorker, "free_worker"),
             (R::Capacity, "capacity"),

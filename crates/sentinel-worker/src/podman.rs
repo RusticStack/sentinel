@@ -1436,7 +1436,7 @@ pub struct Limits {
 impl Limits {
     /// CPU and memory, as `podman create` and `podman pod create` take them. There is no swap.
     pub(crate) fn cgroup_arguments(&self) -> [String; 6] {
-        let (_, memory) = memory::bounds(self.memory_bytes);
+        let memory = memory::most(self.memory_bytes);
         [
             "--cpus".to_owned(),
             format!("{}.{:03}", self.cpu_millis / 1000, self.cpu_millis % 1000),
@@ -1445,12 +1445,6 @@ impl Limits {
             "--memory-swap".to_owned(),
             format!("{memory}b"),
         ]
-    }
-
-    /// The limit the kernel writes files out at, which `podman pod create` does not take.
-    pub(crate) fn memory_high_argument(&self) -> Option<String> {
-        let (high, _) = memory::bounds(self.memory_bytes);
-        high.map(|high| format!("--cgroup-conf=memory.high={high}"))
     }
 
     /// No single file can be larger than the whole declared disk.
@@ -1568,6 +1562,8 @@ pub struct Container {
     /// Who starts its steps, where their files are put, and what takes memory. Absent in a handle that only removes.
     steps: Option<Box<(StepAgent, StepFiles, Option<Footprint>)>>,
     _relief: Option<Relief>,
+    /// What this machine gave it instead of the memory bounds it was to have.
+    pub other_bounds: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1870,8 +1866,6 @@ impl Container {
             .args(step_agent::arguments())
             .args(labels(worker, attempt))
             .args(limits.cgroup_arguments())
-            // A pod has it for all of its containers.
-            .args(limits.memory_high_argument().filter(|_| pod.is_none()))
             .arg("--pids-limit")
             .arg(limits.pids.to_string())
             .args(match pod {
@@ -1978,9 +1972,12 @@ impl Container {
         if let Some(pid) = init_pid {
             agent.watch(pid, cgroup.as_deref());
         }
+        let mut other_bounds = None;
         let relief = match &cgroup {
+            // A pod has both for all of its containers.
             Some(cgroup) if pod.is_none() => {
-                Relief::start(cgroup, limits.memory_bytes).map_err(|e| undone(e.into()))?
+                other_bounds = memory::bound(cgroup, limits.memory_bytes);
+                Some(Relief::start(cgroup, limits.memory_bytes).map_err(|e| undone(e.into()))?)
             }
             _ => None,
         };
@@ -1997,6 +1994,7 @@ impl Container {
             store: store.clone(),
             steps: Some(Box::new((agent, steps, footprint))),
             _relief: relief,
+            other_bounds,
         })
     }
 
@@ -2518,6 +2516,7 @@ pub fn remove_named_within(name: &str, store: &Store, limit: Duration) -> Result
         store: store.clone(),
         steps: None,
         _relief: None,
+        other_bounds: None,
     };
     container.remove_known(limit)
 }

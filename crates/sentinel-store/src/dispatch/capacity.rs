@@ -334,6 +334,10 @@ pub(super) struct WorkerFacts {
     pub(super) disk_bytes: i64,
     /// The worker's `Capabilities::RUNTIME` bits; 0 when it states none, which means Linux containers.
     pub(super) runtime: i64,
+    /// Organizations share the pool.
+    pub(super) pool_shared: bool,
+    /// The pool's `hold_percent`.
+    pub(super) pool_percent: i64,
 }
 
 impl WorkerFacts {
@@ -372,6 +376,8 @@ type WorkerFactsRow = (
     i64,
     i64,
     Option<i64>,
+    bool,
+    i64,
 );
 
 /// The capability bits a job requires of a worker: its OS (Linux unless stated) and, when stated, its isolation and a
@@ -445,9 +451,10 @@ pub(super) fn worker_facts(
 ) -> Result<Option<(WorkerId, WorkerFacts)>> {
     let row: Option<WorkerFactsRow> = conn
         .prepare_cached(
-            "SELECT pool_id, arch, labels, drain_ms IS NOT NULL, disk_bytes, avail_images,
-                    cpu_millis, memory_bytes, capabilities, held_off_until_ms
-             FROM workers WHERE id = ?1 AND revoked_ms IS NULL",
+            "SELECT w.pool_id, w.arch, w.labels, w.drain_ms IS NOT NULL, w.disk_bytes, w.avail_images,
+                    w.cpu_millis, w.memory_bytes, w.capabilities, w.held_off_until_ms,
+                    p.owner_tenant_id IS NULL, p.hold_percent
+             FROM workers w JOIN pools p ON p.id = w.pool_id WHERE w.id = ?1 AND w.revoked_ms IS NULL",
         )?
         .query_row([worker.as_bytes()], |r| {
             Ok((
@@ -461,6 +468,8 @@ pub(super) fn worker_facts(
                 r.get(7)?,
                 r.get(8)?,
                 r.get(9)?,
+                r.get(10)?,
+                r.get(11)?,
             ))
         })
         .optional()?;
@@ -475,6 +484,8 @@ pub(super) fn worker_facts(
         memory,
         capabilities,
         held_off,
+        pool_shared,
+        pool_percent,
     )) = row
     else {
         return Ok(None);
@@ -492,15 +503,17 @@ pub(super) fn worker_facts(
             memory_bytes: memory,
             disk_bytes,
             runtime: worker_runtime(capabilities),
+            pool_shared,
+            pool_percent,
         },
     )))
 }
 
+pub(super) const HELD_BY_WORKER_SQL: &str = "SELECT worker_id, SUM(cpu_millis) FROM attempts
+     WHERE freed_ms IS NULL AND released_ms IS NULL GROUP BY worker_id";
+
 pub fn held_by_worker(conn: &Connection) -> Result<HashMap<WorkerId, i64>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT worker_id, SUM(cpu_millis) FROM attempts
-         WHERE freed_ms IS NULL AND released_ms IS NULL GROUP BY worker_id",
-    )?;
+    let mut stmt = conn.prepare_cached(HELD_BY_WORKER_SQL)?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, i64>(1)?)))?;
     let mut out = HashMap::new();
     for row in rows {
@@ -553,26 +566,27 @@ pub fn approved_by_worker(conn: &Connection) -> Result<HashMap<WorkerId, Approve
     Ok(out)
 }
 
-/// What the attempts the worker's whole machine is not free of yet reserve (every identity that states the
-/// same host, as `free_capacity` charges them). Disk is the sum of the reservations whatever the
-/// worker measured; compare it with the effective size only when that is non-zero.
-pub fn reserved_on_host(conn: &Connection, worker: WorkerId) -> Result<Capacity> {
-    conn.prepare_cached(
-        "SELECT COALESCE(SUM(a.cpu_millis) FILTER (WHERE a.released_ms IS NULL), 0),
+pub(super) const RESERVED_ON_HOST_SQL: &str =
+    "SELECT COALESCE(SUM(a.cpu_millis) FILTER (WHERE a.released_ms IS NULL), 0),
                 COALESCE(SUM(a.memory_bytes), 0),
                 COALESCE(SUM(a.disk_bytes), 0)
          FROM workers me JOIN workers h
               ON ((me.host_id IS NOT NULL AND h.host_id = me.host_id)
                   OR (me.host_id IS NULL AND h.id = me.id))
          JOIN attempts a ON a.worker_id = h.id AND a.freed_ms IS NULL
-         WHERE me.id = ?1",
-    )?
-    .query_row([worker.as_bytes()], |r| {
-        Ok(Capacity {
-            cpu_millis: r.get(0)?,
-            memory_bytes: r.get(1)?,
-            disk_bytes: r.get(2)?,
+         WHERE me.id = ?1";
+
+/// What the attempts the worker's whole machine is not free of yet reserve (every identity that states the
+/// same host, as `free_capacity` charges them). Disk is the sum of the reservations whatever the
+/// worker measured; compare it with the effective size only when that is non-zero.
+pub fn reserved_on_host(conn: &Connection, worker: WorkerId) -> Result<Capacity> {
+    conn.prepare_cached(RESERVED_ON_HOST_SQL)?
+        .query_row([worker.as_bytes()], |r| {
+            Ok(Capacity {
+                cpu_millis: r.get(0)?,
+                memory_bytes: r.get(1)?,
+                disk_bytes: r.get(2)?,
+            })
         })
-    })
-    .map_err(Error::from)
+        .map_err(Error::from)
 }

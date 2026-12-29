@@ -364,6 +364,14 @@ pub enum SourceCommand {
         #[arg(long)]
         expected: u64,
     },
+    /// How much of each worker the repository's jobs may hold together, instead of what the pool says
+    Bound {
+        #[arg(long)]
+        repo: String,
+        /// Of a worker's cores and memory; 100 is no bound. Without it, what the pool says
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..=100))]
+        percent: Option<i64>,
+    },
     /// Issue (or rotate) the repository's intake hook secret; only the secret goes to stdout
     HookToken {
         #[arg(long)]
@@ -623,6 +631,15 @@ pub enum PoolCommand {
         name: String,
         #[arg(long, value_name = "SLUG")]
         tenant: Option<String>,
+    },
+    /// How much of each worker the jobs of one repository may hold together. In a pool that organizations share without
+    /// shares it bounds each organization too
+    Bound {
+        #[arg(long)]
+        name: String,
+        /// Of a worker's cores and memory; 100 is no bound
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..=100))]
+        percent: i64,
     },
 }
 

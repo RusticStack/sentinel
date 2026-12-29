@@ -9,11 +9,26 @@ export interface CacheLine {
   bytes: number | null;
   /** Why it was not found, in the API's word. */
   why: string | null;
-  /** A job could not store it in the time there is for its size. */
-  tooSlow: boolean;
+  /** Why a job could not store it, in the API's word. */
+  unstored: string | null;
 }
 
-const rank = ({ missed, tooSlow }: CacheLine) => (missed ? 2 : tooSlow ? 1 : 0);
+/** What `publish` says of a cache that was to be stored and was not. */
+const UNSTORED: Record<string, string> = {
+  too_slow: "too large for the time there is",
+  too_large: "larger than the worker takes",
+  too_many_files: "too many files",
+  no_space: "the worker's disk is full",
+  unreadable: "the microVM could not read all of it",
+  not_copied: "the worker could not make one of its files",
+  vm_lost: "the microVM stopped answering while it was copied",
+  behind_another: "another cache of the job, copied before it, failed",
+  failed: "the worker's log says why",
+};
+
+export const unstoredText = (code: string) => UNSTORED[code] ?? "";
+
+const rank = ({ missed, unstored }: CacheLine) => (missed ? 2 : unstored ? 1 : 0);
 
 /** The caches of a run by name, the ones that were missed first. */
 export function cacheLines(attempts: AttemptCaches[]): CacheLine[] {
@@ -21,10 +36,10 @@ export function cacheLines(attempts: AttemptCaches[]): CacheLine[] {
   for (const attempt of attempts) {
     if (!attempt.present) continue;
     for (const { name, outcome, bytes, publish } of attempt.caches) {
-      const line = lines.get(name) ?? { name, jobs: 0, missed: 0, bytes: null, why: null, tooSlow: false };
+      const line = lines.get(name) ?? { name, jobs: 0, missed: 0, bytes: null, why: null, unstored: null };
       lines.set(name, line);
       line.jobs++;
-      if (publish === "too_slow") line.tooSlow = true;
+      if (publish && publish in UNSTORED) line.unstored ??= publish;
       if (outcome === "hit") line.bytes = Math.max(line.bytes ?? 0, bytes ?? 0) || null;
       else {
         line.missed++;

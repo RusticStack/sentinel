@@ -63,6 +63,7 @@ fn attached(scope: Scope, targets: Vec<Target>) -> Attached {
         refused: false,
         basis: Default::default(),
         at: None,
+        keeps: false,
         newest: None,
         targets,
         finished: false,
@@ -685,7 +686,6 @@ fn restored_over(
         workspace: ws,
         workspace_mount: "/workspace",
         backend: sentinel_cache::clone::Backend::Copy,
-        checkout_began: std::time::SystemTime::now(),
         compiled: &[],
         overlay,
     };
