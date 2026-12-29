@@ -2841,7 +2841,7 @@ fn a_job_in_a_microvm_is_counted_with_all_its_vm_takes() {
         for _ in 0..2 {
             run(&f, &yaml, at(1_000));
         }
-        hold(&f, w, at(2_000));
+        let first = hold(&f, w, at(2_000));
         let free = f.store.read(|c| dispatch::free_capacity(c, w)).unwrap();
         assert_eq!(free.memory_bytes, takes - 1);
         assert!(place(&f, w, f.pool, at(2_001)).is_none(), "{takes}");
@@ -2859,6 +2859,31 @@ fn a_job_in_a_microvm_is_counted_with_all_its_vm_takes() {
             })
             .unwrap();
         assert!(place(&f, w, f.pool, at(2_002)).is_some(), "{takes}");
+
+        // The verdict gives back the cores alone: the VM is there until what the job left is put away.
+        let free = || f.store.read(|c| dispatch::free_capacity(c, w)).unwrap();
+        let busy = free();
+        let (attempt, fence) = (first.attempt, first.fence);
+        f.store
+            .writer()
+            .write(move |tx| {
+                for event in [
+                    Event::PreparationStarted,
+                    Event::StepsStarted,
+                    Event::FinalizationStarted,
+                ] {
+                    dispatch::report(tx, w, attempt, fence, event, None, at(2_100), None)?;
+                }
+                dispatch::verdict(tx, w, attempt, fence, Event::Passed, None, at(2_200))
+            })
+            .unwrap();
+        assert!(free().cpu_millis > busy.cpu_millis);
+        assert_eq!((busy.memory_bytes, free().memory_bytes), (0, 0));
+        f.store
+            .writer()
+            .write(move |tx| dispatch::settled(tx, w, attempt, fence, None, at(2_300)))
+            .unwrap();
+        assert_eq!(free().memory_bytes, takes);
     }
 }
 
