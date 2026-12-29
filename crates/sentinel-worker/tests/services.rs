@@ -155,6 +155,7 @@ fn run_told(image: &str, network: Network, job: &str, report: &dyn Report) -> Ra
             trust: sentinel_protocol::cache::Trust::Protected,
             reuse_fresh: false,
             storage: Default::default(),
+            usual: None,
         },
         images: Images::for_worker_data_dir(&root).unwrap(),
         secret_bundle: sentinel_protocol::secrets::DeliveryBundle::empty(),
