@@ -1272,9 +1272,8 @@ sudo ls /var/lib/sentinel-worker/workspaces""")
         w.ok(f"for i in 1 2 3 4 5 6; do sudo systemd-run --quiet --collect --slice={slice_.rpartition('/')[2]} --uid=sentinel-worker timeout 25 sh -c 'while :; do :; done'; done")
         run = self.push(self.pipeline("container", "", "echo it ran beside them").replace("    steps:", self.SMALL + "    steps:"), "burns")
         time.sleep(5)
-        used = int(w.ok(usage))
-        time.sleep(10)
-        cores = (int(w.ok(usage)) - used) / 10e6
+        one, began, two, end = (float(n) for n in w.ok(f"{usage}; cut -d' ' -f1 /proc/uptime; sleep 10; {usage}; cut -d' ' -f1 /proc/uptime").split())
+        cores = (two - one) / 1e6 / (end - began)
         ended = self.wait(run)
         self.show("whatever runs in the worker's share, it takes no more", 3.2 < cores < 3.6 and ended["state"] == "passed", f"{cores:.2f} processors of 3.5; {self.ended(ended)}")
 
