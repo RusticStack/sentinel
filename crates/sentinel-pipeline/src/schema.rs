@@ -8,7 +8,7 @@ use crate::{
     expr::{Expr, Part, Phase, Template, Value},
     input::{
         InputKind, InputSpec, InputValue, Inputs, MAX_CHOICE_BYTES, MAX_CHOICE_VALUES,
-        MAX_INPUT_STRING_BYTES, MAX_INPUTS, valid_input_name,
+        MAX_INPUT_DESCRIPTION_BYTES, MAX_INPUT_STRING_BYTES, MAX_INPUTS, valid_input_name,
     },
     paths::{MAX_PATH_PATTERN_BYTES, MAX_PATH_PATTERNS},
     permissions::{Access, Permission, Scope, TOKEN_VARIABLES},
@@ -2804,6 +2804,7 @@ fn job_env_has_name(env: &[(String, Template)], name: &str) -> bool {
 /// ```yaml
 /// inputs:
 ///   target: {type: string, max_length: 40}          # required of a manual dispatch
+///   tag: {type: string, max_length: 40, default: "", description: What to deploy}
 ///   worker_count: {type: integer, min: 1, max: 8, default: 2}
 ///   full: {type: boolean, default: false}
 ///   profile: {type: choice, values: [debug, release], default: debug}
@@ -2939,8 +2940,26 @@ fn input(path: &str, node: &Node) -> Result<InputSpec> {
             Some(value)
         }
     };
+    let description_path = map.child("description");
+    let description = match map.take("description") {
+        None => None,
+        Some(n) => {
+            let text = expect_str(&description_path, n, MAX_INPUT_DESCRIPTION_BYTES)?;
+            if text.contains(char::is_control) {
+                return Err(err(
+                    &description_path,
+                    SchemaErrorKind::Invalid("must be one line of text".into()),
+                ));
+            }
+            Some(text.to_owned())
+        }
+    };
     map.finish()?;
-    Ok(InputSpec { kind, default })
+    Ok(InputSpec {
+        kind,
+        default,
+        description,
+    })
 }
 
 fn expect_int(path: &str, node: &Node, lo: i64, hi: i64) -> Result<i64> {

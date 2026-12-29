@@ -126,6 +126,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 | `GET /runs?tenant&repository&state&branch&mine&event&author&include&after&limit` | signed in | The newest runs you may read → `{runs, next}`. `tenant=acme` keeps to one organization (`not_found` when you have no part in it), `repository=acme/app` to one repository; `state` is `pending`, `active`, `passed`, `allowed_failure`, `failed`, `infra_failed`, `timed_out`, `canceled` or `skipped`; `branch` is the base branch for pull requests; `mine=1` instead of it: those you caused; `event` is the run's `trigger`, and `author` its `author`, both exactly. `include=jobs` adds each job's times, `include=failure` why it failed (needs `logs:read`). `limit` to 500 |
 | `GET /tenants/{slug}/repos/{name}/runs?ref\|pr\|sha&after&limit` | read | The same for one repository, by one of a ref, a pull request number or the start of a commit (7 digits or more) |
 | `POST /tenants/{slug}/repos/{name}/runs` | run, `runs:write` | Start a run: `{source?: {ref?, sha?}, name?, inputs?, fresh?}` → `201` and the run. It runs the pipeline file of the newest commit of `ref` (else of the default branch), or of `sha`, which must be on that ref; the file needs `manual` in `on`. With `pipeline`, it runs that text instead, and `source` needs `repo` and `sha`; its jobs get no [secrets](secrets.md#which-runs-get-secrets) and no [GitHub token](pipeline-schema.md#github-token-permissions), and one that names any is refused (`pipeline_sent_along`). `name` picks one of several pipelines; `fresh` reuses no [results](cache.md#reuse-the-result-of-a-whole-job). |
+| `GET /tenants/{slug}/repos/{name}/start?branch` | run, `runs:write` | What can be started by hand at the tip of a branch, the default one if none is named: `{branches, branch, state, pipelines, source}`. Each of `pipelines` has `manual` and its [inputs](pipeline-schema.md#inputs) with type, bounds, default and description. Give `source` back to `POST …/runs` and the run is of exactly that commit. `409` reasons: `no_branch`, `no_source`, `refused`, `too_large` |
 | `GET /runs/{id}` | read | The run and its jobs, [below](#a-run) |
 | `GET /runs/{id}/events?since` | read | Event stream |
 | `GET /events?tenant` | signed in | Event stream of what changed in the lists, for everything you may read or one organization |
@@ -135,7 +136,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 | `POST /runs/{id}/cancel` | run, `runs:write` | Cancel all of it |
 | `POST /jobs/{id}/cancel` | run, `runs:write` | → `terminal`, `requested` or `alreadyterminal` |
 | `POST /jobs/{id}/rerun` | run, `runs:write` | A new attempt of a finished job. Jobs after it that were skipped are decided again. `conflict` while it runs |
-| `POST /runs/{id}/rerun` | run, `runs:write` | `{"jobs": "failed"}`: every job that failed, timed out or lost its worker → `{run, jobs}`; `conflict` with `nothing_failed` |
+| `POST /runs/{id}/rerun` | run, `runs:write` | `{"jobs": "failed"}`: every job that failed, timed out or lost its worker → `{run, jobs}`; `conflict` with `nothing_failed`. `{"jobs": "all"}`: every job of a finished run, at the same commit; `conflict` with `not_whole` when it was canceled |
 
 #### A run
 
@@ -337,6 +338,8 @@ Org admin, unless marked.
 | `POST /tenants/{slug}/github/app/manifest` | `{owner, public?, jobs_write?}` → what to send to GitHub for an App of its own. Step-up |
 | `DELETE /tenants/{slug}/github/app` | Forget its own App. Step-up |
 | `POST /tenants/{slug}/github/app/sign-in-address` | Renew the address at which its people sign in with GitHub. Step-up |
+| `GET /tenants/{slug}/github/app/installation` | The account its own App is installed on: `{account}`, `null` when there is none |
+| `POST /tenants/{slug}/github/app/installation` | Connect that installation, for a browser session. Step-up |
 | `POST /tenants/{slug}/github/installation-url` | → `{install_url, expires_ms}`, for a browser session |
 
 ### Workers and queue

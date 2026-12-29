@@ -1,6 +1,8 @@
 //! The schedule lane end to end: an occurrence resolves the ref it names, pins that commit, and the
 //! run it creates carries its own revision. A refusal is recorded on the occurrence, never dropped.
 
+mod registry;
+
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -138,8 +140,12 @@ struct Pipelines(Mutex<HashMap<String, String>>);
 
 impl Pipelines {
     fn set(&self, sha: &str, on: &str) {
+        self.with_image(sha, on, IMAGE);
+    }
+
+    fn with_image(&self, sha: &str, on: &str, image: &str) {
         let text = format!(
-            "schema: 1\non: {on}\njobs:\n  build:\n    image: {IMAGE}\n    steps: [{{ id: s, run: 'true' }}]\n"
+            "schema: 1\non: {on}\njobs:\n  build:\n    image: {image}\n    steps: [{{ id: s, run: 'true' }}]\n"
         );
         self.0.lock().unwrap().insert(sha.to_owned(), text);
     }
@@ -579,4 +585,69 @@ fn an_occurrence_outlives_a_short_outage_and_gives_up_after_a_long_one() {
             );
         }
     }
+}
+
+#[test]
+fn an_occurrence_waits_for_a_registry_that_limits_requests() {
+    let f = fixture();
+    configure(&f);
+    let registry = registry::Registry::start();
+    registry.tag(
+        "library/busybox:latest",
+        &format!("sha256:{}", "a".repeat(64)),
+    );
+    registry.limited("retry-after: 2\r\n");
+    let sha = "a".repeat(40);
+    let pipelines = Arc::new(Pipelines(Mutex::new(HashMap::new())));
+    pipelines.with_image(&sha, "[schedule]", "busybox");
+    let resolver = resolver(&f, pipelines, Arc::new(Tips(Mutex::new(sha)))).with_images(Arc::new(
+        sentinel_intake::Images::of_origin(&registry.origin),
+    ));
+    let mut claimed = claim(&f, A).remove(0);
+    let mut now = A;
+    // A newer occurrence would take its place.
+    f.store
+        .writer()
+        .write(|tx| Ok(tx.execute("UPDATE schedules SET next_at_ms = ?1", [i64::MAX / 2])?))
+        .unwrap();
+    // More often than the budget of attempts allows.
+    for _ in 0..2 * schedule::MAX_ATTEMPTS {
+        let outcome = resolver
+            .resolve_scheduled(&claimed, UnixMillis(now))
+            .unwrap();
+        std::assert_matches!(
+            outcome,
+            sentinel_intake::Outcome::Retried { pause: Some(_), .. }
+        );
+        let waits = Some("registry_unreachable".to_owned());
+        assert_eq!(occurrences(&f), vec![(A, State::Claimed as i64, waits)]);
+        now = f
+            .store
+            .read(|c| {
+                Ok(
+                    c.query_row("SELECT claimed_ms FROM schedule_occurrences", [], |r| {
+                        r.get::<_, i64>(0)
+                    })?,
+                )
+            })
+            .unwrap()
+            + schedule::CLAIM_TTL_MS;
+        let at = now;
+        claimed = f
+            .store
+            .writer()
+            .write(move |tx| schedule::claim(tx, UnixMillis(at), 1))
+            .unwrap()
+            .0
+            .remove(0);
+        assert_eq!(claimed.at_ms, A);
+    }
+    registry.down(None);
+    std::thread::sleep(Duration::from_millis(2_100));
+    std::assert_matches!(
+        resolver
+            .resolve_scheduled(&claimed, UnixMillis(now))
+            .unwrap(),
+        sentinel_intake::Outcome::Dispatched { .. }
+    );
 }

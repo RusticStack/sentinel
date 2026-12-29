@@ -1,4 +1,4 @@
-import { type ReactNode, Suspense } from "react";
+import type { ReactNode } from "react";
 import type { RepositoryGrants } from "@/api/administration";
 import type { Fault } from "@/api/loaded";
 import type { BoundSource, Deliveries, Installations, PipelineState } from "@/api/sources";
@@ -27,7 +27,9 @@ import { ReasonField } from "./reason";
 import { AccessTable, GiveAccess } from "./repository-access";
 import { settingsOf } from "./repository-links";
 import { SourceActions } from "./source-actions";
+import { WorkflowsHere } from "./workflows-here";
 import { every, refsSentence } from "./source-words";
+import { Soon } from "@/server/soon";
 
 /** Events shown. Older ones have their run in the list of runs. */
 const SHOWN = 20;
@@ -39,9 +41,7 @@ export async function RepositorySettings({ id, slug, name }: { id: string; slug:
   return (
     <>
       {source ? <Trouble source={source} slug={slug} admin={admin} /> : null}
-      <Suspense fallback={null}>
-        <Refused id={id} slug={slug} name={name} admin={admin} />
-      </Suspense>
+      <Soon fallback={null}>{() => Refused({ id, slug, name, admin })}</Soon>
       <WithRail
         rail={
           <>
@@ -75,22 +75,16 @@ export async function RepositorySettings({ id, slug, name }: { id: string; slug:
       >
         {admin && source && !source.revoked ? (
           <Section title="Pipeline">
-            <Suspense fallback={<Waiting>Reading the default branch…</Waiting>}>
-              <Pipeline slug={slug} name={name} platform={platform} />
-            </Suspense>
+            <Soon fallback={<Waiting>Reading the default branch…</Waiting>}>{() => Pipeline({ slug, name, platform })}</Soon>
           </Section>
         ) : null}
         {source ? (
           <Section title="Pushes and pull requests">
-            <Suspense fallback={<TableSkeleton label="Reading what came" rows={5} columns={4} />}>
-              <Arrived slug={slug} name={name} />
-            </Suspense>
+            <Soon fallback={<TableSkeleton label="Reading what came" rows={5} columns={4} />}>{() => Arrived({ slug, name })}</Soon>
           </Section>
         ) : null}
         {admin ? (
-          <Suspense fallback={null}>
-            <Access slug={slug} name={name} />
-          </Suspense>
+          <Soon fallback={null}>{() => Access({ slug, name })}</Soon>
         ) : null}
       </WithRail>
     </>
@@ -253,6 +247,8 @@ async function Pipeline({ slug, name, platform }: { slug: string; name: string; 
       <>
         <Said>There is no {at} yet, so nothing runs. This one fits what is in the repository, and you can change it here.</Said>
         <FirstPipeline key={commit} slug={slug} name={name} platform={platform} of={found.value} />
+        {/* Only what comes from GitHub has a pull request to open. */}
+        {found.value.pull_request ? <Soon fallback={null}>{() => WorkflowsHere({ slug, name })}</Soon> : null}
       </>
     );
   }

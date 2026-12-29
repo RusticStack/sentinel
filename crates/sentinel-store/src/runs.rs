@@ -628,6 +628,32 @@ pub fn rerun_failed(
     rerun(tx, tenant, run, &states, &failed, by, now)
 }
 
+/// Puts every job of a finished run back to work, whatever became of it; one that its condition skipped is decided again
+/// when a job it needs is among them. `Conflict` while the run goes on, and for one that somebody canceled: a canceled job
+/// does not run again, and without it this would be a part of the run.
+pub fn rerun_all(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    run: RunId,
+    by: UserId,
+    now: UnixMillis,
+) -> Result<Vec<(JobId, JobState)>> {
+    let mut every = Vec::new();
+    for (index, (_, row)) in jobs::for_run(tx, tenant, run)?.iter().enumerate() {
+        match row.state {
+            JobState::Terminal(_) if row.cancel_requested => return Err(Error::Conflict),
+            JobState::Terminal(sentinel_core::Outcome::Skipped) => {}
+            JobState::Terminal(_) => every.push(index),
+            _ => return Err(Error::Conflict),
+        }
+    }
+    if every.is_empty() {
+        return Err(Error::Conflict);
+    }
+    let states = run_jobs(tx, tenant, run)?;
+    rerun(tx, tenant, run, &states, &every, by, now)
+}
+
 /// Resets the `chosen` jobs, ascending indexes into `states`, and returns the state of each.
 fn rerun(
     tx: &Transaction<'_>,

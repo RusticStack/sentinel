@@ -122,7 +122,7 @@ When a schedule fires is set for the repository, not in the file ([schedules](sc
 
 Name an image as in Docker: `rust:1` is `docker.io/library/rust:1`, and no tag means `latest`. When a run is created, Sentinel asks the registry which digest the tag names and records it. All jobs, attempts and reruns of that run use that digest; a new run asks again. `GET /runs/{id}/sources` shows the digests. To use the same image in every run, name it by digest.
 
-- An answer is used for 60 seconds. If the registry is down or limits requests, the last answer of the past 24 hours counts. Without one, the event is tried again for about a minute, and then the pipelines that need the image fail with `image_unresolved`.
+- An answer is used for 60 seconds. If the registry is down or limits requests, the last answer of the past 24 hours counts. Without one, the event waits, for up to 6 hours: a registry that limits requests is asked again when it says, and one that says nothing after a minute. Then the pipelines that need the image fail with `image_unresolved`. Docker Hub limits each address, and an account by itself: a login in `registry_auth` counts apart from everybody else on the controller's address.
 - A private image needs `registry_auth`, a [secret](secrets.md) the job also lists under `secrets`. A run started with a [pipeline that was sent along](secrets.md#which-runs-get-secrets) can use public images only.
 - The same holds for the images of `services:`; a private one uses the job's `registry_auth`.
 - Registries are asked over HTTPS at public addresses. An internal registry has to be approved in the setting `source_destinations`, as `https://host[:port]` ([settings](configuration.md#settings)); otherwise name its images by digest.
@@ -543,9 +543,11 @@ on: [manual]
 inputs:                             # at most 16; names [a-z][a-z0-9_]*, at most 32 characters
   target: {type: string, max_length: 40}             # max_length is required, at most 1024
   workers: {type: integer, min: 1, max: 8, default: 2}
-  full: {type: boolean, default: false}
+  full: {type: boolean, default: false, description: Also the slow tests}
   profile: {type: choice, values: [debug, release], default: debug}
 ```
+
+"Start a run" on the page of the repository asks for them in a form; `description`, one line of at most 200 characters, says there what the value is for.
 
 Read them as `inputs.NAME` in `env`, `if`, cache keys and `concurrency.group`. A value outside its bounds is refused before the run exists. An input without a default is required, which is only allowed when `manual` is the pipeline's only event.
 

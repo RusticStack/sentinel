@@ -266,6 +266,7 @@ pub const ACCESS: &[(Who, &[&str])] = &[
     (
         Who::Operator,
         &[
+            "GET /api/v1/tenants/{}/repos/{}/start",
             "POST /api/v1/tenants/{}/repos/{}/runs",
             "POST /api/v1/runs/{}/cancel",
             "POST /api/v1/runs/{}/rerun",
@@ -307,6 +308,8 @@ pub const ACCESS: &[(Who, &[&str])] = &[
             "GET /api/v1/tenants/{}/github/repositories",
             "POST /api/v1/tenants/{}/github/repositories",
             "POST /api/v1/tenants/{}/github/installation-url",
+            "GET /api/v1/tenants/{}/github/app/installation",
+            "POST /api/v1/tenants/{}/github/app/installation",
             "GET /api/v1/tenants/{}/members",
             "GET /api/v1/tenants/{}/members/{}/access",
             "GET /api/v1/tenants/{}/repos/{}/grants",

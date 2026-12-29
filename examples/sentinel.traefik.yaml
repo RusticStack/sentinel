@@ -1,0 +1,59 @@
+# Traefik in front of Sentinel, as a file of its dynamic configuration (docs/coolify.md). It splits the public address by
+# path: the controller answers its own routes, sentinel-web the pages. The names `http`, `https` and `letsencrypt` are
+# those of Coolify's Traefik, and 172.30.71.1 is where sentinel-bridge@.socket listens.
+#
+# Traefik writes X-Forwarded-For itself and drops what a client sent, unless `forwardedHeaders` of its entry points says
+# otherwise.
+http:
+  routers:
+    sentinel-http:
+      rule: Host(`ci.example.com`)
+      entryPoints: [http]
+      middlewares: [sentinel-https]
+      service: sentinel-web
+    sentinel-controller:
+      rule: >-
+        Host(`ci.example.com`) && (PathPrefix(`/api/v1/`) || PathPrefix(`/oauth/`) || PathPrefix(`/auth/github/`)
+        || PathPrefix(`/.well-known/`) || PathPrefix(`/dl/`) || Path(`/mcp`) || Path(`/device`))
+      entryPoints: [https]
+      middlewares: [sentinel-hsts]
+      service: sentinel-controller
+      tls:
+        certResolver: letsencrypt
+    sentinel-web:
+      rule: Host(`ci.example.com`)
+      entryPoints: [https]
+      middlewares: [sentinel-hsts]
+      service: sentinel-web
+      tls:
+        certResolver: letsencrypt
+  middlewares:
+    sentinel-https:
+      redirectScheme:
+        scheme: https
+        permanent: true
+    sentinel-hsts:
+      headers:
+        stsSeconds: 31536000
+  services:
+    sentinel-controller:
+      loadBalancer:
+        servers:
+          - url: http://172.30.71.1:7080
+        serversTransport: sentinel
+        # Logs arrive as they are written.
+        responseForwarding:
+          flushInterval: -1ms
+    sentinel-web:
+      loadBalancer:
+        servers:
+          - url: http://172.30.71.1:3000
+        serversTransport: sentinel
+        responseForwarding:
+          flushInterval: -1ms
+  serversTransports:
+    sentinel:
+      maxIdleConnsPerHost: 8
+      forwardingTimeouts:
+        # Below the 5 s after which Node closes an idle connection and the controller's 15 s.
+        idleConnTimeout: 4s

@@ -34,6 +34,7 @@ pub struct InputExplanation {
     pub bound: String,
     pub default: Option<String>,
     pub required: bool,
+    pub description: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -437,6 +438,7 @@ impl Explanation {
                         crate::input::InputValue::Int(i) => i.to_string(),
                     }),
                     required: spec.default.is_none(),
+                    description: spec.description.clone(),
                 }
             })
             .collect();
@@ -489,7 +491,7 @@ impl Explanation {
         for i in &self.inputs {
             let _ = writeln!(
                 s,
-                "input {}: {} ({}){}{}",
+                "input {}: {} ({}){}{}{}",
                 i.name,
                 i.kind,
                 i.bound,
@@ -497,7 +499,11 @@ impl Explanation {
                     Some(default) => format!(", default {default}"),
                     None => String::new(),
                 },
-                if i.required { ", required" } else { "" }
+                if i.required { ", required" } else { "" },
+                match &i.description {
+                    Some(text) => format!(": {text}"),
+                    None => String::new(),
+                }
             );
         }
         for j in &self.jobs {

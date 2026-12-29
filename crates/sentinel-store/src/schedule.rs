@@ -613,6 +613,29 @@ fn record(
     Ok(changed == 1)
 }
 
+/// Puts a claimed occurrence off without spending an attempt: a server asked for it. The next claim comes when the pause
+/// is over, unless a newer occurrence took its place.
+pub fn wait(
+    tx: &Transaction<'_>,
+    claim: &Claim,
+    reason: &str,
+    now: UnixMillis,
+    asked: std::time::Duration,
+) -> Result<()> {
+    let at = now.0 + crate::intake::pause_ms(now.0 - claim.at_ms, asked);
+    tx.prepare_cached(
+        "UPDATE schedule_occurrences SET claimed_ms = ?3, reason = ?4
+         WHERE schedule_id = ?1 AND at_ms = ?2 AND state = 1",
+    )?
+    .execute(params![
+        claim.schedule.repo.as_bytes(),
+        claim.at_ms,
+        at - CLAIM_TTL_MS,
+        reason
+    ])?;
+    Ok(())
+}
+
 /// Finish a claimed occurrence without a run: what it became, and why when a reason exists.
 pub fn settle(
     tx: &Transaction<'_>,

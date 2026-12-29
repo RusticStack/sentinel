@@ -92,6 +92,11 @@ export interface GithubAppFacts {
   usable: boolean;
 }
 
+/** The account an organization's own App is installed on, as GitHub says it. */
+export interface InstalledApp {
+  account: string | null;
+}
+
 export interface GithubApp {
   app: GithubAppFacts | null;
   /** For administrators. The address of a shared App is told only to those of the platform. */

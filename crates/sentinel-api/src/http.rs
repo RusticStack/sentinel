@@ -1244,6 +1244,7 @@ pub(crate) fn listen(
         cap: tune.per_peer,
         exempt,
         held: Mutex::new(HashMap::new()),
+        told: AtomicBool::new(false),
     });
     let acceptor = sentinel_core::vital::spawn("sentinel-api-accept", {
         let (stop, sockets, permits) = (
@@ -1270,6 +1271,8 @@ struct Peers {
     cap: usize,
     exempt: Vec<TrustedProxy>,
     held: Mutex<HashMap<u128, usize>>,
+    /// Whether the log has said that somebody was turned away.
+    told: AtomicBool,
 }
 
 struct PeerSlot {
@@ -1281,6 +1284,17 @@ impl Peers {
     fn admit(self: &Arc<Self>, peer: IpAddr) -> Option<Option<PeerSlot>> {
         if is_proxy(peer, &self.exempt) {
             return Some(None);
+        }
+        // This listener has no TLS. Beyond this machine only the proxies that add it may connect, so that an address too
+        // wide by mistake shows nothing to anybody.
+        if !peer.to_canonical().is_loopback() {
+            if !self.told.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    event = "api_peer_refused",
+                    "an address that is not in trusted_proxies tried to connect"
+                );
+            }
+            return None;
         }
         let key = client_key(Some(peer), None, &[]);
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -2306,6 +2320,33 @@ mod tests {
             "direct reader cut too early"
         );
         conns.close();
+    }
+
+    #[test]
+    fn beyond_this_machine_only_the_trusted_proxies_may_connect() {
+        let peers = Arc::new(Peers {
+            cap: 1,
+            exempt: vec![TrustedProxy::parse("10.89.77.0/28").unwrap()],
+            held: Mutex::default(),
+            told: AtomicBool::new(false),
+        });
+        for (peer, served) in [
+            ("127.0.0.1", true),
+            ("::1", true),
+            ("::ffff:127.0.0.1", true),
+            ("10.89.77.10", true),
+            ("::ffff:10.89.77.10", true),
+            ("10.89.77.16", false),
+            ("192.168.1.9", false),
+            ("203.0.113.7", false),
+            ("2001:db8::7", false),
+        ] {
+            assert_eq!(
+                peers.admit(peer.parse().unwrap()).is_some(),
+                served,
+                "{peer}"
+            );
+        }
     }
 
     #[test]

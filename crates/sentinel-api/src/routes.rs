@@ -49,6 +49,7 @@ mod history;
 mod overview;
 mod run;
 mod setup;
+mod start;
 mod summaries;
 mod views;
 mod waiting;
@@ -624,6 +625,9 @@ pub(crate) fn route(
                 rest @ ..,
             ],
         ) => crate::secret_routes::route(state, request, method, slug, parts[4], rest, query),
+        ("GET", ["api", "v1", "tenants", slug, "repos", name, "start"]) => {
+            start::view(state, request, slug, name, query)
+        }
         ("POST", ["api", "v1", "tenants", slug, "repos", name, "runs"]) => {
             dispatch_run(state, request, slug, name)
         }
@@ -1694,10 +1698,14 @@ fn resolve_tags(
                     format!("pipeline: jobs.{}.image: {why}", job.name),
                 ));
             }
-            Err(Image::Unavailable(why)) => {
+            Err(Image::Unavailable { why, pause }) => {
+                let again = match pause.as_secs().div_ceil(60) {
+                    0 | 1 => "shortly".to_owned(),
+                    minutes => format!("in {minutes} minutes"),
+                };
                 return Err(err(
                     ErrorCode::UpstreamFailed,
-                    format!("jobs.{}.image: {why}; retry shortly", job.name),
+                    format!("jobs.{}.image: {why}; retry {again}", job.name),
                 ));
             }
         }

@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import { Suspense } from "react";
 import type { Members } from "@/api/administration";
 import type { RepositoriesSummary, Tenant } from "@/api/types";
 import { PageHead } from "@/components/page/page-head";
@@ -12,6 +11,7 @@ import { count } from "@/lib/format";
 import { organizationHref } from "@/lib/places";
 import { read, session } from "@/server/controller";
 import { tenantPath } from "@/server/organizations";
+import { Soon } from "@/server/soon";
 
 export const metadata: Metadata = { title: "Organizations" };
 
@@ -41,9 +41,9 @@ export default async function OrganizationsPage() {
     {
       head: "People",
       width: "md:w-[16%]",
-      cell: ({ slug, kind, role }) => (kind !== "personal" && role === "admin" && counted.has(slug) ? <Suspense fallback={null}><People slug={slug} /></Suspense> : null),
+      cell: ({ slug, kind, role }) => (kind !== "personal" && role === "admin" && counted.has(slug) ? <Soon fallback={null}>{() => People({ slug })}</Soon> : null),
     },
-    { head: "Repositories", width: "md:w-[18%]", cell: ({ slug }) => (counted.has(slug) ? <Suspense fallback={null}><Repositories slug={slug} /></Suspense> : null) },
+    { head: "Repositories", width: "md:w-[18%]", cell: ({ slug }) => (counted.has(slug) ? <Soon fallback={null}>{() => Repositories({ slug })}</Soon> : null) },
     { head: "Members come from", priority: 2, phone: "off", cell: ({ kind, membership }) => (kind === "personal" ? null : membership === "github" ? "GitHub" : "Sentinel") },
   ];
   return (

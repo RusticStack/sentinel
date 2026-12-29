@@ -107,7 +107,15 @@ The rehearsal in [`gates.jsonl`](../bench/records/gates.jsonl) ran 500 jobs in 4
 
 ## How to run it
 
-The harnesses need Linux, Python 3.12, rootless Podman, `openssl` and Git, and they bring up their own controller, workers and Git server in a scratch directory. On a verification host, [`scripts/verify/on-host.sh`](../scripts/verify/on-host.sh) `-x` ships the tree and holds the lock. Commit first: a record from a changed tree says so and cannot be committed.
+From a committed checkout, one command takes each of the numbers that decide a release, on a [verification host](../scripts/verify/on-host.sh) that it waits to have to itself, and appends the record:
+
+```sh
+bench/measure.sh g1      # the pilot lanes, then the gate: about 45 minutes
+bench/measure.sh g2 cli=OWNER/REPO ripgrep=OWNER/REPO gson=OWNER/REPO
+bench/measure.sh rest    # at rest, and per running job
+```
+
+The harnesses behind it can be run by themselves. They need Linux, Python 3.12, rootless Podman, `openssl` and Git, and they bring up their own controller, workers and Git server in a scratch directory. Commit first: a record from a changed tree says so and cannot be committed.
 
 ```sh
 cargo build --release --locked --all-features -p sentinel -p sentinel-bench
@@ -125,19 +133,14 @@ python3 bench/gates.py g1
 
 Each measurement prints its record as the one line on standard output that starts with `{`; `--out FILE` also appends it to a file. `--help` lists the rest, such as the `small-edit` and `cold` conditions of a lane. `FORK_URL` is a fork you control that has the lane's commit; nothing is pushed to it.
 
-**G2** needs GitHub's side, which an operator prepares once per lane:
+**G2** needs a fork of each lane's project on GitHub, and `gh` signed in to an account that administers them. `bench/measure.sh g2` does the rest, one lane after the other:
 
-1. In the fork, a branch `sentinel-bench` at the lane's commit whose copy of the lane's workflow (`workflow` in `bench/pilots.json`) runs on pushes to that branch, keeps only the lane's matrix rows, and says `runs-on: [self-hosted, bench-LANE]`. For cli it also sets `GOFLAGS: -count=1`. Delete the other workflows on the branch.
-2. On the host, GitHub's `actions/runner` registered to the fork with the label `bench-LANE` and names that start with `bench-LANE-`: one runner for cli and ripgrep, three for gson. Start them in one unit with `AllowedCPUs=6-11,18-23`, `CPUQuota=1000%`, `MemoryMax=26G` and `MemorySwapMax=0`.
-3. On that host, `gh` signed in to an account that can push to the fork and read its Actions runs.
+- It pushes the branch `sentinel-bench` to the fork: the lane's commit with [`bench/github/LANE.yml`](../bench/github) as its only workflow, which has the steps of the lane's row, every test run each time.
+- It turns Actions on in the fork and asks for approval of every outsider's run, because a runner of yours will serve a public repository.
+- It puts GitHub's `actions/runner` on the host, one for cli and ripgrep and three for gson, with a home and tools of its own, held to the other core complex, ten processors and 26 GiB like the worker's jobs.
+- It pushes 21 empty commits one at a time, deletes the runners, reads the runs back and judges the gate.
 
-```sh
-python3 bench/github.py sample cli OWNER/REPO /path/to/clone
-python3 bench/github.py collect cli OWNER/REPO --since 2026-12-26T00:00:00Z --runner-prefix bench-cli- --cpus 6-11,18-23 --out bench/records/github.jsonl
-python3 bench/gates.py g2
-```
-
-Take both sides on the same day, one lane at a time. For the unflattering case, take a second cli series with `GOFLAGS` left out and collect it with `--test-cache`; the gate prints it and never judges it. The gate compares medians and passes a lane only when the 95 % upper bound of the ratio, from resampling both series, is within the threshold.
+Take `g1` on the same day: its records are Sentinel's side. For the unflattering case, take a second cli series by hand with `bench/github.py` and `GOFLAGS` left out, and collect it with `--test-cache`; the gate prints it and never judges it. The gate compares medians and passes a lane only when the 95 % upper bound of the ratio, from resampling both series, is within the threshold.
 
 **G3** with real machines runs on the controller's host and takes a file that names the workers:
 

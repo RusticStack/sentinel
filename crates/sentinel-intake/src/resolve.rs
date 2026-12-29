@@ -55,6 +55,8 @@ pub enum Outcome {
     Retried {
         reason: &'static str,
         detail: Option<String>,
+        /// How long a server that limits requests or is down asked to be left alone. Without it the attempts are counted.
+        pause: Option<Duration>,
     },
     Skipped,
 }
@@ -147,6 +149,14 @@ pub trait Fetch: Send + Sync {
         let _ = request;
         Err(sentinel_git::Error::UnsupportedPlatform)
     }
+    /// Every branch with its tip; `sha`, `path` and `max_bytes` of the request are not read.
+    fn branches(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<sentinel_git::Branches, sentinel_git::Error> {
+        let _ = request;
+        Err(sentinel_git::Error::UnsupportedPlatform)
+    }
 }
 
 /// A commit's pipeline file.
@@ -236,6 +246,13 @@ impl Fetch for GitFetch {
             request.budget,
         )
     }
+
+    fn branches(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<sentinel_git::Branches, sentinel_git::Error> {
+        sentinel_git::branches(request.work, request.remote, request.access, request.budget)
+    }
 }
 
 /// The pipelines of one document the event matched: those pinned at one revision with their images,
@@ -258,10 +275,6 @@ pub struct Resolver {
     work_root: PathBuf,
     config: Config,
 }
-
-/// Attempts at a delivery whose registry gives no answer, about a minute in all. After them the pipelines that need it are
-/// refused by name, and the others run.
-const REGISTRY_ATTEMPTS: u32 = 6;
 
 impl Resolver {
     #[allow(clippy::too_many_arguments)]
@@ -415,6 +428,25 @@ impl Resolver {
                 sha: "",
                 path: &binding.metadata.binding.pipeline_path,
                 max_bytes: self.config.max_pipeline_bytes,
+                budget,
+            })
+        })
+    }
+
+    /// Its branches as they are now: over the network, in `budget` at most.
+    pub fn branches(
+        &self,
+        binding: &source::Binding,
+        budget: Duration,
+    ) -> Result<sentinel_git::Branches, sentinel_git::Error> {
+        self.reading(binding, |work, access| {
+            self.fetch.branches(FileRequest {
+                work,
+                remote: &binding.metadata.binding.remote,
+                access: Some(access),
+                sha: "",
+                path: "",
+                max_bytes: 0,
                 budget,
             })
         })
@@ -711,9 +743,17 @@ impl Resolver {
             &plan.checkout_ref,
             &plan.event(),
             Some(delivery),
+            now.0 - delivery.received.0,
         )? {
             Ok(pinned) => pinned,
-            Err(Outcome::Retried { reason, detail }) => {
+            Err(Outcome::Retried {
+                reason,
+                detail,
+                pause: Some(pause),
+            }) => {
+                return self.wait(delivery, reason, detail, pause, now);
+            }
+            Err(Outcome::Retried { reason, detail, .. }) => {
                 return self.retry(
                     delivery,
                     reason,
@@ -842,6 +882,10 @@ impl Resolver {
     /// pinned, and its own checks are published. One that names an artifact class this deployment
     /// does not define, or an image its registry does not have, is refused alone; only when none is
     /// left does the delivery fail.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what a schedule and a delivery know"
+    )]
     fn pinned_runs(
         &self,
         binding: &source::Binding,
@@ -850,6 +894,7 @@ impl Resolver {
         checkout_ref: &str,
         event: &Event<'_>,
         delivery: Option<&Delivery>,
+        waited_ms: i64,
     ) -> Result<Result<Pinned, Outcome>, StoreError> {
         let compiled = match sentinel_pipeline::compile_document(text) {
             Ok(compiled) => compiled,
@@ -894,7 +939,7 @@ impl Resolver {
                 }),
             }
         }
-        let patient = delivery.is_none_or(|d| d.attempts + 1 < REGISTRY_ATTEMPTS);
+        let patient = waited_ms < intake::WAIT_MS;
         match self.granted(binding, &mut specs, event, delivery)? {
             Ok(mut refused) => pinned.refused.append(&mut refused),
             Err(outcome) => return Ok(Err(outcome)),
@@ -1003,12 +1048,14 @@ impl Resolver {
                     return Ok(Err(Outcome::Retried {
                         reason: "github_unavailable",
                         detail: Some("GitHub does not say yet who pushed this commit".into()),
+                        pause: None,
                     }));
                 }
                 Err(error) => {
                     return Ok(Err(Outcome::Retried {
                         reason: "github_unavailable",
                         detail: Some(error.to_string()),
+                        pause: None,
                     }));
                 }
             }
@@ -1075,6 +1122,7 @@ impl Resolver {
                         return Ok(Err(Outcome::Retried {
                             reason: "github_unavailable",
                             detail: Some(error.to_string()),
+                            pause: None,
                         }));
                     }
                 }
@@ -1187,14 +1235,18 @@ impl Resolver {
         }
         let answers = self.images.digests(&wanted);
         if patient
-            && let Some(why) = answers.iter().find_map(|answer| match answer {
-                Err(images::Error::Unavailable(why)) => Some(why),
-                _ => None,
-            })
+            && let Some((why, pause)) = answers
+                .iter()
+                .filter_map(|answer| match answer {
+                    Err(images::Error::Unavailable { why, pause }) => Some((why, *pause)),
+                    _ => None,
+                })
+                .max_by_key(|(_, pause)| *pause)
         {
             return Ok(Err(Outcome::Retried {
                 reason: "registry_unreachable",
                 detail: Some(why.clone()),
+                pause: Some(pause),
             }));
         }
         let mut pinned = Pinned {
@@ -1211,7 +1263,7 @@ impl Resolver {
                     }
                     .pin(digest)
                     .map_err(|_| StoreError::InvalidInput("image digest"))?,
-                    Err(images::Error::Refused(why) | images::Error::Unavailable(why)) => {
+                    Err(images::Error::Refused(why) | images::Error::Unavailable { why, .. }) => {
                         let job = &spec.pipeline.jobs[job];
                         let of = service.map_or_default(|service| {
                             format!(".services.{}", job.spec.services[service].name)
@@ -1353,9 +1405,25 @@ impl Resolver {
             &claim.schedule.ref_name,
             &event,
             None,
+            now.0 - claim.at_ms,
         )? {
             Ok(pinned) => pinned,
-            Err(Outcome::Retried { reason, detail }) => {
+            Err(Outcome::Retried {
+                reason,
+                detail,
+                pause: Some(pause),
+            }) => {
+                let waiting = claim.clone();
+                self.store.writer().write(move |tx| {
+                    sentinel_store::schedule::wait(tx, &waiting, reason, now, pause)
+                })?;
+                return Ok(Outcome::Retried {
+                    reason,
+                    detail,
+                    pause: Some(pause),
+                });
+            }
+            Err(Outcome::Retried { reason, detail, .. }) => {
                 return self.retry_scheduled(claim, reason, detail, now);
             }
             Err(Outcome::Ignored(reason)) => return self.settle_scheduled(claim, reason, now),
@@ -1425,7 +1493,11 @@ impl Resolver {
             self.settle_scheduled(claim, reason, now)?;
             return Ok(Outcome::Failed { reason, detail });
         }
-        Ok(Outcome::Retried { reason, detail })
+        Ok(Outcome::Retried {
+            reason,
+            detail,
+            pause: None,
+        })
     }
 
     /// Record what became of a scheduled occurrence that dispatched no run.
@@ -1689,6 +1761,30 @@ impl Resolver {
         }
     }
 
+    /// Leaves the delivery for when a server wants to be asked again, and says so to whoever looks in between.
+    fn wait(
+        &self,
+        delivery: &Delivery,
+        reason: &'static str,
+        detail: Option<String>,
+        pause: Duration,
+        now: UnixMillis,
+    ) -> Result<Outcome, StoreError> {
+        let (waiting, met) = (delivery.clone(), detail.clone());
+        match self.store.writer().write(move |tx| {
+            intake::note(tx, waiting.id, met.as_deref().unwrap_or(reason))?;
+            intake::wait(tx, &waiting, now, pause)
+        }) {
+            Ok(()) => Ok(Outcome::Retried {
+                reason,
+                detail,
+                pause: Some(pause),
+            }),
+            Err(StoreError::Conflict) => Ok(Outcome::Skipped),
+            Err(e) => Err(e),
+        }
+    }
+
     fn retry(
         &self,
         delivery: &Delivery,
@@ -1705,7 +1801,11 @@ impl Resolver {
             }
             intake::defer(tx, &deferred, now, exhausted)
         }) {
-            Ok(intake::Retry::Scheduled { .. }) => Ok(Outcome::Retried { reason, detail }),
+            Ok(intake::Retry::Scheduled { .. }) => Ok(Outcome::Retried {
+                reason,
+                detail,
+                pause: None,
+            }),
             Ok(intake::Retry::Exhausted) => Ok(match exhausted {
                 intake::Resolution::Ignored(reason) => Outcome::Ignored(reason),
                 intake::Resolution::Failed(reason) => Outcome::Failed { reason, detail },

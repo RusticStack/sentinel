@@ -289,7 +289,7 @@ fn report(layout: &Layout, site: &Site, caddy: bool) -> Result<()> {
         say(
             "proxy",
             format_args!(
-                "yours to set up: {name} has to lead to {API} and {WEB}. {} has it for Caddy and for nginx; the one for Caddy is:",
+                "yours to set up: {name} has to lead to {API} and {WEB}. {} has it for Caddy, for nginx and for the proxy of Coolify; the one for Caddy is:",
                 layout.conf.join("proxy").display()
             ),
         );

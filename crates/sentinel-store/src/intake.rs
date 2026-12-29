@@ -1128,13 +1128,16 @@ pub struct Record {
     pub delivery: Delivery,
     /// The commit's subject line, or the pull request's title.
     pub subject: Option<String>,
-    /// Why it, or a pipeline it matched, did not run.
+    /// Why it, or a pipeline it matched, did not run, or what it waits for.
     pub detail: Option<String>,
+    /// When an open one is looked at again.
+    pub next_attempt: Option<UnixMillis>,
 }
 
 pub fn records_sql() -> String {
     format!(
-        "SELECT {COLUMNS}, subject, detail FROM webhook_deliveries
+        "SELECT {COLUMNS}, subject, detail, CASE WHEN state IN (0, 1) THEN next_attempt_ms END
+         FROM webhook_deliveries
          WHERE tenant_id = ?1 AND repo_id = ?2 ORDER BY received_ms DESC, id DESC LIMIT ?3"
     )
 }
@@ -1154,6 +1157,7 @@ pub fn records(
             delivery: decode(map_row(row)?)?,
             subject: row.get(15)?,
             detail: row.get(16)?,
+            next_attempt: row.get::<_, Option<i64>>(17)?.map(UnixMillis),
         });
     }
     Ok(records)
@@ -1282,6 +1286,42 @@ pub fn begin(tx: &Transaction<'_>, delivery: &Delivery, now: UnixMillis) -> Resu
         return Ok(Retry::Exhausted);
     }
     schedule_attempt(tx, delivery.id, delivery.attempts + 1, now)
+}
+
+/// How long an event waits for a server that limits requests or is down. Docker Hub counts pulls over 6 hours.
+pub const WAIT_MS: i64 = 6 * 60 * 60 * 1000;
+/// The longest one goes without another look, in which a newer event or a changed credential counts.
+const MAX_PAUSE_MS: i64 = 15 * 60 * 1000;
+
+/// When an event that has waited for `age_ms` is looked at again: when the server asked for it, and otherwise less and
+/// less often.
+pub(crate) fn pause_ms(age_ms: i64, asked: std::time::Duration) -> i64 {
+    let asked = i64::try_from(asked.as_millis()).unwrap_or(i64::MAX);
+    (age_ms / 2)
+        .clamp(2 * BASE_BACKOFF_MS, MAX_BACKOFF_MS)
+        .max(asked.saturating_add(BASE_BACKOFF_MS))
+        .min(MAX_PAUSE_MS)
+}
+
+/// Puts `delivery`, as it was read, off without spending an attempt: a server asked it to come back later. The caller
+/// stops waiting after [`WAIT_MS`].
+pub fn wait(
+    tx: &Transaction<'_>,
+    delivery: &Delivery,
+    now: UnixMillis,
+    asked: std::time::Duration,
+) -> Result<()> {
+    let at = now.0 + pause_ms(now.0 - delivery.received.0, asked);
+    let changed = tx
+        .prepare_cached(
+            "UPDATE webhook_deliveries SET attempts = ?2, next_attempt_ms = ?3
+             WHERE id = ?1 AND state IN (0, 1)",
+        )?
+        .execute(params![delivery.id.as_bytes(), delivery.attempts, at])?;
+    if changed != 1 {
+        return Err(Error::Conflict);
+    }
+    Ok(())
 }
 
 /// The attempt at `delivery`, as it was read, failed in a way another one may not.
