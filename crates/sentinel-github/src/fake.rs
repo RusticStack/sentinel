@@ -455,6 +455,8 @@ fn app_route(
                 .collect();
             (200, None, serde_json::json!(own).to_string())
         }
+        // "List deliveries for an app webhook" (REST API, Apps, webhooks): an array. A test that wants some records it.
+        ["app", "hook", "deliveries"] if get && jwt => (200, None, "[]".to_owned()),
         ["app", "installations", id] if get && jwt => match own_installation(state, id, app) {
             Some(found) => (200, None, found.to_string()),
             None => not_found(),
