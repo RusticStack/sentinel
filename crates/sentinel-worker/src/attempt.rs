@@ -849,18 +849,19 @@ pub fn run(
             (verdict, Some(remains))
         }
     };
-    // Job-printed values can reach these strings: redact them before they leave the attempt.
+    // Job-printed values and the machine's own directories can reach these strings: neither leaves the attempt.
+    let clean = |text| crate::pull_error::without_own_directories(output.redact(text), root);
     let verdict = match verdict {
-        Verdict::Failed(class, why) => Verdict::Failed(class, output.redact(why)),
+        Verdict::Failed(class, why) => Verdict::Failed(class, clean(why)),
         passed => passed,
     };
     if !summary.detail.is_empty() {
-        summary.detail = output.redact(std::mem::take(&mut summary.detail));
+        summary.detail = clean(std::mem::take(&mut summary.detail));
     }
     if let Some(finalizer) = &mut summary.finalizer
         && !finalizer.annotation.is_empty()
     {
-        finalizer.annotation = output.redact(std::mem::take(&mut finalizer.annotation));
+        finalizer.annotation = clean(std::mem::take(&mut finalizer.annotation));
     }
     let event = match &verdict {
         Verdict::Passed => Event::Passed,

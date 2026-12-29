@@ -151,6 +151,14 @@ struct EventRow {
     delivered_ref: Option<String>,
 }
 
+/// A branch and a tag may have the same name, and a run of one must not cancel the other's. Git allows no colon in a ref.
+fn ref_key(full: &str) -> String {
+    match full.strip_prefix("refs/tags/") {
+        Some(tag) => format!("tag:{tag}"),
+        None => full.trim_prefix("refs/heads/").to_owned(),
+    }
+}
+
 fn event_values(row: EventRow) -> EventValues {
     let ref_name = row.ref_name.unwrap_or_default();
     let branch = ref_name.strip_prefix("refs/heads/").map(str::to_owned);
@@ -190,13 +198,8 @@ fn event_values(row: EventRow) -> EventValues {
         // still builds it and leaves the default branch's own runs alone.
         "delete" => {
             let gone = row.delivered_ref;
-            let short = gone.as_deref().map(|r| {
-                r.strip_prefix("refs/heads/")
-                    .or_else(|| r.strip_prefix("refs/tags/"))
-                    .unwrap_or(r)
-            });
             EventValues {
-                key: short.unwrap_or(&name).to_owned(),
+                key: gone.as_deref().map_or_else(|| name.clone(), ref_key),
                 previous_sha: row.old_sha,
                 deleted_ref: gone,
                 ref_name,
@@ -206,7 +209,11 @@ fn event_values(row: EventRow) -> EventValues {
             }
         }
         _ => EventValues {
-            key: branch.as_ref().or(tag.as_ref()).unwrap_or(&name).clone(),
+            key: if branch.is_some() || tag.is_some() {
+                ref_key(&ref_name)
+            } else {
+                name.clone()
+            },
             // Git writes a branch that did not exist before as the zero id.
             previous_sha: row
                 .old_sha
@@ -524,4 +531,29 @@ pub fn origin(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Option<
         },
     )
     .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_branch_and_a_tag_of_one_name_are_two_streams() {
+        let key = |trigger: &str, full: &str| {
+            let deleted = trigger == "delete";
+            event_values(EventRow {
+                trigger: trigger.to_owned(),
+                ref_name: Some(if deleted { "refs/heads/main" } else { full }.to_owned()),
+                delivered_ref: deleted.then(|| full.to_owned()),
+                ..EventRow::default()
+            })
+            .key
+        };
+        let (branch, tag) = ("refs/heads/v1", "refs/tags/v1");
+        assert_eq!(key("push", branch), "v1");
+        assert_eq!(key("tag", tag), "tag:v1");
+        // A deletion replaces what still builds the ref that is gone, and nothing else.
+        assert_eq!(key("delete", branch), key("push", branch));
+        assert_eq!(key("delete", tag), key("tag", tag));
+    }
 }

@@ -387,6 +387,11 @@ fn executor(
             Notice::SpoolRefused { attempt, refused } => {
                 tracing::warn!(event = "spool_refused", attempt = %attempt, cap = refused.cap, quota = refused.quota, low_space = refused.low_space, failed_writes = refused.failed, gap_limit = refused.gap_limit, "output the spool could not hold is declared as gaps in the attempt's log");
             }
+            // Not `without_addresses`: the operator's own mirrors and proxies are what this line is for, and the image
+            // is left out already.
+            Notice::PullFailed(error) => {
+                tracing::warn!(event = "image_pull_failed", %error, "an image could not be fetched; the job is told no more than concerns its image");
+            }
             Notice::CachePublished { attempt, note } => {
                 tracing::info!(event = "cache_published", attempt = %attempt, outcome = ?note.outcome);
             }
