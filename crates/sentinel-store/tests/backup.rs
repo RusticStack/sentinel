@@ -1294,7 +1294,7 @@ fn takes_a_backup(scheduler: &Arc<backup::Scheduler>) -> bool {
     use backup::Control;
     let handle = scheduler.start().unwrap();
     let status = loop {
-        let status = scheduler.status();
+        let status = scheduler.status()["schedule"].take();
         if !status["last_success_ms"].is_null() || !status["last_failure_ms"].is_null() {
             break status;
         }
