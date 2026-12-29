@@ -1,0 +1,23 @@
+# go.yml of cli/cli, its row `build (ubuntu-latest)`, with every test run each time.
+name: bench
+on: {push: {branches: [sentinel-bench]}}
+permissions: {contents: read}
+jobs:
+  build:
+    runs-on: [self-hosted, bench-cli]
+    env: {GOFLAGS: -count=1}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: "go.mod"
+      - name: Download dependencies
+        run: go mod download
+      - name: Run unit and integration tests
+        run: go test -race -tags=integration ./...
+      - name: Build
+        run: go build -v ./cmd/gh
+      - name: Build with debug overrides
+        run: go build -v -tags=ghdebug ./cmd/gh
