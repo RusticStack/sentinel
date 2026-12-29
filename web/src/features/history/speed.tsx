@@ -22,7 +22,7 @@ import { runsOf, type Where } from "@/server/history";
 import { repositoryPath } from "@/server/organizations";
 import { LengthBar, RunBars, TwoBars } from "./charts";
 import { Filters, WindowSelect } from "./frame";
-import { causeOf, type JobSpeed, medianOf, passedOf, pipelinesOf, type Point, speedOf, type Turn, turnOf, withinOf } from "./measure";
+import { causeOf, type JobSpeed, lengthsOf, medianOf, pipelinesOf, type Point, speedOf, type Turn, turnOf, withinOf } from "./measure";
 import { changeOf, nanos, PHASES } from "./phases";
 import { dateOf, speedSentence, turnedWords } from "./words";
 import { TableSkeleton } from "@/components/table/skeleton";
@@ -60,7 +60,7 @@ export async function Speed({ where, runs, job, pipeline, inside }: Asked) {
   const all = answer.value.filter((run) => run.pipeline === chosen);
   const jobs = speedOf(all);
   const of = job ? jobs.find(({ name }) => name === job) : undefined;
-  const points = job ? (of?.points ?? []) : passedOf(all);
+  const points = job ? (of?.points ?? []) : lengthsOf(all);
   const turned = job ? (of?.turn ?? null) : turnOf(points);
   const turn = turned && (job ? turned : { ...turned, at: causeOf(turned, jobs, all).at });
   const query = { repo, runs, pipeline: pipelines.length > 1 ? (chosen ?? "") : undefined };
@@ -89,7 +89,7 @@ export async function Speed({ where, runs, job, pipeline, inside }: Asked) {
           <>
             {!turn && !job && turnedWords(jobs) ? <span className="mb-1 block text-foreground">{turnedWords(jobs)}, which the whole run does not show.</span> : null}
             {turn ? <Change turn={turn} points={points}>{job ? null : turnedWords(jobs)}</Change> : null}
-            {points.length ? `The median of ${count(points.length, "run")} that passed${job ? ", from the worker until the job ended" : ", from when they were queued until their last job ended"}.` : "Only runs that passed are measured: one that failed ended early."}
+            {points.length ? `The median of ${count(points.length, "run")} that ${job ? "passed, from the worker until the job ended" : "got through, from when they were queued until their last job ended"}.` : "Only runs that got through are measured: one that failed ended early."}
           </>
         }
         actions={

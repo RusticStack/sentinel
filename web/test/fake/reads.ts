@@ -12,7 +12,7 @@ import type { Asked, Office } from "./office.ts";
 const MINUTE = 60_000;
 const DAY = 86_400_000;
 const LIVE = ["pending", "active"];
-const FAILED = ["failed", "timed_out", "infra_failed"];
+const FAILED = ["allowed_failure", "failed", "timed_out", "infra_failed"];
 
 const median = (values: number[]) => values.sort((a, b) => a - b)[Math.floor(values.length / 2)] ?? null;
 const queued = (run: HeldRun) => run.queued_ms ?? run.created_ms;

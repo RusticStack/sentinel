@@ -13,7 +13,7 @@ import { addPast } from "./history.ts";
 import { type Ugly, uglify } from "./ugly.ts";
 
 const SESSION = "__Host-sentinel_session";
-const OUTCOMES = ["passed", "failed", "infra_failed", "timed_out", "canceled", "skipped"];
+const OUTCOMES = ["passed", "allowed_failure", "failed", "infra_failed", "timed_out", "canceled", "skipped"];
 const RUN_STATES = ["pending", "active", ...OUTCOMES];
 
 type Emit = (event: string, data: unknown, id?: string | number) => Promise<void>;

@@ -25,13 +25,14 @@ export const refOf = (run: Named & Pick<RunSummary, "sha">) => (run.pr !== null 
 /** "test, build and 3 more". */
 export const listed = (names: string[]) => (names.length > 3 ? `${names.slice(0, 2).join(", ")} and ${names.length - 2} more` : names.join(", ").replace(/, ([^,]*)$/, " and $1"));
 
-/** What became of the jobs of a run that did not pass: "in 1 of 4 jobs, 1 skipped". Empty when it had only one. */
+/** What became of the jobs of a run that did not pass: "in 1 of 4 jobs, 1 skipped". One that may fail is never among the failed or the passed. Empty when it had only one. */
 export function tallyOf(jobs: Pick<Job, "state">[]): string {
   if (jobs.length < 2) return "";
   const count = (is: (state: string) => boolean) => jobs.filter(({ state }) => is(state)).length;
+  const allowed = count((state) => state === "allowed_failure");
   const [failed, passed, skipped, canceled] = [count(isFailure), count((state) => state === "passed"), count((state) => state === "skipped"), count((state) => state === "canceled")];
-  const first = failed ? ` in ${failed} of ${jobs.length} jobs` : passed ? ` after ${passed} of ${jobs.length} jobs had passed` : "";
-  return [first, failed && canceled ? `${canceled} canceled` : "", failed && skipped ? `${skipped} skipped` : ""].filter(Boolean).join(", ");
+  const first = failed ? ` in ${failed} of ${jobs.length} jobs` : allowed && passed + allowed + skipped === jobs.length ? ` in ${allowed} of ${jobs.length} jobs` : passed ? ` after ${passed} of ${jobs.length} jobs had passed` : "";
+  return [first, failed && allowed ? `${allowed} failed as allowed` : "", failed && canceled ? `${canceled} canceled` : "", failed && skipped ? `${skipped} skipped` : ""].filter(Boolean).join(", ");
 }
 
 const TRIGGERS: Record<string, string> = { push: "Push", pull_request: "Pull request", merge_group: "Merge queue", schedule: "Schedule", manual: "By hand", poll: "New commit" };
