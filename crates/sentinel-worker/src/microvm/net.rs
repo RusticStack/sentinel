@@ -302,6 +302,23 @@ pub fn host_addresses() -> io::Result<Vec<Ipv4Addr>> {
     Ok(out)
 }
 
+/// What nft says of rules it does not take. It quotes the lines it means, and those have the addresses of the machine, of
+/// the controller and of the operator's networks, while whoever owns the job reads why it did not start.
+pub(crate) fn complaint(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let said: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.split_once("Error: "))
+        .map(|(_, what)| what)
+        .take(3)
+        .collect();
+    if said.is_empty() {
+        "nft refused them".to_owned()
+    } else {
+        said.join("; ")
+    }
+}
+
 /// The tools a VM with a network needs.
 const TOOLS: [&str; 3] = ["ip", "nft", "pasta"];
 
@@ -373,7 +390,11 @@ if [ -f "$dir/egress.nft" ]; then
 	ip addr add 10.211.0.1/30 dev vmtap
 	ip link set vmtap up
 	echo 1 > /proc/sys/net/ipv4/ip_forward
-	nft -f "$dir/egress.nft"
+	# Without the lines of the rules that nft quotes, see `complaint`.
+	if ! said=$(nft -f "$dir/egress.nft" 2>&1); then
+		printf '%s\n' "$said" | sed -n 's/^.*Error: /sentinel: the rules of the job'"'"'s network: /p' >&2
+		exit 1
+	fi
 fi
 jail_file() {
 	: > "$dir/$2"
@@ -490,6 +511,15 @@ mod tests {
                 private: [Net::private("10.20.0.0/16").unwrap()].into(),
             },
         )
+    }
+
+    #[test]
+    fn a_refused_rule_set_is_told_without_the_networks_in_it() {
+        // As nft 1.0.9 prints it.
+        let said = b"/dev/stdin:5:16-28: Error: conflicting intervals specified\n\t\telements = { 10.20.0.0/16, 10.20.1.0/24 }\n\t\t             ^^^^^^^^^^^^\n";
+        assert_eq!(complaint(said), "conflicting intervals specified");
+        assert_eq!(complaint(b"10.20.0.0/16\n"), "nft refused them");
+        assert!(NETNS_SCRIPT.contains("sed -n 's/^.*Error: /"));
     }
 
     #[test]
