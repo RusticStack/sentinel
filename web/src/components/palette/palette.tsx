@@ -183,7 +183,7 @@ function Search({ onClose, places, tenant, slugs }: { onClose: () => void; place
       router.refresh();
     });
   }
-  const run = (each: RunSummary, extra?: string) => <RunItem key={each.id} run={each} axis={axis} extra={extra} />;
+  const run = (each: RunSummary, extra?: string) => <RunItem key={each.id} run={each} axis={axis} numbered={exact !== null} extra={extra} />;
 
   return (
     <div
@@ -358,7 +358,7 @@ const Keys = ({ children }: { children: string[] }) => (
   </span>
 );
 
-function RunItem({ run, axis, extra }: { run: RunSummary; axis: number; /** What found it, so that the filter keeps it. */ extra?: string }) {
+function RunItem({ run, axis, numbered, extra }: { run: RunSummary; axis: number; numbered?: boolean; /** What found it, so that the filter keeps it. */ extra?: string }) {
   const { repository, author, sha, state } = run;
   const ref = refOf(run);
   const title = titleOf(run);
@@ -368,7 +368,7 @@ function RunItem({ run, axis, extra }: { run: RunSummary; axis: number; /** What
       <Mark>
         <RunMark run={run} label />
       </Mark>
-      <Origin run={run} className="w-32 shrink-0 max-sm:hidden" />
+      <Origin run={run} numbered={numbered} className={numbered ? "max-w-32 shrink-0 sm:w-32" : "w-32 shrink-0 max-sm:hidden"} />
       <span className="min-w-0 flex-1 truncate">{title}</span>
       <span className="w-24 shrink-0 max-sm:hidden">{run.jobs ? <RunShape lanes={lanesOf(run.jobs)} axis={axis} usual={null} since={isUnderWay(run) ? run.queued_ms : null} size="sm" /> : null}</span>
       <RunTime run={run} className="w-12 shrink-0 text-right text-xs" />

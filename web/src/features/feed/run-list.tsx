@@ -161,7 +161,7 @@ export function RunList({ initial, at: serverAt, filter, page, narrow }: { initi
             >
               {older ? "Reading…" : "Show older runs"}
             </Link>
-          ) : (
+          ) : filter.q ? null : (
             "These are the oldest runs."
           )}
         </div>
