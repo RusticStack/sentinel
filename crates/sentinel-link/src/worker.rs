@@ -146,6 +146,7 @@ pub fn session(
     if let Some((version, availability)) = executor.availability() {
         profile.availability.images = availability.images;
         profile.availability.cache_bytes = availability.cache_bytes;
+        profile.availability.missing_images = availability.missing_images;
         link.set_availability_sent(version);
     }
     if let Some(source) = handle.load_source() {

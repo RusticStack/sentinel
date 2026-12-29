@@ -203,6 +203,7 @@ fn start(config: &WorkerConfig) -> Result<Running, Error> {
             images: Vec::new(),
             cache_bytes: 0,
             load_ns: load().unwrap_or(0),
+            missing_images: Vec::new(),
         },
     };
     let mut capabilities = sentinel_protocol::negotiate::Capabilities::REQUIRED;

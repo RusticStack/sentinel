@@ -3928,6 +3928,7 @@ impl Link {
         if let Some((_, availability)) = &availability {
             profile.availability.images = availability.images.clone();
             profile.availability.cache_bytes = availability.cache_bytes;
+            profile.availability.missing_images = availability.missing_images.clone();
         }
         if let Some(room) = disk {
             profile.disk_bytes = room;

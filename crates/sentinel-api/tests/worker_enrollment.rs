@@ -1128,7 +1128,7 @@ fn a_machine_inspects_for_free_then_redeems_and_is_followed_until_it_connects() 
     assert_eq!(again.status, 200, "{}", again.text);
     assert_eq!(again.json()["worker"], worker.to_string());
 
-    let link = sentinel_link::session::connect(
+    let mut link = sentinel_link::session::connect(
         &d.controller.local_addr().into(),
         &Default::default(),
         &sentinel_link::tls::client(identity, d.controller.fingerprint()).unwrap(),
@@ -1170,6 +1170,23 @@ fn a_machine_inspects_for_free_then_redeems_and_is_followed_until_it_connects() 
     assert_eq!(machine["ready"], true);
     assert_eq!(machine["isolation"], json!(["container"]));
     assert_eq!(machine["outdated"], true);
+    assert_eq!(machine["missing_images"], json!([]));
+
+    let engine = "registry.example/engine@sha256:1";
+    let mut profile = sentinel_protocol::negotiate::Profile::default();
+    profile.availability.missing_images = vec![engine.into()];
+    link.send_profile(&profile).unwrap();
+    let missing = || {
+        let hosts = send(&d, "GET", "/api/v1/admin/workers", None, &admin.headers());
+        hosts.json()["workers"][0]["missing_images"].clone()
+    };
+    for _ in 0..200 {
+        if missing() != json!([]) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(missing(), json!([engine]));
     drop(link);
 }
 

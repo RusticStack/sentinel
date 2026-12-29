@@ -388,6 +388,7 @@ struct Peer {
     fingerprint: Digest,
     arch: sentinel_protocol::negotiate::Arch,
     transport: Mutex<Option<TransportStats>>,
+    missing_images: Mutex<Vec<String>>,
     logging: Mutex<HashMap<AttemptId, (RunId, JobId)>>,
     bulk: Mutex<Option<Sender>>,
     prefetch_sent: Mutex<Option<Vec<String>>>,
@@ -1035,6 +1036,7 @@ impl Inner {
             fingerprint: session.fingerprint,
             arch: session.admitted.negotiated.arch,
             transport: Mutex::new(None),
+            missing_images: Mutex::default(),
             logging: Mutex::new(HashMap::new()),
             bulk: Mutex::new(None),
             prefetch_sent: Mutex::new(None),
@@ -2718,6 +2720,10 @@ impl SessionHandler for Inner {
             peer.load_ns.store(load_ns.unwrap_or(0), Ordering::Relaxed);
             peer.cache_bytes
                 .store(cache_bytes.unwrap_or(0), Ordering::Relaxed);
+            peer.missing_images
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone_from(&profile.availability.missing_images);
             // The store scopes the stated machine by architecture when it records it; the placement key
             // must be the same value, so it is scoped here too.
             *peer.host.lock().unwrap_or_else(|p| p.into_inner()) =
@@ -4562,17 +4568,24 @@ impl Handle {
         Some(Session {
             source: peer.addr.ip(),
             ready: peer.cpu_millis > 0,
+            missing_images: peer
+                .missing_images
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
         })
     }
 }
 
 /// What the controller sees of one connected worker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
     /// The address it connects from.
     pub source: IpAddr,
     /// Whether it can run jobs: a worker whose runtime does not work states no capacity.
     pub ready: bool,
+    /// Images it needs beside those that jobs name, and could not fetch or prepare at its last try.
+    pub missing_images: Vec<String>,
 }
 
 impl std::fmt::Debug for Controller {

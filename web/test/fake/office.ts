@@ -174,6 +174,7 @@ export function office(now = Date.now()): Office {
       connected: from.connected,
       ready: from.connected,
       source: from.connected ? "203.0.113.24" : null,
+      missing_images: [],
       isolation: ["container", "microvm"],
       software: from.software,
       outdated: false,
@@ -899,7 +900,7 @@ function everything(it: Office, now = Date.now()) {
   it.elsewhere[id("wrk", 21)] = small(2);
   add(22, "capped-1", {}, { host: capped });
   it.elsewhere[id("wrk", 22)] = small(3);
-  add(25, "flaky-machine-1", { held_off_until_ms: Date.now() + 47_000 });
+  add(25, "flaky-machine-1", { held_off_until_ms: Date.now() + 47_000 }, { missing_images: [`registry.example.com/library/docker@sha256:${"2e5afaf0".repeat(8)}`] });
   add(23, "older-1", { software: "sentinel 0.1.7" }, { outdated: true });
   add(24, "silent-1", { connected: false, last_seen_ms: null, transport: null, capacity: undefined, cache_bytes: undefined }, { ready: false, source: null });
 }

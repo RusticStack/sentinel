@@ -397,6 +397,8 @@ export interface Host {
   ready: boolean;
   /** The address it connects from. */
   source: string | null;
+  /** Images it needs beside those that jobs name, for Docker or for GitHub's runner, and could not fetch or prepare at its last try. */
+  missing_images: string[];
   isolation: string[];
   /** It runs another version than the controller's. */
   outdated: boolean;
