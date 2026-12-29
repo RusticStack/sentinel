@@ -176,6 +176,7 @@ mod tests {
                 .iter()
                 .map(|&(name, value)| (name.to_owned(), value.to_owned()))
                 .collect(),
+            values: Vec::new(),
             secrets: Vec::new(),
             secret_files: Vec::new(),
             workdir: None,

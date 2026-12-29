@@ -53,6 +53,7 @@ fn sh(script: &str, timeout_secs: u64) -> StepCommand {
     StepCommand {
         argv: vec!["/bin/sh".into(), "-e".into(), "-c".into(), script.into()],
         env: Vec::new(),
+        values: Vec::new(),
         secrets: Vec::new(),
         secret_files: Vec::new(),
         workdir: None,
@@ -427,6 +428,7 @@ fn a_step_in_a_nested_cgroup_is_found_and_terminated() {
             let sleep = StepCommand {
                 argv: vec!["sleep".into(), "300".into()],
                 env: Vec::new(),
+                values: Vec::new(),
                 secrets: Vec::new(),
                 secret_files: Vec::new(),
                 workdir: None,
