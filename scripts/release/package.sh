@@ -75,6 +75,9 @@ done
 target_dir=${CARGO_TARGET_DIR:-$root/target}
 out=${out:-$target_dir/dist}
 assets=${assets:-$target_dir/release-assets}
+# Packing works from other directories.
+[[ $out = /* ]] || out=$PWD/$out
+[[ $assets = /* ]] || assets=$PWD/$assets
 # shellcheck source=pins.env
 . "$root/scripts/release/pins.env"
 # The x86_64 worker carries the microVM files unless told otherwise.
