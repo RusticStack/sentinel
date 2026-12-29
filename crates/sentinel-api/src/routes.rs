@@ -1197,7 +1197,7 @@ fn ready(state: &State, request: &Request) -> Route {
     }
     if let Some(backups) = state.objects.backups() {
         let status = backups.status();
-        if !status["last_failure"].is_null() {
+        if !status["schedule"]["last_failure"].is_null() {
             degraded.push("backup_failing");
         }
         if crate::metrics::backup_objects_lost(&status).is_some_and(|lost| lost > 0) {

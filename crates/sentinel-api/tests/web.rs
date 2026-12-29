@@ -1693,9 +1693,12 @@ fn a_backup_that_recorded_lost_objects_is_reported_as_incomplete() {
     };
     let status = |corrupt: u64, missing: u64| {
         json!({
-            "last_success_ms": 1,
-            "last_failure": null,
-            "last_backup": { "objects_corrupt": corrupt, "objects_missing": missing },
+            "schedule": {
+                "last_success_ms": 1,
+                "last_failure": null,
+                "last_backup": { "objects_corrupt": corrupt, "objects_missing": missing },
+            },
+            "by_hand": { "last_success_ms": null, "last_failure": null, "last_backup": null },
         })
     };
 
@@ -1720,16 +1723,65 @@ fn a_backup_that_recorded_lost_objects_is_reported_as_incomplete() {
     assert_eq!(lost_gauge(&whole), Some(0.0));
     assert!(!readiness(&whole).contains(&"backup_incomplete".to_owned()));
 
+    // The newest one that worked is what a restore would take, whoever asked for it.
+    let mut newer = status(0, 0);
+    newer["by_hand"] = status(0, 1)["schedule"].take();
+    newer["by_hand"]["last_success_ms"] = json!(2);
+    let by_hand = Fixture::new(1);
+    by_hand
+        .objects
+        .set_backups(std::sync::Arc::new(LostObjects(newer)));
+    assert_eq!(lost_gauge(&by_hand), Some(1.0));
+    assert!(readiness(&by_hand).contains(&"backup_incomplete".to_owned()));
+
     // Before any backup has finished there is nothing to report, and the gauge is absent rather than zero.
     let none = Fixture::new(1);
     none.objects
         .set_backups(std::sync::Arc::new(LostObjects(json!({
-            "last_success_ms": null,
-            "last_failure": null,
-            "last_backup": null,
+            "schedule": { "last_success_ms": null, "last_failure": null, "last_backup": null },
+            "by_hand": { "last_success_ms": null, "last_failure": null, "last_backup": null },
         }))));
     assert_eq!(lost_gauge(&none), None);
     assert!(!readiness(&none).contains(&"backup_incomplete".to_owned()));
+}
+
+#[test]
+fn a_backup_by_hand_that_works_does_not_hide_that_those_of_the_schedule_fail() {
+    let whole = json!({ "objects_corrupt": 0, "objects_missing": 0 });
+    let worked = json!({ "last_success_ms": 9_000, "last_failure": null, "last_backup": whole });
+    let failed = json!({
+        "last_success_ms": 1_000,
+        "last_failure_ms": 5_000,
+        "last_failure": "the disk is full",
+        "last_backup": whole,
+    });
+    let figures = |schedule: &Value, by_hand: &Value| {
+        let f = Fixture::new(1);
+        let status = json!({ "schedule": schedule, "by_hand": by_hand });
+        f.objects
+            .set_backups(std::sync::Arc::new(LostObjects(status)));
+        let platform = [("authorization", &*f.auth)];
+        let (_, _, ready) = call(&f.base, "GET", "/api/v1/ready", None, &platform);
+        let failing = ready["degraded"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("backup_failing"));
+        let (_, _, metrics) = call(&f.base, "GET", "/metrics", None, &platform);
+        let gauge = |name: &str| {
+            let line = metrics.as_str().unwrap().lines().find_map(|line| {
+                let (of, value) = line.split_once(' ')?;
+                (of == name).then(|| value.parse::<f64>().unwrap())
+            });
+            line.unwrap()
+        };
+        (
+            failing,
+            gauge("sentinel_backup_last_failed"),
+            gauge("sentinel_backup_last_success_seconds"),
+        )
+    };
+    assert_eq!(figures(&failed, &worked), (true, 1.0, 1.0));
+    assert_eq!(figures(&worked, &failed), (false, 0.0, 9.0));
 }
 
 #[test]
