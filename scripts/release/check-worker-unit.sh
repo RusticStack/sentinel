@@ -9,6 +9,8 @@
 #
 #   scripts/release/check-worker-unit.sh <path to a sentinel binary built with --features worker>
 #
+# The static sentinel-agent has to lie beside it, as it does in a package.
+#
 # Run it as the unprivileged worker account (or another unprivileged user) with
 # its user systemd instance (`systemctl --user`, XDG_RUNTIME_DIR set, linger for
 # an unattended host) and, for the executor step, rootless Podman with
@@ -74,6 +76,7 @@ mkdir -p "$userdir" "$state"
 chmod 0700 "$state"
 # TemporaryFileSystem hides /var/tmp, where the binary may have been built.
 install -m 0755 "$bin" "$state/sentinel"
+install -m 0755 "$(dirname "$bin")/sentinel-agent" "$state/sentinel-agent"
 data=%S/$name/data
 cat >"$state/worker.toml" <<EOF
 controller = '127.0.0.1:1'

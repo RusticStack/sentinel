@@ -603,7 +603,7 @@ fn a_step_that_may_fail_stops_nothing_and_the_job_does_not_count_as_passed() {
 }
 
 #[test]
-#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn a_step_that_may_fail_may_use_up_its_own_time_but_not_the_jobs() {
     isolation::require();
     let temp = tempfile::tempdir().unwrap();
@@ -627,7 +627,7 @@ fn a_step_that_may_fail_may_use_up_its_own_time_but_not_the_jobs() {
 }
 
 #[test]
-#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn a_step_runs_after_the_job_ran_out_of_time_within_its_own_limit() {
     isolation::require();
     let temp = tempfile::tempdir().unwrap();

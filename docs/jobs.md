@@ -45,13 +45,13 @@ Exit code 0 passes. Every other one fails the job, and the steps after it are le
 | You see | Meaning |
 |---|---|
 | `command_failed` | The command returned another code |
-| `command_signaled` | It was killed. In a container codes above 128 are shown this way, in a microVM as plain codes |
+| `command_signaled` | A signal ended it. When a command inside the step was killed, the shell ends with 128 plus the signal's number, a plain code |
 | `out_of_memory` | It needed more memory than the job has |
 | `execution_timeout` | The step or the job took too long |
-| An infrastructure failure | Not your code: the worker, the image or the registry. A command that itself exits with 125 to 127 after a last line that begins with `Error:` looks the same |
+| An infrastructure failure | Not your code: the worker, the image or the registry. |
 
 A canceled job gets 30 seconds to end by itself.
 
 **Outputs.** A step can export up to 8 values and a job 8, each text of at most 1 KiB. One that repeats a [secret](secrets.md) fails the step.
 
-**`finalize`** runs a last command after the steps, for example to delete something in the cloud. It has 60 seconds, at most 5 minutes, gets no secrets, and never changes the result. Its output is not in the log. It does not run after a cancellation, nor after a step's timeout in a container.
+**`finalize`** runs a last command after the steps, for example to delete something in the cloud. It has 60 seconds, at most 5 minutes, gets no secrets, and never changes the result. Its output is not in the log. It does not run after a cancellation.

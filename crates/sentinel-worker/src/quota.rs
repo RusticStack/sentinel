@@ -520,7 +520,6 @@ fn namespace_usage(
             command,
             deadline,
             "storage guard namespace count",
-            None,
             Some(abort),
         )?;
         complete &= answer.success();

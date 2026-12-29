@@ -243,7 +243,7 @@ fn cpio_entry(out: &mut Vec<u8>, ino: &mut u32, name: &str, mode: u32, data: &[u
 
 // ---------------------------------------------------------------- images
 
-/// A job image as the guest sees it: its root file system and the environment `podman exec` would add.
+/// A job image as the guest sees it: its root file system and the environment a container of it would start with.
 #[derive(Clone, Debug)]
 pub struct GuestImage {
     pub rootfs: PathBuf,
@@ -603,13 +603,7 @@ fn build_image(
     let mut inspect = crate::podman::podman_in(store);
     let image = store.image(image);
     inspect.args(["image", "inspect", "--format", INSPECT_FORMAT, "--", &image]);
-    let inspected = process::run_canceled(
-        inspect,
-        deadline,
-        "podman image inspect",
-        None,
-        Some(cancel),
-    )?;
+    let inspected = process::run_canceled(inspect, deadline, "podman image inspect", Some(cancel))?;
     if !inspected.success() {
         return Err(Error::Preparation(format!(
             "image inspect: {}",
@@ -637,7 +631,7 @@ fn build_image(
     build
         .args(["unshare", "sh", "-c", &script, "sh", &inspected.id])
         .arg(&tmp);
-    let built = process::run_canceled(build, deadline, "guest image build", None, Some(cancel));
+    let built = process::run_canceled(build, deadline, "guest image build", Some(cancel));
     match built {
         Ok(built) if built.success() => {}
         Ok(built) => {
