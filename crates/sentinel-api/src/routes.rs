@@ -850,6 +850,9 @@ pub(crate) fn route(
             state.controller.wake();
             ok(json!({ "job": job.to_string(), "state": next.as_str() }))
         }
+        ("GET", ["api", "v1", "runs", run, "summaries"]) => {
+            summaries::of_run(state, request, run, query)
+        }
         ("GET", ["api", "v1", "runs", run, "artifacts"]) => {
             let who = identify(state, request, false)?;
             auth::require_scope(&who, Scopes::ARTIFACTS_READ)?;

@@ -21,6 +21,7 @@ use sentinel_protocol::{
     cache::Class,
     logs::Stream,
     negotiate::Arch,
+    step_summary,
     summary::{
         AttemptSummary, CacheRecord, MAX_CACHE_RECORDS, Settlement, StepOutcome, StepRecord,
     },
@@ -29,6 +30,9 @@ use sentinel_protocol::{
 #[path = "attempt/output_exchange.rs"]
 mod output_exchange;
 use output_exchange::{OutputDirectory, OutputExchange};
+#[path = "attempt/step_summaries.rs"]
+mod step_summaries;
+use step_summaries::SummaryDirectory;
 
 use crate::{
     Error, Result, artifacts,
@@ -607,6 +611,7 @@ pub fn run(
             report.event(job.attempt, job.fence, Event::StepsStarted);
             let started = Instant::now();
             let mut publications = artifacts::StepPublications::default();
+            let mut written = Vec::new();
             let (verdict, mut remains) = match prepared {
                 // A served result runs nothing: no step, no container, no cache restore. The declared trees
                 // are already in the workspace, so finalization publishes artifacts from them.
@@ -635,11 +640,27 @@ pub fn run(
                         cancel,
                         &mut summary,
                     );
+                    // A canceled attempt's microVM may be gone; a container's files are still here.
+                    if executed.summaries.is_some() || !cancel.load(Ordering::Acquire) {
+                        match step_summaries::collect(
+                            &executed.sandbox,
+                            executed.summaries.as_ref(),
+                            &summary.steps,
+                            &*output,
+                        ) {
+                            Ok(texts) => written = texts,
+                            Err(e) => add_note(
+                                &mut summary.detail,
+                                &format!("reading the summaries of the steps: {e}"),
+                            ),
+                        }
+                    }
                     let PreparedExecution {
                         workspace,
                         sandbox,
                         secret_directory,
                         outputs: _,
+                        summaries: _,
                         checkout,
                     } = *executed;
                     drop(secret_directory);
@@ -714,6 +735,17 @@ pub fn run(
                     artifacts::withhold(decl, &*sink, job.attempt)
                 })
             };
+            if !written.is_empty()
+                && !matches!(
+                    step_summaries::publish(workspace, &written, &*sink, job.attempt),
+                    Ok(artifacts::Outcome::Published)
+                )
+            {
+                add_note(
+                    &mut summary.detail,
+                    "the summaries of the steps could not be stored",
+                );
+            }
             let published = output.complete();
             if published {
                 recovery::mark_ended(root, job.attempt);
@@ -871,7 +903,8 @@ fn prepare(
     let exchanges_outputs = declares_outputs(compiled, !job.context.outputs.is_empty());
     let mut served: Option<sentinel_protocol::summary::ReuseRecord> = None;
     let mut checkout: Option<Checkout> = None;
-    let outcome: Result<Option<(Sandbox, Option<OutputExchange>)>> = (|| {
+    type Started = (Sandbox, Option<OutputExchange>, Option<SummaryDirectory>);
+    let outcome: Result<Option<Started>> = (|| {
         // Everything that can fail on a plain error happens before the checkout thread exists: a return after
         // the spawn would destroy the workspace under a git process still writing into it.
         let registry_auth = job.secret_bundle.targets.iter().find(|target| {
@@ -1087,7 +1120,11 @@ fn prepare(
             }
             Isolation::Microvm => Some(OutputExchange::Guest),
         };
+        let mut summaries = None;
         if matches!(isolation, Isolation::Container) {
+            let (directory, mount) = SummaryDirectory::create(workspace.path())?;
+            mounts.push(mount);
+            summaries = Some(directory);
             // The job's `/tmp` lives on the workspace disk, under the same disk budget, not in memory.
             mounts.push(podman::Mount {
                 host: workspace.create_tmp()?,
@@ -1143,14 +1180,15 @@ fn prepare(
             }
         };
         summary.container_start_ns = ns(started);
-        Ok(Some((sandbox, outputs)))
+        Ok(Some((sandbox, outputs, summaries)))
     })();
     match outcome {
-        Ok(Some((sandbox, outputs))) => Ok(Prepared::Executed(Box::new(PreparedExecution {
+        Ok(Some((sandbox, outputs, summaries))) => Ok(Prepared::Executed(Box::new(PreparedExecution {
             workspace,
             sandbox,
             secret_directory,
             outputs,
+            summaries,
             checkout,
         }))),
         Ok(None) => match served {
@@ -1400,6 +1438,8 @@ fn execute(
             format!("{}/{}", crate::outputs::MOUNT, crate::outputs::FILE),
         ));
     }
+    // The last one, because every step gets its own value and the finalizer none.
+    extra.push((step_summary::FILE_VAR.to_owned(), String::new()));
     let compiled = &job.spec.pipeline.jobs[job.job_index].spec;
     let job_deadline = Instant::now() + Duration::from_secs(compiled.timeout_secs.max(1));
     // A VM works on its own copy of the workspace: before `hash_files` reads one, bring back what the steps
@@ -1420,9 +1460,7 @@ fn execute(
     let guard = container.guard_storage_with(
         workspace,
         compiled.resources.disk_bytes,
-        exchange
-            .and_then(OutputExchange::host)
-            .map(OutputDirectory::steps_dir),
+        Some(crate::workspace::outputs_beside(workspace)),
     );
     let over_disk = |index: usize| {
         guard.as_ref().and_then(|g| {
@@ -1585,6 +1623,9 @@ fn execute(
             let step_index = index as u32;
             Arc::new(move |stream, bytes: &[u8]| output.write(step_index, stream, bytes))
         };
+        if let Some((_, file)) = extra.last_mut() {
+            *file = format!("{}/{}", step_summary::MOUNT, step_summary::file(index));
+        }
         let exec = container.exec_streaming(&command, &extra, Some(output_sink));
         ran.store(true, Ordering::Release);
         let cleared = if secret_step
@@ -1781,6 +1822,7 @@ fn execute(
                 .map(|(_, value)| (name.clone(), value.clone()))
         })
         .collect();
+    extra.pop();
     summary.finalizer = finalize_step(
         job,
         |command| {
@@ -2141,6 +2183,8 @@ struct PreparedExecution {
     sandbox: Sandbox,
     secret_directory: Option<SecretDirectory>,
     outputs: Option<OutputExchange>,
+    /// Absent for a microVM.
+    summaries: Option<SummaryDirectory>,
     /// Kept when the job declares a compiler cache and builds in this very checkout.
     checkout: Option<Checkout>,
 }

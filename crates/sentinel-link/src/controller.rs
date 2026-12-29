@@ -2971,11 +2971,7 @@ impl SessionHandler for Inner {
         if duplicate {
             return Verdict(ArtifactCode::Duplicate);
         }
-        let declared = sentinel_pipeline::RunSpec::decode(&spec)
-            .ok()
-            .and_then(|s| s.pipeline.jobs.get(index as usize).cloned())
-            .and_then(|j| j.spec.artifacts.into_iter().find(|a| a.name == name));
-        let Some(decl) = declared else {
+        let Some(decl) = declaration(&spec, index, name) else {
             return Verdict(ArtifactCode::NotDeclared);
         };
         // One at a time per attempt: a worker that begins the next has given up on the one before it, which it may
@@ -3412,11 +3408,7 @@ impl SessionHandler for Inner {
         if duplicate {
             return ArtifactCode::Duplicate;
         }
-        let declared = sentinel_pipeline::RunSpec::decode(&spec)
-            .ok()
-            .and_then(|s| s.pipeline.jobs.get(index as usize).cloned())
-            .and_then(|j| j.spec.artifacts.into_iter().find(|a| a.name == name));
-        let Some(decl) = declared else {
+        let Some(decl) = declaration(&spec, index, name) else {
             return ArtifactCode::NotDeclared;
         };
         let retain_until = UnixMillis(
@@ -3452,6 +3444,22 @@ impl SessionHandler for Inner {
             Err(_) => ArtifactCode::Store,
         }
     }
+}
+
+/// What a job may publish under `name`: an artifact it declares, or the summaries its steps wrote.
+fn declaration(
+    spec: &[u8],
+    index: u32,
+    name: &str,
+) -> Option<sentinel_pipeline::schema::Artifact> {
+    if name == sentinel_protocol::step_summary::ARTIFACT {
+        return Some(sentinel_pipeline::schema::Artifact::step_summaries());
+    }
+    let mut spec = sentinel_pipeline::RunSpec::decode(spec).ok()?;
+    let job = spec.pipeline.jobs.get_mut(index as usize)?;
+    std::mem::take(&mut job.spec.artifacts)
+        .into_iter()
+        .find(|artifact| artifact.name == name)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -386,6 +386,20 @@ pub struct Artifact {
     pub class: Option<String>,
 }
 
+impl Artifact {
+    /// What every job may publish without declaring it: the summaries its steps wrote.
+    pub fn step_summaries() -> Self {
+        Self {
+            name: sentinel_protocol::step_summary::ARTIFACT.to_owned(),
+            paths: vec!["*.md".to_owned()],
+            when: ArtifactWhen::Always,
+            retain_secs: sentinel_protocol::step_summary::RETAIN_SECS,
+            required: false,
+            class: None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum ArtifactWhen {
