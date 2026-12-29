@@ -20,7 +20,8 @@
 # writes is on its loop device alone, and must never be on the disk of the machine: the journal of the shared file system
 # would wait for the data that the limit holds back, and with it every fsync of every database there.
 # Beside every run a watcher measures what an fsync on the machine's own file system takes. When they
-# take long and the tests write more than the rest of the machine, the run is ended with exit code 143 and a line that says so.
+# take long while the tests write, the run is ended with exit code 143 and a line that says so. On reference and arm64 only
+# when they write more than the rest of the machine.
 #
 # Needs in .env (git-ignored): SENTINEL_KVM_SSH, SENTINEL_REFERENCE_SSH or SENTINEL_ARM64_SSH, an ssh
 # destination each; SENTINEL_LOCAL_SSH for a machine of your own, which can be wsl:DISTRIBUTION on Windows;
@@ -79,6 +80,9 @@ as_root='$([ "$(id -u)" = 0 ] || echo sudo -n)'
 # microVMs of the tests run under the account's own service manager, in its slice, and are bounded there a second time.
 slice=sentinelverify.slice
 
+# Scripts travel as arguments, and Windows takes 32767 characters for a whole command.
+packed() { printf %s "$1" | gzip -9n | base64 | tr -d '\n'; }
+
 # `tmp` is where the host finds what a run sees as /var/tmp.
 tmp=/var/tmp disk=/var/lib/sentinel-verify ready=: place= limit=IOWriteBandwidthMax=
 if [ -n "$own" ]; then
@@ -116,7 +120,7 @@ if [ ! -e "$disk/tools" ]; then
 fi
 READY
 )
-  ready="$as_root bash -c \"\$(echo $(printf %s "$ready" | base64 | tr -d '\n') | base64 -d)\" ready $disk $own $keep $user $slice"
+  ready="$as_root bash -c \"\$(echo $(packed "$ready") | base64 -d | gunzip)\" ready $disk $own $keep $user $slice"
   place="-p BindPaths=$tmp:/var/tmp -p BindPaths=$disk/home:\$(getent passwd $user | cut -d: -f6) -p ProtectSystem=strict"
   # Cleared first, because the number of the device can change.
   limit="IOWriteBandwidthMax= \"IOWriteBandwidthMax=\$(findmnt -nro SOURCE $disk) $write\""
@@ -139,18 +143,18 @@ fi
 # account's own Temp, whatever TEMP says. A drive that runs full takes Windows with it.
 room=
 case $dest in wsl:*)
-  disk=$(MSYS_NO_PATHCONV=1 reg.exe query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss' /s | tr -d '\r' | awk -v wanted="${dest#wsl:}" '
+  folder=$(MSYS_NO_PATHCONV=1 reg.exe query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss' /s | tr -d '\r' | awk -v wanted="${dest#wsl:}" '
     function found() { if (name == wanted) print path; name = path = "" }
     /^HKEY/ { found() }
     sub(/^ *DistributionName +REG_SZ +/, "") { name = $0 }
     sub(/^ *BasePath +REG_SZ +/, "") { path = $0 }
     END { found() }')
-  [ -n "$disk" ] || { echo "WSL has no distribution ${dest#wsl:}" >&2; exit 2; }
+  [ -n "$folder" ] || { echo "WSL has no distribution ${dest#wsl:}" >&2; exit 2; }
   # What the swap file has taken already, it does not take again.
   swap=$(find "$(cygpath -u "$LOCALAPPDATA\\Temp")" -maxdepth 2 -name swap.vhdx -printf '%s\n' 2>/dev/null | sort -n | tail -n 1) || true
-  for place in "$LOCALAPPDATA\\Temp" "${disk#'\\?\'}"; do
-    room=$(df -BG --output=avail "$(cygpath -u "$place")" | tail -n 1 | tr -dc 0-9)
-    [ $((room + ${swap:-0} / 1073741824)) -ge 15 ] || { echo "nothing was started: ${room} GB are free on the drive of $place, and a run in WSL needs 15" >&2; exit 75; }
+  for drive in "$LOCALAPPDATA\\Temp" "${folder#'\\?\'}"; do
+    room=$(df -BG --output=avail "$(cygpath -u "$drive")" | tail -n 1 | tr -dc 0-9)
+    [ $((room + ${swap:-0} / 1073741824)) -ge 15 ] || { echo "nothing was started: ${room} GB are free on the drive of $drive, and a run in WSL needs 15" >&2; exit 75; }
     swap=
   done
   ;;
@@ -376,7 +380,7 @@ REMOTE
 )
 
 encoded=$(printf %s "$command" | base64 | tr -d '\n')
-script=$(printf %s "$remote" | base64 | tr -d '\n')
+script=$(packed "$remote")
 bounds="bound() {
   $as_root systemctl set-property --runtime $slice CPUWeight=10 $memory \"\$@\" &&
   $as_root systemctl set-property --runtime user-\$(id -u $user).slice CPUWeight=10 $containers \"\$@\"
@@ -397,7 +401,7 @@ watcher='watched=;'
 if [ -n "$watch" ]; then
   watcher=$(cat <<'WATCH'
 import os, subprocess, sys, time
-unit, bound = sys.argv[1], float(sys.argv[3])
+unit, bound, limited = sys.argv[1], float(sys.argv[3]), sys.argv[4] != "0"
 groups = ["/sys/fs/cgroup/sentinelverify.slice/" + unit, "/sys/fs/cgroup/user.slice/user-%s.slice" % sys.argv[2]]
 
 def bytes_of(groups):
@@ -444,8 +448,9 @@ while running() and not ended:
     if p99 >= worst:
         who = "the tests wrote %.0f MB and everything else %.0f" % (ours / 1e6, others / 1e6)
     seen, worst, longest = seen + len(waits), max(worst, p99), max(longest, waits[-1])
-    # Who writes less than the rest of the machine is not what holds it up.
-    if p99 > bound and ours > 20e6 and ours > others and running():
+    # With a limit of their own, tests that write less than the rest of the machine are not what holds it up. Without one
+    # they give way in any case.
+    if p99 > bound and ours > 20e6 and (ours > others or not limited) and running():
         ended = True
         print("on-host: this run was ENDED BY THE WATCHER: 1 of 100 fsyncs on the disk of the machine took over %.0f ms (at most %.0f) "
               "within 10 s, in which %s" % (p99, waits[-1], who), flush=True)
@@ -456,7 +461,7 @@ if seen and not ended:
 WATCH
 )
   watcher="$as_root systemd-run -q --pipe --wait --collect --unit=sentinel-verify.watch.$name --description=sentinel-verify.watch.$name \
-    python3 -c \"\$(echo $(printf %s "$watcher" | base64 | tr -d '\n') | base64 -d)\" $unit \$(id -u $user) $watch </dev/null >&2 4<&- & watched=\$!;"
+    python3 -c \"\$(echo $(packed "$watcher") | base64 -d | gunzip)\" $unit \$(id -u $user) $watch ${own:-0} </dev/null >&2 4<&- & watched=\$!;"
 fi
 run_on_host() {
   git bundle create -q "$work/bundle" "$ref" "$@"
@@ -468,7 +473,7 @@ run_on_host() {
     -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p 'TemporaryFileSystem=/dev/shm:mode=1777 /tmp:mode=1777' -p WorkingDirectory=/var/tmp $place \
     -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryHigh=35% -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=12h -p TimeoutStopSec=5 \
     -p 'ExecStopPost=-/bin/bash /var/tmp/sv/$name/clean-up /var/tmp/sv/$name' \
-    /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $plain '$runs' $encoded $ref $snapshot $(printf %s "$tested" | base64 | tr -d '\n') '$room' '$own'; code=\$?; $after; wait \$watched; flock -u 4; exit \$code" <"$work/bundle"
+    /bin/bash -c 'eval \"\$(printf %s $script | base64 -d | gunzip)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $plain '$runs' $encoded $ref $snapshot $(printf %s "$tested" | base64 | tr -d '\n') '$room' '$own'; code=\$?; $after; wait \$watched; flock -u 4; exit \$code" <"$work/bundle"
 }
 # What the host has already stays here.
 sent=refs/verify-sent/$host code=0
