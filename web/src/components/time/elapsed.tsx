@@ -1,7 +1,7 @@
 "use client";
-import { useSyncExternalStore } from "react";
 import { useNow, useOverTime } from "@/lib/clock";
-import { ago, counter, duration, utc } from "@/lib/format";
+import { ago, counter, duration, exactly } from "@/lib/format";
+import { useZone } from "@/lib/zone";
 
 /** How long something has been going on, by the second. Only this text changes. */
 export function Elapsed({ since, words, className }: { since: number; /** For a sentence: "1 min 36 s". */ words?: boolean; className?: string }) {
@@ -14,22 +14,14 @@ export function Elapsed({ since, words, className }: { since: number; /** For a 
   );
 }
 
-const never = () => () => {};
-
-/** "8 min ago", and after a day the date in the reader's own time zone. The title has the full time. */
+/** When something was, in words. The title has the exact time. */
 export function Ago({ ms, className }: { ms: number; className?: string }) {
-  // To the half minute: nobody reads it faster.
-  const at = useOverTime((time) => {
-    // Counted from `ms`, so that an age never falls back when the step changes.
-    const step = time - ms < 60_000 ? 5000 : 30_000;
-    return ms + Math.floor((time - ms) / step) * step;
-  });
-  // The server does not know the zone. The browser puts its own in once it has taken the page over.
-  const local = useSyncExternalStore(never, () => true, () => false);
-  const zone = local ? new Date(ms).getTimezoneOffset() * -60_000 : 0;
+  const zone = useZone();
+  // The words change with the minute, counted from `ms`, and "yesterday" with one of them.
+  const at = useOverTime((time) => ms + Math.floor((time - ms) / 60_000) * 60_000);
   return (
-    <time dateTime={new Date(ms).toISOString()} title={local ? new Date(ms).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "long" }) : utc(ms)} className={className} suppressHydrationWarning>
-      {ago(ms + zone, at + zone)}
+    <time dateTime={new Date(ms).toISOString()} title={exactly(ms, zone)} className={className} suppressHydrationWarning>
+      {ago(ms, at, zone)}
     </time>
   );
 }

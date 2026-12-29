@@ -127,7 +127,7 @@ export function publicRoute(state: World, key: string, url: URL, input: any, sig
       if (input.token !== SETUP_TOKEN) return refuse(403, "forbidden", "setup token refused", { reason: "setup_token" });
       if (input.organization === "taken") return refuse(409, "conflict", "that address or name is already taken");
       account.setup = { open: false, mail_configured: false };
-      Object.assign(state.me, { username: "user-1f2e3d4c5b6a", email: input.email, super_admin: true, mfa: false });
+      Object.assign(state.me, { username: "user-1f2e3d4c5b6a", display_name: input.display_name ?? input.email.split("@")[0], email: input.email, super_admin: true, mfa: false, stepped_up: true });
       state.tenants = [input.organization, input.personal_namespace].filter(Boolean).map((slug) => ({ slug, role: "admin", kind: slug === input.organization ? "organization" : "personal", membership: "app" }));
       state.repositories = Object.fromEntries(state.tenants.map(({ slug }) => [slug, []]));
       state.signedIn = true;

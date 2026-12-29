@@ -1,16 +1,20 @@
 //! The identity of a task's result: everything a pipeline declares for the job, and nothing else.
 //!
 //! A result may only be served to a job that renders the same key, so this module enumerates the key's
-//! components in one place and the docs enumerate the same list. Nothing here reads the run, the attempt,
-//! the event or the source revision: a result is a function of the task, not of how it was triggered, and a
-//! component that varied per run would make reuse impossible while a component that is missing would make it
-//! wrong. A job whose identity cannot be stated completely is refused by the loader instead
+//! components in one place and the docs enumerate the same list. A fact of the run, its event or its inputs is
+//! in the key exactly when the job declares a variable for it: one that varied per run would make reuse
+//! impossible for jobs that never read it, while one a job reads and the key lacks would serve a wrong result.
+//! A job whose identity cannot be stated completely is refused by the loader instead
 //! ([`crate::schema::Reuse`]).
 
-use crate::schema::{Isolation, Job, Shell};
+use crate::{
+    expr::Context,
+    run::VariableError,
+    schema::{Isolation, Job, Shell},
+};
 
 /// Versioned: a change to what the key covers moves this tag, so no entry sealed under the old rule is served.
-pub const KEY_DOMAIN: &[u8] = b"sentinel.task-result/2\0";
+pub const KEY_DOMAIN: &[u8] = b"sentinel.task-result/3\0";
 
 /// Every declared input of one job, in the order the loader fixed.
 pub struct Declared<'a> {
@@ -27,6 +31,8 @@ pub struct Declared<'a> {
     /// Each declared input pattern with the digest of the files it matched, in declaration order. A pattern
     /// that does not resolve is refused before the key is built, so a match cannot silently vanish.
     pub inputs: &'a [(String, String)],
+    /// The run the declared variables are rendered for.
+    pub run: &'a dyn Context,
 }
 
 /// The 32-byte identity of a task result, and the hex it renders as.
@@ -61,8 +67,9 @@ fn text(hasher: &mut blake3::Hasher, text: &str) {
     field(hasher, text.as_bytes());
 }
 
-/// The identity of the job's result over every declared input.
-pub fn key(declared: &Declared<'_>) -> Key {
+/// The identity of the job's result over every declared input. Without a value for one of its variables there is no
+/// identity to state.
+pub fn key(declared: &Declared<'_>) -> Result<Key, VariableError> {
     let mut hasher = blake3::Hasher::new();
     field(&mut hasher, KEY_DOMAIN);
     // The sandbox, the platform and the toolchain: a result is only ever served where it was produced.
@@ -87,12 +94,13 @@ pub fn key(declared: &Declared<'_>) -> Key {
             &step.timeout_secs.map(|s| s.to_le_bytes()).unwrap_or([0; 8]),
         );
         text(&mut hasher, &step.run);
-        let mut env = crate::run::merged_env(&declared.job.env, &step.env);
+        let mut env = crate::run::step_env(declared.job, step, declared.run)?;
         env.sort_unstable();
         field(&mut hasher, &(env.len() as u64).to_le_bytes());
         for (name, value) in &env {
             text(&mut hasher, name);
-            text(&mut hasher, value);
+            field(&mut hasher, &[u8::from(value.is_some())]);
+            text(&mut hasher, value.as_deref().unwrap_or(""));
         }
         field(&mut hasher, &(index as u64).to_le_bytes());
     }
@@ -113,7 +121,7 @@ pub fn key(declared: &Declared<'_>) -> Key {
         text(&mut hasher, pattern);
         text(&mut hasher, digest);
     }
-    Key(*hasher.finalize().as_bytes())
+    Ok(Key(*hasher.finalize().as_bytes()))
 }
 
 const fn shell_code(shell: Shell) -> u8 {
@@ -126,13 +134,17 @@ const fn shell_code(shell: Shell) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{Reuse, Step};
+    use crate::{
+        expr::{DependencySummary, HashFilesError, Lookup, Phase, Template, Value},
+        schema::{Reuse, Step},
+    };
 
     fn job() -> Job {
         Job {
             image: "rust:1-bookworm".into(),
             needs: Vec::new(),
             condition: None,
+            paths: Vec::new(),
             runs_on: Default::default(),
             resources: crate::schema::Resources {
                 cpu_millis: 2_000,
@@ -176,6 +188,63 @@ mod tests {
     const TOOLCHAIN: [u8; 32] = [7; 32];
     const DIGEST: &str = "sha256:11";
 
+    /// A run whose event has these fields, and no more.
+    struct Run<'a>(&'a [(&'static str, Value)]);
+
+    const PUSH: Run<'static> = Run(&[("tag", Value::Null)]);
+
+    impl Context for Run<'_> {
+        fn phase(&self) -> Phase {
+            Phase::Worker
+        }
+        fn lookup(&self, path: &[String]) -> Lookup {
+            match self.0.iter().find(|(name, _)| path[1] == *name) {
+                Some((_, value)) => Lookup::Value(value.clone()),
+                None => Lookup::Unresolved,
+            }
+        }
+        fn dependency_summary(&self) -> Option<DependencySummary> {
+            None
+        }
+        fn cancelled(&self) -> Option<bool> {
+            None
+        }
+        fn hash_files(&self, _: &[&str]) -> Result<String, HashFilesError> {
+            Err(HashFilesError::NoMatch)
+        }
+    }
+
+    #[test]
+    fn a_variable_the_run_decides_is_in_the_key_by_its_value() {
+        let of = |j: &Job, run: &Run| {
+            key(&Declared {
+                job: j,
+                image: DIGEST,
+                toolchain: &TOOLCHAIN,
+                isolation: Isolation::Container,
+                platform: "linux-x86_64",
+                inputs: &lock(),
+                run,
+            })
+        };
+        let v1 = Run(&[("tag", Value::Int(1))]);
+        let v2 = Run(&[("tag", Value::Int(2))]);
+        let text = [("tag", Value::Str(String::new()))];
+        let empty = Run(&text);
+        let mut reads = job();
+        reads.steps[0]
+            .env
+            .push(("TAG".into(), Template::parse("${{ event.tag }}").unwrap()));
+        assert_ne!(of(&reads, &v1), of(&reads, &v2));
+        assert_ne!(of(&reads, &PUSH), of(&reads, &empty), "unset is not empty");
+        assert_eq!(of(&job(), &v1), of(&job(), &v2), "a job that reads none");
+        // What the step sees is the identity, wherever its text came from.
+        let mut stated = job();
+        stated.steps[0].env.push(("TAG".into(), "1".into()));
+        assert_eq!(of(&reads, &v1), of(&stated, &v1));
+        assert_eq!(of(&reads, &Run(&[])).unwrap_err().name, "TAG");
+    }
+
     fn key_of(job: &Job, inputs: &[(String, String)]) -> Key {
         key(&Declared {
             job,
@@ -184,7 +253,9 @@ mod tests {
             isolation: Isolation::Container,
             platform: "linux-x86_64",
             inputs,
+            run: &PUSH,
         })
+        .unwrap()
     }
 
     fn lock() -> Vec<(String, String)> {
@@ -244,7 +315,9 @@ mod tests {
                     isolation: Isolation::Microvm,
                     platform: "linux-x86_64",
                     inputs: &inputs,
+                    run: &PUSH,
                 })
+                .unwrap()
             }),
         ];
         for (component, moved) in moves {
@@ -258,7 +331,9 @@ mod tests {
             isolation: Isolation::Container,
             platform: "linux-x86_64",
             inputs: &lock(),
-        });
+            run: &PUSH,
+        })
+        .unwrap();
         assert_ne!(base, other_image);
         let other_toolchain = key(&Declared {
             job: &job(),
@@ -267,7 +342,9 @@ mod tests {
             isolation: Isolation::Container,
             platform: "linux-x86_64",
             inputs: &lock(),
-        });
+            run: &PUSH,
+        })
+        .unwrap();
         assert_ne!(base, other_toolchain);
         let other_platform = key(&Declared {
             job: &job(),
@@ -276,7 +353,9 @@ mod tests {
             isolation: Isolation::Container,
             platform: "linux-aarch64",
             inputs: &lock(),
-        });
+            run: &PUSH,
+        })
+        .unwrap();
         assert_ne!(base, other_platform);
     }
 

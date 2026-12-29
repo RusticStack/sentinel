@@ -201,6 +201,11 @@ pub fn valid_pattern(pattern: &str) -> Result<(), &'static str> {
 pub fn pattern_matches(pattern: &str, value: &str) -> bool {
     let p: Vec<&str> = pattern.split('/').collect();
     let v: Vec<&str> = value.split('/').collect();
+    segments_match(&p, &v)
+}
+
+/// Linear like [`crate::glob::segment`], over whole segments.
+pub(crate) fn segments_match(p: &[&str], v: &[&str]) -> bool {
     let (mut pi, mut vi) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
     while vi < v.len() {

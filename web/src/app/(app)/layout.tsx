@@ -9,7 +9,6 @@ import { Host } from "@/components/shell/host";
 import { LiveStanding } from "@/components/shell/live";
 import { type Reader, Sidebar } from "@/components/shell/sidebar";
 import { type ShellParts, shellPath, TOPICS } from "@/components/shell/standing";
-import { accountName, chosenName } from "@/lib/account-name";
 import { placesFor } from "@/lib/nav";
 import { organizationHref } from "@/lib/places";
 import { readAggregate, required, session } from "@/server/controller";
@@ -31,8 +30,8 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
   const { me, tenants } = current.value;
   const settings: Route = chosen.one ? organizationHref(chosen.one) : "/organizations";
   const reader: Reader = {
-    name: accountName(me),
-    email: chosenName(me) ? me.email : null,
+    name: me.display_name,
+    email: me.email,
     github: me.super_admin,
     platform: me.super_admin,
     tenants,
@@ -48,7 +47,7 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
       <a href="#main" className="fixed top-2 left-2 z-50 -translate-y-20 rounded-md bg-primary px-3 py-2 font-medium text-primary-foreground focus:translate-y-0">
         Skip to content
       </a>
-      <LiveStanding first={readAggregate<ShellParts>(shellPath(TOPICS, reads)).then((answer) => (answer.ok ? answer.value : {}))} chosen={reads} at={Date.now()} position={me.changes ?? null}>
+      <LiveStanding reader={me.user} first={readAggregate<ShellParts>(shellPath(TOPICS, reads)).then((answer) => (answer.ok ? answer.value : {}))} chosen={reads} at={Date.now()} position={me.changes ?? null}>
         <aside aria-label="Sidebar" className="sidebar fixed inset-y-0 left-0 z-40 w-(--sidebar-width) max-md:hidden">
           {sidebar}
         </aside>

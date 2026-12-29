@@ -6,6 +6,7 @@ use crate::input::InputValue;
 
 use crate::{
     compile::CompiledPipeline,
+    expr::{Context, EvalError, Template},
     schema::{Job, Shell, Step},
 };
 
@@ -227,6 +228,9 @@ pub struct StepCommand {
     pub argv: Vec<String>,
     /// Worker SENTINEL_* variables come after these so a pipeline cannot spoof them.
     pub env: Vec<(String, String)>,
+    /// Variables the run decides. They are text from strangers, so they reach the command in a file it sources, never
+    /// in an argument or in what a runtime writes down.
+    pub values: Vec<(String, Template)>,
     pub secrets: Vec<String>,
     pub secret_files: Vec<crate::schema::SecretFile>,
     pub workdir: Option<String>,
@@ -246,11 +250,24 @@ fn shell_argv(shell: Shell) -> Vec<String> {
     }
 }
 
+/// The bytes one variable's rendered value may have.
+pub const MAX_VARIABLE_BYTES: usize = 4096;
+
+/// A variable whose value could not be told for this run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VariableError {
+    pub name: String,
+    pub error: EvalError,
+}
+
+impl fmt::Display for VariableError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "env.{}: {}", self.name, self.error)
+    }
+}
+
 /// The environment a command runs with: the job's variables, each replaced by the command's own of that name.
-pub(crate) fn merged_env(
-    job: &[(String, String)],
-    own: &[(String, String)],
-) -> Vec<(String, String)> {
+fn merged_env(job: &[(String, Template)], own: &[(String, Template)]) -> Vec<(String, Template)> {
     let mut env = job.to_vec();
     for (k, v) in own {
         match env.iter_mut().find(|(name, _)| name == k) {
@@ -261,12 +278,54 @@ pub(crate) fn merged_env(
     env
 }
 
+/// The variables of one step as its commands see them in this run; `None` is a variable that is not set.
+pub(crate) fn step_env(
+    job: &Job,
+    step: &Step,
+    ctx: &dyn Context,
+) -> Result<Vec<(String, Option<String>)>, VariableError> {
+    render_variables(&merged_env(&job.env, &step.env), ctx)
+}
+
+pub fn render_variables(
+    variables: &[(String, Template)],
+    ctx: &dyn Context,
+) -> Result<Vec<(String, Option<String>)>, VariableError> {
+    variables
+        .iter()
+        .map(
+            |(name, value)| match value.render_variable(ctx, MAX_VARIABLE_BYTES) {
+                Ok(value) => Ok((name.clone(), value)),
+                Err(error) => Err(VariableError {
+                    name: name.clone(),
+                    error,
+                }),
+            },
+        )
+        .collect()
+}
+
+type Variables<T> = Vec<(String, T)>;
+
+/// The variables whose text the pipeline states, and those whose value the run decides.
+fn split_env(env: Variables<Template>) -> (Variables<String>, Variables<Template>) {
+    let mut stated = Vec::with_capacity(env.len());
+    let mut values = Vec::new();
+    for (name, value) in env {
+        match value.literal() {
+            Some(text) => stated.push((name, text.to_owned())),
+            None => values.push((name, value)),
+        }
+    }
+    (stated, values)
+}
+
 impl StepCommand {
     /// The finalizer's command: the job's environment and workdir, no secrets, no output file.
     fn finalize(job: &Job, finalize: &crate::schema::Finalize) -> Self {
         let mut argv = shell_argv(finalize.shell);
         argv.push(finalize.run.clone());
-        let env = merged_env(&job.env, &finalize.env);
+        let (env, values) = split_env(merged_env(&job.env, &finalize.env));
         let workdir = match (&job.workdir, &finalize.workdir) {
             (None, None) => None,
             (Some(j), None) => Some(j.clone()),
@@ -276,6 +335,7 @@ impl StepCommand {
         Self {
             argv,
             env,
+            values,
             secrets: Vec::new(),
             secret_files: Vec::new(),
             workdir,
@@ -286,7 +346,7 @@ impl StepCommand {
     fn new(job: &Job, step: &Step) -> Self {
         let mut argv = shell_argv(step.shell);
         argv.push(step.run.clone());
-        let env = merged_env(&job.env, &step.env);
+        let (env, values) = split_env(merged_env(&job.env, &step.env));
         // Both workdirs are validated as normalised relative paths, so joining cannot escape.
         let workdir = match (&job.workdir, &step.workdir) {
             (None, None) => None,
@@ -297,6 +357,7 @@ impl StepCommand {
         Self {
             argv,
             env,
+            values,
             secrets: step.secrets.clone(),
             secret_files: step.secret_files.clone(),
             workdir,
@@ -481,6 +542,40 @@ jobs:
         assert_eq!(finalizer.timeout_secs, 30);
         assert!(finalizer.secrets.is_empty());
         assert!(decoded.finalize_command(0).is_none());
+    }
+
+    #[test]
+    fn a_variable_the_run_decides_is_kept_apart_and_replaced_by_name() {
+        let text = "schema: 1
+on: [push]
+jobs:
+  a:
+    image: busybox
+    env: {A: '${{ event.head_ref }}', B: job, C: '${{ event.tag }}'}
+    steps:
+      - {id: s, run: echo, env: {A: step, B: 'v-${{ event.sha }}'}}
+    finalize: {run: echo, env: {C: done}}
+";
+        let spec = RunSpec::new(
+            PinnedSource::new("r", SHA, None).unwrap(),
+            compile_str(text).unwrap(),
+        )
+        .unwrap();
+        let names = |list: &[(String, Template)]| {
+            list.iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+        };
+        let step = spec.step_command(0, 0).unwrap();
+        assert_eq!(step.env, [("A".to_owned(), "step".to_owned())]);
+        assert_eq!(
+            names(&step.values),
+            ["B=v-${{ event.sha }}", "C=${{ event.tag }}"]
+        );
+        let finalizer = spec.finalize_command(0).unwrap();
+        assert_eq!(finalizer.env.len(), 2);
+        assert_eq!(names(&finalizer.values), ["A=${{ event.head_ref }}"]);
+        assert_eq!(RunSpec::decode(&spec.encode().unwrap()).unwrap(), spec);
     }
 
     #[test]

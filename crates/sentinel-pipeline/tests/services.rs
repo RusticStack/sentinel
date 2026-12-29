@@ -92,6 +92,10 @@ fn a_service_the_job_could_not_reach_or_wait_for_is_refused() {
             "{db: {image: redis:7, ready: 'echo ${{ matrix.x }}'}}".into(),
             "matrix.x",
         ),
+        (
+            "{db: {image: redis:7, env: {A: '${{ event.sha }}'}}}".into(),
+            "services.db.env.A",
+        ),
     ] {
         let why = refused(&format!("    services: {body}\n"));
         assert!(why.contains(said), "{body}: {why}");

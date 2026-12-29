@@ -28,6 +28,13 @@ export interface Given {
   step: number;
 }
 
+/** What the reader has chosen before. Without a choice lines are wrapped on a phone. */
+export interface LogLook {
+  wrap: boolean | null;
+  times: boolean;
+  phone: boolean;
+}
+
 export interface StoreOptions {
   attempt: AttemptId;
   steps: LogStep[];

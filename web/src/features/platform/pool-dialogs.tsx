@@ -1,6 +1,6 @@
 "use client";
 import { type ComponentProps, useEffect, useState } from "react";
-import type { PlatformTenants, Pool } from "@/api/administration";
+import type { Hosts, PlatformTenants, Pool, Share } from "@/api/administration";
 import { get } from "@/api/browser";
 import { BusyButton } from "@/components/form/busy-button";
 import { Choices } from "@/components/form/choices";
@@ -11,8 +11,10 @@ import { type Problems, useForm } from "@/components/form/use-form";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { NativeSelect } from "@/components/ui/native-select";
 import { slugProblem } from "@/lib/fields";
+import { leftOf, PARTS, type Room, readShare, roomWords, shareWords, smallest, startOf } from "./shares";
 
 /** The names there are; null while they are read, and where there are too many for a list. */
 function useOrganizations(): string[] | null {
@@ -42,53 +44,186 @@ function OrganizationInput({ names, without = [], ...props }: { names: string[] 
 
 const UNKNOWN = "There is no active organization with this name.";
 
+/** What the workers of a pool have at least; null while it is read. */
+function useRoom(pool: Pool): Room | null {
+  const [room, setRoom] = useState<Room | null>(null);
+  useEffect(() => {
+    void get<Hosts>(`/api/v1/admin/workers?pool=${pool.id}`).then((found) => setRoom(smallest(found.ok ? found.value.workers : [], pool.id)));
+  }, [pool.id]);
+  return room;
+}
+
+/** Of every worker of the pool: how many cores, how much memory and disk. */
+function ShareFields({ start, problems }: { start: Room; problems: Problems }) {
+  return (
+    <div className="grid grid-cols-3 items-start gap-2">
+      {PARTS.map(({ key, label, after, unit }) => (
+        <Field key={key} label={label} error={problems[key]}>
+          {(wiring) => (
+            <InputGroup>
+              <InputGroupInput {...wiring} name={key} inputMode="decimal" autoComplete="off" defaultValue={startOf(start, key, unit)} />
+              {after}
+            </InputGroup>
+          )}
+        </Field>
+      ))}
+    </div>
+  );
+}
+
+const TOO_LARGE = "Together the shares would be larger than the smallest worker of the pool.";
+const NONE: Room = { cpu_millis: null, memory_bytes: null, disk_bytes: null };
+
+/** The share of one that may use the pool already. */
+function ShareForm({ pool, slug, room, onDone }: { pool: Pool; slug: string; room: Room; onDone: () => void }) {
+  const { busy, send } = useChange();
+  const now = pool.shares[slug];
+  const left = leftOf(room, pool.shares, slug);
+  const path = grantPath(pool, slug);
+  const { form, problems, setProblems } = useForm(async (values): Promise<Problems | void> => {
+    const { share, problems: wrong } = readShare(values, left, now);
+    if (!share) return wrong;
+    const result = await send("share", path, { method: "PUT", body: share }, `${slug} is sure of ${shareWords(share)} on every worker of ${pool.name}.`);
+    if (result.ok) return onDone();
+    return { form: result.error.message.includes("larger than") ? TOO_LARGE : why(result.error) };
+  });
+  async function none() {
+    const result = await send("none", path, { method: "PUT", body: {} }, `${slug} has no share of ${pool.name} any more, and may use all of it.`);
+    if (result.ok) onDone();
+    else setProblems({ form: why(result.error) });
+  }
+  return (
+    <form {...form} aria-label={`Share of ${slug}`} className="flex flex-col gap-3 pt-1 pr-2 pb-2">
+      <ShareFields start={now ?? left} problems={problems} />
+      <FormProblem>{problems.form}</FormProblem>
+      <div className="flex flex-wrap gap-2">
+        <BusyButton type="submit" size="sm" variant="primary" busy={busy === "share"}>
+          Save share
+        </BusyButton>
+        <Button size="sm" variant="ghost" onClick={onDone}>
+          Cancel
+        </Button>
+        {now && pool.grants.length === 1 ? (
+          <BusyButton size="sm" variant="ghost" className="ml-auto" busy={busy === "none"} onClick={none}>
+            Remove the share
+          </BusyButton>
+        ) : null}
+      </div>
+    </form>
+  );
+}
+
+const grantPath = (pool: Pool, slug: string) => `/api/v1/admin/pools/${pool.id}/grants/${encodeURIComponent(slug)}`;
+
 export function UsersDialog({ pool, onClose }: { pool: Pool; onClose: () => void }) {
   const { busy, send } = useChange();
   const names = useOrganizations();
+  const room = useRoom(pool);
   const [problem, setProblem] = useState<string | null>(null);
-  const pathOf = (slug: string) => `/api/v1/admin/pools/${pool.id}/grants/${encodeURIComponent(slug)}`;
+  const [editing, setEditing] = useState<string | null>(null);
+  // Here and not in a message beside the page: this dialog lies over those.
+  const [gone, setGone] = useState<{ slug: string; share: Share | undefined } | null>(null);
+  const shared = Object.keys(pool.shares).length > 0;
+  const left = leftOf(room ?? NONE, pool.shares);
   const { form, problems } = useForm(async (values, target): Promise<Problems | void> => {
     const slug = (values.slug ?? "").trim();
-    if (slugProblem(slug)) return { slug: slug ? "This is not the name of an organization." : "Choose an organization." };
-    const result = await send("grant", pathOf(slug), { method: "PUT" }, `${slug} may use ${pool.name}.`);
+    const unnamed = slugProblem(slug) ? (slug ? "This is not the name of an organization." : "Choose an organization.") : null;
+    const read = shared ? readShare(values, left) : null;
+    if (unnamed || read?.problems) return { slug: unnamed, ...read?.problems };
+    const share = read?.share;
+    const result = await send("grant", grantPath(pool, slug), { method: "PUT", body: share ?? {} }, `${slug} may use ${pool.name}.`);
     if (result.ok) return target.reset();
+    if (result.error.message.includes("larger than")) return { form: TOO_LARGE };
     return { slug: result.error.status === 404 ? UNKNOWN : why(result.error) };
   });
   async function withdraw(slug: string) {
     setProblem(null);
-    const result = await send(slug, pathOf(slug), { method: "DELETE" }, { text: `${slug} may no longer use ${pool.name}.`, undo: () => void send(slug, pathOf(slug), { method: "PUT" }, `${slug} may use ${pool.name} again.`) });
-    if (!result.ok) setProblem(why(result.error));
+    const share = pool.shares[slug];
+    const result = await send(slug, grantPath(pool, slug), { method: "DELETE" });
+    if (result.ok) setGone({ slug, share });
+    else setProblem(why(result.error));
   }
+  async function letBackIn({ slug, share }: NonNullable<typeof gone>) {
+    setProblem(null);
+    const result = await send("undo", grantPath(pool, slug), { method: "PUT", body: share ?? {} });
+    if (result.ok) setGone(null);
+    else setProblem(result.error.message.includes("larger than") ? TOO_LARGE : why(result.error));
+  }
+  const size = room ? roomWords(room) : "";
   return (
     <Dialog open onOpenChange={(open) => open || onClose()}>
-      <DialogContent>
+      <DialogContent className="max-w-xl">
         <DialogHeader>
           <DialogTitle>Who may use {pool.name}</DialogTitle>
-          <DialogDescription>Their jobs run side by side on its workers, each in its own sandbox.</DialogDescription>
+          <DialogDescription>
+            {shared
+              ? "Each has a share of every worker, and nobody else's jobs get into it. What one leaves unused stays idle."
+              : "Their jobs run side by side on its workers, each in its own sandbox. Whoever comes first gets the room."}
+          </DialogDescription>
         </DialogHeader>
         {pool.grants.length ? (
-          <ul aria-label={`Organizations that may use ${pool.name}`} className="max-h-60 divide-y overflow-y-auto rounded-md border">
+          <ul aria-label={`Organizations that may use ${pool.name}`} className="max-h-72 shrink-0 divide-y overflow-y-auto rounded-md border">
             {pool.grants.map((slug) => (
-              <li key={slug} className="flex items-center justify-between gap-3 py-1 pr-1 pl-3">
-                <span className="min-w-0 truncate">{slug}</span>
-                <BusyButton size="sm" variant="ghost" busy={busy === slug} onClick={() => withdraw(slug)}>
-                  Withdraw<span className="sr-only"> {pool.name} from {slug}</span>
-                </BusyButton>
+              <li key={slug} className="py-1 pr-1 pl-3">
+                <div className="flex flex-wrap items-center justify-between gap-x-3">
+                  <div className="min-w-0 flex-1 basis-48">
+                    <span className="block truncate">{slug}</span>
+                    {pool.shares[slug] ? <span className="block text-xs text-muted-foreground">{shareWords(pool.shares[slug])}</span> : null}
+                  </div>
+                  <div className="ml-auto flex">
+                    {editing !== slug && room && (shared || pool.grants.length === 1) ? (
+                      <Button size="sm" variant="ghost" onClick={() => setEditing(slug)}>
+                        {shared ? "Change share" : "Give it a share"}
+                        <span className="sr-only"> of {slug}</span>
+                      </Button>
+                    ) : null}
+                    <BusyButton size="sm" variant="ghost" busy={busy === slug} onClick={() => withdraw(slug)}>
+                      Withdraw<span className="sr-only"> {pool.name} from {slug}</span>
+                    </BusyButton>
+                  </div>
+                </div>
+                {editing === slug && room ? <ShareForm pool={pool} slug={slug} room={room} onDone={() => setEditing(null)} /> : null}
               </li>
             ))}
           </ul>
         ) : (
           <p className="text-warn">Nobody yet, so its workers get no jobs.</p>
         )}
-        <form {...form} aria-label={`Let an organization use ${pool.name}`} className="flex items-start gap-2">
-          <Field label="Let another one use it" error={problems.slug} className="min-w-0 flex-1">
-            {(wiring) => <OrganizationInput key={pool.grants.length} {...wiring} name="slug" names={names} without={pool.grants} />}
-          </Field>
-          <BusyButton type="submit" busy={busy === "grant"} className="mt-[1.625rem]">
-            Allow
-          </BusyButton>
+        <div role="status" className="empty:hidden">
+          {gone && !pool.grants.includes(gone.slug) ? (
+            <p className="flex items-center justify-between gap-3 rounded-md bg-muted py-1 pr-1 pl-3">
+              <span className="min-w-0 break-words">{gone.slug} may no longer use it.</span>
+              <BusyButton size="sm" variant="ghost" busy={busy === "undo"} onClick={() => letBackIn(gone)}>
+                Undo
+              </BusyButton>
+            </p>
+          ) : null}
+        </div>
+        {shared && size ? (
+          <p className="text-xs text-muted-foreground">
+            The smallest worker has {size}. {PARTS.some(({ key }) => left[key] === 0) ? "All of it is given away." : `Not given to anybody: ${roomWords(left)}.`}
+          </p>
+        ) : null}
+        <form {...form} aria-label={`Let an organization use ${pool.name}`} className="flex flex-col gap-3">
+          <div className="flex items-start gap-2">
+            <Field label="Let another one use it" error={problems.slug} className="min-w-0 flex-1">
+              {(wiring) => <OrganizationInput key={pool.grants.length} {...wiring} name="slug" names={names} without={pool.grants} />}
+            </Field>
+            <BusyButton type="submit" busy={busy === "grant"} className="mt-[1.625rem]">
+              Allow
+            </BusyButton>
+          </div>
+          {shared && room ? <ShareFields key={JSON.stringify(left)} start={left} problems={problems} /> : null}
+          <FormProblem>{problems.form}</FormProblem>
         </form>
-        <p className="text-xs text-muted-foreground">Withdrawing keeps new jobs of that organization away. If it may use no other pool, they wait. Jobs that run already go on.</p>
+        <div className="flex flex-col gap-1.5 text-xs text-muted-foreground">
+          {shared ? (
+            <p>An organization sees workers of the size of its share, and never that there is more. When its share is full, its next jobs wait for its own. A job larger than the share does not start, and is told that no worker is large enough.</p>
+          ) : pool.grants.length > 1 ? (
+            <p>A job can wait although its organization runs nothing here, which tells that others do. Shares prevent that: withdraw the pool from all but one, give that one a share, then let the others in again.</p>
+          ) : null}
+          <p>Withdrawing keeps new jobs of that organization away. If it may use no other pool, they wait. Jobs that run already go on.</p>
+        </div>
         <FormProblem>{problem}</FormProblem>
         <DialogFooter>
           <Button onClick={onClose}>Close</Button>

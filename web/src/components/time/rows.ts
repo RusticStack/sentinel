@@ -80,12 +80,19 @@ export function heldBy(job: Job, run: Run, pipeline: Pipeline | null): string[] 
   return [...new Set(held.map((name, i) => (groups.filter((group) => group === groups[i]).length >= MATRIX ? groups[i]! : name)))];
 }
 
+function skipped({ skip_reason }: Job, held: string[]): string {
+  if (skip_reason === "paths") return "Skipped, no file changed that it is about";
+  if (skip_reason === "condition") return "Skipped, its condition was false";
+  if (skip_reason === "canceled") return "Skipped, the run was canceled";
+  return held.length ? `Skipped, needed ${listed(held)}` : "Skipped";
+}
+
 /** Why a job has not begun, or never will. */
 export function noteOf(job: Job, bar: Bar, run: Run, pipeline: Pipeline | null): string | null {
   if (bar.start !== null) return null;
   const held = heldBy(job, run, pipeline);
   if (job.state === "blocked") return held.length ? `Waits for ${listed(held)}` : "Waits for other jobs";
-  if (job.state === "skipped") return held.length ? `Skipped, needed ${listed(held)}` : "Skipped";
+  if (job.state === "skipped") return skipped(job, held);
   if (job.state === "canceled") return "Canceled before it began";
   if (isOver(job.state)) return "From an earlier round";
   return null;
@@ -103,16 +110,19 @@ export const countOf = (jobs: Job[], filter: Filter) => jobs.filter(({ state }) 
 const inOrder = (a: { job: Job; bar: Bar }, b: { job: Job; bar: Bar }) =>
   Number(isFailure(b.job.state)) - Number(isFailure(a.job.state)) || (a.bar.start ?? Infinity) - (b.bar.start ?? Infinity) || 0;
 
-function togetherAs(jobs: Job[]): string {
+/** What several jobs of one name come to. */
+export function togetherAs(jobs: Job[]): string {
   const states = jobs.map(({ state }) => state);
   return states.find(isFailure) ?? states.find(isLive) ?? states.find((state) => !isOver(state)) ?? (states.includes("passed") ? "passed" : states[0]!);
 }
 
-/** The parts of the cells' names that differ: what all of them share is in none. */
+/** The parts of the cells' names that differ, first the one that tells most of them apart: a name may be cut at its end. */
 export function cellLabels(names: string[]): string[] {
   const cells = names.map((name) => cellOf(name).values!.split(", "));
-  const same = cells[0]!.map((part, i) => cells.every((cell) => cell.length === cells[0]!.length && cell[i] === part));
-  return cells.map((cell) => (same.every(Boolean) ? cell : cell.filter((_, i) => !same[i])).join(", "));
+  if (cells.some((cell) => cell.length !== cells[0]!.length)) return cells.map((cell) => cell.join(", "));
+  const axes = cells[0]!.map((_, i) => ({ i, values: new Set(cells.map((cell) => cell[i])).size })).sort((a, b) => b.values - a.values);
+  const telling = axes.filter(({ values }) => values > 1);
+  return cells.map((cell) => (telling.length ? telling : axes).map(({ i }) => cell[i]).join(", "));
 }
 
 export const PAGE = 8;

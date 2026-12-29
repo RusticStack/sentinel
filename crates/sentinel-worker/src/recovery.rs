@@ -173,7 +173,8 @@ pub fn recover(root: &Path, worker: WorkerId) -> Result<(Recovered, Vec<Leftover
 // A crash skips RAII cleanup, so secret scratch is removed before any work is accepted.
 fn reap_secret_directories(root: &Path) -> Result<()> {
     reap_secret_dir(&root.join(SECRET_DELIVERY_DIR))?;
-    reap_secret_dir(&crate::attempt::secret_root(root))
+    reap_secret_dir(&crate::attempt::secret_root(root))?;
+    reap_secret_dir(&crate::step_files::root(root))
 }
 
 fn reap_secret_dir(dir: &Path) -> Result<()> {
@@ -217,6 +218,10 @@ mod tests {
         fs::create_dir_all(staged.join("env")).unwrap();
         fs::write(staged.join("env/step-0.sh"), b"export T='v'\n").unwrap();
 
+        let step = crate::step_files::root(&root).join("live-attempt");
+        fs::create_dir_all(step.join("step")).unwrap();
+        fs::write(step.join("step/0.sh"), b"make\n").unwrap();
+
         // However many there are: a worker that once left many must still start.
         for n in 0..100 {
             fs::create_dir(root.join(SECRET_DELIVERY_DIR).join(format!("many-{n}"))).unwrap();
@@ -224,6 +229,7 @@ mod tests {
 
         reap_secret_directories(&root).unwrap();
         assert!(!staged.exists());
+        assert!(!step.exists());
         assert!(!attempt.exists());
         assert!(!root.join(SECRET_DELIVERY_DIR).join("orphan").exists());
         assert!(root.join(SECRET_DELIVERY_DIR).is_dir());

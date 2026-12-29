@@ -1,4 +1,4 @@
-# expect: jobs.build.finalize.run: `matrix.jdk` reaches a job's image, env, run, if and cache keys and a service's image and env; it cannot be used here
+# expect: jobs.build.finalize.run: `matrix.jdk` reaches a job's image, env, paths, run, if and cache keys and a service's image and env; it cannot be used here
 schema: 1
 on: [push]
 jobs:

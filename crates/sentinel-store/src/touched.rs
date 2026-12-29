@@ -116,6 +116,7 @@ const RULES: &[Rule] = &[
             "running_ms",
             "terminal_ms",
             "failure_class",
+            "skip",
             "usual_ms",
         ]),
         JOB_STATE,

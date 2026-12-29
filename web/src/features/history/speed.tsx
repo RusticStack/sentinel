@@ -1,4 +1,5 @@
 import Form from "next/form";
+import type { Route } from "next";
 import type { ReactNode } from "react";
 import type { RunSummary } from "@/api/types";
 import type { Durations, JobDurations, Sample } from "@/api/work";
@@ -36,16 +37,18 @@ interface Asked {
   job: string;
   /** Null for the one that most runs are of. */
   pipeline: string | null;
+  /** The page of the repository that this is a part of. */
+  inside?: Route;
 }
 
 /** Is this repository getting slower, and which job is it? */
-export async function Speed({ where, runs, job, pipeline }: Asked) {
+export async function Speed({ where, runs, job, pipeline, inside }: Asked) {
   const { repo } = where;
   const answer = await runsOf(where, runs);
   if (!answer.ok) {
     return (
       <>
-        <PageHead title="The runs could not be read" />
+        <PageHead title="The runs could not be read" part={Boolean(inside)} />
         <Problem fault={answer.error} what={`the runs of ${repo}`} />
       </>
     );
@@ -60,7 +63,7 @@ export async function Speed({ where, runs, job, pipeline }: Asked) {
   const turn = turned && (job ? turned : { ...turned, at: causeOf(turned, jobs, all).at });
   const query = { repo, runs, pipeline: pipelines.length > 1 ? (chosen ?? "") : undefined };
   const filters = (
-    <Filters action="/history" repo={repo}>
+    <Filters action={inside ?? "/history"} repo={repo} fixed={Boolean(inside)} label={inside && "Which runs"}>
       <WindowSelect name="runs" label="How many runs" value={runs} options={WINDOWS} of="run" />
       {pipelines.length > 1 ? (
         <NativeSelect key={chosen} name="pipeline" aria-label="Pipeline" defaultValue={chosen ?? ""}>
@@ -78,6 +81,7 @@ export async function Speed({ where, runs, job, pipeline }: Asked) {
   return (
     <>
       <PageHead
+        part={Boolean(inside)}
         title={speedSentence(job ? `${job} of ${repo}` : repo, points, turn)}
         facts={
           <>

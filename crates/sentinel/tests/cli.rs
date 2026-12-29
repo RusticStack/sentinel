@@ -799,8 +799,9 @@ mod linux {
             }
         }
 
+        /// The first start writes and syncs many files, one after the other, so a busy disk may take long over it.
         fn event(&mut self, event: &str) -> serde_json::Value {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 if let Some(found) = self
                     .seen

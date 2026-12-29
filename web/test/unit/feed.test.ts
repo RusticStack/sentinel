@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Loaded } from "../../src/api/loaded.ts";
 import type { RunSummary } from "../../src/api/types.ts";
-import { byDay, endOfPath, noteOf } from "../../src/features/feed/describe.ts";
+import { noteOf } from "../../src/features/feed/describe.ts";
 import { isMatch, parseRunsFilter, searchOf } from "../../src/features/feed/query.ts";
 import { readRuns } from "../../src/features/feed/read.ts";
 
 const row = (extra: Partial<RunSummary> = {}): RunSummary => ({
-  ...{ id: "run_1", repository: { tenant: "acme", name: "app" }, sha: "013c6ef7777777777777", ref: "refs/heads/main", head_ref: null, pr: null, subject: "Retry deliveries", author: "Priya Raman" },
+  ...{ id: "run_1", number: 1, repository: { tenant: "acme", name: "app" }, sha: "013c6ef7777777777777", ref: "refs/heads/main", head_ref: null, pr: null, subject: "Retry deliveries", author: "Priya Raman" },
   ...{ created_ms: 1000, queued_ms: 1000, started_ms: 1000, finished_ms: 61_000, usual_ms: null, state: "passed", trigger: "push", pipeline: null, jobs: [], failure: null },
   ...extra,
 });
@@ -24,7 +24,7 @@ function asked(...answers: { runs: RunSummary[]; next?: string | null }[]) {
 }
 
 test("the filter of the address keeps only what makes sense", () => {
-  assert.deepEqual(JSON.parse(JSON.stringify(parseRunsFilter({ repository: "acme/app", state: "failed", q: " #12 ", mine: "1", run: "run_1" }))), { repository: "acme/app", state: "failed", q: "#12", mine: true, run: "run_1" });
+  assert.deepEqual(JSON.parse(JSON.stringify(parseRunsFilter({ repository: "acme/app", state: "failed", q: " #12 ", mine: "1", event: "merge_group", branch: "release/2" }))), { repository: "acme/app", state: "failed", branch: "release/2", event: "merge_group", q: "#12", mine: true });
   assert.deepEqual(JSON.parse(JSON.stringify(parseRunsFilter({ repository: "../../etc", state: "green", after: "../../me", q: "  ", run: "x", mine: "yes" }))), { mine: false });
   assert.equal(parseRunsFilter({ repository: ["a/b", "c/d"] }).repository, undefined);
 });
@@ -72,16 +72,12 @@ test("a run says why it did not pass, and nothing it does not know", () => {
   assert.equal(noteOf(row({ state: "pending" }), "image: no worker is large enough"), "image: no worker is large enough");
 });
 
-test("runs stand under their day on the reader's clock", () => {
-  const noon = Date.UTC(2026, 11, 27, 12);
-  const at = (hours: number, extra: Partial<RunSummary> = {}) => row({ id: `run_${hours}`, created_ms: noon - hours * 3_600_000, ...extra });
-  const labels = (zone: number) => byDay([at(0, { state: "active" }), at(1), at(13), at(40)], noon, zone).map(({ label, runs }) => `${label} ${runs.length}`);
-  assert.deepEqual(labels(0), ["Now 1", "Earlier today 1", "Yesterday 1", "Friday, 25 December 1"]);
-  // Two hours east of Greenwich the run of 23:00 was today's.
-  assert.deepEqual(labels(-120), ["Now 1", "Earlier today 2", "Friday, 25 December 1"]);
-});
-
-test("a path keeps its end", () => {
-  assert.equal(endOfPath("src/app.ts", 34), "src/app.ts");
-  assert.equal(endOfPath("packages/checkout/src/server/handlers/notification.handler.test.ts", 40), "…/handlers/notification.handler.test.ts");
+test("every filter is asked of the controller, and only a number or a commit is looked through here", async () => {
+  const { read, paths } = asked({ runs: [] }, { runs: [row({ id: "run_a" }), row({ id: "run_b", author: "Sam Ito" })] });
+  await readRuns(read, { branch: "main", event: "push", author: "Priya Raman" }, "acme");
+  const query = new URL(paths[0]!, "http://x").searchParams;
+  assert.deepEqual(["branch", "event", "author", "tenant"].map((name) => query.get(name)), ["main", "push", "Priya Raman", "acme"]);
+  const page = await readRuns(read, { repository: "acme/app", q: "#7", author: "Priya Raman", branch: "main" }, null);
+  assert.ok(page.ok);
+  assert.deepEqual(page.value.runs.map(({ id }) => id), ["run_a"]);
 });

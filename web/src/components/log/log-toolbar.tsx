@@ -1,7 +1,7 @@
 import type { KeyboardEvent, ReactNode } from "react";
 import { useRef } from "react";
 import { Button, buttonVariants } from "@/components/ui/button";
-import { ChevronDownIcon, ChevronUpIcon, ClockIcon, DownloadIcon, EllipsisIcon, SearchIcon, WrapTextIcon, XIcon } from "@/components/ui/icons";
+import { ChevronDownIcon, ChevronUpIcon, ClockIcon, DownloadIcon, EllipsisIcon, FileTextIcon, SearchIcon, WrapTextIcon, XIcon } from "@/components/ui/icons";
 import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { MenuButton, type MenuEntry } from "@/components/ui/menu-button";
 import { summary, type useSearch } from "@/features/logs/use-search";
@@ -19,8 +19,9 @@ export interface LogToolbarProps {
   onFollow: (on: boolean) => void;
   /** Null: there is no error to go to. */
   onError: (() => void) | null;
-  download: string | null;
-  /** The menus that stand for the rail where there is no room for it. */
+  /** The whole log, as a file and to read. */
+  text: { file: string; raw: string } | null;
+  /** Places in the log to go to. */
   menus: { label: string; items: MenuEntry[] }[];
   /** Goes back to the lines. */
   onLeave: () => void;
@@ -28,7 +29,7 @@ export interface LogToolbarProps {
 
 const TOGGLE = "aria-pressed:bg-accent aria-pressed:text-foreground";
 
-export function LogToolbar({ search, wrap, onWrap, times, onTimes, following, onFollow, onError, download, menus, onLeave }: LogToolbarProps) {
+export function LogToolbar({ search, wrap, onWrap, times, onTimes, following, onFollow, onError, text, menus, onLeave }: LogToolbarProps) {
   const input = useRef<HTMLInputElement>(null);
   useShortcut("/", "Search this log", () => {
     input.current?.focus();
@@ -53,7 +54,12 @@ export function LogToolbar({ search, wrap, onWrap, times, onTimes, following, on
   const more: MenuEntry[] = [
     { label: wrap ? "Do not wrap lines" : "Wrap long lines", icon: <WrapTextIcon />, onSelect: () => onWrap(!wrap) },
     { label: times ? "Hide times" : "Show times", icon: <ClockIcon />, onSelect: () => onTimes(!times) },
-    ...(download ? [{ label: "Download the log", icon: <DownloadIcon />, onSelect: () => location.assign(download) }] : []),
+    ...(text
+      ? [
+          { label: "Download the log", icon: <DownloadIcon />, onSelect: () => location.assign(text.file) },
+          { label: "Open as plain text", icon: <FileTextIcon />, onSelect: () => void open(text.raw, "_blank", "noopener") },
+        ]
+      : []),
   ];
   return (
     <div role="toolbar" aria-label="Log" className="flex shrink-0 flex-wrap items-center gap-2 border-b px-(--gutter) py-2">
@@ -82,9 +88,9 @@ export function LogToolbar({ search, wrap, onWrap, times, onTimes, following, on
           Search further
         </Button>
       ) : null}
-      <div className="ml-auto flex items-center gap-1 max-md:order-last max-md:ml-0 max-md:flex-1 max-md:flex-wrap">
+      <div className="ml-auto flex items-center gap-1 max-md:order-last max-md:ml-0 max-md:basis-full max-md:flex-wrap">
         {menus.map(({ label, items }) => (
-          <MenuButton key={label} items={items} align="start" menuLabel={label} menuClassName="max-w-80" className={cn(buttonVariants({ variant: "ghost", size: "sm" }), "xl:hidden max-md:first:-ml-2.5")}>
+          <MenuButton key={label} items={items} align="start" menuLabel={label} menuClassName="max-w-80" className={cn(buttonVariants({ variant: "ghost", size: "sm" }), "max-md:first:-ml-2.5")}>
             {label}
             <ChevronDownIcon className="size-3.5 text-faint" />
           </MenuButton>
@@ -95,10 +101,15 @@ export function LogToolbar({ search, wrap, onWrap, times, onTimes, following, on
         <Toggle on={times} label="Show times" keyName="T" onChange={onTimes}>
           <ClockIcon className="size-4" />
         </Toggle>
-        {download ? (
-          <a href={download} download aria-label="Download the log" title="Download the log" className={cn(buttonVariants({ variant: "ghost", size: "icon-sm" }), "max-md:hidden")}>
-            <DownloadIcon className="size-4" />
-          </a>
+        {text ? (
+          <>
+            <a href={text.file} download aria-label="Download the log" title="Download the log" className={cn(buttonVariants({ variant: "ghost", size: "icon-sm" }), "max-md:hidden")}>
+              <DownloadIcon className="size-4" />
+            </a>
+            <a href={text.raw} target="_blank" rel="noopener" aria-label="Open as plain text" title="Open as plain text" className={cn(buttonVariants({ variant: "ghost", size: "icon-sm" }), "max-md:hidden")}>
+              <FileTextIcon className="size-4" />
+            </a>
+          </>
         ) : null}
         {following === null ? null : (
           <Button variant="ghost" size="sm" aria-pressed={following} title="F" className={cn(TOGGLE, "max-md:ml-auto")} onClick={() => onFollow(!following)}>
@@ -107,7 +118,7 @@ export function LogToolbar({ search, wrap, onWrap, times, onTimes, following, on
           </Button>
         )}
         {onError ? (
-          <Button variant="primary" size="sm" title="E" onClick={onError} className="ml-1 max-md:ml-auto">
+          <Button size="sm" title="E" onClick={onError} className="ml-1 max-md:ml-auto">
             Jump to the error
           </Button>
         ) : null}

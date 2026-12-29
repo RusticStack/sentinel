@@ -22,15 +22,15 @@ import { Fact, Section } from "./section";
 const LIST = "px-(--gutter) pb-3";
 const RECENT = 5;
 
-/** Everything about a run that is not why and when: the change, its caches, what it stored, and its neighbours. */
+/** What the summary says below the timeline: the change, its caches, what it stored, and its neighbours. */
 export function Rail({ run, details, failed, finished, onRetry, onOpen }: { run: Run; details: RunDetails | null; /** None of the details could be read. */ failed: Fault | null; finished: boolean; onRetry: () => void; onOpen: (artifact: Artifact) => void }) {
   const branch = branchOf(run);
   const trigger = triggerOf(run);
   const caches = details ? cacheLines(details.caches.flatMap(({ part }) => (part.ok ? [part.value] : []))) : [];
   const unread = details?.caches.find(({ part }) => !part.ok);
   return (
-    <aside aria-label="About this run" className="grid min-w-0 content-start gap-px max-xl:border-t max-xl:bg-border md:max-xl:grid-cols-2 xl:block xl:border-l xl:[&>section+section]:border-t [&>section]:bg-background md:max-xl:[&>section:last-child:nth-child(even)]:col-span-2">
-      <Section id="change" title="Change" className="max-xl:hidden">
+    <aside aria-label="About this run" className="grid min-w-0 gap-px border-y bg-border md:grid-cols-2 [&>section]:bg-background md:[&>section:last-child:nth-child(odd)]:col-span-2">
+      <Section id="change" title="Change">
         <dl className={LIST}>
           {run.author ? <Fact label="Author">{run.author}</Fact> : null}
           {branch ? (

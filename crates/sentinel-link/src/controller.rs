@@ -1087,7 +1087,10 @@ impl Inner {
             self.peer(worker)
                 .is_some_and(|live| Arc::ptr_eq(&live, &peer))
         };
-        let _ = bulk.serve(&**self, &alive);
+        // A session that ended before this connection was in its peer could not close it.
+        if alive() {
+            let _ = bulk.serve(&**self, &alive);
+        }
         sender.close();
         self.stats.sessions_ended.fetch_add(1, Ordering::Relaxed);
     }
@@ -3588,13 +3591,7 @@ fn resolve_spec(
             job: c.job,
             job_name: c.job_name,
             sha: c.sha,
-            event: session::EventContext {
-                name: c.event.name,
-                ref_name: c.event.ref_name,
-                base_ref: c.event.base_ref,
-                pr_number: c.event.pr_number,
-                key: c.event.key,
-            },
+            event: c.event,
             cancelled: c.cancelled,
             needs: c.needs,
             tenant: c.tenant,

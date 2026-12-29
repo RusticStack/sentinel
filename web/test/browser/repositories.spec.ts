@@ -1,42 +1,49 @@
 import { expect, test } from "./base.ts";
 
-const at = (rest = "") => `/organizations/acme/repositories${rest}`;
+const LIST = "/organizations/acme/repositories";
+/** Whoever knows only its name is led to the page with its id. */
+const settings = (name: string) => `/repositories?open=acme/${name}&tab=settings`;
 const ADD = "/organizations/acme/add-repositories";
 const table = "table";
 
-test("somebody who administers nothing reads a repository and changes nothing", async ({ page }) => {
-  await page.goto(at("/app"));
+test("a repository begins with the state of its default branch and its runs", async ({ page }) => {
+  await page.goto("/repositories?open=acme/app");
+  await expect(page).toHaveURL("/repositories/repo_app");
   await expect(page.getByRole("heading", { name: "app", level: 1 })).toBeVisible();
-  await expect(page.getByRole("row", { name: /Give the tests ten minutes/ })).toContainText("line 7: jobs.test: unknown key");
-  for (const name of ["Change", "Remove", "Set access"]) await expect(page.getByRole("button", { name, exact: true })).toHaveCount(0);
+  await expect(page.locator("main").getByText(/^main (Running|Passed|Failed)$/)).toBeVisible();
+  const rows = page.locator("main li[data-run]");
+  await expect(rows.first()).toContainText(/^.*#\d+/);
+  // Which repository, the page has said already.
+  await expect(page.getByRole("button", { name: /^Repository/ })).toHaveCount(0);
+  await page.getByRole("link", { name: "Insights" }).click();
+  await expect(page.getByRole("img", { name: /of the last \d+ runs failed/ })).toBeVisible();
+  await expect(page.getByText(/^Usually /).first()).toBeVisible();
+});
+
+test("only who may change a repository is offered its settings", async ({ page }) => {
+  await page.goto("/repositories?open=acme/app");
+  const pages = page.getByRole("navigation", { name: "Pages of app" });
+  await expect(pages.getByRole("link")).toHaveText(["Runs", "Insights"]);
+  await page.goto(settings("app"));
+  await expect(page.getByRole("heading", { name: "There is no such page, or you may not see it" })).toBeVisible();
   expect((await page.goto(ADD))?.status()).toBe(404);
-});
-
-test("a repository says first whether its default branch is well", async ({ page }) => {
-  await page.goto(at("/app"));
-  const health = page.getByRole("region", { name: "How main does" });
-  await expect(health.getByText("Running")).toBeVisible();
-  await expect(health.getByText(/^Before it: Passed/)).toBeVisible();
-  await expect(health.getByRole("img", { name: /of the last \d+ runs failed/ })).toBeVisible();
-  await expect(health.getByText(/^usually /)).toBeVisible();
-  expect((await health.boundingBox())!.y).toBeLessThan((await page.getByRole("heading", { name: "Pushes and pull requests" }).boundingBox())!.y);
-});
-
-test("what GitHub refused leads to why", async ({ page }) => {
-  await page.goto(at());
-  await expect(page.getByRole("row", { name: /storefront-web/ }).getByText(/^3 results and 1 event waiting for 9 min/)).toBeVisible();
-  await page.getByRole("link", { name: "1 result refused in 24 hours" }).click();
-  await expect(page).toHaveURL(/storefront-web#refused$/);
-  await expect(page.locator("#refused")).toContainText(/GitHub refused a result 2 h ago, sentinel \/ test: Resource not accessible by integration\./);
-  await expect(page.getByRole("list", { name: "Refused results" })).toHaveCount(0);
-  await expect(page.getByRole("link", { name: "sentinel / test" })).toHaveAttribute("href", /^\/runs\/run_/);
 });
 
 test.describe("as an administrator", () => {
   test.beforeEach(({ fake }) => fake("office", { admin: true }));
 
+  test("what GitHub refused leads to why", async ({ page }) => {
+    await page.goto(LIST);
+    await expect(page.getByRole("row", { name: /storefront-web/ }).getByText(/^3 results and 1 event waiting for 9 min/)).toBeVisible();
+    await page.getByRole("link", { name: "1 result refused in 24 hours" }).click();
+    await expect(page).toHaveURL(/settings#refused$/);
+    await expect(page.locator("#refused")).toContainText(/GitHub refused a result 2 h ago, sentinel \/ test: Resource not accessible by integration\./);
+    await expect(page.getByRole("list", { name: "Refused results" })).toHaveCount(0);
+    await expect(page.getByRole("link", { name: "sentinel / test" })).toHaveAttribute("href", /^\/runs\/run_/);
+  });
+
   test("repositories from GitHub are chosen and added", async ({ page, fake }) => {
-    await page.goto(at());
+    await page.goto(LIST);
     await page.getByRole("link", { name: "Add repositories" }).click();
     await page.getByRole("checkbox", { name: /^docs/ }).check();
     await page.getByRole("checkbox", { name: /^widget/ }).check();
@@ -69,7 +76,7 @@ test.describe("as an administrator", () => {
     const { office } = await import("../fake/office.ts");
     const { user } = office().members.acme!.find(({ display_name }) => display_name === "Rui Tavares")!;
     await fake("office", { set: { given: { app: [{ user, access: ["read", "run", "secrets"] }] } } });
-    await page.goto(at("/app"));
+    await page.goto(settings("app"));
     await expect(page.getByRole("table", { name: "Who was given access to app" }).getByRole("row", { name: /Rui Tavares/ })).toContainText("Read and run, set its secrets");
     await page.getByRole("button", { name: "Set access" }).click();
     const dialog = page.getByRole("dialog", { name: "Set access to app" });
@@ -83,7 +90,7 @@ test.describe("as an administrator", () => {
     const all = sources(Date.now());
     const infrastructure = { ...all.pipelines.infrastructure!, network: false, pull_request: { allowed: false, missing: ["contents: write"] } };
     await fake("office", { admin: true, set: { sources: { ...all, pipelines: { infrastructure } } } });
-    await page.goto(at("/infrastructure"));
+    await page.goto(settings("infrastructure"));
     await expect(page.getByRole("button", { name: "Open a pull request" })).toHaveCount(0);
     await expect(page.getByRole("link", { name: "Commit it on GitHub" })).toHaveAttribute("href", /new\/main\?filename=\.sentinel\.yml&value=schema%3A%201/);
     await expect(page.locator("#main").getByText("No worker allows its jobs the network yet, so this would wait.")).toBeVisible();
@@ -146,7 +153,7 @@ test.describe("as an administrator", () => {
   });
 
   test("the source is changed under the version that was read", async ({ page, fake }) => {
-    await page.goto(at("/app"));
+    await page.goto(settings("app"));
     await page.getByRole("button", { name: "Change", exact: true }).click();
     const dialog = page.getByRole("dialog");
     await dialog.getByLabel("May build").fill("main, release/*, tags/v*");
@@ -157,7 +164,7 @@ test.describe("as an administrator", () => {
   });
 
   test("one that cannot be read says so, and a removed one stays readable", async ({ page }) => {
-    await page.goto(at("/storefront-web"));
+    await page.goto(settings("storefront-web"));
     await expect(page.getByText("The last 3 tries failed: the server did not accept the deploy key.")).toBeVisible();
     await page.getByRole("button", { name: "Remove", exact: true }).click();
     await expect(page.getByRole("alertdialog")).toContainText("Its runs, secrets and settings stay.");

@@ -707,6 +707,7 @@ pub fn dispatch(
             spec,
             images,
             provenance,
+            left_out: &[],
         }],
         now,
     )

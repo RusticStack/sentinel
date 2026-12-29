@@ -37,6 +37,8 @@ type amount struct {
 
 type workers struct {
 	Pools []struct {
+		// Another of the reader's organizations has a share of the pool too, and each answer has its own alone.
+		Share   bool     `json:"share"`
 		Workers []worker `json:"workers"`
 	} `json:"pools"`
 }
@@ -61,7 +63,11 @@ func capacityOf(answers []ofOrganization[workers]) Part[capacity] {
 			for _, one := range pool.Workers {
 				if known, again := seen[one.ID]; again {
 					one.Held.CPUMillis += known.Held.CPUMillis
-					one.Capacity.CPUMillis = max(one.Capacity.CPUMillis, known.Capacity.CPUMillis)
+					if pool.Share {
+						one.Capacity.CPUMillis += known.Capacity.CPUMillis
+					} else {
+						one.Capacity.CPUMillis = max(one.Capacity.CPUMillis, known.Capacity.CPUMillis)
+					}
 				}
 				seen[one.ID] = one
 			}

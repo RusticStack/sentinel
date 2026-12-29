@@ -14,7 +14,7 @@ import { ChevronRightIcon } from "@/components/ui/icons";
 import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Textarea } from "@/components/ui/textarea";
-import { repositoryHref } from "@/lib/places";
+import { namedRepositoryHref } from "@/lib/routes";
 import type { IssuedToken } from "./hook-token";
 import { everyRefOr, INTERVALS, pathProblem, REFS_PROBLEM, refsOf, remoteOf } from "./source-words";
 
@@ -82,7 +82,7 @@ export function GitRepository({ slug, platform }: { slug: string; platform: bool
       if (token.ok) return setIssued({ name: called, token: token.value });
       toast("failed", `The hook has no token yet. ${why(token.error)}`);
     }
-    router.push(repositoryHref(slug, called));
+    router.push(namedRepositoryHref(slug, called, "settings"));
   }
 
   async function allow() {
@@ -100,7 +100,7 @@ export function GitRepository({ slug, platform }: { slug: string; platform: bool
   if (issued)
     return (
       <Suspense>
-        <HookToken of={issued.token} name={issued.name} onDone={() => router.push(repositoryHref(slug, issued.name))} />
+        <HookToken of={issued.token} name={issued.name} onDone={() => router.push(namedRepositoryHref(slug, issued.name, "settings"))} />
       </Suspense>
     );
   const text = { autoComplete: "off", autoCapitalize: "none", spellCheck: false } as const;
@@ -115,7 +115,7 @@ export function GitRepository({ slug, platform }: { slug: string; platform: bool
       {ssh ? (
         <>
           <FormRow label="Deploy key" hint="The private half, without a passphrase. Reading is all it has to allow. It is sealed, and nobody can read it back." error={problems.private_key}>
-            {(wiring) => <Textarea {...wiring} {...text} name="private_key" rows={4} placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" className="max-w-120 font-mono text-xs!" />}
+            {(wiring) => <Textarea {...wiring} {...text} name="private_key" rows={4} className="max-w-120 font-mono text-xs!" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" />}
           </FormRow>
           <FormRow label="Host key" hint="Sentinel talks only to the server that has it. Compare it with what the server's operator says." error={problems.trust}>
             {(wiring) => (

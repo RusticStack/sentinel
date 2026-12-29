@@ -6,15 +6,16 @@ type Page = import("@playwright/test").Page;
 /** The keys are listened to once the page's script runs. */
 const listening = (page: Page) => page.waitForFunction(() => Object.keys(document.querySelector('[aria-keyshortcuts="["]') ?? {}).some((key) => key.startsWith("__react")));
 
-test("the sidebar says what runs, what is stuck and how the repositories do", async ({ page }) => {
+test("the sidebar leads to the runs of a repository, and counts only what somebody has to do", async ({ page }) => {
   await page.goto("/runs");
   const bar = page.getByRole("complementary", { name: "Sidebar" });
-  await expect(bar.getByRole("link", { name: /^Runs \d+ running$/ })).toHaveAttribute("aria-current", "page");
+  await expect(bar.getByRole("link", { name: "Runs", exact: true })).toHaveAttribute("aria-current", "page");
   await expect(bar.getByRole("link", { name: /^Queue \d+ that will not start by themselves$/ })).toBeVisible();
   await expect(bar.getByRole("list", { name: "Repositories" }).getByRole("link", { name: /storefront-web/ })).toBeVisible();
   await bar.getByRole("link", { name: /storefront-web/ }).click();
-  await expect(page).toHaveURL("/runs?repository=acme%2Fstorefront-web");
-  await expect(page.getByRole("heading", { level: 1 })).toHaveText("acme/storefront-web");
+  await expect(page).toHaveURL("/repositories/repo_web");
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("storefront-web");
+  await expect(bar.getByRole("link", { name: /storefront-web/ })).toHaveAttribute("aria-current", "page");
 });
 
 test("the frame stands although the sidebar's reads fail", async ({ page, fake }) => {
@@ -22,8 +23,7 @@ test("the frame stands although the sidebar's reads fail", async ({ page, fake }
   await fake("break", { match: "/api/v1/workers", times: 99 });
   await page.goto("/runs");
   await expect(page.locator("main li[data-run]").first()).toBeVisible();
-  await expect(page.getByText("Cores you use")).toHaveCount(0);
-  await expect(page.getByRole("list", { name: "Repositories" })).toHaveCount(0);
+  await expect(page.getByRole("list", { name: "Repositories" }).getByRole("link")).toHaveText(["All repositories"]);
 });
 
 test("the browser takes over what the server sent instead of drawing it again", async ({ page }) => {
@@ -58,6 +58,8 @@ test("the sidebar folds, and stays so from the first byte", async ({ page }) => 
   await page.goto("/runs");
   await listening(page);
   const bar = page.getByRole("complementary", { name: "Sidebar" });
+  // They come after the frame, and what is below them then moves.
+  await expect(bar.getByRole("link", { name: /storefront-web/ })).toBeVisible();
   await page.keyboard.press("[");
   await expect.poll(async () => (await bar.boundingBox())!.width).toBe(48);
   expect(await (await page.request.get("/runs")).text()).toContain('data-sidebar="collapsed"');
@@ -103,14 +105,11 @@ test("a browser starts with one organization, and names the others only in the o
   await expect(bar.getByRole("button", { name: "All organizations, choose one" })).toBeVisible();
 });
 
-test("the cores in use are the reader's own, except for a platform administrator", async ({ page, fake }) => {
+test("the cores in use on the overview are the reader's own, except for a platform administrator", async ({ page, fake }) => {
   await page.goto("/");
-  const bar = page.getByRole("complementary", { name: "Sidebar" });
-  await expect(bar.getByText("Cores you use")).toBeVisible();
   await expect(page.getByRole("region", { name: "Workers" })).toContainText(/Your jobs use \d+ of \d+ cores/);
   await fake("office", { admin: true, platform: true });
   await page.reload();
-  await expect(bar.getByText("Cores busy")).toBeVisible();
   await expect(page.getByRole("region", { name: "Workers" })).toContainText(/\d+ of \d+ cores are busy/);
 });
 
@@ -130,7 +129,7 @@ test("Ctrl K jumps to runs, places and what the controller finds", async ({ page
   await expect(palette.getByText("Nothing matches “no such thing”. Try a branch, a #pull request or a commit.")).toBeVisible();
   await field.fill("storefront");
   await palette.getByRole("group", { name: "Repositories" }).getByRole("option").click();
-  await expect(page).toHaveURL("/runs?repository=acme%2Fstorefront-web");
+  await expect(page).toHaveURL("/repositories/repo_web");
   await expect(palette).toBeHidden();
 
   await fake("me", { super_admin: false });
@@ -217,7 +216,7 @@ test("a menu opens from the keyboard, gives focus back, and closes on a second p
 
 test("what lies over the page passes the accessibility rules", async ({ page }) => {
   test.setTimeout(60_000);
-  await page.goto(`/runs?run=${FAILED}`);
+  await page.goto("/runs");
   await listening(page);
   const check = async (name: string, inside: string) => {
     // Colours are read as they are painted, so not while it fades in.
@@ -238,7 +237,7 @@ test("what lies over the page passes the accessibility rules", async ({ page }) 
     await expect(page.getByRole("menu")).toBeVisible();
     await check(name, '[role="menu"]');
   }
-  await page.getByRole("button", { name: "All repositories", exact: true }).click();
+  await page.getByRole("button", { name: "Repository", exact: true }).click();
   await expect(page.getByRole("option").first()).toBeVisible();
   await check("repositories", '[role="dialog"]');
 });
