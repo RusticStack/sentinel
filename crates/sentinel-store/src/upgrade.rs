@@ -275,6 +275,9 @@ pub fn preflight(data_dir: &Path) -> Result<Preflight> {
 }
 
 #[cfg(test)]
+mod filled;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::assert_matches;
