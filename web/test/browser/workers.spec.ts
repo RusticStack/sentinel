@@ -192,6 +192,24 @@ test.describe("as a platform administrator", () => {
     await expect(page.getByRole("region", { name: "Network for jobs" })).toContainText("sudo sentinel-worker job-network egress --with-packages");
   });
 
+  test("on a phone an option of a command stays whole", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`/workers/${REMOTE_WORKER}`);
+    const lines = await page.getByRole("region", { name: "Network for jobs" }).locator("code").first().evaluate((code) => {
+      const option = "--with-packages";
+      const texts = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+      for (let node = texts.nextNode(); node; node = texts.nextNode()) {
+        const at = node.textContent!.indexOf(option);
+        if (at < 0) continue;
+        const range = document.createRange();
+        range.setStart(node, at);
+        range.setEnd(node, at + option.length);
+        return new Set([...range.getClientRects()].map(({ top }) => top)).size;
+      }
+    });
+    expect(lines).toBe(1);
+  });
+
   test("a machine is added with one command and followed to its first job", async ({ page, fake }) => {
     await fake("office", { proven: false });
     await page.goto("/workers");
