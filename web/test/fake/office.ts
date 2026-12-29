@@ -805,7 +805,7 @@ const DEFAULTS: PlatformSettings = {
   auto_join: [],
   runners: { classes: [], group_id: 1 },
   backup: { interval_secs: 3000, keep: 24 },
-  storage: { quota_bytes: 0, tenant_quota_bytes: null, personal_quota_bytes: null, soft_percent: 80, hard_percent: 100, log_retention_secs: 14 * 86_400, artifact_retention_secs: 90 * 86_400, run_artifact_bytes: 16 * GIB },
+  storage: { quota_bytes: 0, tenant_quota_bytes: null, personal_quota_bytes: null, soft_percent: 80, hard_percent: 100, log_retention_secs: 14 * 86_400, artifact_retention_secs: 90 * 86_400, run_artifact_bytes: 16 * GIB, source_fetch_bytes: 2 ** 29 },
 };
 
 /** RFC 7396, where null takes a member back to its default. */

@@ -262,6 +262,7 @@ export interface PlatformSettings {
     log_retention_secs: number;
     artifact_retention_secs: number;
     run_artifact_bytes: number;
+    source_fetch_bytes: number;
   };
 }
 
