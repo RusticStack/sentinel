@@ -68,11 +68,11 @@ function shape(run: HeldRun, { name, state, terminal, timestamps }: HeldJob): Jo
 
 /** A row of a list of runs, with the parts that `include` names. */
 export function row(state: World, run: HeldRun, include: string[]): RunSummary {
-  const { id, repository, sha, ref, pr, subject, author, created_ms, state: is, trigger, pipeline } = run;
+  const { id, number, repository, sha, ref, pr, subject, author, created_ms, state: is, trigger, pipeline } = run;
   const failed = run.jobs.filter((job) => FAILED.includes(job.state));
   const reason = is !== "active" && failed[0] ? reasonOf(state, failed[0]) : null;
   return {
-    ...{ id, repository, sha, ref, pr, subject, author, created_ms, state: is, trigger, pipeline },
+    ...{ id, number, repository, sha, ref, pr, subject, author, created_ms, state: is, trigger, pipeline },
     ...times(state, run),
     ...(include.includes("jobs") ? { jobs: run.jobs.slice(0, 64).map((job) => shape(run, job)) } : null),
     ...(include.includes("failure") ? { failure: reason && { ...reason, job: { id: failed[0]!.id, name: failed[0]!.name }, failed_jobs: failed.length } } : null),
@@ -245,6 +245,12 @@ export function read(state: World, books: Office, { method, parts, query, body, 
   if (area === "repositories" && a === "summary") {
     const all = summaries(state).filter(({ repository }) => !query.has("tenant") || repository.tenant === query.get("tenant"));
     return ok({ repositories: all.slice(0, Math.min(100, Number(query.get("limit") ?? 12))), total: all.length });
+  }
+  if (area === "repositories" && a && !b) {
+    const [slug, held] = Object.entries(state.repositories).flatMap(([slug, all]) => all.map((each) => [slug, each] as const)).find(([, { id }]) => id === a) ?? [];
+    if (!slug || !held) return no(404, "not_found", "not found");
+    const none: RepositorySummary = { id: held.id, repository: { tenant: slug, name: held.name }, branch: null, pipeline: null, state: null, last_run_ms: null, usual_ms: null, results: [], days: [], change_ms: null };
+    return ok(summaries(state).find(({ id }) => id === a) ?? none);
   }
   if (area === "runs" && a === "histogram") {
     const count = Number(query.get("buckets") ?? 96);

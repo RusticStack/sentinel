@@ -14,7 +14,7 @@ import { Link } from "@/components/ui/link";
 import { OrganizationPage } from "@/features/organization/page";
 import { secretPath } from "@/features/organization/secret-paths";
 import { AddSecret, SecretScope, SecretTable, type SecretsView } from "@/features/organization/secrets";
-import { repositoryHref } from "@/lib/places";
+import { namedRepositoryHref } from "@/lib/routes";
 import { read, required } from "@/server/controller";
 import { readAll } from "@/server/pages";
 import { repositoriesOf, repositoryPath, standing, tenantPath } from "@/server/organizations";
@@ -148,7 +148,7 @@ async function Polled({ slug, repo }: { slug: string; repo: string }) {
       <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-warn" />
       <span>
         No run of {repo} gets a secret now: its Git server reports no pushes.{" "}
-        <Link href={repositoryHref(slug, repo)} className="underline decoration-line-strong hover:decoration-current">
+        <Link href={namedRepositoryHref(slug, repo, "settings")} className="underline decoration-line-strong hover:decoration-current">
           Set up a hook
         </Link>
       </span>

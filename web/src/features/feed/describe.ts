@@ -31,37 +31,3 @@ export function noteOf(run: Row, wait: string | undefined): string | null {
   if (run.state === "infra_failed") return failed.length ? `${listed(failed)}: the worker failed, not the change` : "The worker failed, not the change";
   return failed.length ? `${listed(failed)} failed` : null;
 }
-
-/** The end of a path, whose beginning says least: `…/handlers/delivery.test.ts`. */
-export function endOfPath(path: string, most: number): string {
-  if (path.length <= most) return path;
-  const parts = path.split("/");
-  let end = parts.pop()!;
-  while (parts.length && end.length + parts.at(-1)!.length + 3 <= most) end = `${parts.pop()}/${end}`;
-  return `…/${end}`;
-}
-
-const DAY = 86_400_000;
-const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-
-/** The runs under the headings of a list: what goes on, then day by day. `zone`: minutes that the reader's clock is behind UTC. */
-export function byDay<T extends Row>(runs: T[], now: number, zone: number): { label: string; runs: T[] }[] {
-  const dayOf = (ms: number) => Math.floor((ms - zone * 60_000) / DAY);
-  const today = dayOf(now);
-  const groups = new Map<string, T[]>();
-  const live = runs.filter(isUnderWay);
-  if (live.length) groups.set("Now", live);
-  for (const run of runs) {
-    if (isUnderWay(run)) continue;
-    const day = dayOf(run.created_ms);
-    const back = today - day;
-    const date = new Date(day * DAY);
-    const label =
-      back <= 0 ? (live.length ? "Earlier today" : "Today") : back === 1 ? "Yesterday" : `${WEEKDAYS[date.getUTCDay()]}, ${date.getUTCDate()} ${MONTHS[date.getUTCMonth()]}${back > 300 ? ` ${date.getUTCFullYear()}` : ""}`;
-    const group = groups.get(label);
-    if (group) group.push(run);
-    else groups.set(label, [run]);
-  }
-  return [...groups].map(([label, runs]) => ({ label, runs }));
-}

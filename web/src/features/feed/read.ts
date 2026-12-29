@@ -3,7 +3,7 @@ import type { RunPage, RunSummary } from "@/api/types.ts";
 import type { Queue } from "@/api/work.ts";
 import type { RunsFilter } from "@/lib/routes.ts";
 import { isStuck } from "../queue/stuck.ts";
-import { isMatch, searchOf, statesOf } from "./query.ts";
+import { isMatch, isWithin, searchOf, statesOf } from "./query.ts";
 
 type Read = <T>(path: string) => Promise<Loaded<T>>;
 
@@ -25,12 +25,12 @@ const WIDE = 100;
  * one cursor, because a cursor is a moment and holds in every list. `narrow` is the organization of the scope.
  */
 export async function readRuns(read: Read, filter: RunsFilter, narrow: string | null): Promise<Loaded<Feed>> {
-  const { repository, state, mine, q, after } = filter;
-  const list = async (limit: number, branch?: string): Promise<Loaded<RunPage>> => {
+  const { repository, state, event, author, mine, q, after } = filter;
+  const list = async (limit: number, branch = filter.branch): Promise<Loaded<RunPage>> => {
     const pages = await Promise.all(
       statesOf(state).map((each) => {
         const query = new URLSearchParams({ limit: String(limit), include: "jobs,failure" });
-        for (const [name, value] of Object.entries({ after, repository, state: each, mine: mine && "1", branch, tenant: repository ? null : narrow })) if (value) query.set(name, value);
+        for (const [name, value] of Object.entries({ after, repository, state: each, mine: mine && "1", branch, event, author, tenant: repository ? null : narrow })) if (value) query.set(name, value);
         return read<RunPage>(`/api/v1/runs?${query}`);
       }),
     );
@@ -44,11 +44,11 @@ export async function readRuns(read: Read, filter: RunsFilter, narrow: string | 
     const [tenant = "", name = ""] = repository.split("/", 2);
     const query = new URLSearchParams({ limit: String(PAGE), include: "jobs,failure", ...(search.by === "pr" ? { pr: String(search.number) } : { sha: search.prefix }), ...(after ? { after } : null) });
     page = await read<RunPage>(`/api/v1/tenants/${encodeURIComponent(tenant)}/repos/${encodeURIComponent(name)}/runs?${query}`);
-    // The controller combines neither with a state.
-    if (page.ok && state) page = { ok: true, value: { ...page.value, runs: page.value.runs.filter((run) => statesOf(state).includes(run.state)) } };
+    // The controller combines neither with anything else.
+    if (page.ok) page = { ok: true, value: { ...page.value, runs: page.value.runs.filter((run) => isWithin(run, filter)) } };
   } else if (search) {
     // A branch is found by its whole name, among all runs.
-    const branch = search.by === "text" && !mine && !/\s/.test(search.text) ? await list(PAGE, search.text) : null;
+    const branch = search.by === "text" && !mine && !filter.branch && !/\s/.test(search.text) ? await list(PAGE, search.text) : null;
     if (branch && (!branch.ok || branch.value.runs.length)) page = branch;
     else {
       page = await list(WIDE);

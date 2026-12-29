@@ -9,7 +9,8 @@ import { StateGlyph } from "@/components/state";
 import { buttonVariants } from "@/components/ui/button";
 import { Link } from "@/components/ui/link";
 import { standingOf } from "@/features/workers/machines";
-import { addRepositoriesHref, organizationHref, repositoryHref, workerHref, workersHref } from "@/lib/places";
+import { addRepositoriesHref, organizationHref, workerHref, workersHref } from "@/lib/places";
+import { namedRepositoryHref } from "@/lib/routes";
 import { cn } from "@/lib/utils";
 import { read } from "@/server/controller";
 import { repositoryPath, tenantPath } from "@/server/organizations";
@@ -100,11 +101,11 @@ async function Pipeline({ repositories, tenants }: { repositories: { tenant: str
   if (!best) {
     const [first] = repositories;
     const failed = looked.find(({ answer }) => !answer.ok);
-    if (failed && !failed.answer.ok) return row(`The default branch of ${nameOf(failed.repository)} could not be read. ${failed.answer.error.message}`, { say: `Open ${failed.repository.name}`, href: repositoryHref(failed.repository.tenant, failed.repository.name) });
+    if (failed && !failed.answer.ok) return row(`The default branch of ${nameOf(failed.repository)} could not be read. ${failed.answer.error.message}`, { say: `Open ${failed.repository.name}`, href: namedRepositoryHref(failed.repository.tenant, failed.repository.name, "settings") });
     return row(<>Commit {FILE(".sentinel.yml")} to {nameOf(first!)}. That push starts the first run.</>, null);
   }
   const { repository, of } = best;
-  const href = repositoryHref(repository.tenant, repository.name);
+  const href = namedRepositoryHref(repository.tenant, repository.name, "settings");
   const name = nameOf(repository);
   switch (of.state) {
     case "valid":

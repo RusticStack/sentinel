@@ -8,7 +8,7 @@ A job runs in a fresh container, or in a virtual machine of its own (a microVM) 
 
 It needs `/bin/sh`, and `bash` for steps with `shell: bash`. Name it by digest; the root file system is read-only. A job can write to `/workspace`, `/tmp` and its cache paths.
 
-These variables are always set and cannot be changed: `CI=true`, `SENTINEL_RUN`, `SENTINEL_JOB`, `SENTINEL_ATTEMPT`, `SENTINEL_SHA`, `SENTINEL_WORKSPACE`.
+These variables are always set and cannot be changed: `CI=true`, `SENTINEL_RUN`, `SENTINEL_JOB`, `SENTINEL_ATTEMPT`, `SENTINEL_SHA`, `SENTINEL_WORKSPACE`. The branch, the tag, the pull request or an input is there when the job [asks for it](pipeline-schema.md#variables).
 
 ## Size and time
 
@@ -40,15 +40,15 @@ Without network, bring dependencies along: in the image, in the repository, or a
 
 ## How a step ends
 
-Exit code 0 passes. Every other one fails the job, and the steps after it are left out unless they say `if: always()`.
+Exit code 0 passes. Every other one fails the job, and the steps after it are left out, whatever their `if` says. To clean up or report after a failure, use `finalize` or another job with `if: failure()` or `if: always()` ([when a job runs](pipeline-schema.md#when-a-job-runs)).
 
 | You see | Meaning |
 |---|---|
 | `command_failed` | The command returned another code |
-| `command_signaled` | It was killed. In a container codes above 128 are shown this way, in a microVM as plain codes |
+| `command_signaled` | A signal ended it. When a command inside the step was killed, the shell ends with 128 plus the signal's number, a plain code |
 | `out_of_memory` | It needed more memory than the job has |
 | `execution_timeout` | The step or the job took too long |
-| An infrastructure failure | Not your code: the worker, the image or the registry. A command that itself exits with 125 to 127 after a last line that begins with `Error:` looks the same |
+| An infrastructure failure | Not your code: the worker, the image or the registry. |
 
 A canceled job gets 30 seconds to end by itself.
 

@@ -127,6 +127,7 @@ impl Bench {
         let step = StepCommand {
             argv: vec!["/bin/sh".into(), "-ec".into(), script.into()],
             env: Vec::new(),
+            values: Vec::new(),
             secrets: Vec::new(),
             secret_files: Vec::new(),
             workdir: None,
@@ -252,7 +253,8 @@ fn a_job_waits_for_no_sync_behind_an_overlay_and_no_mount_outlasts_its_start() {
     let bench = Bench::new(Class::Compiler);
     bench.job(false, SEED);
     let (.., mounted) = bench.job(true, "grep ' /deps overlay ' /proc/mounts");
-    assert!(mounted.contains(",volatile"), "{mounted}");
+    // Kernels write it as `volatile` or as `fsync=volatile`.
+    assert!(mounted.contains("volatile"), "{mounted}");
     let left = std::process::Command::new("podman")
         .args(["unshare", "cat", "/proc/self/mountinfo"])
         .output()

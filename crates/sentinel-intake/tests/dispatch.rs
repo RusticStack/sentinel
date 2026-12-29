@@ -2046,3 +2046,290 @@ fn a_dispatched_job_is_ready_from_its_creation_not_from_resolution_start() {
         "created_ms {created} predates the resolution's end"
     );
 }
+
+fn filtered(on: &str) -> String {
+    let step = "steps: [{ id: s, run: 'true' }]";
+    format!(
+        "schema: 1\non: {on}\njobs:\n  all: {{ image: {IMAGE}, {step} }}\n  docs: {{ paths: [docs], image: {IMAGE}, {step} }}\n  server: {{ paths: [src], image: {IMAGE}, {step} }}\n  site: {{ needs: [docs], paths: [src], image: {IMAGE}, {step} }}\n  tag: {{ needs: [server], if: \"event.name == 'tag'\", image: {IMAGE}, {step} }}\n  ship: {{ needs: [server, all], image: {IMAGE}, {step} }}\n"
+    )
+}
+
+impl Fixture {
+    /// `(name, state, why it was skipped)` of every job, by name.
+    fn jobs_of(&self, run: sentinel_core::RunId) -> Vec<(String, &'static str, &'static str)> {
+        let tenant = self.tenant;
+        let mut jobs: Vec<_> = self
+            .store
+            .read(move |c| status::run(c, tenant, run))
+            .unwrap()
+            .jobs
+            .into_iter()
+            .map(|j| {
+                let why = j.skip_reason.map_or("", |why| why.as_str());
+                (j.name, j.state.as_str(), why)
+            })
+            .collect();
+        jobs.sort();
+        jobs
+    }
+
+    fn push(&self, resolver: &Resolver, id: &str, old: &str, new: &str) -> sentinel_core::RunId {
+        let accepted = self.accept_push(id, REF, old, new);
+        let _ = self.validate(accepted);
+        let (outcome, _) = self.resolve_with(resolver, accepted);
+        let Outcome::Dispatched { run, .. } = outcome else {
+            panic!("{id}: {outcome:?}");
+        };
+        run
+    }
+
+    /// Ends every job that is ready with `code`, and what then becomes ready, until the run is over.
+    fn end(&self, run: sentinel_core::RunId, code: i64) {
+        let tenant = self.tenant;
+        self.store
+            .writer()
+            .write(move |tx| {
+                while tx.execute(
+                    "UPDATE jobs SET state_code = ?2 WHERE run_id = ?1 AND state_code = 1",
+                    rusqlite::params![run.as_bytes(), code],
+                )? > 0
+                {
+                    sentinel_store::dispatch::release_dependents(
+                        tx,
+                        tenant,
+                        run,
+                        UnixMillis::now(),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+fn left_out<'a>(jobs: &'a [(String, &'static str, &'static str)]) -> Vec<&'a str> {
+    jobs.iter()
+        .filter(|(_, _, why)| *why == "paths")
+        .map(|(name, _, _)| name.as_str())
+        .collect()
+}
+
+#[test]
+fn a_push_leaves_out_what_did_not_change_since_the_last_good_run() {
+    prerequisites();
+    let f = fixture();
+    let git = Repo {
+        git: f.dir.path().join("repo"),
+    };
+    let text = filtered("[push]");
+    let mut old = f.commits[4].clone();
+    let mut commit = |name: &str, files: &[(&str, &str)]| {
+        let new = git.commit(name, files);
+        (std::mem::replace(&mut old, new.clone()), new)
+    };
+    let push = |id: &str, (old, new): (String, String)| f.push(&f.resolver, id, &old, &new);
+
+    // Nothing was ever good on this branch, so nothing is known to be fine.
+    let first = push(
+        "p1",
+        commit("p1", &[(".sentinel.yml", &text), ("src/a", "1")]),
+    );
+    assert_eq!(left_out(&f.jobs_of(first)), [""; 0]);
+    f.end(first, 16);
+
+    let docs = push("p2", commit("p2", &[("docs/a.md", "1")]));
+    let of = |name: &str, state, why| (name.to_owned(), state, why);
+    assert_eq!(
+        f.jobs_of(docs),
+        [
+            of("all", "queued", ""),
+            of("docs", "queued", ""),
+            of("server", "skipped", "paths"),
+            of("ship", "blocked", ""),
+            of("site", "blocked", ""),
+            of("tag", "skipped", "condition"),
+        ],
+        "a job that is left out waits for what it needs, and one behind it runs"
+    );
+    f.end(docs, 18);
+    assert_eq!(
+        f.jobs_of(docs)[3..5],
+        [
+            of("ship", "skipped", "dependency"),
+            of("site", "skipped", "paths")
+        ]
+    );
+
+    // The docs failed: a push that does not touch them has to say so again.
+    let after_red = push("p3", commit("p3", &[("README", "1")]));
+    assert_eq!(left_out(&f.jobs_of(after_red)), ["server"]);
+    // That run is not over yet, so it proves nothing for the next one either.
+    let behind_open = push("p4", commit("p4", &[("README", "2")]));
+    assert_eq!(left_out(&f.jobs_of(behind_open)), ["server"]);
+    f.end(behind_open, 16);
+    let after_green = push("p5", commit("p5", &[("README", "3")]));
+    assert_eq!(
+        left_out(&f.jobs_of(after_green)),
+        ["docs", "server", "site"]
+    );
+    f.end(after_green, 16);
+
+    let changed = text.replace("run: 'true'", "run: 'false'");
+    let redefined = push("p6", commit("p6", &[(".sentinel.yml", &changed)]));
+    assert_eq!(left_out(&f.jobs_of(redefined)), [""; 0]);
+    f.end(redefined, 16);
+
+    // A commit the remote no longer has, as after a force push and a clean-up.
+    f.store
+        .writer()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE runs SET source_sha = ?2 WHERE id = ?1",
+                rusqlite::params![redefined.as_bytes(), "a".repeat(40)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let unknown = push("p7", commit("p7", &[("README", "4")]));
+    assert_eq!(left_out(&f.jobs_of(unknown)), [""; 0]);
+}
+
+#[test]
+fn a_rerun_keeps_the_decision_and_a_person_can_overrule_it() {
+    prerequisites();
+    let f = fixture();
+    let git = Repo {
+        git: f.dir.path().join("repo"),
+    };
+    let base = git.commit("p1", &[(".sentinel.yml", &filtered("[push]"))]);
+    let first = f.push(&f.resolver, "p1", &f.commits[4], &base);
+    f.end(first, 16);
+    let next = git.commit("p2", &[("docs/a.md", "1")]);
+    let run = f.push(&f.resolver, "p2", &base, &next);
+    f.end(run, 18);
+    let tenant = f.tenant;
+    let rerun = |name: &'static str| {
+        f.store
+            .writer()
+            .write(move |tx| {
+                let job = status::run(tx, tenant, run)?
+                    .jobs
+                    .into_iter()
+                    .find(|j| j.name == name)
+                    .unwrap()
+                    .id;
+                runs::rerun_job(tx, tenant, job, UnixMillis::now())
+            })
+            .unwrap();
+    };
+    rerun("docs");
+    f.end(run, 16);
+    let jobs = f.jobs_of(run);
+    assert_eq!(jobs[1], ("docs".to_owned(), "passed", ""));
+    assert_eq!(jobs[4], ("site".to_owned(), "skipped", "paths"));
+    rerun("server");
+    assert_eq!(f.jobs_of(run)[2], ("server".to_owned(), "queued", ""));
+}
+
+struct FilteredMerge {
+    inner: FakeFetch,
+    changed: Option<Vec<String>>,
+}
+
+impl Fetch for FilteredMerge {
+    fn file_at(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        self.inner.file_at(request)
+    }
+
+    fn merge_at(
+        &self,
+        request: MergeRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        self.inner.merge_at(request)
+    }
+
+    fn is_ancestor(&self, request: AncestryRequest<'_>) -> Result<bool, sentinel_git::Error> {
+        self.inner.is_ancestor(request)
+    }
+
+    fn changed(
+        &self,
+        request: sentinel_intake::resolve::ChangedRequest<'_>,
+    ) -> Result<Vec<String>, sentinel_git::Error> {
+        assert_eq!(request.base, None, "the first parent of GitHub's merge");
+        assert_eq!(request.commit, self.inner.merge);
+        self.changed.clone().ok_or(sentinel_git::Error::Missing)
+    }
+}
+
+/// GitHub's "Troubleshooting required status checks" says: "Successful check statuses are `success`, `skipped`, and
+/// `neutral`", while of a workflow that path filtering skips, "Associated checks stay in a \"Pending\" state and block
+/// merging". So every check of a run that was left out has to be completed, and `skipped` does it without claiming that
+/// something passed.
+#[test]
+fn a_pull_request_that_concerns_no_job_completes_its_checks_as_skipped() {
+    prerequisites();
+    let text = format!(
+        "schema: 1\non: [pull_request]\npaths: [src]\njobs:\n  build: {{ image: {IMAGE}, steps: [{{ id: s, run: 'true' }}] }}\n  test: {{ needs: [build], image: {IMAGE}, steps: [{{ id: s, run: 'true' }}] }}\n"
+    );
+    let resolve = |id: &str, changed: Option<Vec<String>>| {
+        let f = fixture();
+        let (resolver, _stub) = app_resolver(
+            &f,
+            id,
+            Arc::new(FilteredMerge {
+                inner: FakeFetch {
+                    pipeline: text.clone(),
+                    merge: "e".repeat(40),
+                    head: "c".repeat(40),
+                },
+                changed,
+            }),
+        );
+        let accepted = f.accept_pr(id, GITHUB_REPO_ID, None);
+        let _ = f.validate(accepted);
+        let (outcome, _) = f.resolve_with(&resolver, accepted);
+        let Outcome::Dispatched { run, .. } = outcome else {
+            panic!("{id}: {outcome:?}");
+        };
+        let tenant = f.tenant;
+        let checks = f
+            .store
+            .read(move |c| sentinel_store::checks::of_run(c, tenant, run))
+            .unwrap();
+        (f.jobs_of(run), checks)
+    };
+
+    let (jobs, checks) = resolve("docs-only", Some(vec!["docs/a.md".into()]));
+    let skipped = |name: &str| (name.to_owned(), "skipped", "paths");
+    assert_eq!(jobs, [skipped("build"), skipped("test")]);
+    assert_eq!(checks.len(), 3);
+    for check in &checks {
+        assert_eq!(
+            check.status,
+            sentinel_store::checks::Status::Completed,
+            "{}",
+            check.name
+        );
+        assert_eq!(
+            check.conclusion,
+            Some(sentinel_store::checks::Conclusion::Skipped),
+            "{}",
+            check.name
+        );
+        assert_eq!(check.title, "Skipped");
+    }
+    assert!(
+        checks
+            .iter()
+            .any(|c| c.summary == "job build: did not run, no file changed that it is about"),
+        "{checks:?}"
+    );
+
+    let (jobs, checks) = resolve("unknown", None);
+    assert_eq!(left_out(&jobs), [""; 0], "unknown: it runs");
+    assert!(checks.iter().all(|c| c.conclusion.is_none()));
+}

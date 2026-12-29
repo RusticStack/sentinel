@@ -165,8 +165,10 @@ impl Api {
         (run, job, attempt)
     }
 
-    /// Queue the attempt only after its report exists, the order a real terminal write has.
+    /// Queue the attempt only after its report exists, the order a real terminal write has. Which of two attempts
+    /// came later is told by the millisecond they were queued in, so no two share one.
     fn enqueue(&self, attempt: AttemptId) {
+        std::thread::sleep(Duration::from_millis(2));
         self.store
             .writer()
             .write(move |tx| outcomes::enqueue(tx, attempt))

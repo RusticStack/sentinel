@@ -12,6 +12,9 @@ import { clock, duration, shortSha } from "@/lib/format";
 import { isFailure, isLive, lookOf } from "@/lib/states";
 import { cn } from "@/lib/utils";
 
+/** Until the font has come another one stands in: at the same width the line wraps where it will. */
+const MONO = "font-mono [font-size-adjust:ch-width_0.6]";
+
 /** The head of a run: what it is, how it stands and how long it took. */
 export function RunHeader({ run, pipeline, finished, notice }: { run: Run; /** Null until it is read. */ pipeline: Pipeline | null; finished: boolean; /** Takes the place of the sentence, which may no longer be true. */ notice?: ReactNode }) {
   const took = tookOf(run);
@@ -25,7 +28,7 @@ export function RunHeader({ run, pipeline, finished, notice }: { run: Run; /** N
       </>
     ) : null;
   return (
-    <header className="relative isolate px-(--gutter) py-4">
+    <header className="relative isolate px-(--gutter) py-3">
       {live ? <RunFill run={run} pipeline={pipeline} /> : null}
       <div className="flex items-start gap-x-8">
         <div className="min-w-0 flex-1">
@@ -33,7 +36,7 @@ export function RunHeader({ run, pipeline, finished, notice }: { run: Run; /** N
             <span className="flex h-7 shrink-0 items-center">
               {live ? <LiveGlyph state="running" since={run.queued_ms} usual={run.usual_ms} /> : <StateGlyph state={run.state} />}
             </span>
-            <span className="line-clamp-3 max-w-[64ch]">{titleOf(run)}</span>
+            <span className="line-clamp-2 max-w-[90ch]">{titleOf(run)}</span>
           </h1>
           <p className="mt-1 flex items-baseline gap-4 text-muted-foreground md:pl-6">
             <span className="min-w-0 flex-1 text-pretty">
@@ -128,18 +131,18 @@ function Running({ run, pipeline }: { run: Run; pipeline: Pipeline | null }) {
   );
 }
 
-/** Who and what, where there is no room for a rail that has it. */
+/** Who and what. */
 function Change({ run }: { run: Run }) {
   const branch = branchOf(run);
   const parts: [string, ReactNode][] = [];
+  if (branch) parts.push(["branch", <span className={cn(MONO, "[overflow-wrap:anywhere]")}>{branch}</span>]);
+  parts.push(["commit", <span title={run.sha} className={MONO}>{shortSha(run.sha)}</span>]);
   if (run.author) parts.push(["author", run.author]);
-  if (branch) parts.push(["branch", <span className="font-mono [overflow-wrap:anywhere]">{branch}</span>]);
-  parts.push(["commit", <span title={run.sha} className="font-mono">{shortSha(run.sha)}</span>]);
   const trigger = triggerOf(run);
   if (trigger) parts.push(["trigger", run.actor?.display_name ? `${trigger}, started by ${run.actor.display_name}` : trigger]);
   parts.push(["when", <Ago ms={run.created_ms} />]);
   return (
-    <p className="mt-2 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted-foreground md:pl-6 xl:hidden">
+    <p className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted-foreground md:pl-6">
       {parts.map(([key, part]) => (
         <span key={key}>{part}</span>
       ))}

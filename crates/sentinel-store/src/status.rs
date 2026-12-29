@@ -9,6 +9,7 @@ use crate::{
     codec::{decode_failure, decode_state},
     dispatch::LogState,
     provenance::RunActor,
+    runs::SkipReason,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,6 +18,8 @@ pub struct JobStatus {
     pub name: String,
     pub state: JobState,
     pub failure_class: Option<FailureClass>,
+    /// Of a job that was skipped.
+    pub skip_reason: Option<SkipReason>,
     pub cancel_requested: bool,
     pub timestamps: AttemptTimestamps,
     pub attempt: Option<AttemptId>,
@@ -43,6 +46,8 @@ pub struct JobStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunStatus {
     pub id: RunId,
+    /// The runs of a repository are counted from 1.
+    pub number: i64,
     pub tenant: TenantId,
     pub tenant_slug: String,
     pub repo: RepoId,
@@ -155,11 +160,12 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
         String,
         String,
         [Option<i64>; 4],
+        i64,
     );
     let head: Option<Head> = conn
         .prepare_cached(
             "SELECT r.repo_id, r.source_sha, r.created_ms, r.cancel_requested, r.pipeline, t.slug, p.name,
-                    r.started_ms, r.finished_ms, r.rerun_ms, r.usual_ms
+                    r.started_ms, r.finished_ms, r.rerun_ms, r.usual_ms, r.number
              FROM runs r JOIN tenants t ON t.id = r.tenant_id JOIN repos p ON p.id = r.repo_id
              WHERE r.id = ?1 AND r.tenant_id = ?2",
         )?
@@ -173,10 +179,12 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
                 r.get(5)?,
                 r.get(6)?,
                 [r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?],
+                r.get(11)?,
             ))
         })
         .optional()?;
-    let Some((repo, sha, created, cancel, pipeline, tenant_slug, repo_name, times)) = head else {
+    let Some((repo, sha, created, cancel, pipeline, tenant_slug, repo_name, times, number)) = head
+    else {
         return Err(Error::NotFound);
     };
     let mut stmt = conn.prepare_cached(
@@ -187,6 +195,7 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
                     (SELECT f.body FROM attempt_failures f WHERE f.run_id = j.run_id AND f.attempt_id = a.id) END,
                 j.state_code IN (19, 20, 21)
                     AND EXISTS(SELECT 1 FROM test_outcome_queue q WHERE q.attempt_id = a.id),
+                CASE j.state_code WHEN 17 THEN j.skip END,
                 j.lost_reruns
          FROM jobs j
          LEFT JOIN attempts a ON a.id = (
@@ -223,7 +232,8 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
                 r.get::<_, Option<i64>>(18)?,
                 r.get::<_, Option<String>>(19)?,
                 r.get::<_, bool>(20)?,
-                r.get::<_, i64>(21)?,
+                r.get::<_, Option<i64>>(21)?,
+                r.get::<_, i64>(22)?,
             ),
         ))
     })?;
@@ -241,7 +251,7 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
             log_state,
             outputs,
             lock_wait,
-            (worker, worker_name, usual_ms, failure, failure_pending, lost_reruns),
+            (worker, worker_name, usual_ms, failure, failure_pending, skip, lost_reruns),
         ) = row?;
         let lost = if lost_reruns > 0 {
             lost_attempts(conn, id, lost_reruns)?
@@ -256,6 +266,7 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
                 None => None,
                 Some(c) => Some(decode_failure(c).ok_or(Error::Corrupt("failure_class"))?),
             },
+            skip_reason: SkipReason::decode(skip)?,
             cancel_requested: cancel != 0,
             timestamps,
             attempt: attempt
@@ -285,6 +296,7 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
     let state = aggregate(jobs.iter().map(|j| j.state));
     let origin = crate::provenance::origin(conn, tenant, run)?.unwrap_or_default();
     Ok(RunStatus {
+        number,
         id: run,
         tenant,
         tenant_slug,

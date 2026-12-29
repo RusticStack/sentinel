@@ -1,17 +1,26 @@
 import type { ReactNode } from "react";
-import { WithPanel, WithRail } from "@/components/page/layouts";
+import { WithRail } from "@/components/page/layouts";
 import { Problem } from "@/components/page/load";
 import { PageHead } from "@/components/page/page-head";
 import { Fact, Facts, Section } from "@/components/page/section";
 import { DataTable } from "@/components/table/data-table";
 import { TableSkeleton } from "@/components/table/skeleton";
 import { Empty } from "@/components/ui/empty";
+import type { Worker } from "@/api/work";
+import { WorkersFor } from "@/features/queue/job-wait";
 import { ExampleForm, ExampleWizard } from "./form";
 
 const ROWS = [
   { name: "NPM_TOKEN", scope: "acme", version: 4 },
   { name: "DEPLOY_KEY_FOR_THE_EUROPEAN_PRODUCTION_CLUSTER_OF_THE_STOREFRONT", scope: "acme/storefront-web", version: 12 },
 ];
+
+const GIB = 2 ** 30;
+const worker = (id: string, name: string, cpu: number, busy: number, labels: string[], rest: Partial<Worker> = {}): Worker => ({
+  id, name, arch: "x86_64", protocol: 1, software: null, connected: true, last_seen_ms: null, draining: false, labels, held_attempts: busy ? 1 : 0,
+  held: { cpu_millis: busy * 1000, memory_bytes: 0, disk_bytes: 0 }, capacity: { cpu_millis: cpu * 1000, memory_bytes: cpu * 4 * GIB, disk_bytes: 200 * GIB }, ...rest,
+});
+const WORKERS = [worker("wrk_1", "build-1", 16, 9, []), worker("wrk_2", "build-2", 32, 0, ["ssd"]), worker("wrk_3", "arm-1", 8, 0, [], { arch: "aarch64" }), worker("wrk_4", "render-in-the-cellar-with-a-long-name", 24, 0, ["gpu"], { connected: false })];
 
 function Panel({ of, children }: { of: string; children: ReactNode }) {
   return (
@@ -66,11 +75,8 @@ export default function PageKit() {
           </Section>
         </WithRail>
       </Panel>
-      <Panel of="List with a side panel">
-        <PageHead title="Queue" />
-        <WithPanel panel={<Section title="NPM_TOKEN">{null}</Section>}>
-          <Table />
-        </WithPanel>
+      <Panel of="Which worker would do">
+        <WorkersFor lists={[{ pools: [{ id: "pool_1", name: "shared", workers: WORKERS }] }]} name="render" needs={{ cpu_millis: 12_000, memory_bytes: 24 * GIB }} reason={{ code: "label_missing", text: "no worker has the label gpu", arch: "x86_64", labels: ["gpu"], nowhere: ["gpu"] }} />
       </Panel>
       <Panel of="Wizard">
         <ExampleWizard />

@@ -53,6 +53,7 @@ fn sh(script: &str, timeout_secs: u64) -> StepCommand {
     StepCommand {
         argv: vec!["/bin/sh".into(), "-e".into(), "-c".into(), script.into()],
         env: Vec::new(),
+        values: Vec::new(),
         secrets: Vec::new(),
         secret_files: Vec::new(),
         workdir: None,
@@ -279,7 +280,10 @@ fn host_cgroup(name: &str) -> std::path::PathBuf {
         .unwrap();
     assert!(output.status.success());
     let path = String::from_utf8(output.stdout).unwrap();
-    std::path::Path::new("/sys/fs/cgroup").join(path.trim().trim_start_matches('/'))
+    let cgroup = std::path::Path::new("/sys/fs/cgroup").join(path.trim().trim_start_matches('/'));
+    // crun puts the processes one level below the one Podman names.
+    let inner = cgroup.join("container");
+    if inner.exists() { inner } else { cgroup }
 }
 
 struct RemoveOnFailure(String);
@@ -361,7 +365,8 @@ fn a_step_is_killed_for_memory_before_the_process_that_holds_the_container() {
     while cgroup.exists() {
         assert!(
             std::time::Instant::now() < deadline,
-            "the container outlived the kill"
+            "the container outlived the kill: {exit:?} {:?}",
+            fs::read_to_string(cgroup.join("memory.events"))
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -416,6 +421,7 @@ fn a_step_in_a_nested_cgroup_is_found_and_terminated() {
             let sleep = StepCommand {
                 argv: vec!["sleep".into(), "300".into()],
                 env: Vec::new(),
+                values: Vec::new(),
                 secrets: Vec::new(),
                 secret_files: Vec::new(),
                 workdir: None,

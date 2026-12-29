@@ -11,8 +11,7 @@ export const workersHref = (org?: string) => address("/workers", { org });
 export const workerHref = (id: string) => address(`/workers/${id}`);
 
 type Query = Record<string, string | null | undefined>;
-/** `run`: the one that the panel shows. */
-export const queueHref = (query: { run?: string } = {}) => address("/queue", query);
+export const queueHref = () => address("/queue");
 export const durationsHref = (query: Query = {}) => address("/history", query);
 export const failuresHref = (query: Query = {}) => address("/history/failures", query);
 export const waitsHref = (query: Query = {}) => address("/history/waits", query);
@@ -33,9 +32,6 @@ export type OrganizationSection =
   | "activity";
 export const organizationHref = (slug: string, section: OrganizationSection = "", query?: Query) =>
   address(`/organizations/${slug}${section && `/${section}`}`, query);
-export const repositoryHref = (slug: string, name: string) => address(`/organizations/${slug}/repositories/${encodeURIComponent(name)}`);
-/** Where its page says what GitHub did not take. */
-export const refusedHref = (slug: string, name: string) => `${repositoryHref(slug, name)}#refused` as Route;
 
 /** Not under the repositories, where one may be called "add". `from`: another Git server than GitHub. */
 export const addRepositoriesHref = (slug: string, from?: "git") => address(`/organizations/${slug}/add-repositories${from ? `/${from}` : ""}`);
