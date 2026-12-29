@@ -90,7 +90,7 @@ fn a_mirror_that_cannot_serve_falls_back_with_the_reason_on_record() {
     let (repo, first, _) = repository(temp.path());
     let mirrors = Mirrors::open(&temp.path().join("mirrors")).unwrap();
     let repo_id = RepoId::new();
-    let lock_path = temp.path().join(format!("mirrors/{repo_id}.lock"));
+    let lock_path = mirrors.path(&repo_id).with_extension("lock");
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -218,7 +218,7 @@ fn a_fallback_spends_the_remaining_deadline_not_a_new_one() {
         .write(true)
         .create(true)
         .truncate(false)
-        .open(temp.path().join(format!("mirrors/{repo_id}.lock")))
+        .open(mirrors.path(&repo_id).with_extension("lock"))
         .unwrap();
     // SAFETY: flock on the test's own fd, released when `lock` closes.
     assert_eq!(
@@ -343,7 +343,7 @@ fn the_remaining_validity_caps_the_mirror_attempt_and_its_fallback() {
         .write(true)
         .create(true)
         .truncate(false)
-        .open(temp.path().join(format!("mirrors/{repo_id}.lock")))
+        .open(mirrors.path(&repo_id).with_extension("lock"))
         .unwrap();
     // SAFETY: flock on the test's own fd, released when `lock` closes.
     assert_eq!(

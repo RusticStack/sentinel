@@ -19,7 +19,7 @@ pub const IDLE_TTL: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 
 const MAX_CURRENT_BYTES: u64 = 256;
 
-const ENTRY_DEPTH: u32 = 7;
+const ENTRY_DEPTH: u32 = 2;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GcStats {

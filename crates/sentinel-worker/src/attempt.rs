@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use sentinel_auth::storage::StorageKey;
 use sentinel_cache::Beside;
 use sentinel_core::{AttemptId, Event, FailureClass, Fence, WorkerId};
 use sentinel_link::session::JobContext;
@@ -109,7 +110,7 @@ pub fn secret_root(root: &Path) -> PathBuf {
 pub fn store_for(
     root: &Path,
     bundle: &sentinel_protocol::secrets::DeliveryBundle,
-    tenant: sentinel_core::TenantId,
+    names: &StorageKey,
 ) -> Result<podman::Store> {
     let private = bundle.targets.iter().any(|target| {
         matches!(
@@ -120,7 +121,7 @@ pub fn store_for(
     if !private {
         return Ok(podman::Store::Shared);
     }
-    podman::Store::private(root, *tenant.as_bytes())
+    podman::Store::private(root, names)
 }
 
 struct SecretDirectory {
@@ -920,7 +921,10 @@ fn prepare(
                 let source = job.spec.source.clone();
                 let access = job.context.source.clone();
                 let valid_until = job.context.source_valid_until;
-                let mirrors = job.mirrors.clone();
+                let mirrors = job
+                    .mirrors
+                    .as_ref()
+                    .map(|mirrors| mirrors.named_by(&job.context.storage));
                 let repo = job.context.repo;
                 let lease = job.attempt.to_string();
                 let declared = declared_checkouts;
@@ -1265,7 +1269,8 @@ fn restore_caches(
             toolchain,
             &decl.name,
         )
-        .ok()?;
+        .ok()?
+        .named_by(&job.context.storage);
         let key = decl
             .key
             .render(&context, sentinel_cache::attach::MAX_KEY_BYTES)
@@ -2535,6 +2540,7 @@ mod tests {
                 trust: Trust::Protected,
                 outputs: Vec::new(),
                 reuse_fresh: false,
+                storage: Default::default(),
             },
             images: Images::with_download(|_, _, _, _, _| Ok(false)),
             caches: Vec::new(),

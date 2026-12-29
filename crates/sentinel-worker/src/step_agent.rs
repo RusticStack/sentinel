@@ -157,12 +157,13 @@ impl StepAgent {
         };
     }
 
-    /// Runs one step to its end. `kill` ends its processes when its time is up.
+    /// Runs one step to its end. `over` hears how it ended before its last output is waited for, and ends its
+    /// processes when its time is up.
     pub fn run(
         &self,
         step: Step<'_>,
         sink: Option<&process::Sink>,
-        kill: &dyn Fn(),
+        over: &dyn Fn(&End),
     ) -> Result<Ended> {
         let mut link = self.link.lock().unwrap_or_else(|p| p.into_inner());
         link.last = link.last.wrapping_add(1);
@@ -183,6 +184,9 @@ impl StepAgent {
         drop((stdin, stdout_end, stderr_end));
         let mut buffer = vec![0; CHUNK];
         let mut end = sent.is_err().then_some(End::Lost);
+        if let Some(end) = &end {
+            over(end);
+        }
         let mut until = if end.is_some() {
             Instant::now()
         } else {
@@ -195,7 +199,6 @@ impl StepAgent {
                 if step.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                     ended = Some(End::Canceled);
                 } else if now >= until {
-                    kill();
                     ended = Some(End::TimedOut);
                 }
             } else if stdout.settled(now >= until) && stderr.settled(now >= until) {
@@ -242,6 +245,7 @@ impl StepAgent {
                 };
             }
             if let Some(ended) = ended {
+                over(&ended);
                 end = Some(ended);
                 until = Instant::now() + DRAIN;
                 stdout.owe();
@@ -516,7 +520,7 @@ mod tests {
                 cancel: None,
             },
             None,
-            &|| {},
+            &|_| {},
         );
         drop(client);
         agent.join().unwrap();

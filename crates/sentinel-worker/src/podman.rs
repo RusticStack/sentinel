@@ -2,11 +2,17 @@
 //! Its first process is the agent, which starts the steps ([`crate::step_agent`]).
 
 use std::{
+    borrow::Cow,
     path::Path,
     process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
+use sentinel_auth::storage::StorageKey;
 use sentinel_core::{AttemptId, WorkerId};
 use sentinel_pipeline::run::StepCommand;
 use sentinel_protocol::agent::{HOST_NAME, HOSTS, container_args};
@@ -41,20 +47,29 @@ pub enum Store {
     Private {
         graph: std::path::PathBuf,
         run: std::path::PathBuf,
+        /// Absent where the store was found on the disk, for listing and removing.
+        names: Option<Arc<StorageKey>>,
     },
 }
 
 pub const STORES_DIR: &str = "image-stores";
 
+/// Stands for every registry in a private store's image names. It resolves nowhere, so only the configuration that
+/// [`registries`] writes for one pull leads to the real one.
+const IMAGE_HOST: &str = "image.invalid";
+
 impl Store {
-    pub fn private(root: &Path, tenant: [u8; 16]) -> Result<Store> {
-        let name: String = tenant.iter().map(|b| format!("{b:02x}")).collect();
-        let graph = root.join(STORES_DIR).join(&name).join("graph");
+    pub fn private(root: &Path, names: &StorageKey) -> Result<Store> {
+        let graph = root
+            .join(STORES_DIR)
+            .join(names.name(&[b"image store"]))
+            .join("graph");
         let store = Store::Private {
             run: run_root(&graph),
             graph,
+            names: Some(Arc::new(names.clone())),
         };
-        if let Store::Private { graph, run } = &store {
+        if let Store::Private { graph, run, .. } = &store {
             for dir in [graph, run] {
                 private_dirs(dir)?;
             }
@@ -79,6 +94,7 @@ impl Store {
                     stores.push(Store::Private {
                         run: run_root(&graph),
                         graph,
+                        names: None,
                     });
                 }
             }
@@ -86,8 +102,23 @@ impl Store {
         stores
     }
 
+    /// The name `image` has in this store. A private image's address names whose it is, and Podman keeps the name it
+    /// pulled in its lists, its database and its arguments; the digest behind it is what decides the content.
+    pub fn image<'a>(&self, image: &'a str) -> Cow<'a, str> {
+        match self {
+            Store::Private {
+                names: Some(names), ..
+            } => {
+                let (repository, digest) = image.split_once('@').unwrap_or((image, ""));
+                let name = names.name(&[b"image", repository.as_bytes()]);
+                Cow::Owned(format!("{IMAGE_HOST}/{name}@{digest}"))
+            }
+            _ => Cow::Borrowed(image),
+        }
+    }
+
     fn apply(&self, cmd: &mut Command) {
-        if let Store::Private { graph, run } = self {
+        if let Store::Private { graph, run, .. } = self {
             cmd.arg("--root").arg(graph).arg("--runroot").arg(run);
         }
     }
@@ -136,12 +167,16 @@ const PODMAN_ENV: [&str; 12] = [
     "CONTAINERS_REGISTRIES_CONF",
 ];
 
+/// Before every subcommand. Podman would write each pull and start, with the image's address, to the journal or a file
+/// of its own, where it outlives the job; nothing here reads those events.
+pub(crate) const GLOBAL: [&str; 2] = ["--log-level=error", "--events-backend=none"];
+
 /// The runtime's own warnings would otherwise land in the job's stderr frames, where they read as the job's output
 /// (a host without a systemd user session makes podman warn about its cgroup manager on every invocation). Errors
 /// still print, and the worker's own diagnostics are read from the command it ran, never from the job's stream.
 fn podman() -> Command {
     let mut cmd = Command::new("podman");
-    cmd.arg("--log-level=error");
+    cmd.args(GLOBAL);
     cmd.env_clear();
     cmd.envs(
         PODMAN_ENV
@@ -220,7 +255,7 @@ fn podman_executable() -> Result<std::path::PathBuf> {
 fn podman_for_pull() -> Result<Command> {
     // Resolved before PATH is cleared: the credential-helper lookup uses PATH, so a host-wide helper could authorize a tenant's pull.
     let mut cmd = Command::new(podman_executable()?);
-    cmd.arg("--log-level=error");
+    cmd.args(GLOBAL);
     cmd.env_remove("DOCKER_HOST");
     cmd.env_remove("REGISTRY_AUTH_FILE");
     cmd.env_remove("DOCKER_CONFIG");
@@ -237,7 +272,7 @@ fn podman_pull_command(image: &str, authfile: &Path, store: &Store) -> Result<Co
     store.apply(&mut cmd);
     cmd.args(["pull", "--authfile"])
         .arg(authfile)
-        .args(["-q", "--", image]);
+        .args(["-q", "--", &store.image(image)]);
     Ok(cmd)
 }
 
@@ -470,7 +505,7 @@ pub fn pull_checked(
         return Err(Error::Preparation("image is not pinned by digest".into()));
     }
     let mut exists = podman_in(store);
-    exists.args(["image", "exists", "--", image]);
+    exists.args(["image", "exists", "--", &store.image(image)]);
     let present = process::run(
         exists,
         deadline(Duration::from_secs(30)),
@@ -480,7 +515,24 @@ pub fn pull_checked(
     if present && !recheck {
         return Ok(true);
     }
-    let cmd = podman_pull_command(image, authfile, store)?;
+    let mut cmd = podman_pull_command(image, authfile, store)?;
+    let opaque = store.image(image);
+    let _address = match opaque.split_once('@') {
+        Some((opaque, _)) if opaque.starts_with(IMAGE_HOST) => {
+            let registries = authfile.with_extension("registries");
+            // Podman also notes in its data directory which registry and repository each layer came from.
+            let data = authfile.with_extension("data");
+            let repository = image.split_once('@').map_or(image, |(name, _)| name);
+            crate::registries::write(&registries, opaque, repository)?;
+            cmd.env("CONTAINERS_REGISTRIES_CONF", &registries);
+            cmd.env("XDG_DATA_HOME", &data);
+            Some(std::mem::DropGuard::new((), move |()| {
+                let _ = std::fs::remove_file(registries);
+                let _ = std::fs::remove_dir_all(data);
+            }))
+        }
+        _ => None,
+    };
     let output = process::run_canceled(cmd, deadline(timeout), "podman pull", Some(cancel))?;
     if output.success() {
         Ok(present)
@@ -617,6 +669,8 @@ pub struct Container {
     name: String,
     attempt: AttemptId,
     cgroup: Option<std::path::PathBuf>,
+    /// How many kills for memory were counted so far; the maximum once one of them ended the container.
+    kills: AtomicU64,
     init_pid: Option<i32>,
     store: Store,
     /// Who starts its steps, and where their files are put. Absent in a handle that only removes.
@@ -860,7 +914,8 @@ impl Container {
         let steps = StepFiles::create(root, attempt)?;
         let name = format!("{NAME_PREFIX}{attempt}");
         let mut cmd = podman_in(store);
-        cmd.args(["run", "--detach", "--name", &name])
+        // What the first process prints is for nobody, and the default driver keeps it in the host's journal.
+        cmd.args(["run", "--detach", "--log-driver", "none", "--name", &name])
             .arg("--pidfile")
             .arg(steps.pid_file())
             .args(step_agent::arguments())
@@ -925,7 +980,7 @@ impl Container {
             }
             cmd.arg("--volume").arg(mount.volume());
         }
-        cmd.arg("--").arg(image).args(container_args());
+        cmd.arg("--").arg(&*store.image(image)).args(container_args());
         let mut cmd = with_overlays(cmd, mounts);
         let mut agent = step_agent::attach(&mut cmd)?;
         // In a canceled or timed-out call, and in one that failed, Podman may have come as far as making the container.
@@ -956,6 +1011,7 @@ impl Container {
             name,
             attempt,
             cgroup,
+            kills: AtomicU64::new(0),
             init_pid,
             store: store.clone(),
             steps: Some(Box::new((agent, steps))),
@@ -986,10 +1042,20 @@ impl Container {
             Some(dir) => format!("{WORKSPACE_MOUNT}/{dir}"),
             None => WORKSPACE_MOUNT.to_owned(),
         };
-        let kill = || {
-            if self.clear_strays().is_err() {
-                let _ = self.stop(Duration::ZERO);
+        let over = |end: &End| match end {
+            End::TimedOut => {
+                if self.clear_strays().is_err() {
+                    let _ = self.stop(Duration::ZERO);
+                }
             }
+            // The count goes with the cgroup, which is there for a moment longer than the first process. Podman 4.9 with
+            // crun never says that memory was the reason.
+            End::Lost => {
+                if self.count_kills().is_ok_and(|kills| kills > self.kills.load(Ordering::Relaxed)) {
+                    self.kills.store(u64::MAX, Ordering::Relaxed);
+                }
+            }
+            End::Exited { .. } | End::Canceled => {}
         };
         let mut ended = agent.run(
             Step {
@@ -1002,7 +1068,7 @@ impl Container {
                 cancel: None,
             },
             sink.as_ref(),
-            &kill,
+            &over,
         )?;
         let (code, signal) = match ended.end {
             End::Exited { code, signal } => (code, signal),
@@ -1023,19 +1089,28 @@ impl Container {
 
     /// How many processes the kernel killed for memory so far. A container that ended with one of them has no count
     /// left: it answers more than any earlier count.
-    /// Read on the host: a process started inside to read it could be the next victim.
     pub fn oom_kills(&self) -> Result<u64> {
+        let known = self.kills.load(Ordering::Relaxed);
+        if known == u64::MAX {
+            return Ok(known);
+        }
+        let kills = match self.count_kills() {
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound && self.ended_by_oom() => {
+                u64::MAX
+            }
+            counted => counted?,
+        };
+        self.kills.store(kills, Ordering::Relaxed);
+        Ok(kills)
+    }
+
+    /// Read on the host: a process started inside to read it could be the next victim.
+    fn count_kills(&self) -> Result<u64> {
         let cgroup = self
             .cgroup
             .as_ref()
             .ok_or_else(|| Error::Runtime("the container's cgroup is not visible".into()))?;
-        let text = match std::fs::read_to_string(cgroup.join("memory.events")) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.ended_by_oom() => {
-                return Ok(u64::MAX);
-            }
-            read => read?,
-        };
-        Ok(text
+        Ok(std::fs::read_to_string(cgroup.join("memory.events"))?
             .lines()
             .find_map(|line| line.strip_prefix("oom_kill "))
             .and_then(|n| n.trim().parse().ok())
@@ -1044,6 +1119,9 @@ impl Container {
 
     /// Whether memory ended the container. Podman knows it once its monitor has seen the end.
     fn ended_by_oom(&self) -> bool {
+        if self.kills.load(Ordering::Relaxed) == u64::MAX {
+            return true;
+        }
         let until = deadline(STOP_TIMEOUT);
         loop {
             let mut inspect = podman_in(&self.store);
@@ -1257,6 +1335,7 @@ pub fn remove_named(name: &str, store: &Store) -> Result<()> {
         name: name.to_owned(),
         attempt: AttemptId::new(),
         cgroup: None,
+        kills: AtomicU64::new(0),
         init_pid: None,
         store: store.clone(),
         steps: None,
@@ -1296,6 +1375,7 @@ mod tests {
         let private = Store::Private {
             graph: std::path::PathBuf::from("/g"),
             run: std::path::PathBuf::from("/r"),
+            names: None,
         };
         assert!(!registry_check_needed(true, &Store::Shared));
         assert!(registry_check_needed(false, &Store::Shared));
@@ -1341,9 +1421,8 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(
-            args,
-            vec!["--log-level=error".to_owned()],
-            "the global flag precedes every subcommand, so no invocation warns into the step's stream"
+            args, GLOBAL,
+            "they precede every subcommand, so none warns into the step's stream or leaves events"
         );
     }
 
@@ -1381,10 +1460,10 @@ mod tests {
     #[test]
     fn a_private_store_is_per_tenant_and_named_on_every_command() {
         let temp = tempfile::tempdir().unwrap();
-        let a = Store::private(temp.path(), [0xaa; 16]).unwrap();
-        let b = Store::private(temp.path(), [0xbb; 16]).unwrap();
+        let a = Store::private(temp.path(), &StorageKey::from_bytes([0xaa; 32])).unwrap();
+        let b = Store::private(temp.path(), &StorageKey::from_bytes([0xbb; 32])).unwrap();
         assert_ne!(a, b);
-        let Store::Private { graph, run } = &a else {
+        let Store::Private { graph, run, .. } = &a else {
             panic!("private");
         };
         assert!(graph.starts_with(temp.path().join(STORES_DIR)));
@@ -1403,7 +1482,8 @@ mod tests {
         assert_eq!(
             exec,
             vec![
-                "--log-level=error".to_owned(),
+                GLOBAL[0].to_owned(),
+                GLOBAL[1].to_owned(),
                 "--root".to_owned(),
                 graph.display().to_string(),
                 "--runroot".to_owned(),
@@ -1417,10 +1497,20 @@ mod tests {
                 exec.as_slice(),
                 "global flags precede `pull`"
             );
+            assert!(
+                pull.last().unwrap().starts_with(IMAGE_HOST),
+                "the address of a private image is in no argument: {pull:?}"
+            );
         }
         let all = Store::all(temp.path());
         assert_eq!(all.len(), 3);
-        assert!(all.contains(&Store::Shared) && all.contains(&a) && all.contains(&b));
+        let found = |store: &Store| {
+            all.iter().any(|one| {
+                matches!((one, store), (Store::Private { graph: one, .. }, Store::Private { graph, .. })
+                    if one == graph)
+            })
+        };
+        assert!(all.contains(&Store::Shared) && found(&a) && found(&b));
     }
 
     #[test]

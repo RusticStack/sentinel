@@ -284,6 +284,8 @@ impl Plan {
         let text = |args: &mut Vec<String>, value: String| args.push(value);
         text(&mut args, "run".to_owned());
         text(&mut args, "--detach".to_owned());
+        // What the first process prints is for nobody, and the default driver keeps it in the host's journal.
+        text(&mut args, "--log-driver=none".to_owned());
         args.extend(step_agent::arguments());
         text(&mut args, "--name".to_owned());
         text(&mut args, name.clone());
@@ -482,7 +484,7 @@ impl Plan {
             },
             None,
             // Whatever is left goes with the container.
-            &|| {},
+            &|_| {},
         );
         input.fill(0);
         core::hint::black_box(&mut input);

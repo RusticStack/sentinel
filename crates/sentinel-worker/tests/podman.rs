@@ -2,6 +2,7 @@
 
 use std::{fs, time::Duration};
 
+use sentinel_auth::storage::StorageKey;
 use sentinel_core::{AttemptId, WorkerId};
 use sentinel_pipeline::run::StepCommand;
 use sentinel_worker::{
@@ -557,8 +558,12 @@ fn the_agent_is_no_step_and_outlives_a_full_process_table() {
 fn an_image_a_container_holds_is_never_reclaimed() {
     require_podman();
     let temp = tempfile::tempdir().unwrap();
-    let store = podman::Store::private(&temp.path().join("stores"), [0x5e; 16]).unwrap();
-    let podman::Store::Private { graph, run } = &store else {
+    let store = podman::Store::private(
+        &temp.path().join("stores"),
+        &StorageKey::from_bytes([0x5e; 32]),
+    )
+    .unwrap();
+    let podman::Store::Private { graph, run, .. } = &store else {
         unreachable!("a private store")
     };
     let in_store = |args: &[&str]| {
@@ -587,9 +592,15 @@ fn an_image_a_container_holds_is_never_reclaimed() {
     assert_eq!(image.containers, 0);
 
     assert!(
-        in_store(&["create", "--name", "r01-holder", IMAGE, "true"])
-            .status
-            .success()
+        in_store(&[
+            "create",
+            "--name",
+            "r01-holder",
+            &store.image(IMAGE),
+            "true"
+        ])
+        .status
+        .success()
     );
     assert_eq!(podman::list_images(&store).unwrap()[0].containers, 1);
     assert!(!podman::remove_image(&store, &image.id), "in use: kept");
@@ -1103,8 +1114,8 @@ fn what_a_step_runs_is_in_no_process_argument_and_nothing_podman_keeps() {
     require_podman();
     let temp = tempfile::tempdir().unwrap();
     // A store of its own, so that every byte Podman writes for this container lies below `temp`.
-    let store = podman::Store::private(temp.path(), [7; 16]).unwrap();
-    let podman::Store::Private { graph, run } = &store else {
+    let store = podman::Store::private(temp.path(), &StorageKey::from_bytes([7; 32])).unwrap();
+    let podman::Store::Private { graph, run, .. } = &store else {
         panic!("a private store");
     };
     podman::pull(
@@ -1190,6 +1201,13 @@ fn what_a_step_runs_is_in_no_process_argument_and_nothing_podman_keeps() {
     ws.destroy().unwrap();
     assert!(!runtime.exists());
     assert_eq!(found_below(&mark, &[temp.path()]), "", "after the job");
+    let address = IMAGE.split_once('@').unwrap().0;
+    assert_eq!(found_below(address, &[temp.path()]), "", "of its image");
+    let events = std::process::Command::new("podman")
+        .args(["events", "--stream=false", "--since", "10m"])
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&events.stdout).contains(&attempt.to_string()));
     // Its layers belong to the user namespace, which the temporary directory's own removal is not in.
     let _ = std::process::Command::new("podman")
         .args(["unshare", "rm", "-rf", "--"])
