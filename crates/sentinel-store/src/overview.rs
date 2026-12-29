@@ -131,6 +131,8 @@ const ALL_REPOS_SQL: &str = visible!(
 /// Of this many repositories, those with the newest runs, an answer about all of them says how they stand.
 const STANDINGS: usize = 2_000;
 pub const MAX_SEARCH: usize = 200;
+/// Repositories in one answer.
+pub const MAX_PAGE: u16 = 500;
 
 macro_rules! branch_runs {
     ($columns:literal, $tail:literal) => {
@@ -237,6 +239,8 @@ pub struct Asked<'a> {
     pub organization: Option<&'a str>,
     /// Those that fail first, then the others, each with the newest runs first. Reads the runs of every repository.
     pub by_standing: bool,
+    /// Without `results`, `days`, `change_ms` and `unstarted`, which are most of an answer.
+    pub brief: bool,
 }
 
 impl Asked<'_> {
@@ -247,6 +251,7 @@ impl Asked<'_> {
             search: "",
             organization: None,
             by_standing: false,
+            brief: false,
         }
     }
 }
@@ -275,6 +280,8 @@ struct Listed {
     name: String,
     branch: Option<String>,
     last_ms: i64,
+    /// How the branch stands, once that was read.
+    stands: Option<Option<RunState>>,
 }
 
 fn listed(r: &rusqlite::Row<'_>) -> Result<Listed> {
@@ -285,6 +292,7 @@ fn listed(r: &rusqlite::Row<'_>) -> Result<Listed> {
         name: r.get(3)?,
         branch: r.get(4)?,
         last_ms: r.get(5)?,
+        stands: None,
     })
 }
 
@@ -295,7 +303,7 @@ pub fn summary(
     asked: Asked<'_>,
     now: UnixMillis,
 ) -> Result<Page> {
-    if !(1..=100).contains(&asked.limit) || asked.search.len() > MAX_SEARCH {
+    if !(1..=MAX_PAGE).contains(&asked.limit) || asked.search.len() > MAX_SEARCH {
         return Err(Error::InvalidInput("page size"));
     }
     if repo_scope(principal, Permissions::READ).is_err() {
@@ -322,7 +330,7 @@ pub fn summary(
         repositories: page
             .0
             .into_iter()
-            .map(|(_, repo)| summarize(conn, repo, now))
+            .map(|(_, repo)| summarize(conn, repo, now, asked.brief))
             .collect::<Result<_>>()?,
         total: page.1,
         next,
@@ -382,19 +390,16 @@ fn by_standing(
     let mut out = Vec::new();
     let mut read = 0;
     while let Some(r) = rows.next()? {
-        let repo = listed(r)?;
+        let mut repo = listed(r)?;
         let is = if repo.last_ms < 0 {
             Standing::None
         } else if read == STANDINGS {
             Standing::Unread
         } else {
             read += 1;
-            Standing::of(standing(
-                conn,
-                repo.tenant,
-                repo.repo,
-                repo.branch.as_deref(),
-            )?)
+            let state = standing(conn, repo.tenant, repo.repo, repo.branch.as_deref())?;
+            repo.stands = Some(state);
+            Standing::of(state)
         };
         match organizations.get_mut(&repo.slug) {
             Some(counts) => counts.standing[is as usize] += 1,
@@ -427,9 +432,12 @@ fn by_standing(
     Ok((out, total, Some((found, organizations))))
 }
 
-fn summarize(conn: &Connection, of: Listed, now: UnixMillis) -> Result<Summary> {
+fn summarize(conn: &Connection, of: Listed, now: UnixMillis, brief: bool) -> Result<Summary> {
     let today = now.0.div_euclid(DAY_MS);
-    let state = standing(conn, of.tenant, of.repo, of.branch.as_deref())?;
+    let state = match of.stands {
+        Some(state) => state,
+        None => standing(conn, of.tenant, of.repo, of.branch.as_deref())?,
+    };
     let runs = newest(conn, of.tenant, of.repo, of.branch.as_deref())?;
     let pipeline = main_pipeline(&runs);
     let mut lengths: Vec<i64> = runs
@@ -446,11 +454,12 @@ fn summarize(conn: &Connection, of: Listed, now: UnixMillis) -> Result<Summary> 
         .take(usual::SAMPLES)
         .collect();
     let days = match &pipeline {
-        Some(pipeline) => days(conn, of.repo, pipeline.as_deref(), today)?,
-        None => Vec::new(),
+        Some(pipeline) if !brief => days(conn, of.repo, pipeline.as_deref(), today)?,
+        _ => Vec::new(),
     };
     let mut results: Vec<_> = runs
         .iter()
+        .filter(|_| !brief)
         .filter(|run| matches!(run.state, RunState::Terminal(o) if o != Outcome::Skipped))
         .take(RESULTS)
         .map(|run| (run.state, run.length))
@@ -468,7 +477,11 @@ fn summarize(conn: &Connection, of: Listed, now: UnixMillis) -> Result<Summary> 
         results,
         change_ms: change(&days, today),
         days,
-        unstarted: unstarted(conn, of.tenant, of.repo, now)?,
+        unstarted: if brief {
+            None
+        } else {
+            unstarted(conn, of.tenant, of.repo, now)?
+        },
     })
 }
 

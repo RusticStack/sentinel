@@ -71,6 +71,8 @@ pub enum By<'a> {
     /// A full ref name; a pull request's runs are under its base branch.
     Ref(&'a str),
     Pr(u64),
+    /// The run's own, counted in its repository.
+    Number(u64),
     /// 7 to 64 lower-case hex digits a commit starts with.
     Sha(&'a str),
     /// Started by the reader, by hand or by a webhook that names the GitHub account linked to them.
@@ -207,12 +209,14 @@ const READS_ALL: &str = "SELECT NOT EXISTS(
     SELECT 1 FROM memberships m JOIN users u ON u.id = m.user_id
     WHERE m.user_id = ?1 AND (?2 IS NULL OR m.tenant_id = ?2) AND NOT (m.role = 3 AND u.kind = 0))";
 const NEWEST: Way = by_repo!("runs", "id", ", x.id", "runs_by_repo", "");
-const BY_STATE: Way = by_repo!(
+const BY_STATE: Way = by_repo!("runs", "id", ", x.id", "runs_by_state", " AND x.state = ?8");
+/// Either index alone would read every run of a common state, or of a pipeline that hardly ever ends so.
+const BY_PIPELINE_STATE: Way = by_repo!(
     "runs",
     "id",
     ", x.id",
-    "runs_by_state",
-    " AND x.state = ?8 AND (?13 IS NULL OR x.pipeline = ?13)"
+    "runs_by_pipeline_state",
+    " AND x.pipeline = ?13 AND x.state = ?8"
 );
 const BY_PIPELINE: Way = by_repo!(
     "runs",
@@ -223,6 +227,16 @@ const BY_PIPELINE: Way = by_repo!(
 );
 const BY_REF: Way = by_provenance!("provenance_by_ref", " AND x.ref_name = ?9");
 const BY_PR: Way = by_provenance!("provenance_by_pr", " AND x.pr_number = ?9");
+const BY_NUMBER: Way = by_repo!(
+    "runs",
+    "id",
+    ", x.id",
+    "runs_by_number",
+    " AND x.number = ?9 AND (?8 IS NULL OR x.state = ?8)
+      AND (?13 IS NULL OR x.pipeline = ?13)
+      AND (?11 IS NULL OR ?11 = (SELECT trigger FROM run_provenance WHERE run_id = x.id))
+      AND (?12 IS NULL OR ?12 = (SELECT author FROM run_provenance WHERE run_id = x.id))"
+);
 const STARTED: Way = by_provenance!("provenance_by_actor", " AND x.actor_user_id = ?9");
 const SENT: Way = by_provenance!("provenance_by_sender", " AND x.sender_id = ?10");
 const BY_AUTHOR: Way = by_provenance!("provenance_by_author", " AND x.author = ?12");
@@ -246,6 +260,13 @@ const LISTED_SQL: &str =
     LEFT JOIN webhook_deliveries d ON d.id = p.delivery_id
     LEFT JOIN pr_deliveries q ON q.delivery_id = p.delivery_id
     WHERE r.id = ?1 AND r.tenant_id = ?2";
+
+fn positive(number: u64, what: &'static str) -> Result<i64> {
+    i64::try_from(number)
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or(Error::InvalidInput(what))
+}
 
 pub fn page(
     conn: &Connection,
@@ -272,6 +293,9 @@ pub fn page(
     let (ways, by, to): (&[Way], &dyn ToSql, &dyn ToSql) = match &filter.by {
         None if filter.author.is_some() => (&[BY_AUTHOR], &none, &none),
         None if filter.event.is_some() => (&[BY_EVENT], &none, &none),
+        None if filter.state.is_some() && filter.pipeline.is_some() => {
+            (&[BY_PIPELINE_STATE], &none, &none)
+        }
         None if filter.state.is_some() => (&[BY_STATE], &none, &none),
         None if filter.pipeline.is_some() => (&[BY_PIPELINE], &none, &none),
         None => {
@@ -290,11 +314,12 @@ pub fn page(
             (&[BY_REF], name, &none)
         }
         Some(By::Pr(n)) => {
-            number = i64::try_from(*n)
-                .ok()
-                .filter(|n| *n > 0)
-                .ok_or(Error::InvalidInput("pull request number"))?;
+            number = positive(*n, "pull request number")?;
             (&[BY_PR], &number, &none)
+        }
+        Some(By::Number(n)) => {
+            number = positive(*n, "run number")?;
+            (&[BY_NUMBER], &number, &none)
         }
         Some(By::Sha(prefix)) => {
             if !(7..=64).contains(&prefix.len())
@@ -514,8 +539,8 @@ mod tests {
         for i in 0..10_000i64 {
             let (run, repo) = (RunId::new(), w.repos[i as usize % w.repos.len()]);
             tx.prepare_cached(
-                "INSERT INTO runs(id, tenant_id, repo_id, source_sha, created_ms, state, pipeline)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO runs(id, tenant_id, repo_id, source_sha, created_ms, state, pipeline, number)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )
             .unwrap()
             .execute(params![
@@ -525,7 +550,8 @@ mod tests {
                 format!("{i:040x}"),
                 i / 10,
                 if i % 100 == 0 { 21 } else { 16 },
-                (i % 200 == 0).then_some("nightly")
+                (i % 200 == 0).then_some("nightly"),
+                i / w.repos.len() as i64 + 1
             ])
             .unwrap();
             tx.prepare_cached(
@@ -595,10 +621,18 @@ mod tests {
             pipeline: Some("nightly"),
             ..Filter::default()
         };
-        let cases: [(Filter<'_>, &[Way], &[&str]); 10] = [
+        let cases: [(Filter<'_>, &[Way], &[&str]); 12] = [
             (scheduled, &[BY_EVENT], &["provenance_by_trigger"]),
             (of_bob, &[BY_AUTHOR], &["provenance_by_author"]),
             (nightly, &[BY_PIPELINE], &["runs_by_pipeline"]),
+            (
+                Filter {
+                    pipeline: Some("nightly"),
+                    ..failed
+                },
+                &[BY_PIPELINE_STATE],
+                &["runs_by_pipeline_state"],
+            ),
             (Filter::default(), &[NEWEST_OF_ALL], &["runs_by_tenant"]),
             (one, &[NEWEST], &["runs_by_repo"]),
             (failed, &[BY_STATE], &["runs_by_state"]),
@@ -608,6 +642,7 @@ mod tests {
                 &["provenance_by_ref"],
             ),
             (by(By::Pr(7)), &[BY_PR], &["provenance_by_pr"]),
+            (by(By::Number(7)), &[BY_NUMBER], &["runs_by_number"]),
             (by(By::Sha(&sha)), &[BY_SHA], &["runs_by_sha"]),
             (
                 by(By::Mine),
@@ -741,6 +776,38 @@ mod tests {
                 runs.iter()
                     .all(|run| run.pipeline.as_deref() == Some("nightly"))
             );
+        }
+        // One run of each repository, or the one that the rest of the filter leaves.
+        let first = Filter {
+            by: Some(By::Number(1)),
+            ..Filter::default()
+        };
+        assert_eq!(all(&w, w.admin, &first, 2).len(), 3);
+        let one = Filter {
+            repo: Some(w.repos[0]),
+            event: Some("schedule"),
+            author: Some("bob"),
+            pipeline: Some("nightly"),
+            state: failed.state,
+            ..first
+        };
+        let found = all(&w, w.admin, &one, 2);
+        assert_eq!((found.len(), found[0].number), (1, 1));
+        for none in [
+            Filter {
+                event: Some("push"),
+                ..one
+            },
+            Filter {
+                author: Some("ada"),
+                ..one
+            },
+            Filter {
+                by: Some(By::Number(1_000_000)),
+                ..first
+            },
+        ] {
+            assert!(all(&w, w.admin, &none, 2).is_empty(), "{none:?}");
         }
         let by_event = Filter {
             event: Some("schedule"),
@@ -895,6 +962,28 @@ mod tests {
             assert_eq!(page.runs.len(), rows);
             assert_eq!(page.runs[0].created.0, 104);
         }
+    }
+
+    #[test]
+    fn a_rare_pipeline_in_a_common_state_costs_what_the_page_holds() {
+        let mut w = world(1);
+        for _ in 0..3 {
+            fill(&mut w);
+        }
+        w.conn
+            .execute(
+                "UPDATE runs SET state = 16, pipeline = CASE WHEN source_sha = ?1 THEN 'yearly' ELSE 'ci' END",
+                [format!("{:040x}", 1)],
+            )
+            .unwrap();
+        let yearly = Filter {
+            pipeline: Some("yearly"),
+            state: Some(RunState::Terminal(Outcome::Passed)),
+            ..Filter::default()
+        };
+        let (page, steps) = cost(&w, w.admin, &yearly, &[BY_PIPELINE_STATE]);
+        assert_eq!(page.runs.len(), 3);
+        assert!(steps < 1_000, "{steps} steps among 30,000 runs");
     }
 
     #[test]

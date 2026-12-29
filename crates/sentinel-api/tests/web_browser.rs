@@ -6,6 +6,7 @@
 mod fixture;
 
 use std::{
+    io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -17,9 +18,12 @@ use std::{
 };
 
 use fixture::{Fixture, PASSWORD};
-use sentinel_core::UnixMillis;
+use sentinel_core::{
+    RepoId, TenantId, UnixMillis,
+    auth::{Namespace, Permissions, Principal, Role},
+};
 use sentinel_store::{
-    auth::Authority,
+    auth::{self as authz, Authority, NamespaceKind},
     email,
     registration::{self, Admission, Applicant, Terms},
 };
@@ -108,6 +112,10 @@ struct Interface {
 
 impl Interface {
     fn start(bulk_mib: usize) -> Interface {
+        Interface::start_with(bulk_mib, sentinel_api::Options::default())
+    }
+
+    fn start_with(bulk_mib: usize, options: sentinel_api::Options) -> Interface {
         let web = web();
         assert!(
             web.join(".next/standalone/server.mjs").exists(),
@@ -119,7 +127,11 @@ impl Interface {
             .unwrap()
             .port();
         let origin = format!("http://127.0.0.1:{port}");
-        let fixture = Arc::new(Fixture::serving(bulk_mib, Some(origin.clone())));
+        let fixture = Arc::new(Fixture::serving_with(
+            bulk_mib,
+            Some(origin.clone()),
+            options,
+        ));
         fixture.seed_artifacts();
         let server = Command::new(node())
             .arg(web.join("test/serve.ts"))
@@ -199,6 +211,111 @@ fn the_web_interface_works_with_a_real_controller() {
         .status()
         .expect("run node");
     assert!(status.success(), "real.ts failed: {status}");
+}
+
+/// Takes what goes to the mail service, `POST /emails` with a JSON body (resend.com/docs/api-reference/emails/send-email),
+/// and leaves each body in `into` as a file, numbered from 1.
+fn mailbox(into: PathBuf) -> sentinel_mail::Resend {
+    std::fs::create_dir_all(&into).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/emails", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for (n, stream) in (1..).zip(listener.incoming()) {
+            let mut stream = BufReader::new(stream.unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                stream.read_line(&mut line).unwrap();
+                let Some((name, value)) = line.trim_end().split_once(':') else {
+                    if line.trim_end().is_empty() {
+                        break;
+                    }
+                    continue;
+                };
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).unwrap();
+            // Under its name only once it is whole.
+            std::fs::write(into.join("arriving"), body).unwrap();
+            std::fs::rename(into.join("arriving"), into.join(format!("{n}.json"))).unwrap();
+            stream
+                .get_mut()
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 10\r\nconnection: close\r\n\r\n{\"id\":\"1\"}",
+                )
+                .unwrap();
+        }
+    });
+    sentinel_mail::Resend::with_endpoint(
+        sentinel_mail::ApiKey::new(b"re_not_a_real_key".to_vec()).unwrap(),
+        sentinel_mail::Sender::parse("Sentinel <ci@example.com>").unwrap(),
+        &endpoint,
+    )
+}
+
+#[test]
+#[ignore = "needs Node, the built web interface and Chromium"]
+fn somebody_new_joins_by_mail_and_sees_what_they_were_given() {
+    let mails = tempfile::tempdir().unwrap();
+    let resend = Arc::new(mailbox(mails.path().to_owned()));
+    let interface = Interface::start_with(
+        1,
+        sentinel_api::Options {
+            mail: Some(Arc::clone(&resend)),
+            ..sentinel_api::Options::default()
+        },
+    );
+    let f = &interface.fixture;
+    // Names that stand nowhere else, so that one of them anywhere in what the newcomer is sent gives it away.
+    let (root, acme, elsewhere) = (f.root, f.acme, TenantId::new());
+    let (sibling, foreign) = (RepoId::new(), RepoId::new());
+    f.store
+        .writer()
+        .write(move |tx| {
+            let (admin, now) = (
+                Principal::new(root, Permissions::ALL, None, None),
+                UnixMillis::now(),
+            );
+            let slug = Namespace::parse("unseen-company").unwrap();
+            authz::create_namespace(tx, admin, elsewhere, slug, NamespaceKind::Organization, now)?;
+            authz::set_membership(tx, admin, elsewhere, root, Role::TenantAdmin)?;
+            authz::create_repo(tx, admin, elsewhere, foreign, "unseen-app", now)?;
+            authz::create_repo(tx, admin, acme, sibling, "unseen-sibling", now)
+        })
+        .unwrap();
+    email::set_delivery(&f.store, true, Some(&interface.origin), UnixMillis::now()).unwrap();
+    let key = sentinel_auth::sealed::Key::load(&f.dir.path().join("master.key")).unwrap();
+    let _lane = sentinel_mail::Lane::start(
+        Arc::clone(&f.store),
+        Arc::new(key),
+        Box::new(resend),
+        sentinel_mail::LaneConfig::default(),
+        |_| {},
+    );
+    let config = f.dir.path().join("newcomer.json");
+    std::fs::write(
+        &config,
+        json!({
+            "origin": interface.origin,
+            "username": "root",
+            "password": PASSWORD,
+            "mails": mails.path(),
+            "given": f.app.to_string(),
+            "hidden": [f.web.to_string(), sibling.to_string(), foreign.to_string()],
+            "run": f.diamond.to_string(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let status = Command::new(node())
+        .arg(web().join("test/newcomer.ts"))
+        .arg(&config)
+        .status()
+        .expect("run node");
+    assert!(status.success(), "newcomer.ts failed: {status}");
 }
 
 #[test]

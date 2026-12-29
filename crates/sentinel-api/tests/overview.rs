@@ -1028,6 +1028,36 @@ fn a_home_page_covers_what_its_reader_may_read_and_nothing_else() {
     assert_eq!(listed("event=schedule"), json!([]));
     assert_eq!(listed("event=manual&author=nobody"), json!([]));
     assert_eq!(listed("pipeline=nowhere"), json!([]));
+    // A number is one run of each repository, and nothing tells of one that the reader may not see.
+    let numbered = listed("number=1");
+    let numbered = numbered.as_array().unwrap();
+    assert!(numbered.iter().all(|run| run["number"] == 1));
+    assert_eq!(
+        listed("repository=acme/app&number=1")
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let (status, theirs) = w.get(&outsider, "/runs?number=1");
+    let seen = theirs["runs"].as_array().unwrap();
+    assert_eq!(status, 200);
+    assert!(seen.iter().all(|run| run["repository"]["tenant"] != "acme"));
+    assert_eq!(listed("pr=4711"), json!([]));
+    for wrong in [
+        "number=1&pr=1",
+        "number=1&mine=1",
+        "number=1&branch=main",
+        "mine=1&branch=main",
+        "number=x",
+        "number=0",
+    ] {
+        assert_eq!(
+            w.get(&w.f.auth, &format!("/runs?{wrong}")).0,
+            400,
+            "{wrong}"
+        );
+    }
     let id: RunId = runs[0]["id"].as_str().unwrap().parse().unwrap();
     w.f.store
         .writer()
@@ -1050,7 +1080,19 @@ fn a_home_page_covers_what_its_reader_may_read_and_nothing_else() {
         (status, none),
         (200, json!({ "repositories": [], "total": 0, "next": null }))
     );
-    assert_eq!(w.get(&w.f.auth, "/repositories/summary?limit=101").0, 400);
+    assert_eq!(w.get(&w.f.auth, "/repositories/summary?limit=501").0, 400);
+    let brief = w.read("/repositories/summary?brief=true&limit=500&order=standing");
+    for of in w.read("/repositories/summary")["repositories"]
+        .as_array()
+        .unwrap()
+    {
+        let mut same = of.clone();
+        for left_out in ["results", "days", "change_ms", "unstarted"] {
+            same.as_object_mut().unwrap().remove(left_out).unwrap();
+        }
+        let rows = brief["repositories"].as_array().unwrap();
+        assert!(rows.contains(&same), "{same} in {rows:?}");
+    }
     let mut seen = Vec::new();
     let mut path = "/repositories/summary?order=standing&limit=1".to_owned();
     loop {

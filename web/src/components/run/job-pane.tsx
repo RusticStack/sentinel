@@ -37,7 +37,8 @@ export interface JobPaneProps {
   opened: Opened | null;
   fault: Fault | null;
   onRetry: () => void;
-  onRerun: () => void;
+  /** Null where the page already offers it. */
+  onRerun: (() => void) | null;
   onCancel: () => void;
   look: LogLook;
   search: string;
@@ -99,10 +100,10 @@ export function JobPane({ run, job, attempt, pipeline, opened, fault, onRetry, o
 const sentence = (text: string) => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
 
 /** What can be done about this one job. */
-const Act = ({ job, onRerun, onCancel }: { job: Job; onRerun: () => void; onCancel: () => void }) =>
+const Act = ({ job, onRerun, onCancel }: { job: Job; onRerun: (() => void) | null; onCancel: () => void }) =>
   job.terminal ? (
     // A job that was skipped has nothing to run again: the one it needed has.
-    job.state !== "skipped" ? (
+    onRerun && job.state !== "skipped" ? (
       <Button variant="ghost" size="sm" onClick={onRerun}>
         <RotateCcwIcon className="size-3.5" />
         <span className="max-sm:sr-only">Run job again</span>
