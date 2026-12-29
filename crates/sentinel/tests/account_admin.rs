@@ -255,3 +255,30 @@ fn a_clean_up_from_the_command_line_shows_first_and_wants_the_name() {
     assert!(usage.status.success());
     assert!(String::from_utf8_lossy(&usage.stdout).contains("database: "));
 }
+
+#[test]
+fn an_invitation_to_an_organization_says_who_cannot_use_it() {
+    let (dir, root, _) = deployment();
+    let data = dir.path();
+    open(data)
+        .writer()
+        .write(move |tx| {
+            let platform = Principal::new(root, Permissions::ALL, None, None);
+            let acme = Namespace::parse("acme").unwrap();
+            let kind = NamespaceKind::Organization;
+            auth::create_namespace(tx, platform, TenantId::new(), acme, kind, UnixMillis::now())
+        })
+        .unwrap();
+    let warned = |more: &[&str]| {
+        let made = sentinel(&[&["admin", "invite", "create"], more].concat(), data);
+        let said = String::from_utf8_lossy(&made.stderr).into_owned();
+        assert!(made.status.success(), "{said}");
+        said.contains("platform administrators cannot use it")
+    };
+    let acme = ["--tenant", "acme", "--role", "admin"];
+    assert!(warned(&acme));
+    assert!(warned(
+        &[&acme[..], &["--email", "dev@example.com"]].concat()
+    ));
+    assert!(!warned(&[]), "an account alone joins nothing");
+}

@@ -28,7 +28,7 @@ export interface AccountWorld {
   delivery: "email" | "operator";
   /** Links and invitations that still work. */
   verification: { password: string; joins: boolean } | null;
-  invitation: "joined" | "already_member" | "verification_sent" | "redeemed" | null;
+  invitation: "joined" | "already_member" | "verification_sent" | "redeemed" | "platform_administrator" | null;
   /** What GitHub sign-in finds. */
   github: "linked" | "nobody" | "nowhere";
   /** The shared App, as a platform administrator sees it. */
@@ -242,6 +242,7 @@ export function accountRoute(state: World, key: string, input: any): Answer | nu
     case "POST /api/v1/invitations/accept": {
       const status = input.token === INVITATION ? account.invitation : null;
       if (!status) return refuse(404, "not_found", "invitation not found");
+      if (status === "platform_administrator") return refuse(403, "forbidden", "an invitation made on the machine does not work for a platform administrator", { reason: status, tenant: "acme" });
       if (status === "joined") return answer(200, { status, tenant: "acme" });
       return status === "verification_sent" ? answer(202, { status, verification: account.delivery }) : answer(200, { status });
     }
