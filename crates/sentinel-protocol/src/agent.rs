@@ -10,6 +10,9 @@
 //! While a command runs the agent keeps reading requests, so [`Request::Signal`] reaches it mid-step, and
 //! output frames for that command interleave with the replies to other requests.
 
+#[cfg(feature = "agent-auth")]
+pub mod auth;
+
 use serde::{Deserialize, Serialize};
 
 /// Bumped on any change to these types; the agent states its own in [`Reply::Ready`].

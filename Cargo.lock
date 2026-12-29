@@ -1201,6 +1201,7 @@ dependencies = [
  "sentinel-protocol",
  "tar",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1414,7 +1415,9 @@ dependencies = [
 name = "sentinel-protocol"
 version = "0.1.0-dev"
 dependencies = [
+ "blake3",
  "form_urlencoded",
+ "getrandom 0.4.4",
  "postcard",
  "quick-xml",
  "rustix",

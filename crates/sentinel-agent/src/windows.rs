@@ -1,0 +1,375 @@
+//! The agent of a Windows machine: a service of the system account that serves the worker over TCP.
+//!
+//! It listens before any code of a job is in the machine, takes its port for itself alone and never opens it again: when it
+//! ends, the worker sees the attempt end. A step runs as the user of the image's desktop session, so that it can open
+//! windows, in one job object with all other steps. What the worker does to files is done as that user too: a link the job
+//! left leads nowhere the job could not go itself, and the files belong to it.
+//!
+//! The worker names places as in a Linux guest. `/job/workspace` there is `C:\workspace` here.
+
+use std::{
+    collections::HashMap,
+    fs,
+    io::{self, BufReader},
+    net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream},
+    os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket},
+    path::{Component, Path, PathBuf},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use sentinel_protocol::agent::{self, Reply, Request, Stream, auth};
+use windows_sys::Win32::{
+    Foundation::SYSTEMTIME, Networking::WinSock, System::SystemInformation::SetSystemTime,
+};
+
+use crate::{
+    stream::{Writer, get, put, send, tell},
+    touched::Noted,
+};
+
+mod service;
+mod steps;
+
+use steps::{Steps, User};
+
+/// What the worker's paths begin with, and where that is.
+const JOB_ROOT: &str = "/job";
+const DRIVE: &str = "C:\\";
+/// How long a caller may take to say who it is, and how many may be saying it at once. A job can dial this port too.
+const INTRODUCTION: Duration = Duration::from_secs(5);
+const MAX_UNKNOWN: usize = 16;
+/// How long after the machine's start its user may take to be signed in.
+const SIGN_IN: Duration = Duration::from_secs(120);
+/// How far the clock may be from what the worker set it to when that was read back.
+const CLOCK_SLACK: Duration = Duration::from_secs(1);
+
+pub fn main() {
+    if let Err(e) = service::run(|| serve_all(&listen()?, DRIVE.into(), User::Session)) {
+        eprintln!("sentinel-agent: {e}");
+        std::process::exit(1);
+    }
+}
+
+/// The parts of a machine that its connections share.
+struct Machine {
+    /// Where the worker's paths are.
+    root: PathBuf,
+    key: OnceLock<auth::Key>,
+    steps: Arc<Steps>,
+}
+
+fn serve_all(listener: &TcpListener, root: PathBuf, user: User) -> io::Result<()> {
+    let machine = Arc::new(Machine {
+        root,
+        key: OnceLock::new(),
+        steps: Arc::new(Steps::new(user)?),
+    });
+    let unknown = Arc::new(AtomicUsize::new(0));
+    loop {
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            // One caller that went away again is no reason to end.
+            Err(_) => {
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        if unknown.fetch_add(1, Ordering::SeqCst) >= MAX_UNKNOWN {
+            unknown.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
+        let (machine, unknown) = (Arc::clone(&machine), Arc::clone(&unknown));
+        thread::spawn(move || {
+            let known = introduce(stream, &machine.key);
+            unknown.fetch_sub(1, Ordering::SeqCst);
+            if let Ok(stream) = known {
+                let _ = serve(stream, &machine);
+            }
+        });
+    }
+}
+
+/// The agent's port, which no other process can bind as well, whatever options it sets.
+fn listen() -> io::Result<TcpListener> {
+    let port = u16::try_from(agent::PORT).map_err(io::Error::other)?;
+    listen_on(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))
+}
+
+fn listen_on(address: SocketAddrV4) -> io::Result<TcpListener> {
+    // The standard library starts Winsock with its first socket.
+    drop(std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?);
+    let check = |rc: i32| match rc {
+        // SAFETY: a plain question about this thread's last call.
+        WinSock::SOCKET_ERROR => Err(io::Error::from_raw_os_error(unsafe {
+            WinSock::WSAGetLastError()
+        })),
+        _ => Ok(()),
+    };
+    // SAFETY: no pointer is handed over that must hold anything.
+    let raw = unsafe {
+        WinSock::WSASocketW(
+            WinSock::AF_INET.into(),
+            WinSock::SOCK_STREAM,
+            WinSock::IPPROTO_TCP,
+            std::ptr::null(),
+            0,
+            WinSock::WSA_FLAG_OVERLAPPED | WinSock::WSA_FLAG_NO_HANDLE_INHERIT,
+        )
+    };
+    if raw == WinSock::INVALID_SOCKET {
+        check(WinSock::SOCKET_ERROR)?;
+    }
+    // SAFETY: `raw` is a fresh socket that nothing else owns.
+    let socket = unsafe { OwnedSocket::from_raw_socket(raw as _) };
+    let raw = socket.as_raw_socket() as WinSock::SOCKET;
+    let alone = 1i32;
+    // SAFETY: the option is one integer of the size given.
+    check(unsafe {
+        WinSock::setsockopt(
+            raw,
+            WinSock::SOL_SOCKET,
+            WinSock::SO_EXCLUSIVEADDRUSE,
+            (&raw const alone).cast(),
+            size_of::<i32>() as i32,
+        )
+    })?;
+    let at = WinSock::SOCKADDR_IN {
+        sin_family: WinSock::AF_INET,
+        sin_port: address.port().to_be(),
+        sin_addr: WinSock::IN_ADDR {
+            S_un: WinSock::IN_ADDR_0 {
+                S_addr: u32::from_ne_bytes(address.ip().octets()),
+            },
+        },
+        sin_zero: [0; 8],
+    };
+    // SAFETY: `at` is an address of the size given.
+    check(unsafe { WinSock::bind(raw, (&raw const at).cast(), size_of_val(&at) as i32) })?;
+    // SAFETY: `raw` is a bound socket.
+    check(unsafe { WinSock::listen(raw, MAX_UNKNOWN as i32) })?;
+    Ok(TcpListener::from(socket))
+}
+
+fn introduce(mut stream: TcpStream, key: &OnceLock<auth::Key>) -> io::Result<TcpStream> {
+    stream.set_nodelay(true)?;
+    // Each read may take this long, and there are at most three.
+    stream.set_read_timeout(Some(INTRODUCTION))?;
+    stream.set_write_timeout(Some(INTRODUCTION))?;
+    auth::accept(&mut stream, key)?;
+    stream.set_read_timeout(None)?;
+    stream.set_write_timeout(None)?;
+    Ok(stream)
+}
+
+fn answer(result: io::Result<()>, what: &str) -> Reply {
+    match result {
+        Ok(()) => Reply::Done,
+        Err(e) => Reply::Failed {
+            message: format!("{what}: {e}"),
+        },
+    }
+}
+
+fn serve(stream: TcpStream, machine: &Machine) -> io::Result<()> {
+    let writer: Writer = Arc::new(Mutex::new(stream.try_clone()?));
+    let mut reader = BufReader::with_capacity(agent::CHUNK, stream);
+    match agent::read::<Request>(&mut reader)? {
+        Some(Request::Hello { .. }) => {}
+        other => return Err(io::Error::other(format!("expected Hello, got {other:?}"))),
+    }
+    machine.steps.wait_for_user(SIGN_IN)?;
+    send(
+        &writer,
+        &Reply::Ready {
+            version: agent::VERSION,
+            kernel: "windows".into(),
+        },
+    )?;
+    // By the worker's own names of the trees.
+    let mut noted: HashMap<String, Noted> = HashMap::new();
+    while let Some(request) = agent::read::<Request>(&mut reader)? {
+        let steps = &machine.steps;
+        let at = |path: &str| place(&machine.root, path);
+        match request {
+            Request::Note { root } => {
+                let taken = steps.as_user(|| Noted::take(&at(&root)?));
+                let what = format!("note {root}");
+                let reply = answer(taken.map(|now| drop(noted.insert(root, now))), &what);
+                send(&writer, &reply)?;
+            }
+            Request::Touched { root } => steps.as_user(|| {
+                tell(&writer, &noted, &root, |before, out| {
+                    before.write_touched(&at(&root)?, out)
+                })
+            })?,
+            Request::Changes { root } => steps.as_user(|| {
+                tell(&writer, &noted, &root, |before, out| {
+                    before.pack_changes(&at(&root)?, out).map(drop)
+                })
+            })?,
+            Request::Put { root } => {
+                let result = steps.as_user(|| put(&mut reader, at(&root)));
+                send(&writer, &answer(result, &format!("put {root}")))?;
+            }
+            Request::Get { root, paths, links } => {
+                let sent = steps.as_user(|| get(&writer, &at(&root)?, &paths, links));
+                if sent.is_err() {
+                    send(&writer, &answer(sent, &format!("get {root}")))?;
+                }
+            }
+            // No job on Windows can ask for one.
+            Request::Engine => send(&writer, &Reply::Done)?,
+            Request::Exec(exec) => {
+                let id = exec.id;
+                if let Err(e) = steps.start(&exec, &machine.root, &writer) {
+                    let (code, why) = crate::not_started(&e);
+                    send(
+                        &writer,
+                        &Reply::Output {
+                            id,
+                            stream: Stream::Stderr,
+                            bytes: why.into_bytes(),
+                        },
+                    )?;
+                    send(
+                        &writer,
+                        &Reply::Exited {
+                            id,
+                            code: Some(code),
+                            signal: None,
+                        },
+                    )?;
+                }
+            }
+            // Windows has no signal that a program in another session would notice, so there is no polite stop.
+            Request::Signal { .. } => steps.end_all()?,
+            Request::SignalAll { .. } => {
+                send(&writer, &answer(steps.end_all(), "stop"))?;
+            }
+            Request::KillStrays => {
+                let cleared = steps.end_all();
+                send(&writer, &answer(cleared, "processes left by earlier steps"))?;
+            }
+            Request::OomKills => send(&writer, &Reply::OomKills(steps.out_of_memory()))?,
+            Request::Resume { realtime_ns, .. } => {
+                // Its random numbers are the system's own affair: it sees the machine's generation change.
+                send(&writer, &answer(set_clock(realtime_ns), "resume"))?;
+            }
+            Request::MemoryLimit { bytes } => {
+                send(&writer, &answer(steps.limit_memory(bytes), "memory limit"))?;
+            }
+            Request::WaitIdle { timeout_ms } => {
+                let idle = steps.wait_idle(Duration::from_millis(timeout_ms.into()));
+                send(&writer, &Reply::Idle(idle))?;
+            }
+            Request::Wipe { dirs } => {
+                let wiped = steps.as_user(|| dirs.iter().try_for_each(|dir| wipe(&at(dir)?)));
+                send(&writer, &answer(wiped, "wipe"))?;
+            }
+            Request::Shutdown => {
+                let asked = std::process::Command::new("C:\\Windows\\System32\\shutdown.exe")
+                    .args(["/s", "/t", "0", "/f"])
+                    .status();
+                send(&writer, &answer(asked.map(drop), "shutdown"))?;
+            }
+            Request::Hello { .. } | Request::Data(_) | Request::End => {
+                return Err(io::Error::other("unexpected frame"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Where a path of the worker's is in this machine.
+fn place(root: &Path, path: &str) -> io::Result<PathBuf> {
+    let below = Path::new(path)
+        .strip_prefix(JOB_ROOT)
+        .map_err(|_| io::Error::other(format!("{path}: outside the job root")))?;
+    // A drive, a stream of a file and a device all need a colon.
+    if path.contains(':')
+        || !below
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(io::Error::other(format!("{path}: not a plain path")));
+    }
+    Ok(root.join(below))
+}
+
+/// Empties a directory; a missing one is empty.
+fn wipe(dir: &Path) -> io::Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else if let Err(e) = fs::remove_file(entry.path()) {
+            // A link to a directory goes as a directory does.
+            if !kind.is_symlink() {
+                return Err(e);
+            }
+            fs::remove_dir(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Sets the clock and looks whether it took it.
+fn set_clock(realtime_ns: u64) -> io::Result<()> {
+    let wanted = UNIX_EPOCH + Duration::from_nanos(realtime_ns);
+    let time = civil(realtime_ns);
+    // SAFETY: `time` is a valid `SYSTEMTIME`.
+    if unsafe { SetSystemTime(&time) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let now = SystemTime::now();
+    let off = now
+        .duration_since(wanted)
+        .unwrap_or_else(|earlier| earlier.duration());
+    if off > CLOCK_SLACK {
+        return Err(io::Error::other(format!(
+            "the clock is {} s off after it was set",
+            off.as_secs()
+        )));
+    }
+    Ok(())
+}
+
+/// The date and time of day in UTC, by Howard Hinnant's `civil_from_days`.
+fn civil(realtime_ns: u64) -> SYSTEMTIME {
+    let millis = realtime_ns / 1_000_000;
+    let (days, millis) = (millis / 86_400_000, millis % 86_400_000);
+    let shifted = days + 719_468;
+    let (era, of_era) = (shifted / 146_097, shifted % 146_097);
+    let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year + year / 4 - year / 100);
+    let shifted_month = (5 * of_year + 2) / 153;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    SYSTEMTIME {
+        wYear: (year + era * 400 + u64::from(month <= 2)) as u16,
+        wMonth: month as u16,
+        // The call takes no notice of it.
+        wDayOfWeek: 0,
+        wDay: (of_year - (153 * shifted_month + 2) / 5 + 1) as u16,
+        wHour: (millis / 3_600_000) as u16,
+        wMinute: (millis / 60_000 % 60) as u16,
+        wSecond: (millis / 1000 % 60) as u16,
+        wMilliseconds: (millis % 1000) as u16,
+    }
+}
+
+#[cfg(test)]
+mod tests;

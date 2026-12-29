@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     ffi::CString,
     fs::File,
-    io::{self, BufReader, Read, Write},
+    io::{self, BufReader, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
@@ -12,34 +12,31 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{
-        Arc, Mutex, OnceLock, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc,
-    },
+    sync::{Arc, Mutex, OnceLock, PoisonError, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
 use sentinel_protocol::{
     agent::{self, Exec, Reply, Request, Stream},
-    archive, step_summary,
+    step_summary,
+};
+
+use crate::{
+    pump::{self, Pump},
+    stream::{Writer, get, put, send, tell},
+    touched,
 };
 
 mod engine;
-mod touched;
 
 /// The job's root: the image under the overlay. Steps are chrooted here.
 const JOB_ROOT: &str = "/job";
-/// How long an exited step's pipes may stay open (a background child holding them) before `Exited` is sent.
-const DRAIN: Duration = Duration::from_millis(500);
 
 /// How long the Docker engine may take to answer after its start.
 const ENGINE_START: Duration = Duration::from_secs(60);
 /// The same between steps. Meanwhile nothing else is answered, so it stays below what the worker waits for an answer.
 const ENGINE_RESTART: Duration = Duration::from_secs(20);
-
-type Writer = Arc<Mutex<File>>;
 
 /// A started command: the channel its end is reported on.
 struct Running {
@@ -558,13 +555,6 @@ fn accept(listener: &OwnedFd) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-fn send(writer: &Writer, reply: &Reply) -> io::Result<()> {
-    let mut w = writer
-        .lock()
-        .map_err(|_| io::Error::other("writer poisoned"))?;
-    agent::write(&mut *w, reply)
-}
-
 fn serve(conn: File, children: &Arc<Mutex<Children>>) -> io::Result<()> {
     let writer: Writer = Arc::new(Mutex::new(conn.try_clone()?));
     let mut reader = BufReader::with_capacity(agent::CHUNK, conn);
@@ -606,7 +596,7 @@ fn serve(conn: File, children: &Arc<Mutex<Children>>) -> io::Result<()> {
                 })?;
             }
             Request::Put { root } => {
-                let reply = match put(&mut reader, &root) {
+                let reply = match put(&mut reader, Ok(PathBuf::from(&root))) {
                     Ok(()) => Reply::Done,
                     Err(e) => Reply::Failed {
                         message: format!("put {root}: {e}"),
@@ -615,7 +605,7 @@ fn serve(conn: File, children: &Arc<Mutex<Children>>) -> io::Result<()> {
                 send(&writer, &reply)?;
             }
             Request::Get { root, paths, links } => {
-                if let Err(e) = get(&writer, &root, &paths, links) {
+                if let Err(e) = get(&writer, Path::new(&root), &paths, links) {
                     send(
                         &writer,
                         &Reply::Failed {
@@ -817,152 +807,6 @@ fn oom_kills() -> u64 {
                 .find_map(|l| l.strip_prefix("oom_kill ")?.trim().parse().ok())
         })
         .unwrap_or(0)
-}
-
-/// Reads `Data` frames as one byte stream until `End`.
-struct DataIn<'a, R: Read> {
-    reader: &'a mut R,
-    buf: Vec<u8>,
-    pos: usize,
-    ended: bool,
-}
-
-impl<R: Read> Read for DataIn<'_, R> {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        while self.pos == self.buf.len() {
-            if self.ended {
-                return Ok(0);
-            }
-            match agent::read::<Request>(self.reader)? {
-                Some(Request::Data(bytes)) => {
-                    self.buf = bytes;
-                    self.pos = 0;
-                }
-                Some(Request::End) => self.ended = true,
-                other => return Err(io::Error::other(format!("expected Data, got {other:?}"))),
-            }
-        }
-        let n = out.len().min(self.buf.len() - self.pos);
-        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
-        self.pos += n;
-        Ok(n)
-    }
-}
-
-impl<R: Read> DataIn<'_, R> {
-    /// Consumes what the archive left unread, through `End`, so the stream stays in step.
-    fn finish(&mut self) -> io::Result<()> {
-        let mut sink = [0u8; 8192];
-        while self.read(&mut sink)? > 0 {}
-        Ok(())
-    }
-}
-
-fn put(reader: &mut impl Read, root: &str) -> io::Result<()> {
-    let mut data = DataIn {
-        reader,
-        buf: Vec::new(),
-        pos: 0,
-        ended: false,
-    };
-    let result = (|| {
-        if !root.starts_with('/') {
-            return Err(io::Error::other("root must be absolute"));
-        }
-        archive::unpack(&mut data, Path::new(root))
-    })();
-    // Read through `End` even after a failure, so the next request starts on a frame boundary.
-    data.finish()?;
-    result
-}
-
-/// Writes a byte stream as `Data` frames of at most [`agent::CHUNK`].
-struct DataOut<'a> {
-    writer: &'a Writer,
-    buf: Vec<u8>,
-}
-
-impl Write for DataOut<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let room = agent::CHUNK - self.buf.len();
-        let n = bytes.len().min(room);
-        self.buf.extend_from_slice(&bytes[..n]);
-        if self.buf.len() == agent::CHUNK {
-            self.flush()?;
-        }
-        Ok(n)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        if !self.buf.is_empty() {
-            send(self.writer, &Reply::Data(std::mem::take(&mut self.buf)))?;
-        }
-        Ok(())
-    }
-}
-
-/// Answers with the stream `write` makes from what was noted of `root`.
-fn tell(
-    writer: &Writer,
-    noted: &HashMap<String, touched::Noted>,
-    root: &str,
-    write: impl FnOnce(&touched::Noted, &mut DataOut<'_>) -> io::Result<()>,
-) -> io::Result<()> {
-    let mut out = DataOut {
-        writer,
-        buf: Vec::with_capacity(agent::CHUNK),
-    };
-    let told = match noted.get(root) {
-        Some(before) => write(before, &mut out).and_then(|()| out.flush()),
-        None => Err(io::Error::other("nothing was noted")),
-    };
-    let reply = match told {
-        Ok(()) => Reply::End,
-        Err(e) => Reply::Failed {
-            message: format!("changes of {root}: {e}"),
-        },
-    };
-    send(writer, &reply)
-}
-
-fn get(writer: &Writer, root: &str, paths: &[String], links: bool) -> io::Result<()> {
-    let root = Path::new(root);
-    let mut out = DataOut {
-        writer,
-        buf: Vec::with_capacity(agent::CHUNK),
-    };
-    {
-        let mut packer = archive::Packer::new(&mut out);
-        if links {
-            packer = packer.keep_links();
-        }
-        for rel in paths {
-            let rel = rel.trim_start_matches('/');
-            if rel.split('/').any(|c| c == "..") {
-                return Err(io::Error::other(format!("{rel}: escapes the root")));
-            }
-            let rel = standing_at(root, Path::new(rel));
-            let full = root.join(&rel);
-            if std::fs::symlink_metadata(&full).is_ok() {
-                packer.append_all(&rel, &full)?;
-            }
-        }
-        packer.finish()?;
-    }
-    out.flush()?;
-    send(writer, &Reply::End)
-}
-
-/// `rel`, or the part of it that ends at the first link or file on the way: the job may have put one there, and the
-/// worker has to see that instead of what lies behind it.
-fn standing_at(root: &Path, rel: &Path) -> PathBuf {
-    let mut at = PathBuf::new();
-    for part in rel.components() {
-        at.push(part);
-        if std::fs::symlink_metadata(root.join(&at)).is_ok_and(|meta| !meta.is_dir()) {
-            break;
-        }
-    }
-    at
 }
 
 /// Resolves `argv[0]` inside the job root, as the shell there would through `PATH`.
@@ -1197,109 +1041,13 @@ fn start(
     let (writer, children, id) = (Arc::clone(writer), Arc::clone(children), exec.id);
     thread::spawn(move || {
         let (code, signal) = done_rx.recv().unwrap_or((None, None));
-        // Both pipes, unless a background child keeps one open past the drain.
-        let deadline = std::time::Instant::now() + DRAIN;
-        for _ in 0..2 {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if eof_rx.recv_timeout(left).is_err() {
-                break;
-            }
-        }
-        for pump in &pumps {
-            pump.settle();
-        }
+        pump::drain(&pumps, &eof_rx);
         if let Ok(mut c) = children.lock() {
             c.pid_of.remove(&id);
         }
         let _ = send(&writer, &Reply::Exited { id, code, signal });
     });
     Ok(())
-}
-
-/// Bytes one read of an output pipe takes.
-const PUMP_CHUNK: usize = 64 << 10;
-
-/// The thread that forwards one output pipe of a step, as the step's end sees it. The worker reads only as fast as
-/// it can store, so what a step printed last may still be here when the step is gone.
-struct Pump {
-    pipe: Arc<File>,
-    progress: Arc<Progress>,
-}
-
-#[derive(Default)]
-struct Progress {
-    /// Set before bytes are taken off the pipe, cleared once they are sent: a pipe seen empty while this is clear
-    /// has nothing on its way.
-    busy: AtomicBool,
-    /// Bytes sent; `u64::MAX` once the thread is done.
-    sent: AtomicU64,
-}
-
-impl Pump {
-    fn start(pipe: File, writer: Writer, id: u32, stream: Stream, eof: mpsc::Sender<()>) -> Pump {
-        let pump = Pump {
-            pipe: Arc::new(pipe),
-            progress: Arc::default(),
-        };
-        let (pipe, progress) = (Arc::clone(&pump.pipe), Arc::clone(&pump.progress));
-        thread::spawn(move || {
-            let mut buf = vec![0u8; PUMP_CHUNK];
-            loop {
-                wait_readable(&pipe);
-                progress.busy.store(true, Ordering::SeqCst);
-                let n = match (&*pipe).read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => n,
-                };
-                let reply = Reply::Output {
-                    id,
-                    stream,
-                    bytes: buf[..n].to_vec(),
-                };
-                if send(&writer, &reply).is_err() {
-                    break;
-                }
-                progress.sent.fetch_add(n as u64, Ordering::SeqCst);
-                progress.busy.store(false, Ordering::SeqCst);
-            }
-            progress.sent.store(u64::MAX, Ordering::SeqCst);
-            let _ = eof.send(());
-        });
-        pump
-    }
-
-    /// Returns once everything that was in the pipe when this was called has been sent. What a background child
-    /// that still holds the pipe writes afterwards is not waited for.
-    fn settle(&self) {
-        let sent = || self.progress.sent.load(Ordering::SeqCst);
-        // One chunk more than the pipe holds: the one the thread may have in hand.
-        let enough = sent().saturating_add(self.pending() + PUMP_CHUNK as u64);
-        while (self.pending() > 0 || self.progress.busy.load(Ordering::SeqCst)) && sent() < enough {
-            thread::sleep(Duration::from_millis(2));
-        }
-    }
-
-    /// Bytes waiting in the pipe.
-    fn pending(&self) -> u64 {
-        let mut waiting: libc::c_int = 0;
-        // SAFETY: `pipe` is open and `waiting` is the int FIONREAD writes.
-        let rc = unsafe { libc::ioctl(self.pipe.as_raw_fd(), libc::FIONREAD as _, &mut waiting) };
-        if rc < 0 {
-            return 0;
-        }
-        u64::try_from(waiting).unwrap_or(0)
-    }
-}
-
-/// Blocks until a read of `pipe` would return at once, with bytes, its end or an error.
-fn wait_readable(pipe: &File) {
-    let mut poll = libc::pollfd {
-        fd: pipe.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: `poll` is one valid pollfd for the call. A failure leaves the wait to the read itself.
-    unsafe { libc::poll(&mut poll, 1, -1) };
 }
 
 /// PID 1's reaper: every child and orphan ends here; a step's end goes to its waiter.
@@ -1430,12 +1178,7 @@ mod tests {
         }
         let (mut worker, guest) = UnixStream::pair().unwrap();
         let writer: Writer = Arc::new(Mutex::new(File::from(OwnedFd::from(guest))));
-        let sent = get(
-            &writer,
-            dir.to_str().unwrap(),
-            &["dist".into(), "dist/socket".into()],
-            false,
-        );
+        let sent = get(&writer, &dir, &["dist".into(), "dist/socket".into()], false);
         std::fs::remove_dir_all(&dir).unwrap();
         sent.unwrap();
         let mut bytes = Vec::new();

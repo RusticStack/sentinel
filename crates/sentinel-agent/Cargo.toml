@@ -1,6 +1,6 @@
 [package]
 name = "sentinel-agent"
-description = "The guest agent of microVM jobs: the guest's /init, serving the worker over vsock"
+description = "The first process of a job's sandbox, which starts its steps for the worker"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,24 @@ sentinel-protocol = { path = "../sentinel-protocol", features = ["archive"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+sentinel-protocol = { path = "../sentinel-protocol", features = ["agent-auth", "archive"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Environment",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tar.workspace = true

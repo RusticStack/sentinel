@@ -8,16 +8,26 @@
 //!
 //! In a container ([`container`]) the runtime has set everything up.
 //!
+//! In a Windows machine ([`windows`]) it is a service that listens on TCP and has each connection prove itself.
+//!
 //! [`agent::PORT`]: sentinel_protocol::agent::PORT
 
 #[cfg(target_os = "linux")]
 mod container;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(target_os = "linux", windows))]
+mod pump;
+#[cfg(any(target_os = "linux", windows))]
+mod stream;
+#[cfg(any(target_os = "linux", windows))]
+mod touched;
+#[cfg(windows)]
+mod windows;
 
 /// How a step that could not start ends: with the exit code a shell gives and a line that says why. The line holds paths
 /// of the job's, so its length is bounded.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn not_started(error: &std::io::Error) -> (i32, String) {
     const MAX_REASON_CHARS: usize = 500;
     let code = match error.kind() {
@@ -38,9 +48,11 @@ fn main() {
     } else {
         linux::main();
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    windows::main();
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
-        eprintln!("sentinel-agent runs only as the first process of a Linux sandbox");
+        eprintln!("sentinel-agent runs only in a sandbox on Linux or Windows");
         std::process::exit(2);
     }
 }
