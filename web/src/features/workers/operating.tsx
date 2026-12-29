@@ -33,7 +33,7 @@ function Root({ id, name, host: { exposed }, onSaved }: { id: string; name: stri
           Root sees everything of a job while it runs, whatever you choose.
         </p>
         <BusyButton size="sm" className="mt-3" busy={busy === "exposed"} onClick={change}>
-          {exposed ? "Nobody else can" : "Others can"}
+          {exposed ? "Change to no" : "Change to yes"}
         </BusyButton>
       </div>
     </Section>

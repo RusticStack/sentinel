@@ -97,12 +97,18 @@ export function firstOf(needs: Need[], most: number): Need[] {
   return needs.filter((need) => firsts.includes(need) || rest.includes(need));
 }
 
-/** The page in one sentence. */
-export function sentenceOf(needs: Need[], running: { count: number; more: boolean } | null, unread: boolean): string {
-  const failed = needs.filter(({ kind }) => kind === "failed").length;
+/** Failing default branches behind the last one in hand. Those that fail come first, so none is behind one that does not. */
+export function unseenOf(work: Work): number {
+  const { repositories = [], standing } = valueOf(work.repositories) ?? {};
+  return Math.max(0, (standing?.failing ?? 0) - repositories.filter(({ state }) => state && isFailure(state)).length);
+}
+
+/** The page in one sentence. `unseen`: what failed and is not among the needs. */
+export function sentenceOf(needs: Need[], running: { count: number; more: boolean } | null, unread: boolean, unseen = 0): string {
+  const failed = needs.filter(({ kind }) => kind === "failed").length + unseen;
   const stuck = needs.filter((need) => need.kind === "stuck");
   const waiting = stuck.reduce((sum, { jobs }) => sum + jobs.length, 0);
-  const others = needs.length - failed - stuck.length;
+  const others = needs.length + unseen - failed - stuck.length;
   const said = [
     failed && `${inWords(failed)} ${failed === 1 ? "run" : "runs"} failed`,
     waiting && `${inWords(waiting)} ${waiting === 1 ? "job has" : "jobs have"} nowhere to run`,

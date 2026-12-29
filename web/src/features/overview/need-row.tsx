@@ -66,7 +66,7 @@ function lineOf(need: Exclude<Need, { kind: "failed"; run: RunSummary }>, at: nu
       };
     }
     case "outdated":
-      return { mark: "warning", title: `${count(need.count, "worker runs", "workers run")} another version than the controller`, line: "The page about workers has the command that updates them", href: workersHref() };
+      return { mark: "warning", title: `${capital(inWords(need.count))} ${need.count === 1 ? "worker runs" : "workers run"} another version than the controller`, line: "The page about workers has the command that updates them", href: workersHref() };
     case "storage": {
       const { organization, care } = need;
       return {

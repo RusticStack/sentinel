@@ -10,7 +10,7 @@ import { Empty } from "@/components/ui/empty";
 import { SearchIcon } from "@/components/ui/icons";
 import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { ALL_REPOSITORIES, MOST_REPOSITORIES } from "@/lib/routes";
-import { Heads, Rows } from "./repositories";
+import { RepositoryRows, Rows } from "./repositories";
 
 /** Fewer than this are found by looking. */
 const FILTERED_FROM = 12;
@@ -78,8 +78,8 @@ export function EveryRepository({ of, org, q, chosen }: { of: RepositoriesSummar
       ) : null}
       {total ? (
         <div aria-busy={searching || undefined}>
-          <Heads />
-          {parts.map(({ of, head, all, rows }) =>
+          <RepositoryRows of={repositories}>
+            {(shown) => parts.map(({ of, head, all, rows }) =>
             rows.length ? (
               <div key={of}>
                 {parts.length > 1 ? (
@@ -89,11 +89,12 @@ export function EveryRepository({ of, org, q, chosen }: { of: RepositoriesSummar
                   </h2>
                 ) : null}
                 <ul aria-label={parts.length > 1 ? head : undefined}>
-                  <Rows of={rows} mixed={mixed && !org} />
+                  <Rows of={rows} mixed={mixed && !org} shown={shown} />
                 </ul>
               </div>
             ) : null,
           )}
+          </RepositoryRows>
           {total > repositories.length ? (
             <div className="flex items-center gap-3 px-(--gutter) py-3 text-muted-foreground">
               {repositories.length < MOST_REPOSITORIES ? <BusyButton size="sm" busy={reading} onClick={() => read(() => router.replace(hrefOf(org, q, repositories.length + MORE), { scroll: false }))}>
