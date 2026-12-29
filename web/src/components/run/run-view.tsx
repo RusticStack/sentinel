@@ -24,17 +24,16 @@ import { jobHref, repositoryHref, runTextHref } from "@/lib/routes";
 import { isFailure, lookOf, stateLabel } from "@/lib/states";
 import { cn } from "@/lib/utils";
 import type { Late } from "@/server/late";
-import { Approvals } from "./approvals";
 import { JobColumn } from "./job-column";
 import { JobPane } from "./job-pane";
 import { Choose } from "./pane-head";
 import { RunHeader } from "./run-header";
+import type { Question } from "./run-question";
 
-const Confirm = later(() => import("@/components/form/confirm"));
+const RunQuestion = later(() => import("./run-question"));
+const Approvals = dynamic(() => import("./approvals").then((all) => all.Approvals));
 // Whoever comes for an error does not wait for the charts.
 const RunSummary = dynamic(() => import("./run-summary"));
-
-type Question = { ask: "cancel"; job: Job | null } | { ask: "rerun"; jobs: "failed" | "all" };
 
 export interface RunViewProps {
   initial: RunEvent;
@@ -100,17 +99,6 @@ export function RunView({ initial, pipeline: planned, first, asks, details: give
     toast("done", `${job.name} runs again.`);
     reopen();
   }
-  async function confirmed(): Promise<string | null> {
-    if (!question) return null;
-    if (question.ask === "rerun") {
-      await rerunJobs(question.jobs);
-      return null;
-    }
-    const result = await post(question.job ? `/api/v1/jobs/${question.job.id}/cancel` : `/api/v1/runs/${run.id}/cancel`);
-    if (!result.ok) return explain(result.error);
-    toast("done", "Canceling. Work that has started is being stopped.");
-    return null;
-  }
 
   const again = finished && groups.some(({ state }) => isFailure(state));
   // Without the jobs that were canceled it would be a part of the run.
@@ -159,7 +147,8 @@ export function RunView({ initial, pipeline: planned, first, asks, details: give
         <div className={cn("shrink-0 border-b", finished && lookOf(run.state) === "passed" ? "bg-pass-tint" : "")}>
           <RunHeader run={run} pipeline={pipeline} finished={finished} notice={outage(link, finished)} />
         </div>
-        <Approvals run={run} first={asks} />
+        {/* What the server read says nothing about a later question, so the part it was read for stays. */}
+        {asks || run.jobs.some(({ approval }) => approval?.state === "waiting") ? <Approvals run={run} first={asks} /> : null}
         <div className="flex min-h-0 flex-1">
           <JobColumn run={run} job={job} onNear={want} />
           <section aria-label={job?.name ?? "Summary"} className="flex min-w-0 flex-1 flex-col">
@@ -170,23 +159,7 @@ export function RunView({ initial, pipeline: planned, first, asks, details: give
             )}
           </section>
         </div>
-        {question ? (
-          <Confirm
-            title={question.ask === "rerun" ? (question.jobs === "all" ? "Run every job again?" : "Run the failed jobs again?") : question.job ? `Cancel ${question.job.name}?` : "Cancel this run?"}
-            action={question.ask === "rerun" ? (question.jobs === "all" ? "Run again" : "Run failed jobs again") : question.job ? "Cancel job" : "Cancel run"}
-            keep={question.ask === "rerun" ? "Not now" : "Keep running"}
-            onConfirm={confirmed}
-            onClose={() => setQuestion(null)}
-          >
-            <p>
-              {question.ask === "rerun" && question.jobs === "all"
-                ? "The same commit, pipeline and inputs. What the jobs did outside, such as a deployment, they do again."
-                : question.ask === "rerun"
-                ? "This run belongs to a branch. Jobs that were skipped because of a failure, such as a deployment, run after the ones they need."
-                : `${question.job ? "The job is stopped, and jobs that need it will not run." : "Every unfinished job is stopped."} What they wrote to their logs stays.`}
-            </p>
-          </Confirm>
-        ) : null}
+        {question ? <RunQuestion run={run} question={question} onRerun={rerunJobs} onClose={() => setQuestion(null)} /> : null}
       </div>
     </Choose>
   );

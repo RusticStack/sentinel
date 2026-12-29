@@ -19,6 +19,8 @@ A pipeline or an event can never point a job at another address than the source'
 
 Give Sentinel a **read-only** credential. It is [sealed](operate.md#the-key) with `master.key`, can be replaced but never read back, and is sent to a worker only for an attempt that worker holds. It does not appear in URLs, `.git/config`, job environments or logs. An SSH source needs the server's host key lines; an HTTPS server with its own certificate authority needs that certificate.
 
+On an SSH server you run yourself, put `AcceptEnv GIT_PROTOCOL` in `sshd_config`. Without it the server gives out only the newest commit of each branch and tag, so for an older one, or the commit of an annotated tag, Sentinel has to fetch the ref and perhaps its whole history. The controller does that up to 512 MiB (`storage.source_fetch_bytes`), and never for a commit whose ref it does not know. A commit that a force push took off its ref cannot be fetched at all then.
+
 ## Repositories of a GitHub installation
 
 The page lists every repository GitHub shows the App. Add one, several, or all; with *all*, repositories created later are added too, except archived ones. A repository without a pipeline costs one look per push and gets no check.

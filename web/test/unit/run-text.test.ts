@@ -55,7 +55,7 @@ test("a log that is gone is named, and one that cannot be read cuts the text off
   const jobs = [job("old", "failed", "att_o"), job("none", "infra_failed", "att_n")];
   const answers = { "att_o/steps": NONE, "att_o/logs?after=0": { ...page([]), expired_ms: 5 }, "att_n/steps": NONE };
   const text = await all(runText(run(jobs), reading(answers)));
-  assert.match(text, /old: Failed.*\n\(This log was removed/);
+  assert.match(text, /old: Failed.*\n\(This log was deleted\. Its storage time was over on 1970-01-01\./);
   assert.match(text, /none: Infrastructure failed.*\n\(This job left no log\.\)/);
   const cut = reading({ ...answers, "att_o/logs?after=0": page([[0, "a\n"]], 1) });
   await assert.rejects(all(runText(run(jobs), cut)), /not found/);

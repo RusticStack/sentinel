@@ -1,7 +1,16 @@
 //! Remote work never runs inside a writer transaction, so the writer is never held over the network.
 //! A pull request whose head lives in another repository is refused: Git refs alone do not prove fork trust.
 
-use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs,
+    mem::DropGuard,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use sentinel_auth::sealed::Key;
 use sentinel_core::{Labelled, RunId, UnixMillis};
@@ -17,6 +26,7 @@ use sentinel_store::{
     provenance::Provenance,
     runner, runs,
     secrets::{Login, guarded_login},
+    sources_forge, space,
 };
 
 use crate::{
@@ -90,6 +100,8 @@ pub struct FileRequest<'a> {
     pub remote: &'a str,
     pub access: Option<&'a sentinel_protocol::source::Access>,
     pub sha: &'a str,
+    /// The ref that `sha` is or was on, if one is known.
+    pub ref_name: Option<&'a str>,
     pub path: &'a str,
     pub max_bytes: usize,
     pub budget: Duration,
@@ -171,6 +183,99 @@ pub trait Fetch: Send + Sync {
     }
 }
 
+/// What a repository makes the controller store while it is read is bounded, and a disk that is short of space takes none.
+struct Bounded {
+    fetch: Arc<dyn Fetch>,
+    store: Arc<Store>,
+    space: Option<Arc<space::Admission>>,
+    under_way: AtomicU64,
+}
+
+impl Bounded {
+    fn within<T>(
+        &self,
+        read: impl FnOnce(&dyn Fetch) -> Result<T, sentinel_git::Error>,
+    ) -> Result<T, sentinel_git::Error> {
+        let limit = self.store.settings().storage.source_fetch_bytes;
+        let others = self.under_way.fetch_add(1, Ordering::Relaxed);
+        let _under_way = DropGuard::new(&self.under_way, |count| {
+            count.fetch_sub(1, Ordering::Relaxed);
+        });
+        // Not charged: almost every read stays far below the limit, and a charge would close the store to everyone else.
+        if let Some(space) = &self.space {
+            space
+                .check(limit.saturating_mul(others + 1))
+                .map_err(|_| sentinel_git::Error::Io(std::io::ErrorKind::StorageFull.into()))?;
+        }
+        sentinel_git::fetch_limit_scope(limit, || read(&*self.fetch))
+    }
+}
+
+impl Fetch for Bounded {
+    fn file_at(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        self.within(|fetch| fetch.file_at(request))
+    }
+
+    fn merge_at(
+        &self,
+        request: MergeRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        self.within(|fetch| fetch.merge_at(request))
+    }
+
+    fn parent_file(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<sentinel_git::FetchedFile, sentinel_git::Error> {
+        self.within(|fetch| fetch.parent_file(request))
+    }
+
+    fn is_ancestor(&self, request: AncestryRequest<'_>) -> Result<bool, sentinel_git::Error> {
+        self.within(|fetch| fetch.is_ancestor(request))
+    }
+
+    fn changed(&self, request: ChangedRequest<'_>) -> Result<Vec<String>, sentinel_git::Error> {
+        self.within(|fetch| fetch.changed(request))
+    }
+
+    fn overview(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<Option<sentinel_git::Overview>, sentinel_git::Error> {
+        self.within(|fetch| fetch.overview(request))
+    }
+
+    fn branches(
+        &self,
+        request: FileRequest<'_>,
+    ) -> Result<sentinel_git::Branches, sentinel_git::Error> {
+        // Only listed: nothing is stored.
+        self.fetch.branches(request)
+    }
+}
+
+fn disk_full(error: &sentinel_git::Error) -> bool {
+    matches!(error, sentinel_git::Error::Io(e) if e.kind() == std::io::ErrorKind::StorageFull)
+}
+
+/// Why a repository that was read will not be read better the next time.
+fn hopeless(error: &sentinel_git::Error) -> Option<&'static str> {
+    match error {
+        sentinel_git::Error::Remote {
+            cause: sentinel_git::Cause::NotOnRef,
+            ..
+        } => Some("commit_not_on_ref"),
+        sentinel_git::Error::FetchLimit(_) => Some("source_too_large"),
+        _ => None,
+    }
+}
+
+/// How soon a delivery that found the disk too full looks again.
+const SPACE_PAUSE: Duration = Duration::from_secs(60);
+
 /// Longest that asking for a default branch holds a place of the lane.
 const HEAD_BUDGET: Duration = Duration::from_secs(20);
 
@@ -200,6 +305,7 @@ impl Fetch for GitFetch {
             request.remote,
             request.access,
             request.sha,
+            request.ref_name,
             request.path,
             request.max_bytes,
             request.budget,
@@ -323,7 +429,7 @@ pub struct Resolver {
     store: Arc<Store>,
     key: Option<Arc<Key>>,
     apps: Apps,
-    fetch: Arc<dyn Fetch>,
+    fetch: Bounded,
     lister: Arc<dyn Lister>,
     heads: Heads,
     images: Arc<Images>,
@@ -351,7 +457,12 @@ impl Resolver {
         Ok(Resolver {
             key,
             apps,
-            fetch,
+            fetch: Bounded {
+                fetch,
+                store: Arc::clone(&store),
+                space: None,
+                under_way: AtomicU64::new(0),
+            },
             lister,
             heads: Heads::default(),
             images: Arc::new(Images::of_store(Arc::clone(&store))),
@@ -381,6 +492,7 @@ impl Resolver {
         &self,
         binding: &source::Binding,
         sha: &str,
+        ref_name: Option<&str>,
         path: &str,
         max_bytes: usize,
         budget: Duration,
@@ -391,6 +503,7 @@ impl Resolver {
                 remote: &binding.metadata.binding.remote,
                 access: Some(access),
                 sha,
+                ref_name,
                 path,
                 max_bytes,
                 budget,
@@ -448,6 +561,7 @@ impl Resolver {
                 remote,
                 access,
                 sha,
+                ref_name: Some(ref_name),
                 path: &binding.metadata.binding.pipeline_path,
                 max_bytes: self.config.max_pipeline_bytes,
                 budget,
@@ -483,6 +597,7 @@ impl Resolver {
                 remote: &binding.metadata.binding.remote,
                 access: Some(access),
                 sha: "",
+                ref_name: None,
                 path: &binding.metadata.binding.pipeline_path,
                 max_bytes: self.config.max_pipeline_bytes,
                 budget,
@@ -504,6 +619,7 @@ impl Resolver {
                 remote: &binding.metadata.binding.remote,
                 access: Some(access),
                 sha: "",
+                ref_name: None,
                 path: "",
                 max_bytes: 0,
                 budget,
@@ -579,6 +695,13 @@ impl Resolver {
     #[must_use]
     pub fn with_images(mut self, images: Arc<Images>) -> Resolver {
         self.images = images;
+        self
+    }
+
+    /// Reads no repository while the disk behind `space` is too full for it.
+    #[must_use]
+    pub fn with_space(mut self, space: Arc<space::Admission>) -> Resolver {
+        self.fetch.space = Some(space);
         self
     }
 
@@ -697,6 +820,24 @@ impl Resolver {
             Err(e) => return Err(e),
         }
 
+        // Before the source is read: until GitHub was asked for the pull request there may be nothing to read.
+        let mut unread = None;
+        if plan.kind == EventKind::PullRequest
+            && let (Some(pr), Some(grant)) = (&pr, &binding.forge)
+        {
+            match self.test_merge(grant, pr) {
+                TestMerge::Made => {}
+                TestMerge::Unread(why) => unread = why,
+                TestMerge::Pending { met, pause } => {
+                    return self.await_merge(delivery, met, pause, now);
+                }
+                TestMerge::Conflict => return self.conflict(delivery, now),
+                TestMerge::Gone => {
+                    return self.settle(delivery, Outcome::Ignored("superseded"), now);
+                }
+            }
+        }
+
         let access =
             match source::issue(&self.store, self.key.as_deref(), &self.apps, &binding, now) {
                 Ok(access) => access,
@@ -747,15 +888,7 @@ impl Resolver {
                         now,
                     );
                 }
-                Err(e) => {
-                    return self.retry(
-                        delivery,
-                        "source_unreachable",
-                        Some(e.to_string()),
-                        intake::Resolution::Failed("resolution_attempts"),
-                        now,
-                    );
-                }
+                Err(e) => return self.unreachable(delivery, &e, now),
             }
         }
 
@@ -769,6 +902,7 @@ impl Resolver {
                     remote: &binding.metadata.binding.remote,
                     access: Some(&access),
                     sha: "",
+                    ref_name: None,
                     path: &binding.metadata.binding.pipeline_path,
                     max_bytes: self.config.max_pipeline_bytes,
                     budget: self.config.budget,
@@ -799,6 +933,7 @@ impl Resolver {
                 remote: &binding.metadata.binding.remote,
                 access: Some(&access),
                 sha,
+                ref_name: Some(&plan.checkout_ref),
                 path: &binding.metadata.binding.pipeline_path,
                 max_bytes: self.config.max_pipeline_bytes,
                 budget: self.config.budget,
@@ -822,13 +957,7 @@ impl Resolver {
                 budget: self.config.budget,
             }) {
                 Err(sentinel_git::Error::Merge) => {
-                    return self.retry(
-                        delivery,
-                        "merge_pending",
-                        None,
-                        intake::Resolution::Ignored("merge_unavailable"),
-                        now,
-                    );
+                    return self.await_merge(delivery, unread, Duration::ZERO, now);
                 }
                 other => other,
             },
@@ -870,6 +999,7 @@ impl Resolver {
             remote: &binding.metadata.binding.remote,
             access: Some(&access),
             sha: merge,
+            ref_name: None,
             path: &binding.metadata.binding.pipeline_path,
             max_bytes: self.config.max_pipeline_bytes,
             budget: self.config.budget,
@@ -1619,6 +1749,7 @@ impl Resolver {
             remote: &binding.metadata.binding.remote,
             access: Some(&access),
             sha: &tip,
+            ref_name: Some(&claim.schedule.ref_name),
             path: &binding.metadata.binding.pipeline_path,
             max_bytes: self.config.max_pipeline_bytes,
             budget: self.config.budget,
@@ -1634,8 +1765,15 @@ impl Resolver {
                 return self.settle_scheduled(claim, "source_unavailable", now);
             }
             Err(e) => {
-                let detail = Some(e.to_string());
-                return self.retry_scheduled(claim, "source_unreachable", detail, now);
+                if let Some(reason) = hopeless(&e) {
+                    return self.settle_scheduled(claim, reason, now);
+                }
+                let reason = if disk_full(&e) {
+                    "storage_full"
+                } else {
+                    "source_unreachable"
+                };
+                return self.retry_scheduled(claim, reason, Some(e.to_string()), now);
             }
         };
         let Ok(text) = String::from_utf8(fetched.bytes) else {
@@ -2047,16 +2185,122 @@ impl Resolver {
         }
     }
 
+    /// What GitHub says of its test merge. It makes one only for whoever asks, see [`sentinel_github::app::App::pull`].
+    fn test_merge(&self, grant: &sources_forge::Grant, pr: &PrDelivery) -> TestMerge {
+        let Some(app) = self.apps.app(grant.app) else {
+            return TestMerge::Unread(None);
+        };
+        let pull = match app.pull(
+            grant.installation,
+            grant.account,
+            grant.repo,
+            pr.number,
+            UnixMillis::now().0,
+        ) {
+            Ok(pull) => pull,
+            Err(sentinel_github::Error::Refused(_)) => {
+                return TestMerge::Unread(Some(
+                    "GitHub does not let the App read this pull request, which needs the permission `Pull requests: read`"
+                        .into(),
+                ));
+            }
+            Err(error) => {
+                let pause = match error {
+                    sentinel_github::Error::RateLimited {
+                        retry_after_ms: Some(ms),
+                    } => Duration::from_millis(ms.max(0).unsigned_abs()),
+                    _ => Duration::ZERO,
+                };
+                return TestMerge::Pending {
+                    met: Some(error.to_string()),
+                    pause,
+                };
+            }
+        };
+        // With another base it is a merge into a branch whose filters and policies this event is not judged by.
+        if !pull.open || pull.head != pr.head_sha || pull.base != pr.base_ref {
+            // The answer can be from before the event. GitHub's times are whole seconds.
+            let older =
+                matches!((pull.updated_ms, pr.updated), (Some(seen), Some(told)) if seen <= told.0);
+            return if older {
+                TestMerge::Pending {
+                    met: None,
+                    pause: Duration::ZERO,
+                }
+            } else {
+                TestMerge::Gone
+            };
+        }
+        match pull.mergeable {
+            Some(true) => TestMerge::Made,
+            Some(false) => TestMerge::Conflict,
+            None => TestMerge::Pending {
+                met: None,
+                pause: Duration::ZERO,
+            },
+        }
+    }
+
+    fn await_merge(
+        &self,
+        delivery: &Delivery,
+        met: Option<String>,
+        pause: Duration,
+        now: UnixMillis,
+    ) -> Result<Outcome, StoreError> {
+        let (waiting, detail) = (delivery.clone(), met.clone());
+        match self
+            .store
+            .writer()
+            .write(move |tx| intake::await_merge(tx, &waiting, met.as_deref(), pause, now))
+        {
+            Ok(intake::Retry::Scheduled { .. }) => Ok(Outcome::Retried {
+                reason: "merge_pending",
+                detail,
+                pause: None,
+            }),
+            Ok(intake::Retry::Exhausted) => Ok(Outcome::Ignored(intake::MERGE_UNANSWERED)),
+            Err(StoreError::Conflict) => Ok(Outcome::Skipped),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn conflict(&self, delivery: &Delivery, now: UnixMillis) -> Result<Outcome, StoreError> {
+        const REASON: &str = "merge_unavailable";
+        let id = delivery.id;
+        match self.store.writer().write(move |tx| {
+            // The check says what GitHub said now, not what an attempt before met.
+            intake::note(tx, id, "")?;
+            intake::settle(tx, id, intake::Resolution::Ignored(REASON), now)
+        }) {
+            Ok(()) => Ok(Outcome::Ignored(REASON)),
+            Err(StoreError::Conflict) => Ok(Outcome::Skipped),
+            Err(e) => Err(e),
+        }
+    }
+
     fn unreachable(
         &self,
         delivery: &Delivery,
         error: &sentinel_git::Error,
         now: UnixMillis,
     ) -> Result<Outcome, StoreError> {
+        let detail = Some(error.to_string());
+        if let Some(reason) = hopeless(error) {
+            return self.settle(delivery, Outcome::Failed { reason, detail }, now);
+        }
+        let full = disk_full(error);
+        if full && now.0 - delivery.received.0 < intake::WAIT_MS {
+            return self.wait(delivery, "storage_full", None, SPACE_PAUSE, now);
+        }
         self.retry(
             delivery,
-            "source_unreachable",
-            Some(error.to_string()),
+            if full {
+                "storage_full"
+            } else {
+                "source_unreachable"
+            },
+            detail,
             intake::Resolution::Failed("resolution_attempts"),
             now,
         )
@@ -2134,6 +2378,21 @@ fn specify(
         };
         ("pipeline_invalid", detail)
     })
+}
+
+enum TestMerge {
+    /// GitHub made it. Git still checks that it is of the head and the base that are wanted.
+    Made,
+    Conflict,
+    /// The pull request was closed, or its next event comes or came.
+    Gone,
+    /// Not there yet, or GitHub gave no answer.
+    Pending {
+        met: Option<String>,
+        pause: Duration,
+    },
+    /// The App may not ask. The merge is there if something else asked for it.
+    Unread(Option<String>),
 }
 
 /// Intake takes an `edited` event only for a new base branch.

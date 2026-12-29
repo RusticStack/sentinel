@@ -1,5 +1,5 @@
 /** The controller's JSON behind the pages that administer an organization or the platform. Checked like `types.ts`. */
-import type { Tenant } from "./types.ts";
+import type { DeletedBy, Tenant } from "./types.ts";
 
 export type Role = Tenant["role"];
 
@@ -168,7 +168,43 @@ export interface StorageItem {
   pinned: boolean;
 }
 
+/** Logs or artifacts that somebody has deleted before their time. */
+export interface Cleanup {
+  id: string;
+  kind: "logs" | "artifacts";
+  /** Null for every repository. */
+  repo: string | null;
+  before_ms: number;
+  by: DeletedBy;
+  created_ms: number;
+  /** Until then nothing is deleted. */
+  starts_ms: number;
+  state: "open" | "done" | "called_off";
+  /** Deleted so far. */
+  items: number;
+  bytes: number;
+  ended_ms: number | null;
+}
+
+/** What a clean-up would delete now. */
+export interface CleanupPreview {
+  kind: Cleanup["kind"];
+  before_ms: number;
+  items: number;
+  /** Of artifacts the most that can come free: what two of them share goes with the last. */
+  bytes: number;
+  runs: number;
+  /** Old enough, and kept because something is pinned. */
+  pinned: number;
+  oldest_ms: number | null;
+  newest_ms: number | null;
+  repos: { name: string; items: number; bytes: number }[];
+  more_repos: number;
+}
+
 export interface Storage {
+  /** The newest first. */
+  cleanups: Cleanup[];
   usage: { object_bytes: number; log_bytes: number };
   classes: StorageClasses;
   policy: StoragePolicy;
@@ -183,7 +219,8 @@ export interface Storage {
   repos: {
     id: string;
     name: string;
-    usage: { artifact_bytes: number; log_bytes: number };
+    /** Null in the shared cache: not measured since the controller started. */
+    usage: { artifact_bytes: number; log_bytes: number; shared_cache_bytes: number | null };
     policy: StoragePolicy;
     effective: StorageLimits;
   }[];
@@ -262,6 +299,7 @@ export interface PlatformSettings {
     log_retention_secs: number;
     artifact_retention_secs: number;
     run_artifact_bytes: number;
+    source_fetch_bytes: number;
   };
 }
 
@@ -307,7 +345,12 @@ export interface PlatformStorage {
     high_watermark_bytes: number;
     log_floor_bytes: number;
   } | null;
+  /** When nothing new starts any more at the rate of the last days. Null when it does not fill within 90 days, or not enough was measured. */
+  forecast: { full_ms: number; bytes_per_day: number; since_ms: number } | null;
   stored_bytes: number;
+  classes: StorageClasses;
+  /** Null when none are configured. The size is null until the first backup since the start, the disk where it cannot be told. */
+  backups: { bytes: number | null; same_disk: boolean | null } | null;
   removed: { artifacts: number; logs: number; objects: number; bytes: number };
   quota_bytes: number;
   tenant_quota_bytes: number;
@@ -320,6 +363,18 @@ export interface PlatformStorage {
   artifact_classes: { default_class: string; classes: { name: string; max_age_ms: number; weight: number }[] };
 }
 
+/** What takes the room on the controller, the largest first. */
+export interface StorageUsers {
+  /** Organizations that store something and are not listed. */
+  more: number;
+  tenants: { id: string; slug: string; kind: Tenant["kind"]; active: boolean; logs: number; artifacts: number; uploads: number; shared_cache: number }[];
+}
+
+export interface StorageOfRepositories {
+  cleanups: Cleanup[];
+  repos: { id: string; name: string; logs: number; artifacts: number; shared_cache: number | null }[];
+}
+
 export interface Backups {
   configured: boolean;
   scheduler?: {
@@ -327,6 +382,8 @@ export interface Backups {
     interval_secs: number;
     keep: number;
     running: boolean;
+    stored_bytes: number | null;
+    same_disk: boolean | null;
     last_success_ms: number | null;
     last_backup: {
       id: string;

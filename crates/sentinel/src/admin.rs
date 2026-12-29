@@ -10,6 +10,7 @@ mod deployment;
 mod github;
 pub mod socket;
 mod sources;
+mod storage;
 
 use std::{
     io::IsTerminal,
@@ -194,6 +195,7 @@ fn carry_out(command: &AdminCommand, host: &Host) -> Result<(), Error> {
         AdminCommand::Tenant(args) => deployment::tenant(host, args, now),
         AdminCommand::Pool(args) => deployment::pool(host, args, now),
         AdminCommand::Worker(args) => deployment::worker(host, args, now),
+        AdminCommand::Storage(args) => storage::storage(host, args, now),
         AdminCommand::Source(args) => sources::source(host, args, now),
         AdminCommand::Github(args) => github::github(host, args, now),
         AdminCommand::Schedule(args) => sources::schedule(host, args, now),

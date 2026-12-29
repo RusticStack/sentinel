@@ -42,7 +42,7 @@ const OFFICE = [
   ...["", "/members", `/members/${RUI}`, "/invitations", "/repositories", "/add-repositories", "/add-repositories/git", "/github", "/secrets", "/service-accounts", `/service-accounts/${BOT}`, "/storage", "/runner", "/activity"].map((section) => `/organizations/acme${section}`),
   ...["", "/applications", "/registration", "/pools", "/storage", "/servers", "/audit"].map((section) => `/platform${section}`),
 ];
-const LONG = ["/", "/runs", "/queue", "/workers", "/repositories", ...Object.values(UGLY).flatMap((run) => [`/runs/${run}`, `/runs/${run}/summary`])];
+const LONG = ["/", "/runs", "/queue", "/workers", `/workers/${REMOTE_WORKER}`, "/repositories", ...Object.values(UGLY).flatMap((run) => [`/runs/${run}`, `/runs/${run}/summary`])];
 const SIGNED_OUT = ["/login", "/register", "/forgot-password", `/verify-email#token=${VERIFICATION}`, `/invitations/accept#token=${INVITATION}`];
 
 const WORLDS: { name: string; pages: string[]; signedIn?: false; prepare?: (fake: Fake) => Promise<unknown> }[] = [

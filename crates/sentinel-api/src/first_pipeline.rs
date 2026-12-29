@@ -153,6 +153,11 @@ pub(crate) fn refused(error: GitError) -> ApiError {
             conflict("too_large", "the repository has too many branches to list")
         }
         GitError::TooLarge(_) => conflict("too_large", "the pipeline file is over the size limit"),
+        GitError::FetchLimit(_) => conflict("too_large", error.to_string()),
+        GitError::Io(e) if e.kind() == std::io::ErrorKind::StorageFull => err(
+            ErrorCode::StorageFull,
+            "the controller's disk is too full to read a repository",
+        ),
         GitError::UnsupportedPlatform => {
             conflict("no_source", "this controller reads no repositories")
         }

@@ -103,7 +103,7 @@ A Git server that does not speak version 2 of Git's protocol gets one process wh
 
 ### A machine where others have root
 
-Answer "Can other people get root on this machine?" with yes when you add it. The worker's page changes it later, and so does `sentinel admin worker others-have-root --id wrk_... yes` on the controller. The machine then finishes the jobs it has, wipes the caches, mirrors and private images it kept, and takes jobs again. Administrators of organizations see the answer on the workers page for every machine their jobs may use.
+Answer "Can other people get root on this machine?" with yes when you add it. The worker's page changes it later, and so does `sentinel admin worker others-have-root --id wrk_... yes` on the controller. The machine then finishes the jobs it has, wipes the caches, mirrors and private images it kept, and takes jobs again. Every member of an organization sees the answer on the workers page for the machines its jobs may use.
 
 On such a machine nothing of an organization stays readable once its last job there has ended:
 

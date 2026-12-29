@@ -2417,7 +2417,7 @@
   {
     "answer": {
       "classes": {
-        "artifacts": 1049306,
+        "artifacts": 1049368,
         "counted": [
           "artifacts",
           "uploads",
@@ -2428,6 +2428,24 @@
         "uploads": 0,
         "worker_cache": 5368709120
       },
+      "cleanups": [
+        {
+          "before_ms": 1798372452994,
+          "by": {
+            "name": null,
+            "platform": true
+          },
+          "bytes": 0,
+          "created_ms": 1798545252994,
+          "ended_ms": null,
+          "id": "cln_cc3617bb-09e2-4011-8689-2c67974f2815",
+          "items": 0,
+          "kind": "logs",
+          "repo": "web",
+          "starts_ms": 1798545852994,
+          "state": "open"
+        }
+      ],
       "effective": {
         "artifact_retention_ms": 7776000000,
         "hard_percent": 100,
@@ -2437,16 +2455,16 @@
         "tenant_quota_bytes": 53687091200
       },
       "expiring": {
-        "artifact_bytes": 1049306,
-        "artifacts": 2,
+        "artifact_bytes": 1049368,
+        "artifacts": 3,
         "log_bytes": 0,
         "logs": 0,
         "soonest": [
           {
             "bytes": 1049285,
             "class": "evidence",
-            "expires_ms": 1798480459170,
-            "id": "arf_2f3bbb21-a0c2-4fcc-a7f0-c9ba0233657f",
+            "expires_ms": 1798631652964,
+            "id": "arf_4218d354-786a-4d9f-a063-da8a76d80f4a",
             "name": "reports",
             "pinned": false,
             "repo": "app"
@@ -2458,8 +2476,8 @@
         {
           "bytes": 1049285,
           "class": "evidence",
-          "expires_ms": 1798480459170,
-          "id": "arf_2f3bbb21-a0c2-4fcc-a7f0-c9ba0233657f",
+          "expires_ms": 1798631652964,
+          "id": "arf_4218d354-786a-4d9f-a063-da8a76d80f4a",
           "name": "reports",
           "pinned": false,
           "repo": "app"
@@ -2483,7 +2501,7 @@
             "soft_percent": 80,
             "tenant_quota_bytes": 53687091200
           },
-          "id": "rep_be518ee1-c6d0-4014-91cf-0d0f19bd83e7",
+          "id": "rep_aa3344ec-1911-4fd7-b412-657279cfcafa",
           "name": "app",
           "policy": {
             "artifact_retention_ms": null,
@@ -2493,8 +2511,9 @@
             "soft_percent": null
           },
           "usage": {
-            "artifact_bytes": 1049306,
-            "log_bytes": 0
+            "artifact_bytes": 1049368,
+            "log_bytes": 0,
+            "shared_cache_bytes": null
           }
         }
       ],
@@ -2506,12 +2525,29 @@
       "trend": [],
       "usage": {
         "log_bytes": 0,
-        "object_bytes": 1049306
+        "object_bytes": 1049368
       }
     },
     "module": "administration",
     "request": "/tenants/acme/storage",
     "type": "Storage"
+  },
+  {
+    "answer": {
+      "before_ms": 1798458853408,
+      "bytes": 0,
+      "items": 0,
+      "kind": "logs",
+      "more_repos": 0,
+      "newest_ms": null,
+      "oldest_ms": null,
+      "pinned": 0,
+      "repos": [],
+      "runs": 0
+    },
+    "module": "administration",
+    "request": "/tenants/acme/storage/cleanups?kind=logs&older_than_days=1",
+    "type": "CleanupPreview"
   },
   {
     "answer": {
@@ -2711,12 +2747,26 @@
         "default_class": "standard"
       },
       "artifact_retention_ms": 7776000000,
-      "filesystem_bytes": 1080795422720,
+      "backups": null,
+      "classes": {
+        "artifacts": 1049368,
+        "counted": [
+          "artifacts",
+          "uploads",
+          "logs"
+        ],
+        "logs": 0,
+        "remote_cache": 0,
+        "uploads": 0,
+        "worker_cache": 5368709120
+      },
+      "filesystem_bytes": 3256852480,
+      "forecast": null,
       "free_bytes": null,
       "hard_percent": 100,
       "inflight_bytes": null,
       "log_retention_ms": 1209600000,
-      "metadata_bytes": 2908728,
+      "metadata_bytes": 3464928,
       "personal_quota_bytes": 10737418240,
       "quota_bytes": 0,
       "removed": {
@@ -2727,13 +2777,67 @@
       },
       "run_artifact_bytes": 17179869184,
       "soft_percent": 80,
-      "stored_bytes": 1049306,
+      "stored_bytes": 1049368,
       "tenant_quota_bytes": 53687091200,
       "watermarks": null
     },
     "module": "administration",
     "request": "/admin/storage",
     "type": "PlatformStorage"
+  },
+  {
+    "answer": {
+      "more": 0,
+      "tenants": [
+        {
+          "active": true,
+          "artifacts": 1049368,
+          "id": "tnt_f29ee712-2261-404f-92de-56774219e992",
+          "kind": "organization",
+          "logs": 0,
+          "shared_cache": 0,
+          "slug": "acme",
+          "uploads": 0
+        }
+      ]
+    },
+    "module": "administration",
+    "request": "/admin/storage/usage",
+    "type": "StorageUsers"
+  },
+  {
+    "answer": {
+      "cleanups": [
+        {
+          "before_ms": 1798372452994,
+          "by": {
+            "name": null,
+            "platform": true
+          },
+          "bytes": 0,
+          "created_ms": 1798545252994,
+          "ended_ms": null,
+          "id": "cln_cc3617bb-09e2-4011-8689-2c67974f2815",
+          "items": 0,
+          "kind": "logs",
+          "repo": "web",
+          "starts_ms": 1798545852994,
+          "state": "open"
+        }
+      ],
+      "repos": [
+        {
+          "artifacts": 1049368,
+          "id": "rep_aa3344ec-1911-4fd7-b412-657279cfcafa",
+          "logs": 0,
+          "name": "app",
+          "shared_cache": null
+        }
+      ]
+    },
+    "module": "administration",
+    "request": "/admin/storage/usage?tenant=acme",
+    "type": "StorageOfRepositories"
   },
   {
     "answer": {
@@ -2748,9 +2852,20 @@
     "answer": {
       "events": [
         {
-          "actor": "usr_0498d3a3-906c-4e37-bb3f-893636d0d27f",
+          "actor": null,
+          "actor_name": null,
+          "at_ms": 1798545252995,
+          "detail": "logs before 20261227T115412Z of web",
+          "event": "storage-cleanup",
+          "host_local": true,
+          "seq": 21,
+          "subject": "tnt_ebfc585c-df99-46ea-9b98-7c9ac3566ad9",
+          "subject_name": "acme"
+        },
+        {
+          "actor": "usr_9a360c31-239c-416f-ab5c-0ecd88655eea",
           "actor_name": "Root Admin",
-          "at_ms": 1798497707589,
+          "at_ms": 1798545252993,
           "detail": "email",
           "event": "invitation-created",
           "host_local": false,
@@ -2759,51 +2874,29 @@
           "subject_name": null
         },
         {
-          "actor": "usr_0498d3a3-906c-4e37-bb3f-893636d0d27f",
+          "actor": "usr_9a360c31-239c-416f-ab5c-0ecd88655eea",
           "actor_name": "Root Admin",
-          "at_ms": 1798497707575,
+          "at_ms": 1798545252979,
           "detail": null,
           "event": "grant-changed",
           "host_local": false,
           "seq": 19,
-          "subject": "usr_d66f6410-f92a-48aa-b291-17b44b30f239",
+          "subject": "usr_f5cdd6ef-2017-41a7-b12e-4541b8b51b9e",
           "subject_name": "Dana"
         },
         {
           "actor": null,
           "actor_name": null,
-          "at_ms": 1798497707470,
+          "at_ms": 1798545252961,
           "detail": "settings source_destinations",
           "event": "policy-changed",
           "host_local": true,
           "seq": 18,
           "subject": null,
           "subject_name": null
-        },
-        {
-          "actor": null,
-          "actor_name": null,
-          "at_ms": 1798497707157,
-          "detail": "fixture",
-          "event": "token-issued",
-          "host_local": true,
-          "seq": 17,
-          "subject": "usr_0498d3a3-906c-4e37-bb3f-893636d0d27f",
-          "subject_name": "Root Admin"
-        },
-        {
-          "actor": null,
-          "actor_name": null,
-          "at_ms": 1798497707155,
-          "detail": null,
-          "event": "registration-pending",
-          "host_local": false,
-          "seq": 16,
-          "subject": "usr_16e197bc-e1d7-4772-9a54-92d977170944",
-          "subject_name": "Pat"
         }
       ],
-      "next": 16
+      "next": 17
     },
     "module": "administration",
     "request": "/admin/audit?limit=5",

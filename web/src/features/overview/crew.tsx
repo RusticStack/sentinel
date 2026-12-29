@@ -18,7 +18,7 @@ const TICKS = 40;
 const RANK = { offline: 0, unfit: 1, "held-off": 2, removing: 3, draining: 4, ready: 5 };
 const WORDS = { offline: "Offline", unfit: "Not usable", "held-off": "Held off", removing: "Removing", draining: "Draining", ready: "Idle" };
 
-/** Whether there are machines enough. */
+/** Whether there are machines enough. Only who administers the platform reads that one is idle: to a member it may be busy for others. */
 export function Crew({ work, workers }: { work: Work; workers: NonNullable<Work["workers"]> }) {
   const machines = machinesOf(work)
     .map((machine) => {
@@ -52,7 +52,7 @@ export function Crew({ work, workers }: { work: Work; workers: NonNullable<Work[
                 <span style={{ width: `${Math.max(6, (cores / largest) * 100)}%` }}>
                   <CoreTicks cores={cores} busy={busy} state={standing === "offline" || standing === "unfit" ? "offline" : standing === "ready" ? "online" : "draining"} solid={largest > TICKS} />
                 </span>
-                <span className={standing === "offline" || standing === "unfit" ? "text-right text-warn" : "text-right text-faint"}>{standing === "ready" && busy ? `${Math.round(busy)} of ${Math.round(cores)}` : WORDS[standing]}</span>
+                <span className={standing === "offline" || standing === "unfit" ? "text-right text-warn" : "text-right text-faint"}>{standing === "ready" && busy ? `${Math.round(busy)} of ${Math.round(cores)}` : standing === "ready" && !work.hosts ? "No job" : WORDS[standing]}</span>
               </Link>
             </li>
           ))}

@@ -23,7 +23,7 @@ import { workerHref } from "@/lib/places";
 import { runHref } from "@/lib/routes";
 import { stateLabel } from "@/lib/states";
 import { cn } from "@/lib/utils";
-import { Address, Command } from "./command";
+import { Address, Command, Options } from "./command";
 import { useWorkerActions } from "./controls";
 import { SmallNote } from "./note";
 import { tooSmall } from "./usual-job";
@@ -246,7 +246,7 @@ const WORKERS = ["workers"] as const;
 const CommandBox = ({ text, label = "Command that adds the worker" }: { text: string; label?: string }) => (
   <div className="max-w-4xl overflow-hidden rounded-md border bg-well">
     <pre tabIndex={0} role="region" aria-label={label} className="max-h-72 overflow-auto px-3 py-3 font-mono text-xs leading-5 [overflow-wrap:anywhere] whitespace-pre-wrap focus-visible:outline-offset-[-2px]">
-      {text.trimEnd()}
+      <Options text={text.trimEnd()} />
     </pre>
     <div className="flex justify-end border-t px-2 py-2">
       <CopyButton text={text} variant="primary" className="max-sm:w-full">

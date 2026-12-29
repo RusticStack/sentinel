@@ -56,7 +56,7 @@ A run for a merge queue publishes the same names on the commit GitHub made for t
 | skipped, because of its paths or its condition | `skipped` |
 | skipped, because a job it needs did not pass or the run was canceled | `cancelled`, which does not satisfy a required check |
 
-The check of a job that no worker can run says what is missing, such as "test is waiting: no worker has the label arm64-large". It names no worker, since a check can be public, and when a change of the workers makes the words untrue, the check says once more that the job waits, without a reason, and then nothing until the job starts. Scratch disk that becomes free on a worker is not noticed. The [queue](api.md#workers-and-queue) says more.
+The check of a job that no worker can run says what is missing, such as "test is waiting: no worker has the label arm64-large". It names no worker, since a check can be public, and when a change of the workers makes the words untrue, the check says once more that the job waits, without a reason, and then nothing until the job starts. When only disk becomes free on a worker, the words stay until the job starts, which it does within seconds. The [queue](api.md#workers-and-queue) says more.
 
 The check of a job that waits for an [approval](pipeline-schema.md#approvals-approval) says "Waiting for approval" and what the job asks, and its link leads to the answer. So does the check of the run once nothing else in it goes on. When somebody refuses or nobody answers in time, the title is "Refused" or "Not approved"; who it was and why stands only in Sentinel.
 
@@ -76,13 +76,15 @@ The address is `public_url` in `server.toml`. It must be the origin of the web i
 
 *Re-run* on GitHub starts the run of the check again, or for a suite every run of that commit, at most 64. If another run [decides](#several-runs-of-one-commit) and this one did not fail as badly, it starts the failed jobs of that one, provided that both are of pull requests or of the same branch or tag. Otherwise nothing starts, and the summary names what decides. The run must have ended, still be the newest for its ref, and its repository must still be allowed to build it. The new attempt appears as new checks. It uses the same commit, pipeline and images; a new push is what picks up changes.
 
+The check of a pull request that was not tested for want of a [merge](intake.md#pull-requests) has no run. *Re-run* there asks GitHub for the merge again.
+
 Changes to the App's installation and its repositories arrive the same way. Losing access takes effect at once; gaining it is confirmed with GitHub first ([repositories](sources.md#repositories-of-a-github-installation)).
 
 ## What others say of the commit
 
 The summary of a run shows the checks that other Apps report for the same commit under "Also on GitHub": jobs of GitHub Actions, of hosted runners, of a review tool. Each has its name, its App, how it ended, how long it took and a link. They never change the state of the run, and Sentinel's own checks are not among them. For a pull request it is the commit of its branch.
 
-GitHub tells every App with the permission for checks when a check is created and when it completes, and nothing between, so a check without a result is "not finished". Nothing is asked of GitHub: a check whose event did not arrive is missing. The page of a run that is still going follows them; of one that is over, load it again.
+GitHub tells every App with the permission for checks when a check is created and when it completes, and nothing between, so a check without a result is "not finished", and "not known" once it began more than a day ago or GitHub gave no time for its start. It is never shown as passed. Nothing is asked of GitHub: a check whose first event did not arrive is missing. The page of a run that is still going follows them; of one that is over, load it again.
 
 At most 100 checks of a commit are kept, and about 5,000 of a repository, where the commits heard of first go first. Checks of a commit that has no run after an hour are removed.
 

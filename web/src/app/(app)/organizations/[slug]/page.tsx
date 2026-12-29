@@ -190,9 +190,7 @@ function Membership({ it }: { it: Organization }) {
           ? "Only you."
           : it.membership === "github"
             ? "The members of the organization on GitHub. Its owners are administrators here, everybody else is an operator, and what each may do in a repository follows their permission there."
-            : it.github_installation
-              ? "The people its administrators add. Invitations by email are off, because the GitHub App is installed."
-              : "The people its administrators add or invite by email."}
+            : "The people its administrators add or invite by email."}
       </p>
       {domains.length ? (
         <p>

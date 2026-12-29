@@ -138,7 +138,9 @@ impl Conclusion {
             // The repository's own pipeline says that nothing has to run.
             "no_trigger" => Conclusion::Neutral,
             // Nothing is wrong with the change, but nothing tested it: it must not satisfy a required check.
-            "fork_pr" | "merge_unavailable" | "pull_request_dropped" => Conclusion::ActionRequired,
+            "fork_pr" | "merge_unavailable" | "merge_unanswered" | "pull_request_dropped" => {
+                Conclusion::ActionRequired
+            }
             _ => Conclusion::Failure,
         })
     }
@@ -1108,6 +1110,10 @@ fn delivery_content(
             "Not tested",
             "GitHub made no merge of this pull request that could be tested; resolve the conflict with the base branch and push",
         ),
+        "merge_unanswered" => (
+            "Not tested",
+            "GitHub did not say in time whether this pull request can be merged, so there was no merge to test; re-run this check, or push",
+        ),
         "pull_request_dropped" => (
             "Not tested",
             "the base branch runs this pipeline for pull requests, and the pull request takes that out of it; somebody who may merge without the check has to look at it",
@@ -1142,6 +1148,11 @@ fn delivery_content(
             "nobody says who made this tag, and a job could write to the repository",
         ),
         "pipeline_too_large" => ("Not run", "the pipeline file is over the size limit"),
+        "source_too_large" => (
+            "Not run",
+            "reading the commit takes more than the controller fetches",
+        ),
+        "commit_not_on_ref" => ("Not run", "the commit is no longer on its branch or tag"),
         "source_unavailable" => ("Not run", "no usable source credential exists"),
         "no_forge_association" => ("Not run", "the pull request has no forge association"),
         "pr_metadata" => ("Not run", "the pull request metadata is incomplete"),

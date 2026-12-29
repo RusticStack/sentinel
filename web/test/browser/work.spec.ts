@@ -1,5 +1,5 @@
 import { attemptId, FAILED, FAILED_ATTEMPT } from "../fake/data.ts";
-import { expect, test } from "./base.ts";
+import { expect, listening, test } from "./base.ts";
 
 test("is it getting slower: the repository, its job, its phase, and the commit that did it", async ({ page, fake }) => {
   await fake("history");
@@ -90,6 +90,24 @@ test("a log search goes on, opens the line, and says what it could not read", as
   await page.getByRole("link", { name: /panicked at crates\/intake/ }).click();
   await expect(page).toHaveURL(new RegExp(`/runs/${FAILED}\\?attempt=${FAILED_ATTEMPT}&seq=23`));
   await expect(page.getByRole("searchbox")).toHaveValue("panicked");
+});
+
+test("what is typed while the logs are searched stays in the field", async ({ page, fake }) => {
+  await page.goto("/history/search?repo=acme/app");
+  await listening(page);
+  const field = page.getByRole("searchbox", { name: "Text" });
+  await fake("slow", { match: "/logs/search", ms: 700 });
+  await field.fill("panicked");
+  await field.press("Enter");
+  await field.fill("assertion");
+  await expect(page.locator("h1")).toHaveText("3 lines found in 1 run");
+  await expect(field).toHaveValue("assertion");
+  await expect(field).toBeFocused();
+  await field.press("Enter");
+  await expect(page).toHaveURL(/q=assertion/);
+  await field.fill("panicked again");
+  await page.waitForTimeout(1000);
+  await expect(field).toHaveValue("panicked again");
 });
 
 test("flaky tests are listed worst first, broken ones apart", async ({ page }) => {

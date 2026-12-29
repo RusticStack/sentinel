@@ -59,6 +59,9 @@ export default async function LoginPage({ searchParams }: PageProps<"/login">) {
     >
       <ForgetOrganization />
       {ways.ok ? <SignIn next={destination} github={signInStart(ways.value.github)} /> : <Problem fault={ways.error} what="the sign-in options" inside />}
+      {ways.ok && !signInStart(ways.value.github) ? (
+        <p className="mt-4 text-xs text-muted-foreground">Does your organization sign in with GitHub? It has a sign-in address of its own. Open that one, or ask whoever invited you for it.</p>
+      ) : null}
     </SignedOut>
   );
 }

@@ -4,7 +4,7 @@
  */
 import type { Link, LogChunk } from "../../api/live.ts";
 import type { Fault, Loaded } from "../../api/loaded.ts";
-import type { AttemptId, LogFrame, LogPage } from "../../api/types.ts";
+import type { AttemptId, LogFrame, LogGone, LogPage } from "../../api/types.ts";
 import type { LogTimes } from "../../components/shell/cookies.ts";
 import { plain, settled } from "./ansi.ts";
 import { type Anchor, HEAD, HIDDEN, leadOf, LogDocument, type LogStep, ROW, SPARE, type Section } from "./document.ts";
@@ -111,7 +111,7 @@ export class LogStore {
   /** When the connection was lost. */
   lostAt: number | null = null;
   refused: Fault | null = null;
-  expiredAt: number | null = null;
+  gone: LogGone | null = null;
   gaps: [number, number][] = [];
   selection: Selection | null = null;
   /** The line of the search's current match. */
@@ -279,11 +279,13 @@ export class LogStore {
     return { from, to, step: top?.section.step ?? null };
   }
 
-  scrolled(top: number) {
+  /** `end`: nothing is below. */
+  scrolled(top: number, end = false) {
     if (Math.abs(top - this.top) > 1) {
       const up = top < this.top;
       this.top = top;
-      if (this.following && up) {
+      // A window that grows moves the end up, and nobody scrolled.
+      if (this.following && up && !end) {
         this.following = false;
         this.#emit();
       } else if (!this.following && !this.complete && !up && top >= this.#bottom() - ROW && this.doc.sections.some(({ tail }) => tail)) {
@@ -380,7 +382,10 @@ export class LogStore {
       },
       () => section.top,
     );
+    this.#aim = section.window ? null : { step, jump: this.#jump };
   }
+  /** A step to go to once more when its first lines are there: before, too little stood below its head to bring it to the top. */
+  #aim: { step: number; jump: number } | null = null;
 
   /** Goes to the newest line, and stays there while the log is still written. */
   async toEnd() {
@@ -553,6 +558,10 @@ export class LogStore {
 
   /* Reading */
 
+  #deleted({ expired_ms, deleted_by }: Partial<LogGone>) {
+    if (expired_ms !== undefined) this.gone = { expired_ms, deleted_by };
+  }
+
   async #read(query: string): Promise<LogPage | null> {
     const { signal } = this.#life;
     let result: Loaded<LogPage>;
@@ -564,7 +573,7 @@ export class LogStore {
     }
     if (signal.aborted) return null;
     if (result.ok) {
-      if (result.value.expired_ms !== undefined) this.expiredAt = result.value.expired_ms;
+      this.#deleted(result.value);
       this.gaps = result.value.gaps;
       return result.value;
     }
@@ -627,7 +636,7 @@ export class LogStore {
   #pump() {
     if (!this.#started || this.#life.signal.aborted) return;
     this.#wanted?.();
-    if (this.#busy || this.refused || this.expiredAt !== null) return;
+    if (this.#busy || this.refused || this.gone) return;
     const from = this.top;
     const to = this.top + this.viewport;
     for (const section of this.doc.sections) {
@@ -655,6 +664,8 @@ export class LogStore {
     }
     if (signal.aborted) return;
     if (section.turn !== turn) return this.#pump();
+    const aimed = this.#aim?.step === section.step && this.#aim.jump === this.#jump;
+    if (aimed) this.#aim = null;
     this.change(() => {
       if (take) take();
       else if (this.complete || !this.#absent) section.failed = this.#error;
@@ -664,7 +675,7 @@ export class LogStore {
         section.begun = section.tail = true;
       }
       this.#release(section);
-    });
+    }, aimed ? () => section.top : undefined);
   }
 
   async #begin(section: Section) {
@@ -832,7 +843,7 @@ export class LogStore {
         this.points = addPoint(this.points, [last.seq, lines, (this.points.at(-1)?.[2] ?? 0) + frames.reduce((sum, { text }) => sum + text.length, 0), Date.now(), last.step]);
       }
       if (!chunk.complete) return;
-      if (chunk.expired_ms !== undefined) this.expiredAt = chunk.expired_ms;
+      this.#deleted(chunk);
       this.complete = true;
       const end = this.doc.sections.findLast((section) => section.tail);
       end?.window?.finish(this.gaps);

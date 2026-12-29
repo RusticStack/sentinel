@@ -283,6 +283,7 @@ mod tests {
                 at: None,
                 newest: None,
                 targets: Vec::new(),
+                finished: false,
                 lease: None,
                 stats: Stats::default(),
             }

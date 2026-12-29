@@ -4,11 +4,14 @@
 
 use std::{
     cell::Cell,
+    collections::HashMap,
     fs::{self, FileTimes},
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+#[cfg(unix)]
+use std::{collections::hash_map::Entry, os::unix::fs::MetadataExt};
 
 /// The most a `mtime` record adds to one entry: its header and its one block of data.
 pub const TIME_RECORD_BYTES: u64 = 1024;
@@ -20,15 +23,33 @@ pub const MAX_ENTRY_METADATA: u64 = 16 << 20;
 /// not refuse its own contents.
 const MAX_STREAM_DIRS: usize = 1 << 18;
 
+/// The PAX record of a directory that hides the one of its name in the layer below. A plain [`unpack`] ignores it.
+const HIDES_BELOW: &str = "SENTINEL.opaque";
+/// What the kernel's overlay reads the same from.
+#[cfg(unix)]
+const OPAQUE: &str = "user.overlay.opaque";
+
 pub struct Packer<W: Write> {
     builder: tar::Builder<W>,
+    /// The first name of every file that has several, by device and inode, when links are kept.
+    linked: Option<HashMap<(u64, u64), PathBuf>>,
 }
 
 impl<W: Write> Packer<W> {
     pub fn new(out: W) -> Self {
         let mut builder = tar::Builder::new(out);
         builder.follow_symlinks(false);
-        Self { builder }
+        Self {
+            builder,
+            linked: None,
+        }
+    }
+
+    /// Packs a file with several names once and its other names as links to the first, for a reader that wants the tree
+    /// and not single files.
+    pub fn keep_links(mut self) -> Self {
+        self.linked = Some(HashMap::new());
+        self
     }
 
     /// Adds `path` as `name`, and everything below it when it is a directory.
@@ -63,15 +84,61 @@ impl<W: Write> Packer<W> {
             self.builder.append_data(&mut header, name, io::empty())?;
             return Ok(false);
         }
+        #[cfg(unix)]
+        if let Some(linked) = &mut self.linked
+            && kind.is_file()
+            && meta.nlink() > 1
+        {
+            match linked.entry((meta.dev(), meta.ino())) {
+                Entry::Occupied(first) => {
+                    let mut header = tar::Header::new_gnu();
+                    header.set_metadata(&meta);
+                    header.set_entry_type(tar::EntryType::Link);
+                    header.set_size(0);
+                    self.builder.append_link(&mut header, name, first.get())?;
+                    return Ok(false);
+                }
+                Entry::Vacant(first) => {
+                    first.insert(name.to_path_buf());
+                }
+            }
+        }
+        self.time_record(&meta, &[])?;
+        self.builder.append_path_with_name(path, name)?;
+        Ok(kind.is_dir())
+    }
+
+    /// Adds the directory `path` alone as `name`. In an [`unpack_layer`] it hides whatever the layer below has there.
+    pub fn append_hiding(&mut self, name: &Path, path: &Path) -> io::Result<()> {
+        self.time_record(&fs::symlink_metadata(path)?, &[(HIDES_BELOW, b"y")])?;
+        self.builder.append_path_with_name(path, name)
+    }
+
+    /// Says that `name` is gone. Only an [`unpack_layer`] understands it.
+    pub fn append_removed(&mut self, name: &Path) -> io::Result<()> {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Char);
+        header.set_device_major(0)?;
+        header.set_device_minor(0)?;
+        header.set_size(0);
+        header.set_mode(0);
+        self.builder.append_data(&mut header, name, io::empty())
+    }
+
+    /// The records before an entry: `more`, and the fraction of its time.
+    fn time_record(&mut self, meta: &fs::Metadata, more: &[(&str, &[u8])]) -> io::Result<()> {
+        let mut time = String::new();
         if let Ok(since) = meta.modified()?.duration_since(UNIX_EPOCH)
             && since.subsec_nanos() != 0
         {
-            let time = format!("{}.{:09}", since.as_secs(), since.subsec_nanos());
-            self.builder
-                .append_pax_extensions([("mtime", time.as_bytes())])?;
+            time = format!("{}.{:09}", since.as_secs(), since.subsec_nanos());
         }
-        self.builder.append_path_with_name(path, name)?;
-        Ok(kind.is_dir())
+        let time = (!time.is_empty()).then_some(("mtime", time.as_bytes()));
+        let records = more.iter().copied().chain(time);
+        if records.clone().next().is_some() {
+            self.builder.append_pax_extensions(records)?;
+        }
+        Ok(())
     }
 
     /// Adds a file of root's with these bytes.
@@ -114,6 +181,16 @@ impl<R: Read> Read for Metered<'_, R> {
 /// one that lies behind a link is refused. A stream may be as long as a guest's disk, so what it can make this hold in
 /// memory has bounds of its own.
 pub fn unpack(stream: impl Read, root: &Path) -> io::Result<()> {
+    unpack_as(stream, root, false)
+}
+
+/// Unpacks what a [`Packer`] made of the changes to a tree, under the same rules, as the upper layer of an overlay over
+/// that tree: what was removed becomes a whiteout, and a directory that hides the one below is marked opaque.
+pub fn unpack_layer(stream: impl Read, root: &Path) -> io::Result<()> {
+    unpack_as(stream, root, true)
+}
+
+fn unpack_as(stream: impl Read, root: &Path, layer: bool) -> io::Result<()> {
     fs::create_dir_all(root)?;
     let root = &root.canonicalize()?;
     let allowance = Cell::new(None);
@@ -132,7 +209,7 @@ pub fn unpack(stream: impl Read, root: &Path) -> io::Result<()> {
         allowance.set(None);
         let mut entry = entry?;
         let kind = entry.header().entry_type();
-        let time = time_of(&mut entry)?;
+        let (time, hides) = records_of(&mut entry)?;
         let Some(path) = destination(root, &entry.path()?) else {
             continue;
         };
@@ -147,21 +224,25 @@ pub fn unpack(stream: impl Read, root: &Path) -> io::Result<()> {
             kind,
             tar::EntryType::Fifo | tar::EntryType::Char | tar::EntryType::Block
         ) {
-            fifo(root, &path)?;
+            special(root, &path, layer && kind == tar::EntryType::Char)?;
         } else if !kind.is_dir() {
-            if entry.unpack_in(root)? {
+            // A link shares the time its file came with.
+            if entry.unpack_in(root)? && kind != tar::EntryType::Link {
                 set_times(&path, time)?;
             }
         } else if directories.len() < MAX_STREAM_DIRS {
-            directories.push((path, time, entry));
+            directories.push((path, time, layer && hides, entry));
         } else {
             return Err(io::Error::other("the archive holds too many directories"));
         }
     }
     // Children first: writing into a directory renews its time, and its mode may forbid it.
     directories.sort_by(|a, b| b.0.cmp(&a.0));
-    for (path, time, mut entry) in directories {
+    for (path, time, hides, mut entry) in directories {
         if entry.unpack_in(root)? {
+            if hides {
+                hide_below(&path)?;
+            }
             set_times(&path, time)?;
         }
     }
@@ -245,12 +326,34 @@ fn lies_in_directories(root: &Path, path: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn fifo(_root: &Path, _path: &Path) -> io::Result<()> {
+fn hide_below(_path: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(unix)]
-fn fifo(root: &Path, path: &Path) -> io::Result<()> {
+fn hide_below(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    // Only who may write to a directory may give it an attribute, and Go takes that right from its modules.
+    let mode = fs::symlink_metadata(path)?.permissions().mode();
+    let closed = mode & 0o200 == 0;
+    if closed {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o200))?;
+    }
+    let hidden = rustix::fs::lsetxattr(path, OPAQUE, b"y", rustix::fs::XattrFlags::empty());
+    if closed {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
+    Ok(hidden?)
+}
+
+#[cfg(not(unix))]
+fn special(_root: &Path, _path: &Path, _whiteout: bool) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Makes a FIFO, or a whiteout: a character device of number 0, which the kernel lets anybody make.
+#[cfg(unix)]
+fn special(root: &Path, path: &Path, whiteout: bool) -> io::Result<()> {
     use rustix::fs::{CWD, FileType, Mode, mknodat};
     let behind = || io::Error::other("a special file of the archive lies behind a link");
     let parent = path.parent().ok_or_else(behind)?;
@@ -263,13 +366,12 @@ fn fifo(root: &Path, path: &Path) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    Ok(mknodat(
-        CWD,
-        path,
-        FileType::Fifo,
-        Mode::from_raw_mode(0o600),
-        0,
-    )?)
+    let (kind, mode) = if whiteout {
+        (FileType::CharacterDevice, 0)
+    } else {
+        (FileType::Fifo, 0o600)
+    };
+    Ok(mknodat(CWD, path, kind, Mode::from_raw_mode(mode), 0)?)
 }
 
 /// Where `tar` puts an entry of this name; `None` for one it skips.
@@ -289,18 +391,20 @@ fn set_times(path: &Path, time: SystemTime) -> io::Result<()> {
     fs::set_times_nofollow(path, FileTimes::new().set_accessed(time).set_modified(time))
 }
 
-fn time_of(entry: &mut tar::Entry<'_, impl Read>) -> io::Result<SystemTime> {
+/// The entry's time, and whether it is a directory that hides the one below.
+fn records_of(entry: &mut tar::Entry<'_, impl Read>) -> io::Result<(SystemTime, bool)> {
+    let (mut time, mut hides) = (None, false);
     if let Some(records) = entry.pax_extensions()? {
         for record in records {
             let record = record?;
-            if record.key_bytes() == b"mtime"
-                && let Some(time) = record.value().ok().and_then(parse)
-            {
-                return Ok(time);
+            match record.key_bytes() {
+                b"mtime" => time = time.or(record.value().ok().and_then(parse)),
+                key => hides |= key == HIDES_BELOW.as_bytes(),
             }
         }
     }
-    Ok(at(entry.header().mtime().unwrap_or(0), 0))
+    let time = time.unwrap_or_else(|| at(entry.header().mtime().unwrap_or(0), 0));
+    Ok((time, hides))
 }
 
 /// A time past what the clock can hold is not one a file left with.
@@ -329,6 +433,26 @@ mod tests {
         packer.append_all(name, path).unwrap();
         packer.finish().unwrap();
         out
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_directory_that_takes_no_attribute_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        // The kernel gives user attributes to files and directories only.
+        let pipe = temp.path().join("pipe");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &pipe,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o400),
+            0,
+        )
+        .unwrap();
+        hide_below(&pipe).unwrap_err();
+        let mode = fs::symlink_metadata(&pipe).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o400);
     }
 
     fn time(path: &Path) -> SystemTime {
@@ -485,6 +609,183 @@ mod tests {
         assert!(unpack(stream.as_slice(), &root).is_err());
         assert_eq!(time(&outside), before);
         assert!(!outside.join("f").exists());
+    }
+
+    /// What a hostile guest may send in place of its changes: none of it reaches out of the layer.
+    #[test]
+    fn nothing_in_a_layer_reaches_out_of_it() {
+        type Archive = tar::Builder<Vec<u8>>;
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("secret"), b"x").unwrap();
+        let root = temp.path().join("root");
+        let stream = |fill: &dyn Fn(&mut Archive)| {
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            builder.append_link(&mut header, "way", &outside).unwrap();
+            fill(&mut builder);
+            builder.into_inner().unwrap()
+        };
+        let special = |name: &'static str, kind| {
+            move |builder: &mut Archive| {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(kind);
+                header.set_size(0);
+                builder.append_data(&mut header, name, io::empty()).unwrap();
+            }
+        };
+        let link = |to: PathBuf| {
+            move |builder: &mut Archive| {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Link);
+                header.set_size(0);
+                builder.append_link(&mut header, "taken", &to).unwrap();
+            }
+        };
+        let hostile: [&dyn Fn(&mut Archive); 4] = [
+            &special("way/secret", tar::EntryType::Char),
+            &special("way/new", tar::EntryType::Char),
+            &link(outside.join("secret")),
+            &link(PathBuf::from("way/secret")),
+        ];
+        for (at, fill) in hostile.iter().enumerate() {
+            let _ = fs::remove_dir_all(&root);
+            assert!(
+                unpack_layer(stream(fill).as_slice(), &root).is_err(),
+                "{at}"
+            );
+            assert!(!root.join("taken").exists(), "{at}");
+            assert_eq!(fs::read(outside.join("secret")).unwrap(), b"x");
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 1, "{at}");
+        }
+
+        // Only a layer has whiteouts; to a tree the same entry is a thing without content.
+        for (layer, whiteout) in [(true, true), (false, false)] {
+            let _ = fs::remove_dir_all(&root);
+            let bytes = stream(&special("gone", tar::EntryType::Char));
+            unpack_as(bytes.as_slice(), &root, layer).unwrap();
+            let meta = fs::symlink_metadata(root.join("gone")).unwrap();
+            let kind = std::os::unix::fs::FileTypeExt::is_char_device(&meta.file_type());
+            assert_eq!((kind, meta.rdev()), (whiteout, 0));
+        }
+    }
+
+    /// Go leaves every module it unpacks so that nobody may write to it.
+    #[test]
+    fn a_new_directory_nobody_may_write_to_fits_into_a_layer() {
+        use std::os::unix::fs::PermissionsExt;
+        for mode in [0o755, 0o555, 0o500, 0o000] {
+            let temp = tempfile::tempdir().unwrap();
+            let (from, to) = (temp.path().join("from"), temp.path().join("to"));
+            fs::create_dir_all(from.join("mod@v1")).unwrap();
+            fs::set_permissions(from.join("mod@v1"), fs::Permissions::from_mode(mode)).unwrap();
+            let mut packer = Packer::new(Vec::new());
+            packer
+                .append_hiding(Path::new("mod@v1"), &from.join("mod@v1"))
+                .unwrap();
+            unpack_layer(packer.finish().unwrap().as_slice(), &to).unwrap();
+            let made = to.join("mod@v1");
+            let left = fs::metadata(&made).unwrap().permissions().mode() & 0o777;
+            assert_eq!(left, mode, "{mode:o}");
+            fs::set_permissions(&made, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut value = [0u8; 2];
+            let read = rustix::fs::lgetxattr(&made, OPAQUE, &mut value[..]).unwrap();
+            assert_eq!(&value[..read], b"y", "{mode:o}");
+        }
+    }
+
+    /// A guest may name one thing twice and as two kinds. What lies outside keeps its content, its mode and its entries.
+    #[test]
+    fn no_order_of_links_and_directories_leads_out_of_a_layer() {
+        use std::os::unix::fs::PermissionsExt;
+        use tar::EntryType as T;
+        type Archive = tar::Builder<Vec<u8>>;
+        type Case<'a> = (&'a str, &'a dyn Fn(&mut Archive));
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("secret"), b"x").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).unwrap();
+        let put = |archive: &mut Archive, kind, name: &str, link: Option<&Path>| {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_size(0);
+            header.set_mode(0o777);
+            match link {
+                Some(to) => archive.append_link(&mut header, name, to).unwrap(),
+                None => archive.append_data(&mut header, name, io::empty()).unwrap(),
+            }
+        };
+        let record = |archive: &mut Archive, key: &str, value: &[u8]| {
+            archive.append_pax_extensions([(key, value)]).unwrap();
+        };
+        let cases: [Case<'_>; 6] = [
+            ("a directory, then a link of its name", &|a| {
+                record(a, HIDES_BELOW, b"y");
+                put(a, T::Directory, "d", None);
+                put(a, T::Symlink, "d", Some(&outside));
+            }),
+            ("a link, then a directory of its name", &|a| {
+                put(a, T::Symlink, "d", Some(&outside));
+                record(a, HIDES_BELOW, b"y");
+                put(a, T::Directory, "d", None);
+            }),
+            ("a directory below a link", &|a| {
+                put(a, T::Symlink, "d", Some(&outside));
+                put(a, T::Directory, "d/new", None);
+            }),
+            ("a path that leads up", &|a| {
+                record(a, "path", b"../outside/new");
+                put(a, T::Regular, "f", None);
+            }),
+            ("an absolute path", &|a| {
+                record(
+                    a,
+                    "path",
+                    outside.join("new").as_os_str().as_encoded_bytes(),
+                );
+                put(a, T::Regular, "f", None);
+            }),
+            ("a second name of a link", &|a| {
+                put(a, T::Symlink, "s", Some(&outside.join("secret")));
+                put(a, T::Link, "h", Some(Path::new("s")));
+                put(a, T::Regular, "h", None);
+            }),
+        ];
+        for (what, fill) in cases {
+            let root = temp.path().join("root");
+            let _ = fs::remove_dir_all(&root);
+            let mut archive = tar::Builder::new(Vec::new());
+            fill(&mut archive);
+            let _ = unpack_layer(archive.into_inner().unwrap().as_slice(), &root);
+            assert_eq!(fs::read(outside.join("secret")).unwrap(), b"x", "{what}");
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 1, "{what}");
+            let mode = fs::metadata(&outside).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_file_with_several_names_travels_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let (from, to) = (temp.path().join("from"), temp.path().join("to"));
+        fs::create_dir_all(from.join("sub")).unwrap();
+        fs::write(from.join("a"), vec![7; 100_000]).unwrap();
+        fs::hard_link(from.join("a"), from.join("sub/b")).unwrap();
+        set_times(&from.join("a"), at(1_600_000_000, 7)).unwrap();
+        let mut packer = Packer::new(Vec::new()).keep_links();
+        packer.append_all(Path::new("."), &from).unwrap();
+        let stream = packer.finish().unwrap();
+        assert!(stream.len() < 150_000);
+        unpack(stream.as_slice(), &to).unwrap();
+        for name in ["a", "sub/b"] {
+            let meta = fs::metadata(to.join(name)).unwrap();
+            assert_eq!((meta.nlink(), meta.len()), (2, 100_000));
+            assert_eq!(meta.modified().unwrap(), at(1_600_000_000, 7));
+        }
     }
 
     #[test]

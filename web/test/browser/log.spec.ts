@@ -42,6 +42,21 @@ test("a live log is followed, and scrolling up lets go", async ({ page, fake }) 
   await expect(log(page).getByText("live line 0200")).toBeInViewport();
 });
 
+test("a window that grows does not end the following", async ({ page, fake }) => {
+  await page.goto(`/runs/${LIVE}?attempt=${LIVE_ATTEMPT}`);
+  await fake("log", { attempt: LIVE_ATTEMPT, lines: lines(1, 100) });
+  await expect(log(page).getByText("live line 0100")).toBeInViewport();
+  // The browser may tell of the scroll before it tells of the size, which it does here.
+  await log(page).evaluate((port) => {
+    port.style.flex = "none";
+    port.style.height = `${port.clientHeight + 100}px`;
+    port.scrollTop += 1;
+    port.dispatchEvent(new Event("scroll"));
+  });
+  await page.waitForTimeout(300);
+  await expect(page.getByRole("button", { name: "Following" })).toBeVisible();
+});
+
 test("a link to a line of a live log shows that line and still receives what comes", async ({ page, fake }) => {
   await fake("log", { attempt: LIVE_ATTEMPT, lines: lines(1, 80) });
   await page.goto(`/runs/${LIVE}?attempt=${LIVE_ATTEMPT}&seq=20`);
@@ -93,7 +108,7 @@ test("a log without its end, with a gap, or past its time says which", async ({ 
   await expect(page.getByText("Some of it was lost")).toBeVisible();
   await expect(log(page).getByText("Frames 10 to 13 were lost")).toBeVisible();
   await page.goto(`/runs/${runId(63)}?attempt=${attemptId(631)}`);
-  await expect(page.getByText("This log was removed")).toBeVisible();
+  await expect(page.getByText("This log was deleted")).toBeVisible();
 });
 
 test("a hidden log lets go of the controller and goes on when it is seen again", async ({ page, fake }) => {
@@ -308,6 +323,7 @@ test("a folded step keeps its place, and wrapping keeps the line that is read", 
 test("a log takes the whole window, and nothing under it is reached", async ({ page }) => {
   await page.goto(`/runs/${PASSED}?attempt=${BULK_ATTEMPT}&seq=1200`);
   await expect(log(page).locator("[aria-current]")).toBeInViewport();
+  await listening(page, '[aria-label="Full screen"]');
   await page.keyboard.press("z");
   const window = page.viewportSize()!;
   await expect.poll(async () => (await page.getByRole("toolbar", { name: "Log" }).boundingBox())).toMatchObject({ x: 0, y: 0, width: window.width });

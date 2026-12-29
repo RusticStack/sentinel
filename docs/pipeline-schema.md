@@ -482,6 +482,8 @@ cache:
     paths: [/cache/cargo]           # at most 32
 ```
 
+The paths of a job's caches must not contain one another.
+
 The class decides when an entry may be used: `dependencies` only under exactly the same key, the other two also when the hash at the end of the key changed. [Recipes](recipes.md) says which to pick, [cache](cache.md) how it works.
 
 ## Artifacts

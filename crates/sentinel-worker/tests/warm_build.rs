@@ -154,10 +154,10 @@ fn build(recipe: &Recipe, worker_dir: &Path, repo_dir: &Path, sha: &str, repo: R
         open: None,
         prepare_hold: recipe.hold.clone(),
         network: Network::None,
-        runtime: isolation::runtime().unwrap_or_else(|| Runtime {
+        runtime: Runtime {
             overlays: podman::mounts_overlays(worker_dir),
-            ..Runtime::default()
-        }),
+            ..isolation::runtime().unwrap_or_default()
+        },
         store: Store::Shared,
     };
     let printed = Arc::new(Printed::default());
@@ -230,9 +230,7 @@ fn a_cached_cargo_build_runs_the_program_the_sources_say() {
 
     let unchanged = run(&first);
     assert!(unchanged.contains("program says old"), "{unchanged}");
-    if !isolation::microvm() {
-        assert!(!unchanged.contains("Compiling"), "{unchanged}");
-    }
+    assert!(!unchanged.contains("Compiling"), "{unchanged}");
 
     let edited = commit(
         &origin,
@@ -249,6 +247,174 @@ fn a_cached_cargo_build_runs_the_program_the_sources_say() {
     );
     let back = run(&reverted);
     assert!(back.contains("program says old"), "{back}");
+}
+
+/// The first job builds from a source it changed itself, and hides that from the file's own time.
+const PATCHING_PIPELINE: &str = r#"
+schema: 1
+on: [push]
+jobs:
+  build:
+    image: docker.io/library/rust:1-alpine
+    resources: { cpu: 2, memory: 1GiB }
+    timeout: 10m
+    cache:
+      - { name: target, class: compiler, key: "cc-${{ hash_files('Cargo.toml') }}", paths: [target] }
+    steps:
+      - id: patch
+        run: |
+          [ ! -e target/patched ] || exit 0
+          mkdir -p target
+          touch target/patched
+          sed -i s/committed/patched/ src/main.rs
+          touch -r Cargo.toml src/main.rs
+      - { id: run, run: cargo run --offline }
+"#;
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn a_source_that_the_job_before_changed_is_built_again_as_it_was_committed() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let (origin, worker) = (temp.path().join("origin"), temp.path().join("worker"));
+    let sha = commit(
+        &origin,
+        &[
+            (".gitignore", "target/\n"),
+            (
+                "Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+            ),
+            (
+                "Cargo.lock",
+                "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "src/main.rs",
+                "fn main() { println!(\"says committed\"); }\n",
+            ),
+        ],
+    );
+    let recipe = Recipe {
+        digest: DIGEST,
+        pipeline: PATCHING_PIPELINE,
+        hold: None,
+    };
+    let repo = RepoId::new();
+    let run = || build(&recipe, &worker, &origin, &sha, repo);
+    let first = run();
+    assert!(first.contains("says patched"), "{first}");
+    let second = run();
+    assert!(second.contains("says committed"), "{second}");
+    let third = run();
+    assert!(
+        third.contains("says committed") && !third.contains("Compiling"),
+        "{third}"
+    );
+}
+
+/// Every job changes what the one before left, each time in another way.
+const CHANGING_PIPELINE: &str = r#"
+schema: 1
+on: [push]
+jobs:
+  change:
+    image: docker.io/library/rust:1-alpine
+    resources: { cpu: 1, memory: 256MiB }
+    timeout: 10m
+    cache:
+      - { name: kept, class: compiler, key: "kept-1", paths: [/cache/kept, held] }
+    steps:
+      - id: change
+        run: |
+          set -e
+          for dir in /cache/kept held; do
+            cd $dir
+            case $(ls) in
+              '')
+                mkdir -p tree/deep swapped
+                echo same >tree/same; echo old >tree/deep/edited; echo old >tree/gone; echo old >swapped/file
+                echo old >file; ln tree/same linked ;;
+              *edited*) echo unchanged ;;
+              *linked*)
+                echo new >tree/deep/edited; rm tree/gone linked; rm -r swapped; echo new >swapped
+                rm file; mkdir file; echo new >file/below; touch edited ;;
+            esac
+            find . -type f | sort | while read name; do echo "$dir $name $(cat $name)"; done
+            cd /workspace
+          done
+"#;
+
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn a_cache_holds_what_the_last_job_left_whatever_it_wrote_or_removed() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let (origin, worker) = (temp.path().join("origin"), temp.path().join("worker"));
+    let sha = commit(&origin, &[(".gitignore", "held/\n")]);
+    let recipe = Recipe {
+        digest: DIGEST,
+        pipeline: CHANGING_PIPELINE,
+        hold: None,
+    };
+    let repo = RepoId::new();
+    let run = || build(&recipe, &worker, &origin, &sha, repo);
+    let shown = |files: &[(&str, &str)]| -> String {
+        let dirs = ["/cache/kept", "held"].into_iter();
+        dirs.flat_map(|dir| {
+            files
+                .iter()
+                .map(move |(name, text)| format!("{dir} ./{name} {text}\n"))
+        })
+        .collect()
+    };
+    let first = [
+        ("file", "old"),
+        ("linked", "same"),
+        ("swapped/file", "old"),
+        ("tree/deep/edited", "old"),
+        ("tree/gone", "old"),
+        ("tree/same", "same"),
+    ];
+    assert_eq!(run(), shown(&first));
+    let second = [
+        ("edited", ""),
+        ("file/below", "new"),
+        ("swapped", "new"),
+        ("tree/deep/edited", "new"),
+        ("tree/same", "same"),
+    ];
+    assert_eq!(run(), shown(&second));
+    let third = format!("unchanged\n{}", shown(&second[..]));
+    let third = third.replacen("held ", "unchanged\nheld ", 1);
+    assert_eq!(run(), third);
+    assert_eq!(run(), third);
+
+    // The files of a job may be stored as they are, and none of the later ones wrote to what was stored.
+    let mut generations = 0;
+    let mut pending = vec![worker];
+    while let Some(dir) = pending.pop() {
+        if let Ok(blob) = sentinel_cache::manifest::read_files(&dir) {
+            generations += 1;
+            for entry in blob.entries {
+                let bytes = std::fs::read(dir.join(&entry.path)).unwrap();
+                assert_eq!(
+                    *blake3::hash(&bytes).as_bytes(),
+                    entry.digest,
+                    "{}",
+                    entry.path
+                );
+            }
+        } else if let Ok(entries) = std::fs::read_dir(&dir) {
+            let entries = entries.map(Result::unwrap);
+            pending.extend(
+                entries
+                    .filter(|e| e.file_type().unwrap().is_dir())
+                    .map(|e| e.path()),
+            );
+        }
+    }
+    assert!(generations >= 2, "{generations}");
 }
 
 const GO_DIGEST: &str = "sha256:af1bfc2614ebb1dbd31af514b78740fd678850e76498762b425ecee4c5c6ea80";
@@ -322,12 +488,10 @@ fn a_cached_go_test_is_run_again_when_anything_it_read_changed() {
         cold.contains("word=one entries=1") && !cached(&cold),
         "{cold}"
     );
-    // The host cannot see whether a job in a microVM changed a source, so there every checkout is new.
-    let kept = !isolation::microvm();
     let same = run(&first);
     assert!(
-        same.contains("word=one entries=1") && cached(&same) == kept,
-        "{same}"
+        same.contains("word=one entries=1") && cached(&same),
+        "{cold}\n{same}"
     );
 
     // As long as before, so only its time tells Go that it changed.
@@ -351,9 +515,93 @@ fn a_cached_go_test_is_run_again_when_anything_it_read_changed() {
     let before = run(&settled);
     let again = run(&settled);
     assert!(
-        again.contains("entries=2") && cached(&again) == kept,
+        again.contains("entries=2") && cached(&again),
         "{before}\n{again}"
     );
+}
+
+/// Every job downloads one more version of a module, which `proxy.go` offers to it as a module proxy does.
+const MODULES_PIPELINE: &str = r#"
+schema: 1
+on: [push]
+jobs:
+  download:
+    image: docker.io/library/golang:1.27.3-trixie
+    resources: { cpu: 2, memory: 2GiB }
+    timeout: 10m
+    env: { GOTOOLCHAIN: local, GOCACHE: /tmp/cache, HOME: /tmp, GOPROXY: "file:///tmp/proxy", GOSUMDB: "off" }
+    cache:
+      - { name: modules, class: downloads, key: "modules-1", paths: [/go/pkg/mod] }
+    steps:
+      - id: download
+        run: |
+          set -e
+          cd /tmp
+          had=$(cd /go/pkg/mod/example.test 2>/dev/null && echo *) || had=
+          echo "had: $had."
+          version=v1.0.$(echo $had | wc -w)
+          go run /workspace/proxy.go $version
+          go mod download example.test/m@$version
+          stat -c '%a %n' /go/pkg/mod/example.test/m@$version/deep
+"#;
+
+const PROXY: &str = r#"package main
+
+import (
+	"archive/zip"
+	"os"
+)
+
+func main() {
+	version, dir := os.Args[1], "/tmp/proxy/example.test/m/@v/"
+	mod := []byte("module example.test/m\n")
+	check(os.MkdirAll(dir, 0o755))
+	check(os.WriteFile(dir+version+".info", []byte(`{"Version":"`+version+`"}`), 0o644))
+	check(os.WriteFile(dir+version+".mod", mod, 0o644))
+	file, err := os.Create(dir + version + ".zip")
+	check(err)
+	archive := zip.NewWriter(file)
+	for name, body := range map[string][]byte{"go.mod": mod, "deep/m.go": []byte("package deep\n")} {
+		entry, err := archive.Create("example.test/m@" + version + "/" + name)
+		check(err)
+		_, err = entry.Write(body)
+		check(err)
+	}
+	check(archive.Close())
+	check(file.Close())
+}
+
+func check(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+"#;
+
+/// Go takes the right to write from every directory of a module it unpacks.
+#[test]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn the_modules_go_downloads_stay_in_the_cache() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let (origin, worker) = (temp.path().join("origin"), temp.path().join("worker"));
+    let sha = commit(&origin, &[("proxy.go", PROXY)]);
+    let recipe = Recipe {
+        digest: GO_DIGEST,
+        pipeline: MODULES_PIPELINE,
+        hold: None,
+    };
+    let repo = RepoId::new();
+    let mut had = String::new();
+    for version in 0..3 {
+        let printed = build(&recipe, &worker, &origin, &sha, repo);
+        assert!(printed.contains(&format!("had: {had}.\n")), "{printed}");
+        assert!(
+            printed.contains("555 /go/pkg/mod/example.test"),
+            "{printed}"
+        );
+        had = format!("{had} m@v1.0.{version}").trim_start().to_owned();
+    }
 }
 
 const MAKE_PIPELINE: &str = r#"
@@ -385,7 +633,7 @@ out/%.o: src/%
 /// The property behind every tool that compares times: after any sequence of commits, building over the last job's
 /// output gives what a clean build of the same commit would.
 #[test]
-#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1)"]
+#[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn a_build_over_a_cache_is_the_build_of_the_sources_whatever_changed() {
     isolation::require();
     let temp = tempfile::tempdir().unwrap();
