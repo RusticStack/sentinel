@@ -63,10 +63,15 @@ fn policy() -> HostPolicy {
 }
 
 fn enroll(f: &Fixture, policy: HostPolicy) -> WorkerId {
+    enroll_on(f, policy, false)
+}
+
+fn enroll_on(f: &Fixture, policy: HostPolicy, exposed: bool) -> WorkerId {
     let terms = EnrollmentTerms {
         pool: f.pool,
         lifetime_ms: 60_000,
         policy,
+        exposed,
     };
     let worker = WorkerId::new();
     f.store
@@ -382,4 +387,47 @@ fn priority_is_the_controllers_alone_and_every_change_is_audited() {
             .read(|c| workers::host_view(c, Authority::HostLocal, worker)),
         Err(Error::NotFound)
     ));
+}
+
+#[test]
+fn a_machine_where_others_have_root_is_known_from_its_enrollment_until_somebody_changes_it() {
+    let f = fixture();
+    let own = enroll(&f, policy());
+    let shared = enroll_on(&f, policy(), true);
+    let marked = || f.store.read(workers::exposed).unwrap();
+    assert!(!view(&f, own).exposed && view(&f, shared).exposed);
+    assert_eq!(marked(), [shared].into());
+
+    let say = |worker, exposed| {
+        f.store
+            .writer()
+            .write(move |tx| workers::set_exposed(tx, Authority::HostLocal, worker, exposed))
+    };
+    say(own, true).unwrap();
+    say(shared, false).unwrap();
+    assert_eq!(marked(), [own].into());
+    assert!(matches!(say(WorkerId::new(), true), Err(Error::NotFound)));
+
+    let mut told: Vec<_> = f
+        .store
+        .read(|c| local_auth::recent_audit(c, 50))
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.event == Event::WorkerPolicyChanged)
+        .map(|row| (row.about, row.detail.unwrap()))
+        .collect();
+    told.sort_by(|a, b| a.1.cmp(&b.1));
+    assert_eq!(
+        told,
+        [
+            (
+                Some(local_auth::About::Worker(shared)),
+                "others-have-root=no".to_owned()
+            ),
+            (
+                Some(local_auth::About::Worker(own)),
+                "others-have-root=yes".to_owned()
+            ),
+        ]
+    );
 }

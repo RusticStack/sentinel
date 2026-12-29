@@ -203,7 +203,9 @@ fn a_container_is_limited_unprivileged_offline_read_only_and_owned() {
     let after = container.exec(&sh("ps | grep -c '[s]leep 30'", 30), &[]);
     assert_eq!(after.unwrap().stdout, b"0\n");
 
-    container.destroy().unwrap();
+    container
+        .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
+        .unwrap();
     assert!(podman::owned(worker).unwrap().is_empty());
     ws.destroy().unwrap();
 }
@@ -376,7 +378,9 @@ fn a_step_is_killed_for_memory_before_the_process_that_holds_the_container() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(container.oom_kills().unwrap() > 0);
-    container.destroy().unwrap();
+    container
+        .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
+        .unwrap();
     ws.destroy().unwrap();
 }
 
@@ -480,7 +484,9 @@ fn a_step_in_a_nested_cgroup_is_found_and_terminated() {
         podman::Terminated::Gone
     );
 
-    container.destroy().unwrap();
+    container
+        .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
+        .unwrap();
     assert!(podman::owned(worker).unwrap().is_empty());
     ws.destroy().unwrap();
 }
@@ -552,7 +558,9 @@ fn the_agent_is_no_step_and_outlives_a_full_process_table() {
 
     container.clear_strays().unwrap();
     assert_eq!(terminate(), podman::Terminated::Gone, "no step runs");
-    container.destroy().unwrap();
+    container
+        .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
+        .unwrap();
     ws.destroy().unwrap();
 }
 
@@ -923,7 +931,12 @@ fn a_workspace_under_its_declared_disk_is_left_alone() {
     assert!(String::from_utf8_lossy(&exit.stdout).contains("DONE"));
     assert_eq!(guard.exceeded(), None);
     drop(guard);
-    sandbox.destroy().unwrap();
+    let sentinel_worker::sandbox::Sandbox::Container(container) = sandbox else {
+        unreachable!("started as a container");
+    };
+    container
+        .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
+        .unwrap();
 }
 
 #[test]
@@ -957,7 +970,9 @@ fn a_job_tmp_outgrows_the_old_one_gib_tmpfs_on_the_workspace_disk() {
     assert_eq!(container.oom_kills().unwrap(), 0);
     // The bytes are on the host in the directory the workspace owns, not in memory.
     assert_eq!(fs::metadata(ws.tmp_path().join("big")).unwrap().len(), big);
-    container.destroy().unwrap();
+    container
+        .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
+        .unwrap();
     assert!(podman::owned(worker).unwrap().is_empty());
     let tmp = ws.tmp_path();
     ws.destroy().unwrap();
@@ -979,7 +994,9 @@ fn a_file_in_tmp_is_bound_by_the_jobs_disk_budget() {
         fs::metadata(ws.tmp_path().join("big")).map_or(0, |m| m.len()) <= 64 << 20,
         "the per-file cap stopped the write"
     );
-    container.destroy().unwrap();
+    container
+        .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
+        .unwrap();
     assert!(podman::owned(worker).unwrap().is_empty());
     ws.destroy().unwrap();
 }
@@ -1200,7 +1217,9 @@ fn what_a_step_runs_is_in_no_process_argument_and_nothing_podman_keeps() {
         "",
         "after the step"
     );
-    container.destroy().unwrap();
+    container
+        .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
+        .unwrap();
     ws.destroy().unwrap();
     assert!(!runtime.exists());
     assert_eq!(found_below(&mark, &[temp.path()]), "", "after the job");
@@ -1289,7 +1308,9 @@ fn a_job_cannot_reach_the_agent_or_answer_for_a_later_step() {
             .unwrap();
         assert_eq!((exit.code, exit.signal), (Some(code), None));
     }
-    container.destroy().unwrap();
+    container
+        .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
+        .unwrap();
     ws.destroy().unwrap();
 }
 
@@ -1338,7 +1359,9 @@ fn a_step_is_over_when_its_program_is_and_what_it_left_goes_on() {
         )
         .unwrap();
     assert_eq!(taken.load(std::sync::atomic::Ordering::Relaxed), 1_000_000);
-    container.destroy().unwrap();
+    container
+        .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
+        .unwrap();
     ws.destroy().unwrap();
 }
 
@@ -1357,7 +1380,12 @@ fn a_container_that_ends_under_a_step_is_a_failure_of_the_sandbox() {
             assert!(std::time::Instant::now() < until, "the step never started");
             std::thread::sleep(Duration::from_millis(10));
         }
-        podman::remove_named(&name, &podman::Store::Shared).unwrap();
+        podman::remove_named_within(
+            &name,
+            &podman::Store::Shared,
+            podman::PATIENT_REMOVE_TIMEOUT,
+        )
+        .unwrap();
         let error = step.join().unwrap().unwrap_err();
         assert!(
             error.to_string().contains("ended under the step"),
@@ -1365,11 +1393,48 @@ fn a_container_that_ends_under_a_step_is_a_failure_of_the_sandbox() {
         );
     });
     assert!(container.exec(&sh("true", 5), &[]).is_err());
-    container.destroy().unwrap();
+    container
+        .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
+        .unwrap();
     ws.destroy().unwrap();
 }
 
 /// The agent and the steps are the image's user, who is not the owner of the pipes.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn gnu_tar_unpacks_an_archive_of_another_user_unless_the_job_wants_its_owners() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    podman::pull(
+        DEBIAN,
+        &authfile(temp.path()),
+        &podman::Store::Shared,
+        Duration::from_secs(600),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    let (container, ws) = started(temp.path(), DEBIAN);
+    let _on_failure = RemoveOnFailure(container.name().to_owned());
+    let mut step = sh(
+        "echo text > file; tar --owner=1001 --group=1001 -cf a.tar file; rm file; tar -xf a.tar; cat file",
+        30,
+    );
+    let exit = container.exec(&step, &[]).unwrap();
+    assert_eq!(
+        (exit.code, exit.stdout.as_slice()),
+        (Some(0), &b"text\n"[..]),
+        "{}",
+        exit.stderr_excerpt()
+    );
+    step.env = vec![("TAR_OPTIONS".into(), "--same-owner".into())];
+    let exit = container.exec(&step, &[]).unwrap();
+    assert_eq!(exit.code, Some(2));
+    let said = String::from_utf8_lossy(&exit.stderr);
+    assert!(said.contains("Cannot change ownership"), "{said}");
+    container.destroy().unwrap();
+    ws.destroy().unwrap();
+}
+
 #[test]
 #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn a_step_of_an_image_with_a_user_runs_as_that_user_and_can_open_its_output_by_name() {
@@ -1418,7 +1483,9 @@ fn a_step_of_an_image_with_a_user_runs_as_that_user_and_can_open_its_output_by_n
     );
     let errors = String::from_utf8_lossy(&exit.stderr);
     assert!(errors.starts_with("err\n"), "{errors}");
-    container.destroy().unwrap();
+    container
+        .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
+        .unwrap();
     ws.destroy().unwrap();
 }
 
@@ -1449,7 +1516,9 @@ fn a_job_that_meddles_with_the_agent_never_turns_a_failing_step_into_a_passed_on
                 assert_ne!(exit.code, Some(0), "{script}");
             }
         }
-        container.destroy().unwrap();
+        container
+            .destroy_within(podman::PATIENT_REMOVE_TIMEOUT)
+            .unwrap();
         ws.destroy().unwrap();
     }
 }

@@ -2,17 +2,20 @@
 """Proves the installers on real machines: disposable virtual machines with the distributions' own cloud images.
 
     scripts/verify/install-proof.py packages DIR [--tcg]
-    scripts/verify/install-proof.py run DIR [--distro NAME]... [--proxy nginx] [--images REGISTRY] [--only STEP,..] [--tcg]
+    scripts/verify/install-proof.py run DIR [--distro NAME]... [--proxy NAME] [--images REGISTRY] [--only STEP,..] [--tcg]
 
 "packages" builds the packages the proof installs, from the commit that is checked out: DIR/one is this release, DIR/two
 the next build of the same version, with a migration more, and DIR/half one whose second migration fails after the first was applied. --tcg
-leaves microVMs out.
+leaves microVMs out. Where DIR/before holds the packages of an earlier build, "run" installs those and first updates them to DIR/one while
+jobs run.
 
 "run" starts a controller's machine and a worker's machine per distribution and takes them through installation, a first
 run, a reboot, upgrades and removal, the way docs/onboarding.md tells an owner to. It needs rootless Podman and
 /dev/kvm. QEMU and the other tools are in a container, so the host gets no package, no bridge and no root process. The
 machines reach the internet through QEMU, and nothing reaches the worker's: it has outgoing connections only. With --proxy
-nginx, the controller's machine serves another site on ports 80 and 443 already, and Sentinel is added to that server. --tcg emulates the processor where there is no
+nginx, the controller's machine serves another site on ports 80 and 443 already, and Sentinel is added to that server.
+With coolify-traefik or coolify-caddy that server is Coolify's proxy in Docker, set up as Coolify does it, behind ufw,
+and docs/coolify.md is followed. --tcg emulates the processor where there is no
 /dev/kvm, which is many times slower.
 
 Images are checked against the checksums their distribution publishes and kept in DIR/images, 6 GiB at most. What every
@@ -290,7 +293,7 @@ class Machine:
         text = self.run(
             "sudo find / -xdev \\( -path /proc -o -path /sys -o -path /dev -o -path /tmp -o -path /run -o -path /var/tmp -o -path /var/log "
             "-o -path /var/cache -o -path /var/lib/apt -o -path /var/lib/dpkg -o -path /var/lib/dnf -o -path /usr/lib/sysimage "
-            "-o -path /var/lib/systemd -o -path /home -o -path /root -o -path /var/lib/cloud \\) -prune -o -print; "
+            "-o -path /var/lib/systemd -o -path /home -o -path /root -o -path /var/lib/cloud -o -path /var/lib/docker -o -path /var/lib/containerd \\) -prune -o -print; "
             "for f in passwd group subuid subgid; do sudo sed \"s|^|$f: |\" /etc/$f; done; "
             "systemctl list-unit-files --state=enabled --no-legend | sed 's/^/enabled: /'; ls -d /home/* /run/user/* /var/lib/systemd/linger/* 2>/dev/null",
             quiet=True)[1]
@@ -393,12 +396,12 @@ class Proof:
             os.chmod(work, 0o755)
             self.git_server()
             both = (self.work, self.record, base)
-            self.server = Machine(*both, "controller", 2210, self.args.tcg, forwards=[(443, 443), (7443, 7443)], memory=1536 if self.args.tcg else 4096)
+            self.server = Machine(*both, "controller", 2210, self.args.tcg, forwards=[(443, 443), (7443, 7443), (7080, 7080), (3000, 3000)], memory=1536 if self.args.tcg else 4096)
             memory = 2048 if self.args.tcg else 6144
             self.worker = Machine(*both, "build-1", 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, memory=memory)
             try:
                 if self.step("start", self.start) and self.step("server", self.install_server) and self.step("worker", self.install_worker):
-                    for name in ("job", "network", "microvm", "reboot", "upgrade", "remove"):
+                    for name in ("job", "journal", "coolify", "network", "microvm", "reboot", "weekly", "upgrade", "remove"):
                         self.step(name, getattr(self, name))
             finally:
                 self.server.stop()
@@ -437,25 +440,34 @@ class Proof:
             say(f"{machine.name} answers {time.monotonic() - machine.started:.0f} s after its start")
         self.system = self.server.ok("uname -r; systemctl --version | head -1; ldd --version 2>&1 | head -1; getenforce 2>/dev/null || true; systemd-detect-virt")
         self.show("a fresh machine, systemd as PID 1", self.server.ok("cat /proc/1/comm").strip() == "systemd", self.system)
+        self.behind = self.args.proxy.removeprefix("coolify-") if self.args.proxy.startswith("coolify-") else None
         if self.args.proxy == "nginx":
             self.other_site()
+        elif self.behind:
+            self.coolify_site()
         self.clean = {m.name: m.files() for m in (self.server, self.worker)}
-        archive = next((Path("/data") / "one").glob("*-linux-server.tar.gz"))
+        self.before = (Path("/data") / "before").is_dir() and (not self.args.only or "weekly" in self.args.only)
+        archive = next((Path("/data") / ("before" if self.before else "one")).glob("*-linux-server.tar.gz"))
         self.archive = archive.name
         self.server.put(archive, archive.name)
         self.clock = time.monotonic()
 
-    def other_site(self):
-        """nginx with a site of its own, and an authority of the owner's that signed for both names."""
-        self.server.ok("(command -v apt-get >/dev/null && sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq -y nginx openssl || sudo dnf install -qy nginx openssl) >/dev/null 2>&1")
+    def authority(self):
+        """An authority of the owner's that signed for both names."""
         self.server.ok(f"""set -e; cd "$(mktemp -d)"
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj '/CN=The owner' -keyout ca.key -out ca.pem -addext keyUsage=critical,keyCertSign 2>/dev/null
 openssl req -newkey rsa:2048 -nodes -subj /CN=old.example.com -keyout privkey.pem -out site.csr 2>/dev/null
 printf 'subjectAltName=DNS:old.example.com,DNS:{NAME}' >names
 openssl x509 -req -in site.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 30 -extfile names -out site.pem 2>/dev/null
-sudo mkdir -p /etc/ssl/sentinel; cat site.pem ca.pem | sudo tee /etc/ssl/sentinel/fullchain.pem >/dev/null; sudo cp privkey.pem ca.pem /etc/ssl/sentinel/
+sudo mkdir -p /etc/ssl/sentinel; cat site.pem ca.pem | sudo tee /etc/ssl/sentinel/fullchain.pem >/dev/null; sudo cp privkey.pem ca.pem /etc/ssl/sentinel/""")
+
+    def other_site(self):
+        """nginx with a site of its own."""
+        self.server.ok("(command -v apt-get >/dev/null && sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq -y nginx openssl || sudo dnf install -qy nginx openssl) >/dev/null 2>&1")
+        self.authority()
+        self.server.ok("""set -e
 sudo tee /etc/nginx/conf.d/old.conf >/dev/null <<'E'
-server {{ listen 80; listen 443 ssl; server_name old.example.com; ssl_certificate /etc/ssl/sentinel/fullchain.pem; ssl_certificate_key /etc/ssl/sentinel/privkey.pem; location / {{ return 200 "the old site"; }} }}
+server { listen 80; listen 443 ssl; server_name old.example.com; ssl_certificate /etc/ssl/sentinel/fullchain.pem; ssl_certificate_key /etc/ssl/sentinel/privkey.pem; location / { return 200 "the old site"; } }
 E
 sudo systemctl enable --quiet nginx; sudo systemctl restart nginx""")
         self.show("another site has ports 80 and 443", self.old_site(), self.server.ok("sudo ss -Hltnp 'sport = :80 or sport = :443'"))
@@ -463,6 +475,255 @@ sudo systemctl enable --quiet nginx; sudo systemctl restart nginx""")
     def old_site(self) -> bool:
         ask = "curl -s --cacert /etc/ssl/sentinel/ca.pem --resolve old.example.com:443:127.0.0.1 https://old.example.com/"
         return "the old site" in self.server.run(f"sudo {ask}")[1]
+
+    # What generateDefaultProxyConfiguration() in bootstrap/helpers/proxy.php of Coolify's repository writes, without the
+    # health check and the dashboard's port, and the address pool its scripts/install.sh gives Docker.
+    COOLIFY = {
+        "traefik": """name: coolify-proxy
+networks:
+  coolify:
+    external: true
+services:
+  traefik:
+    container_name: coolify-proxy
+    image: 'traefik:v3.8'
+    restart: unless-stopped
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
+    networks:
+      - coolify
+    ports:
+      - '80:80'
+      - '443:443'
+      - '443:443/udp'
+    volumes:
+      - '/var/run/docker.sock:/var/run/docker.sock:ro'
+      - '/data/coolify/proxy:/traefik'
+    command:
+      - '--ping=true'
+      - '--ping.entrypoint=http'
+      - '--api.dashboard=true'
+      - '--entrypoints.http.address=:80'
+      - '--entrypoints.https.address=:443'
+      - '--entrypoints.http.http.encodequerysemicolons=true'
+      - '--entryPoints.http.http2.maxConcurrentStreams=250'
+      - '--entrypoints.https.http.encodequerysemicolons=true'
+      - '--entryPoints.https.http2.maxConcurrentStreams=250'
+      - '--entrypoints.https.http3'
+      - '--providers.file.directory=/traefik/dynamic/'
+      - '--providers.file.watch=true'
+      - '--certificatesresolvers.letsencrypt.acme.httpchallenge=true'
+      - '--certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=http'
+      - '--certificatesresolvers.letsencrypt.acme.storage=/traefik/acme.json'
+      - '--api.insecure=false'
+      - '--providers.docker=true'
+      - '--providers.docker.exposedbydefault=false'
+    labels:
+      - traefik.enable=false
+      - coolify.managed=true
+      - coolify.proxy=true
+""",
+        "caddy": """networks:
+  coolify:
+    external: true
+services:
+  caddy:
+    container_name: coolify-proxy
+    image: 'lucaslorentz/caddy-docker-proxy:2.13-alpine'
+    restart: unless-stopped
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
+    environment:
+      - CADDY_DOCKER_POLLING_INTERVAL=5s
+      - CADDY_DOCKER_CADDYFILE_PATH=/dynamic/Caddyfile
+    networks:
+      - coolify
+    ports:
+      - '80:80'
+      - '443:443'
+      - '443:443/udp'
+    labels:
+      - coolify.managed=true
+      - coolify.proxy=true
+      - 'caddy.local_certs='
+    volumes:
+      - '/var/run/docker.sock:/var/run/docker.sock:ro'
+      - '/data/coolify/proxy/caddy/dynamic:/dynamic'
+      - '/data/coolify/proxy/caddy/config:/config'
+      - '/data/coolify/proxy/caddy/data:/data'
+""",
+    }
+
+    def proxy_dir(self) -> str:
+        return "/data/coolify/proxy" + ("/caddy" if self.behind == "caddy" else "")
+
+    def restart_proxy(self):
+        compose = f"sudo docker compose -f {self.proxy_dir()}/docker-compose.yml"
+        self.server.ok(f"set -e; {compose} pull -q; sudo docker rm -f coolify-proxy >/dev/null 2>&1 || true; {compose} up -d --wait --remove-orphans 2>&1", timeout=900)
+
+    def coolify_site(self):
+        s, at = self.server, self.proxy_dir()
+        s.ok("sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq -y ufw openssl curl >/dev/null 2>&1; "
+             "sudo ufw allow 22/tcp && sudo ufw --force enable")
+        mirror = [f"https://{self.args.images.split('/')[0]}"] if not self.args.images.startswith("docker.io") else []
+        s.ok("sudo mkdir -p /etc/docker && sudo tee /etc/docker/daemon.json >/dev/null", json.dumps({
+            "log-driver": "json-file", "log-opts": {"max-size": "10m", "max-file": "3"},
+            "default-address-pools": [{"base": "10.0.0.0/8", "size": 24}], "registry-mirrors": mirror}))
+        s.ok("curl -fsSL https://get.docker.com | sudo sh >/dev/null 2>&1; sudo docker version --format '{{.Server.Version}}'")
+        s.ok(f"sudo mkdir -p {at}/dynamic {at}/certs && sudo docker network create --attachable coolify && sudo tee {at}/docker-compose.yml >/dev/null", self.COOLIFY[self.behind])
+        if self.behind == "traefik":
+            # Traefik asks no public authority for a name it already has a certificate for.
+            self.authority()
+            s.ok(f"sudo cp /etc/ssl/sentinel/fullchain.pem /etc/ssl/sentinel/privkey.pem {at}/certs/ && sudo tee {at}/dynamic/certs.yaml >/dev/null",
+                 "tls:\n  certificates:\n    - certFile: /traefik/certs/fullchain.pem\n      keyFile: /traefik/certs/privkey.pem\n")
+            labels = ["traefik.enable=true", "traefik.http.routers.old.rule=Host(`old.example.com`)", "traefik.http.routers.old.entryPoints=https", "traefik.http.routers.old.tls=true"]
+        else:
+            s.ok(f"sudo tee {at}/dynamic/Caddyfile >/dev/null", "import /dynamic/*.caddy")
+            labels = ["caddy=old.example.com", "caddy.reverse_proxy={{upstreams 80}}"]
+        self.restart_proxy()
+        # An application of the owner's, on the network Coolify gives it.
+        s.ok("sudo docker run -d --name app --restart unless-stopped --network coolify " + " ".join(f"--label {shlex.quote(label)}" for label in labels)
+             + " nginx:alpine sh -c 'echo the old site >/usr/share/nginx/html/index.html; exec nginx -g \"daemon off;\"' 2>&1", timeout=900)
+        if self.behind == "caddy":
+            self.retry(lambda: s.ok(f"sudo mkdir -p /etc/ssl/sentinel && sudo cp {at}/data/caddy/pki/authorities/local/root.crt /etc/ssl/sentinel/ca.pem"))
+
+        def serves():
+            if not self.old_site():
+                raise Failed("no answer yet")
+            return s.ok("sudo ss -Hltnp 'sport = :80 or sport = :443'")
+
+        self.show("Coolify's proxy serves an application on ports 80 and 443", True, self.retry(serves))
+
+    def page(self, name: str) -> list[str]:
+        """The commands of a page, block by block."""
+        text = (Path("/repo/docs") / name).read_text()
+        return [textwrap.dedent(block) for block in re.findall(r"^ *```sh\n(.*?)^ *```$", text, re.S | re.M)]
+
+    def behind_coolify(self, text: str):
+        s, at = self.server, self.proxy_dir()
+        self.show("the installer says what the proxy needs", "/etc/sentinel/proxy" in text and "Coolify" in text, text)
+        _, network, firewall, _ = self.page("coolify.md")
+        self.show("the network and the way to it", True, s.ok("set -e\n" + network))
+        compose = self.COOLIFY[self.behind]
+        compose = compose.replace("    networks:\n      - coolify\n", "    networks:\n      - coolify\n      - sentinel\n")
+        compose = compose.replace("networks:\n  coolify:\n    external: true\n", "networks:\n  coolify:\n    external: true\n  sentinel:\n    external: true\n", 1)
+        s.ok(f"sudo tee {at}/docker-compose.yml >/dev/null", compose)
+        self.restart_proxy()
+        name = "sentinel.yaml" if self.behind == "traefik" else "sentinel.caddy"
+        s.ok(f"sudo cp /etc/sentinel/proxy/coolify/{name} {at}/dynamic/{name}")
+        if self.behind == "caddy":
+            s.ok("sudo docker exec coolify-proxy caddy validate --config /dynamic/Caddyfile --adapter caddyfile 2>&1")
+            s.ok("sudo docker exec coolify-proxy caddy reload --config /config/caddy/Caddyfile.autosave 2>&1")
+        s.ok("set -e\n" + firewall)
+        self.ca = s.ok("sudo cat /etc/ssl/sentinel/ca.pem")
+        self.show("the application is still there", self.retry(lambda: self.old_site() or 1 / 0), "https://old.example.com/ answers as before")
+
+    def outside(self, port: int) -> str:
+        """What a machine on the internet gets from a port."""
+        try:
+            with socket.create_connection(("127.0.0.1", port), 5) as c:
+                c.settimeout(5)
+                c.sendall(b"GET /api/v1/ready HTTP/1.0\r\n\r\n")
+                return repr(c.recv(100)) if c.recv(1, socket.MSG_PEEK) else "nothing"
+        except OSError as error:
+            return type(error).__name__
+
+    def coolify(self):
+        if not self.behind:
+            return
+        a, s = self.api, self.server
+        ask = "wget -T 3 -q -O /dev/null http://{}:{}{}"
+        paths = {7080: "/api/v1/ready", 3000: "/setup"}
+        for port, path in paths.items():
+            code, text = s.run(f"sudo docker exec coolify-proxy {ask.format('172.30.71.1', port, path)}")
+            self.show(f"the proxy reaches port {port}", code == 0, text or "answered")
+        # A neighbour on the machine's network, who sends packets for the bridge's address to the machine.
+        s.ok("sudo ip netns add lan && sudo ip link add lan0 type veth peer name lan1 netns lan && sudo ip addr add 192.168.77.1/24 dev lan0 && sudo ip link set lan0 up && "
+             "sudo ip -n lan addr add 192.168.77.2/24 dev lan1 && sudo ip -n lan link set lan1 up && sudo ip -n lan route add default via 192.168.77.1")
+        addresses = "172.30.71.1 192.168.77.1 " + s.ok("ip -4 -o addr show scope global | awk '{sub(\"/.*\",\"\",$4); print $4}' | tr '\\n' ' '")
+        for shield in ("with ufw", "without ufw"):
+            if shield == "without ufw":
+                s.ok("sudo ufw --force disable")
+            reached = []
+            for address in dict.fromkeys(addresses.split()):
+                for port, path in paths.items():
+                    for who, enter in (("an application's container", "sudo docker exec app"), ("a neighbour", "sudo ip netns exec lan")):
+                        if s.run(f"{enter} {ask.format(address, port, path)}", quiet=True)[0] == 0:
+                            reached.append(f"{who} {address}:{port}")
+            strangers = {port: self.outside(port) for port in paths}
+            self.show(f"nobody but the proxy reaches the controller, {shield}", not reached and not any("HTTP" in seen for seen in strangers.values()),
+                      f"reached: {reached or 'nothing'} at {addresses}; from outside {strangers}")
+        s.ok("sudo ufw --force enable; sudo ip netns del lan")
+        self.show("what listens beyond loopback", True, s.ok("sudo ss -Hltnp | grep -vE ' (127\\.[0-9.]+(%lo)?|\\[::1\\]):'"))
+        code, text = s.run(f"curl -sI -H 'Host: {NAME}' http://127.0.0.1/setup")
+        self.show("HTTP leads to HTTPS", bool(re.search(rf"^HTTP/1.1 30[18].*location: https://{NAME}/setup", text, re.S | re.I)), text)
+        self.stream()
+        self.upload()
+        self.forge()
+        self.restart_proxy()
+        self.retry(lambda: a.call("GET", "/api/v1/ready"))
+        self.show("Coolify starts its proxy anew, and the controller is behind it", True, "ready")
+        s.ok("sudo systemctl restart docker")
+        self.retry(lambda: a.call("GET", "/api/v1/ready"))
+        self.show("Docker starts anew, and the controller is behind it", True, s.ok("systemctl is-active sentinel-bridge@7080.socket sentinel-bridge@3000.socket"))
+
+    def stream(self):
+        """An event stream over the proxy: longer than its timeouts, and each event at once."""
+        connection = http.client.HTTPSConnection(NAME, 443, context=self.api.tls, timeout=30)
+        connection.request("GET", "/api/v1/events?tenant=acme", headers={"cookie": self.api.cookie})
+        answer = connection.getresponse()
+        began, seen, last, gap = time.monotonic(), [], time.monotonic(), 0.0
+        changed = late = None
+        while time.monotonic() - began < 100:
+            line = answer.readline()
+            now = time.monotonic()
+            if not line:
+                break
+            gap, last = max(gap, now - last), now
+            if line.startswith(b"event:"):
+                seen.append(line.split(b":", 1)[1].strip().decode())
+                if changed and late is None and seen[-1] == "changed":
+                    late = now - changed
+            if now - began > 75 and changed is None:
+                self.api.call("POST", "/api/v1/step-up", {"method": "password", "code": PASSWORD})
+                self.server.ok("sudo -u sentinel sentinel admin status >/dev/null; true")
+                changed = time.monotonic()
+                self.push(self.pipeline("container", "", "true"), "an event")
+        lasted = time.monotonic() - began
+        connection.close()
+        self.show("an event stream stays open and tells a change at once", answer.status == 200 and lasted >= 100 and gap < 20 and late is not None and late < 20,
+                  f"open {lasted:.0f} s, longest silence {gap:.1f} s, a push told after {late} s, events {seen[:20]}")
+
+    def upload(self):
+        size, chunk = 40 << 20, 8 << 20
+        content = os.urandom(size)
+        begun = self.api.call("POST", "/api/v1/tenants/acme/uploads", {"len": size})
+        connection = http.client.HTTPSConnection(NAME, 443, context=self.api.tls, timeout=120)
+        headers = {"cookie": self.api.cookie, "origin": f"https://{NAME}", "x-sentinel-csrf": self.api.csrf, "content-type": "application/octet-stream"}
+        began, statuses = time.monotonic(), []
+        for offset in range(0, size, chunk):
+            connection.request("PUT", f"/api/v1/uploads/{begun['upload']}?offset={offset}", content[offset:offset + chunk], headers)
+            answer = connection.getresponse()
+            answer.read()
+            statuses.append(answer.status)
+        took = time.monotonic() - began
+        digest = self.api.call("POST", f"/api/v1/uploads/{begun['upload']}/commit", {})["digest"]
+        connection.request("GET", f"/api/v1/tenants/acme/objects/{digest}", headers={"cookie": self.api.cookie})
+        same = connection.getresponse().read() == content
+        self.show("40 MiB go up in chunks of 8 MiB and come back the same", set(statuses) == {200} and same, f"{statuses}, {took:.1f} s")
+
+    def forge(self):
+        """Wrong passwords from one address that claims another one each time, until it is stopped."""
+        def attempt(n):
+            connection = http.client.HTTPSConnection(NAME, 443, context=self.api.tls, timeout=30)
+            connection.request("POST", "/api/v1/login", json.dumps({"username": f"nobody{n}", "password": "wrong wrong wrong"}),
+                               {"content-type": "application/json", "origin": f"https://{NAME}", "x-forwarded-for": f"198.51.100.{n}", "x-real-ip": f"198.51.100.{n}"})
+            return connection.getresponse().status
+        statuses = [attempt(n) for n in range(1, 25)]
+        elsewhere = self.server.ok(f"curl -s -o /dev/null -w '%{{http_code}}' --cacert /etc/ssl/sentinel/ca.pem --resolve {NAME}:443:$(hostname -I | cut -d' ' -f1) -H 'content-type: application/json' "
+                                   f"-H 'origin: https://{NAME}' -d '{{\"username\":\"nobody\",\"password\":\"wrong wrong wrong\"}}' https://{NAME}/api/v1/login".replace("curl", "sudo curl", 1))
+        self.show("a client cannot claim another address, and another client is not held up by it", 429 in statuses and statuses[0] != 429 and elsewhere != "429",
+                  f"from one address {statuses}; from another one {elsewhere}")
 
     def behind_caddy(self):
         s = self.server
@@ -503,12 +764,18 @@ sudo systemctl enable --quiet nginx; sudo systemctl restart nginx""")
             code, text = s.run(install)
             self.show("--caddy is refused where another server has its ports", code == 2 and "0.0.0.0:80 cannot be used" in text, text)
             install = install.replace(" --caddy", "")
+        elif self.behind:
+            install = self.page("coolify.md")[0]
+            s.ok("sudo DEBIAN_FRONTEND=noninteractive apt-get install -qq -y git libatomic1 >/dev/null 2>&1")
         else:
             self.show("a refusal names what is missing and changes nothing", *self.refused(install.replace(" --with-packages", "")))
         text = s.ok(install)
         self.show("server install", "setup " in text, text)
         self.lap("controller installed")
-        self.behind_nginx(text) if self.args.proxy == "nginx" else self.behind_caddy()
+        if self.behind:
+            self.behind_coolify(text)
+        else:
+            self.behind_nginx(text) if self.args.proxy == "nginx" else self.behind_caddy()
         self.api = Api(self.ca)
         for machine in (self.server, self.worker):
             machine.ok("if [ -d /usr/local/share/ca-certificates ]; then sudo tee /usr/local/share/ca-certificates/proof.crt >/dev/null && sudo update-ca-certificates; "
@@ -537,15 +804,16 @@ sudo systemctl enable --quiet nginx; sudo systemctl restart nginx""")
 
     def services(self):
         s = self.server
-        for unit in ("sentinel-server", "sentinel-web", self.args.proxy):
+        for unit in ("sentinel-server", "sentinel-web", *(["sentinel-bridge@7080.socket", "sentinel-bridge@3000.socket"] if self.behind else [self.args.proxy])):
             state = s.ok(f"systemctl show {unit} -p ActiveState,SubState,Type,StatusText,User,NRestarts,ProtectSystem,NoNewPrivileges,UnitFileState")
             facts = dict(line.split("=", 1) for line in state.splitlines())
             wanted = {"ActiveState": "active", "UnitFileState": "enabled"}
-            if unit != self.args.proxy:
+            product = unit in ("sentinel-server", "sentinel-web")
+            if product:
                 wanted |= {"NRestarts": "0", "ProtectSystem": "strict", "NoNewPrivileges": "yes"}
             if unit == "sentinel-server":
                 wanted |= {"Type": "notify", "User": "sentinel"}
-            self.show(f"{unit} is active under its sandbox" if unit != self.args.proxy else f"{unit} is active", all(facts.get(k) == v for k, v in wanted.items()), state)
+            self.show(f"{unit} is active under its sandbox" if product else f"{unit} is active", all(facts.get(k) == v for k, v in wanted.items()), state)
         exposure = s.run("systemd-analyze security --no-pager sentinel-server sentinel-web")[1]
         self.show("systemd's own rating of the sandboxes", True, "; ".join(line for line in exposure.splitlines() if "exposure level" in line))
         socket_path = "/var/lib/sentinel/admin.sock"
@@ -751,6 +1019,61 @@ sudo systemctl enable --quiet nginx; sudo systemctl restart nginx""")
 
         return self.retry(look, 120)
 
+    def journal(self):
+        """What both machines write by themselves, for a reader to judge."""
+        time.sleep(self.args.idle * 60)
+        for m in (self.server, self.worker):
+            text = m.ok("sudo journalctl -b --no-pager -o short-iso --grep sentinel; sudo journalctl -b --no-pager -o short-iso -u 'sentinel*'")
+            (self.record / f"{m.name}.journal").write_text(text)
+            loud = m.run("sudo journalctl -b --no-pager -o cat -u 'sentinel*' | grep -E 'WARN|ERROR|\"level\":\"(warn|error)\"' | tail -30; "
+                         "sudo journalctl -b --no-pager -o short-iso -p warning -u 'sentinel*' | tail -30")[1]
+            self.show(f"the journal of {m.name} after {self.args.idle} minutes without work has no warning", not loud.replace("-- No entries --", "").strip(), loud or "none")
+
+    def weekly(self):
+        """The update an owner makes every week: from the build before to this one, with jobs running."""
+        if not self.before:
+            return
+        s, w = self.server, self.worker
+        kinds = ["container"] + (["microvm"] if w.run("test -c /dev/kvm")[0] == 0 else [])
+        kept = self.quick()["id"]
+
+        def begin(what):
+            # One job writes all the time, so that a line lost on the way shows.
+            command = "'i=0; while [ $i -lt 90 ]; do i=$((i+1)); echo tick $i; sleep 1; done; echo slept'"
+            started = [self.push(self.pipeline(kind, "", command), f"{what} {kind}") for kind in kinds]
+            for run in started:
+                self.wait(run, ("running",))
+            time.sleep(5)
+            return started
+
+        def whole(started, first=True):
+            """Whether every job ended well, with the whole log of its last attempt."""
+            seen = [self.wait(run) for run in started]
+            for run in seen:
+                run["ticks"] = re.findall(r"tick (\d+)", self.log(run))
+            facts = "; ".join(f"{run['state']}, fence {run['jobs'][0]['fence']}, {len(run['ticks'])} ticks" for run in seen)
+            return all(run["state"] == "passed" and (run["jobs"][0]["fence"] == 1 or not first) and run["ticks"] == [str(n + 1) for n in range(90)] for run in seen), facts
+
+        old = self.release()
+        archive = next((Path("/data") / "one").glob("*-linux-server.tar.gz"))
+        s.put(archive, archive.name)
+        s.ok(f"rm -rf sentinel-*/ && tar -xzf {archive.name}")
+        started = begin("a controller's update")
+        began = time.monotonic()
+        code, text = s.run("sudo sentinel-*/bin/sentinel server upgrade")
+        took = time.monotonic() - began
+        running = [self.api.call("GET", f"/api/v1/runs/{run}")["jobs"][0]["state"] for run in started]
+        self.show("this week's build goes over last week's while jobs run", code in (0, 2) and self.release() != old and running == ["running"] * len(started),
+                  f"exit {code} after {took:.1f} s: {text}; {old} -> {self.release()}; jobs {running}")
+        good, facts = whole(started)
+        self.show("the jobs that ran meanwhile ended well, with every line", good and self.intact(kept), facts)
+        started = begin("a worker's update")
+        code, text = w.run("sudo sentinel-worker upgrade", timeout=900)
+        good, facts = whole(started, first=False)
+        self.show("the jobs a worker's update hands back run again and end well", code == 0 and good, f"exit {code}: {text}; {facts}")
+        ran = self.quick()
+        self.show("a job after the update", ran["state"] == "passed", self.ended(ran))
+
     def upgrade(self):
         s = self.server
         one, kept = self.release(), self.quick()["id"]
@@ -798,14 +1121,19 @@ sudo systemctl enable --quiet nginx; sudo systemctl restart nginx""")
         (self.record / "worker.left").write_text("\n".join(self.left(w)))
         self.show("worker uninstall leaves nothing of Sentinel", not left, f"{text}; left: {left or 'nothing'}")
         text = s.ok("sudo sentinel server uninstall --keep-data")
-        left = [line for line in self.left(s) if "sentinel" in line and "/var/lib/sentinel" not in line and "/etc/nginx" not in line]
+        left = [line for line in self.left(s) if "sentinel" in line and "/var/lib/sentinel" not in line and not re.search("/etc/nginx|/data/coolify|sentinel-bridge@", line)]
         owner = s.ok("sudo stat -c '%A %U:%G %n' /var/lib/sentinel /var/lib/sentinel/master.key")
         self.show("uninstall --keep-data keeps the data alone, for root", not left and "root:root" in owner, f"{text}; {owner}; left: {left or 'nothing'}")
         caddy = self.args.proxy == "caddy"
         s.ok(f"rm -rf two half && sudo sentinel-*/bin/sentinel server install --public-url https://{NAME}{' --caddy' if caddy else ''}")
         self.show("a new installation takes the data over", self.intact(kept), "the run from before is there")
         text = s.ok("sudo sentinel server uninstall --delete-data")
-        if not caddy:
+        if self.behind:
+            s.ok(f"sudo tee {self.proxy_dir()}/docker-compose.yml >/dev/null; sudo rm {self.proxy_dir()}/dynamic/sentinel.*", self.COOLIFY[self.behind])
+            self.restart_proxy()
+            s.ok("set -e\n" + self.page("coolify.md")[3])
+            self.show("the application outlives Sentinel", self.retry(lambda: self.old_site() or 1 / 0), "https://old.example.com/ answers as before")
+        elif not caddy:
             s.ok("sudo rm /etc/nginx/conf.d/sentinel.conf && sudo systemctl reload nginx")
             self.show("the old site outlives Sentinel", self.old_site(), "https://old.example.com/ answers as before")
         (self.record / "controller.left").write_text("\n".join(self.left(s)))
@@ -818,8 +1146,9 @@ def main():
     parser.add_argument("mode", choices=("packages", "run"))
     parser.add_argument("dir", type=Path)
     parser.add_argument("--distro", action="append", choices=list(IMAGES))
-    parser.add_argument("--proxy", choices=("caddy", "nginx"), default="caddy")
+    parser.add_argument("--proxy", choices=("caddy", "nginx", "coolify-traefik", "coolify-caddy"), default="caddy")
     parser.add_argument("--images", default="docker.io/library", help="where the jobs' images are; Docker Hub counts pulls per address")
+    parser.add_argument("--idle", type=int, default=2, help="minutes the installation is left alone before its journal is read")
     parser.add_argument("--only", type=lambda text: text.split(","), default=[])
     parser.add_argument("--tcg", action="store_true")
     args = parser.parse_args()

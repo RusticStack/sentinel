@@ -7,11 +7,12 @@ import { Link } from "@/components/ui/link";
 import { tooMany } from "@/lib/format";
 import { isGithubUrl } from "@/lib/github-app";
 import { Arrival, type Outcome } from "./arrival";
+import { cameFrom } from "./way-back";
 
 export const Created = () => <Arrival working="Finishing the GitHub App" at={0} handle={create} />;
 
 const on = (label: string) => (
-  <Link href="/setup/github" className={buttonVariants({ variant: "primary", size: "lg" })}>
+  <Link href={cameFrom()} className={buttonVariants({ variant: "primary", size: "lg" })}>
     {label}
   </Link>
 );

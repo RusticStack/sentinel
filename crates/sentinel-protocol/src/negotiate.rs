@@ -40,13 +40,16 @@ impl Capabilities {
     pub const ISOLATION_NATIVE: Capabilities = Capabilities(1 << 9);
     pub const OS_LINUX: Capabilities = Capabilities(1 << 10);
     pub const OS_WINDOWS: Capabilities = Capabilities(1 << 11);
+    /// It can give a job a Docker engine of its own.
+    pub const DOCKER: Capabilities = Capabilities(1 << 12);
     /// The bits a worker states about what it can run. A worker that states no system is offered no job.
     pub const RUNTIME: Capabilities = Capabilities(
         Self::ISOLATION_CONTAINER.0
             | Self::ISOLATION_MICROVM.0
             | Self::ISOLATION_NATIVE.0
             | Self::OS_LINUX.0
-            | Self::OS_WINDOWS.0,
+            | Self::OS_WINDOWS.0
+            | Self::DOCKER.0,
     );
 
     pub const REQUIRED: Capabilities = Capabilities(
@@ -65,9 +68,9 @@ impl Capabilities {
     pub const fn difference(self, other: Capabilities) -> Capabilities {
         Capabilities(self.0 & !other.0)
     }
-    pub const KNOWN: Capabilities = Capabilities((1 << 12) - 1);
+    pub const KNOWN: Capabilities = Capabilities((1 << 13) - 1);
 
-    /// The names of the host-runtime bits set here (`kvm`, `kvm.nested`, `isolation.*`, `os.*`), as the plan
+    /// The names of the host-runtime bits set here (`kvm`, `kvm.nested`, `isolation.*`, `os.*`, `docker`), as the plan
     /// and `worker --check` spell them.
     pub fn runtime_names(self) -> Vec<&'static str> {
         [
@@ -78,6 +81,7 @@ impl Capabilities {
             (Self::ISOLATION_NATIVE, "isolation.native"),
             (Self::OS_LINUX, "os.linux"),
             (Self::OS_WINDOWS, "os.windows"),
+            (Self::DOCKER, "docker"),
         ]
         .into_iter()
         .filter(|(bit, _)| self.contains(*bit))
@@ -267,6 +271,7 @@ mod tests {
             Capabilities::KVM_NESTED,
             Capabilities::OS_WINDOWS,
             Capabilities::ISOLATION_NATIVE,
+            Capabilities::DOCKER,
         ] {
             assert!(Capabilities::KNOWN.contains(bit));
         }

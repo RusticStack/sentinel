@@ -4,36 +4,46 @@ import { isFailure } from "@/lib/states";
 
 const HEIGHT = 28;
 const SLOTS = 60;
+/** How thick the cap of an allowed failure is, and the gap under it. */
+const CAP = 3;
 /** Below the line: what makes a failure stand out without its colour. */
 const FOOT = 3;
 
 /**
  * The newest results of a row, oldest first and the newest at the right end. Height is length, to the scale of the row
- * itself, so that a slow stretch shows as a step. A failed one stands on a foot; one that was canceled is dim.
+ * itself, so that a slow stretch shows as a step. A failed one stands on a foot, one that the pipeline allows has a cap that floats, and one that was canceled is dim.
  */
 export function Stems({ results, className }: { results: RepositorySummary["results"]; className?: string }) {
   const known = results.flatMap(([, ms]) => (ms === null ? [] : [ms])).sort((a, b) => a - b);
   // One that took ten times as long does not press the others flat.
   const most = (known[Math.floor(known.length * 0.95)] ?? 1) * 1.1;
   const failed = results.filter(([state]) => isFailure(state)).length;
-  const paths = { passed: "", failed: "", other: "" };
+  const allowed = results.filter(([state]) => state === "allowed_failure").length;
+  const paths = { passed: "", failed: "", allowed: "", other: "" };
   results.slice(-SLOTS).forEach(([state, ms], i, shown) => {
     const x = (SLOTS - shown.length + i) * 10;
     const tall = HEIGHT - FOOT;
     const height = ms === null ? 3 : Math.max(3, Math.min(1, ms / most) * tall);
     const bad = isFailure(state);
+    if (state === "allowed_failure") {
+      const top = tall - Math.max(height, 3 * CAP);
+      paths.allowed += `M${x + 1} ${top.toFixed(1)}h7v${CAP}h-7z`;
+      paths.passed += `M${x + 1} ${tall}h7V${(top + 2 * CAP).toFixed(1)}h-7z`;
+      return;
+    }
     paths[bad ? "failed" : state === "passed" ? "passed" : "other"] += `M${x + 1} ${bad ? HEIGHT : tall}h7V${(tall - height).toFixed(1)}h-7z`;
   });
   return (
-    <svg role="img" aria-label={results.length ? `${failed} of the last ${results.length} runs failed` : "No finished run yet"} viewBox={`0 0 ${SLOTS * 10} ${HEIGHT}`} preserveAspectRatio="none" shapeRendering="crispEdges" className={cn("h-7 w-full", className)}>
+    <svg role="img" aria-label={results.length ? `${failed} of the last ${results.length} runs failed${allowed ? `, ${allowed} with allowed failures` : ""}` : "No finished run yet"} viewBox={`0 0 ${SLOTS * 10} ${HEIGHT}`} preserveAspectRatio="none" shapeRendering="crispEdges" className={cn("h-7 w-full", className)}>
       <path d={paths.passed} className="fill-trace" />
       <path d={paths.other} className="fill-trace-dim" />
+      <path d={paths.allowed} className="fill-warn" />
       <path d={paths.failed} className="fill-fail" />
     </svg>
   );
 }
 
-/** The share of the runs with a verdict that passed, or null without one. */
+/** The share of the runs with a verdict that passed, or null without one. An allowed failure is no verdict, as in the controller's days. */
 export function passedOf(results: [state: Outcome, ms: number | null][]): number | null {
   const passed = results.filter(([state]) => state === "passed").length;
   const all = passed + results.filter(([state]) => isFailure(state)).length;

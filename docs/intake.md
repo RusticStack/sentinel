@@ -90,7 +90,7 @@ Deliveries are handled oldest first, eight at a time, at most two of one tenant 
 
 **Order.** Events can arrive late or out of order. A push whose commit is already contained in what last ran for that branch is `superseded` and does not run, so an old push never cancels the run of a newer one. A force-push back to an older commit runs when it starts from the commit that ran last.
 
-**Faults.** When a Git server, GitHub or an image registry does not answer, the delivery is tried again with growing pauses, eight times, and then fails as `resolution_attempts`.
+**Faults.** When a Git server or GitHub does not answer, the delivery is tried again with growing pauses, eight times, and then fails as `resolution_attempts`. For an image registry that does not answer or limits requests it waits up to 6 hours ([images](pipeline-schema.md#images)); a schedule does too, until its next occurrence takes over. `detail` says what it waits for, `next_attempt_ms` when it is looked at again.
 
 **Several pipelines.** Each [named pipeline](pipeline-schema.md#named-pipelines) that wants the event gets its own run. If some cannot run, the others do; the delivery is dispatched with the reason `pipelines_refused` and one failed check names those that were refused.
 
@@ -111,7 +111,7 @@ A delivery is `dispatched`, `ignored` (understood, nothing to do) or `failed`. I
 | `no_pipeline` | There is no pipeline file at that commit. [Add one](sources.md#the-first-pipeline) |
 | `pipeline_invalid` | The file does not compile; the detail says where |
 | `no_trigger` | No pipeline's `on:` names this event or branch |
-| `image_unresolved` | An image is not in its registry, or the registry did not answer for about a minute ([images](pipeline-schema.md#images)) |
+| `image_unresolved` | An image is not in its registry, or the registry gave no answer for 6 hours ([images](pipeline-schema.md#images)) |
 | `artifact_class_unknown` | The pipeline names an artifact class the deployment does not have |
 | `app_permission` | A job declares a permission the GitHub App does not have; the detail says how to [grant it](github-app.md#let-jobs-write) |
 | `own_token` | A job did this with its token ([loops](#what-a-job-does-with-its-token)) |

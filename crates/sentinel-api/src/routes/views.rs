@@ -399,6 +399,7 @@ pub(super) fn workers_view(state: &State, request: &crate::http::Request, query:
                     "protocol": w.negotiated.protocol.0,
                     "software": w.software,
                     "draining": load.draining_since.is_some(),
+                    "exposed": w.exposed,
                     "labels": load.labels,
                     "held_attempts": load.held_attempts,
                     "held": capacity_json(&load.held, false),

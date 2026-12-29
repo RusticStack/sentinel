@@ -828,6 +828,7 @@ fn deliveries(state: &State, request: &Request, slug: &str, name: &str, query: &
                 "reason": delivery.reason,
                 "detail": record.detail,
                 "attempts": delivery.attempts,
+                "next_attempt_ms": record.next_attempt.map(|at| at.0),
                 "received_ms": delivery.received.0,
                 "settled_ms": delivery.settled.map(|at| at.0),
                 "run": delivery.run.map(|run| run.to_string()),

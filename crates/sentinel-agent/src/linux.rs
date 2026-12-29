@@ -23,10 +23,17 @@ use sentinel_protocol::{
     archive, step_summary,
 };
 
+mod engine;
+
 /// The job's root: the image under the overlay. Steps are chrooted here.
 const JOB_ROOT: &str = "/job";
 /// How long an exited step's pipes may stay open (a background child holding them) before `Exited` is sent.
 const DRAIN: Duration = Duration::from_millis(500);
+
+/// How long the Docker engine may take to answer after its start.
+const ENGINE_START: Duration = Duration::from_secs(60);
+/// The same between steps. Meanwhile nothing else is answered, so it stays below what the worker waits for an answer.
+const ENGINE_RESTART: Duration = Duration::from_secs(20);
 
 type Writer = Arc<Mutex<File>>;
 
@@ -47,6 +54,15 @@ pub fn main() {
         power_off();
     }
     let children = Arc::new(Mutex::new(Children::default()));
+    // The worker asks whether the engine answers; here it only gets a head start.
+    let starting = Arc::clone(&children);
+    if engine::wanted() {
+        thread::spawn(move || {
+            if let Err(e) = engine::ensure(&starting, ENGINE_START) {
+                console(&format!("sentinel-agent: {e}"));
+            }
+        });
+    }
     let reaper = Arc::clone(&children);
     thread::spawn(move || reap(&reaper));
     match listen() {
@@ -128,10 +144,12 @@ fn job_cgroup() {
             "",
         )?;
         std::fs::write(format!("{CGROUP_ROOT}/cgroup.subtree_control"), "+memory")?;
-        std::fs::create_dir_all(format!("{CGROUP_ROOT}/job"))?;
+        // Beside the cgroup of a Docker engine, when the job has one.
+        let steps = if engine::wanted() { "job/steps" } else { "job" };
+        std::fs::create_dir_all(format!("{CGROUP_ROOT}/{steps}"))?;
         std::fs::OpenOptions::new()
             .write(true)
-            .open(format!("{CGROUP_ROOT}/job/cgroup.procs"))
+            .open(format!("{CGROUP_ROOT}/{steps}/cgroup.procs"))
     };
     match setup() {
         Ok(procs) => {
@@ -263,6 +281,9 @@ fn boot() -> io::Result<()> {
     }
     if let Some(dns) = cmdline_value("sentinel.dns") {
         std::fs::write("/job/etc/resolv.conf", format!("nameserver {dns}\n"))?;
+    }
+    if engine::wanted() {
+        engine::prepare()?;
     }
     Ok(())
 }
@@ -576,7 +597,28 @@ fn serve(conn: File, children: &Arc<Mutex<Children>>) -> io::Result<()> {
                     )?;
                 }
             }
+            Request::Engine => {
+                let reply = match engine::ensure(children, ENGINE_START) {
+                    Ok(()) => Reply::Done,
+                    Err(e) => Reply::Failed {
+                        message: e.to_string(),
+                    },
+                };
+                send(&writer, &reply)?;
+            }
             Request::Exec(exec) => {
+                // It went with everything else when an earlier step ran out of time or left no process behind.
+                if let Err(e) = engine::ensure(children, ENGINE_RESTART) {
+                    // It answered before the first step, so the job broke it. What needs it fails by itself.
+                    send(
+                        &writer,
+                        &Reply::Output {
+                            id: exec.id,
+                            stream: Stream::Stderr,
+                            bytes: format!("sentinel: {e}\n").into_bytes(),
+                        },
+                    )?;
+                }
                 if let Err(e) = start(exec.clone(), &writer, children) {
                     send(
                         &writer,
@@ -600,10 +642,15 @@ fn serve(conn: File, children: &Arc<Mutex<Children>>) -> io::Result<()> {
                 // From PID 1, kill(-1) reaches every process except the caller.
                 // SAFETY: plain syscall.
                 unsafe { libc::kill(-1, signal) };
+                if signal == libc::SIGKILL {
+                    engine::killed();
+                }
                 send(&writer, &Reply::Done)?;
             }
             Request::KillStrays => {
-                let reply = match kill_strays() {
+                let cleared = kill_strays();
+                engine::killed();
+                let reply = match cleared {
                     Ok(()) => Reply::Done,
                     Err(e) => Reply::Failed {
                         message: format!("processes left by earlier steps: {e}"),
@@ -1184,6 +1231,7 @@ fn reap(children: &Arc<Mutex<Children>>) {
             if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } <= 0 {
                 continue;
             }
+            engine::reaped(pid);
             table.by_pid.remove(&pid)
         };
         if let Some(running) = running {

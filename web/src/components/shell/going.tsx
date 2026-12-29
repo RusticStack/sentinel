@@ -30,7 +30,7 @@ export function Going() {
   }, [from]);
   if (from !== at) return null;
   return (
-    <div aria-hidden="true" className="fixed top-0 right-0 left-(--sidebar-width) z-30 h-0.5 overflow-hidden md:top-2 md:right-2 md:rounded-t-lg">
+    <div aria-hidden="true" className="fixed top-0 right-0 left-(--page-left) z-30 h-0.5 overflow-hidden md:top-2 md:right-(--page-right) md:rounded-t-lg">
       <div className="going h-full bg-live" />
     </div>
   );

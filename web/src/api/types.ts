@@ -119,7 +119,7 @@ export interface FailureReason {
   /** Where the output of the step stopped. */
   end_line: number | null;
   /** What to write to give the job the network, when it seems to have failed for want of it. Shown beside the failure. */
-  no_network: string | null;
+  hint: string | null;
   /** Equal for equal failures within one answer. */
   group: string;
 }
@@ -416,7 +416,7 @@ export interface Failure {
   omitted_diagnostics: number;
   log_complete: boolean;
   /** As in `FailureReason`. */
-  no_network: string | null;
+  hint: string | null;
   [field: string]: unknown;
 }
 
@@ -486,6 +486,38 @@ export interface SourceExcerpt {
   first_line: number;
   lines: string[];
   total_lines: number;
+}
+
+/** One value a pipeline asks whoever starts it for. Without a `default` it has to be given. */
+export type RunInput = { name: string; description: string | null } & (
+  | { type: "string"; default: string | null; min_length: number; max_length: number }
+  | { type: "choice"; default: string | null; values: string[] }
+  | { type: "boolean"; default: boolean | null }
+  | { type: "integer"; default: number | null; min: number; max: number }
+);
+
+export interface StartablePipeline {
+  /** Null for the one the file has without a name. */
+  name: string | null;
+  /** It says `manual` in its `on`. */
+  manual: boolean;
+  jobs: string[];
+  inputs: RunInput[];
+}
+
+/** `GET …/start`: what somebody can start by hand at the tip of a branch. `POST …/runs` gets `source` back as it is. */
+export interface Startable {
+  path: string;
+  default_branch: string | null;
+  /** The default one first. */
+  branches: string[];
+  more_branches: boolean;
+  branch: string | null;
+  /** `empty`: no branch has a commit that may be built. */
+  state: "valid" | "invalid" | "missing" | "empty";
+  error: { line: number | null; message: string } | null;
+  pipelines: StartablePipeline[];
+  source: { sha: string; ref: string } | null;
 }
 
 /** What became of `POST /runs/{id}/rerun`. */

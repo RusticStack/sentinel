@@ -25,7 +25,7 @@ It needs Linux on x86_64 or arm64 with systemd and glibc 2.39 or newer, `git` an
 |---|---|
 | `/opt/sentinel` | Releases (`current`, `previous`), and the record of what the installer made |
 | `/etc/sentinel/server.toml` | The [configuration](configuration.md) |
-| `/etc/sentinel/proxy/` | The configuration of a reverse proxy for this site, for Caddy and for nginx |
+| `/etc/sentinel/proxy/` | The configuration of a reverse proxy for this site, for Caddy, for nginx and for [Coolify's proxy](coolify.md) |
 | `/var/lib/sentinel` | Database, `master.key`, logs, artifacts; readable to the account `sentinel` alone |
 | `/usr/local/bin/sentinel` | The command, for [administration](cli.md#host-administration) |
 | `sentinel-server.service`, `sentinel-web.service` | The controller and the web interface; change them with `systemctl edit` |
@@ -58,7 +58,7 @@ This removes the services, the accounts, the files and what `--caddy` added. Wit
 
 ## TLS and a reverse proxy
 
-A reverse proxy ends TLS for the public address, and `public_url` in the [configuration](configuration.md) is exactly that address. `--caddy` sets one up. For another one the installer prints what to add, and keeps it in `/etc/sentinel/proxy/`; [`examples/sentinel.nginx.conf`](../examples/sentinel.nginx.conf) and [`examples/Caddyfile`](../examples/Caddyfile) are complete files.
+A reverse proxy ends TLS for the public address, and `public_url` in the [configuration](configuration.md) is exactly that address. `--caddy` sets one up. For another one the installer prints what to add, and keeps it in `/etc/sentinel/proxy/`; [`examples/sentinel.nginx.conf`](../examples/sentinel.nginx.conf) and [`examples/Caddyfile`](../examples/Caddyfile) are complete files. Where Coolify holds ports 80 and 443, see [behind Coolify](coolify.md).
 
 | Traffic | Goes to |
 |---|---|
@@ -81,7 +81,7 @@ A sign-in that ends at the wrong address means that `public_url` is wrong.
 
 ### `trusted_proxies`
 
-The addresses the proxy connects from: at most 64 addresses or networks, such as `["127.0.0.1", "10.89.0.0/24"]`. The default is loopback, which is right for a proxy on the controller's machine. If a proxy elsewhere is missing here, all clients behind it share one allowance; if the network is wider than the proxy, anything in it can choose whose allowance it uses.
+The addresses the proxy connects from: at most 64 addresses or networks, such as `["127.0.0.1", "10.89.0.0/24"]`. The default is loopback, which is right for a proxy on the controller's machine. The API has no TLS, so beyond the machine only these addresses may connect to it, wherever `api_listen` is; the log says once that somebody else tried (`api_peer_refused`). If the network is wider than the proxy, anything in it can choose whose allowance it uses.
 
 ### Without the web interface
 
@@ -103,7 +103,7 @@ Everything except GitHub and mail works with no public name, no certificate and 
 2. **A repository**, served over SSH or HTTPS; a path or a `file://` URL is refused. Approve the server with `sentinel admin settings set source_destinations '["ssh://git@127.0.0.1:2222"]' --data-dir D`, then create and bind the repository and make its hook token ([sources](sources.md#commands)).
 3. **Pushes.** Put [`examples/hooks/post-receive`](../examples/hooks/post-receive) into the bare repository, with a `sentinel-hook.env` beside it that names `http://127.0.0.1:7080/api/v1/intake/rep_…`. Use HTTPS if the repository is on another machine, because the hook sends a secret.
 4. **A worker.** `sentinel admin worker enroll --data-dir D --pool local > secret-file`, then [enroll and start it](configuration.md#run-the-processes) under its own account.
-5. **Images.** A pinned image that is already in the worker account's Podman store is not looked up anywhere, so `podman load` it beforehand.
+5. **Images.** A pinned image that is already in the worker account's Podman store is not looked up anywhere, so `podman load` it beforehand. Jobs with [`docker: true`](pipeline-schema.md#docker-docker) also need the engine's image, `public.ecr.aws/docker/library/docker@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c`, which a worker otherwise pulls for the first such job.
 
 [`scripts/release/check-local-mode.sh`](../scripts/release/check-local-mode.sh) does all of this from the unpacked packages, in a network namespace that has only loopback, and requires a push to end in a passed run.
 

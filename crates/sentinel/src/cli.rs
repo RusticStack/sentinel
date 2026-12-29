@@ -518,6 +518,16 @@ pub enum WorkerCommand {
             allow_hyphen_values = true
         )]
         priority: i32,
+        /// Other people can get root on this machine: it keeps nothing readable between jobs
+        #[arg(long)]
+        others_have_root: bool,
+    },
+    /// Say whether other people can get root on a worker's machine; with yes it keeps nothing readable between jobs
+    OthersHaveRoot {
+        /// The `wrk_` identifier the worker generated
+        #[arg(long)]
+        id: String,
+        answer: Answer,
     },
     /// Revoke a worker; its session is refused at its next authentication
     Revoke {
@@ -525,6 +535,12 @@ pub enum WorkerCommand {
         #[arg(long)]
         id: String,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Answer {
+    Yes,
+    No,
 }
 
 #[derive(Args)]

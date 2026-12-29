@@ -20,7 +20,7 @@ export default async function WorkersPage() {
         </>
       }
     >
-      {fleet()}
+      {fleet}
     </Soon>
   );
 }

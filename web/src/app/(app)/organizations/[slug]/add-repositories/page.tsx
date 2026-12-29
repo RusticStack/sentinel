@@ -1,16 +1,14 @@
 import type { Metadata } from "next";
-import { Suspense } from "react";
 import type { GithubRepositories as Shown, Installations } from "@/api/sources";
+import type { GithubApp } from "@/api/types";
 import { Problem } from "@/components/page/load";
 import { TableSkeleton } from "@/components/table/skeleton";
-import { buttonVariants } from "@/components/ui/button";
-import { Empty } from "@/components/ui/empty";
-import { Link } from "@/components/ui/link";
+import { NotInstalled } from "@/features/github-app/not-installed";
 import { AddFrame } from "@/features/organization/add-frame";
 import { GithubRepositories } from "@/features/organization/github-repositories";
-import { organizationHref } from "@/lib/places";
 import { read, required } from "@/server/controller";
 import { tenantPath } from "@/server/organizations";
+import { Soon } from "@/server/soon";
 
 export const metadata: Metadata = { title: "Add repositories" };
 
@@ -18,9 +16,7 @@ export default async function AddRepositoriesPage({ params }: PageProps<"/organi
   const { slug } = await params;
   return (
     <AddFrame slug={slug}>
-      <Suspense fallback={<TableSkeleton label="Asking GitHub for its repositories" rows={8} columns={3} />}>
-        <FromGithub slug={slug} />
-      </Suspense>
+      <Soon fallback={<TableSkeleton label="Asking GitHub for its repositories" rows={8} columns={3} />}>{() => FromGithub({ slug })}</Soon>
     </AddFrame>
   );
 }
@@ -31,19 +27,8 @@ async function FromGithub({ slug }: { slug: string }) {
   if (!installations.ok) return <Problem fault={installations.error} what={`the connections of ${slug} to GitHub`} />;
   const { installations: connected } = installations.value;
   if (!connected.length) {
-    return (
-      <Empty
-        className="border-t"
-        title={`${slug} is not connected to GitHub`}
-        action={
-          <Link href={organizationHref(slug, "github")} className={buttonVariants({ variant: "primary" })}>
-            Connect GitHub
-          </Link>
-        }
-      >
-        An owner of the organization on GitHub installs its App there. Then its repositories are listed here.
-      </Empty>
-    );
+    const app = await read<GithubApp>(`${path}/app`);
+    return <NotInstalled slug={slug} app={app.ok ? app.value.app : null} className="border-t" />;
   }
   return (
     <>

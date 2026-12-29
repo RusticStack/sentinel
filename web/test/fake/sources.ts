@@ -102,6 +102,7 @@ export function sources(now: number): Sources {
     run: null,
     received_ms: now - n * 26 * MINUTE,
     settled_ms: now - n * 26 * MINUTE + 1200,
+    next_attempt_ms: null,
     ...extra,
   });
   return {

@@ -416,7 +416,7 @@ fn a_failed_test_is_told_in_the_run_and_in_the_list() {
             "log_seq": 2,
             "log_line": line,
             "end_line": 2 + CARGO.matches('\n').count(),
-            "no_network": null,
+            "hint": null,
         })
     );
     // The same line by the log's own count.
@@ -475,9 +475,9 @@ fn a_job_that_failed_for_want_of_the_network_is_told_how_to_get_it() {
         assert_eq!(job["state"], "failed");
         assert_eq!(job["failure_class"], "command_failed");
         (
-            job["failure"]["no_network"].clone(),
-            w.read(&format!("/attempts/{}/failure", attempt.id))["no_network"].clone(),
-            w.read(&format!("/attempts/{}/evidence", attempt.id))["no_network"].clone(),
+            job["failure"]["hint"].clone(),
+            w.read(&format!("/attempts/{}/failure", attempt.id))["hint"].clone(),
+            w.read(&format!("/attempts/{}/evidence", attempt.id))["hint"].clone(),
             job["failure"]["group"].clone(),
         )
     };
@@ -827,7 +827,7 @@ fn all_failed_jobs_run_again_in_one_request() {
     assert_eq!(w.post(&w.oauth(Scopes::RUNS_READ), &path, &failed).0, 403);
     for bad in [
         json!({}),
-        json!({ "jobs": "all" }),
+        json!({ "jobs": "every" }),
         json!({ "jobs": "failed", "x": 1 }),
     ] {
         assert_eq!(w.post(&w.f.auth, &path, &bad).0, 400, "{bad}");
@@ -882,6 +882,12 @@ fn all_failed_jobs_run_again_in_one_request() {
     assert_eq!(
         (status, &body["details"]["reason"]),
         (409, &json!("nothing_failed"))
+    );
+    let (status, body) = w.post(&w.f.auth, &path, &json!({ "jobs": "all" }));
+    assert_eq!(
+        (status, &body["details"]["reason"]),
+        (409, &json!("not_whole")),
+        "it runs"
     );
 
     // Who has left the organization has no name in it any more.

@@ -31,12 +31,18 @@ pub const CONTAINER_START_TIMEOUT: Duration = Duration::from_secs(60);
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// For a removal nobody waits for, and for one that decides whether the job's processes are gone: on a busy machine Podman
 /// can queue behind its own lock for longer than [`STOP_TIMEOUT`], and one cut off each time would never finish.
-pub(crate) const PATIENT_REMOVE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const PATIENT_REMOVE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_PIDS_LIMIT: u32 = 4096;
 pub const WORKSPACE_MOUNT: &str = "/workspace";
 pub const LABEL_WORKER: &str = "io.sentinel.worker";
 pub const LABEL_ATTEMPT: &str = "io.sentinel.attempt";
 const NAME_PREFIX: &str = "sentinel-";
+
+/// GNU tar, run as root, gives every file the owner the archive names. Without the capability for that it unpacks
+/// everything and then fails, which most archives of other people's releases bring about. BusyBox does not read this.
+fn tar_options() -> (String, String) {
+    ("TAR_OPTIONS".into(), "--no-same-owner".into())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Runtime {
@@ -65,11 +71,12 @@ pub const STORES_DIR: &str = "image-stores";
 const IMAGE_HOST: &str = "image.invalid";
 
 impl Store {
+    pub(crate) fn private_path(root: &Path, names: &StorageKey) -> std::path::PathBuf {
+        root.join(STORES_DIR).join(names.name(&[b"image store"]))
+    }
+
     pub fn private(root: &Path, names: &StorageKey) -> Result<Store> {
-        let graph = root
-            .join(STORES_DIR)
-            .join(names.name(&[b"image store"]))
-            .join("graph");
+        let graph = Store::private_path(root, names).join("graph");
         let store = Store::Private {
             run: run_root(&graph),
             graph,
@@ -130,6 +137,17 @@ impl Store {
     }
 }
 
+/// Removes a tenant's store with everything in it. Nothing may run from it.
+pub(crate) fn remove_store(store: &Store) -> Result<()> {
+    let Store::Private { graph, run, .. } = store else {
+        return Err(Error::Preparation("the shared image store stays".into()));
+    };
+    let dir = graph.parent().unwrap_or(graph);
+    // Its layers belong to the ids of the user namespace.
+    remove_in_namespace(dir)?;
+    remove_in_namespace(run)
+}
+
 fn run_root(graph: &Path) -> std::path::PathBuf {
     use std::os::unix::ffi::OsStrExt;
     let key = blake3::hash(graph.as_os_str().as_bytes()).to_hex();
@@ -173,6 +191,16 @@ const PODMAN_ENV: [&str; 12] = [
     "CONTAINERS_REGISTRIES_CONF",
 ];
 
+/// The unit tests get `false`, a runtime that holds nothing and starts nothing: they sweep and remove, and would do it to
+/// the images and containers of whoever runs them. Those that ask for Podman by `SENTINEL_PODMAN_TESTS` get it.
+fn program() -> &'static str {
+    if cfg!(test) && std::env::var_os("SENTINEL_PODMAN_TESTS").is_none() {
+        "false"
+    } else {
+        "podman"
+    }
+}
+
 /// Before every subcommand. Podman would write each pull and start, with the image's address, to the journal or a file
 /// of its own, where it outlives the job; nothing here reads those events.
 pub(crate) const GLOBAL: [&str; 2] = ["--log-level=error", "--events-backend=none"];
@@ -181,7 +209,7 @@ pub(crate) const GLOBAL: [&str; 2] = ["--log-level=error", "--events-backend=non
 /// (a host without a systemd user session makes podman warn about its cgroup manager on every invocation). Errors
 /// still print, and the worker's own diagnostics are read from the command it ran, never from the job's stream.
 fn podman() -> Command {
-    let mut cmd = Command::new("podman");
+    let mut cmd = Command::new(program());
     cmd.args(GLOBAL);
     cmd.env_clear();
     cmd.envs(
@@ -237,7 +265,7 @@ fn podman_executable() -> Result<std::path::PathBuf> {
         ));
     };
     for dir in std::env::split_paths(&path) {
-        let candidate = dir.join("podman");
+        let candidate = dir.join(program());
         let Ok(metadata) = std::fs::metadata(&candidate) else {
             continue;
         };
@@ -1100,7 +1128,11 @@ impl Container {
             Step {
                 argv,
                 // The worker's variables come last and win, so a pipeline cannot spoof them.
-                env: step.env.iter().chain(extra).cloned().collect(),
+                env: std::iter::once(&tar_options())
+                    .chain(&step.env)
+                    .chain(extra)
+                    .cloned()
+                    .collect(),
                 workdir,
                 input: None,
                 deadline: deadline(Duration::from_secs(step.timeout_secs.max(1))),
@@ -1220,7 +1252,11 @@ impl Container {
     /// storage guard's stop removes it by name before the attempt's own teardown) is a clean outcome, not a leak:
     /// a failure is reported only while the runtime still knows the container.
     pub fn destroy(self) -> Result<()> {
-        self.remove_known(STOP_TIMEOUT)
+        self.destroy_within(STOP_TIMEOUT)
+    }
+
+    pub fn destroy_within(self, limit: Duration) -> Result<()> {
+        self.remove_known(limit)
     }
 
     fn remove_known(&self, limit: Duration) -> Result<()> {
@@ -1374,7 +1410,7 @@ pub fn remove_named(name: &str, store: &Store) -> Result<()> {
     remove_named_within(name, store, STOP_TIMEOUT)
 }
 
-pub(crate) fn remove_named_within(name: &str, store: &Store, limit: Duration) -> Result<()> {
+pub fn remove_named_within(name: &str, store: &Store, limit: Duration) -> Result<()> {
     let container = Container {
         name: name.to_owned(),
         attempt: AttemptId::new(),
