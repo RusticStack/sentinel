@@ -1,14 +1,14 @@
 "use client";
 import { useState } from "react";
 import type { BoundSource } from "@/api/sources";
-import { useChange, why } from "@/components/form/use-change";
+import { useChange } from "@/components/form/use-change";
 import { Button } from "@/components/ui/button";
 import { later } from "@/lib/later";
 import type { Asked } from "./source-dialogs";
 
 const load = () => import("./source-dialogs");
 const SourceDialogs = later(load);
-const Confirm = later(() => import("@/components/form/confirm"));
+const Final = later(() => import("@/components/form/final"));
 
 /** What an administrator can change about where a repository comes from. */
 export function SourceActions({ slug, name, source }: { slug: string; name: string; source: BoundSource }) {
@@ -32,20 +32,22 @@ export function SourceActions({ slug, name, source }: { slug: string; name: stri
         </Button>
       )}
       {asked === "remove" ? (
-        <Confirm
+        <Final
           title={`Remove ${name}?`}
           action="Remove"
+          name={name}
+          last={`Pushes start no more runs at once.${source.kind === "git" ? " The stored key or token is destroyed for good." : ""} Its runs stay.`}
           keep="Cancel"
           leaves
           onClose={() => setAsked(null)}
-          onConfirm={async () => {
-            const result = await send("remove", path, { method: "DELETE" }, `${name} is removed. Its runs stay.`);
-            return result.ok ? null : why(result.error);
+          onConfirm={async (proof) => {
+            const result = await send("remove", path, { method: "DELETE", body: { proof } }, `${name} is removed. Its runs stay.`);
+            return result.ok ? null : result.error;
           }}
         >
           <p>Pushes start no more runs here at once.{source.kind === "git" ? " The stored key or token and the hook's token are destroyed." : ""}</p>
           <p>Its runs, secrets and settings stay. {source.kind === "github" ? "Adding it again brings them back." : "You can connect it again on this page."}</p>
-        </Confirm>
+        </Final>
       ) : asked ? (
         <SourceDialogs asked={asked} path={path} name={name} source={source} onClose={() => setAsked(null)} />
       ) : null}

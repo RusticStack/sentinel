@@ -54,6 +54,7 @@ pub mod schema;
 pub mod secrets;
 pub mod settings;
 pub mod setup;
+pub mod shorter;
 pub mod sign_in;
 pub mod skipped;
 pub mod sources;

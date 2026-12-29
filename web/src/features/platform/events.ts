@@ -60,6 +60,8 @@ const EVENTS: Record<string, string> = {
   "storage-threshold-notified": "Warned about storage",
   "storage-cleanup": "Had logs or artifacts deleted",
   "storage-cleanup-called-off": "Called a clean-up off",
+  "retention-shortened": "Shortened how long logs or artifacts are kept",
+  "retention-called-off": "Called a shorter time off",
 };
 
 export function eventWords(event: string): string {

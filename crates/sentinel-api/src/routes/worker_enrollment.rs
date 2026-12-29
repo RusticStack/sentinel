@@ -17,8 +17,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    Held, JSON, Reply, Route, body, err, header, header_value, id, ok, parse, public_body_limit,
-    query_param, store_error, take_slot,
+    Held, JSON, Reply, Route, body, err, header, header_value, id, ok, parse,
+    proof::{Final, last_step},
+    public_body_limit, query_param, store_error, take_slot,
 };
 use crate::{
     State,
@@ -454,11 +455,17 @@ fn set_exposed(state: &State, request: &mut Request, worker: &str) -> Route {
     ok(view_json(&view))
 }
 
-fn uninstall(state: &State, request: &Request, worker: &str) -> Route {
+fn uninstall(state: &State, request: &mut Request, worker: &str) -> Route {
     let who = super::admin::platform(state, request, true)?;
     let worker: WorkerId = id(worker, "worker")?;
     limited(state, &who, Budget::HostPolicy)?;
     let authority = who.authority();
+    let name = state
+        .store
+        .read(|c| workers::name_of(c, authority, worker))
+        .map_err(store_error)?;
+    let given = Final::read(request)?;
+    last_step(state, request, &who, given.proof.as_ref(), &name)?;
     state
         .store
         .writer()

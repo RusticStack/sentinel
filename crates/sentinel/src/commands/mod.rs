@@ -398,16 +398,6 @@ pub enum SecretCommand {
         #[command(flatten)]
         scope: SecretScopeArgs,
     },
-    /// Permanently revoke a secret and every retained version
-    Delete {
-        name: String,
-        #[command(flatten)]
-        scope: SecretScopeArgs,
-        #[arg(long, required = true)]
-        if_version: u64,
-        #[arg(long)]
-        idempotency_key: Option<String>,
-    },
     /// Atomically import literal NAME=value records from an env file
     Import {
         #[command(flatten)]

@@ -56,6 +56,7 @@ A read that failed is shown as a failure with a way to try again, never as an em
 - **One-time links** carry their secret behind the `#`. The page takes it out of the address bar and spends it only when the person presses the button. Confirming an address takes the account's password, or a session of that account in this browser.
 - **An invitation** waits in the tab's session storage, for at most ten minutes, while the person signs in by password or on GitHub.
 - **Step-up** is one dialog for every page: a change goes through `withStepUp` (`src/components/form/step-up.tsx`), which asks for the [proof](accounts.md#confirm-it-is-you) only when the controller refuses for want of one, and then makes the change once more.
+- **What cannot be taken back** goes through two dialogs instead (`src/components/form/final.tsx`): what goes, then the name and the whole proof ([when](accounts.md#confirm-it-is-you)). The proof travels [in the request](api.md#the-last-step).
 - **Secrets shown once** stay in a dialog that closes only when the person says they are saved.
 - **Refusals** are told apart by `details.reason` ([API](api.md#errors)), never by the message.
 - **GitHub sign-in** that fails ends on a page of the controller. Its link leads to `/login`, which says what to do and keeps the page that was wanted.
@@ -88,7 +89,7 @@ The pages count the runs that the controller lists, at most 500 (`src/features/h
 
 ### Changes
 
-A page is rendered on the server; a form or a button on it sends its change straight to the controller (`useChange` in `src/components/form/use-change.ts`) and has the page read again. A refusal stands at the field it is about, or in the form or dialog it came from, and what was typed stays. What cannot be undone is asked first, with what it ends.
+A page is rendered on the server; a form or a button on it sends its change straight to the controller (`useChange` in `src/components/form/use-change.ts`) and has the page read again. A refusal stands at the field it is about, or in the form or dialog it came from, and what was typed stays. What cannot be undone is asked first, with what it ends, and twice where something is lost for good.
 
 - **Reason.** A platform administrator who changes people or access of an organization they do not administer gives a reason, once per visit to it (`src/features/organization/reason.tsx`).
 - **Secrets.** A secret's value is sent and never read. A command, an invitation link or a token that the controller tells once is only in the page that asked for it: not in the address, a cookie or the browser's storage.

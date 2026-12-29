@@ -10,12 +10,18 @@ use sentinel_store::{
     auth as authz, classes, cleanup as store_cleanup, forecast, local_auth, lookup, mfa, notices,
     operations,
     registration::{self, DeploymentPolicy, InstallationBinding, Registration},
-    retention, settings, tenancy, views,
+    retention, settings,
+    shorter::{self as store_shorter, Level, Shorten},
+    tenancy, views,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Reply, Route, body, cleanup, err, id, identify, ok, parse, query_param, store_error};
+use super::{
+    Reply, Route, body, cleanup, err, id, identify, ok, parse,
+    proof::{Final, Proof, last_step},
+    query_param, shorter, store_error,
+};
 use crate::{State, auth, auth::Identity, http::Request};
 
 /// Checks live platform rows, not the credential's claims, so a revoked super admin is refused at once.
@@ -360,6 +366,14 @@ fn create_tenant(state: &State, request: &mut Request) -> Route {
 fn suspend(state: &State, request: &mut Request, slug: &str, suspend: bool) -> Route {
     let who = platform(state, request, true)?;
     let authority = who.authority();
+    if suspend {
+        state
+            .store
+            .read(|c| views::tenant_for_platform(c, authority, slug))
+            .map_err(store_error)?;
+        let given = Final::read(request)?;
+        last_step(state, request, &who, given.proof.as_ref(), slug)?;
+    }
     let slug = slug.to_owned();
     let now = UnixMillis::now();
     let outcome = state
@@ -434,6 +448,9 @@ struct StorageBody {
     soft_percent: Option<u8>,
     #[serde(default)]
     hard_percent: Option<u8>,
+    /// Needed where a time gets shorter.
+    #[serde(default)]
+    proof: Option<Proof>,
 }
 
 fn secs_ms(secs: Option<u64>) -> Result<Option<i64>, ApiError> {
@@ -563,30 +580,62 @@ fn set_storage(state: &State, request: &mut Request, slug: &str, repo: Option<&s
     let authority = who.authority();
     let principal = who.principal;
     let d = state.objects.deployment();
-    let (slug, repo) = (slug.to_owned(), repo.map(str::to_owned));
-    let (own, effective, (tenant, repo, rest)) = state
+    let of = {
+        let (slug, repo) = (slug.to_owned(), repo.map(str::to_owned));
+        move |c: &sentinel_store::Connection| {
+            let Some(name) = &repo else {
+                return Ok((views::tenant_for_platform(c, authority, &slug)?, None));
+            };
+            let tenant = authz::member_tenant_by_slug(c, principal, &slug)?;
+            authz::require_tenant_admin(c, principal, tenant)?;
+            Ok((tenant, Some(lookup::repo_by_name(c, tenant, name)?)))
+        }
+    };
+    state.store.read(&of).map_err(store_error)?;
+    let how = confirmed(
+        state,
+        request,
+        &who,
+        body.proof.as_ref(),
+        repo.unwrap_or(slug),
+    )?;
+    let (own, effective, waiting, (tenant, repo, rest)) = state
         .store
         .writer()
         .write(move |tx| {
-            let (tenant, repo) = match repo {
-                None => (views::tenant_for_platform(tx, authority, &slug)?, None),
-                Some(name) => {
-                    let tenant = authz::member_tenant_by_slug(tx, principal, &slug)?;
-                    authz::require_tenant_admin(tx, principal, tenant)?;
-                    (tenant, Some(lookup::repo_by_name(tx, tenant, &name)?))
-                }
-            };
-            let rest = retention::set(tx, &authority, &d, tenant, repo, policy, UnixMillis::now())?;
+            let now = UnixMillis::now();
+            let (tenant, repo) = of(tx)?;
+            let rest = retention::set_with(tx, &authority, &d, (tenant, repo), policy, how, now)?;
             Ok((
                 retention::policy(tx, tenant, repo)?,
                 retention::effective(tx, &d, tenant, repo)?,
+                store_shorter::waiting(tx, Level::of(tenant, repo))?,
                 (tenant, repo, rest),
             ))
         })
         .map_err(store_error)?;
     // Re-stamping runs a bounded write at a time, so the writer serves other requests between batches.
     retention::finish_reapply(&state.store, &d, tenant, repo, rest).map_err(store_error)?;
-    ok(json!({ "policy": storage_policy_json(&own), "effective": effective_json(&effective) }))
+    ok(json!({
+        "policy": storage_policy_json(&own),
+        "effective": effective_json(&effective),
+        "waiting": shorter::waiting_json(&waiting),
+    }))
+}
+
+/// Without a proof a change that deletes is refused. With one a shorter time waits, and fewer backups hold from the next one on.
+fn confirmed(
+    state: &State,
+    request: &Request,
+    who: &Identity,
+    proof: Option<&Proof>,
+    name: &str,
+) -> Result<Shorten, ApiError> {
+    if proof.is_none() {
+        return Ok(Shorten::Refused);
+    }
+    last_step(state, request, who, proof, name)?;
+    Ok(Shorten::Later)
 }
 
 /// How many days of snapshots the trend carries unless the request names fewer.
@@ -603,7 +652,12 @@ struct StorageReport {
     own: retention::Policy,
     effective: retention::Effective,
     standing: retention::Standing,
-    repos: Vec<(retention::RepoStorage, retention::Effective)>,
+    waiting: Vec<store_shorter::Waiting>,
+    repos: Vec<(
+        retention::RepoStorage,
+        retention::Effective,
+        Vec<store_shorter::Waiting>,
+    )>,
     notice: Option<notices::Notice>,
     by_class: classes::Classes,
     trend: Vec<classes::Snapshot>,
@@ -635,7 +689,8 @@ fn tenant_storage(state: &State, request: &Request, slug: &str, query: &str) -> 
                 .into_iter()
                 .map(|r| {
                     let e = retention::effective(c, &d, tenant, Some(r.repo))?;
-                    Ok((r, e))
+                    let waiting = store_shorter::waiting(c, Level::Repo(tenant, r.repo))?;
+                    Ok((r, e, waiting))
                 })
                 .collect::<sentinel_store::Result<Vec<_>>>()?;
             Ok(StorageReport {
@@ -643,6 +698,7 @@ fn tenant_storage(state: &State, request: &Request, slug: &str, query: &str) -> 
                 own: retention::policy(c, tenant, None)?,
                 effective: retention::effective(c, &d, tenant, None)?,
                 standing: retention::standing(c, &d, tenant)?,
+                waiting: store_shorter::waiting(c, Level::Tenant(tenant))?,
                 repos,
                 notice: notices::notice(c, tenant)?,
                 by_class: classes::tenant(c, tenant)?,
@@ -658,6 +714,7 @@ fn tenant_storage(state: &State, request: &Request, slug: &str, query: &str) -> 
         own,
         effective,
         standing,
+        waiting,
         repos,
         notice,
         by_class,
@@ -684,6 +741,7 @@ fn tenant_storage(state: &State, request: &Request, slug: &str, query: &str) -> 
             "soonest": items_json(&expiring.items),
         },
         "cleanups": cleanup::list_json(&cleanups),
+        "waiting": shorter::waiting_json(&waiting),
         "notice": notice.map(|n| json!({
             "threshold_percent": n.threshold_percent,
             "used_bytes": n.used_bytes,
@@ -694,7 +752,7 @@ fn tenant_storage(state: &State, request: &Request, slug: &str, query: &str) -> 
             },
             "notified_ms": n.notified_ms,
         })),
-        "repos": repos.iter().map(|(r, e)| json!({
+        "repos": repos.iter().map(|(r, e, waiting)| json!({
             "id": r.repo.to_string(),
             "name": r.name,
             "usage": {
@@ -706,6 +764,7 @@ fn tenant_storage(state: &State, request: &Request, slug: &str, query: &str) -> 
             },
             "policy": storage_policy_json(&r.policy),
             "effective": effective_json(e),
+            "waiting": shorter::waiting_json(waiting),
         })).collect::<Vec<_>>(),
     }))
 }
@@ -1049,29 +1108,49 @@ fn set_policy(state: &State, request: &mut Request) -> Route {
 
 fn get_settings(state: &State, request: &Request) -> Route {
     platform(state, request, false)?;
-    ok(settings_json(state))
+    settings_json(state)
 }
 
 fn change_settings(state: &State, request: &mut Request) -> Route {
     let who = platform(state, request, true)?;
-    let patch: Value = parse(&body(request)?)?;
-    let limits = settings::change(&state.store, who.authority(), patch, UnixMillis::now())
-        .map_err(store_error)?;
+    let mut patch: Value = parse(&body(request)?)?;
+    let proof: Option<Proof> = match patch
+        .as_object_mut()
+        .and_then(|patch| patch.remove("proof"))
+    {
+        None => None,
+        Some(proof) => Some(
+            serde_json::from_value(proof)
+                .map_err(|_| err(ErrorCode::InvalidRequest, "invalid proof"))?,
+        ),
+    };
+    let how = confirmed(state, request, &who, proof.as_ref(), PLATFORM)?;
+    let limits =
+        settings::change_with(&state.store, who.authority(), patch, how, UnixMillis::now())
+            .map_err(store_error)?;
     state.objects.set_deployment(limits);
-    ok(settings_json(state))
+    settings_json(state)
 }
 
+/// What is typed to confirm a change for everybody.
+const PLATFORM: &str = "platform";
+
 /// `sized` is what a quota nobody stated is on this disk, also while one is stated: a form shows it as what an empty field means.
-fn settings_json(state: &State) -> Value {
+fn settings_json(state: &State) -> Route {
     let (tenant, personal) = settings::sized(&state.store);
-    json!({
+    let waiting = state
+        .store
+        .read(|c| store_shorter::waiting(c, Level::Platform))
+        .map_err(store_error)?;
+    ok(json!({
+        "waiting": shorter::waiting_json(&waiting),
         "settings": *state.store.settings(),
         "defaults": settings::Settings::default(),
         "sized": {
             "tenant_quota_bytes": tenant,
             "personal_quota_bytes": personal,
         },
-    })
+    }))
 }
 
 fn list_pools(state: &State, request: &Request) -> Route {

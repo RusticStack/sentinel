@@ -121,7 +121,7 @@ A job gets a secret only if the secret exists **and** is bound to it ([secrets](
 | `secret bind NAME --repo REPO`, `secret unbind …` | For all jobs that declare it, or `--job JOB`, or `--job JOB --step STEP` |
 | `secret allow NAME --repo REPO`, `secret deny …`, `secret allowed NAME` | Which repositories may use a secret of the organization. Bind it there with `--from-tenant`; with `--override-tenant` the repository's own secret of that name wins |
 | `secret approval NAME none\|admins\|not-author` | Only for jobs that an administrator [approved](secrets.md#only-for-jobs-that-somebody-approved). Less than now only works in the interface |
-| `secret revoke-version NAME VERSION`, `secret delete NAME --if-version N` | |
+| `secret revoke-version NAME VERSION` | Destroys one old value. Deleting the whole secret is for [people in the web interface](secrets.md#change-or-delete-one) |
 
 `--repo REPO` makes it a secret of that repository instead of the organization.
 

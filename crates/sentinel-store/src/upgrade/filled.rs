@@ -18,10 +18,12 @@ use super::open_with;
 use crate::{
     Durability, Error, Store,
     auth::{self, NamespaceKind, provisioning},
+    cleanup::Kind,
     dispatch::{self, Capacity},
     intake::{self, NewDelivery},
     registration::Authority,
     runs, schema,
+    shorter::{self, Level},
     sources::{self, Update},
     tenancy,
     workers::{self, Presentation},
@@ -140,6 +142,8 @@ fn fill(store: &Store, dir: &std::path::Path) {
             };
             dispatch::report_capacity(tx, worker, capacity)?;
             dispatch::place(tx, worker, pool, dispatch::DEFAULT_LEASE_MS, NOW)?.unwrap();
+            let level = Level::Repo(tenant, repo);
+            shorter::wait(tx, &local, level, Kind::Logs, Some(86_400_000), NOW)?;
             Ok(())
         })
         .unwrap();
@@ -244,6 +248,7 @@ fn an_upgrade_keeps_every_row_even_of_a_table_it_rebuilds() {
         "jobs",
         "attempts",
         "approvals",
+        "retention_changes",
     ] {
         let filled = before
             .iter()

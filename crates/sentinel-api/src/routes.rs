@@ -48,8 +48,10 @@ mod launch;
 mod login;
 mod logs;
 mod overview;
+pub(crate) mod proof;
 mod run;
 mod setup;
+mod shorter;
 mod start;
 mod summaries;
 mod uploads;
@@ -459,6 +461,9 @@ pub(crate) fn route(
         return reply;
     }
     if let Some(reply) = cleanup::route(state, request, method, &parts, query) {
+        return reply;
+    }
+    if let Some(reply) = shorter::route(state, request, method, &parts, query) {
         return reply;
     }
     if let Some(reply) = admin::route(state, request, method, &parts, query) {
