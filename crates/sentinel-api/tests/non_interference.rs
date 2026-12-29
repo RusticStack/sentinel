@@ -1193,6 +1193,14 @@ impl Pair {
         // What is still being worked out settles; what A changes stays.
         for _ in 0..if what.contains(" GET ") { 8 } else { 1 } {
             (alone, beside) = (look(&self.alone), look(&self.beside));
+            // Then both are asked again when both have a place. One that A keeps used up refuses beside A each time.
+            for _ in 0..3 {
+                if !limited_in_one(what, &alone, &beside) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1_100));
+                (alone, beside) = (look(&self.alone), look(&self.beside));
+            }
             if alone == beside {
                 return;
             }
@@ -1207,7 +1215,7 @@ impl Pair {
             around(&alone, &beside),
             around(&beside, &alone)
         );
-        eprintln!("{difference}");
+        eprintln!("{what}\n    B alone, whole:  {alone}\n    beside A, whole: {beside}");
         self.differences.push(difference);
     }
 
@@ -1228,6 +1236,12 @@ impl Pair {
             world.plain(&answer)
         });
     }
+}
+
+/// Whether the limit for setup, one for everybody, refused in one of two worlds and not in the other. It gives a place back
+/// each second, which can come between the two questions.
+fn limited_in_one(what: &str, alone: &str, beside: &str) -> bool {
+    what.contains("/setup") && alone.starts_with("429 ") != beside.starts_with("429 ")
 }
 
 /// The part of a text that is not in the other, with a little before it.
