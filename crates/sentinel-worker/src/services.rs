@@ -61,9 +61,10 @@ pub struct Setting {
 
 #[derive(Default)]
 struct State {
-    /// The pod runs and is held to its limits.
+    /// The pod runs, so a container can join it.
     pod: bool,
     pulling: usize,
+    /// What the job waits for: every service, and that the pod is held to its limits.
     starting: usize,
     failed: Option<String>,
 }
@@ -113,7 +114,7 @@ impl Services {
             setting,
             state: Mutex::new(State {
                 pulling: wanted.len(),
-                starting: wanted.len(),
+                starting: wanted.len() + 1,
                 ..State::default()
             }),
             changed: Condvar::new(),
@@ -129,7 +130,7 @@ impl Services {
             .threads
             .push(shared.spawn("services".into(), |shared| {
                 shared.start_pod()?;
-                shared.update(|state| state.pod = true);
+                shared.update(|state| state.starting -= 1);
                 Ok(())
             })?);
         for (index, service) in services.wanted.iter().cloned().enumerate() {
@@ -331,6 +332,7 @@ impl Shared {
             },
             "podman pod start",
         )?;
+        self.update(|state| state.pod = true);
         let (_, infra) =
             podman::inspect_named(&podman::infra_name(setting.attempt), &setting.store)?;
         let cgroup = infra.as_deref().and_then(|path| pod_cgroup(path, &id));
