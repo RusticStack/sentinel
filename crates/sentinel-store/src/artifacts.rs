@@ -586,6 +586,18 @@ pub fn for_run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Vec<Ro
     rows.map(|row| decode(row?)).collect()
 }
 
+const STEP_SUMMARIES: &str =
+    "SELECT a.id, a.origin_code, a.run_id, a.job_id, j.name, a.attempt_id, a.uploader_id,
+                NULL, a.name, a.state_code,
+                a.manifest_version, a.entries, a.bytes, a.class, a.charged_bytes,
+                a.retain_until_ms, a.pinned_ms, a.created_ms, a.failure
+ FROM artifacts a
+ JOIN jobs j ON j.id = a.job_id AND j.leased_ms IS NOT NULL
+ JOIN attempts t ON t.id = a.attempt_id AND t.fence = j.fence
+ WHERE a.tenant_id = ?1 AND a.run_id = ?2 AND a.origin_code = 0 AND a.name = ?3
+   AND a.state_code = 0 AND (?4 IS NULL OR j.name = ?4)
+ ORDER BY j.created_seq";
+
 /// What the steps of a run's jobs wrote as summaries, in job order: of each job the attempt that ended it, as
 /// [`captured`] reads one artifact. `job` names a single job.
 pub fn step_summaries(
@@ -594,18 +606,7 @@ pub fn step_summaries(
     run: RunId,
     job: Option<&str>,
 ) -> Result<Vec<Row>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT a.id, a.origin_code, a.run_id, a.job_id, j.name, a.attempt_id, a.uploader_id,
-                NULL, a.name, a.state_code,
-                a.manifest_version, a.entries, a.bytes, a.class, a.charged_bytes,
-                a.retain_until_ms, a.pinned_ms, a.created_ms, a.failure
-         FROM artifacts a
-         JOIN jobs j ON j.id = a.job_id AND j.leased_ms IS NOT NULL
-         JOIN attempts t ON t.id = a.attempt_id AND t.fence = j.fence
-         WHERE a.tenant_id = ?1 AND a.run_id = ?2 AND a.origin_code = 0 AND a.name = ?3
-           AND a.state_code = 0 AND (?4 IS NULL OR j.name = ?4)
-         ORDER BY j.created_seq",
-    )?;
+    let mut stmt = conn.prepare_cached(STEP_SUMMARIES)?;
     let rows = stmt.query_map(
         params![
             tenant.as_bytes().as_slice(),
@@ -772,4 +773,26 @@ pub fn sweep_expired_counted(
             .execute(params![id.as_slice()])?;
     }
     Ok((paths, expired))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Durability, Store};
+
+    #[test]
+    fn the_summaries_of_a_run_are_found_by_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("db"), Durability::Normal).unwrap();
+        let plan: Vec<String> = store
+            .read(|conn| {
+                let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {STEP_SUMMARIES}"))?;
+                let nulls = vec![rusqlite::types::Value::Null; stmt.parameter_count()];
+                let rows = stmt.query_map(rusqlite::params_from_iter(nulls), |row| row.get(3))?;
+                Ok(rows.collect::<std::result::Result<_, _>>()?)
+            })
+            .unwrap();
+        assert!(plan.iter().all(|step| !step.contains("SCAN")), "{plan:?}");
+        assert!(plan[0].contains("artifacts_by_run"), "{plan:?}");
+    }
 }
