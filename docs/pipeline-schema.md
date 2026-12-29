@@ -155,7 +155,7 @@ test:
     - {id: test, run: cargo test}
 ```
 
-The job reaches each service by its name, on the port the server listens on, also without a network. Nothing has to be published. Services start while the job's checkout and image are prepared, and the first step waits until `ready` has succeeded in every one of them. `ready` is a command for the service's own shell; without it a service counts as ready once it has started. For PostgreSQL say `-h localhost`: while it sets itself up it answers on its socket only. For RabbitMQ say `test -s /var/lib/rabbitmq/.erlang.cookie && rabbitmq-diagnostics -q ping`: its tools would otherwise make that file before the server does, and the server could not read it.
+The job reaches each service by its name, on the port the server listens on, also without a network. Nothing has to be published. Services start while the job's checkout and image are prepared, and the first step waits until `ready` has succeeded in every one of them. `ready` is a command for the service's own shell; without it a service counts as ready once it has started. `timeout` is how long `ready` may fail, counted from its first try, and never more than the job's own. For PostgreSQL say `-h localhost`: while it sets itself up it answers on its socket only. For RabbitMQ say `test -s /var/lib/rabbitmq/.erlang.cookie && rabbitmq-diagnostics -q ping`: its tools would otherwise make that file before the server does, and the server could not read it.
 
 - **Limits.** The job and its services share the job's `resources`.
 - **Data.** What a service writes counts against the job's `disk` and is gone when the job ends. The volumes its image declares are kept in memory and count against `memory`.
@@ -446,7 +446,7 @@ The job holds its locks from the moment it goes to a worker until its attempt en
 
 A job that Sentinel lost, because a worker died, its disk was full or a registry did not answer, runs again by itself at most twice, if that is safe:
 
-- If its worker reports that preparation failed, no step has run. It always runs again. That includes an image pull whose registry sends nothing for 60 seconds, and one that takes longer than 15 minutes.
+- If its worker reports that preparation failed, no step has run. It always runs again. That includes a service the machine could not start, an image pull whose registry sends nothing for 60 seconds, and one that takes longer than 15 minutes.
 - If its worker is gone, because it was killed, restarted or cut off, nobody knows how far the steps came. The job runs again only with `repeatable: true`. Say so for a build or a test, not for a job that deploys, publishes or notifies: its steps could do that twice.
 
 It rests for 3 seconds before the first rerun and 12 before the second, and the worker that lost it last leaves it to others for 10 seconds more. A failed step, a timeout, a cancelled job and a job that is refused its secrets never run again by themselves, and neither does a job whose worker is still there and reports a fault after the first step began, because a step can bring that about. On GitHub the checks stay in progress in between, with the title "Running again". Each lost attempt keeps its log and is listed in `earlier` on the job ([API](api.md#a-run)).

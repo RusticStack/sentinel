@@ -113,7 +113,7 @@ pub fn recover(root: &Path, worker: WorkerId) -> Result<(Recovered, Vec<Leftover
         let mut names = podman::pods_in(worker, &store)?;
         names.extend(podman::names_in(worker, &store)?);
         for name in names {
-            match podman::remove_named(&name, &store) {
+            match podman::remove_named_within(&name, &store, podman::PATIENT_REMOVE_TIMEOUT) {
                 Ok(()) => done.containers_removed += 1,
                 Err(error) => stuck = Some(error),
             }
