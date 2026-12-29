@@ -81,13 +81,13 @@ function Row({ of, mixed, shown }: { of: RepositorySummary; mixed: boolean; show
     <li className="border-t [contain-intrinsic-height:auto_2.75rem] [content-visibility:auto] last:border-b hover:bg-muted">
       <Link href={repositoryHref(of.id)} title={about ? `${full}, ${about}` : full} className={cn(GRID, "grid-cols-[14px_minmax(0,1fr)_auto] gap-y-1.5 py-2.5 focus-visible:outline-offset-[-2px] @xl:h-11 @xl:py-0")}>
         {state ? <StateGlyph state={state} label={stateLabel(state)} /> : <span className="mx-auto size-1 rounded-full bg-trace-dim" />}
-        {/* A branch that does not fit beside the name goes to a second line, which nobody sees: a letter of it says nothing. What stands instead of one begins with words. */}
-        <span className={cn("flex h-5 min-w-0 items-baseline gap-x-1.5 overflow-hidden leading-5", !instead && "flex-wrap")}>
-          <span className={cn("truncate font-medium", instead ? "max-w-3/5 shrink-0" : "max-w-full")}>
+        {/* A branch that does not fit beside the name goes to a second line, which nobody sees: a letter of it says nothing. What stands instead of one has a line of its own. */}
+        <span className={cn("flex min-w-0 leading-5", instead ? "flex-col" : "h-5 flex-wrap items-baseline gap-x-1.5 overflow-hidden")}>
+          <span className="max-w-full truncate font-medium">
             {mixed ? <span className="font-normal text-muted-foreground">{repository.tenant}/</span> : null}
             {repository.name}
           </span>
-          {about ? <span className="max-w-full truncate text-xs text-faint">{about}</span> : null}
+          {about ? <span className={cn("max-w-full text-xs text-faint", instead ? "line-clamp-3 leading-4 wrap-anywhere @xl:line-clamp-1" : "truncate")}>{about}</span> : null}
         </span>
         {results.length ? <Stems results={results} className="@max-xl:order-last @max-xl:col-span-3" /> : <span className="text-xs text-faint @max-xl:order-last @max-xl:col-span-3 @max-xl:pl-6.5">No finished run yet</span>}
         <span className="text-right text-xs text-faint @max-4xl:hidden">{passed === null ? null : percent(passed)}</span>
