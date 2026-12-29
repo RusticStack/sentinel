@@ -3428,10 +3428,7 @@ mod bookkeeping_tests {
             thread::park_timeout(executor.watchdog_rest());
         }
         let notices = notices.lock().unwrap();
-        let failed = notices
-            .iter()
-            .filter(|n| n.contains("WipeFailed"))
-            .count();
+        let failed = notices.iter().filter(|n| n.contains("WipeFailed")).count();
         assert!((2..=4).contains(&failed), "{failed}: {:?}", notices.first());
     }
 
