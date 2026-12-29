@@ -138,7 +138,9 @@ impl Conclusion {
             // The repository's own pipeline says that nothing has to run.
             "no_trigger" => Conclusion::Neutral,
             // Nothing is wrong with the change, but nothing tested it: it must not satisfy a required check.
-            "fork_pr" | "merge_unavailable" | "pull_request_dropped" => Conclusion::ActionRequired,
+            "fork_pr" | "merge_unavailable" | "merge_unanswered" | "pull_request_dropped" => {
+                Conclusion::ActionRequired
+            }
             _ => Conclusion::Failure,
         })
     }
@@ -1107,6 +1109,10 @@ fn delivery_content(
         "merge_unavailable" => (
             "Not tested",
             "GitHub made no merge of this pull request that could be tested; resolve the conflict with the base branch and push",
+        ),
+        "merge_unanswered" => (
+            "Not tested",
+            "GitHub did not say in time whether this pull request can be merged, so there was no merge to test; re-run this check, or push",
         ),
         "pull_request_dropped" => (
             "Not tested",

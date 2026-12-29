@@ -9,7 +9,7 @@ const AddPeopleDialog = later(load);
 const GiveRepositories = later(() => import("./give-repositories"));
 
 /** Leads to the question who and as what. */
-export function AddPeople({ slug, invites }: { slug: string; invites: boolean }) {
+export function AddPeople({ slug }: { slug: string }) {
   const [open, setOpen] = useState(false);
   const [added, setAdded] = useState<{ user: string; role: Role } | null>(null);
   return (
@@ -17,7 +17,7 @@ export function AddPeople({ slug, invites }: { slug: string; invites: boolean })
       <Button variant="primary" size="sm" aria-haspopup="dialog" onPointerEnter={load} onFocus={load} onClick={() => setOpen(true)}>
         Add people
       </Button>
-      {open ? <AddPeopleDialog slug={slug} invites={invites} onClose={() => setOpen(false)} onAdded={(user, role) => (setOpen(false), setAdded({ user, role }))} /> : null}
+      {open ? <AddPeopleDialog slug={slug} onClose={() => setOpen(false)} onAdded={(user, role) => (setOpen(false), setAdded({ user, role }))} /> : null}
       {added ? <GiveRepositories slug={slug} {...added} name="the new member" onClose={() => setAdded(null)} /> : null}
     </>
   );

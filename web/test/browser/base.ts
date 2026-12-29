@@ -8,8 +8,8 @@ export interface Fake {
   (what: string, body?: object): Promise<any>;
 }
 
-/** Keys do something once the page's script runs, which is after the page is drawn. */
-export const listening = (page: Page) => page.waitForFunction(() => Object.keys(document.querySelector('[aria-keyshortcuts="["]') ?? {}).some((key) => key.startsWith("__react")));
+/** Keys do something once the page's script runs, which is after the page is drawn. A key of a part that is streamed waits for that `part`. */
+export const listening = (page: Page, part = '[aria-keyshortcuts="["]') => page.waitForFunction((part) => Object.keys(document.querySelector(part) ?? {}).some((key) => key.startsWith("__react")), part);
 
 interface Fixtures {
   fake: Fake;

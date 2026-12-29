@@ -9,7 +9,7 @@ use crate::{
     approvals::{self, Standing},
     codec::{decode_failure, decode_state},
     dispatch::LogState,
-    on_github,
+    failures, on_github,
     provenance::RunActor,
     runs::SkipReason,
     sources::WebPage,
@@ -31,8 +31,7 @@ pub struct Earlier {
     pub finished: UnixMillis,
     /// Who ran the job again to get it; `None` for the first, and for one that a fault brought about.
     pub started_by: Option<RunActor>,
-    /// Why it ended, as JSON (see [`crate::failures`]). Of the newest one alone, and only while the job runs again by
-    /// itself because of it.
+    /// Why it ended, as JSON (see [`crate::failures`]), where a fault ended it and no step.
     pub failure: Option<String>,
 }
 
@@ -168,9 +167,6 @@ fn person((user, display_name): Named) -> Result<Option<RunActor>> {
     })
     .transpose()
 }
-
-const FAULT_SQL: &str = "SELECT body FROM attempt_failures
-    WHERE run_id = ?1 AND attempt_id = ?2 AND tenant_id = ?3";
 
 /// The attempts of a job before the one a worker holds or that ended it, and who asked for the one after them.
 fn earlier_attempts(
@@ -367,17 +363,12 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
             (Vec::new(), 1, None)
         };
         let id = JobId::from_bytes(id).map_err(|_| Error::Corrupt("job_id"))?;
-        if !matches!(state, JobState::Terminal(_))
-            && started_by.is_none()
-            && let Some(last) = earlier.first_mut()
-        {
-            last.failure = conn
-                .prepare_cached(FAULT_SQL)?
-                .query_row(
-                    params![run.as_bytes(), last.attempt.as_bytes(), tenant.as_bytes()],
-                    |r| r.get(0),
-                )
-                .optional()?;
+        // What a step did is in the log. A fault of the machine is nowhere else.
+        let faults = earlier
+            .iter_mut()
+            .filter(|each| each.state == JobState::Terminal(Outcome::InfraFailed));
+        for each in faults {
+            each.failure = failures::of_attempt(conn, tenant, run, each.attempt)?;
         }
         jobs.push(JobStatus {
             id,
@@ -556,7 +547,7 @@ mod tests {
     fn the_failures_of_a_run_are_found_by_their_key() {
         let mut conn = Connection::open_in_memory().unwrap();
         crate::migrate(&mut conn).unwrap();
-        for sql in [FAULT_SQL, VERSION_JOBS_SQL] {
+        for sql in [failures::OF_ATTEMPT_SQL, VERSION_JOBS_SQL] {
             let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             let unset = vec![rusqlite::types::Null; stmt.parameter_count()];
             let plan: Vec<String> = stmt

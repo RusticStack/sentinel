@@ -4,7 +4,7 @@
  */
 import type { Link, LogChunk } from "../../api/live.ts";
 import type { Fault, Loaded } from "../../api/loaded.ts";
-import type { AttemptId, LogFrame, LogPage } from "../../api/types.ts";
+import type { AttemptId, LogFrame, LogGone, LogPage } from "../../api/types.ts";
 import type { LogTimes } from "../../components/shell/cookies.ts";
 import { plain, settled } from "./ansi.ts";
 import { type Anchor, HEAD, HIDDEN, leadOf, LogDocument, type LogStep, ROW, SPARE, type Section } from "./document.ts";
@@ -111,7 +111,7 @@ export class LogStore {
   /** When the connection was lost. */
   lostAt: number | null = null;
   refused: Fault | null = null;
-  expiredAt: number | null = null;
+  gone: LogGone | null = null;
   gaps: [number, number][] = [];
   selection: Selection | null = null;
   /** The line of the search's current match. */
@@ -558,6 +558,10 @@ export class LogStore {
 
   /* Reading */
 
+  #deleted({ expired_ms, deleted_by }: Partial<LogGone>) {
+    if (expired_ms !== undefined) this.gone = { expired_ms, deleted_by };
+  }
+
   async #read(query: string): Promise<LogPage | null> {
     const { signal } = this.#life;
     let result: Loaded<LogPage>;
@@ -569,7 +573,7 @@ export class LogStore {
     }
     if (signal.aborted) return null;
     if (result.ok) {
-      if (result.value.expired_ms !== undefined) this.expiredAt = result.value.expired_ms;
+      this.#deleted(result.value);
       this.gaps = result.value.gaps;
       return result.value;
     }
@@ -632,7 +636,7 @@ export class LogStore {
   #pump() {
     if (!this.#started || this.#life.signal.aborted) return;
     this.#wanted?.();
-    if (this.#busy || this.refused || this.expiredAt !== null) return;
+    if (this.#busy || this.refused || this.gone) return;
     const from = this.top;
     const to = this.top + this.viewport;
     for (const section of this.doc.sections) {
@@ -839,7 +843,7 @@ export class LogStore {
         this.points = addPoint(this.points, [last.seq, lines, (this.points.at(-1)?.[2] ?? 0) + frames.reduce((sum, { text }) => sum + text.length, 0), Date.now(), last.step]);
       }
       if (!chunk.complete) return;
-      if (chunk.expired_ms !== undefined) this.expiredAt = chunk.expired_ms;
+      this.#deleted(chunk);
       this.complete = true;
       const end = this.doc.sections.findLast((section) => section.tail);
       end?.window?.finish(this.gaps);

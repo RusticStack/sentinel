@@ -891,6 +891,8 @@ struct InstallationBody {
     installation_id: u64,
     state: String,
     setup_action: String,
+    /// The account, named by somebody who was told that it is not the expected one and wants it all the same.
+    account: Option<String>,
 }
 
 fn forbidden(message: &'static str, reason: &'static str) -> ApiError {
@@ -901,6 +903,8 @@ fn forbidden(message: &'static str, reason: &'static str) -> ApiError {
 /// itself reads it, and bound only for a person GitHub shows to be that account, or an owner of that organization (a
 /// platform administrator excepted). The account that owns an organization's own App needs no such proof: who registered
 /// the App there controls the account.
+///
+/// An account that is not the expected one is bound only when the request names it.
 fn install(state: &State, request: &mut Request) -> Route {
     let (who, session) = session_identity(state, request)?;
     let body: InstallationBody = parse(&body_limit(request, MAX_BODY_BYTES)?)?;
@@ -931,6 +935,26 @@ fn install(state: &State, request: &mut Request) -> Route {
         .ok_or_else(not_configured)?;
     let now = UnixMillis::now();
     let platform = is_platform(state, &who)?;
+    let named = |installed: &sentinel_github::app::Installation| {
+        body.account
+            .as_deref()
+            .is_some_and(|account| account.eq_ignore_ascii_case(&installed.login))
+    };
+    let expected = |installed: &sentinel_github::app::Installation| {
+        state
+            .store
+            .read(|c| {
+                stored::is_expected(
+                    c,
+                    &facts,
+                    tenant,
+                    installed.id,
+                    installed.account_id,
+                    &installed.login,
+                )
+            })
+            .map_err(store_error)
+    };
     let installed = {
         let _slot = crate::repositories::lookup(state, tenant)?;
         let _away = request.away();
@@ -948,13 +972,68 @@ fn install(state: &State, request: &mut Request) -> Route {
                 ));
             }
         };
-        let owns_the_app = facts.tenant == Some(tenant) && installed.account_id == facts.owner_id;
+        let own = facts.tenant == Some(tenant);
+        // Of its own App an organization may know every installation, and the way to the right account needs no proof.
+        // Where a shared App is installed is told only to who controls the account.
+        let meant = named(&installed) || expected(&installed)?;
+        if own && !meant {
+            return Err(another_account(
+                state, &who, session, tenant, &facts, &installed,
+            )?);
+        }
+        let owns_the_app = own && installed.account_id == facts.owner_id;
         if !platform && !owns_the_app {
             prove_account(state, &app, tenant, &installed, who.user, now)?;
+        }
+        if !meant {
+            return Err(another_account(
+                state, &who, session, tenant, &facts, &installed,
+            )?);
         }
         installed
     };
     bind(state, &who, facts.id, tenant, installed, now)
+}
+
+/// Nothing was bound. The new state is good for either way on: the installation on another account, or this one by name.
+fn another_account(
+    state: &State,
+    who: &Identity,
+    session: SessionId,
+    tenant: TenantId,
+    facts: &Facts,
+    installed: &sentinel_github::app::Installation,
+) -> Result<ApiError, ApiError> {
+    let (app, user, now) = (facts.id, who.user, UnixMillis::now());
+    let (secret, slug) = state
+        .store
+        .writer()
+        .write(move |tx| {
+            let (secret, _) =
+                stored::mint(tx, Purpose::Install, app, user, session, Some(tenant), now)?;
+            Ok((
+                secret,
+                sentinel_store::registration::tenant_slug(tx, tenant)?,
+            ))
+        })
+        .map_err(store_error)?;
+    let text = state_text(&secret);
+    let own = facts.tenant.is_some();
+    let url = if own {
+        manifest::install_url_on(&facts.web_url, &facts.slug, facts.owner_id, &text)
+    } else {
+        manifest::install_url(&facts.web_url, &facts.slug, Some(&text))
+    };
+    Ok(err(
+        ErrorCode::Conflict,
+        "the App was installed on another account than expected; nothing is connected",
+    )
+    .with_detail("reason", "another_account")
+    .with_detail("tenant", slug)
+    .with_detail("account", installed.login.as_str())
+    .with_detail("owner", own.then(|| facts.owner.clone()))
+    .with_detail("install_url", url)
+    .with_detail("state", text))
 }
 
 /// Binds an installation GitHub has just described, of an account that was proved to be the person's.

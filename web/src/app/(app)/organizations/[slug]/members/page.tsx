@@ -22,7 +22,7 @@ export default async function MembersPage({ params, searchParams }: PageProps<"/
       section="members"
       title="Members"
       facts={admin ? () => MemberFacts({ slug }) : null}
-      actions={own ? <AddPeople slug={slug} invites={found.ok && !found.value.github_installation} /> : null}
+      actions={own ? <AddPeople slug={slug} /> : null}
       skeleton={<TableSkeleton label="Reading the members" rows={8} columns={3} />}
     >
       {async () => (

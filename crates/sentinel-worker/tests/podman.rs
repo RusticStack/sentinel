@@ -230,12 +230,9 @@ fn recovery_removes_the_job_and_the_runner_container_of_a_dead_worker() {
     )
     .unwrap();
     let id = podman::image_id(&podman::Store::Shared, IMAGE).expect("the image is held");
-    assert!(
-        podman::list_images(&podman::Store::Shared)
-            .unwrap()
-            .iter()
-            .any(|image| image.id == id)
-    );
+    let shared = podman::Store::Shared;
+    let stored = podman::stored(&shared, &podman::graph_of(&shared).unwrap()).unwrap();
+    assert!(stored.images.iter().any(|image| image.id == id));
 
     let (worker, attempt) = (WorkerId::new(), AttemptId::new());
     let ws = Workspace::create(temp.path(), attempt).unwrap();
@@ -570,7 +567,7 @@ fn the_agent_is_no_step_and_outlives_a_full_process_table() {
 
 #[test]
 #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
-fn an_image_a_container_holds_is_never_reclaimed() {
+fn an_image_a_container_holds_stays_and_a_layer_of_two_counts_once() {
     require_podman();
     let temp = tempfile::tempdir().unwrap();
     let store = podman::Store::private(
@@ -599,31 +596,52 @@ fn an_image_a_container_holds_is_never_reclaimed() {
         &std::sync::atomic::AtomicBool::new(false),
     )
     .unwrap();
-    let listed = podman::list_images(&store).unwrap();
-    assert_eq!(listed.len(), 1, "{listed:?}");
-    let image = listed[0].clone();
-    assert_eq!(format!("docker.io/library/busybox@{}", image.digest), IMAGE);
-    assert!(image.bytes > 0);
+    let look = || podman::stored(&store, graph).unwrap();
+    let alone = look();
+    assert_eq!(alone.images.len(), 1, "{alone:?}");
+    let image = alone.images[0].clone();
+    assert_eq!(
+        format!("docker.io/library/busybox@{}", image.digests[0]),
+        IMAGE
+    );
+    assert!(alone.bytes() > 1 << 20, "{alone:?}");
     assert_eq!(image.containers, 0);
+    let age = image.arrived.elapsed().unwrap_or_default();
+    assert!(age < Duration::from_secs(600), "it came just now: {age:?}");
 
     assert!(
         in_store(&[
-            "create",
+            "run",
             "--name",
             "r01-holder",
+            "--network=none",
             &store.image(IMAGE),
-            "true"
+            "dd",
+            "if=/dev/zero",
+            "of=/more",
+            "bs=1M",
+            "count=3"
         ])
         .status
         .success()
     );
-    assert_eq!(podman::list_images(&store).unwrap()[0].containers, 1);
+    assert_eq!(look().images[0].containers, 1);
     assert!(!podman::remove_image(&store, &image.id), "in use: kept");
-    assert_eq!(podman::list_images(&store).unwrap().len(), 1);
+    assert_eq!(look().images.len(), 1);
+
+    let committed = in_store(&["commit", "r01-holder", "localhost/r01-more"]);
+    assert!(committed.status.success(), "{committed:?}");
+    let both = look();
+    assert_eq!(both.images.len(), 2);
+    let more = both.bytes() - alone.bytes();
+    assert!((3 << 20..4 << 20).contains(&more), "{alone:?} {both:?}");
 
     assert!(in_store(&["rm", "r01-holder"]).status.success());
+    let made = both.images.iter().find(|each| each.id != image.id).unwrap();
+    assert!(podman::remove_image(&store, &made.id));
+    assert_eq!(look().bytes(), alone.bytes());
     assert!(podman::remove_image(&store, &image.id));
-    assert!(podman::list_images(&store).unwrap().is_empty());
+    assert_eq!(look(), podman::Stored::default());
     for dir in [graph, run] {
         let _ = sentinel_worker::podman::command()
             .args(["unshare", "rm", "-rf"])
@@ -741,7 +759,7 @@ fn an_image_that_was_new_at_a_power_cut_is_pulled_again_with_the_layers_it_share
         cmd
     };
     let worker = WorkerId::new();
-    let images = || podman::list_images(&store).unwrap().len();
+    let images = || podman::stored(&store, graph).unwrap().images.len();
     // Empties what the image runs, and lets its pull be one of the boot before.
     let power_cut = || {
         let mut emptied = 0;
@@ -843,7 +861,7 @@ fn what_a_worker_from_before_left_in_the_database_on_the_disk_is_removed_and_the
     said(as_before().args(["rm", &owners]));
     sentinel_worker::recovery::recover(temp.path(), worker).unwrap();
     assert!(!graph.join("db.sql").exists());
-    assert_eq!(podman::list_images(&store).unwrap().len(), 1);
+    assert_eq!(podman::stored(&store, graph).unwrap().images.len(), 1);
 }
 
 #[test]

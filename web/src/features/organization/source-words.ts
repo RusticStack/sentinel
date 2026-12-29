@@ -94,6 +94,7 @@ const REASONS: Record<string, string> = {
   pusher_unknown: "Nobody says who made or deleted this, and its jobs could push",
   pr_action: "Nothing to build in this change of the pull request",
   merge_unavailable: "Not tested: the pull request has conflicts. Resolve them and push",
+  merge_unanswered: "Not tested: GitHub did not say in time whether the pull request can be merged. Re-run its check on GitHub, or push",
   duplicate: "This commit has a run already",
   superseded: "A newer push came first",
   unsupported_event: "Sentinel does not use this event",

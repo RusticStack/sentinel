@@ -2,7 +2,7 @@
 import type { LogStep } from "../features/logs/document.ts";
 import type { Given, Spot } from "../features/logs/store.ts";
 import type { Loaded } from "./loaded.ts";
-import type { Approvals, Artifacts, AttemptCaches, AttemptId, AttemptSteps, JobId, LogOutline, Pipeline, RepositoriesSummary, RunHistogram, RunId, RunPage, RunSnapshot, Summaries } from "./types.ts";
+import type { Approvals, Artifacts, AttemptCaches, AttemptId, AttemptSteps, JobId, LogGone, LogOutline, Pipeline, RepositoriesSummary, RunHistogram, RunId, RunPage, RunSnapshot, Summaries } from "./types.ts";
 import type { FlakyTests, Queue, Workers } from "./work.ts";
 
 interface OfAttempt<T> {
@@ -31,8 +31,8 @@ export interface Opened {
   steps: LogStep[];
   points: LogOutline["points"];
   complete: boolean;
-  /** When retention removed the log. */
-  expired: number | null;
+  /** The log was deleted. */
+  expired: LogGone | null;
   /** The services that had ended by themselves before the last step was over. */
   services_ended: string[];
   /** How `finalize` went wrong; empty when it did not. */

@@ -4,7 +4,7 @@ import { explain, get, post } from "@/api/browser";
 import type { Loaded } from "@/api/loaded";
 import type { Security } from "@/api/types";
 import { Load } from "@/components/page/load";
-import { Button, buttonVariants } from "@/components/ui/button";
+import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -12,6 +12,7 @@ import { tooMany } from "@/lib/format";
 import { BusyButton } from "./busy-button";
 import { Field } from "./field";
 import { FormProblem } from "./form-problem";
+import { NeedsApp } from "./needs-app";
 import { ForAccount } from "./password";
 import { useForm } from "./use-form";
 
@@ -31,21 +32,7 @@ export default function StepUpDialog({ onDone }: { onDone: (confirmed: boolean) 
               mfa.enrolled || password ? (
                 <Proof initial={mfa.enrolled ? "totp" : "password"} onDone={onDone} />
               ) : (
-                <>
-                  <DialogHeader>
-                    <DialogTitle>Confirm that it is you</DialogTitle>
-                    <DialogDescription>
-                      This change needs an authenticator app. Your account signs in with GitHub and has no password to ask for instead. Set the app up on
-                      your account page, then do this again.
-                    </DialogDescription>
-                  </DialogHeader>
-                  <DialogFooter>
-                    <Button onClick={() => onDone(false)}>Not now</Button>
-                    <a href="/account#second-factor" className={buttonVariants({ variant: "primary" })}>
-                      Set up the app
-                    </a>
-                  </DialogFooter>
-                </>
+                <NeedsApp onClose={() => onDone(false)} />
               )
             }
           </Load>

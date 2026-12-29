@@ -7,6 +7,7 @@ import { Link } from "@/components/ui/link";
 import { tooMany } from "@/lib/format";
 import { INSTALL_REFUSAL } from "@/lib/github-app";
 import { addRepositoriesHref } from "@/lib/places";
+import { AnotherAccount, type Elsewhere } from "./another-account";
 import { Arrival, type Outcome } from "./arrival";
 import { cameFrom } from "./way-back";
 
@@ -34,6 +35,14 @@ async function bind({ installation_id, setup_action, state }: Record<string, str
     return { at: 2, title: `${account} is connected`, lead: `Its repositories can now be added to ${tenant}. You choose which.`, to: addRepositoriesHref(tenant), next: on("Choose repositories", addRepositoriesHref(tenant)) };
   }
   const { error } = result;
+  if (error.details?.reason === "another_account") {
+    const of = error.details as unknown as Elsewhere;
+    return {
+      title: `This is installed on ${of.account}`,
+      lead: of.owner ? `The App belongs to ${of.owner}. Nothing is connected to ${of.tenant} yet.` : `You set up ${of.tenant}, and the account has another name. Nothing is connected yet.`,
+      next: <AnotherAccount installation={Number(installation_id)} of={of} />,
+    };
+  }
   if (error.details?.reason === "link_github") {
     return {
       title: "Link your GitHub account first",

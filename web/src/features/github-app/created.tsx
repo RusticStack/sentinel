@@ -26,7 +26,7 @@ async function create({ code, state }: Record<string, string>): Promise<Outcome>
     return {
       at: 1,
       title: `${app.name} is ready`,
-      lead: "The controller keeps its keys and uses it from now on. Next, install it on the GitHub organization whose repositories Sentinel should build.",
+      lead: `The controller keeps its keys and uses it from now on. Next, install it on ${app.shared ? "the GitHub organization whose repositories Sentinel should build" : `${app.owner}. If GitHub asks for an account, choose that one`}.`,
       next:
         !app.shared && install_url && isGithubUrl(install_url) ? (
           <a href={install_url} className={buttonVariants({ variant: "primary", size: "lg" })}>

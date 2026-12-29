@@ -85,6 +85,8 @@ const QUIET_TABLES: &[&str] = &[
     "storage_policies",
     "storage_notices",
     "storage_class_snapshots",
+    "storage_cleanups",
+    "storage_free",
     "mail_settings",
     "mail_outbox",
 ];
@@ -314,6 +316,7 @@ const QUIET_COLUMNS: &[(&str, &[&str])] = &[
             "log_bytes",
             "log_expires_ms",
             "log_expired_ms",
+            "log_cleanup",
             "failure_class",
         ],
     ),

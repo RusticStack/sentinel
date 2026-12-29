@@ -32,10 +32,12 @@ The first App made this way is on github.com. For GitHub Enterprise Server, make
 
 ## The flow
 
-1. **Create.** Name the GitHub organization that will own the App and confirm on GitHub's page. The App is private: it can be installed only on the account that owns it. Choose *public* if the organization's repositories are spread over several GitHub accounts. A personal namespace can use a personal GitHub account; for an organization a private App of a personal account would be of no use.
+1. **Create.** Name the GitHub organization that will own the App and confirm on GitHub's page. The App is private: it can be installed only on the account that owns it. Only if the organization's repositories are spread over several GitHub accounts, open *Repositories in more than one GitHub account* and make it public. A personal namespace can use a personal GitHub account; for an organization a private App of a personal account would be of no use.
 2. GitHub sends you back. The controller fetches the App's key and secrets, seals them and puts the App in force. No restart is needed.
 3. **Install.** An administrator of the organization in Sentinel follows the installation link and picks the repositories on GitHub.
-4. GitHub sends the browser back, and Sentinel binds the installation to that organization.
+4. GitHub sends the browser back, and Sentinel binds the installation to that organization, if it is on the account that was to be expected.
+
+GitHub's page for a public App offers every account you have there, your personal one too, and whatever is connected can be opened to the organization's members. So an installation on another account than the owner of the organization's own App connects nothing: the page says where the App landed, leads to the owner's account, and connects the other one only when you choose it by name. With a shared App it asks when the account and the organization have different names. An installation that nobody wanted is removed on GitHub, in the settings of that account.
 
 Each trip to GitHub must be finished within 10 minutes, in the session that started it, and works once.
 
@@ -71,7 +73,7 @@ The App can be created anyway. Checks, source access and sign-in work, because t
 |---|---|---|
 | `checks` | write | Publishing checks |
 | `contents` | read | Reading pipelines and source code |
-| `pull_requests` | read | Pull request events |
+| `pull_requests` | read | Pull request events, and asking GitHub for the merge that is tested |
 | `metadata` | read | Required by GitHub |
 | `members` (organization) | read | Members of [GitHub-backed organizations](accounts.md#take-the-members-from-github), and the proof when an installation is bound |
 | `actions` | read | Runner mode: which jobs wait |
@@ -146,6 +148,7 @@ sudo sentinel admin github remove --app gha_...
 | `404` after returning from GitHub | The attempt is older than 10 minutes, was used, or belongs to another session: start again |
 | `502 upstream_failed` while creating | GitHub may have made the App already. Delete it in its settings on GitHub, then start again |
 | `409`, reason `configured` | Someone else was faster. Delete the second App on GitHub |
+| `409`, reason `another_account` | The App landed on another account than its owner's. Nothing is connected; follow the page to the right one |
 | `409`, reason `not_connectable` | The account cannot be connected here. The audit log of the platform says why |
 | `403`, reason `link_github` | Link your GitHub account to your Sentinel account first |
 | The tab was closed on GitHub, or an owner there had to approve the request | Open *GitHub* or *Add repositories* of the organization. An App of its own that is installed meanwhile is shown there, with a button that connects it. For a shared App, follow the installation link again |
@@ -167,6 +170,6 @@ Paths are under `/api/v1`. All need a browser session, not an API credential; a 
 | `POST /github/app/conversion` | `{code, state}` | `{app, install_url}`. The state says whose App it is |
 | `POST /tenants/{slug}/github/installation-url` | `{}` or `{reason}` | `{install_url, expires_ms}` |
 | `GET\|POST /tenants/{slug}/github/app/installation` | optional `{reason}` | The organization's own App on the account that owns it. `GET`: `{account}`, `null` while it is not installed. `POST` binds it: `{tenant, account}`, or `409` with `not_installed` |
-| `POST /github/app/installation` | `{installation_id, state, setup_action}` | `{tenant, account}`; `403` with `foreign_installation`, `cross_account`, `not_org_owner`, `link_github` or `tenant_mismatch`; `409` with `not_connectable` or `not_configured` |
+| `POST /github/app/installation` | `{installation_id, state, setup_action}`, optional `account` | `{tenant, account}`; `409` with `another_account`, the `account`, the App's `owner` and a new `state` and `install_url`: send the same again with that state and `account` to bind it all the same; `403` with `foreign_installation`, `cross_account`, `not_org_owner`, `link_github` or `tenant_mismatch`; `409` with `not_connectable` or `not_configured` |
 
 GitHub returns the browser to `/setup/github/created` and `/setup/github/installed` in the web interface, which call the conversion and the installation route.

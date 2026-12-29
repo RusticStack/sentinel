@@ -1058,3 +1058,47 @@ fn a_remote_report_over_more_tenants_than_a_batch_reaches_all_of_them_and_clears
     );
     assert_eq!(f.classes(f.a.id).remote_cache, 1);
 }
+
+#[test]
+fn organizations_are_listed_by_the_room_they_take_and_one_without_any_is_not() {
+    let f = fixture();
+    let (a, b) = (f.a.id, f.b.id);
+    f.store
+        .writer()
+        .write(move |tx| {
+            for (tenant, logs, remote, on_workers) in [(a, 10, 5, 9_000), (b, 0, 40, 0)] {
+                tx.execute(
+                    "INSERT INTO tenant_usage(tenant_id, log_bytes, remote_cache_bytes, worker_cache_bytes)
+                     VALUES(?1, ?2, ?3, ?4)
+                     ON CONFLICT(tenant_id) DO UPDATE SET log_bytes = ?2, remote_cache_bytes = ?3,
+                        worker_cache_bytes = ?4",
+                    params![tenant.as_bytes().as_slice(), logs, remote, on_workers],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    f.store
+        .read(|c| {
+            let (rows, all) = classes::by_tenant(c, 10)?;
+            let slugs: Vec<_> = rows.iter().map(|r| r.slug.as_str()).collect();
+            assert_eq!((slugs.as_slice(), all), (["other", "acme"].as_slice(), 2));
+            let (rows, all) = classes::by_tenant(c, 1)?;
+            assert_eq!((rows.len(), all), (1, 2), "the rest is counted");
+            assert_eq!(rows[0].classes.remote_cache, 40);
+            Ok(())
+        })
+        .unwrap();
+    f.store
+        .writer()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE tenant_usage SET log_bytes = 0, remote_cache_bytes = 0 WHERE tenant_id = ?1",
+                [a.as_bytes().as_slice()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (rows, all) = f.store.read(|c| classes::by_tenant(c, 10)).unwrap();
+    assert_eq!((rows[0].slug.as_str(), all), ("other", 1));
+}

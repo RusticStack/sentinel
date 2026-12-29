@@ -111,10 +111,10 @@ pub(crate) enum Subject {
         logs: bool,
     },
     Log(LogTail),
-    /// A log that retention has removed.
+    /// A log that was deleted.
     Expired {
         attempt: AttemptId,
-        at: UnixMillis,
+        gone: retention::Gone,
     },
     Lists(Lists),
 }
@@ -616,12 +616,8 @@ impl Streams {
         }
         let mut batch = Batch::behind(head, chunked);
         let last = match &open.subject {
-            Subject::Expired { attempt, at } => {
-                batch.event(
-                    "complete",
-                    None,
-                    &json!({ "attempt": attempt.to_string(), "gaps": [], "expired_ms": at.0 }),
-                );
+            Subject::Expired { attempt, gone } => {
+                batch.event("complete", None, &log_gone(*attempt, gone));
                 true
             }
             Subject::Log(log) if log.at.is_none() => {
@@ -678,6 +674,15 @@ impl Drop for Closed {
     }
 }
 
+fn log_gone(attempt: AttemptId, gone: &retention::Gone) -> Value {
+    json!({
+        "attempt": attempt.to_string(),
+        "gaps": [],
+        "expired_ms": gone.at.0,
+        "deleted_by": routes::cleanup::deleted_by(gone),
+    })
+}
+
 enum Verdict {
     Keep,
     /// The reader of lists stands, and may read this.
@@ -685,7 +690,7 @@ enum Verdict {
     Refuse(ApiError),
     /// The attempt is over and its log has no end yet.
     Overdue,
-    Expired(AttemptId, UnixMillis),
+    Expired(AttemptId, retention::Gone),
 }
 
 struct Server {
@@ -1083,13 +1088,9 @@ impl Server {
                         log.overdue = true;
                     }
                 }
-                Verdict::Expired(attempt, at) if stream.idle() => {
+                Verdict::Expired(attempt, gone) if stream.idle() => {
                     let mut batch = Batch::new(stream.chunked);
-                    batch.event(
-                        "complete",
-                        None,
-                        &json!({ "attempt": attempt.to_string(), "gaps": [], "expired_ms": at.0 }),
-                    );
+                    batch.event("complete", None, &log_gone(attempt, &gone));
                     stream.queue(batch.finish(true), true, now);
                 }
                 // Said once the client has taken what it was sent.
@@ -1258,8 +1259,8 @@ fn verdict(
         return Ok(Verdict::Keep);
     };
     let standing = retention::log_standing(conn, log.attempt)?;
-    if let Some(at) = standing.expired {
-        return Ok(Verdict::Expired(log.attempt, at));
+    if let Some(gone) = standing.expired {
+        return Ok(Verdict::Expired(log.attempt, gone));
     }
     let over = standing.released.is_some_and(|at| at.0 <= over);
     Ok(match (over, &log.at) {
