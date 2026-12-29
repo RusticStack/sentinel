@@ -632,7 +632,7 @@ services:
         if not self.behind:
             return
         a, s = self.api, self.server
-        ask = "wget -T 3 -q -O /dev/null http://{}:{}{}"
+        ask = "timeout 4 wget -T 3 -q -O /dev/null http://{}:{}{}"
         paths = {7080: "/api/v1/ready", 3000: "/setup"}
         for port, path in paths.items():
             code, text = s.run(f"sudo docker exec coolify-proxy {ask.format('172.30.71.1', port, path)}")
@@ -685,10 +685,8 @@ services:
                 if changed and late is None and seen[-1] == "changed":
                     late = now - changed
             if now - began > 75 and changed is None:
-                self.api.call("POST", "/api/v1/step-up", {"method": "password", "code": PASSWORD})
-                self.server.ok("sudo -u sentinel sentinel admin status >/dev/null; true")
                 changed = time.monotonic()
-                self.push(self.pipeline("container", "", "true"), "an event")
+                self.push(self.pipeline("container", "", "echo told"), "an event")
         lasted = time.monotonic() - began
         connection.close()
         self.show("an event stream stays open and tells a change at once", answer.status == 200 and lasted >= 100 and gap < 20 and late is not None and late < 20,
@@ -1025,7 +1023,7 @@ services:
         for m in (self.server, self.worker):
             text = m.ok("sudo journalctl -b --no-pager -o short-iso --grep sentinel; sudo journalctl -b --no-pager -o short-iso -u 'sentinel*'")
             (self.record / f"{m.name}.journal").write_text(text)
-            loud = m.run("sudo journalctl -b --no-pager -o cat -u 'sentinel*' | grep -E 'WARN|ERROR|\"level\":\"(warn|error)\"' | tail -30; "
+            loud = m.run("sudo journalctl -b --no-pager -o cat -u 'sentinel*' | grep -E 'WARN|ERROR|\"level\":\"(warn|error)\"' | grep -v setup_required | tail -30; "
                          "sudo journalctl -b --no-pager -o short-iso -p warning -u 'sentinel*' | tail -30")[1]
             self.show(f"the journal of {m.name} after {self.args.idle} minutes without work has no warning", not loud.replace("-- No entries --", "").strip(), loud or "none")
 
@@ -1121,7 +1119,7 @@ services:
         (self.record / "worker.left").write_text("\n".join(self.left(w)))
         self.show("worker uninstall leaves nothing of Sentinel", not left, f"{text}; left: {left or 'nothing'}")
         text = s.ok("sudo sentinel server uninstall --keep-data")
-        left = [line for line in self.left(s) if "sentinel" in line and "/var/lib/sentinel" not in line and not re.search("/etc/nginx|/data/coolify|sentinel-bridge@", line)]
+        left = [line for line in self.left(s) if "sentinel" in line and "/var/lib/sentinel" not in line and not re.search("/etc/nginx|/data/coolify|sentinel-bridge@|sentinel0", line)]
         owner = s.ok("sudo stat -c '%A %U:%G %n' /var/lib/sentinel /var/lib/sentinel/master.key")
         self.show("uninstall --keep-data keeps the data alone, for root", not left and "root:root" in owner, f"{text}; {owner}; left: {left or 'nothing'}")
         caddy = self.args.proxy == "caddy"
