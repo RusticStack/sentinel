@@ -2,7 +2,7 @@
 
 How to set up caches for common toolchains. The complete, working examples are in [`fixtures/recipes`](../fixtures/recipes); every one compiles as it stands.
 
-A job's root file system is read-only and nothing is kept between jobs, so a cache needs two things: a path under `cache`, and the variable that makes the tool write there.
+A container's root file system is read-only and nothing is kept between jobs, so a cache needs two things: a path under `cache`, and the variable that makes the tool write there.
 
 ```yaml
 env:
@@ -32,13 +32,60 @@ A `downloads` or `compiler` key is a fixed start and a hash at the end. Give bui
 | Go | `GOMODCACHE` | `downloads` | `go.sum` |
 | | `GOCACHE` | `compiler` | |
 | npm | `npm_config_cache` | `downloads` | `package-lock.json` |
-| pnpm | `npm_config_store_dir` | `downloads` | `pnpm-lock.yaml` |
+| rustup | `RUSTUP_HOME` | `downloads` | `rust-toolchain.toml` |
+| pnpm 11 and newer | `pnpm_config_store_dir` | `downloads` | `pnpm-lock.yaml` |
+| pnpm 10 and older | `npm_config_store_dir` | `downloads` | `pnpm-lock.yaml` |
 | Bun | `BUN_INSTALL_CACHE_DIR` | `downloads` | `bun.lock` |
 | pip | `PIP_CACHE_DIR` | `downloads` | `requirements.txt` |
 | Maven | `MAVEN_OPTS=-Dmaven.repo.local=/cache/m2` | `downloads` | `pom.xml` |
 | Gradle | `GRADLE_USER_HOME` | `downloads` | `gradle.lockfile` |
 
 Cache a tool's whole home, not a directory in it: Cargo also writes beside `registry`. Put what need not be kept in `/tmp`.
+
+Java does not look at `HOME`. Without the variables above, Gradle and Maven try to write to `/root` and fail.
+
+## Rust with clippy and rustfmt
+
+The official `rust` images have neither, and their toolchain cannot be added to. Let rustup install one into a cache:
+
+```yaml
+image: rust:1
+runs_on: {labels: [egress]}
+env:
+  HOME: /tmp
+  RUSTUP_HOME: /cache/rustup
+  CARGO_HOME: /cache/cargo
+  CARGO_TARGET_DIR: /cache/target
+cache:
+  - {name: toolchain, class: downloads, key: "toolchain-${{ hash_files('rust-toolchain.toml') }}", paths: [/cache/rustup]}
+  - {name: crates, class: downloads, key: "crates-${{ hash_files('Cargo.lock') }}", paths: [/cache/cargo]}
+  - {name: target, class: compiler, key: "target-${{ hash_files('Cargo.lock') }}", paths: [/cache/target]}
+steps:
+  - id: toolchain
+    run: |
+      rustup set profile minimal
+      rustup toolchain install --no-self-update
+      rustup component add clippy rustfmt
+  - {id: format, run: cargo fmt --all --check}
+  - {id: clippy, run: cargo clippy --workspace --all-targets -- -D warnings}
+  - {id: test, run: cargo test --workspace}
+```
+
+`rust-toolchain.toml` says which version. Without that file, name another one in the key and put `rustup default stable` before `rustup toolchain install`. The first run downloads the toolchain, later ones find it there. A job that only builds and tests needs none of this: without `RUSTUP_HOME` it has the image's own toolchain.
+
+## pnpm in the version of the project
+
+The `node` images have no pnpm. `npx --yes corepack@latest pnpm install --frozen-lockfile` takes the version that `packageManager` in `package.json` names, and the newest without one. Set `COREPACK_HOME: /tmp/corepack` and `COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"`.
+
+## Java images
+
+| Image | Has, besides Java |
+|---|---|
+| `eclipse-temurin` | Enough for `./gradlew` and `./mvnw`; no git, curl or unzip |
+| `maven` | Maven, git, curl; no make |
+| `gradle` | Gradle, git, curl, unzip, make |
+
+`./gradlew` works in all three. Take the Java version that the wrapper supports: Gradle runs on Java 25 from 9.1.
 
 ## Dependencies without a network
 
