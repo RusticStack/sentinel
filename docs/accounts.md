@@ -81,7 +81,7 @@ sudo sentinel admin invite revoke --id inv_...
 
 ### Let a mail domain in
 
-With the setting `auto_join`, whoever proves an address in a listed domain joins its organization as a reader ([configuration](configuration.md#domain-auto-join)). It replaces no approval: under `approval-required` the person joins after being approved. It skips platform administrators, people an administrator removed from the organization, and organizations that take their members from GitHub.
+With the setting `auto_join`, whoever proves an address in a listed domain joins its organization as a reader ([configuration](configuration.md#domain-auto-join)). It replaces no approval: under `approval-required` the person joins after being approved. It skips platform administrators, people an administrator removed from the organization, and organizations that take their members from GitHub. One that is only connected to GitHub for its repositories is not skipped.
 
 ## Email addresses
 

@@ -90,7 +90,7 @@ What follows from the disk is not a setting: the space held back for metadata, t
 
 - A bare domain names the organization after itself, with hyphens for dots (`example-org`). The organization is made when its first member joins.
 - Domains are compared exactly, in lower case and punycode. A subdomain is another domain.
-- A list with an entry that cannot work is refused as a whole: a domain listed twice, two domains that would share a derived name, an organization that is personal, suspended or managed by GitHub. At most 1,024 entries.
+- A list with an entry that cannot work is refused as a whole: a domain listed twice, two domains that would share a derived name, an organization that is personal, suspended or [takes its members from GitHub](accounts.md#take-the-members-from-github). At most 1,024 entries.
 - Taking a domain off the list stops new joins and removes nobody. A member an administrator removed stays removed.
 
 ### Runner classes
