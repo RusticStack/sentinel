@@ -69,6 +69,15 @@ pub enum Notice {
     Wiped,
     /// It is not, so this machine takes no job; the worker tries again.
     WipeFailed(String),
+    /// On a machine where others have root a file of a tenant without a job is still open, so the tenant's directory
+    /// could not be locked.
+    StillReadable,
+    /// The machine is one where others have root, and its file system cannot encrypt.
+    KeepsNothing,
+    /// It can, but the kernel did not take a tenant's key, so this time nothing of the tenant is kept.
+    KeyRefused,
+    /// Containers here cannot be shown a cache through an overlay, so every job gets a copy of its own; and why.
+    CachesCopied(String),
     SpoolRefused {
         attempt: AttemptId,
         refused: Refused,
@@ -667,7 +676,7 @@ pub struct Inner {
     images: Images,
     prefetch: crate::prefetch::Prefetcher,
     mirrors: Option<crate::checkout::Mirrors>,
-    vault: Arc<crate::vault::Vault>,
+    tenants: Arc<crate::tenants::Tenants>,
     spool: Arc<SpoolSpace>,
     admission_floor: std::sync::atomic::AtomicU64,
     measured_disk: std::sync::atomic::AtomicBool,
@@ -702,6 +711,8 @@ pub struct Inner {
     seals: Seals,
     /// Set before the worker is ready.
     overlays: std::sync::atomic::AtomicBool,
+    /// It was said that the caches of organizations are copied.
+    copies: std::sync::atomic::AtomicBool,
 }
 
 /// How often a publication that waits for a new session looks whether its attempt still counts.
@@ -910,7 +921,7 @@ impl Executor {
         let spool = SpoolSpace::new(root.clone(), DEFAULT_SPOOL_RESERVE, DEFAULT_SPOOL_QUOTA);
         let floor = admission_floor(crate::spool::filesystem_bytes(&root).unwrap_or(0));
         Executor(Arc::new(Inner {
-            vault: crate::vault::Vault::new(root.clone()),
+            tenants: crate::tenants::Tenants::new(root.clone()),
             root,
             worker,
             ready: AtomicBool::new(false),
@@ -961,6 +972,7 @@ impl Executor {
             costs: sentinel_cache::CostBook::new(),
             seals: Seals::default(),
             overlays: std::sync::atomic::AtomicBool::new(false),
+            copies: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -1041,8 +1053,8 @@ impl Executor {
             }
             thread::sleep(Duration::from_millis(20));
         };
-        // What the last jobs left is still being sealed. The next start removes what does not make it.
-        self.vault
+        // What the last jobs left is still being locked. The next start locks what does not make it.
+        self.tenants
             .settle(until.saturating_duration_since(Instant::now()));
         (self.notify)(Notice::ShutDown {
             ended: live.len() - left.min(live.len()),
@@ -1277,18 +1289,31 @@ impl Executor {
             .unwrap_or_else(|p| p.into_inner())
             .cache_bytes;
         // On an exposed machine the tenant's directory comes first: it is also what keeps the tenant's image store.
-        let open = if exposed {
-            self.vault.enter(&context.storage).map(Some)
+        let home = if exposed {
+            self.tenants.enter(&context.storage).map(Some)
         } else {
             Ok(None)
         };
+        if self.tenants.plain() {
+            (self.notify)(Notice::KeyRefused);
+        }
+        if let Ok(Some(home)) = &home
+            && let Some(tried) = home.overlays()
+        {
+            runtime.overlays = tried.is_ok();
+            if let Err(why) = tried
+                && !self.copies.swap(true, Ordering::AcqRel)
+            {
+                (self.notify)(Notice::CachesCopied(why.clone()));
+            }
+        }
         // Decided once: the cancel, stop, lease-loss and shutdown paths run podman against this store, so the
         // attempt must run in the same one. A store that cannot be prepared fails the attempt; it never falls back.
-        let prepared = open.map_err(crate::Error::from).and_then(|open| {
+        let prepared = home.map_err(crate::Error::from).and_then(|home| {
             let store = attempt::store_for(&self.root, &secret_bundle, &context.storage)?;
-            Ok((open, store))
+            Ok((home, store))
         });
-        let Ok((open, store)) = prepared else {
+        let Ok((home, store)) = prepared else {
             self.state().live.remove(&offer.attempt);
             logs.discard();
             self.send(
@@ -1313,11 +1338,11 @@ impl Executor {
             reuse_seal: None,
             reuse_fresh: context_fresh,
             cache_budget_bytes,
-            mirrors: match (&self.mirrors, &open) {
-                (Some(_), Some(open)) => open.mirrors().ok(),
+            mirrors: match (&self.mirrors, &home) {
+                (Some(_), Some(home)) => home.mirrors().ok(),
                 (mirrors, _) => mirrors.clone(),
             },
-            open,
+            home,
             prepare_hold,
             network,
             runtime,
@@ -1372,8 +1397,7 @@ impl Executor {
                             executor.cleanup_failed(attempt, "sandbox", &error.to_string());
                         }
                         if let Err(error) = crate::workspace::remove_attempt_dirs(
-                            &executor
-                                .root
+                            &job.home(&executor.root)
                                 .join(crate::workspace::WORKSPACES_DIR)
                                 .join(attempt.to_string()),
                         ) {
@@ -1453,9 +1477,11 @@ impl Inner {
                 return Some(retry);
             }
         };
-        inner
-            .overlays
-            .store(podman::mounts_overlays(&inner.root), Ordering::Release);
+        let overlays = podman::mounts_overlays(&inner.root);
+        inner.overlays.store(overlays.is_ok(), Ordering::Release);
+        if let Err(why) = overlays {
+            (inner.notify)(Notice::CachesCopied(why));
+        }
         inner.state().leftovers = leftovers;
         inner.ready.store(true, Ordering::Release);
         (inner.notify)(Notice::Ready { runtime, recovered });
@@ -1516,7 +1542,7 @@ impl Inner {
             && state.live.is_empty()
             && state.awaiting.is_empty()
             && state.starting.is_empty()
-            && self.vault.is_empty()
+            && self.tenants.is_empty()
     }
 
     /// Wipes what the machine may not keep, if that is due and no job is left that uses it.
@@ -1529,7 +1555,7 @@ impl Inner {
                 state.cleaning = Cleaning::Running;
                 state.exposed == Some(true)
             };
-            let wiped = self.vault.wipe(exposed);
+            let wiped = self.tenants.wipe(exposed);
             {
                 let mut state = self.state();
                 if state.cleaning == Cleaning::Running {
@@ -1853,9 +1879,12 @@ impl Inner {
             let _ = mirrors.sweep(budgets.mirror_bytes);
         }
         if self.state().exposed == Some(true) {
-            self.vault
-                .sweep_open(budgets.cache_bytes, budgets.mirror_bytes);
-            stats.estimated_bytes += self.vault.sweep(budgets.cache_bytes + budgets.mirror_bytes);
+            stats.estimated_bytes += self
+                .tenants
+                .sweep(budgets.cache_bytes, budgets.mirror_bytes);
+            if self.tenants.stuck() {
+                (self.notify)(Notice::StillReadable);
+            }
         }
         if self
             .cache_bytes
@@ -1964,11 +1993,18 @@ impl Inner {
     /// of runners that are not either, and the containers of both after a failed removal. Notices name what of an
     /// attempt could not be removed, once.
     fn reap_leftovers(&self) {
-        let Ok(reaped) =
-            crate::workspace::reap_leftovers(&self.root, |attempt| self.is_active(attempt))
-        else {
+        let reap = |home: &std::path::Path| {
+            crate::workspace::reap_leftovers(home, |attempt| self.is_active(attempt))
+        };
+        let Ok(mut reaped) = reap(&self.root) else {
             return;
         };
+        for home in self.tenants.open() {
+            if let Ok(more) = reap(home.dir()) {
+                reaped.removed += more.removed;
+                reaped.failed.extend(more.failed);
+            }
+        }
         if reaped.removed > 0 {
             (self.notify)(Notice::WorkspacesReaped(reaped.removed));
         }
@@ -2551,7 +2587,7 @@ impl LinkExecutor for Executor {
     }
 
     fn exposed(&self, exposed: bool) {
-        let unclean = self.vault.unclean(exposed);
+        let unclean = self.tenants.unclean(exposed);
         {
             let mut state = self.state();
             let before = state.exposed.replace(exposed);
@@ -2568,6 +2604,9 @@ impl LinkExecutor for Executor {
                 // Taken back before it began.
                 state.cleaning = Cleaning::Done;
             }
+        }
+        if exposed && !self.tenants.encrypts() {
+            (self.notify)(Notice::KeepsNothing);
         }
         Inner::spawn_cleaning(&self.0);
         self.wake_watchdog();

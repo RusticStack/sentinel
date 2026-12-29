@@ -46,6 +46,22 @@ def overhead(sample):
     return sample["wall_s"] - max(sum(j["steps_s"].values()) for j in sample["jobs"])
 
 
+def put_away(d, terminal_ms):
+    """Waits until the worker has put away what the last job left. Of a marked one it returns how long after the verdict its directory was locked."""
+    home = os.path.join(d.workers[0].root, "data", "tenants")
+    names = lambda: [name for tenant in os.listdir(home) for name in os.listdir(os.path.join(home, tenant))]
+    if not ARGS.exposed:
+        time.sleep(5)
+        return None
+    while "cache" in names():
+        if time.time() * 1000 - terminal_ms > 600_000:
+            raise SystemExit("the worker did not lock what it had opened")
+        time.sleep(0.02)
+    if not names():
+        raise SystemExit("the worker kept nothing: its file system cannot encrypt")
+    return round(time.time() - terminal_ms / 1e3, 2)
+
+
 def take(d, lane, branch, condition):
     edit = None
     if condition == "small-edit":
@@ -71,7 +87,10 @@ def take(d, lane, branch, condition):
                      "steps_s": {s["id"]: round(s["duration_ns"] / 1e9, 3) for s in detail["steps"]},
                      "caches": [{k: c[k] for k in ("name", "outcome", "bytes", "files", "clone_ns", "reflink") if c.get(k) is not None}
                                 for c in summary.get("caches") or []]})
-    return {"posted_ms": posted // 1_000_000, "wall_s": round(wall, 3), "cpu_pressure": pressure, "jobs": jobs}
+    sample = {"posted_ms": posted // 1_000_000, "wall_s": round(wall, 3), "cpu_pressure": pressure, "jobs": jobs}
+    if ARGS.apart and (locked := put_away(d, max(job["at"]["terminal_ms"] for job in jobs))) is not None:
+        sample["locked_after_s"] = locked
+    return sample
 
 
 def main():
@@ -83,6 +102,8 @@ def main():
     p.add_argument("--source", default=os.path.join(HERE, ".."), help="the checkout it was built from")
     p.add_argument("--condition", choices=("warm", "small-edit", "cold"), default="warm")
     p.add_argument("--isolation", choices=("container", "microvm"), default="container")
+    p.add_argument("--exposed", action="store_true", help="mark the worker as a machine where others have root; needs --apart")
+    p.add_argument("--apart", action="store_true", help="push again only when the worker has put away what the last job left")
     p.add_argument("--samples", type=int, default=20)
     p.add_argument("--test-cache", action="store_true")
     p.add_argument("--cpus", default=LANES["allocation"]["sentinel_cpus"], help="what the worker and its jobs may run on; '' for all")
@@ -90,6 +111,8 @@ def main():
     p.add_argument("--root")
     p.add_argument("--out")
     ARGS = a = p.parse_args()
+    if a.exposed and not a.apart:
+        p.error("a marked worker locks its caches between jobs: --exposed needs --apart")
     lane = LANES["lanes"][a.lane]
     stamped = stamp(a.source, a.binary)
     with open(os.path.join(HERE, "..", lane["pipeline"])) as f:
@@ -104,20 +127,28 @@ def main():
     if a.isolation == "microvm":
         config |= {"microvm.firecracker": os.environ["SENTINEL_FIRECRACKER"], "microvm.kernel": os.environ["SENTINEL_GUEST_KERNEL"]}
     worker = Worker("w1", config, cpus=a.cpus)
-    root = a.root or os.path.join(tempfile.gettempdir(), f"bench-pilot-{a.lane}-{a.isolation}{'-test-cache' if a.test_cache else ''}")
+    root = a.root or os.path.join(tempfile.gettempdir(), f"bench-pilot-{a.lane}-{a.isolation}{'-test-cache' if a.test_cache else ''}{'-exposed' if a.exposed else ''}")
     d = Deployment(root, a.binary, [worker])
     if d.seed(a.clone, lane["commit"]):
         d.publish({lane["branch"]: pipeline})
     samples = []
     with d:
+        if a.exposed:
+            with open(f"{worker.root}/data/worker.id") as f:
+                d.admin("worker", "others-have-root", "--id", re.search(r"wrk_[0-9a-f-]+", f.read()).group(), "yes")
+            # It takes the mark with its next connection at the latest.
+            before = worker.events("link_connected")
+            worker.signal("TERM")
+            worker.start(d.git_port)
+            d.until(lambda: worker.events("link_connected") > before, 60, "the worker did not come back")
         for i in range(a.samples + 1):
             sample = take(d, lane, lane["branch"], a.condition)
-            say(f"{a.lane} {a.condition} {i or 'warm-up'}: {sample['wall_s']:.1f} s, overhead {overhead(sample):.2f} s")
+            say(f"{a.lane} {a.condition} {i or 'warm-up'}: {sample['wall_s']:.1f} s, overhead {overhead(sample):.2f} s {sample.get('locked_after_s', '')}")
             if i:
                 samples.append(sample)
     where = [phases(s) for s in samples]
     emit(record("pilot", stamped, params={
-        "lane": a.lane, "commit": lane["commit"], "condition": a.condition, "fresh_tests": not a.test_cache, "isolation": a.isolation, "cpus": a.cpus,
+        "lane": a.lane, "commit": lane["commit"], "condition": a.condition, "fresh_tests": not a.test_cache, "isolation": a.isolation, "exposed": a.exposed, "apart": a.apart, "cpus": a.cpus,
         "quiet_pressure": a.quiet, "nice": os.getpriority(os.PRIO_PROCESS, 0), "podman": run(["podman", "--version"]).split()[-1]},
         result={"wall_p50_s": rank([s["wall_s"] for s in samples], 0.5), "wall_p95_s": rank([s["wall_s"] for s in samples], 0.95),
                 "overhead_p50_s": round(rank([overhead(s) for s in samples], 0.5), 2), "overhead_p95_s": round(rank([overhead(s) for s in samples], 0.95), 2),

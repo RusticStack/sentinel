@@ -388,6 +388,31 @@ fn executor(
             Notice::WipeFailed(why) => {
                 tracing::error!(event = "storage_wipe_failed", reason = %without_addresses(&why), "no job is taken until what must not stay here is gone");
             }
+            Notice::StillReadable => {
+                tracing::error!(
+                    event = "storage_still_readable",
+                    "a file of an organization without a job is still open, so root can read what the organization keeps here; it is tried again after every job"
+                );
+            }
+            Notice::KeepsNothing => {
+                tracing::warn!(
+                    event = "storage_not_encrypted",
+                    "others have root on this machine and its file system cannot encrypt, so no cache is kept for the next job; docs/workers.md says how to change that"
+                );
+            }
+            Notice::KeyRefused => {
+                tracing::warn!(
+                    event = "storage_key_refused",
+                    "the kernel did not take an organization's key, so its caches here go with this job; the worker's account may have as many keys as kernel.keys.maxkeys says, and keys that jobs left count until the file system is mounted again"
+                );
+            }
+            Notice::CachesCopied(why) => {
+                tracing::warn!(
+                    event = "caches_copied",
+                    reason = %without_addresses(&why),
+                    "the kernel does not show containers a cache through an overlay here, so each job in a container gets a copy, which takes as long as the cache is large"
+                );
+            }
             Notice::SpoolRefused { attempt, refused } => {
                 tracing::warn!(event = "spool_refused", attempt = %attempt, cap = refused.cap, quota = refused.quota, low_space = refused.low_space, failed_writes = refused.failed, gap_limit = refused.gap_limit, "output the spool could not hold is declared as gaps in the attempt's log");
             }

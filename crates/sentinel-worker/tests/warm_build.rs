@@ -151,11 +151,11 @@ fn build(recipe: &Recipe, worker_dir: &Path, repo_dir: &Path, sha: &str, repo: R
         reuse_fresh: false,
         cache_budget_bytes: sentinel_cache::gc::DEFAULT_BUDGET_BYTES,
         mirrors: None,
-        open: None,
+        home: None,
         prepare_hold: recipe.hold.clone(),
         network: Network::None,
         runtime: Runtime {
-            overlays: podman::mounts_overlays(worker_dir),
+            overlays: podman::mounts_overlays(worker_dir).is_ok(),
             ..isolation::runtime().unwrap_or_default()
         },
         store: Store::Shared,
