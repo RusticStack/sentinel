@@ -26,7 +26,7 @@ use sentinel_store::{
     provenance::Provenance,
     runner, runs,
     secrets::{Login, guarded_login},
-    space,
+    sources_forge, space,
 };
 
 use crate::{
@@ -820,6 +820,24 @@ impl Resolver {
             Err(e) => return Err(e),
         }
 
+        // Before the source is read: until GitHub was asked for the pull request there may be nothing to read.
+        let mut unread = None;
+        if plan.kind == EventKind::PullRequest
+            && let (Some(pr), Some(grant)) = (&pr, &binding.forge)
+        {
+            match self.test_merge(grant, pr) {
+                TestMerge::Made => {}
+                TestMerge::Unread(why) => unread = why,
+                TestMerge::Pending { met, pause } => {
+                    return self.await_merge(delivery, met, pause, now);
+                }
+                TestMerge::Conflict => return self.conflict(delivery, now),
+                TestMerge::Gone => {
+                    return self.settle(delivery, Outcome::Ignored("superseded"), now);
+                }
+            }
+        }
+
         let access =
             match source::issue(&self.store, self.key.as_deref(), &self.apps, &binding, now) {
                 Ok(access) => access,
@@ -939,13 +957,7 @@ impl Resolver {
                 budget: self.config.budget,
             }) {
                 Err(sentinel_git::Error::Merge) => {
-                    return self.retry(
-                        delivery,
-                        "merge_pending",
-                        None,
-                        intake::Resolution::Ignored("merge_unavailable"),
-                        now,
-                    );
+                    return self.await_merge(delivery, unread, Duration::ZERO, now);
                 }
                 other => other,
             },
@@ -2173,6 +2185,99 @@ impl Resolver {
         }
     }
 
+    /// What GitHub says of its test merge. It makes one only for whoever asks, see [`sentinel_github::app::App::pull`].
+    fn test_merge(&self, grant: &sources_forge::Grant, pr: &PrDelivery) -> TestMerge {
+        let Some(app) = self.apps.app(grant.app) else {
+            return TestMerge::Unread(None);
+        };
+        let pull = match app.pull(
+            grant.installation,
+            grant.account,
+            grant.repo,
+            pr.number,
+            UnixMillis::now().0,
+        ) {
+            Ok(pull) => pull,
+            Err(sentinel_github::Error::Refused(_)) => {
+                return TestMerge::Unread(Some(
+                    "GitHub does not let the App read this pull request, which needs the permission `Pull requests: read`"
+                        .into(),
+                ));
+            }
+            Err(error) => {
+                let pause = match error {
+                    sentinel_github::Error::RateLimited {
+                        retry_after_ms: Some(ms),
+                    } => Duration::from_millis(ms.max(0).unsigned_abs()),
+                    _ => Duration::ZERO,
+                };
+                return TestMerge::Pending {
+                    met: Some(error.to_string()),
+                    pause,
+                };
+            }
+        };
+        if !pull.open || pull.head != pr.head_sha || (retargeted(pr) && pull.base != pr.base_ref) {
+            // The answer can be from before the event. GitHub's times are whole seconds.
+            let older =
+                matches!((pull.updated_ms, pr.updated), (Some(seen), Some(told)) if seen <= told.0);
+            return if older {
+                TestMerge::Pending {
+                    met: None,
+                    pause: Duration::ZERO,
+                }
+            } else {
+                TestMerge::Gone
+            };
+        }
+        match pull.mergeable {
+            Some(true) => TestMerge::Made,
+            Some(false) => TestMerge::Conflict,
+            None => TestMerge::Pending {
+                met: None,
+                pause: Duration::ZERO,
+            },
+        }
+    }
+
+    fn await_merge(
+        &self,
+        delivery: &Delivery,
+        met: Option<String>,
+        pause: Duration,
+        now: UnixMillis,
+    ) -> Result<Outcome, StoreError> {
+        let (waiting, detail) = (delivery.clone(), met.clone());
+        match self
+            .store
+            .writer()
+            .write(move |tx| intake::await_merge(tx, &waiting, met.as_deref(), pause, now))
+        {
+            Ok(intake::Retry::Scheduled { .. }) => Ok(Outcome::Retried {
+                reason: "merge_pending",
+                detail,
+                pause: None,
+            }),
+            Ok(intake::Retry::Exhausted) => Ok(Outcome::Ignored(intake::MERGE_UNANSWERED)),
+            Err(StoreError::Conflict) => Ok(Outcome::Skipped),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn conflict(&self, delivery: &Delivery, now: UnixMillis) -> Result<Outcome, StoreError> {
+        const REASON: &str = "merge_unavailable";
+        let id = delivery.id;
+        match self.store.writer().write(move |tx| {
+            // The check says what GitHub said now, not what an attempt before met.
+            intake::note(tx, id, "")?;
+            intake::settle(tx, id, intake::Resolution::Ignored(REASON), now)
+        }) {
+            Ok(()) => Ok(Outcome::Ignored(REASON)),
+            Err(StoreError::Conflict) => Ok(Outcome::Skipped),
+            Err(e) => Err(e),
+        }
+    }
+
     fn unreachable(
         &self,
         delivery: &Delivery,
@@ -2272,6 +2377,21 @@ fn specify(
         };
         ("pipeline_invalid", detail)
     })
+}
+
+enum TestMerge {
+    /// GitHub made it. Git still checks that it is of the head and the base that are wanted.
+    Made,
+    Conflict,
+    /// The pull request was closed, or its next event comes or came.
+    Gone,
+    /// Not there yet, or GitHub gave no answer.
+    Pending {
+        met: Option<String>,
+        pause: Duration,
+    },
+    /// The App may not ask. The merge is there if something else asked for it.
+    Unread(Option<String>),
 }
 
 /// Intake takes an `edited` event only for a new base branch.
