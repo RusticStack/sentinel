@@ -1,11 +1,12 @@
 "use client";
-import { lazy, Suspense, useState } from "react";
+import { useState } from "react";
 import type { GithubAppFacts } from "@/api/types";
 import { why } from "@/components/form/use-change";
 import { Button } from "@/components/ui/button";
 import { ReasonQuestion, useAccessChange } from "@/features/organization/reason";
+import { later } from "@/lib/later";
 
-const Confirm = lazy(() => import("@/components/form/confirm"));
+const Confirm = later(() => import("@/components/form/confirm"));
 
 /** `organization`: whose App it is; without one it is the shared App. */
 export function RemoveApp({ app, organization }: { app: GithubAppFacts; organization?: string }) {
@@ -22,22 +23,20 @@ export function RemoveApp({ app, organization }: { app: GithubAppFacts; organiza
       <Button variant="danger" size="sm" aria-haspopup="dialog" onClick={() => setAsking(true)}>
         Remove the App
       </Button>
-      <Suspense fallback={null}>
-        {asking ? (
-          <Confirm title={`Remove ${app.name}?`} action="Remove" leaves question={<ReasonQuestion />} onConfirm={remove} onClose={() => setAsking(false)}>
-            <p>
-              {organization ? `The repositories of ${organization} that came through it` : "The repositories of every organization that uses it"} stop building at once, results no longer reach GitHub, and nobody can sign in with it. The controller forgets its keys.
-            </p>
-            <p>
-              On GitHub the App stays until you{" "}
-              <a href={app.html_url} className="underline">
-                delete it there
-              </a>
-              .
-            </p>
-          </Confirm>
-        ) : null}
-      </Suspense>
+      {asking ? (
+        <Confirm title={`Remove ${app.name}?`} action="Remove" leaves question={<ReasonQuestion />} onConfirm={remove} onClose={() => setAsking(false)}>
+          <p>
+            {organization ? `The repositories of ${organization} that came through it` : "The repositories of every organization that uses it"} stop building at once, results no longer reach GitHub, and nobody can sign in with it. The controller forgets its keys.
+          </p>
+          <p>
+            On GitHub the App stays until you{" "}
+            <a href={app.html_url} className="underline">
+              delete it there
+            </a>
+            .
+          </p>
+        </Confirm>
+      ) : null}
     </div>
   );
 }

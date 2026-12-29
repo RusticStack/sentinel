@@ -66,6 +66,15 @@ test("a sign-out that failed does not look like one that worked", async ({ page,
   await expect(page.getByText("You are signed out.")).toBeVisible();
 });
 
+test("signing out leaves no organization's name in the browser", async ({ page, context, baseURL }) => {
+  await context.addCookies([{ name: "sentinel-scope", value: "acme", url: baseURL! }]);
+  await page.goto("/runs");
+  await page.getByRole("button", { name: "dana account menu" }).click();
+  await page.getByRole("menuitem", { name: "Sign out" }).click();
+  await expect(page).toHaveURL(/\/login/);
+  expect(JSON.stringify(await context.storageState())).not.toContain("acme");
+});
+
 test("an organization's sign-in address offers its own App, and a name looks like nothing", async ({ page, context, fake }) => {
   const { OWN, SIGN_IN_CODE } = await import("../fake/account.ts");
   await fake("account", { own: { acme: OWN }, github: "nowhere" });

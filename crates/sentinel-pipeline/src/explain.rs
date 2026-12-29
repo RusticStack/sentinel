@@ -97,6 +97,8 @@ pub struct ServiceExplanation {
     pub name: String,
     pub image: String,
     pub image_pinned: bool,
+    /// What the image starts with instead of its own command; empty for its own.
+    pub command: Vec<String>,
     pub ready: Option<String>,
     pub timeout_secs: u64,
 }
@@ -353,6 +355,7 @@ impl Explanation {
                         name: service.name.clone(),
                         image: service.image.clone(),
                         image_pinned,
+                        command: service.command.clone(),
                         ready: service.ready.clone(),
                         timeout_secs: service.timeout_secs,
                     }
@@ -528,9 +531,14 @@ impl Explanation {
             for service in &j.services {
                 let _ = writeln!(
                     s,
-                    "  service {}: {}{}",
+                    "  service {}: {}{}{}",
                     service.name,
                     service.image,
+                    if service.command.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {:?}", service.command)
+                    },
                     match &service.ready {
                         Some(check) => format!(
                             "; ready when `{}` succeeds, within {} s",

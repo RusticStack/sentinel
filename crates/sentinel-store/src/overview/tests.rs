@@ -1074,6 +1074,8 @@ fn every_new_read_goes_through_an_index() {
         ("all repositories", ALL_REPOS_SQL, &["runs_by_repo"]),
         ("branch", BRANCH_NEWEST_SQL, &["provenance_by_branch"]),
         ("repository", REPO_NEWEST_SQL, &["runs_by_repo"]),
+        ("commit of a branch", BRANCH_COMMIT_SQL, &["runs_by_sha"]),
+        ("commit of a repository", REPO_COMMIT_SQL, &["runs_by_sha"]),
         ("branch day", BRANCH_DAY_SQL, &["provenance_by_branch"]),
         ("repository day", REPO_DAY_SQL, &["runs_by_repo"]),
         (

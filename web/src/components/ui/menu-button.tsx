@@ -1,6 +1,7 @@
 "use client";
 import type { Route } from "next";
-import { type ComponentProps, lazy, type ReactNode, Suspense, useRef, useState } from "react";
+import { type ComponentProps, type ReactNode, useRef, useState } from "react";
+import { later } from "@/lib/later";
 
 export type MenuEntry =
   | "separator"
@@ -19,7 +20,7 @@ export type MenuEntry =
   | { choice: string; value: string; options: { value: string; label: string; icon?: ReactNode; hint?: ReactNode; /** A sentence under the label. */ about?: string }[]; onChange: (value: string) => void; /** The menu goes once one is taken. */ closes?: boolean };
 
 const load = () => import("./menu-button-popup");
-const Popup = lazy(load);
+const Popup = later(load);
 /** For whoever has nothing else to do: the first menu then opens at once. */
 export const fetchMenu = () => void load();
 
@@ -66,9 +67,7 @@ export function MenuButton({
         {children}
       </button>
       {used ? (
-        <Suspense fallback={null}>
-          <Popup open={open} focus={focus} label={menuLabel ?? props["aria-label"]} onOpenChange={setOpen} button={button} items={typeof items === "function" ? items() : items} align={align} side={side} className={menuClassName} />
-        </Suspense>
+        <Popup open={open} focus={focus} label={menuLabel ?? props["aria-label"]} onOpenChange={setOpen} button={button} items={typeof items === "function" ? items() : items} align={align} side={side} className={menuClassName} />
       ) : null}
     </>
   );

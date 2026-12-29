@@ -800,6 +800,31 @@ fn oauth_pages_carry_the_security_headers() {
     assert!(csp.contains("frame-ancestors 'none'") && !csp.contains("form-action"));
 }
 
+/// HAProxy's `option forwardfor` adds a header line of its own after those of the client: "this header is always
+/// appended at the end of the existing header list, the server must be configured to always use the last occurrence of
+/// this header only" (HAProxy configuration manual).
+#[test]
+fn a_client_behind_a_proxy_that_adds_a_header_line_cannot_choose_its_address() {
+    let d = deployment();
+    let flood = format!("client_id={CLI_CLIENT_ID}");
+    let limited = (0..40).any(|n| {
+        let claimed = format!("203.0.113.{n}");
+        send(
+            &d,
+            "POST",
+            "/oauth/device_authorization",
+            Body::Form(&flood),
+            &[
+                ("x-forwarded-for", &claimed),
+                ("x-forwarded-for", "198.51.100.1"),
+            ],
+        )
+        .status
+            == 503
+    });
+    assert!(limited, "each claimed address had a budget of its own");
+}
+
 #[test]
 fn a_flooding_client_cannot_stop_another_clients_refresh() {
     let d = deployment();

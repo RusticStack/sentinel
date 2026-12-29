@@ -789,8 +789,8 @@ impl Server {
         if pending {
             until = until.min(self.next_look);
         }
-        let now = Instant::now();
-        (Some(until.saturating_duration_since(now)), blocked)
+        let left = until.saturating_duration_since(Instant::now());
+        (Some(nap(left)), blocked)
     }
 
     /// Some stream is of a run or a log, which every commit may concern.
@@ -1175,6 +1175,17 @@ impl Server {
     }
 }
 
+/// How long to sleep at once when `left` is left. Linux ends a long wait on sockets late by up to a two-hundredth of it,
+/// unless a commit ends it before. The beat of a stream would then tell its reader whether other organizations work, so
+/// the last stretch is a sleep of its own.
+fn nap(left: Duration) -> Duration {
+    if left > Duration::from_secs(1) {
+        left - left / 100
+    } else {
+        left
+    }
+}
+
 /// Whether something changed since. Only if nothing did is the next change armed to end the sleep: one that is known
 /// already would let every commit until the next look wake this thread for nothing.
 fn moved(changes: &Changes, since: u64) -> bool {
@@ -1272,6 +1283,21 @@ mod tests {
         fn drop(&mut self) {
             self.streams.close();
         }
+    }
+
+    /// `__estimate_accuracy` in Linux's `fs/select.c`: a thousandth of the wait, a two-hundredth for a niced process.
+    #[test]
+    fn a_beat_is_on_time_however_late_the_kernel_ends_a_wait() {
+        let mut left = Tune::DEFAULT.heartbeat;
+        let mut naps = 0;
+        while left > Duration::from_secs(1) {
+            let slept = nap(left);
+            left = left
+                .checked_sub(slept + slept / 200)
+                .expect("a wait that ends late still ends before the beat");
+            naps += 1;
+        }
+        assert!(naps == 1 && nap(left) == left);
     }
 
     const QUICK: Tune = Tune {

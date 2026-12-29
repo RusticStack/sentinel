@@ -1,6 +1,6 @@
 "use client";
 import { useRouter } from "next/navigation";
-import { lazy, Suspense, useState } from "react";
+import { useState } from "react";
 import { get } from "@/api/browser";
 import type { Credential } from "@/api/sources";
 import { BusyButton } from "@/components/form/busy-button";
@@ -14,11 +14,12 @@ import { ChevronRightIcon } from "@/components/ui/icons";
 import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Textarea } from "@/components/ui/textarea";
+import { later } from "@/lib/later";
 import { namedRepositoryHref } from "@/lib/routes";
 import type { IssuedToken } from "./hook-token";
 import { everyRefOr, INTERVALS, pathProblem, REFS_PROBLEM, refsOf, remoteOf } from "./source-words";
 
-const HookToken = lazy(() => import("./hook-token").then((module) => ({ default: module.HookToken })));
+const HookToken = later(() => import("./hook-token").then((module) => ({ default: module.HookToken })));
 
 type Values = Record<string, string>;
 
@@ -99,9 +100,7 @@ export function GitRepository({ slug, platform }: { slug: string; platform: bool
 
   if (issued)
     return (
-      <Suspense>
-        <HookToken of={issued.token} name={issued.name} onDone={() => router.push(namedRepositoryHref(slug, issued.name, "settings"))} />
-      </Suspense>
+      <HookToken of={issued.token} name={issued.name} onDone={() => router.push(namedRepositoryHref(slug, issued.name, "settings"))} />
     );
   const text = { autoComplete: "off", autoCapitalize: "none", spellCheck: false } as const;
   return (

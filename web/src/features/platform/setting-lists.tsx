@@ -1,5 +1,5 @@
 "use client";
-import { lazy, type ReactNode, Suspense, useState } from "react";
+import { type ReactNode, useState } from "react";
 import { BusyButton } from "@/components/form/busy-button";
 import { Field } from "@/components/form/field";
 import { FormProblem } from "@/components/form/form-problem";
@@ -11,11 +11,12 @@ import { Link } from "@/components/ui/link";
 import { NativeSelect } from "@/components/ui/native-select";
 import { sizeOf } from "@/features/organization/runner-words";
 import { slugProblem } from "@/lib/fields";
+import { later } from "@/lib/later";
 import { organizationHref } from "@/lib/places";
 import { SETTINGS } from "./amounts-form";
 import { destinationProblem, domainProblem, joinOf } from "./settings";
 
-const Confirm = lazy(() => import("@/components/form/confirm"));
+const Confirm = later(() => import("@/components/form/confirm"));
 
 interface EntriesProps {
   label: string;
@@ -48,13 +49,11 @@ function Entries({ label, entries, empty, show, name, effect, onRemove }: Entrie
       ) : (
         <p className="max-w-[72ch] px-(--gutter) pb-1 text-muted-foreground">{empty}</p>
       )}
-      <Suspense fallback={null}>
-        {removing ? (
-          <Confirm title={`Remove ${name(removing)}?`} action="Remove" leaves onConfirm={() => onRemove(removing)} onClose={() => setRemoving(null)}>
-            <p>{effect}</p>
-          </Confirm>
-        ) : null}
-      </Suspense>
+      {removing ? (
+        <Confirm title={`Remove ${name(removing)}?`} action="Remove" leaves onConfirm={() => onRemove(removing)} onClose={() => setRemoving(null)}>
+          <p>{effect}</p>
+        </Confirm>
+      ) : null}
     </>
   );
 }
