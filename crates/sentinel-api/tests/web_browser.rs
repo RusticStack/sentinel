@@ -144,6 +144,42 @@ fn the_web_interface_works_with_a_real_controller() {
 }
 
 #[test]
+#[ignore = "a measurement: time to the first useful picture with many repositories and runs"]
+fn how_soon_the_pages_are_there() {
+    let number = |name: &str, default| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let interface = Interface::start(1);
+    let f = &interface.fixture;
+    let (repository, run) = f.seed_history(
+        number("SENTINEL_SPEED_REPOS", 90),
+        number("SENTINEL_SPEED_RUNS", 20_000),
+    );
+    let config = f.dir.path().join("speed.json");
+    std::fs::write(
+        &config,
+        json!({
+            "origin": interface.origin,
+            "username": "root",
+            "password": PASSWORD,
+            "repository": repository.to_string(),
+            "run": run.to_string(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let status = Command::new(node())
+        .arg(web().join("test/speed.ts"))
+        .arg(&config)
+        .status()
+        .expect("run node");
+    assert!(status.success(), "speed.ts failed: {status}");
+}
+
+#[test]
 #[ignore = "manual: serves the fixture until the time runs out"]
 fn serve_the_fixture() {
     let interface = Interface::start(bulk_mib(16));

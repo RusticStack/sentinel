@@ -1,5 +1,6 @@
 import type { Route } from "next";
 import { type ReactNode, Suspense } from "react";
+import { Soon } from "@/server/soon";
 import type { Tenant } from "@/api/types";
 import { ActivityIcon, HistoryIcon, LayoutDashboardIcon, ListEndIcon, SettingsIcon, ServerIcon, ShieldIcon } from "@/components/ui/icons";
 import { Link } from "@/components/ui/link";
@@ -37,7 +38,7 @@ function Place({ href, label, covers, icon, count }: { href: string; label: stri
 }
 
 /** All of the sidebar, for the side of the window and for the sheet on a narrow one. */
-export function Sidebar({ reader: { name, email, github, platform, tenants, scope, settings, mac } }: { reader: Reader }) {
+export function Sidebar({ first, reader: { name, email, github, platform, tenants, scope, settings, mac } }: { /** What it says of the reader's work. */ first: Promise<unknown>; reader: Reader }) {
   return (
     <div data-tips="rail" className="flex h-full flex-col text-sm">
       <div className="flex flex-col gap-1.5 px-2 pt-2 pb-1.5">
@@ -55,9 +56,7 @@ export function Sidebar({ reader: { name, email, github, platform, tenants, scop
           <Place href="/" label="Overview" icon={<LayoutDashboardIcon />} />
           <Place href="/runs" label="Runs" icon={<ActivityIcon />} />
         </ul>
-        <Suspense fallback={<RepositoriesSoon />}>
-          <Repositories />
-        </Suspense>
+        <Soon fallback={<RepositoriesSoon />}>{first.then(() => <Repositories />)}</Soon>
         <Group title="Manage">
           <Place href="/queue" label="Queue" icon={<ListEndIcon />} count="stuck" />
           <Place href="/workers" label="Workers" icon={<ServerIcon />} count="offline" />

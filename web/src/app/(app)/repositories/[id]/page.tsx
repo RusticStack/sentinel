@@ -1,9 +1,9 @@
-import { Suspense } from "react";
 import { parseRunsFilter } from "@/features/feed/query";
-import { Runs } from "@/features/feed/runs";
+import { runs } from "@/features/feed/runs";
 import { RunsSkeleton } from "@/features/feed/skeleton";
 import { repositoryHref } from "@/lib/routes";
 import { repositoryOf } from "@/server/repositories";
+import { Soon } from "@/server/soon";
 
 export default async function RepositoryRunsPage({ params, searchParams }: PageProps<"/repositories/[id]">) {
   const [{ id }, raw] = await Promise.all([params, searchParams]);
@@ -11,9 +11,5 @@ export default async function RepositoryRunsPage({ params, searchParams }: PageP
   // The frame has said so.
   if (!found.ok) return null;
   const { tenant, name } = found.value.repository;
-  return (
-    <Suspense fallback={<RunsSkeleton />}>
-      <Runs filter={{ ...parseRunsFilter(raw), repository: `${tenant}/${name}` }} page={repositoryHref(id)} />
-    </Suspense>
-  );
+  return <Soon fallback={<RunsSkeleton />}>{runs({ filter: { ...parseRunsFilter(raw), repository: `${tenant}/${name}` }, page: repositoryHref(id) })}</Soon>;
 }

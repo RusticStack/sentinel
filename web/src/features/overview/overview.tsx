@@ -13,6 +13,7 @@ import { Link } from "@/components/ui/link";
 import { now } from "@/lib/now";
 import { runsHref } from "@/lib/routes";
 import { useRowKeys } from "@/components/table/use-row-keys";
+import { useStill } from "@/components/table/use-still";
 import { RunRow } from "@/features/feed/row";
 import { NeedRow } from "./need-row";
 import { CAUSES, firstOf, needsOf, PARTS, sentenceOf } from "./needs";
@@ -28,10 +29,10 @@ const MOST_RUNNING = 6;
 const EVERY_MS = 5_000;
 
 export function Overview({ initial, about, at: first, mayRun }: { initial: Work; about: About; /** When the server read it. */ at: number; /** The organizations whose jobs the reader may run again. */ mayRun: string[] }) {
-  const [work, setWork] = useState(initial);
-  const list = useRowKeys("row");
   // The queue says how long a job has waited, and not since when.
-  const [queueAt, setQueueAt] = useState(first);
+  const [newest, setNewest] = useState({ work: initial, queueAt: first });
+  const list = useRowKeys("row");
+  const { work, queueAt } = useStill(list, newest);
   const [all, setAll] = useState(false);
   const { since, ended } = useChanges(
     CAUSES,
@@ -39,8 +40,8 @@ export function Overview({ initial, about, at: first, mayRun }: { initial: Work;
     async (of) => {
       const answer = await get<Work>(workPath(of.flatMap((cause) => PARTS[cause]).filter((part) => part in initial), about));
       if (!answer.ok) return answer.error;
-      setWork((was) => newerWork(was, answer.value));
-      if (answer.value.queue?.every(({ ok }) => ok)) setQueueAt(now());
+      const read = answer.value.queue?.every(({ ok }) => ok) ? now() : null;
+      setNewest((was) => ({ work: newerWork(was.work, answer.value), queueAt: read ?? was.queueAt }));
       return faultIn(answer.value);
     },
     EVERY_MS,

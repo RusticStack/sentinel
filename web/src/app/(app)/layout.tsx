@@ -41,13 +41,14 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
   };
   const reads = { one: chosen.narrow, slugs: chosen.chosen, platform: me.super_admin };
   // One element for both places, so that it travels once.
-  const sidebar = <Sidebar reader={reader} />;
+  const first = readAggregate<ShellParts>(shellPath(TOPICS, reads)).then((answer) => (answer.ok ? answer.value : {}));
+  const sidebar = <Sidebar first={first} reader={reader} />;
   return (
     <div id="shell" className="shell" data-sidebar={jar.get(SIDEBAR_COOKIE)?.value === "collapsed" ? "collapsed" : undefined}>
       <a href="#main" className="fixed top-2 left-2 z-50 -translate-y-20 rounded-md bg-primary px-3 py-2 font-medium text-primary-foreground focus:translate-y-0">
         Skip to content
       </a>
-      <LiveStanding reader={me.user} first={readAggregate<ShellParts>(shellPath(TOPICS, reads)).then((answer) => (answer.ok ? answer.value : {}))} chosen={reads} at={Date.now()} position={me.changes ?? null}>
+      <LiveStanding reader={me.user} first={first} chosen={reads} at={Date.now()} position={me.changes ?? null}>
         <aside aria-label="Sidebar" className="sidebar fixed inset-y-0 left-0 z-40 w-(--sidebar-width) max-md:hidden">
           {sidebar}
         </aside>
