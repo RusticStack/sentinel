@@ -187,6 +187,8 @@ fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()>
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -265,7 +267,7 @@ mod tests {
         std::fs::remove_file(&cert).unwrap();
         std::os::unix::fs::symlink(dir.join("gone"), &cert).unwrap();
         let error = Identity::load_or_generate("w", &cert, &key).unwrap_err();
-        assert!(matches!(error, Error::Identity(_)));
+        assert_matches!(error, Error::Identity(_));
         assert_eq!(
             std::fs::read(&key).unwrap(),
             enrolled,
@@ -298,7 +300,7 @@ mod tests {
         std::fs::remove_file(&key).unwrap();
         let certificate = std::fs::read(&cert).unwrap();
         let error = Identity::load_or_generate("w", &cert, &key).unwrap_err();
-        assert!(matches!(error, Error::Identity(_)));
+        assert_matches!(error, Error::Identity(_));
         assert!(error.to_string().contains("restore the matching key"));
         assert_eq!(std::fs::read(&cert).unwrap(), certificate);
         assert!(!key.exists(), "no replacement key was created");
