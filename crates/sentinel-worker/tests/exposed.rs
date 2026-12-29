@@ -21,7 +21,7 @@ use sentinel_auth::sealed::Key;
 use sentinel_core::{JobId, JobState, Outcome, RunId, WorkerId};
 use sentinel_protocol::negotiate::Capabilities;
 use sentinel_store::{auth::Authority, workers};
-use sentinel_worker::{executor::Executor, podman};
+use sentinel_worker::{executor::Executor, podman, tenants::Tenants};
 
 const MINUTE: Duration = Duration::from_secs(60);
 /// In the repository, see `Live`.
@@ -115,9 +115,14 @@ fn entries(dir: &Path) -> usize {
     fs::read_dir(dir).map_or(0, |entries| entries.count())
 }
 
+/// Whether the file system encrypts, which says what a marked machine keeps.
+fn encrypts(worker_dir: &Path) -> bool {
+    Tenants::new(worker_dir.to_owned()).encrypts()
+}
+
 #[test]
 #[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
-fn a_marked_machine_shows_nothing_between_jobs_and_its_caches_still_hit() {
+fn a_marked_machine_shows_nothing_between_jobs_and_keeps_its_caches_where_they_are_encrypted() {
     let (live, executor) = start();
     let dir = live.worker_dir.clone();
     assert!(!warm(&live, &executor));
@@ -130,19 +135,19 @@ fn a_marked_machine_shows_nothing_between_jobs_and_its_caches_still_hit() {
     });
     assert!(!warm(&live, &executor), "the wiped cache is a miss");
     for _ in 0..2 {
-        eventually("the open files are gone", MINUTE, || {
-            entries(&dir.join("open")) == 0
+        eventually("nothing of the job can be read", MINUTE, || {
+            readable(&dir).is_empty()
         });
         eventually("Podman has forgotten the job", MINUTE, || !remembered(&dir));
-        assert_eq!(readable(&dir), Vec::<String>::new());
         assert_eq!(entries(&dir.join("mirrors")), 0);
-        assert!(entries(&dir.join("sealed")) > 0);
-        assert!(warm(&live, &executor), "the sealed cache opens");
+        assert_eq!(entries(&dir.join("workspaces")), 0);
+        assert_eq!(entries(&dir.join("tenants")) > 0, encrypts(&dir));
+        assert_eq!(warm(&live, &executor), encrypts(&dir));
     }
 
     mark(&live, false);
-    eventually("the sealed files are gone", MINUTE, || {
-        entries(&dir.join("sealed")) == 0
+    eventually("what was encrypted is gone", MINUTE, || {
+        entries(&dir.join("tenants")) == 0
     });
     assert!(!warm(&live, &executor));
     assert!(warm(&live, &executor));
@@ -201,7 +206,7 @@ fn a_marked_machine_whose_worker_is_killed_in_a_job_shows_nothing_once_it_starts
     let executor = Executor::start(dir.to_path_buf(), worker, |_| {}, false).unwrap();
     isolation::apply(&executor);
     eventually("what the killed worker left is gone", MINUTE, || {
-        readable(dir).is_empty() && entries(&dir.join("open")) == 0 && !remembered(dir)
+        readable(dir).is_empty() && !remembered(dir)
     });
     assert_eq!(isolation::sandboxes(worker, dir), 0);
 }

@@ -1071,6 +1071,11 @@ pub struct InstallArgs {
     #[arg(long, value_name = "NETWORK")]
     pub job_network: Option<JobNetwork>,
 
+    /// Size of the worker's own file system, which holds its jobs, images and caches; 0 for none [default: half of what is
+    /// free, at most 200]
+    #[arg(long, value_name = "GIB")]
+    pub disk: Option<u64>,
+
     /// Install Podman and what it needs with the distribution's package manager if they are missing
     #[arg(long)]
     pub with_packages: bool,

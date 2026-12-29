@@ -46,19 +46,20 @@ def overhead(sample):
     return sample["wall_s"] - max(sum(j["steps_s"].values()) for j in sample["jobs"])
 
 
-def put_away(d, posted):
-    """Waits until the worker has put away what the last job left, and says what a marked one sealed for it since `posted`."""
-    time.sleep(1)
-    began = time.monotonic()
-    data = os.path.join(d.workers[0].root, "data")
-    d.until(lambda: not os.path.isdir(f"{data}/open") or not os.listdir(f"{data}/open"), 600, "the worker did not close what it had opened")
-    done = time.time()
+def put_away(d, terminal_ms):
+    """Waits until the worker has put away what the last job left. Of a marked one it returns how long after the verdict its directory was locked."""
+    home = os.path.join(d.workers[0].root, "data", "tenants")
+    names = lambda: [name for tenant in os.listdir(home) for name in os.listdir(os.path.join(home, tenant))]
     if not ARGS.exposed:
-        time.sleep(4)
+        time.sleep(5)
         return None
-    files = [os.stat(os.path.join(at, name)) for at, _, names in os.walk(f"{data}/sealed") for name in names]
-    return {"until_s": round(done, 3), "waited_s": round(time.monotonic() - began, 2), "bytes": sum(f.st_size for f in files),
-            "written_bytes": sum(f.st_size for f in files if f.st_mtime * 1000 >= posted)}
+    while "cache" in names():
+        if time.time() * 1000 - terminal_ms > 600_000:
+            raise SystemExit("the worker did not lock what it had opened")
+        time.sleep(0.02)
+    if not names():
+        raise SystemExit("the worker kept nothing: its file system cannot encrypt")
+    return round(time.time() - terminal_ms / 1e3, 2)
 
 
 def take(d, lane, branch, condition):
@@ -87,9 +88,8 @@ def take(d, lane, branch, condition):
                      "caches": [{k: c[k] for k in ("name", "outcome", "bytes", "files", "clone_ns", "reflink") if c.get(k) is not None}
                                 for c in summary.get("caches") or []]})
     sample = {"posted_ms": posted // 1_000_000, "wall_s": round(wall, 3), "cpu_pressure": pressure, "jobs": jobs}
-    if ARGS.apart and (sealed := put_away(d, posted / 1e6)):
-        ended = max(job["at"]["terminal_ms"] for job in jobs) / 1e3
-        sample["sealed"] = {**sealed, "after_verdict_s": round(sealed.pop("until_s") - ended, 2)}
+    if ARGS.apart and (locked := put_away(d, max(job["at"]["terminal_ms"] for job in jobs))) is not None:
+        sample["locked_after_s"] = locked
     return sample
 
 
@@ -112,7 +112,7 @@ def main():
     p.add_argument("--out")
     ARGS = a = p.parse_args()
     if a.exposed and not a.apart:
-        p.error("a marked worker seals between jobs: --exposed needs --apart")
+        p.error("a marked worker locks its caches between jobs: --exposed needs --apart")
     lane = LANES["lanes"][a.lane]
     stamped = stamp(a.source, a.binary)
     with open(os.path.join(HERE, "..", lane["pipeline"])) as f:
@@ -143,9 +143,7 @@ def main():
             d.until(lambda: worker.events("link_connected") > before, 60, "the worker did not come back")
         for i in range(a.samples + 1):
             sample = take(d, lane, lane["branch"], a.condition)
-            if a.exposed and not sample["sealed"]["bytes"]:
-                raise SystemExit("the worker sealed nothing: it does not know that it is marked")
-            say(f"{a.lane} {a.condition} {i or 'warm-up'}: {sample['wall_s']:.1f} s, overhead {overhead(sample):.2f} s {json.dumps(sample.get('sealed', ''))}")
+            say(f"{a.lane} {a.condition} {i or 'warm-up'}: {sample['wall_s']:.1f} s, overhead {overhead(sample):.2f} s {sample.get('locked_after_s', '')}")
             if i:
                 samples.append(sample)
     where = [phases(s) for s in samples]

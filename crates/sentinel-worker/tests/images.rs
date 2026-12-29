@@ -150,7 +150,7 @@ fn the_pull_overlaps_the_checkout() {
         reuse_fresh: false,
         cache_budget_bytes: sentinel_cache::gc::DEFAULT_BUDGET_BYTES,
         mirrors: None,
-        open: None,
+        home: None,
         prepare_hold: None,
         network: sentinel_worker::podman::Network::None,
         runtime: Default::default(),

@@ -19,7 +19,8 @@ use super::{
 use crate::{
     cli::{InstallArgs, JobNetwork, UpgradeArgs},
     host::{
-        self, Account, Failure, Host, Layout, Result, State, at, directory, go_on, must, packages,
+        self, Account, Failure, Host, Layout, Result, State, at, directory, disk, go_on, must,
+        packages,
         release::{self, Service, Shown},
         remove, replace, say,
     },
@@ -81,6 +82,7 @@ pub fn install(layout: &Layout, host: &mut dyn Host, args: &InstallArgs) -> Resu
             must(host, &["usermod", "--append", "--groups", &group, ACCOUNT])?;
         }
         go_on(host)?;
+        disk::make(layout, host, &mut state, account, args.disk)?;
         directory(&layout.data, 0o700)?;
         directory(&layout.data.join("tmp"), 0o700)?;
         let worker = enrolled.insert(controller.redeem(&secret, &layout.data, &name)?);

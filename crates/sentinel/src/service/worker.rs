@@ -385,6 +385,18 @@ fn executor(
             Notice::WipeFailed(why) => {
                 tracing::error!(event = "storage_wipe_failed", reason = %without_addresses(&why), "no job is taken until what must not stay here is gone");
             }
+            Notice::StillReadable => {
+                tracing::error!(
+                    event = "storage_still_readable",
+                    "a file of an organization without a job is still open, so root can read what the organization keeps here; it is tried again after every job"
+                );
+            }
+            Notice::KeepsNothing => {
+                tracing::warn!(
+                    event = "storage_not_encrypted",
+                    "others have root on this machine and its file system cannot encrypt, so no cache is kept for the next job; docs/workers.md says how to change that"
+                );
+            }
             Notice::SpoolRefused { attempt, refused } => {
                 tracing::warn!(event = "spool_refused", attempt = %attempt, cap = refused.cap, quota = refused.quota, low_space = refused.low_space, failed_writes = refused.failed, gap_limit = refused.gap_limit, "output the spool could not hold is declared as gaps in the attempt's log");
             }
