@@ -281,6 +281,8 @@ async function contract() {
     ["WorkerSetup", "/admin/worker-setup"],
     ["Enrollments", "/admin/worker-enrollments"],
     ["PlatformStorage", "/admin/storage"],
+    ["StorageUsers", "/admin/storage/usage"],
+    ["StorageOfRepositories", "/admin/storage/usage?tenant=acme"],
     ["Backups", "/admin/backups"],
     ["PlatformAudit", "/admin/audit?limit=5"],
   ];

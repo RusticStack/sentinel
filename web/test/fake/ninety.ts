@@ -131,7 +131,7 @@ export function ninety(state: World, books: Office, { as, more = 0 }: Ninety = {
   books.sync = NAMES.acme!.map((name, i): RepositorySync => ({ ...synced, id: idOf("acme", name), name, last_published_ms: i < STARTED.acme! ? ago(20 + i * 47) : null }));
   books.refusals = [];
   const [stored] = storage.repos;
-  storage.repos = NAMES.acme!.map((name, i) => ({ ...stored!, id: idOf("acme", name), name, usage: { artifact_bytes: (i < STARTED.acme! ? 24 / (i + 1) : 0) * GIB, log_bytes: (i < STARTED.acme! ? 3 / (i + 1) : 0) * GIB }, policy: { ...storage.policy }, effective: storage.effective }));
+  storage.repos = NAMES.acme!.map((name, i) => ({ ...stored!, id: idOf("acme", name), name, usage: { artifact_bytes: (i < STARTED.acme! ? 24 / (i + 1) : 0) * GIB, log_bytes: (i < STARTED.acme! ? 3 / (i + 1) : 0) * GIB, shared_cache_bytes: 0 }, policy: { ...storage.policy }, effective: storage.effective }));
   storage.largest = storage.largest.map((each, i) => ({ ...each, repo: ["shop", "mobile-app"][i]! }));
   storage.expiring.soonest = storage.expiring.soonest.map((each) => ({ ...each, repo: "mobile-app" }));
   books.secrets = { "": books.secrets[""]!, shop: (books.secrets.app ?? books.secrets.shop!).map((each) => ({ ...each, repo: idOf("acme", "shop") })) };

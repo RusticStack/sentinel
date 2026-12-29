@@ -341,14 +341,15 @@ impl Controller {
                         .remote_cache_bytes
                         .store(swept.bytes, Ordering::Relaxed);
                     // A walk that stopped early saw only part of the store: its totals would understate every tenant.
-                    if swept.complete
-                        && let Err(e) = classes::report_remote_cache(&inner.store, &swept.repos)
-                    {
-                        tracing::warn!(
-                            event = "remote_cache_usage_unreported",
-                            error = %e,
-                            "the remote cache store's per-tenant totals were not written; the previous figures stay"
-                        );
+                    if swept.complete {
+                        if let Err(e) = classes::report_remote_cache(&inner.store, &swept.repos) {
+                            tracing::warn!(
+                                event = "remote_cache_usage_unreported",
+                                error = %e,
+                                "the remote cache store's per-tenant totals were not written; the previous figures stay"
+                            );
+                        }
+                        inner.objects.set_shared_cache(swept.repos);
                     }
                 }
                 drop(inner);

@@ -1,18 +1,20 @@
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
-import type { Backups, PlatformStorage } from "@/api/administration";
+import type { Backups, PlatformStorage, StorageOfRepositories, StorageUsers } from "@/api/administration";
 import { WithRail } from "@/components/page/layouts";
 import { Load, sentence } from "@/components/page/load";
 import { Fact, Facts, Section } from "@/components/page/section";
 import { type Column, DataTable } from "@/components/table/data-table";
 import { TableSkeleton } from "@/components/table/skeleton";
 import { Ago } from "@/components/time/elapsed";
+import { buttonVariants } from "@/components/ui/button";
 import { TriangleAlertIcon } from "@/components/ui/icons";
 import { AmountsForm } from "@/features/platform/amounts-form";
 import { BackUpNow } from "@/features/platform/backups";
 import { PlatformPage } from "@/features/platform/page";
 import { BACKUP_ROWS, STORAGE_ROWS } from "@/features/platform/settings";
 import { Link } from "@/components/ui/link";
+import { UsersLegend, UsersTable } from "@/features/storage/users";
 import { bytes, count, duration } from "@/lib/format";
 import { platformHref } from "@/lib/places";
 import { read, required } from "@/server/controller";
@@ -21,11 +23,67 @@ import { Soon } from "@/server/soon";
 
 export const metadata: Metadata = { title: "Storage and backups" };
 
-export default function PlatformStoragePage() {
+export default async function PlatformStoragePage({ searchParams }: PageProps<"/platform/storage">) {
+  const { organization } = await searchParams;
+  if (typeof organization === "string" && organization) {
+    return (
+      <PlatformPage
+        section="storage"
+        title={`Storage of ${organization}`}
+        facts="What its repositories take on the controller, the largest first."
+        actions={
+          <Link href={platformHref("storage")} className={buttonVariants({ size: "sm" })}>
+            All organizations
+          </Link>
+        }
+        skeleton={<TableSkeleton label="Reading the repositories" rows={6} columns={5} />}
+      >
+        {() => Repositories({ slug: organization })}
+      </PlatformPage>
+    );
+  }
   return (
     <PlatformPage section="storage" title="Storage and backups" skeleton={<TableSkeleton label="Reading the disk and the backups" rows={8} columns={2} />}>
       {() => Everything()}
     </PlatformPage>
+  );
+}
+
+async function Repositories({ slug }: { slug: string }) {
+  const found = await read<StorageOfRepositories>(`/api/v1/admin/storage/usage?tenant=${encodeURIComponent(slug)}`).then(required);
+  return (
+    <Load of={found} what={`the storage of ${slug}`}>
+      {({ repos }) =>
+        repos.length ? (
+          <>
+            <UsersTable label={`Repositories of ${slug} by what they take`} of="repositories" users={repos.map(({ shared_cache, ...repo }) => ({ ...repo, shared: shared_cache }))} />
+            <p className="px-(--gutter) py-4 text-muted-foreground">Artifacts are counted as the quota of a repository counts them: one of the class release twice, and what two repositories share for both.</p>
+          </>
+        ) : (
+          <p className="border-t px-(--gutter) py-5 text-muted-foreground">It has no repository.</p>
+        )
+      }
+    </Load>
+  );
+}
+
+async function Users() {
+  const found = await read<StorageUsers>("/api/v1/admin/storage/usage").then(required);
+  return (
+    <Section title="What takes the space" aside={<UsersLegend />}>
+      <Load of={found} what="what takes the space">
+        {({ tenants, more }) =>
+          tenants.length ? (
+            <>
+              <UsersTable label="Organizations by what they take" of="organizations" users={tenants.map(({ slug, logs, artifacts, uploads, shared_cache }) => ({ name: slug, logs, artifacts: artifacts + uploads, shared: shared_cache }))} />
+              {more ? <p className="px-(--gutter) py-3 text-muted-foreground">And {count(more, "smaller one")}.</p> : null}
+            </>
+          ) : (
+            <p className="px-(--gutter) pb-5 text-muted-foreground">No organization stores anything yet.</p>
+          )
+        }
+      </Load>
+    </Section>
   );
 }
 
@@ -39,17 +97,18 @@ async function Everything() {
       <WithRail
         rail={
           storage.ok ? (
-            <Section
-              title="On the disk"
-              aside={
-                <Link href={platformHref()} className="hover:text-foreground hover:underline">
-                  By organization
-                </Link>
-              }
-            >
+            <Section title="On the disk">
               <Facts>
-                <Fact label="Stored by organizations">{bytes(storage.value.stored_bytes)}</Fact>
+                <Fact label="Artifacts">{bytes(storage.value.classes.artifacts + storage.value.classes.uploads)}</Fact>
+                <Fact label="Logs">{bytes(storage.value.classes.logs)}</Fact>
+                <Fact label="Shared cache">{bytes(storage.value.classes.remote_cache)}</Fact>
                 <Fact label="Database">{bytes(storage.value.metadata_bytes)}</Fact>
+                {storage.value.backups ? (
+                  <Fact label="Backups">
+                    {storage.value.backups.bytes === null ? "measured with the next one" : bytes(storage.value.backups.bytes)}
+                    {storage.value.backups.same_disk === null ? "" : storage.value.backups.same_disk ? ", on the same disk" : ", on another disk"}
+                  </Fact>
+                ) : null}
                 {storage.value.watermarks ? <Fact label="Logs are refused below">{bytes(storage.value.watermarks.log_floor_bytes)} free</Fact> : null}
                 <Fact label="Deleted since the start">
                   {count(storage.value.removed.artifacts, "artifact")}, {count(storage.value.removed.logs, "log")}, {bytes(storage.value.removed.bytes)}
@@ -59,6 +118,7 @@ async function Everything() {
           ) : null
         }
       >
+        <Soon fallback={<TableSkeleton label="Reading what takes the space" rows={4} columns={5} />}>{() => Users()}</Soon>
         <Soon fallback={<TableSkeleton label="Reading the backups" rows={4} columns={4} />}>{() => BackupList()}</Soon>
         <Section title="Limits for everybody" className="border-t">
           <Load of={settings} what="the limits">
@@ -70,7 +130,7 @@ async function Everything() {
   );
 }
 
-function Disk({ filesystem_bytes, free_bytes, metadata_bytes, admission_open, watermarks, stored_bytes }: PlatformStorage) {
+function Disk({ filesystem_bytes, free_bytes, metadata_bytes, admission_open, watermarks, stored_bytes, classes, backups }: PlatformStorage) {
   if (filesystem_bytes === null || free_bytes === null) {
     return (
       <Warning>
@@ -81,7 +141,7 @@ function Disk({ filesystem_bytes, free_bytes, metadata_bytes, admission_open, wa
   const closed = admission_open === false;
   const share = (n: number) => `${Math.min(100, Math.max(0, (100 * n) / filesystem_bytes))}%`;
   const used = filesystem_bytes - free_bytes;
-  const mine = Math.min(used, stored_bytes + metadata_bytes);
+  const mine = Math.min(used, stored_bytes + metadata_bytes + classes.remote_cache + ((backups?.same_disk && backups.bytes) || 0));
   const used_percent = Math.floor((100 * used) / filesystem_bytes);
   return (
     <div className="border-t px-(--gutter) pt-4 pb-5">
