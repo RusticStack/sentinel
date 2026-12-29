@@ -62,7 +62,11 @@ Name the default branch exactly in the repository's [allowed refs](sources.md), 
 
 ## On another worker
 
-A worker that lacks a cache asks the controller, which may have a copy from another worker. It takes a copy only of a cache that a worker looked for and did not have, when the next job on another machine stores it, and one each time it is asked for. So the first job of a repository on a machine you add is cold. The controller writes copies at 20 MB a second, all together, so that other programs on its disk do not notice; the job that stored the cache is long done by then. A cache that takes longer than 10 minutes at that speed, more than 12 GB, is not copied. Fetching a copy may take at most 5 seconds of a job, or a quarter of its timeout if that is less; past it the job starts without. Nothing needs to be set up. The copies count towards nobody's quota but are the first thing to go when an organization reaches its own.
+Each machine keeps the caches of its own jobs. The first job of a repository on a machine is cold; after that the machine has caches of its own. When a new lock file then gives a cache a new key, the machine that builds it first sends the controller a copy, and the others fetch that instead of starting cold.
+
+The controller takes a copy when another machine lacks what was stored and has used the same cache within the last 7 days: the same repository, trust, class, name, image and architecture. A machine that is drained, removed or away for more than a day does not count. A `dependencies` cache is copied once for each key, any other at most once an hour, and of one organization at most 36 GiB an hour. Which machine uses what is kept in the controller's memory: after a restart it takes no copy for a machine until that machine has stored the cache or looked for it again, so one more job there may be cold.
+
+The controller writes copies at 20 MB a second, all together, so that other programs on its disk do not notice; the job that stored the cache is long done by then. A cache that takes longer than 10 minutes at that speed, more than 12 GB, is not copied. Fetching a copy may take at most 5 seconds of a job, or a quarter of its timeout if that is less; past it the job starts without. Nothing needs to be set up. The copies count towards nobody's quota but are the first thing to go when an organization reaches its own.
 
 ## Reuse the result of a whole job
 
