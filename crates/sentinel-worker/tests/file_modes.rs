@@ -21,7 +21,10 @@ use std::{
 use live::{DIGEST, IMAGE, Live, eventually};
 use sentinel_core::{AttemptId, JobId, JobState, Outcome, RepoId, RunId};
 use sentinel_pipeline::PinnedSource;
-use sentinel_protocol::summary::{AttemptSummary, CheckoutRoute};
+use sentinel_protocol::{
+    negotiate::Capabilities,
+    summary::{AttemptSummary, CheckoutRoute},
+};
 use sentinel_store::dispatch;
 use sentinel_worker::{
     checkout::{self, Mirrors},
@@ -190,11 +193,18 @@ fn printed(live: &Live, run: RunId, job: JobId, line: &str) {
 fn worker() -> (Live, std::sync::Arc<Executor>) {
     isolation::require();
     as_the_service();
-    let (mut live, executor) = Live::start(|dir, worker| {
+    let mut has = Capabilities::REQUIRED.union(Capabilities::OS_LINUX);
+    if isolation::microvm() {
+        has = has
+            .union(Capabilities::ISOLATION_MICROVM)
+            .union(Capabilities::DOCKER);
+    }
+    let start = |dir: &Path, worker| {
         let executor = Executor::start(dir.to_path_buf(), worker, |_| {}, true).unwrap();
         isolation::apply(&executor);
         executor
-    });
+    };
+    let (mut live, executor) = Live::start_with(start, 5, has, None);
     live.sha = commit_files(&live.repo);
     (live, executor)
 }
