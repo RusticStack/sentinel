@@ -126,14 +126,14 @@ def launch(args):
         (data / name).mkdir(exist_ok=True)
     if not args.tcg and not os.access("/dev/kvm", os.R_OK | os.W_OK):
         sys.exit("/dev/kvm cannot be used by this account; --tcg goes without it")
-    sh("podman", "build", "--quiet", "--tag", "localhost/install-proof", "-", input=TOOLS)
+    sh("podman", "--transient-store", "build", "--quiet", "--tag", "localhost/install-proof", "-", input=TOOLS)
     # Handed over open: the account may use it through a group, which runc does not take into a container.
     if not args.tcg:
         os.dup2(os.open("/dev/kvm", os.O_RDWR), KVM)
     kvm = [] if args.tcg else [f"--preserve-fds={KVM - 2}"]
     inside = [a for a in sys.argv[1:] if a != str(args.dir)]
     ran = subprocess.run(
-        ["podman", "run", "--rm", *kvm, f"--volume={ROOT}:/repo:ro", f"--volume={data}:/data",
+        ["podman", "--transient-store", "run", "--rm", *kvm, f"--volume={ROOT}:/repo:ro", f"--volume={data}:/data",
          "--security-opt=label=disable", "--pids-limit=-1", "--shm-size=256m", "--env=INSIDE=1", "localhost/install-proof",
          "python3", "-I", "/repo/scripts/verify/install-proof.py", inside[0], "/data", *inside[1:]],
         pass_fds=[] if args.tcg else [KVM],

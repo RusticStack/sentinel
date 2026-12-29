@@ -23,7 +23,7 @@ pin=()
 [ -z "$CPUS" ] || pin=(taskset -c "$CPUS")
 jobs=$("${pin[@]}" nproc)
 # The container inherits the CPU affinity of the podman process that starts it.
-"${pin[@]}" podman run --rm --network "${KERNEL_BUILD_NETWORK:-pasta}" -v "$W:/w" -e VERSION="$VERSION" -e JOBS="$jobs" "$BUILDER" bash -euc '
+"${pin[@]}" podman --transient-store run --rm --network "${KERNEL_BUILD_NETWORK:-pasta}" -v "$W:/w" -e VERSION="$VERSION" -e JOBS="$jobs" "$BUILDER" bash -euc '
   apt-get update -qq && apt-get install -qq -y --no-install-recommends \
     build-essential flex bison bc libelf-dev libssl-dev xz-utils >/dev/null
   cd /w && tar xJf "linux-$VERSION.tar.xz" && cd "linux-$VERSION"
