@@ -87,7 +87,7 @@ fn warm(live: &Live, executor: &Executor) -> bool {
 
 /// The files on the worker that show the source or what the job cached. Some belong to users of the job's namespace.
 fn readable(worker_dir: &Path) -> Vec<String> {
-    let output = Command::new("podman")
+    let output = sentinel_worker::podman::command()
         .args(["unshare", "grep", "-rlaF", "-e", SOURCE, "-e", CACHED, "--"])
         .arg(worker_dir)
         .args(
@@ -106,7 +106,7 @@ fn readable(worker_dir: &Path) -> Vec<String> {
 
 /// Whether Podman's database still tells of a container that had something of this worker mounted.
 fn remembered(worker_dir: &Path) -> bool {
-    let database = podman::graph_root().unwrap().join("db.sql");
+    let database = podman::run_root().unwrap().join("db.sql");
     let dir = worker_dir.to_str().unwrap().as_bytes();
     fs::read(database).is_ok_and(|bytes| bytes.windows(dir.len()).any(|w| w == dir))
 }

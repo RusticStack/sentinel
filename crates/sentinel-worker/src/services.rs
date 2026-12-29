@@ -34,7 +34,7 @@ const LOG_LINES: &str = "50";
 const PREPARATION_SECS: u64 = 60 * 60;
 /// Where a service finds the script that waits for it to be ready.
 const READY_MOUNT: &str = "/.sentinel-ready";
-/// What one service keeps of its log on the worker's disk.
+/// What one service keeps of its log, in memory.
 const LOG_BYTES: &str = "max-size=1mb";
 /// How Podman says that the image has nothing by the name of the command, or nothing that can be executed
 /// (`ErrOCIRuntimeNotFound` and `ErrOCIRuntimePermissionDenied` in its `libpod/define`).
@@ -77,6 +77,8 @@ pub struct Setting {
     pub credential: [u8; 32],
     /// The `/etc/hosts` that names the services.
     pub hosts: Mount,
+    /// A directory for their logs alone, removed with them.
+    pub logs: PathBuf,
 }
 
 #[derive(Default)]
@@ -346,7 +348,10 @@ impl Services {
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
-        podman::remove_pod(&self.shared.pod, &self.shared.setting.store)
+        let setting = &self.shared.setting;
+        let removed = podman::remove_pod(&self.shared.pod, &setting.store);
+        let _ = std::fs::remove_dir_all(&setting.logs);
+        removed
     }
 }
 
@@ -539,6 +544,11 @@ impl Shared {
                     .args(["--ulimit", "core=0:0"])
                     .args(setting.limits.file_size_argument())
                     .args(["--log-driver", "k8s-file", "--log-opt", LOG_BYTES])
+                    .arg("--log-opt")
+                    .arg(format!(
+                        "path={}",
+                        setting.logs.join(index.to_string()).display()
+                    ))
                     .arg("--conmon-pidfile")
                     .arg(&monitor)
                     .arg("--timeout")

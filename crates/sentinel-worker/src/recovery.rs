@@ -110,6 +110,7 @@ pub fn recover(root: &Path, worker: WorkerId) -> Result<(Recovered, Vec<Leftover
     let mut done = Recovered::default();
     let mut stuck = None;
     for store in podman::Store::all(root) {
+        done.containers_removed += podman::retire_database(worker, &store)?;
         let mut names = podman::pods_in(worker, &store)?;
         names.extend(podman::names_in(worker, &store)?);
         for name in names {
@@ -118,6 +119,8 @@ pub fn recover(root: &Path, worker: WorkerId) -> Result<(Recovered, Vec<Leftover
                 Err(error) => stuck = Some(error),
             }
         }
+        // They take room and nothing else, so jobs do not wait for a start at which it works.
+        let _ = podman::remove_lost_layers(&store);
     }
     if let Some(error) = stuck {
         return Err(error);

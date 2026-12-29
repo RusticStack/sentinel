@@ -445,7 +445,7 @@ fn image_with(name: &str, more: &str) -> String {
     )
     .unwrap();
     let podman = |args: &[&str]| {
-        let output = Command::new("podman")
+        let output = sentinel_worker::podman::command()
             .args(args)
             .current_dir(dir.path())
             .output()
@@ -489,11 +489,12 @@ fn setting(
         authfile: prepare_anonymous_authfile(root).unwrap(),
         credential: [0; 32],
         hosts: services::hosts_mount(workspace, wanted).unwrap(),
+        logs: sentinel_worker::step_files::service_logs(root, attempt).unwrap(),
     }
 }
 
 fn inspect(container: &str, format: &str) -> String {
-    let output = Command::new("podman")
+    let output = sentinel_worker::podman::command()
         .args(["inspect", "--format", format, container])
         .output()
         .unwrap();

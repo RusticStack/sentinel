@@ -390,7 +390,7 @@ fn a_step_of_an_image_with_its_own_user_writes_its_outputs() {
     let name = "localhost/sentinel-test-output-user";
     let file = temp.path().join("Containerfile");
     fs::write(&file, format!("FROM {IMAGE}@{DIGEST}\nUSER 1000:1000\n")).unwrap();
-    let built = Command::new("podman")
+    let built = sentinel_worker::podman::command()
         .args(["build", "-q", "-t", name, "-f"])
         .arg(&file)
         .arg(temp.path())
@@ -401,7 +401,7 @@ fn a_step_of_an_image_with_its_own_user_writes_its_outputs() {
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    let digest = Command::new("podman")
+    let digest = sentinel_worker::podman::command()
         .args(["image", "inspect", "--format", "{{.Digest}}", name])
         .output()
         .unwrap();
@@ -630,7 +630,7 @@ fn a_step_that_may_fail_may_use_up_its_own_time_but_not_the_jobs() {
 #[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_job_that_asks_for_docker_has_an_engine_in_every_step() {
     isolation::require();
-    let pulled = Command::new("podman")
+    let pulled = sentinel_worker::podman::command()
         .args(["pull", "-q", sentinel_worker::microvm::ENGINE_IMAGE])
         .status()
         .unwrap();
@@ -687,7 +687,7 @@ fn a_docker_job_names_the_engine_image_that_cannot_be_pulled() {
 #[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn a_job_that_breaks_its_docker_engine_fails_by_itself() {
     isolation::require();
-    let pulled = Command::new("podman")
+    let pulled = sentinel_worker::podman::command()
         .args(["pull", "-q", sentinel_worker::microvm::ENGINE_IMAGE])
         .status()
         .unwrap();

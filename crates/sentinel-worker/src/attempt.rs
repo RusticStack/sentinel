@@ -1054,6 +1054,7 @@ fn prepare(
                 authfile: authfile.clone(),
                 credential,
                 hosts: hosts.clone(),
+                logs: crate::step_files::service_logs(root, job.attempt)?,
             };
             services = Some((Services::start(setting, wanted)?, hosts));
         }

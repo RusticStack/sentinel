@@ -50,7 +50,7 @@ fn setup() -> Setup {
 
 fn pull() {
     // The image is pinned by digest, so a copy in the store is the image: the registry is asked only once.
-    let present = std::process::Command::new("podman")
+    let present = sentinel_worker::podman::command()
         .args(["image", "exists", IMAGE])
         .status()
         .is_ok_and(|status| status.success());
@@ -1735,7 +1735,7 @@ fn the_rules_are_accepted_by_nft() {
     let rules = microvm::net::Policy::new(&host, &guard).rules();
     let file = dir.path().join("egress.nft");
     fs::write(&file, &rules).unwrap();
-    let out = std::process::Command::new("podman")
+    let out = sentinel_worker::podman::command()
         .args(["unshare", "unshare", "--net", "nft", "-c", "-f"])
         .arg(&file)
         .output()

@@ -23,6 +23,9 @@ services:
     privileged: true
     restart: on-failure
     stop_grace_period: 60s
+    tmpfs:
+      # What Podman knows of the containers it runs, which ends with this one.
+      - /tmp
     volumes:
       # Podman's images and containers live below this, with the worker's state.
       - data:/var/lib/sentinel-worker

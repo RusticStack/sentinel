@@ -91,6 +91,8 @@ This restarts the worker, as an upgrade does, which [cuts off the jobs that run 
 
 It runs as the account `sentinel-worker`, which has no login, its own range of subordinate ids and, on a machine with `/dev/kvm`, that group. Firewalls, sysctls, Docker, sshd and other services are not touched.
 
+The worker calls Podman with `--transient-store`: images are on the disk, and what Podman knows of containers is in the account's runtime directory, in memory. A start and a removal then wait for no disk, however much jobs write to it, and a reboot leaves no containers. The worker removes their layers when it starts. As that account, use the option for every command: `podman --transient-store ps` lists the containers of jobs. Without it Podman does not see them, and even `podman ps` or `podman images` can take the files from a container that is just starting, whose job then fails. For the same reason nothing else should use Podman under that account.
+
 `systemctl status sentinel-worker` shows where it stands: `connected to ...`, `retrying ...` with the reason, or `cannot run jobs: ...`. A worker that loses its controller keeps trying, in the end about every 30 seconds. One that was removed on the controller stops for good with status 3.
 
 ### What somebody with root on it can read
@@ -110,7 +112,7 @@ On such a machine nothing of an organization stays readable once its last job th
 - Caches and Git mirrors are sealed with AES-256-GCM. The controller sends the key with each job, one for each organization and machine, and the worker keeps it in memory only. A sealed file that was changed or swapped does not open and counts as a cache miss.
 - What a job needs of them is opened once into `/var/lib/sentinel-worker/open` and removed with the organization's last running job. What changed is sealed first, which takes seconds for large caches. A worker that was killed removes it when it starts again.
 - Private images are removed with the organization's last job, so the next one pulls them again.
-- Podman's database is rebuilt after that job, so it no longer holds names, paths and images of containers that are gone.
+- What Podman knows of containers is in memory only. Its database there is rebuilt after that job, so it no longer holds names, paths and images of containers that are gone.
 - The machine is not told which images to fetch ahead.
 
 This costs time on each job with a cache, and more for larger ones: about 5 % on a job of half a second with 4 MB of cache, and 60 % with 400 MB in 20,000 files, after which the machine sealed and removed for another second. Machines without the mark do none of this. GitHub runners keep nothing on any machine.

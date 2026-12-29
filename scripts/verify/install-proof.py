@@ -403,7 +403,7 @@ class Proof:
             self.worker = Machine(*both, "build-1", 2211, self.args.tcg, cpus=2 if self.args.tcg else 4, memory=6144)
             try:
                 if self.step("start", self.start) and self.step("server", self.install_server) and self.step("worker", self.install_worker):
-                    for name in ("job", "beside", "journal", "coolify", "network", "microvm", "reboot", "weekly", "upgrade", "remove"):
+                    for name in ("job", "beside", "journal", "coolify", "network", "microvm", "reboot", "weekly", "power", "upgrade", "remove"):
                         self.step(name, getattr(self, name))
             finally:
                 self.server.stop()
@@ -1020,6 +1020,118 @@ services:
         again = self.quick()
         self.show("a job after the reboot", again["state"] == "passed", self.ended(again))
 
+    TEN = 10
+    # Nobody asks a registry what this is.
+    PINNED = "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+
+    def ten(self, message: str) -> str:
+        """Ten jobs at once that do not end by themselves, each with files in its workspace and a service with some in its container."""
+        # What is left of a job is found by its sleep.
+        job = ("{image: IMAGE, runs_on: {isolation: container}, resources: {cpu: '0.25', memory: 128MiB, disk: 1GiB}, "
+               "services: {web: {image: IMAGE, command: [sh, -c, 'dd if=/dev/urandom of=/filled bs=1M count=40; exec sleep 98765'], ready: test -s /filled}}, "
+               "steps: [{id: say, run: 'dd if=/dev/urandom of=here bs=1M count=10; echo filled; exec sleep 98765'}]}").replace("IMAGE", f"{self.args.images}/{self.PINNED}")
+        run = self.push("schema: 1\non: [push]\njobs:\n" + "".join(f"  job{n}: {job}\n" for n in range(self.TEN)), message)
+
+        def all_run():
+            jobs = self.api.call("GET", f"/api/v1/runs/{run}")["jobs"]
+            states = {job["state"] for job in jobs}
+            if not states <= {"blocked", "queued", "leased", "preparing", "running"}:
+                return f"{states}; {self.log({'jobs': jobs})}"
+            if states != {"running"} or self.asleep() != 2 * self.TEN:
+                raise Failed(f"{states}, {self.asleep()} asleep")
+
+        if ended := self.retry(all_run, 300):
+            raise Failed(ended)
+        return run
+
+    def asleep(self) -> int:
+        return int(self.worker.run("pgrep -cxf 'sleep 98765'", quiet=True)[1].strip() or 0)
+
+    # Podman as the worker calls it, and with an option after it as it was called before.
+    PODMAN = ("sudo setpriv --reuid=sentinel-worker --regid=sentinel-worker --init-groups env -C / HOME=/var/lib/sentinel-worker "
+              "XDG_RUNTIME_DIR=/run/user/$(id -u sentinel-worker) podman --transient-store")
+
+    def stored(self) -> dict:
+        """What Podman has on the disk and in memory, in numbers, and which layers belong to images."""
+        w = self.worker
+        graph, run = w.ok(f"{self.PODMAN} info --format '{{{{.Store.GraphRoot}}}} {{{{.Store.RunRoot}}}}'").split()
+        text = w.ok(f"sudo sh -c 'ls {graph}/overlay | grep -cE \"^[0-9a-f]{{64}}$\"; ls {graph}/overlay/l | wc -l; ls {graph}/overlay-containers | grep -cE \"^[0-9a-f]{{64}}$\"; "
+                    f"du -sxm {graph} | cut -f1; du -sk {run} | cut -f1; ls {graph}/db.sql 2>/dev/null | wc -l; stat -f -c %T {run}; "
+                    f"grep -oE \"\\\"id\\\":\\\"[0-9a-f]{{64}}\" {graph}/overlay-layers/layers.json | sort | sha256sum | cut -c1-12'")
+        names = ("layers", "links", "containers", "disk_mib", "memory_kib", "database_on_disk", "memory_is", "image_layers")
+        return dict(zip(names, (int(v) if v.isdigit() else v for v in text.split()), strict=True))
+
+    def connected(self):
+        text = self.worker.ok("systemctl show sentinel-worker -p ActiveState,StatusText")
+        if "ActiveState=active" not in text or "connected to" not in text:
+            raise Failed(text)
+
+    def cut_off(self, run: str) -> tuple[bool, str]:
+        """Whether every job of a run ended without a verdict of its own, after one attempt, and nothing of it still runs."""
+        jobs = self.wait(run)["jobs"]
+        ends = {(job["state"], job["fence"]) for job in jobs}
+        left = self.asleep()
+        return ends == {("infra_failed", 1)} and not left, f"{ends}, {left} processes left"
+
+    def killed(self):
+        """A worker that is killed with ten jobs running, and the next build in its place."""
+        w = self.worker
+        w.ok("sudo mkdir -p /run/systemd/system/sentinel-worker.service.d && printf '[Service]\\nRestart=no\\n' | sudo tee /run/systemd/system/sentinel-worker.service.d/no.conf && sudo systemctl daemon-reload")
+        run = self.ten("a killed worker's update")
+        seen = lambda option: w.ok(f"{self.PODMAN} {option} ps -aq").split()
+        before = {"on disk": len(seen("--transient-store=false")), "in memory": len(seen(""))}
+        w.ok("sudo systemctl kill -s KILL sentinel-worker; sleep 2")
+        alive = self.asleep()
+        w.ok("sudo rm -r /run/systemd/system/sentinel-worker.service.d && sudo systemctl daemon-reload")
+        text = w.ok("sudo sentinel-worker upgrade", timeout=900)
+        self.retry(self.connected, 120)
+        good, facts = self.cut_off(run)
+        after = {"on disk": len(seen("--transient-store=false")), "in memory": len(seen(""))}
+        state = self.stored()
+        self.show("the next build ends and removes what a killed worker left running", good and alive == 2 * self.TEN and not any(after.values()) and state["containers"] == 0 and not state["database_on_disk"],
+                  f"containers before {before}, {alive} processes outlived the worker; after {after}; {facts}; {state}; {text}")
+        ran = self.quick()
+        self.show("a job after that", ran["state"] == "passed", self.ended(ran))
+        w.ok("sudo sentinel-worker rollback")
+        self.retry(self.connected, 120)
+
+    def power(self):
+        """The reset button with ten jobs running, some times over, and a runtime directory without room."""
+        w = self.worker
+        pinned = lambda command: self.pipeline("container", "", command).replace("busybox:1", self.PINNED)
+        # Podman 4 makes an image of its own for the first pod.
+        self.beside_job("", "")
+        self.wait(self.push(pinned("echo here"), "brings the image"))
+        first = self.stored()
+        self.show("containers are kept in memory, images on the disk", first["memory_is"] == "tmpfs" and first["containers"] == 0, f"{first}; {w.ok('podman --version; df -m --output=size,itotal /run/user/$(id -u sentinel-worker) | tail -n 1')}")
+        for n in range(1, 4):
+            run = self.ten(f"power goes, {n}")
+            busy = self.stored()
+            boot = w.boot_id()
+            w.power("system_reset")
+            w.up(boot)
+            self.retry(self.connected, 180)
+            good, facts = self.cut_off(run)
+            state = self.stored()
+            same = all(state[key] == first[key] for key in ("layers", "links", "containers", "image_layers"))
+            self.show(f"round {n}: power lost under ten jobs leaves nothing on the disk, and the images", good and same, f"{facts}; with the jobs {busy}; after the start {state}")
+        # Nothing can be pulled now.
+        w.ok("sudo cp /etc/hosts /etc/hosts.kept && echo '0.0.0.0 registry-1.docker.io auth.docker.io' | sudo tee -a /etc/hosts")
+        ran = self.wait(self.push(pinned("echo it ran"), "without the registry"))
+        w.ok("sudo mv /etc/hosts.kept /etc/hosts")
+        self.show("the image is still there without its registry", ran["state"] == "passed", self.ended(ran))
+
+        runtime = "/run/user/$(id -u sentinel-worker)"
+        w.run(f"sudo dd if=/dev/zero of={runtime}/fill bs=64k; df -k {runtime} | tail -n 1")
+        full = self.push(self.pipeline("container", "", "echo it ran"), "no room in memory")
+        time.sleep(30)
+        states = [job["state"] for job in self.api.call("GET", f"/api/v1/runs/{full}")["jobs"]]
+        w.ok(f"sudo rm {runtime}/fill")
+        full = self.wait(full)
+        ran = self.quick()
+        self.show("a runtime directory without room fails no later job, and is not green unless the job ran",
+                  ran["state"] == "passed" and (full["state"] == "infra_failed" or "it ran" in self.log(full)), f"meanwhile {states}; {self.ended(full)}; then {self.ended(ran)}; {self.stored()}")
+
     def unpack(self, name: str):
         archive = next((Path("/data") / name).glob("*-linux-server.tar.gz"))
         self.server.put(archive, archive.name)
@@ -1277,6 +1389,7 @@ print(json.dumps(seen))
         good, facts = whole(started)
         self.show("the jobs that ran meanwhile ended well, with every line", good and self.intact(kept), facts)
         self.find_work(worker, *waiting)
+        self.killed()
         started = begin("a drained worker's update")
         self.api.call("POST", "/api/v1/step-up", {"method": "password", "code": PASSWORD})
         self.api.call("POST", f"/api/v1/workers/{worker}/drain")
