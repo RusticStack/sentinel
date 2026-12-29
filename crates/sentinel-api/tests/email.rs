@@ -509,6 +509,28 @@ fn an_organization_administrator_invites_by_email_and_a_member_cannot() {
     );
     assert!(!listing.to_string().contains("sntl_"));
 
+    assert_eq!(row["repositories"], Value::Null);
+    let (status, body) = as_root(
+        &f,
+        "POST",
+        "/api/v1/tenants/acme/invitations",
+        Some(
+            json!({ "email": "all@example.com", "repositories": "all", "access": ["read", "run"] }),
+        ),
+    );
+    assert_eq!(status, 201, "{body}");
+    let (_, listing) = as_root(&f, "GET", "/api/v1/tenants/acme/invitations", None);
+    let all = listing["invitations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["email"] == "all@example.com")
+        .unwrap();
+    assert_eq!(
+        all["repositories"],
+        json!({ "all": true, "count": 0, "names": [], "access": ["read", "run"] })
+    );
+
     // An invited administrator can make more of them, so a bearer credential cannot create one.
     let (status, body) = as_root(
         &f,
@@ -532,6 +554,10 @@ fn an_organization_administrator_invites_by_email_and_a_member_cannot() {
         json!({ "email": "not an address" }),
         json!({ "email": "ok@example.com", "role": "owner" }),
         json!({ "email": "ok@example.com", "expires_in_secs": 0 }),
+        json!({ "email": "ok@example.com", "access": ["read"] }),
+        json!({ "email": "ok@example.com", "repositories": "some" }),
+        json!({ "email": "ok@example.com", "repositories": [] }),
+        json!({ "email": "ok@example.com", "repositories": "all", "access": ["own"] }),
         json!({ "email": "ok@example.com", "expires_in_secs": 99999999 }),
     ] {
         let (status, _) = as_root(&f, "POST", "/api/v1/tenants/acme/invitations", Some(bad));
@@ -553,7 +579,14 @@ fn an_organization_administrator_invites_by_email_and_a_member_cannot() {
     );
     assert_eq!(status, 200);
     let (_, listing) = as_root(&f, "GET", "/api/v1/tenants/acme/invitations", None);
-    assert_eq!(listing["invitations"][0]["state"], "revoked");
+    let states: Vec<&Value> = listing["invitations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["id"] == *id)
+        .map(|row| &row["state"])
+        .collect();
+    assert_eq!(states, ["revoked"]);
 }
 
 #[test]

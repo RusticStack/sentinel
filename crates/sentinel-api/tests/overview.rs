@@ -908,9 +908,44 @@ fn a_home_page_covers_what_its_reader_may_read_and_nothing_else() {
     let (status, none) = w.get(&outsider, "/repositories/summary");
     assert_eq!(
         (status, none),
-        (200, json!({ "repositories": [], "total": 0 }))
+        (200, json!({ "repositories": [], "total": 0, "next": null }))
     );
     assert_eq!(w.get(&w.f.auth, "/repositories/summary?limit=101").0, 400);
+    let mut seen = Vec::new();
+    let mut path = "/repositories/summary?order=standing&limit=1".to_owned();
+    loop {
+        let page = w.read(&path);
+        assert_eq!(page["total"], 3);
+        assert_eq!(page["standing"]["failing"], 1);
+        assert_eq!(page["organizations"][0]["tenant"], "acme");
+        seen.push(page["repositories"][0]["repository"]["name"].clone());
+        let Some(next) = page["next"].as_str() else {
+            break;
+        };
+        path = format!("/repositories/summary?order=standing&limit=1&after={next}");
+    }
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0], "app", "what fails comes first");
+    let found = w.read("/repositories/summary?q=ACME%2Fap");
+    assert_eq!((&found["total"], &found["next"]), (&json!(1), &Value::Null));
+    let inside = w.read("/repositories/summary?order=standing&tenant=acme&q=web");
+    assert_eq!(inside["repositories"].as_array().unwrap().len(), 1);
+    for (wrong, status) in [
+        ("order=oldest", 400),
+        ("after=1", 400),
+        ("order=standing&after=9.1.x", 400),
+        ("order=standing&tenant=nobody", 404),
+    ] {
+        let path = format!("/repositories/summary?{wrong}");
+        assert_eq!(w.get(&w.f.auth, &path).0, status, "{wrong}");
+    }
+    // A member without a repository is told of none, not how many there are.
+    let (status, none) = w.get(
+        &outsider,
+        "/repositories/summary?order=standing&tenant=acme",
+    );
+    assert_eq!((status, &none["total"]), (200, &json!(0)));
+    assert_eq!(none["organizations"], json!([]));
 
     let sum = |body: &Value| -> i64 {
         let buckets = body["buckets"].as_array().unwrap();
