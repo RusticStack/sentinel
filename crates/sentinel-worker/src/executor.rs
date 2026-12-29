@@ -1532,8 +1532,6 @@ impl Inner {
             match wiped {
                 Ok(()) => (self.notify)(Notice::Wiped),
                 Err(error) => {
-                    // Due again, at its next look.
-                    self.wake_watchdog();
                     (self.notify)(Notice::WipeFailed(error.to_string()));
                     return;
                 }
@@ -2002,7 +2000,7 @@ impl Inner {
     fn watchdog_rest(&self) -> Duration {
         let state = self.state();
         if !(state.live.is_empty() && state.awaiting.is_empty() && state.starting.is_empty())
-            || state.cleaning == Cleaning::Due
+            || state.cleaning != Cleaning::Done
         {
             return WATCHDOG_INTERVAL;
         }
@@ -3409,6 +3407,28 @@ mod bookkeeping_tests {
         assert_eq!(executor.watchdog_rest(), WATCHDOG_INTERVAL);
         executor.clean();
         assert!(executor.watchdog_rest() > WATCHDOG_INTERVAL);
+    }
+
+    #[test]
+    fn a_wipe_that_keeps_failing_is_tried_again_at_the_pace_of_the_watchdog() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, notices) = executor(dir.path());
+        std::fs::write(dir.path().join("cache"), b"not a directory").unwrap();
+        *executor.leftover_swept.lock().unwrap() = Some(Instant::now());
+        executor.watchdog.set(thread::current()).unwrap();
+        executor.state().exposed = Some(true);
+        executor.state().cleaning = Cleaning::Due;
+        let began = Instant::now();
+        while began.elapsed() < 3 * WATCHDOG_INTERVAL {
+            Inner::spawn_cleaning(&executor.0);
+            thread::park_timeout(executor.watchdog_rest());
+        }
+        let notices = notices.lock().unwrap();
+        let failed = notices
+            .iter()
+            .filter(|n| n.contains("WipeFailed"))
+            .count();
+        assert!((2..=4).contains(&failed), "{failed}: {:?}", notices.first());
     }
 
     fn said(executor: &Executor) -> Vec<Word> {
