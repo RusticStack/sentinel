@@ -298,6 +298,7 @@ test("a failure that nobody recognised is named by its line of the log", async (
   await page.goto(`/runs/${UGLY.exitCode}`);
   await expect(page.getByRole("heading", { name: "operation error S3: PutBucketVersioning, https response error StatusCode: 403", exact: true })).toBeVisible();
   await expect(page.getByText("Found in the log. No test or compiler format was recognized.")).toBeVisible();
+  await expect(page.getByText("The service postgres had ended before the job did.")).toBeVisible();
   await expect(log(page).getByText("error: operation error S3")).toBeInViewport();
   await page.goto(`/runs/${UGLY.timedOut}`);
   await expect(page.getByRole("heading", { name: /Stopped after its limit of 10 min/ })).toBeVisible();
