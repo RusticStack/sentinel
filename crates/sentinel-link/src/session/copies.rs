@@ -23,12 +23,16 @@ use super::{
 };
 use crate::{Error, Result};
 
-/// The frames a worker may send ahead of the credit it was given.
-pub(super) const COPY_WINDOW: u32 = 64;
+/// The frames a worker sends ahead of the credit it was given. A log line on the same connection waits behind them, and
+/// where the network is slower than the pace, all of them are always on their way.
+pub(super) const COPY_WINDOW: u32 = 16;
+const CREDIT_FRAMES: u32 = COPY_WINDOW / 4;
 /// How many frames become one write to the disk, which is also what is written without a pause.
-const WRITE_FRAMES: u32 = COPY_WINDOW / 4;
+const WRITE_FRAMES: u32 = 16;
+/// The largest window of any worker that speaks this protocol.
+const MAX_AHEAD: u32 = 64;
 /// What a worker can have sent that is not read yet: its frames, the end, and a cancellation after that.
-const QUEUE: usize = COPY_WINDOW as usize + 2;
+const QUEUE: usize = MAX_AHEAD as usize + 2;
 const IDLE: Duration = Duration::from_secs(60);
 
 enum Piece {
@@ -153,7 +157,7 @@ impl Writer {
         mut receiving: Receiving,
         queue: &Queue<Piece>,
     ) -> std::result::Result<[u8; 32], Refusal> {
-        let (mut frames, mut bytes) = (0, 0);
+        let (mut frames, mut bytes, mut unwritten) = (0, 0, 0);
         // No worker sends for longer. One that does must not keep the lock on the entry.
         let until = Instant::now() + OFFER_BUDGET;
         while Instant::now() < until {
@@ -169,8 +173,12 @@ impl Writer {
                     return Err(Refusal::Aborted);
                 }
             }
-            if frames == WRITE_FRAMES {
-                receiving.write_back()?;
+            if frames == CREDIT_FRAMES {
+                unwritten += frames;
+                if unwritten == WRITE_FRAMES {
+                    receiving.write_back()?;
+                    unwritten = 0;
+                }
                 self.pace.wait(bytes);
                 self.sender
                     .send(&ServerMessage::CacheCredit {
@@ -207,7 +215,7 @@ mod tests {
             offset,
             bytes: vec![0],
         };
-        for offset in 0..u64::from(COPY_WINDOW) {
+        for offset in 0..u64::from(MAX_AHEAD) {
             copies.push(attempt, frame(offset)).unwrap();
         }
         copies.end(attempt, [0; 32]).unwrap();
