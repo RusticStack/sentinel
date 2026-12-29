@@ -61,7 +61,17 @@ impl Repo {
     fn changed(&self, base: Option<&str>, commit: &str, max: usize) -> Result<Vec<String>, Error> {
         let work = tempfile::tempdir_in(self.dir.path()).unwrap();
         let remote = self.path.to_str().unwrap();
-        file_at(work.path(), remote, None, commit, "ci.yml", 4096, BUDGET).unwrap();
+        file_at(
+            work.path(),
+            remote,
+            None,
+            commit,
+            None,
+            "ci.yml",
+            4096,
+            BUDGET,
+        )
+        .unwrap();
         let mut files = changed_files(work.path(), remote, None, base, commit, max, BUDGET)?;
         files.sort();
         Ok(files)

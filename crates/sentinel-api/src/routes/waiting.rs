@@ -67,14 +67,14 @@ pub(super) fn wait_reason_json(reason: &WaitReason) -> Value {
             }),
         }),
         R::RuntimeMissing { runtime, have } => {
-            let (os, isolation) = runtime_names(*runtime);
+            let asked = runtime_names(*runtime);
+            let asked = asked.first();
             json!({
                 "code": "runtime_missing",
-                "os": os,
-                "isolation": isolation.first(),
+                "os": asked.map(|(os, _)| os),
+                "isolation": asked.and_then(|(_, isolation)| isolation.first()),
                 "docker": C(*runtime as u64).contains(C::DOCKER),
-                "have": have.iter().map(|runtime| {
-                    let (os, isolation) = runtime_names(*runtime);
+                "have": have.iter().flat_map(|runtime| runtime_names(*runtime)).map(|(os, isolation)| {
                     json!({ "os": os, "isolation": isolation })
                 }).collect::<Vec<_>>(),
             })
@@ -236,6 +236,20 @@ mod tests {
                     "code": "runtime_missing", "os": "linux", "isolation": "microvm", "docker": false,
                     "have": [{ "os": "linux", "isolation": ["container"] }],
                     "text": "no worker runs Linux in a microVM; there is Linux in a container",
+                }),
+            ),
+            (
+                R::RuntimeMissing {
+                    runtime: C::OS_WINDOWS.union(C::ISOLATION_NATIVE).0 as i64,
+                    have: vec![C::OS_WINDOWS.union(C::ISOLATION_MICROVM).0 as i64 | container],
+                },
+                json!({
+                    "code": "runtime_missing", "os": "windows", "isolation": "native", "docker": false,
+                    "have": [
+                        { "os": "linux", "isolation": ["container", "microvm"] },
+                        { "os": "windows", "isolation": ["microvm"] },
+                    ],
+                    "text": "no worker runs Windows without isolation; there is Linux in a container, Linux in a microVM and Windows in a microVM",
                 }),
             ),
             (

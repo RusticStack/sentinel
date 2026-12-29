@@ -676,6 +676,8 @@ pub struct Inner {
     runner_waits: AtomicBool,
     state: Mutex<State>,
     wiping: Mutex<()>,
+    /// Parked while the worker has nothing to watch. Absent until it runs.
+    watchdog: std::sync::OnceLock<thread::Thread>,
     /// Told of every new session.
     linked: std::sync::Condvar,
     gc_lock: Mutex<sentinel_cache::gc::Cursor>,
@@ -858,11 +860,15 @@ impl Executor {
         // The first try is made here, so a healthy worker states its capacity in its first hello.
         let first = Inner::get_ready(&executor.0, READY_RETRY_MIN);
         let watched = Arc::downgrade(&executor.0);
-        sentinel_core::vital::spawn("sentinel-lease-watchdog", move || {
+        let watchdog = sentinel_core::vital::spawn("sentinel-lease-watchdog", move || {
             let mut retry = first;
             let mut swept = false;
+            let mut rest = WATCHDOG_INTERVAL;
             loop {
-                thread::sleep(retry.unwrap_or(WATCHDOG_INTERVAL));
+                match retry {
+                    Some(waited) => thread::sleep(waited),
+                    None => thread::park_timeout(rest),
+                }
                 let Some(inner) = watched.upgrade() else {
                     return;
                 };
@@ -875,8 +881,14 @@ impl Executor {
                 inner.watch_specs();
                 Inner::spawn_cleaning(&inner);
                 Inner::spawn_reaper(&inner);
+                rest = if swept {
+                    inner.watchdog_rest()
+                } else {
+                    WATCHDOG_INTERVAL
+                };
             }
         })?;
+        let _ = executor.watchdog.set(watchdog.thread().clone());
         Ok(executor)
     }
 
@@ -934,6 +946,7 @@ impl Executor {
             image_swept: Mutex::new(None),
             images_over: std::sync::atomic::AtomicBool::new(false),
             leftover_swept: Mutex::new(None),
+            watchdog: std::sync::OnceLock::new(),
             leftover_reaping: std::sync::atomic::AtomicBool::new(false),
             leftover_reported: Mutex::new(HashSet::new()),
             sandbox_leak: std::sync::atomic::AtomicBool::new(false),
@@ -1982,6 +1995,56 @@ impl Inner {
         ));
     }
 
+    /// How long nothing can need the watchdog: until the next leftover pass, unless there is a job or a wipe to watch.
+    /// Whoever adds the first of those wakes it.
+    fn watchdog_rest(&self) -> Duration {
+        let state = self.state();
+        if !(state.live.is_empty() && state.awaiting.is_empty() && state.starting.is_empty())
+            || state.cleaning != Cleaning::Done
+        {
+            return WATCHDOG_INTERVAL;
+        }
+        drop(state);
+        self.leftover_swept
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .map_or(Duration::ZERO, |at| {
+                LEFTOVER_SWEEP_EVERY.saturating_sub(at.elapsed())
+            })
+            .max(WATCHDOG_INTERVAL)
+    }
+
+    /// Takes an offer. From here on there is a lease to lose and a spec to ask for again.
+    fn await_spec(&self, mut state: std::sync::MutexGuard<'_, State>, offer: Offer) {
+        let now = Instant::now();
+        let holds = !(state.awaiting.is_empty() && state.starting.is_empty())
+            || state.live.values().any(|live| !live.settling);
+        // A deadline that covers nothing may be from before the connection was lost, and the spec, which has a
+        // connection of its own, can be here before the first renewal of this one.
+        if !holds || state.lease_deadline.is_none() {
+            state.lease_deadline = Some(now + LEASE.saturating_sub(LEASE_GUARD));
+        }
+        state.awaiting.insert(
+            offer.attempt,
+            Awaiting {
+                offer,
+                since: now,
+                asked: now,
+                declining: false,
+                canceled: false,
+                secrets: Vec::new(),
+            },
+        );
+        drop(state);
+        self.wake_watchdog();
+    }
+
+    fn wake_watchdog(&self) {
+        if let Some(watchdog) = self.watchdog.get() {
+            watchdog.unpark();
+        }
+    }
+
     fn watch_specs(&self) {
         let (reporter, ask, give_back) = {
             let mut state = self.state();
@@ -2460,6 +2523,7 @@ impl LinkExecutor for Executor {
             }
         }
         Inner::spawn_cleaning(&self.0);
+        self.wake_watchdog();
     }
 
     fn prefetch(&self, images: &[String]) {
@@ -2627,7 +2691,7 @@ impl LinkExecutor for Executor {
             }
             return false;
         }
-        let mut state = self.state();
+        let state = self.state();
         if state.draining
             || state.cleaning != Cleaning::Done
             || state.live.len() + state.awaiting.len() >= MAX_LIST_ITEMS
@@ -2635,21 +2699,7 @@ impl LinkExecutor for Executor {
         {
             return false;
         }
-        let now = Instant::now();
-        if state.lease_deadline.is_none() {
-            state.lease_deadline = Some(now + LEASE.saturating_sub(LEASE_GUARD));
-        }
-        state.awaiting.insert(
-            offer.attempt,
-            Awaiting {
-                offer: offer.clone(),
-                since: now,
-                asked: now,
-                declining: false,
-                canceled: false,
-                secrets: Vec::new(),
-            },
-        );
+        self.await_spec(state, offer.clone());
         true
     }
 
@@ -3314,6 +3364,74 @@ mod bookkeeping_tests {
         cancel
     }
 
+    fn offer(attempt: AttemptId, tenant: TenantId) -> Offer {
+        Offer {
+            attempt,
+            tenant,
+            run: RunId::new(),
+            job: JobId::new(),
+            fence: Fence(1),
+            lease_until: UnixMillis(i64::MAX),
+            cpu_millis: 1000,
+            memory_bytes: 128 << 20,
+            image_digest: format!("sha256:{}", "0".repeat(64)),
+            image_platform: "linux/amd64".into(),
+            job_index: 0,
+        }
+    }
+
+    #[test]
+    fn the_watchdog_rests_without_a_job_and_an_offer_or_a_wipe_wakes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, _) = executor(dir.path());
+        executor.watchdog.set(thread::current()).unwrap();
+        let woken = || {
+            let parked = Instant::now();
+            thread::park_timeout(Duration::from_secs(20));
+            parked.elapsed() < Duration::from_secs(10)
+        };
+        *executor.leftover_swept.lock().unwrap() = Some(Instant::now());
+        let rest = executor.watchdog_rest();
+        assert!(
+            rest > LEFTOVER_SWEEP_EVERY / 2 && rest <= LEFTOVER_SWEEP_EVERY,
+            "{rest:?}"
+        );
+
+        let attempt = AttemptId::new();
+        executor.await_spec(executor.state(), offer(attempt, TenantId::new()));
+        assert!(woken(), "an offer has a lease to watch");
+        assert_eq!(executor.watchdog_rest(), WATCHDOG_INTERVAL);
+        executor.state().awaiting.clear();
+        live(&executor, attempt);
+        assert_eq!(executor.watchdog_rest(), WATCHDOG_INTERVAL);
+
+        executor.exposed(true);
+        assert!(woken(), "a wipe waits for the last job");
+        executor.state().live.clear();
+        assert_eq!(executor.watchdog_rest(), WATCHDOG_INTERVAL);
+        executor.clean();
+        assert!(executor.watchdog_rest() > WATCHDOG_INTERVAL);
+    }
+
+    #[test]
+    fn a_wipe_that_keeps_failing_is_tried_again_at_the_pace_of_the_watchdog() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, notices) = executor(dir.path());
+        std::fs::write(dir.path().join("cache"), b"not a directory").unwrap();
+        *executor.leftover_swept.lock().unwrap() = Some(Instant::now());
+        executor.watchdog.set(thread::current()).unwrap();
+        executor.state().exposed = Some(true);
+        executor.state().cleaning = Cleaning::Due;
+        let began = Instant::now();
+        while began.elapsed() < 3 * WATCHDOG_INTERVAL {
+            Inner::spawn_cleaning(&executor.0);
+            thread::park_timeout(executor.watchdog_rest());
+        }
+        let notices = notices.lock().unwrap();
+        let failed = notices.iter().filter(|n| n.contains("WipeFailed")).count();
+        assert!((2..=4).contains(&failed), "{failed}: {:?}", notices.first());
+    }
+
     fn said(executor: &Executor) -> Vec<Word> {
         let state = executor.state();
         state
@@ -3416,6 +3534,25 @@ mod bookkeeping_tests {
             cancels.map(|cancel| cancel.load(Ordering::Acquire)),
             [true, false]
         );
+    }
+
+    #[test]
+    fn a_deadline_from_before_the_offer_does_not_end_its_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, _) = executor(dir.path());
+        let first = AttemptId::new();
+        executor.state().lease_deadline = Some(Instant::now());
+        executor.await_spec(executor.state(), offer(first, TenantId::new()));
+        executor.state().awaiting.clear();
+        let cancel = live(&executor, first);
+        executor.watch_lease();
+        assert!(!cancel.load(Ordering::Acquire));
+
+        // One that covers a job stays, whatever else is offered.
+        executor.state().lease_deadline = Some(Instant::now());
+        executor.await_spec(executor.state(), offer(AttemptId::new(), TenantId::new()));
+        executor.watch_lease();
+        assert!(cancel.load(Ordering::Acquire));
     }
 
     #[test]
@@ -3726,30 +3863,7 @@ mod bookkeeping_tests {
             let dir = tempfile::tempdir().unwrap();
             let (executor, _) = executor(dir.path());
             let (attempt, tenant) = (AttemptId::new(), TenantId::new());
-            let offer = Offer {
-                attempt,
-                tenant,
-                run: RunId::new(),
-                job: JobId::new(),
-                fence: Fence(1),
-                lease_until: UnixMillis(i64::MAX),
-                cpu_millis: 1000,
-                memory_bytes: 128 << 20,
-                image_digest: format!("sha256:{}", "0".repeat(64)),
-                image_platform: "linux/amd64".into(),
-                job_index: 0,
-            };
-            executor.state().awaiting.insert(
-                attempt,
-                Awaiting {
-                    offer,
-                    since: Instant::now(),
-                    asked: Instant::now(),
-                    declining: false,
-                    canceled: false,
-                    secrets: Vec::new(),
-                },
-            );
+            executor.await_spec(executor.state(), offer(attempt, tenant));
             executor.accept_spec(
                 attempt,
                 context(tenant),

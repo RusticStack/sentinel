@@ -112,7 +112,8 @@ const SHOTS: Record<string, Shot> = {
     },
   },
   "log-step": { path: `/runs/${FAILED}?attempt=${FAILED_ATTEMPT}#step-unit%20tests`, then: (page) => page.locator(".log-head").nth(1).hover() },
-  "run-more": { path: `/runs/${FAILED}`, then: (page) => page.getByRole("button", { name: "More", exact: true }).click() },
+  // On a phone the log has such a menu too.
+  "run-more": { path: `/runs/${FAILED}`, then: (page) => page.getByRole("button", { name: "More", exact: true }).first().click() },
   "not-found": { path: "/runs/run_00000000-0000-0000-0000-000000000000" },
   ...officeShots(fake),
   ...accountShots(fake),

@@ -101,19 +101,28 @@ pub type Hold = Arc<dyn Fn(std::time::Duration) -> bool + Send + Sync>;
 pub struct Runtime {
     pub default: Option<Isolation>,
     pub microvm: Option<Arc<microvm::Setup>>,
-    /// Whether containers here can be shown a sealed cache through an overlay ([`podman::mounts_overlays`]).
+    /// Whether containers here can be shown a sealed cache through an overlay ([`podman::mounts_overlays`]). The host can then
+    /// also keep what a microVM changed as the upper layer of one.
     pub overlays: bool,
 }
 
 impl Runtime {
-    /// The executor for a job: the isolation it states, else the worker's default (a container when unset).
-    pub fn for_job(&self, stated: Option<sentinel_pipeline::schema::Isolation>) -> Isolation {
-        match stated {
-            Some(sentinel_pipeline::schema::Isolation::Microvm) => Isolation::Microvm,
-            Some(sentinel_pipeline::schema::Isolation::Container) => Isolation::Container,
-            Some(sentinel_pipeline::schema::Isolation::Native) | None => {
-                self.default.unwrap_or(Isolation::Container)
-            }
+    /// The executor for a job: the isolation it states, else the worker's default (a container when unset). A Windows
+    /// job is refused: in a Linux sandbox its commands could pass without having run on Windows.
+    pub fn for_job(&self, runs_on: &sentinel_pipeline::schema::RunsOn) -> Result<Isolation> {
+        use sentinel_pipeline::schema::{Isolation as Stated, Os};
+        if runs_on.os == Some(Os::Windows) {
+            return Err(Error::Preparation(
+                "this worker has no Windows machines".into(),
+            ));
+        }
+        match runs_on.isolation {
+            Some(Stated::Microvm) => Ok(Isolation::Microvm),
+            Some(Stated::Container) => Ok(Isolation::Container),
+            Some(Stated::Native) => Err(Error::Preparation(
+                "this worker runs no job without isolation".into(),
+            )),
+            None => Ok(self.default.unwrap_or(Isolation::Container)),
         }
     }
 }
@@ -986,7 +995,7 @@ fn prepare(
     let (with_submodules, lfs) = (compiled.spec.submodules.is_some(), compiled.spec.lfs);
     let resources = compiled.spec.resources;
     let timeout_secs = compiled.spec.timeout_secs;
-    let stated_isolation = compiled.spec.runs_on.isolation;
+    let isolation = job.runtime.for_job(&compiled.spec.runs_on)?;
     let docker = compiled.spec.docker;
     let workspace = Workspace::create(root, job.attempt)?;
     let secret_directory = if job.secret_bundle.is_empty() {
@@ -1216,7 +1225,6 @@ fn prepare(
         checked_out.and(pulled)?;
         services_pulled?;
         take_handoffs(job, report, workspace.path(), cancel)?;
-        let isolation = job.runtime.for_job(stated_isolation);
         if services.is_some() && !matches!(isolation, Isolation::Container) {
             return Err(Error::Preparation(
                 "services run beside a job in a container only".into(),
@@ -1256,12 +1264,10 @@ fn prepare(
             &image,
             remote,
             report.seals(),
-            job.runtime.overlays && matches!(isolation, Isolation::Container),
+            job.runtime.overlays,
             cancel,
         );
-        if matches!(isolation, Isolation::Container) {
-            checkout = date_sources(&job.caches, workspace.path());
-        }
+        checkout = date_sources(&job.caches, workspace.path());
         renew_sources(
             &job.caches,
             workspace.path(),
@@ -1369,6 +1375,10 @@ fn prepare(
                 )?;
                 // The digest the guest ran is the one it was built and checked against.
                 summary.guest_image = Some(vm.guest_image().clone());
+                if let Some(checkout) = &mut checkout {
+                    checkout.recheck(workspace.path());
+                    vm.note_sources()?;
+                }
                 Sandbox::Vm(Box::new(vm))
             }
         };
@@ -2525,6 +2535,7 @@ fn publish_caches(
     job: &mut Job,
     verdict: &Verdict,
     sources: Option<sentinel_cache::Sources>,
+    finished: bool,
     report: &dyn Report,
     cancel: &Cancel,
 ) -> Vec<SealedCache> {
@@ -2547,6 +2558,7 @@ fn publish_caches(
         if !cache_worthy(verdict, attached.scope.class) {
             continue;
         }
+        attached.finished = finished;
         let compiler = attached.scope.class == Class::Compiler;
         if compiler {
             attached.basis = basis.clone();
@@ -2627,7 +2639,7 @@ struct PreparedExecution {
     outputs: Option<OutputExchange>,
     /// Absent for a microVM.
     summaries: Option<SummaryDirectory>,
-    /// Kept when the job declares a compiler cache and builds in this very checkout.
+    /// Kept when the job declares a compiler cache.
     checkout: Option<Checkout>,
 }
 
@@ -2689,6 +2701,19 @@ fn settle(
         synced,
         keeps_caches,
     } = remains;
+    // Asked before the guest stops. Without an answer every source counts as new.
+    let sources = sources
+        .filter(|_| (synced || keeps_caches) && cache_worthy(verdict, Class::Compiler))
+        .and_then(|mut checkout| {
+            let told = sandbox
+                .as_ref()
+                .filter(|_| keeps_caches)
+                .and_then(|sandbox| sandbox.touched_sources(&mut |name| checkout.touched(name)));
+            match told {
+                None => Some(checkout.finish(workspace.path())),
+                Some(told) => told.is_ok().then(|| checkout.into_sources()),
+            }
+        });
     let synced = match &sandbox {
         Some(sandbox) if keeps_caches => {
             bring_caches(job, verdict, report, sandbox, workspace.path(), cancel)
@@ -2699,10 +2724,9 @@ fn settle(
     // the verdict, and nothing else can write to what is sealed here: a service has nothing of the workspace. Sealing only
     // reads it.
     let sealed = if synced {
-        let sources = sources
-            .filter(|_| cache_worthy(verdict, Class::Compiler))
-            .map(|checkout| checkout.finish(workspace.path()));
-        publish_caches(root, job, verdict, sources, report, cancel)
+        // A job can hand an open file to a service, which still runs.
+        let finished = services.is_none();
+        publish_caches(root, job, verdict, sources, finished, report, cancel)
     } else {
         Vec::new()
     };
@@ -2839,6 +2863,33 @@ mod tests {
     use sentinel_protocol::cache::Trust;
 
     use super::*;
+
+    #[test]
+    fn a_windows_job_never_falls_back_to_a_linux_sandbox() {
+        use sentinel_pipeline::schema::{Isolation as Stated, Os, RunsOn};
+
+        let runtime = Runtime {
+            default: Some(Isolation::Microvm),
+            ..Runtime::default()
+        };
+        let chosen = |os, isolation| {
+            runtime.for_job(&RunsOn {
+                os,
+                isolation,
+                ..RunsOn::default()
+            })
+        };
+        for isolation in [None, Some(Stated::Microvm), Some(Stated::Native)] {
+            let error = chosen(Some(Os::Windows), isolation).unwrap_err();
+            assert!(error.to_string().contains("Windows"), "{error}");
+        }
+        assert!(chosen(None, Some(Stated::Native)).is_err());
+        assert_eq!(chosen(Some(Os::Linux), None).unwrap(), Isolation::Microvm);
+        assert_eq!(
+            chosen(None, Some(Stated::Container)).unwrap(),
+            Isolation::Container
+        );
+    }
 
     #[test]
     fn delivered_env_and_files_live_outside_workspace_and_are_removed_after_step() {
@@ -3364,7 +3415,7 @@ mod tests {
         fs::write(ws.join("vendor/lib"), b"new").unwrap();
         let notes = Notes::default();
         let flag: Cancel = Arc::new(AtomicBool::new(false));
-        let sealed = publish_caches(&root, &mut job, &Verdict::Passed, None, &notes, &flag);
+        let sealed = publish_caches(&root, &mut job, &Verdict::Passed, None, true, &notes, &flag);
         assert_eq!(sealed.len(), 1, "one sealed generation is one offer");
         assert_eq!(sealed[0].index, 0);
         assert!(sealed[0].generation.starts_with("gen-"));
@@ -3432,7 +3483,15 @@ mod tests {
             scope.spawn(|| restore(&mut second, &temp.path().join("second")));
             std::thread::sleep(Duration::from_millis(200));
             let flag: Cancel = Arc::new(AtomicBool::new(false));
-            publish_caches(&root, &mut first, &Verdict::Passed, None, &notes, &flag);
+            publish_caches(
+                &root,
+                &mut first,
+                &Verdict::Passed,
+                None,
+                true,
+                &notes,
+                &flag,
+            );
         });
         assert!(began.elapsed() < steps / 8);
         std::assert_matches!(second.caches[0].outcome, sentinel_cache::Outcome::Hit(_));
@@ -3466,7 +3525,7 @@ mod tests {
         huge.set_len(BUDGET / 4 + 1).unwrap();
         let notes = Notes::default();
         let flag: Cancel = Arc::new(AtomicBool::new(false));
-        let sealed = publish_caches(&root, &mut job, &Verdict::Passed, None, &notes, &flag);
+        let sealed = publish_caches(&root, &mut job, &Verdict::Passed, None, true, &notes, &flag);
 
         assert!(sealed.is_empty());
         assert!(matches!(
@@ -3574,7 +3633,7 @@ mod tests {
         fs::write(ws.join("vendor/lib"), b"new").unwrap();
         let notes = Notes::default();
         let flag: Cancel = Arc::new(AtomicBool::new(false));
-        let sealed = publish_caches(&root, &mut job, &Verdict::Passed, None, &notes, &flag);
+        let sealed = publish_caches(&root, &mut job, &Verdict::Passed, None, true, &notes, &flag);
         let generation = sealed[0].generation.clone();
 
         offer_caches(&root, &job, &sealed, None, &flag);
@@ -3674,7 +3733,15 @@ mod tests {
             }
             job.caches.retain(|c| publish.contains(&c.scope.class));
             let sources = Some(checkout.finish(&ws));
-            publish_caches(&root, &mut job, &Verdict::Passed, sources, &notes, &flag);
+            publish_caches(
+                &root,
+                &mut job,
+                &Verdict::Passed,
+                sources,
+                true,
+                &notes,
+                &flag,
+            );
             std::thread::sleep(TICK);
             ws
         };
@@ -3755,7 +3822,15 @@ mod tests {
                     dated.set_modified(written).unwrap();
                 }
                 let sources = checkout.map(|c| c.finish(&first));
-                publish_caches(&root, &mut job, &Verdict::Passed, sources, &notes, &flag);
+                publish_caches(
+                    &root,
+                    &mut job,
+                    &Verdict::Passed,
+                    sources,
+                    true,
+                    &notes,
+                    &flag,
+                );
 
                 let checkout = restore(&mut job, &later, began);
                 let case = format!("{class}, {ahead} ms ahead");
@@ -3839,7 +3914,7 @@ mod tests {
         fs::write(ws.join("vendor/lib"), b"half an install").unwrap();
         let (notes, flag) = (Notes::default(), Cancel::default());
         let failed = Verdict::Failed(FailureClass::CommandFailed, String::new());
-        assert!(publish_caches(&root, &mut job, &failed, None, &notes, &flag).is_empty());
+        assert!(publish_caches(&root, &mut job, &failed, None, true, &notes, &flag).is_empty());
         restore_caches(
             &root,
             &mut job,
@@ -4032,6 +4107,7 @@ mod tests {
             at: None,
             newest: None,
             targets: Vec::new(),
+            finished: false,
             lease: None,
             scope,
             compat,

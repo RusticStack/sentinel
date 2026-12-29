@@ -131,6 +131,7 @@ fn attached_for(scope: &Scope) -> Attached {
         at: None,
         newest: None,
         targets: Vec::new(),
+        finished: false,
         lease: None,
         stats: Stats::default(),
     }

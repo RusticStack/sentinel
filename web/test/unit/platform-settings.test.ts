@@ -10,7 +10,7 @@ const defaults: Settings["defaults"] = {
   auto_join: [],
   runners: { classes: [], group_id: 1 },
   backup: { interval_secs: 3000, keep: 24 },
-  storage: { quota_bytes: 0, tenant_quota_bytes: null, personal_quota_bytes: null, soft_percent: 80, hard_percent: 100, log_retention_secs: 14 * 86_400, artifact_retention_secs: 90 * 86_400, run_artifact_bytes: 16 * GIB },
+  storage: { quota_bytes: 0, tenant_quota_bytes: null, personal_quota_bytes: null, soft_percent: 80, hard_percent: 100, log_retention_secs: 14 * 86_400, artifact_retention_secs: 90 * 86_400, run_artifact_bytes: 16 * GIB, source_fetch_bytes: 2 ** 29 },
 };
 const of = (storage: Partial<Settings["defaults"]["storage"]> = {}): Settings => ({ settings: { ...defaults, storage: { ...defaults.storage, ...storage } }, defaults, sized: { tenant_quota_bytes: 50 * GIB, personal_quota_bytes: 10 * GIB } });
 const typed = (settings: Settings) => Object.fromEntries(STORAGE_ROWS.map((row) => [row.key, typedOf(row, settings)]));

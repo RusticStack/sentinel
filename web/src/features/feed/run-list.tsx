@@ -13,7 +13,7 @@ import { type RunsFilter, runsHref } from "@/lib/routes";
 import { toast } from "@/components/form/messages";
 import { useRowKeys } from "@/components/table/use-row-keys";
 import { useStill } from "@/components/table/use-still";
-import { RunFilters } from "./filters";
+import { useTyped } from "./filters";
 import { byNumber, isMatch } from "./query";
 import { type Feed, readRuns } from "./read";
 import { RunRow } from "./row";
@@ -49,12 +49,11 @@ export function RunList({ initial, at: serverAt, filter, page, narrow }: { initi
   /** An answer with runs that are not in the list yet, while the reader is further down. */
   const [waiting, setWaiting] = useState<Feed | null>(null);
   const [fresh, setFresh] = useState<ReadonlySet<string>>(new Set());
-  const [typed, setTyped] = useState("");
   const [older, startOlder] = useTransition();
   const feedNow = useRef(feed);
   feedNow.current = feed;
 
-  const words = useDeferredValue(typed.trim());
+  const words = useDeferredValue(useTyped().trim());
   const still = useStill(list, feed.runs, REST_MS);
   /** The rows that stand, each with the newest that is known of it. */
   const standing = useMemo(() => {
@@ -111,7 +110,6 @@ export function RunList({ initial, at: serverAt, filter, page, narrow }: { initi
 
   return (
     <div className="flex min-w-0 flex-1 flex-col" data-stale={since || ended ? "" : undefined}>
-      <RunFilters filter={filter} at={page} narrow={narrow} onType={setTyped} />
       <Says filter={filter} among={feed.among} found={rows.length} typed={words && words !== filter.q ? words : ""} of={feed.runs.length} since={since} ended={ended} />
         <div ref={list}>
           {news ? (

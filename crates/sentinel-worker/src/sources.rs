@@ -3,7 +3,7 @@
 //! output was built from gets the time it had then; every other file is made newer than anything restored, which may be
 //! younger than the checkout. A directory counts as one more thing a tool may have looked at: it gets its old time only when
 //! what the checkout put in it is the same, file for file, and nothing else had touched it by the end of the job that
-//! recorded it. Only container jobs can use this: a microVM changes its own copy of the files.
+//! recorded it. A microVM changes its own copy of the files, so there the agent says what the job touched.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -46,7 +46,8 @@ impl Stamp {
 struct Tracked {
     path: Range<usize>,
     id: [u8; 20],
-    stamp: Stamp,
+    /// `None` once something other than the checkout has written it.
+    stamp: Option<Stamp>,
     /// Where its directory is in `Checkout::dirs`.
     dir: usize,
     /// It has the time it had when what is restored was built from it.
@@ -64,8 +65,11 @@ struct Directory {
 /// root first.
 pub(crate) struct Checkout {
     index: Vec<u8>,
+    /// In the order of their names, as Git writes them.
     files: Vec<Tracked>,
     dirs: Vec<Directory>,
+    /// `dirs` in the order of their names.
+    dirs_by_name: Vec<usize>,
     tree: [u8; 32],
 }
 
@@ -96,6 +100,7 @@ impl Checkout {
         let mut seen: HashMap<&[u8], usize> = HashMap::from([(&[][..], 0)]);
         let mut tree = blake3::Hasher::new();
         let mut at = 12;
+        let mut last = None;
         for _ in 0..count {
             let mode = word(at + 24)?;
             let id: [u8; 20] = index.get(at + 40..at + 60)?.try_into().ok()?;
@@ -109,6 +114,11 @@ impl Checkout {
                 return None;
             }
             let name = &index[path.clone()];
+            // [`Checkout::touched`] searches by name.
+            if last.is_some_and(|last: Range<usize>| index[last] >= *name) {
+                return None;
+            }
+            last = Some(path.clone());
             tree.update(&(len as u64).to_le_bytes());
             tree.update(name);
             tree.update(&mode.to_le_bytes());
@@ -131,17 +141,19 @@ impl Checkout {
                     id,
                     dir,
                     unchanged: false,
-                    stamp: Stamp {
+                    stamp: Some(Stamp {
                         ctime: (word(at)?.into(), word(at + 4)?.into()),
                         mtime: (word(at + 8)?.into(), word(at + 12)?.into()),
                         size: word(at + 36)?.into(),
-                    },
+                    }),
                 });
             }
             // Entries are padded with one to eight NUL bytes to a multiple of eight.
             at += (start - at + len + 8) & !7;
         }
-        drop(seen);
+        let mut dirs_by_name: Vec<(&[u8], usize)> = seen.into_iter().collect();
+        dirs_by_name.sort_unstable();
+        let dirs_by_name = dirs_by_name.into_iter().map(|(_, dir)| dir).collect();
         let directory = |path| Directory {
             path,
             stamp: None,
@@ -151,6 +163,7 @@ impl Checkout {
             tree: *tree.finalize().as_bytes(),
             files,
             dirs: dirs.into_iter().map(directory).collect(),
+            dirs_by_name,
             index,
         })
     }
@@ -204,11 +217,11 @@ impl Checkout {
             let tracked = &self.files[file];
             let path = workspace.join(self.path(&tracked.path));
             if tracked.unchanged
-                || !fs::symlink_metadata(&path).is_ok_and(|m| Stamp::of(&m) == tracked.stamp)
+                || !fs::symlink_metadata(&path).is_ok_and(|m| Some(Stamp::of(&m)) == tracked.stamp)
             {
                 continue;
             }
-            self.files[file].stamp = renew(&path, at)?;
+            self.files[file].stamp = Some(renew(&path, at)?);
         }
         for dir in 0..self.dirs.len() {
             let path = workspace.join(self.path(&self.dirs[dir].path));
@@ -236,7 +249,9 @@ impl Checkout {
             return false;
         };
         // A cache or a handoff may have replaced it since the checkout.
-        if open.metadata().map(|m| Stamp::of(&m)).ok() != Some(file.stamp)
+        if !open
+            .metadata()
+            .is_ok_and(|m| Some(Stamp::of(&m)) == file.stamp)
             || open.set_modified(time).is_err()
         {
             return false;
@@ -244,42 +259,68 @@ impl Checkout {
         let Ok(meta) = open.metadata() else {
             return false;
         };
-        self.files[at].stamp = Stamp::of(&meta);
+        self.files[at].stamp = Some(Stamp::of(&meta));
         self.files[at].unchanged = true;
         true
     }
 
-    /// What the job's outputs were built from. What was written since matches no later checkout.
-    pub(crate) fn finish(self, workspace: &Path) -> Sources {
-        let now = |path| {
-            fs::symlink_metadata(workspace.join(self.path(path)))
+    /// Forgets what something else has written since it was looked at last.
+    pub(crate) fn recheck(&mut self, workspace: &Path) {
+        let now = |index: &[u8], path: &Range<usize>| {
+            let path: &std::ffi::OsStr =
+                std::os::unix::ffi::OsStrExt::from_bytes(&index[path.clone()]);
+            fs::symlink_metadata(workspace.join(path))
                 .map(|meta| Stamp::of(&meta))
                 .ok()
         };
+        for file in &mut self.files {
+            file.stamp = file
+                .stamp
+                .filter(|then| now(&self.index, &file.path) == Some(*then));
+        }
+        for dir in &mut self.dirs {
+            dir.stamp = dir
+                .stamp
+                .filter(|then| now(&self.index, &dir.path) == Some(*then));
+        }
+    }
+
+    /// What the job's outputs were built from. What was written since matches no later checkout.
+    pub(crate) fn finish(mut self, workspace: &Path) -> Sources {
+        self.recheck(workspace);
+        self.into_sources()
+    }
+
+    /// Forgets the file or directory of this name, the workspace itself by the empty one: a job that had a copy of the
+    /// workspace has written to it there.
+    pub(crate) fn touched(&mut self, name: &[u8]) {
+        let index = &self.index;
+        if let Ok(at) = self
+            .files
+            .binary_search_by(|file| index[file.path.clone()].cmp(name))
+        {
+            self.files[at].stamp = None;
+        } else if let Ok(at) = self
+            .dirs_by_name
+            .binary_search_by(|dir| index[self.dirs[*dir].path.clone()].cmp(name))
+        {
+            self.dirs[self.dirs_by_name[at]].stamp = None;
+        }
+    }
+
+    /// The same as [`Checkout::finish`] where nothing else has to be looked at: `recheck` saw the workspace as it was
+    /// copied, and [`Checkout::touched`] was told of every change to the copy.
+    pub(crate) fn into_sources(self) -> Sources {
+        let kept = |stamp: Option<Stamp>| Some(stamp?.mtime_ns());
         let files = self
             .files
             .iter()
-            .map(|file| match now(&file.path) {
-                Some(stamp) if stamp == file.stamp => Source {
-                    id: file.id,
-                    mtime: stamp.mtime_ns(),
-                },
-                _ => Source::default(),
-            })
-            .collect();
-        let dirs = self
-            .dirs
-            .iter()
-            .map(|dir| {
-                dir.stamp
-                    .filter(|then| now(&dir.path) == Some(*then))
-                    .map(|then| then.mtime_ns())
-            })
-            .collect();
+            .map(|file| kept(file.stamp).map_or_default(|mtime| Source { id: file.id, mtime }));
+        let dirs = self.dirs.iter().map(|dir| kept(dir.stamp));
         Sources {
             tree: self.tree,
-            files,
-            dirs,
+            files: files.collect(),
+            dirs: dirs.collect(),
         }
     }
 }
@@ -445,6 +486,28 @@ mod tests {
         Checkout::read(&third).unwrap().date(&third, &[&again]);
         for rel in [same, "src/lib.rs", "src/main.rs"] {
             assert_eq!(mtime(&third, rel), mtime(&second, rel), "{rel}");
+        }
+    }
+
+    #[test]
+    fn what_a_guest_touched_in_its_copy_stays_new() {
+        let repo = Repo::new();
+        let first = repo.checkout("first");
+        let mut built = Checkout::read(&first).unwrap();
+        built.date(&first, &[]);
+        // Replaced on the host before the copy was made.
+        fs::write(first.join("src/lib.rs"), "two").unwrap();
+        built.recheck(&first);
+        for name in [&b"src/main.rs"[..], b"src", b"src/not-tracked"] {
+            built.touched(name);
+        }
+        let built = built.into_sources();
+        let second = repo.checkout("second");
+        Checkout::read(&second).unwrap().date(&second, &[&built]);
+        let same = "a-name-as-long-as-the-padding-needs/x";
+        assert_eq!(mtime(&second, same), mtime(&first, same));
+        for rel in ["src/lib.rs", "src/main.rs", "src"] {
+            assert!(mtime(&second, rel) > mtime(&first, same), "{rel} is new");
         }
     }
 

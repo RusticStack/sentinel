@@ -805,7 +805,7 @@ const DEFAULTS: PlatformSettings = {
   auto_join: [],
   runners: { classes: [], group_id: 1 },
   backup: { interval_secs: 3000, keep: 24 },
-  storage: { quota_bytes: 0, tenant_quota_bytes: null, personal_quota_bytes: null, soft_percent: 80, hard_percent: 100, log_retention_secs: 14 * 86_400, artifact_retention_secs: 90 * 86_400, run_artifact_bytes: 16 * GIB },
+  storage: { quota_bytes: 0, tenant_quota_bytes: null, personal_quota_bytes: null, soft_percent: 80, hard_percent: 100, log_retention_secs: 14 * 86_400, artifact_retention_secs: 90 * 86_400, run_artifact_bytes: 16 * GIB, source_fetch_bytes: 2 ** 29 },
 };
 
 /** RFC 7396, where null takes a member back to its default. */
@@ -871,7 +871,7 @@ export function arrange(state: World, it: Office, input: Arrangement) {
       const host = it.hosts.at(-1)!;
       host.connected = input.enroll !== "enrolled";
       host.ready = input.enroll === "connected";
-      if (input.tiny) host.host.effective = { ...host.host.effective, cpu_millis: 1000, memory_bytes: 2 * GIB };
+      if (input.tiny) host.host.reported = host.host.effective = { ...host.host.effective, cpu_millis: 1000, memory_bytes: 2 * GIB };
       it.ran[host.id] ??= [];
       if (host.connected && !it.workers.some((worker) => worker.id === host.id)) it.workers.push({ ...structuredClone(it.workers[0]!), id: host.id, name: host.name, pool: host.pool, labels: it.network === "egress" ? ["egress"] : [] });
     }

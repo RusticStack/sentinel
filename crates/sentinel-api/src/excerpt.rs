@@ -119,8 +119,14 @@ pub(crate) fn read(state: &State, request: &Request, attempt: &str) -> Route {
                     .with_detail("retry_after_ms", 1000)
             })?;
             request.yield_handler();
-            let fetched =
-                resolver.source_file(&binding, &key.sha, &key.path, MAX_FILE_BYTES, FETCH_BUDGET);
+            let fetched = resolver.source_file(
+                &binding,
+                &key.sha,
+                of.ref_name.as_deref(),
+                &key.path,
+                MAX_FILE_BYTES,
+                FETCH_BUDGET,
+            );
             drop(slot);
             request.resume_handler();
             let file: File = match fetched {
@@ -128,12 +134,22 @@ pub(crate) fn read(state: &State, request: &Request, attempt: &str) -> Route {
                 Err(
                     GitError::Missing
                     | GitError::Remote {
-                        cause: Cause::RefMissing | Cause::ObjectMissing,
+                        cause:
+                            Cause::RefMissing
+                            | Cause::ObjectMissing
+                            | Cause::Unadvertised
+                            | Cause::NotOnRef,
                         ..
                     },
                 ) => None,
                 Err(GitError::TooLarge(_)) => {
                     return Err(conflict("too_large", "the file is too large to show"));
+                }
+                Err(GitError::FetchLimit(_)) => {
+                    return Err(conflict(
+                        "too_large",
+                        "reading that commit takes more than the controller fetches",
+                    ));
                 }
                 Err(GitError::UnsupportedPlatform) => return Err(none()),
                 Err(_) => {
