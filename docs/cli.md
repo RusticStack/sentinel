@@ -187,6 +187,7 @@ What is safe to repeat is tried three times before status 6, with the pause the 
 | `status`, `recover`, `mfa disable`, `session …`, `identity …`, `account …`, `worker revoke` | Getting back in, and shutting somebody out ([local authentication](accounts.md#sign-in), [step-up](accounts.md#confirm-it-is-you)) |
 | `invite …`, `policy …`, `oauth-client …` | Who may come in, and with which client ([admission](accounts.md#who-may-come-in), [OAuth](api.md#oauth)) |
 | `backup create\|list\|verify`, `objects verify`, `upgrade check`, `diagnostics` | Looking after the data ([backup](operate.md#back-up), [upgrades](upgrades.md), [monitoring](operate.md#metrics)) |
+| `storage usage\|clean\|call-off` | What takes the disk, and [deleting logs or artifacts](operate.md#storage) before their time |
 | `restore`, `key rotate\|reseal` | Only while the controller is stopped ([backup](operate.md#back-up), [sealed storage](operate.md#the-key)) |
 
 A refused command exits 2 and says why; `backup create` and the checks also exit 2 when they found something wrong.

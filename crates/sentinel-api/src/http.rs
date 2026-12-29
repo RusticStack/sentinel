@@ -821,6 +821,20 @@ pub(crate) enum BodyErr {
     Unreadable,
 }
 
+fn gone(socket: &TcpStream) -> bool {
+    if socket.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut byte = [0u8; 1];
+    let gone = match socket.peek(&mut byte) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => e.kind() != io::ErrorKind::WouldBlock,
+    };
+    let _ = socket.set_nonblocking(false);
+    gone
+}
+
 impl Request<'_> {
     pub(crate) fn method(&self) -> &str {
         &self.method
@@ -843,17 +857,13 @@ impl Request<'_> {
     }
 
     pub(crate) fn peer_gone(&self) -> bool {
-        if self.writer.set_nonblocking(true).is_err() {
-            return false;
-        }
-        let mut byte = [0u8; 1];
-        let gone = match self.writer.peek(&mut byte) {
-            Ok(0) => true,
-            Ok(_) => false,
-            Err(e) => e.kind() != io::ErrorKind::WouldBlock,
-        };
-        let _ = self.writer.set_nonblocking(false);
-        gone
+        gone(self.writer)
+    }
+
+    /// [`Request::peer_gone`] for a long read to ask, on the thread of this request: while it asks, nobody else may write.
+    pub(crate) fn peer_watch(&self) -> impl FnMut() -> bool + Send + 'static {
+        let socket = self.writer.try_clone().ok();
+        move || socket.as_ref().is_some_and(gone)
     }
 
     /// Gives the handler permit back before a wait on a client, an external service or a change to the store.

@@ -1,5 +1,6 @@
 import type { NextRequest } from "next/server";
 import type { LogPage } from "@/api/types";
+import { goneWords } from "@/features/logs/gone";
 import { reader } from "@/server/controller";
 
 const FRAMES = 500;
@@ -12,7 +13,8 @@ export async function GET(request: NextRequest, { params }: RouteContext<"/runs/
   const pageAt = (after: number) => read<LogPage>(`/api/v1/attempts/${attempt}/logs?after=${after}&limit=${FRAMES}`);
   const first = await pageAt(0);
   if (!first.ok) return new Response(first.error.message, { status: first.error.status || 502 });
-  if (first.value.expired_ms !== undefined) return new Response("This log was removed because its storage time was over.", { status: 410 });
+  const { expired_ms, deleted_by } = first.value;
+  if (expired_ms !== undefined) return new Response(`This log was deleted. ${goneWords({ expired_ms, deleted_by })}`, { status: 410 });
   let page: LogPage | null = first.value;
   const encoder = new TextEncoder();
   const body = new ReadableStream<Uint8Array>({

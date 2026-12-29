@@ -95,7 +95,8 @@ pub(super) fn attempt_logs(
             "step_done": false,
             "first_line": null,
             "frames": [],
-            "expired_ms": expired.0,
+            "expired_ms": expired.at.0,
+            "deleted_by": super::cleanup::deleted_by(&expired),
         }));
     }
     if line.is_some() && at.is_some() {
@@ -314,7 +315,8 @@ pub(super) fn log_search(state: &State, request: &Request, attempt: &str, query:
             "next_after": null,
             "next_carry": null,
             "complete": true,
-            "expired_ms": expired.0,
+            "expired_ms": expired.at.0,
+            "deleted_by": super::cleanup::deleted_by(&expired),
         }));
     }
     let search = logs::SearchQuery {

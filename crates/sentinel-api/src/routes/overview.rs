@@ -397,11 +397,12 @@ pub(super) fn log_outline(state: &State, request: &Request, attempt: &str, query
             Ok((run, job, retention::log_standing(c, attempt)?))
         })
         .map_err(store_error)?;
-    if let Some(at) = standing.expired {
+    if let Some(gone) = standing.expired {
         return ok(json!({
             "attempt": attempt.to_string(),
             "complete": true,
-            "expired_ms": at.0,
+            "expired_ms": gone.at.0,
+            "deleted_by": super::cleanup::deleted_by(&gone),
             "lines": 0,
             "bytes": 0,
             "points": [],

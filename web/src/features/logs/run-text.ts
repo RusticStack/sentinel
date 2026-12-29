@@ -5,6 +5,7 @@ import { clock } from "../../lib/format.ts";
 import { isFailure, stateLabel } from "../../lib/states.ts";
 import { branchOf, placeOf, titleOf } from "../runs/names.ts";
 import { plain, settled } from "./ansi.ts";
+import { goneWords } from "./gone.ts";
 
 /** Frames in a read, the most the controller gives. */
 const FRAMES = 500;
@@ -40,8 +41,8 @@ async function* jobText(job: Job, read: Read): AsyncGenerator<string> {
       if (page.error.status !== 404 || after) throw new Error(page.error.message);
       return yield "(This job left no log.)\n";
     }
-    const { frames, next_after, complete, gaps, expired_ms } = page.value;
-    if (expired_ms !== undefined) return yield "(This log was removed because its storage time was over.)\n";
+    const { frames, next_after, complete, gaps, expired_ms, deleted_by } = page.value;
+    if (expired_ms !== undefined) return yield `(This log was deleted. ${oneLine(goneWords({ expired_ms, deleted_by }))})\n`;
     let out = "";
     for (const frame of frames) {
       if (frame.step !== step) {

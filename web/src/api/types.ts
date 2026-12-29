@@ -504,6 +504,18 @@ export interface LogFrame {
   text: string;
 }
 
+/** Who had something deleted. The name is null for whoever is no member: an administrator of the platform, or somebody who has left. */
+export interface DeletedBy {
+  name: string | null;
+  platform: boolean;
+}
+
+/** That a log was deleted, and by whom. Nobody: its storage time was over. */
+export interface LogGone {
+  expired_ms: number;
+  deleted_by?: DeletedBy | null;
+}
+
 export interface LogPage {
   attempt: AttemptId;
   /** The line of the whole log, from 1, on which the first frame starts; null without frames. */
@@ -518,8 +530,9 @@ export interface LogPage {
   next?: string;
   step_done: boolean;
   seek?: { line?: number; at_ms?: number; after: number; found?: boolean; exact?: boolean; until?: number | null; complete: boolean } | null;
-  /** Set once retention removed the log. */
+  /** Set once the log was deleted. */
   expired_ms?: number;
+  deleted_by?: DeletedBy | null;
 }
 
 /** What the log stream sends: several frames at a time. */
@@ -536,6 +549,7 @@ export interface CompleteEvent {
   /** Every range that was never stored. */
   gaps: [number, number][];
   expired_ms?: number;
+  deleted_by?: DeletedBy | null;
 }
 
 /** What both streams say about themselves. */
@@ -552,6 +566,7 @@ export interface LogOutline {
   /** Up to and with frame `seq`: whole lines, bytes, when they were stored, and the step. */
   points: [seq: number, line: number, bytes: number, at_ms: number, step: number][];
   expired_ms?: number;
+  deleted_by?: DeletedBy | null;
 }
 
 /** Lines of a file at the commit of an attempt. Only the place that the attempt's failure names is answered. */
@@ -687,4 +702,5 @@ export interface LogMatches {
   next_carry: string | null;
   complete: boolean;
   expired_ms?: number;
+  deleted_by?: DeletedBy | null;
 }
