@@ -40,7 +40,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-STAGE_IDS="manifest install-units local-mode upgrade recovery revocation worker-loss secrets caches diagnostics egress compat"
+STAGE_IDS="manifest install-units local-mode upgrade recovery revocation worker-loss secrets caches diagnostics egress compat web"
 if [ "$list" = 1 ]; then printf '%s\n' $STAGE_IDS; exit 0; fi
 
 [ -n "$out" ] || { echo "--out is required" >&2; exit 2; }
@@ -167,6 +167,16 @@ else skip egress "needs rootless Podman: $podman_why"; fi
 
 # --- compatibility ---------------------------------------------------------------------------
 run_stage compat plain sh -c "$NX -p sentinel-api --test api --test oauth_core -p sentinel --test client --test cli --test commands --test examples -p sentinel-pipeline && bash scripts/check-doc-links.sh"
+
+# --- web interface ---------------------------------------------------------------------------
+missing=
+for tool in node pnpm git curl ssh-keygen; do command -v "$tool" >/dev/null || missing="$missing $tool"; done
+[ -x /usr/sbin/sshd ] || missing="$missing sshd"
+[ $podman_ok = 1 ] || missing="$missing rootless-Podman($podman_why)"
+if [ -z "$missing" ]; then
+  # The browser flows against the fake controller, then a whole deployment with real jobs.
+  run_stage web plain sh -c "cargo build --locked --all-features -p sentinel && cd web && pnpm install --frozen-lockfile && pnpm build && pnpm budget && pnpm exec playwright install chromium-headless-shell && pnpm test:browser && node test/deployment.ts '$CARGO_TARGET_DIR/debug/sentinel'"
+else skip web "missing:$missing"; fi
 
 # --- record ----------------------------------------------------------------------------------
 if [ $results_fail -gt 0 ]; then verdict=FAIL; code=1
