@@ -98,7 +98,7 @@ impl std::fmt::Display for NotCopied {
 
 #[derive(Debug)]
 pub enum Sandbox {
-    Container(Container),
+    Container(Box<Container>),
     Vm(Box<microvm::Vm>),
 }
 

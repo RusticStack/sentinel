@@ -130,7 +130,7 @@ pub fn start_sandbox(
             )
             .unwrap(),
         )),
-        None => Sandbox::Container(
+        None => Sandbox::Container(Box::new(
             podman::Container::start(
                 worker_dir,
                 worker,
@@ -143,6 +143,6 @@ pub fn start_sandbox(
                 Network::None,
             )
             .unwrap(),
-        ),
+        )),
     }
 }

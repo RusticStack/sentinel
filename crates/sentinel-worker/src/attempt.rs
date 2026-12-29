@@ -553,7 +553,7 @@ pub trait Report: Send + Sync {
     fn remote(&self) -> Option<Arc<dyn sentinel_cache::remote::Remote>> {
         None
     }
-    /// A VM has other memory bounds than this worker gave it.
+    /// A job's sandbox has other memory bounds than this worker gave it.
     fn other_bounds(&self, _found: &str) {}
     /// The worker's measured restore and rebuild costs; without one the fixed default rule applies.
     fn cost_book(&self) -> Option<&sentinel_cache::CostBook> {
@@ -1373,19 +1373,25 @@ fn prepare(
         let turn = podman::turn(&store, cancel, &waits)?;
         let _turn = matches!(isolation, Isolation::Container).then_some(turn);
         let sandbox = match isolation {
-            Isolation::Container => Sandbox::Container(Container::start_canceled(
-                root,
-                job.worker,
-                job.attempt,
-                &image,
-                limits,
-                workspace.path(),
-                &mounts,
-                &store,
-                job.network.clone(),
-                pod,
-                cancel,
-            )?),
+            Isolation::Container => {
+                let container = Container::start_canceled(
+                    root,
+                    job.worker,
+                    job.attempt,
+                    &image,
+                    limits,
+                    workspace.path(),
+                    &mounts,
+                    &store,
+                    job.network.clone(),
+                    pod,
+                    cancel,
+                )?;
+                if let Some(bounds) = &container.other_bounds {
+                    report.other_bounds(bounds);
+                }
+                Sandbox::Container(Box::new(container))
+            }
             Isolation::Microvm => {
                 let setup = job.runtime.microvm.as_deref().ok_or_else(|| {
                     Error::Preparation("this worker has no microVM executor".into())

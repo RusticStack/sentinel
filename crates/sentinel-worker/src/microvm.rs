@@ -2175,7 +2175,7 @@ impl Vm {
                 bound("memory.max").trim(),
             );
             // Best effort: only a VMM that holds more than it ever should has any use for it.
-            relief = Relief::from(&scope, memory::high_bytes(limits.memory_bytes)).ok();
+            relief = Relief::start(&scope, memory::high_bytes(limits.memory_bytes)).ok();
         }
         let mut vm = Vm {
             attempt,

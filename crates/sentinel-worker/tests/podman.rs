@@ -143,12 +143,12 @@ fn a_container_is_limited_unprivileged_offline_and_owned() {
     let mut lines = text.lines();
     assert_eq!(lines.next().unwrap(), "50000 100000", "cpu.max");
     let memory = [lines.next().unwrap(), lines.next().unwrap()];
-    // Which of the two it is depends on the kernel.
+    // Older crun shows the container a cgroup below the one that was given `memory.high`.
     let (asked, above) = ((64 << 20).to_string(), (128 << 20).to_string());
-    assert!(
-        memory == [&*asked, "max"] || memory == [&*above, &*asked],
-        "memory.max and memory.high: {memory:?}"
-    );
+    assert_eq!(memory[0], above, "memory.max");
+    assert!(["max", &*asked].contains(&memory[1]), "{memory:?}");
+    let high = fs::read_to_string(memory_high(container.name())).unwrap();
+    assert_eq!(high.trim(), asked);
     assert_eq!(lines.next().unwrap(), "32", "pids.max");
     assert_eq!(lines.next().unwrap().trim(), "CapEff:\t0000000000000000");
     assert_eq!(lines.next().unwrap(), "lo");
@@ -281,6 +281,13 @@ fn recovery_removes_the_job_and_the_runner_container_of_a_dead_worker() {
             .unwrap()
             .is_empty()
     );
+}
+
+fn memory_high(name: &str) -> std::path::PathBuf {
+    let inner = host_cgroup(name);
+    // Older crun runs the container in a cgroup below the one with the bounds.
+    let bounded = inner.ancestors().find(|dir| !dir.ends_with("container"));
+    bounded.unwrap().join("memory.high")
 }
 
 fn host_cgroup(name: &str) -> std::path::PathBuf {
@@ -433,19 +440,11 @@ fn a_job_that_needs_more_than_its_memory_ends_soon() {
         eprintln!("{mib} MiB: {took:?}");
         // The next step has the bound again.
         let exit = container
-            .exec(
-                &sh(
-                    "rm -f /tmp/held; sleep 3; cat /sys/fs/cgroup/memory.high",
-                    30,
-                ),
-                &[],
-            )
+            .exec(&sh("rm -f /tmp/held; sleep 3", 30), &[])
             .unwrap();
-        let high = String::from_utf8_lossy(&exit.stdout).trim().to_owned();
-        let max = fs::read_to_string(host_cgroup(container.name()).join("memory.max")).unwrap();
-        if max.trim() != (mib << 20).to_string() {
-            assert_eq!(high, (mib << 20).to_string());
-        }
+        assert_eq!(exit.code, Some(0));
+        let high = fs::read_to_string(memory_high(container.name())).unwrap();
+        assert_eq!(high.trim(), (mib << 20).to_string());
         container.destroy().unwrap();
         ws.destroy().unwrap();
     }
@@ -504,6 +503,21 @@ fn a_job_that_uses_most_of_its_memory_can_write_files_larger_than_the_rest() {
         "{}",
         String::from_utf8_lossy(&exit.stderr)
     );
+    // What `systemctl daemon-reload` does: systemd knows of no such bound.
+    let high = memory_high(container.name());
+    fs::write(&high, "max").unwrap();
+    let exit = container
+        .exec(
+            &sh(
+                "for n in 1 2 3 4 5 6 7 8; do dd if=/dev/zero of=file$((n % 4)) bs=1M count=64; done; sleep 2",
+                120,
+            ),
+            &[],
+        )
+        .unwrap();
+    assert_eq!((exit.code, container.oom_kills().unwrap()), (Some(0), 0));
+    let high = fs::read_to_string(high).unwrap();
+    assert_eq!(high.trim(), (256 << 20).to_string());
     container.destroy().unwrap();
 }
 
@@ -1415,7 +1429,10 @@ fn started_sandbox(
         podman::Network::None,
     )
     .unwrap();
-    (sentinel_worker::sandbox::Sandbox::Container(container), ws)
+    (
+        sentinel_worker::sandbox::Sandbox::Container(Box::new(container)),
+        ws,
+    )
 }
 
 fn start_with_tmp(
@@ -1730,7 +1747,7 @@ fn a_job_tmp_counts_against_the_declared_disk_and_the_guard_stops_the_container(
     let ws = Workspace::create(temp.path(), AttemptId::new()).unwrap();
     let limit: u64 = 64 << 20;
     let (container, worker) = start_with_tmp(temp.path(), &ws, 512 << 20, limit);
-    let sandbox = sentinel_worker::sandbox::Sandbox::Container(container);
+    let sandbox = sentinel_worker::sandbox::Sandbox::Container(Box::new(container));
     let guard = sandbox
         .guard_storage(ws.path(), limit)
         .expect("a container's workspace and /tmp are guarded");
