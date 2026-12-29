@@ -56,7 +56,7 @@ A run for a merge queue publishes the same names on the commit GitHub made for t
 | skipped, because of its paths or its condition | `skipped` |
 | skipped, because a job it needs did not pass or the run was canceled | `cancelled`, which does not satisfy a required check |
 
-The check of a job that no worker can run says what is missing, such as "test is waiting: no worker has the label arm64-large". It names no worker, since a check can be public, and when a change of the workers makes the words untrue, the check says once more that the job waits, without a reason, and then nothing until the job starts. Scratch disk that becomes free on a worker is not noticed. The [queue](api.md#workers-and-queue) says more.
+The check of a job that no worker can run says what is missing, such as "test is waiting: no worker has the label arm64-large". It names no worker, since a check can be public, and when a change of the workers makes the words untrue, the check says once more that the job waits, without a reason, and then nothing until the job starts. When only disk becomes free on a worker, the words stay until the job starts, which it does within seconds. The [queue](api.md#workers-and-queue) says more.
 
 The check of a job that waits for an [approval](pipeline-schema.md#approvals-approval) says "Waiting for approval" and what the job asks, and its link leads to the answer. So does the check of the run once nothing else in it goes on. When somebody refuses or nobody answers in time, the title is "Refused" or "Not approved"; who it was and why stands only in Sentinel.
 

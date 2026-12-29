@@ -54,6 +54,8 @@ pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
 /// The longest rest of a dispatcher with nothing to watch. Nothing is due then: it bounds what a mistake could cost.
 const DISPATCH_REST: Duration = Duration::from_secs(60);
 pub const PREFETCH_INTERVAL: Duration = Duration::from_millis(500);
+/// How often it is looked whether a job waits for disk that a worker did not state. No part of placing a burst.
+const DISK_ASK_INTERVAL: Duration = Duration::from_secs(5);
 const _: () = assert!(
     dispatch::MAX_PREFETCH_HINTS <= MAX_PREFETCH_IMAGES,
     "a hint must fit the wire bound"
@@ -677,6 +679,7 @@ struct Inner {
     revocations: Mutex<(i64, i64)>,
     warned: [AtomicI64; 2],
     prefetch_at: Mutex<Option<Instant>>,
+    disk_asked_at: Mutex<Option<Instant>>,
     cancel_hint: AtomicBool,
     deferred: Mutex<DeferredQueue>,
     next_deferred: AtomicU64,
@@ -1279,6 +1282,7 @@ impl Inner {
         self.revocation_pass(now);
         let exposure_told = self.exposure_pass();
         self.placement_pass();
+        self.disk_pass();
         self.prefetch_pass() && exposure_told
     }
 
@@ -1388,6 +1392,46 @@ impl Inner {
             }
         }
         told
+    }
+
+    /// A worker states its disk only when it moved by [`session::disk_slack`]. Where a job may wait for no more than that,
+    /// the worker is asked for the figure of now.
+    fn disk_pass(&self) {
+        let mut at = self.disk_asked_at.lock().unwrap_or_else(|p| p.into_inner());
+        if at.is_some_and(|at| at.elapsed() < DISK_ASK_INTERVAL) {
+            return;
+        }
+        let needs = match self.store.read(dispatch::disk_wanted) {
+            Ok(needs) if needs.is_empty() => return,
+            Ok(needs) => needs,
+            Err(e) => return self.failed(true, "disk", &e),
+        };
+        *at = Some(Instant::now());
+        let peers: Vec<(WorkerId, Arc<Peer>)> = self
+            .fleet
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(_, p)| p.ranked())
+            .map(|(w, p)| (*w, Arc::clone(p)))
+            .collect();
+        for (worker, peer) in peers {
+            let free = match self.store.read(|c| dispatch::free_capacity(c, worker)) {
+                Ok(free) => free.disk_bytes,
+                Err(e) if Self::benign(&e) => continue,
+                Err(e) => return self.failed(true, "disk", &e),
+            };
+            let stated = peer.disk_bytes.load(Ordering::Relaxed);
+            let slack = session::disk_slack(stated.unsigned_abs());
+            let most = free.saturating_add_unsigned(slack);
+            if stated == 0 || needs.range(free + 1..=most).next().is_none() {
+                continue;
+            }
+            // One that cannot be told now is asked the next time.
+            if let Some(exposed) = *peer.exposed_sent.lock().unwrap_or_else(|p| p.into_inner()) {
+                let _ = session::exposed(&peer.sender, exposed);
+            }
+        }
     }
 
     /// Returns whether every worker has the hints of now.
@@ -4392,6 +4436,7 @@ impl Controller {
             revocations: Mutex::new((-1, -1)),
             warned: [AtomicI64::new(i64::MIN), AtomicI64::new(i64::MIN)],
             prefetch_at: Mutex::new(None),
+            disk_asked_at: Mutex::new(None),
             cancel_hint: AtomicBool::new(false),
             deferred: Mutex::new(DeferredQueue::default()),
             next_deferred: AtomicU64::new(0),
