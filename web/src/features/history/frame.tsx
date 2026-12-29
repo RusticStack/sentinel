@@ -1,6 +1,6 @@
 import Form from "next/form";
 import type { Route } from "next";
-import { type ReactNode, Suspense } from "react";
+import type { ReactNode } from "react";
 import { PageHead } from "@/components/page/page-head";
 import { SectionLinks } from "@/components/page/section-links";
 import { TopBar } from "@/components/shell/top-bar";
@@ -8,24 +8,25 @@ import { TableSkeleton } from "@/components/table/skeleton";
 import { Button } from "@/components/ui/button";
 import { Empty } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
-import { NativeSelect } from "@/components/ui/native-select";
+import { ChosenSelect } from "./chosen-select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { count } from "@/lib/format";
 import { durationsHref, failuresHref, flakyHref, searchLogsHref, waitsHref } from "@/lib/places";
 import { repositoryNames } from "@/server/history";
+import { type Contents, Soon } from "@/server/soon";
 
 const VIEWS = { speed: ["Speed", durationsHref], failures: ["Failures", failuresHref], flaky: ["Flaky tests", flakyHref], waits: ["Waiting", waitsHref], search: ["Log search", searchLogsHref] } as const;
 
 /** One question on each page. The repository stays the same when the reader goes from one to the next. */
-export function HistoryFrame({ view, repo, reading, children }: { view: keyof typeof VIEWS; repo: string | null; /** What is read meanwhile: "Reading the runs". */ reading: string; children: ReactNode }) {
+export function HistoryFrame({ view, repo, reading, children }: { view: keyof typeof VIEWS; repo: string | null; /** What is read meanwhile: "Reading the runs". */ reading: string; children: Contents }) {
   const sections = Object.values(VIEWS).map(([label, href]) => ({ label, href: href({ repo }) }));
   return (
     <>
       <TopBar page="History" />
       <SectionLinks label="History" sections={sections} current={VIEWS[view][1]({ repo })} />
-      <Suspense key={repo} fallback={<HistorySkeleton label={reading} />}>
+      <Soon key={repo} fallback={<HistorySkeleton label={reading} />}>
         {children}
-      </Suspense>
+      </Soon>
     </>
   );
 }
@@ -55,6 +56,8 @@ const MOST_LISTED = 30;
 export async function Filters({ action, repo, fixed, label = "What to look at", submit = "Show", children }: { action: Route; repo: string; /** The page is about this repository alone. */ fixed?: boolean; /** Where a page has two of these. */ label?: string; submit?: string; children?: ReactNode }) {
   const names = fixed ? [] : await repositoryNames();
   const all = names.includes(repo) ? names : [repo, ...names];
+  // Every field shows what was chosen by itself, and the button is there for the keyboard.
+  const needless = submit === "Show" && all.length <= MOST_LISTED;
   return (
     <Form action={action} role="search" aria-label={label} className="flex flex-wrap items-center gap-2 px-(--gutter) pb-4">
       {fixed ? null : all.length > MOST_LISTED ? (
@@ -67,26 +70,28 @@ export async function Filters({ action, repo, fixed, label = "What to look at", 
           </datalist>
         </>
       ) : (
-        <NativeSelect key={repo} name="repo" aria-label="Repository" defaultValue={repo} className="max-sm:w-full">
+        <ChosenSelect key={repo} name="repo" aria-label="Repository" defaultValue={repo} className="max-sm:w-full">
           {all.map((name) => (
             <option key={name}>{name}</option>
           ))}
-        </NativeSelect>
+        </ChosenSelect>
       )}
       {children}
-      <Button type="submit">{submit}</Button>
+      <Button type="submit" className={needless ? "sr-only focus-visible:not-sr-only" : undefined}>
+        {submit}
+      </Button>
     </Form>
   );
 }
 
 export function WindowSelect({ name, label, value, options, of }: { name: string; label: string; value: string; options: readonly string[]; /** "run", "day". */ of: string }) {
   return (
-    <NativeSelect key={value} name={name} aria-label={label} defaultValue={value}>
+    <ChosenSelect key={value} name={name} aria-label={label} defaultValue={value}>
       {options.map((n) => (
         <option key={n} value={n}>
           Last {n === "1" ? of : count(Number(n), of)}
         </option>
       ))}
-    </NativeSelect>
+    </ChosenSelect>
   );
 }

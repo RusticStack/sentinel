@@ -195,6 +195,7 @@ fn run_with(
         reuse_fresh: false,
         cache_budget_bytes: sentinel_cache::gc::DEFAULT_BUDGET_BYTES,
         mirrors: None,
+        open: None,
         prepare_hold: None,
         network: sentinel_worker::podman::Network::None,
         runtime: isolation::runtime().unwrap_or_default(),
@@ -221,6 +222,7 @@ fn run_with(
         let _ = sentinel_worker::sandbox::remove(&worker_dir, attempt, &store);
         panic!("the attempt did not end: the worker is stuck on what the job left");
     };
+    isolation::put_away(attempt, &store);
     assert_eq!(
         fs::read_dir(worker_dir.join("workspaces")).unwrap().count(),
         0,
@@ -626,6 +628,109 @@ fn a_step_that_may_fail_may_use_up_its_own_time_but_not_the_jobs() {
     assert_eq!(ran.failure().0, FailureClass::ExecutionTimeout);
 }
 
+/// Also without a network, and also after a step whose timeout ended every process of the guest.
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn a_job_that_asks_for_docker_has_an_engine_in_every_step() {
+    isolation::require();
+    let pulled = Command::new("podman")
+        .args(["pull", "-q", sentinel_worker::microvm::ENGINE_IMAGE])
+        .status()
+        .unwrap();
+    assert!(pulled.success());
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        r#"    docker: true
+    steps:
+      - {id: image, run: 'tar -c /bin /lib /lib64 | docker import - local'}
+      - {id: use, run: 'test "$(docker run --rm local /bin/echo hi)" = hi'}
+      - {id: slow, run: 'docker run --rm local /bin/sleep 60', timeout: 3s, may_fail: true}
+      - {id: again, run: 'test -z "$(docker ps -aq)" && docker run --rm local /bin/true'}
+"#,
+    );
+    assert_eq!(ran.verdict, Verdict::AllowedFailure, "{:?}", ran.summary);
+}
+
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn a_docker_job_names_the_engine_image_that_cannot_be_pulled() {
+    isolation::require();
+    let temp = tempfile::tempdir().unwrap();
+    let real = Images::for_worker_data_dir(temp.path()).unwrap();
+    let images = Images::with_download(move |image, _, _, limit, cancel| {
+        if image == sentinel_worker::microvm::ENGINE_IMAGE {
+            return Err(sentinel_worker::Error::Preparation("out of reach".into()));
+        }
+        real.pull(
+            image,
+            limit,
+            &Arc::new(AtomicBool::new(
+                cancel.load(std::sync::atomic::Ordering::Acquire),
+            )),
+        )
+    });
+    let job = "    docker: true\n    steps:\n      - {id: use, run: docker version}\n";
+    let yaml = yaml(&format!("{IMAGE}:1.36"), job);
+    let ran = run(temp.path(), &yaml, DIGEST, Some(images.clone()));
+    assert_ne!(ran.verdict, Verdict::Passed);
+    let engine = sentinel_worker::microvm::ENGINE_IMAGE;
+    assert!(ran.summary.detail.contains(engine), "{:?}", ran.summary);
+    assert!(
+        ran.summary.detail.contains("out of reach"),
+        "{:?}",
+        ran.summary
+    );
+    assert_eq!(images.missing(), [engine]);
+}
+
+/// The engine answered before the first step, so a job that has none later has broken it. That is no fault of the
+/// worker's, which would run the job again, and a step without Docker does not mind.
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn a_job_that_breaks_its_docker_engine_fails_by_itself() {
+    isolation::require();
+    let pulled = Command::new("podman")
+        .args(["pull", "-q", sentinel_worker::microvm::ENGINE_IMAGE])
+        .status()
+        .unwrap();
+    assert!(pulled.success());
+    let broken = |then: &str| {
+        let temp = tempfile::tempdir().unwrap();
+        run_steps(
+            temp.path(),
+            &format!(
+                r#"    docker: true
+    steps:
+      - {{id: break, run: 'rm -rf /run/sentinel-engine/bin; kill -9 $(pidof dockerd); sleep 1'}}
+      - {{id: plain, run: 'echo fine'}}
+{then}"#
+            ),
+        )
+    };
+    let ran = broken("");
+    assert_eq!(ran.verdict, Verdict::Passed, "{:?}", ran.summary);
+    // One that hangs holds the step's request, but not for so long that the worker gives the guest up.
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        r#"    docker: true
+    steps:
+      - {id: hang, run: 'kill -STOP $(pidof dockerd)'}
+      - {id: use, run: 'docker version', timeout: 3s, may_fail: true}
+      - {id: again, run: 'docker version'}
+"#,
+    );
+    assert_eq!(ran.verdict, Verdict::AllowedFailure, "{:?}", ran.summary);
+    let ran = broken("      - {id: use, run: 'docker version'}\n");
+    assert_eq!(
+        ran.failure().0,
+        FailureClass::CommandFailed,
+        "{:?}",
+        ran.summary
+    );
+}
+
 #[test]
 #[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn a_step_runs_after_the_job_ran_out_of_time_within_its_own_limit() {
@@ -967,7 +1072,8 @@ fn every_step_has_the_job_s_token_and_nothing_else_does() {
     std::io::BufReader::new(server.stdout.take().unwrap())
         .read_line(&mut port)
         .unwrap();
-    let remote = format!("https://127.0.0.1:{}/origin", port.trim());
+    let port: u16 = port.trim().parse().expect("fixtures/git_https.py started");
+    let remote = format!("https://127.0.0.1:{port}/origin");
 
     // The scripts are arguments of their shells, so they put the value together themselves.
     let halves = format!("t={}; t=${{t}}{}", &TOKEN[..12], &TOKEN[12..]);

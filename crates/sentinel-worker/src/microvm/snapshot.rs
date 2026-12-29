@@ -56,6 +56,8 @@ pub(super) struct Shape {
     pub mib: u64,
     pub scratch_bytes: u64,
     pub net: bool,
+    /// Whether a Docker engine runs in it.
+    pub engine: bool,
 }
 
 /// A usable snapshot's files.
@@ -433,6 +435,7 @@ mod tests {
             mib: 512,
             scratch_bytes: 1 << 30,
             net: false,
+            engine: false,
         }
     }
 
@@ -497,6 +500,7 @@ mod tests {
             base,
             other(Shape {
                 net: true,
+                engine: false,
                 ..shape()
             })
         );

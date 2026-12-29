@@ -129,10 +129,22 @@ fn kill_group(child: &mut std::process::Child) {
 }
 
 pub fn run_canceled(
+    command: Command,
+    deadline: Instant,
+    what: &'static str,
+    cancel: Option<&AtomicBool>,
+) -> Result<Output> {
+    run_while(command, deadline, what, cancel, |_| true)
+}
+
+/// Like [`run_canceled`], and ends the command as at its deadline once `worthwhile`, asked with its process id at every
+/// look at `cancel`, says no.
+pub fn run_while(
     mut command: Command,
     deadline: Instant,
     what: &'static str,
     cancel: Option<&AtomicBool>,
+    mut worthwhile: impl FnMut(u32) -> bool,
 ) -> Result<Output> {
     command
         .stdin(Stdio::null())
@@ -166,7 +178,7 @@ pub fn run_canceled(
             }
         }
         let canceled = cancel.is_some_and(|c| c.load(Ordering::Acquire));
-        if canceled || Instant::now() >= deadline {
+        if canceled || Instant::now() >= deadline || !worthwhile(child.id()) {
             kill_group(&mut child);
             let _ = stdout.join();
             let _ = stderr.join();

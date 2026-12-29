@@ -81,7 +81,7 @@ use std::{
 
 pub use rusqlite::Connection;
 pub use rusqlite::Transaction;
-use rusqlite::{OpenFlags, TransactionBehavior};
+use rusqlite::{OpenFlags, OptionalExtension, TransactionBehavior};
 
 #[derive(Debug)]
 pub enum Error {
@@ -310,6 +310,19 @@ fn apply(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
     if database == binary {
         return Ok(());
     }
+    // SQLite changes a table by rebuilding it, and with foreign keys on, dropping the old one deletes what refers to it. The
+    // setting cannot change inside a transaction.
+    let enforced: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+    conn.execute_batch("PRAGMA foreign_keys=OFF")?;
+    let applied = apply_all(conn, database, migrations);
+    if enforced {
+        conn.execute_batch("PRAGMA foreign_keys=ON")?;
+    }
+    applied
+}
+
+fn apply_all(conn: &mut Connection, database: u32, migrations: &[&str]) -> Result<()> {
+    let binary = migrations.len() as u32;
     // All of them or none: the previous release cannot read a schema between its own and the new one.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for (migration, sql) in (1u32..).zip(migrations).skip(database as usize) {
@@ -319,6 +332,20 @@ fn apply(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
                 migration,
                 cause: cause.to_string(),
             })?;
+    }
+    let orphans: Option<String> = tx
+        .query_row(
+            "SELECT \"table\" || ' refers to ' || parent FROM pragma_foreign_key_check LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(orphans) = orphans {
+        return Err(Error::MigrationFailed {
+            from: database,
+            migration: binary,
+            cause: format!("a row of {orphans} and finds nothing there"),
+        });
     }
     tx.execute_batch(&format!(
         "PRAGMA application_id = {}; PRAGMA user_version = {binary};",

@@ -99,7 +99,28 @@ Whoever has root on a machine sees everything of a job for as long as it runs th
 
 What stays there afterwards says little about whose it is. Caches, Git mirrors and private images have names that are different on every machine and mean nothing without a key that only the controller has. The address of a repository or of a private image is in no argument of a process, in no file that is kept and not in the journal. It stays in what the content says of itself: a dependency's own files, a commit's author, a public image's name.
 
-A Git server that does not speak version 2 of Git's protocol gets one process whose arguments name it.
+A Git server that does not speak version 2 of Git's protocol gets one process whose arguments name it. The worker needs Git 2.31 or newer.
+
+### A machine where others have root
+
+Answer "Can other people get root on this machine?" with yes when you add it. The worker's page changes it later, and so does `sentinel admin worker others-have-root --id wrk_... yes` on the controller. The machine then finishes the jobs it has, wipes the caches, mirrors and private images it kept, and takes jobs again. Administrators of organizations see the answer on the workers page for every machine their jobs may use.
+
+On such a machine nothing of an organization stays readable once its last job there has ended:
+
+- Caches and Git mirrors are sealed with AES-256-GCM. The controller sends the key with each job, one for each organization and machine, and the worker keeps it in memory only. A sealed file that was changed or swapped does not open and counts as a cache miss.
+- What a job needs of them is opened once into `/var/lib/sentinel-worker/open` and removed with the organization's last running job. What changed is sealed first, which takes seconds for large caches. A worker that was killed removes it when it starts again.
+- Private images are removed with the organization's last job, so the next one pulls them again.
+- The machine is not told which images to fetch ahead.
+
+This costs time on each job with a cache, and more for larger ones: about 5 % on a job of half a second with 4 MB of cache, and 60 % with 400 MB in 20,000 files, after which the machine sealed and removed for another second. Machines without the mark do none of this. GitHub runners keep nothing on any machine.
+
+Not covered:
+
+- Root sees everything of a job while it runs, and can change it.
+- What is removed is not overwritten. Until the disk reuses the space, somebody who reads the raw disk can find parts of it. The opened files are on the disk and not in memory because they can be larger than the memory. Put `/var/lib/sentinel-worker` on a disk you encrypt if the machine may be taken away; it does not help against root while it is mounted.
+- Images that are pulled without credentials keep their public names.
+- While the controller cannot be reached, logs that it has not confirmed wait on the machine.
+- The machine knows the address of its controller and its own name.
 
 ## Limits and priority
 

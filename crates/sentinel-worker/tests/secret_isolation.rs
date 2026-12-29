@@ -8,6 +8,8 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "support/insecure_loopback.rs"]
+mod insecure_loopback;
 #[path = "support/isolation.rs"]
 mod isolation;
 #[path = "support/live.rs"]
@@ -24,6 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use insecure_loopback::InsecureLoopback;
 use live::{DIGEST, IMAGE, Live, eventually};
 use sentinel_auth::sealed::Key;
 use sentinel_auth::storage::StorageKey;
@@ -33,8 +36,10 @@ use sentinel_core::{
 };
 use sentinel_protocol::{negotiate::Capabilities, summary::AttemptSummary};
 use sentinel_store::{
+    auth::Authority,
     dispatch,
     secrets::{self, Binding, Scope},
+    workers,
 };
 use sentinel_worker::{
     executor::Executor,
@@ -171,43 +176,6 @@ fn start_registry(dir: &Path) -> Registry {
     registry
 }
 
-/// The host's own `registries.conf` is what a pull reads (the pull command
-/// strips an ambient `CONTAINERS_REGISTRIES_CONF`, so a host's environment cannot decide which
-/// registries are trusted), and the loopback fixture serves plain HTTP. This drop-in states that
-/// trust for this test's two ephemeral ports and removes itself afterwards, so an operator's own
-/// configuration is never rewritten.
-struct InsecureLoopback {
-    file: PathBuf,
-}
-
-impl InsecureLoopback {
-    fn new(ports: &[u16]) -> InsecureLoopback {
-        let dir = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap()).join(".config"))
-            .join("containers/registries.conf.d");
-        fs::create_dir_all(&dir).unwrap();
-        let file = dir.join(format!(
-            "99-sentinel-test-insecure-{}.conf",
-            std::process::id()
-        ));
-        let mut body = String::from("unqualified-search-registries = []\n");
-        for port in ports {
-            body.push_str(&format!(
-                "[[registry]]\nlocation = \"127.0.0.1:{port}\"\ninsecure = true\n"
-            ));
-        }
-        fs::write(&file, body).unwrap();
-        InsecureLoopback { file }
-    }
-}
-
-impl Drop for InsecureLoopback {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.file);
-    }
-}
-
 fn store_args(store: &Store) -> Vec<String> {
     match store {
         Store::Shared => Vec::new(),
@@ -327,6 +295,17 @@ fn secret_delivery_holds_its_boundaries_in_rootless_podman() {
         &tag,
     ]);
     let private_digest = fs::read_to_string(&digest_file).unwrap().trim().to_owned();
+    podman_ok(&[
+        "push",
+        "-q",
+        "--authfile",
+        &good.display().to_string(),
+        "--digestfile",
+        &digest_file.display().to_string(),
+        &tag,
+        &format!("docker://127.0.0.1:{port}/acme/beside:1"),
+    ]);
+    let beside_digest = fs::read_to_string(&digest_file).unwrap().trim().to_owned();
     let private = format!("127.0.0.1:{port}/acme/private@{private_digest}");
     let _ = podman_cmd(&["rmi", "-f", &tag]);
     assert!(!exists_in(&Store::Shared, &private));
@@ -466,7 +445,9 @@ fn secret_delivery_holds_its_boundaries_in_rootless_podman() {
             executor
         },
         10,
-        Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
+        Capabilities::REQUIRED
+            .union(Capabilities::OS_LINUX)
+            .union(Capabilities::ISOLATION_CONTAINER),
         Some(Arc::clone(&key)),
     );
     let big = "v".repeat(65_000);
@@ -559,6 +540,14 @@ jobs:
     );
     assert_eq!(detail(&live, job("unbound")), "secret NEVER_BOUND: unbound");
 
+    // Its image is pulled together with the job's, with the same credential.
+    let service = if isolation::microvm() {
+        String::new()
+    } else {
+        format!(
+            "    services: {{ beside: {{ image: '127.0.0.1:{port}/acme/beside:1@{beside_digest}' }} }}\n"
+        )
+    };
     let yaml = format!(
         "schema: 1
 on: [push]
@@ -568,29 +557,56 @@ jobs:
     resources: {{ cpu: 1, memory: 128MiB }}
     secrets: [TOKEN, CERT, OCI_AUTH]
     registry_auth: OCI_AUTH
-    steps:
+{service}    steps:
       - id: read
         run: 'test \"$(id -u)\" = 65534 && grep -q {marker} /private.txt && grep -q line-two-secret /run/sentinel-secrets/tls/cert.pem && test \"$TOKEN\" = declared-step-secret-xyz'
         secrets: [TOKEN]
         secret_files: {{ CERT: tls/cert.pem }}
 "
     );
-    let (_, jobs) = live.enqueue_with(&yaml, &private_digest, Some("push"));
-    let private_job = settled(&live, jobs[0]);
-    assert_eq!(
-        private_job.state,
-        JobState::Terminal(Outcome::Passed),
-        "{:?}: {}",
-        private_job.failure_class,
-        detail(&live, jobs[0])
-    );
+    let run_private = || {
+        let (_, jobs) = live.enqueue_with(&yaml, &private_digest, Some("push"));
+        let job = settled(&live, jobs[0]);
+        assert_eq!(
+            job.state,
+            JobState::Terminal(Outcome::Passed),
+            "{:?}: {}",
+            job.failure_class,
+            detail(&live, jobs[0])
+        );
+    };
+    run_private();
     assert!(
         !exists_in(&Store::Shared, &private),
         "never in the shared store"
     );
     let tenant_store = Store::private(&live.worker_dir, &live.storage).unwrap();
     assert!(exists_in(&tenant_store, &private));
-    drop_store(&tenant_store);
+
+    // Where others have root the store is wiped, and from then on goes with the tenant's last job.
+    let Store::Private { graph, .. } = &tenant_store else {
+        panic!("a private store");
+    };
+    let kept = graph.parent().unwrap();
+    let marked = live.worker;
+    live.store
+        .writer()
+        .write(move |tx| workers::set_exposed(tx, Authority::HostLocal, marked, true))
+        .unwrap();
+    live.controller().wake();
+    for _ in 0..2 {
+        eventually(
+            "the private images are gone",
+            Duration::from_secs(60),
+            || !kept.exists(),
+        );
+        run_private();
+    }
+    eventually(
+        "the private images are gone",
+        Duration::from_secs(60),
+        || !kept.exists(),
+    );
     let runtime = sentinel_worker::runtime_dir(&live.worker_dir);
     let (worker, worker_dir) = (live.worker, live.worker_dir.clone());
     live.stop();

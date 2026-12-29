@@ -8,10 +8,11 @@ import { tooMany } from "@/lib/format";
 import { INSTALL_REFUSAL } from "@/lib/github-app";
 import { addRepositoriesHref } from "@/lib/places";
 import { Arrival, type Outcome } from "./arrival";
+import { cameFrom } from "./way-back";
 
 export const Installed = () => <Arrival working="Connecting the installation" at={1} handle={bind} />;
 
-const on = (label: string, href: Route = "/setup/github") => (
+const on = (label: string, href: Route = cameFrom()) => (
   <Link href={href} className={buttonVariants({ variant: "primary", size: "lg" })}>
     {label}
   </Link>
@@ -22,7 +23,7 @@ async function bind({ installation_id, setup_action, state }: Record<string, str
   if (setup_action === "request") {
     return {
       title: "Waiting for an owner on GitHub",
-      lead: "You asked for the installation. An owner of the GitHub organization has to approve it there, and then an administrator connects it here.",
+      lead: "You asked for the installation. GitHub tells the owners of the organization, and one of them has to approve it there. Come back here afterwards to connect it.",
       next: on("Back to the installations"),
     };
   }
@@ -30,7 +31,7 @@ async function bind({ installation_id, setup_action, state }: Record<string, str
   const result = await post<{ tenant: string; account: string }>("/api/v1/github/app/installation", { installation_id: Number(installation_id), setup_action, state });
   if (result.ok) {
     const { account, tenant } = result.value;
-    return { at: 2, title: `${account} is connected`, lead: `Its repositories can now be added to ${tenant}. You choose which.`, next: on("Choose repositories", addRepositoriesHref(tenant)) };
+    return { at: 2, title: `${account} is connected`, lead: `Its repositories can now be added to ${tenant}. You choose which.`, to: addRepositoriesHref(tenant), next: on("Choose repositories", addRepositoriesHref(tenant)) };
   }
   const { error } = result;
   if (error.details?.reason === "link_github") {

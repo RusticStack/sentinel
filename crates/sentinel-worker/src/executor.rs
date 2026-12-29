@@ -63,6 +63,10 @@ pub enum Notice {
         retry: Duration,
     },
     MirrorsUnavailable(String),
+    /// What this machine may not keep any more is gone. It took no job until then.
+    Wiped,
+    /// It is not, so this machine takes no job; the worker tries again.
+    WipeFailed(String),
     SpoolRefused {
         attempt: AttemptId,
         refused: Refused,
@@ -500,6 +504,16 @@ fn due_resends(
     due
 }
 
+/// The removal of what a machine must not keep once others can get root on it, and of what it has no use for once
+/// they cannot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cleaning {
+    Done,
+    /// No offer is taken from here on. It starts when the last job has ended.
+    Due,
+    Running,
+}
+
 struct State {
     reporter: Option<Reporter>,
     unconfirmed: HashMap<AttemptId, Unconfirmed>,
@@ -517,6 +531,9 @@ struct State {
     recovering: HashMap<AttemptId, Arc<LogPipe>>,
     artifact_waits: HashMap<AttemptId, Arc<Watch>>,
     draining: bool,
+    /// Other people can get root on this machine, as the controller said last.
+    exposed: bool,
+    cleaning: Cleaning,
     /// Runner-mode leases this worker holds. A lease stays here until nothing of its sandbox is left, because
     /// the controller gives its capacity away once this worker stops naming it.
     runners: HashMap<[u8; 16], HeldRunner>,
@@ -646,6 +663,7 @@ pub struct Inner {
     images: Images,
     prefetch: crate::prefetch::Prefetcher,
     mirrors: Option<crate::checkout::Mirrors>,
+    vault: Arc<crate::vault::Vault>,
     spool: Arc<SpoolSpace>,
     admission_floor: std::sync::atomic::AtomicU64,
     measured_disk: std::sync::atomic::AtomicBool,
@@ -655,6 +673,7 @@ pub struct Inner {
     /// The runner image is not ready to start from yet: every offer is declined.
     runner_waits: AtomicBool,
     state: Mutex<State>,
+    wiping: Mutex<()>,
     /// Told of every new session.
     linked: std::sync::Condvar,
     gc_lock: Mutex<sentinel_cache::gc::Cursor>,
@@ -839,6 +858,7 @@ impl Executor {
                 swept = swept || Inner::first_sweep(&inner);
                 inner.watch_lease();
                 inner.watch_specs();
+                Inner::spawn_cleaning(&inner);
                 Inner::spawn_reaper(&inner);
             }
         })?;
@@ -856,6 +876,7 @@ impl Executor {
         let spool = SpoolSpace::new(root.clone(), DEFAULT_SPOOL_RESERVE, DEFAULT_SPOOL_QUOTA);
         let floor = admission_floor(crate::spool::filesystem_bytes(&root).unwrap_or(0));
         Executor(Arc::new(Inner {
+            vault: crate::vault::Vault::new(root.clone()),
             root,
             worker,
             ready: AtomicBool::new(false),
@@ -879,6 +900,8 @@ impl Executor {
                 recovering: HashMap::new(),
                 artifact_waits: HashMap::new(),
                 draining: false,
+                exposed: false,
+                cleaning: Cleaning::Done,
                 runners: HashMap::new(),
             }),
             admission_floor: std::sync::atomic::AtomicU64::new(floor),
@@ -887,6 +910,7 @@ impl Executor {
             runner_policy: std::sync::OnceLock::new(),
             runner_waits: AtomicBool::new(false),
             notify,
+            wiping: Mutex::default(),
             linked: std::sync::Condvar::new(),
             gc_lock: Mutex::new(sentinel_cache::gc::Cursor::default()),
             cache_bytes: std::sync::atomic::AtomicU64::new(0),
@@ -981,6 +1005,9 @@ impl Executor {
             }
             thread::sleep(Duration::from_millis(20));
         };
+        // What the last jobs left is still being sealed. The next start removes what does not make it.
+        self.vault
+            .settle(until.saturating_duration_since(Instant::now()));
         (self.notify)(Notice::ShutDown {
             ended: live.len() - left.min(live.len()),
             left: left + sandboxes,
@@ -1025,7 +1052,19 @@ impl Executor {
                     let Some(policy) = inner.runner_policy.get() else {
                         return;
                     };
-                    match policy.prepare(&inner.root, inner.worker) {
+                    let made = inner
+                        .runner_engine(&Cancel::default())
+                        .and_then(|()| policy.prepare(&inner.root, inner.worker));
+                    if let Some(image) = &policy.image {
+                        let engine = inner
+                            .images
+                            .missing()
+                            .contains(&crate::microvm::ENGINE_IMAGE.into());
+                        inner
+                            .images
+                            .note_missing(image.as_str(), made.is_err() && !engine);
+                    }
+                    match made {
                         Ok(()) => {
                             inner.runner_waits.store(false, Ordering::Release);
                             (inner.notify)(Notice::RunnerImageReady(started.elapsed()));
@@ -1186,12 +1225,13 @@ impl Executor {
         let executor = Arc::clone(&self.0);
         // One guard: a second `self.state()` inside the literal would wait on the first, which lives to the end of
         // the statement.
-        let (prepare_hold, network, mut runtime) = {
+        let (prepare_hold, network, mut runtime, exposed) = {
             let state = self.state();
             (
                 state.prepare_hold.clone(),
                 state.network,
                 state.runtime.clone(),
+                state.exposed,
             )
         };
         runtime.overlays = self.overlays.load(Ordering::Acquire);
@@ -1200,9 +1240,19 @@ impl Executor {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .cache_bytes;
+        // On an exposed machine the tenant's directory comes first: it is also what keeps the tenant's image store.
+        let open = if exposed {
+            self.vault.enter(&context.storage).map(Some)
+        } else {
+            Ok(None)
+        };
         // Decided once: the cancel, stop, lease-loss and shutdown paths run podman against this store, so the
         // attempt must run in the same one. A store that cannot be prepared fails the attempt; it never falls back.
-        let Ok(store) = attempt::store_for(&self.root, &secret_bundle, &context.storage) else {
+        let prepared = open.map_err(crate::Error::from).and_then(|open| {
+            let store = attempt::store_for(&self.root, &secret_bundle, &context.storage)?;
+            Ok((open, store))
+        });
+        let Ok((open, store)) = prepared else {
             self.state().live.remove(&offer.attempt);
             logs.discard();
             self.send(
@@ -1227,7 +1277,11 @@ impl Executor {
             reuse_seal: None,
             reuse_fresh: context_fresh,
             cache_budget_bytes,
-            mirrors: self.mirrors.clone(),
+            mirrors: match (&self.mirrors, &open) {
+                (Some(_), Some(open)) => open.mirrors().ok(),
+                (mirrors, _) => mirrors.clone(),
+            },
+            open,
             prepare_hold,
             network,
             runtime,
@@ -1316,7 +1370,10 @@ impl Executor {
                     });
                 }
                 (executor.notify)(Notice::Finished(job.attempt, verdict));
+                // Its place closes here, and before the sweep that counts what was sealed.
+                drop(job);
                 executor.sweep_caches();
+                executor.clean();
             });
         if spawned.is_err() {
             self.state().live.remove(&offer.attempt);
@@ -1382,6 +1439,71 @@ impl Inner {
             });
     }
 
+    /// Gets the Docker engine that a runner's guest boots with; a container has none.
+    fn runner_engine(&self, cancel: &Cancel) -> Result<()> {
+        match self.runner_policy.get() {
+            Some(policy) if policy.sandbox == crate::runner::Sandbox::Microvm => {
+                self.images.pull_engine(&self.root, cancel)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn spawn_cleaning(inner: &Arc<Inner>) {
+        if !inner.may_clean() {
+            return;
+        }
+        let watched = Arc::downgrade(inner);
+        // Without a thread it is due at the next look.
+        let _ = thread::Builder::new()
+            .name("sentinel-wipe".into())
+            .spawn(move || {
+                if let Some(inner) = watched.upgrade() {
+                    inner.clean();
+                }
+            });
+    }
+
+    fn may_clean(&self) -> bool {
+        let state = self.state();
+        state.cleaning == Cleaning::Due
+            && state.live.is_empty()
+            && state.awaiting.is_empty()
+            && state.starting.is_empty()
+            && self.vault.is_empty()
+    }
+
+    /// Wipes what the machine may not keep, if that is due and no job is left that uses it.
+    fn clean(&self) {
+        // One at a time, and never one that was overtaken by another change.
+        let _one = self.wiping.lock().unwrap_or_else(|p| p.into_inner());
+        while self.may_clean() {
+            let exposed = {
+                let mut state = self.state();
+                state.cleaning = Cleaning::Running;
+                state.exposed
+            };
+            let wiped = self.vault.wipe(exposed);
+            {
+                let mut state = self.state();
+                if state.cleaning == Cleaning::Running {
+                    state.cleaning = if wiped.is_ok() {
+                        Cleaning::Done
+                    } else {
+                        Cleaning::Due
+                    };
+                }
+            }
+            match wiped {
+                Ok(()) => (self.notify)(Notice::Wiped),
+                Err(error) => {
+                    (self.notify)(Notice::WipeFailed(error.to_string()));
+                    return;
+                }
+            }
+        }
+    }
+
     /// Runs one runner sandbox to its end and removes it, whatever the outcome. The configuration
     /// is handed over on the runner's standard input and wiped before this returns; the sandbox
     /// goes whether the runner finished, was canceled or failed to start.
@@ -1392,10 +1514,12 @@ impl Inner {
         mut config: Vec<u8>,
         cancel: Arc<AtomicBool>,
     ) {
-        let outcome = plan.start(&config, &cancel, &|start| {
-            (self.notify)(Notice::RunnerStarted {
-                lease,
-                start: start.clone(),
+        let outcome = self.runner_engine(&cancel).and_then(|()| {
+            plan.start(&config, &cancel, &|start| {
+                (self.notify)(Notice::RunnerStarted {
+                    lease,
+                    start: start.clone(),
+                })
             })
         });
         wipe(&mut config);
@@ -1627,7 +1751,7 @@ impl Inner {
             Err(std::sync::TryLockError::WouldBlock) => return,
         };
         let budgets = *self.budgets.lock().unwrap_or_else(|p| p.into_inner());
-        let stats = sentinel_cache::gc::resume(
+        let mut stats = sentinel_cache::gc::resume(
             &self.root.join(sentinel_cache::CACHE_DIR),
             budgets.cache_bytes,
             sentinel_cache::gc::DEFAULT_PASS_WORK,
@@ -1636,6 +1760,11 @@ impl Inner {
         drop(cursor);
         if let Some(mirrors) = &self.mirrors {
             let _ = mirrors.sweep(budgets.mirror_bytes);
+        }
+        if self.state().exposed {
+            self.vault
+                .sweep_open(budgets.cache_bytes, budgets.mirror_bytes);
+            stats.estimated_bytes += self.vault.sweep(budgets.cache_bytes + budgets.mirror_bytes);
         }
         self.sweep_images(budgets.image_bytes);
         if self
@@ -1790,7 +1919,8 @@ impl Inner {
                 if active {
                     continue;
                 }
-                clean &= podman::remove_named(&name, &store).is_ok();
+                clean &= podman::remove_named_within(&name, &store, podman::PATIENT_REMOVE_TIMEOUT)
+                    .is_ok();
             }
         }
         if !clean {
@@ -2267,6 +2397,7 @@ impl LinkExecutor for Executor {
                     .held_keys(sentinel_protocol::limits::MAX_LIST_ITEMS),
                 cache_bytes: self.cache_bytes.load(std::sync::atomic::Ordering::Relaxed),
                 load_ns: 0,
+                missing_images: self.images.missing(),
             },
         ))
     }
@@ -2282,6 +2413,23 @@ impl LinkExecutor for Executor {
             return None;
         }
         crate::spool::free_bytes(&self.root).map(job_disk_room)
+    }
+
+    fn exposed(&self, exposed: bool) {
+        let unclean = self.vault.unclean(exposed);
+        {
+            let mut state = self.state();
+            // A job of before the change still puts things where they lay then.
+            let busy = !(state.live.is_empty() && state.starting.is_empty());
+            let changed = std::mem::replace(&mut state.exposed, exposed) != exposed;
+            if unclean || (changed && busy) {
+                state.cleaning = Cleaning::Due;
+            } else if state.cleaning == Cleaning::Due {
+                // Taken back before it began.
+                state.cleaning = Cleaning::Done;
+            }
+        }
+        Inner::spawn_cleaning(&self.0);
     }
 
     fn prefetch(&self, images: &[String]) {
@@ -2425,6 +2573,7 @@ impl LinkExecutor for Executor {
             return true;
         }
         if state.draining
+            || state.cleaning != Cleaning::Done
             || state.live.len() + state.awaiting.len() >= MAX_LIST_ITEMS
             || state.reporter.is_none()
         {
@@ -2450,6 +2599,7 @@ impl LinkExecutor for Executor {
         }
         let mut state = self.state();
         if state.draining
+            || state.cleaning != Cleaning::Done
             || state.live.len() + state.awaiting.len() >= MAX_LIST_ITEMS
             || state.reporter.is_none()
         {
@@ -3180,6 +3330,39 @@ mod bookkeeping_tests {
             said(&executor),
             [Word::Verdict(Event::Passed, None), settled]
         );
+    }
+
+    #[test]
+    fn a_machine_that_becomes_exposed_takes_no_job_until_the_last_one_has_ended_and_all_is_wiped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, _) = executor(dir.path());
+        let cached = dir.path().join("cache/scope");
+        std::fs::create_dir_all(&cached).unwrap();
+        let attempt = AttemptId::new();
+        live(&executor, attempt);
+        let cleaning = || executor.state().cleaning;
+
+        executor.exposed(false);
+        assert!(cleaning() == Cleaning::Done && cached.exists());
+        executor.exposed(true);
+        executor.clean();
+        assert!(
+            cleaning() == Cleaning::Due,
+            "a job still uses what is there"
+        );
+        assert!(cached.exists());
+        executor.state().live.clear();
+        executor.clean();
+        assert!(cleaning() == Cleaning::Done && !cached.exists());
+
+        // Told the same again, as after every reconnect.
+        executor.exposed(true);
+        assert!(cleaning() == Cleaning::Done);
+        // A job of before the change leaves its cache where it lay then, even if nothing is there yet.
+        executor.exposed(false);
+        live(&executor, attempt);
+        executor.exposed(true);
+        assert!(cleaning() == Cleaning::Due);
     }
 
     #[test]

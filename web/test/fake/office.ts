@@ -155,6 +155,7 @@ export function office(now = Date.now()): Office {
     last_seen_ms: now - 4000,
     transport: { reconnects: 1, bytes_in: 4.1 * GIB, bytes_out: 22.7 * GIB, rtt_ns: 18_400_000 },
     draining: false,
+    exposed: false,
     labels: ["linux", "large"],
     held_attempts: 0,
     held: NOTHING,
@@ -174,12 +175,14 @@ export function office(now = Date.now()): Office {
       connected: from.connected,
       ready: from.connected,
       source: from.connected ? "203.0.113.24" : null,
+      missing_images: [],
       isolation: ["container", "microvm"],
       software: from.software,
       outdated: false,
       uninstall_requested_ms: null,
       host: {
         approved: { cpu_millis: null, memory_bytes: null, disk_bytes: null, priority: 0 },
+        exposed: false,
         reported: size,
         effective: size,
         reserved: NOTHING,
@@ -747,7 +750,8 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
         host.uninstall_requested_ms = now;
         return ok({ worker: b, uninstall: "requested" }, 202);
       }
-      host.host.approved = body;
+      if (c === "exposed") host.host.exposed = body.exposed;
+      else host.host.approved = body;
       return ok(host.host);
     }
     if (a === "worker-setup") return ok(it.setup);
@@ -865,7 +869,7 @@ function everything(it: Office, now = Date.now()) {
     { code: "worker_offline", workers: [{ id: id("wrk", 3), name: "arm-1" }], more: 0, text: "the workers that could run it are offline: arm-1" },
     { code: "arch_mismatch", arch: "riscv64", have: ["aarch64", "x86_64"], text: "no worker is riscv64; the workers are amd64 and arm64" },
     { code: "label_missing", arch: null, labels: ["egress", "gpu"], nowhere: ["gpu"], closest: { id: id("wrk", 1), name: "build-1", lacks: ["egress", "gpu"] }, text: "no worker has the label gpu" },
-    { code: "runtime_missing", os: "linux", isolation: "microvm", have: [{ os: "linux", isolation: ["container"] }], text: "no worker runs Linux in a microVM; there is Linux in a container" },
+    { code: "runtime_missing", os: "linux", isolation: "microvm", docker: false, have: [{ os: "linux", isolation: ["container"] }], text: "no worker runs Linux in a microVM; there is Linux in a container" },
     { code: "no_worker", pools: 1, text: "its organization has no worker" },
     { code: "policy", detail: "image unresolved", text: "its image is being looked up" },
     { code: "resource_lock", resource: "staging-database", text: "another job is using staging-database" },
@@ -899,7 +903,7 @@ function everything(it: Office, now = Date.now()) {
   it.elsewhere[id("wrk", 21)] = small(2);
   add(22, "capped-1", {}, { host: capped });
   it.elsewhere[id("wrk", 22)] = small(3);
-  add(25, "flaky-machine-1", { held_off_until_ms: Date.now() + 47_000 });
+  add(25, "flaky-machine-1", { held_off_until_ms: Date.now() + 47_000 }, { missing_images: [`registry.example.com/library/docker@sha256:${"2e5afaf0".repeat(8)}`] });
   add(23, "older-1", { software: "sentinel 0.1.7" }, { outdated: true });
   add(24, "silent-1", { connected: false, last_seen_ms: null, transport: null, capacity: undefined, cache_bytes: undefined }, { ready: false, source: null });
 }

@@ -110,7 +110,9 @@ pub fn recover(root: &Path, worker: WorkerId) -> Result<(Recovered, Vec<Leftover
     let mut done = Recovered::default();
     let mut stuck = None;
     for store in podman::Store::all(root) {
-        for name in podman::names_in(worker, &store)? {
+        let mut names = podman::pods_in(worker, &store)?;
+        names.extend(podman::names_in(worker, &store)?);
+        for name in names {
             match podman::remove_named(&name, &store) {
                 Ok(()) => done.containers_removed += 1,
                 Err(error) => stuck = Some(error),
@@ -132,6 +134,7 @@ pub fn recover(root: &Path, worker: WorkerId) -> Result<(Recovered, Vec<Leftover
         }
         let _ = fs::remove_dir_all(path.with_extension("askpass"));
     }
+    crate::vault::recover(root)?;
     crate::runner::reap_dirs(root, |_| false);
     reap_secret_directories(root)?;
     if let Ok(entries) = fs::read_dir(root.join(sentinel_git::mirror::MIRRORS_DIR)) {

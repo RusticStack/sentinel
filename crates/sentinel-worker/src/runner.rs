@@ -219,7 +219,10 @@ impl Policy {
         };
         let store = podman::Store::Shared;
         if self.sandbox == Sandbox::Microvm {
-            return crate::microvm::guest_image(root, image.as_str(), &store).map(drop);
+            for image in [image.as_str(), crate::microvm::ENGINE_IMAGE] {
+                crate::microvm::guest_image(root, image, &store)?;
+            }
+            return Ok(());
         }
         // Named and labeled like a lease's container, so the next start removes one a crash left.
         let lease = RunnerLeaseId::new();
@@ -519,8 +522,13 @@ impl Plan {
         workspace::remove_tree(&self.dir)
     }
 
+    /// The capacity stays held until this succeeds, so it may take its time: cut off early each time, it never would.
     fn remove(&self) -> Result<()> {
-        podman::remove_named(&self.name, &podman::Store::Shared)
+        podman::remove_named_within(
+            &self.name,
+            &podman::Store::Shared,
+            podman::PATIENT_REMOVE_TIMEOUT,
+        )
     }
 
     /// Puts the refusals into the container's namespace before anything in it can reach out.

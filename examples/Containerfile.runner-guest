@@ -1,7 +1,6 @@
-# The runner guest image (docs/runner-images.md): a runner image plus the Docker
-# engine and the guest entry point, for workers that run runners in a Firecracker guest
-# (`[runner] sandbox = "microvm"`). The worker turns it into the guest's root filesystem as it does a
-# job's microVM image.
+# The runner guest image (docs/runner-images.md): a runner image plus the guest entry point, for workers
+# that run runners in a Firecracker guest (`[runner] sandbox = "microvm"`). The worker turns it into the
+# guest's root filesystem as it does a job's microVM image, and gives the guest its Docker engine.
 #
 #   podman build -f examples/Containerfile.runner -t sentinel-runner:2.339.1 .
 #   podman build -f examples/Containerfile.runner-guest \
@@ -15,14 +14,7 @@ FROM ${RUNNER}
 LABEL org.opencontainers.image.title="sentinel-runner-guest" \
       org.opencontainers.image.description="GitHub Actions runner for Sentinel runner mode in a microVM guest"
 
-ARG DEBIAN_FRONTEND=noninteractive
 USER root
-# Ubuntu's own engine package: the guest is the boundary, so the daemon runs rootful inside it.
-RUN apt-get update \
- && apt-get install -y --no-install-recommends docker.io iptables util-linux \
- && rm -rf /var/lib/apt/lists/* \
- && usermod -aG docker runner
-
 COPY --chmod=0755 examples/runner/sentinel-runner-guest /usr/local/bin/sentinel-runner-guest
 
 # The guest agent starts the entry point as root; it drops to `runner` for the listener.

@@ -172,6 +172,7 @@ export function usual(n: number, repo: string, state: RunState, created: number,
     active: [linted, job(test, "test", "running", created, [41, 43, 52])],
     passed: [linted, tested("passed")],
     failed: [linted, tested("failed", { failure_class: "step_failed" })],
+    allowed_failure: [linted, tested("allowed_failure")],
     infra_failed: [linted, tested("infra_failed", { failure_class: "worker_lost", log_state: "incomplete" })],
     timed_out: [linted, tested("timed_out", { failure_class: "timed_out" })],
     canceled: [linted, tested("canceled", { cancel_requested: true })],
@@ -214,7 +215,7 @@ function failure(attempt: string): Failure {
     truncated: true,
     omitted_diagnostics: 0,
     log_complete: true,
-    no_network: null,
+    hint: null,
   };
 }
 
@@ -263,7 +264,7 @@ function usualLog({ state }: Pick<HeldJob, "state">): GrowingLog {
     return log.add(1, "test store::case_009 ... ");
   }
   if (state === "timed_out") log.lose(4).add(1, "test store::recovers_after_power_loss has been running for over 60 seconds\n");
-  if (state === "failed") log.add(1, "test store::case_009 ... FAILED\n").add(1, "error: test failed, to rerun pass `-p store`\n", "stderr");
+  if (state === "failed" || state === "allowed_failure") log.add(1, "test store::case_009 ... FAILED\n").add(1, "error: test failed, to rerun pass `-p store`\n", "stderr");
   if (state === "passed") log.add(1, "\ntest result: ok. 9 passed; 0 failed\n").add(2, "Report stored\n");
   return log.finish();
 }
@@ -276,7 +277,7 @@ function usualFailure({ id, attempt, state, failure_class }: HeldJob, run: strin
     run,
     job: id,
     authoritative: { current_attempt: true, job_state: state, failure_class },
-    failed_step: lost ? null : { index: 1, id: "unit tests", outcome: state === "timed_out" ? "timed_out" : "failed", exit_code: state === "failed" ? 101 : null, signal: null },
+    failed_step: lost ? null : { index: 1, id: "unit tests", outcome: state === "timed_out" ? "timed_out" : "failed", exit_code: state === "failed" || state === "allowed_failure" ? 101 : null, signal: null },
     reports: [],
     tail: { frames: usualLog({ state }).frames.slice(-3).map(({ seq, ...frame }) => ({ sequence: seq, ...frame })) },
     truncated: false,
@@ -289,7 +290,7 @@ const file = (n: number, path: string, len: number, preview: "text" | "image" | 
 
 type Records = Pick<World, "logs" | "steps" | "caches" | "failures">;
 const settled = ({ steps }: Pick<World, "steps">, attempt: string, list: Extract<AttemptSteps, { present: true }>["steps"]) =>
-  steps.set(attempt, { attempt, present: true, timings_ns: { steps: 1e9 }, image_present: true, guest_image: null, reuse: null, steps: list, detail: null });
+  steps.set(attempt, { attempt, present: true, timings_ns: { steps: 1e9 }, image_present: true, guest_image: null, services_ended: [], reuse: null, steps: list, detail: null });
 const cached = ({ caches }: Pick<World, "caches">, attempt: string, outcome: string, bytes: number) =>
   caches.set(attempt, { attempt, present: true, image_present: true, caches: [{ name: "cargo", outcome, bytes }] });
 const LINTED = new GrowingLog().add(0, "    Checking intake v2.14.0\n    Finished `dev` profile in 31.88s\n").finish();
@@ -306,13 +307,13 @@ export function keep(to: Records, { id, jobs }: HeldRun): void {
       continue;
     }
     to.logs.set(attempt, usualLog(each));
-    if (state === "failed" || state === "timed_out" || state === "infra_failed") to.failures.set(attempt, usualFailure(each, id));
+    if (["failed", "allowed_failure", "timed_out", "infra_failed"].includes(state)) to.failures.set(attempt, usualFailure(each, id));
     // Whoever lost its worker has no record of its steps, and one that runs has none yet.
     if (state === "infra_failed" || state === "running") continue;
-    const outcome = state === "canceled" ? "signaled" : state === "timed_out" || state === "failed" ? state : "passed";
+    const outcome = state === "allowed_failure" ? "failed" : state === "canceled" ? "signaled" : state === "timed_out" || state === "failed" ? state : "passed";
     settled(to, attempt, [
       { index: 0, id: "prepare", outcome: "passed", duration_ns: 3.1e9 },
-      { index: 1, id: "unit tests", outcome, ...(state === "failed" ? { exit_code: 101 } : null), duration_ns: each.timestamps.finalizing_ms! * 1e6 - each.timestamps.running_ms! * 1e6 },
+      { index: 1, id: "unit tests", outcome, ...(outcome === "failed" ? { exit_code: 101 } : null), duration_ns: each.timestamps.finalizing_ms! * 1e6 - each.timestamps.running_ms! * 1e6 },
       { index: 2, id: "report", outcome: state === "passed" ? "passed" : "not_run" },
     ]);
     cached(to, attempt, "hit", 1.6 * 2 ** 30);
@@ -368,6 +369,7 @@ export function world(now = Date.now()): World {
     usual(7, "repo_dots", "canceled", ago(72), push("wip", "wip", "Dana Okafor"), 9),
     usual(8, "repo_infra", "timed_out", ago(95), pull(77, "terraform-upgrade", "Upgrade Terraform", "rui"), 3600),
     usual(9, "repo_app", "passed", ago(312), pull(128, "retry-deliveries", "Retry deliveries without starting a second run", "rui")),
+    usual(13, "repo_web", "allowed_failure", ago(340), push("main", "Try the next toolchain beside the current one", "Ines Carvalho"), 380),
     usual(10, "repo_web", "skipped", ago(1500), pull(41, "docs", "Describe the release process", "mina-h")),
     ...Array.from({ length: 24 }, (_, i) => usual(40 + i, "repo_app", i % 7 === 3 ? "failed" : "passed", ago(2000 + i * 180), push("main", ...work[i % 4]!), 40 + i)),
   ];
@@ -445,7 +447,7 @@ export function world(now = Date.now()): World {
       log_seq: 25,
       log_line: 30,
       end_line: 34,
-      no_network: null,
+      hint: null,
       group: "9f3c1a0be2d44c17",
     },
   ];

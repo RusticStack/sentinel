@@ -3,6 +3,7 @@
 //!
 //! The guest is the generic job VM of [`crate::microvm`], so its isolation, its egress policy, its
 //! snapshot warm start and its reconciliation after a worker restart are the ones a pipeline job gets.
+//! It has the Docker engine of a job with `docker: true`, for `container:`, services and Docker actions.
 //! What is the runner's own:
 //!
 //! - the VM is named for the lease (a lease id read as an attempt id: both are 16 random bytes, and a
@@ -38,8 +39,7 @@ use crate::{
 };
 
 /// The guest image's entry point, started as the image's user (root) with no input: it reads the
-/// configuration from [`ENV_CONFIG`], starts the guest's Docker daemon and runs the listener as the
-/// `runner` user. The image's contract (`examples/Containerfile.runner-guest`).
+/// configuration from [`ENV_CONFIG`] and runs the listener as the `runner` user. The image's contract (`examples/Containerfile.runner-guest`).
 pub const START: &str = "/usr/local/bin/sentinel-runner-guest";
 
 /// The name of the configuration inside the guest's secret directory.
@@ -130,6 +130,7 @@ impl Plan {
             self.worker,
             self.attempt,
             self.image.as_str(),
+            Some(microvm::ENGINE_IMAGE),
             self.limits,
             &work,
             &[],

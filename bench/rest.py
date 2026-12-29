@@ -7,7 +7,8 @@
 Prints one record. The jobs only sleep, so all that is seen is Sentinel's. Memory is what the kernel says of the process:
 resident, and the part of it that is its own rather than pages of its executable and libraries. A wake-up is a
 voluntary context switch of one of its threads. The helpers are the worker's child processes, with shared pages divided
-among those that share them; a container's own processes and its monitor are not among them.
+among those that share them; a container's own processes and its monitor are not among them. The agents are the first
+processes of the containers, counted the same way.
 """
 import argparse
 import os
@@ -66,6 +67,12 @@ def helpers(pid):
     return {"processes": len(found), "pss_kib": sum(kib(fields(f"/proc/{p}/smaps_rollup"), "Pss") or 0 for p in found)}
 
 
+def agents():
+    found = [p for p in filter(str.isdigit, os.listdir("/proc")) if read(f"/proc/{p}/comm").strip() == "sentinel-agent"]
+    rollups = [r for r in (fields(f"/proc/{p}/smaps_rollup") for p in found) if r]
+    return {"processes": len(rollups), "pss_kib": sum(kib(r, "Pss") for r in rollups), "own_kib": sum(kib(r, "Private_Dirty") for r in rollups)}
+
+
 def watch(pids, seconds):
     before = {name: (wakes(pid), cpu_ms(pid)) for name, pid in pids.items()}
     time.sleep(seconds)
@@ -107,7 +114,7 @@ def main():
                 runs.append(d.run_of(d.deliver("hold", *d.push("hold"))))
                 d.wait(runs[-1], lambda b: b["run"]["jobs"][0]["state"] == "running", 600)
             time.sleep(15)
-            samples.append({"jobs": count, **watch(pids, a.seconds), "helpers": helpers(pids["worker"])})
+            samples.append({"jobs": count, **watch(pids, a.seconds), "helpers": helpers(pids["worker"]), "agents": agents()})
             say(f"{count} jobs: done")
         for run in runs:
             d.call("POST", f"/runs/{run}/cancel", {})

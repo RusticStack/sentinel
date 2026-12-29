@@ -378,6 +378,8 @@ interface HostSize {
 
 export interface HostView {
   approved: HostPolicy;
+  /** People other than its operator can get root on the machine, so it keeps nothing readable between jobs. */
+  exposed: boolean;
   reported: HostSize;
   effective: HostSize;
   reserved: HostSize;
@@ -397,6 +399,8 @@ export interface Host {
   ready: boolean;
   /** The address it connects from. */
   source: string | null;
+  /** Images it needs beside those that jobs name, for Docker or for GitHub's runner, and could not fetch or prepare at its last try. */
+  missing_images: string[];
   isolation: string[];
   /** It runs another version than the controller's. */
   outdated: boolean;

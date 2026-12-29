@@ -4837,11 +4837,11 @@ fn every_route_class_enforces_its_own_body_limit() {
             "payload_too_large",
         ),
         class(
-            "tenant invitations (8 KiB)",
+            "tenant invitations (160 KiB: they can name repositories)",
             "POST",
             "/api/v1/tenants/acme/invitations",
             signed_in.to_vec(),
-            8 << 10,
+            160 << 10,
             "payload_too_large",
         ),
         class(

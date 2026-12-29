@@ -130,9 +130,11 @@ func (r *reader) work(a asked) (out work) {
 			}
 			group.Wait()
 		},
-		"mine":         func() { out.Mine = raw(fmt.Sprintf("/api/v1/runs?mine=1&include=jobs,failure&limit=%d", maxMine)) },
-		"day":          func() { out.Day = raw("/api/v1/runs/histogram?buckets=96") },
-		"repositories": func() { out.Repositories = raw(fmt.Sprintf("/api/v1/repositories/summary?limit=%d", onOverview)) },
+		"mine": func() { out.Mine = raw(fmt.Sprintf("/api/v1/runs?mine=1&include=jobs,failure&limit=%d", maxMine)) },
+		"day":  func() { out.Day = raw("/api/v1/runs/histogram?buckets=96") },
+		"repositories": func() {
+			out.Repositories = raw(fmt.Sprintf("/api/v1/repositories/summary?order=standing&limit=%d", onOverview))
+		},
 		"queue": func() {
 			out.Queue = each[jsontext.Value](r, a, fmt.Sprintf("/api/v1/queue?limit=%d&tenant=", maxWaiting))
 		},

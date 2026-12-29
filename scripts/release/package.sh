@@ -14,7 +14,6 @@
 #                                                       workers/ the worker packages it hands out
 #   sentinel-<version>-<arch>-linux-worker.tar.gz       sentinel with the worker role
 #   sentinel-<version>-<arch>-linux-cli.tar.gz          sentinel with default features
-#   sentinel-agent-<version>-<arch>-linux-musl.tar.gz   the static first process of every sandbox
 #   SHA256SUMS
 #   release-manifest.json                               sentinel.release/1: digests and pinned helpers (docs/releasing.md)
 #
@@ -76,6 +75,9 @@ done
 target_dir=${CARGO_TARGET_DIR:-$root/target}
 out=${out:-$target_dir/dist}
 assets=${assets:-$target_dir/release-assets}
+# Packing works from other directories.
+[[ $out = /* ]] || out=$PWD/$out
+[[ $assets = /* ]] || assets=$PWD/$assets
 # shellcheck source=pins.env
 . "$root/scripts/release/pins.env"
 # The x86_64 worker carries the microVM files unless told otherwise.
@@ -90,20 +92,16 @@ expected() {
   case "$1" in
     server)
       [ $skip_web = 1 ] || echo "web/server.mjs web/bin/node web/NODE-LICENSE"
-      echo "bin/sentinel BUILD-INFO LICENSE THIRD-PARTY-LICENSES.md examples/server.toml examples/sentinel-server.service examples/sentinel-web.service examples/server-container.toml examples/Containerfile.server examples/Containerfile.web examples/compose.server.yaml examples/sentinel.nginx.conf examples/Caddyfile examples/sentinel-server.container examples/sentinel-web.container examples/sentinel.network examples/sentinel-data.volume workers/SHA256SUMS workers/$(archive_name worker).tar.gz"
+      echo "bin/sentinel BUILD-INFO LICENSE THIRD-PARTY-LICENSES.md examples/server.toml examples/sentinel-server.service examples/sentinel-web.service examples/server-container.toml examples/Containerfile.server examples/Containerfile.web examples/compose.server.yaml examples/sentinel.nginx.conf examples/Caddyfile examples/sentinel.traefik.yaml examples/sentinel-bridge@.socket examples/sentinel-bridge@.service examples/sentinel-server.container examples/sentinel-web.container examples/sentinel.network examples/sentinel-data.volume workers/SHA256SUMS workers/$(archive_name worker).tar.gz"
       ;;
     worker)
       echo "bin/sentinel bin/sentinel-agent BUILD-INFO LICENSE THIRD-PARTY-LICENSES.md examples/worker.toml examples/sentinel-worker.service examples/Containerfile.worker examples/compose.worker.yaml"
       if [ $with_microvm = 1 ]; then echo "microvm/firecracker microvm/vmlinux microvm/vmlinux.config microvm/vmlinux.build microvm/build-kernel.sh microvm/SOURCES.md microvm/SHA256SUMS microvm/licenses/firecracker-LICENSE microvm/licenses/firecracker-NOTICE microvm/licenses/firecracker-THIRD-PARTY"; fi
       ;;
     cli) echo "bin/sentinel BUILD-INFO LICENSE THIRD-PARTY-LICENSES.md" ;;
-    agent) echo "bin/sentinel-agent BUILD-INFO LICENSE THIRD-PARTY-LICENSES.md" ;;
   esac
 }
-archive_name() {
-  if [ "$1" = agent ]; then echo "sentinel-agent-$version-$arch-linux-musl"
-  else echo "sentinel-$version-$arch-linux-$1"; fi
-}
+archive_name() { echo "sentinel-$version-$arch-linux-$1"; }
 
 # helper <name> <version> <arch> <sha256> <license> <source> <archive sha256 or ""> <package> <path in package>:
 # one entry of the manifest's helpers array, for an executable inside a package (verify-manifest.py hashes it there).
@@ -183,7 +181,7 @@ assemble() {
   embed_workers
   local commit file base rest first=1 sha bytes kind os a
   commit=$(git -C "$root" rev-parse HEAD)
-  (cd "$out" && ls -1 | grep -E '^sentinel(-agent)?-.*\.(tar\.gz|zip)$' | LC_ALL=C sort | xargs sha256sum -- >SHA256SUMS) \
+  (cd "$out" && ls -1 | grep -E '^sentinel-.*\.(tar\.gz|zip)$' | LC_ALL=C sort | xargs sha256sum -- >SHA256SUMS) \
     || die "no release archives in $out"
   {
     printf '{\n  "schema": "sentinel.release/1",\n  "version": "%s",\n  "commit": "%s",\n  "artifacts": [' "$version" "$commit"
@@ -191,7 +189,6 @@ assemble() {
       file=${file#\*}
       base=${file%.tar.gz}; base=${base%.zip}
       case "$base" in
-        sentinel-agent-"$version"-*) rest=${base#sentinel-agent-"$version"-}; kind=agent ;;
         sentinel-"$version"-*) rest=${base#sentinel-"$version"-}; kind=${rest##*-} ;;
         *) die "$file does not carry version $version" ;;
       esac
@@ -326,7 +323,7 @@ verify() {
     || status=1
   scratch=$(mktemp -d)
   trap 'rm -rf "$scratch"' RETURN
-  for kind in server worker cli agent; do
+  for kind in server worker cli; do
     name=$(archive_name $kind)
     [ -f "$out/$name.tar.gz" ] || die "$name.tar.gz is not in $out"
     grep -q " \*\?$name.tar.gz\$" "$out/SHA256SUMS" || die "$name.tar.gz is not listed in SHA256SUMS"
@@ -337,14 +334,12 @@ verify() {
     done
     grep -q "^commit: $manifest_commit\$" "$top/BUILD-INFO" \
       || { echo "error: $name.tar.gz was not built from the manifest's commit" >&2; status=1; }
-    if [ $kind = agent ] || [ $kind = worker ]; then
+    if [ $kind = worker ]; then
       if readelf -lW "$top/bin/sentinel-agent" | grep -q INTERP; then
         echo "error: $name: bin/sentinel-agent is not statically linked" >&2; status=1
       fi
     fi
-    if [ $kind != agent ]; then
-      "$top/bin/sentinel" --version >/dev/null || { echo "error: $name: bin/sentinel does not run" >&2; status=1; }
-    fi
+    "$top/bin/sentinel" --version >/dev/null || { echo "error: $name: bin/sentinel does not run" >&2; status=1; }
     if [ $kind = worker ] && [ $with_microvm = 1 ]; then
       (cd "$top/microvm" && sha256sum --check --strict --quiet SHA256SUMS) \
         || { echo "error: $name.tar.gz: microvm/SHA256SUMS does not match its files" >&2; status=1; }
@@ -426,13 +421,12 @@ cargo build --locked --release -p sentinel-agent --target "$triple"
 agent_binary=$target_dir/$triple/release/sentinel-agent
 cargo build --locked --release -p sentinel --features server
 package server "$target_dir/release/sentinel" examples/server.toml examples/sentinel-server.service examples/sentinel-web.service \
-  examples/server-container.toml examples/Containerfile.server examples/Containerfile.web examples/compose.server.yaml examples/sentinel.nginx.conf examples/Caddyfile examples/sentinel-server.container examples/sentinel-web.container examples/sentinel.network examples/sentinel-data.volume
+  examples/server-container.toml examples/Containerfile.server examples/Containerfile.web examples/compose.server.yaml examples/sentinel.nginx.conf examples/Caddyfile examples/sentinel.traefik.yaml examples/sentinel-bridge@.socket examples/sentinel-bridge@.service examples/sentinel-server.container examples/sentinel-web.container examples/sentinel.network examples/sentinel-data.volume
 cargo build --locked --release -p sentinel --features worker
 package worker "$target_dir/release/sentinel" examples/worker.toml examples/sentinel-worker.service \
   examples/Containerfile.worker examples/compose.worker.yaml
 cargo build --locked --release -p sentinel
 package cli "$target_dir/release/sentinel"
-package agent "$agent_binary"
 
 assemble
 verify

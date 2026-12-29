@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { JobShape, RepositorySummary, RunSummary } from "../../src/api/types.ts";
 import type { Comparison, FlakyTests } from "../../src/api/work.ts";
-import { causeOf, type Point, passedOf, pipelinesOf, speedOf, troublesOf, turnOf, waitsOf, withinOf } from "../../src/features/history/measure.ts";
+import { causeOf, lengthsOf, type Point, pipelinesOf, speedOf, troublesOf, turnOf, waitsOf, withinOf } from "../../src/features/history/measure.ts";
 import { comparisonSentence, failuresSentence, flakySentence, repositoriesSentence, speedSentence, standingWords, turnedWords, waitsSentence } from "../../src/features/history/words.ts";
 import { branchOf } from "../../src/features/runs/names.ts";
 
@@ -40,7 +40,7 @@ test("is it getting slower, in one sentence", () => {
 test("the job that got longer names the run, not the wait beside it", () => {
   // The run before the change waited, so that the runs seem to have turned one sooner.
   const runs = times(40, (i) => run("passed", [["test", "passed", 0, i === 19 ? 60_000 : 0, null, (i === 19 ? 60_000 : 0) + (i < 20 ? 100_000 : 150_000)]], { finished_ms: i === 19 ? 160_000 : i < 20 ? 100_000 : 150_000 }));
-  const whole = turnOf(passedOf(runs))!;
+  const whole = turnOf(lengthsOf(runs))!;
   assert.deepEqual([whole.at.run, causeOf(whole, speedOf(runs), runs).at.run], [runs[19], runs[20]]);
   assert.equal(causeOf(whole, [], runs), whole);
 });
@@ -53,7 +53,7 @@ test("jobs are measured from their worker on, when they passed, slowest first", 
     run("passed", [["lint", "passed", null, null, null, null], ["test", "passed", 0, 0, null, 100_000]]),
   ]);
   assert.deepEqual(jobs.map(({ name, points: of, median, within, ready }) => [name, of.length, median, within, ready]), [["test", 2, 100_000, 100_000, 8000], ["lint", 2, 20_000, 30_000, 2000]]);
-  assert.equal(passedOf([run("failed"), run("passed"), run("active", [], { finished_ms: null })]).length, 1);
+  assert.equal(lengthsOf([run("failed"), run("passed"), run("allowed_failure"), run("active", [], { finished_ms: null })]).length, 2);
   assert.deepEqual(pipelinesOf([run("passed"), run("passed", [], { pipeline: "nightly" }), run("passed")]), [null, "nightly"]);
   assert.equal(withinOf(times(20, (i) => i + 1), 0.95), 19);
 });
@@ -83,6 +83,7 @@ test("equal failures are one, and each says since when and whether it is over", 
   assert.equal(found.get("build failed")!.runs.length, 1);
   assert.equal(failuresSentence(runs, [...found.values()]), "7 of the last 12 runs failed, most often in build");
   assert.equal(failuresSentence([run("passed")], []), "The only run that ended has passed");
+  assert.equal(failuresSentence([run("allowed_failure")], []), "The only run that ended has an allowed failure");
   assert.equal(failuresSentence([run("canceled")], []), "No run has ended yet");
 });
 

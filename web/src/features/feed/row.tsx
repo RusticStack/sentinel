@@ -32,7 +32,7 @@ export function RunTime({ run, first, className }: { run: RunSummary; /** When t
     );
   }
   return (
-    <span className={cn(state === "passed" && overUsual(took, usual_ms) ? "text-warn" : took === null ? "text-faint" : "", className)} title={compared(took, usual_ms) ?? undefined}>
+    <span className={cn((state === "passed" || state === "allowed_failure") && overUsual(took, usual_ms) ? "text-warn" : took === null ? "text-faint" : "", className)} title={compared(took, usual_ms) ?? undefined}>
       {clock(took)}
       {took === null ? <span className="sr-only"> not measured</span> : null}
     </span>
@@ -76,16 +76,10 @@ export const RunRow = memo(function RunRow({ run, first, mixed, wait, calm, fres
             {branch ? ` · ${branch}` : ""}
             {run.author ? ` · ${run.author}` : ""}
           </span>
-          {why ? (
-            <>
-              {" · "}
-              <span className={calm && isFailure(run.state) ? "text-foreground" : TONE[run.state]}>{why}</span>
-            </>
-          ) : run.pr === null && run.trigger ? (
-            ` · ${eventWords(run.trigger)}`
-          ) : null}
+          {!why && run.pr === null && run.trigger ? ` · ${eventWords(run.trigger)}` : null}
         </>
       }
+      aside={why ? <span className={calm && isFailure(run.state) ? "text-foreground" : TONE[run.state]}>{why}</span> : null}
       end={
         <>
           <Ago ms={run.created_ms} />

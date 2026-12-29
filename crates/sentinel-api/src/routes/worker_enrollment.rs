@@ -63,6 +63,9 @@ pub(super) fn route(
         ("PUT", ["api", "v1", "admin", "workers", worker, "policy"]) => {
             set_host_policy(state, request, worker)
         }
+        ("PUT", ["api", "v1", "admin", "workers", worker, "exposed"]) => {
+            set_exposed(state, request, worker)
+        }
         ("GET", ["api", "v1", "admin", "placement"]) => placement(state, request),
         ("POST", ["api", "v1", "admin", "workers", worker, "uninstall"]) => {
             uninstall(state, request, worker)
@@ -134,6 +137,9 @@ struct IssueBody {
     disk_bytes: Option<i64>,
     #[serde(default)]
     priority: Option<i32>,
+    /// Other people can get root on the machine, so it keeps nothing readable between jobs.
+    #[serde(default)]
+    exposed: bool,
 }
 
 fn policy_json(policy: &HostPolicy) -> Value {
@@ -198,6 +204,7 @@ fn issue(state: &State, request: &mut Request) -> Route {
             disk_bytes: body.disk_bytes,
             priority: body.priority.unwrap_or(0),
         },
+        exposed: body.exposed,
     };
     // Charged where a request would write, so a malformed one costs the administrator nothing.
     limited(state, &who, Budget::Enrollment)?;
@@ -300,6 +307,7 @@ fn view_json(view: &workers::HostView) -> Value {
     let over = view.over_cap();
     json!({
         "approved": policy_json(&view.policy),
+        "exposed": view.exposed,
         "reported": {
             "cpu_millis": view.reported_cpu_millis,
             "memory_bytes": view.reported_memory_bytes,
@@ -412,6 +420,34 @@ fn set_host_policy(state: &State, request: &mut Request, worker: &str) -> Route 
     ok(view_json(&view))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExposedBody {
+    exposed: bool,
+}
+
+/// Whether people other than its operator can get root on the machine.
+fn set_exposed(state: &State, request: &mut Request, worker: &str) -> Route {
+    let who = super::admin::platform(state, request, true)?;
+    let worker: WorkerId = id(worker, "worker")?;
+    let ExposedBody { exposed } = parse(&body(request)?)?;
+    limited(state, &who, Budget::HostPolicy)?;
+    let authority = who.authority();
+    let view = state
+        .store
+        .writer()
+        .write(move |tx| {
+            // Taking the mark away leaves tenants' files readable on the machine: it needs a fresh step-up.
+            authority.require_privileged(tx)?;
+            workers::set_exposed(tx, authority, worker, exposed)?;
+            workers::host_view(tx, authority, worker)
+        })
+        .map_err(store_error)?;
+    // The next pass tells the machine.
+    state.controller.wake();
+    ok(view_json(&view))
+}
+
 fn uninstall(state: &State, request: &Request, worker: &str) -> Route {
     let who = super::admin::platform(state, request, true)?;
     let worker: WorkerId = id(worker, "worker")?;
@@ -475,8 +511,9 @@ fn host_json(state: &State, w: &workers::Worker, view: &workers::HostView) -> Va
         "last_seen_ms": w.last_seen.map(|t| t.0),
         "connected": session.is_some(),
         // Whether its runtime works: a connected worker that cannot run jobs is not ready.
-        "ready": session.is_some_and(|s| s.ready),
-        "source": session.map(|s| s.source.to_string()),
+        "ready": session.as_ref().is_some_and(|s| s.ready),
+        "source": session.as_ref().map(|s| s.source.to_string()),
+        "missing_images": session.map_or_default(|s| s.missing_images),
         "isolation": isolation(w.negotiated.capabilities),
         "software": w.software,
         "outdated": w.software.as_deref().is_some_and(|s| s != worker_setup::SOFTWARE),

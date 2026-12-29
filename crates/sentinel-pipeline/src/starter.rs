@@ -35,10 +35,17 @@ const KINDS: &[Kind] = &[
         files: &["Cargo.toml"],
         image: "rust:1",
         env: &[
+            ("RUSTUP_HOME", "/cache/rustup"),
             ("CARGO_HOME", "/cache/cargo"),
             ("CARGO_TARGET_DIR", "/cache/target"),
         ],
         cache: &[
+            (
+                "toolchain",
+                "downloads",
+                "toolchain-${{ hash_files('**/Cargo.toml', 'rust-toolchain.toml', 'rust-toolchain') }}",
+                "/cache/rustup",
+            ),
             (
                 "crates",
                 "downloads",
@@ -52,7 +59,18 @@ const KINDS: &[Kind] = &[
                 "/cache/target",
             ),
         ],
-        steps: &[("test", "cargo test --workspace")],
+        steps: &[
+            // The image has neither clippy nor rustfmt, and its own toolchain cannot be added to.
+            (
+                "toolchain",
+                "rustup set profile minimal\n\
+                 [ -e rust-toolchain.toml ] || [ -e rust-toolchain ] || rustup default stable\n\
+                 rustup toolchain install --no-self-update\n\
+                 rustup component add clippy rustfmt",
+            ),
+            ("clippy", "cargo clippy --workspace --all-targets"),
+            ("test", "cargo test --workspace"),
+        ],
     },
     Kind {
         id: "go",
@@ -87,6 +105,10 @@ const KINDS: &[Kind] = &[
         image: "node:lts",
         env: &[
             ("npm_config_cache", "/cache/npm"),
+            ("COREPACK_HOME", "/tmp/corepack"),
+            ("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0"),
+            ("pnpm_config_store_dir", "/cache/pnpm"),
+            // pnpm 10 and older read only this one.
             ("npm_config_store_dir", "/cache/pnpm"),
         ],
         cache: &[
@@ -104,9 +126,18 @@ const KINDS: &[Kind] = &[
             ),
         ],
         steps: &[
-            ("install", "npx --yes pnpm@10 install --frozen-lockfile"),
-            ("build", "npx --yes pnpm@10 run --if-present build"),
-            ("test", "npx --yes pnpm@10 run --if-present test"),
+            (
+                "install",
+                "npx --yes corepack@latest pnpm install --frozen-lockfile",
+            ),
+            (
+                "build",
+                "npx --yes corepack@latest pnpm run --if-present build",
+            ),
+            (
+                "test",
+                "npx --yes corepack@latest pnpm run --if-present test",
+            ),
         ],
     },
     Kind {
@@ -255,7 +286,7 @@ const KINDS: &[Kind] = &[
         id: "gradle",
         title: "Java (Gradle)",
         files: &["gradlew"],
-        image: "eclipse-temurin:21",
+        image: "gradle:jdk21",
         env: &[("GRADLE_USER_HOME", "/cache/gradle")],
         cache: &[(
             "gradle",
@@ -403,6 +434,10 @@ fn text(kind: &Kind, network: bool, runs: Runs<'_>) -> String {
     }
     out.push_str("    steps:\n");
     for (id, run) in kind.steps {
+        let run = match run.contains('\n') {
+            true => format!("|\n          {}", run.replace('\n', "\n          ")),
+            false => (*run).to_owned(),
+        };
         out.push_str(&format!("      - id: {id}\n        run: {run}\n"));
     }
     out
@@ -462,6 +497,15 @@ mod tests {
             let odd = compile_str(&text(kind, network, Runs::Around("a\"]b*"))).unwrap();
             assert!(odd.on.admits(&Event::pull_request("refs/heads/a")));
         }
+    }
+
+    #[test]
+    fn a_step_of_several_lines_stays_one_command_per_line() {
+        let rust = &starters(&root(&["Cargo.toml"]), Runs::EveryPush)[0];
+        let compiled = compile_str(&rust.text).unwrap();
+        let run = &compiled.jobs[0].spec.steps[0].run;
+        assert_eq!(run.lines().count(), 4, "{run}");
+        assert!(run.lines().all(|line| !line.starts_with(' ')), "{run}");
     }
 
     #[test]

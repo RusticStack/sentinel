@@ -12,7 +12,7 @@ export default async function FlakyPage({ searchParams }: PageProps<"/history/fl
   const where = await chosenRepository(raw, flakyHref);
   return (
     <HistoryFrame view="flaky" repo={where?.repo ?? null} reading="Reading the flaky tests">
-      {where ? <Flaky where={where} days={windowOf(raw, "days", WINDOWS, "30")} /> : <NoRepository />}
+      {async () => (where ? Flaky({ where, days: windowOf(raw, "days", WINDOWS, "30") }) : <NoRepository />)}
     </HistoryFrame>
   );
 }

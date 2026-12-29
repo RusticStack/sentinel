@@ -22,6 +22,10 @@ const FRESH: Duration = Duration::from_secs(60);
 /// How long the last answer stands in for a registry that gives none.
 const STALE: Duration = Duration::from_secs(24 * 3600);
 const MAX_KNOWN: usize = 1024;
+/// How long a registry that limits requests is left alone when it does not say until when.
+const LIMITED: Duration = Duration::from_secs(60);
+/// The longest a registry is left alone because it said so.
+const MAX_LIMITED: Duration = Duration::from_secs(3600);
 /// One registry's answer, with its token exchange.
 const TIMEOUT: Duration = Duration::from_secs(10);
 const AT_ONCE: usize = 8;
@@ -40,7 +44,20 @@ pub enum Error {
     /// The answer would be the same again.
     Refused(String),
     /// The registry did not answer, and nothing recent is known.
-    Unavailable(String),
+    Unavailable {
+        why: String,
+        /// How long it is not asked again: zero unless it limits requests or named a time.
+        pause: Duration,
+    },
+}
+
+impl Error {
+    fn unavailable(why: String) -> Self {
+        Self::Unavailable {
+            why,
+            pause: Duration::ZERO,
+        }
+    }
 }
 
 pub struct Images {
@@ -51,7 +68,17 @@ pub struct Images {
     /// Stands for every registry, in tests.
     origin: Option<String>,
     known: Mutex<HashMap<Key, (String, Instant)>>,
+    /// Registries that are not asked for now, for whom, why and until when. Limits count an address or an account, so
+    /// one answer speaks for every image.
+    paused: Mutex<HashMap<Account, (String, Instant)>>,
+    /// Held while a tag is asked for, so that whoever wants the same one meanwhile gets that answer.
+    asking: Mutex<HashMap<Key, Turn>>,
 }
+
+type Turn = Arc<Mutex<Option<Result<String, Error>>>>;
+
+/// A registry's host, and the credential it is asked with.
+type Account = (String, Option<String>);
 
 /// What a credential may see is known to that credential alone.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -101,6 +128,8 @@ impl Images {
             inside: None,
             origin,
             known: Mutex::default(),
+            paused: Mutex::default(),
+            asking: Mutex::default(),
         }
     }
 
@@ -129,7 +158,7 @@ impl Images {
                 answers.extend(asked.into_iter().map(|asked| {
                     asked
                         .join()
-                        .unwrap_or_else(|_| Err(Error::Unavailable("no answer".to_owned())))
+                        .unwrap_or_else(|_| Err(Error::unavailable("no answer".to_owned())))
                 }));
             });
         }
@@ -152,19 +181,77 @@ impl Images {
             reference: format!("{}/{}:{}", place.host, place.repository, place.tag),
             credential,
         };
-        let known = self.known().get(&key).cloned();
-        if let Some((digest, at)) = &known
-            && at.elapsed() < FRESH
-        {
-            return Ok(digest.clone());
+        if let Some(digest) = self.fresh(&key) {
+            return Ok(digest);
         }
-        match (self.ask(&place, key.credential.as_deref()), known) {
-            (Ok(digest), _) => {
+        let turn = {
+            let mut asking = self.asking.lock().unwrap_or_else(|p| p.into_inner());
+            Arc::clone(asking.entry(key.clone()).or_default())
+        };
+        let mut turn = turn.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(answer) = &*turn {
+            return answer.clone();
+        }
+        let _last = std::mem::DropGuard::new(key.clone(), |key| {
+            let mut asking = self.asking.lock().unwrap_or_else(|p| p.into_inner());
+            asking.remove(&key);
+        });
+        let answer = match self.fresh(&key) {
+            Some(digest) => Ok(digest),
+            None => self.look_up(&place, key),
+        };
+        turn.insert(answer).clone()
+    }
+
+    fn look_up(&self, place: &Place, key: Key) -> Result<String, Error> {
+        let registry = (place.host.clone(), key.credential.clone());
+        let answer = match self.pause_of(&registry) {
+            Some(paused) => Err(paused),
+            None => self.ask(place, key.credential.as_deref()),
+        };
+        match answer {
+            Ok(digest) => {
                 self.remember(key, digest.clone());
                 Ok(digest)
             }
-            (Err(Error::Unavailable(_)), Some((digest, at))) if at.elapsed() < STALE => Ok(digest),
-            (Err(error), _) => Err(error),
+            Err(Error::Unavailable { why, pause }) => {
+                if !pause.is_zero() {
+                    self.pause(registry, &why, pause);
+                }
+                let known = self.known().get(&key).cloned();
+                match known {
+                    Some((digest, at)) if at.elapsed() < STALE => Ok(digest),
+                    _ => Err(Error::Unavailable { why, pause }),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn fresh(&self, key: &Key) -> Option<String> {
+        let known = self.known();
+        let (digest, at) = known.get(key)?;
+        (at.elapsed() < FRESH).then(|| digest.clone())
+    }
+
+    fn pause_of(&self, registry: &Account) -> Option<Error> {
+        let paused = self.paused.lock().unwrap_or_else(|p| p.into_inner());
+        let (why, until) = paused.get(registry)?;
+        let pause = until.checked_duration_since(Instant::now())?;
+        Some(Error::Unavailable {
+            why: why.clone(),
+            pause,
+        })
+    }
+
+    fn pause(&self, registry: Account, why: &str, pause: Duration) {
+        let now = Instant::now();
+        let mut paused = self.paused.lock().unwrap_or_else(|p| p.into_inner());
+        if paused.len() >= MAX_KNOWN {
+            paused.retain(|_, (_, until)| *until > now);
+        }
+        if paused.len() < MAX_KNOWN {
+            paused.insert(registry, (why.to_owned(), now + pause));
         }
     }
 
@@ -220,7 +307,7 @@ impl Images {
             // The digest is that of the manifest's bytes, whether the registry states it or not.
             let mut answer = self.send(place, "GET", &url, authorization.as_deref())?;
             if answer.status() != 200 {
-                return Err(place.failure(answer.status().as_u16(), credential.is_some()));
+                return Err(place.answered(&answer, credential.is_some()));
             }
             let body = answer
                 .body_mut()
@@ -231,7 +318,7 @@ impl Images {
             let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body);
             return Ok(format!("sha256:{}", hex::encode(hash.as_ref())));
         }
-        Err(place.failure(answer.status().as_u16(), credential.is_some()))
+        Err(place.answered(&answer, credential.is_some()))
     }
 
     fn authorize(
@@ -277,7 +364,7 @@ impl Images {
         }
         let mut answer = self.send(place, "GET", &url, basic.as_deref())?;
         if answer.status() != 200 {
-            return Err(place.failure(answer.status().as_u16(), credential.is_some()));
+            return Err(place.answered(&answer, credential.is_some()));
         }
         let body = answer
             .body_mut()
@@ -357,6 +444,21 @@ impl Place {
         })
     }
 
+    fn answered(&self, answer: &Response<ureq::Body>, signed_in: bool) -> Error {
+        let status = answer.status().as_u16();
+        let mut error = self.failure(status, signed_in);
+        if let Error::Unavailable { pause, .. } = &mut error {
+            let now = time::OffsetDateTime::now_utc();
+            let asked = pause_asked(|name| header(answer, name), now);
+            *pause = match asked {
+                Some(asked) => asked.min(MAX_LIMITED),
+                None if status == 429 => LIMITED,
+                None => Duration::ZERO,
+            };
+        }
+        error
+    }
+
     fn failure(&self, status: u16, signed_in: bool) -> Error {
         let host = &self.host;
         match status {
@@ -367,7 +469,13 @@ impl Place {
             401 | 403 => Error::Refused(format!(
                 "{host} has no such public image; a private one needs `registry_auth`"
             )),
-            408 | 429 | 500.. => Error::Unavailable(format!("{host} answered {status}")),
+            429 if signed_in => Error::unavailable(format!(
+                "{host} limits how often the account in `registry_auth` may ask"
+            )),
+            429 => Error::unavailable(format!(
+                "{host} limits how often this controller's address may ask; a login in `registry_auth` has a limit of its own"
+            )),
+            408 | 500.. => Error::unavailable(format!("{host} answered {status}")),
             _ => Error::Refused(format!("{host} answered {status}")),
         }
     }
@@ -395,7 +503,29 @@ fn unreachable_host(host: &str, error: &ureq::Error) -> Error {
         ureq::Error::BodyExceedsLimit(_) => "answered too much",
         _ => "could not be reached",
     };
-    Error::Unavailable(format!("{host} {why}"))
+    Error::unavailable(format!("{host} {why}"))
+}
+
+/// When a registry wants to be asked again: `Retry-After` in seconds or as a date, else the time at which Docker's
+/// `X-RateLimit-Reset` says the limit starts over. Docker Hub's limit on pulls comes with neither.
+fn pause_asked<'a>(
+    header: impl Fn(&str) -> Option<&'a str>,
+    now: time::OffsetDateTime,
+) -> Option<Duration> {
+    let until = |at: time::OffsetDateTime| Duration::try_from(at - now).unwrap_or_default();
+    if let Some(after) = header("retry-after").map(str::trim) {
+        return match after.parse() {
+            Ok(seconds) => Some(Duration::from_secs(seconds)),
+            Err(_) => {
+                let rfc = time::format_description::well_known::Rfc2822;
+                time::OffsetDateTime::parse(after, &rfc).ok().map(until)
+            }
+        };
+    }
+    let reset = header("x-ratelimit-reset")?.trim().parse().ok()?;
+    time::OffsetDateTime::from_unix_timestamp(reset)
+        .ok()
+        .map(until)
 }
 
 fn header<'a>(answer: &'a Response<ureq::Body>, name: &str) -> Option<&'a str> {
@@ -527,6 +657,25 @@ mod tests {
     }
 
     #[test]
+    fn the_time_a_registry_asks_for_is_read_in_every_form() {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let asked = |name: &'static str, value: &'static str| {
+            pause_asked(|asked| (asked == name).then_some(value), now)
+        };
+        let seconds = |n| Some(Duration::from_secs(n));
+        assert_eq!(asked("retry-after", "120"), seconds(120));
+        assert_eq!(
+            asked("retry-after", "Fri, 15 Jan 2027 08:01:00 GMT"),
+            seconds(60)
+        );
+        assert_eq!(asked("x-ratelimit-reset", "1800000090"), seconds(90));
+        assert_eq!(asked("x-ratelimit-reset", "1700000000"), seconds(0));
+        for bad in ["", "-1", "soon"] {
+            assert_eq!(asked("retry-after", bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn a_registry_inside_the_network_is_refused_without_a_request() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(
@@ -564,7 +713,10 @@ mod tests {
             auth: None,
         };
         let answer = images.digest(&wanted);
-        assert!(matches!(answer, Err(Error::Unavailable(_))), "{answer:?}");
+        assert!(
+            matches!(answer, Err(Error::Unavailable { .. })),
+            "{answer:?}"
+        );
     }
 
     #[test]
@@ -599,7 +751,10 @@ mod tests {
         assert!(matches!(answer, Err(Error::Refused(_))), "{answer:?}");
         // Port 1 answers nobody: the approved registry's own sign-in is asked.
         let answer = sent_to_localhost("localhost:1/x");
-        assert!(matches!(answer, Err(Error::Unavailable(_))), "{answer:?}");
+        assert!(
+            matches!(answer, Err(Error::Unavailable { .. })),
+            "{answer:?}"
+        );
     }
 
     #[test]

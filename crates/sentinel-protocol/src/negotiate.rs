@@ -19,6 +19,8 @@ pub const MAX_PREFETCH_IMAGES: usize = 8;
 pub const MAX_PREFETCH_REFERENCE_BYTES: usize = 512;
 
 pub const MAX_PROFILE_LABELS: usize = 16;
+const MAX_MISSING_IMAGES: usize = 4;
+const MAX_IMAGE_BYTES: usize = 512;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(transparent)]
@@ -40,13 +42,16 @@ impl Capabilities {
     pub const ISOLATION_NATIVE: Capabilities = Capabilities(1 << 9);
     pub const OS_LINUX: Capabilities = Capabilities(1 << 10);
     pub const OS_WINDOWS: Capabilities = Capabilities(1 << 11);
+    /// It can give a job a Docker engine of its own.
+    pub const DOCKER: Capabilities = Capabilities(1 << 12);
     /// The bits a worker states about what it can run. A worker that states no system is offered no job.
     pub const RUNTIME: Capabilities = Capabilities(
         Self::ISOLATION_CONTAINER.0
             | Self::ISOLATION_MICROVM.0
             | Self::ISOLATION_NATIVE.0
             | Self::OS_LINUX.0
-            | Self::OS_WINDOWS.0,
+            | Self::OS_WINDOWS.0
+            | Self::DOCKER.0,
     );
 
     pub const REQUIRED: Capabilities = Capabilities(
@@ -65,9 +70,9 @@ impl Capabilities {
     pub const fn difference(self, other: Capabilities) -> Capabilities {
         Capabilities(self.0 & !other.0)
     }
-    pub const KNOWN: Capabilities = Capabilities((1 << 12) - 1);
+    pub const KNOWN: Capabilities = Capabilities((1 << 13) - 1);
 
-    /// The names of the host-runtime bits set here (`kvm`, `kvm.nested`, `isolation.*`, `os.*`), as the plan
+    /// The names of the host-runtime bits set here (`kvm`, `kvm.nested`, `isolation.*`, `os.*`, `docker`), as the plan
     /// and `worker --check` spell them.
     pub fn runtime_names(self) -> Vec<&'static str> {
         [
@@ -78,6 +83,7 @@ impl Capabilities {
             (Self::ISOLATION_NATIVE, "isolation.native"),
             (Self::OS_LINUX, "os.linux"),
             (Self::OS_WINDOWS, "os.windows"),
+            (Self::DOCKER, "docker"),
         ]
         .into_iter()
         .filter(|(bit, _)| self.contains(*bit))
@@ -136,6 +142,14 @@ impl Profile {
         if self.availability.images.len() > crate::limits::MAX_LIST_ITEMS {
             return Some("images");
         }
+        let missing = &self.availability.missing_images;
+        if missing.len() > MAX_MISSING_IMAGES
+            || missing
+                .iter()
+                .any(|i| i.len() > MAX_IMAGE_BYTES || i.bytes().any(|b| !b.is_ascii_graphic()))
+        {
+            return Some("missing images");
+        }
         None
     }
 }
@@ -146,6 +160,9 @@ pub struct Availability {
     pub images: Vec<[u8; 8]>,
     pub cache_bytes: u64,
     pub load_ns: u64,
+    /// Images the worker needs beside those that jobs name, and could not fetch or prepare at its last try: the Docker engine's, and
+    /// the one its runners start from.
+    pub missing_images: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +284,7 @@ mod tests {
             Capabilities::KVM_NESTED,
             Capabilities::OS_WINDOWS,
             Capabilities::ISOLATION_NATIVE,
+            Capabilities::DOCKER,
         ] {
             assert!(Capabilities::KNOWN.contains(bit));
         }
@@ -325,6 +343,15 @@ mod tests {
         assert_eq!(profile.invalid(), None);
         profile.availability.images = vec![[0u8; 8]; crate::limits::MAX_LIST_ITEMS + 1];
         assert_eq!(profile.invalid(), Some("images"));
+        profile.availability.images.clear();
+        for missing in [
+            vec!["i".to_owned(); 5],
+            vec!["i".repeat(513)],
+            vec!["a\nb".into()],
+        ] {
+            profile.availability.missing_images = missing;
+            assert_eq!(profile.invalid(), Some("missing images"));
+        }
     }
 
     #[test]
@@ -337,6 +364,7 @@ mod tests {
                 images: vec![[1, 2, 3, 4, 5, 6, 7, 8]],
                 cache_bytes: 1024,
                 load_ns: 5,
+                missing_images: vec!["registry.example/engine@sha256:1".into()],
             },
         };
         let bytes = postcard::to_allocvec(&profile).unwrap();

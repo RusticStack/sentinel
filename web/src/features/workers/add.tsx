@@ -64,6 +64,7 @@ function Terms({ setup, wanted, pools, organizations, unused, children, onIssued
   // Neither answer is harmless, so nobody gets one without having seen it: without the network builds wait for ever,
   // with it any code that runs can talk to the outside.
   const [network, setNetwork] = useState<JobNetwork | "">(wanted ? "egress" : "");
+  const [exposed, setExposed] = useState(false);
   /** Made by an earlier try whose command was then refused. */
   const made = useRef<string | null>(null);
   // The page is read again once the pool is there, and the form must not change under the person.
@@ -94,7 +95,7 @@ function Terms({ setup, wanted, pools, organizations, unused, children, onIssued
     if (!(await load().catch(() => null))) return { form: "Part of this page could not be loaded. Load it again; no command was made." };
     const pool = first ? await makePool() : { id: values.pool ?? pools[0]!.id };
     if ("problem" in pool) return { form: pool.problem };
-    const result = await send<IssuedEnrollment>("issue", "/api/v1/admin/worker-enrollments", { body: { pool: pool.id, ...(name ? { name } : null), lifetime_ms: Number(values.hours) * HOUR, job_network: network, ...policy } });
+    const result = await send<IssuedEnrollment>("issue", "/api/v1/admin/worker-enrollments", { body: { pool: pool.id, ...(name ? { name } : null), lifetime_ms: Number(values.hours) * HOUR, job_network: network, exposed, ...policy } });
     if (result.ok) return onIssued(result.value, network);
     const { problems: unready } = result.error.details ?? {};
     return { form: Array.isArray(unready) ? unready.map(({ message }) => sentence(String(message))).join(" ") : why(result.error) };
@@ -146,6 +147,16 @@ function Terms({ setup, wanted, pools, organizations, unused, children, onIssued
             ]}
           />
           {wanted ? <p className="-mt-3 text-xs text-muted-foreground">A job that waits now asks for the network, so yes is chosen. With no, it waits for another worker.</p> : null}
+          <Choices
+            legend="Can other people get root on this machine?"
+            name="exposed"
+            chosen={exposed ? "yes" : "no"}
+            onChoose={(value) => setExposed(value === "yes")}
+            options={[
+              { value: "no", label: "No", hint: "Caches stay ready there between jobs, which is fastest." },
+              { value: "yes", label: "Yes", hint: "Nothing readable stays there between jobs. Jobs with caches start slower. Root still sees everything of a job while it runs." },
+            ]}
+          />
           <details open={options} onToggle={(event) => setOptions(event.currentTarget.open)}>
             <summary className="w-fit text-muted-foreground hover:text-foreground">Limits, priority and expiry</summary>
             <div className="mt-4 grid gap-x-4 gap-y-5 sm:grid-cols-2">

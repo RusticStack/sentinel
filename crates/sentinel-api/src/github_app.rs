@@ -229,6 +229,30 @@ pub(crate) fn route(
         ("POST", ["api", "v1", "tenants", slug, "github", "installation-url"]) => {
             installation_url(state, request, slug)
         }
+        (
+            "GET",
+            [
+                "api",
+                "v1",
+                "tenants",
+                slug,
+                "github",
+                "app",
+                "installation",
+            ],
+        ) => waiting(state, request, slug),
+        (
+            "POST",
+            [
+                "api",
+                "v1",
+                "tenants",
+                slug,
+                "github",
+                "app",
+                "installation",
+            ],
+        ) => connect(state, request, slug),
         ("GET", ["api", "v1", "tenants", slug, "runner-mode"]) => runner_mode(state, request, slug),
         ("POST", ["api", "v1", "tenants", slug, "runner-mode"]) => {
             set_runner_mode(state, request, slug)
@@ -856,14 +880,7 @@ fn mint_install(
 fn installation_url(state: &State, request: &mut Request, slug: &str) -> Route {
     let (who, session) = session_identity(state, request)?;
     let body = reason_body(request)?;
-    let tenant = state
-        .store
-        .read(|c| {
-            let tenant = authz::member_tenant_by_slug(c, who.principal, slug)?;
-            authz::require_tenant_admin(c, who.principal, tenant)?;
-            Ok(tenant)
-        })
-        .map_err(store_error)?;
+    let tenant = administered(state, &who, slug)?;
     let (url, expires) = mint_install(state, &who, session, tenant, body.reason)?;
     ok(json!({ "install_url": url, "expires_ms": expires.0 }))
 }
@@ -937,12 +954,25 @@ fn install(state: &State, request: &mut Request) -> Route {
         }
         installed
     };
+    bind(state, &who, facts.id, tenant, installed, now)
+}
+
+/// Binds an installation GitHub has just described, of an account that was proved to be the person's.
+fn bind(
+    state: &State,
+    who: &Identity,
+    app: GithubAppId,
+    tenant: TenantId,
+    installed: sentinel_github::app::Installation,
+    now: UnixMillis,
+) -> Route {
+    let installation = installed.id;
     let (principal, login) = (who.principal, installed.login.clone());
     let bound = state.store.writer().write(move |tx| {
         stored::bind(
             tx,
             principal,
-            facts.id,
+            app,
             tenant,
             &stored::Observed {
                 external_id: installed.id,
@@ -970,7 +1000,7 @@ fn install(state: &State, request: &mut Request) -> Route {
             // Said to the platform administrator, not to the person: it names what others have here.
             let (user, why) = (
                 who.user,
-                format!("installation {} is bound elsewhere", body.installation_id),
+                format!("installation {} is bound elsewhere", installation),
             );
             let _ = state
                 .store
@@ -985,6 +1015,75 @@ fn install(state: &State, request: &mut Request) -> Route {
         other => store_error(other),
     })?;
     ok(json!({ "tenant": slug, "account": login }))
+}
+
+/// The organization's own App with the installation on the account that owns it, if there is one on GitHub. Nothing
+/// that came back with a browser is needed for it: who registered the App here controls that account. A shared App
+/// gives no such answer, because its installations are other organizations' too.
+fn installed_by_owner(
+    state: &State,
+    request: &mut Request,
+    tenant: TenantId,
+    now: UnixMillis,
+) -> Result<Option<(GithubAppId, sentinel_github::app::Installation)>, ApiError> {
+    let facts = state
+        .store
+        .read(|c| stored::owned(c, Some(tenant)))
+        .map_err(store_error)?;
+    let Some(facts) = facts else {
+        return Ok(None);
+    };
+    let app = state.github_app.app(facts.id)?;
+    let _slot = crate::repositories::lookup(state, tenant)?;
+    let _away = request.away();
+    app.installed_on(facts.owner_id, now.0)
+        .map(|found| found.map(|installed| (facts.id, installed)))
+        .map_err(|_| upstream("GitHub did not say whether the App is installed; retry shortly"))
+}
+
+/// `GET /tenants/{slug}/github/app/installation`: the account the organization's own App is installed on, for somebody
+/// whose browser never came back from GitHub, or who had to wait for an owner there.
+fn waiting(state: &State, request: &mut Request, slug: &str) -> Route {
+    let who = identify(state, request, false)?;
+    crate::auth::require_scope(&who, Scopes::TENANT_ADMIN)?;
+    let tenant = administered(state, &who, slug)?;
+    let found = installed_by_owner(state, request, tenant, UnixMillis::now())?;
+    ok(json!({ "account": found.map(|(_, installed)| installed.login) }))
+}
+
+/// `POST /tenants/{slug}/github/app/installation`: binds the installation that `waiting` names.
+fn connect(state: &State, request: &mut Request, slug: &str) -> Route {
+    let (who, _) = session_identity(state, request)?;
+    let reason = reason_body(request)?.reason;
+    let tenant = administered(state, &who, slug)?;
+    let authority = who.authority();
+    state
+        .store
+        .writer()
+        .write(move |tx| {
+            authority.require_tenant_access_change(tx, tenant, false, reason.as_deref())
+        })
+        .map_err(reasoned)?;
+    let now = UnixMillis::now();
+    let (app, installed) = installed_by_owner(state, request, tenant, now)?.ok_or_else(|| {
+        err(
+            ErrorCode::Conflict,
+            "the App is not installed on the account that owns it",
+        )
+        .with_detail("reason", "not_installed")
+    })?;
+    bind(state, &who, app, tenant, installed, now)
+}
+
+fn administered(state: &State, who: &Identity, slug: &str) -> Result<TenantId, ApiError> {
+    state
+        .store
+        .read(|c| {
+            let tenant = authz::member_tenant_by_slug(c, who.principal, slug)?;
+            authz::require_tenant_admin(c, who.principal, tenant)?;
+            Ok(tenant)
+        })
+        .map_err(store_error)
 }
 
 /// The person binding must be the installation's account, or an owner of its organization,

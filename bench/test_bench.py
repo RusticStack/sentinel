@@ -75,6 +75,13 @@ class Records(unittest.TestCase):
             git("add", "new")
             git("commit", "-q", "--amend", "-m", "snapshot on abc")
             self.assertEqual(record.build(repo), {"commit": real, "dirty": True})
+            git("rm", "-qf", "new")
+            os.makedirs(os.path.join(repo, "bench", "records"))
+            with open(os.path.join(repo, "bench", "records", "rest.jsonl"), "w") as f:
+                f.write("{}")
+            git("add", "bench")
+            git("commit", "-q", "--amend", "-m", "snapshot on abc")
+            self.assertEqual(record.build(repo), {"commit": real, "dirty": False})
 
     def test_percentiles_are_measured_values(self):
         self.assertEqual([record.rank([4, 1, 3, 2], p) for p in (0.5, 0.95, 1)], [2, 4, 4])

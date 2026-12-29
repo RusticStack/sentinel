@@ -10,8 +10,8 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicU64, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -135,30 +135,45 @@ struct Open {
     dirty: bool,
 }
 
+#[derive(Default)]
 struct Compressor {
-    queue: Mutex<VecDeque<PathBuf>>,
+    queue: Mutex<Segments>,
     wake: Condvar,
-    stop: AtomicBool,
+}
+
+#[derive(Default)]
+struct Segments {
+    waiting: VecDeque<PathBuf>,
+    /// Under the queue's lock: a flag beside it could be set after the thread looked and before it sleeps, and nobody
+    /// would wake it again.
+    closed: bool,
 }
 
 impl Compressor {
+    fn queue(&self) -> MutexGuard<'_, Segments> {
+        self.queue.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn enqueue(&self, path: PathBuf) {
-        self.queue
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push_back(path);
+        self.queue().waiting.push_back(path);
+        self.wake.notify_one();
+    }
+
+    /// Lets [`Compressor::run`] return once nothing waits.
+    fn close(&self) {
+        self.queue().closed = true;
         self.wake.notify_one();
     }
 
     fn run(&self) {
         loop {
             let path = {
-                let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+                let mut queue = self.queue();
                 loop {
-                    if let Some(path) = queue.pop_front() {
+                    if let Some(path) = queue.waiting.pop_front() {
                         break path;
                     }
-                    if self.stop.load(Ordering::Acquire) {
+                    if queue.closed {
                         return;
                     }
                     queue = self.wake.wait(queue).unwrap_or_else(|p| p.into_inner());
@@ -219,11 +234,7 @@ impl LogStore {
                 sync_dir(parent)?;
             }
         }
-        let compressor = Arc::new(Compressor {
-            queue: Mutex::new(VecDeque::new()),
-            wake: Condvar::new(),
-            stop: AtomicBool::new(false),
-        });
+        let compressor = Arc::new(Compressor::default());
         let worker = {
             let compressor = Arc::clone(&compressor);
             sentinel_core::vital::spawn("sentinel-logzip", move || compressor.run())?
@@ -1439,8 +1450,7 @@ fn search_dir(dir: &Path, scanner: &mut Scanner<'_>) -> Result<Search> {
 
 impl Drop for LogStore {
     fn drop(&mut self) {
-        self.compressor.stop.store(true, Ordering::Release);
-        self.compressor.wake.notify_one();
+        self.compressor.close();
         if let Some(worker) = self.worker.lock().unwrap_or_else(|p| p.into_inner()).take() {
             let _ = worker.join();
         }
@@ -2670,6 +2680,31 @@ mod windows_tests {
         }
         drop(pending);
         assert!(!plain.exists());
+    }
+}
+
+#[cfg(test)]
+mod compressor_tests {
+    use super::*;
+
+    #[test]
+    fn a_compressor_ends_at_whatever_moment_it_is_closed() {
+        for round in 0..20_000 {
+            let compressor = Arc::new(Compressor::default());
+            let thread = std::thread::spawn({
+                let compressor = Arc::clone(&compressor);
+                move || compressor.run()
+            });
+            for _ in 0..round % 1000 {
+                std::hint::spin_loop();
+            }
+            compressor.close();
+            let patience = Instant::now() + Duration::from_secs(20);
+            while !thread.is_finished() {
+                assert!(Instant::now() < patience, "asleep in round {round}");
+                std::thread::yield_now();
+            }
+        }
     }
 }
 

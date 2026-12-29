@@ -825,6 +825,9 @@ fn digest_of(
         if s.may_fail {
             d.str("may_fail");
         }
+        if s.docker {
+            d.str("docker");
+        }
         // Only when stated, so the digests of pipelines written before these fields stay the same.
         if s.history != crate::schema::History::Shallow || !s.checkouts.is_empty() {
             d.str("checkout");
@@ -835,6 +838,21 @@ fn digest_of(
                 d.str(&c.path);
                 d.str(&c.ref_name);
                 d.u64(c.history.depth().map_or(u64::MAX, u64::from));
+            }
+        }
+        if !s.services.is_empty() {
+            d.str("services");
+            d.u64(s.services.len() as u64);
+            for service in &s.services {
+                d.str(&service.name);
+                d.str(&service.image);
+                d.u64(service.env.len() as u64);
+                for (k, v) in &service.env {
+                    d.str(k);
+                    d.str(v);
+                }
+                d.opt_str(service.ready.as_deref());
+                d.u64(service.timeout_secs);
             }
         }
         if let Some(submodules) = &s.submodules {
@@ -872,7 +890,7 @@ fn digest_of(
             for h in &s.handoff {
                 d.str(&h.from);
                 d.str(&h.artifact);
-                d.str(&h.into);
+                d.opt_str(h.into.as_deref());
             }
         }
         if let Some(f) = &s.finalize {

@@ -1,0 +1,363 @@
+//! Upgrades of a database that holds something: nothing it held may change or go missing.
+
+use std::{collections::BTreeMap, path::PathBuf};
+
+use rusqlite::Connection;
+use sentinel_auth::{sealed::Key, secret::Secret};
+use sentinel_core::{
+    PoolId, RepoId, RunId, TenantId, UnixMillis, UserId, WorkerId,
+    auth::{Namespace, Permissions, Principal},
+};
+use sentinel_pipeline::{PinnedSource, RunSpec, compile_str};
+use sentinel_protocol::{
+    negotiate::{Arch, Capabilities, Negotiated, ProtocolVersion},
+    source::{Binding, Credential},
+};
+
+use super::open_with;
+use crate::{
+    Durability, Error, Store,
+    auth::{self, NamespaceKind, provisioning},
+    dispatch::{self, Capacity},
+    intake::{self, NewDelivery},
+    registration::Authority,
+    runs, schema,
+    sources::{self, Update},
+    tenancy,
+    workers::{self, Presentation},
+};
+
+const NOW: UnixMillis = UnixMillis(1_800_000_000_000);
+const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+const PIPELINE: &str = "schema: 1
+on: [push]
+jobs:
+  build: {image: 'alpine:3', steps: [{id: s, run: 'true'}]}
+  test: {image: 'alpine:3', needs: [build], steps: [{id: s, run: 'true'}]}
+";
+
+/// What an installation holds soon after its first push: an account, a repository with a sealed credential, a delivery,
+/// a run with one job on a worker and one that waits for it.
+fn fill(store: &Store, dir: &std::path::Path) {
+    let key = dir.join("key");
+    Key::create(&key).unwrap();
+    let key = Key::load(&key).unwrap();
+    let (root, tenant, repo) = (UserId::new(), TenantId::new(), RepoId::new());
+    let (pool, worker) = (PoolId::new(), WorkerId::new());
+    let spec = RunSpec::new(
+        PinnedSource::new(
+            "https://git.example:8443/team/app.git",
+            SHA,
+            Some("refs/heads/main"),
+        )
+        .unwrap(),
+        compile_str(PIPELINE).unwrap(),
+    )
+    .unwrap();
+    store
+        .writer()
+        .write(move |tx| {
+            let owner = Principal::new(root, Permissions::ALL, None, None);
+            provisioning::insert_human(tx, root, "owner", true, NOW)?;
+            let slug = Namespace::parse("team").unwrap();
+            auth::create_namespace(tx, owner, tenant, slug, NamespaceKind::Personal(root), NOW)?;
+            auth::create_repo(tx, owner, tenant, repo, "app", NOW)?;
+            let binding = Binding {
+                remote: "https://git.example:8443/team/app.git".into(),
+                allowed_refs: vec!["refs/heads/*".into()],
+                pipeline_path: ".sentinel.yml".into(),
+                trust: String::new(),
+            };
+            let credential = Credential::Https {
+                username: "deploy".into(),
+                secret: "deploy-token".into(),
+            };
+            let update = Update {
+                repo,
+                expected: 0,
+                binding: &binding,
+                credential: &credential,
+                forge: None,
+            };
+            let origins = ["https://git.example:8443".into()];
+            sources::bind(
+                tx,
+                Authority::HostLocal,
+                Some(root),
+                update,
+                &origins,
+                &key,
+                NOW,
+            )?;
+            let delivery = NewDelivery {
+                authentication: intake::Authentication::HookToken,
+                provider: "generic",
+                external_id: "1",
+                event: "ref_update",
+                ref_name: "refs/heads/main",
+                old_sha: "0000000000000000000000000000000000000000",
+                new_sha: SHA,
+            };
+            intake::accept(tx, repo, &delivery, None, NOW)?;
+            for job in runs::create_run(tx, tenant, repo, RunId::new(), &spec, NOW)? {
+                let digest = format!("sha256:{}", "a".repeat(64));
+                runs::resolve_image(tx, tenant, job, &digest, "linux/amd64")?;
+            }
+            let local = auth::Authority::HostLocal;
+            let kind = tenancy::PoolKind::Dedicated(tenant);
+            tenancy::create_pool(tx, local, pool, "own", kind, NOW)?;
+            let issued = workers::issue_enrollment(tx, local, pool, 60_000, NOW)?;
+            let mut token = String::new();
+            issued.secret.expose(&mut token);
+            let presentation = Presentation {
+                worker,
+                fingerprint: Secret::generate().digest(),
+                name: "worker",
+                negotiated: Negotiated {
+                    protocol: ProtocolVersion(1),
+                    capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
+                    arch: Arch::X86_64,
+                },
+            };
+            workers::enroll(tx, &Secret::parse(&token).unwrap(), presentation, NOW)?;
+            let capacity = Capacity {
+                cpu_millis: 1 << 20,
+                memory_bytes: 1 << 40,
+                disk_bytes: 1 << 40,
+            };
+            dispatch::report_capacity(tx, worker, capacity)?;
+            dispatch::place(tx, worker, pool, dispatch::DEFAULT_LEASE_MS, NOW)?.unwrap();
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Each table with its columns.
+type Shape = BTreeMap<String, Vec<String>>;
+
+fn shape(conn: &Connection) -> Shape {
+    let mut stmt = conn
+        .prepare(
+            r"SELECT t.name, c.name FROM sqlite_schema t, pragma_table_info(t.name) c
+             WHERE t.type = 'table' AND t.name NOT LIKE 'sqlite\_%' ESCAPE '\' ORDER BY t.name, c.cid",
+        )
+        .unwrap();
+    let mut shape = Shape::new();
+    let mut rows = stmt.query([]).unwrap();
+    while let Some(row) = rows.next().unwrap() {
+        let columns = shape.entry(row.get(0).unwrap()).or_default();
+        columns.push(row.get(1).unwrap());
+    }
+    shape
+}
+
+/// Every row as the statement that writes it.
+fn rows(conn: &Connection, shape: &Shape) -> Vec<String> {
+    let mut all = Vec::new();
+    for (table, columns) in shape {
+        let quoted: Vec<String> = columns.iter().map(|c| format!("quote({c})")).collect();
+        let sql = format!(
+            "SELECT 'INSERT INTO {table}({}) VALUES(' || {} || ');' FROM {table} ORDER BY 1",
+            columns.join(","),
+            quoted.join(" || ',' || ")
+        );
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let found = stmt.query_map([], |r| r.get(0)).unwrap();
+        all.extend(found.map(|row| row.unwrap()));
+    }
+    all
+}
+
+fn assert_sound(conn: &Connection) {
+    let integrity: String = conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
+    let orphans: i64 = conn
+        .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(orphans, 0);
+}
+
+fn path(dir: &tempfile::TempDir) -> PathBuf {
+    dir.path().join(crate::METADATA_FILE)
+}
+
+/// Adds a column, and changes a table others refer to the way SQLite has for what `ALTER TABLE` cannot do.
+const REBUILDS: &str = "
+ALTER TABLE jobs ADD COLUMN later TEXT;
+PRAGMA legacy_alter_table = ON;
+CREATE TABLE tenants_new AS SELECT * FROM tenants;
+CREATE TABLE marks(tenant_id BLOB NOT NULL REFERENCES tenants(id) ON DELETE CASCADE) STRICT;
+INSERT INTO marks SELECT id FROM tenants;
+DROP TABLE tenants;
+";
+
+/// `REBUILDS` with the definition of `tenants`, its indexes and its triggers taken from the schema.
+fn rebuilding(conn: &Connection) -> String {
+    let mut stmt = conn
+        .prepare("SELECT sql FROM sqlite_schema WHERE tbl_name = 'tenants' AND sql IS NOT NULL ORDER BY type != 'table'")
+        .unwrap();
+    let definitions: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|sql| sql.unwrap())
+        .collect();
+    format!(
+        "{REBUILDS}{};INSERT INTO tenants SELECT * FROM tenants_new;{};DROP TABLE tenants_new;PRAGMA legacy_alter_table = OFF;",
+        definitions[0],
+        definitions[1..].join(";")
+    )
+}
+
+#[test]
+fn an_upgrade_keeps_every_row_even_of_a_table_it_rebuilds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = path(&dir);
+    let (store, _) = open_with(&path, Durability::Normal, schema::MIGRATIONS).unwrap();
+    fill(&store, dir.path());
+    drop(store);
+    let conn = Connection::open(&path).unwrap();
+    let shape = shape(&conn);
+    let before = rows(&conn, &shape);
+    for table in [
+        "users",
+        "tenants",
+        "source_bindings",
+        "webhook_deliveries",
+        "run_specs",
+        "jobs",
+        "attempts",
+    ] {
+        let filled = before
+            .iter()
+            .any(|row| row.starts_with(&format!("INSERT INTO {table}(")));
+        assert!(filled, "{table} is empty");
+    }
+    let rebuilds = rebuilding(&conn);
+    drop(conn);
+
+    let mut migrations = schema::MIGRATIONS.to_vec();
+    migrations.push(&rebuilds);
+    let (store, copy) = open_with(&path, Durability::Normal, &migrations).unwrap();
+    let enforced = store
+        .writer()
+        .write(|tx| Ok(tx.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, bool>(0))?))
+        .unwrap();
+    assert!(enforced);
+    drop(store);
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(rows(&conn, &shape), before);
+    let marks: i64 = conn
+        .query_row("SELECT count(*) FROM marks", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(marks, 1);
+    assert_sound(&conn);
+    assert_eq!(
+        rows(&Connection::open(copy.unwrap()).unwrap(), &shape),
+        before
+    );
+}
+
+#[test]
+fn a_migration_that_leaves_a_row_without_what_it_refers_to_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = path(&dir);
+    let (store, _) = open_with(&path, Durability::Normal, schema::MIGRATIONS).unwrap();
+    fill(&store, dir.path());
+    drop(store);
+    let conn = Connection::open(&path).unwrap();
+    let shape = shape(&conn);
+    let before = rows(&conn, &shape);
+    drop(conn);
+    let mut migrations = schema::MIGRATIONS.to_vec();
+    migrations.push("DELETE FROM run_specs; DROP TRIGGER IF EXISTS none; DELETE FROM users;");
+    assert!(matches!(
+        open_with(&path, Durability::Normal, &migrations),
+        Err(Error::MigrationFailed { .. })
+    ));
+    assert_eq!(rows(&Connection::open(&path).unwrap(), &shape), before);
+}
+
+/// The rows of a filled database of schema `version`. Only the release that had it can fill one.
+fn saved(version: usize) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/filled/{version:03}.sql"))
+}
+
+#[test]
+fn every_frozen_schema_upgrades_with_rows_in_it() {
+    for version in 1..=schema::tests::FROZEN.len() {
+        let saved = std::fs::read_to_string(saved(version)).unwrap_or_else(|_| {
+            panic!(
+                "schema {version} is frozen without a filled database: run write_a_filled_database"
+            )
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = path(&dir);
+        drop(open_with(&path, Durability::Normal, &schema::MIGRATIONS[..version]).unwrap());
+        load(&Connection::open(&path).unwrap(), &saved);
+        drop(open_with(&path, Durability::Normal, schema::MIGRATIONS).unwrap());
+        assert_sound(&Connection::open(&path).unwrap());
+    }
+}
+
+/// Puts saved rows in the place of those the migrations wrote. They were accepted once: no trigger looks at them again.
+fn load(conn: &Connection, saved: &str) {
+    crate::register_functions(conn).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger'")
+        .unwrap();
+    let triggers: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    drop(stmt);
+    let mut sql = String::from("PRAGMA foreign_keys = OFF; BEGIN;");
+    for (name, _) in &triggers {
+        sql += &format!("DROP TRIGGER {name};");
+    }
+    for table in shape(conn).keys() {
+        sql += &format!("DELETE FROM {table};");
+    }
+    sql += saved;
+    for (_, create) in &triggers {
+        sql += &format!("{create};");
+    }
+    conn.execute_batch(&(sql + "COMMIT;")).unwrap();
+}
+
+#[test]
+fn a_saved_database_is_the_one_that_was_filled() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = open_with(&path(&dir), Durability::Normal, schema::MIGRATIONS).unwrap();
+    fill(&store, dir.path());
+    drop(store);
+    let conn = Connection::open(path(&dir)).unwrap();
+    let shape = shape(&conn);
+    let filled = rows(&conn, &shape);
+    let other = tempfile::tempdir().unwrap();
+    drop(open_with(&path(&other), Durability::Normal, schema::MIGRATIONS).unwrap());
+    let conn = Connection::open(path(&other)).unwrap();
+    load(&conn, &filled.join("\n"));
+    assert_eq!(rows(&conn, &shape), filled);
+    drop(conn);
+    // Nothing of the schema was lost on the way, or it would be refused.
+    drop(super::open_upgrading(&path(&other), Durability::Normal).unwrap());
+}
+
+#[test]
+#[ignore = "writes tests/filled for the newest schema: run it once when that schema is frozen"]
+fn write_a_filled_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = open_with(&path(&dir), Durability::Normal, schema::MIGRATIONS).unwrap();
+    fill(&store, dir.path());
+    drop(store);
+    let conn = Connection::open(path(&dir)).unwrap();
+    let saved = saved(schema::MIGRATIONS.len());
+    assert!(!saved.exists(), "{} stays as it is", saved.display());
+    std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    std::fs::write(&saved, rows(&conn, &shape(&conn)).join("\n") + "\n").unwrap();
+}

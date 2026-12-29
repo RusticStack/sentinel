@@ -178,6 +178,7 @@
 }
 
 @theme {
+  --breakpoint-3xl: 120rem;
   --text-*: initial;
   --text-2xs: 0.75rem;
   --text-2xs--line-height: 1rem;
@@ -341,8 +342,15 @@
  * The frame. The page scrolls as a document, so that finding in it, going back to a place and phones work as anywhere,
  * under a fixed hole with round corners that paints everything around itself.
  */
+/*
+ * The page always begins at the sidebar. On a screen wider than this it ends before the window does, because the end of
+ * a row would be too far from its beginning. Only a log takes all there is, with `data-wide` on the page.
+ */
 .shell {
   --sidebar-width: 0px;
+  --page-most: 150rem;
+  --page-left: var(--sidebar-width);
+  --page-right: 0.5rem;
 }
 .shell-frame {
   display: none;
@@ -350,10 +358,15 @@
 @media (width >= 48rem) {
   .shell {
     --sidebar-width: 3rem;
+    /* A percentage is of the window for what is fixed and for the page alike, without a scroll bar. */
+    --page-right: max(0.5rem, 100% - var(--sidebar-width) - var(--page-most));
+  }
+  .shell:has([data-wide]) {
+    --page-right: 0.5rem;
   }
   .shell-frame {
     position: fixed;
-    inset: 0.5rem 0.5rem 0.5rem var(--sidebar-width);
+    inset: 0.5rem var(--page-right) 0.5rem var(--page-left);
     z-index: 30;
     display: block;
     border-radius: var(--radius-lg);

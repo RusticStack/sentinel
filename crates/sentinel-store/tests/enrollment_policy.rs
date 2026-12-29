@@ -85,6 +85,7 @@ fn terms(f: &Fixture, policy: HostPolicy) -> EnrollmentTerms {
         pool: f.pool,
         lifetime_ms: 60_000,
         policy,
+        exposed: false,
     }
 }
 
