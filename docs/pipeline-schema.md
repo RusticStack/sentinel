@@ -416,10 +416,10 @@ artifacts:
 package:
   needs: [build]
   handoff:
-    - {from: build, artifact: release, into: built}
+    - {from: build, artifact: release}
 ```
 
-The files are there before the first step runs. Each keeps its whole path in the workspace it came from, below `into`: `dist/app.js` of the artifact above is `built/dist/app.js` here, and with `into: dist` it would be `dist/dist/app.js`. `into` is a directory in the workspace and cannot be `.`. If the artifact is missing, expired or damaged, the job fails without running. Each may have at most 1 GiB.
+Before the first step runs, the files are back where they were in the job that made them: `dist/app.js` is `dist/app.js` again, in place of a file of that name in the checkout. With `into: built` the whole path goes below that directory, `built/dist/app.js`, which keeps two artifacts apart. Nothing is written in a `.git` directory: an `into` that names one is an error in the file, and an artifact that holds one fails the job. If the artifact is missing, expired or damaged, the job fails without running. Each may have at most 1 GiB.
 
 ## Declared outputs
 

@@ -214,8 +214,8 @@ impl Drop for StepSecrets {
 }
 
 /// Takes the artifacts this job declared from the jobs it needs, before any step runs: the bytes are the
-/// producer's own publication, verified against the digests it recorded, and written under the directory the job
-/// named. A handoff that cannot be taken fails preparation — the artifact is an input the job declared, not an
+/// producer's own publication, verified against the digests it recorded, and written to their paths in the
+/// workspace, or in the directory the job named. A handoff that cannot be taken fails preparation — the artifact is an input the job declared, not an
 /// optional result — and a cancelled attempt stops between them.
 fn take_handoffs(job: &Job, report: &dyn Report, workspace: &Path, cancel: &Cancel) -> Result<()> {
     let compiled = &job.spec.pipeline.jobs[job.job_index].spec;
@@ -227,7 +227,10 @@ fn take_handoffs(job: &Job, report: &dyn Report, workspace: &Path, cancel: &Canc
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Preparation("canceled".into()));
         }
-        let into = crate::handoff::create(workspace, &declaration.into)?;
+        let into = match &declaration.into {
+            Some(into) => crate::handoff::create(workspace, into)?,
+            None => workspace.to_owned(),
+        };
         let mut sink = crate::handoff::Writer::new(into);
         let deadline = Instant::now() + budget;
         report
@@ -243,7 +246,7 @@ fn take_handoffs(job: &Job, report: &dyn Report, workspace: &Path, cancel: &Canc
                     "handoff `{}/{}`: {}",
                     declaration.from,
                     declaration.artifact,
-                    e.reason()
+                    sink.refused().unwrap_or(e.reason())
                 ))
             })?;
     }

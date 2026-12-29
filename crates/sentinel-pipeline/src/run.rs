@@ -523,7 +523,10 @@ jobs:
         assert_eq!(a.steps[0].secret_files.len(), 1);
         assert_eq!(a.artifacts[0].when, ArtifactWhen::Step(0));
         assert_eq!(a.artifacts[1].class.as_deref(), Some("debug"));
-        assert_eq!(decoded.pipeline.jobs[1].spec.handoff[0].into, "incoming");
+        assert_eq!(
+            decoded.pipeline.jobs[1].spec.handoff[0].into.as_deref(),
+            Some("incoming")
+        );
 
         let finalizer = decoded.finalize_command(1).unwrap();
         assert_eq!(finalizer.argv[0], "/bin/sh");
@@ -564,6 +567,23 @@ jobs:
         assert_eq!(finalizer.env.len(), 2);
         assert_eq!(names(&finalizer.values), ["A=${{ event.head_ref }}"]);
         assert_eq!(RunSpec::decode(&spec.encode().unwrap()).unwrap(), spec);
+    }
+
+    #[test]
+    fn a_handoff_goes_back_to_where_it_was_unless_a_directory_is_named() {
+        let with = |into: &str| {
+            compile_str(&format!(
+                "schema: 1\non: [push]\njobs:\n  a:\n    image: busybox\n    steps: [{{id: s, run: x}}]\n    artifacts: [{{name: dist, paths: [dist]}}]\n  b:\n    image: busybox\n    needs: [a]\n    steps: [{{id: s, run: x}}]\n    handoff: [{{from: a, artifact: dist{into}}}]\n"
+            ))
+            .unwrap()
+        };
+        let (omitted, dot, named) = (with(""), with(", into: ."), with(", into: in"));
+        assert_eq!(omitted.jobs[1].spec.handoff[0].into, None);
+        assert_eq!(omitted.jobs[1].spec, dot.jobs[1].spec);
+        assert_eq!(named.jobs[1].spec.handoff[0].into.as_deref(), Some("in"));
+        let explained = |pipeline| crate::explain::Explanation::of(&pipeline).render_text();
+        assert!(explained(omitted).contains("  handoff a/dist\n"));
+        assert!(explained(named).contains("  handoff a/dist into in\n"));
     }
 
     #[test]

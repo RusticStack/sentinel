@@ -875,7 +875,7 @@ fn digest_of(
             for h in &s.handoff {
                 d.str(&h.from);
                 d.str(&h.artifact);
-                d.str(&h.into);
+                d.opt_str(h.into.as_deref());
             }
         }
         if let Some(f) = &s.finalize {
