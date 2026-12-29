@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use sentinel_auth::{secret::Secret, token};
 use sentinel_core::{
     RepoId, TenantId, TokenId, UnixMillis, UserId,
@@ -116,14 +118,14 @@ fn a_host_local_credential_authenticates_through_the_ordinary_authorization_laye
     store
         .read(|conn| auth::require_repo(conn, principal, i.repo, P::RUN))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         store.read(|conn| auth::require_repo(conn, principal, i.other_repo, P::READ)),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         store.read(|conn| auth::require_repo(conn, principal, i.repo, P::WRITE_SECRETS)),
         Err(Error::NotFound)
-    ));
+    );
     store
         .writer()
         .write(move |tx| auth::set_membership(tx, admin(i), i.tenant, i.root, Role::TenantAdmin))
@@ -132,10 +134,10 @@ fn a_host_local_credential_authenticates_through_the_ordinary_authorization_laye
         .writer()
         .write(move |tx| auth::remove_membership(tx, admin(i), i.tenant, i.dev, NOW))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         store.read(|conn| auth::require_repo(conn, principal, i.repo, P::READ)),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 #[test]
@@ -172,10 +174,10 @@ fn credentials_expire_and_expiry_is_bounded_at_issuance() {
     let granted = tokens::provision(&store, grant, NOW).unwrap();
     assert_eq!(granted.expires.0, 6_000);
     assert!(authenticate(&store, &granted.secret, at(5_999)).is_ok());
-    assert!(matches!(
+    assert_matches!(
         authenticate(&store, &granted.secret, at(6_000)),
         Err(Error::NotFound)
-    ));
+    );
 
     for lifetime in [0, -1, tokens::MAX_LIFETIME_MS + 1] {
         let refused = tokens::provision(
@@ -275,10 +277,10 @@ fn platform_scope_needs_a_super_admin_and_is_dropped_when_the_role_goes() {
     let principal = authenticate(&store, &granted.secret, at(2_200)).unwrap();
     assert!(!principal.permissions.contains(P::PLATFORM_ADMIN));
     assert!(principal.permissions.contains(P::READ));
-    assert!(matches!(
+    assert_matches!(
         store.read(|conn| auth::require_platform_admin(conn, principal)),
         Err(Error::Forbidden)
-    ));
+    );
 }
 
 #[test]
@@ -320,7 +322,7 @@ fn delegation_can_only_narrow_and_only_where_authority_already_exists() {
         let refused = store
             .writer()
             .write(move |tx| tokens::issue(tx, dev, grant, NOW).map(|_| ()));
-        assert!(matches!(refused, Err(Error::Forbidden)), "{:?}", grant.name);
+        assert_matches!(refused, Err(Error::Forbidden), "{:?}", grant.name);
     }
 }
 
@@ -374,7 +376,7 @@ fn a_tenant_admin_may_issue_for_its_own_service_principal_only() {
         )
         .map(|_| ())
     });
-    assert!(matches!(refused, Err(Error::Forbidden)));
+    assert_matches!(refused, Err(Error::Forbidden));
 }
 
 #[test]
@@ -389,26 +391,26 @@ fn revocation_is_immediate_final_and_reaches_the_whole_account() {
         .writer()
         .write(move |tx| tokens::revoke(tx, Authority::credential(owner), id, at(2_000)))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         authenticate(&store, &first.secret, at(2_100)),
         Err(Error::NotFound)
-    ));
+    );
     assert!(authenticate(&store, &second.secret, at(2_100)).is_ok());
 
     let revive = store.writer().write(move |tx| {
         tx.execute("UPDATE api_tokens SET revoked_ms = NULL", [])?;
         Ok(())
     });
-    assert!(matches!(revive, Err(Error::Sqlite(_))));
+    assert_matches!(revive, Err(Error::Sqlite(_)));
 
     store
         .writer()
         .write(move |tx| local_auth::set_active(tx, stepped(i), i.dev, false, at(2_200)))
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         authenticate(&store, &second.secret, at(2_300)),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 #[test]
@@ -421,11 +423,11 @@ fn another_account_cannot_revoke_list_or_learn_of_a_credential() {
     let refused = store
         .writer()
         .write(move |tx| tokens::revoke(tx, Authority::credential(outsider), id, at(2_000)));
-    assert!(matches!(refused, Err(Error::NotFound)));
-    assert!(matches!(
+    assert_matches!(refused, Err(Error::NotFound));
+    assert_matches!(
         store.read(|conn| tokens::list(conn, Authority::credential(outsider), i.dev, 10)),
         Err(Error::NotFound)
-    ));
+    );
     let refused = store.writer().write(move |tx| {
         tokens::revoke(
             tx,
@@ -434,7 +436,7 @@ fn another_account_cannot_revoke_list_or_learn_of_a_credential() {
             at(2_000),
         )
     });
-    assert!(matches!(refused, Err(Error::NotFound)));
+    assert_matches!(refused, Err(Error::NotFound));
     assert!(authenticate(&store, &granted.secret, at(2_100)).is_ok());
 }
 
@@ -490,10 +492,10 @@ fn issuance_and_revocation_are_audited_and_expired_records_are_purged() {
     let (_dir, store, i) = fixture();
     let granted = tokens::provision(&store, Grant::new(i.dev, "agent", P::READ), NOW).unwrap();
     tokens::revoke_host_local(&store, granted.id, at(2_000)).unwrap();
-    assert!(matches!(
+    assert_matches!(
         authenticate(&store, &granted.secret, at(2_100)),
         Err(Error::NotFound)
-    ));
+    );
 
     let records = store
         .read(|conn| local_auth::recent_audit(conn, 10))
@@ -550,10 +552,7 @@ fn a_credential_cannot_be_widened_or_moved_after_issuance() {
             tx.execute(raw, [])?;
             Ok(())
         });
-        assert!(
-            matches!(refused, Err(Error::Sqlite(_))),
-            "{raw} was allowed"
-        );
+        assert_matches!(refused, Err(Error::Sqlite(_)), "{raw} was allowed");
     }
     let principal = authenticate(&store, &granted.secret, at(2_000)).unwrap();
     assert_eq!(principal.permissions, P::READ);

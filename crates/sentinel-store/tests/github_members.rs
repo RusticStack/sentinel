@@ -1,3 +1,5 @@
+use std::assert_matches;
+
 use rusqlite::{Connection, params};
 use sentinel_auth::sealed::Key;
 use sentinel_core::{
@@ -332,12 +334,12 @@ fn only_a_verified_organization_installation_can_make_a_tenant_github_backed() {
     let f = fixture();
     let tenant = f.tenant;
     let (personal, _) = organization(&f.store, f.admin, "solo", 43, 74, true);
-    assert!(matches!(
+    assert_matches!(
         f.store
             .writer()
             .write(move |tx| github_members::set_backing_trusted(tx, personal, true, at(2))),
         Err(Error::Conflict)
-    ));
+    );
     let bare = TenantId::new();
     let admin = f.admin;
     f.store
@@ -353,12 +355,12 @@ fn only_a_verified_organization_installation_can_make_a_tenant_github_backed() {
             )
         })
         .unwrap();
-    assert!(matches!(
+    assert_matches!(
         f.store
             .writer()
             .write(move |tx| github_members::set_backing_trusted(tx, bare, true, at(2))),
         Err(Error::Conflict)
-    ));
+    );
     f.back();
     let epoch = f.epoch();
     f.back();
@@ -1115,10 +1117,7 @@ fn people_cannot_be_added_invited_granted_or_removed_by_hand_in_a_backed_tenant(
         at(20),
     )
     .unwrap();
-    assert!(matches!(
-        refused,
-        Admission::Refused(Refusal::InvitationUnusable)
-    ));
+    assert_matches!(refused, Admission::Refused(Refusal::InvitationUnusable));
     assert!(matches!(
         f.store.writer().write(move |tx| registration::invite(
             tx,
@@ -1147,16 +1146,16 @@ fn people_cannot_be_added_invited_granted_or_removed_by_hand_in_a_backed_tenant(
         ))
     });
     let (add, promote, remove) = attempts.unwrap();
-    assert!(matches!(add, Err(Error::Forbidden)));
-    assert!(matches!(promote, Err(Error::Forbidden)));
-    assert!(matches!(remove, Err(Error::Forbidden)));
+    assert_matches!(add, Err(Error::Forbidden));
+    assert_matches!(promote, Err(Error::Forbidden));
+    assert_matches!(remove, Err(Error::Forbidden));
     let (app, kept_id) = (f.app, kept);
     let grant = f
         .store
         .writer()
         .write(move |tx| Ok(auth::set_repo_grant(tx, admin, app, kept_id, P::READ)))
         .unwrap();
-    assert!(matches!(grant, Err(Error::Forbidden)));
+    assert_matches!(grant, Err(Error::Forbidden));
     assert_eq!(f.membership(outsider), None);
     assert_eq!(f.membership(kept), None);
     assert!(f.grants(kept).is_empty());
@@ -1254,7 +1253,7 @@ fn a_signed_removal_revokes_at_once_and_a_replay_is_a_recorded_no_op() {
             at(71),
         )
     });
-    assert!(matches!(tampered, Err(Error::Conflict)));
+    assert_matches!(tampered, Err(Error::Conflict));
 }
 
 #[test]

@@ -1,5 +1,7 @@
 //! Carry-based paging finds each match exactly once across every boundary.
 
+use std::assert_matches;
+
 use sentinel_core::{AttemptId, JobId, RunId};
 use sentinel_protocol::logs::{FRAME_HEADER_BYTES, Frame, Stream};
 use sentinel_store::logs::{
@@ -247,11 +249,9 @@ fn the_scan_budget_is_a_hard_bound_and_a_carry_is_checked() {
         (b"absent", 1, format!("{carry}00")),
     ];
     for (needle, after, text) in refused {
-        assert!(
-            matches!(
-                log.search(needle, after, 1, Some(&text)),
-                Err(sentinel_store::Error::InvalidInput(_))
-            ),
+        assert_matches!(
+            log.search(needle, after, 1, Some(&text)),
+            Err(sentinel_store::Error::InvalidInput(_)),
             "{after} {text}"
         );
     }

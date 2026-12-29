@@ -1,5 +1,7 @@
 //! A platform administrator has no ambient data access: granting it needs fresh step-up and an audited reason.
 
+use std::assert_matches;
+
 use sentinel_core::{
     RepoId, TenantId, UnixMillis, UserId,
     auth::{Namespace, Permissions as P, Principal, Role},
@@ -137,7 +139,7 @@ fn a_tenant_administrator_changes_membership_without_a_proof_or_a_reason() {
     )
     .unwrap();
     grant(&store, i, unstepped(i.admin, false), i.dev, None).unwrap();
-    assert!(matches!(
+    assert_matches!(
         set_member(
             &store,
             i,
@@ -147,7 +149,7 @@ fn a_tenant_administrator_changes_membership_without_a_proof_or_a_reason() {
             None
         ),
         Err(Error::Forbidden)
-    ));
+    );
 }
 
 #[test]
@@ -155,10 +157,10 @@ fn making_an_administrator_needs_a_proof_from_everyone() {
     let (_dir, store, i) = fixture();
     let promote =
         |authority: Authority| set_member(&store, i, authority, i.dev, Role::TenantAdmin, None);
-    assert!(matches!(
+    assert_matches!(
         promote(unstepped(i.admin, false)),
         Err(Error::StepUpRequired)
-    ));
+    );
     promote(stepped(i.admin, false)).unwrap();
 }
 
@@ -170,14 +172,14 @@ fn a_platform_administrator_removes_a_member_only_with_proof_and_reason_on_recor
             auth::remove_membership_as(tx, authority, i.tenant, i.dev, reason, NOW)
         })
     };
-    assert!(matches!(
+    assert_matches!(
         remove(unstepped(i.root, true), Some("incident 7")),
         Err(Error::StepUpRequired)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         remove(stepped(i.root, true), None),
         Err(Error::InvalidInput("reason"))
-    ));
+    );
     remove(stepped(i.root, true), Some("incident 7")).unwrap();
     let audit = store.read(|c| local_auth::recent_audit(c, 3)).unwrap();
     assert_eq!(audit[0].event, Event::MembershipRemoved);
@@ -193,7 +195,7 @@ fn a_platform_administrator_removes_a_member_only_with_proof_and_reason_on_recor
 fn a_platform_administrator_cannot_grant_themselves_access_without_proof_and_reason() {
     let (_dir, store, i) = fixture();
     for reason in [None, Some("incident 7")] {
-        assert!(matches!(
+        assert_matches!(
             set_member(
                 &store,
                 i,
@@ -203,15 +205,15 @@ fn a_platform_administrator_cannot_grant_themselves_access_without_proof_and_rea
                 reason
             ),
             Err(Error::StepUpRequired)
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             grant(&store, i, unstepped(i.root, true), i.root, reason),
             Err(Error::StepUpRequired)
-        ));
+        );
     }
     let long = "x".repeat(101);
     for reason in [None, Some(""), Some(long.as_str())] {
-        assert!(matches!(
+        assert_matches!(
             set_member(
                 &store,
                 i,
@@ -221,7 +223,7 @@ fn a_platform_administrator_cannot_grant_themselves_access_without_proof_and_rea
                 reason
             ),
             Err(Error::InvalidInput("reason"))
-        ));
+        );
     }
     let member: bool = store
         .read(|c| {
@@ -256,10 +258,10 @@ fn an_accepted_override_is_audited_with_its_reason_and_fails_closed_for_host_loc
     assert_eq!(audit[2].actor, Some(i.root));
     assert_eq!(audit[2].detail.as_deref(), Some("incident 7"));
     grant(&store, i, unstepped(i.root, true), i.root, None).unwrap();
-    assert!(matches!(
+    assert_matches!(
         set_member(&store, i, Authority::HostLocal, i.dev, Role::Reader, None),
         Err(Error::Forbidden)
-    ));
+    );
 }
 
 #[test]
@@ -267,8 +269,8 @@ fn sign_in_names_resolve_only_among_the_tenants_members() {
     let (_dir, store, i) = fixture();
     let resolve = |text: &str| store.read(|c| auth::resolve_member(c, i.tenant, text));
     assert_eq!(resolve("dev").unwrap(), i.dev);
-    assert!(matches!(resolve("stranger"), Err(Error::NotFound)));
-    assert!(matches!(resolve("nobody"), Err(Error::NotFound)));
+    assert_matches!(resolve("stranger"), Err(Error::NotFound));
+    assert_matches!(resolve("nobody"), Err(Error::NotFound));
     assert_eq!(resolve(&i.stranger.to_string()).unwrap(), i.stranger);
     set_member(
         &store,

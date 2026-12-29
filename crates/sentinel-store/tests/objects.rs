@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::{assert_matches, io::Write};
 
 use rusqlite::Connection;
 use sentinel_core::{
@@ -132,10 +132,10 @@ fn same_content_commits_once_and_is_scoped_per_tenant() {
         .unwrap();
     assert_eq!(count, 2);
     let missing = Digest::from_bytes([9; 32]);
-    assert!(matches!(
+    assert_matches!(
         fx.objects.meta(&fx.conn, fx.tenant, missing),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 #[test]
@@ -221,10 +221,7 @@ fn commit_for_an_unknown_tenant_is_refused_by_the_reference() {
         .unwrap();
     let tx = fx.conn.transaction().unwrap();
     // The tenant foreign key refuses the commit; staging may already have run.
-    assert!(matches!(
-        fx.objects.commit(&tx, &staged),
-        Err(Error::Sqlite(_))
-    ));
+    assert_matches!(fx.objects.commit(&tx, &staged), Err(Error::Sqlite(_)));
     tx.rollback().unwrap();
 }
 
@@ -234,7 +231,7 @@ fn manifest_versions_are_monotonic_and_reference_only_committed_objects() {
     let a = fx.put(fx.tenant, b"first");
     let b = fx.put(fx.tenant, b"second payload");
     let tx = fx.conn.transaction().unwrap();
-    assert!(matches!(
+    assert_matches!(
         fx.objects.commit_manifest(
             &tx,
             fx.tenant,
@@ -243,7 +240,7 @@ fn manifest_versions_are_monotonic_and_reference_only_committed_objects() {
             &[entry("out/app", Digest::from_bytes([3; 32]), 5)],
         ),
         Err(Error::InvalidInput("uncommitted object"))
-    ));
+    );
     tx.rollback().unwrap();
     let tx = fx.conn.transaction().unwrap();
     let v1 = fx
@@ -280,11 +277,11 @@ fn manifest_versions_are_monotonic_and_reference_only_committed_objects() {
         .manifest(&fx.conn, fx.tenant, Kind::Artifact, "dist", Some(1))
         .unwrap();
     assert_eq!(older.entries.len(), 1);
-    assert!(matches!(
+    assert_matches!(
         fx.objects
             .manifest(&fx.conn, fx.other, Kind::Artifact, "dist", None),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 #[test]
@@ -305,17 +302,10 @@ fn manifest_entry_paths_cannot_escape() {
         "a\u{9b}2J",
     ] {
         let tx = fx.conn.transaction().unwrap();
-        assert!(
-            matches!(
-                fx.objects.commit_manifest(
-                    &tx,
-                    fx.tenant,
-                    Kind::Artifact,
-                    "m",
-                    &[entry(bad, a, 1)],
-                ),
-                Err(Error::InvalidInput("entry path"))
-            ),
+        assert_matches!(
+            fx.objects
+                .commit_manifest(&tx, fx.tenant, Kind::Artifact, "m", &[entry(bad, a, 1)],),
+            Err(Error::InvalidInput("entry path")),
             "{bad:?} must be refused"
         );
         tx.rollback().unwrap();
@@ -417,10 +407,10 @@ fn recover_verify_and_read_catch_same_length_content_rot() {
     assert_eq!(corrupt.len(), 1);
     assert_eq!(corrupt[0].digest, digest);
     let mut out = Vec::new();
-    assert!(matches!(
+    assert_matches!(
         fx.objects.read(&fx.conn, fx.tenant, digest, &mut out),
         Err(Error::Corrupt("object content"))
-    ));
+    );
 }
 
 #[test]
@@ -455,11 +445,11 @@ fn corrupt_manifest_file_is_detected_on_read() {
     let last = bytes.len() - 1;
     bytes[last] ^= 0xFF;
     std::fs::write(&path, &bytes).unwrap();
-    assert!(matches!(
+    assert_matches!(
         fx.objects
             .manifest(&fx.conn, fx.tenant, Kind::Artifact, "m", None),
         Err(Error::Corrupt("manifest content"))
-    ));
+    );
     let _ = objects::MAX_MANIFEST_ENTRIES;
 }
 
@@ -575,24 +565,21 @@ fn resent_chunks_are_idempotent_and_ranges_merge() {
     assert_eq!(fx.chunk(fx.tenant, id, 2, b"234567").unwrap(), 8);
     let status = fx.objects.upload(&fx.conn, fx.tenant, id).unwrap();
     assert_eq!(status.ranges, vec![(0, 8)]);
-    assert!(matches!(
-        fx.chunk(fx.tenant, id, 0, b""),
-        Err(Error::InvalidInput(_))
-    ));
+    assert_matches!(fx.chunk(fx.tenant, id, 0, b""), Err(Error::InvalidInput(_)));
 }
 
 #[test]
 fn chunks_outside_the_declared_length_are_refused() {
     let mut fx = fixture();
     let id = fx.begin(fx.tenant, 4, None);
-    assert!(matches!(
+    assert_matches!(
         fx.chunk(fx.tenant, id, 3, b"xx"),
         Err(Error::InvalidInput("chunk range"))
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         fx.chunk(fx.tenant, id, u64::MAX - 1, b"xx"),
         Err(Error::InvalidInput("chunk range"))
-    ));
+    );
     let status = fx.objects.upload(&fx.conn, fx.tenant, id).unwrap();
     assert_eq!(status.received, 0);
 }
@@ -602,20 +589,20 @@ fn seal_requires_tiled_ranges_and_the_declared_digest() {
     let mut fx = fixture();
     let id = fx.begin(fx.tenant, 8, None);
     fx.chunk(fx.tenant, id, 0, b"aaaa").unwrap();
-    assert!(matches!(
+    assert_matches!(
         fx.seal(fx.tenant, id),
         Err(Error::InvalidInput("upload incomplete"))
-    ));
+    );
     let wrong = fx.begin(
         fx.tenant,
         4,
         Some(Digest::from_bytes(*blake3::hash(b"good").as_bytes())),
     );
     fx.chunk(fx.tenant, wrong, 0, b"real").unwrap();
-    assert!(matches!(
+    assert_matches!(
         fx.seal(fx.tenant, wrong),
         Err(Error::InvalidInput("upload digest"))
-    ));
+    );
     let status = fx.objects.upload(&fx.conn, fx.tenant, wrong).unwrap();
     assert_eq!(status.state, objects::UploadState::Open);
     fx.chunk(fx.tenant, wrong, 0, b"good").unwrap();
@@ -632,10 +619,7 @@ fn sealing_twice_returns_the_same_digest_and_abort_is_final() {
     fx.chunk(fx.tenant, id, 0, b"data").unwrap();
     let first = fx.seal(fx.tenant, id).unwrap();
     assert_eq!(fx.seal(fx.tenant, id).unwrap(), first);
-    assert!(matches!(
-        fx.chunk(fx.tenant, id, 0, b"data"),
-        Err(Error::Conflict)
-    ));
+    assert_matches!(fx.chunk(fx.tenant, id, 0, b"data"), Err(Error::Conflict));
     let other = fx.begin(fx.tenant, 4, None);
     fx.chunk(fx.tenant, other, 0, b"zz").unwrap();
     let tx = fx.conn.transaction().unwrap();
@@ -648,12 +632,12 @@ fn sealing_twice_returns_the_same_digest_and_abort_is_final() {
             .join(other.to_string())
             .exists()
     );
-    assert!(matches!(fx.seal(fx.tenant, other), Err(Error::Conflict)));
+    assert_matches!(fx.seal(fx.tenant, other), Err(Error::Conflict));
     let tx = fx.conn.transaction().unwrap();
-    assert!(matches!(
+    assert_matches!(
         fx.objects.abort_upload(&tx, fx.tenant, id),
         Err(Error::Conflict)
-    ));
+    );
     tx.rollback().unwrap();
 }
 
@@ -661,20 +645,17 @@ fn sealing_twice_returns_the_same_digest_and_abort_is_final() {
 fn uploads_do_not_cross_tenants() {
     let mut fx = fixture();
     let id = fx.begin(fx.tenant, 4, None);
-    assert!(matches!(
+    assert_matches!(
         fx.objects.upload(&fx.conn, fx.other, id),
         Err(Error::NotFound)
-    ));
-    assert!(matches!(
-        fx.chunk(fx.other, id, 0, b"data"),
-        Err(Error::NotFound)
-    ));
-    assert!(matches!(fx.seal(fx.other, id), Err(Error::NotFound)));
+    );
+    assert_matches!(fx.chunk(fx.other, id, 0, b"data"), Err(Error::NotFound));
+    assert_matches!(fx.seal(fx.other, id), Err(Error::NotFound));
     let tx = fx.conn.transaction().unwrap();
-    assert!(matches!(
+    assert_matches!(
         fx.objects.abort_upload(&tx, fx.other, id),
         Err(Error::NotFound)
-    ));
+    );
     tx.rollback().unwrap();
 }
 
@@ -705,10 +686,10 @@ fn expired_uploads_are_swept_and_cannot_be_resumed() {
             .exists()
     );
     let tx = fx.conn.transaction().unwrap();
-    assert!(matches!(
+    assert_matches!(
         fx.objects.put_chunk(&tx, fx.tenant, id, 2, b"cd", later),
         Err(Error::Conflict)
-    ));
+    );
     tx.rollback().unwrap();
     let tx = fx.conn.transaction().unwrap();
     let stale = fx
@@ -717,10 +698,10 @@ fn expired_uploads_are_swept_and_cannot_be_resumed() {
         .unwrap();
     tx.commit().unwrap();
     let tx = fx.conn.transaction().unwrap();
-    assert!(matches!(
+    assert_matches!(
         fx.objects.put_chunk(&tx, fx.tenant, stale, 0, b"zz", later),
         Err(Error::InvalidInput("upload expired"))
-    ));
+    );
     tx.rollback().unwrap();
 }
 
@@ -830,11 +811,11 @@ fn a_manifest_that_could_not_be_extracted_is_refused_at_commit() {
         vec![entry("out/a", a, 7), entry("out", a, 7)],
     ] {
         let tx = fx.conn.transaction().unwrap();
-        assert!(matches!(
+        assert_matches!(
             fx.objects
                 .commit_manifest(&tx, fx.tenant, Kind::Artifact, "dup", &entries),
             Err(Error::InvalidInput(_))
-        ));
+        );
         drop(tx);
     }
     let tx = fx.conn.transaction().unwrap();
@@ -892,11 +873,11 @@ fn materialize_refuses_symlinked_ancestors() {
     std::fs::create_dir_all(&dest).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
     std::os::unix::fs::symlink(&outside, dest.join("sub")).unwrap();
-    assert!(matches!(
+    assert_matches!(
         fx.objects
             .materialize(&fx.conn, fx.tenant, Kind::Artifact, "m", None, &dest),
         Err(Error::InvalidInput("materialize path"))
-    ));
+    );
     assert!(!outside.join("x").exists());
 }
 
@@ -990,21 +971,21 @@ fn a_symlink_at_the_target_or_a_file_in_the_way_is_refused() {
     std::fs::create_dir_all(dest.join("sub")).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
     std::os::unix::fs::symlink(outside.join("x"), dest.join("sub/x")).unwrap();
-    assert!(matches!(
+    assert_matches!(
         fx.objects
             .materialize(&fx.conn, fx.tenant, Kind::Artifact, "m", None, &dest),
         Err(Error::InvalidInput("materialize target"))
-    ));
+    );
     assert!(!outside.join("x").exists());
 
     let blocked = fx.dir.path().join("blocked");
     std::fs::create_dir_all(&blocked).unwrap();
     std::fs::write(blocked.join("sub"), b"in the way").unwrap();
-    assert!(matches!(
+    assert_matches!(
         fx.objects
             .materialize(&fx.conn, fx.tenant, Kind::Artifact, "m", None, &blocked),
         Err(Error::InvalidInput("materialize path"))
-    ));
+    );
 }
 
 /// Directories planted while the extract runs never lead out: whatever the interleaving, nothing lands outside.
@@ -1040,10 +1021,7 @@ fn a_racing_swapper_never_makes_the_extract_write_outside() {
                 fx.objects
                     .materialize(&fx.conn, fx.tenant, Kind::Artifact, "m", None, &attempt);
             // Any refusal is fine; a write through a swapped directory is not.
-            assert!(matches!(
-                result,
-                Ok(_) | Err(Error::InvalidInput(_) | Error::Io(_))
-            ));
+            assert_matches!(result, Ok(_) | Err(Error::InvalidInput(_) | Error::Io(_)));
         }
         stop.store(true, Ordering::Relaxed);
     });
@@ -1139,10 +1117,7 @@ fn truncated_extended_and_vanished_files_are_refused_on_read_and_named_by_recove
             1 => "object length",
             _ => "object content",
         };
-        assert!(
-            matches!(err, Error::Corrupt(what) if what == expected),
-            "{label}: {err:?}"
-        );
+        assert_matches!(err, Error::Corrupt(what) if what == expected, "{label}: {err:?}");
         let report = fx.objects.recover(&fx.conn).unwrap();
         if damage == 2 {
             assert_eq!(report.missing.len(), 1, "{label}");
@@ -1172,10 +1147,10 @@ fn a_renamed_file_without_a_reference_is_an_orphan_not_a_published_object() {
     let path = object_path(&fx, digest);
     assert!(path.is_file());
     let mut out = Vec::new();
-    assert!(matches!(
+    assert_matches!(
         fx.objects.read(&fx.conn, fx.tenant, digest, &mut out),
         Err(Error::NotFound)
-    ));
+    );
     // A half-written copy of it (as after a torn rename on a filesystem that lacks one)
     // is also only reported, never read or published.
     std::fs::write(&path, b"crash").unwrap();
@@ -1197,10 +1172,10 @@ fn a_read_of_a_reaped_object_is_not_found_and_a_manifest_entry_of_it_is_corrupt(
     tx.commit().unwrap();
     assert!(!path.exists(), "the reaped file is gone");
     let mut out = Vec::new();
-    assert!(matches!(
+    assert_matches!(
         fx.objects.read(&fx.conn, fx.tenant, digest, &mut out),
         Err(Error::NotFound)
-    ));
+    );
     assert!(matches!(
         fx.objects.open_read(&fx.conn, fx.tenant, digest),
         Err(Error::NotFound)
@@ -1266,10 +1241,10 @@ fn an_object_shared_by_two_manifests_survives_until_the_last_one_is_retired() {
     assert_eq!(fx.objects.unlink(&tx, &reclaimed.doomed).unwrap(), 1);
     tx.commit().unwrap();
     let mut out = Vec::new();
-    assert!(matches!(
+    assert_matches!(
         fx.objects.read(&fx.conn, fx.tenant, digest, &mut out),
         Err(Error::NotFound)
-    ));
+    );
 }
 
 #[test]
@@ -1279,10 +1254,7 @@ fn an_interrupted_upload_whose_staging_file_vanished_publishes_nothing() {
     assert_eq!(fx.chunk(fx.tenant, id, 0, b"data").unwrap(), 4);
     // The file a crash or a lost device leaves behind: the ranges say every byte arrived, the bytes do not exist.
     std::fs::remove_file(fx.dir.path().join("incoming").join(id.to_string())).unwrap();
-    assert!(matches!(
-        fx.seal(fx.tenant, id),
-        Err(Error::Corrupt("upload file"))
-    ));
+    assert_matches!(fx.seal(fx.tenant, id), Err(Error::Corrupt("upload file")));
     let count: i64 = fx
         .conn
         .query_row("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
@@ -1350,11 +1322,11 @@ fn a_manifest_file_under_another_name_is_corrupt_even_when_its_bytes_verify() {
     .unwrap();
     tx.commit().unwrap();
     // The file hashes to the stored digest, so only the identity check can catch it.
-    assert!(matches!(
+    assert_matches!(
         fx.objects
             .manifest(&fx.conn, fx.tenant, Kind::Artifact, "beta", Some(1)),
         Err(Error::Corrupt("manifest identity"))
-    ));
+    );
 }
 
 #[test]
@@ -1374,10 +1346,10 @@ fn staged_manifests_of_one_name_commit_in_any_order_and_leave_no_file_behind_unu
     let tx = fx.conn.transaction().unwrap();
     let first = fx.objects.commit_staged_manifest(&tx, fast).unwrap();
     let second = fx.objects.commit_staged_manifest(&tx, slow).unwrap();
-    assert!(matches!(
+    assert_matches!(
         fx.objects.commit_staged_manifest(&tx, refused),
         Err(Error::InvalidInput("uncommitted object"))
-    ));
+    );
     tx.commit().unwrap();
     drop(unused);
     assert!(second > first, "the later commit is the newer version");
@@ -1405,10 +1377,10 @@ fn an_upload_that_is_refused_leaves_no_file() {
     let incoming = fx.dir.path().join("incoming");
     assert_eq!(std::fs::read_dir(&incoming).unwrap().count(), 1);
     let tx = fx.conn.transaction().unwrap();
-    assert!(matches!(
+    assert_matches!(
         fx.objects.open_upload(&tx, staged, fx.tenant, None, 0, NOW),
         Err(Error::InvalidInput("upload ttl"))
-    ));
+    );
     tx.rollback().unwrap();
     assert_eq!(std::fs::read_dir(&incoming).unwrap().count(), 0);
 }

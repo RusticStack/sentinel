@@ -1,6 +1,8 @@
 //! Runner mode's switch and the permission lifecycle behind it: enabling is refused naming
 //! exactly what the App's installations lack, and a withdrawn permission is visible at once.
 
+use std::assert_matches;
+
 use rusqlite::Connection;
 use sentinel_auth::sealed::Key;
 use sentinel_core::{
@@ -220,10 +222,10 @@ fn a_withdrawn_permission_or_a_removed_app_stops_the_flow_at_once() {
     let tx = f.conn.transaction().unwrap();
     sources_forge::remove(&tx, id).unwrap();
     tx.commit().unwrap();
-    assert!(matches!(
+    assert_matches!(
         runner::access(&f.conn, f.tenant, f.repo),
         Err(Error::NotFound)
-    ));
+    );
     // Nothing live is left to wait on, so nothing is reported missing; the switch itself is
     // the refusal, and it was already on: off and back on shows the removal stopping it.
     assert!(runner::missing(&f.conn, f.tenant).unwrap().is_empty());
@@ -237,10 +239,10 @@ fn only_a_tenant_administrator_turns_the_switch() {
     installation(&mut f, RunnerPermissions::ALL, false);
     let reader = Principal::new(f.owner.user, Permissions::READ, Some(f.tenant), None);
     let tx = f.conn.transaction().unwrap();
-    assert!(matches!(
+    assert_matches!(
         runner::set_mode(&tx, Authority::credential(reader), f.tenant, true),
         Err(Error::Forbidden)
-    ));
+    );
     drop(tx);
     assert!(!runner::mode(&f.conn, f.tenant).unwrap());
 }
