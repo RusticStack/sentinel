@@ -162,7 +162,8 @@ mod tests {
 
     #[test]
     fn a_machine_that_cannot_have_one_is_left_as_it_was_unless_it_was_asked_for() {
-        let dir = tempfile::tempdir().unwrap();
+        // Not where TMPDIR says: that can be in memory, with less free than the smallest size there is.
+        let dir = tempfile::tempdir_in("/var/tmp").unwrap();
         let layout = Layout::under(dir.path(), &PRODUCT);
         for path in [&layout.units, &layout.prefix, layout.data.parent().unwrap()] {
             fs::create_dir_all(path).unwrap();
