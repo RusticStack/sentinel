@@ -189,6 +189,7 @@ pub(crate) fn storage_of(
     let mut paths = vec![
         workspace.to_path_buf(),
         crate::workspace::tmp_beside(workspace),
+        crate::workspace::var_tmp_beside(workspace),
     ];
     paths.extend(outputs);
     paths

@@ -1319,13 +1319,7 @@ fn prepare(
             let (directory, mount) = SummaryDirectory::create(workspace.path())?;
             mounts.push(mount);
             summaries = Some(directory);
-            // The job's `/tmp` lives on the workspace disk, under the same disk budget, not in memory.
-            mounts.push(podman::Mount {
-                host: workspace.create_tmp()?,
-                container: podman::TMP_MOUNT.into(),
-                read_only: false,
-                overlay: None,
-            });
+            podman::mount_temporary(&workspace, &mut mounts)?;
             mounts.push(match &services {
                 Some((_, hosts)) => hosts.clone(),
                 None => podman::hosts_mount(root)?,

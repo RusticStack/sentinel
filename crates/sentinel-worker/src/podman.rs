@@ -790,6 +790,8 @@ impl Limits {
 
 /// Where a job sees its scratch directory; a [`Mount`] at this path replaces the default tmpfs.
 pub const TMP_MOUNT: &str = "/tmp";
+/// The other one. Podman puts a tmpfs there under a read-only root, which would count what a job leaves in it as memory.
+pub const VAR_TMP_MOUNT: &str = "/var/tmp";
 
 /// The `/etc/hosts` of every container of the worker at `root`, instead of the copy of the machine's that Podman makes.
 pub(crate) fn hosts_mount(root: &Path) -> Result<Mount> {
@@ -812,6 +814,28 @@ pub(crate) fn hosts_mount(root: &Path) -> Result<Mount> {
     })
 }
 
+/// Mounts the job's `/tmp` and `/var/tmp` from the workspace disk, where its disk limit counts them, not in memory. A
+/// cache at one of the two paths goes before, because Podman refuses a second mount there.
+pub(crate) fn mount_temporary(
+    workspace: &crate::workspace::Workspace,
+    mounts: &mut Vec<Mount>,
+) -> Result<()> {
+    for (host, container) in [
+        (workspace.create_tmp()?, TMP_MOUNT),
+        (workspace.create_var_tmp()?, VAR_TMP_MOUNT),
+    ] {
+        if !mounts.iter().any(|mount| mount.container == container) {
+            mounts.push(Mount {
+                host,
+                container: container.into(),
+                read_only: false,
+                overlay: None,
+            });
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct Mount {
     pub host: std::path::PathBuf,
@@ -827,7 +851,10 @@ impl Mount {
         if let Some(overlay) = &self.overlay {
             return format!("{}:{container}:rw", shown(overlay).display());
         }
-        let options = match (self.read_only, self.container == TMP_MOUNT) {
+        let options = match (
+            self.read_only,
+            [TMP_MOUNT, VAR_TMP_MOUNT].contains(&&**container),
+        ) {
             (true, _) => "ro",
             (false, true) => "rw,nosuid,nodev",
             (false, false) => "rw",
@@ -1655,6 +1682,23 @@ pub fn remove_named_within(name: &str, store: &Store, limit: Duration) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cache_at_a_temporary_directory_is_mounted_instead_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = crate::workspace::Workspace::create(dir.path(), AttemptId::new()).unwrap();
+        let cache = Mount {
+            host: "/cache/all".into(),
+            container: VAR_TMP_MOUNT.into(),
+            read_only: false,
+            overlay: None,
+        };
+        let mut mounts = vec![cache];
+        mount_temporary(&ws, &mut mounts).unwrap();
+        let volumes: Vec<_> = mounts.iter().map(Mount::volume).collect();
+        let tmp = format!("{}:/tmp:rw,nosuid,nodev", ws.tmp_path().display());
+        assert_eq!(volumes, ["/cache/all:/var/tmp:rw,nosuid,nodev", &tmp]);
+    }
 
     #[test]
     fn killed_processes_get_time_to_end_and_a_cgroup_that_is_gone_holds_none() {

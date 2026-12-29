@@ -19,6 +19,9 @@ pub const WORKSPACES_DIR: &str = "workspaces";
 /// Extension of the job `/tmp` directory next to a workspace (`<attempt>.tmp`).
 pub const TMP_EXTENSION: &str = "tmp";
 
+/// Extension of the job `/var/tmp` directory next to a workspace.
+pub const VAR_TMP_EXTENSION: &str = "var-tmp";
+
 /// Extension of the directory an attempt's step outputs are exchanged through (`<attempt>.outputs`).
 pub const OUTPUTS_EXTENSION: &str = "outputs";
 
@@ -28,6 +31,11 @@ pub const OVERLAYS_EXTENSION: &str = "overlays";
 /// The job `/tmp` directory that belongs to the workspace at `workspace`.
 pub fn tmp_beside(workspace: &Path) -> PathBuf {
     workspace.with_extension(TMP_EXTENSION)
+}
+
+/// The job `/var/tmp` directory that belongs to the workspace at `workspace`.
+pub fn var_tmp_beside(workspace: &Path) -> PathBuf {
+    workspace.with_extension(VAR_TMP_EXTENSION)
 }
 
 /// The step output directory that belongs to the workspace at `workspace`: on the workspace's disk, so what a
@@ -77,7 +85,15 @@ impl Workspace {
 
     /// Creates the job's `/tmp` directory, world-writable with the sticky bit as a `/tmp` is.
     pub fn create_tmp(&self) -> Result<PathBuf> {
-        let path = self.tmp_path();
+        Self::create_sticky(self.tmp_path())
+    }
+
+    /// The same for its `/var/tmp`.
+    pub fn create_var_tmp(&self) -> Result<PathBuf> {
+        Self::create_sticky(var_tmp_beside(&self.path))
+    }
+
+    fn create_sticky(path: PathBuf) -> Result<PathBuf> {
         match fs::create_dir(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -105,9 +121,10 @@ impl Workspace {
             // A directory beside the workspace survives it only when removal half-failed; it is a leftover too.
             if let Some(id) = entry.file_name().to_str().and_then(|name| {
                 let attempt = match name.split_once('.') {
-                    Some((attempt, TMP_EXTENSION | OUTPUTS_EXTENSION | OVERLAYS_EXTENSION)) => {
-                        attempt
-                    }
+                    Some((
+                        attempt,
+                        TMP_EXTENSION | VAR_TMP_EXTENSION | OUTPUTS_EXTENSION | OVERLAYS_EXTENSION,
+                    )) => attempt,
                     _ => name,
                 };
                 attempt.parse::<AttemptId>().ok()
@@ -120,15 +137,17 @@ impl Workspace {
     }
 }
 
-/// Removes the workspace at `workspace` and what lies beside it: the job `/tmp`, the step outputs and the scratch
-/// space of overlay mounts. All are attempted whatever the others do; the workspace's error is returned in preference to theirs. Finalization, the
-/// panic path and recovery all use this one function so that none of them can forget a tree.
+/// Removes the workspace at `workspace` and what lies beside it: the job `/tmp` and `/var/tmp`, the step outputs and the
+/// scratch space of overlay mounts. All are attempted whatever the others do; the workspace's error is returned in
+/// preference to theirs. Finalization, the panic path and recovery all use this one function so that none of them can
+/// forget a tree.
 pub fn remove_attempt_dirs(workspace: &Path) -> Result<()> {
     let tmp = remove_tree(&tmp_beside(workspace));
+    let var_tmp = remove_tree(&var_tmp_beside(workspace));
     let outputs = remove_tree(&outputs_beside(workspace));
     let overlays = remove_tree(&overlays_beside(workspace));
     remove_tree(workspace)?;
-    tmp.and(outputs).and(overlays)
+    tmp.and(var_tmp).and(outputs).and(overlays)
 }
 
 /// What one pass over the leftovers did.
@@ -436,6 +455,10 @@ mod tests {
         assert_eq!(Workspace::leftovers(dir.path()).unwrap(), vec![attempt]);
         remove_tree(&tmp).unwrap();
         assert!(Workspace::leftovers(dir.path()).unwrap().is_empty());
+        let var_tmp = ws.create_var_tmp().unwrap();
+        assert_eq!(Workspace::leftovers(dir.path()).unwrap(), vec![attempt]);
+        remove_attempt_dirs(ws.path()).unwrap();
+        assert!(!var_tmp.exists());
         let outputs = outputs_beside(ws.path());
         fs::create_dir(&outputs).unwrap();
         assert_eq!(Workspace::leftovers(dir.path()).unwrap(), vec![attempt]);
