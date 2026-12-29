@@ -9,12 +9,14 @@
 # line of work, and -d removes it once the work is merged. What one name has compiled, the others reuse (mbx).
 # -p builds without that cache and keeps nothing: for the suite before a merge. -x takes the host lock
 # exclusively, for measurements.
-# -f runs even when the host is under CPU pressure. A machine takes one run per three cores, and the others
-# wait in the order they came. A name runs one command at a time; -k ends the one
+# -f runs even when the host is under CPU pressure. A machine takes one run per three cores, kvm
+# one, and the others wait in the order they came. A name runs one command at a time; -k ends the one
 # that is running or waiting. A command that runs longer than SENTINEL_VERIFY_MAX seconds (5400) is ended.
 #
 # The hosts also run production services. Everything here stays in /var/tmp/sv, at idle CPU and I/O
-# priority, under a memory limit, and never as root.
+# priority, and never as root. All runs together share one slice with a bound on processors and memory. There is no limit
+# on writes, and there must be none: the file system is shared, its journal waits for the data that such a limit holds
+# back, and with it every fsync of every database on the machine. What helps them is to write less.
 #
 # Needs in .env (git-ignored): SENTINEL_KVM_SSH, SENTINEL_REFERENCE_SSH or SENTINEL_ARM64_SSH, an ssh
 # destination each; SENTINEL_LOCAL_SSH for a machine of your own, which can be wsl:DISTRIBUTION on Windows;
@@ -38,11 +40,14 @@ env_file=.env
 [ -f "$env_file" ] || env_file=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/.env
 # shellcheck disable=SC1090
 [ ! -f "$env_file" ] || . "$env_file"
+# What all runs of a host may use together: the processors, a third of the machine always left, the memory, and how many
+# runs are on at once (nothing: one per three cores). How much may wait to be written follows from the memory.
+# On kvm 12 to 23 are the second threads of 0 to 11. Two processors cannot be divided by naming them.
 case $host in
-  kvm) dest=${SENTINEL_KVM_SSH:-} ;;
-  reference) dest=${SENTINEL_REFERENCE_SSH:-} ;;
-  arm64) dest=${SENTINEL_ARM64_SSH:-} ;;
-  local) dest=${SENTINEL_LOCAL_SSH:-} ;;
+  kvm) dest=${SENTINEL_KVM_SSH:-} processors=0-7,12-19 quota=1600% memory='MemoryHigh=26% MemoryMax=30%' runs=1 ;;
+  reference) dest=${SENTINEL_REFERENCE_SSH:-} processors=0-7 quota=800% memory='MemoryHigh=45% MemoryMax=50%' runs= ;;
+  arm64) dest=${SENTINEL_ARM64_SSH:-} processors= quota=130% memory='MemoryHigh=45% MemoryMax=50%' runs= ;;
+  local) dest=${SENTINEL_LOCAL_SSH:-} processors= quota= memory='MemoryHigh=45% MemoryMax=50%' runs= ;;
   *) usage ;;
 esac
 [ -n "$dest" ] || { echo "no ssh destination for '$host' in $env_file" >&2; exit 2; }
@@ -81,11 +86,15 @@ git update-ref "refs/verify/$name" "$snapshot"
 
 remote=$(cat <<'REMOTE'
 set -uo pipefail
-root=/var/tmp/sv/$1 lock=$2 force=$3 limit=$4 plain=$5
-command=$(printf %s "$6" | base64 -d)
+# systemd takes the end by its signal for a success, and a run that was ended has passed nothing.
+trap 'exit 143' TERM
+root=/var/tmp/sv/$1 lock=$2 force=$3 limit=$4 plain=$5 runs=$6
+command=$(printf %s "$7" | base64 -d)
 umask 022
 mkdir -p "$root" || exit 90
 cat >"$root/bundle" || exit 90
+# Not nproc, which counts only what the runs may use.
+all=$(getconf _NPROCESSORS_CONF)
 pressure=$(sed -n 's/^some .*avg60=\([0-9]*\).*/\1/p' /proc/pressure/cpu 2>/dev/null)
 if [ "${pressure:-0}" -ge 40 ] && [ "$force" = 0 ]; then
   echo "host is busy (CPU pressure ${pressure}%); try later or pass -f" >&2
@@ -135,6 +144,8 @@ location = "mirror.gcr.io"
 CONF
 # SENTINEL_TEST_DISK is for a test that writes more than memory should hold.
 export TMPDIR=$root/tmp SENTINEL_TEST_DISK=$root/tmp CARGO_TERM_COLOR=never
+# Fewer bytes to write. A command that needs the lines of a backtrace sets it to line-tables-only.
+export CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}
 shims=$HOME/.local/share/mbx/bin
 if [ "$plain" = 0 ] && [ -x "$shims/cargo" ]; then
   # One cache and one budget of processors and memory for the compilers of all runs together. It places the target
@@ -142,11 +153,13 @@ if [ "$plain" = 0 ] && [ -x "$shims/cargo" ]; then
   export MBX_CACHE_DIR=/var/tmp/sv/.mbx MBX_SUMMARY=short MBX_SAVINGS=off MBX_GC_AUTO=0
   size=$(($(df --output=size -BG /var/tmp | tail -n 1 | tr -dc 0-9) / 5))
   export MBX_GC_MAX_TOTAL_SIZE=$((size < 100 ? size : 100))GiB
-  export MBX_SCHEDULER_CPUS=$(($(nproc) * 2 / 3)) MBX_SCHEDULER_MEMORY=$(($(sed -n 's/^MemTotal: *\([0-9]*\).*/\1/p' /proc/meminfo) / 2048))MiB
+  export MBX_SCHEDULER_CPUS=$((all * 2 / 3)) MBX_SCHEDULER_MEMORY=$(($(sed -n 's/^MemTotal: *\([0-9]*\).*/\1/p' /proc/meminfo) / 2560))MiB
   export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$MBX_SCHEDULER_CPUS}
 else
   shims=
-  export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$((($(nproc) + 2) / 3))}
+  # What only a second build would use is not kept, so it is not written either.
+  export CARGO_INCREMENTAL=0
+  export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$(((all + 2) / 3))}
 fi
 export GIT_CONFIG_COUNT=3
 export GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=verify
@@ -178,7 +191,7 @@ idle() {
     awk '/^MemTotal/ { all = $2 } /^MemAvailable/ { free = $2 } END { exit free < all * 0.4 }' /proc/meminfo
 }
 if [ "$lock" = -s ]; then
-  places=$((($(nproc) + 2) / 3)) waited=0
+  places=${runs:-$(((all + 2) / 3))} waited=0
   while :; do
     for place in $(seq "$places"); do
       place=/var/tmp/sentinel-verify.place.$place
@@ -187,7 +200,7 @@ if [ "$lock" = -s ]; then
       ! flock -n -x 7 || break 2
     done
     waited=$((waited + 1))
-    if [ $waited -gt 20 ] && idle; then
+    if [ -z "$runs" ] && [ $waited -gt 20 ] && idle; then
       exec 7<&-
       break
     fi
@@ -202,6 +215,8 @@ until flock -w 180 "$lock" 9; do
 done
 exec 8<&-
 set +e
+# Whoever started this waits for it to change the bounds.
+[ "$lock" = -s ] || { : >"$root/alone"; sleep 3; }
 # The cache's cleaning takes the target directory of a checkout once no build is on in it, though the command may still need
 # what it built. A build holds this lock, so the run does too. Any command of cargo makes the link, even one that fails.
 if [ -n "$shims" ]; then
@@ -245,14 +260,33 @@ REMOTE
 
 encoded=$(printf %s "$command" | base64 | tr -d '\n')
 script=$(printf %s "$remote" | base64 | tr -d '\n')
+# Beside system.slice, so that the weight of all runs together stands against that of all services together. Containers and
+# microVMs of the tests run under the account's own service manager, in its slice, and are bounded there a second time.
+slice=sentinelverify.slice
+bounds="bound() {
+  $as_root systemctl set-property --runtime $slice CPUWeight=10 $memory \"\$@\" &&
+  $as_root systemctl set-property --runtime user-\$(id -u $user).slice CPUWeight=10 MemoryHigh=20% MemoryMax=25% \"\$@\"
+}"
+# Named processors leave whole cores to the services. A measurement chooses its own, so it gets as much time as a quota,
+# and the memory that its jobs are given.
+ordinary="bound AllowedCPUs=$processors CPUQuota=$([ -n "$processors" ] || echo "$quota") IOWriteBandwidthMax="
+# It holds from when the measurement has the machine to itself until it ends. A run that comes to wait meanwhile leaves it.
+if [ $lock = -x ]; then
+  before="$as_root rm -f /var/tmp/sv/$name/alone; { until [ -e /var/tmp/sv/$name/alone ]; do sleep 1; done; bound AllowedCPUs= CPUQuota=$quota MemoryHigh=45% MemoryMax=50% IOWriteBandwidthMax=; } & lift=\$!"
+  after="kill \$lift 2>/dev/null; $ordinary"
+else
+  before="{ [ -e /var/tmp/sentinel-verify.lock ] && ! (flock -n -s 9) 9</var/tmp/sentinel-verify.lock; } || $ordinary || exit 90"
+  after=:
+fi
 run_on_host() {
   git bundle create -q "$work/bundle" "refs/verify/$name" "$@"
   on_host "if systemctl -q is-active $unit; then echo '$name is still running a command: use another name, or end it with -k $name' >&2; exit 75; fi; \
-    $as_root systemd-run -q --pipe --wait --collect --unit=$unit --description=$unit \
+    $bounds; $before; \
+    $as_root systemd-run -q --pipe --wait --collect --unit=$unit --description=$unit --slice=$slice \
     -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p 'TemporaryFileSystem=/dev/shm:mode=1777 /tmp:mode=1777' -p WorkingDirectory=/var/tmp \
-    -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=12h -p TimeoutStopSec=5 \
+    -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryHigh=35% -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=12h -p TimeoutStopSec=5 \
     -p 'ExecStopPost=-/bin/bash /var/tmp/sv/$name/clean-up /var/tmp/sv/$name' \
-    /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $plain $encoded" <"$work/bundle"
+    /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $plain '$runs' $encoded; code=\$?; $after; exit \$code" <"$work/bundle"
 }
 # What the host has already stays here.
 sent=refs/verify-sent/$host code=0

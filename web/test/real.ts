@@ -271,6 +271,7 @@ async function contract() {
     ["Secrets", "/tenants/acme/secrets"],
     ["SecretBindings", "/tenants/acme/secret-bindings?repo=app"],
     ["Storage", "/tenants/acme/storage"],
+    ["CleanupPreview", "/tenants/acme/storage/cleanups?kind=logs&older_than_days=1"],
     ["RunnerMode", "/tenants/acme/runner-mode"],
     ["OrganizationAudit", "/tenants/acme/audit"],
     ["PlatformTenants", "/admin/tenants"],

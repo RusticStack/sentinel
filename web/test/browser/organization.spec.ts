@@ -613,6 +613,44 @@ test.describe("as an administrator", () => {
     expect((await fake("changes"))[0].body).toEqual({ quota_bytes: 25 * 2 ** 30, log_retention_secs: 7 * 86_400, artifact_retention_secs: null });
   });
 
+  test("old logs are deleted after a preview, the typed name and the password, and can be called off", async ({ page, fake }) => {
+    await page.goto(org("/storage"));
+    const open = page.getByRole("button", { name: "Delete old logs or artifacts" });
+    await open.click();
+    const first = page.getByRole("dialog", { name: "Delete old logs or artifacts" });
+    await expect(first.getByText(/GiB in \d+ runs/)).toBeVisible();
+    await first.getByLabel("Older than, in days").fill("0");
+    await expect(first.getByLabel("Older than, in days")).toHaveAccessibleDescription(/From 1 to 3650/);
+    await expect(first.getByRole("button", { name: "Continue" })).toBeDisabled();
+    await first.getByLabel("Older than, in days").fill("2000");
+    await expect(first.getByText(/Nothing is that old/)).toBeVisible();
+    await expect(first.getByRole("button", { name: "Continue" })).toBeDisabled();
+    await first.getByLabel("Older than, in days").fill("60");
+    await first.getByLabel("Repository").selectOption("app");
+    await expect(first.getByText("1.8 GiB in 35 runs")).toBeVisible();
+    await first.getByRole("button", { name: "Continue" }).click();
+
+    const last = page.getByRole("dialog", { name: "Delete 103 logs of app for good?" });
+    const go = last.getByRole("button", { name: "Delete them for good" });
+    await expect(last.getByLabel("Type app to confirm")).toBeFocused();
+    await last.getByLabel("Your password").fill("correct horse");
+    await last.getByLabel("Type app to confirm").fill("acme");
+    await go.click();
+    await expect(last.getByLabel("Type app to confirm")).toHaveAccessibleDescription(/exactly like that/);
+    await last.getByLabel("Type app to confirm").fill("app");
+    await last.getByLabel("Your password").fill("not it");
+    await go.click();
+    await expect(last.getByLabel("Your password")).toHaveAccessibleDescription(/not accepted/);
+    await last.getByLabel("Your password").fill("correct horse");
+    await go.click();
+    await expect(page.getByText(/The logs of app are deleted from \d\d:\d\d on/)).toBeVisible();
+    expect((await fake("changes")).at(-1).body).toMatchObject({ kind: "logs", repo: "app", confirm: "app", password: "correct horse" });
+    const list = page.getByRole("list", { name: "Clean-ups of acme" });
+    await expect(list.getByRole("listitem").first()).toContainText(/Begins at/);
+    await list.getByRole("button", { name: "Call off" }).click();
+    await expect(list.getByRole("listitem").first()).toContainText("Called off, nothing was deleted");
+  });
+
   test("storage that runs out is said on the first page", async ({ page, fake }) => {
     const storage = await (await page.request.get("/api/v1/tenants/acme/storage", { headers: { cookie: "__Host-sentinel_session=fake" } })).json();
     storage.thresholds.state = "soft";

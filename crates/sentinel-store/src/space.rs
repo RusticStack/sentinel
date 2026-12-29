@@ -194,6 +194,11 @@ impl Admission {
         )
     }
 
+    /// With no more than this free nothing new starts.
+    pub fn stops_at(&self) -> u64 {
+        self.reserve().saturating_add(self.marks.low)
+    }
+
     // Unmeasurable filesystems admit: writes still fail honestly at ENOSPC.
     pub fn free(&self) -> u64 {
         let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());

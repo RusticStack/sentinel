@@ -198,7 +198,7 @@ pub(super) fn log_stream(state: &State, request: &Request, attempt: &str, query:
         })
         .map_err(store_error)?;
     let subject = match standing.expired {
-        Some(at) => Subject::Expired { attempt, at },
+        Some(gone) => Subject::Expired { attempt, gone },
         None => {
             let at = match state.logs.position(run, job, attempt, after) {
                 Ok(at) => Some(at),
