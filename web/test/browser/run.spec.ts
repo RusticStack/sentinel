@@ -425,6 +425,21 @@ test("canceling asks first, reports a refusal in place and gives focus back", as
   await expect(page.getByRole("button", { name: "Canceling…" })).toBeDisabled();
 });
 
+test("an allowed failure opens at its error, and looks neither passed nor failed", async ({ page, fake }) => {
+  await fake("settle", { run: FAILED, jobs: { test: "allowed_failure", "deploy-to-staging-environment": "passed" }, state: "allowed_failure" });
+  await page.goto(`/runs/${FAILED}`);
+  await expect(page).toHaveTitle(/^Failed, allowed: /);
+  await expect(page.getByText("Failed, allowed in 1 of 4 jobs")).toBeVisible();
+  await expect(page.locator(".bg-pass-tint")).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "Why it failed" })).toContainText("The pipeline allows it.");
+  await expect(log(page).getByText(REASON)).toBeInViewport();
+  // The run did not fail by it, so there is nothing that the controller would run again for the run as a whole.
+  await expect(page.getByRole("button", { name: /Run failed jobs again/ })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Run job again" })).toBeVisible();
+  await page.goto("/runs");
+  await expect(page.locator(`[data-run="${FAILED}"]`).getByRole("img", { name: "Failed, allowed" })).toBeVisible();
+});
+
 test("a job that waits names the workers that could take it", async ({ page }) => {
   await page.goto(`/runs/${runId(4)}`);
   await jobs(page).getByRole("link", { name: /lint/ }).click();

@@ -60,13 +60,15 @@ export function ErrorPanel({ run, group, job, pipeline, opened }: { run: Run; gr
   const message = reason?.message?.trim() || found || ending(group, pipeline, own.name);
   const place = path ? `${path}${line == null ? "" : `:${line}`}` : null;
   const others = jobs.filter(({ id }) => id !== job);
+  const allowed = lookOf(group.state) === "allowed";
   return (
-    <section aria-label="Why it failed" className="border-b border-fail-line bg-fail-tint px-(--gutter) py-3">
+    <section aria-label="Why it failed" className={cn("border-b px-(--gutter) py-3", allowed ? "bg-warn-tint" : "border-fail-line bg-fail-tint")}>
       <div className="flex gap-x-6 gap-y-2 max-md:flex-col">
         <div className="min-w-0 flex-1">
           <p className="text-xs text-muted-foreground">
             {step ? <span className="font-medium text-foreground">{step.id}</span> : "The job"} failed{how ? `, ${how}` : null}
             {others.length ? `, and so in ${jobsOf(group, run.jobs)}` : null}
+            {allowed ? ". The pipeline allows it." : null}
           </p>
           <Message key={message} text={message} />
           {test || place ? (

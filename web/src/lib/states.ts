@@ -4,16 +4,15 @@ import { words } from "./format.ts";
 /** What a state looks like, everywhere: its mark, its colour and its bar. `warning` is a finding and not a state. */
 export type Look = "waiting" | "queued" | "preparing" | "running" | "passed" | "failed" | "timed-out" | "infra" | "canceled" | "skipped" | "allowed" | "warning";
 
-/** `failed_allowed` is what a step or job is shown as that failed and was allowed to: not green, and not red for its run. */
-type AnyState = RunState | JobState | StepOutcome | "failed_allowed";
+type AnyState = RunState | JobState | StepOutcome;
 
 const STATES: Record<AnyState, [look: Look, label?: string]> = {
   passed: ["passed"],
   failed: ["failed"],
   signaled: ["failed", "Killed by a signal"],
   out_of_memory: ["failed"],
-  failed_allowed: ["allowed", "Failed, allowed to"],
   timed_out: ["timed-out"],
+  allowed_failure: ["allowed", "Failed, allowed"],
   infra_failed: ["infra", "Infrastructure failed"],
   runtime: ["infra", "Infrastructure failed"],
   active: ["running", "Running"],
@@ -55,6 +54,8 @@ export const TONE: Record<Look, string> = {
 };
 
 export const isFailure = (state: string) => ["failed", "timed-out", "infra"].includes(lookOf(state));
+/** Something in it failed, also when the pipeline allows that: there is an error to show. */
+export const hasError = (state: string) => isFailure(state) || lookOf(state) === "allowed";
 export const isLive = (state: string) => ["preparing", "running"].includes(lookOf(state));
 /** Nothing will happen to it any more. */
-export const isOver = (state: string) => ["passed", "failed", "timed_out", "infra_failed", "canceled", "skipped"].includes(state);
+export const isOver = (state: string) => ["passed", "allowed_failure", "failed", "timed_out", "infra_failed", "canceled", "skipped"].includes(state);

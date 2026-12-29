@@ -125,7 +125,7 @@ impl Serialize for Attempts<'_> {
         to.collect_seq(self.0.iter().map(|before| Attempt {
             attempt: Id(before.attempt),
             number: before.number,
-            state: before.state().as_str(),
+            state: before.state.as_str(),
             failure_class: before.failure_class.map(|class| class.as_str()),
             started_ms: before.started.0,
             finished_ms: before.finished.0,

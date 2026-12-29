@@ -81,7 +81,7 @@ func opens(t *testing.T, state string, finished bool, jobs string, query string,
 }
 
 func aJob(id, name, state, attempt, more string) string {
-	terminal := strings.Contains("passed failed timed_out infra_failed canceled skipped", state)
+	terminal := strings.Contains("passed failed allowed_failure timed_out infra_failed canceled skipped", state)
 	said, _ := json.Marshal(attempt)
 	if attempt == "" {
 		said = []byte("null")
@@ -100,6 +100,8 @@ func TestARunOpensAtWhatSomebodyComesFor(t *testing.T) {
 		{"the first that failed", "failed", true, []string{aJob(jobA, "a", "passed", attemptA, ""), aJob(jobB, "b", "failed", attemptB, "")}, jobB},
 		{"a failure of the change before one of the machine", "failed", true, []string{aJob(jobA, "a", "infra_failed", attemptA, ""), aJob(jobB, "b", "timed_out", attemptB, "")}, jobB},
 		{"the machine's failure without another", "infra_failed", true, []string{aJob(jobB, "b", "passed", attemptB, ""), aJob(jobA, "a", "infra_failed", "", "")}, jobA},
+		{"a failure before one that is allowed", "failed", true, []string{aJob(jobA, "a", "allowed_failure", attemptA, ""), aJob(jobB, "b", "infra_failed", attemptB, "")}, jobB},
+		{"an allowed failure without another", "allowed_failure", true, []string{aJob(jobA, "a", "passed", attemptA, ""), aJob(jobB, "b", "allowed_failure", attemptB, "")}, jobB},
 		{"the job that has run the longest", "active", false, []string{aJob(jobA, "a", "running", attemptA, leased(9)), aJob(jobB, "b", "running", attemptB, leased(5))}, jobB},
 		{"what runs, although one has failed", "active", false, []string{aJob(jobA, "a", "failed", attemptA, leased(1)), aJob(jobB, "b", "preparing", attemptB, leased(5))}, jobB},
 		{"the only job", "passed", true, []string{aJob(jobA, "a", "passed", attemptA, "")}, jobA},

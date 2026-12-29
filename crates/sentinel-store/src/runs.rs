@@ -53,7 +53,7 @@ pub fn create_run_without(
     let mut mark_index = tx.prepare_cached(
         "UPDATE jobs SET spec_index = ?1, cpu_millis = ?3, memory_bytes = ?4, timeout_ms = ?5,
                 disk_bytes = ?6, arch = ?7, labels = ?8, concurrency_group = ?9,
-                runtime = ?10, locks = ?11, skip = ?12, repeatable = ?13
+                runtime = ?10, locks = ?11, skip = ?12, repeatable = ?13, may_fail = ?14
          WHERE id = ?2",
     )?;
     let mut insert_lock = tx.prepare_cached(
@@ -89,6 +89,7 @@ pub fn create_run_without(
             job.spec.locks.len() as i64,
             left_out.then_some(SkipReason::Paths.code()),
             job.spec.repeatable,
+            job.spec.may_fail,
         ])?;
         // The resources outlive this transaction only as rows: the placement statement and the bound
         // sweep read them, never the spec.
@@ -222,7 +223,8 @@ pub fn last_good_commit(
 
 const GOOD_WITHIN: i64 = 200;
 
-// The states are passed and skipped.
+// The states are passed and skipped. A run with an allowed failure is not among them: the job that failed would be left out
+// of the next one, which would then look as if everything had passed.
 const LAST_GOOD_SQL: &str = "SELECT source_sha FROM (
         SELECT r.source_sha, r.state, r.created_ms
         FROM run_provenance p INDEXED BY provenance_by_branch CROSS JOIN runs r ON r.id = p.run_id
@@ -575,7 +577,8 @@ pub fn rerun_job(
 }
 
 /// Puts every job of a run that failed, timed out or was lost to its worker back to work, and what was skipped because of
-/// them behind them. A job whose cancellation was asked for stays as it is. `Conflict` when that leaves no job.
+/// them behind them. A job whose failure is allowed stays as it is: its run did not fail by it. A job whose
+/// cancellation was asked for stays as it is. `Conflict` when that leaves no job.
 pub fn rerun_failed(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -626,12 +629,6 @@ fn rerun(
             terminal_ms = NULL, skip = CASE skip WHEN 1 THEN 1 END
          WHERE id = ?2 AND tenant_id = ?3 AND state_code = ?4 AND cancel_requested = 0",
     )?;
-    // A rerun that was called off before a worker took it left the fence where it was.
-    let mut started = tx.prepare_cached(
-        "INSERT INTO job_reruns(job_id, fence, tenant_id, user_id)
-         SELECT id, fence, tenant_id, ?3 FROM jobs WHERE id = ?1 AND tenant_id = ?2
-         ON CONFLICT(job_id, fence) DO UPDATE SET user_id = excluded.user_id",
-    )?;
     let mut again = vec![false; states.len()];
     let mut out = Vec::with_capacity(chosen.len());
     for (index, &(job, state)) in states.iter().enumerate().skip(first) {
@@ -652,26 +649,29 @@ fn rerun(
                 state: row.state,
                 fence: row.fence,
                 cancel_requested: row.cancel_requested,
+                may_fail: row.may_fail,
             };
             let mut next = control.apply(Actor::Controller, Event::Rerun)?;
             if behind {
                 next = JobState::Blocked;
             }
-            reset_terminal_job(tx, tenant, job, &row, next, now, false)?;
+            reset_terminal_job(tx, tenant, job, &row, next, now, Some(by))?;
             out.push((job, next));
-        } else if state != skipped
-            || !behind
-            || revive.execute(params![
-                encode_state(JobState::Blocked),
-                job.as_bytes(),
-                tenant.as_bytes(),
-                encode_state(skipped),
-            ])? != 1
-        {
-            continue;
+        } else {
+            if state != skipped
+                || !behind
+                || revive.execute(params![
+                    encode_state(JobState::Blocked),
+                    job.as_bytes(),
+                    tenant.as_bytes(),
+                    encode_state(skipped),
+                ])? != 1
+            {
+                continue;
+            }
+            put_back(tx, tenant, job, state, Some(by))?;
         }
         again[index] = true;
-        started.execute(params![job.as_bytes(), tenant.as_bytes(), by.as_bytes()])?;
         crate::checks::record_job(tx, tenant, job, now)?;
     }
     tx.prepare_cached(
@@ -711,7 +711,31 @@ pub fn force_fresh(tx: &Transaction<'_>, tenant: TenantId, run: RunId) -> Result
     Ok(())
 }
 
-/// Reset one observed terminal job without rewriting its attempt history.
+/// Keeps how a job had ended that goes back to work, and who asked for it.
+fn put_back(
+    tx: &Transaction<'_>,
+    tenant: TenantId,
+    job: JobId,
+    ended: JobState,
+    by: Option<UserId>,
+) -> Result<()> {
+    // Called off before a worker took it, a rerun left the fence where it was, and its end is not the attempt's.
+    tx.prepare_cached(
+        "INSERT INTO job_reruns(job_id, fence, state_code, tenant_id, user_id)
+         SELECT id, fence, ?3, tenant_id, ?4 FROM jobs WHERE id = ?1 AND tenant_id = ?2
+         ON CONFLICT(job_id, fence) DO UPDATE SET user_id = excluded.user_id",
+    )?
+    .execute(params![
+        job.as_bytes(),
+        tenant.as_bytes(),
+        encode_state(ended),
+        by.map(|user| *user.as_bytes()),
+    ])?;
+    Ok(())
+}
+
+/// Reset one observed terminal job without rewriting its attempt history. `by` is `None` for a request on GitHub, which
+/// also clears a cancellation.
 pub(crate) fn reset_terminal_job(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -719,7 +743,7 @@ pub(crate) fn reset_terminal_job(
     observed: &jobs::JobRow,
     next: JobState,
     now: UnixMillis,
-    clear_cancel: bool,
+    by: Option<UserId>,
 ) -> Result<()> {
     if !matches!(observed.state, JobState::Terminal(_))
         || !matches!(next, JobState::Queued | JobState::Blocked)
@@ -738,7 +762,7 @@ pub(crate) fn reset_terminal_job(
         .execute(params![
             encode_state(next),
             (next == JobState::Queued).then_some(now.0),
-            !clear_cancel && observed.cancel_requested,
+            by.is_some() && observed.cancel_requested,
             job.as_bytes(),
             tenant.as_bytes(),
             encode_state(observed.state),
@@ -748,7 +772,7 @@ pub(crate) fn reset_terminal_job(
     if changed != 1 {
         return Err(Error::Conflict);
     }
-    Ok(())
+    put_back(tx, tenant, job, observed.state, by)
 }
 
 #[cfg(test)]
@@ -848,7 +872,7 @@ mod tests {
                 &observed,
                 JobState::Queued,
                 UnixMillis(2),
-                false,
+                Some(UserId::new()),
             ),
             Err(Error::Conflict)
         ));
@@ -872,7 +896,7 @@ mod tests {
                 &observed,
                 JobState::Queued,
                 UnixMillis(2),
-                true,
+                None,
             ),
             Err(Error::Conflict)
         ));

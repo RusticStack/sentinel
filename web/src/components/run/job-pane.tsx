@@ -18,7 +18,7 @@ import { failureGroups } from "@/features/runs/failures";
 import { causeOf } from "@/features/runs/names";
 import { clock } from "@/lib/format";
 import { jobHref } from "@/lib/routes";
-import { isFailure, stateLabel } from "@/lib/states";
+import { hasError, stateLabel } from "@/lib/states";
 import { ErrorPanel, MACHINE } from "./error-panel";
 import { Took } from "./job-column";
 import { Choose, PaneHead } from "./pane-head";
@@ -47,7 +47,7 @@ export function JobPane({ run, job, attempt, pipeline, opened, fault, onRetry, o
   const earlier = attempt !== job.attempt;
   const before = earlier ? job.earlier.find((each) => each.attempt === attempt) : undefined;
   const cause = before ? causeOf(before, before.number) : causeOf(job, job.attempt_number);
-  const group = !earlier && isFailure(job.state) ? failureGroups(run.jobs).find(({ jobs }) => jobs.some(({ id }) => id === job.id)) : undefined;
+  const group = !earlier && hasError(job.state) ? failureGroups(run.jobs).find(({ jobs }) => jobs.some(({ id }) => id === job.id)) : undefined;
   return (
     <>
       <PaneHead run={run} job={job} mark={before ? <StateGlyph state={before.state} size={12} label /> : undefined} action={earlier ? undefined : <Act job={job} onRerun={onRerun} onCancel={onCancel} />}>

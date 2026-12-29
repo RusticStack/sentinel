@@ -76,8 +76,8 @@ func (r *reader) details(id string) (any, *Fault) {
 		}
 		settled := attemptPart{Job: job.ID, Name: job.Name, Attempt: job.Attempt}
 		switch job.State {
-		case "failed", "timed_out", "infra_failed":
-			failed = true
+		case "failed", "timed_out", "infra_failed", "allowed_failure":
+			failed = failed || job.State != "allowed_failure"
 			named = named || job.Failure != nil && job.Failure.Test != ""
 			// Those are open when the page comes; the steps of the others are read when somebody opens them.
 			if len(out.Steps) < maxSteps {

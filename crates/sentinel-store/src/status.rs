@@ -21,21 +21,13 @@ pub struct Earlier {
     pub attempt: AttemptId,
     /// Which of the job's attempts it was, from 1. An offer that no worker took is none.
     pub number: u64,
-    /// `None` for one that passed.
+    /// How the job had ended with it, or for one that a fault ended and the job followed by itself, how it ended.
+    pub state: JobState,
     pub failure_class: Option<FailureClass>,
     pub started: UnixMillis,
     pub finished: UnixMillis,
     /// Who ran the job again to get it; `None` for the first, and for one that a fault brought about.
     pub started_by: Option<RunActor>,
-}
-
-impl Earlier {
-    pub fn state(&self) -> JobState {
-        JobState::Terminal(
-            self.failure_class
-                .map_or(Outcome::Passed, FailureClass::outcome),
-        )
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,7 +166,8 @@ fn earlier_attempts(
     // An offer nobody took ran nothing. While no worker has the job, its newest attempt is an earlier one as well.
     let mut stmt = conn.prepare_cached(
         "SELECT a.id, a.fence, a.failure_class, a.acked_ms, a.released_ms, COUNT(*) OVER (),
-                r.fence, r.user_id, u.display_name
+                r.fence, r.user_id, u.display_name,
+                (SELECT e.state_code FROM job_reruns e WHERE e.job_id = j.id AND e.fence = a.fence)
          FROM jobs j JOIN attempts a ON a.job_id = j.id
          LEFT JOIN job_reruns r ON r.job_id = j.id AND r.fence = (
             SELECT MAX(x.fence) FROM job_reruns x WHERE x.job_id = j.id AND x.fence < a.fence)
@@ -204,14 +197,23 @@ fn earlier_attempts(
             break;
         }
         asked = row.get(6)?;
+        let failure_class = row
+            .get::<_, Option<i64>>(2)?
+            .map(|class| decode_failure(class).ok_or(Error::Corrupt("failure_class")))
+            .transpose()?;
+        let state = match row.get::<_, Option<i64>>(9)? {
+            Some(code) => decode_state(code).ok_or(Error::Corrupt("job_reruns.state_code"))?,
+            // Nobody put the job back to work after it, so a fault did. It is never taken for a pass.
+            None => JobState::Terminal(
+                failure_class.map_or(Outcome::InfraFailed, FailureClass::outcome),
+            ),
+        };
         earlier.push(Earlier {
+            state,
             attempt: AttemptId::from_bytes(row.get(0)?)
                 .map_err(|_| Error::Corrupt("attempt_id"))?,
             number: total - earlier.len() as u64,
-            failure_class: row
-                .get::<_, Option<i64>>(2)?
-                .map(|class| decode_failure(class).ok_or(Error::Corrupt("failure_class")))
-                .transpose()?,
+            failure_class,
             started: UnixMillis(row.get(3)?),
             finished: UnixMillis(row.get(4)?),
             started_by: person((row.get(7)?, row.get(8)?))?,
@@ -278,9 +280,9 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
         "SELECT j.id, j.name, j.state_code, j.failure_class, j.cancel_requested, j.fence,
                 j.queued_ms, j.leased_ms, j.preparing_ms, j.running_ms, j.finalizing_ms, j.terminal_ms,
                 a.id, a.log_state, j.outputs, j.lock_wait, a.worker_id, w.name, j.usual_ms,
-                CASE WHEN j.state_code IN (19, 20, 21) THEN
+                CASE WHEN j.state_code IN (18, 20, 21, 22) THEN
                     (SELECT f.body FROM attempt_failures f WHERE f.run_id = j.run_id AND f.attempt_id = a.id) END,
-                j.state_code IN (19, 20, 21)
+                j.state_code IN (18, 20, 21, 22)
                     AND EXISTS(SELECT 1 FROM test_outcome_queue q WHERE q.attempt_id = a.id),
                 CASE j.state_code WHEN 17 THEN j.skip END,
                 j.lost_reruns > 0 OR EXISTS(SELECT 1 FROM job_reruns r WHERE r.job_id = j.id)
@@ -460,7 +462,7 @@ fn fnv(mut hash: u64, bytes: &[u8]) -> u64 {
 pub const VERSION_JOBS_SQL: &str = "SELECT j.id, j.state_code, j.fence, j.cancel_requested,
         (SELECT a.log_state FROM attempts a WHERE a.job_id = j.id
          ORDER BY a.fence DESC LIMIT 1),
-        CASE WHEN j.state_code IN (19, 20, 21) THEN EXISTS(
+        CASE WHEN j.state_code IN (18, 20, 21, 22) THEN EXISTS(
             SELECT 1 FROM attempts a JOIN attempt_failures f ON f.run_id = j.run_id AND f.attempt_id = a.id
             WHERE a.job_id = j.id AND a.fence = j.fence) ELSE 0 END
      FROM jobs j WHERE j.run_id = ?1 AND j.tenant_id = ?2 ORDER BY j.id";

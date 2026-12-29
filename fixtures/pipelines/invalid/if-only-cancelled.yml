@@ -1,0 +1,8 @@
+# expect: nothing starts in a cancelled run
+schema: 1
+on: [push]
+jobs:
+  a:
+    image: busybox
+    steps:
+      - {id: s, run: "true", if: cancelled()}

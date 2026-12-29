@@ -1,5 +1,5 @@
 import type { RunSummary } from "@/api/types.ts";
-import { isFailure } from "../../lib/states.ts";
+import { hasError, isFailure } from "../../lib/states.ts";
 import { refName } from "../../lib/format.ts";
 import { logHref } from "../../lib/routes.ts";
 import { reasonLine } from "../runs/failures.ts";
@@ -24,7 +24,7 @@ export function noteOf(run: Row, wait: string | undefined): string | null {
     const begun = jobs.filter(([, state, , start]) => state === "canceled" && start !== null).map(([name]) => name);
     return begun.length ? `Stopped in ${listed(begun)}` : jobs.some(([, , , start]) => start !== null) ? "Stopped between two jobs" : "Canceled before it began";
   }
-  if (!isFailure(run.state)) return null;
+  if (!hasError(run.state)) return null;
   const said = run.state === "infra_failed" && !run.failure?.message ? null : reasonLine(run);
   if (said) return said;
   const failed = jobs.filter(([, state]) => isFailure(state)).map(([name]) => name);

@@ -19,7 +19,7 @@ import { failureGroups } from "@/features/runs/failures";
 import { placeOf, titleOf } from "@/features/runs/names";
 import { type RunLink, useDetails, useOpened, useRun } from "@/features/runs/use-run";
 import { jobHref, repositoryHref } from "@/lib/routes";
-import { lookOf, stateLabel } from "@/lib/states";
+import { isFailure, lookOf, stateLabel } from "@/lib/states";
 import { cn } from "@/lib/utils";
 import type { Late } from "@/server/late";
 import { JobColumn } from "./job-column";
@@ -108,7 +108,7 @@ export function RunView({ initial, pipeline: planned, first, details: given, loo
     return null;
   }
 
-  const again = finished && groups.length > 0;
+  const again = finished && groups.some(({ state }) => isFailure(state));
   // A key is pressed by accident more easily than a button, and what is on a branch may deploy.
   useShortcut("r", "Run failed jobs again", () => (run.pr === null ? setQuestion({ ask: "rerun" }) : void rerunFailed()), { on: again });
   const worst = groups[0]?.jobs[0];

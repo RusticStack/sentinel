@@ -19,7 +19,7 @@ const Part = ({ name, children }: { name: string; children: ReactNode }) => (
   </section>
 );
 
-const STATES = ["blocked", "queued", "leased", "running", "passed", "failed", "signaled", "out_of_memory", "failed_allowed", "timed_out", "infra_failed", "canceled", "skipped", "warning"];
+const STATES = ["blocked", "queued", "leased", "running", "passed", "allowed_failure", "failed", "signaled", "out_of_memory", "timed_out", "infra_failed", "canceled", "skipped", "warning"];
 const S = 1000;
 const usual: JobShape[] = [
   ["lint", "passed", 0, 400, 5 * S, 38 * S],

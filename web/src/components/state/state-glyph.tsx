@@ -38,8 +38,8 @@ export function StateGlyph({ state, progress, size = 14, label, className }: { s
       ) : null}
       {look === "allowed" ? (
         <>
-          <rect x="1.5" y="1.5" width="11" height="11" rx="2" />
-          <path d="m4.8 4.8 4.4 4.4m0-4.4-4.4 4.4" />
+          <rect x="1.5" y="1.5" width="11" height="11" rx="2.5" />
+          <path d="m5 5 4 4m0-4-4 4" />
         </>
       ) : null}
       {look === "infra" ? (

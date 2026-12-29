@@ -73,7 +73,7 @@ const NO_TIMES: JobTimes = { queued_ms: null, leased_ms: null, preparing_ms: nul
 /** `marks`: seconds after `start` at which the job was queued, leased, running, finishing and done. */
 export function job(n: number, name: string, state: JobState, start: number, marks: number[], extra: Partial<HeldJob> = {}): HeldJob {
   const at = (i: number) => (marks[i] === undefined ? null : start + marks[i] * 1000);
-  const terminal = ["passed", "failed", "infra_failed", "timed_out", "canceled", "skipped"].includes(state);
+  const terminal = ["passed", "allowed_failure", "failed", "infra_failed", "timed_out", "canceled", "skipped"].includes(state);
   return {
     id: jobId(n),
     name,

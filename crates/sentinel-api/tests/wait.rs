@@ -940,6 +940,7 @@ fn failure_view_parses_attempt_logs_with_stable_evidence_and_a_hard_budget() {
             index: 0,
             id: "test".into(),
             outcome: StepOutcome::Failed { code: 1 },
+            allowed: false,
             duration_ns: Some(12),
         }],
         detail: "step failed".into(),
@@ -1099,6 +1100,7 @@ fn step_record(index: u32, id: &str, outcome: StepOutcome) -> StepRecord {
         index,
         id: id.into(),
         outcome,
+        allowed: false,
         duration_ns: Some(1),
     }
 }

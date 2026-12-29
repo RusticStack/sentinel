@@ -51,4 +51,6 @@ test("a run is called what it is", () => {
   assert.equal(of("failed"), "");
   assert.equal(of("failed", "passed", "passed", "skipped"), " in 1 of 4 jobs, 1 skipped");
   assert.equal(of("canceled", "passed"), " after 1 of 2 jobs had passed");
+  assert.equal(of("allowed_failure", "passed", "skipped"), " in 1 of 3 jobs");
+  assert.equal(of("allowed_failure", "failed", "passed"), " in 1 of 3 jobs, 1 allowed to fail");
 });

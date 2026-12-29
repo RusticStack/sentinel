@@ -655,6 +655,7 @@ jobs:
             index: 0,
             id: "version".into(),
             outcome: StepOutcome::Passed,
+            allowed: false,
             duration_ns: Some(1),
         }],
         outputs: vec![("version".to_owned(), "1.4.0".to_owned())],
@@ -2481,7 +2482,7 @@ fn a_job_that_never_began_runs_again_elsewhere_first_and_at_most_twice() {
         earlier(&job),
         [(second.attempt, 2, None), (first.attempt, 1, None)]
     );
-    assert_eq!(job.earlier[1].state(), INFRA);
+    assert_eq!(job.earlier[1].state, INFRA);
     assert_eq!(
         (job.earlier[1].started, job.earlier[1].finished),
         (at(2_000), at(3_000))
@@ -2566,6 +2567,36 @@ fn a_job_that_was_run_again_many_times_tells_the_newest_attempts_and_counts_all(
     assert_eq!(told.earlier[0].number, told.attempt_number - 1);
     assert!(told.earlier.iter().all(|e| e.started_by.is_some()));
     assert_eq!(told.earlier[0].started, at(last.0));
+}
+
+#[test]
+fn an_earlier_attempt_keeps_the_state_its_job_ended_in() {
+    let f = fixture();
+    let w = worker(&f, f.pool, ROOMY);
+    let (run_id, jobs) = run(&f, CHAIN, at(1_000));
+    let (tenant, job, who) = (f.tenant, jobs[0], sentinel_core::UserId::new());
+    let done = [
+        Event::PreparationStarted,
+        Event::StepsStarted,
+        Event::FinalizationStarted,
+    ];
+    for (now, end) in [(2_000, Event::AllowedFailure), (3_000, Event::Passed)] {
+        let offer = hold(&f, w, at(now));
+        end_with(&f, w, &offer, &done, end, at(now + 1));
+        f.store
+            .writer()
+            .write(move |tx| runs::rerun_job(tx, tenant, job, who, at(now + 2)))
+            .unwrap();
+    }
+    let told = f.store.read(|c| status::run(c, tenant, run_id)).unwrap();
+    let states: Vec<_> = told.jobs[0].earlier.iter().map(|e| e.state).collect();
+    assert_eq!(
+        states,
+        [
+            JobState::Terminal(Outcome::Passed),
+            JobState::Terminal(Outcome::AllowedFailure)
+        ]
+    );
 }
 
 #[test]

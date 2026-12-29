@@ -74,7 +74,8 @@ export interface Repositories {
   next: string | null;
 }
 
-export type Outcome = "passed" | "failed" | "infra_failed" | "timed_out" | "canceled" | "skipped";
+/** `allowed_failure`: something failed that the pipeline allows to fail. It holds nothing up and is never shown as passed. */
+export type Outcome = "passed" | "allowed_failure" | "failed" | "infra_failed" | "timed_out" | "canceled" | "skipped";
 export type RunState = "pending" | "active" | Outcome;
 export type JobState =
   | "blocked"
@@ -319,12 +320,15 @@ export type StepOutcome =
   | "out_of_memory"
   | "timed_out"
   | "runtime"
-  | "not_run";
+  | "not_run"
+  | "allowed_failure";
 
 export interface StepRecord {
   index: number;
   id: string;
   outcome: StepOutcome;
+  /** Only with `allowed_failure`: how the step ended. */
+  allowed?: StepOutcome;
   exit_code?: number;
   signal?: number;
   duration_ns?: number;

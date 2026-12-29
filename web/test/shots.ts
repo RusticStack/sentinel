@@ -105,7 +105,8 @@ try {
         for (const [name, value] of Object.entries(shot.cookies ?? {})) await context.addCookies([{ name, value: encodeURIComponent(value), url: origin }]);
         const page = await context.newPage();
         page.setDefaultTimeout(5000);
-        page.on("console", (message) => message.type() === "error" && console.log(name, theme, width, message.text()));
+        // An event stream that the server ends is opened again.
+        page.on("console", (message) => message.type() === "error" && !message.text().includes("ERR_INCOMPLETE_CHUNKED_ENCODING") && console.log(name, theme, width, message.text()));
         page.on("pageerror", (error) => console.log(name, theme, width, error.message));
         await page.goto(origin + shot.path);
         await page.waitForTimeout(500);

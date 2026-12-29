@@ -37,7 +37,7 @@ function usualOf(state: World, run: HeldRun): { run: number | null; jobs: Record
 }
 
 function reasonOf(state: World, job: HeldJob): FailureReason | null {
-  if (!FAILED.includes(job.state) || !job.attempt || state.unread.has(job.attempt)) return null;
+  if (![...FAILED, "allowed_failure"].includes(job.state) || !job.attempt || state.unread.has(job.attempt)) return null;
   const said = state.reasons.get(job.attempt);
   const log = state.logs.get(job.attempt);
   if (said || !log || log.expired_ms) return said ?? null;
@@ -69,7 +69,8 @@ function shape(run: HeldRun, { name, state, terminal, timestamps }: HeldJob): Jo
 /** A row of a list of runs, with the parts that `include` names. */
 export function row(state: World, run: HeldRun, include: string[]): RunSummary {
   const { id, number, repository, sha, ref, pr, subject, author, created_ms, state: is, trigger, pipeline } = run;
-  const failed = run.jobs.filter((job) => FAILED.includes(job.state));
+  const real = run.jobs.filter((job) => FAILED.includes(job.state));
+  const failed = real.length ? real : run.jobs.filter((job) => job.state === "allowed_failure");
   const reason = is !== "active" && failed[0] ? reasonOf(state, failed[0]) : null;
   return {
     ...{ id, number, repository, sha, ref, pr, subject, author, created_ms, state: is, trigger, pipeline },

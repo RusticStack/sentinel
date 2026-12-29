@@ -242,6 +242,51 @@ fn a_dependency_result_can_be_named_in_the_condition() {
 }
 
 #[test]
+fn a_job_that_may_fail_holds_nothing_up_and_its_run_is_neither_passed_nor_failed() {
+    let f = fx();
+    let spec = spec_of(&format!(
+        "  lint: {{{STEPS}, may_fail: true}}\n  deploy: {{{STEPS}, needs: [lint]}}\n  \
+         notify: {{{STEPS}, needs: [lint], if: \"failure()\"}}\n  \
+         report: {{{STEPS}, needs: [lint], if: \"needs.lint.result == 'allowed_failure'\"}}\n"
+    ));
+    let (run, ids) = start(&f, &spec, Some("refs/heads/main"));
+    let (tenant, lint) = (f.tenant, id_of(&spec, &ids, "lint"));
+    finish(&f, run, lint, false, 20);
+    let allowed = Outcome::AllowedFailure;
+    assert_eq!(state(&f, lint), JobState::Terminal(allowed));
+    let row = f
+        .store
+        .read(move |c| jobs::get_job(c, tenant, lint))
+        .unwrap();
+    assert_eq!(
+        row.failure_class,
+        Some(FailureClass::CommandFailed),
+        "why it failed is kept"
+    );
+    assert_eq!(state(&f, id_of(&spec, &ids, "notify")), skipped());
+    for name in ["deploy", "report"] {
+        let job = id_of(&spec, &ids, name);
+        assert_eq!(state(&f, job), JobState::Queued, "{name}");
+        finish(&f, run, job, true, 30);
+    }
+    let stored: i64 = f
+        .store
+        .read(move |c| {
+            Ok(c.query_row(
+                "SELECT state FROM runs WHERE id = ?1",
+                [run.as_bytes()],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(
+        sentinel_store::codec::decode_run_state(stored),
+        Some(RunState::Terminal(allowed)),
+        "the triggers follow the same order"
+    );
+}
+
+#[test]
 fn a_skip_caused_by_a_failure_does_not_release_the_chain_behind_it() {
     let f = fx();
     let spec = spec_of(&format!(

@@ -296,7 +296,7 @@ function JobBar({ bar: { look, ready, start, work, wrap, end }, plan, run, axis,
   if (start !== null && end !== null) {
     if (work !== null && work > start) pieces.push([start, work, "bg-trace-dim", "Setup and caches"]);
     const over = wrap ?? end;
-    pieces.push([work ?? start, over, look === "infra" ? "bg-warn" : isBad(look) ? "bg-fail" : look === "canceled" ? "hatch" : "bg-trace", work === null ? "Setup" : "Steps"]);
+    pieces.push([work ?? start, over, look === "infra" || look === "allowed" ? "bg-warn" : isBad(look) ? "bg-fail" : look === "canceled" ? "hatch" : "bg-trace", work === null ? "Setup" : "Steps"]);
     if (end > over) pieces.push([over, end, "bg-trace-dim", "Caches and artifacts"]);
   }
   return (

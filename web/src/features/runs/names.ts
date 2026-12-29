@@ -29,9 +29,9 @@ export const listed = (names: string[]) => (names.length > 3 ? `${names.slice(0,
 export function tallyOf(jobs: Pick<Job, "state">[]): string {
   if (jobs.length < 2) return "";
   const count = (is: (state: string) => boolean) => jobs.filter(({ state }) => is(state)).length;
-  const [failed, passed, skipped, canceled] = [count(isFailure), count((state) => state === "passed"), count((state) => state === "skipped"), count((state) => state === "canceled")];
-  const first = failed ? ` in ${failed} of ${jobs.length} jobs` : passed ? ` after ${passed} of ${jobs.length} jobs had passed` : "";
-  return [first, failed && canceled ? `${canceled} canceled` : "", failed && skipped ? `${skipped} skipped` : ""].filter(Boolean).join(", ");
+  const [failed, allowed, passed, skipped, canceled] = [count(isFailure), ...["allowed_failure", "passed", "skipped", "canceled"].map((is) => count((state) => state === is))] as [number, number, number, number, number];
+  const first = failed || allowed ? ` in ${failed || allowed} of ${jobs.length} jobs` : passed ? ` after ${passed} of ${jobs.length} jobs had passed` : "";
+  return [first, failed && allowed ? `${allowed} allowed to fail` : "", failed && canceled ? `${canceled} canceled` : "", failed && skipped ? `${skipped} skipped` : ""].filter(Boolean).join(", ");
 }
 
 const TRIGGERS: Record<string, string> = { push: "Push", pull_request: "Pull request", merge_group: "Merge queue", schedule: "Schedule", manual: "By hand", poll: "New commit" };
