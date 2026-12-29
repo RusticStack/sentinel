@@ -1153,7 +1153,7 @@ sudo journalctl -u sentinel-worker -n 40 --no-pager"""
         w = self.worker
         section = (Path("/repo/docs/workers.md")).read_text().split("## Beside other services")[1].split("\n## ")[0]
         limits, disk, self.apart = re.findall(r"^```sh\n(.*?)^```$", section, re.S | re.M)
-        w.ok("set -e\n" + limits.replace("1200%", "150%").replace("48G", "4G"))
+        w.ok("set -e\n" + limits.replace("1200%", "350%").replace("48G", "4G"))
         w.ok("set -e\n" + disk.replace("200G", "20G"))
 
         def connected():
@@ -1166,21 +1166,21 @@ sudo journalctl -u sentinel-worker -n 40 --no-pager"""
         self.show("the worker's slice and its file system are set", True, w.ok(f"cat /sys/fs/cgroup{slice_}/cpu.max /sys/fs/cgroup{slice_}/memory.max; df -h --output=source,size,target /var/lib/sentinel-worker | tail -n 1"))
         self.slice = slice_
         capacity = self.api.call("GET", "/api/v1/workers?tenant=acme")["pools"][0]["workers"][0]["capacity"]["cpu_millis"]
-        self.show("the worker offers the processors it may use", capacity == 1000, f"{capacity / 1000:.0f} of 1.5")
+        self.show("the worker offers the processors it may use", capacity == 3000, f"{capacity / 1000:.0f} of 3.5")
         usage = f"awk '$1 == \"usage_usec\" {{print $2}}' /sys/fs/cgroup{slice_}/cpu.stat"
         # More than any job gets, so that the kernel is what stops it.
-        w.ok(f"for i in 1 2 3 4; do sudo systemd-run --quiet --collect --slice={slice_.rpartition('/')[2]} --uid=sentinel-worker timeout 25 sh -c 'while :; do :; done'; done")
+        w.ok(f"for i in 1 2 3 4 5 6; do sudo systemd-run --quiet --collect --slice={slice_.rpartition('/')[2]} --uid=sentinel-worker timeout 25 sh -c 'while :; do :; done'; done")
         run = self.push(self.pipeline("container", "", "echo it ran beside them").replace("    steps:", self.SMALL + "    steps:"), "burns")
         time.sleep(5)
         used = int(w.ok(usage))
         time.sleep(10)
         cores = (int(w.ok(usage)) - used) / 10e6
         ended = self.wait(run)
-        self.show("whatever runs in the worker's share, it takes no more", 1.3 < cores < 1.6 and ended["state"] == "passed", f"{cores:.2f} processors of 1.5; {self.ended(ended)}")
+        self.show("whatever runs in the worker's share, it takes no more", 3.2 < cores < 3.6 and ended["state"] == "passed", f"{cores:.2f} processors of 3.5; {self.ended(ended)}")
 
         host = "df --output=avail -BM / | tail -n 1 | tr -dc 0-9"
         before = int(w.ok(host))
-        w.run("sudo dd if=/dev/zero of=/var/lib/sentinel-worker/fill bs=1M 2>&1 | tail -n 1")
+        w.run("sudo fallocate -l $(df --output=avail -B1 /var/lib/sentinel-worker | tail -n 1) /var/lib/sentinel-worker/fill; sync")
         lost = before - int(w.ok(host))
         full = w.ok("df --output=avail -BM /var/lib/sentinel-worker | tail -n 1; sudo rm /var/lib/sentinel-worker/fill").strip()
         ran = self.quick()
@@ -1206,7 +1206,7 @@ sudo journalctl -u sentinel-worker -n 40 --no-pager"""
         self.retry(connected, 120)
         ran = self.quick()
         inside = w.ok("cat /proc/$(systemctl show -p MainPID --value sentinel-worker)/cgroup").strip()
-        self.show("with it the worker comes back, with its limits", ran["state"] == "passed" and slice_ in inside and "150000 100000" in w.ok(f"cat /sys/fs/cgroup{slice_}/cpu.max"), f"{inside}; {self.ended(ran)}")
+        self.show("with it the worker comes back, with its limits", ran["state"] == "passed" and slice_ in inside and "350000 100000" in w.ok(f"cat /sys/fs/cgroup{slice_}/cpu.max"), f"{inside}; {self.ended(ran)}")
 
     def journal(self):
         """What both machines write by themselves, for a reader to judge."""
