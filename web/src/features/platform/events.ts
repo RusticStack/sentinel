@@ -37,7 +37,7 @@ const EVENTS: Record<string, string> = {
   "worker-enrolled": "Worker added",
   "worker-uninstall-requested": "Removing a worker started",
   "worker-uninstalled": "Worker removed",
-  "worker-policy-changed": "Limits of a worker changed",
+  "worker-policy-changed": "Settings of a worker changed",
   "oauth-grant-issued": "App connected",
   "oauth-grant-revoked": "App signed out",
   "oauth-refresh-replay": "Used-up app token tried again",

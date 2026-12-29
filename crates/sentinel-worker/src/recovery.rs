@@ -134,6 +134,7 @@ pub fn recover(root: &Path, worker: WorkerId) -> Result<(Recovered, Vec<Leftover
         }
         let _ = fs::remove_dir_all(path.with_extension("askpass"));
     }
+    crate::vault::recover(root)?;
     crate::runner::reap_dirs(root, |_| false);
     reap_secret_directories(root)?;
     if let Ok(entries) = fs::read_dir(root.join(sentinel_git::mirror::MIRRORS_DIR)) {

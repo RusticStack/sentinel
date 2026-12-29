@@ -145,6 +145,23 @@ fn occupied(root: &std::path::Path) -> u64 {
     bytes
 }
 
+/// What a container refuses, and what the hint of a failed installation promises.
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn a_guest_may_change_its_system_and_the_owner_of_a_file() {
+    let setup = setup();
+    pull();
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (_, vm) = start(root.path(), &setup, workspace.path(), &[]);
+    let script = "mkdir -p /usr/local/bin; echo installed > /usr/local/bin/x; chown 1001 /usr/local/bin/x; \
+                  cat /usr/local/bin/x; stat -c %u /usr/local/bin/x";
+    let exit = vm.exec(&sh(script, 60), &[]).unwrap();
+    let said = text(&exit.stderr);
+    assert_eq!(text(&exit.stdout), "installed\n1001", "{said}");
+    vm.destroy().unwrap();
+}
+
 #[test]
 #[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
 fn what_a_guest_writes_to_its_console_takes_no_disk_of_the_worker() {
@@ -614,6 +631,7 @@ fn a_cancel_during_the_start_leaves_no_vm() {
                 WorkerId::new(),
                 attempt,
                 IMAGE,
+                None,
                 limits(),
                 &workspace,
                 &[],

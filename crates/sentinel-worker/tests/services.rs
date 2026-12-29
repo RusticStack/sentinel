@@ -130,6 +130,7 @@ fn run(image: &str, network: Network, job: &str) -> Ran {
         reuse_fresh: false,
         cache_budget_bytes: 1 << 30,
         mirrors: None,
+        open: None,
         prepare_hold: None,
         network,
         runtime: Default::default(),

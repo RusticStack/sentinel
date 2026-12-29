@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use crate::evidence::{
     LogScope, Reports, json_len, log_reports, looks_binary, step_outcome_name, step_state,
 };
-use crate::no_network;
+use crate::hint;
 
 use super::{
     Request, Route, State, auth, err, id, identify, ok, query_param, store_error, stream_name,
@@ -120,7 +120,7 @@ pub(super) fn attempt_evidence(
         seeded = seeded.saturating_add(frames[first].bytes.len());
     }
     let page = &evidence.page;
-    let no_network = no_network::of(&summary, step, frames);
+    let hint = hint::of(&summary, step, frames);
     let mut body = json!({
         "schema": "sentinel.evidence/1",
         "attempt": attempt.to_string(),
@@ -132,7 +132,7 @@ pub(super) fn attempt_evidence(
             "failure_class": status.failure_class.map(|class| class.as_str()),
         },
         "failed_step": step.map(|record| step_json(record, &mut scrub)),
-        "no_network": no_network,
+        "hint": hint,
         "steps": steps,
         "omitted_steps": omitted_steps,
         "diagnostics": diagnostics,

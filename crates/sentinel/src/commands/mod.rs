@@ -745,7 +745,7 @@ pub fn jobs_text(run: &Value) -> String {
                 text(before, "attempt")
             ));
         }
-        if let Some(hint) = job["failure"]["no_network"].as_str() {
+        if let Some(hint) = job["failure"]["hint"].as_str() {
             out.push_str(&format!("    {hint}\n"));
         }
     }
@@ -765,9 +765,9 @@ mod tests {
     fn a_job_that_lacked_the_network_is_followed_by_the_server_s_words() {
         let run = serde_json::json!({ "jobs": [
             { "name": "deps", "state": "failed", "failure_class": "command_failed",
-              "failure": { "no_network": "This job had no network." } },
+              "failure": { "hint": "This job had no network." } },
             { "name": "lint", "state": "failed", "failure_class": "command_failed",
-              "failure": { "no_network": null } },
+              "failure": { "hint": null } },
         ] });
         let text = jobs_text(&run);
         let lines: Vec<&str> = text.lines().collect();

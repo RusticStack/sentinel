@@ -140,6 +140,7 @@
             "end_line": 1,
             "failed_jobs": 1,
             "group": "620d6356071e9f92",
+            "hint": "This job had no network. To give it one, let it run on a worker that allows it: runs_on: { labels: [egress] }",
             "job": {
               "id": "job_2ae4859b-c700-4ccb-a807-dae065d94d09",
               "name": "fetch"
@@ -149,7 +150,6 @@
             "log_line": null,
             "log_seq": null,
             "message": null,
-            "no_network": "This job had no network. To give it one, let it run on a worker that allows it: runs_on: { labels: [egress] }",
             "path": null,
             "step": {
               "exit_code": 6,
@@ -198,6 +198,7 @@
             "end_line": 19,
             "failed_jobs": 1,
             "group": "13f294b8da868f35",
+            "hint": null,
             "job": {
               "id": "job_6a1b68b2-d80e-45e3-b8e5-2775eb7e9989",
               "name": "test"
@@ -207,7 +208,6 @@
             "log_line": 10,
             "log_seq": 1,
             "message": "assertion `left == right` failed: claimed twice",
-            "no_network": null,
             "path": "src/retry.rs",
             "step": {
               "exit_code": 101,
@@ -502,12 +502,12 @@
             "attempt": "att_549a3fe6-bc82-4bef-9350-399e1e9f89ca",
             "end_line": 405,
             "group": "058b1f98ebbbb6f9",
+            "hint": null,
             "kind": "message",
             "line": 42,
             "log_line": 403,
             "log_seq": 3,
             "message": "api_test.go:42: expected 200, got 500",
-            "no_network": null,
             "path": "api_test.go",
             "step": {
               "exit_code": 1,
@@ -644,12 +644,12 @@
             "attempt": "att_5035c21a-f01a-4126-8b1a-57551d6c2271",
             "end_line": 19,
             "group": "13f294b8da868f35",
+            "hint": null,
             "kind": "values",
             "line": 42,
             "log_line": 10,
             "log_seq": 1,
             "message": "assertion `left == right` failed: claimed twice",
-            "no_network": null,
             "path": "src/retry.rs",
             "step": {
               "exit_code": 101,
@@ -839,12 +839,12 @@
               "attempt": "att_549a3fe6-bc82-4bef-9350-399e1e9f89ca",
               "end_line": 405,
               "group": "058b1f98ebbbb6f9",
+              "hint": null,
               "kind": "message",
               "line": 42,
               "log_line": 403,
               "log_seq": 3,
               "message": "api_test.go:42: expected 200, got 500",
-              "no_network": null,
               "path": "api_test.go",
               "step": {
                 "exit_code": 1,
@@ -986,6 +986,7 @@
           "condition": null,
           "cpu_millis": 2000,
           "disk_bytes": 10737418240,
+          "docker": false,
           "finalizer": null,
           "handoff": [],
           "history": "shallow",
@@ -1023,6 +1024,7 @@
           "condition": null,
           "cpu_millis": 2000,
           "disk_bytes": 10737418240,
+          "docker": false,
           "finalizer": null,
           "handoff": [],
           "history": "shallow",
@@ -1285,7 +1287,7 @@
   },
   {
     "answer": {
-      "attempt": "att_1a48cf68-8348-4f59-af5a-68261021e2aa",
+      "attempt": "att_baf97265-a244-4d29-96f8-be0a5137d842",
       "detail": "step unit exited 1",
       "guest_image": null,
       "image_present": null,
@@ -1352,7 +1354,7 @@
         "skipped_files": 0,
         "status": "collected"
       },
-      "attempt": "att_89c43de8-f108-4284-b2d3-16fe5f375e4f",
+      "attempt": "att_baf97265-a244-4d29-96f8-be0a5137d842",
       "authoritative": {
         "current_attempt": true,
         "failure_class": "command_failed",
@@ -1367,7 +1369,8 @@
         "outcome": "failed",
         "signal": null
       },
-      "job": "job_e20f061e-9531-4d91-8d4b-cd5a9707e0ea",
+      "hint": null,
+      "job": "job_f8cecd17-c309-4eeb-8302-7a7e729ed8ff",
       "log_complete": false,
       "log_gaps": [
         [
@@ -1377,7 +1380,6 @@
       ],
       "log_gaps_truncated": false,
       "next_cursor": null,
-      "no_network": null,
       "omitted_diagnostics": 0,
       "reports": [
         {
@@ -1428,17 +1430,17 @@
             ],
             "freshness": "incomplete",
             "provenance": {
-              "attempt_id": "att_89c43de8-f108-4284-b2d3-16fe5f375e4f",
+              "attempt_id": "att_baf97265-a244-4d29-96f8-be0a5137d842",
               "collected_from": "stdout",
               "format": "go_test_json",
               "input_sha256": "92c7a9769350a0c8f832dca27cec96240723e34a6696d0b28b25c71c4b6ad6d8",
-              "job_id": "job_e20f061e-9531-4d91-8d4b-cd5a9707e0ea",
+              "job_id": "job_f8cecd17-c309-4eeb-8302-7a7e729ed8ff",
               "parser_version": "1",
               "producer": {
                 "name": "go test",
                 "version": null
               },
-              "run_id": "run_5a2c04bd-fc8a-4f74-a7e3-29d75e82615a",
+              "run_id": "run_d06dc500-5afe-4fbf-9be2-3124d780e989",
               "step": {
                 "index": 1,
                 "key": "unit"
@@ -1452,7 +1454,7 @@
           }
         }
       ],
-      "run": "run_5a2c04bd-fc8a-4f74-a7e3-29d75e82615a",
+      "run": "run_d06dc500-5afe-4fbf-9be2-3124d780e989",
       "schema": "sentinel.failure/1",
       "tail": {
         "frames": [
@@ -1486,7 +1488,7 @@
         "skipped_files": 0,
         "status": "collected"
       },
-      "attempt": "att_d9e5b7fc-d95d-4a3a-a577-1d7c8204c1c3",
+      "attempt": "att_8a04c368-e9a1-4fa0-800e-8781f5cf6cc7",
       "authoritative": {
         "current_attempt": true,
         "failure_class": "command_failed",
@@ -1501,15 +1503,15 @@
         "outcome": "failed",
         "signal": null
       },
-      "job": "job_7ac010a4-6a5c-46b8-903f-44cf77df235d",
+      "hint": "This job had no network. To give it one, let it run on a worker that allows it: runs_on: { labels: [egress] }",
+      "job": "job_849cb9be-8bd3-43c5-bc47-2c4c72dd660f",
       "log_complete": true,
       "log_gaps": [],
       "log_gaps_truncated": false,
       "next_cursor": null,
-      "no_network": "This job had no network. To give it one, let it run on a worker that allows it: runs_on: { labels: [egress] }",
       "omitted_diagnostics": 0,
       "reports": [],
-      "run": "run_e139ed4f-9312-462d-9fa8-13b68f048771",
+      "run": "run_a5f45b2d-59a3-4c9b-986e-a5d37ee8536d",
       "schema": "sentinel.failure/1",
       "tail": {
         "frames": [
@@ -1725,6 +1727,7 @@
               },
               "connected": false,
               "draining": false,
+              "exposed": false,
               "free": {
                 "cpu_millis": 6000,
                 "disk_bytes": 96636764160,
@@ -2466,6 +2469,7 @@
               "disk_bytes": 107374182400,
               "memory_bytes": 17179869184
             },
+            "exposed": false,
             "over_cap": {
               "cpu_millis": 0,
               "disk_bytes": 0,
@@ -2666,10 +2670,10 @@
           "attempts": 0,
           "detail": null,
           "event": "ref_update",
-          "id": "dlv_34d6786a-ceef-4049-a952-f5496a689b0e",
+          "id": "dlv_36eb8d20-fa12-4f55-82b9-39be0a44b871",
           "next_attempt_ms": null,
           "reason": null,
-          "received_ms": 1798513476778,
+          "received_ms": 1798512746878,
           "ref": "refs/heads/main",
           "run": null,
           "settled_ms": null,

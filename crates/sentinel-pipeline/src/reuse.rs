@@ -173,6 +173,7 @@ mod tests {
             locks: Vec::new(),
             repeatable: false,
             may_fail: false,
+            docker: false,
             secrets: Vec::new(),
             registry_auth: None,
             permissions: Vec::new(),

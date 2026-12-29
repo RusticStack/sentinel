@@ -23,7 +23,7 @@ use sentinel_store::{
 };
 use serde_json::{Value, json};
 
-use crate::no_network;
+use crate::hint;
 use crate::{
     evidence::{
         LogScope, Reports, bounded_log_suffix, json_len, log_reports, looks_binary, sha256_hex,
@@ -408,7 +408,7 @@ pub(super) fn attempt_failure(
                 _ => None,
             },
         })),
-        "no_network": no_network::of(&summary, step, &log_view.frames),
+        "hint": hint::of(&summary, step, &log_view.frames),
         "timings_ns": {
             "checkout": summary.checkout_ns,
             "image_pull": summary.image_pull_ns,

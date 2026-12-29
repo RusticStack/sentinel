@@ -58,6 +58,7 @@ jobs:                           # 1 to 64; names [a-z0-9][a-z0-9_-]*, at most 64
     locks: [db/staging]         # at most 4
     repeatable: true            # default false; its steps may run twice after a fault
     may_fail: true              # default false; a failure does not fail the run
+    docker: true                # default false; a Docker engine for the job, in a microVM
     cache: []                   # at most 8
     steps:                      # required; 1 to 64, in order, in one container and workspace
       - id: test                # required, unique in the job
@@ -155,15 +156,48 @@ The job reaches each service by its name, on the port the server listens on, als
 - **Rights.** A service gets what it needs to prepare its data directory and then become another user, and nothing more.
 - **Failure.** When a job fails, the last 50 lines of each service's log stand under the step that failed. A service that ends before it is ready, or is not ready in time, fails the job before its first step. One that ends later does not fail the job by itself; a step that needs it does. Its log is shown also when the job passes.
 - **Values.** `env` is plain text in the file, in which only `${{ matrix.NAME }}` is replaced. A service cannot have secrets, so use made-up passwords.
-- A job with services runs in a container, whatever the worker's default is. `isolation: microvm` is refused, and so is `reuse`.
+- A job with services runs in a container, whatever the worker's default is. `isolation: microvm` is refused, and so are `reuse` and [`docker`](#docker-docker); a job with `docker` starts its servers with Compose.
 
 ## Steps and shells
 
 `sh` runs the text with `/bin/sh -e`, so the first failing command fails the step. `bash` runs it with `bash -e -o pipefail` and has to be in the image. What `$0` holds is not defined. Exit status 0 passes. After a failed step only the steps run whose [`if` asks for it](#when-a-step-runs).
 
-A step's `env` overrides the job's. Sentinel's own `SENTINEL_*` variables cannot be overridden. [Variables](#variables) lists them and shows how a step gets the branch, the tag or an input. The root file system is read-only; the workspace, `/tmp` and cache paths are writable.
+A step's `env` overrides the job's. Sentinel's own `SENTINEL_*` variables cannot be overridden. [Variables](#variables) lists them and shows how a step gets the branch, the tag or an input. The workspace, `/tmp` and cache paths are writable; the rest is [only in a microVM](jobs.md#the-image).
 
 Before and after a step that uses secrets, every process that earlier steps left running is stopped. The job's [services](#services-services) keep running.
+
+## Docker (`docker:`)
+
+A job with `docker: true` has a Docker engine of its own, for building images, Compose and Testcontainers:
+
+```yaml
+image:
+  image: rust:1
+  docker: true
+  runs_on: {labels: [egress]}
+  secrets: [REGISTRY_PASSWORD]
+  steps:
+    - {id: build, run: docker build -t registry.example.com/app .}
+    - {id: test, run: docker compose up --exit-code-from tests}
+    - id: push
+      if: event.ref == 'refs/heads/main'
+      secrets: [REGISTRY_PASSWORD]
+      run: |
+        trap 'docker logout registry.example.com' EXIT
+        echo "$REGISTRY_PASSWORD" | docker login -u ci --password-stdin registry.example.com
+        docker push registry.example.com/app
+```
+
+The engine runs before the first step, and every client finds it at the usual place, `/var/run/docker.sock`. The job's image needs nothing: `docker` with Compose and Buildx is there, unless the image has its own. Paths in `-v` are the job's paths, and a published port is on `localhost`.
+
+- **It needs a microVM**, because who controls a Docker engine controls the machine it runs on. The job waits for an amd64 worker with KVM, and the queue says so when there is none; `isolation: container` is an error.
+- **Limits.** The job's `memory` holds for all containers together, and its `disk` for images and volumes. What a container writes to `/tmp` of the job is in memory.
+- **Network.** Containers reach what the job reaches. Without `egress` nothing can be pulled; `docker load` and `FROM scratch` work.
+- **A step with `secrets` starts and ends without containers**, like without any other process an earlier step left running. The same holds after a step that ran out of time. Images, volumes and networks stay. Start what such a step needs in the step itself.
+- **`docker login` writes the password to `~/.docker/config.json`**, where every later step of the job can read it. The `trap` above removes it however the step ends.
+- **There is no setting for it.** Every amd64 worker with microVMs gives an engine to any job it may run.
+- A job that breaks its engine has none from then on: its next steps say so in their log, and those that call `docker` fail.
+- Nothing is kept for the next job. [Recipes](recipes.md#docker-layers) shows how to cache layers. `reuse` cannot be combined with `docker`.
 
 ## GitHub token (`permissions:`)
 
@@ -419,10 +453,10 @@ artifacts:
 package:
   needs: [build]
   handoff:
-    - {from: build, artifact: release, into: dist}
+    - {from: build, artifact: release, into: built}
 ```
 
-The files are in `dist` before the first step runs. If the artifact is missing, expired or damaged, the job fails without running. Each may have at most 1 GiB.
+The files are there before the first step runs. Each keeps its whole path in the workspace it came from, below `into`: `dist/app.js` of the artifact above is `built/dist/app.js` here, and with `into: dist` it would be `dist/dist/app.js`. `into` is a directory in the workspace and cannot be `.`. If the artifact is missing, expired or damaged, the job fails without running. Each may have at most 1 GiB.
 
 ## Declared outputs
 
@@ -483,7 +517,7 @@ reuse:
 
 **List every file the job reads.** The result is found again by those files, the commands, the environment with the [values it takes from the run](#variables), the image and the rest of the job's declaration. A file you forget can change without the job running again. A pattern that matches nothing turns reuse off for that run.
 
-It cannot be combined with `secrets`, `permissions`, any `if`, a step with `may_fail`, `outputs`, `handoff`, `finalize`, `checkout.repositories` or an artifact with `when: step:ID`. A rerun, and a manual run with `fresh: true`, always executes. More is in [cache](cache.md#reuse-the-result-of-a-whole-job).
+It cannot be combined with `secrets`, `permissions`, `docker`, any `if`, a step with `may_fail`, `outputs`, `handoff`, `finalize`, `checkout.repositories` or an artifact with `when: step:ID`. A rerun, and a manual run with `fresh: true`, always executes. More is in [cache](cache.md#reuse-the-result-of-a-whole-job).
 
 ## Matrices
 

@@ -156,7 +156,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
     "outputs": {}, "lock_wait": null, "failure_pending": false,
     "failure": { "kind": "values", "message": "assertion failed", "test": "parser::empty", "path": "src/parser.rs",
                  "line": 41, "values": [{ "label": "left", "value": "1" }, { "label": "right", "value": "2" }],
-                 "log_line": 212, "end_line": 230, "no_network": null }
+                 "log_line": 212, "end_line": 230, "hint": null }
   }]
 }
 ```
@@ -165,7 +165,7 @@ Connect again with the last `id` in `Last-Event-ID` and you miss nothing; a brow
 
 A job goes from `blocked` (waits for others) or `queued` through `offered`, `leased`, `preparing`, `running` and `finalizing` to its end. `allowed_failure` is the end of a job or a run in which something failed that [may](pipeline-schema.md#allowed-failures); with a `failure_class` the job itself failed, without one a step did. `attempt` is the one a worker holds or that ended the job, and null while the job waits. A rerun gives it a new one and raises `fence`, and so does an infrastructure fault that the job [ran again after by itself](pipeline-schema.md#running-again-after-a-fault-repeatable). `attempt_number` counts from 1; while the job waits it is the number the next attempt will have. `earlier` lists the attempts before it, newest first and at most 20, as `{attempt, number, state, failure_class, started_ms, finished_ms, started_by}`. `started_by` is there, for a job and for an earlier attempt, when an account ran the job again to get that attempt: `{user_id, display_name}`, without a name once the account has left the organization. `skip_reason` says why a skipped job did not run: `paths` (no file changed that it is about), `condition` (its `if` was false), `dependency` (a job it needs did not pass) or `canceled`. `usual_ms` is the median of the last passed runs of the kind. `subject`, `author` and the failure are text from outside. `actor` is there on runs a Sentinel account started.
 
-`failure` is a short account of why the job failed; `failure_pending` is true for the moment until the log was read. `kind` is `values` (compared values are known), `message` (an error was recognized) or `output` (only the log is there). `log_line` is the line that states the error, counted from 1, and null when no line does; `end_line` is where the step's output stopped. A line counts as the error only when it has a form that shells, compilers and build tools use for one, among the last 20 lines of a step that failed by its exit code. `group` is equal for failures that look the same. `no_network` is null, or a sentence that says the job had no network and what to write to give it one: when a step failed by its exit code on a worker without network for jobs, and one of its last 20 lines says that a name or a network could not be reached. It is a hint beside the failure and changes nothing else. `GET /attempts/{id}/failure` and `…/evidence` have it at the top level, and the command line prints it.
+`failure` is a short account of why the job failed; `failure_pending` is true for the moment until the log was read. `kind` is `values` (compared values are known), `message` (an error was recognized) or `output` (only the log is there). `log_line` is the line that states the error, counted from 1, and null when no line does; `end_line` is where the step's output stopped. A line counts as the error only when it has a form that shells, compilers and build tools use for one, among the last 20 lines of a step that failed by its exit code. `group` is equal for failures that look the same. `hint` is null, or a sentence that says what the job lacked and what to write to give it that. It is there when a step failed by its exit code and one of its last 20 lines says that a name or a network could not be reached, on a worker without network for jobs, or that the system cannot be written, in a container. It is a hint beside the failure and changes nothing else. `GET /attempts/{id}/failure` and `…/evidence` have it at the top level, and the command line prints it.
 
 ### Logs and failures
 
@@ -363,7 +363,7 @@ When no machine fits, waiting does not help, and the reason says what was asked 
 | `no_worker` | There is none at all; `pools` counts the pools |
 | `arch_mismatch` | `arch`, and `have`: those there are |
 | `label_missing` | `labels` asked, `nowhere`: those no machine has, and `closest`: `{id, name, lacks}`, the machine that lacks the fewest. The label `egress` stands for the network |
-| `runtime_missing` | `os` and `isolation` asked, and `have` |
+| `runtime_missing` | `os`, `isolation` and `docker` asked, and `have` |
 | `no_matching_worker` | `cpu_millis` and `memory_bytes` asked, `closest` with its own, and `cpu_short` and `memory_short` between the two |
 | `disk_short` | `disk_bytes` asked. Platform admins also get `disk_short` and `closest` in the same way |
 
@@ -397,12 +397,13 @@ Platform admin.
 | `GET /admin/workers?pool` | Every machine with its limits, size and version |
 | `GET /admin/workers/{wrk}/policy` | Limits you set, what it reports, what it is offered |
 | `PUT /admin/workers/{wrk}/policy` | `{cpu_millis?, memory_bytes?, disk_bytes?, priority?}` replaces all of it. Step-up |
+| `PUT /admin/workers/{wrk}/exposed` | `{exposed}`: whether [other people can get root](workers.md#a-machine-where-others-have-root) on it. Step-up |
 | `POST /admin/workers/{wrk}/uninstall` | Finish its jobs, then remove it. Step-up |
 | `GET /admin/placement` | Which machine gets the next job, and why |
 | `GET /admin/worker-setup` | Whether machines can be added, and what is missing |
 | `GET /admin/worker-enrollments?pool&before&limit` | |
 | `GET /admin/worker-enrollments/{tok}` | How far one is |
-| `POST /admin/worker-enrollments` | `{pool, name?, lifetime_ms?, cpu_millis?, memory_bytes?, disk_bytes?, priority?}` → the `command` to paste, with a `secret` shown once. Step-up |
+| `POST /admin/worker-enrollments` | `{pool, name?, lifetime_ms?, cpu_millis?, memory_bytes?, disk_bytes?, priority?, exposed?}` → the `command` to paste, with a `secret` shown once. Step-up |
 | `DELETE /admin/worker-enrollments/{tok}` | Withdraw an unused one |
 
 [GitHub Apps](github-app.md#http-contract) are made in a browser:

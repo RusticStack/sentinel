@@ -104,6 +104,8 @@ fn a_service_the_job_could_not_reach_or_wait_for_is_refused() {
         let why = refused(&format!("    services: {body}\n"));
         assert!(why.contains(said), "{body}: {why}");
     }
+    let why = refused("    services: {db: {image: redis:7}}\n    docker: true\n");
+    assert!(why.contains("docker compose"), "{why}");
     let why = refused(
         "    services: {db: {image: redis:7}}\n    reuse: {inputs: [src/**], paths: [out]}\n",
     );
