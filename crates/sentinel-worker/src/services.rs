@@ -492,7 +492,7 @@ impl Shared {
         hold(cgroup, &setting.limits)?;
         let relief =
             Relief::start(cgroup, setting.limits.memory_bytes).map_err(crate::Error::from)?;
-        self.update(|state| state._relief = relief);
+        self.update(|state| state._relief = Some(relief));
         Ok(())
     }
 
@@ -756,14 +756,11 @@ fn pod_cgroup<'a>(container: &'a Path, id: &str) -> Option<&'a Path> {
 /// Holds everything below `cgroup` to the job's limits. Podman passes them to systemd, but with its cgroupfs manager
 /// it leaves a rootless pod without any, so they are read back and written here.
 fn hold(cgroup: &Path, limits: &Limits) -> Result<()> {
-    let (high, max) = memory::bounds(limits.memory_bytes);
+    let max = memory::most(limits.memory_bytes);
     let cpu = format!("{} 100000", u64::from(limits.cpu_millis) * 100);
     let wanted = [
         ("memory.max", max.to_string()),
-        (
-            "memory.high",
-            high.map_or_else(|| "max".to_owned(), |high| high.to_string()),
-        ),
+        ("memory.high", limits.memory_bytes.to_string()),
         ("memory.swap.max", "0".to_owned()),
         ("cpu.max", cpu.clone()),
         ("pids.max", limits.pids.to_string()),
@@ -890,12 +887,9 @@ mod tests {
         }
         hold(dir.path(), &limits).unwrap();
         let read = |file: &str| std::fs::read_to_string(dir.path().join(file)).unwrap();
-        let (high, max) = memory::bounds(limits.memory_bytes);
+        let max = memory::most(limits.memory_bytes);
         assert_eq!(read("memory.max"), max.to_string());
-        assert_eq!(
-            read("memory.high").trim(),
-            high.map_or_else(|| "max".to_owned(), |high| high.to_string())
-        );
+        assert_eq!(read("memory.high"), limits.memory_bytes.to_string());
         assert_eq!(read("memory.swap.max"), "0");
         assert_eq!(read("cpu.max"), "150000 100000");
         assert_eq!(read("pids.max"), "64");

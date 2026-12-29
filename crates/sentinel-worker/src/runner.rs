@@ -304,7 +304,7 @@ impl Plan {
             text(&mut args, label);
         }
         args.extend(limits.cgroup_arguments());
-        args.extend(limits.memory_high_argument());
+        args.push(limits.memory_high_argument());
         for (flag, value) in [
             ("--pids-limit", limits.pids.to_string()),
             ("--network", network_argument(network)),
@@ -453,10 +453,9 @@ impl Plan {
             }
             let (pid, layer) = self.inspect(&store)?;
             self.confine(pid, cancel)?;
-            let relief = match podman::cgroup_of(pid) {
-                Some(cgroup) => Relief::start(&cgroup, self.memory_bytes)?,
-                None => None,
-            };
+            let relief = podman::cgroup_of(pid)
+                .map(|cgroup| Relief::start(&cgroup, self.memory_bytes))
+                .transpose()?;
             Ok((pid, layer, relief))
         });
         let (pid, layer, _relief) = match started {

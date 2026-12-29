@@ -1,16 +1,16 @@
 //! How a job is held to its memory.
 //!
-//! From some release after 6.8 on, Linux ends a job at `memory.max` although all it did was write files: those not yet
-//! written out fill the limit faster than they can be reclaimed. There the job's limit is its `memory.high`, from which
-//! on the kernel writes files out before it gives more memory, and `memory.max` lies [`GAP`] above it. A job that really
-//! needs more would be slowed down for minutes between the two, so [`Relief`] takes `memory.high` away from it.
+//! Linux ends a job at `memory.max` although all it did was write files: those not yet written out can fill the limit
+//! faster than they are reclaimed, on 6.8 in small jobs or near the limit, on 7.0 in most. So the job's limit is its
+//! `memory.high`, from which on the kernel writes files out before it gives more memory, and `memory.max` lies [`GAP`]
+//! above it. A job that really needs more would be slowed down for minutes between the two, so [`Relief`] takes
+//! `memory.high` away from it.
 
 use std::{
     fs::{self, File},
     io::{self, PipeWriter, Write},
     os::fd::{AsRawFd, OwnedFd},
     path::Path,
-    sync::OnceLock,
     thread::JoinHandle,
     time::Duration,
 };
@@ -23,25 +23,9 @@ const STALLED: &[u8] = b"some 200000 2000000\0";
 /// How often a job without its bound is looked at, and one whose kernel reports no pressure.
 const LOOK: Duration = Duration::from_secs(1);
 
-/// The `memory.high` and `memory.max` of a job that asked for `limit` bytes.
-pub(crate) fn bounds(limit: u64) -> (Option<u64>, u64) {
-    static WRITES_COUNT: OnceLock<bool> = OnceLock::new();
-    let writes_count = *WRITES_COUNT.get_or_init(|| {
-        fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|release| ends_writers(&release))
-    });
-    if writes_count {
-        (Some(limit), limit.saturating_add(GAP))
-    } else {
-        (None, limit)
-    }
-}
-
-/// Whether this kernel ends jobs for what they write. 6.8 does not and 7.0 does; between them it is assumed.
-fn ends_writers(release: &str) -> bool {
-    let mut numbers = release
-        .split(|c: char| !c.is_ascii_digit())
-        .map(|number| number.parse::<u32>().unwrap_or(0));
-    (numbers.next(), numbers.next()) > (Some(6), Some(8))
+/// The `memory.max` of a job that asked for `limit` bytes, which are its `memory.high`.
+pub(crate) fn most(limit: u64) -> u64 {
+    limit.saturating_add(GAP)
 }
 
 /// Watches one cgroup for as long as it lives. It sleeps until the kernel reports that the job waits for memory.
@@ -52,16 +36,8 @@ pub(crate) struct Relief {
 }
 
 impl Relief {
-    /// Nothing where a job of `limit` bytes has no `memory.high`.
-    pub fn start(cgroup: &Path, limit: u64) -> io::Result<Option<Relief>> {
-        bounds(limit)
-            .0
-            .map(|high| Relief::from(cgroup, high))
-            .transpose()
-    }
-
     /// For a cgroup whose `memory.high` is `high`.
-    pub fn from(cgroup: &Path, high: u64) -> io::Result<Relief> {
+    pub fn start(cgroup: &Path, high: u64) -> io::Result<Relief> {
         let (stopped, stop) = io::pipe()?;
         let cgroup = cgroup.to_owned();
         let thread = std::thread::Builder::new()
@@ -168,20 +144,6 @@ fn needed(stat: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_kernels_after_6_8_end_jobs_for_what_they_write() {
-        for (release, ends) in [
-            ("5.15.0-100-generic", false),
-            ("6.8.0-90-generic", false),
-            ("6.9.1", true),
-            ("6.12.0-55.el10.x86_64", true),
-            ("7.0.0-42-generic", true),
-            ("", false),
-        ] {
-            assert_eq!(ends_writers(release), ends, "{release}");
-        }
-    }
 
     #[test]
     fn files_that_can_be_written_out_are_not_needed() {
