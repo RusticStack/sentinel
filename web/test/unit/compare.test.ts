@@ -16,8 +16,10 @@ test("only a difference that somebody would notice is one", () => {
 test("a cache is one line over all jobs, the missed ones first", () => {
   const used = (name: string, outcome: string, bytes: number | null) => ({ attempt: "a", present: true as const, image_present: true, caches: [{ name, outcome, bytes }] });
   assert.deepEqual(cacheLines([used("cargo", "hit", 5), used("pnpm", "hit", 7), used("pnpm", "wrong_key", null), { attempt: "b", present: false }]), [
-    { name: "pnpm", jobs: 2, missed: 1, bytes: 7, why: "wrong_key" },
-    { name: "cargo", jobs: 1, missed: 0, bytes: 5, why: null },
+    { name: "pnpm", jobs: 2, missed: 1, bytes: 7, why: "wrong_key", tooSlow: false },
+    { name: "cargo", jobs: 1, missed: 0, bytes: 5, why: null, tooSlow: false },
   ]);
   assert.equal(cacheLines([used("cargo", "hit", null)])[0]!.bytes, null);
+  const slow = { attempt: "c", present: true as const, image_present: true, caches: [{ name: "target", outcome: "hit", publish: "too_slow" }] };
+  assert.deepEqual(cacheLines([used("cargo", "hit", 5), slow]).map(({ name, tooSlow }) => [name, tooSlow]), [["target", true], ["cargo", false]], "what was not stored comes before what is well");
 });

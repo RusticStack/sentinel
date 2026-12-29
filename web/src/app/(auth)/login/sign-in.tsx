@@ -11,6 +11,7 @@ import { Input } from "@/components/ui/input";
 import { Link } from "@/components/ui/link";
 import { tooMany } from "@/lib/format";
 import { returnCookie } from "@/lib/path";
+import { type GithubWay, keep, TRIED_COOKIE, WAY_COOKIE, WAY_SECONDS, wayAt } from "@/lib/sign-in-way";
 
 function refusal(fault: Fault): string {
   if (fault.status === 401) return "That name and password do not match an account. An email address works once it is confirmed.";
@@ -18,7 +19,7 @@ function refusal(fault: Fault): string {
   return explain(fault);
 }
 
-export function SignIn({ next, github, onLeave }: { next: string; /** Where signing in with GitHub starts. */ github: string | null; /** Called just before the browser leaves the page. */ onLeave?: () => void }) {
+export function SignIn({ next, github, onLeave }: { next: string; /** Where signing in with GitHub starts. */ github: GithubWay[]; /** Called just before the browser leaves the page. */ onLeave?: () => void }) {
   const [busy, setBusy] = useState(false);
   const [missing, setMissing] = useState<{ username?: string; password?: string }>({});
   const [error, setError] = useState<string | null>(null);
@@ -43,6 +44,8 @@ export function SignIn({ next, github, onLeave }: { next: string; /** Where sign
     // A whole new document: nothing rendered for the signed-out reader may stay.
     if (result.ok) {
       onLeave?.();
+      keep(WAY_COOKIE, "password", WAY_SECONDS);
+      keep(TRIED_COOKIE, "", 0);
       return location.assign(next);
     }
     setBusy(false);
@@ -71,19 +74,21 @@ export function SignIn({ next, github, onLeave }: { next: string; /** Where sign
           {busy ? "Signing in…" : "Sign in"}
         </BusyButton>
       </form>
-      {github ? (
+      {github.map(({ href, last }) => (
         <a
-          href={github}
+          key={href}
+          href={href}
           className={buttonVariants({ size: "lg", className: "mt-2.5 w-full" })}
           onClick={() => {
             onLeave?.();
             document.cookie = returnCookie(next, location.protocol === "https:");
+            keep(TRIED_COOKIE, wayAt(href), 600);
           }}
         >
           <GitHubMark />
-          Sign in with GitHub
+          {last ? "Sign in with GitHub, as last time" : "Sign in with GitHub"}
         </a>
-      ) : null}
+      ))}
     </>
   );
 }

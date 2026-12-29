@@ -110,6 +110,7 @@ pub fn recover(root: &Path, worker: WorkerId) -> Result<(Recovered, Vec<Leftover
     let mut done = Recovered::default();
     let mut stuck = None;
     for store in podman::Store::all(root) {
+        done.containers_removed += podman::retire_database(worker, &store)?;
         let mut names = podman::pods_in(worker, &store)?;
         names.extend(podman::names_in(worker, &store)?);
         for name in names {
@@ -118,6 +119,9 @@ pub fn recover(root: &Path, worker: WorkerId) -> Result<(Recovered, Vec<Leftover
                 Err(error) => stuck = Some(error),
             }
         }
+        podman::remove_damaged_images(&store)?;
+        // They take room and nothing else, so jobs do not wait for a start at which it works.
+        let _ = podman::remove_lost_layers(&store);
     }
     if let Some(error) = stuck {
         return Err(error);
@@ -134,7 +138,7 @@ pub fn recover(root: &Path, worker: WorkerId) -> Result<(Recovered, Vec<Leftover
         }
         let _ = fs::remove_dir_all(path.with_extension("askpass"));
     }
-    crate::vault::recover(root)?;
+    crate::tenants::recover(root)?;
     crate::runner::reap_dirs(root, |_| false);
     reap_secret_directories(root)?;
     if let Ok(entries) = fs::read_dir(root.join(sentinel_git::mirror::MIRRORS_DIR)) {

@@ -1,6 +1,6 @@
 import type { Locator, Page } from "@playwright/test";
 import { LOG_WRAP_COOKIE } from "../../src/components/shell/cookies.ts";
-import { EARLIER_ATTEMPT, FAILED, jobId, LIVE, LIVE_ATTEMPT, PASSED, runId } from "../fake/data.ts";
+import { EARLIER_ATTEMPT, FAILED, FAILED_ATTEMPT, jobId, LIVE, LIVE_ATTEMPT, PASSED, runId } from "../fake/data.ts";
 import { UGLY } from "../fake/ugly.ts";
 import { audit } from "./audit.ts";
 import { expect, shiftOf, test } from "./base.ts";
@@ -616,6 +616,15 @@ test("a log adds no links to the page, and a chosen line has one to copy", async
   await chosen.getByRole("button", { name: "Copy link" }).click();
   await expect(chosen.getByRole("button", { name: "Copied" })).toBeVisible();
   expect(await page.evaluate(() => navigator.clipboard.readText())).toMatch(/\/jobs\/[^/]+\?attempt=[^#]+#24$/);
+});
+
+test("a cache that was too large to store says what comes of it", async ({ page, fake }) => {
+  const caches = [{ name: "target", outcome: "miss", bytes: 0, publish: "too_slow" }, { name: "cargo", outcome: "hit", bytes: 5, publish: "sealed" }];
+  await fake("caches", { attempt: FAILED_ATTEMPT, caches });
+  await page.goto(summary(FAILED));
+  const section = page.getByRole("region", { name: "Caches" });
+  await expect(section.getByRole("listitem").filter({ hasText: "target" })).toContainText("Not stored: too large for the time there is. The next job starts without it. The worker tries again after 6 hours.");
+  await expect(section.getByText("Not stored")).toHaveCount(1);
 });
 
 test("an outage is said and mends itself", async ({ page, fake }) => {

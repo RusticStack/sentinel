@@ -272,7 +272,7 @@ impl Inner {
                 })?;
                 self.stats.reports.fetch_add(1, Ordering::Relaxed);
                 self.released(worker, attempt);
-                // For the jobs that waited for this one; the capacity comes with `Settled`.
+                // For the jobs that waited for this one, and for its cores; memory and disk come with `Settled`.
                 self.wake();
             }
             Deferred::Settled { settlement } => {

@@ -162,7 +162,9 @@ impl Seat {
 }
 
 pub fn containers_of(worker: WorkerId) -> Option<Vec<String>> {
+    // Not `podman::command`, because the unit tests of the worker have this file too.
     let output = Command::new("podman")
+        .arg("--transient-store")
         .args(["ps", "-a", "--filter"])
         .arg(format!("label=io.sentinel.worker={worker}"))
         .args(["--format", "{{.Names}}"])
@@ -477,6 +479,7 @@ impl Drop for Live {
         self.handle.stop();
         for name in containers_of(self.worker).unwrap_or_default() {
             let _ = Command::new("podman")
+                .arg("--transient-store")
                 .args(["rm", "-f", "-t", "0", "--", &name])
                 .output();
         }

@@ -673,6 +673,18 @@ fn a_failure_nobody_recognises_gives_the_step_and_where_its_output_ends() {
     assert_eq!(over["log_line"], Value::Null);
     assert!(over["end_line"].is_u64(), "{over}");
 
+    // The worker could not run it to its end.
+    let (run, ids) = w.run(w.f.app, &["test"]);
+    let gone = w.lease(run, ids[0]);
+    let written = w.write(&gone, &[(Stream::Stdout, b"compiling\n")]);
+    let told = "Linux ended the virtual machine around the job";
+    w.end_with(&gone, written, StepOutcome::Runtime, None, told);
+    let gone = w.explained(run)["jobs"][0]["failure"].clone();
+    assert_eq!(
+        (&gone["kind"], &gone["message"]),
+        (&json!("message"), &json!(told))
+    );
+
     // Equal failures are equal; an exit code alone tells two others apart.
     let (_, again) = of(&[(Stream::Stdout, b"x\n")], StepOutcome::Failed { code: 3 });
     let (_, other) = of(&[(Stream::Stdout, b"x\n")], StepOutcome::Failed { code: 4 });

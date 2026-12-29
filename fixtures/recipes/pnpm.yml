@@ -15,7 +15,7 @@ jobs:
     resources: { cpu: 1, memory: 512MiB }
     timeout: 5m
     env:
-      # Read-only rootfs: PNPM_HOME (global-bin dir, unused by `install`)
+      # PNPM_HOME (global-bin dir, unused by `install`)
       # goes to the tmpfs, only the store lands on a cache mount.
       PNPM_HOME: /tmp/pnpm-home
       # .npmrc also sets store-dir; the env var is the recipe-visible wiring

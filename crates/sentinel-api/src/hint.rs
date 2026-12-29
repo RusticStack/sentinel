@@ -12,8 +12,8 @@ use crate::{error_line, reason::Last};
 const NO_NETWORK: &str = "This job had no network. To give it one, let it run on a worker that allows it: \
      runs_on: { labels: [egress] }";
 
-const READ_ONLY: &str = "This job ran in a container, where only the checkout, /tmp and its caches can be written, so \
-     nothing can be installed into the system. Use an image that has what it needs, or let it run in a microVM: \
+const NO_INSTALL: &str = "This job ran in a container, where root cannot act for other users, so many system packages \
+     cannot be installed. Use an image that has what it needs, or let it run in a microVM: \
      runs_on: { isolation: microvm }";
 
 /// How resolvers and network stacks say that nothing can be reached, in lower case. A refused connection or a timeout is
@@ -34,9 +34,12 @@ const UNREACHABLE: [&str; 13] = [
     "java.net.unknownhostexception",
 ];
 
-/// How package managers say, in lower case, that the image cannot be changed. apt-get without a package list says only
-/// that it knows no such package, and then this about its lock; npm says it of its global directory.
-const UNWRITABLE: [&str; 4] = [
+/// How package managers say, in lower case, that a container kept them from it: apt-get, rpm, and the scripts of a package
+/// that adds an account. The others are from workers whose containers have a read-only system.
+const NOT_INSTALLED: [&str; 7] = [
+    "setgroups (1: operation not permitted)",
+    "unpacking of archive failed on file ",
+    "failure while writing changes to /etc/",
     "read-only file system",
     "not using locking for read only lock file",
     "/usr is configured to be read-only",
@@ -62,8 +65,8 @@ pub(crate) fn of(
             .iter()
             .any(|line| says_one(&last.bytes[line.clone()], forms))
     };
-    if container && says(&UNWRITABLE) {
-        Some(READ_ONLY)
+    if container && says(&NOT_INSTALLED) {
+        Some(NO_INSTALL)
     } else if offline && says(&UNREACHABLE) {
         Some(NO_NETWORK)
     } else {
@@ -174,10 +177,16 @@ mod tests {
         }
     }
 
-    /// Each line as the tool printed it in a job's container: Debian 13, Alpine 3, Fedora, UBI 9 and Node.js 24 images.
+    /// Each line as the tool printed it in a job's container: Debian 13, Ubuntu 24.04, Alpine 3, Fedora 43, UBI 9 and Node.js
+    /// 24 images.
     #[test]
     fn a_container_that_cannot_be_installed_into_names_the_ways_out() {
         for line in [
+            "E: setgroups 65534 failed - setgroups (1: Operation not permitted)\nE: Method http has died unexpectedly!",
+            "E: Method gave invalid 400 URI Failure message: Failed to setgroups - setgroups (1: Operation not permitted)",
+            "error: unpacking of archive failed on file /usr/bin/funzip;6b33b23d: cpio: open failed - No such file or directory",
+            ">>> [RPM] unpacking of archive failed on file /usr/bin/rg;6b33b250: cpio: open f",
+            "groupadd: failure while writing changes to /etc/gshadow",
             "E: List directory /var/lib/apt/lists/partial is missing. - Acquire (30: Read-only file system)",
             "W: Not using locking for read only lock file /var/lib/dpkg/lock\nE: Unable to locate package ripgrep",
             "dpkg: error: unable to access the dpkg database directory /var/lib/dpkg: Read-only file system",
@@ -187,7 +196,7 @@ mod tests {
             "npm error enoent ENOENT: no such file or directory, mkdir '/usr/local/lib/node_modules/cowsay'",
         ] {
             for network in [Some(true), Some(false), None] {
-                assert_eq!(asked(network, FAILED, line), Some(READ_ONLY), "{line}");
+                assert_eq!(asked(network, FAILED, line), Some(NO_INSTALL), "{line}");
             }
         }
         assert_eq!(
@@ -200,7 +209,7 @@ mod tests {
     fn a_microvm_is_not_called_a_container() {
         let line =
             "touch: /proc/a: Read-only file system\ncurl: (6) Could not resolve host: example.com";
-        assert_eq!(asked(Some(false), FAILED, line), Some(READ_ONLY));
+        assert_eq!(asked(Some(false), FAILED, line), Some(NO_INSTALL));
         assert_eq!(asked_in(true, Some(false), FAILED, line), Some(NO_NETWORK));
         assert_eq!(asked_in(true, Some(true), FAILED, line), None);
     }

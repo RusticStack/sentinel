@@ -1,12 +1,15 @@
 import type { Page } from "@playwright/test";
-import { attemptId, BULK_ATTEMPT, EARLIER_ATTEMPT, FAILED, FAILED_ATTEMPT, jobId, LIVE, LIVE_ATTEMPT, PASSED, runId } from "../fake/data.ts";
-import { bulkLine } from "../fake/log.ts";
+import { attemptId, BULK_ATTEMPT, BULK_BYTES, EARLIER_ATTEMPT, FAILED, FAILED_ATTEMPT, jobId, LIVE, LIVE_ATTEMPT, PASSED, runId } from "../fake/data.ts";
+import { bulkLine, bulkLog } from "../fake/log.ts";
 import { expect, listening, test } from "./base.ts";
 
 const log = (page: Page) => page.getByRole("region", { name: /^Log of/ });
 const selected = (page: Page) => page.getByRole("region", { name: "Selected lines" });
 const head = (page: Page, step: string) => log(page).locator(".log-head > [aria-expanded]").filter({ hasText: step });
 const lines = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `live line ${String(from + i).padStart(4, "0")}`);
+
+/** Saving one: 256 MiB take 3 s on an idle machine and a minute on one where sixteen tests do the same. */
+const WHOLE_LOG = 120_000;
 
 /** Every line the browser holds, from top to bottom, read by scrolling through the view. */
 async function heldLines(page: Page): Promise<string[]> {
@@ -370,15 +373,43 @@ test("the whole log can be saved", async ({ page }) => {
   expect(text).toContain("case_020");
 });
 
-test("a log of many pages is saved to its end", async ({ page }) => {
+test("a log of 257 pages is saved to its end", async ({ page }) => {
+  test.setTimeout(WHOLE_LOG);
   await page.goto(`/runs/${PASSED}?attempt=${BULK_ATTEMPT}`);
   const saving = page.waitForEvent("download");
   await page.getByRole("link", { name: "Download the log" }).click();
-  const chunks: Buffer[] = [];
-  for await (const chunk of await (await saving).createReadStream()) chunks.push(chunk as Buffer);
-  const text = Buffer.concat(chunks).toString();
-  expect(text.split("\n").length).toBeGreaterThan(5000);
-  expect(text.endsWith("\n")).toBe(true);
+  const download = await saving;
+  expect(await download.failure()).toBeNull();
+  let size = 0;
+  let end = "";
+  for await (const chunk of await download.createReadStream()) {
+    size += (chunk as Buffer).length;
+    end = (end + (chunk as Buffer).subarray(-200).toString()).slice(-200);
+  }
+  const { lines } = bulkLog(BULK_BYTES);
+  expect(size).toBe(lines * (bulkLine(1).length + 1));
+  expect(end.endsWith(`\n${bulkLine(lines)}\n`)).toBe(true);
+});
+
+test("a slow page and one that fails once do not cut a saved log off, one that keeps failing does", async ({ page, fake }) => {
+  test.setTimeout(3 * WHOLE_LOG);
+  await page.goto(`/runs/${PASSED}?attempt=${BULK_ATTEMPT}`);
+  const link = page.getByRole("link", { name: "Download the log" });
+  await expect(link).toBeVisible();
+  const PAGE = /logs\?after=[1-9]\d*&limit=500$/;
+  const save = async () => {
+    const saving = page.waitForEvent("download");
+    await link.click();
+    return saving;
+  };
+  expect(await (await save()).failure()).toBeNull();
+  const pages = ((await fake("seen")) as string[]).filter((each) => PAGE.test(each)).map((each) => each.split("?")[1]!);
+  expect(pages.length).toBeGreaterThan(1);
+  await fake("break", { match: pages[1], status: 503, times: 2 });
+  expect(await (await save()).failure()).not.toBeNull();
+  await fake("break", { match: pages[1], status: 503 });
+  await fake("slow", { match: pages[0], ms: 11_000 });
+  expect(await (await save()).failure()).toBeNull();
 });
 
 test("a step has an address, which opens it", async ({ page, context }) => {

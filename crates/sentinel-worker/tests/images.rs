@@ -150,7 +150,7 @@ fn the_pull_overlaps_the_checkout() {
         reuse_fresh: false,
         cache_budget_bytes: sentinel_cache::gc::DEFAULT_BUDGET_BYTES,
         mirrors: None,
-        open: None,
+        home: None,
         prepare_hold: None,
         network: sentinel_worker::podman::Network::None,
         runtime: Default::default(),
@@ -224,10 +224,13 @@ key="${last##*@}"
 # Global flags (`--log-level=error` and, for a private store, `--root` and `--runroot`) precede the subcommand, so
 # find it instead of assuming the first argument is it.
 while [ "$#" -gt 0 ]; do
-  case "$1" in image|pull) break ;; esac
+  case "$1" in image|pull|info) break ;; esac
   shift
 done
 case "$1" in
+  # Asked once by a worker, for where its images are.
+  info)
+    echo "$dir/graph" ;;
   image)
     echo "exists $key" >> "$dir/calls"
     if [ -e "$dir/corrupt-$key" ] && [ ! -e "$dir/repaired-$key" ]; then

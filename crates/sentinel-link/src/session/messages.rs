@@ -435,6 +435,11 @@ pub enum ServerMessage {
     RunnerStop {
         leases: Vec<[u8; 16]>,
     },
+    /// How many more frames of the attempt's copy the controller has room for, beyond `COPY_WINDOW` at the start.
+    CacheCredit {
+        attempt: [u8; 16],
+        frames: u32,
+    },
 }
 
 /// A runner lease as the wire states it: what the worker needs to accept or refuse one, and nothing

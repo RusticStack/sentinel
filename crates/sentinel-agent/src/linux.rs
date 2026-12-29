@@ -226,12 +226,14 @@ fn boot() -> io::Result<()> {
     mount("/dev/vdb", "/scratch", "ext4", libc::MS_NOATIME, "")?;
     std::fs::create_dir_all("/scratch/upper")?;
     std::fs::create_dir_all("/scratch/work")?;
+    // Two file systems lie below it. Without `xino` a file would name another device than its directory, which programs take
+    // for the edge of a mount.
     mount(
         "overlay",
         JOB_ROOT,
         "overlay",
         0,
-        "lowerdir=/lower,upperdir=/scratch/upper,workdir=/scratch/work",
+        "lowerdir=/lower,upperdir=/scratch/upper,workdir=/scratch/work,xino=on",
     )?;
     let nodev = libc::MS_NOSUID | libc::MS_NODEV;
     mount("proc", "/job/proc", "proc", nodev | libc::MS_NOEXEC, "")?;
@@ -250,6 +252,18 @@ fn boot() -> io::Result<()> {
         nodev,
         "mode=1777,size=64m",
     )?;
+    devices("/job/dev", tty_group(JOB_ROOT))?;
+    // Runtimes size themselves by the limits they find here. The engine mounts its own at this place, and the kernel
+    // refuses the same file system twice on one.
+    if JOB_PROCS.get().is_some() && !engine::wanted() {
+        mount(
+            "cgroup2",
+            &format!("{JOB_ROOT}{CGROUP_ROOT}"),
+            "cgroup2",
+            nodev | libc::MS_NOEXEC | libc::MS_RDONLY,
+            "",
+        )?;
+    }
     let tmp = tmp_size(scratch_capacity("/scratch")?, memory_capacity()?);
     mount(
         "tmpfs",
@@ -290,6 +304,50 @@ fn boot() -> io::Result<()> {
         engine::prepare()?;
     }
     Ok(())
+}
+
+/// Adds what a container's `/dev` has and the kernel's own lacks: terminals, message queues and the names of the standard
+/// streams.
+fn devices(dev: &str, tty: Option<u32>) -> io::Result<()> {
+    let group = tty.map_or_default(|gid| format!(",gid={gid}"));
+    mount(
+        "devpts",
+        &format!("{dev}/pts"),
+        "devpts",
+        libc::MS_NOSUID | libc::MS_NOEXEC,
+        &format!("newinstance,ptmxmode=0666,mode=0620{group}"),
+    )?;
+    for (name, target) in [
+        ("ptmx", "pts/ptmx"),
+        ("fd", "/proc/self/fd"),
+        ("stdin", "/proc/self/fd/0"),
+        ("stdout", "/proc/self/fd/1"),
+        ("stderr", "/proc/self/fd/2"),
+    ] {
+        let path = format!("{dev}/{name}");
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => std::os::unix::fs::symlink(target, &path)?,
+        }
+    }
+    // A kernel can be built without them.
+    if let Err(e) = mount(
+        "mqueue",
+        &format!("{dev}/mqueue"),
+        "mqueue",
+        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+        "",
+    ) {
+        console(&format!("sentinel-agent: no message queues: {e}"));
+    }
+    Ok(())
+}
+
+/// The group that terminals belong to in this image, when it has one.
+fn tty_group(root: &str) -> Option<u32> {
+    let groups = std::fs::read_to_string(format!("{root}/etc/group")).ok()?;
+    let tty = groups.lines().find_map(|line| line.strip_prefix("tty:"))?;
+    tty.split(':').nth(1)?.parse().ok()
 }
 
 fn cmdline_value(key: &str) -> Option<String> {
@@ -1541,6 +1599,71 @@ mod tests {
         assert_eq!(sin.sin_addr.s_addr.to_ne_bytes(), [10, 211, 0, 2]);
         assert_eq!(i32::from(sin.sin_family), libc::AF_INET);
     }
+    /// In the namespaces of a rootless Podman, where its account may mount the same file systems as the guest.
+    #[test]
+    #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+    fn a_program_can_open_a_terminal_in_what_the_guest_adds_to_dev() {
+        const HERE: &str = "SENTINEL_TEST_DEV";
+        let Some(dev) = std::env::var_os(HERE) else {
+            let dir = tempfile::tempdir().unwrap();
+            // The kernel's own node, which gives way.
+            std::fs::write(dir.path().join("ptmx"), "").unwrap();
+            let name = std::thread::current().name().unwrap().to_owned();
+            let ran = Command::new("podman")
+                // Without the option it would take the store away from the containers of a worker beside it.
+                .args([
+                    "--transient-store",
+                    "unshare",
+                    "unshare",
+                    "--mount",
+                    "--ipc",
+                ])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture", "--ignored"])
+                .env(HERE, dir.path())
+                .output()
+                .unwrap();
+            assert!(ran.status.success(), "{ran:?}");
+            assert!(String::from_utf8_lossy(&ran.stdout).contains("1 passed"));
+            return;
+        };
+        let dev = dev.into_string().unwrap();
+        devices(&dev, Some(0)).unwrap();
+        let ptmx = File::options()
+            .read(true)
+            .write(true)
+            .open(format!("{dev}/ptmx"))
+            .unwrap();
+        let (mut number, unlock) = (0, 0);
+        // SAFETY: the descriptor is open, and both calls get a pointer to a live integer.
+        unsafe {
+            assert_eq!(libc::ioctl(ptmx.as_raw_fd(), libc::TIOCSPTLCK, &unlock), 0);
+            assert_eq!(
+                libc::ioctl(ptmx.as_raw_fd(), libc::TIOCGPTN, &mut number),
+                0
+            );
+        }
+        let terminal = std::fs::metadata(format!("{dev}/pts/{number}")).unwrap();
+        assert_eq!((number, terminal.mode() & 0o777), (0, 0o620));
+        let ptmx = std::fs::metadata(format!("{dev}/ptmx")).unwrap();
+        assert_eq!(ptmx.mode() & 0o777, 0o666);
+        assert!(std::fs::metadata(format!("{dev}/mqueue")).unwrap().is_dir());
+        assert!(Path::new(&format!("{dev}/fd/0")).exists());
+    }
+
+    #[test]
+    fn terminals_get_the_group_of_the_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        assert_eq!(tty_group(root), None);
+        std::fs::create_dir(dir.path().join("etc")).unwrap();
+        let write = |text: &str| std::fs::write(dir.path().join("etc/group"), text).unwrap();
+        write("root:x:0:\nttyd:x:9:\ntty:x:5:build\n");
+        assert_eq!(tty_group(root), Some(5));
+        write("root:x:0:\n");
+        assert_eq!(tty_group(root), None);
+    }
+
     #[test]
     fn an_image_user_resolves_against_the_images_own_account_files() {
         let root = std::env::temp_dir().join(format!("sentinel-agent-user-{}", std::process::id()));

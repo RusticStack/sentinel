@@ -366,7 +366,7 @@ pub fn finish(
     now: UnixMillis,
     logs: Option<&LogStore>,
 ) -> Result<JobState> {
-    advance(tx, attempt, actor, event, now, logs, Reserved::Free)
+    advance(tx, attempt, actor, event, now, logs, Reserved::Free, false)
 }
 
 /// How often a job lost to an infrastructure fault runs again by itself before it ends `infra_failed`.
@@ -395,7 +395,10 @@ pub(super) fn rests_until(queued: i64, reruns: i64) -> i64 {
 /// - The controller itself found the worker gone, and the pipeline calls the steps `repeatable`. How far a silent worker
 ///   came is unknown, because the word that the steps started may be what was lost.
 ///
-/// A fault that a worker reports once steps ran does not count, whatever its class: a step can write what makes its exit
+/// - The worker reports that the virtual machine around the steps was ended from outside ([`AttemptSummary::machine_lost`]),
+///   and the pipeline calls the steps `repeatable`.
+///
+/// Another fault that a worker reports once steps ran does not count, whatever its class: a step can write what makes its exit
 /// look like one of the runtime (`Runtime`), leave out an artifact (`Publication`) and spoil the next step
 /// (`Preparation`). Nor does an attempt that outlived the job's time limit, which a job can bring about too.
 fn runs_again(
@@ -404,6 +407,7 @@ fn runs_again(
     attempt: AttemptId,
     event: Event,
     machine: Reserved,
+    machine_lost: bool,
     now: UnixMillis,
 ) -> Result<Option<FailureClass>> {
     let Some(class) = jobs::failure_of(event)
@@ -412,10 +416,11 @@ fn runs_again(
         return Ok(None);
     };
     let untouched = class == FailureClass::Preparation && machine == Reserved::Free;
-    let gone = matches!(
-        event,
-        Event::LeaseExpired | Event::WorkerLost | Event::Reconciled
-    );
+    let gone = match event {
+        Event::LeaseExpired | Event::WorkerLost | Event::Reconciled => true,
+        Event::Failed(FailureClass::Runtime) => machine_lost,
+        _ => false,
+    };
     if !untouched && !gone {
         return Ok(None);
     }
@@ -461,9 +466,9 @@ fn runs_again(
 /// - **settling**: the job has its outcome, which is final: everything that could still change it (log, required
 ///   artifacts, a lost lease, a cancel) was decided in the transaction that set `released_ms`. The jobs that need this
 ///   one may start, its locks and its concurrency group are open, and nothing more is accepted from the worker for it
-///   except `Settled`. No process of the job runs any more; the worker made sure before it sent the verdict.
-/// - **free**: what the attempt reserved can be given away. Until then no capacity sum leaves it out, so the cleanup
-///   never competes with a job placed on top of it.
+///   except `Settled`. No process of the job runs any more; the worker made sure before it sent the verdict. Its cores
+///   can be given away: the cleanup takes only what running jobs leave of them.
+/// - **free**: its memory and its disk can be given away too. Until then no sum of either leaves it out.
 ///
 /// A worker keeps naming an attempt in its heartbeats until it is done with it, so a `Settled` that is lost costs one
 /// beat, and a worker that dies in between costs what its lease has left. Neither touches the outcome.
@@ -486,6 +491,7 @@ pub(super) fn free(tx: &Transaction<'_>, attempt: AttemptId, now: UnixMillis) ->
         == 1)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn advance(
     tx: &Transaction<'_>,
     attempt: AttemptId,
@@ -494,6 +500,7 @@ fn advance(
     now: UnixMillis,
     logs: Option<&LogStore>,
     machine: Reserved,
+    machine_lost: bool,
 ) -> Result<JobState> {
     let row = tx
         .prepare_cached(
@@ -539,7 +546,7 @@ fn advance(
             event = Event::Failed(FailureClass::Publication);
         }
     }
-    let again = runs_again(tx, job, attempt, event, machine, now)?;
+    let again = runs_again(tx, job, attempt, event, machine, machine_lost, now)?;
     let next = if let Some(class) = again {
         // The times are the lost attempt's; the job waits from now.
         tx.prepare_cached(
@@ -760,19 +767,24 @@ fn judged(
         event,
         Event::Passed | Event::AllowedFailure | Event::Failed(_)
     );
-    let next = advance(tx, attempt, Actor::Worker(fence), event, now, logs, machine)?;
-    if let Some(summary) = summary
-        && ends
-    {
+    let summary = summary.filter(|_| ends);
+    // Before the transition, whose checks say what it holds.
+    if let Some(summary) = summary {
+        tx.prepare_cached("UPDATE attempts SET summary = ?2 WHERE id = ?1 AND summary IS NULL")?
+            .execute(params![attempt.as_bytes(), summary])?;
+    }
+    let decoded = summary.and_then(|summary| AttemptSummary::decode(summary).ok());
+    let lost = decoded.as_ref().is_some_and(|summary| summary.machine_lost);
+    let actor = Actor::Worker(fence);
+    let next = advance(tx, attempt, actor, event, now, logs, machine, lost)?;
+    if summary.is_some() {
         // The job's declared outputs commit with the transition that ended it, under the same fence, so the jobs
         // that need it read exactly what this attempt wrote.
         if next.is_terminal()
-            && let Ok(decoded) = AttemptSummary::decode(summary)
+            && let Some(decoded) = decoded
         {
             crate::outputs::record(tx, attempt, fence, &decoded.outputs)?;
         }
-        tx.prepare_cached("UPDATE attempts SET summary = ?2 WHERE id = ?1 AND summary IS NULL")?
-            .execute(params![attempt.as_bytes(), summary])?;
         // The attempt is over and its reports are what the flaky list is built from: queue it for the pass
         // that reads them, in this same transaction, so a restart between the report and the pass loses nothing.
         crate::outcomes::enqueue(tx, attempt)?;

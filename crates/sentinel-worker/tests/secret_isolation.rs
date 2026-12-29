@@ -20,7 +20,6 @@ use std::{
     io::{Read, Write},
     net::TcpListener,
     path::{Path, PathBuf},
-    process::Command,
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -51,7 +50,10 @@ const BASIC: &str = "c2VudGluZWw6cmVnaXN0cnktdGVzdC1wYXNz";
 const REGISTRY_IMAGE: &str = "docker.io/library/registry:2";
 
 fn podman_cmd(args: &[&str]) -> std::process::Output {
-    Command::new("podman").args(args).output().unwrap()
+    sentinel_worker::podman::command()
+        .args(args)
+        .output()
+        .unwrap()
 }
 
 fn podman_ok(args: &[&str]) -> String {
@@ -192,10 +194,10 @@ fn store_args(store: &Store) -> Vec<String> {
 fn drop_store(store: &Store) {
     let mut args = store_args(store);
     args.extend(["rmi".into(), "-a".into(), "-f".into()]);
-    let _ = Command::new("podman").args(&args).output();
+    let _ = sentinel_worker::podman::command().args(&args).output();
     if let Store::Private { graph, run, .. } = store {
         for dir in [graph, run] {
-            let _ = Command::new("podman")
+            let _ = sentinel_worker::podman::command()
                 .args(["unshare", "rm", "-rf"])
                 .arg(dir)
                 .output();
@@ -210,7 +212,7 @@ fn exists_in(store: &Store, image: &str) -> bool {
         "exists".into(),
         store.image(image).into_owned(),
     ]);
-    Command::new("podman")
+    sentinel_worker::podman::command()
         .args(&args)
         .status()
         .unwrap()

@@ -52,6 +52,8 @@ WorkingDirectory=/var/lib/sentinel-worker
 StateDirectory=sentinel-worker sentinel-worker/tmp
 StateDirectoryMode=0700
 Environment=TMPDIR=/var/lib/sentinel-worker/tmp
+# Until the worker has made sure that its data directory is closed to other
+# accounts. What it makes for jobs after that has the usual modes (umask 022).
 UMask=0077
 
 # Caps on the service itself: the worker and its git and podman clients. Jobs do not
@@ -63,6 +65,10 @@ MemoryMax=2G
 TasksMax=4096
 LimitNOFILE=65536
 LimitCORE=0
+# When the whole machine runs out of memory, the kernel ends jobs before anything else that runs on it. Every job
+# process inherits this and cannot go below it. Steps go 200 above it, so that they end before the worker does, and
+# what is left to 1000 is for the processes a step itself would rather lose.
+OOMScoreAdjust=700
 
 # Sandbox. Only what rootless Podman tolerates. NoNewPrivileges would disable the
 # setuid helpers, PrivateDevices, the Protect* kernel switches and

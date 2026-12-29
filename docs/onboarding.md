@@ -66,8 +66,6 @@ jobs:
   test:
     image: rust:1
     runs_on: {labels: [egress]}  # a worker whose jobs may use the network
-    env:
-      HOME: /tmp
     steps:
       - id: test
         run: cargo test

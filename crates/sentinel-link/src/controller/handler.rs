@@ -5,14 +5,12 @@ use std::{
     thread,
 };
 
-use sentinel_cache::remote::{Need, Upload};
-use sentinel_core::{
-    AttemptId, Event, Fence, JobId, RunId, RunnerLeaseId, TenantId, UnixMillis, WorkerId,
-};
+use sentinel_cache::remote::{Need, Pace, Upload};
+use sentinel_core::{AttemptId, Event, Fence, JobId, RunId, RunnerLeaseId, UnixMillis, WorkerId};
 use sentinel_protocol::{
     limits::{MAX_ARTIFACT_BYTES, MAX_ARTIFACT_ENTRIES},
     logs::Frame,
-    negotiate::Profile,
+    negotiate::{CACHE_CREDIT, Profile},
 };
 use sentinel_store::{artifacts, classes, dispatch, objects, retention, workers};
 
@@ -428,12 +426,14 @@ impl SessionHandler for Inner {
     }
 
     fn cache_need(&self, worker: WorkerId, need: &Need) -> Option<std::path::PathBuf> {
-        self.cache_authorize(
+        let root = self.cache_authorize(
             worker,
             need.attempt,
             (need.tenant, need.repo, need.trust),
             None,
-        )
+        )?;
+        self.demand.asked(worker, need);
+        Some(root)
     }
 
     fn cache_offer(&self, worker: WorkerId, upload: &Upload) -> Option<std::path::PathBuf> {
@@ -444,18 +444,14 @@ impl SessionHandler for Inner {
             (upload.tenant, upload.repo, upload.trust),
             Some(since),
         )?;
-        let tenant = TenantId::from_bytes(upload.tenant).ok()?;
-        // Unknown counts as yes: a copy too many costs room, one too few a cold job.
-        if self
-            .store
-            .read(|c| dispatch::cache_has_other_takers(c, worker, tenant))
-            .unwrap_or(true)
-        {
-            return Some(root);
-        }
-        // The worker has a newer one than what is left here from when there were others.
-        sentinel_cache::remote::forget(&root, upload);
-        None
+        let paced = self
+            .peer(worker)
+            .is_some_and(|peer| peer.protocol >= CACHE_CREDIT);
+        (paced && self.demand.take(worker, upload)).then_some(root)
+    }
+
+    fn cache_pace(&self) -> Arc<Pace> {
+        Arc::clone(&self.pace)
     }
 
     fn cache_budget(&self) -> u64 {

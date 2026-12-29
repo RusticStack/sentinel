@@ -66,6 +66,7 @@ export function Enroll({
   if (uri) return <Confirm uri={uri} onCodes={setCodes} onCancel={() => setUri(null)} />;
 
   async function signInAgain() {
+    // The same person comes back at once, so the way they signed in stays remembered.
     await post("/api/v1/logout");
     location.assign("/login?next=/account");
   }

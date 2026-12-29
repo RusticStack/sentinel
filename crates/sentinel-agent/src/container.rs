@@ -35,6 +35,25 @@ pub fn main() -> ! {
     })
 }
 
+/// Stands in for `catatonit -P` where a machine lacks that: the first process of a pod, which has nothing to do but to be
+/// there until it is told to end, and to reap what may become its child.
+pub fn pause() -> ! {
+    let mut signal = 0;
+    // SAFETY: children of a process that ignores this signal leave nothing to reap.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+    // SAFETY: `set` is initialized by `sigemptyset` before it is read, and both live until the calls return.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for ends in [libc::SIGTERM, libc::SIGINT] {
+            libc::sigaddset(&mut set, ends);
+        }
+        libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        while libc::sigwait(&set, &mut signal) != 0 {}
+    }
+    std::process::exit(0)
+}
+
 fn serve() -> io::Result<()> {
     // SAFETY: the worker's runtime hands exactly this descriptor over, and nothing else here owns it.
     let mut socket = UnixStream::from(unsafe { OwnedFd::from_raw_fd(agent::CONTAINER_SOCKET) });
