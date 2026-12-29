@@ -112,6 +112,42 @@ test("an organization's sign-in address offers its own App, and a name looks lik
   expect(await shown("nobody-has-this")).toBe(nobody);
 });
 
+test("the sign-in page of a link offers the way this browser was signed in last", async ({ page, context, fake }) => {
+  const { OWN, SIGN_IN_CODE } = await import("../fake/account.ts");
+  await fake("account", { own: { acme: OWN }, github: "nowhere" });
+  await fake("session", { signedIn: false });
+  await context.clearCookies();
+  const link = `/runs/${FAILED}`;
+  const github = page.getByRole("link", { name: /GitHub/ });
+
+  // Only looking at an organization's address, or giving up on the way, leaves nothing to offer.
+  await page.goto(`/login?organization=${SIGN_IN_CODE}`);
+  await github.click();
+  await expect(page.getByRole("link", { name: "Approve" })).toBeVisible();
+  await page.goto(link);
+  await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
+  await expect(github).toHaveCount(0);
+
+  await page.goto(`/login?organization=${SIGN_IN_CODE}`);
+  await github.click();
+  await page.getByRole("link", { name: "Approve" }).click();
+  await expect(page.getByRole("complementary", { name: "Sidebar" })).toBeVisible();
+  await fake("session", { signedIn: false });
+  await page.goto(link);
+  await expect(github).toHaveText("Sign in with GitHub, as last time");
+  await expect(github).toHaveAttribute("href", `/auth/github/start?organization=${SIGN_IN_CODE}`);
+  await github.click();
+  await page.getByRole("link", { name: "Approve" }).click();
+  await expect(page).toHaveURL(new RegExp(`${link}$`));
+
+  // Renewed since: the old address leads nowhere.
+  await fake("account", { own: {}, github: "nowhere" });
+  await fake("session", { signedIn: false });
+  await page.goto(link);
+  await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
+  await expect(github).toHaveCount(0);
+});
+
 test("a sign-in in another tab does not break the changes of this one", async ({ page, fake }) => {
   await page.goto(`/runs/${LIVE}`);
   await page.getByRole("navigation", { name: "Jobs of this run" }).getByRole("link", { name: /^\D*test/ }).click();

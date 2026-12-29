@@ -143,7 +143,7 @@ function Arrive({ github, token, onLeave, onSignedUp }: { github: string | null;
     <>
       <ForgetOrganization />
       <Lead>{known ? "Sign in to accept the invitation." : "Create an account with the address the invitation was sent to."}</Lead>
-      {known ? <SignIn next={HERE} github={github} onLeave={onLeave} /> : <SignUp invitation={token} onDone={onSignedUp} />}
+      {known ? <SignIn next={HERE} github={github ? [{ href: github, last: false }] : []} onLeave={onLeave} /> : <SignUp invitation={token} onDone={onSignedUp} />}
       <Button size="lg" className="-mt-1.5 w-full" onClick={() => setKnown(!known)}>
         {known ? "I have no account yet" : "I already have an account"}
       </Button>

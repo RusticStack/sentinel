@@ -146,6 +146,8 @@ Open a shared pool to an organization on the pools page. What organizations that
 
 **With GitHub.** GitHub's page names the [App](github-app.md#whose-app) a person signs in through, so a sign-in belongs to an organization. One with an App of its own has its own sign-in address, `/login?organization=` and 32 random characters. Its administrators find it on the organization's GitHub page and give it to their members; invitations lead there by themselves. If it got to somebody it was not for, renew it there: the old one stops working, and nobody is signed out. The general page has the button only if there is a shared App. It does not say which organizations there are, and the name of one in place of the characters is answered like any other text.
 
+A browser remembers how somebody last signed in with it, also after they sign out: with a password, through the shared App, or through the App of which organization. So whoever opens a link to a run finds the right button on the sign-in page. It keeps the random characters and no name, and only after a sign-in that succeeded. On a computer that others use, clear the site's data.
+
 Sentinel reads only the numeric account id, asks for no permission and keeps no GitHub token. It signs in an account that is already linked, or one an invitation names. An existing account links GitHub on its account page, separately for each App. No command can do that, because whoever could type an id could sign in as anybody. Unlinking is done on the machine:
 
 ```sh
