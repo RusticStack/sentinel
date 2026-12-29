@@ -197,14 +197,14 @@ fn credentials_expire_and_expiry_is_bounded_at_issuance() {
 #[test]
 fn an_empty_or_undefined_scope_is_refused_rather_than_defaulted() {
     let (_dir, store, i) = fixture();
-    for permissions in [P::NONE, P::from_bits(0b0010_0000).unwrap_or(P::NONE)] {
+    for permissions in [P::NONE, P::from_bits(0b0100_0000).unwrap_or(P::NONE)] {
         assert!(matches!(
             tokens::provision(&store, Grant::new(i.dev, "empty", permissions), NOW),
             Err(Error::InvalidInput("credential scope"))
         ));
     }
     assert!(
-        P::from_bits(0b0010_0000).is_none(),
+        P::from_bits(0b0100_0000).is_none(),
         "undefined bit accepted"
     );
     assert!(matches!(

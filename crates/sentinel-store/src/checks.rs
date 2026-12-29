@@ -782,6 +782,10 @@ pub fn record_delivery(
             "Not run",
             "the GitHub App lacks a permission that a job declares",
         ),
+        "pusher_unknown" => (
+            "Not run",
+            "nobody says who made this tag, and a job could write to the repository",
+        ),
         "pipeline_too_large" => ("Not run", "the pipeline file is over the size limit"),
         "source_unavailable" => ("Not run", "no usable source credential exists"),
         "no_forge_association" => ("Not run", "the pull request has no forge association"),

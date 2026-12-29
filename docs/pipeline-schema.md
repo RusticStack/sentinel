@@ -150,7 +150,9 @@ jobs:
 | `actions`, `attestations`, `deployments`, `discussions`, `pages`, `security-events` | yes | yes | |
 | `checks`, `statuses` | yes | no | A job that wrote them could turn its own result green |
 
-- **Who gets one.** The runs that get [secrets](secrets.md#which-runs-get-secrets). `write` also needs an event that GitHub signed, on a ref the repository's administrators allow: the default branch and all tags, unless they [chose others](sources.md#where-jobs-may-write). Otherwise the job fails before its first step and says which refs are allowed.
+- **`read`**: every run whose pipeline is the file of its commit: an event, a schedule, polling, or a [run started by hand](cli.md#runs-jobs-and-logs) without a pipeline of its own. Pull requests from forks never run.
+- **`write`**: such a run on a ref the repository's administrators allow, which are the default branch and all tags unless they [chose others](sources.md#where-jobs-may-write). A request with only the [hook secret](intake.md#hook-secrets) is not enough.
+- **`write` started by hand**: also needs a starter who may publish: an organization administrator, whoever has write access on GitHub where [members come from there](accounts.md), or an account, service accounts included, that was given `publish`. Whoever does not get a token is told what to change.
 - **The App must have the permission**, or the pipeline does not run and the check says how to [grant it](github-app.md#let-jobs-write).
 - **It ends with the job.** GitHub ends it after one hour in any case, so publish early in a long job, or in a job of its own.
 - **What a job pushes** starts no run on a ref where jobs may write, or a job that pushes would start itself for ever ([loops](intake.md#what-a-job-does-with-its-token)).
