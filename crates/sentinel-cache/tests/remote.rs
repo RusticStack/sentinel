@@ -128,6 +128,7 @@ fn attached_for(scope: &Scope) -> Attached {
         refused: false,
         basis: Default::default(),
         at: None,
+        newest: None,
         targets: Vec::new(),
         lease: None,
         stats: Stats::default(),
