@@ -713,6 +713,15 @@ pub fn record_job(
     Ok(())
 }
 
+fn has_run_check(tx: &Transaction<'_>, repo: RepoId, head_sha: &str, name: &str) -> Result<bool> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT 1 FROM check_publications
+             WHERE repo_id = ?1 AND head_sha = ?2 AND run_id IS NOT NULL AND name = ?3",
+        )?
+        .exists(params![repo.as_bytes(), head_sha, name])?)
+}
+
 /// The bound the table puts on a summary, in characters.
 const MAX_SUMMARY_CHARS: usize = 1024;
 
@@ -733,6 +742,7 @@ pub fn record_delivery(
         Option<String>,
         Option<i64>,
         Option<i64>,
+        bool,
     );
     let Some(conclusion) = Conclusion::of_reason(reason) else {
         return Ok(());
@@ -742,7 +752,7 @@ pub fn record_delivery(
     let row: Option<Row> = tx
         .prepare_cached(
             "SELECT d.tenant_id, d.repo_id, COALESCE(p.head_sha, d.new_sha), d.ref_name,
-                    (b.installation_id IS NOT NULL), b.revoked
+                    (b.installation_id IS NOT NULL), b.revoked, d.event IN ('push', 'ref_update')
              FROM webhook_deliveries d
              LEFT JOIN pr_deliveries p ON p.delivery_id = d.id
              LEFT JOIN source_bindings b ON b.repo_id = d.repo_id
@@ -756,10 +766,11 @@ pub fn record_delivery(
                 r.get(3)?,
                 r.get(4)?,
                 r.get(5)?,
+                r.get(6)?,
             ))
         })
         .optional()?;
-    let Some((tenant, repo, new_sha, ref_name, forge, revoked)) = row else {
+    let Some((tenant, repo, new_sha, ref_name, forge, revoked, push)) = row else {
         return Ok(());
     };
     // A deletion has no commit that a check could stand on.
@@ -774,6 +785,14 @@ pub fn record_delivery(
     }
     let tenant = TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant_id"))?;
     let repo = RepoId::from_bytes(repo).map_err(|_| Error::Corrupt("repo_id"))?;
+    let name = name.unwrap_or(AGGREGATE_NAME);
+    // The push of a branch comes with the event of its pull request, and GitHub goes by the newest check of a name and
+    // accepts a neutral one: it would let through what is not tested yet, or hide the failure of the run beside it.
+    if conclusion == Conclusion::Neutral
+        && ((push && reason == "no_trigger") || has_run_check(tx, repo, &new_sha, name)?)
+    {
+        return Ok(());
+    }
     let (title, why) = match reason {
         "no_trigger" => ("Not run", "the pipeline does not declare this event"),
         "fork_pr" => ("Not executed", "fork pull requests are not executed yet"),
@@ -832,7 +851,7 @@ pub fn record_delivery(
             run: None,
             delivery: Some(delivery),
             scope: AGGREGATE_SCOPE,
-            name: name.unwrap_or(AGGREGATE_NAME),
+            name,
             head_sha: &new_sha,
             external: format!("{EXTERNAL_PREFIX}dlv:{delivery}"),
             status: Status::Completed,

@@ -14,9 +14,9 @@ Runs of a repository added from GitHub report to the commit and the pull request
 
 A [named pipeline](pipeline-schema.md#named-pipelines) publishes `sentinel / <pipeline>` and `sentinel / <pipeline> / <job>` instead. Each combination of a [matrix](pipeline-schema.md#matrices) is a job with its own check, such as `sentinel / build (17)`.
 
-These publish nothing: runs started by hand or by a [schedule](schedules.md), so that they cannot satisfy a required check; [runner mode](runner-mode.md) jobs, which GitHub reports itself; repositories without a pipeline file; and pushes that were already built or overtaken.
+These publish nothing: runs started by hand or by a [schedule](schedules.md), so that they cannot satisfy a required check; [runner mode](runner-mode.md) jobs, which GitHub reports itself; repositories without a pipeline file; and pushes that no pipeline wants, that were already built or overtaken.
 
-An event that did not run gets a completed check, so a required check does not stay pending. It is *neutral* when there was nothing to run, for example because no pipeline wants the event or the pull request comes from a fork. It is a *failure* when something is wrong, and its summary says what: a pipeline that does not compile is shown with the line and the message.
+An event that did not run gets a completed check, so a required check does not stay pending. It is *neutral* when there was nothing to run, for example because no pipeline wants the pull request or it comes from a fork, and it never stands beside the check of a run. It is a *failure* when something is wrong, and its summary says what: a pipeline that does not compile is shown with the line and the message.
 
 ## Check identity for merge groups
 

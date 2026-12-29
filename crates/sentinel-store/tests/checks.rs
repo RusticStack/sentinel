@@ -225,6 +225,40 @@ fn accept(f: &mut Fixture, repo: RepoId, id: &str, ref_name: &str) -> DeliveryId
     accepted
 }
 
+fn accept_pull(f: &mut Fixture, id: &str, head: &str) -> DeliveryId {
+    let merge = "c".repeat(40);
+    let tx = f.conn.transaction().unwrap();
+    let accepted = intake::accept(
+        &tx,
+        f.repo,
+        &NewDelivery {
+            authentication: sentinel_store::intake::Authentication::SignedWebhook,
+            provider: "github",
+            external_id: id,
+            event: "pull_request",
+            ref_name: REF,
+            old_sha: SHA_A,
+            new_sha: &merge,
+        },
+        Some(&PrTerms {
+            number: 7,
+            action: "opened",
+            draft: false,
+            head_ref: "feature",
+            head_sha: head,
+            head_repo: 999,
+            base_ref: "main",
+            base_sha: SHA_A,
+            merge_sha: Some(&merge),
+        }),
+        NOW,
+    )
+    .unwrap()
+    .id();
+    tx.commit().unwrap();
+    accepted
+}
+
 fn settle(f: &mut Fixture, delivery: DeliveryId, resolution: intake::Resolution) {
     let tx = f.conn.transaction().unwrap();
     intake::settle(&tx, delivery, resolution, NOW).unwrap();
@@ -643,36 +677,7 @@ fn a_manual_run_never_satisfies_the_required_aggregate() {
 #[test]
 fn a_settled_event_owes_a_completed_check_unless_nothing_can_be_told() {
     let mut f = fixture();
-    let merge = "c".repeat(40);
-    let tx = f.conn.transaction().unwrap();
-    let accepted = intake::accept(
-        &tx,
-        f.repo,
-        &NewDelivery {
-            authentication: sentinel_store::intake::Authentication::SignedWebhook,
-            provider: "github",
-            external_id: "pr-1",
-            event: "pull_request",
-            ref_name: REF,
-            old_sha: SHA_A,
-            new_sha: &merge,
-        },
-        Some(&PrTerms {
-            number: 7,
-            action: "opened",
-            draft: false,
-            head_ref: "feature",
-            head_sha: SHA_A,
-            head_repo: 999,
-            base_ref: "main",
-            base_sha: SHA_A,
-            merge_sha: Some(&merge),
-        }),
-        NOW,
-    )
-    .unwrap()
-    .id();
-    tx.commit().unwrap();
+    let accepted = accept_pull(&mut f, "pr-1", SHA_A);
     settle(&mut f, accepted, intake::Resolution::Ignored("fork_pr"));
     let row = checks::of_delivery(&f.conn, accepted).unwrap().unwrap();
     assert_eq!(row.name, checks::AGGREGATE_NAME);
@@ -748,12 +753,9 @@ fn a_settled_event_owes_a_completed_check_unless_nothing_can_be_told() {
         no_trigger,
         intake::Resolution::Ignored("no_trigger"),
     );
-    assert_eq!(
-        checks::of_delivery(&f2.conn, no_trigger)
-            .unwrap()
-            .unwrap()
-            .conclusion,
-        Some(Conclusion::Neutral)
+    assert!(
+        checks::of_delivery(&f2.conn, no_trigger).unwrap().is_none(),
+        "a pull request for the branch decides, not its push"
     );
 
     let plain = {
@@ -797,6 +799,24 @@ fn a_settled_event_owes_a_completed_check_unless_nothing_can_be_told() {
         checks::of_delivery(&f4.conn, tag).unwrap().is_none(),
         "a tag object is not a commit"
     );
+}
+
+/// GitHub's documentation of required checks: "Required status checks must have a successful, skipped, or neutral
+/// status", and the newest check of a name counts.
+#[test]
+fn a_neutral_check_never_takes_the_place_of_a_runs_own() {
+    let mut f = fixture();
+    let repo = f.repo;
+    let (run, _) = create_run(&mut f, repo, true);
+    let head = publication(&f, run, checks::AGGREGATE_SCOPE).head_sha;
+    let beside = accept_pull(&mut f, "beside", &head);
+    settle(&mut f, beside, intake::Resolution::Ignored("no_trigger"));
+    assert!(checks::of_delivery(&f.conn, beside).unwrap().is_none());
+
+    let alone = accept_pull(&mut f, "alone", &"d".repeat(40));
+    settle(&mut f, alone, intake::Resolution::Ignored("no_trigger"));
+    let row = checks::of_delivery(&f.conn, alone).unwrap().unwrap();
+    assert_eq!(row.conclusion, Some(Conclusion::Neutral));
 }
 
 #[test]
