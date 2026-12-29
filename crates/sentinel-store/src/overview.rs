@@ -132,6 +132,8 @@ const ALL_REPOS_SQL: &str = visible!(
 const STANDINGS: usize = 2_000;
 pub const MAX_SEARCH: usize = 200;
 
+/// A run about a deleted ref builds the default branch and says nothing of it: its jobs are often others than those of a
+/// push, and whoever may delete a branch need not be able to push to this one.
 macro_rules! branch_runs {
     ($columns:literal, $tail:literal) => {
         concat!(
@@ -140,7 +142,7 @@ macro_rules! branch_runs {
             " FROM run_provenance p INDEXED BY provenance_by_branch
              CROSS JOIN runs r ON r.id = p.run_id
              WHERE p.tenant_id = ?1 AND p.repo_id = ?2 AND p.ref_name = ?3
-               AND p.trigger NOT IN ('pull_request', 'merge_group') ",
+               AND p.trigger NOT IN ('pull_request', 'merge_group') AND p.trigger <> 'delete' ",
             $tail
         )
     };
@@ -151,7 +153,7 @@ macro_rules! repo_runs {
             "SELECT ",
             $columns,
             " FROM runs r INDEXED BY runs_by_repo
-             WHERE r.tenant_id = ?1 AND r.repo_id = ?2 AND ?3 IS NULL ",
+             WHERE r.tenant_id = ?1 AND r.repo_id = ?2 AND ?3 IS NULL AND r.trigger IS NOT 'delete' ",
             $tail
         )
     };
@@ -167,10 +169,11 @@ const REPO_NEWEST_SQL: &str = repo_runs!(
 const BRANCH_COMMIT_SQL: &str = "SELECT r.pipeline, r.state FROM runs r INDEXED BY runs_by_sha
      CROSS JOIN run_provenance p ON p.run_id = r.id
      WHERE r.tenant_id = ?1 AND r.repo_id = ?2 AND r.source_sha = ?5 AND p.ref_name = ?3
-       AND p.trigger NOT IN ('pull_request', 'merge_group')
+       AND p.trigger NOT IN ('pull_request', 'merge_group', 'delete')
      ORDER BY r.created_ms DESC, r.id DESC LIMIT ?4";
 const REPO_COMMIT_SQL: &str = "SELECT r.pipeline, r.state FROM runs r INDEXED BY runs_by_sha
      WHERE r.tenant_id = ?1 AND r.repo_id = ?2 AND r.source_sha = ?5 AND ?3 IS NULL
+       AND r.trigger IS NOT 'delete'
      ORDER BY r.created_ms DESC, r.id DESC LIMIT ?4";
 const BRANCH_DAY_SQL: &str = branch_runs!(
     "r.pipeline, r.state, r.finished_ms - r.created_ms, r.rerun_ms IS NULL",
