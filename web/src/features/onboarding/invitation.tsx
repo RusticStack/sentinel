@@ -7,6 +7,7 @@ import { BusyButton } from "@/components/form/busy-button";
 import { FormProblem } from "@/components/form/form-problem";
 import { useForm } from "@/components/form/use-form";
 import { Lead, Phase, Reading } from "@/components/page/phase";
+import { ForgetOrganization } from "@/components/shell/forget";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Link } from "@/components/ui/link";
 import { tooMany } from "@/lib/format";
@@ -127,6 +128,7 @@ function Arrive({ github, token, onLeave, onSignedUp }: { github: string | null;
   const [known, setKnown] = useState(false);
   return (
     <>
+      <ForgetOrganization />
       <Lead>{known ? "Sign in to accept the invitation." : "Create an account with the address the invitation was sent to."}</Lead>
       {known ? <SignIn next={HERE} github={github} onLeave={onLeave} /> : <SignUp invitation={token} onDone={onSignedUp} />}
       <Button size="lg" className="-mt-1.5 w-full" onClick={() => setKnown(!known)}>

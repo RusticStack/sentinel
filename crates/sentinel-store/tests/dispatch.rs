@@ -145,6 +145,34 @@ fn state(f: &Fixture, job: JobId) -> JobState {
         .state
 }
 
+#[test]
+fn runs_that_were_queued_in_the_same_millisecond_are_placed_in_the_order_they_came() {
+    let f = fixture();
+    let w = worker(
+        &f,
+        f.pool,
+        Capacity {
+            cpu_millis: 64_000,
+            memory_bytes: 64 << 30,
+            disk_bytes: 640 << 30,
+        },
+    );
+    let yaml = "schema: 1
+on: [push]
+jobs:
+  one:
+    image: alpine:3
+    resources: { cpu: 1, memory: 1GiB, disk: 1GiB }
+    steps: [{ id: s, run: 'true' }]
+";
+    // More than one page of candidates.
+    let came: Vec<JobId> = (0..20).map(|_| run(&f, yaml, at(2_000)).1[0]).collect();
+    let placed: Vec<JobId> = (0..20)
+        .map(|_| place(&f, w, f.pool, at(2_100)).unwrap().job)
+        .collect();
+    assert_eq!(placed, came);
+}
+
 const TWO_JOBS: &str = "schema: 1
 on: [push]
 jobs:
