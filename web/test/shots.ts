@@ -1,5 +1,5 @@
 /**
- * Pictures of every page in both themes at three widths, for looking at: `node test/shots.ts <directory> [name pattern]`
+ * Pictures of every page in both themes at two widths, for looking at: `node test/shots.ts <directory> [name pattern]`
  * after `pnpm build`. The browser tests judge behaviour; how it looks takes eyes.
  */
 import { mkdir } from "node:fs/promises";
@@ -34,11 +34,22 @@ const SHOTS: Record<string, Shot> = {
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
     },
   },
-  feed: { path: "/" },
-  "feed-repository": { path: "/?repo=acme/app&by=pr&q=x" },
-  "feed-empty": { path: "/", before: () => fake("empty") },
-  "feed-partial": { path: "/", before: () => fake("break", { match: "/repos/infrastructure/runs", times: 9 }) },
-  "feed-broken": { path: "/", before: () => fake("break", { match: "/api/v1/tenants?", times: 0 }).then(() => fake("break", { match: "/repos/", times: 99 })) },
+  overview: { path: "/" },
+  runs: { path: "/runs" },
+  "runs-filtered": { path: "/runs?state=failed&event=push" },
+  "runs-filter-open": {
+    path: "/runs",
+    then: async (page) => {
+      await page.getByRole("button", { name: /^Branch/ }).click();
+      await page.getByRole("option").first().waitFor();
+    },
+  },
+  "runs-ugly": { path: "/runs", before: () => fake("ugly") },
+  "runs-empty": { path: "/runs", before: () => fake("empty") },
+  "runs-broken": { path: "/runs", before: () => fake("break", { match: "/api/v1/runs?", times: 99 }) },
+  repositories: { path: "/repositories" },
+  repository: { path: "/repositories/repo_app" },
+  "repository-insights": { path: "/repositories/repo_app/insights", before: () => fake("history"), whole: true },
   menu: { path: "/", then: (page) => page.getByRole("button", { name: /Menu|dana/ }).click() },
   "run-failed": { path: `/runs/${FAILED}`, whole: true },
   "run-live": { path: `/runs/${LIVE}`, whole: true },
@@ -74,10 +85,10 @@ try {
   for (const [name, shot] of Object.entries(SHOTS)) {
     if (only && !new RegExp(only).test(name)) continue;
     for (const theme of ["light", "dark"] as const) {
-      for (const width of [360, 768, 1440]) {
+      for (const width of [390, 1440]) {
         await fake("reset");
         await shot.before?.();
-        const context = await browser.newContext({ viewport: { width, height: width === 360 ? 740 : 900 }, colorScheme: theme });
+        const context = await browser.newContext({ viewport: { width, height: width === 390 ? 844 : 900 }, colorScheme: theme });
         if (!shot.signedOut) await context.addCookies([{ name: "sentinel-scope", value: "*", url: "http://127.0.0.1" }, { name: "__Host-sentinel_session", value: "fake", url: "https://127.0.0.1", secure: true }]);
         for (const [name, value] of Object.entries(shot.cookies ?? {})) await context.addCookies([{ name, value: encodeURIComponent(value), url: origin }]);
         const page = await context.newPage();

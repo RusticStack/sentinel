@@ -1,33 +1,21 @@
 "use client";
-import { useRouter, useSearchParams } from "next/navigation";
-import { type CSSProperties, useCallback, useDeferredValue, useMemo, useRef, useState, useTransition } from "react";
+import type { Route } from "next";
+import { useCallback, useDeferredValue, useMemo, useRef, useState, useTransition } from "react";
 import { get } from "@/api/browser";
 import type { RunSummary } from "@/api/types";
 import type { Topic } from "@/api/live";
 import { useChanges } from "@/components/shell/changes";
-import { going } from "@/components/shell/going";
-import { useShortcut } from "@/components/shell/keys";
-import { axisFor } from "@/components/time/axis";
-import { Ruler } from "@/components/time/ruler";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { ArrowUpIcon } from "@/components/ui/icons";
 import { Link } from "@/components/ui/link";
 import { count } from "@/lib/format";
-import { now } from "@/lib/now";
-import { runHref, type RunsFilter, runsHref } from "@/lib/routes";
-import { isFailure } from "@/lib/states";
-import { cn } from "@/lib/utils";
-import { useZone } from "@/lib/zone";
+import { type RunsFilter, runsHref } from "@/lib/routes";
 import { toast } from "@/components/form/messages";
-import { byDay, errorHref } from "./describe";
-import { tookOf } from "@/features/runs/names";
-import { RunPanel } from "./panel";
+import { useRowKeys } from "@/components/table/use-row-keys";
+import { RunFilters } from "./filters";
 import { isMatch } from "./query";
 import { type Feed, readRuns } from "./read";
-import { COLUMNS, originWidth } from "./columns";
 import { RunRow } from "./row";
-import { SearchField } from "./search-field";
-import { useRows } from "./use-rows";
 
 /** More stay out of the document: the list then goes on at an address of its own. */
 const MOST = 300;
@@ -50,17 +38,13 @@ function mergeInto(rows: RunSummary[], { runs, next }: Feed): RunSummary[] {
   return [...first, ...rest];
 }
 
-export function RunList({ initial, at: serverAt, filter, narrow }: { initial: Feed; /** When the server read it. */ at: number; filter: RunsFilter; narrow: string | null }) {
-  const router = useRouter();
-  const zone = useZone();
+/** `page`: where the list stands, which is not said again in its rows. */
+export function RunList({ initial, at: serverAt, filter, page, narrow }: { initial: Feed; /** When the server read it. */ at: number; filter: RunsFilter; page: Route; narrow: string | null }) {
+  const list = useRowKeys("run");
   const [feed, setFeed] = useState(initial);
-  const [at, setAt] = useState(serverAt);
   /** An answer with runs that are not in the list yet, while the reader is further down. */
   const [waiting, setWaiting] = useState<Feed | null>(null);
   const [fresh, setFresh] = useState<ReadonlySet<string>>(new Set());
-  // The address and not `filter`: what Back brings again is the page as the server made it, before the choice.
-  const params = useSearchParams();
-  const [chosen, setChosen] = useState(() => params.get("run"));
   const [typed, setTyped] = useState("");
   const [older, startOlder] = useTransition();
   const feedNow = useRef(feed);
@@ -68,18 +52,6 @@ export function RunList({ initial, at: serverAt, filter, narrow }: { initial: Fe
 
   const words = useDeferredValue(typed.trim());
   const rows = useMemo(() => (words && words !== filter.q ? feed.runs.filter((run) => isMatch(run, words)) : feed.runs), [feed.runs, words, filter.q]);
-  const days = useMemo(() => byDay(rows, at, zone), [rows, at, zone]);
-  // What somebody comes for is the newest failure. It stays the one until they choose, whatever comes in meanwhile.
-  const [start] = useState(() => rows.find(({ state }) => isFailure(state))?.id);
-  const run = rows.find(({ id }) => id === chosen) ?? rows.find(({ id }) => id === start) ?? rows.find(({ state }) => isFailure(state)) ?? days[0]?.runs[0];
-  const axis = useMemo(() => {
-    const lengths = rows.map((row) => Math.max(tookOf(row) ?? 0, row.usual_ms ?? 0, row.state === "active" && row.jobs?.some(([, , , start]) => start !== null) ? at - row.queued_ms : 0)).filter((length) => length > 0);
-    // The longest tenth runs past the end, and in a short list at least the longest one.
-    lengths.sort((a, b) => a - b);
-    return axisFor(lengths.length < 5 ? lengths : lengths.slice(0, -Math.ceil(lengths.length / 10)), { ticks: 4 });
-  }, [rows, at]);
-  const single = Boolean(filter.repository);
-  const origin = useMemo(() => originWidth(rows, single), [rows, single]);
 
   const take = useCallback((next: Feed) => {
     const known = new Set(feedNow.current.runs.map(({ id }) => id));
@@ -94,7 +66,6 @@ export function RunList({ initial, at: serverAt, filter, narrow }: { initial: Fe
     if (!of.includes("runs") && !runs.some(({ state }) => state === "pending")) return null;
     const answer = await readRuns(get, filter, narrow);
     if (!answer.ok) return answer.error;
-    setAt(now());
     const known = new Set(feedNow.current.runs.map(({ id }) => id));
     const news = answer.value.runs.some(({ id }) => !known.has(id));
     if (!news || scrollY < TOP_PX) take(answer.value);
@@ -106,15 +77,7 @@ export function RunList({ initial, at: serverAt, filter, narrow }: { initial: Fe
     return null;
   });
 
-  const { list, press } = useRows({ selected: run?.id, choose: setChosen, hrefOf: runHref, addressOf: (id) => runsHref({ ...filter, run: id }) });
-  const error = run && errorHref(run);
-  useShortcut("e", "Open the error of the selected run", () => {
-    if (!error) return;
-    going();
-    router.push(error);
-  }, { on: Boolean(error) });
-
-  const more = feed.next && runsHref({ ...filter, run: undefined, after: feed.next });
+  const more = feed.next && runsHref({ ...filter, after: feed.next }, page);
   const showOlder = () =>
     startOlder(async () => {
       const answer = await readRuns(get, { ...filter, after: feed.next! }, narrow);
@@ -126,18 +89,9 @@ export function RunList({ initial, at: serverAt, filter, narrow }: { initial: Fe
   const news = waiting ? waiting.runs.filter(({ id }) => !feed.runs.some((each) => each.id === id)).length : 0;
 
   return (
-    <div className="grid flex-1 grid-cols-[minmax(0,1fr)] xl:grid-cols-[minmax(0,1fr)_23rem]" style={{ "--origin": `${origin}px` } as CSSProperties} data-stale={since || ended ? "" : undefined}>
-      <div className="flex min-w-0 flex-col xl:border-r">
-        <SearchField filter={filter} onType={setTyped} />
-        <Says filter={filter} among={feed.among} found={rows.length} typed={words && words !== filter.q ? words : ""} of={feed.runs.length} since={since} ended={ended} />
-        <div className={cn("sticky top-(--sticky-top) z-10 grid h-7 items-center gap-x-4 border-y bg-well px-(--gutter) text-2xs text-faint max-lg:hidden", COLUMNS)} aria-hidden="true">
-          <span />
-          <span>{single ? "Branch" : "Repository"}</span>
-          <span>Change</span>
-          <Ruler {...axis} />
-          <span className="text-right">Time</span>
-          <span className="text-right xl:max-2xl:hidden">Started</span>
-        </div>
+    <div className="flex min-w-0 flex-1 flex-col" data-stale={since || ended ? "" : undefined}>
+      <RunFilters filter={filter} at={page} narrow={narrow} onType={setTyped} />
+      <Says filter={filter} among={feed.among} found={rows.length} typed={words && words !== filter.q ? words : ""} of={feed.runs.length} since={since} ended={ended} />
         {news ? (
           <div className="sticky top-[calc(var(--sticky-top)+2.5rem)] z-10 h-0 text-center">
             <Button
@@ -154,24 +108,17 @@ export function RunList({ initial, at: serverAt, filter, narrow }: { initial: Fe
             </Button>
           </div>
         ) : null}
-        <div ref={list} onClick={press} className="max-lg:border-t">
-          {days.map(({ label, runs }) => (
-            <section key={label} aria-label={label} className={rows.length > 50 ? "[contain-intrinsic-size:auto_2000px] [content-visibility:auto]" : ""}>
-              <h2 className="flex h-8 items-center gap-2 border-b px-(--gutter) text-xs text-muted-foreground">
-                {label} <span className="text-faint">{runs.length}</span>
-              </h2>
-              <ul>
-                {runs.map((each) => (
-                  <RunRow key={each.id} run={each} wait={feed.waits[each.id]} first={serverAt} axis={axis} selected={each === run} single={single} calm={filter.state === "failed"} fresh={fresh.has(each.id)} />
-                ))}
-              </ul>
-            </section>
-          ))}
+        <div ref={list} className="border-t">
+          <ul aria-label="Runs">
+            {rows.map((run) => (
+              <RunRow key={run.id} run={run} wait={feed.waits[run.id]} first={serverAt} mixed={!filter.repository} calm={filter.state === "failed"} fresh={fresh.has(run.id)} />
+            ))}
+          </ul>
         </div>
         {rows.length ? null : <p className="px-(--gutter) py-10 text-muted-foreground">None of these runs matches “{words}”.</p>}
         <div className="flex flex-wrap items-center gap-3 px-(--gutter) py-4 text-xs text-faint">
           {filter.after ? (
-            <Link href={runsHref({ ...filter, after: undefined, run: undefined })} className={buttonVariants({ size: "sm" })}>
+            <Link href={runsHref({ ...filter, after: undefined }, page)} className={buttonVariants({ size: "sm" })}>
               Newest runs
             </Link>
           ) : null}
@@ -192,8 +139,6 @@ export function RunList({ initial, at: serverAt, filter, narrow }: { initial: Fe
             "These are the oldest runs."
           )}
         </div>
-      </div>
-      {run ? <RunPanel key={run.id} run={run} wait={feed.waits[run.id]} at={at} first={serverAt} /> : <div className="max-xl:hidden" />}
     </div>
   );
 }

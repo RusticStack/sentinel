@@ -18,16 +18,15 @@ test("workers are listed once with their state and load, and what no worker can 
   await expect(page.getByRole("heading", { name: "Limits" })).toHaveCount(0);
 });
 
-test("the sidebar and the page say the same number of cores", async ({ page, fake }) => {
+test("the overview and the page say the same number of cores", async ({ page, fake }) => {
   const numbers = async () => {
     const said = async (text: Promise<string | null>) => /([\d,]+) of ([\d,]+)/.exec((await text)!)!.slice(1).join(" of ");
-    const bar = page.getByRole("complementary", { name: "Sidebar" }).getByRole("link", { name: /^Cores (you use|busy)/ });
     await page.goto("/workers");
-    const [side, title] = [await said(bar.textContent()), await said(page.getByRole("heading", { level: 1 }).textContent())];
+    const title = await said(page.getByRole("heading", { level: 1 }).textContent());
     await page.goto("/");
     const crew = await said(page.getByRole("region", { name: "Workers" }).textContent());
-    expect([title, crew, await said(bar.textContent())]).toEqual([side, side, side]);
-    return side;
+    expect(crew).toBe(title);
+    return title;
   };
   expect(await numbers()).toBe("16 of 32");
   // With one that cannot run jobs, one that holds more than its limit, one that drains and one that is away.

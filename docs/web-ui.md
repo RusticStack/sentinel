@@ -23,12 +23,14 @@ No upload, stream or change passes through Next.js, so its limits on bodies and 
 
 | Address | Shows |
 |---|---|
-| `/` | The newest runs of every repository the reader may read, by repository (`?repo=org/name`), state and branch; within one repository also by pull request or commit |
+| `/` | What needs somebody, what runs now, and the state of the default branches |
+| `/runs` | The newest runs of every repository the reader may read, one press from the page of each; filters for repository, branch, state, event, author and what the search field takes: a commit, `#482` for a pull request, a branch |
+| `/repositories`, `/repositories/{id}` | Every repository with the state of its default branch; of one, its runs with the same filters. `/insights` tells how long it takes and what is flaky, `/settings` its source and access, for people who may change them. `/repositories?open={organization}/{name}` leads to the page of one whose id is not known |
 | `/runs/{run}` | State, origin and the jobs, open at what somebody comes for: the first failed job, else the one that runs, else the only one, else the summary; canceling and running again |
 | `/runs/{run}/jobs/{job}` | Why a job failed, and its steps with their log in one document; `?attempt=` names an earlier attempt, `#24` or `#24-31` lines of the log |
 | `/runs/{run}/summary` | Why the run failed, all jobs on one time axis, artifacts with file previews, caches, the runs beside it |
 | `/runs/{run}/attempts/{attempt}/log` | The whole log of an attempt as a file, with `?raw` as plain text in the browser |
-| `/queue` | The waiting jobs of the reader's organizations by run, each with why it waits, and whether waiting will end it |
+| `/queue` | The waiting jobs of the reader's organizations by run, each with what its jobs wait for, the workers that come nearest, and whether waiting will end it |
 | `/history` | Which repositories got slower; of one, since which run, in which job and phase; `/history/compare` sets two attempts side by side |
 | `/history/failures`, `/history/waits` | What fails most often and since which commit; how long jobs waited for a worker |
 | `/history/flaky`, `/history/search` | A repository's [flaky tests](flaky-tests.md), and a text search over the logs of its newest runs |
@@ -43,6 +45,8 @@ No upload, stream or change passes through Next.js, so its limits on bodies and 
 | `/setup` | [First-run setup](#first-run-setup) |
 
 Somebody in several organizations chooses at the top of the sidebar whether Overview, Runs, Queue, Workers and History are about one of them or about all. The browser remembers it. Without a choice it is one organization, their personal one first, and the names of the others stand only in the open menu.
+
+A row that has a page opens it wherever it is pressed (`src/components/table/opens.tsx`): one link stretches over it, and its other links and buttons lie above that. J and K move through the rows of a list, and Enter opens one.
 
 A read that failed is shown as a failure with a way to try again, never as an empty list (`Loaded<T>` in `src/api/loaded.ts`; `Load` in `src/components/page/load.tsx` cannot render a value without its failure).
 
@@ -158,7 +162,6 @@ The parts in `web/src/components/ui` come from shadcn/ui and are ours since: a b
 
 ## Known limits
 
-- The queue names runs, not jobs: the controller's queue does not carry job names.
-- A worker that none of a platform administrator's own organizations may use shows no jobs, labels or drain state, for the same reason.
+- A worker that none of a platform administrator's own organizations may use shows no jobs, labels or drain state: the controller's record of machines does not carry them.
 - The display name cannot be changed.
 - The sign-up page learns that sign-up is closed only when the form is sent.

@@ -1,7 +1,9 @@
 #![allow(dead_code)]
 //! Every route of the API, who may call it, and how to ask for it: shared by the tests that try each of them.
 
-use sentinel_core::{ArtifactId, AttemptId, JobId, PoolId, RunId, UploadId, UserId, WorkerId};
+use sentinel_core::{
+    ArtifactId, AttemptId, JobId, PoolId, RepoId, RunId, UploadId, UserId, WorkerId,
+};
 use serde_json::{Value, json};
 
 pub const PIPELINE: &str = "schema: 1
@@ -84,6 +86,7 @@ pub struct Target {
     pub user: String,
     pub worker: String,
     pub pool: String,
+    pub repo_id: String,
 }
 
 impl Target {
@@ -102,6 +105,7 @@ impl Target {
             &self.user,
             &self.worker,
             &self.pool,
+            &self.repo_id,
         ]
     }
 
@@ -120,6 +124,7 @@ impl Target {
             user: UserId::new().to_string(),
             worker: WorkerId::new().to_string(),
             pool: PoolId::new().to_string(),
+            repo_id: RepoId::new().to_string(),
         }
     }
 }
@@ -219,6 +224,7 @@ pub const ACCESS: &[(Who, &[&str])] = &[
             "GET /api/v1/workers",
             "GET /api/v1/workers/{}/jobs",
             "GET /api/v1/queue",
+            "GET /api/v1/repositories/{}",
             "GET /api/v1/tenants/{}/settings",
             "GET /api/v1/tenants/{}/sync",
             "GET /api/v1/tenants/{}/github/app",
@@ -400,6 +406,7 @@ pub fn filled(route: &str, t: &Target) -> String {
         let value = match (*segment, segments.get(at.wrapping_sub(1)).copied()) {
             ("{}", Some("tenants")) => t.org.clone(),
             ("{}", Some("repos")) => t.repo.clone(),
+            ("{}", Some("repositories")) => t.repo_id.clone(),
             ("{}", Some("runs")) => t.run.clone(),
             ("{}", Some("jobs")) => t.job.clone(),
             ("{}", Some("attempts")) => t.attempt.clone(),
@@ -415,11 +422,11 @@ pub fn filled(route: &str, t: &Target) -> String {
             ("{}", Some("grants" | "members" | "service-accounts" | "registrations")) => {
                 t.user.clone()
             }
+            ("{}", Some("sessions")) => sentinel_core::SessionId::new().to_string(),
             ("{}", Some("secrets" | "secret-bindings")) => "TOKEN".into(),
             ("{}", Some("versions")) => "1".into(),
             ("{}", Some("invitations")) => sentinel_core::InvitationId::new().to_string(),
             ("{}", Some("github")) => sentinel_core::GithubAppId::new().to_string(),
-            ("{}", Some("sessions")) => sentinel_core::SessionId::new().to_string(),
             ("{}", Some("installations")) => sentinel_core::InstallationId::new().to_string(),
             ("{}", Some("worker-enrollments")) => sentinel_core::TokenId::new().to_string(),
             ("{}", before) => panic!("{route}: what is the parameter after {before:?}?"),

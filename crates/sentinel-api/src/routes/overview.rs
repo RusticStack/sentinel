@@ -147,7 +147,36 @@ pub(super) fn repositories(state: &State, request: &Request, query: &str) -> Rou
         })
         .map_err(store_error)?;
     ok(json!({
-        "repositories": rows.iter().map(|r| json!({
+        "repositories": rows.iter().map(summary_json).collect::<Vec<_>>(),
+        "total": total,
+    }))
+}
+
+/// The row of one repository in the list above.
+pub(super) fn repository(state: &State, request: &Request, text: &str) -> Route {
+    let who = identify(state, request, false)?;
+    auth::require_scope(&who, Scopes::RUNS_READ)?;
+    let repo: sentinel_core::RepoId = id(text, "repository")?;
+    let rows = state
+        .store
+        .read(|c| {
+            authz::require_repo(c, who.principal, repo, Permissions::READ)?;
+            let principal = sentinel_core::auth::Principal {
+                repo: Some(repo),
+                ..who.principal
+            };
+            overview::summary(c, principal, 1, UnixMillis::now())
+        })
+        .map_err(store_error)?
+        .0;
+    match rows.first() {
+        Some(row) => ok(summary_json(row)),
+        None => Err(store_error(sentinel_store::Error::NotFound)),
+    }
+}
+
+fn summary_json(r: &overview::Summary) -> Value {
+    json!({
             "id": r.repo.to_string(),
             "repository": { "tenant": r.tenant, "name": r.name },
             "branch": r.branch,
@@ -165,9 +194,7 @@ pub(super) fn repositories(state: &State, request: &Request, query: &str) -> Rou
                 "failed": day.failed,
             })).collect::<Vec<_>>(),
             "change_ms": r.change_ms,
-        })).collect::<Vec<_>>(),
-        "total": total,
-    }))
+    })
 }
 
 pub(super) fn histogram(state: &State, request: &Request, query: &str) -> Route {

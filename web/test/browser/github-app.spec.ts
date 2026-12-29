@@ -113,7 +113,7 @@ test("a connected organization leads to its repositories, and one that GitHub ho
   await fake("office", { admin: true, platform: true });
   await fake("account", { app: APP });
   await page.goto("/setup/github");
-  const acme = page.getByRole("listitem").filter({ hasText: "acme on GitHub" });
+  const acme = page.getByRole("main").getByRole("listitem").filter({ has: page.getByRole("link", { name: "Add repositories to acme" }) });
   await expect(page.getByRole("button", { name: "Install on GitHub for dana" })).toBeVisible();
   await expect(acme).toContainText("2 repositories added");
   await expect(acme.getByRole("link", { name: "Add repositories to acme" })).toHaveAttribute("href", "/organizations/acme/add-repositories");

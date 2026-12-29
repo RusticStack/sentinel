@@ -15,6 +15,7 @@ pub(crate) fn run_json(view: &RunStatus, logs: bool) -> impl Serialize {
     Run {
         id: Id(view.id),
         tenant: Id(view.tenant),
+        number: view.number,
         repo: Id(view.repo),
         repository: Repository {
             tenant: &view.tenant_slug,
@@ -150,6 +151,7 @@ struct Run<'a> {
     tenant: Id<TenantId>,
     repo: Id<RepoId>,
     repository: Repository<'a>,
+    number: i64,
     sha: &'a str,
     #[serde(rename = "ref")]
     ref_name: Option<&'a str>,
