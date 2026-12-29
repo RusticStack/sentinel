@@ -41,6 +41,7 @@ fi
 
 failed=0
 if [ "$which" != microvm ]; then
+  SENTINEL_PODMAN_TESTS=1 cargo nextest run --locked --all-features -p sentinel-agent --run-ignored only || failed=1
   SENTINEL_PODMAN_TESTS=1 "${suite[@]}" -E "not ($left_out or $only_guests)" "$@" || failed=1
 fi
 if [ "$which" != podman ]; then
@@ -51,6 +52,6 @@ if [ "$which" != podman ]; then
     [ -e "$need" ] || { echo "microVM tests need $need" >&2; exit 1; }
   done
   SENTINEL_MICROVM_TESTS=1 SENTINEL_FIRECRACKER=$assets/firecracker SENTINEL_GUEST_KERNEL=${kernels[-1]} \
-    "${suite[@]}" -E "($only_guests or binary(end_to_end) or binary(exposed) or binary(file_modes) or binary(handoff) or binary(k09) or binary(step_results) or binary(slice) or binary(reuse_run) or binary(warm_build) or binary(secret_isolation)) and not ($left_out)" "$@" || failed=1
+    "${suite[@]}" -E "($only_guests or binary(end_to_end) or binary(devices) or binary(exposed) or binary(file_modes) or binary(handoff) or binary(k09) or binary(step_results) or binary(slice) or binary(reuse_run) or binary(warm_build) or binary(secret_isolation)) and not ($left_out)" "$@" || failed=1
 fi
 exit $failed

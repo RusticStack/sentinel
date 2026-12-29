@@ -258,14 +258,14 @@ fn an_image_built_from_a_checkout_runs_as_a_user_of_its_own() {
         let file = ws.path().join("Dockerfile");
         fs::write(file, format!("FROM {IMAGE}@{DIGEST}\n{DOCKERFILE}")).unwrap();
         let script = format!(
-            "podman build -q -t {tag}:{name} . >/dev/null && podman run --rm --network none {tag}:{name}"
+            "podman --transient-store build -q -t {tag}:{name} . >/dev/null && podman --transient-store run --rm --network none {tag}:{name}"
         );
         let ran = Command::new("sh")
             .args(["-c", &script])
             .current_dir(ws.path())
             .output()
             .unwrap();
-        let _ = Command::new("podman")
+        let _ = sentinel_worker::podman::command()
             .args(["rmi", "-f", &format!("{tag}:{name}")])
             .output();
         ran
@@ -283,7 +283,9 @@ fn an_image_built_from_a_checkout_runs_as_a_user_of_its_own() {
 fn an_image_that_a_job_builds_from_its_checkout_runs_as_a_user_of_its_own() {
     assert!(isolation::microvm(), "SENTINEL_MICROVM_TESTS=1 is required");
     let engine = sentinel_worker::microvm::ENGINE_IMAGE;
-    let pulled = Command::new("podman").args(["pull", "-q", engine]).status();
+    let pulled = sentinel_worker::podman::command()
+        .args(["pull", "-q", engine])
+        .status();
     assert!(pulled.unwrap().success());
     let (live, executor) = worker();
     let (run, jobs) = live.enqueue(&format!(
