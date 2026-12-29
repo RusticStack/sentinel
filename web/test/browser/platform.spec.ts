@@ -13,6 +13,7 @@ test("an organization is suspended with a warning and reactivated", async ({ pag
   await expect(dialog).toContainText("Its tokens and open invitations are revoked for good");
   await dialog.getByRole("button", { name: "Suspend" }).click();
   await expect(page.getByText("northwind is suspended: 2 jobs stopped, 3 tokens revoked.")).toBeVisible();
+  await expect(page.getByRole("rowheader", { name: /^Suspended/ })).toBeVisible();
   await row.getByRole("button", { name: "More about northwind" }).click();
   await page.getByRole("menuitem", { name: "Reactivate" }).click();
   await expect(page.getByText("northwind is active again.")).toBeVisible();
@@ -151,7 +152,7 @@ test("a pool that several use is divided among all of them at once", async ({ pa
   await form.getByRole("button", { name: "Divide" }).click();
   await expect(dialog.getByRole("list", { name: "Organizations that may use default" })).toContainText("4 cores");
   const [made] = await fake("changes");
-  expect(made).toMatchObject({ method: "PUT", path: "/api/v1/admin/pools/pool_shared/shares" });
+  expect(made).toMatchObject({ method: "PUT", path: "/admin/pools/pool_shared/shares" });
   expect(Object.keys(made.body.shares).sort()).toEqual(["acme", "dana", "northwind"]);
 });
 

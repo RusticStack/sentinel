@@ -346,7 +346,10 @@ pub fn share_pool_out(
     if granted.is_empty() {
         return Err(Error::NotFound);
     }
-    let named: HashSet<[u8; 16]> = shares.iter().map(|(tenant, _)| *tenant.as_bytes()).collect();
+    let named: HashSet<[u8; 16]> = shares
+        .iter()
+        .map(|(tenant, _)| *tenant.as_bytes())
+        .collect();
     if !shares.is_empty() && (named != granted || named.len() != shares.len()) {
         return Err(Error::InvalidInput(SHARE_FOR_ALL));
     }

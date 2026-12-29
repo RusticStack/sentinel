@@ -617,8 +617,8 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     const list = (it.secrets[repo] ??= []);
     if (b === "secret-bindings") {
       const [job, step] = [query.get("job") ?? "", query.get("step") ?? ""];
-      if (method === "GET") return ok({ tenant: "ten_1", repo, bindings: repo === "app" ? it.bindings : [], next: null });
-      it.bindings = it.bindings.filter((each) => !(each.name === c && each.job === job && each.step === step));
+      if (method === "GET") return ok({ tenant: "ten_1", repo, bindings: it.bindings.filter((each) => each.repo === `repo_${repo}`), next: null });
+      it.bindings = it.bindings.filter((each) => !(each.repo === `repo_${repo}` && each.name === c && each.job === job && each.step === step));
       if (method === "DELETE") return ok({ bound: false });
       const source = (body?.from_tenant ? it.secrets[""]! : list).find((each) => each.name === c && each.active);
       if (!source || (body?.from_tenant && !it.allowed[c]?.includes(repo))) return missing();

@@ -28,10 +28,7 @@ const side = (page: Page, name: string) => page.getByRole("complementary", { nam
 /** Its name says the state of the default branch first. */
 const repository = (page: Page, name: string) => page.getByRole("list", { name: "Repositories" }).getByRole("link", { name: new RegExp(` ${name}$`) });
 async function jumpTo(page: Page, text: string) {
-  await expect(async () => {
-    await page.keyboard.press("Control+k");
-    await expect(page.getByRole("dialog", { name: "Jump to" })).toBeVisible({ timeout: 1000 });
-  }).toPass();
+  await page.getByRole("button", { name: /^Jump to/ }).click();
   await page.getByRole("dialog").getByRole("combobox").fill(text);
 }
 const link = (page: Page, name: string | RegExp) => page.locator("main").getByRole("link", { name }).first();
@@ -111,7 +108,7 @@ test("a secret for one repository", async ({ page }) => {
 
 test("a secret for a whole organization", async ({ page }) => {
   const { press, presses } = counted();
-  await press(side(page, "Settings"), link(page, "acme"), page.getByRole("link", { name: "Secrets", exact: true }), button(page, "Add a secret"));
+  await press(side(page, "Settings"), link(page, /^acme/), page.getByRole("link", { name: "Secrets", exact: true }), button(page, "Add a secret"));
   const adding = page.getByRole("dialog", { name: "Add a secret to acme" });
   await adding.getByLabel("Name").fill("SENTRY_KEY");
   await adding.getByLabel("Value").fill("not a real one");
@@ -122,7 +119,7 @@ test("a secret for a whole organization", async ({ page }) => {
 
 test("a coworker who sees one organization", async ({ page }) => {
   const { press, presses } = counted();
-  await press(side(page, "Settings"), link(page, "northwind"), page.getByRole("link", { name: "Members", exact: true }), button(page, "Add people"));
+  await press(side(page, "Settings"), link(page, /^northwind/), page.getByRole("link", { name: "Members", exact: true }), button(page, "Add people"));
   const adding = page.getByRole("dialog", { name: "Add people to northwind" });
   await adding.getByLabel("Email address or user ID").fill("sam@example.test");
   await press(adding.getByRole("button", { name: "Add", exact: true }));

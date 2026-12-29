@@ -999,14 +999,23 @@ fn a_pool_is_shared_out_at_once_or_not_at_all() {
     };
     let (half, quarter) = (share(6, 16, 20), share(3, 8, 10));
     out(vec![(f.tenant, half), (other, quarter)]).unwrap();
-    assert_eq!((share_of(f.tenant), share_of(other)), (Some(half), Some(quarter)));
+    assert_eq!(
+        (share_of(f.tenant), share_of(other)),
+        (Some(half), Some(quarter))
+    );
 
     // Left out, a stranger, twice the same, and more than there is: nothing changes.
     let stranger = TenantId::new();
     for (wrong, said) in [
         (vec![(f.tenant, half)], tenancy::SHARE_FOR_ALL),
-        (vec![(f.tenant, half), (stranger, half)], tenancy::SHARE_FOR_ALL),
-        (vec![(f.tenant, half), (f.tenant, half)], tenancy::SHARE_FOR_ALL),
+        (
+            vec![(f.tenant, half), (stranger, half)],
+            tenancy::SHARE_FOR_ALL,
+        ),
+        (
+            vec![(f.tenant, half), (f.tenant, half)],
+            tenancy::SHARE_FOR_ALL,
+        ),
         (
             vec![(f.tenant, half), (other, share(7, 16, 20))],
             tenancy::SHARES_TOO_LARGE,
@@ -1014,7 +1023,10 @@ fn a_pool_is_shared_out_at_once_or_not_at_all() {
     ] {
         assert_matches!(out(wrong), Err(Error::InvalidInput(why)) if why == said);
     }
-    assert_eq!((share_of(f.tenant), share_of(other)), (Some(half), Some(quarter)));
+    assert_eq!(
+        (share_of(f.tenant), share_of(other)),
+        (Some(half), Some(quarter))
+    );
 
     out(Vec::new()).unwrap();
     assert_eq!((share_of(f.tenant), share_of(other)), (None, None));
