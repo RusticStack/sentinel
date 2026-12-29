@@ -2,7 +2,7 @@
 """Proves the installers on real machines: disposable virtual machines with the distributions' own cloud images.
 
     scripts/verify/install-proof.py packages DIR [--tcg]
-    scripts/verify/install-proof.py run DIR [--distro NAME]... [--proxy nginx] [--only STEP,..] [--tcg]
+    scripts/verify/install-proof.py run DIR [--distro NAME]... [--proxy nginx] [--images REGISTRY] [--only STEP,..] [--tcg]
 
 "packages" builds the packages the proof installs, from the commit that is checked out: DIR/one is this release, DIR/two
 the next build of the same version, with a migration more, and DIR/half one whose second migration fails after the first was applied. --tcg
@@ -655,7 +655,8 @@ sudo systemctl enable --quiet nginx; sudo systemctl restart nginx""")
         starter = offered["starters"][0]
         self.show("the repository's page offers a pipeline and knows of the network", starter["id"] == "rust" and offered["network"] is True,
                   f"network {offered['network']}; {starter['because']}; {starter['text']}")
-        run = self.wait(self.push(starter["text"], "the pipeline the page offers"), limit=1800)
+        text = starter["text"].replace("image: ", f"image: {self.args.images}/", 1)
+        run = self.wait(self.push(text, "the pipeline the page offers"), limit=1800)
         self.lap("first green run" if run["state"] == "passed" else f"first run {run['state']}")
         self.show(f"the offered pipeline tests {PROJECT[0]} {PROJECT[1]}", run["state"] == "passed", self.ended(run))
 
@@ -668,8 +669,11 @@ sudo systemctl enable --quiet nginx; sudo systemctl restart nginx""")
 
     EGRESS = ", labels: [egress]"
 
+    def pipeline(self, isolation: str, labels: str, command: str) -> str:
+        return self.PIPELINE.format(isolation, labels, command).replace("docker.io/library", self.args.images)
+
     def quick(self, isolation="container", command="uname -r && echo it ran", labels=""):
-        return self.wait(self.push(self.PIPELINE.format(isolation, labels, command), command))
+        return self.wait(self.push(self.pipeline(isolation, labels, command), command))
 
     def network(self):
         w = self.worker
@@ -683,7 +687,7 @@ sudo systemctl enable --quiet nginx; sudo systemctl restart nginx""")
         for kind in kinds:
             run = self.quick(kind, f"if {reach}; then exit 1; fi; echo cut off")
             self.show(f"a job without the network, in a {kind}", run["state"] == "passed", self.ended(run))
-        waits = self.push(self.PIPELINE.format("container", self.EGRESS, f"{reach} && echo reached"), "waits")
+        waits = self.push(self.pipeline("container", self.EGRESS, f"{reach} && echo reached"), "waits")
         time.sleep(5)
         queue = json.dumps(self.api.call("GET", "/api/v1/queue?tenant=acme"))
         self.show("a job that wants the network waits, and the queue says why", waits in queue and "label_missing" in queue, queue)
@@ -704,7 +708,7 @@ sudo systemctl enable --quiet nginx; sudo systemctl restart nginx""")
         s, w = self.server, self.worker
         finished = self.quick()
         self.show("a job in a container", finished["state"] == "passed", self.ended(finished))
-        long = self.push(self.PIPELINE.format("container", "", "sleep 45 && echo slept"), "long")
+        long = self.push(self.pipeline("container", "", "sleep 45 && echo slept"), "long")
         self.wait(long, ("running",))
         before = {m.name: m.boot_id() for m in (s, w)}
         for m in (s, w):
@@ -817,6 +821,7 @@ def main():
     parser.add_argument("dir", type=Path)
     parser.add_argument("--distro", action="append", choices=list(IMAGES))
     parser.add_argument("--proxy", choices=("caddy", "nginx"), default="caddy")
+    parser.add_argument("--images", default="docker.io/library", help="where the jobs' images are; Docker Hub counts pulls per address")
     parser.add_argument("--only", type=lambda text: text.split(","), default=[])
     parser.add_argument("--tcg", action="store_true")
     args = parser.parse_args()
