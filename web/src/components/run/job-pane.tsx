@@ -15,18 +15,19 @@ import { MenuButton, type MenuEntry } from "@/components/ui/menu-button";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { LogLook } from "@/features/logs/store";
 import { failureGroups } from "@/features/runs/failures";
-import { MACHINE } from "@/features/runs/fault";
+import { MACHINE } from "@/features/runs/machine";
 import { causeOf, endedAs } from "@/features/runs/said";
 import { clock } from "@/lib/format";
 import { jobHref } from "@/lib/routes";
 import { hasError, stateLabel } from "@/lib/states";
 import { ErrorPanel } from "./error-panel";
 import { Took } from "./job-column";
-import { LastFault } from "./last-fault";
 import { Choose, PaneHead } from "./pane-head";
 
 // Most jobs have begun when somebody looks.
 const JobWait = dynamic(() => import("@/features/queue/job-wait").then((all) => all.JobWait));
+// Nor did they have a fault before.
+const LastFault = dynamic(() => import("./last-fault"));
 
 export interface JobPaneProps {
   run: Run;
@@ -77,7 +78,7 @@ export function JobPane({ run, job, attempt, pipeline, opened, fault, onRetry, o
         ) : null}
       </PaneHead>
       {group ? <ErrorPanel run={run} group={group} job={job.id} pipeline={pipeline} opened={opened} /> : null}
-      {earlier ? null : <LastFault job={job} />}
+      {earlier || job.terminal || !job.earlier.length ? null : <LastFault job={job} />}
       {attempt === null ? (
         <NotBegun run={run} job={job} pipeline={pipeline} />
       ) : opened ? (

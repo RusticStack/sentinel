@@ -1,17 +1,18 @@
+import dynamic from "next/dynamic";
 import { useEffect, useRef, useState } from "react";
 import type { Opened } from "@/api/aggregate";
 import { get } from "@/api/browser";
 import type { Pipeline, Run } from "@/api/types";
 import { Link } from "@/components/ui/link";
 import { cellOf, endOf, errorLine, type FailureGroup, jobsOf } from "@/features/runs/failures";
-import { MACHINE } from "@/features/runs/fault";
-import { troubleOf } from "@/features/runs/trouble";
-import { duration, words } from "@/lib/format";
-import { organizationHref } from "@/lib/places";
+import { duration } from "@/lib/format";
 import { jobHref } from "@/lib/routes";
 import { lookOf } from "@/lib/states";
 import { cn } from "@/lib/utils";
 import { CopyButton } from "./copy-button";
+
+// Seldom, and drawn by the server as well.
+const MachineFailed = dynamic(() => import("./machine-failed"));
 
 /** From here on a message is body text: at the size of a heading it would push the log away. */
 const LONG = 160;
@@ -37,33 +38,7 @@ export function ending({ state, reason, pending, failure_class }: FailureGroup, 
 export function ErrorPanel({ run, group, job, pipeline, opened }: { run: Run; group: FailureGroup; job: string; pipeline: Pipeline | null; /** Null while it is read. */ opened: Opened | null }) {
   const { reason, pending, jobs, failure_class } = group;
   const own = jobs.find(({ id }) => id === job)!;
-  const trouble = lookOf(group.state) === "infra" ? troubleOf(reason?.message) : null;
-  if (trouble) {
-    const { title, detail, remedy, secrets } = trouble;
-    return (
-      <section aria-label="Why it failed" className="border-b bg-warn-tint px-(--gutter) py-3">
-        <h3 className="text-lg [overflow-wrap:anywhere]">{title}</h3>
-        <p className="mt-0.5 text-muted-foreground">
-          {remedy}{" "}
-          {secrets ? (
-            <Link href={organizationHref(run.repository.tenant, "secrets", { repo: run.repository.name })} className="text-foreground underline decoration-line-strong underline-offset-3 hover:decoration-current">
-              Open the secrets
-            </Link>
-          ) : null}
-        </p>
-        {detail ? <p className="mt-1.5 line-clamp-6 font-mono text-xs leading-5 whitespace-pre-wrap text-muted-foreground [font-size-adjust:ch-width_0.6] [overflow-wrap:anywhere]">{detail}</p> : null}
-      </section>
-    );
-  }
-  if (lookOf(group.state) === "infra") {
-    return (
-      <section aria-label="Why it failed" className="border-b bg-warn-tint px-(--gutter) py-3">
-        <h3 className="text-lg">{ending(group, pipeline)}</h3>
-        <p className="mt-0.5 text-muted-foreground">{(failure_class && MACHINE[failure_class]) ?? (failure_class ? `${words(failure_class)}.` : "Nothing more is known.")}</p>
-        {reason?.message ? <p className="mt-1.5 line-clamp-6 font-mono text-xs leading-5 whitespace-pre-wrap text-muted-foreground [font-size-adjust:ch-width_0.6] [overflow-wrap:anywhere]">{reason.message}</p> : null}
-      </section>
-    );
-  }
+  if (lookOf(group.state) === "infra") return <MachineFailed run={run} group={group} title={ending(group, pipeline)} />;
   const { step, test, path, line, values = [], hint } = reason ?? {};
   // The heading says it of a job that was stopped, and such a job did not end because of what it wrote.
   const stopped = lookOf(group.state) === "timed-out" || (step && step.outcome !== "failed");
