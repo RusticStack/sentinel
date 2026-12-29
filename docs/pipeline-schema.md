@@ -283,6 +283,7 @@ Every step has these, and `CI=true`:
 | `SENTINEL_RUN`, `SENTINEL_JOB`, `SENTINEL_ATTEMPT` | The ids of the run, the job and this attempt |
 | `SENTINEL_WORKSPACE` | The directory of the checkout |
 | `SENTINEL_OUTPUT` | The file for [declared outputs](#declared-outputs), in jobs that use them |
+| `SENTINEL_SUMMARY` | The file for the step's [summary](#summaries) |
 
 Everything else about the event, and the inputs of a manual run, a job asks for by name in `env`:
 
@@ -335,11 +336,19 @@ The workspace holds the repository at the run's commit, without history. `histor
 ```yaml
 checkout:
   history: full
+  submodules: true                  # default false
+  lfs: true                         # default false
   repositories:                     # at most 8
     - {repo: shared, path: vendor/shared, ref: refs/heads/main, history: {depth: 50}}
 ```
 
 `repo` is the name of another repository of the same tenant. `ref` is a full branch or tag name that its source allows. The paths must not contain one another. The commit is chosen once per run, so a rerun builds the same one ([repositories](sources.md#additional-checkouts)).
+
+`submodules: true` fetches the submodules and theirs, each at the commit its parent names and without history. They are fetched as anybody could. For private ones, name their repositories, which have to belong to the same tenant: `submodules: {private: [engine]}`. They count towards the eight.
+
+`lfs: true` replaces the pointers of the run's own repository by the files in Git LFS. In submodules and additional repositories they stay pointers.
+
+[Submodules and Git LFS](sources.md#submodules-and-git-lfs) has the limits and where each credential goes. A job with `submodules` cannot have `reuse`.
 
 ## Caches
 
@@ -399,6 +408,27 @@ publish:
 ```
 
 In variable names letters are upper case and `-` becomes `_`. A value has at most 1 KiB, a step at most 8 outputs, a job 16. Everyone who may read the run sees them, so a step that writes one of its secrets fails.
+
+## Summaries
+
+A step that writes Markdown to the file `$SENTINEL_SUMMARY` puts it on the page of the run, under its job:
+
+```yaml
+- id: coverage
+  run: |
+    make coverage
+    { echo "| File | Lines |"; echo "|---|--:|"; ./coverage-table.sh; } >> "$SENTINEL_SUMMARY"
+```
+
+Every step has a file of its own, and nothing has to be declared. The summaries are read when the last step has ended, also when a step failed or ran out of time.
+
+- Headings, lists, tables, code and links to `http` and `https` are shown. HTML appears as the text it is, except `<br>`; a picture becomes a link to it.
+- A step may write 256 KiB and a job 512 KiB. What is larger is not kept, and a line says so in its place.
+- The secrets of the job are masked as in its log.
+- They are kept for 90 days, or as long as the organization keeps artifacts if that is less.
+- A job whose [task result](#task-results) is reused runs no step and has no summary.
+
+`sentinel run summary RUN` prints them.
 
 ## Bounded finalizers
 

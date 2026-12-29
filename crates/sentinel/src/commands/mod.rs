@@ -95,6 +95,13 @@ pub enum RunCommand {
         #[command(flatten)]
         paging: Paging,
     },
+    /// What the steps of a run wrote about themselves, as Markdown
+    Summary {
+        run: String,
+        /// Only this job
+        #[arg(long, value_name = "NAME")]
+        job: Option<String>,
+    },
     /// Record cancellation for a run
     Cancel { run: String },
     /// Wait until a run finishes: exit 0 passed, 8 not passed, 7 deadline
@@ -494,6 +501,9 @@ pub fn run(invocation: Invocation) -> Result<(), client::Error> {
                     repo,
                     paging,
                 } => runs::list(&client, output, tenant, &repo, &paging),
+                RunCommand::Summary { run, job } => {
+                    runs::summary(&client, output, &run, job.as_deref())
+                }
                 RunCommand::Cancel { run } => runs::cancel(&client, output, &run),
                 RunCommand::Wait { run, timeout } => {
                     runs::wait(&client, output, &run, timeout.as_deref())

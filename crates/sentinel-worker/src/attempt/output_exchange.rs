@@ -37,13 +37,6 @@ pub(super) enum OutputExchange {
 }
 
 impl OutputExchange {
-    pub(super) fn host(&self) -> Option<&OutputDirectory> {
-        match self {
-            OutputExchange::Host(directory) => Some(directory),
-            OutputExchange::Guest => None,
-        }
-    }
-
     /// Puts `values` where the next step reads them and gives it an empty file to write, so a step never reads an
     /// earlier step's outputs as its own.
     pub(super) fn prepare(
@@ -90,10 +83,7 @@ impl OutputDirectory {
         let values = create_mounted_file(&values_dir.join(outputs::VALUES))?;
         let steps_dir = base.join("steps");
         create_mounted_dir(&steps_dir)?;
-        let steps = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(&steps_dir)?;
+        let steps = hold(&steps_dir)?;
         Ok(Self {
             base,
             steps,
@@ -144,54 +134,75 @@ impl OutputDirectory {
     }
 
     pub(super) fn read(&self) -> std::result::Result<Vec<u8>, Unread> {
-        // `O_NONBLOCK`: opening a FIFO nobody writes to would wait for a writer.
-        let file = match self.open(libc::O_RDONLY | libc::O_NONBLOCK) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            // A link, a file or directory the job made unreadable, a socket, a device without a driver.
-            Err(e)
-                if matches!(
-                    e.raw_os_error(),
-                    Some(libc::ELOOP | libc::EACCES | libc::ENXIO | libc::ENODEV)
-                ) =>
-            {
-                return Err(Violation::NotAFile.into());
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(Violation::NotAFile.into());
-        }
-        let bound = outputs::MAX_FILE_BYTES as u64;
-        if metadata.len() > bound {
-            return Err(Violation::FileTooLarge.into());
-        }
-        let mut bytes = Vec::with_capacity(metadata.len() as usize + 1);
-        // One byte past the bound tells a file that grew since from one that just fits.
-        file.take(bound + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > bound {
-            return Err(Violation::FileTooLarge.into());
-        }
-        Ok(bytes)
+        read_left(&self.steps, FILE_NAME, outputs::MAX_FILE_BYTES)
     }
 
-    /// Opens the output file relative to the held directory, never through a link.
     fn open(&self, flags: libc::c_int) -> io::Result<File> {
-        // SAFETY: `steps` is a live descriptor and the name is NUL-terminated; the mode is only read with
-        // `O_CREAT`.
-        let fd = unsafe {
-            libc::openat(
-                self.steps.as_raw_fd(),
-                FILE_NAME.as_ptr(),
-                flags | libc::O_NOFOLLOW | libc::O_NOCTTY | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: a non-negative `openat` result is a descriptor this call owns.
-        Ok(unsafe { File::from_raw_fd(fd) })
+        open_beneath(&self.steps, FILE_NAME, flags)
     }
+}
+
+/// The file `name` a job may have left in `directory`, at most `max` bytes of it; empty when it is not there.
+pub(super) fn read_left(
+    directory: &File,
+    name: &CStr,
+    max: usize,
+) -> std::result::Result<Vec<u8>, Unread> {
+    // `O_NONBLOCK`: opening a FIFO nobody writes to would wait for a writer.
+    let file = match open_beneath(directory, name, libc::O_RDONLY | libc::O_NONBLOCK) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        // A link, a file or directory the job made unreadable, a socket, a device without a driver.
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ELOOP | libc::EACCES | libc::ENXIO | libc::ENODEV)
+            ) =>
+        {
+            return Err(Violation::NotAFile.into());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(Violation::NotAFile.into());
+    }
+    let bound = max as u64;
+    if metadata.len() > bound {
+        return Err(Violation::FileTooLarge.into());
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize + 1);
+    // One byte past the bound tells a file that grew since from one that just fits.
+    file.take(bound + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > bound {
+        return Err(Violation::FileTooLarge.into());
+    }
+    Ok(bytes)
+}
+
+/// Opens `name` relative to the held directory, never through a link.
+fn open_beneath(directory: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
+    // SAFETY: `directory` is a live descriptor and the name is NUL-terminated; the mode is only read with
+    // `O_CREAT`.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_NOCTTY | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a non-negative `openat` result is a descriptor this call owns.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Holds a directory a job may write into, so that no path is walked once the job runs.
+pub(super) fn hold(directory: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(directory)
 }

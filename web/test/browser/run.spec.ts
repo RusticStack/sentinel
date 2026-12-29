@@ -64,6 +64,9 @@ test("the summary holds what there is about the run as a whole", async ({ page }
   }).toPass();
   await expect(page.getByText("34 s longer than usual: build waited 27 s for a worker")).toBeVisible();
   await expect(page.getByRole("complementary", { name: "About this run" })).toContainText("Artifacts");
+  const written = page.getByRole("region", { name: "Written by the jobs" });
+  await expect(written.getByRole("row", { name: "intake 140 1" })).toBeVisible();
+  await expect(written.getByRole("link", { name: "Full report" })).toHaveAttribute("rel", /noopener/);
 });
 
 test("what a run opens at follows from its state", async ({ page, fake }) => {

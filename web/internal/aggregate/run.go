@@ -12,6 +12,8 @@ import (
 const (
 	maxSteps  = 8
 	maxCaches = 24
+	// Of the text that steps wrote about themselves; a job past it is opened by the reader.
+	summaryBudget = "131072"
 	// Runs of the same branch, of which the page shows a few and looks through the rest for the last that passed.
 	maxRecent = 20
 )
@@ -36,6 +38,7 @@ type runDocument struct {
 
 type runDetails struct {
 	Artifacts Raw           `json:"artifacts"`
+	Summaries Raw           `json:"summaries"`
 	Steps     []attemptPart `json:"steps"`
 	Caches    []attemptPart `json:"caches"`
 	Recent    Raw           `json:"recent"`
@@ -93,6 +96,7 @@ func (r *reader) details(id string) (any, *Fault) {
 
 	var group sync.WaitGroup
 	group.Go(func() { out.Artifacts = r.raw("/api/v1/runs/" + id + "/artifacts") })
+	group.Go(func() { out.Summaries = r.raw("/api/v1/runs/" + id + "/summaries?format=html&budget=" + summaryBudget) })
 	group.Go(func() {
 		var of string
 		switch {

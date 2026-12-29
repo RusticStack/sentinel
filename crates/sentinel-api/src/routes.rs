@@ -49,6 +49,7 @@ mod history;
 mod overview;
 mod run;
 mod setup;
+mod summaries;
 mod views;
 mod waiting;
 mod worker_enrollment;
@@ -849,6 +850,9 @@ pub(crate) fn route(
                 .map_err(store_error)?;
             state.controller.wake();
             ok(json!({ "job": job.to_string(), "state": next.as_str() }))
+        }
+        ("GET", ["api", "v1", "runs", run, "summaries"]) => {
+            summaries::of_run(state, request, run, query)
         }
         ("GET", ["api", "v1", "runs", run, "artifacts"]) => {
             let who = identify(state, request, false)?;

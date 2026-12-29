@@ -49,7 +49,7 @@ use sentinel_protocol::{
 
 use crate::{
     Error, Result,
-    outputs::{Unread, Violation},
+    outputs::{Contents, Unread, Violation},
     podman::{Exit, Limits, Mount, Network, Store, Terminated, WORKSPACE_MOUNT},
     process,
 };
@@ -1046,23 +1046,12 @@ impl Client {
     /// The bytes of the file `name` in the guest's `guest_root`, at most `max` of them, without a file of the host
     /// in between; empty when the guest has no such file. The stream may be as long as `budget`, so that a file far
     /// past `max` is read off and the connection stays usable.
-    fn get_file(
-        &self,
-        guest_root: &str,
-        name: &str,
-        max: usize,
-        budget: u64,
-    ) -> Result<std::result::Result<Vec<u8>, Violation>> {
+    fn get_file(&self, guest_root: &str, name: &str, max: usize, budget: u64) -> Result<Contents> {
         self.get(guest_root, vec![name.to_owned()], |stream| {
             let mut capped = Capped::new(stream, budget);
             let file = archive::read_file(&mut capped, max);
             io::copy(&mut capped, &mut io::sink())?;
-            Ok(match file? {
-                archive::Single::Missing => Ok(Vec::new()),
-                archive::Single::File(bytes) => Ok(bytes),
-                archive::Single::NotAFile => Err(Violation::NotAFile),
-                archive::Single::TooLarge => Err(Violation::FileTooLarge),
-            })
+            Ok(contents(file?))
         })
     }
 
@@ -1096,6 +1085,15 @@ impl Client {
             return Err(Error::Runtime(format!("get {guest_root}: {message}")));
         }
         outcome.map_err(Error::Io)
+    }
+}
+
+fn contents(file: archive::Single) -> Contents {
+    match file {
+        archive::Single::Missing => Ok(Vec::new()),
+        archive::Single::File(bytes) => Ok(bytes),
+        archive::Single::NotAFile => Err(Violation::NotAFile),
+        archive::Single::TooLarge => Err(Violation::FileTooLarge),
     }
 }
 
@@ -2097,6 +2095,26 @@ impl Vm {
             self.stream_budget,
         )?;
         Ok(file?)
+    }
+
+    /// The files `names` the job left in the guest directory `mount`, read into memory, at most `max` bytes of each.
+    /// One that is not there is left out.
+    pub fn take_files(
+        &self,
+        mount: &str,
+        names: Vec<String>,
+        max: usize,
+    ) -> Result<Vec<(String, Contents)>> {
+        let count = names.len();
+        self.client.get(&guest_path(mount), names, |stream| {
+            let mut capped = Capped::new(stream, self.stream_budget);
+            let files = archive::read_files(&mut capped, max, count);
+            io::copy(&mut capped, &mut io::sink())?;
+            Ok(files?
+                .into_iter()
+                .map(|(name, file)| (name, contents(file)))
+                .collect())
+        })
     }
 
     /// Empties the guest's secret directories: nothing a step was given stays for the next one to read.

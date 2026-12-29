@@ -48,6 +48,7 @@ const READS: &[(&str, &str, &str)] = &[
         "ArtifactDetail",
         "/runs/{run}/artifacts/{artifact}",
     ),
+    ("types", "Summaries", "/runs/{run}/summaries?format=html"),
     ("types", "AttemptSteps", "/attempts/{attempt}/steps"),
     ("types", "AttemptSteps", "/attempts/{live}/steps"),
     ("types", "AttemptCaches", "/attempts/{attempt}/summary"),
@@ -271,6 +272,7 @@ impl World {
 fn the_web_interface_is_tested_with_answers_of_this_shape() {
     let w = World::new();
     w.f.seed_artifacts();
+    w.f.seed_summary();
     w.furnish();
     w.forge
         .files

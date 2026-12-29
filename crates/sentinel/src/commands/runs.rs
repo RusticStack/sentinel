@@ -91,6 +91,48 @@ pub(super) fn status(client: &Client, output: Output, run: &str) -> Result<(), E
     Ok(())
 }
 
+pub(super) fn summary(
+    client: &Client,
+    output: Output,
+    run: &str,
+    job: Option<&str>,
+) -> Result<(), Error> {
+    let run = segment("run", run)?;
+    let of = |job: &str| {
+        let name: String = form_urlencoded::byte_serialize(job.as_bytes()).collect();
+        client.get(&format!("/api/v1/runs/{run}/summaries?job={name}"))
+    };
+    let mut view = match job {
+        Some(job) => of(job)?,
+        None => client.get(&format!("/api/v1/runs/{run}/summaries"))?,
+    };
+    // One answer has room for a bounded amount of text; what it left out always fits alone.
+    for job in view["jobs"].as_array_mut().into_iter().flatten() {
+        if job["steps"].is_null() {
+            let name = text(job, "name").to_owned();
+            *job = of(&name)?["jobs"][0].take();
+        }
+    }
+    client::emit(output, &view, || {
+        let mut out = String::new();
+        for job in view["jobs"].as_array().into_iter().flatten() {
+            for step in job["steps"].as_array().into_iter().flatten() {
+                out.push_str(&format!("{} / {}\n\n", text(job, "name"), text(step, "id")));
+                // The job chose every character, and a terminal obeys some of them.
+                out.extend(
+                    text(step, "markdown")
+                        .trim()
+                        .chars()
+                        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t')),
+                );
+                out.push_str("\n\n");
+            }
+        }
+        out
+    });
+    Ok(())
+}
+
 pub(super) fn list(
     client: &Client,
     output: Output,

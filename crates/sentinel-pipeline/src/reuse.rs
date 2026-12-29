@@ -108,6 +108,7 @@ pub fn key(declared: &Declared<'_>) -> Result<Key, VariableError> {
     text(&mut hasher, declared.job.workdir.as_deref().unwrap_or(""));
     // How much history the checkout carries decides what a step can read of it.
     text(&mut hasher, &declared.job.history.label());
+    field(&mut hasher, &[u8::from(declared.job.lfs)]);
     // What the result consists of: a served result restores exactly these trees, so a different capture set
     // is a different result even when the command that produced it is the same.
     if let Some(reuse) = &declared.job.reuse {
@@ -179,6 +180,8 @@ mod tests {
             handoff: Vec::new(),
             finalize: None,
             history: crate::schema::History::Shallow,
+            submodules: None,
+            lfs: false,
             checkouts: Vec::new(),
             reuse: Some(Reuse {
                 inputs: vec!["Cargo.lock".into()],
@@ -296,6 +299,11 @@ mod tests {
                     inputs: vec!["Cargo.lock".into()],
                     paths: vec!["dist".into()],
                 });
+                key_of(&j, &lock())
+            }),
+            ("Git LFS", {
+                let mut j = job();
+                j.lfs = true;
                 key_of(&j, &lock())
             }),
             ("checkout history", {
