@@ -7,7 +7,7 @@ import { TableSkeleton } from "@/components/table/skeleton";
 import { Empty } from "@/components/ui/empty";
 import { AddRepositories } from "@/features/overview/add-repositories";
 import { EveryRepository } from "@/features/overview/every-repository";
-import { type RepositoryTab, repositoryHref } from "@/lib/routes";
+import { MOST_REPOSITORIES, type RepositoryTab, repositoryHref } from "@/lib/routes";
 import { ROWS, standingsOf } from "@/server/history";
 import { repositoriesOf } from "@/server/organizations";
 import { scope } from "@/server/scope";
@@ -15,8 +15,6 @@ import { Soon } from "@/server/soon";
 
 export const metadata: Metadata = { title: "Repositories" };
 
-/** Rows on one page. Beyond that somebody searches. */
-const MOST = 1_000;
 const TABS: RepositoryTab[] = ["insights", "settings"];
 
 export default async function RepositoriesPage({ searchParams }: PageProps<"/repositories">) {
@@ -34,7 +32,7 @@ export default async function RepositoriesPage({ searchParams }: PageProps<"/rep
       <TopBar page="Repositories" heading>
         <AddRepositories to={own} />
       </TopBar>
-      <Soon fallback={<TableSkeleton label="Reading the repositories" rows={8} />}>{every(own, typeof org === "string" && chosen.length > 1 && chosen.includes(org) ? org : null, typeof q === "string" ? q.trim().slice(0, 100) : "", Math.min(MOST, Math.max(ROWS, Number(show) || 0)), chosen)}</Soon>
+      <Soon fallback={<TableSkeleton label="Reading the repositories" rows={8} />}>{every(own, typeof org === "string" && chosen.length > 1 && chosen.includes(org) ? org : null, typeof q === "string" ? q.trim().slice(0, 100) : "", Math.min(MOST_REPOSITORIES, Math.max(ROWS, Number(show) || 0)), chosen)}</Soon>
     </>
   );
 }

@@ -62,7 +62,7 @@ export default async function MemberPage({ params }: PageProps<"/organizations/[
   return (
     <>
       <TopBar trail={trail} page={own ? "You" : (member ? memberName(member) : "Member")} />
-      <PageHead title={own ? `What you see of ${slug}` : `${slug}, as ${name} sees it`} facts={suspended ? "The account is suspended: nobody can sign in with it." : `${They} ${sees} ${seen.length === 0 ? "no repository" : `${hidden === 0 ? "all " : ""}${count(seen.length, "repository", "repositories")}`}${hidden > 0 && admin ? `. The other ${hidden}${complete ? "" : " or more"} ${hidden === 1 ? "is" : "are"} not even listed for ${own ? "you" : "them"}` : ""}.`} />
+      <PageHead title={own ? `What you see of ${slug}` : `${slug}, as ${name} sees it`} facts={suspended ? "The account is suspended: nobody can sign in with it." : seen.length === 0 && hidden > 0 && admin ? `${They} ${sees} none of the ${hidden}${complete ? "" : " or more"} ${hidden === 1 ? "repository" : "repositories"}, not even their names.` : `${They} ${sees} ${seen.length === 0 ? "no repository" : `${hidden === 0 ? "all " : ""}${count(seen.length, "repository", "repositories")}`}${hidden > 0 && admin ? `. The other ${hidden}${complete ? "" : " or more"} ${hidden === 1 ? "is" : "are"} not even listed for ${own ? "you" : "them"}` : ""}.`} />
       <WithRail
         rail={
           <>

@@ -186,6 +186,23 @@ test("ninety repositories: what fails first, one organization, a name", async ({
   await expect(page.getByLabel("Find a repository")).toHaveValue("rout");
 });
 
+test("a list longer than a page goes on, and the search finds what is not shown", async ({ page, fake }) => {
+  await fake("ninety", { more: 151 });
+  await page.goto("/repositories");
+  const rows = page.getByRole("region", { name: "Repositories", exact: true }).getByRole("listitem").filter({ has: page.locator("a") });
+  const rowsOf = (n: number) => expect(page.getByText(`${n} of 241`)).toBeVisible();
+  await rowsOf(100);
+  await expect(page.locator("main h2").last()).toHaveText(/^No finished run yet\d+$/);
+  await page.getByRole("button", { name: "Show 100 more" }).click();
+  await rowsOf(200);
+  await page.getByRole("button", { name: "Show 41 more" }).click();
+  await expect(page.getByRole("button", { name: /^Show/ })).toHaveCount(0);
+  expect(await rows.filter({ hasText: "acme/old-" }).count()).toBe(151);
+  await page.goto("/repositories");
+  await page.getByLabel("Find a repository").fill("old-151");
+  await expect(page.getByText("1 with “old-151” in the name")).toBeVisible();
+});
+
 test("a coworker learns of one organization only", async ({ page, fake }) => {
   await fake("ninety", { as: "reader" });
   for (const path of ["/", "/repositories", "/runs", "/queue", "/workers", "/organizations/northwind"]) {

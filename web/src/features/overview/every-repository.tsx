@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Empty } from "@/components/ui/empty";
 import { SearchIcon } from "@/components/ui/icons";
 import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
-import { ALL_REPOSITORIES } from "@/lib/routes";
+import { ALL_REPOSITORIES, MOST_REPOSITORIES } from "@/lib/routes";
 import { Heads, Rows } from "./repositories";
 
 /** Fewer than this are found by looking. */
@@ -96,10 +96,13 @@ export function EveryRepository({ of, org, q, chosen }: { of: RepositoriesSummar
           )}
           {total > repositories.length ? (
             <div className="flex items-center gap-3 px-(--gutter) py-3 text-muted-foreground">
-              <BusyButton size="sm" busy={reading} onClick={() => read(() => router.replace(hrefOf(org, q, repositories.length + MORE), { scroll: false }))}>
+              {repositories.length < MOST_REPOSITORIES ? <BusyButton size="sm" busy={reading} onClick={() => read(() => router.replace(hrefOf(org, q, repositories.length + MORE), { scroll: false }))}>
                 {reading ? "Reading…" : `Show ${Math.min(MORE, total - repositories.length)} more`}
-              </BusyButton>
-              {repositories.length.toLocaleString("en")} of {total.toLocaleString("en")}
+              </BusyButton> : null}
+              <p>
+                {repositories.length.toLocaleString("en")} of {total.toLocaleString("en")}
+                {repositories.length < MOST_REPOSITORIES ? "" : ". Find the others by name."}
+              </p>
             </div>
           ) : null}
         </div>
