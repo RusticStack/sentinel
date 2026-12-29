@@ -454,8 +454,11 @@ def cancel_before(rng, p):
         answer = post(d, f"/jobs/{run.job(late)['id']}/cancel")
         run.said[late] = answer
         jobs[late].wants = [never]
-        if answer and answer.get("outcome") != "terminal":
-            jobs[late].when = "any"  # canceled it stays, however the job before it ends
+        run.read(d)
+        # Canceled it stays, however the job before it ends. A controller that died with its answer unsent says "terminal" to the
+        # second request, for what the first one did.
+        if answer and answer.get("outcome") != "terminal" or run.job(late)["state"] == "canceled":
+            jobs[late].when = "any"
     return Piece(jobs, act)
 
 
