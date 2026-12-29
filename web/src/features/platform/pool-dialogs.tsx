@@ -13,22 +13,26 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { NativeSelect } from "@/components/ui/native-select";
+import { Skeleton } from "@/components/ui/skeleton";
 import { slugProblem } from "@/lib/fields";
 import { evenly, leftOf, PARTS, type Room, readShare, roomWords, shareWords, smallest, startOf } from "./shares";
 
-/** The names there are; null while they are read, and where there are too many for a list. */
-function useOrganizations(): string[] | null {
-  const [names, setNames] = useState<string[] | null>(null);
+/** The names there are, or null where there are too many for a list. Undefined until it is known which. */
+type Names = string[] | null | undefined;
+function useOrganizations(): Names {
+  const [names, setNames] = useState<Names>();
   useEffect(() => {
     void get<PlatformTenants>("/api/v1/admin/tenants?limit=100").then((found) => {
-      if (found.ok && !found.value.next) setNames(found.value.tenants.filter(({ active }) => active).map(({ slug }) => slug));
+      setNames(found.ok && !found.value.next ? found.value.tenants.filter(({ active }) => active).map(({ slug }) => slug) : null);
     });
   }, []);
   return names;
 }
 
 /** An organization to choose, or to type where the list is not there. */
-function OrganizationInput({ names, without = [], ...props }: { names: string[] | null; without?: string[]; name: string } & Pick<ComponentProps<"input">, "id" | "aria-describedby" | "aria-invalid">) {
+function OrganizationInput({ names, without = [], ...props }: { names: Names; without?: string[]; name: string } & Pick<ComponentProps<"input">, "id" | "aria-describedby" | "aria-invalid">) {
+  // A field that turned into a list would take away what somebody has typed by then.
+  if (names === undefined) return <Skeleton className="h-8 pointer-coarse:h-10" />;
   if (!names) return <Input {...props} autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={63} />;
   return (
     <NativeSelect {...props} defaultValue="" className="w-full">
@@ -268,7 +272,7 @@ export function UsersDialog({ pool, onClose }: { pool: Pool; onClose: () => void
             <Field label="Let another one use it" error={problems.slug} className="min-w-0 flex-1">
               {(wiring) => <OrganizationInput key={pool.grants.length} {...wiring} name="slug" names={names} without={pool.grants} />}
             </Field>
-            <BusyButton type="submit" busy={busy === "grant"} className="mt-[1.625rem]">
+            <BusyButton type="submit" busy={busy === "grant"} disabled={names === undefined} className="mt-[1.625rem]">
               Allow
             </BusyButton>
           </div>
@@ -335,7 +339,7 @@ export function CreateDialog({ onClose }: { onClose: () => void }) {
           <FormProblem>{problems.form}</FormProblem>
           <DialogFooter>
             <Button onClick={onClose}>Cancel</Button>
-            <BusyButton type="submit" variant="primary" busy={busy === "create"}>
+            <BusyButton type="submit" variant="primary" busy={busy === "create"} disabled={kind === "dedicated" && names === undefined}>
               {busy === "create" ? "Creating…" : "Create pool"}
             </BusyButton>
           </DialogFooter>

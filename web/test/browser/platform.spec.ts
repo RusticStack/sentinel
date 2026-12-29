@@ -212,6 +212,18 @@ test("a pool is created, given to an organization and withdrawn", async ({ page,
   expect((await fake("changes")).at(-1).body).toEqual({ placement_order: "priority" });
 });
 
+test("the organization for a pool is neither typed nor chosen until it is known which", async ({ page, fake }) => {
+  await page.goto("/platform/pools");
+  await fake("slow", { match: "/admin/tenants", ms: 1500 });
+  await page.getByRole("button", { name: /^Change who may use/ }).first().click();
+  const dialog = page.getByRole("dialog", { name: /^Who may use/ });
+  await expect(dialog.getByText("Let another one use it")).toBeVisible();
+  expect(await dialog.locator("input, select").count()).toBe(0);
+  await expect(dialog.getByRole("button", { name: "Allow" })).toBeDisabled();
+  await expect(dialog.getByRole("combobox", { name: "Let another one use it" })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Allow" })).toBeEnabled();
+});
+
 test("only what was changed of the limits is sent, after saying what goes", async ({ page, fake }) => {
   await page.goto("/platform/storage");
   const form = page.getByRole("form", { name: "Limits for everybody" });
