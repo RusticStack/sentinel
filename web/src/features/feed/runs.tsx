@@ -9,7 +9,7 @@ import { Link } from "@/components/ui/link";
 import { type RunsFilter, runsHref } from "@/lib/routes";
 import { read, required } from "@/server/controller";
 import { scope } from "@/server/scope";
-import { RunFilters } from "./filters";
+import { Filtered } from "./filters";
 import { namesOf } from "./query";
 import { readRuns } from "./read";
 import { RunList } from "./run-list";
@@ -20,24 +20,22 @@ export async function runs({ filter, page, none }: { filter: RunsFilter; page: R
   const at = Date.now();
   const feed = await required(await readRuns(read, filter, narrow));
   const follows = filter.repository ? <Follows tenant={filter.repository.split("/")[0]!} /> : null;
-  if (feed.ok && feed.value.runs.length) {
-    return (
-      <>
-        {follows}
-        <RunList key={JSON.stringify({ ...filter, narrow })} initial={feed.value} at={at} filter={filter} page={page} narrow={narrow} />
-      </>
-    );
-  }
+  // The filters stand outside of what an answer replaces: somebody may be typing in them when it comes.
   return (
     <>
       {follows}
-      <RunFilters filter={filter} at={page} narrow={narrow} />
-      {feed.ok ? (
-        <>
-          <Refresh on={["runs"]} at={at} />
-          <Nothing filter={filter} page={page} among={feed.value.among} none={none} />
-        </>
-      ) : <Problem fault={feed.error} what="your runs" />}
+      <Filtered filter={filter} at={page} narrow={narrow}>
+        {!feed.ok ? (
+          <Problem fault={feed.error} what="your runs" />
+        ) : feed.value.runs.length ? (
+          <RunList key={JSON.stringify({ ...filter, narrow })} initial={feed.value} at={at} filter={filter} page={page} narrow={narrow} />
+        ) : (
+          <>
+            <Refresh on={["runs"]} at={at} />
+            <Nothing filter={filter} page={page} among={feed.value.among} none={none} />
+          </>
+        )}
+      </Filtered>
     </>
   );
 }
