@@ -1072,6 +1072,47 @@ fn a_rerequest_of_a_pull_request_that_had_no_merge_looks_at_it_again() {
         (new.number, &new.head_sha, &new.base_sha, &new.action),
         (7, &old.head_sha, &old.base_sha, &old.action)
     );
+    // A push from before the request, of which GitHub tells after it, is still the newer one.
+    let tx = f.conn.transaction().unwrap();
+    let pushed = intake::accept(
+        &tx,
+        f.repo,
+        &intake::NewDelivery {
+            authentication: intake::Authentication::SignedWebhook,
+            provider: "github",
+            external_id: "pushed-since",
+            event: "pull_request",
+            ref_name: REF,
+            old_sha: &base,
+            new_sha: &"c".repeat(40),
+        },
+        Some(&intake::PrTerms {
+            number: 7,
+            action: "synchronize",
+            draft: false,
+            head_ref: "feature",
+            head_sha: &"c".repeat(40),
+            head_repo: GITHUB_REPO_ID,
+            base_ref: "main",
+            base_sha: &base,
+            merge_sha: None,
+            updated: Some(UnixMillis(NOW.0 - 5_000)),
+        }),
+        UnixMillis(NOW.0 + 5_000),
+    )
+    .unwrap()
+    .id();
+    intake::settle(&tx, again.id, Ignored("no_trigger"), NOW).unwrap();
+    intake::settle(&tx, pushed, Ignored(intake::MERGE_UNANSWERED), NOW).unwrap();
+    let counts: Vec<[u8; 16]> = tx
+        .prepare("SELECT event FROM check_pulls WHERE number = 7")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(counts, [*pushed.as_bytes()]);
+    tx.rollback().unwrap();
     // What the new one says takes the place of "not tested".
     let tx = f.conn.transaction().unwrap();
     intake::settle(&tx, again.id, Ignored("no_trigger"), NOW).unwrap();
