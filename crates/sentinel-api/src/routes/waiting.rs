@@ -1,5 +1,6 @@
 //! Why a job waits, on the wire: a `code`, the facts that belong to it, and the same in words as `text`.
 
+use sentinel_pipeline::ResourcePolicy;
 use sentinel_protocol::negotiate::Capabilities as C;
 use sentinel_store::dispatch::{Machine, Machines, WaitReason, runtime_names};
 use serde_json::{Value, json};
@@ -16,12 +17,14 @@ pub(super) fn wait_reason_json(reason: &WaitReason) -> Value {
             closest,
         } => {
             let (cpu_short, memory_short) = reason.short();
+            let usual = ResourcePolicy::DEFAULT.default;
             json!({
                 "code": "no_matching_worker",
                 "cpu_millis": cpu_millis,
                 "memory_bytes": memory_bytes,
                 "cpu_short": cpu_short,
                 "memory_short": memory_short,
+                "usual_size": *cpu_millis == i64::from(usual.cpu_millis) && u64::try_from(*memory_bytes) == Ok(usual.memory_bytes),
                 "closest": closest.as_ref().map(|(worker, cpu, memory)| {
                     let mut out = machine(worker);
                     out["cpu_millis"] = json!(cpu);
@@ -133,21 +136,21 @@ mod tests {
                 },
                 json!({
                     "code": "no_matching_worker", "cpu_millis": 32_000, "memory_bytes": 64 * gib,
-                    "cpu_short": 24_000, "memory_short": 0,
+                    "cpu_short": 24_000, "memory_short": 0, "usual_size": false,
                     "closest": { "id": id.to_string(), "name": "builder-1", "cpu_millis": 8_000, "memory_bytes": 128 * gib },
                     "text": "no worker is large enough for 32 cores and 64 GiB of memory; the closest, builder-1, has 8 cores and 128 GiB",
                 }),
             ),
             (
                 R::NoMatchingWorker {
-                    cpu_millis: 1_000,
-                    memory_bytes: gib,
+                    cpu_millis: 2_000,
+                    memory_bytes: 4 * gib,
                     closest: None,
                 },
                 json!({
-                    "code": "no_matching_worker", "cpu_millis": 1_000, "memory_bytes": gib,
-                    "cpu_short": 1_000, "memory_short": gib, "closest": null,
-                    "text": "no worker is large enough for 1 core and 1 GiB of memory",
+                    "code": "no_matching_worker", "cpu_millis": 2_000, "memory_bytes": 4 * gib,
+                    "cpu_short": 2_000, "memory_short": 4 * gib, "usual_size": true, "closest": null,
+                    "text": "no worker is large enough for 2 cores and 4 GiB of memory",
                 }),
             ),
             (
@@ -334,5 +337,32 @@ mod tests {
             );
             assert!(!public.contains([';', ':']), "{public}");
         }
+    }
+
+    #[test]
+    fn what_a_log_says_of_a_fault_is_for_who_may_read_logs() {
+        use sentinel_core::{FailureClass, JobId, RepoId, RunId};
+        use sentinel_store::dispatch::{Fault, QueuedJob};
+        let row = QueuedJob {
+            job: JobId::new(),
+            name: "test".into(),
+            run: RunId::new(),
+            repo: RepoId::new(),
+            age_ms: 1,
+            reason: WaitReason::Ready,
+            fault: Some(Fault {
+                class: Some(FailureClass::Preparation),
+                failure: Some(r#"{"message":"image pull"}"#.into()),
+            }),
+        };
+        let class = "preparation";
+        assert_eq!(
+            crate::routes::queued_json(&row, true)["fault"],
+            json!({ "failure_class": class, "failure": { "message": "image pull" } })
+        );
+        assert_eq!(
+            crate::routes::queued_json(&row, false)["fault"],
+            json!({ "failure_class": class, "failure": null })
+        );
     }
 }

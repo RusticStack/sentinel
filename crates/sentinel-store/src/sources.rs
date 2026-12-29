@@ -260,6 +260,56 @@ pub fn repo_tenant(conn: &Connection, repo: RepoId) -> Result<TenantId> {
     TenantId::from_bytes(bytes.ok_or(Error::NotFound)?).map_err(|_| Error::Corrupt("tenant_id"))
 }
 
+/// What runs on a server, as far as the addresses of its pages depend on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Forge {
+    GitHub,
+    GitLab,
+    /// Forgejo has the same addresses.
+    Gitea,
+}
+
+/// Where people read a repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebPage {
+    pub forge: Forge,
+    pub url: String,
+}
+
+impl WebPage {
+    /// `None` for a server that is not known by its name: a remote does not say what runs there, and a guessed address
+    /// leads nowhere.
+    pub fn of(remote: &str) -> Option<Self> {
+        let server = sentinel_protocol::source::remote(remote)?;
+        let path = remote[server.len()..].trim_prefix('/').trim_suffix(".git");
+        let (_, authority) = server.split_once("://")?;
+        let host = authority.split_once('@').map_or(authority, |(_, h)| h);
+        let forge = match host {
+            "github.com" => Forge::GitHub,
+            "gitlab.com" => Forge::GitLab,
+            "codeberg.org" | "gitea.com" => Forge::Gitea,
+            _ => return None,
+        };
+        // Only GitLab has groups within groups.
+        match path.split('/').count() {
+            2 => {}
+            3.. if forge == Forge::GitLab => {}
+            _ => return None,
+        }
+        let url = format!("https://{host}/{path}");
+        Some(Self { forge, url })
+    }
+}
+
+/// Where the source of a repository is read, for who may read the repository.
+pub fn web_page(conn: &Connection, repo: RepoId) -> Result<Option<WebPage>> {
+    match load_metadata(conn, repo) {
+        Ok(held) => Ok(WebPage::of(&held.binding.remote)),
+        Err(Error::NotFound) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 #[derive(Debug)]
 pub struct Metadata {
     pub binding: Binding,

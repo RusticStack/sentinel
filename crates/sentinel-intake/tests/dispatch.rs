@@ -991,6 +991,54 @@ fn a_deletion_runs_the_default_branch_for_whoever_declares_it() {
     assert_eq!(f.resolve(polled).0, Outcome::Ignored("duplicate"));
 }
 
+/// No hook of a plain Git server names it, and without it a pass on any branch would stand for the repository.
+#[test]
+fn a_git_server_that_only_sends_hooks_is_asked_for_its_default_branch() {
+    prerequisites();
+    let f = fixture();
+    let named = |repo| {
+        f.store
+            .read(|c| sentinel_store::forge_repos::default_branch(c, repo))
+            .unwrap()
+    };
+    let head = |to: &[&str]| {
+        run(Command::new("git")
+            .args(to)
+            .current_dir(f.dir.path().join("repo")));
+    };
+    let push = |id: &str, old: usize, new: usize| {
+        let accepted = f.accept_push(id, REF, &f.commits[old], &f.commits[new]);
+        let _ = f.validate(accepted);
+        f.resolve(accepted).0
+    };
+    assert_eq!(named(f.repo), None);
+    assert!(matches!(push("one", 5, 0), Outcome::Dispatched { .. }));
+    assert_eq!(named(f.repo).as_deref(), Some("main"));
+
+    // Within the day only an answer that is read anyway tells of the change.
+    head(&["symbolic-ref", "HEAD", "refs/heads/dev"]);
+    assert!(matches!(push("two", 0, 1), Outcome::Dispatched { .. }));
+    assert_eq!(named(f.repo).as_deref(), Some("main"));
+    let gone = f.accept_push("gone", "refs/heads/feature/a", &f.commits[2], GONE);
+    let _ = f.validate(gone);
+    assert_eq!(f.resolve(gone).0, Outcome::Ignored("ref_deleted"));
+    assert_eq!(named(f.repo).as_deref(), Some("dev"));
+
+    let binding = f.resolver.source(f.repo).unwrap().unwrap();
+    let budget = Duration::from_secs(30);
+    head(&["symbolic-ref", "HEAD", REF]);
+    f.resolver
+        .committed(&binding, "refs/heads/dev", None, budget)
+        .unwrap();
+    assert_eq!(named(f.repo).as_deref(), Some("main"));
+    head(&["update-ref", "--no-deref", "HEAD", &f.commits[2]]);
+    f.resolver.branches(&binding, budget).unwrap();
+    assert_eq!(named(f.repo), None, "a detached HEAD is no branch");
+    head(&["symbolic-ref", "HEAD", REF]);
+    f.resolver.overview(&binding, budget).unwrap();
+    assert_eq!(named(f.repo).as_deref(), Some("main"));
+}
+
 /// GitHub sends what an App's token does to that App as well, a deletion included.
 #[test]
 fn what_a_job_deletes_starts_no_run() {

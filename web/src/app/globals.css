@@ -355,6 +355,16 @@
 .shell-frame {
   display: none;
 }
+/* A log over the whole window: what is under it cannot be reached, by the keyboard either. */
+.shell:has([data-full]) {
+  visibility: hidden;
+}
+[data-full] {
+  visibility: visible;
+}
+html:has([data-full]) {
+  overflow: hidden;
+}
 @media (width >= 48rem) {
   .shell {
     --sidebar-width: 3rem;
@@ -398,6 +408,23 @@
   animation: going 8s var(--ease-out) 300ms both;
 }
 
+/* What stands between the lines is not in their font, whose width is adjusted. */
+.log-port .font-sans {
+  font-size-adjust: none;
+}
+/* The heads and the lines would cover the ring of what scrolls under them. */
+.log-port:focus-visible {
+  outline: none;
+}
+.log-frame:has(> .log-port:focus-visible)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  pointer-events: none;
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
 ::highlight(log-hit) {
   background-color: color-mix(in oklab, var(--warn) 32%, transparent);
 }

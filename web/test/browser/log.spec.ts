@@ -5,7 +5,7 @@ import { expect, listening, test } from "./base.ts";
 
 const log = (page: Page) => page.getByRole("region", { name: /^Log of/ });
 const selected = (page: Page) => page.getByRole("region", { name: "Selected lines" });
-const head = (page: Page, step: string) => log(page).getByRole("button", { name: new RegExp(step) });
+const head = (page: Page, step: string) => log(page).locator(".log-head > [aria-expanded]").filter({ hasText: step });
 const lines = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `live line ${String(from + i).padStart(4, "0")}`);
 
 /** Every line the browser holds, from top to bottom, read by scrolling through the view. */
@@ -299,6 +299,27 @@ test("a folded step keeps its place, and wrapping keeps the line that is read", 
   // The choice is there before the page is.
   await page.reload();
   await expect(page.getByRole("button", { name: "Wrap long lines" })).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: "Show the time of day" }).click();
+  await expect(log(page).locator(".log-time").filter({ hasText: /^\d\d:\d\d:\d\d$/ }).first()).toBeVisible();
+  await page.getByRole("button", { name: "Hide times" }).click();
+  await expect(log(page).locator(".log-time")).toHaveCount(0);
+});
+
+test("a log takes the whole window, and nothing under it is reached", async ({ page }) => {
+  await page.goto(`/runs/${PASSED}?attempt=${BULK_ATTEMPT}&seq=1200`);
+  await expect(log(page).locator("[aria-current]")).toBeInViewport();
+  await page.keyboard.press("z");
+  const window = page.viewportSize()!;
+  await expect.poll(async () => (await page.getByRole("toolbar", { name: "Log" }).boundingBox())).toMatchObject({ x: 0, y: 0, width: window.width });
+  const lines = (await log(page).boundingBox())!;
+  expect(lines.y + lines.height).toBe(window.height);
+  await expect(log(page).locator("[aria-current]")).toBeInViewport();
+  await expect(page.getByRole("heading", { level: 1 })).toBeHidden();
+  // The first Escape ends the selection, which was there before.
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("heading", { level: 1 })).toBeHidden();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
 });
 
 test("the line is on the screen before the page listens", async ({ page }) => {
@@ -331,6 +352,55 @@ test("the whole log can be saved", async ({ page }) => {
   const text = Buffer.concat(chunks).toString();
   expect(text).toMatch(/^Fetching the toolchain\n/);
   expect(text).toContain("case_020");
+});
+
+test("a log of many pages is saved to its end", async ({ page }) => {
+  await page.goto(`/runs/${PASSED}?attempt=${BULK_ATTEMPT}`);
+  const saving = page.waitForEvent("download");
+  await page.getByRole("link", { name: "Download the log" }).click();
+  const chunks: Buffer[] = [];
+  for await (const chunk of await (await saving).createReadStream()) chunks.push(chunk as Buffer);
+  const text = Buffer.concat(chunks).toString();
+  expect(text.split("\n").length).toBeGreaterThan(5000);
+  expect(text.endsWith("\n")).toBe(true);
+});
+
+test("a step has an address, which opens it", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto(`/runs/${PASSED}?attempt=${BULK_ATTEMPT}`);
+  await page.getByRole("button", { name: "Steps" }).click();
+  await page.getByRole("menuitem", { name: /unit tests/ }).click();
+  const address = page.url();
+  expect(address).toMatch(new RegExp(`/jobs/[^/]+\\?attempt=${BULK_ATTEMPT}#step-unit%20tests$`));
+  await head(page, "unit tests").hover();
+  await log(page).getByRole("button", { name: "Copy link to the step unit tests" }).click();
+  await expect(log(page).getByText("Copied").first()).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(address);
+  await expect(head(page, "unit tests")).toHaveAttribute("aria-expanded", "true");
+
+  await page.goto("/runs");
+  await page.goto(address);
+  await expect(log(page).getByText(bulkLine(401))).toBeInViewport();
+  await expect(head(page, "unit tests")).toHaveAttribute("aria-expanded", "true");
+});
+
+test("the logs of all jobs can be saved as one text", async ({ page, request }) => {
+  await page.goto(`/runs/${FAILED}`);
+  await page.getByRole("button", { name: "More", exact: true }).click();
+  const saving = page.waitForEvent("download");
+  await page.getByRole("menuitem", { name: "Download all logs" }).click();
+  const saved = await saving;
+  expect(saved.suggestedFilename()).toMatch(/^app-\d+\.log$/);
+  const chunks: Buffer[] = [];
+  for await (const chunk of await saved.createReadStream()) chunks.push(chunk as Buffer);
+  const text = Buffer.concat(chunks).toString();
+  expect(text).toMatch(/^acme\/app #\d+: Failed\n/);
+  expect(text.indexOf("===== test: Failed")).toBeGreaterThan(0);
+  expect(text.indexOf("===== test: Failed")).toBeLessThan(text.indexOf("===== lint: Passed"));
+  expect(text).toContain("case_020");
+  expect(text).not.toContain("\x1b");
+  // Without a session the controller refuses, and so does this.
+  expect((await request.get(`/runs/${FAILED}/log`, { headers: { cookie: "" }, maxRedirects: 0 })).ok()).toBe(false);
 });
 
 test("nothing moves while the log loads, and nothing is asked for at rest", async ({ page, fake }) => {

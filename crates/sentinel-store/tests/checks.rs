@@ -818,10 +818,16 @@ fn a_required_check_is_not_satisfied_by_what_nothing_tested() {
         (2, "merge_unavailable", "resolve the conflict"),
     ] {
         let (conclusion, title, summary) = conclusion(n, reason).unwrap();
-        assert_eq!((conclusion, title.as_str()), ("action_required", "Not tested"));
+        assert_eq!(
+            (conclusion, title.as_str()),
+            ("action_required", "Not tested")
+        );
         assert!(summary.contains(help), "{summary}");
     }
-    assert_eq!(conclusion(3, "merge_group_repository").unwrap().0, "failure");
+    assert_eq!(
+        conclusion(3, "merge_group_repository").unwrap().0,
+        "failure"
+    );
     assert_eq!(conclusion(4, "merge_group_merged"), None);
     assert_eq!(conclusion(5, "merge_group_destroyed"), None);
     assert_eq!(conclusion(6, "no_trigger").unwrap().0, "neutral");

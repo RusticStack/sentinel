@@ -97,6 +97,12 @@ Where no hook can be installed, Sentinel can ask the Git server which branches a
 
 Changing the refs or the source starts again with a first look.
 
+## The default branch
+
+A repository's one state is that of its default branch. GitHub names that branch with every event. Any other Git server is asked for its HEAD: with every schedule, every deletion, every look at the repository's pipeline or branches, and else once a day, when a hook or polling brought something. Polling also asks when the branch is no longer there.
+
+While the branch is not known, because HEAD is detached or the server has not answered yet, the repository is never shown as passed. The interface names a branch that fails and ran within the last 7 days, else the newest run that ended, with its branch.
+
 ## Resolution
 
 Deliveries are handled oldest first, eight at a time, at most two of one tenant and one of a repository, so a slow Git server delays only its own tenant.
