@@ -374,7 +374,7 @@ artifacts:
     class: standard
 ```
 
-`when: step:ID` publishes as soon as that step passes, while later steps run. A `required` artifact that is missing fails the job with `artifact_missing`, one that cannot be stored ends it as `infra_failed`; an optional one never does either. `class` is one of the deployment's [retention classes](operate.md#storage), which can shorten `retain`. An artifact is not published when one of its file names holds a backslash, a colon or a control character.
+`when: step:ID` publishes as soon as that step passes, while later steps run. An artifact consists of regular files that no longer change, and of no links. A `required` one that the job did not leave that way fails it with `artifact_missing`, and one that Sentinel could not store ends it as `infra_failed`; an optional one never does either. `class` is one of the deployment's [retention classes](operate.md#storage), which can shorten `retain`. An artifact is not published when one of its file names holds a backslash, a colon or a control character.
 
 ### Artifact handoff
 

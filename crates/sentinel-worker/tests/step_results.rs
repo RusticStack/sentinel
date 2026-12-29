@@ -849,7 +849,7 @@ fn an_artifact_that_is_a_link_or_a_fifo_is_not_published_and_holds_nothing_up() 
         );
         assert!(!sent_host_bytes(&ran.sink), "{plant}");
         assert!(ran.sink.stored.lock().unwrap().is_empty(), "{plant}");
-        assert_eq!(ran.failure().0, FailureClass::Publication, "{plant}");
+        assert_eq!(ran.failure().0, FailureClass::ArtifactMissing, "{plant}");
     }
 }
 
