@@ -261,6 +261,24 @@ test("Git servers and runner labels are added and removed one by one", async ({ 
   expect((await fake("changes")).at(-1).body.runners.classes.at(-1)).toBe("sentinel-16vcpu-ubuntu-2404");
 });
 
+test("one organization after the other is opened as fast as its link appears", async ({ page }) => {
+  await page.goto("/platform/storage");
+  await expect(page.getByRole("table", { name: "Organizations by what they take" })).toBeVisible();
+  // By the page itself: a page follows the next so closely that parts of it are still on their way.
+  const missing = await page.evaluate(async () => {
+    const link = (name: string) => [...document.querySelectorAll<HTMLElement>("main a")].find((each) => each.textContent === name);
+    for (let round = 0; round < 40; round++) {
+      const name = round % 2 ? "All organizations" : "acme";
+      const end = performance.now() + 10_000;
+      while (!link(name) && performance.now() < end) await new Promise(requestAnimationFrame);
+      if (!link(name)) return `${name}, round ${round}`;
+      link(name)!.click();
+    }
+    return null;
+  });
+  expect(missing).toBeNull();
+});
+
 test("what takes the space is listed by organization, and each opens its repositories", async ({ page }) => {
   await page.goto("/platform/storage");
   const users = page.getByRole("table", { name: "Organizations by what they take" });
