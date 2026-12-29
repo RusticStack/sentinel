@@ -13,7 +13,6 @@ import { TwoBars } from "@/features/history/charts";
 import { changeOf, nanos, PHASES, timeOf } from "@/features/history/phases";
 import { attemptOf, repositoryOf } from "@/features/history/query";
 import { comparisonSentence } from "@/features/history/words";
-import { shortId } from "@/lib/format";
 import { compareHref, durationsHref } from "@/lib/places";
 import { logHref, runHref } from "@/lib/routes";
 import { read, required } from "@/server/controller";
@@ -101,11 +100,11 @@ function Compared({ of, swap }: { of: Comparison; swap: ReturnType<typeof compar
   );
 }
 
-const Side = ({ of: { run, attempt, fence, created_ms, total_ns, present } }: { of: ComparedAttempt }) => (
+const Side = ({ of: { run, number, attempt, fence, created_ms, total_ns, present } }: { of: ComparedAttempt }) => (
   <>
     {present ? nanos(total_ns) : <span className="text-warn">not finished</span>} in{" "}
     <Link href={runHref(run)} className="text-foreground underline decoration-line-strong hover:decoration-current">
-      run {shortId(run).slice(4)}
+      run #{number}
     </Link>
     , <Ago ms={created_ms} />,{" "}
     <Link href={logHref(run, attempt)} className="text-foreground underline decoration-line-strong hover:decoration-current">

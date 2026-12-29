@@ -19,6 +19,7 @@ export function parseRunsFilter(raw: Record<string, string | string[] | undefine
   return {
     repository: one("repository", REPOSITORY),
     branch: one("branch", /./)?.slice(0, 255),
+    pipeline: one("pipeline", /./)?.slice(0, 64),
     event: one("event", EVENT),
     author: one("author", /./)?.slice(0, 200),
     state: STATES.find((each) => each === state),
@@ -32,8 +33,8 @@ export function parseRunsFilter(raw: Record<string, string | string[] | undefine
 export const statesOf = (state: string | undefined): (string | undefined)[] => (state === "failed" ? ["failed", "timed_out", "infra_failed"] : state === "active" ? ["active", "pending"] : [state]);
 
 /** Whether a run is within the parts of a filter that the controller leaves out when it looks for a number or a commit. */
-export const isWithin = (run: RunSummary, { branch, state, event, author }: RunsFilter) =>
-  (!state || statesOf(state).includes(run.state)) && (!branch || (run.ref !== null && refName(run.ref) === branch)) && (!event || run.trigger === event) && (!author || run.author === author);
+export const isWithin = (run: RunSummary, { branch, pipeline, state, event, author }: RunsFilter) =>
+  (!state || statesOf(state).includes(run.state)) && (!branch || (run.ref !== null && refName(run.ref) === branch)) && (!pipeline || run.pipeline === pipeline) && (!event || run.trigger === event) && (!author || run.author === author);
 
 export type Search = { by: "pr"; number: number } | { by: "sha"; prefix: string } | { by: "text"; text: string };
 
@@ -56,6 +57,6 @@ export function isMatch({ pr, sha, subject, author, ref, head_ref, repository, p
 }
 
 /** What a filter is called where it found nothing: "failed, acme/app, “retry”". */
-export function namesOf({ repository, branch, state, event, author, mine, q }: RunsFilter): string[] {
-  return [mine && "mine", state && state.replaceAll("_", " "), repository, branch, event && eventWords(event), author && `by ${author}`, q && `“${q}”`].filter((name): name is string => Boolean(name));
+export function namesOf({ repository, branch, pipeline, state, event, author, mine, q }: RunsFilter): string[] {
+  return [mine && "mine", state && state.replaceAll("_", " "), repository, branch, pipeline && `the pipeline ${pipeline}`, event && eventWords(event), author && `by ${author}`, q && `“${q}”`].filter((name): name is string => Boolean(name));
 }

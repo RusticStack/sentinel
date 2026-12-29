@@ -242,6 +242,7 @@ test.describe("as a platform administrator", () => {
     await expect(page.getByText("Nothing has come from the machine yet.")).toHaveCount(0);
     await page.clock.runFor(65_000);
     await expect(page.getByText("Nothing has come from the machine yet.")).toBeVisible();
+    await expect(page.getByText("the clock of the machine is wrong")).toBeVisible();
   });
 
   test("an unused command can be withdrawn, and one that expired is replaced", async ({ page, fake }) => {

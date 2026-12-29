@@ -7,7 +7,7 @@ use std::{
     path::Path,
     process::Command,
     sync::{
-        Arc, Condvar, Mutex, PoisonError,
+        Arc, Condvar, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -535,6 +535,32 @@ pub fn graph_root() -> Result<std::path::PathBuf> {
     Ok(std::path::PathBuf::from(root))
 }
 
+/// Makes the shared store's database forget the containers it removed. Podman deletes their rows, and pieces of them, with
+/// names, mounted paths and images, stay in the file until something else needs the room.
+///
+/// SQLite's own lock keeps this and Podman's other commands apart, so jobs may run meanwhile.
+pub(crate) fn forget_removed() -> Result<()> {
+    static DATABASE: OnceLock<std::path::PathBuf> = OnceLock::new();
+    let path = match DATABASE.get() {
+        Some(path) => path,
+        None => {
+            let path = graph_root()?.join("db.sql");
+            DATABASE.get_or_init(|| path)
+        }
+    };
+    if !path.exists() {
+        return Ok(());
+    }
+    let failed = |e: rusqlite::Error| Error::Runtime(format!("podman's database: {e}"));
+    let database =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(failed)?;
+    database
+        .busy_timeout(Duration::from_secs(30))
+        .map_err(failed)?;
+    database.execute_batch("VACUUM").map_err(failed)
+}
+
 pub fn image_bytes(image: &str) -> Option<u64> {
     let mut cmd = podman();
     cmd.args(["image", "inspect", "--format", "{{.Size}}", "--", image]);
@@ -581,13 +607,9 @@ pub fn list_images(store: &Store) -> Result<Vec<StoredImage>> {
 pub fn image_id(store: &Store, reference: &str) -> Option<String> {
     let mut cmd = podman_in(store);
     cmd.args(["image", "inspect", "--format", "{{.Id}}", "--", reference]);
-    let output = process::run(
-        cmd,
-        deadline(ANSWER_TIMEOUT),
-        "podman image inspect",
-    )
-    .ok()
-    .filter(process::Output::success)?;
+    let output = process::run(cmd, deadline(ANSWER_TIMEOUT), "podman image inspect")
+        .ok()
+        .filter(process::Output::success)?;
     Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
@@ -651,12 +673,7 @@ pub fn pull_checked(
     }
     let mut exists = podman_in(store);
     exists.args(["image", "exists", "--", &store.image(image)]);
-    let present = process::run(
-        exists,
-        deadline(ANSWER_TIMEOUT),
-        "podman image exists",
-    )?
-    .success();
+    let present = process::run(exists, deadline(ANSWER_TIMEOUT), "podman image exists")?.success();
     if present && !recheck {
         return Ok(true);
     }

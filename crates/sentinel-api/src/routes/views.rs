@@ -198,18 +198,33 @@ pub(super) fn feed(state: &State, request: &crate::http::Request, query: &str) -
     let tenant = decoded(query, "tenant")?;
     let include = Include::of(query, &who)?;
     let branch = decoded(query, "branch")?.map(full_ref);
-    let by = match (&branch, decoded(query, "mine")?.as_deref()) {
-        (branch, None | Some("0")) => branch.as_deref().map(feed::By::Ref),
-        (None, Some("1")) => Some(feed::By::Mine),
-        (Some(_), Some("1")) => {
-            return Err(err(
-                ErrorCode::InvalidRequest,
-                "mine and branch are exclusive",
-            ));
-        }
-        (_, Some(_)) => return Err(err(ErrorCode::InvalidRequest, "mine is 1 or 0")),
+    let mine = match decoded(query, "mine")?.as_deref() {
+        None | Some("0") => false,
+        Some("1") => true,
+        Some(_) => return Err(err(ErrorCode::InvalidRequest, "mine is 1 or 0")),
     };
+    let named = |key| {
+        decoded(query, key)?
+            .map(|value| number(&value, key))
+            .transpose()
+    };
+    let mut ways = [
+        branch.as_deref().map(feed::By::Ref),
+        mine.then_some(feed::By::Mine),
+        named("pr")?.map(feed::By::Pr),
+        named("number")?.map(feed::By::Number),
+    ]
+    .into_iter()
+    .flatten();
+    let by = ways.next();
+    if ways.next().is_some() {
+        return Err(err(
+            ErrorCode::InvalidRequest,
+            "branch, mine, pr and number are exclusive",
+        ));
+    }
     let (event, author) = (decoded(query, "event")?, decoded(query, "author")?);
+    let pipeline = decoded(query, "pipeline")?;
     let page = state
         .store
         .read(|c| {
@@ -219,6 +234,7 @@ pub(super) fn feed(state: &State, request: &crate::http::Request, query: &str) -
                 state: run_state,
                 event: event.as_deref(),
                 author: author.as_deref(),
+                pipeline: pipeline.as_deref(),
                 by,
             };
             let page = feed::page(c, principal, &filter, after, limit)?;
@@ -342,16 +358,23 @@ pub(super) fn attempt_steps(state: &State, request: &crate::http::Request, attem
             if s.allowed {
                 step["allowed"] = json!(step_outcome_name(s.outcome));
             }
-            match s.outcome {
-                StepOutcome::Failed { code } => step["exit_code"] = json!(code),
-                StepOutcome::Signaled { signal } => step["signal"] = json!(signal),
-                _ => {}
+            if let Some(code) = s.outcome.exit_code() {
+                step["exit_code"] = json!(code);
+            }
+            if let StepOutcome::Signaled { signal } = s.outcome {
+                step["signal"] = json!(signal);
             }
             if let Some(ns) = s.duration_ns {
                 step["duration_ns"] = json!(ns);
             }
             step
         }).collect::<Vec<_>>(),
+        // What `finalize` did; null when the job has none or it did not run.
+        "finalizer": summary.finalizer.map(|f| json!({
+            "outcome": step_outcome_name(f.outcome),
+            "duration_ns": f.duration_ns,
+            "annotation": f.annotation,
+        })),
         "detail": summary.detail,
     }))
 }

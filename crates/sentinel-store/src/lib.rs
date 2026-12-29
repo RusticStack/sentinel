@@ -32,6 +32,7 @@ pub mod mfa;
 pub mod notices;
 pub mod oauth;
 pub mod objects;
+pub mod on_github;
 pub mod operations;
 pub mod organizations;
 pub mod outcomes;

@@ -21,6 +21,8 @@ import { lookOf } from "@/lib/states";
 import { ending } from "./error-panel";
 import { FailureContext } from "./failure-context";
 import { JobSummaries } from "./job-summaries";
+import { LastFault } from "./last-fault";
+import { OnGithub } from "./on-github";
 import { PaneHead } from "./pane-head";
 import { Rail } from "./rail";
 import { Section } from "./section";
@@ -64,6 +66,7 @@ export default function RunSummary({ run, finished, pipeline: planned, details: 
       <div className="min-h-0 flex-1 md:overflow-y-auto md:[--sticky-top:0px]">
         {queued && waits ? (
           <Section id="waits" title={`Why ${queued.name} waits`}>
+            <LastFault job={queued} />
             <JobWait job={queued} tenant={run.repository.tenant} pipeline={pipeline} short />
           </Section>
         ) : null}
@@ -92,6 +95,7 @@ export default function RunSummary({ run, finished, pipeline: planned, details: 
             {planned.ok ? null : <p className="px-(--gutter) py-2 text-xs text-muted-foreground">What each job needs could not be read. {planned.error.message}</p>}
           </div>
         </Section>
+        <OnGithub checks={run.on_github} />
         <Rail run={run} details={details} failed={answer && !answer.ok ? answer.error : null} finished={finished} onRetry={onReread} onOpen={setArtifact} />
         {/* Last, because it comes later than the rest and would move what is under it. */}
         {details?.summaries.ok && details.summaries.value.jobs.length ? <JobSummaries run={run.id} jobs={details.summaries.value.jobs} /> : null}

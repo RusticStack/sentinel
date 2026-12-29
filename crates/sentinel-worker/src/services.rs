@@ -15,7 +15,7 @@ use std::{
 
 use sentinel_core::{AttemptId, FailureClass, WorkerId};
 use sentinel_pipeline::schema::{AFTER_FAILURE_SECS, MAX_FINALIZE_SECS};
-use sentinel_protocol::agent::HOST_NAME;
+use sentinel_protocol::{agent::HOST_NAME, logs::SERVICE_LOG};
 
 use crate::{
     Error, Result,
@@ -315,7 +315,7 @@ impl Services {
                 continue;
             }
             let container = &self.shared.containers[index];
-            write(format!("--- service {name}: {state}\n").as_bytes());
+            write(format!("{SERVICE_LOG}{name}: {state}\n").as_bytes());
             let mut cmd = podman::podman_in(&self.shared.setting.store);
             cmd.args(["logs", "--tail", LOG_LINES, "--", container]);
             let deadline = Instant::now() + CONTAINER_START_TIMEOUT;

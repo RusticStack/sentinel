@@ -313,7 +313,7 @@ fn a_guest_runs_steps_with_the_workspace_and_brings_back_what_the_host_reads() {
 
 #[test]
 #[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
-fn a_program_that_does_not_exist_is_an_error_and_the_guest_goes_on() {
+fn a_program_that_does_not_exist_fails_like_a_command_and_the_guest_goes_on() {
     let setup = setup();
     pull();
     let root = tempfile::tempdir().unwrap();
@@ -324,8 +324,10 @@ fn a_program_that_does_not_exist_is_an_error_and_the_guest_goes_on() {
         ..sh("", 60)
     };
     for _ in 0..200 {
-        let error = vm.exec(&missing, &[]).unwrap_err().to_string();
-        assert!(error.contains("No such file"), "{error}");
+        let ended = vm.exec(&missing, &[]).unwrap();
+        assert_eq!(ended.code, Some(127));
+        let said = text(&ended.stderr);
+        assert!(said.contains("No such file"), "{said}");
     }
     let after = vm.exec(&sh("echo alive", 60), &[]).unwrap();
     assert_eq!(text(&after.stdout), "alive");

@@ -170,6 +170,7 @@ export function whole(state: World, books: Office, run: HeldRun): Run {
   return {
     ...run,
     ...times(state, run),
+    on_github: state.onGithub.get(run.id) ?? [],
     jobs: run.jobs.map((job) => {
       const worker = job.attempt ? workerOf(books, places, job.attempt) : null;
       return {
@@ -191,10 +192,10 @@ function summaries(state: World): RepositorySummary[] {
       repos.map(({ id, name }): RepositorySummary => {
         const all = [...state.runs.values()].map(({ run }) => run).filter((run) => run.repo === id).sort((a, b) => a.created_ms - b.created_ms);
         const main = all.filter((run) => run.pr === null && run.ref === "refs/heads/main" && !LIVE.includes(run.state) && run.state !== "skipped");
-        const passed = main.filter((run) => run.state === "passed").map((run) => took(run)!);
+        const passed = main.filter((run) => run.state === "passed" || run.state === "allowed_failure").map((run) => took(run)!);
         const days = Array.from({ length: 14 }, (_, i) => today - (14 - i) * DAY).flatMap((day_ms) => {
           const on = main.filter((run) => finished(run)! >= day_ms && finished(run)! < day_ms + DAY);
-          const good = on.filter((run) => run.state === "passed").map((run) => took(run)!);
+          const good = on.filter((run) => run.state === "passed" || run.state === "allowed_failure").map((run) => took(run)!);
           return on.length ? [{ day_ms, median_ms: good.length < 3 ? null : median(good), passed: good.length, failed: on.filter((run) => ["failed", "timed_out"].includes(run.state)).length }] : [];
         });
         // Like the controller: the median of the days' medians of one week against the week before.
@@ -209,6 +210,7 @@ function summaries(state: World): RepositorySummary[] {
           results: main.slice(-60).map((run) => [run.state as Outcome, took(run)]),
           days,
           change_ms: week(7, 0) === null || week(14, 7) === null ? null : week(7, 0)! - week(14, 7)!,
+          unstarted: state.unstarted.get(id) ?? null,
         };
       }),
     )
@@ -264,7 +266,7 @@ export function read(state: World, books: Office, { method, parts, query, body, 
   if (area === "repositories" && a && !b) {
     const [slug, held] = Object.entries(state.repositories).flatMap(([slug, all]) => all.map((each) => [slug, each] as const)).find(([, { id }]) => id === a) ?? [];
     if (!slug || !held) return no(404, "not_found", "not found");
-    const none: RepositorySummary = { id: held.id, repository: { tenant: slug, name: held.name }, branch: null, pipeline: null, state: null, last_run_ms: null, usual_ms: null, results: [], days: [], change_ms: null };
+    const none: RepositorySummary = { id: held.id, repository: { tenant: slug, name: held.name }, branch: null, pipeline: null, state: null, last_run_ms: null, usual_ms: null, results: [], days: [], change_ms: null, unstarted: null };
     return ok(summaries(state).find(({ id }) => id === a) ?? none);
   }
   if (area === "runs" && a === "histogram") {

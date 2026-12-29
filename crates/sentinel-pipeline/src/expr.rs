@@ -801,6 +801,38 @@ pub enum HashFilesError {
     Io(String),
 }
 
+impl HashFilesError {
+    /// Whether the files and the patterns are the reason, and not the machine that reads them.
+    pub fn is_of_the_files(&self) -> bool {
+        !matches!(self, Self::Io(_) | Self::UnsupportedPlatform)
+    }
+}
+
+impl fmt::Display for HashFilesError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedPlatform => f.write_str("only a Linux worker can read the files"),
+            Self::TraversalLimit => f.write_str("the patterns look at too many directory entries"),
+            Self::DepthLimit => f.write_str("a directory is nested too deep"),
+            Self::PathLimit => f.write_str("a path is too long"),
+            Self::InvalidFileName => {
+                f.write_str("a file name is not UTF-8 or contains a backslash")
+            }
+            Self::UnsafeFile => f.write_str(
+                "a pattern meets a link, a special file or something that cannot be read; it may only meet regular files",
+            ),
+            Self::ChangedFile => f.write_str("a file changed while it was read"),
+            Self::NoMatch => f.write_str("no file matches"),
+            Self::TooManyFiles { limit } => write!(f, "more than {limit} files match"),
+            Self::TooManyBytes { limit } => {
+                write!(f, "the files hold more than {} MiB together", limit >> 20)
+            }
+            Self::InvalidPattern(why) => write!(f, "a pattern is not valid: {why}"),
+            Self::Io(why) => f.write_str(why),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvalError {
     Unresolved {
@@ -823,7 +855,7 @@ impl fmt::Display for EvalError {
             Self::TypeMismatch { expected, found } => {
                 write!(f, "expected {expected}, found {found}")
             }
-            Self::HashFiles(e) => write!(f, "hash_files: {e:?}"),
+            Self::HashFiles(e) => write!(f, "hash_files: {e}"),
         }
     }
 }

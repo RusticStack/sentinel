@@ -8,6 +8,7 @@ use crate::{
     Error, Result,
     codec::{decode_failure, decode_state},
     dispatch::LogState,
+    on_github,
     provenance::RunActor,
     runs::SkipReason,
 };
@@ -28,6 +29,9 @@ pub struct Earlier {
     pub finished: UnixMillis,
     /// Who ran the job again to get it; `None` for the first, and for one that a fault brought about.
     pub started_by: Option<RunActor>,
+    /// Why it ended, as JSON (see [`crate::failures`]). Of the newest one alone, and only while the job runs again by
+    /// itself because of it.
+    pub failure: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,6 +102,8 @@ pub struct RunStatus {
     pub pipeline: Option<String>,
     pub actor: Option<RunActor>,
     pub jobs: Vec<JobStatus>,
+    /// What others say of its commit on GitHub. The state of the run does not depend on it.
+    pub on_github: Vec<on_github::Check>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +162,9 @@ fn person((user, display_name): Named) -> Result<Option<RunActor>> {
     })
     .transpose()
 }
+
+const FAULT_SQL: &str = "SELECT body FROM attempt_failures
+    WHERE run_id = ?1 AND attempt_id = ?2 AND tenant_id = ?3";
 
 /// The attempts of a job before the one a worker holds or that ended it, and who asked for the one after them.
 fn earlier_attempts(
@@ -217,6 +226,7 @@ fn earlier_attempts(
             started: UnixMillis(row.get(3)?),
             finished: UnixMillis(row.get(4)?),
             started_by: person((row.get(7)?, row.get(8)?))?,
+            failure: None,
         });
     }
     let last: Option<(i64, Named)> = conn
@@ -342,15 +352,28 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
             lock_wait,
             (worker, worker_name, usual_ms, failure, failure_pending, skip, repeated),
         ) = row?;
-        let (earlier, attempt_number, started_by) = if repeated {
+        let state = decode_state(code).ok_or(Error::Corrupt("state_code"))?;
+        let (mut earlier, attempt_number, started_by) = if repeated {
             earlier_attempts(conn, tenant, id)?
         } else {
             (Vec::new(), 1, None)
         };
+        if !matches!(state, JobState::Terminal(_))
+            && started_by.is_none()
+            && let Some(last) = earlier.first_mut()
+        {
+            last.failure = conn
+                .prepare_cached(FAULT_SQL)?
+                .query_row(
+                    params![run.as_bytes(), last.attempt.as_bytes(), tenant.as_bytes()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+        }
         jobs.push(JobStatus {
             id: JobId::from_bytes(id).map_err(|_| Error::Corrupt("job_id"))?,
             name,
-            state: decode_state(code).ok_or(Error::Corrupt("state_code"))?,
+            state,
             failure_class: match class {
                 None => None,
                 Some(c) => Some(decode_failure(c).ok_or(Error::Corrupt("failure_class"))?),
@@ -410,6 +433,7 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
         pipeline,
         actor: origin.actor,
         jobs,
+        on_github: on_github::of_run(conn, tenant, run)?,
     })
 }
 
@@ -464,7 +488,10 @@ pub const VERSION_JOBS_SQL: &str = "SELECT j.id, j.state_code, j.fence, j.cancel
          ORDER BY a.fence DESC LIMIT 1),
         CASE WHEN j.state_code IN (18, 20, 21, 22) THEN EXISTS(
             SELECT 1 FROM attempts a JOIN attempt_failures f ON f.run_id = j.run_id AND f.attempt_id = a.id
-            WHERE a.job_id = j.id AND a.fence = j.fence) ELSE 0 END
+            WHERE a.job_id = j.id AND a.fence = j.fence)
+        WHEN j.lost_reruns > 0 THEN (
+            SELECT COUNT(*) FROM attempts a JOIN attempt_failures f ON f.run_id = j.run_id AND f.attempt_id = a.id
+            WHERE a.job_id = j.id) ELSE 0 END
      FROM jobs j WHERE j.run_id = ?1 AND j.tenant_id = ?2 ORDER BY j.id";
 
 pub fn run_version(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunVersion> {
@@ -497,6 +524,7 @@ pub fn run_version(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Ru
             JobState::Terminal(_)
         );
     }
+    on_github::mark(conn, tenant, run, |bytes| hash = fnv(hash, bytes))?;
     Ok(RunVersion {
         version: hash,
         finished: finished && any,
@@ -506,6 +534,27 @@ pub fn run_version(conn: &Connection, tenant: TenantId, run: RunId) -> Result<Ru
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_failures_of_a_run_are_found_by_their_key() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrate(&mut conn).unwrap();
+        for sql in [FAULT_SQL, VERSION_JOBS_SQL] {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let unset = vec![rusqlite::types::Null; stmt.parameter_count()];
+            let plan: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(unset), |r| r.get(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(!plan.iter().any(|step| step.contains("SCAN")), "{plan:?}");
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains("PRIMARY KEY (run_id=? AND attempt_id=?)")),
+                "{plan:?}"
+            );
+        }
+    }
 
     #[test]
     fn counting_waiting_jobs_reads_no_job_that_has_ended() {

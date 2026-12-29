@@ -29,7 +29,7 @@ use sentinel_protocol::{
     logs::Stream,
 };
 
-use crate::{Error, Result, process};
+use crate::{Result, process};
 
 /// Names the agent's executable where it does not lie beside this one: tests, and a worker run from a build.
 pub const PROGRAM_VAR: &str = "SENTINEL_AGENT";
@@ -261,9 +261,6 @@ impl StepAgent {
                 ended = match link.reply(id) {
                     Ok(Some(Reply::Exited { code, signal, .. })) => {
                         Some(End::Exited { code, signal })
-                    }
-                    Ok(Some(Reply::Failed { message })) => {
-                        return Err(Error::Runtime(format!("the step did not start: {message}")));
                     }
                     Ok(None) if wait[3].revents == 0 => None,
                     Ok(_) | Err(_) => Some(End::Lost),
@@ -601,10 +598,5 @@ mod tests {
             });
             assert_eq!(ended.unwrap().end, End::Lost);
         }
-        let failed = against(|mut socket| {
-            let message = "no such file".to_owned();
-            agent::write(&mut socket, &Reply::Failed { message }).unwrap();
-        });
-        assert_matches!(failed.err(), Some(Error::Runtime(ref why)) if why.contains("no such file"));
     }
 }

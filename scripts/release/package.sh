@@ -335,7 +335,8 @@ verify() {
     grep -q "^commit: $manifest_commit\$" "$top/BUILD-INFO" \
       || { echo "error: $name.tar.gz was not built from the manifest's commit" >&2; status=1; }
     if [ $kind = worker ]; then
-      if readelf -lW "$top/bin/sentinel-agent" | grep -q INTERP; then
+      # Not a pipe into grep -q: readelf would die of the closed pipe, and pipefail read that as "static".
+      if [[ $(readelf -lW "$top/bin/sentinel-agent") == *INTERP* ]]; then
         echo "error: $name: bin/sentinel-agent is not statically linked" >&2; status=1
       fi
     fi
@@ -349,6 +350,13 @@ verify() {
         || { echo "error: $name.tar.gz: workers/SHA256SUMS does not match its files" >&2; status=1; }
     fi
     echo "ok  $name.tar.gz"
+  done
+  # Archives of other machines cannot run here, but have to be of the same commit.
+  for file in "$out"/sentinel-"$version"-*; do
+    name=$(basename "$file"); name=${name%.tar.gz}; name=${name%.zip}
+    info=$(member "$file" "$name/BUILD-INFO")
+    grep -q "^commit: $manifest_commit" <<<"$info" \
+      || { echo "error: $(basename "$file") was not built from the manifest's commit" >&2; status=1; }
   done
   # Windows CLI archives from package.ps1: checked by content only; they cannot run here.
   for file in "$out"/sentinel-"$version"-*-windows-cli.zip; do

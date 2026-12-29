@@ -36,10 +36,10 @@ const QUIET_TABLES: &[&str] = &[
     "github_events",
     "github_refresh",
     "github_member_checks",
+    "github_checks",
     "source_bindings",
     "source_intake_tokens",
     "source_audit",
-    "webhook_deliveries",
     "pr_deliveries",
     "merge_deliveries",
     "runner_deliveries",
@@ -89,6 +89,31 @@ const QUIET_TABLES: &[&str] = &[
 
 /// Columns no list, count or overview shows, that never change, or that are measured with every heartbeat.
 const QUIET_COLUMNS: &[(&str, &[&str])] = &[
+    (
+        "webhook_deliveries",
+        &[
+            "id",
+            "tenant_id",
+            "repo_id",
+            "provider",
+            "external_id",
+            "event",
+            "ref_name",
+            "old_sha",
+            "new_sha",
+            "reason",
+            "attempts",
+            "received_ms",
+            "settled_ms",
+            "run_id",
+            "authentication",
+            "subject",
+            "author",
+            "sender_id",
+            "sender_app",
+            "detail",
+        ],
+    ),
     (
         "users",
         &[
