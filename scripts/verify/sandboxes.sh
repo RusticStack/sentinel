@@ -40,6 +40,14 @@ if [ -e "$database" ]; then
   rm "$database"
 fi
 
+# A Podman that was built without systemd manages the cgroups itself unless it is told, which is not what a worker has.
+bus=/run/user/$(id -u)/bus
+if [ -S "$bus" ] && [ "$(podman --transient-store info --format '{{.Host.CgroupManager}}')" = cgroupfs ]; then
+  export DBUS_SESSION_BUS_ADDRESS=unix:path=$bus CONTAINERS_CONF_OVERRIDE
+  CONTAINERS_CONF_OVERRIDE=$(mktemp) || exit 1
+  printf '[engine]\ncgroup_manager = "systemd"\n' >"$CONTAINERS_CONF_OVERRIDE"
+fi
+
 failed=0
 if [ "$which" != microvm ]; then
   SENTINEL_PODMAN_TESTS=1 cargo nextest run --locked --all-features -p sentinel-agent --run-ignored only || failed=1
