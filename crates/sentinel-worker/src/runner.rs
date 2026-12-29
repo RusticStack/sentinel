@@ -48,6 +48,7 @@ use sentinel_protocol::agent::{HOST_NAME, HOSTS, container_args};
 
 use crate::{
     Error, Result,
+    memory::Relief,
     podman::{self, LABEL_WORKER, Limits, Network},
     process,
     step_agent::{self, End, Step},
@@ -266,6 +267,7 @@ pub struct Plan {
     network: Network,
     lifetime_secs: u64,
     disk_bytes: u64,
+    memory_bytes: u64,
 }
 
 impl Plan {
@@ -297,22 +299,9 @@ impl Plan {
             text(&mut args, "--label".to_owned());
             text(&mut args, label);
         }
-        for (flag, value) in [
-            (
-                "--cpus",
-                format!(
-                    "{}.{:03}",
-                    limits.cpu_millis / 1000,
-                    limits.cpu_millis % 1000
-                ),
-            ),
-            ("--memory", format!("{}b", limits.memory_bytes)),
-            ("--memory-swap", format!("{}b", limits.memory_bytes)),
-            ("--pids-limit", limits.pids.to_string()),
-        ] {
-            text(&mut args, flag.to_owned());
-            text(&mut args, value);
-        }
+        args.extend(limits.cgroup_arguments());
+        args.extend(limits.memory_high_argument());
+        args.extend(["--pids-limit".to_owned(), limits.pids.to_string()]);
         args.extend(network.arguments());
         for pair in [
             "--hostname",
@@ -365,6 +354,7 @@ impl Plan {
             network,
             lifetime_secs: limits.lifetime_secs,
             disk_bytes: limits.disk_bytes,
+            memory_bytes: limits.memory_bytes,
         })
     }
 
@@ -435,9 +425,13 @@ impl Plan {
             }
             let (pid, layer) = self.inspect(&store)?;
             self.network.confine(Some(pid), Some(cancel))?;
-            Ok((pid, layer))
+            let relief = match podman::cgroup_of(pid) {
+                Some(cgroup) => Relief::start(&cgroup, self.memory_bytes)?,
+                None => None,
+            };
+            Ok((pid, layer, relief))
         });
-        let (pid, layer) = match started {
+        let (pid, layer, _relief) = match started {
             Ok(started) => started,
             // The runtime may have made the container before a timed-out or canceled client left.
             Err(e) => {

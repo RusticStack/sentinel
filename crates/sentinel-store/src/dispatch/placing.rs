@@ -14,7 +14,7 @@ use super::{
     attempts::{LOST_ELSEWHERE_MS, LOST_PAUSE_MS},
     capacity::{
         Capacity, Pick, WorkerFacts, caches_image, free_capacity, image_key, labels_subset,
-        room_in_share, share_of, worker_facts,
+        largest_job, largest_vm_job, room_in_share, share_of, worker_facts, worker_runtime,
     },
     health,
 };
@@ -49,7 +49,10 @@ macro_rules! eligible_sql {
         "j.state_code = 1 AND j.cancel_requested = 0
            AND j.image_digest IS NOT NULL AND j.image_platform IS NOT NULL
            AND (j.arch IS NULL OR j.arch = :arch)
-           AND j.cpu_millis <= :cpu AND j.memory_bytes <= :memory
+           AND j.cpu_millis <= :cpu
+           AND j.memory_bytes <= CASE WHEN CASE WHEN j.runtime & 896 = 0 THEN :worker_runtime & 8192
+                                                ELSE j.runtime & 256 END <> 0
+                                      THEN :vm_memory ELSE :memory END
            AND (j.disk_bytes = 0 OR j.disk_bytes <= :disk)
            AND (j.labels = X'' OR sentinel_labels_subset(j.labels, :labels))
            AND (CASE WHEN j.runtime = 0 THEN (:worker_runtime & 1024) <> 0
@@ -61,6 +64,15 @@ const _: () = assert!(
     sentinel_protocol::negotiate::Capabilities::OS_LINUX.0 == 1024,
     "eligible_sql hardcodes OS_LINUX; runtime_fits is the same rule"
 );
+const _: () = {
+    use sentinel_protocol::negotiate::Capabilities as C;
+    assert!(
+        C::ISOLATION_MICROVM.0 == 256
+            && C::ISOLATION_CONTAINER.0 | C::ISOLATION_MICROVM.0 | C::ISOLATION_NATIVE.0 == 896
+            && C::MICROVM_DEFAULT.0 == 8192,
+        "eligible_sql hardcodes the isolations; capacity::in_microvm is the same rule"
+    );
+};
 
 /// A group is free when no other run has a job on a worker and no older run has a live one. Runs are ordered by
 /// `(created_ms, id)`, a total order, so two queued runs never wait for each other. What stands behind a question nobody
@@ -333,6 +345,7 @@ pub(super) fn waiting_fairness(
         ":arch": facts.arch,
         ":cpu": size.cpu_millis,
         ":memory": size.memory_bytes,
+        ":vm_memory": largest_vm_job(size.memory_bytes),
         ":disk": size.disk_bytes,
         ":labels": facts.labels,
         ":worker_runtime": facts.runtime,
@@ -376,6 +389,7 @@ struct LocalityWorker {
     cpu_millis: i64,
     memory_bytes: i64,
     disk_bytes: i64,
+    runtime: i64,
     avail_images: Vec<u8>,
     /// An upper bound on completion, never the lease deadline: renewal would keep busy warm workers looking about to free.
     frees_by: Option<i64>,
@@ -387,7 +401,8 @@ fn locality_view(conn: &Connection, tenant: TenantId) -> Result<Vec<LocalityWork
                 w.avail_images,
                 (SELECT MIN(a.offered_ms + j.timeout_ms) FROM attempts a
                  JOIN jobs j ON j.id = a.job_id
-                 WHERE a.worker_id = w.id AND a.freed_ms IS NULL AND a.released_ms IS NULL)
+                 WHERE a.worker_id = w.id AND a.freed_ms IS NULL AND a.released_ms IS NULL),
+                w.capabilities
          FROM workers w
          JOIN pools p ON p.id = w.pool_id
          JOIN tenants t ON t.id = ?1 AND t.active = 1
@@ -407,12 +422,20 @@ fn locality_view(conn: &Connection, tenant: TenantId) -> Result<Vec<LocalityWork
             ),
             r.get::<_, Vec<u8>>(6)?,
             r.get::<_, Option<i64>>(7)?,
+            worker_runtime(r.get(8)?),
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, arch, labels, (cpu_millis, memory_bytes, disk_bytes), avail_images, frees_by) =
-            row?;
+        let (
+            id,
+            arch,
+            labels,
+            (cpu_millis, memory_bytes, disk_bytes),
+            avail_images,
+            frees_by,
+            runtime,
+        ) = row?;
         out.push(LocalityWorker {
             id: WorkerId::from_bytes(id).map_err(|_| Error::Corrupt("worker id"))?,
             arch,
@@ -420,6 +443,7 @@ fn locality_view(conn: &Connection, tenant: TenantId) -> Result<Vec<LocalityWork
             cpu_millis,
             memory_bytes,
             disk_bytes,
+            runtime,
             avail_images,
             frees_by,
         });
@@ -443,7 +467,7 @@ fn locality_hold(view: &[LocalityWorker], exclude: WorkerId, pick: &Pick, now: U
                 .is_none_or(|arch| arch == worker.arch.as_str())
             && labels_subset(&pick.labels, &worker.labels)
             && worker.cpu_millis >= pick.cpu_millis
-            && worker.memory_bytes >= pick.memory_bytes
+            && largest_job(worker.memory_bytes, pick.runtime, worker.runtime) >= pick.memory_bytes
             && worker.disk_bytes >= pick.disk_bytes
             && caches_image(&worker.avail_images, &key)
             && worker.frees_by.is_none_or(|until| until <= bound)
@@ -652,6 +676,7 @@ impl Placement<'_, '_> {
             ":arch": self.facts.arch,
             ":cpu": self.free.cpu_millis,
             ":memory": self.free.memory_bytes,
+            ":vm_memory": largest_vm_job(self.free.memory_bytes),
             ":disk": self.free.disk_bytes,
             ":labels": self.facts.labels,
             ":worker_runtime": self.facts.runtime,
@@ -714,7 +739,7 @@ impl Placement<'_, '_> {
             self.worker,
             &jobs::Reservation {
                 cpu_millis: pick.cpu_millis,
-                memory_bytes: pick.memory_bytes,
+                memory_bytes: self.facts.reserves(&pick),
                 disk_bytes: pick.disk_bytes,
                 repo: pick.repo,
             },

@@ -552,6 +552,8 @@ pub trait Report: Send + Sync {
     fn remote(&self) -> Option<Arc<dyn sentinel_cache::remote::Remote>> {
         None
     }
+    /// A VM has other memory bounds than this worker gave it.
+    fn other_bounds(&self, _found: &str) {}
     /// The worker's measured restore and rebuild costs; without one the fixed default rule applies.
     fn cost_book(&self) -> Option<&sentinel_cache::CostBook> {
         None
@@ -1370,6 +1372,9 @@ fn prepare(
                     job.network.clone(),
                     cancel,
                 )?;
+                if let Some(bounds) = &vm.start_report().other_bounds {
+                    report.other_bounds(bounds);
+                }
                 // The digest the guest ran is the one it was built and checked against.
                 summary.guest_image = Some(vm.guest_image().clone());
                 if let Some(checkout) = &mut checkout {
@@ -1953,18 +1958,32 @@ fn execute(
                 }
                 record.outcome = StepOutcome::Runtime;
                 summary.steps.push(record);
-                course.end((FailureClass::Runtime, format!("step {index}: {e}")));
+                let lost = container.lost();
+                summary.machine_lost = lost.is_some();
+                let why = lost.map_or_else(|| format!("step {index}: {e}"), str::to_owned);
+                course.end((FailureClass::Runtime, why));
                 continue;
             }
         };
         record.duration_ns = ns(started);
         // Read whatever the step's end was: a kill it survived, or that a timeout followed, is reported too, and is
         // never counted against a later step. A canceled attempt's sandbox may be gone.
-        let oom = !cancel.load(Ordering::Acquire) && {
+        let killed = if cancel.load(Ordering::Acquire) {
+            0
+        } else {
             let before = oom_seen;
             oom_seen = container.oom_kills().unwrap_or(before);
-            oom_seen > before
+            // More than any count: the container went with it.
+            if oom_seen == u64::MAX {
+                u64::from(before != oom_seen)
+            } else {
+                oom_seen.saturating_sub(before)
+            }
         };
+        summary.oom_kills = summary
+            .oom_kills
+            .saturating_add(u32::try_from(killed).unwrap_or(u32::MAX));
+        let oom = killed > 0;
         let (mut outcome, mut why) = if cancel.load(Ordering::Acquire) {
             (
                 StepOutcome::Signaled {
@@ -2013,17 +2032,31 @@ fn execute(
             (StepOutcome::Passed, None)
         };
         if oom && outcome != StepOutcome::OutOfMemory {
+            let killed = match killed {
+                1 => "a process".to_owned(),
+                n => format!("{n} processes"),
+            };
             match &mut why {
                 Some((_, why)) => {
-                    why.push_str("; before that the kernel killed a process of it for memory")
+                    why.push_str(&format!(
+                        "; before that the kernel killed {killed} of it for memory"
+                    ));
                 }
                 None => add_note(
                     &mut summary.detail,
                     &format!(
-                        "the kernel killed a process of step {index} for memory, and the step went on"
+                        "the kernel killed {killed} of step {index} for memory, and the step went on"
                     ),
                 ),
             }
+            // Whoever reads a green step has to see it too: what it printed may lack what that process had to say.
+            output.write(
+                index as u32,
+                Stream::Stderr,
+                format!("--- the kernel killed {killed} of this step for lack of memory\n")
+                    .as_bytes(),
+            );
+            output.step_done(index as u32);
         }
         // What the step declared and wrote is read as soon as it ends, so the steps after it see it. A value is
         // plain text and public within the tenant, so one that repeats a delivered secret fails the step instead.

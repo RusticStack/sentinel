@@ -164,6 +164,10 @@ The controller decides how much of a machine it uses. A machine reports its size
 
 A lower limit never stops running work: the machine gets nothing new until what it holds fits. By default the machine expected to finish first gets the job. With `placement_order` set to `priority` in the [settings](configuration.md#settings) a higher priority goes first. Neither gives a job to a machine that lacks its architecture, isolation, labels, pool or room. `GET /api/v1/admin/placement` shows the order and what decided it.
 
+**Memory.** A job may hold as much as it declared, and ends if it needs more. Linux after 6.8, seen on 7.0, also ends jobs that only write files faster than the disk takes them. There the worker lets the kernel write a job's files out at the limit instead, and a job reaches at most 64 MiB more than it declared: while files are being written, or in the seconds before it ends. Those 64 MiB are not reserved. They come out of what the worker leaves to the machine, and a limit on all jobs together ([below](#beside-other-services)) counts them. If the whole machine runs out of memory nevertheless, the kernel ends jobs before other programs.
+
+**Memory of a microVM.** The job has what it declared, and the virtual machine around it takes 384 MiB and 2 % of the job's memory more: 8.5 GiB for a job of 8 GiB. The worker's limit counts all of it, so a job as large as that limit no longer fits: let the limit be that much larger, or the job smaller. What a job writes to its disk first stays in the machine's memory. When it has filled the room above the guest, only this virtual machine waits for the disk. A job whose virtual machine was ended from outside all the same fails as a fault of the machine, and runs again by itself only with `repeatable: true`.
+
 ## Beside other services
 
 On a machine that also runs other things, jobs share processors, memory and disk with them. The [limits](#limits-and-priority) on the Workers page decide how many jobs the machine is offered. The limits here hold whatever a job does.
@@ -183,7 +187,7 @@ sudo systemctl daemon-reload
 sudo systemctl restart sentinel-worker
 ```
 
-It lasts, over restarts and upgrades. Set the limits of the worker on the page below that, for example 12 cores and 40 GiB, so that a job meets its own limit first. Before you uninstall the worker, take it away:
+It lasts, over restarts and upgrades. From then on the worker offers the whole processors of its share by itself. Of the memory limit it does not know: set the one on the page below it, here to 40 GiB, so that a job meets its own limit first. Before you uninstall the worker, take it away:
 
 ```sh
 sudo rm -r /etc/systemd/system/sentinel-worker.service.d

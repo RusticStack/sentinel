@@ -27,6 +27,7 @@ use sentinel_protocol::agent::{HOST_NAME, HOSTS, container_args};
 
 use crate::{
     Error, Result,
+    memory::{self, Relief},
     microvm::net,
     process, pull_error,
     silence::Silence,
@@ -1061,14 +1062,21 @@ pub struct Limits {
 impl Limits {
     /// CPU and memory, as `podman create` and `podman pod create` take them. There is no swap.
     pub(crate) fn cgroup_arguments(&self) -> [String; 6] {
+        let (_, memory) = memory::bounds(self.memory_bytes);
         [
             "--cpus".to_owned(),
             format!("{}.{:03}", self.cpu_millis / 1000, self.cpu_millis % 1000),
             "--memory".to_owned(),
-            format!("{}b", self.memory_bytes),
+            format!("{memory}b"),
             "--memory-swap".to_owned(),
-            format!("{}b", self.memory_bytes),
+            format!("{memory}b"),
         ]
+    }
+
+    /// The limit the kernel writes files out at, which `podman pod create` does not take.
+    pub(crate) fn memory_high_argument(&self) -> Option<String> {
+        let (high, _) = memory::bounds(self.memory_bytes);
+        high.map(|high| format!("--cgroup-conf=memory.high={high}"))
     }
 
     /// No single file can be larger than the whole declared disk.
@@ -1177,6 +1185,7 @@ pub struct Container {
     store: Store,
     /// Who starts its steps, and where their files are put. Absent in a handle that only removes.
     steps: Option<Box<(StepAgent, StepFiles)>>,
+    _relief: Option<Relief>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1228,18 +1237,18 @@ fn started(pid_file: &Path, id: &[u8]) -> Option<(i32, std::path::PathBuf)> {
         .parse()
         .ok()?;
     let id = str::from_utf8(id.trim_ascii()).ok()?;
+    let cgroup = cgroup_of(pid)?;
+    (!id.is_empty() && cgroup.to_str()?.contains(id)).then_some((pid, cgroup))
+}
+
+/// The cgroup with the limits of the container whose first process is `pid`.
+pub(crate) fn cgroup_of(pid: i32) -> Option<std::path::PathBuf> {
     let groups = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
     let path = groups.lines().find_map(|line| line.strip_prefix("0::/"))?;
-    if id.is_empty() || !path.contains(id) {
-        return None;
-    }
     // crun puts the processes one level below the cgroup that has the limits.
     let path = path.strip_suffix("/container").unwrap_or(path);
     let cgroup = Path::new("/sys/fs/cgroup").join(path);
-    cgroup
-        .join("memory.events")
-        .exists()
-        .then_some((pid, cgroup))
+    cgroup.join("memory.events").exists().then_some(cgroup)
 }
 
 fn cgroup_pids(cgroup: &std::path::Path, init: Option<i32>) -> (Vec<i32>, bool) {
@@ -1430,6 +1439,8 @@ impl Container {
             .args(step_agent::arguments())
             .args(labels(worker, attempt))
             .args(limits.cgroup_arguments())
+            // A pod has it for all of its containers.
+            .args(limits.memory_high_argument().filter(|_| pod.is_none()))
             .arg("--pids-limit")
             .arg(limits.pids.to_string())
             .args(match pod {
@@ -1516,6 +1527,12 @@ impl Container {
         if let Some(pid) = init_pid {
             agent.watch(pid, cgroup.as_deref());
         }
+        let relief = match &cgroup {
+            Some(cgroup) if pod.is_none() => {
+                Relief::start(cgroup, limits.memory_bytes).map_err(|e| undone(e.into()))?
+            }
+            _ => None,
+        };
         Ok(Container {
             name,
             attempt,
@@ -1524,6 +1541,7 @@ impl Container {
             init_pid,
             store: store.clone(),
             steps: Some(Box::new((agent, steps))),
+            _relief: relief,
         })
     }
 
@@ -1925,6 +1943,7 @@ pub fn remove_named_within(name: &str, store: &Store, limit: Duration) -> Result
         init_pid: None,
         store: store.clone(),
         steps: None,
+        _relief: None,
     };
     container.remove_known(limit)
 }

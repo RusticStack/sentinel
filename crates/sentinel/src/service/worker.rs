@@ -379,6 +379,9 @@ fn executor(
             Notice::MirrorsUnavailable(why) => {
                 tracing::warn!(event = "mirrors_unavailable", reason = %without_addresses(&why), "checkouts will fetch directly for this process");
             }
+            Notice::OtherBounds(found) => {
+                tracing::warn!(event = "microvm_bounds_overridden", %found, "something on this machine, such as a drop-in in /etc/systemd/user/sentinel-vm-.scope.d, replaces the memory bounds of microVMs");
+            }
             Notice::Wiped => {
                 tracing::info!(
                     event = "storage_wiped",

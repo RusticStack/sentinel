@@ -21,6 +21,7 @@ use crate::{
     Error, Result,
     attempt::Cancel,
     images::Images,
+    memory::{self, Relief},
     podman::{self, CONTAINER_START_TIMEOUT, Limits, Mount, Network, Store},
     process,
     quota::{Guard, Roots},
@@ -85,6 +86,7 @@ struct Progress {
     pod: bool,
     /// The pod's cgroup, below which everything of the services belongs.
     cgroup: Option<PathBuf>,
+    _relief: Option<Relief>,
     pulling: usize,
     /// What the job waits for: every service, and that the pod is held to its limits.
     starting: usize,
@@ -496,7 +498,11 @@ impl Shared {
             )
         })?;
         self.update(|state| state.cgroup = Some(cgroup.to_owned()));
-        Ok(hold(cgroup, &setting.limits)?)
+        hold(cgroup, &setting.limits)?;
+        let relief =
+            Relief::start(cgroup, setting.limits.memory_bytes).map_err(crate::Error::from)?;
+        self.update(|state| state._relief = relief);
+        Ok(())
     }
 
     fn run(&self, index: usize, service: &Wanted) -> Served<()> {
@@ -759,13 +765,16 @@ fn pod_cgroup<'a>(container: &'a Path, id: &str) -> Option<&'a Path> {
 /// Holds everything below `cgroup` to the job's limits. Podman passes them to systemd, but with its cgroupfs manager
 /// it leaves a rootless pod without any, so they are read back and written here.
 fn hold(cgroup: &Path, limits: &Limits) -> Result<()> {
+    let (high, max) = memory::bounds(limits.memory_bytes);
+    let cpu = format!("{} 100000", u64::from(limits.cpu_millis) * 100);
     let wanted = [
-        ("memory.max", limits.memory_bytes.to_string()),
-        ("memory.swap.max", "0".to_owned()),
+        ("memory.max", max.to_string()),
         (
-            "cpu.max",
-            format!("{} 100000", u64::from(limits.cpu_millis) * 100),
+            "memory.high",
+            high.map_or_else(|| "max".to_owned(), |high| high.to_string()),
         ),
+        ("memory.swap.max", "0".to_owned()),
+        ("cpu.max", cpu.clone()),
         ("pids.max", limits.pids.to_string()),
     ];
     let read = |file: &str| std::fs::read_to_string(cgroup.join(file)).unwrap_or_default();
@@ -776,9 +785,7 @@ fn hold(cgroup: &Path, limits: &Limits) -> Result<()> {
     }
     // The kernel rounds the memory limit down to whole pages.
     let memory = read("memory.max").trim().parse::<u64>();
-    if memory.is_ok_and(|bytes| bytes <= limits.memory_bytes)
-        && read("cpu.max").trim() == wanted[2].1
-    {
+    if memory.is_ok_and(|bytes| bytes <= max) && read("cpu.max").trim() == cpu {
         return Ok(());
     }
     Err(Error::Runtime(
@@ -883,6 +890,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for (file, value) in [
             ("memory.max", "max\n"),
+            ("memory.high", "max\n"),
             ("memory.swap.max", "max\n"),
             ("cpu.max", "max 100000\n"),
             ("pids.max", "max\n"),
@@ -891,7 +899,12 @@ mod tests {
         }
         hold(dir.path(), &limits).unwrap();
         let read = |file: &str| std::fs::read_to_string(dir.path().join(file)).unwrap();
-        assert_eq!(read("memory.max"), (256 << 20).to_string());
+        let (high, max) = memory::bounds(limits.memory_bytes);
+        assert_eq!(read("memory.max"), max.to_string());
+        assert_eq!(
+            read("memory.high").trim(),
+            high.map_or_else(|| "max".to_owned(), |high| high.to_string())
+        );
         assert_eq!(read("memory.swap.max"), "0");
         assert_eq!(read("cpu.max"), "150000 100000");
         assert_eq!(read("pids.max"), "64");

@@ -124,7 +124,7 @@ fn a_container_is_limited_unprivileged_offline_read_only_and_owned() {
     let exit = container
         .exec(
             &sh(
-                "cat /sys/fs/cgroup/cpu.max; cat /sys/fs/cgroup/memory.max; cat /sys/fs/cgroup/pids.max; \
+                "cat /sys/fs/cgroup/cpu.max; cat /sys/fs/cgroup/memory.max; cat /sys/fs/cgroup/memory.high; cat /sys/fs/cgroup/pids.max; \
                  grep CapEff /proc/self/status; ls /sys/class/net; \
                  (touch /etc/x && echo ROOT_WRITABLE) || echo ROOT_RO; \
                  touch /tmp/x && echo TMP_OK; echo hello > /workspace/out.txt && echo WS_OK; \
@@ -143,10 +143,12 @@ fn a_container_is_limited_unprivileged_offline_read_only_and_owned() {
     );
     let mut lines = text.lines();
     assert_eq!(lines.next().unwrap(), "50000 100000", "cpu.max");
-    assert_eq!(
-        lines.next().unwrap(),
-        (64u64 << 20).to_string(),
-        "memory.max"
+    let memory = [lines.next().unwrap(), lines.next().unwrap()];
+    // Which of the two it is depends on the kernel.
+    let (asked, above) = ((64 << 20).to_string(), (128 << 20).to_string());
+    assert!(
+        memory == [&*asked, "max"] || memory == [&*above, &*asked],
+        "memory.max and memory.high: {memory:?}"
     );
     assert_eq!(lines.next().unwrap(), "32", "pids.max");
     assert_eq!(lines.next().unwrap().trim(), "CapEff:\t0000000000000000");
@@ -312,6 +314,199 @@ fn procs(cgroup: &std::path::Path) -> Vec<i32> {
         .lines()
         .map(|l| l.trim().parse().unwrap())
         .collect()
+}
+
+/// The harder case: what a job writes is still on its way to the disk when it needs the memory for something else.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_job_can_grow_to_nearly_its_limit_while_it_writes_files() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    podman::pull(
+        IMAGE,
+        &authfile(temp.path()),
+        &podman::Store::Shared,
+        Duration::from_secs(600),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    for (mib, held) in [(512, 445), (512, 445), (512, 445), (1024, 960)] {
+        let attempt = AttemptId::new();
+        let ws = Workspace::create(temp.path(), attempt).unwrap();
+        let container = Container::start(
+            temp.path(),
+            WorkerId::new(),
+            attempt,
+            IMAGE,
+            Limits {
+                cpu_millis: 2_000,
+                memory_bytes: mib << 20,
+                pids: 32,
+                disk_bytes: 0,
+                lifetime_secs: 0,
+            },
+            ws.path(),
+            &[],
+            &podman::Store::Shared,
+            sentinel_worker::podman::Network::None,
+        )
+        .unwrap();
+        let _outer = RemoveOnFailure(container.name().to_owned());
+        let exit = container
+            .exec(
+                &sh(
+                    &format!(
+                        "dd if=/dev/zero bs={held}M count=1 | {{ for n in $(seq 16); do \
+                         dd if=/dev/zero of=file$((n % 4)) bs=1M count=64; done; wc -c; }}"
+                    ),
+                    120,
+                ),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                String::from_utf8_lossy(&exit.stdout).trim(),
+                container.oom_kills().unwrap()
+            ),
+            (&*(held << 20_u64).to_string(), 0),
+            "{mib} MiB: {}",
+            String::from_utf8_lossy(&exit.stderr)
+        );
+        container.destroy().unwrap();
+        ws.destroy().unwrap();
+    }
+}
+
+/// Below its `memory.max` the kernel would slow it down for minutes.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_job_that_needs_more_than_its_memory_ends_soon() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    podman::pull(
+        IMAGE,
+        &authfile(temp.path()),
+        &podman::Store::Shared,
+        Duration::from_secs(600),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    for (mib, held) in [(256, 0), (1024, 0), (2048, 1900)] {
+        let attempt = AttemptId::new();
+        let ws = Workspace::create(temp.path(), attempt).unwrap();
+        let container = Container::start(
+            temp.path(),
+            WorkerId::new(),
+            attempt,
+            IMAGE,
+            Limits {
+                cpu_millis: 2_000,
+                memory_bytes: mib << 20,
+                pids: 32,
+                disk_bytes: 0,
+                lifetime_secs: 0,
+            },
+            ws.path(),
+            &[],
+            &podman::Store::Shared,
+            sentinel_worker::podman::Network::None,
+        )
+        .unwrap();
+        let _outer = RemoveOnFailure(container.name().to_owned());
+        let began = std::time::Instant::now();
+        let exit = container
+            .exec(
+                &sh(
+                    &format!(
+                        "dd if=/dev/zero of=file bs=1M count=512; \
+                         dd if=/dev/zero of=/tmp/held bs=1M count={held}; tail /dev/zero"
+                    ),
+                    60,
+                ),
+                &[],
+            )
+            .unwrap();
+        let took = began.elapsed();
+        assert!(!exit.timed_out, "{mib} MiB: still running after {took:?}");
+        assert_ne!(exit.code, Some(0));
+        assert!(container.oom_kills().unwrap() > 0, "{exit:?}");
+        assert!(took < Duration::from_secs(20), "{mib} MiB: {took:?}");
+        eprintln!("{mib} MiB: {took:?}");
+        // The next step has the bound again.
+        let exit = container
+            .exec(
+                &sh(
+                    "rm -f /tmp/held; sleep 3; cat /sys/fs/cgroup/memory.high",
+                    30,
+                ),
+                &[],
+            )
+            .unwrap();
+        let high = String::from_utf8_lossy(&exit.stdout).trim().to_owned();
+        let max = fs::read_to_string(host_cgroup(container.name()).join("memory.max")).unwrap();
+        if max.trim() != (mib << 20).to_string() {
+            assert_eq!(high, (mib << 20).to_string());
+        }
+        container.destroy().unwrap();
+        ws.destroy().unwrap();
+    }
+}
+
+/// Linux 7 did so before the job had a `memory.high`: files it had not written out yet filled the limit.
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn a_job_that_uses_most_of_its_memory_can_write_files_larger_than_the_rest() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    podman::pull(
+        IMAGE,
+        &authfile(temp.path()),
+        &podman::Store::Shared,
+        Duration::from_secs(600),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    let attempt = AttemptId::new();
+    let ws = Workspace::create(temp.path(), attempt).unwrap();
+    let container = Container::start(
+        temp.path(),
+        WorkerId::new(),
+        attempt,
+        IMAGE,
+        Limits {
+            cpu_millis: 2_000,
+            memory_bytes: 256 << 20,
+            pids: 32,
+            disk_bytes: 0,
+            lifetime_secs: 0,
+        },
+        ws.path(),
+        &[],
+        &podman::Store::Shared,
+        sentinel_worker::podman::Network::None,
+    )
+    .unwrap();
+    let _outer = RemoveOnFailure(container.name().to_owned());
+    let exit = container
+        .exec(
+            // Without a directory of the caller `/tmp` is memory.
+            &sh(
+                "dd if=/dev/zero of=/tmp/held bs=1M count=200; \
+                 for n in 1 2 3 4 5 6 7 8; do dd if=/dev/zero of=file$((n % 4)) bs=1M count=64; done",
+                120,
+            ),
+            &[],
+        )
+        .unwrap();
+    let kills = container.oom_kills().unwrap();
+    assert_eq!(
+        (exit.code, kills),
+        (Some(0), 0),
+        "{}",
+        String::from_utf8_lossy(&exit.stderr)
+    );
+    container.destroy().unwrap();
 }
 
 /// The kernel compares what processes use, and a step's shell uses little more than the agent.

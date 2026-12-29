@@ -63,6 +63,8 @@ pub enum Notice {
         retry: Duration,
     },
     MirrorsUnavailable(String),
+    /// The machine gives microVMs other memory bounds than this worker set. Said once.
+    OtherBounds(String),
     /// Podman's whole error, mirrors and proxies included. What the job is told leaves those out.
     PullFailed(String),
     /// What this machine may not keep any more is gone. It took no job until then.
@@ -2266,6 +2268,10 @@ impl Report for Inner {
     }
     fn seals(&self) -> Option<&Seals> {
         Some(&self.seals)
+    }
+    fn other_bounds(&self, found: &str) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| (self.notify)(Notice::OtherBounds(found.to_owned())));
     }
     fn cache_note(&self, attempt: AttemptId, note: CacheNote) {
         (self.notify)(Notice::CachePublished { attempt, note });

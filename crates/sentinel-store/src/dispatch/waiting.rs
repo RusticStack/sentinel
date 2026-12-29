@@ -7,7 +7,7 @@ use sentinel_core::{PoolId, TenantId, UnixMillis, WorkerId};
 use sentinel_protocol::negotiate::Capabilities as C;
 
 use super::capacity::{
-    Capacity, Pick, WorkerFacts, labels_subset, runtime_fits, share_of, worker_runtime,
+    Capacity, Pick, WorkerFacts, labels_subset, largest_job, runtime_fits, share_of, worker_runtime,
 };
 use crate::{Error, Result};
 
@@ -440,8 +440,13 @@ fn arch_fits(pick: &Pick, w: &Reachable) -> bool {
         .is_none_or(|arch| arch == w.facts.arch.as_str())
 }
 
+/// The most memory a job that runs as `pick` does may ask for there.
+fn memory_for(pick: &Pick, w: &Reachable) -> i64 {
+    largest_job(w.facts.memory_bytes, pick.runtime, w.facts.runtime)
+}
+
 fn size_fits(pick: &Pick, w: &Reachable) -> bool {
-    w.facts.cpu_millis >= pick.cpu_millis && w.facts.memory_bytes >= pick.memory_bytes
+    w.facts.cpu_millis >= pick.cpu_millis && memory_for(pick, w) >= pick.memory_bytes
 }
 
 /// Whether the worker could run the job if it were connected and idle: what `eligible_sql` asks of it.
@@ -545,11 +550,11 @@ pub(super) fn misfit(
             .min_by_key(|w| {
                 let short = (
                     share(w.facts.cpu_millis, pick.cpu_millis),
-                    share(w.facts.memory_bytes, pick.memory_bytes),
+                    share(memory_for(pick, w), pick.memory_bytes),
                 );
                 (short.0.max(short.1), short.0 + short.1, rank(w))
             })
-            .map(|w| (w.machine(), w.facts.cpu_millis, w.facts.memory_bytes));
+            .map(|w| (w.machine(), w.facts.cpu_millis, memory_for(pick, w)));
         return Ok(WaitReason::NoMatchingWorker {
             cpu_millis: pick.cpu_millis,
             memory_bytes: pick.memory_bytes,

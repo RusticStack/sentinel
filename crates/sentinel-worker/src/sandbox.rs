@@ -45,6 +45,14 @@ impl Sandbox {
         self.exec_streaming(step, extra, None)
     }
 
+    /// Why the virtual machine around the steps is gone, when neither they nor this worker ended it.
+    pub fn lost(&self) -> Option<&'static str> {
+        match self {
+            Sandbox::Container(_) => None,
+            Sandbox::Vm(vm) => vm.lost(),
+        }
+    }
+
     pub fn oom_kills(&self) -> Result<u64> {
         match self {
             Sandbox::Container(c) => c.oom_kills(),

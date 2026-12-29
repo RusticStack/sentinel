@@ -427,7 +427,13 @@ if [ "$snap" != "-" ]; then
 	mount --bind "$snap" "$dir/snap"
 	mount -o remount,bind,ro "$dir/snap" 2>/dev/null || true
 fi
-exec chroot "$dir" /firecracker "$@"
+code=0
+chroot "$dir" /firecracker "$@" || code=$?
+# How the VMM ended, and whether the kernel killed something in this scope for memory: the scope is gone with this shell.
+killed=$(sed -n 's/^oom_kill //p' "/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/memory.events") || killed=0
+echo "$code ${killed:-0}" > "$dir/ended.tmp"
+mv "$dir/ended.tmp" "$dir/ended"
+exit "$code"
 "#;
 
 /// Runs in the VM's systemd scope as the worker account: starts the namespaces and the VMM, and when the VM
