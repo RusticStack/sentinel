@@ -24,7 +24,7 @@ use sentinel_protocol::{
 use crate::{
     Error, Result, artifacts,
     auth::repo_query,
-    codec::{READY, TERMINAL_BASE, decode_state, encode_failure, encode_state},
+    codec::{READY, TERMINAL_BASE, decode_failure, decode_state, encode_failure, encode_state},
     jobs,
     logs::LogStore,
     runs::{self, ResolvedImage, SkipReason},
@@ -3222,6 +3222,43 @@ pub struct QueuedJob {
     pub repo: RepoId,
     pub age_ms: i64,
     pub reason: WaitReason,
+    /// What ended its last attempt, of a job that runs again by itself.
+    pub fault: Option<Fault>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fault {
+    pub class: Option<FailureClass>,
+    /// Why, as JSON (see [`crate::failures`]). It comes a moment after the end.
+    pub failure: Option<String>,
+}
+
+const LAST_FAULT_SQL: &str = "SELECT a.failure_class, f.body FROM attempts a
+    LEFT JOIN attempt_failures f ON f.run_id = ?1 AND f.attempt_id = a.id
+    WHERE a.job_id = ?2 AND a.tenant_id = ?3 AND a.acked_ms IS NOT NULL AND a.released_ms IS NOT NULL
+    ORDER BY a.fence DESC LIMIT 1";
+
+fn last_fault(
+    conn: &Connection,
+    tenant: TenantId,
+    run: RunId,
+    job: JobId,
+) -> Result<Option<Fault>> {
+    let found: Option<(Option<i64>, Option<String>)> = conn
+        .prepare_cached(LAST_FAULT_SQL)?
+        .query_row(
+            params![run.as_bytes(), job.as_bytes(), tenant.as_bytes()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    found
+        .map(|(class, failure)| {
+            let class = class
+                .map(|class| decode_failure(class).ok_or(Error::Corrupt("failure_class")))
+                .transpose()?;
+            Ok(Fault { class, failure })
+        })
+        .transpose()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3697,6 +3734,11 @@ pub fn list_queue(
                 .queued
                 .map_or(0, |queued| explainer.now.0.saturating_sub(queued).max(0)),
             reason: explainer.explain(&row)?,
+            fault: if row.lost > 0 {
+                last_fault(conn, tenant, row.run, row.job)?
+            } else {
+                None
+            },
             name: row.name,
         });
     }
@@ -3800,6 +3842,7 @@ mod tests {
         ("waiting count", WAITING_COUNT_SQL, "jobs_waiting"),
         ("group held", GROUP_HELD_SQL, "jobs_live_group"),
         ("prefetch head", PREFETCH_HEAD_SQL, "jobs_queued_since"),
+        ("last fault", LAST_FAULT_SQL, "(job_id=?"),
     ];
 
     fn migrated() -> Connection {

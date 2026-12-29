@@ -12,6 +12,7 @@ use crate::{
     on_github,
     provenance::RunActor,
     runs::SkipReason,
+    sources::WebPage,
 };
 
 /// How many earlier attempts of a job are told, the newest of them.
@@ -81,6 +82,8 @@ pub struct RunStatus {
     pub tenant_slug: String,
     pub repo: RepoId,
     pub repo_name: String,
+    /// Where the commit can be read by people, if the server is known.
+    pub web_page: Option<WebPage>,
     pub sha: String,
     pub created: UnixMillis,
     /// When the run was last put to work: its creation, or its rerun once it had finished. Its length counts from here.
@@ -418,13 +421,15 @@ pub fn run(conn: &Connection, tenant: TenantId, run: RunId) -> Result<RunStatus>
     }
     let state = aggregate(jobs.iter().map(|j| j.state));
     let origin = crate::provenance::origin(conn, tenant, run)?.unwrap_or_default();
+    let repo = RepoId::from_bytes(repo).map_err(|_| Error::Corrupt("repo_id"))?;
     Ok(RunStatus {
         number,
         id: run,
         tenant,
         tenant_slug,
-        repo: RepoId::from_bytes(repo).map_err(|_| Error::Corrupt("repo_id"))?,
+        repo,
         repo_name,
+        web_page: crate::sources::web_page(conn, repo)?,
         sha,
         created: UnixMillis(created),
         started: times[0].map(UnixMillis),

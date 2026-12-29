@@ -6,7 +6,7 @@ import { openingPath, type RunDetails, type RunOpening, runDetailsPath } from "@
 import type { Approvals } from "@/api/types";
 import { Problem } from "@/components/page/load";
 import { RunView } from "@/components/run/run-view";
-import { LOG_TIMES_COOKIE, LOG_WRAP_COOKIE } from "@/components/shell/cookies";
+import { LOG_TIMES_COOKIE, LOG_WRAP_COOKIE, timesOf } from "@/components/shell/cookies";
 import { TopBar } from "@/components/shell/top-bar";
 import { titleOf } from "@/features/runs/names";
 import { runsHref } from "@/lib/routes";
@@ -61,7 +61,7 @@ export default async function RunPage(props: Props) {
       first={opened}
       asks={asks}
       details={opened ? null : await (early ?? readDetails())}
-      look={{ wrap: wrap ? wrap === "1" : null, times: jar.get(LOG_TIMES_COOKIE)?.value === "1", phone: /Mobi/.test(sent.get("user-agent") ?? "") }}
+      look={{ wrap: wrap ? wrap === "1" : null, times: timesOf(jar.get(LOG_TIMES_COOKIE)?.value), phone: /Mobi/.test(sent.get("user-agent") ?? "") }}
       search={one(q)?.slice(0, 256) ?? ""}
       nonce={sent.get("x-nonce") ?? undefined}
     />

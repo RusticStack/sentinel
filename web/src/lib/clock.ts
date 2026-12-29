@@ -1,5 +1,5 @@
 "use client";
-import { useSyncExternalStore } from "react";
+import { createContext, createElement, type ReactNode, use, useState, useSyncExternalStore } from "react";
 import { now, setNow } from "./now";
 
 /** The one clock of a page. It ticks once a second while somebody can see running time on it, and not at all otherwise. */
@@ -8,8 +8,8 @@ let timer: ReturnType<typeof setInterval> | undefined;
 const listeners = new Set<() => void>();
 const onServer = typeof window === "undefined";
 
-/** Takes the server's time from a page it rendered. Call it while rendering, before anything reads the clock. */
-export function correct(serverMs: number) {
+/** Takes the server's time from a page it rendered. */
+function correct(serverMs: number) {
   if (onServer) return;
   const [page] = performance.getEntriesByType("navigation") as PerformanceNavigationTiming[];
   // The time belongs to the moment the answer began, not to the moment its script runs.
@@ -49,16 +49,35 @@ function subscribe(listener: () => void) {
   };
 }
 
+/** The time at which the server drew the page. */
+const Drawn = createContext<number | null>(null);
+
+/** Around everything that reads the clock. */
+export function ClockOf({ at, children }: { at: number; children: ReactNode }) {
+  // Before anything below reads it.
+  useState(() => correct(at));
+  return createElement(Drawn, { value: at }, children);
+}
+
+/** On a slow device seconds pass before a page is taken over. Until then it counts from the time it was drawn at, or a run that has just passed a mark would have other elements than the server wrote. */
+function useDrawnAt(): number {
+  return use(Drawn) ?? (onServer ? now() : second);
+}
+
 const never = () => () => {};
 const read = () => second;
 
-/** The time by the second while `ticking`. Whoever shows it says `suppressHydrationWarning`: the server was earlier. */
-export const useNow = (ticking = true) => useSyncExternalStore(ticking ? subscribe : never, read, onServer ? now : read);
+/** The time by the second while `ticking`. */
+export function useNow(ticking = true) {
+  const drawn = useDrawnAt();
+  return useSyncExternalStore(ticking ? subscribe : never, read, () => drawn);
+}
 
 /**
- * A number worked out from the time. The component renders again only when the number changes. Where it decides which
- * words or elements there are, `first` is the time the server read the page at: both then write the same.
+ * A number worked out from the time. The component renders again only when the number changes. `first` is for what was
+ * read at another time than the page was drawn at.
  */
 export function useOverTime(work: (now: number) => number, ticking = true, first?: number) {
-  return useSyncExternalStore(ticking ? subscribe : never, () => work(second), () => work(first ?? (onServer ? now() : second)));
+  const drawn = useDrawnAt();
+  return useSyncExternalStore(ticking ? subscribe : never, () => work(second), () => work(first ?? drawn));
 }

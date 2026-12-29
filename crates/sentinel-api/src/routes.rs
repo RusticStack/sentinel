@@ -969,6 +969,7 @@ pub(crate) fn route(
                     ))
                 })
                 .map_err(store_error)?;
+            let logs = who.scopes.contains(Scopes::LOGS_READ);
             // The disk is everybody's, so its state would tell a member of the others.
             let storage = state
                 .objects
@@ -977,7 +978,7 @@ pub(crate) fn route(
                 .map(|_| "disk_below_watermark");
             ok(json!({
                 "jobs": page.jobs.iter().map(|row| {
-                    let mut job = queued_json(row);
+                    let mut job = queued_json(row, logs);
                     if let Some(detail) = storage
                         && matches!(row.reason, dispatch::WaitReason::Ready | dispatch::WaitReason::Capacity)
                     {
@@ -1344,15 +1345,24 @@ fn transport_json(t: &sentinel_link::session::TransportStats) -> Value {
     out
 }
 
-fn queued_json(row: &dispatch::QueuedJob) -> Value {
-    json!({
+/// `logs`: whether the reader may see what a log says, which the reason of a fault may quote.
+fn queued_json(row: &dispatch::QueuedJob, logs: bool) -> Value {
+    let mut out = json!({
         "job": row.job.to_string(),
         "name": row.name,
         "run": row.run.to_string(),
         "repo": row.repo.to_string(),
         "age_ms": row.age_ms,
         "reason": wait_reason_json(&row.reason),
-    })
+    });
+    if let Some(fault) = &row.fault {
+        let failure = fault.failure.as_deref().filter(|_| logs);
+        out["fault"] = json!({
+            "failure_class": fault.class.map(|class| class.as_str()),
+            "failure": failure.and_then(|body| serde_json::from_str::<Value>(body).ok()),
+        });
+    }
+    out
 }
 
 #[derive(Default, Deserialize)]

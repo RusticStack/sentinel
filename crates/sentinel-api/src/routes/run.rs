@@ -5,6 +5,7 @@ use sentinel_core::{
 use sentinel_store::{
     on_github::Check,
     provenance::RunActor,
+    sources::Forge,
     status::{Earlier, JobStatus, RunStatus},
 };
 use serde::{Serialize, Serializer};
@@ -24,6 +25,14 @@ pub(crate) fn run_json(view: &RunStatus, logs: bool) -> impl Serialize {
             tenant: &view.tenant_slug,
             name: &view.repo_name,
         },
+        web_page: view.web_page.as_ref().map(|page| WebPage {
+            forge: match page.forge {
+                Forge::GitHub => "github",
+                Forge::GitLab => "gitlab",
+                Forge::Gitea => "gitea",
+            },
+            url: &page.url,
+        }),
         sha: &view.sha,
         ref_name: view.ref_name.as_deref(),
         head_ref: view.head_ref.as_deref(),
@@ -194,6 +203,7 @@ struct Run<'a> {
     tenant: Id<TenantId>,
     repo: Id<RepoId>,
     repository: Repository<'a>,
+    web_page: Option<WebPage<'a>>,
     number: i64,
     sha: &'a str,
     #[serde(rename = "ref")]
@@ -221,6 +231,12 @@ struct Run<'a> {
 struct Repository<'a> {
     tenant: &'a str,
     name: &'a str,
+}
+
+#[derive(Serialize)]
+struct WebPage<'a> {
+    forge: &'static str,
+    url: &'a str,
 }
 
 #[derive(Serialize)]

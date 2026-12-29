@@ -134,6 +134,7 @@ export function run(n: number, repo: string, state: RunState, created: number, o
     tenant: repository.tenant === "acme" ? "ten_1" : "ten_2",
     repo,
     repository,
+    web_page: { forge: "github", url: `https://github.com/${repository.tenant}/${repository.name}` },
     sha: sha(n),
     created_ms: created,
     cancel_requested: false,

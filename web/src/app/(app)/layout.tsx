@@ -9,6 +9,7 @@ import { Host } from "@/components/shell/host";
 import { LiveStanding } from "@/components/shell/live";
 import { type Reader, Sidebar } from "@/components/shell/sidebar";
 import { type ShellParts, shellPath, TOPICS } from "@/components/shell/standing";
+import { ClockOf } from "@/lib/clock";
 import { placesFor } from "@/lib/nav";
 import { organizationHref } from "@/lib/places";
 import { readAggregate, required, session } from "@/server/controller";
@@ -42,13 +43,15 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
   const reads = { one: chosen.narrow, slugs: chosen.chosen, platform: me.super_admin };
   // One element for both places, so that it travels once.
   const first = readAggregate<ShellParts>(shellPath(TOPICS, reads)).then((answer) => (answer.ok ? answer.value : {}));
+  const at = Date.now();
   const sidebar = <Sidebar first={first} reader={reader} />;
   return (
     <div id="shell" className="shell" data-sidebar={jar.get(SIDEBAR_COOKIE)?.value === "collapsed" ? "collapsed" : undefined}>
       <a href="#main" className="fixed top-2 left-2 z-50 -translate-y-20 rounded-md bg-primary px-3 py-2 font-medium text-primary-foreground focus:translate-y-0">
         Skip to content
       </a>
-      <LiveStanding reader={me.user} first={first} chosen={reads} at={Date.now()} position={me.changes ?? null}>
+      <ClockOf at={at}>
+      <LiveStanding reader={me.user} first={first} chosen={reads} at={at} position={me.changes ?? null}>
         <aside aria-label="Sidebar" className="sidebar fixed inset-y-0 left-0 z-40 w-(--sidebar-width) max-md:hidden">
           {sidebar}
         </aside>
@@ -58,10 +61,11 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
             <ZoneOf guess={zoneOf(jar.get(ZONE_COOKIE)?.value)}>{children}</ZoneOf>
           </main>
         </div>
-        <Host serverMs={Date.now()} places={placesFor({ settings, platform: me.super_admin })} mac={reader.mac} tenant={chosen.narrow} slugs={chosen.chosen}>
+        <Host places={placesFor({ settings, platform: me.super_admin })} mac={reader.mac} tenant={chosen.narrow} slugs={chosen.chosen}>
           {sidebar}
         </Host>
       </LiveStanding>
+      </ClockOf>
       <StepUp />
       <Messages />
     </div>
