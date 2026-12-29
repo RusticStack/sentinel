@@ -564,9 +564,13 @@ fn a_clean_up_wants_the_name_and_the_whole_proof_each_time() {
     let root = session(&f, "root");
     let before = sentinel_core::UnixMillis::now().0 - 2 * 86_400_000;
     let ask = |more: Value, s: &(String, String)| {
-        let mut body = json!({ "kind": "logs", "before_ms": before, "confirm": "acme" });
+        let mut body =
+            json!({ "kind": "logs", "before_ms": before, "proof": { "confirm": "acme" } });
         for (name, value) in more.as_object().unwrap() {
-            body[name] = value.clone();
+            match name.as_str() {
+                "before_ms" => body[name] = value.clone(),
+                _ => body["proof"][name] = value.clone(),
+            }
         }
         post(&f, PATH, body, s)
     };
@@ -588,7 +592,7 @@ fn a_clean_up_wants_the_name_and_the_whole_proof_each_time() {
         "POST",
         PATH,
         Some(
-            &json!({ "kind": "logs", "before_ms": before, "confirm": "acme", "password": PASSWORD }),
+            &json!({ "kind": "logs", "before_ms": before, "proof": { "confirm": "acme", "password": PASSWORD } }),
         ),
         &[("authorization", &f.auth)],
     );
@@ -642,4 +646,83 @@ fn a_clean_up_wants_the_name_and_the_whole_proof_each_time() {
         })
         .unwrap();
     assert_eq!(audited, 3);
+}
+
+#[test]
+fn what_cannot_be_taken_back_wants_the_name_and_the_password_whatever_was_proved_before() {
+    let f = Fixture::new(1);
+    let root = session(&f, "root");
+    let shorter = json!({ "log_retention_secs": 86_400 });
+    let headers = [("if-match", "0"), ("idempotency-key", "delete")];
+    for (method, path, body, name) in [
+        ("POST", "/admin/tenants/beta/suspend", json!({}), "beta"),
+        ("DELETE", "/tenants/acme/secrets/TOKEN", json!({}), "TOKEN"),
+        (
+            "PATCH",
+            "/admin/settings",
+            json!({ "storage": shorter }),
+            "platform",
+        ),
+        (
+            "PUT",
+            "/admin/tenants/acme/storage",
+            shorter.clone(),
+            "acme",
+        ),
+        (
+            "PUT",
+            "/tenants/acme/repos/app/storage",
+            shorter.clone(),
+            "app",
+        ),
+    ] {
+        let path = format!("/api/v1{path}");
+        let ask = |proof: Option<Value>, bearer: bool| {
+            let mut body = body.clone();
+            if let Some(proof) = proof {
+                body["proof"] = proof;
+            }
+            let mut headers = headers.to_vec();
+            match bearer {
+                true => headers.push(("authorization", &f.auth)),
+                false => headers.extend([
+                    ("cookie", root.0.as_str()),
+                    ("x-sentinel-csrf", root.1.as_str()),
+                ]),
+            }
+            let (status, _, body) = call(&f.base, method, &path, Some(&body), &headers);
+            (status, body)
+        };
+        let (status, body) = ask(None, false);
+        assert_eq!(status, 400, "{path}: {body}");
+        assert!(
+            body["message"].as_str().unwrap().contains("proof"),
+            "{body}"
+        );
+        let (status, body) = ask(
+            Some(json!({ "confirm": "another", "password": PASSWORD })),
+            false,
+        );
+        assert_eq!(
+            (status, &body["details"]["field"]),
+            (400, &json!("confirm")),
+            "{path}: {body}"
+        );
+        let (status, body) = ask(
+            Some(json!({ "confirm": name, "password": "not it at all" })),
+            false,
+        );
+        assert_eq!(
+            (status, &body["details"]["reason"]),
+            (403, &json!("wrong_password")),
+            "{path}: {body}"
+        );
+        let right = json!({ "confirm": name, "password": PASSWORD });
+        let (status, body) = ask(Some(right), true);
+        assert_eq!(
+            (status, &body["details"]["step_up"]),
+            (403, &json!(true)),
+            "a token cannot prove who holds it: {path}: {body}"
+        );
+    }
 }

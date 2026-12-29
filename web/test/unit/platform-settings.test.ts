@@ -12,7 +12,7 @@ const defaults: Settings["defaults"] = {
   backup: { interval_secs: 3000, keep: 24 },
   storage: { quota_bytes: 0, tenant_quota_bytes: null, personal_quota_bytes: null, soft_percent: 80, hard_percent: 100, log_retention_secs: 14 * 86_400, artifact_retention_secs: 90 * 86_400, run_artifact_bytes: 16 * GIB, source_fetch_bytes: 2 ** 29 },
 };
-const of = (storage: Partial<Settings["defaults"]["storage"]> = {}): Settings => ({ settings: { ...defaults, storage: { ...defaults.storage, ...storage } }, defaults, sized: { tenant_quota_bytes: 50 * GIB, personal_quota_bytes: 10 * GIB } });
+const of = (storage: Partial<Settings["defaults"]["storage"]> = {}): Settings => ({ waiting: [], settings: { ...defaults, storage: { ...defaults.storage, ...storage } }, defaults, sized: { tenant_quota_bytes: 50 * GIB, personal_quota_bytes: 10 * GIB } });
 const typed = (settings: Settings) => Object.fromEntries(STORAGE_ROWS.map((row) => [row.key, typedOf(row, settings)]));
 
 test("what nobody touched is not sent", () => {
@@ -35,7 +35,7 @@ test("a shorter time says what it deletes, a longer one does not", () => {
   const all = typed(settings);
   all["storage.log_retention_secs"]!.text = "3";
   all["storage.artifact_retention_secs"]!.text = "120";
-  assert.deepEqual(readRows(STORAGE_ROWS, all, settings).deletes, [{ what: "Logs", ms: 3 * 86_400_000 }]);
+  assert.deepEqual(readRows(STORAGE_ROWS, all, settings).deletes, [{ kind: "logs", ms: 3 * 86_400_000 }]);
 });
 
 test("a chosen limit needs an amount, and the warning comes before the refusal", () => {

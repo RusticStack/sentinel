@@ -16,7 +16,7 @@ export interface AmountRow {
   /** Seconds, shown in hours where they are whole ones. */
   time?: boolean;
   /** What a smaller value deletes. */
-  deletes?: "Logs" | "Artifacts";
+  deletes?: "logs" | "artifacts";
 }
 
 const HOUR = 3600;
@@ -28,8 +28,8 @@ export const STORAGE_ROWS: AmountRow[] = [
   { key: "storage.quota_bytes", label: "Everybody together", unit: GIB, after: "GiB", least: GIB / 1000, quota: "limit" },
   { key: "storage.run_artifact_bytes", label: "Artifacts of one run", unit: GIB, after: "GiB", least: 2 ** 20, most: 1024 * GIB },
   { key: "storage.source_fetch_bytes", label: "Reading one commit", hint: "The most that is fetched of a repository to read its pipeline.", unit: 2 ** 20, after: "MiB", least: 16 * 2 ** 20, most: 64 * GIB },
-  { key: "storage.log_retention_secs", label: "Keep logs for", unit: SECONDS_OF_DAY, after: "days", least: HOUR, most: 366 * SECONDS_OF_DAY, deletes: "Logs" },
-  { key: "storage.artifact_retention_secs", label: "Keep artifacts for", hint: "At most. A pipeline can ask for less.", unit: SECONDS_OF_DAY, after: "days", least: HOUR, most: 366 * SECONDS_OF_DAY, deletes: "Artifacts" },
+  { key: "storage.log_retention_secs", label: "Keep logs for", unit: SECONDS_OF_DAY, after: "days", least: HOUR, most: 366 * SECONDS_OF_DAY, deletes: "logs" },
+  { key: "storage.artifact_retention_secs", label: "Keep artifacts for", hint: "At most. A pipeline can ask for less.", unit: SECONDS_OF_DAY, after: "days", least: HOUR, most: 366 * SECONDS_OF_DAY, deletes: "artifacts" },
   { key: "storage.soft_percent", label: "Warn at", hint: "Of a limit. Its administrators get a message.", unit: 1, after: "%", least: 1, most: 100, whole: true },
   { key: "storage.hard_percent", label: "Refuse artifacts at", unit: 1, after: "%", least: 1, most: 100, whole: true },
 ];
@@ -79,8 +79,8 @@ export interface ReadRows {
   /** A merge patch with only what changes; null when nothing does. */
   patch: Record<string, Record<string, number | null>> | null;
   problems: Record<string, string>;
-  /** "Logs older than 7 days", for what a smaller value deletes. */
-  deletes: { what: "Logs" | "Artifacts"; ms: number }[];
+  /** What a smaller value deletes, and how old it may get from then on. */
+  deletes: { kind: "logs" | "artifacts"; ms: number }[];
 }
 
 /** `rows` in the units in which they were typed, as `rowOf` gives them. */
@@ -110,7 +110,7 @@ export function readRows(rows: AmountRow[], typed: AllTyped, of: Settings): Read
     const [group, name] = row.key.split(".") as [string, string];
     // Null takes a setting back to its default, so that it follows when the default changes.
     ((patch ??= {})[group] ??= {})[name] = value === standard ? null : value;
-    if (row.deletes && value !== null && now !== null && value < now) deletes.push({ what: row.deletes, ms: value * 1000 });
+    if (row.deletes && value !== null && now !== null && value < now) deletes.push({ kind: row.deletes, ms: value * 1000 });
   }
   const [soft, hard] = [next["storage.soft_percent"], next["storage.hard_percent"]];
   if (soft && hard && soft > hard) problems["storage.soft_percent"] = "Warn before new artifacts are refused, not after.";

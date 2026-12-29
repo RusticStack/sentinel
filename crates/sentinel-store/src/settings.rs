@@ -8,13 +8,15 @@ use std::sync::Arc;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_core::{RunnerClass, UnixMillis};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::{
     Error, Result, Store, auto_join,
+    cleanup::Kind,
     local_auth::{Event, audit},
     registration::Authority,
     retention::{self, Classes, Deployment},
+    shorter::{self, Level, Shorten},
 };
 
 const MAX_DESTINATIONS: usize = 128;
@@ -280,11 +282,99 @@ fn merge(stated: &mut Map<String, Value>, patch: Map<String, Value>) {
     }
 }
 
-/// Changes what `patch` names, for the running deployment and for every start to come. The caller hands the returned limits
-/// to its object store.
+/// Changes what `patch` names, for the running deployment and for every start to come, also where that shortens a retention.
+/// The caller hands the returned limits to its object store.
 pub fn change(
     store: &Store,
     authority: Authority,
+    patch: Value,
+    now: UnixMillis,
+) -> Result<Deployment> {
+    change_with(store, authority, patch, Shorten::Now, now)
+}
+
+pub fn change_with(
+    store: &Store,
+    authority: Authority,
+    patch: Value,
+    how: Shorten,
+    now: UnixMillis,
+) -> Result<Deployment> {
+    apply(store, Some((authority, how)), patch, now)
+}
+
+/// Puts a shorter time in force that has waited long enough. All of it is done again when it is called again.
+pub(crate) fn shorten(
+    store: &Store,
+    kind: Kind,
+    retention_ms: Option<i64>,
+    now: UnixMillis,
+) -> Result<Deployment> {
+    let patch = json!({ "storage": { key_of(kind): retention_ms.map(|ms| ms / 1_000) } });
+    apply(store, None, patch, now)
+}
+
+const fn key_of(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Logs => "log_retention_secs",
+        Kind::Artifacts => "artifact_retention_secs",
+    }
+}
+
+/// Takes a shorter retention out of `stated` again and has it wait, or refuses it.
+fn hold_back(
+    tx: &Transaction<'_>,
+    (authority, how): &(Authority, Shorten),
+    before: &Map<String, Value>,
+    stated: &mut Map<String, Value>,
+    (was, wanted): (&Storage, &Storage),
+    now: UnixMillis,
+) -> Result<()> {
+    for (kind, was, wanted) in [
+        (
+            Kind::Logs,
+            was.log_retention_secs,
+            wanted.log_retention_secs,
+        ),
+        (
+            Kind::Artifacts,
+            was.artifact_retention_secs,
+            wanted.artifact_retention_secs,
+        ),
+    ] {
+        if was == wanted {
+            continue;
+        }
+        match (wanted < was, how) {
+            (true, Shorten::Refused) => return Err(shorter::UNCONFIRMED),
+            (true, Shorten::Later) => {
+                let of = |from: &Map<String, Value>| {
+                    from.get("storage")
+                        .and_then(|storage| storage.get(key_of(kind)))
+                        .cloned()
+                };
+                let own = of(stated).map(|_| (wanted * 1_000).cast_signed());
+                shorter::wait(tx, authority, Level::Platform, kind, own, now)?;
+                let old = of(before).unwrap_or(Value::Null);
+                let mut patch = Map::new();
+                patch.insert("storage".to_owned(), json!({ key_of(kind): old }));
+                merge(stated, patch);
+            }
+            _ => shorter::replaced(tx, Level::Platform, kind)?,
+        }
+    }
+    Ok(())
+}
+
+fn read_stated(stated: &Map<String, Value>) -> Result<Settings> {
+    serde_json::from_value(Value::Object(stated.clone()))
+        .map_err(|_| Error::InvalidInput("setting: unknown name or wrong type"))
+}
+
+/// Without somebody who asks, it carries out what was asked for before.
+fn apply(
+    store: &Store,
+    asked: Option<(Authority, Shorten)>,
     patch: Value,
     now: UnixMillis,
 ) -> Result<Deployment> {
@@ -294,14 +384,22 @@ pub fn change(
     let total = store.disk_bytes();
     // Two changes take effect in the order they were committed.
     let _order = store.changing.lock().unwrap_or_else(|p| p.into_inner());
-    let (settings, installed) = store.writer().write(move |tx| {
-        authority.require_privileged(tx)?;
+    let (settings, installed, restamp) = store.writer().write(move |tx| {
+        if let Some((authority, _)) = &asked {
+            authority.require_privileged(tx)?;
+        }
         let names = patch.keys().cloned().collect::<Vec<_>>().join(" ");
-        let mut stated = stated(tx)?;
+        let before = stated(tx)?;
+        let was = load(tx)?;
+        let mut stated = before.clone();
         merge(&mut stated, patch);
-        let settings: Settings = serde_json::from_value(Value::Object(stated.clone()))
-            .map_err(|_| Error::InvalidInput("setting: unknown name or wrong type"))?;
+        let mut settings = read_stated(&stated)?;
         let joins = settings.check()?;
+        if let Some(asked) = &asked {
+            let times = (&was.storage, &settings.storage);
+            hold_back(tx, asked, &before, &mut stated, times, now)?;
+            settings = read_stated(&stated)?;
+        }
         if let Some(refused) = auto_join::record(tx, &joins.rules)?.first() {
             return Err(Error::InvalidInput(refused.reason.as_str()));
         }
@@ -311,18 +409,24 @@ pub fn change(
              ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_ms = excluded.updated_ms",
             params![Value::Object(stated).to_string(), now.0],
         )?;
-        audit(
-            tx,
-            Event::PolicyChanged,
-            authority.actor(),
-            None,
-            authority.host_local(),
-            Some(&format!("settings {names}")),
-        )?;
-        Ok((settings, installed))
+        if let Some((authority, _)) = &asked {
+            audit(
+                tx,
+                Event::PolicyChanged,
+                authority.actor(),
+                None,
+                authority.host_local(),
+                Some(&format!("settings {names}")),
+            )?;
+        }
+        let logs = was.storage.log_retention_secs != settings.storage.log_retention_secs;
+        Ok((settings, installed, asked.is_none() || logs))
     })?;
     *store.settings.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(settings);
     reapply(store, &installed)?;
+    if restamp {
+        retention::reapply_all(store, &installed.0)?;
+    }
     Ok(installed.0)
 }
 

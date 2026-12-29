@@ -1,6 +1,7 @@
 "use client";
 import { type ReactNode, useRef, useState } from "react";
-import type { StorageLimits, StoragePolicy } from "@/api/administration";
+import type { StorageLimits, StoragePolicy, WaitingRetention } from "@/api/administration";
+import type { Proof } from "@/components/form/last-step";
 import { FormRow } from "@/components/form/form-row";
 import { SaveBar } from "@/components/form/save-bar";
 import { useChange, why } from "@/components/form/use-change";
@@ -8,8 +9,12 @@ import { type Problems, useForm } from "@/components/form/use-form";
 import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { NativeSelect } from "@/components/ui/native-select";
 import { days } from "@/lib/amounts";
-import { bytes } from "@/lib/format";
+import { bytes, timeOfDay } from "@/lib/format";
+import { later } from "@/lib/later";
+import { useZone } from "@/lib/zone";
 import { type LimitTexts, limitTexts, type QuotaChoice, readLimits } from "./policy";
+
+const ShorterDialog = later(() => import("./shorter-dialog"));
 
 interface LimitsFormProps {
   path: string;
@@ -26,13 +31,20 @@ export function LimitsForm({ path, subject, policy, above, effective, repository
   const { busy, send } = useChange();
   const texts = limitTexts(policy);
   const [now, setNow] = useState<LimitTexts>(texts);
+  const [asking, setAsking] = useState(false);
+  const zone = useZone();
   const amountInput = useRef<HTMLInputElement>(null);
   const { form, problems, setProblems } = useForm(async (): Promise<Problems | void> => {
     const { body, problems } = readLimits(now, policy, above, repository);
     if (Object.keys(problems).length) return problems;
-    const result = await send("limits", path, { method: "PUT", body }, `The limits of ${subject} are saved.`);
+    if (kept.length) return setAsking(true);
+    const result = await save();
     if (!result.ok) return { form: why(result.error) };
   });
+  const save = (proof?: Proof) =>
+    send<{ waiting: WaitingRetention[] }>("limits", path, { method: "PUT", body: { ...body, proof } }, ({ waiting }) =>
+      proof && waiting[0] ? `The limits of ${subject} are saved. What is too old goes from ${timeOfDay(waiting[0].starts_ms, zone)} on. Until then it can be called off.` : `The limits of ${subject} are saved.`,
+    );
   const whose = repository ? "the organization's" : "the platform's";
   const changed = (Object.keys(texts) as (keyof LimitTexts)[]).some((key) => now[key] !== texts[key] && (key !== "quota" || now.choice === "own"));
   const set = (part: Partial<LimitTexts>) => setNow((was) => ({ ...was, ...part }));
@@ -40,10 +52,10 @@ export function LimitsForm({ path, subject, policy, above, effective, repository
   /** Read as it would be saved, so that the warning is about what will happen. */
   const { body } = readLimits(now, policy, above, repository);
   const kept = [
-    { what: "Logs", now: effective.log_retention_ms, next: body.log_retention_secs === null ? above.log_retention_ms : body.log_retention_secs * 1000, valid: !now.logs.trim() || body.log_retention_secs !== null },
-    { what: "Artifacts", now: effective.artifact_retention_ms, next: body.artifact_retention_secs === null ? above.artifact_retention_ms : body.artifact_retention_secs * 1000, valid: !now.artifacts.trim() || body.artifact_retention_secs !== null },
+    { kind: "logs" as const, secs: body.log_retention_secs, now: effective.log_retention_ms, next: body.log_retention_secs === null ? above.log_retention_ms : body.log_retention_secs * 1000, valid: !now.logs.trim() || body.log_retention_secs !== null },
+    { kind: "artifacts" as const, secs: body.artifact_retention_secs, now: effective.artifact_retention_ms, next: body.artifact_retention_secs === null ? above.artifact_retention_ms : body.artifact_retention_secs * 1000, valid: !now.artifacts.trim() || body.artifact_retention_secs !== null },
   ].filter(({ now, next, valid }) => valid && next < now);
-  const effect = kept.length ? `${kept.map(({ what, next }, i) => `${i ? what.toLowerCase() : what} older than ${days(next)}`).join(" and ")} are deleted for good within minutes.` : undefined;
+  const effect = kept.length ? `${kept.map(({ kind, next }, i) => `${i ? kind : kind === "logs" ? "Logs" : "Artifacts"} older than ${days(next)}`).join(" and ")} are deleted for good, ten minutes after you have confirmed it.` : undefined;
 
   const unit = (field: "logs" | "artifacts" | "soft" | "hard", label: string, hint: string, applies: ReactNode, shows: number | string, after: string) => (
     <FormRow label={label} hint={hint} applies={applies} error={problems[field]}>
@@ -58,6 +70,7 @@ export function LimitsForm({ path, subject, policy, above, effective, repository
   const inDays = (ms: number) => Math.round((ms / 86_400_000) * 1000) / 1000;
 
   return (
+    <>
     <form {...form} aria-label={`Storage limits of ${subject}`}>
       <FormRow
         label="Most it may store"
@@ -111,5 +124,19 @@ export function LimitsForm({ path, subject, policy, above, effective, repository
         }}
       />
     </form>
+    {asking ? (
+      <ShorterDialog
+        path={`${path}/shorter`}
+        subject={subject}
+        name={subject}
+        shortened={kept.map(({ kind, secs, next }) => ({ kind, secs, ms: next }))}
+        onConfirm={async (proof) => {
+          const result = await save(proof);
+          return result.ok ? null : result.error;
+        }}
+        onClose={() => setAsking(false)}
+      />
+    ) : null}
+    </>
   );
 }

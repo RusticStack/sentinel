@@ -1,4 +1,5 @@
 import { expect, test } from "./base.ts";
+import { confirmed } from "./final.ts";
 
 test.beforeEach(({ fake }) => fake("office", { admin: true, platform: true }));
 
@@ -9,9 +10,9 @@ test("an organization is suspended with a warning and reactivated", async ({ pag
   await expect(page.getByRole("row", { name: /research/ })).toContainText("no limit");
   await row.getByRole("button", { name: "More about northwind" }).click();
   await page.getByRole("menuitem", { name: "Suspend" }).click();
-  const dialog = page.getByRole("alertdialog", { name: "Suspend northwind?" });
+  const dialog = page.getByRole("dialog", { name: "Suspend northwind?" });
   await expect(dialog).toContainText("Its tokens and open invitations are revoked for good");
-  await dialog.getByRole("button", { name: "Suspend" }).click();
+  await confirmed(page, "northwind", "Suspend");
   await expect(page.getByText("northwind is suspended: 2 jobs stopped, 3 tokens revoked.")).toBeVisible();
   await expect(page.getByRole("rowheader", { name: /^Suspended/ })).toBeVisible();
   await row.getByRole("button", { name: "More about northwind" }).click();
@@ -25,9 +26,9 @@ test("what a change did is said once the page shows it, so that nothing moves un
   await row.getByRole("button", { name: "More about northwind" }).click();
   await page.getByRole("menuitem", { name: "Suspend" }).click();
   await fake("slow", { match: "/admin/tenants?", ms: 1500 });
-  await page.getByRole("alertdialog").getByRole("button", { name: "Suspend" }).click();
+  await confirmed(page, "northwind", "Suspend");
   // The list stays while it is read again, however long that takes.
-  await expect(page.getByRole("alertdialog")).toBeHidden();
+  await expect(page.getByRole("dialog")).toBeHidden();
   await page.waitForTimeout(600);
   await expect(row).toBeVisible();
   await page.getByText("northwind is suspended").waitFor();
@@ -215,20 +216,26 @@ test("only what was changed of the limits is sent, after saying what goes", asyn
   await page.goto("/platform/storage");
   const form = page.getByRole("form", { name: "Limits for everybody" });
   await form.getByLabel("Keep logs for").fill("3");
-  await expect(form.getByText("Logs older than 3 days are deleted for good within minutes")).toBeVisible();
+  await expect(form.getByText("Logs older than 3 days are deleted for good, ten minutes after you have confirmed it")).toBeVisible();
   await form.getByLabel("Refuse artifacts at").fill("70");
   await form.getByRole("button", { name: "Save limits" }).click();
   await expect(form.getByLabel("Warn at")).toHaveAccessibleDescription(/Warn before new artifacts are refused/);
   await form.getByLabel("Refuse artifacts at").fill("");
   await form.getByLabel("Each personal space", { exact: true }).selectOption({ label: "No limit" });
   await form.getByRole("button", { name: "Save limits" }).click();
-  await expect(page.getByText("Saved. It holds from now on.")).toBeVisible();
-  expect((await fake("changes")).at(-1).body).toEqual({ storage: { personal_quota_bytes: 0, log_retention_secs: 259_200 } });
+  const dialog = page.getByRole("dialog", { name: "Keep less for everybody?" });
+  await expect(dialog.getByRole("list", { name: "By organization" })).toBeVisible();
+  expect(await fake("changes")).toEqual([]);
+  await confirmed(page, "platform", "Keep less");
+  await expect(page.getByText(/^Saved\. What is too old goes from \d\d:\d\d on/)).toBeVisible();
+  expect((await fake("changes")).at(-1).body).toEqual({ storage: { personal_quota_bytes: 0, log_retention_secs: 259_200 }, proof: { confirm: "platform", password: "correct horse" } });
   await expect(form.getByRole("button", { name: "Save limits" })).toBeDisabled();
-  await form.getByLabel("Keep logs for").fill("");
-  await form.getByRole("button", { name: "Save limits" }).click();
-  await expect(form.getByRole("button", { name: "Save limits" })).toBeDisabled();
-  expect((await fake("changes")).at(-1).body).toEqual({ storage: { log_retention_secs: null } });
+  await expect(form.getByLabel("Keep logs for")).toHaveValue("");
+  const waiting = page.getByRole("list", { name: "Shorter times of everybody" });
+  await expect(waiting).toContainText(/Logs will be kept 3 days\. What is older is deleted at \d\d:\d\d\./);
+  await waiting.getByRole("button", { name: "Call off" }).click();
+  await expect(page.getByText("Called off. The logs are kept as long as before.")).toBeVisible();
+  await expect(waiting).toHaveCount(0);
 });
 
 test("Git servers and runner labels are added and removed one by one", async ({ page, fake }) => {

@@ -1,5 +1,6 @@
 /** Pictures of the pages about waiting work, machines, history, organizations and the platform. */
 import type { Page } from "@playwright/test";
+import { confirmed } from "./browser/final.ts";
 import { FAILED_ATTEMPT, attemptId } from "./fake/data.ts";
 import { BOT, DRAINING_WORKER, HIDDEN_WORKER, REMOTE_WORKER } from "./fake/office.ts";
 
@@ -20,6 +21,12 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
     await press("Create command")(page);
   };
   const whole = true;
+  const shorter = async (page: Page) => {
+    await page.getByLabel("Keep logs", { exact: true }).fill("7");
+    await page.getByLabel("Keep artifacts at most", { exact: true }).fill("14");
+    await press("Save limits")(page);
+    await page.getByText(/in \d+ runs/).first().waitFor();
+  };
   const org = (section: string, before = admin, then?: Shot["then"]): Shot => ({ path: `/organizations/acme${section}`, whole, before, then });
   return {
     queue: { path: "/queue", whole },
@@ -87,6 +94,43 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
     "org-secrets": org("/secrets"),
     "org-secrets-repository": org("/secrets?repo=app"),
     "org-secrets-allow": { path: "/organizations/acme/secrets", before: admin, then: press("More about NPM_TOKEN") },
+    "org-secrets-delete-last": {
+      path: "/organizations/acme/secrets",
+      before: admin,
+      then: async (page) => {
+        await press("More about NPM_TOKEN")(page);
+        await page.getByRole("menuitem", { name: "Delete" }).click();
+        await press("Continue")(page);
+        await page.getByLabel("Your password").waitFor();
+      },
+    },
+    "org-storage-shorter": { path: "/organizations/acme/storage?edit=app", before: admin, then: shorter },
+    "org-storage-shorter-last": {
+      path: "/organizations/acme/storage?edit=app",
+      before: admin,
+      then: async (page) => {
+        await shorter(page);
+        await press("Continue")(page);
+        await page.getByLabel("Your password").waitFor();
+      },
+    },
+    "org-storage-waiting": {
+      path: "/organizations/acme/storage?edit=app",
+      before: admin,
+      then: async (page) => {
+        await shorter(page);
+        await confirmed(page, "app", "Keep less");
+        await page.getByRole("button", { name: "Call off" }).waitFor();
+      },
+    },
+    "platform-suspend": {
+      path: "/platform",
+      before: platform,
+      then: async (page) => {
+        await press("More about northwind")(page);
+        await page.getByRole("menuitem", { name: "Suspend" }).click();
+      },
+    },
     "org-secrets-approval": {
       path: "/organizations/acme/secrets?repo=app",
       before: admin,

@@ -34,6 +34,7 @@ import type {
   StorageClasses,
   StorageLimits,
   StoragePolicy,
+  WaitingRetention,
   WorkerSetup,
 } from "../../src/api/administration.ts";
 import { workflowRoute, workflows } from "./workflows.ts";
@@ -41,7 +42,7 @@ import { createFrom, installationRoute, type Reply, sourceRoute, type Sources, s
 import type { Workflows } from "../../src/api/sources.ts";
 import type { Grant } from "../../src/api/types.ts";
 import type { Comparison, Durations, FlakyTests, JobDurations, QueuedJob, RepositoryMatch, RepositorySync, Sample, Sync, Worker, WorkerJob } from "../../src/api/work.ts";
-import { CODE, PASSWORD } from "./account.ts";
+import { unproven } from "./account.ts";
 import { attemptId, FAILED, FAILED_ATTEMPT, jobId, LIVE, PASSED, runId, type World } from "./data.ts";
 import { comparisonOf, durationsOf } from "./history.ts";
 import { hostOf, ownPart, wholeWorker } from "./reads.ts";
@@ -93,6 +94,8 @@ export interface Office {
   policy: AdmissionPolicy;
   /** Its Git servers are those of `sources`. */
   deployment: PlatformSettings;
+  /** Shorter times of the platform that do not hold yet. */
+  waiting: WaitingRetention[];
   platformStorage: PlatformStorage;
   backups: Backups;
   audit: PlatformAudit["events"];
@@ -294,6 +297,7 @@ export function office(now = Date.now()): Office {
         { id: id("cln", 1), kind: "logs", repo: null, before_ms: now - 41 * DAY, by: { name: "Dana Okafor", platform: false }, created_ms: now - 11 * DAY, starts_ms: now - 11 * DAY + 600_000, state: "done", items: 1840, bytes: 5.1 * GIB, ended_ms: now - 11 * DAY + 660_000 },
         { id: id("cln", 2), kind: "artifacts", repo: "app", before_ms: now - 70 * DAY, by: { name: null, platform: true }, created_ms: now - 40 * DAY, starts_ms: now - 40 * DAY + 600_000, state: "called_off", items: 0, bytes: 0, ended_ms: now - 40 * DAY + 120_000 },
       ],
+      waiting: [],
       usage: { object_bytes: 61.4 * GIB, log_bytes: 9.2 * GIB },
       classes,
       policy: NOTHING_SET,
@@ -307,9 +311,9 @@ export function office(now = Date.now()): Office {
       expiring: { window_ms: 7 * DAY, artifact_bytes: 4.2 * GIB, artifacts: 18, log_bytes: 0.8 * GIB, logs: 211, soonest: [{ id: "artf_2", name: "browser-traces", class: "report", repo: "storefront-web", bytes: 1.1 * GIB, expires_ms: now + 3 * DAY, pinned: false }] },
       notice: null,
       repos: [
-        { id: "repo_app", name: "app", usage: { artifact_bytes: 40 * GIB, log_bytes: 7 * GIB, shared_cache_bytes: 6.2 * GIB }, policy: { ...NOTHING_SET, quota_bytes: 50 * GIB }, effective: limits({ repo_quota_bytes: 50 * GIB }) },
-        { id: "repo_web", name: "storefront-web", usage: { artifact_bytes: 21 * GIB, log_bytes: 2 * GIB, shared_cache_bytes: 1.9 * GIB }, policy: NOTHING_SET, effective: limits() },
-        { id: "repo_infra", name: "infrastructure", usage: { artifact_bytes: 0, log_bytes: 0.2 * GIB, shared_cache_bytes: 0 }, policy: NOTHING_SET, effective: limits() },
+        { id: "repo_app", name: "app", usage: { artifact_bytes: 40 * GIB, log_bytes: 7 * GIB, shared_cache_bytes: 6.2 * GIB }, policy: { ...NOTHING_SET, quota_bytes: 50 * GIB }, effective: limits({ repo_quota_bytes: 50 * GIB }), waiting: [] },
+        { id: "repo_web", name: "storefront-web", usage: { artifact_bytes: 21 * GIB, log_bytes: 2 * GIB, shared_cache_bytes: 1.9 * GIB }, policy: NOTHING_SET, effective: limits(), waiting: [] },
+        { id: "repo_infra", name: "infrastructure", usage: { artifact_bytes: 0, log_bytes: 0.2 * GIB, shared_cache_bytes: 0 }, policy: NOTHING_SET, effective: limits(), waiting: [] },
       ],
     },
     runner: { enabled: false, classes: ["sentinel-4vcpu-ubuntu-2404", "sentinel-8vcpu-ubuntu-2404-arm"], missing: [] },
@@ -341,6 +345,7 @@ export function office(now = Date.now()): Office {
       { user: id("usr", 52), display_name: "Somebody Unknown", email: "ceo@example.test", email_verified: false, applied_ms: now - 3 * HOUR },
     ],
     policy: { registration: "invite_only", installation_binding: "super_admin_only" },
+    waiting: [],
     deployment: {
       ...DEFAULTS,
       auto_join: ["example.test=acme", "partner.example"],
@@ -456,7 +461,12 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
 
   const change = method !== "GET";
   if (change) it.changes.push({ method, path, body, headers: { "if-match": headers["if-match"], "idempotency-key": headers["idempotency-key"] } });
-  const needsProof = change && ((PRIVILEGED.some((each) => each.test(path)) && !(b === "github" && method === "PUT") && !(d === "source" && !e && method === "DELETE")) || (b === "repos" && !c && Boolean(body?.source)) || body?.role === "admin" || (area === "tenants" && state.me.super_admin && roleIn(a) !== "admin" && ["members", "invitations", "membership-source"].includes(b)));
+  /** The refusal of a proof beside something final, or null. */
+  const wrong = (name: string) => {
+    const it = unproven(state.account.security, body?.proof, name);
+    return it && (refuse(it.status, it.code, it.message, it.details), true);
+  };
+  const needsProof = change && !body?.proof && !(b && ["suspend", "uninstall"].includes(c)) && ((PRIVILEGED.some((each) => each.test(path)) && !(b === "github" && method === "PUT") && !(d === "source" && !e && method === "DELETE")) || (b === "repos" && !c && Boolean(body?.source)) || body?.role === "admin" || (area === "tenants" && state.me.super_admin && roleIn(a) !== "admin" && ["members", "invitations", "membership-source"].includes(b)));
 
   if (area === "queue" || (area === "workers" && !a)) {
     const slug = query.get("tenant")!;
@@ -600,16 +610,19 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     }
     if (!repos.some(({ name }) => name === c)) return missing();
     if (d === "workflows") return admin ? answer(workflowRoute({ ...it.workflows, runner_mode: it.runner.enabled }, c, e, body)) : denied();
+    if (d === "source" && !e && method === "DELETE" && admin) {
+      const refused = wrong(c);
+      if (refused) return refused;
+    }
     const reply = sourceRoute(it.sources, c, method, d, e, body, admin);
     if (reply) return answer(reply);
     if (d === "grants" && method === "GET") return admin ? ok({ grants: grantsOf(it.members[a]!, it.given[c] ?? []), next: null } satisfies RepositoryGrants) : missing();
     if (d === "grants") return admin ? give(c, e!) : missing();
     if (d === "storage") {
       const repo = it.storage.repos.find(({ name }) => name === c)!;
+      if (e === "shorter") return shorter(repo.waiting, c);
       if (body.quota_bytes === 0) return invalid("invalid quota");
-      repo.policy = policyOf(body);
-      repo.effective = { ...repo.effective, repo_quota_bytes: body.quota_bytes ?? 0 };
-      return ok({ policy: repo.policy, effective: repo.effective });
+      return limited(repo, it.storage.effective, c, { repo_quota_bytes: body.quota_bytes ?? 0 });
     }
     if (d === "durations") return ok(durationsOf(state, `${a}/${c}`, Number(query.get("runs") ?? 100), query.get("job")));
     if (d === "compare") {
@@ -686,15 +699,56 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     const expected = Number(headers["if-match"]);
     if (!headers["idempotency-key"]) return invalid("Idempotency-Key is required");
     if (expected !== (known?.active ? known.version : 0)) return refuse(409, "conflict", "not allowed from the current state"), true;
-    if (method === "DELETE") known!.active = false;
-    else if (known) Object.assign(known, { repositories: repo ? null : known.active ? known.repositories : "chosen", approval: known.active ? known.approval : "none", active: true, version: known.version + 1, updated_ms: now, updated_by: "Dana Okafor" });
+    if (method === "DELETE") {
+      const refused = wrong(c);
+      if (refused) return refused;
+      known!.active = false;
+    } else if (known) Object.assign(known, { repositories: repo ? null : known.active ? known.repositories : "chosen", approval: known.active ? known.approval : "none", active: true, version: known.version + 1, updated_ms: now, updated_by: "Dana Okafor" });
     else list.push({ id: id("sec", 20 + list.length), tenant: "ten_1", repo: repo || null, name: c, version: 1, active: true, repositories: repo ? null : "chosen", approval: "none", created_ms: now, updated_ms: now, updated_by: "Dana Okafor", last_used_ms: null });
     return ok({ tenant: "ten_1", secret: list.find(({ name }) => name === c) });
   }
 
+  /** What is older than so many days, of one repository or of all. */
+  function goes(days: number, repo: string | null): CleanupPreview {
+    const kind = query.get("kind") as "logs" | "artifacts";
+    const share = 20 / (days + 20);
+    const repos = it.storage.repos
+      .filter(({ name }) => !repo || name === repo)
+      .map(({ name, usage }) => ({ name, items: Math.round(410 * share), bytes: Math.round((kind === "logs" ? usage.log_bytes : usage.artifact_bytes) * share) }))
+      .filter((each) => each.bytes && days < 1000);
+    const items = repos.reduce((sum, each) => sum + each.items, 0);
+    return { kind, before_ms: now - days * DAY, items, bytes: repos.reduce((sum, each) => sum + each.bytes, 0), runs: Math.ceil(items / 3), pinned: kind === "artifacts" ? 1 : 0, oldest_ms: items ? now - 90 * DAY : null, newest_ms: items ? now - days * DAY : null, repos, more_repos: 0 };
+  }
+
+  /** `…/storage/shorter`: what a shorter time deletes, and calling one off. */
+  function shorter(waiting: WaitingRetention[], repo: string | null = null): boolean {
+    if (method === "GET") return ok(goes(Number(query.get("retention_secs") ?? 90 * 86_400) / 86_400, repo));
+    const at = waiting.findIndex(({ kind }) => kind === query.get("kind"));
+    if (at < 0) return missing();
+    waiting.splice(at, 1);
+    return ok({ called_off: true });
+  }
+
+  /** New limits: a shorter time wants the proof, and waits. */
+  function limited(of: { policy: StoragePolicy; effective: StorageLimits; waiting: WaitingRetention[] }, above: StorageLimits, name: string, quota: Partial<StorageLimits>): boolean {
+    const policy = policyOf(body);
+    const waits: WaitingRetention[] = [];
+    for (const [key, kind] of [["log_retention_ms", "logs"], ["artifact_retention_ms", "artifacts"]] as const) {
+      if ((policy[key] ?? above[key]) >= of.effective[key]) continue;
+      waits.push({ kind, retention_ms: policy[key], starts_ms: now + 600_000 });
+      policy[key] = of.policy[key];
+    }
+    if (waits.length && !body.proof) return invalid("a shorter time deletes what is older, so it needs the proof");
+    const refused = body.proof && wrong(name);
+    if (refused) return refused;
+    of.policy = policy;
+    of.waiting = [...of.waiting.filter(({ kind }) => !waits.some((each) => each.kind === kind)), ...waits];
+    of.effective = { ...of.effective, ...quota, log_retention_ms: policy.log_retention_ms ?? above.log_retention_ms, artifact_retention_ms: policy.artifact_retention_ms ?? above.artifact_retention_ms };
+    return ok({ policy: of.policy, effective: of.effective, waiting: of.waiting });
+  }
+
   function cleanups(which: string, forPlatform: boolean): boolean {
     const { storage } = it;
-    const { password, mfa } = state.account.security;
     if (method === "DELETE") {
       const open = storage.cleanups.find((each) => each.id === which);
       if (!open) return missing();
@@ -703,19 +757,10 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     }
     if (method === "GET") {
       const days = Number(query.get("older_than_days"));
-      const kind = query.get("kind") as "logs" | "artifacts";
-      const share = 20 / (days + 20);
-      const repos = storage.repos
-        .filter(({ name }) => !query.get("repo") || name === query.get("repo"))
-        .map(({ name, usage }) => ({ name, items: Math.round(410 * share), bytes: Math.round((kind === "logs" ? usage.log_bytes : usage.artifact_bytes) * share) }))
-        .filter((each) => each.bytes && days < 1000);
-      const items = repos.reduce((sum, each) => sum + each.items, 0);
-      return ok({ kind, before_ms: now - days * DAY, items, bytes: repos.reduce((sum, each) => sum + each.bytes, 0), runs: Math.ceil(items / 3), pinned: kind === "artifacts" ? 1 : 0, oldest_ms: items ? now - 90 * DAY : null, newest_ms: items ? now - days * DAY : null, repos, more_repos: 0 } satisfies CleanupPreview);
+      return ok(goes(days, query.get("repo")));
     }
-    if (body.confirm !== (body.repo ?? a) && body.confirm !== (body.repo ?? b)) return invalid("confirm must be the name of what is cleaned up");
-    if (!password && !mfa.enrolled) return refuse(403, "forbidden", "step-up required", { step_up: true }), true;
-    if (password && body.password !== PASSWORD) return refuse(403, "forbidden", "that password was not accepted", { reason: "wrong_password" }), true;
-    if (mfa.enrolled && body.code !== CODE) return refuse(403, "forbidden", "that code was not accepted", { reason: "wrong_code" }), true;
+    const refused = wrong(body.repo ?? (forPlatform ? b : a));
+    if (refused) return refused;
     const made = { id: id("cln", 10 + storage.cleanups.length), kind: body.kind, repo: body.repo ?? null, before_ms: body.before_ms, by: { name: state.me.display_name, platform: forPlatform }, created_ms: now, starts_ms: now + 600_000, state: "open" as const, items: 0, bytes: 0, ended_ms: null };
     storage.cleanups.unshift(made);
     return ok({ id: made.id, starts_ms: made.starts_ms });
@@ -735,10 +780,11 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       const tenant = it.tenants.find(({ slug }) => slug === b);
       if (!tenant) return missing();
       if (c === "storage" && d === "cleanups") return cleanups(e, true);
-      if (c === "storage") {
-        it.storage.policy = policyOf(body);
-        it.storage.effective = { ...it.storage.effective, tenant_quota_bytes: body.quota_bytes ?? 100 * GIB };
-        return ok({ policy: it.storage.policy, effective: it.storage.effective });
+      if (c === "storage" && d === "shorter") return shorter(it.storage.waiting);
+      if (c === "storage") return limited(it.storage, limits(), b, { tenant_quota_bytes: body.quota_bytes ?? 100 * GIB });
+      if (c === "suspend") {
+        const refused = wrong(b);
+        if (refused) return refused;
       }
       tenant.active = c === "reactivate";
       return ok(c === "suspend" ? { active: false, tokens_revoked: 3, invitations_revoked: 1, jobs_canceled: 1, jobs_cancel_requested: 1 } : { active: true });
@@ -749,9 +795,19 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       return ok({ user: b, approved: c === "approve" });
     }
     if (a === "settings") {
-      const shown = (): Settings => ({ settings: { ...it.deployment, source_destinations: it.sources.destinations }, defaults: DEFAULTS, sized: { tenant_quota_bytes: 50 * GIB, personal_quota_bytes: 10 * GIB } });
+      const shown = (): Settings => ({ waiting: it.waiting, settings: { ...it.deployment, source_destinations: it.sources.destinations }, defaults: DEFAULTS, sized: { tenant_quota_bytes: 50 * GIB, personal_quota_bytes: 10 * GIB } });
       if (!change) return ok(shown());
-      const next = merged(shown().settings, body, DEFAULTS) as PlatformSettings;
+      const { proof, ...patch } = body;
+      const next = merged(shown().settings, patch, DEFAULTS) as PlatformSettings;
+      const waits = (["log_retention_secs", "artifact_retention_secs"] as const).filter((key) => next.storage[key] < it.deployment.storage[key]);
+      if (waits.length && !proof) return invalid("a shorter time deletes what is older, so it needs the proof");
+      const refused = proof && wrong("platform");
+      if (refused) return refused;
+      for (const key of waits) {
+        const kind = key === "log_retention_secs" ? "logs" : "artifacts";
+        it.waiting = [...it.waiting.filter((one) => one.kind !== kind), { kind, retention_ms: patch.storage[key] === null ? null : next.storage[key] * 1000, starts_ms: now + 600_000 }];
+        next.storage[key] = it.deployment.storage[key];
+      }
       const { storage } = next;
       if (storage.soft_percent > storage.hard_percent) return invalid("invalid storage.soft_percent: it must not be above hard_percent");
       if (next.auto_join.some((entry) => entry.endsWith("=dana"))) return invalid("a personal space takes no members");
@@ -761,6 +817,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       return ok(shown());
     }
     if (a === "policy") return change ? ok((it.policy = body)) : ok(it.policy);
+    if (a === "storage" && b === "shorter") return shorter(it.waiting);
     if (a === "storage" && b === "usage") {
       const of = query.get("tenant");
       if (of) return ok({ repos: it.storage.repos.map(({ id, name, usage }) => ({ id, name, logs: usage.log_bytes, artifacts: usage.artifact_bytes, shared_cache: usage.shared_cache_bytes })), cleanups: it.storage.cleanups } satisfies StorageOfRepositories);
@@ -814,6 +871,8 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       const host = it.hosts.find((each) => each.id === b);
       if (!host) return missing();
       if (c === "uninstall") {
+        const refused = wrong(host.name);
+        if (refused) return refused;
         host.uninstall_requested_ms = now;
         return ok({ worker: b, uninstall: "requested" }, 202);
       }

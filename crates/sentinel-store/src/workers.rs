@@ -861,6 +861,15 @@ impl HostView {
 }
 
 /// The policy, report and effective size of one live worker (platform administration only).
+/// The name of a worker that has not been removed.
+pub fn name_of(conn: &Connection, authority: Authority, worker: WorkerId) -> Result<String> {
+    authority.require_platform(conn)?;
+    conn.prepare_cached("SELECT name FROM workers WHERE id = ?1 AND revoked_ms IS NULL")?
+        .query_row([worker.as_bytes()], |r| r.get(0))
+        .optional()?
+        .ok_or(Error::NotFound)
+}
+
 pub fn host_view(conn: &Connection, authority: Authority, worker: WorkerId) -> Result<HostView> {
     authority.require_platform(conn)?;
     let reserved = crate::dispatch::reserved_on_host(conn, worker)?;

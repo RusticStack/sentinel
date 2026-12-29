@@ -82,6 +82,18 @@ for (const [address, opener, entry] of [
   });
 }
 
+test("so does the last step before something final", async ({ page, fake }) => {
+  await fake("office", { admin: true, platform: true, proven: false });
+  await page.setViewportSize({ width: 360, height: 740 });
+  await page.goto("/organizations/acme/secrets");
+  await page.getByRole("button", { name: "More about NPM_TOKEN" }).click();
+  await page.getByRole("menuitem", { name: "Delete" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Continue" }).click();
+  await expect(page.getByLabel("Your password")).toBeVisible();
+  await page.waitForTimeout(300);
+  expect(await judge(page, "the last step", DIALOG)).toEqual([]);
+});
+
 test("nothing on them moves while they load", async ({ page, fake }) => {
   await fake("office", { admin: true, platform: true });
   for (const address of ["/queue", "/workers", "/history?repo=acme/app", "/organizations/acme/storage", "/platform"]) {

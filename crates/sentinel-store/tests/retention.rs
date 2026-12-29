@@ -16,7 +16,8 @@ use sentinel_store::{
     logs::LogStore,
     objects::{Expect, Objects},
     retention::{self, Deployment, Policy, State},
-    runs,
+    runs, settings,
+    shorter::{self, DELAY_MS, Level, Shorten},
     tenancy::{self, PoolKind},
     workers::{self, Presentation},
 };
@@ -1916,4 +1917,150 @@ fn ask(
         platform: true,
     };
     cleanup::request(tx, &Authority::HostLocal, asker, &scope, now)
+}
+
+fn logs_for(ms: i64) -> Policy {
+    Policy {
+        log_retention_ms: Some(ms),
+        ..Policy::default()
+    }
+}
+
+impl Fixture {
+    fn shorten(
+        &self,
+        d: Deployment,
+        repo: Option<RepoId>,
+        policy: Policy,
+        how: Shorten,
+    ) -> Result<(), Error> {
+        let tenant = self.tenant;
+        let rest = self.store.writer().write(move |tx| {
+            retention::set_with(
+                tx,
+                &Authority::HostLocal,
+                &d,
+                (tenant, repo),
+                policy,
+                how,
+                NOW,
+            )
+        })?;
+        retention::finish_reapply(&self.store, &d, tenant, repo, rest)
+    }
+
+    fn waiting(&self, level: Level) -> Vec<Option<i64>> {
+        let waiting = self.store.read(|c| shorter::waiting(c, level)).unwrap();
+        waiting.into_iter().map(|one| one.retention_ms).collect()
+    }
+
+    fn call_off(&self, level: Level, now: UnixMillis) -> Result<(), Error> {
+        self.store
+            .writer()
+            .write(move |tx| shorter::call_off(tx, &Authority::HostLocal, level, None, now))
+    }
+}
+
+#[test]
+fn a_shorter_time_waits_and_can_be_called_off_until_it_reaches_what_is_stored() {
+    let f = fixture();
+    let d = Deployment::default();
+    let (_, _, attempt) = f.released_attempt(NOW);
+    assert_eq!(f.stamp(d, 10), 1);
+    let start = UnixMillis(NOW.0 + DELAY_MS);
+    let early = UnixMillis(start.0 - 1);
+    let expires = |ms: i64| Some(NOW.0 + ms);
+
+    for (repo, ms) in [(Some(f.repo), 3 * DAY), (None, 2 * DAY)] {
+        let level = Level::of(f.tenant, repo);
+        let was = f.expires(attempt);
+        assert_matches!(
+            f.shorten(d, repo, logs_for(ms), Shorten::Refused),
+            Err(Error::InvalidInput(_))
+        );
+        assert_eq!(f.waiting(level), []);
+
+        let old = UnixMillis(NOW.0 + ms + 1);
+        let goes = f
+            .store
+            .read(|c| shorter::preview(c, &d, level, cleanup::Kind::Logs, Some(ms), old))
+            .unwrap();
+        assert_eq!(goes.1.items, 1, "the run has not ended, its log has");
+
+        f.shorten(d, repo, logs_for(ms), Shorten::Later).unwrap();
+        assert_eq!(f.waiting(level), [Some(ms)]);
+        assert_eq!(shorter::put_in_force(&f.store, &d, early).unwrap(), None);
+        assert_eq!(
+            f.expires(attempt),
+            was,
+            "nothing is stamped before its time"
+        );
+        f.call_off(level, early).unwrap();
+        assert_matches!(f.call_off(level, early), Err(Error::NotFound));
+        shorter::put_in_force(&f.store, &d, start).unwrap();
+        assert_eq!(f.expires(attempt), was, "it was called off");
+
+        f.shorten(d, repo, logs_for(ms), Shorten::Later).unwrap();
+        let quota = Policy {
+            quota_bytes: Some(1 << 30),
+            ..Policy::default()
+        };
+        f.shorten(d, repo, quota, Shorten::Refused).unwrap();
+        assert_eq!(
+            f.waiting(level),
+            [Some(ms)],
+            "another limit leaves it alone"
+        );
+        assert_matches!(f.call_off(level, start), Err(Error::Conflict));
+        shorter::put_in_force(&f.store, &d, start).unwrap();
+        assert_eq!(f.waiting(level), []);
+        assert_eq!(f.expires(attempt), expires(ms));
+        shorter::put_in_force(&f.store, &d, start).unwrap();
+        let policy = f.store.read(|c| retention::policy(c, f.tenant, repo));
+        let policy = policy.unwrap();
+        assert_eq!(
+            (policy.log_retention_ms, policy.quota_bytes),
+            (Some(ms), Some(1 << 30))
+        );
+    }
+
+    f.shorten(d, None, logs_for(DAY), Shorten::Later).unwrap();
+    f.shorten(d, None, logs_for(4 * DAY), Shorten::Refused)
+        .unwrap();
+    assert_eq!(
+        f.waiting(Level::Tenant(f.tenant)),
+        [],
+        "a longer time takes its place"
+    );
+    assert_eq!(
+        f.expires(attempt),
+        expires(3 * DAY),
+        "the repository's own holds"
+    );
+}
+
+#[test]
+fn a_changed_time_of_the_platform_reaches_the_logs_that_are_stored() {
+    let f = fixture();
+    let d = settings::start(&f.store).unwrap();
+    let (_, _, attempt) = f.released_attempt(NOW);
+    assert_eq!(f.stamp(d, 10), 1);
+    let days =
+        |days: i64| serde_json::json!({ "storage": { "log_retention_secs": days * 86_400 } });
+    let change = |to: i64, how: Shorten| {
+        settings::change_with(&f.store, Authority::HostLocal, days(to), how, NOW)
+    };
+
+    change(20, Shorten::Refused).unwrap();
+    assert_eq!(f.expires(attempt), Some(NOW.0 + 20 * DAY));
+    assert_matches!(change(2, Shorten::Refused), Err(Error::InvalidInput(_)));
+    let d = change(2, Shorten::Later).unwrap();
+    assert_eq!(d.log_retention_ms, 20 * DAY);
+    assert_eq!(f.waiting(Level::Platform), [Some(2 * DAY)]);
+    let now = UnixMillis(NOW.0 + DELAY_MS);
+    let limits = shorter::put_in_force(&f.store, &d, now).unwrap().unwrap();
+    assert_eq!(limits.log_retention_ms, 2 * DAY);
+    assert_eq!(f.store.settings().storage.log_retention_secs, 2 * 86_400);
+    assert_eq!(f.expires(attempt), Some(NOW.0 + 2 * DAY));
+    assert_eq!(f.waiting(Level::Platform), []);
 }

@@ -11,7 +11,6 @@ sentinel secret set DEPLOY_TOKEN --tenant acme --repo app
 sentinel secret set SIGNING_KEY --tenant acme --repo app --file ./key.pem
 sentinel secret import --tenant acme --repo app --env-file ./ci.env --preview
 sentinel secret list --tenant acme --repo app
-sentinel secret delete DEPLOY_TOKEN --tenant acme --repo app --if-version 3
 ```
 
 | | |
@@ -23,6 +22,18 @@ sentinel secret delete DEPLOY_TOKEN --tenant acme --repo app --if-version 3
 An env file is read literally: `A="x"` stores the quotes, and nothing is expanded.
 
 Writing needs the `secrets` access to the repository, which is granted apart from everything else ([accounts](accounts.md#roles)). Secrets of the whole organization need an administrator.
+
+## Change or delete one
+
+A script replaces a value by storing a new version. The old one is never readable, and a job that starts from then on gets the new one:
+
+```sh
+sentinel secret rotate DEPLOY_TOKEN --tenant acme --repo app --if-version 3 --stdin < new-value
+```
+
+`--if-version` names the version it replaces, from `secret describe`; if somebody else was faster, nothing changes. Give the new value to the service first and withdraw the old one there last, once the jobs that began with it have ended.
+
+Deleting is for people: on the Secrets page, after the name is typed in and the password given. It destroys every version. No token can do it, so there is no command for it.
 
 ## Give it to a job
 

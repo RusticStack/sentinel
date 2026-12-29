@@ -15,6 +15,16 @@ export const SIGN_IN_CODE = "5e".repeat(16);
 /** The deployment's public address, which the controller puts in front of its own. */
 const PUBLIC = "https://ci.example.test";
 export const GITHUB_STATE = "s".repeat(43);
+/** What the controller says to the `proof` beside something final, or null when it is right. */
+export function unproven(security: Security, proof: any, name: string): { status: number; code: string; message: string; details?: Record<string, unknown> } | null {
+  if (!proof) return { status: 400, code: "invalid_request", message: "proof: this cannot be taken back, so it needs the name and the password or a code", details: { field: "proof" } };
+  if (proof.confirm !== name) return { status: 400, code: "invalid_request", message: "confirm must be the name of what this is about", details: { field: "confirm" } };
+  if (!security.password && !security.mfa.enrolled) return { status: 403, code: "forbidden", message: "step-up required", details: { step_up: true } };
+  if (security.password && proof.password !== PASSWORD) return { status: 403, code: "forbidden", message: "that password was not accepted", details: { reason: "wrong_password" } };
+  if (security.mfa.enrolled && proof.code !== CODE) return { status: 403, code: "forbidden", message: "that code was not accepted", details: { reason: "wrong_code" } };
+  return null;
+}
+
 const KEY = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
 const CODES = Array.from({ length: 10 }, (_, i) => `K7WM${i}-9QXT${i}`);
 
@@ -249,8 +259,9 @@ export function accountRoute(state: World, key: string, input: any): Answer | nu
     case "GET /api/v1/github/app":
       return me.super_admin ? answer(200, account.app) : refuse(403, "forbidden", "not permitted");
     case "DELETE /api/v1/github/app": {
-      if (cold()) return cold();
       const { app } = account.app;
+      const wrong = unproven(account.security, input?.proof, app?.name ?? "");
+      if (wrong) return refuse(wrong.status, wrong.code, wrong.message, wrong.details);
       account.app = NO_APP;
       return answer(200, { removed: app !== null, html_url: app?.html_url ?? null });
     }
@@ -311,7 +322,7 @@ export function accountRoute(state: World, key: string, input: any): Answer | nu
     if (!role && !me.super_admin) return refuse(404, "not_found", "not found");
     if (verb === "GET") return answer(200, appOf(state, slug));
     if (role !== "admin" && !me.super_admin) return refuse(403, "forbidden", "not permitted");
-    if (cold()) return cold();
+    if (rest && cold()) return cold();
     if (rest === "/sign-in-address") {
       const own = account.own[slug];
       if (!own) return refuse(404, "not_found", "not found");
@@ -320,6 +331,8 @@ export function accountRoute(state: World, key: string, input: any): Answer | nu
     }
     if (rest) return manifest(slug, input);
     const { app } = account.own[slug] ?? NO_APP;
+    const wrong = unproven(account.security, input?.proof, app?.name ?? "");
+    if (wrong) return refuse(wrong.status, wrong.code, wrong.message, wrong.details);
     delete account.own[slug];
     return answer(200, { removed: app !== null, html_url: app?.html_url ?? null });
   }

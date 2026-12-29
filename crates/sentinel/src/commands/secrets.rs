@@ -89,19 +89,6 @@ pub fn run(client: &Client, output: Output, command: SecretCommand) -> Result<()
         ),
         SecretCommand::List { scope } => list(client, output, &scope),
         SecretCommand::Describe { name, scope } => describe(client, output, &scope, &name),
-        SecretCommand::Delete {
-            name,
-            scope,
-            if_version,
-            idempotency_key,
-        } => delete(
-            client,
-            output,
-            &scope,
-            &name,
-            if_version,
-            idempotency_key.as_deref(),
-        ),
         SecretCommand::Import {
             scope,
             env_file,
@@ -347,33 +334,6 @@ fn write_secret(client: &Client, output: Output, input: WriteInput<'_>) -> Resul
             &idempotency,
         )
         .map_err(|error| retry_hint(error, &idempotency, ("--if-version", &expected_text)))?;
-    let secret = answer["secret"].clone();
-    if !secret.is_object() {
-        return Err(Error::remote("controller returned invalid secret metadata"));
-    }
-    client::emit(output, &secret, || metadata_line(&secret));
-    Ok(())
-}
-
-fn delete(
-    client: &Client,
-    output: Output,
-    scope: &SecretScopeArgs,
-    name: &str,
-    expected: u64,
-    idempotency: Option<&str>,
-) -> Result<(), Error> {
-    validate_name(name)?;
-    if expected == 0 {
-        return Err(Error::usage("--if-version must be nonzero"));
-    }
-    let (base, repo) = scope_path(client, scope)?;
-    let endpoint = secret_path(&base, name, repo.as_deref());
-    let version = expected.to_string();
-    let key = idempotency_key(idempotency)?;
-    let answer = client
-        .delete_with(&endpoint, &[("if-match", &version)], &key)
-        .map_err(|error| retry_hint(error, &key, ("--if-version", &version)))?;
     let secret = answer["secret"].clone();
     if !secret.is_object() {
         return Err(Error::remote("controller returned invalid secret metadata"));

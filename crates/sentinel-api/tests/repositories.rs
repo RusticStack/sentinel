@@ -816,7 +816,9 @@ fn a_removed_repository_returns_with_its_name_and_a_followed_account_says_so() {
     let who = d.sign_in();
     let (_, added) = d.add(&who, &[91, 92]);
     let source = format!("{TENANT}/repos/widget/source");
-    let (status, body) = d.call(&who, "DELETE", &source, Value::Null);
+    assert_eq!(d.call(&who, "DELETE", &source, Value::Null).0, 400);
+    let proof = json!({ "proof": { "confirm": "widget", "password": PASSWORD } });
+    let (status, body) = d.call(&who, "DELETE", &source, proof);
     assert_eq!(status, 200, "{body}");
     let (_, body) = d.get(&who, &source);
     assert_eq!(
@@ -845,6 +847,7 @@ fn a_removed_repository_returns_with_its_name_and_a_followed_account_says_so() {
         "GitHub is asked at once, not in five minutes"
     );
 
+    cold::forget_proof(&d.store, &who.0);
     let (status, _) = d.call(&who, "DELETE", &installation, Value::Null);
     assert_eq!(status, 403, "releasing an account needs a fresh proof");
     d.step_up(&who);

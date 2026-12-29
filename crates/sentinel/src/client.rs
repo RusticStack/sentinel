@@ -576,22 +576,6 @@ impl Client {
         )
     }
 
-    pub fn delete_with(
-        &self,
-        path: &str,
-        headers: &[(&str, &str)],
-        idempotency: &str,
-    ) -> Result<Value, Error> {
-        self.bytes_json(
-            Method::Delete,
-            path,
-            &[],
-            "application/octet-stream",
-            headers,
-            Some(idempotency),
-        )
-    }
-
     pub fn download(&self, path: &str, range: Option<(u64, u64)>) -> Result<Download, Error> {
         if let Some((start, end)) = range
             && end <= start

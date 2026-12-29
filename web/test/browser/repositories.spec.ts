@@ -1,5 +1,6 @@
 import { sources } from "../fake/sources.ts";
 import { expect, test } from "./base.ts";
+import { confirmed } from "./final.ts";
 
 const LIST = "/organizations/acme/repositories";
 /** Whoever knows only its name is led to the page with its id. */
@@ -200,8 +201,8 @@ test.describe("as an administrator", () => {
     await page.goto(settings("storefront-web"));
     await expect(page.getByText("The last 3 tries failed: the server did not accept the deploy key.")).toBeVisible();
     await page.getByRole("button", { name: "Remove", exact: true }).click();
-    await expect(page.getByRole("alertdialog")).toContainText("Its runs, secrets and settings stay.");
-    await page.getByRole("alertdialog").getByRole("button", { name: "Remove" }).click();
+    await expect(page.getByRole("dialog")).toContainText("Its runs, secrets and settings stay.");
+    await confirmed(page, "storefront-web", "Remove");
     await expect(page.getByText("This repository was removed.")).toBeVisible();
     await page.getByRole("button", { name: "Connect again" }).click();
     await page.getByRole("dialog").getByRole("button", { name: "Connect" }).click();

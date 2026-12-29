@@ -2,7 +2,7 @@
 import { useRouter } from "next/navigation";
 import { type ReactNode, useState } from "react";
 import type { Secret, SecretBinding } from "@/api/administration";
-import { useChange, why } from "@/components/form/use-change";
+import { useChange } from "@/components/form/use-change";
 import { type Column, DataTable } from "@/components/table/data-table";
 import { Ago } from "@/components/time/elapsed";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -17,7 +17,7 @@ import { MOVED, once, receiver, RULES, secretPath } from "./secret-paths";
 
 const load = () => import("./secret-dialogs");
 const Dialogs = later(load);
-const Confirm = later(() => import("@/components/form/confirm"));
+const Final = later(() => import("@/components/form/final"));
 
 export interface SecretsView {
   slug: string;
@@ -214,18 +214,20 @@ export function SecretTable({ given: allowed, ...view }: SecretsView & { /** For
       {useShared && any ? <div className="px-(--gutter) py-3">{useShared}</div> : null}
       {dialog}
       {deleting ? (
-        <Confirm
+        <Final
           title={`Delete ${deleting.name}?`}
           action="Delete secret"
-          onConfirm={async () => {
-            const result = await send("delete", secretPath(slug, deleting.name, repo), { method: "DELETE", headers: once(deleting.version) }, `${deleting.name} is deleted.`);
-            return result.ok ? null : result.error.status === 409 ? MOVED : why(result.error);
+          name={deleting.name}
+          last={`Every version of the secret is destroyed. ${lost(deleting.name)}`}
+          onConfirm={async (proof) => {
+            const result = await send("delete", secretPath(slug, deleting.name, repo), { method: "DELETE", headers: once(deleting.version), body: { proof } }, `${deleting.name} is deleted.`);
+            return result.ok ? null : result.error.status === 409 ? MOVED : result.error;
           }}
           onClose={() => setDeleting(null)}
         >
           <p>Every version of its value is destroyed and cannot be brought back.</p>
           <p>{lost(deleting.name)}</p>
-        </Confirm>
+        </Final>
       ) : null}
     </>
   );
