@@ -22,7 +22,7 @@ const (
 	framesBefore = 40
 	framesFirst  = 120
 	// Of a log that is still written: about as many as a screen holds.
-	framesLast = 30
+	framesLast = 40
 	// Past the last line of any log: the controller answers with where the log ends.
 	beyond = 1<<53 - 1
 

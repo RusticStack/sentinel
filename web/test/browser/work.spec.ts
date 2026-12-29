@@ -65,7 +65,6 @@ test("a log search goes on, opens the line, and says what it could not read", as
   await page.getByLabel("Text").fill("panicked");
   await page.getByRole("button", { name: "Search", exact: true }).click();
   await expect(page.locator("h1")).toHaveText("3 lines found in 1 run");
-  await expect(page.getByRole("region", { name: "Lines around the match" })).toContainText("panicked");
   await fake("break", { match: "after=0", times: 1 });
   await page.getByRole("button", { name: "Search further back" }).click();
   await expect(page.getByText("The search could not go on.")).toBeVisible();

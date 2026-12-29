@@ -15,7 +15,8 @@ const LONG = 160;
 /** Other jobs with the same failure that are named before the rest is only counted. */
 const OTHERS = 6;
 
-const MACHINE: Record<string, string> = {
+/** What went wrong with a machine, by `failure_class`. */
+export const MACHINE: Record<string, string> = {
   worker_lost: "The worker was lost while the job ran.",
   lease_expired: "The worker stopped answering while the job ran.",
   reconciled: "The worker came back without the job.",

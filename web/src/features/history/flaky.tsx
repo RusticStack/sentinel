@@ -23,7 +23,7 @@ const rate = (bps: number) => `${(bps / 100).toFixed(bps < 1000 ? 1 : 0)}\u202f%
 export async function Flaky({ where, days, inside }: { where: Where; days: string; /** The page of the repository that this is a part of. */ inside?: Route }) {
   const found = await required(await read<FlakyTests>(`${repositoryPath(where.tenant, where.name)}/flakes?days=${days}&limit=${LIMIT}`));
   const filters = (
-    <Filters action={inside ?? flakyHref()} repo={where.repo} fixed={Boolean(inside)}>
+    <Filters action={inside ?? flakyHref()} repo={where.repo} fixed={Boolean(inside)} label={inside && "Which days"}>
       <WindowSelect name="days" label="How far back" value={days} options={WINDOWS} of="day" />
     </Filters>
   );

@@ -63,7 +63,7 @@ export async function Speed({ where, runs, job, pipeline, inside }: Asked) {
   const turn = turned && (job ? turned : { ...turned, at: causeOf(turned, jobs, all).at });
   const query = { repo, runs, pipeline: pipelines.length > 1 ? (chosen ?? "") : undefined };
   const filters = (
-    <Filters action={inside ?? "/history"} repo={repo} fixed={Boolean(inside)}>
+    <Filters action={inside ?? "/history"} repo={repo} fixed={Boolean(inside)} label={inside && "Which runs"}>
       <WindowSelect name="runs" label="How many runs" value={runs} options={WINDOWS} of="run" />
       {pipelines.length > 1 ? (
         <NativeSelect key={chosen} name="pipeline" aria-label="Pipeline" defaultValue={chosen ?? ""}>

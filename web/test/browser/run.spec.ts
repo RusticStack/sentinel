@@ -2,7 +2,7 @@ import type { Page } from "@playwright/test";
 import { LOG_WRAP_COOKIE } from "../../src/components/shell/cookies.ts";
 import { EARLIER_ATTEMPT, FAILED, jobId, LIVE, LIVE_ATTEMPT, PASSED, runId } from "../fake/data.ts";
 import { UGLY } from "../fake/ugly.ts";
-import { expect, test } from "./base.ts";
+import { expect, shiftOf, test } from "./base.ts";
 
 const heading = (page: Page) => page.getByRole("heading", { level: 1 });
 const row = (page: Page, name: string | RegExp) => page.getByRole("treegrid").getByRole("row", { name });
@@ -15,6 +15,10 @@ async function sized(page: Page, width: number) {
 }
 /** On a phone the log is a screen of its own, below what is said about the job. */
 const toLog = (page: Page) => log(page).evaluate((port) => port.scrollIntoView({ block: "end" }));
+const still = async (page: Page, when: string) => {
+  const { total, moved } = await shiftOf(page);
+  expect(total, `${when}: ${moved}`).toBeLessThan(0.02);
+};
 const summary = (run: string) => `/runs/${run}/summary`;
 /** The job `test`, as the fake numbers it. */
 const TEST = `/runs/${FAILED}/jobs/${jobId(22)}`;
@@ -28,7 +32,7 @@ test("a failed run opens at its error: the job, the step and the line", async ({
   await expect(page).toHaveTitle(/^Failed: Retry deliveries/);
   await expect(page).toHaveURL(new RegExp(`/runs/${FAILED}$`));
   await expect(page.getByText("Failed in 1 of 4 jobs, 1 skipped")).toBeVisible();
-  await expect(page.getByRole("navigation", { name: "Breadcrumb" }).getByRole("link", { name: "acme/app" })).toHaveAttribute("href", /^\/runs\?repository=acme/);
+  await expect(page.getByRole("navigation", { name: "Breadcrumb" }).getByRole("link", { name: "acme/app" })).toHaveAttribute("href", "/repositories/repo_app");
   await expect(jobs(page).getByRole("link")).toHaveText([/^Summary/, /^test/, /^lint/, /^build/, /^deploy-to-staging-environment/]);
   await expect(jobs(page).getByRole("link", { name: /test/ })).toHaveAttribute("aria-current", "page");
   const why = page.getByRole("region", { name: "Why it failed" });
@@ -114,6 +118,18 @@ test("a job has an address, for a line and for an earlier attempt too", async ({
   for (const nowhere of [`/runs/${FAILED}/jobs/${jobId(999)}`, `/runs/${FAILED}/jobs`, `/runs/${FAILED}/logs/x`, `${TEST}/more`]) expect((await page.goto(nowhere))!.status(), nowhere).toBe(404);
 });
 
+test("a job that the machines failed says why it ran again, and keeps the log of before", async ({ page, fake }) => {
+  await fake("lose", { run: FAILED, job: "test", attempts: [EARLIER_ATTEMPT] });
+  await page.goto(`/runs/${FAILED}`);
+  const earlier = page.getByRole("region", { name: "Earlier attempts" });
+  await expect(earlier).toContainText("The worker was lost while the job ran. It ran again by itself.");
+  await earlier.getByRole("link", { name: "Log of attempt 1" }).click();
+  await expect(page).toHaveURL(new RegExp(`${TEST}\\?attempt=${EARLIER_ATTEMPT}$`));
+  await expect(page.getByText("Attempt 1. The worker was lost while the job ran.")).toBeVisible();
+  await expect(earlier).toHaveCount(0);
+  await expect(log(page)).toBeVisible();
+});
+
 test("on a phone the jobs are a menu", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`/runs/${FAILED}`);
@@ -126,7 +142,7 @@ test("on a phone the jobs are a menu", async ({ page }) => {
 });
 
 test("from the runs of a repository the error of a failed one is one press away", async ({ page }) => {
-  await page.goto("/runs?repository=acme/app");
+  await page.goto("/repositories/repo_app");
   await page.locator(`[data-run="${FAILED}"]`).getByRole("link", { name: /Retry deliveries/ }).click();
   await expect(log(page).getByText(REASON)).toBeInViewport();
 });
@@ -266,21 +282,8 @@ test("the timeline is walked with the keys", async ({ page }) => {
   await expect(page).toHaveURL(new RegExp(`${TEST}$`));
 });
 
-/** How far things have moved since the page began. */
-const shifted = (page: Page) =>
-  page.evaluate(
-    () =>
-      new Promise<number>((resolve) => {
-        let total = 0;
-        new PerformanceObserver((list) => {
-          for (const entry of list.getEntries() as (PerformanceEntry & { value: number })[]) total += entry.value;
-        }).observe({ type: "layout-shift", buffered: true });
-        setTimeout(() => resolve(total), 100);
-      }),
-  );
-
-test("what is slow to come has its place, and nothing moves", async ({ page, fake }) => {
-  for (const width of [390, 1024, 1440]) {
+for (const width of [390, 1024, 1440]) {
+  test(`what is slow to come has its place at ${width}, and nothing moves`, async ({ page, fake }) => {
     await sized(page, width);
     for (const match of ["/pipeline", "/flakes", "/artifacts"]) {
       await fake("reset");
@@ -288,7 +291,7 @@ test("what is slow to come has its place, and nothing moves", async ({ page, fak
       await page.goto(summary(FAILED));
       await expect(page.getByText("On 9 of 80 commits")).toBeVisible();
       await page.waitForTimeout(200);
-      expect(await shifted(page), `${match} at ${width}`).toBeLessThan(0.02);
+      await still(page, `${match} at ${width}`);
     }
     for (const match of ["/pipeline", "/outline", "/logs"]) {
       await fake("reset");
@@ -297,10 +300,10 @@ test("what is slow to come has its place, and nothing moves", async ({ page, fak
       await toLog(page);
       await expect(log(page).getByText(REASON)).toBeInViewport();
       await page.waitForTimeout(200);
-      expect(await shifted(page), `${match} at ${width}`).toBeLessThan(0.02);
+      await still(page, `${match} at ${width}`);
     }
-  }
-});
+  });
+}
 
 test("artifacts appear when the job that stored them settles", async ({ page, fake }) => {
   await page.goto(summary(LIVE));
@@ -331,7 +334,7 @@ test("a live run is watched without anything moving", async ({ page, fake }) => 
     // What is over stays where it was read.
     await expect(log(page).getByText("line 4")).toBeInViewport();
     await page.waitForTimeout(300);
-    expect(await shifted(page), `at ${width}`).toBeLessThan(0.02);
+    await still(page, `at ${width}`);
   }
 });
 

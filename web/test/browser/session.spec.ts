@@ -82,7 +82,7 @@ test("an organization's sign-in address offers its own App, and an unknown one l
 });
 
 test("a sign-in in another tab does not break the changes of this one", async ({ page, fake }) => {
-  await page.goto(`/runs/${LIVE}`);
+  await page.goto(`/runs/${LIVE}/summary`);
   const cancel = async (opener: string, action: string) => {
     await expect(async () => {
       await page.getByRole("button", { name: opener }).click({ timeout: 500 });
