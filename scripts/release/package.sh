@@ -76,6 +76,8 @@ done
 target_dir=${CARGO_TARGET_DIR:-$root/target}
 out=${out:-$target_dir/dist}
 assets=${assets:-$target_dir/release-assets}
+# The archives are written from other directories.
+out=$(realpath -m "$out") assets=$(realpath -m "$assets")
 # shellcheck source=pins.env
 . "$root/scripts/release/pins.env"
 # The x86_64 worker carries the microVM files unless told otherwise.
