@@ -1,7 +1,7 @@
 //! Writing a handed-off artifact into the consuming job's workspace.
 //!
 //! The bytes come from the producer's own publication: the worker asks the controller for an artifact of a job it
-//! needs, and writes each entry under the directory the job declared, verifying it against the digest the
+//! needs, and writes each entry below the workspace or the directory in it that the job declared, verifying it against the digest the
 //! publication recorded. Nothing is copied twice and nothing is cached here: if the fetch fails the job's
 //! preparation fails, because the artifact is an input the job declared rather than an optional result.
 
@@ -16,9 +16,14 @@ use sentinel_protocol::handoff::{self, Entry};
 
 use crate::{Error, Result};
 
+const IN_GIT_DIR: &str = "a handoff writes nothing in a `.git` directory";
+
 /// The directory an entry's path is created under, refusing a symlink anywhere on the way: the workspace is the
 /// job's own, so a link it planted must not redirect a write out of it.
 pub fn create(root: &Path, into: &str) -> Result<PathBuf> {
+    if handoff::in_git_dir(into) {
+        return Err(Error::Preparation(IN_GIT_DIR.into()));
+    }
     let mut path = root.to_path_buf();
     for segment in into.split('/') {
         path.push(segment);
@@ -46,6 +51,8 @@ pub struct Writer {
     entries: u32,
     bytes: u64,
     current: Option<EntryWriter>,
+    /// Why an entry was refused, where that says more than that it was.
+    refused: Option<&'static str>,
 }
 
 struct EntryWriter {
@@ -67,12 +74,21 @@ impl Writer {
             entries: 0,
             bytes: 0,
             current: None,
+            refused: None,
         }
+    }
+
+    pub fn refused(&self) -> Option<&'static str> {
+        self.refused
     }
 
     /// Opens one entry under the artifact's root, refusing a path that is not a plain relative one.
     fn open(&mut self, entry: &Entry) -> bool {
         if !entry.well_formed() || self.entries >= self.declared_entries {
+            return false;
+        }
+        if handoff::in_git_dir(&entry.path) {
+            self.refused = Some(IN_GIT_DIR);
             return false;
         }
         let (parent, name) = match entry.path.rsplit_once('/') {
@@ -87,12 +103,14 @@ impl Writer {
             },
         };
         let path = dir.join(name);
+        // A file of the checkout gives way as a whole, its mode included.
         match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => return false,
+            Ok(meta) if !meta.is_file() => return false,
+            Ok(_) if std::fs::remove_file(&path).is_err() => return false,
             Ok(_) | Err(_) => {}
         }
         let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -227,6 +245,50 @@ mod tests {
             path: "/etc/passwd".into(),
             ..entry("app", b"x")
         }));
+    }
+
+    #[test]
+    fn an_entry_takes_the_place_of_the_file_that_was_checked_out() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("dist")).unwrap();
+        let path = temp.path().join("dist/app");
+        std::fs::write(&path, "an older and longer one").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut writer = Writer::new(temp.path().to_owned());
+        assert!(writer.begin(1, 3));
+        assert!(writer.entry(&Entry {
+            mode: 0o755,
+            ..entry("dist/app", b"new")
+        }));
+        assert!(writer.body(0, b"new"));
+        assert!(writer.end());
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o700, 0o700);
+    }
+
+    #[test]
+    fn nothing_is_written_in_a_git_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join(".git")).unwrap();
+        for path in [
+            ".git/config",
+            ".GIT/config",
+            "lib/.git/hooks/post-checkout",
+            "lib/.git",
+        ] {
+            let mut writer = Writer::new(temp.path().to_owned());
+            assert!(writer.begin(1, 1));
+            assert!(!writer.entry(&entry(path, b"x")), "{path}");
+            assert_eq!(writer.refused(), Some(IN_GIT_DIR), "{path}");
+        }
+        assert!(create(temp.path(), ".git/hooks").is_err());
+        assert!(!temp.path().join("lib").exists());
+        assert_eq!(
+            std::fs::read_dir(temp.path().join(".git")).unwrap().count(),
+            0
+        );
     }
 
     #[test]
