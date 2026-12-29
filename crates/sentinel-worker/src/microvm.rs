@@ -4463,7 +4463,7 @@ mod tests {
     #[test]
     fn a_guest_that_floods_output_is_held_back_and_cannot_stretch_a_wait() {
         const FRAME: usize = 64 << 10;
-        const FLOOD: usize = 256 << 20;
+        const FLOOD: usize = 8 << 30;
         let temp = tempfile::tempdir().unwrap();
         let socket = temp.path().join("a.sock");
         let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));

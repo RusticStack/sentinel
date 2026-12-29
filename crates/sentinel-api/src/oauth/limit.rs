@@ -43,6 +43,11 @@ impl Bucket {
         true
     }
 
+    /// Undoes one [`Bucket::take`]. What that leaves before now is worth nothing, so no burst grows by it.
+    fn give_back(&mut self, rate: Rate) {
+        self.tat = self.tat.checked_sub(rate.interval).unwrap_or(self.tat);
+    }
+
     fn idle(&self, now: Instant) -> bool {
         self.tat <= now
     }
@@ -97,6 +102,14 @@ impl Limiter {
         match &mut self.ceiling {
             Some((bucket, rate)) => bucket.take(now, *rate),
             None => true,
+        }
+    }
+
+    /// Gives `client` back what one admission took of its own rate: it did nothing that has to be slowed. The ceiling keeps
+    /// it, because the work was done.
+    pub(crate) fn forgive(&mut self, client: u128) {
+        if let Some(bucket) = self.clients.get_mut(&client) {
+            bucket.give_back(self.client_rate);
         }
     }
 
@@ -278,6 +291,33 @@ mod tests {
     use super::*;
 
     const RATE: Rate = Rate::per_sec(20, 40);
+
+    #[test]
+    fn what_is_forgiven_is_not_counted_and_adds_nothing_to_the_burst() {
+        let start = Instant::now();
+        let mut limiter = Limiter::new(Rate::new(Duration::from_secs(3), 10), None, start);
+        for _ in 0..50 {
+            assert!(limiter.admit(1, start));
+            limiter.forgive(1);
+        }
+        for _ in 0..5 {
+            limiter.forgive(1);
+        }
+        let admitted = (0..50).filter(|_| limiter.admit(1, start)).count();
+        assert_eq!(admitted, 10);
+        limiter.forgive(2);
+        assert_eq!(limiter.tracked(), 1);
+
+        let mut capped = Limiter::new(Rate::per_sec(1, 10), Some(Rate::per_sec(1, 3)), start);
+        let admitted = (0..10)
+            .filter(|_| {
+                let admitted = capped.admit(1, start);
+                capped.forgive(1);
+                admitted
+            })
+            .count();
+        assert_eq!(admitted, 3, "the ceiling bounds the work of all");
+    }
 
     #[test]
     fn a_bucket_admits_a_burst_then_the_rate() {
