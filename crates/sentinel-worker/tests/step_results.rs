@@ -650,6 +650,53 @@ fn a_job_that_asks_for_docker_has_an_engine_in_every_step() {
     assert_eq!(ran.verdict, Verdict::AllowedFailure, "{:?}", ran.summary);
 }
 
+/// The engine answered before the first step, so a job that has none later has broken it. That is no fault of the
+/// worker's, which would run the job again, and a step without Docker does not mind.
+#[test]
+#[ignore = "needs a KVM host: SENTINEL_MICROVM_TESTS=1"]
+fn a_job_that_breaks_its_docker_engine_fails_by_itself() {
+    isolation::require();
+    let pulled = Command::new("podman")
+        .args(["pull", "-q", sentinel_worker::microvm::ENGINE_IMAGE])
+        .status()
+        .unwrap();
+    assert!(pulled.success());
+    let broken = |then: &str| {
+        let temp = tempfile::tempdir().unwrap();
+        run_steps(
+            temp.path(),
+            &format!(
+                r#"    docker: true
+    steps:
+      - {{id: break, run: 'rm -rf /run/sentinel-engine/bin; kill -9 $(pidof dockerd); sleep 1'}}
+      - {{id: plain, run: 'echo fine'}}
+{then}"#
+            ),
+        )
+    };
+    let ran = broken("");
+    assert_eq!(ran.verdict, Verdict::Passed, "{:?}", ran.summary);
+    // One that hangs holds the step's request, but not for so long that the worker gives the guest up.
+    let temp = tempfile::tempdir().unwrap();
+    let ran = run_steps(
+        temp.path(),
+        r#"    docker: true
+    steps:
+      - {id: hang, run: 'kill -STOP $(pidof dockerd)'}
+      - {id: use, run: 'docker version', timeout: 3s, may_fail: true}
+      - {id: again, run: 'docker version'}
+"#,
+    );
+    assert_eq!(ran.verdict, Verdict::AllowedFailure, "{:?}", ran.summary);
+    let ran = broken("      - {id: use, run: 'docker version'}\n");
+    assert_eq!(
+        ran.failure().0,
+        FailureClass::CommandFailed,
+        "{:?}",
+        ran.summary
+    );
+}
+
 #[test]
 #[ignore = "needs rootless Podman (SENTINEL_PODMAN_TESTS=1) or a KVM host (SENTINEL_MICROVM_TESTS=1)"]
 fn a_step_runs_after_the_job_ran_out_of_time_within_its_own_limit() {

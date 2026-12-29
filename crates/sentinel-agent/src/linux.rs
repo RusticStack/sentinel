@@ -32,6 +32,8 @@ const DRAIN: Duration = Duration::from_millis(500);
 
 /// How long the Docker engine may take to answer after its start.
 const ENGINE_START: Duration = Duration::from_secs(60);
+/// The same between steps. Meanwhile nothing else is answered, so it stays below what the worker waits for an answer.
+const ENGINE_RESTART: Duration = Duration::from_secs(20);
 
 type Writer = Arc<Mutex<File>>;
 
@@ -606,9 +608,18 @@ fn serve(conn: File, children: &Arc<Mutex<Children>>) -> io::Result<()> {
             }
             Request::Exec(exec) => {
                 // It went with everything else when an earlier step ran out of time or left no process behind.
-                if let Err(e) = engine::ensure(children, ENGINE_START)
-                    .and_then(|()| start(exec.clone(), &writer, children))
-                {
+                if let Err(e) = engine::ensure(children, ENGINE_RESTART) {
+                    // It answered before the first step, so the job broke it. What needs it fails by itself.
+                    send(
+                        &writer,
+                        &Reply::Output {
+                            id: exec.id,
+                            stream: Stream::Stderr,
+                            bytes: format!("sentinel: {e}\n").into_bytes(),
+                        },
+                    )?;
+                }
+                if let Err(e) = start(exec.clone(), &writer, children) {
                     send(
                         &writer,
                         &Reply::Failed {

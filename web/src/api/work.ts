@@ -20,6 +20,7 @@ export interface WaitReason {
   pools?: number;
   os?: string;
   isolation?: string | null;
+  docker?: boolean;
   arch?: string | null;
   labels?: string[];
   /** Those of `labels` that no worker has. */

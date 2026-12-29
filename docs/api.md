@@ -362,7 +362,7 @@ When no machine fits, waiting does not help, and the reason says what was asked 
 | `no_worker` | There is none at all; `pools` counts the pools |
 | `arch_mismatch` | `arch`, and `have`: those there are |
 | `label_missing` | `labels` asked, `nowhere`: those no machine has, and `closest`: `{id, name, lacks}`, the machine that lacks the fewest. The label `egress` stands for the network |
-| `runtime_missing` | `os` and `isolation` asked, and `have` |
+| `runtime_missing` | `os`, `isolation` and `docker` asked, and `have` |
 | `no_matching_worker` | `cpu_millis` and `memory_bytes` asked, `closest` with its own, and `cpu_short` and `memory_short` between the two |
 | `disk_short` | `disk_bytes` asked. Platform admins also get `disk_short` and `closest` in the same way |
 

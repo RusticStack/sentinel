@@ -865,7 +865,7 @@ function everything(it: Office, now = Date.now()) {
     { code: "worker_offline", workers: [{ id: id("wrk", 3), name: "arm-1" }], more: 0, text: "the workers that could run it are offline: arm-1" },
     { code: "arch_mismatch", arch: "riscv64", have: ["aarch64", "x86_64"], text: "no worker is riscv64; the workers are amd64 and arm64" },
     { code: "label_missing", arch: null, labels: ["egress", "gpu"], nowhere: ["gpu"], closest: { id: id("wrk", 1), name: "build-1", lacks: ["egress", "gpu"] }, text: "no worker has the label gpu" },
-    { code: "runtime_missing", os: "linux", isolation: "microvm", have: [{ os: "linux", isolation: ["container"] }], text: "no worker runs Linux in a microVM; there is Linux in a container" },
+    { code: "runtime_missing", os: "linux", isolation: "microvm", docker: false, have: [{ os: "linux", isolation: ["container"] }], text: "no worker runs Linux in a microVM; there is Linux in a container" },
     { code: "no_worker", pools: 1, text: "its organization has no worker" },
     { code: "policy", detail: "image unresolved", text: "its image is being looked up" },
     { code: "resource_lock", resource: "staging-database", text: "another job is using staging-database" },

@@ -448,11 +448,12 @@ type WorkerFactsRow = (
     Option<i64>,
 );
 
-/// The capability bits a job's `runs_on` requires of a worker: its OS (Linux unless stated) and, when stated,
-/// its isolation. 0 for a job that states neither, which any Linux worker may run on its default executor.
-pub fn job_runtime(runs_on: &sentinel_pipeline::schema::RunsOn) -> i64 {
+/// The capability bits a job requires of a worker: its OS (Linux unless stated) and, when stated, its isolation and a
+/// Docker engine. 0 for a job that states neither, which any Linux worker may run on its default executor.
+pub fn job_runtime(job: &sentinel_pipeline::schema::Job) -> i64 {
     use sentinel_pipeline::schema::{Isolation, Os};
     use sentinel_protocol::negotiate::Capabilities as C;
+    let runs_on = &job.runs_on;
     if !runs_on.states_runtime() {
         return 0;
     }
@@ -466,7 +467,8 @@ pub fn job_runtime(runs_on: &sentinel_pipeline::schema::RunsOn) -> i64 {
         Some(Isolation::Native) => C::ISOLATION_NATIVE,
         None => C::NONE,
     };
-    os.union(isolation).0 as i64
+    let engine = if job.docker { C::DOCKER } else { C::NONE };
+    os.union(isolation).union(engine).0 as i64
 }
 
 fn worker_runtime(capabilities: i64) -> i64 {

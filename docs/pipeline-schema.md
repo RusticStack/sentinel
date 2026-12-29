@@ -146,16 +146,20 @@ image:
       if: event.ref == 'refs/heads/main'
       secrets: [REGISTRY_PASSWORD]
       run: |
+        trap 'docker logout registry.example.com' EXIT
         echo "$REGISTRY_PASSWORD" | docker login -u ci --password-stdin registry.example.com
         docker push registry.example.com/app
 ```
 
 The engine runs before the first step, and every client finds it at the usual place, `/var/run/docker.sock`. The job's image needs nothing: `docker` with Compose and Buildx is there, unless the image has its own. Paths in `-v` are the job's paths, and a published port is on `localhost`.
 
-- **It needs a microVM**, because who controls a Docker engine controls the machine it runs on. The job waits for an x86_64 worker with KVM; `isolation: container` is an error.
+- **It needs a microVM**, because who controls a Docker engine controls the machine it runs on. The job waits for an amd64 worker with KVM, and the queue says so when there is none; `isolation: container` is an error.
 - **Limits.** The job's `memory` holds for all containers together, and its `disk` for images and volumes. What a container writes to `/tmp` of the job is in memory.
 - **Network.** Containers reach what the job reaches. Without `egress` nothing can be pulled; `docker load` and `FROM scratch` work.
 - **A step with `secrets` starts and ends without containers**, like without any other process an earlier step left running. The same holds after a step that ran out of time. Images, volumes and networks stay. Start what such a step needs in the step itself.
+- **`docker login` writes the password to `~/.docker/config.json`**, where every later step of the job can read it. The `trap` above removes it however the step ends.
+- **There is no setting for it.** Every amd64 worker with microVMs gives an engine to any job it may run.
+- A job that breaks its engine has none from then on: its next steps say so in their log, and those that call `docker` fail.
 - Nothing is kept for the next job. [Recipes](recipes.md#docker-layers) shows how to cache layers. `reuse` cannot be combined with `docker`.
 
 ## GitHub token (`permissions:`)

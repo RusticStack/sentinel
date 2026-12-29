@@ -85,7 +85,7 @@ pub fn create_run_without(
             job_arch(job.spec.runs_on.arch),
             dispatch::encode_labels(&job.spec.runs_on.labels)?,
             group,
-            dispatch::job_runtime(&job.spec.runs_on),
+            dispatch::job_runtime(&job.spec),
             job.spec.locks.len() as i64,
             left_out.then_some(SkipReason::Paths.code()),
             job.spec.repeatable,

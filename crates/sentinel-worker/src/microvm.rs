@@ -1733,6 +1733,8 @@ impl Plan<'_> {
                 realtime_ns: u64::try_from(now.as_nanos()).unwrap_or(u64::MAX),
             })?;
             client.expect_done("resume")?;
+            // From here on, an engine that does not answer is the job's doing.
+            self.await_engine(&client)?;
             Ok(client)
         })();
         match resumed {
