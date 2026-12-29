@@ -71,6 +71,7 @@ Commands that run at the same time share one sign-in safely: one of them renews 
 | `run summary RUN` | The [summaries](pipeline-schema.md#summaries) its steps wrote, as Markdown. `--job NAME` for one job |
 | `wait RUN [--timeout DURATION]` | Follows a run to its end; also `run wait`. The [exit status](#exit-codes) says how it ended |
 | `run cancel RUN`, `job cancel JOB`, `job rerun JOB` | |
+| `run approve RUN`, `run refuse RUN --reason TEXT` | Answers a job that waits for an [approval](pipeline-schema.md#approvals-approval). `--job NAME` when several of the run wait. `--asked MS`, as `run status` shows it, answers only that question and not a later one; `run approve` needs it once the job has asked more than once. `run status` also shows whoever may answer the secrets that only an approved job gets, and the run's inputs |
 | `log show RUN` | [The log somebody comes for](#log-show): of a run that failed, the step that failed. `--job NAME` for another job, `--all` for all of them |
 | `log show ATTEMPT` | The whole log of one attempt; `--failed` for the step that failed |
 | `log search ATTEMPT --text TEXT` | Lines that contain the text, at most `--limit N` (100) |
@@ -119,6 +120,7 @@ A job gets a secret only if the secret exists **and** is bound to it ([secrets](
 | `secret import --env-file FILE` | Up to 100 at once, all or none |
 | `secret bind NAME --repo REPO`, `secret unbind …` | For all jobs that declare it, or `--job JOB`, or `--job JOB --step STEP` |
 | `secret allow NAME --repo REPO`, `secret deny …`, `secret allowed NAME` | Which repositories may use a secret of the organization. Bind it there with `--from-tenant`; with `--override-tenant` the repository's own secret of that name wins |
+| `secret approval NAME none\|admins\|not-author` | Only for jobs that an administrator [approved](secrets.md#only-for-jobs-that-somebody-approved). Less than now only works in the interface |
 | `secret revoke-version NAME VERSION`, `secret delete NAME --if-version N` | |
 
 `--repo REPO` makes it a secret of that repository instead of the organization.

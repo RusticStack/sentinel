@@ -1,6 +1,7 @@
 /** What the fake controller serves: one small company's day of runs, in the controller's own types. */
 import type {
   GithubCheck,
+  Approvals,
   Artifact,
   ArtifactDetail,
   AttemptCaches,
@@ -43,6 +44,10 @@ export type HeldRun = Omit<Run, "jobs" | "on_github" | keyof RunTimes> & Partial
 export interface World {
   me: Me;
   signedIn: boolean;
+  /** Whether the reader may answer what waits for an approval. */
+  answers: boolean;
+  /** What an approval lets go, as the controller lists it for one run. */
+  stakes: Pick<Approvals["approvals"][number], "secrets" | "inputs">;
   csrf: string;
   tenants: Tenant[];
   repositories: Record<string, { id: string; name: string }[]>;
@@ -93,6 +98,7 @@ export function job(n: number, name: string, state: JobState, start: number, mar
     earlier: [],
     outputs: {},
     lock_wait: null,
+    approval: null,
     timestamps: { ...NO_TIMES, queued_ms: at(0), leased_ms: at(1), preparing_ms: at(1), running_ms: at(2), finalizing_ms: at(3), terminal_ms: at(4) },
     ...extra,
   };
@@ -488,6 +494,8 @@ export function world(now = Date.now()): World {
       mfa: false,
     },
     signedIn: true,
+    answers: true,
+    stakes: { secrets: [], inputs: [] },
     csrf: "fake-csrf",
     tenants: [
       { slug: "acme", role: "operator", kind: "organization", membership: "app" },

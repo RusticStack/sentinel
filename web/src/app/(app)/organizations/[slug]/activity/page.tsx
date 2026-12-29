@@ -19,13 +19,13 @@ export const metadata: Metadata = { title: "Activity" };
 
 type Event = OrganizationAudit["events"][number];
 
-const ACTIONS: Record<string, string> = { cancel_run: "Canceled a run", cancel_job: "Canceled a job", rerun_job: "Ran a job again" };
+const ACTIONS: Record<string, string> = { cancel_run: "Canceled a run", cancel_job: "Canceled a job", rerun_job: "Ran a job again", approve_job: "Approved a job", refuse_job: "Refused a job" };
 const VIA: Record<string, string> = { session: "Web interface", credential: "API token", oauth: "Connected app", host_local: "On the controller's machine" };
 
 export default async function ActivityPage({ params, searchParams }: PageProps<"/organizations/[slug]/activity">) {
   const [{ slug }, { before }] = await Promise.all([params, searchParams]);
   return (
-    <OrganizationPage slug={slug} section="activity" title="Activity" facts="Who stopped work or ran it again." skeleton={<TableSkeleton label="Reading the activity" rows={12} columns={4} />}>
+    <OrganizationPage slug={slug} section="activity" title="Activity" facts="Who stopped work, ran it again, or let a job go on that asked." skeleton={<TableSkeleton label="Reading the activity" rows={12} columns={4} />}>
       {() => Events({ slug, from: beforeOf(before) })}
     </OrganizationPage>
   );

@@ -49,7 +49,7 @@ export function useKnownJobs(slug: string, repo: string): KnownJobs {
       const run = found.ok ? found.value.runs[0] : undefined;
       if (!run) return [];
       const pipeline = await get<Pipeline>(`/api/v1/runs/${run.id}/pipeline`, stop.signal);
-      return pipeline.ok ? pipeline.value.jobs.map(({ name, steps }): [string, string[]] => [name, steps.map(({ id }) => id)]) : [];
+      return pipeline.ok ? pipeline.value.jobs.map(({ name, steps }): [string, string[]] => [name.split(" (")[0]!, steps.map(({ id }) => id)]) : [];
     };
     // Each as it comes: the default branch is read from its Git server.
     const add = (found: [string, string[]][]) =>

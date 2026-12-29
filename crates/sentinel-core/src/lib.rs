@@ -4,6 +4,7 @@ pub mod id;
 pub mod process;
 pub mod runner;
 pub mod state;
+pub mod text;
 pub mod time;
 #[cfg(feature = "trust")]
 pub mod trust;

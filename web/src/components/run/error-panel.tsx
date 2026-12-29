@@ -37,11 +37,13 @@ export function ending({ state, reason, pending, failure_class }: FailureGroup, 
 export function ErrorPanel({ run, group, job, pipeline, opened }: { run: Run; group: FailureGroup; job: string; pipeline: Pipeline | null; /** Null while it is read. */ opened: Opened | null }) {
   const { reason, pending, jobs, failure_class } = group;
   const own = jobs.find(({ id }) => id === job)!;
-  const trouble = lookOf(group.state) === "infra" ? troubleOf(reason?.message) : null;
+  const infra = lookOf(group.state) === "infra";
+  // What a step wrote may read like it, so of a failure only one before the first step counts.
+  const trouble = infra || !reason?.step ? troubleOf(reason?.message) : null;
   if (trouble) {
     const { title, detail, remedy, secrets } = trouble;
     return (
-      <section aria-label="Why it failed" className="border-b bg-warn-tint px-(--gutter) py-3">
+      <section aria-label="Why it failed" className={cn("border-b px-(--gutter) py-3", infra ? "bg-warn-tint" : "border-fail-line bg-fail-tint")}>
         <h3 className="text-lg [overflow-wrap:anywhere]">{title}</h3>
         <p className="mt-0.5 text-muted-foreground">
           {remedy}{" "}
@@ -55,7 +57,7 @@ export function ErrorPanel({ run, group, job, pipeline, opened }: { run: Run; gr
       </section>
     );
   }
-  if (lookOf(group.state) === "infra") {
+  if (infra) {
     return (
       <section aria-label="Why it failed" className="border-b bg-warn-tint px-(--gutter) py-3">
         <h3 className="text-lg">{ending(group, pipeline)}</h3>

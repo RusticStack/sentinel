@@ -83,6 +83,8 @@ const REASONS: Record<string, string> = {
   ref_not_allowed: "This branch or tag may not build",
   ref_deleted: "Deleted, and no pipeline runs for that",
   no_ref: "It names no branch or tag",
+  pr_closed: "The pull request was closed",
+  pull_request_dropped: "Not tested: the pull request takes `pull_request` out of the pipeline",
   fork_pr: "Not tested: it comes from a fork. Push its branch to this repository",
   own_token: "A job did this with its token",
   app_permission: "The GitHub App lacks a permission its jobs ask for",

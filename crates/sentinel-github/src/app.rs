@@ -833,7 +833,7 @@ fn parse_listed(repo: &Value) -> Result<InstallationRepo> {
     })
 }
 
-fn unix_ms(at: &str) -> Option<i64> {
+pub(crate) fn unix_ms(at: &str) -> Option<i64> {
     time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339)
         .ok()
         .map(|at| at.unix_timestamp() * 1000)

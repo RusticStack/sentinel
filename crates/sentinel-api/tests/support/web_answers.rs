@@ -31,6 +31,7 @@ const READS: &[(&str, &str, &str)] = &[
     ("types", "Run", "/runs/{again}"),
     ("types", "RunSnapshot", "/runs/{run}/wait"),
     ("types", "Pipeline", "/runs/{run}/pipeline"),
+    ("types", "Approvals", "/approvals"),
     ("types", "RunHistogram", "/runs/histogram?buckets=4"),
     (
         "types",

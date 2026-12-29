@@ -176,7 +176,7 @@ Changes that decide who gets in ask for a fresh code, or for the password if the
 | Who | Change |
 |---|---|
 | Anybody, on their own account | Link GitHub; replace recovery codes; change the password when a second factor is set; replace a proven address when the session is older than 10 minutes |
-| Organization administrators | Make or invite an administrator; create or remove the organization's GitHub App; anything about service accounts; follow GitHub's membership; open a pull request in the repository; authorize a client for `tenant:admin` |
+| Organization administrators | Make or invite an administrator; create or remove the organization's GitHub App; anything about service accounts; follow GitHub's membership; open a pull request in the repository; give a secret with [fewer approvals](secrets.md#only-for-jobs-that-somebody-approved) than before; authorize a client for `tenant:admin` |
 | Platform administrators | Registration policy and settings; suspend an organization; reject an approved account; create or remove the shared GitHub App; enroll a worker, change its limits, remove it; authorize a client for `platform:admin`; act in an organization they do not administer, with a reason |
 
 Commands on the machine need no confirmation: whoever can run them already has the database.

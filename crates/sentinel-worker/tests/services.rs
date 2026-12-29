@@ -524,9 +524,7 @@ fn all_that_a_service_makes_podman_do_is_below_the_jobs_limits() {
     }];
     let started =
         Services::start(setting(root, worker, attempt, &workspace, &wanted), wanted).unwrap();
-    started
-        .ready(&AtomicBool::new(false), Duration::from_secs(120))
-        .unwrap();
+    started.ready(&AtomicBool::new(false)).unwrap();
     let names = podman::names_in(worker, &Store::Shared).unwrap();
     let service = names.iter().find(|name| name.contains("service")).unwrap();
     let cgroup = |field: &str| {
@@ -580,9 +578,7 @@ fn a_restarted_worker_removes_the_services_a_killed_one_left() {
     }];
     let started =
         Services::start(setting(root, worker, attempt, &workspace, &wanted), wanted).unwrap();
-    started
-        .ready(&AtomicBool::new(false), Duration::from_secs(120))
-        .unwrap();
+    started.ready(&AtomicBool::new(false)).unwrap();
     // What a killed worker does: it runs no destructor.
     std::mem::forget(started);
     assert_eq!(podman::pods_in(worker, &Store::Shared).unwrap().len(), 1);

@@ -7,7 +7,9 @@ use std::{
     time::Duration,
 };
 
-use sentinel_git::{Base, Error, Merge, branches, file_at, file_at_merge, overview};
+use sentinel_git::{
+    Base, Error, Merge, branches, file_at, file_at_merge, file_at_parent, overview,
+};
 use sentinel_protocol::source::{Access, Binding, Credential};
 
 struct Repo {
@@ -221,8 +223,9 @@ fn a_merge_ref_is_read_only_when_it_names_the_delivered_head() {
     let merge = git(&repo.path, &["rev-parse", "HEAD"]);
     git(&repo.path, &["update-ref", "refs/pull/7/merge", &merge]);
 
+    let merged = work(&repo, "merge");
     let fetched = file_at_merge(
-        &work(&repo, "merge"),
+        &merged,
         remote,
         None,
         Merge {
@@ -237,6 +240,13 @@ fn a_merge_ref_is_read_only_when_it_names_the_delivered_head() {
     .unwrap();
     assert_eq!(fetched.commit, merge);
     assert_eq!(fetched.bytes, b"the head's change\n");
+
+    // The branch it was merged into, from the directory the merge was read into.
+    let of_base =
+        |file: &str| file_at_parent(&merged, remote, None, &merge, file, 64 * 1024, timeout);
+    let base_tip = git(&repo.path, &["rev-parse", "main^1"]);
+    assert_eq!(of_base(".sentinel.yml").unwrap().commit, base_tip);
+    assert_matches!(of_base("feature.txt"), Err(Error::Missing));
 
     // The first parent is what it was merged into, and a new base branch leaves the old merge there for a while.
     let into = |name: &str, branch: &str, sha: &str| {

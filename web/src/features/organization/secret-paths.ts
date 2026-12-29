@@ -1,4 +1,4 @@
-import type { SecretBinding } from "@/api/administration";
+import type { SecretApproval, SecretBinding } from "@/api/administration";
 
 const tenant = (slug: string) => `/api/v1/tenants/${encodeURIComponent(slug)}`;
 
@@ -7,6 +7,13 @@ export const secretPath = (slug: string, name: string, repo: string | null, rest
 
 export const bindingPath = (slug: string, repo: string, { name, job, step }: Pick<SecretBinding, "name" | "job" | "step">) =>
   `${tenant(slug)}/secret-bindings/${name}?${new URLSearchParams({ repo, ...(job ? { job } : null), ...(step ? { step } : null) })}`;
+
+/** Which jobs of all that name it get a secret, after "goes to". */
+export const RULES: Record<SecretApproval, string> = {
+  none: "Every job that is given it",
+  admins: "Only jobs an administrator approved",
+  not_author: "Only jobs approved by an administrator who did not cause the run",
+};
 
 /** What a change of a secret names: the version it was made from, and itself, so that a request sent twice is done once. */
 export const once = (version: number) => ({ "if-match": String(version), "idempotency-key": `web-${crypto.randomUUID()}` });

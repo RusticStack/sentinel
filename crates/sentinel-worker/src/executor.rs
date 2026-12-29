@@ -1342,7 +1342,14 @@ impl Executor {
                     Ok((verdict, _)) => verdict,
                     Err(_) => {
                         cancel.store(true, Ordering::Release);
-                        let _ = crate::sandbox::remove(&executor.root, attempt, &store);
+                        if let Err(error) = crate::sandbox::remove_within(
+                            &executor.root,
+                            attempt,
+                            &store,
+                            podman::PATIENT_REMOVE_TIMEOUT,
+                        ) {
+                            executor.cleanup_failed(attempt, "sandbox", &error.to_string());
+                        }
                         if let Err(error) = crate::workspace::remove_attempt_dirs(
                             &executor
                                 .root

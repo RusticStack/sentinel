@@ -449,6 +449,19 @@ fn bindings_allowlists_and_revocation_run_through_the_cli() {
         Some(b"shared"),
     );
     assert_eq!(code(&tenant_secret), 0);
+    let rule = |by| {
+        let args = [
+            "secret", "--output", "json", "approval", "SHARED", by, "--tenant", "acme",
+        ];
+        cli(&d, &args, None)
+    };
+    let ruled = rule("not-author");
+    assert_eq!(code(&ruled), 0, "{}", err(&ruled));
+    assert_eq!(json(&ruled)["secret"]["approval"], "not_author");
+    assert_ne!(code(&rule("none")), 0);
+    let args = ["secret", "approval", "SHARED", "none", "--tenant", "acme"];
+    let told = err(&cli(&d, &args, None));
+    assert!(told.contains("a token cannot give"), "{told}");
     let allow = cli(
         &d,
         &[
