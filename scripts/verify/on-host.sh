@@ -8,7 +8,7 @@
 # account. <name> picks a persistent checkout on the host, so repeated runs build incrementally; use one per
 # line of work, and -d removes it once the work is merged. What one name has compiled, the others reuse (mbx).
 # -p builds without that cache and keeps nothing: for the suite before a merge. -x takes the host lock
-# exclusively, for measurements.
+# exclusively, for measurements. The first line of the output says which commit of which worktree was checked out.
 # -f runs even when the host is under CPU pressure. A machine takes one run per three cores, kvm
 # one, and the others wait in the order they came. A name runs one command at a time; -k ends the one
 # that is running or waiting. A command that runs longer than SENTINEL_VERIFY_MAX seconds (5400) is ended.
@@ -70,26 +70,33 @@ if [ $end = 1 ]; then
   exit
 fi
 if [ $end = 2 ]; then
-  on_host "! systemctl -q is-active $unit || { echo '$name is running a command: end it with -k $name' >&2; exit 75; }; $as_root rm -rf --one-file-system /var/tmp/sv/$name && echo removed"
+  on_host "! systemctl -q is-active $unit || { echo '$name is running a command: end it with -k $name' >&2; exit 75; }; $as_root rm -rf --one-file-system /var/tmp/sv/$name /var/tmp/sentinel-verify.name.$name && echo removed"
   exit
 fi
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'rm -rf "$work"; [ -z "${ref:-}" ] || git update-ref -d "$ref"' EXIT
 cp "$(git rev-parse --git-path index)" "$work/index"
 GIT_INDEX_FILE=$work/index git add -A
 tree=$(GIT_INDEX_FILE=$work/index git write-tree)
 export GIT_AUTHOR_NAME=verify GIT_AUTHOR_EMAIL=verify@sentinel.invalid
 export GIT_COMMITTER_NAME=$GIT_AUTHOR_NAME GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
 snapshot=$(git commit-tree "$tree" -p HEAD -m "snapshot on $(git rev-parse --short HEAD)")
-git update-ref "refs/verify/$name" "$snapshot"
+# A bundle takes nothing without a ref. All worktrees share them, so this one is of this run alone and nobody reads it back.
+# One that a killed run left goes once no run can be that old.
+git for-each-ref --format='%(committerdate:unix) %(refname) %(objectname)' refs/verify-run/ |
+  awk -v old=$(($(date +%s) - 86400)) '$1 < old { print "delete", $2, $3 }' | git update-ref --stdin
+ref=refs/verify-run/$name.$$.$snapshot
+git update-ref "$ref" "$snapshot"
+changed=$(git diff --name-only "$snapshot^" "$snapshot" | wc -l)
+tested="on-host: $(git rev-parse --short "$snapshot^") ($(git branch --show-current | grep . || echo 'no branch')) and $((changed)) changed files of $PWD, as $(git rev-parse --short "$snapshot")"
 
 remote=$(cat <<'REMOTE'
 set -uo pipefail
 # systemd takes the end by its signal for a success, and a run that was ended has passed nothing.
 trap 'exit 143' TERM
 root=/var/tmp/sv/$1 lock=$2 force=$3 limit=$4 plain=$5 runs=$6
-command=$(printf %s "$7" | base64 -d)
+command=$(printf %s "$7" | base64 -d) ref=$8 snapshot=$9 tested=$(printf %s "${10}" | base64 -d)
 umask 022
 mkdir -p "$root" || exit 90
 cat >"$root/bundle" || exit 90
@@ -168,12 +175,13 @@ export GIT_CONFIG_KEY_2=init.defaultBranch GIT_CONFIG_VALUE_2=main
 # One store of commits for all names, so that only what is new travels. 93 asks for everything.
 commits=/var/tmp/sv/.commits
 [ -d "$commits/objects" ] || git init -q --bare "$commits" || exit 91
-git -C "$commits" -c gc.auto=0 -c maintenance.auto=false fetch -q --no-write-fetch-head "$root/bundle" "+refs/verify/$1:refs/verify/$1" 2>"$root/fetch.log" || exit 93
+git -C "$commits" -c gc.auto=0 -c maintenance.auto=false fetch -q --no-write-fetch-head "$root/bundle" "+$ref:refs/verify/$1" 2>"$root/fetch.log" || exit 93
 [ -d "$root/src/.git" ] || git init -q "$root/src" || exit 91
 echo "$commits/objects" >"$root/src/.git/objects/info/alternates"
 # What the cache put there is not a build from nothing.
 [ "$plain" = 0 ] || rm -rf "$root/src/target"
-cd "$root/src" && git checkout -q -f --detach "$(git -C "$commits" rev-parse "refs/verify/$1")" && git clean -qfd || exit 91
+cd "$root/src" && git checkout -q -f --detach "$snapshot" && git clean -qfd || exit 91
+echo "$tested"
 # Read-only, because the lock file can belong to another account. The command does not inherit it.
 [ -e /var/tmp/sentinel-verify.lock ] || (umask 0; : >/var/tmp/sentinel-verify.lock)
 exec 9</var/tmp/sentinel-verify.lock || exit 92
@@ -289,14 +297,16 @@ else
   after=:
 fi
 run_on_host() {
-  git bundle create -q "$work/bundle" "refs/verify/$name" "$@"
-  on_host "if systemctl -q is-active $unit; then echo '$name is still running a command: use another name, or end it with -k $name' >&2; exit 75; fi; \
+  git bundle create -q "$work/bundle" "$ref" "$@"
+  # Two that start at once both find no unit, so the first also holds a lock.
+  on_host "one=/var/tmp/sentinel-verify.name.$name; [ -e \$one ] || (umask 0; : >\$one); exec 4<\$one || exit 92; \
+    if ! flock -n 4 || systemctl -q is-active $unit; then echo '$name is still running a command: use another name, or end it with -k $name' >&2; exit 75; fi; \
     $bounds; $before; \
     $as_root systemd-run -q --pipe --wait --collect --unit=$unit --description=$unit --slice=$slice \
     -p User=$user -p Delegate=yes -p DelegateSubgroup=command -p 'TemporaryFileSystem=/dev/shm:mode=1777 /tmp:mode=1777' -p WorkingDirectory=/var/tmp \
     -p Nice=19 -p CPUWeight=10 -p IOSchedulingClass=idle -p MemoryHigh=35% -p MemoryMax=40% -p TasksMax=16384 -p LimitNOFILE=65536 -p IgnoreSIGPIPE=no -p RuntimeMaxSec=12h -p TimeoutStopSec=5 \
     -p 'ExecStopPost=-/bin/bash /var/tmp/sv/$name/clean-up /var/tmp/sv/$name' \
-    /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $plain '$runs' $encoded; code=\$?; $after; exit \$code" <"$work/bundle"
+    /bin/bash -c 'eval \"\$(printf %s $script | base64 -d)\"' on-host $name $lock $force ${SENTINEL_VERIFY_MAX:-5400} $plain '$runs' $encoded $ref $snapshot $(printf %s "$tested" | base64 | tr -d '\n'); code=\$?; $after; flock -u 4; exit \$code" <"$work/bundle"
 }
 # What the host has already stays here.
 sent=refs/verify-sent/$host code=0
