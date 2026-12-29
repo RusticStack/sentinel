@@ -199,6 +199,28 @@ On a machine that also runs other things, jobs share processors, memory and disk
 
 If the file system cannot be mounted one day, the machine starts without it and the worker does not: `systemctl status sentinel-worker` says `Dependency failed`. Jobs never fall back to the machine's own disk.
 
+**Writes.** While jobs write as fast as they can, a database on the same disk waits longer for each commit. A limit helps, but only on the loop device of the worker's file system. On the disk of the machine it does harm: the journal that all share waits for the data the limit holds back, and so does every commit. Here jobs write at most 50 MB/s, set at each mount because the number of the loop device can change:
+
+```sh
+sudo mkdir /etc/systemd/system/sentinel-worker-disk.service.d
+sudo tee /etc/systemd/system/sentinel-worker-disk.service.d/limit.conf <<'END'
+[Service]
+ExecStartPost=/bin/sh -c 'd=$$(findmnt -nro SOURCE /var/lib/sentinel-worker) && systemctl set-property --runtime user-$$(id -u sentinel-worker).slice IOWriteBandwidthMax= "IOWriteBandwidthMax=$$d 50M"'
+END
+sudo systemctl daemon-reload
+sudo systemctl restart sentinel-worker-disk sentinel-worker
+```
+
+The restart ends running jobs. It works only if `losetup -l` shows 1 under `DIO` for `/var/lib/sentinel-worker.img`, which the installer switches on where the disk can do it: otherwise the machine's memory takes the data first and writes it out without a limit.
+
+To find the number, start with 25 and double it. At each step let a job write for two minutes, because the disk of a rented machine takes a short burst much faster than what it takes for long, and look at the slowest of 100 commits beside it:
+
+```sh
+for i in $(seq 100); do dd if=/dev/zero of=/var/tmp/commit bs=8k count=1 conv=fdatasync 2>&1 | tail -n 1; sleep 1; done | awk -F', ' '{ print $3 }' | sort -g | tail -n 3
+```
+
+Keep the last limit at which none took more than 0.05 s. If something else of yours writes much to the same disk, count both together.
+
 **Processors and memory.** Give the worker's account a part of the machine, here 12 processors and 48 GiB, and put the worker's service into it. Then everything is inside, jobs with their services and microVMs as well as what the worker does itself: pulling images, building guests, Git and caches.
 
 ```sh
@@ -213,7 +235,7 @@ sudo systemctl restart sentinel-worker
 It lasts, over restarts and upgrades. From then on the worker offers the whole processors of its share by itself. Of the memory limit it does not know: set the one on the page below it, here to 40 GiB, so that a job meets its own limit first. Before you uninstall the worker, take it away:
 
 ```sh
-sudo rm -r /etc/systemd/system/sentinel-worker.service.d
+sudo rm -rf /etc/systemd/system/sentinel-worker.service.d /etc/systemd/system/sentinel-worker-disk.service.d
 sudo systemctl revert user-$(id -u sentinel-worker).slice
 sudo systemctl daemon-reload
 ```
