@@ -114,6 +114,12 @@ test("filters are addresses", async ({ page }) => {
   await expect(page.locator(rows).filter({ hasNotText: "PR #" })).toHaveCount(0);
   await page.getByRole("link", { name: "Clear", exact: true }).click();
   await expect(page).toHaveURL("/runs");
+  await choose("Pipeline", "nightly");
+  await expect(page).toHaveURL("/runs?pipeline=nightly");
+  await expect(page.locator(rows)).toHaveCount(1);
+  await expect(page.locator(`main [data-run="${runId(5)}"]`)).toBeVisible();
+  await page.getByRole("link", { name: "Clear", exact: true }).click();
+  await expect(page).toHaveURL("/runs");
   await choose("Author", "Me");
   await expect(page).toHaveURL("/runs?mine=1");
 

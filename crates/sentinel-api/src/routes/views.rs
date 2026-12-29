@@ -210,6 +210,7 @@ pub(super) fn feed(state: &State, request: &crate::http::Request, query: &str) -
         (_, Some(_)) => return Err(err(ErrorCode::InvalidRequest, "mine is 1 or 0")),
     };
     let (event, author) = (decoded(query, "event")?, decoded(query, "author")?);
+    let pipeline = decoded(query, "pipeline")?;
     let page = state
         .store
         .read(|c| {
@@ -219,6 +220,7 @@ pub(super) fn feed(state: &State, request: &crate::http::Request, query: &str) -
                 state: run_state,
                 event: event.as_deref(),
                 author: author.as_deref(),
+                pipeline: pipeline.as_deref(),
                 by,
             };
             let page = feed::page(c, principal, &filter, after, limit)?;

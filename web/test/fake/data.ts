@@ -364,7 +364,7 @@ export function world(now = Date.now()): World {
   const others = [
     usual(4, "repo_web", "pending", ago(0.5), push("checkout/one-page-with-saved-addresses", "Check out on one page, with saved addresses", "Ines Carvalho")),
     usual(12, "repo_infra", "pending", ago(0.7), push("main", "Give the staging database a second replica", "Rui Tavares")),
-    usual(5, "repo_infra", "infra_failed", ago(41), schedule),
+    { ...usual(5, "repo_infra", "infra_failed", ago(41), schedule), pipeline: "nightly" },
     usual(6, "repo_web", "passed", ago(58), push("main", "Fix the total when a voucher covers all of it", "Ines Carvalho"), 412),
     usual(7, "repo_dots", "canceled", ago(72), push("wip", "wip", "Dana Okafor"), 9),
     usual(8, "repo_infra", "timed_out", ago(95), pull(77, "terraform-upgrade", "Upgrade Terraform", "rui"), 3600),

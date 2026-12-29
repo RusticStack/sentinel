@@ -951,6 +951,24 @@ fn a_home_page_covers_what_its_reader_may_read_and_nothing_else() {
     assert_eq!(listed("repository=acme/app&event=manual"), json!([]));
     assert_eq!(listed("event=schedule"), json!([]));
     assert_eq!(listed("event=manual&author=nobody"), json!([]));
+    assert_eq!(listed("pipeline=nowhere"), json!([]));
+    let id: RunId = runs[0]["id"].as_str().unwrap().parse().unwrap();
+    w.f.store
+        .writer()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE runs SET pipeline = 'nightly' WHERE id = ?1",
+                [id.as_bytes()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let nightly = listed("pipeline=nightly");
+    assert_eq!(nightly[0]["id"], runs[0]["id"]);
+    assert_eq!(nightly.as_array().unwrap().len(), 1);
+    assert_eq!(nightly, listed("pipeline=nightly&tenant=acme"));
+    let (status, theirs) = w.get(&outsider, "/runs?pipeline=nightly");
+    assert_eq!((status, &theirs["runs"]), (200, &json!([])));
     let (status, none) = w.get(&outsider, "/repositories/summary");
     assert_eq!(
         (status, none),

@@ -175,7 +175,7 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
   }
 
   function feed(mine: World["repositories"], query: URLSearchParams, send: Send, refuse: Refuse) {
-    const [repository, wanted, branch, event, author] = ["repository", "state", "branch", "event", "author"].map((name) => query.get(name));
+    const [repository, wanted, branch, pipeline, event, author] = ["repository", "state", "branch", "pipeline", "event", "author"].map((name) => query.get(name));
     const may = (tenant: string, name: string) => mine[tenant]?.some((repo) => repo.name === name) ?? false;
     if (repository) {
       const [tenant = "", name] = repository.split("/");
@@ -192,6 +192,7 @@ export function fakeController({ ugly }: { ugly?: Ugly } = {}): Fake {
       (!one || each.repository.tenant === one) &&
       (!repository || `${each.repository.tenant}/${each.repository.name}` === repository) &&
       (!wanted || each.state === wanted) &&
+      (!pipeline || each.pipeline === pipeline) &&
       (!event || each.trigger === event) &&
       (!author || each.author === author) &&
       (!own || each.author === "Dana Okafor" || each.actor?.user_id === state.me.user) &&
