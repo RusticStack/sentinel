@@ -71,5 +71,11 @@ export const signInWays = (code: unknown) => (typeof code === "string" && SIGN_I
 /** The link that accepts an invitation, and offers the way in through the organization's own App. */
 export const invitationLink = (origin: string, token: string, code: string | null | undefined) => `${origin}/invitations/accept${code ? `?organization=${code}` : ""}#token=${token}`;
 
-/** Only the controller's own way to GitHub; anything else is no sign-in. */
-export const signInStart = (address: string | null | undefined) => (address && /^\/auth\/github\/start(\?[\w=&%.-]*)?$/.test(address) ? address : null);
+/**
+ * The controller names its way to GitHub with its public address in front. The page is there already, so the path is
+ * enough, and an address that leads anywhere else is no sign-in.
+ */
+export function signInStart(address: string | null | undefined): string | null {
+  const found = address?.match(/^(?:https?:\/\/[^/?#\\\s]+)?(\/auth\/github\/start(?:\?[\w=&%.-]*)?)$/);
+  return found?.[1] ?? null;
+}
