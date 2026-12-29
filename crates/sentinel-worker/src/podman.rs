@@ -7,7 +7,7 @@ use std::{
     process::Command,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -669,8 +669,8 @@ pub struct Container {
     name: String,
     attempt: AttemptId,
     cgroup: Option<std::path::PathBuf>,
-    /// How many kills for memory were counted so far; the maximum once one of them ended the container.
-    kills: AtomicU64,
+    /// Memory ended the container, as was seen from its cgroup before that was gone.
+    ended_by_oom: AtomicBool,
     init_pid: Option<i32>,
     store: Store,
     /// Who starts its steps, and where their files are put. Absent in a handle that only removes.
@@ -1007,13 +1007,13 @@ impl Container {
         }
         let (init_pid, cgroup) = started(&steps.pid_file(), &run.stdout).unzip();
         if let Some(pid) = init_pid {
-            agent.watch(pid);
+            agent.watch(pid, cgroup.as_deref());
         }
         let container = Container {
             name,
             attempt,
             cgroup,
-            kills: AtomicU64::new(0),
+            ended_by_oom: AtomicBool::new(false),
             init_pid,
             store: store.clone(),
             steps: Some(Box::new((agent, steps))),
@@ -1044,23 +1044,10 @@ impl Container {
             Some(dir) => format!("{WORKSPACE_MOUNT}/{dir}"),
             None => WORKSPACE_MOUNT.to_owned(),
         };
-        let over = |end: &End| match end {
-            End::TimedOut => {
-                if self.clear_strays().is_err() {
-                    let _ = self.stop(Duration::ZERO);
-                }
+        let kill = || {
+            if self.clear_strays().is_err() {
+                let _ = self.stop(Duration::ZERO);
             }
-            // The count goes with the cgroup, which is there for a moment longer than the first process. Podman 4.9 with
-            // crun never says that memory was the reason.
-            End::Lost => {
-                if self
-                    .count_kills()
-                    .is_ok_and(|kills| kills > self.kills.load(Ordering::Relaxed))
-                {
-                    self.kills.store(u64::MAX, Ordering::Relaxed);
-                }
-            }
-            End::Exited { .. } | End::Canceled => {}
         };
         let mut ended = agent.run(
             Step {
@@ -1073,8 +1060,11 @@ impl Container {
                 cancel: None,
             },
             sink.as_ref(),
-            &over,
+            &kill,
         )?;
+        if ended.end == End::Lost && ended.oom {
+            self.ended_by_oom.store(true, Ordering::Relaxed);
+        }
         let (code, signal) = match ended.end {
             End::Exited { code, signal } => (code, signal),
             End::TimedOut => (None, None),
@@ -1095,20 +1085,18 @@ impl Container {
     /// How many processes the kernel killed for memory so far. A container that ended with one of them has no count
     /// left: it answers more than any earlier count.
     pub fn oom_kills(&self) -> Result<u64> {
-        let known = self.kills.load(Ordering::Relaxed);
-        if known == u64::MAX {
-            return Ok(known);
+        // First: the files of a cgroup that is about to go fail in more than one way.
+        if self.ended_by_oom.load(Ordering::Relaxed) {
+            return Ok(u64::MAX);
         }
-        let kills = match self.count_kills() {
+        match self.count_kills() {
             Err(Error::Io(ref e))
                 if e.kind() == std::io::ErrorKind::NotFound && self.ended_by_oom() =>
             {
-                u64::MAX
+                Ok(u64::MAX)
             }
-            counted => counted?,
-        };
-        self.kills.store(kills, Ordering::Relaxed);
-        Ok(kills)
+            counted => counted,
+        }
     }
 
     /// Read on the host: a process started inside to read it could be the next victim.
@@ -1117,16 +1105,14 @@ impl Container {
             .cgroup
             .as_ref()
             .ok_or_else(|| Error::Runtime("the container's cgroup is not visible".into()))?;
-        Ok(std::fs::read_to_string(cgroup.join("memory.events"))?
-            .lines()
-            .find_map(|line| line.strip_prefix("oom_kill "))
-            .and_then(|n| n.trim().parse().ok())
-            .unwrap_or(0))
+        Ok(step_agent::oom_kills(&std::fs::File::open(
+            cgroup.join("memory.events"),
+        )?)?)
     }
 
     /// Whether memory ended the container. Podman knows it once its monitor has seen the end.
     fn ended_by_oom(&self) -> bool {
-        if self.kills.load(Ordering::Relaxed) == u64::MAX {
+        if self.ended_by_oom.load(Ordering::Relaxed) {
             return true;
         }
         let until = deadline(STOP_TIMEOUT);
@@ -1342,7 +1328,7 @@ pub fn remove_named(name: &str, store: &Store) -> Result<()> {
         name: name.to_owned(),
         attempt: AttemptId::new(),
         cgroup: None,
-        kills: AtomicU64::new(0),
+        ended_by_oom: AtomicBool::new(false),
         init_pid: None,
         store: store.clone(),
         steps: None,

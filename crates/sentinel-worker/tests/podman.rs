@@ -341,7 +341,10 @@ fn a_step_is_killed_for_memory_before_the_process_that_holds_the_container() {
     .unwrap();
     let _outer = RemoveOnFailure(container.name().to_owned());
     let exit = container
-        .exec(&sh("cat /proc/self/oom_score /proc/1/oom_score", 30), &[])
+        .exec(
+            &sh("sleep 1; cat /proc/self/oom_score /proc/1/oom_score", 30),
+            &[],
+        )
         .unwrap();
     let scores: Vec<i32> = std::str::from_utf8(&exit.stdout)
         .unwrap()

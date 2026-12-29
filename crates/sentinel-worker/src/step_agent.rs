@@ -9,7 +9,11 @@ use std::{
     io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-        unix::{fs::PermissionsExt, net::UnixStream, process::CommandExt},
+        unix::{
+            fs::{FileExt, PermissionsExt},
+            net::UnixStream,
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
     process::Command,
@@ -66,6 +70,8 @@ pub(crate) struct StepAgent {
     /// The agent's process. The runtime's monitor keeps the other end of the socket open for as long as it lives, so
     /// the end of the connection alone comes late.
     process: Option<OwnedFd>,
+    /// The container's `memory.events`.
+    memory: Option<File>,
 }
 
 #[derive(Debug)]
@@ -101,6 +107,8 @@ pub(crate) enum End {
 /// How a step ended, and the last of what it wrote.
 pub(crate) struct Ended {
     pub end: End,
+    /// Whether the kernel killed a process of the container for memory meanwhile, as far as it was seen.
+    pub oom: bool,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
 }
@@ -133,6 +141,7 @@ pub(crate) fn attach(command: &mut Command) -> Result<StepAgent> {
             last: 0,
         }),
         process: None,
+        memory: None,
     })
 }
 
@@ -148,8 +157,10 @@ pub(crate) fn arguments() -> [String; 5] {
 }
 
 impl StepAgent {
-    /// Watches the container's first process, so that its end is noticed at once.
-    pub fn watch(&mut self, pid: i32) {
+    /// Watches the container's first process, so that its end is noticed at once, and the kills in its cgroup. Their count
+    /// is gone moments after the first process, and Podman 4.9 with crun never says that memory was the reason.
+    pub fn watch(&mut self, pid: i32, cgroup: Option<&Path>) {
+        self.memory = cgroup.and_then(|cgroup| File::open(cgroup.join("memory.events")).ok());
         // SAFETY: a plain syscall; a non-negative result is a new descriptor this owns.
         self.process = unsafe {
             let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0) as RawFd;
@@ -157,13 +168,12 @@ impl StepAgent {
         };
     }
 
-    /// Runs one step to its end. `over` hears how it ended before its last output is waited for, and ends its
-    /// processes when its time is up.
+    /// Runs one step to its end. `kill` ends its processes when its time is up.
     pub fn run(
         &self,
         step: Step<'_>,
         sink: Option<&process::Sink>,
-        over: &dyn Fn(&End),
+        kill: &dyn Fn(),
     ) -> Result<Ended> {
         let mut link = self.link.lock().unwrap_or_else(|p| p.into_inner());
         link.last = link.last.wrapping_add(1);
@@ -183,10 +193,10 @@ impl StepAgent {
         // Only the step's processes hold these now, so the output ends with them.
         drop((stdin, stdout_end, stderr_end));
         let mut buffer = vec![0; CHUNK];
+        // Reading it is also what makes the next change wake this up.
+        let before = self.memory.as_ref().and_then(|file| oom_kills(file).ok());
+        let (mut memory, mut oom) = (self.memory.as_ref().filter(|_| before.is_some()), false);
         let mut end = sent.is_err().then_some(End::Lost);
-        if let Some(end) = &end {
-            over(end);
-        }
         let mut until = if end.is_some() {
             Instant::now()
         } else {
@@ -199,6 +209,7 @@ impl StepAgent {
                 if step.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                     ended = Some(End::Canceled);
                 } else if now >= until {
+                    kill();
                     ended = Some(End::TimedOut);
                 }
             } else if stdout.settled(now >= until) && stderr.settled(now >= until) {
@@ -213,12 +224,18 @@ impl StepAgent {
                     Some(process) if running => process.as_raw_fd(),
                     _ => -1,
                 },
+                match memory {
+                    Some(memory) if running => memory.as_raw_fd(),
+                    _ => -1,
+                },
             ]
             .map(|fd| libc::pollfd {
                 fd,
                 events: libc::POLLIN,
                 revents: 0,
             });
+            // A file of the kernel is always readable; what changed is told apart by this.
+            wait[4].events = libc::POLLPRI;
             if ended.is_none() {
                 let mut left = until.saturating_duration_since(now);
                 if step.cancel.is_some() && running {
@@ -229,6 +246,14 @@ impl StepAgent {
             for (output, wait) in [&mut stdout, &mut stderr].into_iter().zip(&wait) {
                 if wait.revents != 0 {
                     output.read(&mut buffer, sink);
+                }
+            }
+            if let Some(file) = memory
+                && (wait[4].revents != 0 || wait[3].revents != 0)
+            {
+                match oom_kills(file) {
+                    Ok(kills) => oom |= Some(kills) > before,
+                    Err(_) => memory = None,
                 }
             }
             // Its last word may have come with its end.
@@ -245,7 +270,6 @@ impl StepAgent {
                 };
             }
             if let Some(ended) = ended {
-                over(&ended);
                 end = Some(ended);
                 until = Instant::now() + DRAIN;
                 stdout.owe();
@@ -260,10 +284,22 @@ impl StepAgent {
         }
         Ok(Ended {
             end: end.unwrap_or(End::Lost),
+            oom,
             stdout: stdout.tail.into_bytes(),
             stderr: stderr.tail.into_bytes(),
         })
     }
+}
+
+/// The count in a `memory.events` that stays open.
+pub(crate) fn oom_kills(events: &File) -> io::Result<u64> {
+    let mut text = [0; 512];
+    let read = events.read_at(&mut text, 0)?;
+    Ok(str::from_utf8(&text[..read])
+        .ok()
+        .and_then(|text| text.lines().find_map(|line| line.strip_prefix("oom_kill ")))
+        .and_then(|kills| kills.trim().parse().ok())
+        .unwrap_or(0))
 }
 
 fn poll(wait: &mut [libc::pollfd], limit: Option<Duration>) -> io::Result<()> {
@@ -509,6 +545,7 @@ mod tests {
                 last: 0,
             }),
             process: None,
+            memory: None,
         };
         let ended = client.run(
             Step {
@@ -520,7 +557,7 @@ mod tests {
                 cancel: None,
             },
             None,
-            &|_| {},
+            &|| {},
         );
         drop(client);
         agent.join().unwrap();

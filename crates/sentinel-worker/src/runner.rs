@@ -469,7 +469,7 @@ impl Plan {
         let disk = crate::quota::Guard::start(writable, self.disk_bytes, move || {
             podman::remove_named(&name, &podman::Store::Shared).is_ok()
         });
-        agent.watch(pid);
+        agent.watch(pid, None);
         let mut input = Vec::with_capacity(config.len() + 1);
         input.extend_from_slice(config);
         input.push(b'\n');
@@ -484,7 +484,7 @@ impl Plan {
             },
             None,
             // Whatever is left goes with the container.
-            &|_| {},
+            &|| {},
         );
         input.fill(0);
         core::hint::black_box(&mut input);
