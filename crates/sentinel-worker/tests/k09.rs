@@ -323,6 +323,74 @@ fn publish_runs_with_the_container_stopped() {
     );
 }
 
+/// A microVM has to hand its caches over, which can take minutes. The verdict comes first, a cache whose copy fails is
+/// not stored, and the verdict stays what it was.
+#[test]
+#[ignore = "needs a KVM host (SENTINEL_MICROVM_TESTS=1)"]
+fn the_verdict_of_a_microvm_job_does_not_wait_for_its_caches() {
+    isolation::require();
+    assert!(isolation::microvm(), "SENTINEL_MICROVM_TESTS=1 is required");
+    struct Probe {
+        worker_dir: PathBuf,
+        kill: bool,
+        copied_at_verdict: Mutex<Vec<bool>>,
+        notes: Mutex<Vec<CacheNote>>,
+    }
+    impl Report for Probe {
+        fn event(&self, _: AttemptId, _: Fence, _: Event) {}
+        fn finish(&self, attempt: AttemptId, _: Fence, event: Event, _: Vec<u8>) {
+            assert_eq!(event, Event::Passed);
+            let workspace = self.worker_dir.join("workspaces").join(attempt.to_string());
+            let copied = workspace.join("vendor/lib").exists();
+            self.copied_at_verdict.lock().unwrap().push(copied);
+            if self.kill {
+                let unit = sentinel_worker::microvm::scope_name(&self.worker_dir, attempt);
+                // Its status says nothing: it also fails when the scope ends under it.
+                Command::new("systemctl")
+                    .args(["--user", "kill", "--signal=KILL", &unit])
+                    .status()
+                    .unwrap();
+            }
+        }
+        fn cache_note(&self, _: AttemptId, note: CacheNote) {
+            self.notes.lock().unwrap().push(note);
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let repo_dir = temp.path().join("origin");
+    let sha = make_repo(&repo_dir);
+    let (repo, worker_dir) = (RepoId::new(), temp.path().join("worker"));
+    for kill in [true, false] {
+        let mut job = make_job(&worker_dir, &repo_dir, &sha, repo, Trust::Protected);
+        let probe = Probe {
+            worker_dir: worker_dir.clone(),
+            kill,
+            copied_at_verdict: Mutex::default(),
+            notes: Mutex::default(),
+        };
+        let (verdict, summary) = attempt::run(
+            &worker_dir,
+            &mut job,
+            &probe,
+            Arc::new(NoOutput),
+            Arc::new(NoSink),
+            &Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(verdict, Verdict::Passed);
+        assert_eq!(*probe.copied_at_verdict.lock().unwrap(), [false]);
+        assert_eq!(probe.notes.lock().unwrap().len(), 1);
+        let stored = summary.caches[0].publish.as_deref();
+        assert_eq!(stored, Some(if kill { "failed" } else { "sealed" }));
+        let current = entry_dir(&worker_dir, repo, Trust::Protected).join(scope::CURRENT_NAME);
+        assert_eq!(current.exists(), !kill);
+        assert!(!isolation::sandbox_exists(
+            job.worker,
+            &worker_dir,
+            job.attempt
+        ));
+    }
+}
+
 fn tree_snapshot(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
     let mut out = std::collections::BTreeMap::new();
     let mut stack = vec![dir.to_path_buf()];

@@ -46,7 +46,7 @@ use crate::{
     outputs::Unread,
     podman::{self, Container, DEFAULT_PIDS_LIMIT, Limits},
     recovery,
-    sandbox::{Back, Sandbox},
+    sandbox::{Caches, Sandbox},
     seals::Seals,
     services::{Services, State},
     sources::Checkout,
@@ -688,6 +688,7 @@ pub fn run(
                         sources: None,
                         served: true,
                         synced: true,
+                        keeps_caches: false,
                     };
                     (Verdict::Passed, remains)
                 }
@@ -739,6 +740,7 @@ pub fn run(
                         sources: checkout,
                         served: false,
                         synced: true,
+                        keeps_caches: false,
                     };
                     (verdict, remains)
                 }
@@ -768,7 +770,8 @@ pub fn run(
                     .filter(|decl| artifacts::due(decl, verdict.completed()))
                     .flat_map(|a| a.paths.iter().cloned())
                     .collect();
-                if let Err(e) = sandbox.sync_out(workspace, &paths, &brought_back(job, &verdict)) {
+                let (views, stored) = (cache_views(job), stored_caches(job, &verdict));
+                if let Err(e) = sandbox.sync_out(workspace, &paths, &views) {
                     remains.synced = false;
                     add_note(
                         &mut summary.detail,
@@ -776,8 +779,12 @@ pub fn run(
                     );
                 }
                 // From here nothing of the job runs: what is published is what its last step left, and a verdict
-                // never overtakes a process that could still act for the job.
-                if let Err(error) = sandbox.halt() {
+                // never overtakes a process that could still act for the job. A VM that has caches to hand over is
+                // already without one, and goes on for the copy alone, which the verdict does not wait for.
+                remains.keeps_caches = remains.synced && sandbox.keeps(&stored);
+                if !remains.keeps_caches
+                    && let Err(error) = sandbox.halt()
+                {
                     report.cleanup_failed(job.attempt, "sandbox", &error.to_string());
                     remains.synced = false;
                     running = true;
@@ -1437,6 +1444,9 @@ fn join_checkout(co: &mut Option<CheckoutThread>, summary: &mut AttemptSummary) 
     Ok(())
 }
 
+/// How long a job waits for the caches of a job it needs, which a microVM may still have to hand over.
+const NEEDED_CACHE_PATIENCE: Duration = Duration::from_secs(10 * 60);
+
 /// How long a job waits for the first content of a cache that a job it does not need is sealing. Sealing takes about a second for each
 /// gigabyte; what takes longer than this may cost more than it saves.
 const EMPTY_CACHE_PATIENCE: Duration = Duration::from_secs(30);
@@ -1520,7 +1530,7 @@ fn restore_caches(
         };
         if let (Some(seals), Some(entry)) = (seals, &entry) {
             let needs = job.context.needs.iter().map(|(name, _)| name.as_str());
-            let until = Instant::now() + sentinel_cache::publish::CACHE_PUBLISH_TIMEOUT;
+            let until = Instant::now() + NEEDED_CACHE_PATIENCE;
             seals.wait(job.context.run, needs.clone(), entry, false, until, cancel);
             if !entry.join(sentinel_cache::scope::CURRENT_NAME).exists() {
                 let until = Instant::now() + EMPTY_CACHE_PATIENCE;
@@ -2370,36 +2380,71 @@ fn cache_worthy(verdict: &Verdict, class: Class) -> bool {
     }
 }
 
-/// A VM works on copies of the caches. What this verdict stores is brought back whole; what comes after it can only turn
-/// a passed job into a failed one, which stores less.
-fn brought_back(job: &Job, verdict: &Verdict) -> Back {
-    let mut back = Back::default();
-    for attached in job
-        .caches
+fn attached(job: &Job) -> impl Iterator<Item = &sentinel_cache::attach::Attached> {
+    job.caches
         .iter()
         .chain(job.reuse_seal.iter().map(Box::as_ref))
+}
+
+/// Where in the workspace a cache is, unless it is mounted elsewhere.
+fn view(target: &sentinel_cache::attach::Target) -> Option<String> {
+    let rel = target.dir.strip_prefix(&target.root).ok();
+    let rel = rel.and_then(Path::to_str).filter(|rel| !rel.is_empty())?;
+    (!target.mount).then(|| rel.to_owned())
+}
+
+fn cache_views(job: &Job) -> Vec<String> {
+    attached(job)
+        .flat_map(|attached| attached.targets.iter().filter_map(view))
+        .collect()
+}
+
+/// What this verdict stores.
+fn stored_caches(job: &Job, verdict: &Verdict) -> Caches {
+    let mut stored = Caches::default();
+    for target in attached(job)
+        .filter(|attached| cache_worthy(verdict, attached.scope.class))
+        .flat_map(|attached| &attached.targets)
     {
-        let kept = cache_worthy(verdict, attached.scope.class);
-        for target in &attached.targets {
-            if target.mount {
-                if kept {
-                    back.mounts.push(target.dir.clone());
-                }
-                continue;
-            }
-            let rel = target.dir.strip_prefix(&target.root).ok();
-            let Some(rel) = rel.and_then(Path::to_str).filter(|rel| !rel.is_empty()) else {
-                continue;
-            };
-            let views = if kept {
-                &mut back.views
-            } else {
-                &mut back.dropped
-            };
-            views.push(rel.to_owned());
+        if target.mount {
+            stored.mounts.push(target.dir.clone());
+        } else {
+            stored.views.extend(view(target));
         }
     }
-    back
+    stored
+}
+
+/// Brings the caches this verdict stores out of a sandbox that still has them, and stops it. They come whole or not at
+/// all: a cache of half a tree would pass for a whole one.
+fn bring_caches(
+    job: &mut Job,
+    verdict: &Verdict,
+    report: &dyn Report,
+    sandbox: &Sandbox,
+    workspace: &Path,
+    cancel: &Cancel,
+) -> bool {
+    let brought = sandbox.bring_caches(workspace, &stored_caches(job, verdict), cancel);
+    // The copy was all it was up for. A failure is reported when the sandbox is removed.
+    let _ = sandbox.halt();
+    if brought.is_ok() {
+        return true;
+    }
+    for attached in &mut job.caches {
+        if cache_worthy(verdict, attached.scope.class) {
+            attached.stats.committed = Some(sentinel_cache::Committed::Failed);
+            report.cache_note(
+                job.attempt,
+                CacheNote {
+                    name: attached.name.clone(),
+                    // Without the error, which can quote the guest and passes no redaction here.
+                    outcome: CacheOutcome::Failed("not copied out of the microVM".into()),
+                },
+            );
+        }
+    }
+    false
 }
 
 fn cache_record(attached: &sentinel_cache::attach::Attached, costly_hit: bool) -> CacheRecord {
@@ -2583,9 +2628,11 @@ struct Remains {
     sources: Option<Checkout>,
     /// The declared trees were restored from a sealed result, so there is nothing to seal again.
     served: bool,
-    /// The host has what the steps left. A cache sealed from a view that could not be brought back would hold a
-    /// truncated tree, so none is published then.
+    /// The host has what the steps left, or `keeps_caches`. A cache sealed from a view that could not be brought back
+    /// would hold a truncated tree, so none is published then.
     synced: bool,
+    /// The caches are still in the sandbox, which is up for nothing else.
+    keeps_caches: bool,
 }
 
 /// Puts away what the job left, after its verdict: nothing here can change the outcome, and a crash costs a cache
@@ -2605,12 +2652,19 @@ fn settle(
         sources,
         served,
         synced,
+        keeps_caches,
     } = remains;
     if let Some(services) = services
         && let Err(error) = services.destroy()
     {
         report.cleanup_failed(job.attempt, "sandbox", &error.to_string());
     }
+    let synced = match &sandbox {
+        Some(sandbox) if keeps_caches => {
+            bring_caches(job, verdict, report, sandbox, workspace.path(), cancel)
+        }
+        _ => synced,
+    };
     // Before the sandbox is removed, which can take long: when `synced`, all its processes were seen to have ended before
     // the verdict, and nothing else can write to what is sealed here. Sealing only reads it.
     let sealed = if synced {
@@ -3648,23 +3702,17 @@ mod tests {
         let mounted = mounted.dir.clone();
         let failed = Verdict::Failed(FailureClass::CommandFailed, String::new());
         assert_eq!(
-            brought_back(&job, &Verdict::Passed),
-            Back {
+            stored_caches(&job, &Verdict::Passed),
+            Caches {
                 views: vec!["vendor".into()],
                 mounts: vec![mounted.clone()],
-                dropped: Vec::new(),
             }
         );
-        assert_eq!(
-            brought_back(&job, &failed),
-            Back {
-                dropped: vec!["vendor".into()],
-                ..Back::default()
-            }
-        );
+        assert_eq!(stored_caches(&job, &failed), Caches::default());
+        assert_eq!(cache_views(&job), ["vendor"]);
         // What its tools check themselves is stored after a failed command too.
         job.caches[0].scope.class = Class::Compiler;
-        assert_eq!(brought_back(&job, &failed).mounts, [mounted]);
+        assert_eq!(stored_caches(&job, &failed).mounts, [mounted]);
     }
 
     #[test]

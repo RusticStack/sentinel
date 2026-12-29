@@ -2,6 +2,7 @@
 
 use std::{
     path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
     time::Duration,
 };
 
@@ -14,14 +15,11 @@ use crate::{
     process,
 };
 
-/// What becomes of the caches a job wrote in a VM, which can take minutes to copy.
+/// The caches of a job that are stored: directories of its workspace, and host directories of its writable mounts.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct Back {
-    /// Directories of the workspace, and host directories of writable mounts, that are stored afterwards.
+pub struct Caches {
     pub views: Vec<String>,
     pub mounts: Vec<PathBuf>,
-    /// Directories of the workspace that are not: the host's restored copy is no longer what the job has.
-    pub dropped: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -61,12 +59,36 @@ impl Sandbox {
         }
     }
 
-    /// Makes what the host reads after the steps current on the host: a container shares the host's
-    /// directories already; a VM copies the artifact paths and the caches in `back` back.
-    pub fn sync_out(&self, workspace: &Path, artifact_paths: &[String], back: &Back) -> Result<()> {
+    /// Makes what the verdict needs current on the host: a container shares the host's directories already; a VM
+    /// ends the job's processes and copies the artifact paths. `views` are the caches in the workspace.
+    pub fn sync_out(
+        &self,
+        workspace: &Path,
+        artifact_paths: &[String],
+        views: &[String],
+    ) -> Result<()> {
         match self {
             Sandbox::Container(_) => Ok(()),
-            Sandbox::Vm(vm) => vm.sync_out(workspace, artifact_paths, back),
+            Sandbox::Vm(vm) => vm.sync_out(workspace, artifact_paths, views),
+        }
+    }
+
+    /// Whether `caches` are still in the sandbox alone after [`Sandbox::sync_out`], so that it has to stay up for
+    /// [`Sandbox::bring_caches`].
+    pub fn keeps(&self, caches: &Caches) -> bool {
+        matches!(self, Sandbox::Vm(_)) && *caches != Caches::default()
+    }
+
+    /// Copies `caches` to the host, which can take minutes. After an error none of them is whole.
+    pub fn bring_caches(
+        &self,
+        workspace: &Path,
+        caches: &Caches,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        match self {
+            Sandbox::Container(_) => Ok(()),
+            Sandbox::Vm(vm) => vm.bring_caches(workspace, caches, cancel),
         }
     }
 

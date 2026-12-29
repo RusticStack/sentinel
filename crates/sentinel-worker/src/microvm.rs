@@ -52,7 +52,7 @@ use crate::{
     outputs::{Contents, Unread, Violation},
     podman::{Exit, Limits, Mount, Network, Store, Terminated, WORKSPACE_MOUNT},
     process,
-    sandbox::Back,
+    sandbox::Caches,
 };
 
 /// Under the worker's data root.
@@ -1269,6 +1269,21 @@ fn stream_budget(scratch_bytes: u64) -> u64 {
 
 const STREAM_EXCEEDED: &str = "the guest streamed more than its declared disk";
 
+/// A stream that ends with an error once `cancel` is set.
+struct Cancelable<'a, R> {
+    stream: R,
+    cancel: &'a AtomicBool,
+}
+
+impl<R: Read> Read for Cancelable<'_, R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(io::Error::other("canceled"));
+        }
+        self.stream.read(out)
+    }
+}
+
 /// A reader that fails once more than `left` bytes have come through it.
 struct Capped<R> {
     inner: R,
@@ -2223,41 +2238,51 @@ impl Vm {
         self.client.expect_done("retract secrets")
     }
 
-    /// Brings back what the host reads after the steps: `workspace_paths` (relative to the workspace, the
-    /// artifacts) and the caches in `back`, whose host copy is replaced by the guest's so a file the job deleted
-    /// is gone.
+    /// Ends what the steps left running, for good: nothing starts a process in the guest after this. Then brings back
+    /// `workspace_paths` (relative to the workspace, the artifacts). An artifact in one of `views`, the caches in the
+    /// workspace, is what the guest has and never what was restored there.
     pub fn sync_out(
         &self,
         workspace: &Path,
         workspace_paths: &[String],
-        back: &Back,
+        views: &[String],
     ) -> Result<()> {
-        // One budget for the whole sync: all of it comes off the guest's one disk.
-        let mut left = self.stream_budget;
-        // First, so that an artifact in one of them is what the guest has and never what was restored.
-        for rel in &back.dropped {
-            clear_view(workspace, rel)?;
-        }
+        self.clear_strays()?;
         let patterns: Vec<&str> = workspace_paths.iter().map(String::as_str).collect();
-        self.pull_workspace_within(workspace, &patterns, &mut left)?;
-        for rel in &back.views {
+        let roots = fetch_roots(&patterns);
+        for view in views.iter().filter(|view| overlaps(&roots, view)) {
+            clear_view(workspace, view)?;
+        }
+        self.pull_workspace(workspace, &patterns)
+    }
+
+    /// Replaces the host's copy of each of `caches` by the guest's, so that a file the job deleted is gone.
+    pub fn bring_caches(
+        &self,
+        workspace: &Path,
+        caches: &Caches,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        // One budget for all: they come off the guest's one disk.
+        let mut left = self.stream_budget;
+        let mut bring = |root: &str, path: &str, host: &Path| {
+            self.client.get(root, vec![path.to_owned()], |stream| {
+                let stream = Cancelable { stream, cancel };
+                unpack_bounded(stream, host, &mut left)
+            })
+        };
+        for rel in &caches.views {
             // Only a real directory is replaced: a path the job's checkout made a link or a file, or one that
             // lies behind such a link, is left to publication, which resolves it without following links.
-            if !clear_view(workspace, rel)? {
-                continue;
+            if clear_view(workspace, rel)? {
+                bring(&guest_path(WORKSPACE_MOUNT), rel, workspace)?;
             }
-            self.client.get_into(
-                &guest_path(WORKSPACE_MOUNT),
-                vec![rel.clone()],
-                workspace,
-                &mut left,
-            )?;
         }
-        let kept = |host: &PathBuf| back.mounts.contains(host);
-        for (guest, host) in self.writable.iter().filter(|(_, host)| kept(host)) {
-            clear_dir(host)?;
-            self.client
-                .get_into(guest, vec![".".into()], host, &mut left)?;
+        for (guest, host) in &self.writable {
+            if caches.mounts.contains(host) {
+                clear_dir(host)?;
+                bring(guest, ".", host)?;
+            }
         }
         Ok(())
     }
@@ -2267,21 +2292,12 @@ impl Vm {
     /// directory it starts from and the host applies the glob to what arrived.
     pub fn pull_workspace(&self, workspace: &Path, patterns: &[&str]) -> Result<()> {
         let mut left = self.stream_budget;
-        self.pull_workspace_within(workspace, patterns, &mut left)
-    }
-
-    fn pull_workspace_within(
-        &self,
-        workspace: &Path,
-        patterns: &[&str],
-        budget: &mut u64,
-    ) -> Result<()> {
         let roots = fetch_roots(patterns);
         if roots.is_empty() {
             return Ok(());
         }
         self.client
-            .get_into(&guest_path(WORKSPACE_MOUNT), roots, workspace, budget)
+            .get_into(&guest_path(WORKSPACE_MOUNT), roots, workspace, &mut left)
     }
 
     pub fn destroy(self) -> Result<()> {
@@ -2430,6 +2446,14 @@ fn fetch_roots(patterns: &[&str]) -> Vec<String> {
             .any(|other| other != r && r.starts_with(&format!("{other}/")))
     });
     roots
+}
+
+/// Whether something below one of `roots` ([`fetch_roots`]) can lie in `view`.
+fn overlaps(roots: &[String], view: &str) -> bool {
+    let view = Path::new(view);
+    roots
+        .iter()
+        .any(|root| root == "." || view.starts_with(root) || Path::new(root).starts_with(view))
 }
 
 fn guest_path(container: &str) -> String {
@@ -3431,6 +3455,20 @@ mod tests {
             ["out", "output"]
         );
         assert!(fetch_roots(&[]).is_empty());
+        for (pattern, view, shared) in [
+            ("target/release/app", "target", true),
+            ("target/**", "target/debug", true),
+            ("**/*.xml", "target", true),
+            ("target-list/**", "target", false),
+            ("out/**", "target", false),
+        ] {
+            assert_eq!(
+                overlaps(&fetch_roots(&[pattern]), view),
+                shared,
+                "{pattern}"
+            );
+        }
+        assert!(!overlaps(&[], "target"));
     }
 
     #[test]
