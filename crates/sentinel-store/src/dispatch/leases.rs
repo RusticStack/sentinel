@@ -20,6 +20,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard},
+    time::Instant,
 };
 
 use rusqlite::{Connection, OptionalExtension, Transaction, functions::FunctionFlags, params};
@@ -67,6 +68,21 @@ enum Note {
     Settling(WorkerId, AttemptId),
     Gone(WorkerId, AttemptId),
     Revoked(WorkerId),
+}
+
+impl Note {
+    /// The note as it counts now that the commit is through. No heartbeat could renew the lease while the commit waited
+    /// for the disk, so that time is not the worker's. Whole seconds: less does not matter to a lease.
+    fn after(self, noted: Instant) -> Note {
+        match self {
+            Note::Held(worker, attempt, until) => {
+                let waited = i64::try_from(noted.elapsed().as_secs()).unwrap_or(i64::MAX);
+                let until = until.saturating_add(waited.saturating_mul(1000));
+                Note::Held(worker, attempt, until)
+            }
+            note => note,
+        }
+    }
 }
 
 /// What a heartbeat renewed.
@@ -401,8 +417,8 @@ pub fn renew(
     }
 }
 
-/// What the transaction the writer runs has done to leases so far.
-pub(crate) struct Noted(Arc<Mutex<Vec<Note>>>);
+/// What the transaction the writer runs has done to leases so far, and when.
+pub(crate) struct Noted(Arc<Mutex<Vec<(Note, Instant)>>>);
 
 const HELD: i64 = 0;
 const SETTLING: i64 = 1;
@@ -429,7 +445,7 @@ impl Noted {
                     (REVOKED, Ok(worker), None) => Note::Revoked(worker),
                     _ => return Ok(None::<i64>),
                 };
-                lock(&notes).push(note);
+                lock(&notes).push((note, Instant::now()));
                 Ok(None::<i64>)
             },
         )?;
@@ -440,7 +456,7 @@ impl Noted {
     pub(crate) fn settle(&self, committed: bool, leases: &Leases) {
         let mut notes = lock(&self.0);
         if committed && !notes.is_empty() {
-            leases.apply(notes.drain(..));
+            leases.apply(notes.drain(..).map(|(note, at)| note.after(at)));
         } else {
             notes.clear();
         }
@@ -460,7 +476,7 @@ fn note(
     Ok(())
 }
 
-/// The worker took the attempt. The lease counts from the commit's side of a wait for the disk, not from the offer.
+/// The worker took the attempt. Its lease counts from the commit, not from the offer: see [`Note::after`].
 pub(super) fn note_held(
     tx: &Transaction<'_>,
     worker: WorkerId,
@@ -508,6 +524,19 @@ mod tests {
         let attempt = AttemptId::new();
         leases.apply([Note::Held(worker, attempt, until)].into_iter());
         attempt
+    }
+
+    #[test]
+    fn a_commit_that_waits_for_the_disk_takes_nothing_from_a_new_lease() {
+        let (leases, worker, attempt) = (empty(), WorkerId::new(), AttemptId::new());
+        let mut conn = Connection::open_in_memory().unwrap();
+        let noted = Noted::install(&conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        note_held(&tx, worker, attempt, at(0)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        tx.commit().unwrap();
+        noted.settle(true, &leases);
+        assert!(leases.until(worker, attempt) >= Some(at(LEASE + 1000)));
     }
 
     #[test]
