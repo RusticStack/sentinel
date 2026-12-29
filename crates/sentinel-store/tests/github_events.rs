@@ -15,6 +15,7 @@ use sentinel_store::{
     auth::{self, NamespaceKind, provisioning},
     checks, github_events,
     github_events::Event,
+    intake::{self, Resolution::Ignored},
     on_github,
     provenance::{self, Provenance},
     registration::{self, Authority},
@@ -1001,6 +1002,86 @@ fn a_row_that_keeps_failing_is_pushed_out_and_then_quarantined() {
     );
 }
 
+/// GitHub offers *Re-run* on every check of an App, also on one that no run stands behind.
+#[test]
+fn a_rerequest_of_a_pull_request_that_had_no_merge_looks_at_it_again() {
+    let mut f = fixture();
+    let base = "a".repeat(40);
+    let tx = f.conn.transaction().unwrap();
+    let first = intake::accept(
+        &tx,
+        f.repo,
+        &intake::NewDelivery {
+            authentication: intake::Authentication::SignedWebhook,
+            provider: "github",
+            external_id: "pushed",
+            event: "pull_request",
+            ref_name: REF,
+            old_sha: &base,
+            new_sha: SHA_B,
+        },
+        Some(&intake::PrTerms {
+            number: 7,
+            action: "synchronize",
+            draft: false,
+            head_ref: "feature",
+            head_sha: SHA_B,
+            head_repo: GITHUB_REPO_ID,
+            base_ref: "main",
+            base_sha: &base,
+            merge_sha: None,
+            updated: Some(UnixMillis(NOW.0 - 20_000)),
+        }),
+        UnixMillis(NOW.0 - 20_000),
+    )
+    .unwrap()
+    .id();
+    intake::settle(&tx, first, Ignored(intake::MERGE_UNANSWERED), NOW).unwrap();
+    let check = checks::of_delivery(&tx, first).unwrap().unwrap();
+    checks::create_started(&tx, check.id, check.seq, NOW).unwrap();
+    checks::published(
+        &tx,
+        check.id,
+        check.seq,
+        4242,
+        Some(9001),
+        NOW,
+        check.status,
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let event = Event::Rerequest {
+        installation: INSTALLATION,
+        repository: GITHUB_REPO_ID,
+        head: SHA_B.into(),
+        check: Some((4242, checks::create_identity(&check.external_id, check.seq))),
+        suite: 9001,
+    };
+    assert_eq!(accept(&mut f, "d-again", 1, &event).0, "rerequested");
+    let open = |f: &Fixture| {
+        intake::list(&f.conn, f.tenant, f.repo, Some(intake::State::Pending), 10).unwrap()
+    };
+    let [again] = &open(&f)[..] else {
+        panic!("one event is looked at again");
+    };
+    let (old, new) = (
+        intake::pr_for(&f.conn, first).unwrap().unwrap(),
+        intake::pr_for(&f.conn, again.id).unwrap().unwrap(),
+    );
+    assert_eq!(
+        (new.number, &new.head_sha, &new.base_sha, &new.action),
+        (7, &old.head_sha, &old.base_sha, &old.action)
+    );
+    // What the new one says takes the place of "not tested".
+    let tx = f.conn.transaction().unwrap();
+    intake::settle(&tx, again.id, Ignored("no_trigger"), NOW).unwrap();
+    tx.commit().unwrap();
+    let check = checks::of_delivery(&f.conn, again.id).unwrap().unwrap();
+    assert_eq!(check.conclusion, Some(checks::Conclusion::Neutral));
+    assert_eq!(accept(&mut f, "d-old", 2, &event).0, "unknown_check");
+    assert!(open(&f).is_empty());
+}
+
 #[test]
 fn the_candidate_limit_bounds_a_rerequest() {
     let mut f = fixture();
@@ -1051,6 +1132,11 @@ fn the_rerequest_lookups_are_index_ranges() {
         !candidates.contains("SCAN check_publications"),
         "{candidates}"
     );
+    let unmerged = plan_of(
+        github_events::UNMERGED_SQL,
+        &[&id.as_slice(), &SHA_B, &Some(1i64), &"x", &1i64],
+    );
+    assert!(!unmerged.contains("SCAN"), "{unmerged}");
     let stale = plan_of(github_events::RERUN_STALE_SQL, &[&id.as_slice()]);
     assert!(
         stale.contains("runs_by_repo"),

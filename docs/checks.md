@@ -76,6 +76,8 @@ The address is `public_url` in `server.toml`. It must be the origin of the web i
 
 *Re-run* on GitHub starts the run of the check again, or for a suite every run of that commit, at most 64. If another run [decides](#several-runs-of-one-commit) and this one did not fail as badly, it starts the failed jobs of that one, provided that both are of pull requests or of the same branch or tag. Otherwise nothing starts, and the summary names what decides. The run must have ended, still be the newest for its ref, and its repository must still be allowed to build it. The new attempt appears as new checks. It uses the same commit, pipeline and images; a new push is what picks up changes.
 
+The check of a pull request that was not tested for want of a [merge](intake.md#pull-requests) has no run. *Re-run* there asks GitHub for the merge again.
+
 Changes to the App's installation and its repositories arrive the same way. Losing access takes effect at once; gaining it is confirmed with GitHub first ([repositories](sources.md#repositories-of-a-github-installation)).
 
 ## What others say of the commit

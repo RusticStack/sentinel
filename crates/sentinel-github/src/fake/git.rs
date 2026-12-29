@@ -24,6 +24,8 @@ struct Commit {
 struct Pull {
     repository: String,
     facts: Published,
+    /// The head and the base that the test merge was made of.
+    tested: Option<[Option<String>; 2]>,
 }
 
 /// A pull request as a test reads it back.
@@ -193,6 +195,23 @@ impl Git {
         self.pulls.iter().map(|pull| pull.facts.clone()).collect()
     }
 
+    pub(super) fn open(&mut self, repository: &str, branch: &str, base: &str) -> u64 {
+        let number = self.pulls.len() as u64 + 1;
+        self.pulls.push(Pull {
+            repository: repository.to_owned(),
+            facts: Published {
+                number,
+                state: "open".to_owned(),
+                branch: branch.to_owned(),
+                base: base.to_owned(),
+                title: "A change".to_owned(),
+                body: String::new(),
+            },
+            tested: None,
+        });
+        number
+    }
+
     pub(super) fn close(&mut self, number: u64) {
         for pull in &mut self.pulls {
             if pull.facts.number == number {
@@ -325,6 +344,7 @@ impl Git {
                 self.pulls.push(Pull {
                     repository: request.repository.clone(),
                     facts,
+                    tested: None,
                 });
                 answer
             }
@@ -351,6 +371,31 @@ impl Git {
             }
             _ => return None,
         })
+    }
+
+    /// "Get a pull request": reading it starts the test merge, and says `null` until that is done, here by the next time.
+    /// A push to either branch asks for another one.
+    pub(super) fn read_pull(&mut self, request: &Request<'_>, number: &str, id: u64) -> Answer {
+        if !request.may("pull_requests", "read") {
+            return refusal(403, "Resource not accessible by integration");
+        }
+        let Some(at) = self.pulls.iter().position(|pull| {
+            pull.repository == request.repository && pull.facts.number.to_string() == number
+        }) else {
+            return not_found();
+        };
+        let facts = self.pulls[at].facts.clone();
+        let sides = [&facts.branch, &facts.base].map(|b| self.branch(&request.repository, b));
+        let mut answer = self.pull_json(request, &facts);
+        answer["base"]["repo"] = json!({"id": id});
+        answer["mergeable"] = Value::Null;
+        answer["merge_commit_sha"] = Value::Null;
+        if self.pulls[at].tested.as_ref() == Some(&sides) {
+            answer["mergeable"] = json!(true);
+            answer["merge_commit_sha"] = json!(sha(&format!("merge\0{sides:?}")));
+        }
+        self.pulls[at].tested = Some(sides);
+        ok(200, &answer)
     }
 
     fn write_tree(&mut self, request: &Request<'_>) -> Answer {

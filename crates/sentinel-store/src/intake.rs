@@ -406,6 +406,8 @@ pub struct PrDelivery {
     pub base_ref: String,
     pub base_sha: String,
     pub merge_sha: Option<String>,
+    /// When it was as the event tells it, by GitHub's clock.
+    pub updated: Option<UnixMillis>,
 }
 
 pub fn pr_for(conn: &Connection, delivery: DeliveryId) -> Result<Option<PrDelivery>> {
@@ -419,11 +421,12 @@ pub fn pr_for(conn: &Connection, delivery: DeliveryId) -> Result<Option<PrDelive
         String,
         String,
         Option<String>,
+        Option<i64>,
     );
     let row: Option<Row> = conn
         .prepare_cached(
             "SELECT number, action, draft, head_ref, head_sha, head_repo_id, base_ref, base_sha,
-                    merge_sha
+                    merge_sha, updated_ms
              FROM pr_deliveries WHERE delivery_id = ?1",
         )?
         .query_row([delivery.as_bytes()], |r| {
@@ -437,11 +440,22 @@ pub fn pr_for(conn: &Connection, delivery: DeliveryId) -> Result<Option<PrDelive
                 r.get(6)?,
                 r.get(7)?,
                 r.get(8)?,
+                r.get(9)?,
             ))
         })
         .optional()?;
-    let Some((number, action, draft, head_ref, head_sha, head_repo, base_ref, base_sha, merge_sha)) =
-        row
+    let Some((
+        number,
+        action,
+        draft,
+        head_ref,
+        head_sha,
+        head_repo,
+        base_ref,
+        base_sha,
+        merge_sha,
+        updated,
+    )) = row
     else {
         return Ok(None);
     };
@@ -455,7 +469,54 @@ pub fn pr_for(conn: &Connection, delivery: DeliveryId) -> Result<Option<PrDelive
         base_ref,
         base_sha,
         merge_sha,
+        updated: updated.map(UnixMillis),
     }))
+}
+
+/// Takes the event of a pull request in once more, because somebody asked for it: as an event of now, whose checks come
+/// in the place of the ones the first left.
+pub(crate) fn accept_again(
+    tx: &Transaction<'_>,
+    id: DeliveryId,
+    now: UnixMillis,
+) -> Result<DeliveryId> {
+    let first = get(tx, id)?;
+    let pr = pr_for(tx, id)?.ok_or(Error::NotFound)?;
+    let text = |value: &Option<String>| value.clone().ok_or(Error::Corrupt("delivery"));
+    let again = accept(
+        tx,
+        first.repo,
+        &NewDelivery {
+            authentication: Authentication::SignedWebhook,
+            provider: &first.provider,
+            external_id: &format!("again-{}", DeliveryId::new()),
+            event: &first.event,
+            ref_name: &text(&first.ref_name)?,
+            old_sha: &text(&first.old_sha)?,
+            new_sha: &text(&first.new_sha)?,
+        },
+        Some(&PrTerms {
+            number: pr.number,
+            action: &pr.action,
+            draft: pr.draft,
+            head_ref: &pr.head_ref,
+            head_sha: &pr.head_sha,
+            head_repo: pr.head_repo,
+            base_ref: &pr.base_ref,
+            base_sha: &pr.base_sha,
+            merge_sha: pr.merge_sha.as_deref(),
+            updated: None,
+        }),
+        now,
+    )?
+    .id();
+    tx.prepare_cached(
+        "UPDATE webhook_deliveries SET (subject, author, sender_id, sender_app) =
+            (SELECT subject, author, sender_id, sender_app FROM webhook_deliveries WHERE id = ?2)
+         WHERE id = ?1",
+    )?
+    .execute(params![again.as_bytes(), id.as_bytes()])?;
+    Ok(again)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1233,6 +1294,9 @@ pub fn observed(conn: &Connection, id: DeliveryId) -> Result<bool> {
         .unwrap_or(false))
 }
 
+/// GitHub never said whether the pull request can be merged.
+pub const MERGE_UNANSWERED: &str = "merge_unanswered";
+
 /// A pipeline the delivery matched that cannot run, beside others of the same document that can.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
@@ -1384,6 +1448,29 @@ pub fn wait(
     Ok(())
 }
 
+/// How long, in seconds, the event of a pull request rests after each look for GitHub's test merge: about 15 minutes in
+/// all, most of the looks soon, because GitHub is mostly done in seconds.
+const MERGE_PAUSES_S: [i64; MAX_ATTEMPTS as usize - 1] = [2, 4, 10, 30, 90, 240, 540];
+
+/// GitHub has no test merge for `delivery`, as it was read, and did not say that there is a conflict. `met` is what it
+/// said instead, and `asked` how long it wants to be left alone.
+pub fn await_merge(
+    tx: &Transaction<'_>,
+    delivery: &Delivery,
+    met: Option<&str>,
+    asked: std::time::Duration,
+    now: UnixMillis,
+) -> Result<Retry> {
+    note(tx, delivery.id, met.unwrap_or_default())?;
+    let Some(pause) = MERGE_PAUSES_S.get(delivery.attempts as usize) else {
+        settle(tx, delivery.id, Resolution::Ignored(MERGE_UNANSWERED), now)?;
+        return Ok(Retry::Exhausted);
+    };
+    let asked = i64::try_from(asked.as_millis()).unwrap_or(i64::MAX);
+    let pause = (pause * 1000).max(asked.min(MAX_PAUSE_MS));
+    attempt_at(tx, delivery.id, delivery.attempts + 1, now.0 + pause)
+}
+
 /// The attempt at `delivery`, as it was read, failed in a way another one may not.
 pub fn defer(
     tx: &Transaction<'_>,
@@ -1418,7 +1505,15 @@ fn schedule_attempt(
     attempt: u32,
     now: UnixMillis,
 ) -> Result<Retry> {
-    let next_attempt_ms = now.0.saturating_add(backoff_ms(attempt));
+    attempt_at(tx, id, attempt, now.0.saturating_add(backoff_ms(attempt)))
+}
+
+fn attempt_at(
+    tx: &Transaction<'_>,
+    id: DeliveryId,
+    attempt: u32,
+    next_attempt_ms: i64,
+) -> Result<Retry> {
     let changed = tx
         .prepare_cached(
             "UPDATE webhook_deliveries SET attempts = ?2, next_attempt_ms = ?3
