@@ -459,6 +459,30 @@ fn idle_writers_close_are_capped_and_their_logs_expire() {
     assert_eq!(logs.sweep_dirs(256, |_| true).unwrap(), 10);
 }
 
+/// The clean-up removes run and job directories that are empty, and those of a log that is just being opened are.
+#[test]
+fn a_log_can_begin_while_the_clean_up_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let logs = LogStore::open(temp.path().join("logs")).unwrap();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    logs.sweep_dirs(256, |_| false).unwrap();
+                }
+            });
+        }
+        let begun = (0..200).try_for_each(|_| {
+            let (run, job, attempt) = (RunId::new(), JobId::new(), AttemptId::new());
+            logs.append_deferred(run, job, attempt, &frame(1, "a"))?;
+            logs.remove(run, job, attempt)
+        });
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        begun.unwrap();
+    });
+}
+
 #[test]
 fn pages_are_bounded_and_a_finished_step_is_reported() {
     use sentinel_store::logs::{Page, read_page};

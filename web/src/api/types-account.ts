@@ -97,6 +97,8 @@ export interface GithubApp {
   /** For administrators. The address of a shared App is told only to those of the platform. */
   public_url: string | null;
   webhook_url: string | null;
+  /** Where people sign in through an organization's own App; for its administrators. */
+  sign_in_url: string | null;
   webhook_reachable: boolean;
   reason: "no_public_url" | "not_https" | "private_address" | "tailnet_only" | "single_label_host" | null;
   can_create: boolean;

@@ -58,5 +58,14 @@ export const INSTALL_REFUSAL: Record<string, string> = {
   not_configured: "There is no GitHub App that works. Create one first, or ask the administrator of this Sentinel.",
 };
 
+/** The random part of an organization's sign-in address. */
+const SIGN_IN_CODE = /^[0-9a-f]{32}$/;
+
+/** What to read to learn how people sign in at an address. Without a code, or with something else in its place, it is the general one. */
+export const signInWays = (code: unknown) => (typeof code === "string" && SIGN_IN_CODE.test(code) ? `/api/v1/sign-in?organization=${code}` : "/api/v1/sign-in");
+
+/** The link that accepts an invitation, and offers the way in through the organization's own App. */
+export const invitationLink = (origin: string, token: string, code: string | null | undefined) => `${origin}/invitations/accept${code ? `?organization=${code}` : ""}#token=${token}`;
+
 /** Only the controller's own way to GitHub; anything else is no sign-in. */
 export const signInStart = (address: string | null | undefined) => (address && /^\/auth\/github\/start(\?[\w=&%.-]*)?$/.test(address) ? address : null);

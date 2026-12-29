@@ -18,8 +18,7 @@ export const Unusable = () => (
   </Note>
 );
 
-/** `signIn`: the address at which people sign in with the App. */
-export function AppFacts({ app: { app, webhook_url }, signIn }: { app: GithubApp; signIn?: string }) {
+export function AppFacts({ app: { app, webhook_url } }: { app: GithubApp }) {
   if (!app) return null;
   return (
     <Section title="The App" id="app">
@@ -30,11 +29,6 @@ export function AppFacts({ app: { app, webhook_url }, signIn }: { app: GithubApp
           </a>
         </Fact>
         <Fact label="Owner on GitHub">{app.owner}</Fact>
-        {signIn ? (
-          <Fact label="People sign in at" mono>
-            <span className="break-all">{signIn}</span>
-          </Fact>
-        ) : null}
         {webhook_url ? (
           <Fact label="Events go to" mono>
             <span className="break-all">{webhook_url}</span>

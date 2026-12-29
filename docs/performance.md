@@ -14,7 +14,7 @@ v0.1 is released when all four pass on hardware the project owns. The thresholds
 
 | Gate | Passes when | State |
 |---|---|---|
-| G1 engine overhead | wall time less the job's own steps is at most 4 s at p95 on every pilot lane, 20 samples each | **Fails.** gson 2.66 s; ripgrep 5.68 s; cli 8.66 s |
+| G1 engine overhead | wall time less the job's own steps is at most 4 s at p95 on every pilot lane, 20 samples each | **Passes.** ripgrep 1.89 s; gson 2.05 s; cli 2.61 s. gson was measured on an earlier build than the other two |
 | G2 against a GitHub runner | every pilot lane takes at most 0.75x the time of a self-hosted GitHub Actions runner on the same host at the same commit, fresh tests forced on both sides | **No result.** The only GitHub series is two months older and has five samples; against it the lanes stand at 0.45, 0.48 and 0.63 |
 | G3 right verdicts | 500 jobs on three workers, while workers and the controller are killed and links are cut, end with no wrong verdict | **No result.** A rehearsal with three worker processes on one host had none wrong in 500 |
 | G4 first run | a fresh install reaches its first green run in 30 minutes by [the guide](onboarding.md) | Not measured |
@@ -23,25 +23,25 @@ Blacksmith is a comparison to publish when access exists, never a gate.
 
 ### Pilot lanes
 
-Warm: an unchanged tree and the caches of the run before, every test executed. The worker and its jobs were held to one six-core complex (`0-5,12-17`). Seconds, 20 samples a lane, from [`pilots.jsonl`](../bench/records/pilots.jsonl):
+Warm: an unchanged tree and the caches of the run before, every test executed. The worker and its jobs were held to one six-core complex (`0-5,12-17`). Seconds, 20 samples a lane, from [`pilots.jsonl`](../bench/records/pilots.jsonl). cli and ripgrep were taken on 2026-12-28 at `6318b09b`, gson on 2026-12-27 at `5a583146`, with CPU pressure under 10 % at the start of each sample:
 
 | Lane | Wall p50 | Wall p95 | Steps p50 | Overhead p50 | Overhead p95 |
 |---|---|---|---|---|---|
-| cli (Go) | 65.8 | 69.6 | 58.2 | 7.27 | 8.66 |
-| ripgrep (Rust) | 12.6 | 14.7 | 8.5 | 3.81 | 5.68 |
-| gson (Maven, three JDKs at once) | 38.9 | 39.5 | 36.6 | 2.15 | 2.66 |
+| cli (Go) | 60.5 | 65.0 | 57.9 | 2.53 | 2.61 |
+| ripgrep (Rust) | 9.7 | 10.2 | 8.4 | 1.34 | 1.89 |
+| gson (Maven, three JDKs at once) | 38.2 | 38.8 | 36.6 | 1.47 | 2.05 |
 
 Where the overhead goes, median seconds along the job that finished last:
 
 | Lane | Push to queued | Placement | Prepare | of which cache restore | After the last step | Report |
 |---|---|---|---|---|---|---|
-| cli | 0.52 | 0.08 | 3.08 | 2.08 | 3.58 | 0.01 |
-| ripgrep | 0.21 | 0.07 | 1.30 | 0.83 | 2.20 | 0.01 |
-| gson | 0.21 | 0.10 | 1.03 | 0.21 | 0.78 | 0.01 |
+| cli | 0.27 | 0.98 | 1.09 | 0.11 | 0.16 | 0.02 |
+| ripgrep | 0.24 | 0.51 | 0.43 | 0.01 | 0.14 | 0.02 |
+| gson | 0.24 | 0.16 | 0.92 | 0.01 | 0.13 | 0.02 |
 
-Overhead follows the size of the caches (cli 1.85 GB in 40,000 files, ripgrep 1.49 GB, gson 0.17 to 0.19 GB a job): they are copied in before the first step, and the verdict waits until they are sealed again and the workspace is deleted.
+The caches (cli 1.85 GB in 40,000 files, ripgrep 1.49 GB, gson 0.17 to 0.19 GB a job) are laid under the job instead of copied, and the verdict does not wait until they are sealed again and the workspace is deleted. The placement of cli and ripgrep holds that work of the job before: the harness pushes again as soon as it has a verdict, and the job takes the whole worker.
 
-**The unflattering case.** Those figures force every test to run. The cli project's own workflow lets Go keep its test cache, and then a GitHub runner on this host finished in 59 s at the median (October, five samples, [`github.jsonl`](../bench/records/github.jsonl)): less than Sentinel needs with fresh tests. With its test cache on, Sentinel takes 60.2 s (ten samples): the test step still runs for 50 s, against 2 s on the GitHub runner, so Go's cached results do not carry over from one Sentinel job to the next. The cause has not been traced.
+**The unflattering case.** Those figures force every test to run. The cli project's own workflow lets Go keep its test cache, and then a GitHub runner on this host finished in 59 s at the median (October, five samples, [`github.jsonl`](../bench/records/github.jsonl)): less than Sentinel needs with fresh tests. Sentinel's last series with the test cache on, at `8267fbe5`, took 60.2 s (ten samples), because no cached test result carried over from one job to the next. In a container they now do, which a test proves on a small module; the lane has not been measured again since.
 
 ### Latency
 
@@ -153,6 +153,7 @@ The `ssh` command must open a shell without a prompt, as an account with rootles
 ## Not measured
 
 - G2 with a current GitHub series, G3 on three machines, G4.
+- The cli lane with Go's cached test results, now that they carry over from one job to the next.
 - The pilot lanes cold and after a small edit, and in microVMs instead of containers.
 - A cache volume that can clone files (XFS, btrfs), where restore and publish would not copy.
 - `arm64-host`, and on `reference-host` anything but the use at rest.

@@ -123,6 +123,7 @@ pub enum Event {
     GithubAppReplaced = 100,
     GithubAppRemoved = 101,
     InstallationRefused = 102,
+    SignInAddressRenewed = 103,
 }
 
 impl Event {
@@ -207,6 +208,7 @@ impl Event {
             Event::GithubAppReplaced => "github-app-replaced",
             Event::GithubAppRemoved => "github-app-removed",
             Event::InstallationRefused => "installation-refused",
+            Event::SignInAddressRenewed => "sign-in-address-renewed",
         }
     }
 
@@ -291,6 +293,7 @@ impl Event {
             100 => Event::GithubAppReplaced,
             101 => Event::GithubAppRemoved,
             102 => Event::InstallationRefused,
+            103 => Event::SignInAddressRenewed,
             _ => return None,
         })
     }
@@ -1520,8 +1523,8 @@ mod tests {
                 assert!(names.insert(event.name()), "name {} reused", event.name());
             }
         }
-        // 62 contiguous codes, then 70..=77, 90, 91, 93, 94 and 98..=102; a new event must be added to `from_code` too.
-        assert_eq!(known, 62 + 8 + 9, "an event is missing from from_code");
+        // 62 contiguous codes, then 70..=77, 90, 91, 93, 94 and 98..=103; a new event must be added to `from_code` too.
+        assert_eq!(known, 62 + 8 + 10, "an event is missing from from_code");
         assert!(Event::from_code(0).is_none() && Event::from_code(63).is_none());
     }
 

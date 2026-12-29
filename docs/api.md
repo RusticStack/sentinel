@@ -305,7 +305,7 @@ Without a sign-in, JSON only, and from a browser only from this deployment's own
 | `POST /register` | `{email, password, display_name?, invitation?}` → `202`, the same for a known address. Reasons: `registration_closed`, `invitation_required`, `invitation_unusable` |
 | `POST /email/verify` | `{token, password?}`; needs the account's password or session (`not_owner`) |
 | `POST /email/resend` | `{email, password}`; always `202` |
-| `GET /sign-in?organization` | `{github}`: where signing in with GitHub starts at this address, or null. An organization that does not exist is answered like one without an App |
+| `GET /sign-in?organization` | `{github}`: where signing in with GitHub starts at the [address](accounts.md#sign-in) with this code, or null. Any other text, a name included, is answered like the address without one |
 | `GET /setup` | `{open, mail_configured}` |
 | `POST /setup` | [First administrator](accounts.md#the-first-administrator): `{token, email, password, registration, instance_name, display_name?, base_url?, personal_namespace?, organization?}` |
 | `POST /setup/mail-test` | `{token, to}` → `{sent, failure?, reason?}` |
@@ -322,7 +322,7 @@ Org admin, unless marked.
 | `PUT\|DELETE /tenants/{slug}/members/{user}` | `{role}`: `reader`, `operator` or `admin` (step-up). `{user}` is a `usr_` id, or the name of somebody who is a member already |
 | `PUT /tenants/{slug}/membership-source` | `{source: "github"}` or `"app"`: [follow GitHub](accounts.md#take-the-members-from-github). Step-up |
 | `GET /tenants/{slug}/invitations` | |
-| `POST /tenants/{slug}/invitations` | `{email, role?, expires_in_secs?}`; the answer has a `token` to pass on when no mail is sent. Step-up for `admin` |
+| `POST /tenants/{slug}/invitations` | `{email, role?, expires_in_secs?}`; the answer has a `token` to pass on when no mail is sent, and `sign_in_code` for `/invitations/accept?organization={sign_in_code}#token={token}`, null without an App of its own. Step-up for `admin` |
 | `DELETE /tenants/{slug}/invitations/{inv}` | |
 | `POST /tenants/{slug}/service-accounts` | `{name, role?}` → `{user, name, role}`. Step-up |
 | `PUT /tenants/{slug}/service-accounts/{usr}/repos/{name}` | `{access}`, any of `read`, `run` and `secrets` → `{user, repo, access}`. Step-up |
@@ -335,6 +335,7 @@ Org admin, unless marked.
 | `GET /tenants/{slug}/github/app` | Member: the [GitHub App](github-app.md#http-contract) the organization speaks through |
 | `POST /tenants/{slug}/github/app/manifest` | `{owner, public?}` → what to send to GitHub for an App of its own. Step-up |
 | `DELETE /tenants/{slug}/github/app` | Forget its own App. Step-up |
+| `POST /tenants/{slug}/github/app/sign-in-address` | Renew the address at which its people sign in with GitHub. Step-up |
 | `POST /tenants/{slug}/github/installation-url` | → `{install_url, expires_ms}`, for a browser session |
 
 ### Workers and queue
