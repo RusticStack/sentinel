@@ -14,6 +14,9 @@ const MAX_USES: usize = 2048;
 const MAX_COPIES: usize = 512;
 const USED_FOR_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const COPY_EVERY_MS: i64 = 60 * 60 * 1000;
+/// Of one organization within [`COPY_EVERY_MS`], about half of what the controller writes in that time. All share its pace
+/// and its store, which forgets the oldest copy, whoever it belongs to.
+const MAX_COPY_BYTES: u64 = 36 << 30;
 
 /// That a machine looked for a cache or stored it.
 struct Use {
@@ -28,7 +31,7 @@ struct Use {
 #[derive(Default)]
 struct Tenant {
     uses: VecDeque<Use>,
-    copies: VecDeque<([u8; 32], UnixMillis)>,
+    copies: VecDeque<([u8; 32], UnixMillis, u64)>,
 }
 
 impl Tenant {
@@ -102,12 +105,18 @@ impl Demand {
         };
         let mut tenants = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let copies = &mut tenants.entry(upload.tenant).or_default().copies;
-        copies.retain(|(_, at)| now.0 - at.0 < COPY_EVERY_MS);
+        copies.retain(|(_, at, _)| now.0 - at.0 < COPY_EVERY_MS);
+        let bytes = copies.iter().fold(upload.total, |sum, (_, _, bytes)| {
+            sum.saturating_add(*bytes)
+        });
         // Without room to remember one more, the hour could not be kept.
-        if copies.len() == MAX_COPIES || copies.iter().any(|(copied, _)| *copied == id) {
+        if copies.len() == MAX_COPIES
+            || bytes > MAX_COPY_BYTES
+            || copies.iter().any(|(copied, _, _)| *copied == id)
+        {
             return false;
         }
-        copies.push_back((id, now));
+        copies.push_back((id, now, upload.total));
         true
     }
 }
@@ -228,6 +237,21 @@ mod tests {
             assert_eq!(demand.due(&cache(1, class, "b"), NOW), at_once);
             assert!(demand.due(&cache(1, class, "a"), hour));
         }
+    }
+
+    #[test]
+    fn an_organization_has_a_bound_for_what_is_copied_in_an_hour() {
+        let demand = Demand::default();
+        let large = |tenant, key| Upload {
+            total: MAX_COPY_BYTES / 3,
+            ..cache(tenant, Class::Dependencies, key)
+        };
+        for key in ["a", "b", "c"] {
+            assert!(demand.due(&large(1, key), NOW));
+        }
+        assert!(!demand.due(&large(1, "d"), NOW));
+        assert!(demand.due(&large(2, "d"), NOW));
+        assert!(demand.due(&large(1, "d"), UnixMillis(NOW.0 + COPY_EVERY_MS)));
     }
 
     #[test]

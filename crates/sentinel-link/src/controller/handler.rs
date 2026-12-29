@@ -5,7 +5,7 @@ use std::{
     thread,
 };
 
-use sentinel_cache::remote::{Need, Pace, Upload};
+use sentinel_cache::remote::{Need, OFFER_BUDGET, Pace, Upload};
 use sentinel_core::{AttemptId, Event, Fence, JobId, RunId, RunnerLeaseId, UnixMillis, WorkerId};
 use sentinel_protocol::{
     limits::{MAX_ARTIFACT_BYTES, MAX_ARTIFACT_ENTRIES},
@@ -451,6 +451,10 @@ impl SessionHandler for Inner {
             .is_some_and(|peer| peer.protocol >= CACHE_CREDIT);
         if !paced {
             return None;
+        }
+        // Refused as too large before anything is written, so it takes nothing of what may be copied.
+        if self.pace.takes(upload.total) > OFFER_BUDGET {
+            return Some(root);
         }
         let now = UnixMillis::steady();
         let lacking = self.demand.lacking(worker, upload, now);

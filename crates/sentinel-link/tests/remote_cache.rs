@@ -596,7 +596,12 @@ fn what_another_machine_will_miss_is_copied_before_it_asks() {
         .writer()
         .write(move |tx| workers::undrain(tx, Authority::HostLocal, other))
         .unwrap();
-    offer(&*remote, &with(attempt, "lock-3")).unwrap();
+    let huge = Upload {
+        total: 1 << 40,
+        ..with(attempt, "lock-3")
+    };
+    assert_eq!(offer(&*remote, &huge), Err(Refusal::TooLarge));
+    offer(&*remote, &with(attempt, "lock-3")).expect("nothing of it was copied yet");
     offer(&*remote, &with(attempt, "lock-4")).unwrap();
     let mut got = Collect::default();
     their_remote
