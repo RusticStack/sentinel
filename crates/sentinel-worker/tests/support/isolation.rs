@@ -77,6 +77,15 @@ pub fn apply(executor: &Executor) {
     }
 }
 
+/// Removes what an attempt that ran without an executor left. The attempt itself tries for ten seconds, which is short
+/// on a busy machine, and it is the executor that goes on trying.
+pub fn put_away(attempt: AttemptId, store: &Store) {
+    if !microvm() {
+        let name = format!("sentinel-{attempt}");
+        podman::remove_named_within(&name, store, podman::PATIENT_REMOVE_TIMEOUT).unwrap();
+    }
+}
+
 /// The worker's live sandboxes: its containers and its microVMs.
 pub fn sandboxes(worker: WorkerId, worker_dir: &Path) -> usize {
     podman::owned(worker).unwrap().len() + microvm::owned(worker_dir).len()
