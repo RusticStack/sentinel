@@ -34,6 +34,10 @@ LIBSQLITE3_FLAGS = """
 -USQLITE_ENABLE_LOAD_EXTENSION -USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5
 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_STAT4 -USQLITE_SOUNDEX"""
 
+# A Windows that was just installed has no runtime of Visual C++, and the agent of its machines has to start there.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
 # A new or updated dependency must have been public for a week, so that a hijacked release is found and
 # yanked before it is taken. An urgent fix overrides it: CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE=0.
 [registry]
