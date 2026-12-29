@@ -581,13 +581,9 @@ pub fn list_images(store: &Store) -> Result<Vec<StoredImage>> {
 pub fn image_id(store: &Store, reference: &str) -> Option<String> {
     let mut cmd = podman_in(store);
     cmd.args(["image", "inspect", "--format", "{{.Id}}", "--", reference]);
-    let output = process::run(
-        cmd,
-        deadline(ANSWER_TIMEOUT),
-        "podman image inspect",
-    )
-    .ok()
-    .filter(process::Output::success)?;
+    let output = process::run(cmd, deadline(ANSWER_TIMEOUT), "podman image inspect")
+        .ok()
+        .filter(process::Output::success)?;
     Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
@@ -651,12 +647,7 @@ pub fn pull_checked(
     }
     let mut exists = podman_in(store);
     exists.args(["image", "exists", "--", &store.image(image)]);
-    let present = process::run(
-        exists,
-        deadline(ANSWER_TIMEOUT),
-        "podman image exists",
-    )?
-    .success();
+    let present = process::run(exists, deadline(ANSWER_TIMEOUT), "podman image exists")?.success();
     if present && !recheck {
         return Ok(true);
     }
