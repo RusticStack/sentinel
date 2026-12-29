@@ -504,3 +504,35 @@ fn a_waiting_job_leaves_its_concurrency_group_to_others_and_a_newer_run_can_take
     assert_eq!(w.state(old[0]).0, CANCELED);
     assert_eq!(w.state(new[0]), WAITS);
 }
+
+#[test]
+fn an_older_database_keeps_its_audit_and_its_jobs_ask_nobody() {
+    let mut fresh = Connection::open_in_memory().unwrap();
+    sentinel_store::migrate(&mut fresh).unwrap();
+    let mark: i32 = fresh
+        .query_row("PRAGMA application_id", [], |r| r.get(0))
+        .unwrap();
+    let mut conn = Connection::open_in_memory().unwrap();
+    sentinel_store::register_functions(&conn).unwrap();
+    conn.execute_batch(sentinel_store::schema::MIGRATIONS[0])
+        .unwrap();
+    conn.execute_batch(&format!(
+        "PRAGMA application_id = {mark}; PRAGMA user_version = 1; PRAGMA foreign_keys = ON;
+         INSERT INTO tenants(id, slug, kind, created_ms) VALUES (zeroblob(16), 'a', 0, 1);
+         INSERT INTO operation_audit(tenant_id, seq, at_ms, action, target, via)
+            VALUES (zeroblob(16), 1, 5, 3, zeroblob(16), 0);"
+    ))
+    .unwrap();
+    sentinel_store::migrate(&mut conn).unwrap();
+    let kept: (i64, i64, i64) = conn
+        .query_row("SELECT seq, at_ms, action FROM operation_audit", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    assert_eq!(kept, (1, 5, 3));
+    // It takes the new actions, and stays append-only.
+    let add = "INSERT INTO operation_audit(tenant_id, seq, at_ms, action, target, via)
+        VALUES (zeroblob(16), 2, 6, 5, zeroblob(16), 0)";
+    assert_eq!(conn.execute(add, []).unwrap(), 1);
+    assert!(conn.execute("DELETE FROM operation_audit", []).is_err());
+}

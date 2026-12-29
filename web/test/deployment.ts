@@ -95,6 +95,12 @@ ${SMALL}    steps:
       - id: loop
         run: i=0; while true; do i=$((i+1)); echo "round $i"; sleep 1; done
 `);
+const ASKS = pipeline(`  ship:
+    image: IMAGE
+    approval: {ask: "Ship the ledger?"}
+${SMALL}    steps:
+      - {id: ship, run: echo shipped}
+`);
 const NOWHERE = pipeline(`  render:
     image: IMAGE
     runs_on: {labels: [gpu]}
@@ -333,6 +339,30 @@ mirror = "https://downloads.example.invalid"
     await picture("run-canceled");
   });
 
+  await step("a job that asks waits for its answer, goes on with it, and asks again when it runs again", async () => {
+    push("ship", "Ship it", { ".sentinel.yml": ASKS });
+    const { id } = await newest("ship");
+    await page.goto("/");
+    const needs = page.getByRole("list", { name: "Needs you" });
+    await expect(needs.getByText("Ship the ledger?")).toBeVisible({ timeout: 30_000 });
+    await judge([["types", "Approvals", await json(context, "/api/v1/approvals")], ["types", "Run", await json(context, `/api/v1/runs/${id}`)]]);
+    await needs.getByRole("link", { name: /Ship the ledger/ }).click();
+    const asks = page.getByRole("region", { name: "Waits for approval" });
+    await expect(asks.getByRole("heading", { name: "Ship the ledger?" })).toBeVisible();
+    await picture("run-asks");
+    await asks.getByRole("button", { name: "Approve ship" }).click();
+    await expect(asks).toHaveCount(0);
+    await expect(page).toHaveTitle(/^Passed: Push to ship/, { timeout: 60_000 });
+    await expect(page.getByText(/^Ship the ledger\? Approved by/)).toBeVisible();
+    await page.getByRole("button", { name: "Run job again" }).click();
+    await asks.getByRole("button", { name: "Refuse ship" }).click({ timeout: 30_000 });
+    const dialog = page.getByRole("alertdialog");
+    await dialog.getByLabel("Why").fill("Once is enough");
+    await dialog.getByRole("button", { name: "Refuse" }).click();
+    await expect(page).toHaveTitle(/^Canceled: Push to ship/, { timeout: 30_000 });
+    await expect(page.getByText(/^Ship the ledger\? Refused by .*: Once is enough$/)).toBeVisible();
+  });
+
   await step("the queue names what nobody has", async () => {
     await page.goto("/queue");
     push("render", "Render the brochure", { ".sentinel.yml": NOWHERE });
@@ -472,7 +502,7 @@ async function contract() {
     const { jobs } = (await json(context, `/api/v1/runs/${id}`)) as { jobs: { name: string; attempt: string | null }[] };
     return { id, attempt: jobs.findLast(({ attempt }) => attempt)?.attempt, build: jobs.find(({ name }) => name === "build")?.attempt };
   };
-  const [good, bad, stopped, waiting] = [await of("main"), await of("round-totals"), await of("soak"), await of("render")];
+  const [good, bad, stopped, waiting, refused] = [await of("main"), await of("round-totals"), await of("soak"), await of("render"), await of("ship")];
   const { artifacts } = (await json(context, `/api/v1/runs/${good.id}/artifacts`)) as { artifacts: { id: string }[] };
   const repo = "/tenants/acme/repos/ledger";
   const reads: [module: string, type: string, path: string][] = [
@@ -484,7 +514,7 @@ async function contract() {
     ["types", "RunPage", "/runs?tenant=acme&limit=2"],
     ["types", "RunHistogram", "/runs/histogram"],
     ["types", "RepositoriesSummary", "/repositories/summary"],
-    ...[good, bad, stopped, waiting].flatMap(({ id }): [string, string, string][] => [
+    ...[good, bad, stopped, waiting, refused].flatMap(({ id }): [string, string, string][] => [
       ["types", "Run", `/runs/${id}`],
       ["types", "RunSnapshot", `/runs/${id}/wait`],
       ["types", "Pipeline", `/runs/${id}/pipeline`],
@@ -513,7 +543,7 @@ async function contract() {
     ["administration", "Hosts", "/admin/workers"],
     ["administration", "Pools", "/admin/pools"],
   ];
-  const parts = "active,pending,failed,mine,day,repositories,queue,workers,care,hosts";
+  const parts = "active,pending,failed,mine,approvals,day,repositories,queue,workers,care,hosts";
   await judge([
     ...(await Promise.all(reads.map(async ([module, type, where]): Promise<Answer> => [module, type, await json(context, `/api/v1${where}`)]))),
     ["aggregate", "Work", await json(context, `/aggregate/work?of=${parts}&org=acme&admin=acme`)],
