@@ -244,6 +244,7 @@ function artifact(n: number, name: string, job_name: string, created: number, fi
 function usualLog({ state }: Pick<HeldJob, "state">): GrowingLog {
   const log = new GrowingLog().add(0, "Fetching the toolchain\nrustc 1.97.0\n");
   for (let i = 1; i <= 8; i++) log.add(1, `test store::case_${String(i).padStart(3, "0")} ... ok\n`);
+  if (state === "running") return log;
   if (state === "infra_failed") {
     log.overdue = true;
     return log.add(1, "test store::case_009 ... ");
@@ -293,8 +294,8 @@ export function keep(to: Records, { id, jobs }: HeldRun): void {
     }
     to.logs.set(attempt, usualLog(each));
     if (state === "failed" || state === "timed_out" || state === "infra_failed") to.failures.set(attempt, usualFailure(each, id));
-    // Whoever lost its worker has no record of its steps.
-    if (state === "infra_failed") continue;
+    // Whoever lost its worker has no record of its steps, and one that runs has none yet.
+    if (state === "infra_failed" || state === "running") continue;
     const outcome = state === "canceled" ? "signaled" : state === "timed_out" || state === "failed" ? state : "passed";
     settled(to, attempt, [
       { index: 0, id: "prepare", outcome: "passed", duration_ns: 3.1e9 },

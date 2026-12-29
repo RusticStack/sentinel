@@ -160,6 +160,9 @@ pub(super) fn route(
         ("PUT" | "DELETE", ["api", "v1", "admin", "pools", pool, "grants", slug]) => {
             pool_grant(state, request, pool, slug, method == "PUT")
         }
+        ("PUT", ["api", "v1", "admin", "pools", pool, "shares"]) => {
+            share_pool_out(state, request, pool)
+        }
         ("GET", ["api", "v1", "admin", "audit"]) => audit(state, request, query),
         ("GET", ["api", "v1", "tenants", slug, "members"]) => members(state, request, slug, query),
         ("PUT" | "DELETE", ["api", "v1", "tenants", slug, "members", user]) => {
@@ -1076,6 +1079,49 @@ fn pool_grant(state: &State, request: &mut Request, pool: &str, slug: &str, gran
         .map_err(store_error)?;
     state.controller.wake();
     ok(json!({ "pool": pool.to_string(), "granted": grant }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SharesBody {
+    /// By organization. Empty takes every share away.
+    shares: std::collections::BTreeMap<String, WholeShare>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WholeShare {
+    cpu_millis: i64,
+    memory_bytes: i64,
+    disk_bytes: i64,
+}
+
+fn share_pool_out(state: &State, request: &mut Request, pool: &str) -> Route {
+    let who = platform(state, request, true)?;
+    let pool: PoolId = id(pool, "pool")?;
+    let SharesBody { shares } = parse(&body(request)?)?;
+    let authority = who.authority();
+    let given = shares.len();
+    state
+        .store
+        .writer()
+        .write(move |tx| {
+            let shares = shares
+                .iter()
+                .map(|(slug, share)| {
+                    let share = sentinel_store::dispatch::Capacity {
+                        cpu_millis: share.cpu_millis,
+                        memory_bytes: share.memory_bytes,
+                        disk_bytes: share.disk_bytes,
+                    };
+                    Ok((views::tenant_for_platform(tx, authority, slug)?, share))
+                })
+                .collect::<sentinel_store::Result<Vec<_>>>()?;
+            tenancy::share_pool_out(tx, authority, pool, &shares)
+        })
+        .map_err(store_error)?;
+    state.controller.wake();
+    ok(json!({ "pool": pool.to_string(), "shares": given }))
 }
 
 fn audit(state: &State, request: &Request, query: &str) -> Route {

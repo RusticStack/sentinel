@@ -696,6 +696,15 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
         return ok({ id: `pool_${body.name}`, name: body.name }, 201);
       }
       const pool = it.pools.find((each) => each.id === b)!;
+      if (c === "shares") {
+        const shares = body.shares as Record<string, Share>;
+        // The refusals of `share_pool_out`.
+        if (Object.keys(shares).length && Object.keys(shares).sort().join() !== [...pool.grants].sort().join()) return invalid("share: every organization of a pool has one, or none has");
+        const sizes = it.hosts.filter((host) => host.pool === b).map(({ host }) => host.effective);
+        if (sizes.some((size) => size.cpu_millis < Object.values(shares).reduce((sum, share) => sum + share.cpu_millis, 0))) return invalid("share: together they are larger than the smallest worker");
+        pool.shares = shares;
+        return ok({ pool: b, shares: Object.keys(shares).length });
+      }
       if (!it.tenants.some(({ slug, active }) => slug === d && active)) return missing();
       const others = pool.grants.filter((slug) => slug !== d);
       const share: Share | null = method === "PUT" && body?.cpu_millis ? body : null;

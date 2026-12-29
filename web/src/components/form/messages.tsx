@@ -84,7 +84,7 @@ export function Messages() {
       <p role="status" className="sr-only">
         {sentence}
       </p>
-      <div ref={region} popover="manual" role="status" className="pointer-events-none fixed inset-auto right-4 bottom-4 flex w-[min(24rem,calc(100vw-2rem))] flex-col gap-2 overflow-visible bg-transparent text-inherit" onPointerEnter={() => clearTimeout(timer)} onPointerLeave={leaveLater} onFocus={() => clearTimeout(timer)} onBlur={leaveLater}>
+      <div ref={region} popover="manual" data-messages role="status" className="pointer-events-none fixed inset-auto right-4 bottom-4 flex w-[min(24rem,calc(100vw-2rem))] flex-col gap-2 overflow-visible bg-transparent text-inherit" onPointerEnter={() => clearTimeout(timer)} onPointerLeave={leaveLater} onFocus={() => clearTimeout(timer)} onBlur={leaveLater}>
         {shown.map(({ id, kind, text, undo }) => (
           <div key={id} className="arrive pointer-events-auto flex items-start gap-2.5 rounded-lg bg-popover p-3 text-popover-foreground shadow-overlay">
             {kind === "done" ? <CircleCheckIcon className="mt-0.5 size-4 shrink-0 text-pass" /> : <OctagonXIcon className="mt-0.5 size-4 shrink-0 text-fail" />}

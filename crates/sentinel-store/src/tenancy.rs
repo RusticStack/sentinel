@@ -1,5 +1,7 @@
 //! Suspension stops work but never deletes retained evidence: runs, logs and artifacts stay.
 
+use std::collections::HashSet;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sentinel_core::{
     Actor, Event as JobEvent, JobId, PoolId, TenantId, UnixMillis, UserId, auth::Namespace,
@@ -267,21 +269,15 @@ pub fn grant_pool_share(
         if share.cpu_millis <= 0 || share.memory_bytes <= 0 || share.disk_bytes <= 0 {
             return Err(Error::InvalidInput("share"));
         }
-        let fits: bool = tx.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM workers
-               WHERE pool_id = ?1 AND revoked_ms IS NULL AND cpu_millis > 0
-                 AND (cpu_millis < ?2 OR memory_bytes < ?3 OR (disk_bytes > 0 AND disk_bytes < ?4)))",
-            params![
-                pool.as_bytes(),
-                cpu.saturating_add(share.cpu_millis),
-                memory.saturating_add(share.memory_bytes),
-                disk.saturating_add(share.disk_bytes)
-            ],
-            |r| r.get(0),
+        require_room(
+            tx,
+            pool,
+            Capacity {
+                cpu_millis: cpu.saturating_add(share.cpu_millis),
+                memory_bytes: memory.saturating_add(share.memory_bytes),
+                disk_bytes: disk.saturating_add(share.disk_bytes),
+            },
         )?;
-        if !fits {
-            return Err(Error::InvalidInput(SHARES_TOO_LARGE));
-        }
     }
     tx.execute(
         "DELETE FROM pool_grants WHERE pool_id = ?1 AND tenant_id = ?2",
@@ -311,6 +307,89 @@ pub fn grant_pool_share(
         authority.host_local(),
         Some(&slug),
     )
+}
+
+/// Refuses shares that are together larger than the smallest worker of the pool. A disk of 0 has not been measured.
+fn require_room(tx: &Transaction<'_>, pool: PoolId, together: Capacity) -> Result<()> {
+    let fits: bool = tx.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM workers
+           WHERE pool_id = ?1 AND revoked_ms IS NULL AND cpu_millis > 0
+             AND (cpu_millis < ?2 OR memory_bytes < ?3 OR (disk_bytes > 0 AND disk_bytes < ?4)))",
+        params![
+            pool.as_bytes(),
+            together.cpu_millis,
+            together.memory_bytes,
+            together.disk_bytes
+        ],
+        |r| r.get(0),
+    )?;
+    if fits {
+        Ok(())
+    } else {
+        Err(Error::InvalidInput(SHARES_TOO_LARGE))
+    }
+}
+
+/// Gives every organization of a shared pool its share at once, or with none takes all of them away. One by one would
+/// close the pool to the others on the way.
+pub fn share_pool_out(
+    tx: &Transaction<'_>,
+    authority: Authority,
+    pool: PoolId,
+    shares: &[(TenantId, Capacity)],
+) -> Result<()> {
+    authority.require_platform(tx)?;
+    let granted = tx
+        .prepare("SELECT tenant_id FROM pool_grants WHERE pool_id = ?1")?
+        .query_map([pool.as_bytes()], |r| r.get::<_, [u8; 16]>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    if granted.is_empty() {
+        return Err(Error::NotFound);
+    }
+    let named: HashSet<[u8; 16]> = shares.iter().map(|(tenant, _)| *tenant.as_bytes()).collect();
+    if !shares.is_empty() && (named != granted || named.len() != shares.len()) {
+        return Err(Error::InvalidInput(SHARE_FOR_ALL));
+    }
+    let mut together = Capacity {
+        cpu_millis: 0,
+        memory_bytes: 0,
+        disk_bytes: 0,
+    };
+    for (_, share) in shares {
+        if share.cpu_millis <= 0 || share.memory_bytes <= 0 || share.disk_bytes <= 0 {
+            return Err(Error::InvalidInput("share"));
+        }
+        together.cpu_millis = together.cpu_millis.saturating_add(share.cpu_millis);
+        together.memory_bytes = together.memory_bytes.saturating_add(share.memory_bytes);
+        together.disk_bytes = together.disk_bytes.saturating_add(share.disk_bytes);
+    }
+    require_room(tx, pool, together)?;
+    for tenant in granted {
+        let tenant = TenantId::from_bytes(tenant).map_err(|_| Error::Corrupt("tenant id"))?;
+        let share = shares.iter().find(|(of, _)| *of == tenant).map(|(_, s)| s);
+        tx.execute(
+            "UPDATE pool_grants SET share_cpu_millis = ?3, share_memory_bytes = ?4, share_disk_bytes = ?5
+             WHERE pool_id = ?1 AND tenant_id = ?2",
+            params![
+                pool.as_bytes(),
+                tenant.as_bytes(),
+                share.map(|s| s.cpu_millis),
+                share.map(|s| s.memory_bytes),
+                share.map(|s| s.disk_bytes)
+            ],
+        )?;
+        bump_epoch(tx, tenant)?;
+        let slug = slug(tx, tenant)?;
+        audit_about(
+            tx,
+            Event::PoolGranted,
+            authority.actor(),
+            About::Pool(pool),
+            authority.host_local(),
+            Some(&slug),
+        )?;
+    }
+    Ok(())
 }
 
 pub fn revoke_pool_grant(

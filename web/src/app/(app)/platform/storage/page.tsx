@@ -12,7 +12,9 @@ import { AmountsForm } from "@/features/platform/amounts-form";
 import { BackUpNow } from "@/features/platform/backups";
 import { PlatformPage } from "@/features/platform/page";
 import { BACKUP_ROWS, STORAGE_ROWS } from "@/features/platform/settings";
+import { Link } from "@/components/ui/link";
 import { bytes, count, duration } from "@/lib/format";
+import { platformHref } from "@/lib/places";
 import { read, required } from "@/server/controller";
 import { settingsOf } from "@/server/settings";
 
@@ -36,7 +38,14 @@ async function Everything() {
       <WithRail
         rail={
           storage.ok ? (
-            <Section title="On the disk">
+            <Section
+              title="On the disk"
+              aside={
+                <Link href={platformHref()} className="hover:text-foreground hover:underline">
+                  By organization
+                </Link>
+              }
+            >
               <Facts>
                 <Fact label="Stored by organizations">{bytes(storage.value.stored_bytes)}</Fact>
                 <Fact label="Database">{bytes(storage.value.metadata_bytes)}</Fact>

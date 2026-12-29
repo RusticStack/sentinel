@@ -51,10 +51,13 @@ export function ninety(state: World, books: Office, { as }: Ninety = {}): void {
   for (const [tenant, names] of Object.entries(NAMES)) for (const name of names) PLACES[idOf(tenant, name)] = { tenant, name };
   for (const map of [state.runs, state.pipelines, state.artifacts, state.reasons, state.usual]) map.clear();
 
+  // By repository, counted down: the newest is added first.
+  const numbers: Record<string, number> = {};
   let n = 5000;
   const add = (repository: string, is: HeldRun["state"], minutes: number, origin: Origin, seconds = 60) => {
     const [slug = "", name = ""] = repository.split("/");
     const made = usual(++n, idOf(slug, name), is, ago(minutes), origin, seconds);
+    made.number = numbers[repository] = (numbers[repository] ?? 240 + (name.length * 37) % 160) - 1;
     state.runs.set(made.id, { run: made, version: 1 });
     keep(state, made);
     return made;
@@ -87,7 +90,9 @@ export function ninety(state: World, books: Office, { as }: Ninety = {}): void {
   state.tenants = slugs.map((slug) => ({ slug, role: "admin", kind: slug === "dana" ? "personal" : "organization", membership: "app" }));
   state.me.super_admin = true;
   state.me.stepped_up = true;
+  // Whose App is installed is asked for no address: people sign in first there.
   books.settings.northwind = { ...books.settings.acme!, slug: "northwind" };
+  books.settings.acme!.github_installation = true;
   const members = (books.members.northwind = structuredClone(books.members.acme!.slice(0, 3)));
   books.queue = Object.fromEntries(slugs.map((slug) => [slug, { jobs: [], total: 0, paused: null }]));
 
@@ -126,7 +131,7 @@ export function ninety(state: World, books: Office, { as }: Ninety = {}): void {
   storage.repos = NAMES.acme!.map((name, i) => ({ ...stored!, id: idOf("acme", name), name, usage: { artifact_bytes: (i < STARTED.acme! ? 24 / (i + 1) : 0) * GIB, log_bytes: (i < STARTED.acme! ? 3 / (i + 1) : 0) * GIB }, policy: { ...storage.policy }, effective: storage.effective }));
   storage.largest = storage.largest.map((each, i) => ({ ...each, repo: ["shop", "mobile-app"][i]! }));
   storage.expiring.soonest = storage.expiring.soonest.map((each) => ({ ...each, repo: "mobile-app" }));
-  books.secrets = { "": books.secrets[""]!, shop: books.secrets.app!.map((each) => ({ ...each, repo: idOf("acme", "shop") })) };
+  books.secrets = { "": books.secrets[""]!, shop: (books.secrets.app ?? books.secrets.shop!).map((each) => ({ ...each, repo: idOf("acme", "shop") })) };
   books.allowed = { NPM_TOKEN: ["shop"], REGISTRY_LOGIN: [] };
   books.bindings = [];
   books.given = {};

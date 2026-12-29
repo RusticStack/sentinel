@@ -14,7 +14,7 @@ import { Input } from "@/components/ui/input";
 import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { NativeSelect } from "@/components/ui/native-select";
 import { slugProblem } from "@/lib/fields";
-import { leftOf, PARTS, type Room, readShare, roomWords, shareWords, smallest, startOf } from "./shares";
+import { evenly, leftOf, PARTS, type Room, readShare, roomWords, shareWords, smallest, startOf } from "./shares";
 
 /** The names there are; null while they are read, and where there are too many for a list. */
 function useOrganizations(): string[] | null {
@@ -54,14 +54,14 @@ function useRoom(pool: Pool): Room | null {
 }
 
 /** Of every worker of the pool: how many cores, how much memory and disk. */
-function ShareFields({ start, problems }: { start: Room; problems: Problems }) {
+function ShareFields({ start, problems, of = "" }: { start: Room; problems: Problems; /** Before the names, where a form has several. */ of?: string }) {
   return (
     <div className="grid grid-cols-3 items-start gap-2">
       {PARTS.map(({ key, label, after, unit }) => (
-        <Field key={key} label={label} error={problems[key]}>
+        <Field key={key} label={label} error={problems[of + key]}>
           {(wiring) => (
             <InputGroup>
-              <InputGroupInput {...wiring} name={key} inputMode="decimal" autoComplete="off" defaultValue={startOf(start, key, unit)} />
+              <InputGroupInput {...wiring} name={of + key} inputMode="decimal" autoComplete="off" defaultValue={startOf(start, key, unit)} />
               {after}
             </InputGroup>
           )}
@@ -113,6 +113,49 @@ function ShareForm({ pool, slug, room, onDone }: { pool: Pool; slug: string; roo
   );
 }
 
+/** A share for each of those that may use the pool, all at once: one by one would close it to the others on the way. */
+function DivideForm({ pool, room, onDone }: { pool: Pool; room: Room; onDone: () => void }) {
+  const { busy, send } = useChange();
+  const { form, problems } = useForm(async (values): Promise<Problems | void> => {
+    const [shares, wrong]: [Record<string, Share>, Problems] = [{}, {}];
+    for (const slug of pool.grants) {
+      const read = readShare(Object.fromEntries(PARTS.map(({ key }) => [key, values[`${slug} ${key}`] ?? ""])), room);
+      if (read.share) shares[slug] = read.share;
+      else for (const [key, problem] of Object.entries(read.problems)) wrong[`${slug} ${key}`] = problem;
+    }
+    if (Object.keys(wrong).length) return wrong;
+    if (PARTS.some(({ key }) => room[key] !== null && Object.values(shares).reduce((sum, share) => sum + share[key], 0) > room[key])) return { form: TOO_LARGE };
+    const result = await send("divide", `/api/v1/admin/pools/${pool.id}/shares`, { method: "PUT", body: { shares } }, `Each has its share of ${pool.name} now.`);
+    if (result.ok) return onDone();
+    return { form: result.error.message.includes("larger than") ? TOO_LARGE : why(result.error) };
+  });
+  return (
+    <form {...form} aria-label={`Shares of ${pool.name}`} className="flex flex-col gap-3">
+      <div className="max-h-96 divide-y overflow-y-auto rounded-md border">
+        {pool.grants.map((slug) => (
+          <fieldset key={slug} className="px-3 pt-2 pb-3">
+            <legend className="sr-only">{slug}</legend>
+            <p aria-hidden="true" className="mb-1.5 font-medium">
+              {slug}
+            </p>
+            <ShareFields of={`${slug} `} start={evenly(room, pool.grants.length)} problems={problems} />
+          </fieldset>
+        ))}
+      </div>
+      <p className="text-xs text-muted-foreground">Of every worker of the pool. The smallest has {roomWords(room)}. A job larger than the share of its organization does not start.</p>
+      <FormProblem>{problems.form}</FormProblem>
+      <div className="flex gap-2">
+        <BusyButton type="submit" variant="primary" busy={busy === "divide"}>
+          {busy === "divide" ? "Dividing…" : "Divide"}
+        </BusyButton>
+        <Button variant="ghost" onClick={onDone}>
+          Cancel
+        </Button>
+      </div>
+    </form>
+  );
+}
+
 const grantPath = (pool: Pool, slug: string) => `/api/v1/admin/pools/${pool.id}/grants/${encodeURIComponent(slug)}`;
 
 export function UsersDialog({ pool, onClose }: { pool: Pool; onClose: () => void }) {
@@ -121,6 +164,7 @@ export function UsersDialog({ pool, onClose }: { pool: Pool; onClose: () => void
   const room = useRoom(pool);
   const [problem, setProblem] = useState<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
+  const [dividing, setDividing] = useState(false);
   const shared = Object.keys(pool.shares).length > 0;
   const left = leftOf(room ?? NONE, pool.shares);
   const { form, problems } = useForm(async (values, target): Promise<Problems | void> => {
@@ -153,7 +197,8 @@ export function UsersDialog({ pool, onClose }: { pool: Pool; onClose: () => void
               : "Their jobs run side by side on its workers, each in its own sandbox. Whoever comes first gets the room."}
           </DialogDescription>
         </DialogHeader>
-        {pool.grants.length ? (
+        {dividing && room ? <DivideForm pool={pool} room={room} onDone={() => setDividing(false)} /> : null}
+        {dividing ? null : pool.grants.length ? (
           <ul aria-label={`Organizations that may use ${pool.name}`} className="max-h-72 shrink-0 divide-y overflow-y-auto rounded-md border">
             {pool.grants.map((slug) => (
               <li key={slug} className="py-1 pr-1 pl-3">
@@ -181,12 +226,20 @@ export function UsersDialog({ pool, onClose }: { pool: Pool; onClose: () => void
         ) : (
           <p className="text-warn">Nobody yet, so its workers get no jobs.</p>
         )}
+        {shared || dividing || !room || !size || pool.grants.length < 2 ? null : (
+          <div className="flex items-start justify-between gap-4">
+            <p className="min-w-0 text-xs text-muted-foreground">A job can wait although its organization runs nothing here, which tells that others do. With a share for each, nobody can tell.</p>
+            <Button size="sm" onClick={() => setDividing(true)}>
+              Divide into shares
+            </Button>
+          </div>
+        )}
         {shared && size ? (
           <p className="text-xs text-muted-foreground">
             The smallest worker has {size}. {PARTS.some(({ key }) => left[key] === 0) ? "All of it is given away." : `Not given to anybody: ${roomWords(left)}.`}
           </p>
         ) : null}
-        <form {...form} aria-label={`Let an organization use ${pool.name}`} className="flex flex-col gap-3">
+        <form {...form} hidden={dividing} aria-label={`Let an organization use ${pool.name}`} className="flex flex-col gap-3 [&[hidden]]:hidden">
           <div className="flex items-start gap-2">
             <Field label="Let another one use it" error={problems.slug} className="min-w-0 flex-1">
               {(wiring) => <OrganizationInput key={pool.grants.length} {...wiring} name="slug" names={names} without={pool.grants} />}
@@ -201,8 +254,6 @@ export function UsersDialog({ pool, onClose }: { pool: Pool; onClose: () => void
         <div className="flex flex-col gap-1.5 text-xs text-muted-foreground">
           {shared ? (
             <p>An organization sees workers of the size of its share, and never that there is more. When its share is full, its next jobs wait for its own. A job larger than the share does not start, and is told that no worker is large enough.</p>
-          ) : pool.grants.length > 1 ? (
-            <p>A job can wait although its organization runs nothing here, which tells that others do. Shares prevent that: withdraw the pool from all but one, give that one a share, then let the others in again.</p>
           ) : null}
           <p>Withdrawing keeps new jobs of that organization away. If it may use no other pool, they wait. Jobs that run already go on.</p>
         </div>
