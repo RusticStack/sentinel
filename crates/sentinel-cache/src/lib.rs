@@ -14,7 +14,7 @@ pub mod remote;
 pub mod restore;
 pub mod scope;
 mod settled;
-mod times;
+pub mod times;
 
 pub use attach::{Attached, Committed, Costly, Stats, Target};
 pub use clone::Backend;
