@@ -771,7 +771,7 @@ pub struct Limits {
 /// they are close: with a tenth it takes longer than half a minute to end. Closer than this, jobs near their limit are
 /// ended again.
 pub(crate) fn memory_high(max: u64) -> u64 {
-    max - (max / 32).min(64 << 20)
+    max - (max / 32).min(32 << 20)
 }
 
 impl Limits {
