@@ -1363,12 +1363,14 @@ fn artifact_publication_commits_and_refusals_are_terminal() {
         .artifact_begin(offer.attempt, "undeclared")
         .unwrap();
     reporter.artifact_begin(offer.attempt, "dist").unwrap();
-    eventually("terminal refusals", || {
+    // A worker that lost the first answer with its connection asks again, and is told what is recorded.
+    reporter.artifact_absent(offer.attempt, "cov", 1).unwrap();
+    eventually("a refusal and the recorded answers", || {
         let v = recorder.artifact_verdicts.lock().unwrap();
-        v.iter()
-            .any(|v| v.1 == "undeclared" && v.2 == session::ArtifactCode::NotDeclared)
-            && v.iter()
-                .any(|v| v.1 == "dist" && v.2 == session::ArtifactCode::Duplicate)
+        let count = |name, code| v.iter().filter(|v| v.1 == name && v.2 == code).count();
+        count("undeclared", session::ArtifactCode::NotDeclared) == 1
+            && count("dist", session::ArtifactCode::Stored) == 2
+            && count("cov", session::ArtifactCode::Absent) == 2
     });
     process.stop().unwrap();
 }

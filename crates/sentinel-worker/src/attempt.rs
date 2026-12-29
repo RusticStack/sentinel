@@ -1344,7 +1344,8 @@ fn date_sources(caches: &[sentinel_cache::attach::Attached], workspace: &Path) -
     Some(checkout)
 }
 
-/// Exit codes 125-127 also come from the shell, so the runtime's `Error:` line decides.
+/// Whether the command never ran. Exit codes 125-127 also come from the shell, so the runtime's `Error:` line decides. Podman
+/// answers 255 when the OCI runtime failed with a code of its own, and then says so.
 fn runtime_failure(exit: &podman::Exit) -> bool {
     let text = String::from_utf8_lossy(&exit.stderr);
     let last = text
@@ -1352,7 +1353,11 @@ fn runtime_failure(exit: &podman::Exit) -> bool {
         .rev()
         .find(|l| !l.trim().is_empty())
         .unwrap_or("");
-    matches!(exit.code, Some(125..=127)) && last.starts_with("Error:")
+    match exit.code {
+        Some(125..=127) => last.starts_with("Error:"),
+        Some(255) => last.starts_with("Error: OCI runtime error:"),
+        _ => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1638,7 +1643,7 @@ fn execute(
                     format!("step {index} exceeded {} s", command.timeout_secs),
                 )),
             )
-        } else if runtime_failure(&exit) {
+        } else if !oom && runtime_failure(&exit) {
             (
                 StepOutcome::Runtime,
                 Some((
@@ -2282,6 +2287,30 @@ mod tests {
     use sentinel_protocol::cache::Trust;
 
     use super::*;
+
+    #[test]
+    fn a_step_that_the_runtime_could_not_start_did_not_fail_by_itself() {
+        let failed = |code, stderr: &str| {
+            runtime_failure(&podman::Exit {
+                code: Some(code),
+                signal: None,
+                timed_out: false,
+                stdout: Vec::new(),
+                stderr: stderr.into(),
+            })
+        };
+        // Recorded with Podman 5.7.0 and runc 1.5.1.
+        let killed = "Error: OCI runtime error: runc: exec failed: unable to start container process: error copying \
+            bootstrap data to pipe: write init-p: broken pipe\n";
+        assert!(failed(255, killed));
+        assert!(failed(
+            126,
+            "Error: crun: open executable: Permission denied\n"
+        ));
+        assert!(!failed(255, "Error: it broke\n"));
+        assert!(!failed(255, ""));
+        assert!(!failed(1, killed));
+    }
 
     #[test]
     fn delivered_env_and_files_live_outside_workspace_and_are_removed_after_step() {

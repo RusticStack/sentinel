@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import random
+import shutil
 import sys
 import tempfile
 import time
@@ -129,7 +130,10 @@ def g3(a):
             divide(worker.group)
     for i, worker in enumerate(workers):
         worker.config["labels"] = [f"bench-{i}"]
-    d = Deployment(os.path.join(a.root, fresh), a.binary, workers)
+    # A copy: it is started again and again, and a build beside this may replace or clean up the original.
+    os.makedirs(os.path.join(a.root, fresh), mode=0o700)
+    binary = shutil.copy2(a.binary, os.path.join(a.root, fresh, "sentinel"))
+    d = Deployment(os.path.join(a.root, fresh), binary, workers)
     d.faults = []
     d.seed()
     d.publish({"main": verdicts.pipeline(runs[0].pieces, a.arch, len(workers))})
@@ -139,7 +143,7 @@ def g3(a):
             faults.start()
         started = time.monotonic()
         try:
-            problems = verdicts.drive(d, runs, a.at_once, a.patience, a.arch)
+            problems = verdicts.drive(d, runs, a.at_once, a.patience, a.arch, faults)
         finally:
             faults.ending.set()
             if a.fault_every:

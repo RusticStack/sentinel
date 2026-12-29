@@ -24,7 +24,18 @@ pub trait Sink: Send + Sync {
     fn end(&self, attempt: AttemptId, name: &str) -> ArtifactCode;
     fn absent(&self, attempt: AttemptId, name: &str, reason: u8) -> ArtifactCode;
     fn settle(&self, attempt: AttemptId, name: &str) -> ArtifactCode;
+    /// After [`ArtifactCode::Interrupted`]: waits for the next session. False once the attempt is over.
+    fn resume(&self, _attempt: AttemptId) -> bool {
+        false
+    }
 }
+
+/// How often one artifact is begun again after its session ended. A link that never lasts for a whole upload must not keep
+/// the attempt for ever.
+const MAX_RESUMES: usize = 5;
+
+/// The session ended before the controller had answered for the artifact.
+struct Interrupted;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -234,12 +245,30 @@ pub fn withhold(decl: &Artifact, sink: &dyn Sink, attempt: AttemptId) -> Outcome
     Outcome::Failed
 }
 
+/// Publishes `decl`, from its beginning again in the next session when one ends under it: a controller that restarts must not
+/// cost a job that still holds its lease the result.
 pub fn capture(workspace: &Path, decl: &Artifact, sink: &dyn Sink, attempt: AttemptId) -> Outcome {
+    for _ in 0..=MAX_RESUMES {
+        match publish(workspace, decl, sink, attempt) {
+            Ok(outcome) => return outcome,
+            Err(Interrupted) if sink.resume(attempt) => {}
+            Err(Interrupted) => break,
+        }
+    }
+    Outcome::Failed
+}
+
+fn publish(
+    workspace: &Path,
+    decl: &Artifact,
+    sink: &dyn Sink,
+    attempt: AttemptId,
+) -> Result<Outcome, Interrupted> {
     use sentinel_pipeline::expr::HashFilesError;
     use std::os::unix::fs::MetadataExt;
 
     if !sink.capable() {
-        return Outcome::Failed;
+        return Err(Interrupted);
     }
     let patterns: Vec<&str> = decl.paths.iter().map(String::as_str).collect();
     let resolved = match sentinel_pipeline::hash_files::resolve_paths(
@@ -250,17 +279,17 @@ pub fn capture(workspace: &Path, decl: &Artifact, sink: &dyn Sink, attempt: Atte
         Ok(resolved) => resolved,
         Err(HashFilesError::NoMatch) => {
             return match sink.absent(attempt, &decl.name, 0) {
-                ArtifactCode::Absent => Outcome::Absent,
-                _ => Outcome::Failed,
+                ArtifactCode::Absent => Ok(Outcome::Absent),
+                code => refused(code),
             };
         }
         Err(_) => {
             let _ = sink.absent(attempt, &decl.name, 1);
-            return Outcome::Failed;
+            return Ok(Outcome::Failed);
         }
     };
     if let Some(code) = sink.begin(attempt, &decl.name) {
-        return refused(code);
+        return answered(code);
     }
     let mut buf = vec![0u8; MAX_ARTIFACT_CHUNK_BYTES];
     let mut offered: Vec<Offered> = Vec::with_capacity(resolved.paths.len());
@@ -270,12 +299,12 @@ pub fn capture(workspace: &Path, decl: &Artifact, sink: &dyn Sink, attempt: Atte
             Ok(pair) => pair,
             Err(_) => {
                 let _ = sink.absent(attempt, &decl.name, 1);
-                return Outcome::Failed;
+                return Ok(Outcome::Failed);
             }
         };
         if !meta.is_file() {
             let _ = sink.absent(attempt, &decl.name, 1);
-            return Outcome::Failed;
+            return Ok(Outcome::Failed);
         }
         let len = meta.len();
         let digest = match resolved.readable(&pinned).and_then(|mut file| {
@@ -285,7 +314,7 @@ pub fn capture(workspace: &Path, decl: &Artifact, sink: &dyn Sink, attempt: Atte
             Ok(digest) => digest,
             Err(_) => {
                 let _ = sink.absent(attempt, &decl.name, 1);
-                return Outcome::Failed;
+                return Ok(Outcome::Failed);
             }
         };
         offered.push(Offered {
@@ -325,12 +354,12 @@ pub fn capture(workspace: &Path, decl: &Artifact, sink: &dyn Sink, attempt: Atte
             Ok(pair) => pair,
             Err(_) => {
                 let _ = sink.absent(attempt, &decl.name, 1);
-                return Outcome::Failed;
+                return Ok(Outcome::Failed);
             }
         };
         if !meta.is_file() {
             let _ = sink.absent(attempt, &decl.name, 1);
-            return Outcome::Failed;
+            return Ok(Outcome::Failed);
         }
         let len = meta.len();
         let mode = meta.mode() & 0o777;
@@ -341,7 +370,7 @@ pub fn capture(workspace: &Path, decl: &Artifact, sink: &dyn Sink, attempt: Atte
             Ok(file) => file,
             Err(_) => {
                 let _ = sink.absent(attempt, &decl.name, 1);
-                return Outcome::Failed;
+                return Ok(Outcome::Failed);
             }
         };
         let mut left = len;
@@ -365,7 +394,7 @@ pub fn capture(workspace: &Path, decl: &Artifact, sink: &dyn Sink, attempt: Atte
         }
         if io_failed {
             let _ = sink.absent(attempt, &decl.name, 1);
-            return Outcome::Failed;
+            return Ok(Outcome::Failed);
         }
         // One byte of lookahead: a file that grew mid-stream must not pass the length check.
         loop {
@@ -375,20 +404,28 @@ pub fn capture(workspace: &Path, decl: &Artifact, sink: &dyn Sink, attempt: Atte
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 _ => {
                     let _ = sink.absent(attempt, &decl.name, 1);
-                    return Outcome::Failed;
+                    return Ok(Outcome::Failed);
                 }
             }
         }
     }
-    match sink.end(attempt, &decl.name) {
-        ArtifactCode::Stored => Outcome::Published,
+    answered(sink.end(attempt, &decl.name))
+}
+
+/// The controller's word on a whole artifact. `Stored` can also answer the beginning: it was complete when the session that
+/// should have said so ended.
+fn answered(code: ArtifactCode) -> Result<Outcome, Interrupted> {
+    match code {
+        ArtifactCode::Stored => Ok(Outcome::Published),
         code => refused(code),
     }
 }
 
-fn refused(code: ArtifactCode) -> Outcome {
+/// Its word on one that was not sent to the end, so whatever it says, nothing was published.
+fn refused(code: ArtifactCode) -> Result<Outcome, Interrupted> {
     match code {
-        ArtifactCode::QuotaExceeded => Outcome::QuotaExceeded,
-        _ => Outcome::Failed,
+        ArtifactCode::QuotaExceeded => Ok(Outcome::QuotaExceeded),
+        ArtifactCode::Interrupted => Err(Interrupted),
+        _ => Ok(Outcome::Failed),
     }
 }

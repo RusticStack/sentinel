@@ -410,7 +410,8 @@ def cancel_during(rng, p):
 
 
 def cancel_late(rng, p):
-    """Canceled after its last step, while its finalizer runs: passed and canceled are both right, half of either is not."""
+    """Canceled after its last step's last line, mostly while its finalizer runs: passed and canceled are both right, and so
+    is canceled in the instant before the step had ended. Half of either is not."""
     one = job("cancel", p, ["sleep 1", "true"], finalize={"run": "sleep 6", "timeout": "30s"})
     full = one.wants[0]
 
@@ -421,7 +422,8 @@ def cancel_late(rng, p):
         if not (yield from until(run, ended)):
             return
         run.said[p] = post(d, f"/jobs/{run.job(p)['id']}/cancel")
-        one.wants = [full, Want("canceled", "canceled", full.steps, full.log, trait="canceled late")]
+        one.wants = [full, *(Want("canceled", "canceled", steps, full.log, trait="canceled late")
+                             for steps in (full.steps, [*full.steps[:-1], ("signaled", 0)]))]
     return Piece({p: one}, act)
 
 
@@ -788,6 +790,7 @@ class Faults(threading.Thread):
                 self.one(kinds.pop())
         except BaseException as e:  # the harness must hear of it, or a run without faults would pass
             self.error = f"{type(e).__name__}: {e}"
+            say(f"  the fault injector stopped: {self.error}")
 
     def one(self, kind):
         d, worker = self.d, self.pick.choice(self.d.workers)
@@ -820,11 +823,14 @@ def say(text):
 
 # The run as a whole.
 
-def drive(d, runs, at_once, patience, arch):
+def drive(d, runs, at_once, patience, arch, faults):
     """Pushes every run and does to it what its pieces ask for. Returns what went wrong outside any job."""
     problems, waiting, live = [], list(runs), []
     deadline = None
     while waiting or live:
+        if faults.error:
+            problems.append(f"the faults ended with {faults.error}")
+            break
         while waiting and len(live) < at_once:
             run, before = waiting[0], runs[waiting[0].n - 1] if waiting[0].n else None
             after = run.pieces[0].after

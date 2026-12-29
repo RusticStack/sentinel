@@ -551,7 +551,8 @@ pub const ARTIFACT_MODE_BITS: u32 = 0o777;
 pub enum ArtifactCode {
     Stored,
     NotDeclared,
-    Duplicate,
+    /// The worker's own word, never sent: the session ended before the controller had answered.
+    Interrupted,
     Invalid,
     TooLarge,
     Absent,
@@ -568,7 +569,7 @@ impl ArtifactCode {
         match self {
             Self::Stored => 0,
             Self::NotDeclared => 1,
-            Self::Duplicate => 2,
+            Self::Interrupted => 2,
             Self::Invalid => 3,
             Self::TooLarge => 4,
             Self::Absent => 5,
@@ -582,7 +583,6 @@ impl ArtifactCode {
         match code {
             0 => Self::Stored,
             1 => Self::NotDeclared,
-            2 => Self::Duplicate,
             3 => Self::Invalid,
             4 => Self::TooLarge,
             5 => Self::Absent,

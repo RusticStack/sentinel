@@ -147,6 +147,7 @@ class Worker:
     binary: str = ""  # on that machine; default the deployment's
     root: str = ""
     group: str = ""  # a cgroup of its own, for a worker on this machine: the worker in one below it, its containers beside that
+    life: int = 0
     enrolled: bool = False
     link: Link = None
     process: subprocess.Popen = None
@@ -174,7 +175,7 @@ class Worker:
     def start(self, git_port):
         root = shlex.quote(self.root)
         pin = f"taskset -c {shlex.quote(self.cpus)} " if self.cpus else ""
-        join = f"mkdir -p {self.group}/worker && echo $$ > {self.group}/worker/cgroup.procs && " if self.group else ""
+        join = f"mkdir -p {self.home()} && echo $$ > {self.home()}/cgroup.procs && " if self.group else ""
         script = (f"{join}cd {root} && echo $$ > pid && exec {pin}{shlex.quote(self.binary)} worker --config worker.toml "
                   f"--data-dir {root}/data --log-format json >> log 2>&1 < /dev/null")
         argv = self._remote(script, (self.link.port, git_port)) if self.ssh else ["sh", "-c", script]
@@ -188,11 +189,21 @@ class Worker:
         except subprocess.TimeoutExpired:
             raise SystemExit(f"worker {self.name} outlived SIG{name}")
 
+    def home(self):
+        return f"{self.group}/worker{self.life}"
+
     def kill_group(self, containers):
-        """Kills the worker with every Podman process it started, and with containers what runs in those too."""
-        with open(os.path.join(self.group, "" if containers else "worker", "cgroup.kill"), "w") as f:
+        """Kills the worker with every Podman process it started, and with containers what runs in those too.
+
+        The next worker gets a new group, as from a service manager. Linux (seen on 6.8) kills what a process of a group
+        that was killed once starts in another group, which is how runc 1.5 enters a container."""
+        with open(os.path.join(self.group if containers else self.home(), "cgroup.kill"), "w") as f:
             f.write("1")
         self.process.wait(60)
+        self.life += 1
+        if containers:
+            self.group = f"{self.group}-{self.life}"
+            divide(self.group)
 
     def events(self, name):
         return int(self.shell(f"grep -c '\"event\":\"{name}\"' {shlex.quote(self.root)}/log || true").strip() or 0)
