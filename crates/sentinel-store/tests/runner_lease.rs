@@ -85,6 +85,24 @@ fn worker_on_host(
     labels: &[&str],
     host: Option<[u8; 16]>,
 ) -> WorkerId {
+    worker_with(
+        f,
+        cpu_millis,
+        memory_bytes,
+        labels,
+        host,
+        Capabilities::NONE,
+    )
+}
+
+fn worker_with(
+    f: &Fixture,
+    cpu_millis: i64,
+    memory_bytes: i64,
+    labels: &[&str],
+    host: Option<[u8; 16]>,
+    also: Capabilities,
+) -> WorkerId {
     let id = WorkerId::new();
     let fingerprint = Secret::generate().digest();
     let labels: Vec<String> = labels.iter().map(|l| (*l).to_owned()).collect();
@@ -101,7 +119,9 @@ fn worker_on_host(
             name: "w",
             negotiated: Negotiated {
                 protocol: ProtocolVersion(1),
-                capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
+                capabilities: Capabilities::REQUIRED
+                    .union(Capabilities::OS_LINUX)
+                    .union(also),
                 arch: Arch::X86_64,
             },
         },
@@ -252,6 +272,35 @@ fn a_worker_is_offered_only_what_it_names_and_has_room_for() {
     let failing = write(&f, |tx| runner_lease::place(tx, fitting, &[f.repo], NOW));
     assert!(failing.is_none(), "its registrations are failing");
     assert!(place(&f, fitting).is_some());
+}
+
+#[test]
+fn a_runner_in_a_microvm_holds_what_its_vm_takes_and_an_older_worker_is_counted_as_before() {
+    let f = fixture();
+    queued(&f, 1);
+    let class = 8_000 << 20;
+    let vm = sentinel_protocol::microvm::reserved_bytes(8_000 << 20) as i64;
+    let in_vms = |memory| {
+        let bit = Capabilities::MICROVM_RUNNERS;
+        worker_with(&f, 4_000, memory, &[CLASS], None, bit)
+    };
+    assert!(place(&f, in_vms(vm - 1)).is_none());
+    let fitting = in_vms(vm + 5);
+    let placed = place(&f, fitting).unwrap();
+    // The runner is offered what its class says, whatever is held for it.
+    assert_eq!(placed.memory_bytes, class);
+    let free = |worker| {
+        dispatch::free_capacity(&f.conn, worker)
+            .unwrap()
+            .memory_bytes
+    };
+    assert_eq!(free(fitting), 5);
+
+    // It does not say how its runners run.
+    queued(&f, 2);
+    let older = worker(&f, 4_000, class, &[CLASS]);
+    assert_eq!(place(&f, older).unwrap().memory_bytes, class);
+    assert_eq!(free(older), 0);
 }
 
 #[test]

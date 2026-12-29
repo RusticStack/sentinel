@@ -12,7 +12,7 @@ In a private repository the same risk remains if its Actions settings let workfl
 
 ## Set it up
 
-1. **Choose the classes.** Add the labels you want to serve to the setting `runners.classes` ([configuration](configuration.md#runner-classes)): `sentinel-<n>vcpu-ubuntu-2404`, or with `-arm` at the end. A class reserves its number of cores and 2 GiB of memory for each.
+1. **Choose the classes.** Add the labels you want to serve to the setting `runners.classes` ([configuration](configuration.md#runner-classes)): `sentinel-<n>vcpu-ubuntu-2404`, or with `-arm` at the end. A class reserves its number of cores and 2 GiB of memory for each, and in a microVM what [the VM takes](workers.md#limits-and-priority) as well.
 2. **Prepare workers.** In `worker.toml` of each machine that should serve them:
 
    ```toml
