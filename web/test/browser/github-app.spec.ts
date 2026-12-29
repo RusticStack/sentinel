@@ -108,6 +108,40 @@ test("an organization is connected, once GitHub knows the person", async ({ page
   await expect(page.getByRole("heading", { name: "Waiting for an owner on GitHub" })).toBeVisible();
 });
 
+test("an App installed on another account than its owner's leads to the right one, and takes the other only by name", async ({ page, fake }) => {
+  await page.route("https://github.com/**", (route) => route.fulfill({ contentType: "text/html", body: "<h1>GitHub</h1>" }));
+  await fake("account", { security: linked, elsewhere: "dana-on-github" });
+  const back = `/setup/github/installed?installation_id=7&setup_action=install&state=${GITHUB_STATE}`;
+  await page.goto(back);
+  await expect(page.getByRole("heading", { name: "This is installed on dana-on-github" })).toBeVisible();
+  await expect(page.getByText("The App belongs to acme-inc. Nothing is connected to acme yet.")).toBeVisible();
+  const connect = page.getByRole("button", { name: "Connect dana-on-github to acme" });
+  await expect(connect).toBeHidden();
+  await page.getByRole("link", { name: "Install it on acme-inc" }).click();
+  await expect(page).toHaveURL(/\/installations\/new\/permissions\?suggested_target_id=9000&state=/);
+
+  await page.goto(back);
+  await page.getByText("I do want dana-on-github").click();
+  await connect.click();
+  await expect(page).toHaveURL("/organizations/acme/add-repositories");
+});
+
+test("a public App is a choice for repositories in several accounts, out of the usual way", async ({ page }) => {
+  let posted: URLSearchParams | undefined;
+  await page.route("https://github.com/**", async (route) => {
+    posted = new URLSearchParams(route.request().postData() ?? "");
+    await route.fulfill({ contentType: "text/html", body: "<h1>GitHub</h1>" });
+  });
+  await page.goto("/organizations/dana/github");
+  await expect(page.getByRole("checkbox", { name: /^Make the App public/ })).toBeHidden();
+  await page.getByText("Repositories in more than one GitHub account").click();
+  await page.getByRole("checkbox", { name: /^Make the App public/ }).check();
+  await page.getByRole("button", { name: "Create on GitHub" }).click();
+  await page.getByRole("dialog").getByLabel("Your password").fill(PASSWORD);
+  await page.keyboard.press("Enter");
+  await expect.poll(() => posted?.get("manifest") ?? "").toContain('"public":true');
+});
+
 test("an App that was made and not installed says so, and one that is installed needs one click", async ({ page, fake }) => {
   await page.route("https://github.com/**", (route) => route.fulfill({ contentType: "text/html", body: "<h1>GitHub</h1>" }));
   await fake("account", { own: { dana: OWN } });
