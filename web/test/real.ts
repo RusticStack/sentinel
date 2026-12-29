@@ -285,6 +285,7 @@ async function contract() {
     ["StorageUsers", "/admin/storage/usage"],
     ["StorageOfRepositories", "/admin/storage/usage?tenant=acme"],
     ["Backups", "/admin/backups"],
+    ["Windows", "/admin/windows"],
     ["PlatformAudit", "/admin/audit?limit=5"],
   ];
   const sources: [type: string, path: string][] = [

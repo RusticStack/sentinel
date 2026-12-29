@@ -261,6 +261,35 @@ pub enum AdminCommand {
     Worker(WorkerArgs),
     /// Show what takes the space, and delete logs or artifacts before their time
     Storage(StorageArgs),
+    /// The product key for the Windows images of this deployment
+    Windows(WindowsArgs),
+}
+
+#[derive(Args)]
+pub struct WindowsArgs {
+    #[command(subcommand)]
+    pub command: WindowsCommand,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum WindowsEdition {
+    #[value(name = "ServerStandard")]
+    Standard,
+    #[value(name = "ServerDatacenter")]
+    Datacenter,
+}
+
+#[derive(Subcommand)]
+pub enum WindowsCommand {
+    /// Whether there is a key, for which edition, and its last group
+    Show,
+    /// Read the key from standard input and keep it sealed, in the place of the one before
+    SetKey {
+        #[arg(long)]
+        edition: WindowsEdition,
+    },
+    /// Forget the key
+    RemoveKey,
 }
 
 #[derive(Args)]

@@ -208,7 +208,7 @@ pub(crate) fn prove(
 }
 
 /// The same for something that cannot be taken back: the whole proof, however recent the last one is.
-pub(super) fn prove_again(
+fn prove_again(
     state: &State,
     request: &Request,
     password: Option<&[u8]>,
@@ -218,6 +218,44 @@ pub(super) fn prove_again(
     let now = UnixMillis::now();
     mfa::prove_again(&state.store, key, &presented, &session, password, code, now)
         .map_err(store_error)
+}
+
+/// [`prove_again`] for a request that carries the proof itself. `method` is `totp` unless stated, or `recovery`.
+pub(super) fn whole_proof(
+    state: &State,
+    request: &Request,
+    password: Option<&str>,
+    code: Option<&str>,
+    method: Option<&str>,
+) -> Result<(), ApiError> {
+    if [password, code]
+        .into_iter()
+        .flatten()
+        .any(|text| !(1..=1024).contains(&text.len()))
+    {
+        return Err(err(ErrorCode::InvalidRequest, "invalid proof"));
+    }
+    let code = match (code, method) {
+        (None, _) => None,
+        (Some(code), None | Some("totp")) => Some(mfa::Proof::Totp(code)),
+        (Some(code), Some("recovery")) => Some(mfa::Proof::Recovery(code)),
+        _ => {
+            return Err(err(
+                ErrorCode::InvalidRequest,
+                "method must be totp or recovery",
+            ));
+        }
+    };
+    super::account::admit(state, request)?;
+    let password = password.map(str::as_bytes);
+    let Some(refused) = prove_again(state, request, password, code)? else {
+        return Ok(());
+    };
+    let (reason, message) = match refused {
+        mfa::Refused::Password => ("wrong_password", "that password was not accepted"),
+        mfa::Refused::Code => ("wrong_code", "that code was not accepted"),
+    };
+    Err(err(ErrorCode::Forbidden, message).with_detail("reason", reason))
 }
 
 type Proving<'a> = (

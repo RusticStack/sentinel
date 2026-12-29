@@ -60,6 +60,8 @@ const EVENTS: Record<string, string> = {
   "storage-threshold-notified": "Warned about storage",
   "storage-cleanup": "Had logs or artifacts deleted",
   "storage-cleanup-called-off": "Called a clean-up off",
+  "windows-key-set": "Product key for Windows stored",
+  "windows-key-removed": "Product key for Windows removed",
 };
 
 export function eventWords(event: string): string {

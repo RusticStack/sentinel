@@ -180,3 +180,40 @@ fn admin_rotation_keeps_earlier_ciphertext_readable_and_refuses_backup_reuse() {
         b"old"
     );
 }
+
+#[test]
+fn a_windows_key_is_read_from_standard_input_and_shown_by_its_last_group() {
+    const KEY: &str = "AAAAA-BBBBB-CCCCC-DDDDD-EEE12\n";
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    sealed_database(&data);
+    let run = |args: &[&str], input: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sentinel"))
+            .args(["admin", "--data-dir", data.to_str().unwrap(), "windows"])
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        std::io::Write::write_all(&mut stdin, input.as_bytes()).unwrap();
+        drop(stdin);
+        let done = child.wait_with_output().unwrap();
+        let text = [done.stdout, done.stderr].concat();
+        (done.status.success(), String::from_utf8(text).unwrap())
+    };
+    let set = ["set-key", "--edition", "ServerDatacenter"];
+    let (accepted, said) = run(&set, "AAAAA-BBBBB\n");
+    assert!(!accepted && !said.contains("AAAAA"), "{said}");
+    let (accepted, said) = run(&set, KEY);
+    assert!(accepted && !said.contains("EEE12"), "{said}");
+    let (_, said) = run(&["show"], "");
+    assert!(
+        said.contains("EEE12") && said.contains("ServerDatacenter") && !said.contains("BBBBB"),
+        "{said}"
+    );
+    assert!(run(&["remove-key"], "").0);
+    assert!(run(&["show"], "").1.contains("null"));
+}

@@ -528,3 +528,10 @@ export interface IssuedEnrollment {
   secret: string;
   script: { url: string; sha256: string };
 }
+
+/** The product key for the Windows images. The key itself never comes back. */
+export interface Windows {
+  /** As Windows names them. */
+  editions: string[];
+  key: { edition: string; ends_in: string; /** Null from the command line of the controller's machine. */ by: string | null; set_ms: number } | null;
+}

@@ -3,22 +3,20 @@ import { useEffect, useState } from "react";
 import type { CleanupPreview } from "@/api/administration";
 import { get } from "@/api/browser";
 import type { Loaded } from "@/api/loaded";
-import type { Security } from "@/api/types";
 import { BusyButton } from "@/components/form/busy-button";
 import { Choices } from "@/components/form/choices";
 import { Field } from "@/components/form/field";
 import { FormProblem } from "@/components/form/form-problem";
-import { NeedsApp } from "@/components/form/needs-app";
-import { CurrentPassword, ForAccount } from "@/components/form/password";
 import { useChange, why } from "@/components/form/use-change";
 import { useForm } from "@/components/form/use-form";
+import { useWholeProof, WithProof } from "@/components/form/whole-proof";
 import { Load } from "@/components/page/load";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Skeleton } from "@/components/ui/skeleton";
-import { bytes, count, timeOfDay, tooMany, utc } from "@/lib/format";
+import { bytes, count, timeOfDay, utc } from "@/lib/format";
 import { useZone } from "@/lib/zone";
 
 interface CleanUpDialogProps {
@@ -168,12 +166,8 @@ function Goes(preview: CleanupPreview) {
 }
 
 function Last({ slug, path, repo, preview, onBack, onClose }: CleanUpDialogProps & Chosen & { onBack: () => void }) {
-  const [security, setSecurity] = useState<Loaded<Security> | null>(null);
-  const read = () => void get<Security>("/api/v1/me/security").then(setSecurity);
-  useEffect(read, []);
-  if (security?.ok && !security.value.password && !security.value.mfa.enrolled) return <NeedsApp onClose={onClose} />;
   return (
-    <>
+    <WithProof onClose={onClose} form={({ password, code }) => <Proof {...{ slug, path, repo, preview, onBack, onClose, password, code }} />}>
       <DialogHeader>
         <DialogTitle>
           Delete {count(preview.items, preview.kind === "logs" ? "log" : "artifact")} of {repo || slug} for good?
@@ -184,18 +178,7 @@ function Last({ slug, path, repo, preview, onBack, onClose }: CleanUpDialogProps
           {preview.kind === "artifacts" ? " Their space comes free a day later." : ""}
         </DialogDescription>
       </DialogHeader>
-      {security ? (
-        <Load of={security} what="how you can confirm it" inside onRetry={read}>
-          {({ password, mfa }) => <Proof {...{ slug, path, repo, preview, onBack, onClose }} password={password} code={mfa.enrolled} />}
-        </Load>
-      ) : (
-        <div role="status" className="flex flex-col gap-3">
-          <span className="sr-only">Reading how you can confirm it</span>
-          <Skeleton className="h-10" />
-          <Skeleton className="h-10" />
-        </div>
-      )}
-    </>
+    </WithProof>
   );
 }
 
@@ -208,25 +191,21 @@ interface ProofProps extends Chosen {
   onClose: () => void;
 }
 
-/** It is asked for each time, also when a proof was given a minute ago. */
 function Proof({ slug, path, repo, preview, password, code, onBack, onClose }: ProofProps) {
   const name = repo || slug;
   const zone = useZone();
   const { send } = useChange();
-  const [recovery, setRecovery] = useState(false);
+  const proof = useWholeProof({ password, code });
   const { form, busy, problems } = useForm(async (typed) => {
-    const given = (typed.code ?? "").replace(/\s/g, "");
     if (typed.confirm?.trim() !== name) return { confirm: `Type ${name}, exactly like that.` };
-    if (password && !typed.password) return { password: "Enter your password." };
-    if (code && (recovery ? !given : !/^\d{6}$/.test(given))) return { code: recovery ? "Enter one of your recovery codes." : "Enter the six digits the app shows now." };
-    const body = { kind: preview.kind, repo: repo || undefined, before_ms: preview.before_ms, confirm: name, password: password ? typed.password : undefined, code: code ? given : undefined, method: code && recovery ? "recovery" : undefined };
+    const missing = proof.missing(typed);
+    if (missing) return missing;
+    const body = { kind: preview.kind, repo: repo || undefined, before_ms: preview.before_ms, confirm: name, ...proof.body(typed) };
     const result = await send<{ starts_ms: number }>("clean", path, { body }, ({ starts_ms }) => `The ${preview.kind} of ${name} are deleted from ${timeOfDay(starts_ms, zone)} on. Until then it can be called off.`);
     if (result.ok) return onClose();
-    const { status, code: kind, details } = result.error;
-    if (details?.reason === "wrong_password") return { password: "That password was not accepted." };
-    if (details?.reason === "wrong_code") return { code: recovery ? "That code was not accepted. Each recovery code works once." : "That code was not accepted. Wait for the next one, and check that your device's clock is right." };
+    const { status, code: kind } = result.error;
     if (status === 409 && kind === "conflict") return { form: `${slug} has too many clean-ups that have not ended. Wait for one, or call one off.` };
-    return { form: status === 429 ? tooMany(result.error) : why(result.error) };
+    return proof.refused(result.error) ?? { form: why(result.error) };
   });
   // The dialog opened before it knew what to ask for.
   useEffect(() => form.ref.current?.querySelector<HTMLInputElement>("[name=confirm]")?.focus(), [form.ref]);
@@ -235,27 +214,7 @@ function Proof({ slug, path, repo, preview, password, code, onBack, onClose }: P
       <Field label={`Type ${name} to confirm`} error={problems.confirm}>
         {(wiring) => <Input {...wiring} name="confirm" autoComplete="off" autoCapitalize="none" spellCheck={false} />}
       </Field>
-      {password ? (
-        <>
-          <ForAccount name="" />
-          <CurrentPassword label="Your password" name="password" error={problems.password} />
-        </>
-      ) : null}
-      {code ? (
-        <Field
-          key={recovery ? "recovery" : "totp"}
-          label={recovery ? "Recovery code" : "Code from your authenticator app"}
-          error={problems.code}
-          hint="Five wrong tries end your session."
-          aside={
-            <button type="button" className="text-muted-foreground underline hover:text-foreground" onClick={() => setRecovery(!recovery)}>
-              {recovery ? "Use the app" : "Use a recovery code"}
-            </button>
-          }
-        >
-          {(wiring) => <Input {...wiring} name="code" autoComplete={recovery ? "off" : "one-time-code"} inputMode={recovery ? undefined : "numeric"} autoCapitalize="none" spellCheck={false} className="font-mono" />}
-        </Field>
-      ) : null}
+      {proof.fields(problems)}
       <FormProblem>{problems.form}</FormProblem>
       <DialogFooter>
         <Button onClick={onBack}>Back</Button>

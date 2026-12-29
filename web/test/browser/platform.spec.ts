@@ -280,6 +280,29 @@ test("a disk that will soon be full is said in time, on the first page of the pl
   await expect(note).toContainText("Open an organization below");
 });
 
+test("a product key for Windows goes in with the password and shows only its last group", async ({ page }) => {
+  await page.goto("/platform/windows");
+  const main = page.locator("#main");
+  await expect(main.getByText("Windows Server Datacenter, key ends in EEE12")).toBeVisible();
+  await page.getByRole("button", { name: "Remove key" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Remove key" }).click();
+  await expect(main.getByText("There is no key.")).toBeVisible();
+  await page.getByRole("button", { name: "Enter key" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Edition").selectOption("ServerStandard");
+  await dialog.getByLabel("Product key").fill("AAAAA-BBBBB");
+  await dialog.getByRole("button", { name: "Store key" }).click();
+  await expect(dialog.getByText("Enter five groups of five")).toBeVisible();
+  await dialog.getByLabel("Product key").fill("AAAAA-BBBBB-CCCCC-DDDDD-FFF34");
+  await dialog.getByLabel("Your password").fill("not it at all");
+  await dialog.getByRole("button", { name: "Store key" }).click();
+  await expect(dialog.getByText("That password was not accepted.")).toBeVisible();
+  await dialog.getByLabel("Your password").fill("correct horse");
+  await dialog.getByRole("button", { name: "Store key" }).click();
+  await expect(main.getByText("Windows Server Standard, key ends in FFF34")).toBeVisible();
+  await expect(main).not.toContainText("BBBBB");
+});
+
 test("storage, backups and the audit", async ({ page, fake }) => {
   await page.goto("/platform/storage");
   await expect(page.getByRole("meter", { name: "Disk of the controller" })).toHaveAttribute("aria-valuetext", /of 1\.8 TiB used$/);
@@ -300,6 +323,7 @@ test("storage, backups and the audit", async ({ page, fake }) => {
     ["/storage", "/admin/backups", "the backups"],
     ["/storage", "/admin/settings", "the limits"],
     ["/servers", "/admin/settings", "the settings"],
+    ["/windows", "/admin/windows", "the product key"],
     ["/audit", "/admin/audit", "the audit"],
   ] as const) {
     await fake("mend");

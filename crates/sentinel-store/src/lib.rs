@@ -68,6 +68,7 @@ pub mod touched;
 pub mod upgrade;
 mod usual;
 pub mod views;
+pub mod windows_key;
 pub mod workers;
 pub mod workflows;
 

@@ -408,6 +408,9 @@ Platform admin.
 | `GET /admin/storage/usage?tenant` | What takes the room on the controller, the largest first: up to 200 organizations and how many `more`, or the repositories of one with its `cleanups`. `shared_cache` of a repository is null until the controller has walked that cache once |
 | `GET /admin/backups` | |
 | `POST /admin/backups` | Back up now → `202`; `conflict` while one runs or when none is configured |
+| `GET /admin/windows` | `{editions, key}`: the product key for the Windows images as `{edition, ends_in, by, set_ms}`, or null. The key itself never comes back. `by` is null for the command line |
+| `PUT /admin/windows/key` | `{edition, key, password?, code?, method?}` replaces it. The proof is in the request, as for a [clean-up](#members-and-organization). Nothing uses the key yet |
+| `DELETE /admin/windows/key` | → `{removed}` |
 | `GET /admin/diagnostics?integrity` | A [bundle](operate.md#ask-for-help) for a report |
 | `GET /metrics` (also `/metrics` outside `/api/v1`) | [Prometheus](operate.md#metrics) |
 | `GET /admin/pools` | `shares` has the share of each organization that has one |

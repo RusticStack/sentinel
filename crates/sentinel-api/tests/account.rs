@@ -643,3 +643,53 @@ fn a_clean_up_wants_the_name_and_the_whole_proof_each_time() {
         .unwrap();
     assert_eq!(audited, 3);
 }
+
+#[test]
+fn a_windows_key_wants_the_whole_proof_and_never_comes_out_again() {
+    const PATH: &str = "/api/v1/admin/windows/key";
+    const KEY: &str = "AAAAA-BBBBB-CCCCC-DDDDD-EEE12";
+    let f = Fixture::new(1);
+    let root = session(&f, "root");
+    let headers = [
+        ("cookie", root.0.as_str()),
+        ("x-sentinel-csrf", root.1.as_str()),
+    ];
+    let put = |body: Value| call(&f.base, "PUT", PATH, Some(&body), &headers);
+    let shown = || call(&f.base, "GET", "/api/v1/admin/windows", None, &headers).2;
+    // The session has just signed in, which is proof enough for everything else.
+    let (status, _, body) = put(json!({ "edition": "ServerDatacenter", "key": KEY }));
+    assert_eq!(status, 400, "{body}");
+    let (status, _, body) =
+        put(json!({ "edition": "ServerDatacenter", "key": KEY, "password": "not it at all" }));
+    assert_eq!(
+        (status, &body["details"]["reason"]),
+        (403, &json!("wrong_password"))
+    );
+    let (status, _, body) =
+        put(json!({ "edition": "ServerDatacenter", "key": "AAAAA-BBBBB", "password": PASSWORD }));
+    assert_eq!(status, 400, "{body}");
+    assert!(!body.to_string().contains("AAAAA"), "{body}");
+    assert_eq!(shown()["key"], Value::Null);
+
+    let (status, _, body) =
+        put(json!({ "edition": "ServerDatacenter", "key": KEY, "password": PASSWORD }));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["key"]["edition"], "ServerDatacenter");
+    assert_eq!(body["key"]["ends_in"], "EEE12");
+    assert!(body["key"]["by"].is_string() && body["key"]["set_ms"].is_i64());
+    let (_, _, audit) = call(
+        &f.base,
+        "GET",
+        "/api/v1/admin/audit?limit=5",
+        None,
+        &headers,
+    );
+    assert!(audit.to_string().contains("windows-key-set"), "{audit}");
+    for answer in [body, shown(), audit] {
+        assert!(!answer.to_string().contains("BBBBB"), "{answer}");
+    }
+
+    let (status, _, body) = call(&f.base, "DELETE", PATH, None, &headers);
+    assert_eq!((status, &body["removed"]), (200, &json!(true)));
+    assert_eq!(shown()["key"], Value::Null);
+}

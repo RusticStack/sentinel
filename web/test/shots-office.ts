@@ -142,6 +142,8 @@ export function officeShots(fake: (what: string, body?: object) => Promise<unkno
     "platform-storage": { path: "/platform/storage", whole, before: platform },
     "platform-storage-organization": { path: "/platform/storage?organization=acme", whole, before: platform },
     "platform-servers": { path: "/platform/servers", whole, before: platform },
+    "platform-windows": { path: "/platform/windows", whole, before: platform },
+    "platform-windows-key": { path: "/platform/windows", before: platform, then: press("Replace key") },
     "platform-audit": { path: "/platform/audit", before: platform },
   };
 }

@@ -5,7 +5,7 @@
 use sentinel_core::{CleanupId, UnixMillis};
 use sentinel_protocol::error::{ApiError, ErrorCode};
 use sentinel_store::{
-    Error as StoreError, Transaction, auth as authz, cleanup, lookup, mfa, retention, views,
+    Error as StoreError, Transaction, auth as authz, cleanup, lookup, retention, views,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -197,7 +197,6 @@ struct StartBody {
     password: Option<String>,
     #[serde(default)]
     code: Option<String>,
-    /// `totp` unless stated, or `recovery`.
     #[serde(default)]
     method: Option<String>,
 }
@@ -236,7 +235,13 @@ fn start(state: &State, request: &mut Request, platform: bool, slug: &str) -> Ro
     };
     // Before the proof: a code is spent by it.
     state.store.read(&scope).map_err(store_error)?;
-    prove(state, request, &wanted)?;
+    admin::whole_proof(
+        state,
+        request,
+        wanted.password.as_deref(),
+        wanted.code.as_deref(),
+        wanted.method.as_deref(),
+    )?;
     let authority = who.authority();
     let asker = cleanup::Asker {
         user: Some(who.user),
@@ -252,39 +257,6 @@ fn start(state: &State, request: &mut Request, platform: bool, slug: &str) -> Ro
         })
         .map_err(store_error)?;
     ok(json!({ "id": id.to_string(), "starts_ms": now.0 + cleanup::DELAY_MS }))
-}
-
-fn prove(state: &State, request: &Request, given: &StartBody) -> Result<(), ApiError> {
-    let sized = |text: &Option<String>| text.as_ref().is_none_or(|t| (1..=1024).contains(&t.len()));
-    if !sized(&given.password) || !sized(&given.code) {
-        return Err(err(ErrorCode::InvalidRequest, "invalid proof"));
-    }
-    let code = match (given.code.as_deref(), given.method.as_deref()) {
-        (None, _) => None,
-        (Some(code), None | Some("totp")) => Some(mfa::Proof::Totp(code)),
-        (Some(code), Some("recovery")) => Some(mfa::Proof::Recovery(code)),
-        _ => {
-            return Err(err(
-                ErrorCode::InvalidRequest,
-                "method must be totp or recovery",
-            ));
-        }
-    };
-    super::account::admit(state, request)?;
-    let refused = admin::prove_again(
-        state,
-        request,
-        given.password.as_deref().map(str::as_bytes),
-        code,
-    )?;
-    let Some(refused) = refused else {
-        return Ok(());
-    };
-    let (reason, message) = match refused {
-        mfa::Refused::Password => ("wrong_password", "that password was not accepted"),
-        mfa::Refused::Code => ("wrong_code", "that code was not accepted"),
-    };
-    Err(err(ErrorCode::Forbidden, message).with_detail("reason", reason))
 }
 
 fn call_off(state: &State, request: &Request, platform: bool, slug: &str, cleanup: &str) -> Route {

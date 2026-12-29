@@ -41,5 +41,5 @@ export const serviceAccountHref = (slug: string, user: string) => address(`/orga
 /** What a member can see and do, for an administrator to look at. */
 export const memberHref = (slug: string, user: string) => address(`/organizations/${slug}/members/${user}`);
 
-export type PlatformSection = "" | "applications" | "registration" | "pools" | "storage" | "servers" | "audit";
+export type PlatformSection = "" | "applications" | "registration" | "pools" | "storage" | "servers" | "windows" | "audit";
 export const platformHref = (section: PlatformSection = "", query?: Query) => address(`/platform${section && `/${section}`}`, query);

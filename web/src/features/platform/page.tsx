@@ -15,6 +15,7 @@ const SECTIONS: { label: string; section: PlatformSection }[] = [
   { label: "Pools", section: "pools" },
   { label: "Storage and backups", section: "storage" },
   { label: "Git servers and runners", section: "servers" },
+  { label: "Windows", section: "windows" },
   { label: "Audit", section: "audit" },
 ];
 

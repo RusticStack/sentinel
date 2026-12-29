@@ -34,6 +34,7 @@ import type {
   StorageClasses,
   StorageLimits,
   StoragePolicy,
+  Windows,
   WorkerSetup,
 } from "../../src/api/administration.ts";
 import { workflowRoute, workflows } from "./workflows.ts";
@@ -95,6 +96,7 @@ export interface Office {
   deployment: PlatformSettings;
   platformStorage: PlatformStorage;
   backups: Backups;
+  windows: Windows;
   audit: PlatformAudit["events"];
   flaky: FlakyTests;
   matches: RepositoryMatch[];
@@ -367,6 +369,7 @@ export function office(now = Date.now()): Office {
       run_artifact_bytes: 4 * GIB,
       artifact_classes: { default_class: "standard", classes: [{ name: "long", max_age_ms: 90 * DAY, weight: 1 }, { name: "standard", max_age_ms: 30 * DAY, weight: 1 }] },
     },
+    windows: { editions: ["ServerStandard", "ServerDatacenter"], key: { edition: "ServerDatacenter", ends_in: "EEE12", by: "Dana Reyes", set_ms: now - 3 * DAY } },
     backups: {
       configured: true,
       scheduler: { target: "/mnt/backup/sentinel", interval_secs: 21_600, keep: 14, running: false, stored_bytes: 96 * GIB, same_disk: false, last_success_ms: now - 3 * HOUR, last_backup: { id: "2026-12-24T0600Z", took_ms: 41_000, metadata_bytes: 1.4 * GIB, objects: 48_112, objects_copied: 611, object_bytes_copied: 3.1 * GIB, objects_corrupt: 0, objects_missing: 0, log_bytes_copied: 0.2 * GIB, target_open_to_others: false }, last_failure_ms: null, last_failure: null },
@@ -690,9 +693,17 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     return ok({ tenant: "ten_1", secret: list.find(({ name }) => name === c) });
   }
 
+  /** For a request that carries the whole proof. True when it was refused. */
+  function unproven(): boolean {
+    const { password, mfa } = state.account.security;
+    if (!password && !mfa.enrolled) return refuse(403, "forbidden", "step-up required", { step_up: true }), true;
+    if (password && body.password !== PASSWORD) return refuse(403, "forbidden", "that password was not accepted", { reason: "wrong_password" }), true;
+    if (mfa.enrolled && body.code !== CODE) return refuse(403, "forbidden", "that code was not accepted", { reason: "wrong_code" }), true;
+    return false;
+  }
+
   function cleanups(which: string, forPlatform: boolean): boolean {
     const { storage } = it;
-    const { password, mfa } = state.account.security;
     if (method === "DELETE") {
       const open = storage.cleanups.find((each) => each.id === which);
       if (!open) return missing();
@@ -711,9 +722,7 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
       return ok({ kind, before_ms: now - days * DAY, items, bytes: repos.reduce((sum, each) => sum + each.bytes, 0), runs: Math.ceil(items / 3), pinned: kind === "artifacts" ? 1 : 0, oldest_ms: items ? now - 90 * DAY : null, newest_ms: items ? now - days * DAY : null, repos, more_repos: 0 } satisfies CleanupPreview);
     }
     if (body.confirm !== (body.repo ?? a) && body.confirm !== (body.repo ?? b)) return invalid("confirm must be the name of what is cleaned up");
-    if (!password && !mfa.enrolled) return refuse(403, "forbidden", "step-up required", { step_up: true }), true;
-    if (password && body.password !== PASSWORD) return refuse(403, "forbidden", "that password was not accepted", { reason: "wrong_password" }), true;
-    if (mfa.enrolled && body.code !== CODE) return refuse(403, "forbidden", "that code was not accepted", { reason: "wrong_code" }), true;
+    if (unproven()) return true;
     const made = { id: id("cln", 10 + storage.cleanups.length), kind: body.kind, repo: body.repo ?? null, before_ms: body.before_ms, by: { name: state.me.display_name, platform: forPlatform }, created_ms: now, starts_ms: now + 600_000, state: "open" as const, items: 0, bytes: 0, ended_ms: null };
     storage.cleanups.unshift(made);
     return ok({ id: made.id, starts_ms: made.starts_ms });
@@ -771,6 +780,15 @@ export function handle(state: World, it: Office, { method, parts, query, body, h
     if (a === "backups") {
       if (change) it.backups.scheduler!.running = true;
       return change ? ok({ started: true }, 202) : ok(it.backups);
+    }
+    if (a === "windows") {
+      if (method === "DELETE") return (it.windows.key = null), ok({ removed: true });
+      if (change) {
+        if (!/^([A-Z0-9]{5}-){4}[A-Z0-9]{5}$/i.test(body.key)) return invalid("key: it has five groups of five letters and digits");
+        if (unproven()) return true;
+        it.windows.key = { edition: body.edition, ends_in: body.key.slice(-5).toUpperCase(), by: state.me.display_name, set_ms: now };
+      }
+      return ok(it.windows);
     }
     if (a === "audit") return page(it.audit);
     if (a === "pools") {

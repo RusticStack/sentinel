@@ -11,6 +11,7 @@ mod github;
 pub mod socket;
 mod sources;
 mod storage;
+mod windows;
 
 use std::{
     io::IsTerminal,
@@ -24,7 +25,7 @@ use sentinel_store::{Durability, METADATA_FILE, Store, email, lookup, objects::O
 
 use crate::cli::{
     AdminArgs, AdminCommand, BackupCommand, GithubArgs, GithubCommand, SourceArgs, SourceCommand,
-    UpgradeCommand,
+    UpgradeCommand, WindowsArgs, WindowsCommand,
 };
 
 pub struct Error {
@@ -196,6 +197,7 @@ fn carry_out(command: &AdminCommand, host: &Host) -> Result<(), Error> {
         AdminCommand::Pool(args) => deployment::pool(host, args, now),
         AdminCommand::Worker(args) => deployment::worker(host, args, now),
         AdminCommand::Storage(args) => storage::storage(host, args, now),
+        AdminCommand::Windows(args) => windows::windows(host, args, now),
         AdminCommand::Source(args) => sources::source(host, args, now),
         AdminCommand::Github(args) => github::github(host, args, now),
         AdminCommand::Schedule(args) => sources::schedule(host, args, now),
@@ -238,6 +240,15 @@ fn input(command: &AdminCommand) -> Result<Vec<u8>, Error> {
             |error| {
                 fail(format!(
                     "cannot read the GitHub App from standard input: {error}"
+                ))
+            },
+        ),
+        AdminCommand::Windows(WindowsArgs {
+            command: WindowsCommand::SetKey { .. },
+        }) => sentinel::bounded::read(std::io::stdin().lock(), windows::MAX_INPUT_BYTES).map_err(
+            |error| {
+                fail(format!(
+                    "cannot read the product key from standard input: {error}"
                 ))
             },
         ),

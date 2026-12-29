@@ -57,6 +57,7 @@ mod views;
 mod waiting;
 mod waits;
 mod webhooks;
+mod windows;
 mod worker_enrollment;
 
 pub(crate) use admin::prove;
@@ -459,6 +460,9 @@ pub(crate) fn route(
         return reply;
     }
     if let Some(reply) = cleanup::route(state, request, method, &parts, query) {
+        return reply;
+    }
+    if let Some(reply) = windows::route(state, request, method, &parts) {
         return reply;
     }
     if let Some(reply) = admin::route(state, request, method, &parts, query) {

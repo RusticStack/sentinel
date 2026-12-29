@@ -372,6 +372,8 @@ pub const ACCESS: &[(Who, &[&str])] = &[
             "GET /api/v1/admin/storage",
             "GET /api/v1/admin/storage/usage",
             "GET /api/v1/admin/backups",
+            "GET /api/v1/admin/windows",
+            "DELETE /api/v1/admin/windows/key",
             "POST /api/v1/admin/backups",
             "GET /api/v1/admin/diagnostics",
             "GET /api/v1/admin/pools",
@@ -398,6 +400,7 @@ pub const ACCESS: &[(Who, &[&str])] = &[
             "POST /api/v1/admin/tenants/{}/storage/cleanups",
             "PUT /api/v1/admin/policy",
             "PATCH /api/v1/admin/settings",
+            "PUT /api/v1/admin/windows/key",
             "PUT /api/v1/admin/workers/{}/policy",
             "PUT /api/v1/admin/workers/{}/exposed",
             "POST /api/v1/admin/workers/{}/uninstall",
@@ -413,6 +416,7 @@ pub const ACCESS: &[(Who, &[&str])] = &[
 pub const NOT_CONFIGURED: &[&str] = &[
     "POST /api/v1/admin/tenants/{}/storage/cleanups",
     "POST /api/v1/tenants/{}/storage/cleanups",
+    "PUT /api/v1/admin/windows/key",
     "POST /api/v1/admin/worker-enrollments",
     "POST /api/v1/github/app/manifest",
     "POST /api/v1/tenants/{}/github/app/manifest",
@@ -521,6 +525,11 @@ pub fn accepted_body(route: &str) -> Body {
         }
         "/tenants/{}/runner-mode" => json!({ "enabled": true }),
         "/admin/workers/{}/exposed" => json!({ "exposed": true }),
+        "/admin/windows/key" if method == "PUT" => json!({
+            "edition": "ServerStandard",
+            "key": "AAAAA-BBBBB-CCCCC-DDDDD-EEE12",
+            "password": "not the password",
+        }),
         "/admin/policy" => json!({
             "registration": "closed",
             "installation_binding": "super_admin_only",
