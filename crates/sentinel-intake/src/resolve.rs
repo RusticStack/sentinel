@@ -1820,9 +1820,9 @@ impl Resolver {
     ) -> Result<Option<Outcome>, StoreError> {
         if merge.action == "destroyed" {
             let closed = delivery.clone();
-            let (head_ref, base_sha) = (merge.head_ref.clone(), merge.base_sha.clone());
+            let (head_ref, head_sha) = (merge.head_ref.clone(), merge.head_sha.clone());
             let reason = match self.store.writer().write(move |tx| {
-                intake::destroy_merge_group(tx, &closed, &head_ref, &base_sha, now)
+                intake::destroy_merge_group(tx, &closed, &head_ref, &head_sha, now)
             }) {
                 Ok(reason) => reason,
                 Err(StoreError::Conflict) => return Ok(Some(Outcome::Skipped)),
@@ -1832,7 +1832,7 @@ impl Resolver {
         }
         let state = self
             .store
-            .read(|c| intake::merge_group_state(c, delivery, &merge.head_ref, &merge.base_sha))?;
+            .read(|c| intake::merge_group_state(c, delivery, &merge.head_ref, &merge.head_sha))?;
         let outcome = if state.run.is_some() || state.earlier_open {
             Outcome::Ignored("merge_group_duplicate")
         } else if state.gone {

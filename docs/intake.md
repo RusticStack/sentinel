@@ -37,7 +37,7 @@ It ends as `ref_deleted`, without a run, when no pipeline there wants it or when
 
 To run for a GitHub merge queue, the pipeline declares `merge_group` in `on:`, and the App needs one more permission and event ([GitHub App](github-app.md#permissions-and-events)). Without them GitHub sends nothing for a queued group.
 
-The run builds the commit GitHub made for the group and publishes the same [checks](checks.md#check-identity-for-merge-groups) as a pull request. The base branch decides whether the pipeline matches and whether the source allows it. One group makes one run, and when GitHub discards the group its run is cancelled. If its pipeline wants no merge groups, the group gets a neutral check, so the queue is not left waiting.
+The run builds the commit GitHub made for the group and publishes the same [checks](checks.md#check-identity-for-merge-groups) as a pull request. The base branch decides whether the pipeline matches and whether the source allows it. One group makes one run, and when GitHub discards the group its run is cancelled. A pull request that is queued again gets a new group, and so a new run. If its pipeline wants no merge groups, the group gets a neutral check, so the queue is not left waiting.
 
 ## Runner mode jobs
 
