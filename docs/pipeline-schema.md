@@ -414,7 +414,7 @@ checkout:
     - {repo: shared, path: vendor/shared, ref: refs/heads/main, history: {depth: 50}}
 ```
 
-`repo` is the name of another repository of the same tenant. `ref` is a full branch or tag name that its source allows. The paths must not contain one another. The commit is chosen once per run, so a rerun builds the same one ([repositories](sources.md#additional-checkouts)).
+`repo` is the name of another repository of the same tenant as Sentinel shows it, without an owner: `shared`, not `acme/shared`. `ref` is a full branch or tag name that its source allows. The paths must not contain one another. The commit is chosen once per run, so a rerun builds the same one ([repositories](sources.md#additional-checkouts)).
 
 `submodules: true` fetches the submodules and theirs, each at the commit its parent names and without history. They are fetched as anybody could. For private ones, name their repositories, which have to belong to the same tenant: `submodules: {private: [engine]}`. They count towards the eight.
 

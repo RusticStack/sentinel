@@ -2,6 +2,7 @@
 //! and a registry configuration that exists for the pull alone maps that name to the address.
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::Write,
     os::unix::fs::OpenOptionsExt,
@@ -45,7 +46,7 @@ fn render(user: Option<&Path>, system: &Path, opaque: &str, repository: &str) ->
         .map(|dir| dir.join("registries.conf"))
         .find(|file| file.exists());
     let mut config = match &main {
-        Some(file) => read(file)?,
+        Some(file) => second_version(read(file)?),
         None => Table::new(),
     };
     let mut entries = registries(&config);
@@ -104,6 +105,36 @@ fn render(user: Option<&Path>, system: &Path, opaque: &str, repository: &str) ->
         .ok_or_else(unusable)?
         .push(entry.into());
     toml::to_string(&config).map_err(|_| unusable())
+}
+
+/// Podman still reads the first version of the file, but refuses one that holds entries of both, so the lists of the
+/// first become what Podman itself makes of them. Only the main file may be of the first version.
+fn second_version(mut config: Table) -> Table {
+    let Some(first) = config.remove("registries") else {
+        return config;
+    };
+    let list = |name: &str| {
+        let list = first.get(name).and_then(|table| table.get("registries"));
+        list.and_then(Value::as_array).cloned().unwrap_or_default()
+    };
+    let search = list("search");
+    if !search.is_empty() {
+        config.insert("unqualified-search-registries".into(), search.into());
+    }
+    let mut entries: BTreeMap<String, Table> = BTreeMap::new();
+    for (name, setting) in [("block", "blocked"), ("insecure", "insecure")] {
+        for location in list(name).iter().filter_map(Value::as_str) {
+            let location = location.trim_end_matches('/');
+            let entry = entries.entry(location.to_owned()).or_default();
+            entry.insert("location".into(), location.into());
+            entry.insert(setting.into(), true.into());
+        }
+    }
+    if !entries.is_empty() {
+        let entries: Vec<Value> = entries.into_values().map(Value::from).collect();
+        config.insert("registry".into(), entries.into());
+    }
+    config
 }
 
 fn unusable() -> Error {
@@ -200,5 +231,30 @@ mod tests {
         );
         assert_eq!(wild["blocked"].as_bool(), Some(true));
         assert_eq!(wild["location"].as_str(), Some("registry.test/acme/app"));
+    }
+
+    /// The first version of the file as Podman's `V1RegistriesConf.ConvertToV2` (containers/image v5.36.0) reads it.
+    #[test]
+    fn a_file_of_the_first_version_is_not_mixed_with_an_entry_of_the_second() {
+        let first = "[registries.search]\nregistries = ['docker.io', 'other.test']\n\
+                     [registries.insecure]\nregistries = ['plain.test:5000/', 'both.test']\n\
+                     [registries.block]\nregistries = ['both.test']\n";
+        let (config, plain) = entry(first, "", "plain.test:5000/acme/app");
+        assert!(!config.contains_key("registries"), "{config}");
+        assert_eq!(
+            config["unqualified-search-registries"],
+            Value::from(vec!["docker.io", "other.test"])
+        );
+        assert_eq!(registries(&config).len(), 3);
+        assert_eq!(plain["insecure"].as_bool(), Some(true));
+        assert_eq!(plain["location"].as_str(), Some("plain.test:5000/acme/app"));
+        assert!(!plain.contains_key("blocked"));
+
+        let (_, both) = entry(first, "", "both.test/acme/app");
+        assert_eq!(both["blocked"].as_bool(), Some(true));
+        assert_eq!(both["insecure"].as_bool(), Some(true));
+
+        let (_, other) = entry(first, "", "registry.test/acme/app");
+        assert!(!other.contains_key("blocked") && !other.contains_key("insecure"));
     }
 }

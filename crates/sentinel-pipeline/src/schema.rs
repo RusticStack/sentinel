@@ -1881,14 +1881,24 @@ fn submodules(path: &str, node: &Node, left: usize) -> Result<Option<Submodules>
         .and_then(|n| string_list(&child, n, left, MAX_REPO_NAME_BYTES))?;
     map.finish()?;
     for (i, name) in private.iter().enumerate() {
-        if name.is_empty() || name.bytes().any(|b| b < 32 || b == 127) {
-            return Err(err(
-                &format!("{child}[{i}]"),
-                SchemaErrorKind::Invalid("must name a repository of the run's tenant".into()),
-            ));
-        }
+        repo_name(&format!("{child}[{i}]"), name)?;
     }
     Ok(Some(Submodules { private }))
+}
+
+/// The name of a repository of the run's own tenant. `owner/name`, as GitHub writes it, would be found nowhere, and only
+/// once the job starts.
+fn repo_name(path: &str, name: &str) -> Result<()> {
+    let why = match name.rsplit_once('/') {
+        Some((_, name)) => {
+            format!("must be the repository's name in this organization, without its owner: {name}")
+        }
+        None if name.is_empty() || name.bytes().any(|b| b < 32 || b == 127) => {
+            "must name a repository of the run's tenant".into()
+        }
+        None => return Ok(()),
+    };
+    Err(err(path, SchemaErrorKind::Invalid(why)))
 }
 
 const GIT_DIR: &str = ".git";
@@ -1900,12 +1910,7 @@ fn repository(path: &str, node: &Node) -> Result<Checkout> {
         .take("repo")
         .ok_or_else(|| err(&repo_path, SchemaErrorKind::Missing))
         .and_then(|n| expect_str(&repo_path, n, MAX_REPO_NAME_BYTES))?;
-    if repo.bytes().any(|b| b < 32 || b == 127) {
-        return Err(err(
-            &repo_path,
-            SchemaErrorKind::Invalid("must name a repository of the run's tenant".into()),
-        ));
-    }
+    repo_name(&repo_path, repo)?;
     let destination_path = format!("{path}.path");
     let destination = map
         .take("path")
@@ -3303,6 +3308,7 @@ mod tests {
             "checkout: {submodules: recursive}",
             "checkout: {submodules: {}}",
             "checkout: {submodules: {private: ['']}}",
+            "checkout: {submodules: {private: [acme/engine]}}",
             "checkout: {submodules: {private: [a, b, c, d, e, f, g, h, i]}}",
             "checkout: {lfs: 1}",
             "checkout: {submodules: true}\n    reuse: {inputs: [Cargo.lock], paths: [dist]}",
@@ -3342,6 +3348,10 @@ mod tests {
             ),
             (
                 "checkout: {repositories: [{repo: 'a\u{7}b', path: vendor, ref: refs/heads/main}]}",
+                "repo",
+            ),
+            (
+                "checkout: {repositories: [{repo: acme/shared, path: vendor, ref: refs/heads/main}]}",
                 "repo",
             ),
             (

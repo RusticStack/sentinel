@@ -10,10 +10,7 @@ use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
     process::Command,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -41,7 +38,7 @@ enum Pace {
 struct Registry {
     port: u16,
     digest: String,
-    layers_asked: Arc<AtomicUsize>,
+    layers_asked: Arc<Mutex<Vec<Instant>>>,
 }
 
 impl Registry {
@@ -79,7 +76,7 @@ impl Registry {
             layer.len()
         );
         let digest = sha256(manifest.as_bytes());
-        let layers_asked = Arc::new(AtomicUsize::new(0));
+        let layers_asked = Arc::new(Mutex::new(Vec::new()));
         let asked = Arc::clone(&layers_asked);
         thread::spawn(move || {
             for stream in listener.incoming() {
@@ -103,7 +100,7 @@ impl Registry {
                         );
                         let _ = stream.write_all(manifest.as_bytes());
                     } else if path.ends_with(&sha256(&layer)) {
-                        asked.fetch_add(1, Ordering::Relaxed);
+                        asked.lock().unwrap().push(Instant::now());
                         answer(
                             &mut stream,
                             "200 OK",
@@ -213,16 +210,14 @@ fn a_registry_that_stops_ends_the_pull_for_every_job_and_a_slow_one_does_not() {
                 )
             );
         }
-        let took = started.elapsed();
+        // On a busy machine Podman itself may start late.
+        let asked = stops.layers_asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1, "one pull for three jobs");
+        let took = asked[0].elapsed();
         println!("the silent pull ended after {took:?}");
         assert!(
             took < podman::PULL_SILENCE + Duration::from_secs(30),
             "{took:?}"
-        );
-        assert_eq!(
-            stops.layers_asked.load(Ordering::Relaxed),
-            1,
-            "one pull for three jobs"
         );
         assert!(
             !whole.join().unwrap().unwrap(),

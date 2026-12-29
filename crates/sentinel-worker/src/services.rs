@@ -430,6 +430,7 @@ impl Shared {
     ) -> Served<process::Output> {
         let mut cmd = podman::podman_in(&self.setting.store);
         args(&mut cmd);
+        let _turn = podman::turn(&self.setting.store, &self.stop, &|| {})?;
         let output = process::run_canceled(
             cmd,
             Instant::now() + CONTAINER_START_TIMEOUT,

@@ -41,6 +41,9 @@ export function ending({ state, reason, pending, failure_class }: FailureGroup, 
   return "Nothing more is known about this failure";
 }
 
+/** A step often fails because what it talks to is gone, and says only that nothing answered. */
+const endedServices = (names: string[]) => `The ${names.length === 1 ? "service" : "services"} ${names.join(", ").replace(/, ([^,]*)$/, " and $1")} had ended before the job did. What ${names.length === 1 ? "it" : "they"} wrote last is in the log.`;
+
 /** Why a job failed: what was said, where in the repository, and what else failed so. The log below shows the line itself. */
 export function ErrorPanel({ run, group, job, pipeline, opened }: { run: Run; group: FailureGroup; job: string; pipeline: Pipeline | null; /** Null while it is read. */ opened: Opened | null }) {
   const { reason, pending, jobs, failure_class } = group;
@@ -80,6 +83,7 @@ export function ErrorPanel({ run, group, job, pipeline, opened }: { run: Run; gr
           ) : null}
           {values.length ? <Values values={values} /> : null}
           {found ? <p className="mt-1 text-xs text-muted-foreground">Found in the log. No test or compiler format was recognized.</p> : null}
+          {opened?.services_ended?.length ? <p className="mt-2 max-w-[80ch] text-pretty [overflow-wrap:anywhere]">{endedServices(opened.services_ended)}</p> : null}
           {hint ? <p className="mt-2 max-w-[80ch] text-pretty [overflow-wrap:anywhere]">{hint}</p> : null}
         </div>
         {own.attempt && !pending ? (

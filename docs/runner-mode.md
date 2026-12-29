@@ -28,7 +28,7 @@ In a private repository the same risk remains if its Actions settings let workfl
 4. **Switch it on** on the organization's runner page. It is refused when none of its repositories is private, and lists the ones it will not serve.
 5. **Change the workflows**, below.
 
-Jobs with `container:`, `services:` or Docker actions need a Docker daemon, which only a microVM has: add `sandbox = "microvm"` to `[runner]` and use the guest image.
+Jobs with `container:`, `services:` or Docker actions need a Docker engine, which only a microVM has: add `sandbox = "microvm"` to `[runner]` and use the guest image. The worker fetches the engine's image itself; its page says when it cannot.
 
 ## Move the jobs
 

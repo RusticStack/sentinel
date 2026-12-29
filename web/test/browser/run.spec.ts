@@ -298,6 +298,7 @@ test("a failure that nobody recognised is named by its line of the log", async (
   await page.goto(`/runs/${UGLY.exitCode}`);
   await expect(page.getByRole("heading", { name: "operation error S3: PutBucketVersioning, https response error StatusCode: 403", exact: true })).toBeVisible();
   await expect(page.getByText("Found in the log. No test or compiler format was recognized.")).toBeVisible();
+  await expect(page.getByText("The service postgres had ended before the job did.")).toBeVisible();
   await expect(log(page).getByText("error: operation error S3")).toBeInViewport();
   await page.goto(`/runs/${UGLY.timedOut}`);
   await expect(page.getByRole("heading", { name: /Stopped after its limit of 10 min/ })).toBeVisible();
@@ -475,6 +476,14 @@ test("a job that waits names the workers that could take it", async ({ page }) =
   await jobs(page).getByRole("link", { name: /lint/ }).click();
   await expect(page.getByText(/^Waits for a worker for/)).toBeVisible();
   await expect(page.getByRole("region", { name: "Workers for lint" })).toBeVisible();
+});
+
+test("a run that waits says why before anybody opens a job", async ({ page, fake }) => {
+  await fake("ugly");
+  await page.goto(`/runs/${UGLY.waiting}`);
+  const why = page.getByRole("region", { name: "Why image waits" });
+  await expect(why).toContainText("no worker has the labels machine-room-2-with-the-signing-hardware or release");
+  await expect(why.getByRole("region", { name: "Workers for image" })).toBeVisible();
 });
 
 test("one job of a run is canceled where its log is", async ({ page, fake }) => {

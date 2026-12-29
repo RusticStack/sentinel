@@ -41,7 +41,7 @@ export async function Failures({ where, runs }: { where: Where; runs: string }) 
     { head: "What failed", cell: (of) => <What of={of} /> },
     { head: "Runs", width: "w-28", align: "end", phone: "side", cell: ({ runs: own }) => <span>{own.length} <span className="text-faint">({percent(own.length / judged.length)})</span></span> },
     { head: "When, oldest run first", width: "w-52", priority: 2, phone: "off", cell: ({ runs: own }) => <Strip all={judged} own={own} /> },
-    { head: "Where, and since when", width: "w-[32%]", flows: true, cell: (of) => <Since of={of} /> },
+    { head: "Where, and since when", width: "w-[32%] 3xl:w-[45%]", flows: true, cell: (of) => <Since of={of} /> },
   ];
   return (
     <>
