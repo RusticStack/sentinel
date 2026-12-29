@@ -1559,6 +1559,7 @@ fn restore_caches(
         source,
         attempt: *job.attempt.as_bytes(),
         deadline: sentinel_cache::remote::Policy::deadline_for(job_timeout, job.context.usual),
+        cancel,
         budget_bytes: job.cache_budget_bytes,
     });
     let context = WorkerContext::new(&job.context, &job.spec, workspace);
@@ -1587,6 +1588,9 @@ fn restore_caches(
     let began = Instant::now();
     let restore = |env: &sentinel_cache::restore::Context<'_>,
                    decl: &sentinel_pipeline::schema::Cache| {
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
         let scope = sentinel_cache::Scope::new(
             tenant,
             job.context.repo,
@@ -3957,6 +3961,59 @@ mod tests {
             );
             assert_eq!(job.caches[0].outcome, want, "budget {budget}");
         }
+    }
+
+    /// The job is canceled while its first cache is on the way.
+    struct Canceling<'a>(&'a AtomicBool, std::sync::atomic::AtomicU32);
+
+    impl sentinel_cache::remote::Remote for Canceling<'_> {
+        fn fetch(
+            &self,
+            _: &sentinel_cache::remote::Need,
+            _: Instant,
+            sink: &mut dyn sentinel_cache::remote::Sink,
+        ) -> std::result::Result<(), sentinel_cache::remote::Refusal> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            assert!(!sink.canceled());
+            self.0.store(true, Ordering::Release);
+            assert!(sink.canceled());
+            Err(sentinel_cache::remote::Refusal::Aborted)
+        }
+        fn offer(
+            &self,
+            _: &sentinel_cache::remote::Upload,
+            _: Instant,
+            _: &mut dyn std::io::Read,
+        ) -> std::result::Result<[u8; 32], sentinel_cache::remote::Refusal> {
+            Err(sentinel_cache::remote::Refusal::Store)
+        }
+    }
+
+    #[test]
+    fn a_canceled_job_fetches_no_further_cache() {
+        let yaml = "schema: 1\non: [push]\njobs:\n  main:\n    image: example.test/i:1\n    cache:\n      - {name: one, key: one, paths: [one]}\n      - {name: two, key: two, paths: [two]}\n    steps: [{id: build, run: make}]\n";
+        let source = PinnedSource::new("file:///nowhere", &"a".repeat(40), Some("main")).unwrap();
+        let mut job = job(RunSpec::new(source, compile_str(yaml).unwrap()).unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        let (root, ws) = (temp.path().join("worker"), temp.path().join("ws"));
+        fs::create_dir_all(&ws).unwrap();
+        let declared = job.spec.pipeline.jobs[0].spec.cache.clone();
+        let cancel = Cancel::default();
+        let source = Canceling(&cancel, 0.into());
+        restore_caches(
+            &root,
+            &mut job,
+            &declared,
+            &ws,
+            SystemTime::now(),
+            "i",
+            Some(&source),
+            None,
+            false,
+            &cancel,
+        );
+        assert_eq!(source.1.load(Ordering::Relaxed), 1);
+        assert_eq!(job.caches.len(), 1);
     }
 
     #[test]

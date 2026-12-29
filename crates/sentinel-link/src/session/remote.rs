@@ -56,6 +56,9 @@ const ANSWER_QUEUE: usize = FETCH_WINDOW as usize + 2;
 /// A controller that takes copies gives credit many times a second, and the attempt's place on the worker waits for it.
 const CREDIT_WAIT: Duration = Duration::from_secs(60);
 
+/// How long a job that was canceled may go on waiting for the next piece of a cache.
+const CANCEL_LOOK: Duration = Duration::from_millis(200);
+
 /// The transfers in flight, one per attempt, each on the connection it was asked for on.
 pub(super) struct Router<A>(Mutex<Transfers<A>>);
 
@@ -481,13 +484,12 @@ impl sentinel_cache::remote::Remote for LinkRemote {
         let mut taken = 0;
         loop {
             let wait = deadline.saturating_duration_since(Instant::now());
-            if wait.is_zero() {
+            if wait.is_zero() || sink.canceled() {
                 return Err(Refusal::Aborted);
             }
-            match answers.recv_timeout(wait) {
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
-                    return Err(Refusal::Aborted);
-                }
+            match answers.recv_timeout(wait.min(CANCEL_LOOK)) {
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(Refusal::Aborted),
                 Ok(CacheAnswer::Refused(refused)) => {
                     claim.terminal = true;
                     return Err(Refusal::from_code(refused.code).unwrap_or(Refusal::Denied));
@@ -699,6 +701,43 @@ mod tests {
             copies: true,
             credits: true,
         }
+    }
+
+    #[test]
+    fn a_canceled_job_does_not_wait_for_the_next_piece_of_a_cache() {
+        struct Canceled(Instant);
+        impl sentinel_cache::remote::Sink for Canceled {
+            fn plan(&mut self, _: &Grant) -> std::result::Result<(), Refusal> {
+                Ok(())
+            }
+            fn chunk(&mut self, _: &Chunk) -> std::result::Result<(), Refusal> {
+                Ok(())
+            }
+            fn canceled(&self) -> bool {
+                Instant::now() >= self.0
+            }
+        }
+        // The other end takes the question and never answers.
+        let (control, _peer) = tls_pair();
+        let need = Need {
+            attempt: *AttemptId::new().as_bytes(),
+            tenant: [1; 16],
+            repo: [1; 16],
+            class: 0,
+            trust: 0,
+            os: 0,
+            arch: 0,
+            toolchain: [0; 32],
+            name: "deps".into(),
+            key: "k".into(),
+            offset: 0,
+            have: [0; 32],
+        };
+        let began = Instant::now();
+        let mut sink = Canceled(began + Duration::from_millis(100));
+        let fetched = over(control).fetch(&need, began + Duration::from_secs(30), &mut sink);
+        assert_eq!(fetched, Err(Refusal::Aborted));
+        assert!(began.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

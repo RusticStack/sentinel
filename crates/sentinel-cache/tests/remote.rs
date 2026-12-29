@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -137,12 +137,15 @@ fn attached_for(scope: &Scope) -> Attached {
     }
 }
 
+static NEVER: AtomicBool = AtomicBool::new(false);
+
 /// Deadline far past any run, so the wall-clock restore budget never aborts these behavior tests.
 fn policy<'a>(source: &'a dyn Remote) -> remote::Policy<'a> {
     remote::Policy {
         source,
         attempt: *AttemptId::new().as_bytes(),
         deadline: Instant::now() + Duration::from_secs(24 * 3600),
+        cancel: &NEVER,
         budget_bytes: remote::STORE_BUDGET_BYTES,
     }
 }
@@ -851,6 +854,7 @@ fn a_transfer_past_its_deadline_keeps_its_partial_for_the_next_attempt() {
         source: &fake,
         attempt: *AttemptId::new().as_bytes(),
         deadline: Instant::now() + Duration::from_millis(200),
+        cancel: &NEVER,
         budget_bytes: remote::STORE_BUDGET_BYTES,
     };
     let late = restore::restore_remote(
@@ -882,6 +886,7 @@ fn a_spent_job_deadline_never_networks() {
         source: &NeverCalled,
         attempt: *AttemptId::new().as_bytes(),
         deadline: Instant::now(),
+        cancel: &NEVER,
         budget_bytes: remote::STORE_BUDGET_BYTES,
     };
     let missed = restore::restore_remote(

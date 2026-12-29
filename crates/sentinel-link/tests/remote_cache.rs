@@ -315,6 +315,9 @@ struct Collect {
 }
 
 impl Sink for Collect {
+    fn canceled(&self) -> bool {
+        false
+    }
     fn plan(&mut self, grant: &Grant) -> Result<(), Refusal> {
         self.grant = Some(*grant);
         Ok(())
@@ -621,6 +624,9 @@ struct Stalling<'a> {
 }
 
 impl Sink for Stalling<'_> {
+    fn canceled(&self) -> bool {
+        false
+    }
     fn plan(&mut self, _: &Grant) -> Result<(), Refusal> {
         Ok(())
     }
