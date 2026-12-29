@@ -332,6 +332,11 @@ impl Services {
         }
     }
 
+    /// Ends the services and keeps the pod.
+    pub fn halt(&self) -> Result<()> {
+        podman::stop_named(&self.shared.containers, &self.shared.setting.store)
+    }
+
     /// Removes the pod and everything in it, the job's container too.
     pub fn destroy(mut self) -> Result<()> {
         self.remove()

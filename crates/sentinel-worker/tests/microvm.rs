@@ -391,8 +391,11 @@ fn a_guest_runs_steps_with_the_workspace_and_brings_back_what_the_host_reads() {
         workspace.path().join("vendor/old").exists(),
         "a cache comes after the verdict"
     );
-    vm.bring_caches(workspace.path(), &caches, &AtomicBool::new(false))
-        .unwrap();
+    let brought =
+        |until| vm.bring_caches(workspace.path(), &caches, &AtomicBool::new(false), until);
+    brought(Instant::now()).unwrap_err();
+    vm.yield_cpu();
+    brought(Instant::now() + Duration::from_secs(60)).unwrap();
     assert_eq!(
         fs::read_to_string(workspace.path().join("vendor/new")).unwrap(),
         "fresh\n"

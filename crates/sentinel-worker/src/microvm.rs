@@ -1350,12 +1350,16 @@ const STREAM_EXCEEDED: &str = "the guest streamed more than its declared disk";
 struct Cancelable<'a, R> {
     stream: R,
     cancel: &'a AtomicBool,
+    until: Instant,
 }
 
 impl<R: Read> Read for Cancelable<'_, R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.cancel.load(Ordering::Acquire) {
             return Err(io::Error::other("canceled"));
+        }
+        if Instant::now() >= self.until {
+            return Err(io::ErrorKind::TimedOut.into());
         }
         self.stream.read(out)
     }
@@ -2452,12 +2456,22 @@ impl Vm {
             .touched(&guest_path(WORKSPACE_MOUNT), 4 * MAX_TOUCHED_BYTES, each)
     }
 
+    /// Has the machine take only the processor time that running jobs leave.
+    pub fn yield_cpu(&self) {
+        let scope = format!("{}.scope", self.unit);
+        let _ = systemctl_user(
+            OsStr::new(SYSTEMCTL),
+            &["set-property", "--runtime", &scope, "CPUWeight=1"],
+        );
+    }
+
     /// Replaces the host's copy of each of `caches` by the guest's, so that a file the job deleted is gone.
     pub fn bring_caches(
         &self,
         workspace: &Path,
         caches: &Caches,
         cancel: &AtomicBool,
+        until: Instant,
     ) -> Result<()> {
         // One budget for all: they come off the guest's one disk.
         let mut left = self.stream_budget;
@@ -2473,7 +2487,11 @@ impl Vm {
                 }
             };
             self.client.receive(&root, &request, |stream| {
-                let stream = Cancelable { stream, cancel };
+                let stream = Cancelable {
+                    stream,
+                    cancel,
+                    until,
+                };
                 unpack_bounded(stream, host, &mut left, layer)
             })
         };
