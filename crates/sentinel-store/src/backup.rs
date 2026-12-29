@@ -1382,8 +1382,8 @@ struct SchedulerState {
     by_hand: Past,
 }
 
-/// What became of the backups of one kind since the start. Apart, because one by hand that works says nothing about a
-/// schedule that fails.
+/// What became of the backups of one kind that the scheduler made since the start. Apart, because one by hand that works
+/// says nothing about a schedule that fails. The command `backup create` tells whoever ran it, and is not in here.
 #[derive(Default)]
 struct Past {
     last_success: Option<Report>,

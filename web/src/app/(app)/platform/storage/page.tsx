@@ -251,11 +251,6 @@ async function BackupList() {
           ) : (
             "None of the schedule has worked since the controller started."
           )}{" "}
-          {by_hand.last_success_ms ? (
-            <>
-              The last by hand: <span className="text-foreground"><Ago ms={by_hand.last_success_ms} /></span>.{" "}
-            </>
-          ) : null}
           They go to <code className="font-mono text-xs break-all text-foreground">{scheduler.target}</code>.
         </p>
         {keys.length ? <p>To restore one you need the master key{keys.length > 1 ? `s ${keys.join(", ")}` : ` ${keys[0]}`} as well, which is not in the backup. Keep a copy somewhere else.</p> : null}

@@ -234,7 +234,7 @@ test("a backup by hand that worked does not hide that the schedule's fail", asyn
   await page.goto("/platform/storage");
   await expect(page.getByText("The schedule's last backup failed")).toBeVisible();
   await expect(page.getByText("The disk is full.")).toBeVisible();
-  await expect(page.getByText(/None of the schedule has worked since the controller started\. The last by hand: 1 h ago\./)).toBeVisible();
+  await expect(page.getByText(/None of the schedule has worked since the controller started\./)).toBeVisible();
   await expect(page.getByText("The last backup by hand failed")).toHaveCount(0);
 });
 
