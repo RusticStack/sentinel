@@ -132,6 +132,7 @@ struct Holder {
     held: Mutex<Vec<AttemptId>>,
     reporter: Mutex<Option<session::Reporter>>,
     availability: Mutex<Option<(u64, Availability)>>,
+    logged: std::sync::atomic::AtomicBool,
 }
 
 impl Holder {
@@ -144,6 +145,7 @@ impl Holder {
                 held: Mutex::new(Vec::new()),
                 reporter: Mutex::new(None),
                 availability: Mutex::new(None),
+                logged: Default::default(),
             }),
             rx,
         )
@@ -189,7 +191,10 @@ impl Executor for Holder {
     }
     fn spec(&self, _: AttemptId, _: session::JobContext, _: Vec<u8>) {}
     fn no_spec(&self, _: AttemptId) {}
-    fn log_acked(&self, _: AttemptId, _: u64) {}
+    fn log_acked(&self, _: AttemptId, _: u64) {
+        self.logged
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     fn log_refused(&self, _: AttemptId) {}
     fn availability(&self) -> Option<(u64, Availability)> {
         self.availability.lock().unwrap().clone()
@@ -203,6 +208,15 @@ struct WorkerProcess {
 
 impl WorkerProcess {
     fn start(d: &Deployment, id: WorkerId, executor: Arc<Holder>) -> WorkerProcess {
+        Self::start_with(d, id, executor, sentinel_protocol::negotiate::SUPPORTED_MAX)
+    }
+
+    fn start_with(
+        d: &Deployment,
+        id: WorkerId,
+        executor: Arc<Holder>,
+        protocol_max: ProtocolVersion,
+    ) -> WorkerProcess {
         let handle = Arc::new(worker::Handle::new());
         let config = worker::Config {
             controller: d.controller.local_addr().into(),
@@ -212,7 +226,7 @@ impl WorkerProcess {
             worker: id,
             hello: Hello {
                 protocol_min: ProtocolVersion(1),
-                protocol_max: sentinel_protocol::negotiate::SUPPORTED_MAX,
+                protocol_max,
                 capabilities: Capabilities::REQUIRED.union(Capabilities::OS_LINUX),
                 arch: Arch::X86_64,
                 software: "test".into(),
@@ -326,22 +340,14 @@ fn next_attempt(d: &Deployment, offers: &mpsc::Receiver<Offer>) -> Offer {
     offers.recv_timeout(Duration::from_secs(10)).unwrap()
 }
 
-#[test]
-fn an_offer_after_the_terminal_report_is_stored_and_serves_the_next_attempt() {
-    let d = deployment();
-    let (holder, offers) = Holder::new();
-    // The machine the copies are for. It is off.
-    drop(WorkerProcess::start(&d, WorkerId::new(), Holder::new().0));
-    let _worker = WorkerProcess::start(&d, WorkerId::new(), Arc::clone(&holder));
-    let offer = next_attempt(&d, &offers);
-    let first = offer.attempt;
-    let reporter = holder.reporter();
+fn finish(d: &Deployment, reporter: &session::Reporter, offer: &Offer) {
+    let attempt = offer.attempt;
     eventually("the offer acknowledged", || {
         d.store
             .read(|c| {
                 Ok(c.query_row(
                     "SELECT acked_ms IS NOT NULL FROM attempts WHERE id = ?1",
-                    [first.as_bytes()],
+                    [attempt.as_bytes()],
                     |r| r.get::<_, bool>(0),
                 )?)
             })
@@ -353,21 +359,48 @@ fn an_offer_after_the_terminal_report_is_stored_and_serves_the_next_attempt() {
         Event::FinalizationStarted,
         Event::Passed,
     ] {
-        reporter.report(first, offer.fence, event).unwrap();
+        reporter.report(attempt, offer.fence, event).unwrap();
     }
     eventually("the attempt released", || {
         d.store
             .read(|c| {
                 Ok(c.query_row(
                     "SELECT released_ms IS NOT NULL FROM attempts WHERE id = ?1",
-                    [first.as_bytes()],
+                    [attempt.as_bytes()],
                     |r| r.get::<_, bool>(0),
                 )?)
             })
             .unwrap_or(false)
     });
-    let remote = reporter.remote_cache().expect("a remote cache");
+}
+
+/// A worker that lacks the cache has a job that wants it, and is gone again.
+fn another_worker_asks(d: &Deployment, cache: &Upload) {
+    let (holder, offers) = Holder::new();
+    let _worker = WorkerProcess::start(d, WorkerId::new(), Arc::clone(&holder));
+    let offer = next_attempt(d, &offers);
+    let reporter = holder.reporter();
+    let answer = reporter.remote_cache().unwrap().fetch(
+        &need(cache, offer.attempt),
+        Instant::now() + Duration::from_secs(20),
+        &mut Collect::default(),
+    );
+    assert_eq!(answer, Err(Refusal::NoBundle));
+    finish(d, &reporter, &offer);
+}
+
+#[test]
+fn an_offer_after_the_terminal_report_is_stored_and_serves_the_next_attempt() {
+    let d = deployment();
+    let (holder, offers) = Holder::new();
     let stream: Vec<u8> = (0..600_000u32).map(|i| (i % 251) as u8).collect();
+    another_worker_asks(&d, &upload(&d, AttemptId::new(), &stream));
+    let _worker = WorkerProcess::start(&d, WorkerId::new(), Arc::clone(&holder));
+    let offer = next_attempt(&d, &offers);
+    let first = offer.attempt;
+    let reporter = holder.reporter();
+    finish(&d, &reporter, &offer);
+    let remote = reporter.remote_cache().expect("a remote cache");
     let offered = upload(&d, first, &stream);
     remote
         .offer(
@@ -468,49 +501,105 @@ fn an_offer_after_the_terminal_report_is_stored_and_serves_the_next_attempt() {
 }
 
 #[test]
-fn the_controller_keeps_a_copy_only_while_another_machine_could_use_it() {
+fn a_copy_is_made_only_for_a_worker_that_looked_for_the_cache_and_once_each_time() {
     let d = deployment();
-    let enroll = || {
-        let other = WorkerId::new();
-        drop(WorkerProcess::start(&d, other, Holder::new().0));
-        other
-    };
-    let other = enroll();
+    let stream = b"what the job built".to_vec();
+    another_worker_asks(&d, &upload(&d, AttemptId::new(), &stream));
     let (holder, offers) = Holder::new();
     let _worker = WorkerProcess::start(&d, WorkerId::new(), Arc::clone(&holder));
     let attempt = next_attempt(&d, &offers).attempt;
     let remote = holder.reporter().remote_cache().unwrap();
-    let stream = b"what the job built".to_vec();
-    let offered = upload(&d, attempt, &stream);
     let soon = || Instant::now() + Duration::from_secs(20);
-    let offer = || remote.offer(&offered, soon(), &mut Cursor::new(stream.clone()));
-    let fetch = || remote.fetch(&need(&offered, attempt), soon(), &mut Collect::default());
-    offer().unwrap();
-    fetch().unwrap();
+    let offer = |cache: &Upload| {
+        remote
+            .offer(cache, soon(), &mut Cursor::new(stream.clone()))
+            .map(|_| ())
+    };
+    let fetch =
+        |cache: &Upload| remote.fetch(&need(cache, attempt), soon(), &mut Collect::default());
 
-    let set = |other: WorkerId, column: &'static str, value: &'static str| {
-        d.store
-            .writer()
-            .write(move |tx| {
-                let sql = format!("UPDATE workers SET {column} = {value} WHERE id = ?1");
-                Ok(tx.execute(&sql, [other.as_bytes()])?)
-            })
+    let own = Upload {
+        name: "own".into(),
+        ..upload(&d, attempt, &stream)
+    };
+    assert_eq!(offer(&own), Err(Refusal::Denied), "nobody asked");
+    assert_eq!(fetch(&own), Err(Refusal::NoBundle));
+    assert_eq!(
+        offer(&own),
+        Err(Refusal::Denied),
+        "only the worker that has it now"
+    );
+
+    let wanted = upload(&d, attempt, &stream);
+    offer(&wanted).unwrap();
+    assert_eq!(offer(&wanted), Err(Refusal::Denied), "asked for once");
+    fetch(&wanted).unwrap();
+}
+
+#[test]
+fn a_copy_is_written_slowly_and_holds_up_no_log() {
+    let d = deployment();
+    let stream = vec![7u8; 30 << 20];
+    another_worker_asks(&d, &upload(&d, AttemptId::new(), &stream));
+    let (holder, offers) = Holder::new();
+    let _worker = WorkerProcess::start(&d, WorkerId::new(), Arc::clone(&holder));
+    let attempt = next_attempt(&d, &offers).attempt;
+    let reporter = holder.reporter();
+    let remote = reporter.remote_cache().unwrap();
+    let wanted = upload(&d, attempt, &stream);
+    let started = Instant::now();
+    thread::scope(|scope| {
+        let copy = scope.spawn(|| {
+            remote.offer(
+                &wanted,
+                started + Duration::from_secs(60),
+                &mut Cursor::new(&stream),
+            )
+        });
+        thread::sleep(Duration::from_millis(300));
+        let logged = Instant::now();
+        reporter
+            .log(
+                attempt,
+                &sentinel_protocol::logs::Frame {
+                    seq: 1,
+                    step: 0,
+                    stream: sentinel_protocol::logs::Stream::Stdout,
+                    bytes: b"still here\n".to_vec(),
+                },
+            )
             .unwrap();
-    };
-    let kept_for_nobody = |why: &str| {
-        assert_eq!(offer(), Err(Refusal::Denied), "{why}");
-        assert_eq!(fetch(), Err(Refusal::NoBundle), "{why}");
-    };
-    set(other, "arch", "'aarch64'");
-    kept_for_nobody("another architecture");
-    set(other, "arch", "'x86_64'");
-    offer().unwrap();
-    set(other, "uninstall_ms", "1");
-    kept_for_nobody("leaving");
-    let other = enroll();
-    offer().unwrap();
-    set(other, "revoked_ms", "1");
-    kept_for_nobody("revoked");
+        eventually("the log line stored", || {
+            holder.logged.load(std::sync::atomic::Ordering::Acquire)
+        });
+        assert!(logged.elapsed() < Duration::from_millis(500));
+        assert!(!copy.is_finished());
+        copy.join().unwrap().unwrap();
+    });
+    // 30 MiB at 20 MiB a second.
+    assert!(started.elapsed() > Duration::from_millis(1300));
+}
+
+#[test]
+fn a_worker_that_cannot_wait_for_the_controller_sends_no_copy() {
+    let d = deployment();
+    let stream = b"what the job built".to_vec();
+    another_worker_asks(&d, &upload(&d, AttemptId::new(), &stream));
+    let (holder, offers) = Holder::new();
+    let _worker = WorkerProcess::start_with(
+        &d,
+        WorkerId::new(),
+        Arc::clone(&holder),
+        ProtocolVersion(sentinel_protocol::negotiate::CACHE_CREDIT.0 - 1),
+    );
+    let attempt = next_attempt(&d, &offers).attempt;
+    let remote = holder.reporter().remote_cache().unwrap();
+    let offered = remote.offer(
+        &upload(&d, attempt, &stream),
+        Instant::now() + Duration::from_secs(20),
+        &mut Cursor::new(&stream),
+    );
+    assert_eq!(offered, Err(Refusal::Denied));
 }
 
 #[test]
