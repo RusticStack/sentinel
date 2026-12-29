@@ -11,6 +11,7 @@ use crate::{
         MAX_INPUT_STRING_BYTES, MAX_INPUTS, valid_input_name,
     },
     paths::{MAX_PATH_PATTERN_BYTES, MAX_PATH_PATTERNS},
+    permissions::{Access, Permission, Scope, TOKEN_VARIABLES},
     policy::{MAX_REF_PATTERN_BYTES, MAX_REF_PATTERNS, RefFilter, Triggers, valid_pattern},
     yaml::Node,
 };
@@ -159,6 +160,8 @@ pub struct Job {
     pub secrets: Vec<String>,
     /// Never exposed to a step: it authorizes only this job's image pull.
     pub registry_auth: Option<String>,
+    /// What the job's GitHub token may do, ascending by scope. Empty: the job gets no token.
+    pub permissions: Vec<Permission>,
     /// The step outputs other jobs may read, each declared by one of this job's steps.
     pub outputs: Vec<String>,
     pub handoff: Vec<Handoff>,
@@ -245,6 +248,7 @@ impl Job {
 
     pub fn requires_secret_delivery(&self) -> bool {
         self.registry_auth.is_some()
+            || !self.permissions.is_empty()
             || self
                 .steps
                 .iter()
@@ -1292,6 +1296,45 @@ fn secret_names(path: &str, node: &Node) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// ```yaml
+/// permissions: {contents: write, packages: read}
+/// ```
+fn permissions(path: &str, node: &Node) -> Result<Vec<Permission>> {
+    let mut map = Map::new(path, node)?;
+    if map.entries.is_empty() {
+        return Err(err(path, SchemaErrorKind::Empty));
+    }
+    let mut out = Vec::with_capacity(map.entries.len());
+    for scope in Scope::ALL {
+        let Some(node) = map.take(scope.as_str()) else {
+            continue;
+        };
+        let child = map.child(scope.as_str());
+        let access = match expect_str(&child, node, 16)? {
+            "read" => Access::Read,
+            "write" if scope.writable() => Access::Write,
+            "write" => {
+                return Err(err(
+                    &child,
+                    SchemaErrorKind::Invalid(
+                        "only read: Sentinel publishes its results with the same App, and a job that writes here could change them"
+                            .into(),
+                    ),
+                ));
+            }
+            _ => {
+                return Err(err(
+                    &child,
+                    SchemaErrorKind::Invalid("expected read or write".into()),
+                ));
+            }
+        };
+        out.push(Permission { scope, access });
+    }
+    map.finish()?;
+    Ok(out)
+}
+
 pub fn valid_relative_path(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 256
@@ -1900,6 +1943,26 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
             SchemaErrorKind::Invalid("registry_auth must be declared by the job's secrets".into()),
         ));
     }
+    let permissions = match map.take("permissions") {
+        None => Vec::new(),
+        Some(n) => permissions(&map.child("permissions"), n)?,
+    };
+    if !permissions.is_empty()
+        && let Some(name) = TOKEN_VARIABLES.into_iter().find(|name| {
+            job_env_has_name(&env, name)
+                || steps.iter().any(|step| {
+                    job_env_has_name(&step.env, name)
+                        || step.secrets.iter().any(|secret| secret == name)
+                })
+        })
+    {
+        return Err(err(
+            &map.child("permissions"),
+            SchemaErrorKind::Invalid(format!(
+                "the job's token is in {name}, which the job sets itself"
+            )),
+        ));
+    }
     for (step_index, step) in steps.iter().enumerate() {
         let path = format!("{steps_path}[{step_index}]");
         for name in step
@@ -2023,6 +2086,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
                     steps: &steps,
                     artifacts: &artifacts,
                     secrets: &secrets,
+                    permissions: &permissions,
                 },
             )?;
             Some(declared)
@@ -2047,6 +2111,7 @@ fn job(path: &str, node: &Node, policy: &ResourcePolicy, inputs: &Inputs) -> Res
             repeatable,
             secrets,
             registry_auth,
+            permissions,
             outputs,
             handoff,
             finalize,
@@ -2077,6 +2142,7 @@ struct Shapes<'a> {
     steps: &'a [Step],
     artifacts: &'a [Artifact],
     secrets: &'a [String],
+    permissions: &'a [Permission],
 }
 
 fn reuse(path: &str, node: &Node, shapes: &Shapes<'_>) -> Result<Reuse> {
@@ -2130,6 +2196,15 @@ fn reuse(path: &str, node: &Node, shapes: &Shapes<'_>) -> Result<Reuse> {
             SchemaErrorKind::Invalid(format!(
                 "a job that opts into reuse cannot declare secrets: `{name}` has no place in the key"
             )),
+        ));
+    }
+    if !shapes.permissions.is_empty() {
+        return Err(err(
+            path,
+            SchemaErrorKind::Invalid(
+                "a job that opts into reuse cannot declare permissions: what it does with a token is not in its result"
+                    .into(),
+            ),
         ));
     }
     // A served result cannot evaluate a condition, because nothing of the job runs to reach it.
@@ -2807,6 +2882,48 @@ mod tests {
         assert_eq!(parse_bytes("8GB"), None);
         assert_eq!(parse_bytes("GiB"), None);
         assert_eq!(parse_bytes("99999999999999GiB"), None);
+    }
+
+    #[test]
+    fn a_job_names_what_its_token_may_do() {
+        let doc = |job: &str| {
+            format!(
+                "schema: 1\non: [push]\njobs:\n  a:\n    image: busybox\n{job}    steps:\n      - id: s\n        run: make\n"
+            )
+        };
+        let given = |job: &str| {
+            crate::compile_str(&doc(job))
+                .map(|pipeline| pipeline.jobs[0].spec.clone())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(given("").unwrap().permissions, []);
+        let job = given("    permissions: {pull-requests: write, contents: read}\n").unwrap();
+        assert!(job.requires_secret_delivery());
+        let named: Vec<String> = job.permissions.iter().map(ToString::to_string).collect();
+        assert_eq!(named, ["contents: read", "pull-requests: write"]);
+        for (job, why) in [
+            ("    permissions: {}\n", "permissions"),
+            ("    permissions: write-all\n", "mapping"),
+            ("    permissions: {contents: admin}\n", "read or write"),
+            ("    permissions: {id-token: write}\n", "id-token"),
+            (
+                "    permissions: {administration: write}\n",
+                "administration",
+            ),
+            ("    permissions: {checks: write}\n", "only read"),
+            ("    permissions: {statuses: write}\n", "only read"),
+            (
+                "    permissions: {contents: read}\n    env: {GH_TOKEN: x}\n",
+                "GH_TOKEN",
+            ),
+            (
+                "    permissions: {contents: read}\n    reuse: {inputs: [a], paths: [b]}\n",
+                "cannot declare permissions",
+            ),
+        ] {
+            let error = given(job).unwrap_err();
+            assert!(error.contains(why), "{job}: {error}");
+        }
     }
 
     #[test]
