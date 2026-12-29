@@ -7,7 +7,7 @@ use std::{
         Arc, Mutex, MutexGuard,
         mpsc::{self, Receiver as Channel, RecvTimeoutError},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use sentinel_cache::remote::{Chunk, End, Grant, Need, Refusal, Refused, Upload};
@@ -15,6 +15,7 @@ use sentinel_core::{AttemptId, Fence};
 use serde::Serialize;
 
 use super::{
+    copies::COPY_WINDOW,
     handoff::HANDOFF_WINDOW,
     messages::{ClientMessage, MAX_CACHE_CHUNK_BYTES, PushRef},
     transport::Sender,
@@ -24,6 +25,7 @@ use crate::{Error, Result};
 pub(super) enum CacheAnswer {
     Grant(Grant),
     Chunk(Chunk),
+    Credit(u32),
     End,
     Refused(Refused),
 }
@@ -47,6 +49,8 @@ impl Answer for sentinel_protocol::handoff::Part {
 }
 
 const ANSWER_QUEUE: usize = 64;
+/// A controller that takes copies gives credit many times a second, and the attempt's place on the worker waits for it.
+const CREDIT_WAIT: Duration = Duration::from_secs(60);
 
 /// The transfers in flight, one per attempt, each on the connection it was asked for on.
 pub(super) struct Router<A>(Mutex<Transfers<A>>);
@@ -147,6 +151,8 @@ pub struct LinkRemote {
     pub(super) router: Router<CacheAnswer>,
     pub(super) handoffs: Router<sentinel_protocol::handoff::Part>,
     pub(super) artifacts: Mutex<Pins>,
+    /// Whether the controller gives credit for copies of caches. One that does not gets none.
+    pub(super) copies: bool,
 }
 
 /// The connection each artifact in flight was begun on. The controller keeps an artifact's state with its
@@ -486,6 +492,7 @@ impl sentinel_cache::remote::Remote for LinkRemote {
                     planned = true;
                     sink.plan(&grant)?;
                 }
+                Ok(CacheAnswer::Credit(_)) => return Err(Refusal::Store),
                 Ok(CacheAnswer::Chunk(chunk)) => {
                     if !planned {
                         return Err(Refusal::Store);
@@ -507,21 +514,25 @@ impl sentinel_cache::remote::Remote for LinkRemote {
         source: &mut dyn Read,
     ) -> std::result::Result<[u8; 32], Refusal> {
         let attempt = AttemptId::from_bytes(upload.attempt).map_err(|_| Refusal::Denied)?;
+        if !self.copies {
+            return Err(Refusal::Denied);
+        }
         let (mut claim, answers) = Claim::register(self, attempt)?;
         claim
             .via
             .send(&ClientMessage::CacheOffer(upload.clone()))
             .map_err(|_| Refusal::Aborted)?;
-        let start = match wait_answer(&answers, deadline)? {
+        match wait_answer(&answers, deadline)? {
             CacheAnswer::Refused(refused) => {
                 claim.terminal = true;
                 return Err(Refusal::from_code(refused.code).unwrap_or(Refusal::Denied));
             }
-            CacheAnswer::Grant(grant) => grant,
-            CacheAnswer::End | CacheAnswer::Chunk(_) => return Err(Refusal::Store),
-        };
-        let mut offset = 0u64;
-        let mut skip = start.offset;
+            CacheAnswer::Grant(_) => {}
+            CacheAnswer::End | CacheAnswer::Credit(_) | CacheAnswer::Chunk(_) => {
+                return Err(Refusal::Store);
+            }
+        }
+        let mut credit = COPY_WINDOW;
         let mut buffer = vec![0u8; MAX_CACHE_CHUNK_BYTES];
         let mut sent = 0u64;
         let mut hasher = blake3::Hasher::new();
@@ -529,29 +540,39 @@ impl sentinel_cache::remote::Remote for LinkRemote {
             if Instant::now() >= deadline {
                 return Err(Refusal::Aborted);
             }
-            let read = source.read(&mut buffer).map_err(|_| Refusal::Aborted)?;
-            if read == 0 {
+            // Credit counts frames, so none goes out half empty.
+            let mut filled = 0;
+            while filled < buffer.len() {
+                match source.read(&mut buffer[filled..]) {
+                    Ok(0) => break,
+                    Ok(read) => filled += read,
+                    Err(_) => return Err(Refusal::Aborted),
+                }
+            }
+            if filled == 0 {
                 break;
             }
-            let mut piece = &buffer[..read];
+            while credit == 0 {
+                match wait_answer(&answers, deadline.min(Instant::now() + CREDIT_WAIT))? {
+                    CacheAnswer::Credit(frames) => credit = frames,
+                    CacheAnswer::Refused(refused) => {
+                        claim.terminal = true;
+                        return Err(Refusal::from_code(refused.code).unwrap_or(Refusal::Denied));
+                    }
+                    _ => return Err(Refusal::Store),
+                }
+            }
+            credit -= 1;
+            let piece = &buffer[..filled];
             hasher.update(piece);
-            if skip > 0 {
-                let drop = skip.min(piece.len() as u64) as usize;
-                skip -= drop as u64;
-                piece = &piece[drop..];
-            }
-            if piece.is_empty() {
-                continue;
-            }
             claim
                 .via
                 .send(&PushRef {
                     attempt: &upload.attempt,
-                    offset,
+                    offset: sent,
                     bytes: piece,
                 })
                 .map_err(|_| Refusal::Aborted)?;
-            offset += piece.len() as u64;
             sent += piece.len() as u64;
             if sent > upload.total {
                 return Err(Refusal::Aborted);
@@ -568,14 +589,21 @@ impl sentinel_cache::remote::Remote for LinkRemote {
                 digest,
             }))
             .map_err(|_| Refusal::Aborted)?;
-        let answer = wait_answer(&answers, deadline)?;
+        let answer = loop {
+            match wait_answer(&answers, deadline)? {
+                CacheAnswer::Credit(_) => {}
+                answer => break answer,
+            }
+        };
         claim.terminal = answer.terminal();
         match answer {
             CacheAnswer::End => Ok(digest),
             CacheAnswer::Refused(refused) => {
                 Err(Refusal::from_code(refused.code).unwrap_or(Refusal::Denied))
             }
-            CacheAnswer::Grant(_) | CacheAnswer::Chunk(_) => Err(Refusal::Store),
+            CacheAnswer::Grant(_) | CacheAnswer::Credit(_) | CacheAnswer::Chunk(_) => {
+                Err(Refusal::Store)
+            }
         }
     }
 }
@@ -652,6 +680,7 @@ mod tests {
             router: Router::default(),
             handoffs: Router::default(),
             artifacts: Mutex::default(),
+            copies: true,
         };
         let cancel = ClientMessage::CacheCancel { attempt: [3; 16] };
         let (first, _first_peer) = tls_pair();

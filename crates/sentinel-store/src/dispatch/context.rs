@@ -278,25 +278,6 @@ pub fn cache_scope(
     ))
 }
 
-/// Whether a cache this worker stored can help another one: a machine that may get jobs of the organization and is of
-/// the same architecture, for which the cache was made.
-pub fn cache_has_other_takers(
-    conn: &Connection,
-    worker: WorkerId,
-    tenant: TenantId,
-) -> Result<bool> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM
-                 (SELECT id FROM pools WHERE owner_tenant_id = ?2
-                  UNION ALL SELECT pool_id FROM pool_grants WHERE tenant_id = ?2) p
-             JOIN workers w ON w.pool_id = p.id
-             WHERE w.id <> ?1 AND w.revoked_ms IS NULL AND w.uninstall_ms IS NULL
-               AND w.arch = (SELECT arch FROM workers WHERE id = ?1))",
-        )?
-        .query_row(params![worker.as_bytes(), tenant.as_bytes()], |r| r.get(0))?)
-}
-
 /// Holds after the attempt was released, so that a late log end still completes the log. Artifacts are part of the
 /// verdict and need [`is_held`].
 pub fn attempt_log_scope(
