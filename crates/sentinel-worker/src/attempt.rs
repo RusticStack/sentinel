@@ -653,6 +653,22 @@ pub fn run(
             verdict
         })
         .collect();
+    let mut unready = None;
+    let prepared = match prepared {
+        Ok(Prepared::Executed(executed)) => {
+            unready = await_services(executed.services.as_ref(), cancel, &mut summary);
+            match unready.take_if(|(class, _)| *class == FailureClass::Preparation) {
+                // Not the job's doing, and no step ran: it ends as any other preparation that failed, with nothing left,
+                // so that it can run again.
+                Some((_, why)) => {
+                    executed.discard(report, job.attempt);
+                    Err(Error::Runtime(why))
+                }
+                None => Ok(Prepared::Executed(executed)),
+            }
+        }
+        prepared => prepared,
+    };
     let (verdict, remains) = match prepared {
         Err(e) => {
             if output.complete() {
@@ -670,12 +686,6 @@ pub fn run(
             (verdict, None)
         }
         Ok(prepared) => {
-            let unready = match &prepared {
-                Prepared::Executed(executed) => {
-                    await_services(job, executed.services.as_ref(), cancel, &mut summary)
-                }
-                Prepared::Served { .. } => None,
-            };
             report.event(job.attempt, job.fence, Event::StepsStarted);
             let started = Instant::now();
             let mut publications = artifacts::StepPublications::default();
@@ -994,6 +1004,7 @@ fn prepare(
     let has_token = !compiled.spec.permissions.is_empty();
     let mut served: Option<sentinel_protocol::summary::ReuseRecord> = None;
     let mut checkout: Option<Checkout> = None;
+    let mut services: Option<(Services, podman::Mount)> = None;
     let outcome: Result<Option<Started>> = (|| {
         // Everything that can fail on a plain error happens before the checkout thread exists: a return after
         // the spawn would destroy the workspace under a git process still writing into it.
@@ -1030,9 +1041,7 @@ fn prepare(
             lifetime_secs: timeout_secs.max(1),
         };
         let wanted = wanted_services(job)?;
-        let services = if wanted.is_empty() {
-            None
-        } else {
+        if !wanted.is_empty() {
             let hosts = crate::services::hosts_mount(workspace.path(), &wanted)?;
             let setting = crate::services::Setting {
                 worker: job.worker,
@@ -1046,8 +1055,8 @@ fn prepare(
                 credential,
                 hosts: hosts.clone(),
             };
-            Some((Services::start(setting, wanted)?, hosts))
-        };
+            services = Some((Services::start(setting, wanted)?, hosts));
+        }
         let checkout_began = SystemTime::now();
         let spawned = std::thread::Builder::new()
             .name(format!("sentinel-checkout-{}", job.attempt))
@@ -1367,14 +1376,13 @@ fn prepare(
             sandbox,
             outputs,
             summaries,
-            services: services.map(|(services, _)| services),
         }))
     })();
     match outcome {
         Ok(Some(started)) => Ok(Prepared::Executed(Box::new(PreparedExecution {
             workspace,
             sandbox: started.sandbox,
-            services: started.services,
+            services: services.map(|(services, _)| services),
             secret_directory,
             outputs: started.outputs,
             summaries: started.summaries,
@@ -1388,6 +1396,12 @@ fn prepare(
             }
         },
         Err(e) => {
+            if matches!(e, Error::Unremoved(_)) {
+                report.cleanup_failed(job.attempt, "sandbox", &e.to_string());
+            }
+            if let Some((services, _)) = services {
+                remove_services(report, job.attempt, services);
+            }
             discard_workspace(report, job.attempt, workspace);
             Err(e)
         }
@@ -1398,6 +1412,7 @@ fn prepare(
 fn wanted_services(job: &Job) -> Result<Vec<crate::services::Wanted>> {
     let declared = &job.spec.pipeline.jobs[job.job_index].spec.services;
     let images = job.spec.services.get(job.job_index);
+    let job_timeout = job.spec.pipeline.jobs[job.job_index].spec.timeout_secs;
     let images = images.map_or_default(Vec::as_slice);
     declared
         .iter()
@@ -1415,7 +1430,7 @@ fn wanted_services(job: &Job) -> Result<Vec<crate::services::Wanted>> {
                 env: service.env.clone(),
                 command: service.command.clone(),
                 ready: service.ready.clone(),
-                timeout: Duration::from_secs(service.timeout_secs),
+                timeout: Duration::from_secs(service.timeout_secs.min(job_timeout)),
             })
         })
         .collect()
@@ -1423,15 +1438,13 @@ fn wanted_services(job: &Job) -> Result<Vec<crate::services::Wanted>> {
 
 /// Waits for the services once everything else is prepared, and answers why the steps cannot run.
 fn await_services(
-    job: &Job,
     services: Option<&Services>,
     cancel: &Cancel,
     summary: &mut AttemptSummary,
 ) -> Option<(FailureClass, String)> {
     let services = services?;
     let started = Instant::now();
-    let limit = Duration::from_secs(job.spec.pipeline.jobs[job.job_index].spec.timeout_secs);
-    match services.ready(cancel, limit) {
+    match services.ready(cancel) {
         Ok(()) => {
             summary.services_ns = ns(started);
             None
@@ -2617,12 +2630,19 @@ struct PreparedExecution {
     checkout: Option<Checkout>,
 }
 
+impl PreparedExecution {
+    /// Removes everything again before a step ran.
+    fn discard(self, report: &dyn Report, attempt: AttemptId) {
+        remove_sandbox(report, attempt, Some(self.sandbox), self.services);
+        discard_workspace(report, attempt, self.workspace);
+    }
+}
+
 /// The sandbox a job runs in, with what it needs beside it.
 struct Started {
     sandbox: Sandbox,
     outputs: Option<OutputExchange>,
     summaries: Option<SummaryDirectory>,
-    services: Option<Services>,
 }
 
 /// What preparation produced: a sandbox to run in, or a result already served into the workspace.
@@ -2668,11 +2688,6 @@ fn settle(
         synced,
         keeps_caches,
     } = remains;
-    if let Some(services) = services
-        && let Err(error) = services.destroy()
-    {
-        report.cleanup_failed(job.attempt, "sandbox", &error.to_string());
-    }
     let synced = match &sandbox {
         Some(sandbox) if keeps_caches => {
             bring_caches(job, verdict, report, sandbox, workspace.path(), cancel)
@@ -2680,7 +2695,8 @@ fn settle(
         _ => synced,
     };
     // Before the sandbox is removed, which can take long: when `synced`, all its processes were seen to have ended before
-    // the verdict, and nothing else can write to what is sealed here. Sealing only reads it.
+    // the verdict, and nothing else can write to what is sealed here: a service has nothing of the workspace. Sealing only
+    // reads it.
     let sealed = if synced {
         let sources = sources
             .filter(|_| cache_worthy(verdict, Class::Compiler))
@@ -2696,13 +2712,31 @@ fn settle(
     } else {
         job.reuse_seal = None;
     }
-    if let Some(sandbox) = sandbox
-        && let Err(error) = sandbox.destroy()
-    {
-        report.cleanup_failed(job.attempt, "sandbox", &error.to_string());
-    }
+    remove_sandbox(report, job.attempt, sandbox, services);
     discard_workspace(report, job.attempt, workspace);
     sealed
+}
+
+/// The job's container is in the pod of its services and goes with it.
+fn remove_sandbox(
+    report: &dyn Report,
+    attempt: AttemptId,
+    sandbox: Option<Sandbox>,
+    services: Option<Services>,
+) {
+    if let Some(services) = services {
+        remove_services(report, attempt, services);
+    } else if let Some(sandbox) = sandbox
+        && let Err(error) = sandbox.destroy()
+    {
+        report.cleanup_failed(attempt, "sandbox", &error.to_string());
+    }
+}
+
+fn remove_services(report: &dyn Report, attempt: AttemptId, services: Services) {
+    if let Err(error) = services.destroy() {
+        report.cleanup_failed(attempt, "sandbox", &error.to_string());
+    }
 }
 
 /// Seals this attempt's task result, so the next run of the same task serves it instead of running.

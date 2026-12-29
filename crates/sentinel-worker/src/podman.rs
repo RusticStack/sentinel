@@ -1193,30 +1193,34 @@ impl Container {
         let mut cmd = with_overlays(cmd, mounts);
         let mut agent = step_agent::attach(&mut cmd)?;
         // In a canceled or timed-out call, and in one that failed, Podman may have come as far as making the container.
-        let run = match process::run_canceled(
+        let undone = |error: Error| match remove_named_within(&name, store, PATIENT_REMOVE_TIMEOUT)
+        {
+            Ok(()) => error,
+            Err(left) => Error::Unremoved(format!("{error}; its container is left: {left}")),
+        };
+        let run = process::run_canceled(
             cmd,
             deadline(CONTAINER_START_TIMEOUT),
             "podman run",
             Some(cancel),
-        ) {
-            Ok(run) => run,
-            Err(error) => {
-                let _ = remove_named(&name, store);
-                return Err(error);
-            }
-        };
+        )
+        .map_err(undone)?;
         if !run.success() {
-            let _ = remove_named(&name, store);
-            return Err(Error::Preparation(format!(
+            return Err(undone(Error::Preparation(format!(
                 "container start: {}",
                 run.stderr_excerpt()
+            ))));
+        }
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(undone(Error::Preparation(
+                "container start canceled".into(),
             )));
         }
         let (init_pid, cgroup) = started(&steps.pid_file(), &run.stdout).unzip();
         if let Some(pid) = init_pid {
             agent.watch(pid, cgroup.as_deref());
         }
-        let container = Container {
+        Ok(Container {
             name,
             attempt,
             cgroup,
@@ -1224,12 +1228,7 @@ impl Container {
             init_pid,
             store: store.clone(),
             steps: Some(Box::new((agent, steps))),
-        };
-        if cancel.load(std::sync::atomic::Ordering::Acquire) {
-            let _ = container.remove(STOP_TIMEOUT);
-            return Err(Error::Preparation("container start canceled".into()));
-        }
-        Ok(container)
+        })
     }
 
     pub fn exec(&self, step: &StepCommand, extra: &[(String, String)]) -> Result<Exit> {

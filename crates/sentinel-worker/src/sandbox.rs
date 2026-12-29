@@ -193,9 +193,19 @@ pub fn terminate(
 
 /// Removes an attempt's sandbox by name: shutdown and lease loss.
 pub fn remove(root: &Path, attempt: AttemptId, store: &Store) -> Result<()> {
+    remove_within(root, attempt, store, podman::STOP_TIMEOUT)
+}
+
+/// The same with a limit for Podman, whose removals wait for each other.
+pub(crate) fn remove_within(
+    root: &Path,
+    attempt: AttemptId,
+    store: &Store,
+    limit: Duration,
+) -> Result<()> {
     if microvm::exists(root, attempt) {
         microvm::remove_named(root, attempt)
     } else {
-        podman::remove_named(&format!("sentinel-{attempt}"), store)
+        podman::remove_named_within(&format!("sentinel-{attempt}"), store, limit)
     }
 }
