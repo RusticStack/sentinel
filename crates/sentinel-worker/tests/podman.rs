@@ -1018,6 +1018,67 @@ fn an_image_that_was_new_at_a_power_cut_is_pulled_again_with_the_layers_it_share
 
 #[test]
 #[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn an_image_loaded_by_hand_is_noted_until_it_is_on_the_disk() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    let store = store_of_its_own(temp.path());
+    let podman::Store::Private { graph, .. } = &*store else {
+        unreachable!("a private store")
+    };
+    let by_hand = |args: &[&str]| {
+        let args = Vec::from_iter(args.iter().map(std::ffi::OsString::from));
+        podman::run_by_hand(&store, &args).unwrap().success()
+    };
+    let image = store.image(IMAGE).into_owned();
+    let saved = temp.path().join("image.tar");
+    let saved = saved.to_str().unwrap();
+    assert!(by_hand(&["save", "--quiet", "--output", saved, &image]));
+    assert!(by_hand(&["rmi", "--all", "--force"]));
+    // The note of the pull would be there as well.
+    let notes = graph.join("sentinel-unwritten");
+    fs::remove_dir_all(&notes).unwrap();
+
+    let noted = format!("[ -n \"$(ls {})\" ]", notes.display());
+    assert!(by_hand(&["unshare", "sh", "-c", &noted]), "noted meanwhile");
+    assert!(by_hand(&["load", "--quiet", "--input", saved]));
+    assert_eq!(podman::stored(&store, graph).unwrap().images.len(), 1);
+    assert_eq!(fs::read_dir(&notes).unwrap().count(), 0);
+    assert!(!by_hand(&["load", "--input", "/nothing/here"]));
+    assert_eq!(fs::read_dir(&notes).unwrap().count(), 0);
+}
+
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
+fn what_containers_left_that_cannot_be_removed_is_said_and_stops_no_start() {
+    require_podman();
+    let temp = tempfile::tempdir().unwrap();
+    let store = store_of_its_own(temp.path());
+    let podman::Store::Private { graph, .. } = &*store else {
+        unreachable!("a private store")
+    };
+    let recover = || {
+        sentinel_worker::recovery::recover(temp.path(), WorkerId::new())
+            .unwrap()
+            .0
+    };
+    assert_eq!(recover().layers_kept, None);
+    // Older than this boot, and the list that says whose it is cannot be read.
+    let lost = graph.join("overlay-containers").join("a".repeat(64));
+    fs::create_dir_all(&lost).unwrap();
+    let list = graph.join("overlay-containers/volatile-containers.json");
+    let _ = fs::remove_file(&list);
+    fs::create_dir(&list).unwrap();
+    fs::set_times(
+        &lost,
+        fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH),
+    )
+    .unwrap();
+    assert!(recover().layers_kept.is_some());
+    assert!(lost.exists());
+}
+
+#[test]
+#[ignore = "needs rootless Podman: SENTINEL_PODMAN_TESTS=1"]
 fn what_a_worker_from_before_left_in_the_database_on_the_disk_is_removed_and_the_owners_stays() {
     require_podman();
     let temp = tempfile::tempdir().unwrap();

@@ -114,7 +114,10 @@ To look at the containers and images of jobs, use `sudo sentinel-worker podman`,
 ```sh
 sudo sentinel-worker podman ps
 sudo sentinel-worker podman images
+sudo sentinel-worker podman load <image.tar
 ```
+
+An image that you load or pull this way is safely on the disk when the command returns.
 
 It calls Podman as the worker's account and with that option. Do not call `podman` under that account in any other way, and use the account for nothing else: without the option even `podman ps` can take the files from a container that is just starting, whose job then fails.
 

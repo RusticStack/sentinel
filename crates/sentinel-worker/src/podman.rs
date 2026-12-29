@@ -751,10 +751,27 @@ pub(crate) fn retire_database(worker: WorkerId, store: &Store) -> Result<usize> 
 /// Notes in `store` which layers it has, to be held while Podman may add some.
 pub(crate) fn note_new_layers(store: &Store) -> Result<Writing> {
     let graph = graph_of(store)?;
+    Ok(unwritten::note(&graph, &layers_in(&graph))?)
+}
+
+fn layers_in(graph: &Path) -> String {
     // No job waits for a list that cannot be read: then every layer counts as new.
-    let layers = listed(&graph, LAYERS).unwrap_or_default();
-    let known = Vec::from_iter(layers.iter().filter_map(|l| text(l, "id"))).join(" ");
-    Ok(unwritten::note(&graph, &known)?)
+    let layers = listed(graph, LAYERS).unwrap_or_default();
+    Vec::from_iter(layers.iter().filter_map(|l| text(l, "id"))).join(" ")
+}
+
+/// Runs a call of the operator that may bring an image, on the terminal it was given. Perhaps no registry has that
+/// image, so it is on the disk when this returns, although the disk then writes everybody's data first.
+pub fn run_by_hand(store: &Store, args: &[std::ffi::OsString]) -> Result<std::process::ExitStatus> {
+    let graph = graph_of(store)?;
+    let before = layers_in(&graph);
+    let note = unwritten::note(&graph, &before)?;
+    let status = podman_in(store).args(args).status()?;
+    if layers_in(&graph) != before {
+        rustix::fs::syncfs(std::fs::File::open(&graph)?).map_err(std::io::Error::from)?;
+    }
+    note.written()?;
+    Ok(status)
 }
 
 /// The stores in which a pod was made. Podman 4 builds an image of its own for the first one.
