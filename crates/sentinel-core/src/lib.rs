@@ -5,6 +5,8 @@ pub mod process;
 pub mod runner;
 pub mod state;
 pub mod time;
+#[cfg(feature = "trust")]
+pub mod trust;
 pub mod vital;
 mod write_permissions;
 

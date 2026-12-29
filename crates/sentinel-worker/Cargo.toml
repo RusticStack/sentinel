@@ -11,7 +11,7 @@ publish.workspace = true
 [dependencies]
 sentinel-auth = { path = "../sentinel-auth" }
 sentinel-cache = { path = "../sentinel-cache" }
-sentinel-core = { path = "../sentinel-core" }
+sentinel-core = { path = "../sentinel-core", features = ["trust"] }
 sentinel-git = { path = "../sentinel-git" }
 sentinel-link = { path = "../sentinel-link" }
 sentinel-pipeline = { path = "../sentinel-pipeline" }

@@ -43,6 +43,7 @@ impl Client {
     }
     pub fn new() -> Client {
         let config = ureq::Agent::config_builder()
+            .tls_config(sentinel_core::trust::machine())
             .timeout_global(Some(TIMEOUT))
             .max_redirects(0)
             .max_response_header_size(MAX_HEADERS)

@@ -15,7 +15,7 @@ test-endpoint = []
 
 [dependencies]
 sentinel-auth = { path = "../sentinel-auth" }
-sentinel-core = { path = "../sentinel-core" }
+sentinel-core = { path = "../sentinel-core", features = ["trust"] }
 sentinel-store = { path = "../sentinel-store" }
 serde_json.workspace = true
 ureq.workspace = true

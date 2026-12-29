@@ -548,8 +548,8 @@ fn https(address: &str) -> Option<String> {
 }
 
 fn agent(trust: &str, public: bool) -> Result<ureq::Agent> {
-    let roots = if trust.is_empty() {
-        ureq::tls::RootCerts::WebPki
+    let tls = if trust.is_empty() {
+        sentinel_core::trust::machine()
     } else {
         let certificates: Vec<_> = ureq::tls::parse_pem(trust.as_bytes())
             .filter_map(|item| match item {
@@ -560,10 +560,12 @@ fn agent(trust: &str, public: bool) -> Result<ureq::Agent> {
         if certificates.is_empty() {
             return Err(refused("the source's certificate cannot be read"));
         }
-        certificates.into()
+        ureq::tls::TlsConfig::builder()
+            .root_certs(certificates.into())
+            .build()
     };
     let config = ureq::Agent::config_builder()
-        .tls_config(ureq::tls::TlsConfig::builder().root_certs(roots).build())
+        .tls_config(tls)
         .https_only(true)
         .http_status_as_error(false)
         .max_redirects(0)
