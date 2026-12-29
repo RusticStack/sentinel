@@ -39,6 +39,11 @@ const READS: &[(&str, &str, &str)] = &[
     ),
     (
         "types",
+        "RepositoriesBrief",
+        "/repositories/summary?brief=true&order=standing",
+    ),
+    (
+        "types",
         "RepositorySummary",
         "/repositories/{repository_id}",
     ),

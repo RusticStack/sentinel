@@ -26,6 +26,20 @@ test("the frame stands although the sidebar's reads fail", async ({ page, fake }
   await expect(page.getByRole("list", { name: "Repositories" }).getByRole("link")).toHaveText(["All repositories"]);
 });
 
+test("the page is drawn before its script runs", async ({ page }) => {
+  await page.clock.install();
+  await page.clock.pauseAt(Date.now() + 60_000);
+  await page.goto("/runs");
+  await expect(page.locator("main li[data-run]").first()).toBeVisible();
+  // No frame begins and no timer ends here until the clock goes on, and React needs neither to start.
+  await page.waitForLoadState("load");
+  const started = () => page.evaluate(() => Object.keys(document.querySelector('[aria-keyshortcuts="["]') ?? {}).some((key) => key.startsWith("__react")));
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  expect(await started()).toBe(false);
+  await page.clock.resume();
+  await listening(page);
+});
+
 test("what a press opens for the first time waits for its script and for nothing else", async ({ page }) => {
   await page.clock.install();
   await page.goto("/runs");

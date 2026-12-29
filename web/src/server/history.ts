@@ -24,7 +24,7 @@ export async function summaryOf(limit: number): Promise<Loaded<RepositoriesSumma
 /** Rows of the list of all repositories that are read at once. */
 export const ROWS = 50;
 /** The most that the controller gives in one answer. */
-const ANSWER = 100;
+const ANSWER = 500;
 
 /** Those whose default branch fails first. `show` of them, in as many reads as that takes. */
 export async function standingsOf({ org, q, show }: { org: string | null; q: string; show: number }): Promise<Loaded<RepositoriesSummary>> {

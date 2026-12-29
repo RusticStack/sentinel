@@ -1,5 +1,6 @@
 "use client";
-import { lazy, type ReactNode, Suspense } from "react";
+import dynamic from "next/dynamic";
+import type { ReactNode } from "react";
 import type { Host } from "@/api/administration";
 import type { WorkerJob, WorkerJobs } from "@/api/work";
 import { WithRail } from "@/components/page/layouts";
@@ -30,7 +31,10 @@ import { Doing, EverythingShown } from "./standing";
 import { type FleetProps, useFleet } from "./use-fleet";
 
 /** Below everything else, and for administrators: its script comes after the page's. */
-const Operating = lazy(() => import("./operating"));
+const Operating = dynamic(() => import("./operating"), {
+  // As high as it will be, since the rail stands under it on a phone.
+  loading: () => <div className="h-[593px] max-md:h-[879px]" />,
+});
 const ISOLATION: Record<string, string> = { container: "containers", microvm: "microVMs", native: "none, on the machine itself" };
 const TRAIL = [{ label: "Workers", href: workersHref() }];
 const MOST_JOBS = 50;
@@ -113,10 +117,7 @@ export function WorkerView({ id, ...props }: FleetProps & { id: string }) {
           <p className="px-(--gutter) py-4 text-muted-foreground">{work ? "What it ran of late could not be read." : "Its jobs can be seen by members of an organization that may use it."}</p>
         )}
         {host ? (
-          // As high as it will be, since the rail stands under it on a phone.
-          <Suspense fallback={<div className="h-[593px] max-md:h-[879px]" />}>
-            <Operating of={machine} host={host} onSaved={reread} />
-          </Suspense>
+          <Operating of={machine} host={host} onSaved={reread} />
         ) : null}
       </WithRail>
       {dialog}
